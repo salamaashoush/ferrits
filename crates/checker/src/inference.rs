@@ -9,7 +9,7 @@ use rustc_hash::FxHashMap;
 
 use crate::checker::{Checker, UnionReduction};
 use crate::mapper::Mapper;
-use crate::relater::Variance;
+use crate::relater::VarianceFlags;
 use crate::symbol::SymbolFlags;
 use crate::types::*;
 
@@ -76,6 +76,13 @@ struct State {
 impl Checker<'_> {
     pub(crate) fn new_inference_context(&self, params: &[TypeId], signature: Option<SignatureId>) -> InferenceContext {
         InferenceContext { inferences: params.iter().map(|p| InferenceInfo::new(*p)).collect(), signature, outer_mapper: None }
+    }
+
+    /// `InferenceContext.mapper`: each type parameter to its inferred type.
+    pub(crate) fn inference_mapper(&mut self, ctx: &mut InferenceContext) -> crate::mapper::MapperId {
+        let sources: Vec<TypeId> = ctx.inferences.iter().map(|i| i.type_parameter).collect();
+        let targets = self.get_inferred_types(ctx);
+        self.mapper(crate::mapper::Mapper::Array { sources, targets })
     }
 
     /// `inferTypes`.
@@ -180,7 +187,7 @@ impl Checker<'_> {
             (TypeData::Object(ObjectKind::Reference { target: st, args: sa }), TypeData::Object(ObjectKind::Reference { target: tt, args: ta }))
                 if st == tt || (self.array_element_type(source).is_some() && self.array_element_type(target).is_some()) =>
             {
-                let variances = if st == tt { self.get_variances(*st) } else { vec![Variance::Covariant] };
+                let variances = if st == tt { self.get_variances(*st) } else { vec![VarianceFlags::COVARIANT] };
                 self.infer_from_type_arguments(n, ctx, sa, ta, &variances);
             }
             (TypeData::Index { target: s }, TypeData::Index { target: t }) => {
@@ -300,9 +307,9 @@ impl Checker<'_> {
         n.contravariant = !n.contravariant;
     }
 
-    fn infer_from_type_arguments(&mut self, n: &mut State, ctx: &mut InferenceContext, sources: &[TypeId], targets: &[TypeId], variances: &[Variance]) {
+    fn infer_from_type_arguments(&mut self, n: &mut State, ctx: &mut InferenceContext, sources: &[TypeId], targets: &[TypeId], variances: &[VarianceFlags]) {
         for i in 0..sources.len().min(targets.len()) {
-            if variances.get(i) == Some(&Variance::Contravariant) {
+            if variances.get(i).is_some_and(|v| v.variance() == VarianceFlags::CONTRAVARIANT) {
                 self.infer_from_contravariant(n, ctx, sources[i], targets[i]);
             } else {
                 self.infer_from(n, ctx, sources[i], targets[i]);
@@ -403,7 +410,7 @@ impl Checker<'_> {
             (self.ty(source).data.clone(), self.ty(target).data.clone())
             && (st == tt || (self.array_element_type(source).is_some() && self.array_element_type(target).is_some()))
         {
-            let variances = if st == tt { self.get_variances(st) } else { vec![Variance::Covariant] };
+            let variances = if st == tt { self.get_variances(st) } else { vec![VarianceFlags::COVARIANT] };
             self.infer_from_type_arguments(n, ctx, &sa, &ta, &variances);
             return;
         }

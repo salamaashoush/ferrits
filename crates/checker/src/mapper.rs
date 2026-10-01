@@ -20,4 +20,8 @@ pub enum Mapper {
     Permissive,
     /// Every type parameter to a copy of it with no constraint.
     Restrictive,
+    /// Every type to itself, noting a variance marker reached
+    /// (`reportUnreliableMapper` and `reportUnmeasurableMapper`).
+    ReportUnreliable,
+    ReportUnmeasurable,
 }

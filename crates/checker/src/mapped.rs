@@ -10,10 +10,10 @@ use crate::mapper::{Mapper, MapperId};
 use crate::symbol::{CheckFlags, Decl, FileId, Symbol, SymbolFlags, SymbolId};
 use crate::types::*;
 
-const INCLUDE_READONLY: u8 = 1;
-const EXCLUDE_READONLY: u8 = 2;
-const INCLUDE_OPTIONAL: u8 = 4;
-const EXCLUDE_OPTIONAL: u8 = 8;
+pub(crate) const INCLUDE_READONLY: u8 = 1;
+pub(crate) const EXCLUDE_READONLY: u8 = 2;
+pub(crate) const INCLUDE_OPTIONAL: u8 = 4;
+pub(crate) const EXCLUDE_OPTIONAL: u8 = 8;
 
 #[derive(Default, Clone)]
 pub(crate) struct MappedLinks {
@@ -126,7 +126,7 @@ impl<'a> Checker<'a> {
     }
 
     /// `getMappedTypeModifiers`.
-    fn mapped_type_modifiers(&self, t: TypeId) -> u8 {
+    pub(crate) fn mapped_type_modifiers(&self, t: TypeId) -> u8 {
         let (_, node) = self.mapped_node(t);
         let mut m = 0;
         if let Some(r) = node.readonly {
@@ -151,7 +151,7 @@ impl<'a> Checker<'a> {
     }
 
     /// `getCombinedMappedTypeOptionality`.
-    fn combined_mapped_type_optionality(&mut self, t: TypeId) -> i32 {
+    pub(crate) fn combined_mapped_type_optionality(&mut self, t: TypeId) -> i32 {
         if self.object_flags(t).intersects(ObjectFlags::MAPPED) {
             let o = self.mapped_type_optionality(t);
             if o != 0 {
@@ -375,7 +375,7 @@ impl<'a> Checker<'a> {
     }
 
     /// `forEachMappedTypePropertyKeyTypeAndIndexSignatureKeyType`, collected.
-    fn mapped_type_property_key_types(&mut self, t: TypeId, strings_only: bool) -> Vec<TypeId> {
+    pub(crate) fn mapped_type_property_key_types(&mut self, t: TypeId, strings_only: bool) -> Vec<TypeId> {
         let mut out = Vec::new();
         for p in self.get_properties_of_type(t) {
             let lt = self.literal_type_from_property(p, TypeFlags::STRING_LITERAL | TypeFlags::NUMBER_LITERAL | TypeFlags::UNIQUE_ES_SYMBOL);
@@ -612,13 +612,6 @@ impl<'a> Checker<'a> {
             false
         } else {
             state
-        }
-    }
-
-    fn is_readonly_array_type(&self, t: TypeId) -> bool {
-        match &self.ty(t).data {
-            TypeData::Object(ObjectKind::Reference { target, .. }) => self.ty(*target).symbol.is_some_and(|s| self.symbols.get(s).name == "ReadonlyArray"),
-            _ => false,
         }
     }
 

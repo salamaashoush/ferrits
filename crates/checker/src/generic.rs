@@ -125,6 +125,11 @@ impl Checker<'_> {
     // ------------------------------------------------------- constraints
 
     /// `getBaseConstraintOfType`.
+    /// `getBaseConstraintOrType`.
+    pub(crate) fn base_constraint_or_type(&mut self, t: TypeId) -> TypeId {
+        self.base_constraint_of_type(t).unwrap_or(t)
+    }
+
     pub fn base_constraint_of_type(&mut self, t: TypeId) -> Option<TypeId> {
         let f = self.flags(t);
         if f.intersects(
@@ -367,7 +372,7 @@ impl Checker<'_> {
         self.base_constraint_of_type(t)
     }
 
-    fn has_non_circular_base_constraint(&mut self, t: TypeId) -> bool {
+    pub(crate) fn has_non_circular_base_constraint(&mut self, t: TypeId) -> bool {
         self.resolved_base_constraint(t, &mut Vec::new()) != self.circular_constraint
     }
 
@@ -393,7 +398,7 @@ impl Checker<'_> {
         None
     }
 
-    fn simplified_type_or_constraint(&mut self, t: TypeId) -> Option<TypeId> {
+    pub(crate) fn simplified_type_or_constraint(&mut self, t: TypeId) -> Option<TypeId> {
         let s = self.get_simplified_type(t, false);
         if s != t { Some(s) } else { self.constraint_of_type(t) }
     }

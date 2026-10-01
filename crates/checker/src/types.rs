@@ -82,6 +82,10 @@ flags! {
         INCLUDES_EMPTY_OBJECT = 1 << 26;
         INCLUDES_INSTANTIABLE = 1 << 24;
         INCLUDES_ERROR = 1 << 30;
+        SINGLETON = (1 << 0) | (1 << 1) | (1 << 5) | (1 << 6) | (1 << 8) | (1 << 7) | (1 << 9) | (1 << 4) | (1 << 2) | (1 << 3) | (1 << 18) | (1 << 17);
+        DISJOINT_DOMAINS = (1 << 17) | (1 << 5) | (1 << 10) | (1 << 22) | (1 << 23) | (1 << 6) | (1 << 11) | (1 << 16) | (1 << 7) | (1 << 12)
+            | (1 << 8) | (1 << 13) | (1 << 9) | (1 << 14) | (1 << 4) | (1 << 2) | (1 << 3);
+        SIMPLIFIABLE = (1 << 25) | (1 << 26) | (1 << 21);
         NOT_PRIMITIVE_UNION = (1 << 0) | (1 << 1) | (1 << 4) | (1 << 18) | (1 << 20) | (1 << 28) | (1 << 24);
     }
 }
@@ -98,7 +102,9 @@ flags! {
         INSTANTIATED = 1 << 6;
         OBJECT_LITERAL = 1 << 7;
         EVOLVING_ARRAY = 1 << 8;
+        OBJECT_LITERAL_PATTERN_WITH_COMPUTED_PROPERTIES = 1 << 9;
         REVERSE_MAPPED = 1 << 10;
+        JS_LITERAL = 1 << 12;
         FRESH_LITERAL = 1 << 13;
         ARRAY_LITERAL = 1 << 14;
         PRIMITIVE_UNION = 1 << 15;
@@ -106,6 +112,7 @@ flags! {
         CONTAINS_OBJECT_OR_ARRAY_LITERAL = 1 << 17;
         NON_INFERRABLE_TYPE = 1 << 18;
         MEMBERS_RESOLVED = 1 << 21;
+        OBJECT_REST_TYPE = 1 << 23;
         CONTAINS_INTERSECTIONS = 1 << 25;
         CONTAINS_SPREAD = 1 << 26;
 

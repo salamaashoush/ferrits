@@ -31,6 +31,8 @@ impl Checker<'_> {
             Mapper::Restrictive => {
                 if self.flags(t).intersects(TypeFlags::TYPE_PARAMETER) { self.restrictive_type_parameter(t) } else { t }
             }
+            Mapper::ReportUnreliable => self.report_marker(t, false),
+            Mapper::ReportUnmeasurable => self.report_marker(t, true),
         }
     }
 
@@ -46,18 +48,36 @@ impl Checker<'_> {
         if !self.could_contain_type_variables(t, &mut FxHashMap::default()) {
             return t;
         }
-        if let Some(done) = self.instantiations.get(&(t, m)) {
-            return *done;
-        }
-        // `instantiationDepth`: past a hundred nested instantiations `tsc`
-        // reports the type as excessively deep and answers the error type.
-        if self.instantiation_depth >= 100 {
+        // A hundred nested instantiations, or five million for one statement
+        // or expression, is a generic type that keeps making new identities.
+        if self.instantiation_depth == 100 || self.instantiation_count >= 5_000_000 {
             return self.error;
         }
+        // Results are cached for as long as their mapper is in use and no
+        // longer (`activeTypeMappersCaches`).
+        let index = self.active_mappers.iter().rposition(|a| *a == m);
+        if let Some(i) = index
+            && let Some(done) = self.active_mapper_caches[i].get(&t)
+        {
+            return *done;
+        }
+        if index.is_none() {
+            self.active_mappers.push(m);
+            self.active_mapper_caches.push(FxHashMap::default());
+        }
+        self.instantiation_count += 1;
         self.instantiation_depth += 1;
         let out = self.instantiate_worker(t, m);
         self.instantiation_depth -= 1;
-        self.instantiations.insert((t, m), out);
+        match index {
+            Some(i) => {
+                self.active_mapper_caches[i].insert(t, out);
+            }
+            None => {
+                self.active_mappers.pop();
+                self.active_mapper_caches.pop();
+            }
+        }
         out
     }
 
@@ -65,9 +85,11 @@ impl Checker<'_> {
     /// the type parameters the declaration can see, however the mapper that
     /// produced them was composed.
     fn object_type_instantiation(&mut self, t: TypeId, m: MapperId) -> TypeId {
-        let TypeData::Object(ObjectKind::Anonymous { mapper, decl, target }) = self.ty(t).data.clone() else { return t };
-        let Some(decl) = decl else { return t };
-        let target = target.unwrap_or(t);
+        let (mapper, decl, target, mapped) = match self.ty(t).data.clone() {
+            TypeData::Object(ObjectKind::Anonymous { mapper, decl: Some(decl), target }) => (mapper, decl, target.unwrap_or(t), false),
+            TypeData::Object(ObjectKind::Mapped { mapper, decl, target }) => (mapper, decl, target.unwrap_or(t), true),
+            _ => return t,
+        };
         let params = self.outer_type_parameters(decl);
         if params.is_empty() {
             return t;
@@ -80,28 +102,34 @@ impl Checker<'_> {
             };
             args.push(self.instantiate_type(x, Some(m)));
         }
-        if args == params {
+        let alias = self.instantiate_alias(t, m);
+        if args == params && alias == self.ty(target).alias {
             return target;
         }
-        let key = (target, args.clone());
+        let key = (target, args.clone(), alias.clone());
         if let Some(done) = self.object_instantiations.get(&key) {
             return *done;
         }
         let new_mapper = self.mapper(Mapper::Array { sources: params, targets: args });
-        let mut copy = self.ty(target).clone();
-        copy.data = TypeData::Object(ObjectKind::Anonymous { mapper: Some(new_mapper), decl: Some(decl), target: Some(target) });
-        copy.object_flags |= ObjectFlags::INSTANTIATED;
-        copy.alias = self.instantiate_alias(t, m);
-        let id = self.add(copy);
+        let id = if mapped {
+            self.instantiate_mapped_type(target, new_mapper, alias)
+        } else {
+            let mut copy = self.ty(target).clone();
+            copy.data = TypeData::Object(ObjectKind::Anonymous { mapper: Some(new_mapper), decl: Some(decl), target: Some(target) });
+            copy.object_flags |= ObjectFlags::INSTANTIATED;
+            copy.alias = alias;
+            let id = self.add(copy);
+            // Members known where the type was made, a function type's, are
+            // instantiated now: there is no symbol to read them from again.
+            if self.ty(target).symbol.is_none()
+                && let Some(r) = self.resolved.get(&target).cloned()
+            {
+                let r = self.instantiate_resolved(&r, new_mapper);
+                self.resolved.insert(id, r);
+            }
+            id
+        };
         self.object_instantiations.insert(key, id);
-        // Members known where the type was made, a function type's, are
-        // instantiated now: there is no symbol to read them from again.
-        if self.ty(target).symbol.is_none()
-            && let Some(r) = self.resolved.get(&target).cloned()
-        {
-            let r = self.instantiate_resolved(&r, new_mapper);
-            self.resolved.insert(id, r);
-        }
         id
     }
 
@@ -205,10 +233,7 @@ impl Checker<'_> {
                 let alias = self.instantiate_alias(t, m);
                 self.get_indexed_access_type_for_node(o, i, alias)
             }
-            TypeData::Object(ObjectKind::Mapped { .. }) => {
-                let alias = self.instantiate_alias(t, m);
-                self.instantiate_mapped_type(t, m, alias)
-            }
+            TypeData::Object(ObjectKind::Mapped { .. }) => self.object_type_instantiation(t, m),
             TypeData::Conditional { mapper, .. } => {
                 let combined = self.combine_mappers(mapper, m);
                 self.conditional_type_instantiation(t, combined, false, None)

@@ -2959,7 +2959,7 @@ impl<'a> Checker<'a> {
     }
 
     /// Whether `target` is `source`'s class or interface or one of its bases.
-    fn has_base_type(&mut self, source: TypeId, target: TypeId) -> bool {
+    pub(crate) fn has_base_type(&mut self, source: TypeId, target: TypeId) -> bool {
         let target = match &self.ty(target).data {
             TypeData::Object(ObjectKind::Reference { target, .. }) => *target,
             _ => target,
@@ -3023,7 +3023,7 @@ impl<'a> Checker<'a> {
         Some(self.get_type_of_symbol(p))
     }
 
-    fn get_type_of_property_or_index_signature_of_type(&mut self, t: TypeId, name: &str) -> Option<TypeId> {
+    pub(crate) fn get_type_of_property_or_index_signature_of_type(&mut self, t: TypeId, name: &str) -> Option<TypeId> {
         if let Some(p) = self.get_type_of_property_of_type(t, name) {
             return Some(p);
         }
@@ -3033,16 +3033,7 @@ impl<'a> Checker<'a> {
 
     /// The value type of the index signature a property name reads.
     pub(crate) fn applicable_index_info(&mut self, t: TypeId, name: &str) -> Option<TypeId> {
-        let apparent = self.apparent_type(t);
-        if !self.flags(apparent).intersects(TypeFlags::STRUCTURED_TYPE) {
-            return None;
-        }
-        let r = self.resolve_structured_type_members(apparent);
-        let numeric = name.parse::<f64>().is_ok_and(|n| crate::binder::number_name(n) == name);
-        if numeric && let Some(i) = r.index_infos.iter().find(|i| i.key == self.number) {
-            return Some(i.value);
-        }
-        r.index_infos.iter().find(|i| i.key == self.string).map(|i| i.value)
+        self.applicable_index_info_for_name(t, name).map(|i| i.value)
     }
 }
 

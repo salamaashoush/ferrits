@@ -83,6 +83,8 @@ flags! {
         MAPPED = 1 << 18;
         STRIP_OPTIONAL = 1 << 19;
         UNRESOLVED = 1 << 20;
+
+        PARTIAL = (1 << 4) | (1 << 5);
     }
 }
 

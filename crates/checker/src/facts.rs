@@ -163,15 +163,26 @@ impl Checker<'_> {
         UNKNOWN_FACTS
     }
 
+    /// `isEmptyObjectType`.
     pub fn is_empty_object_type(&mut self, t: TypeId) -> bool {
-        if t == self.empty_object {
+        let f = self.flags(t);
+        if f.intersects(TypeFlags::OBJECT) {
+            if self.is_generic_mapped_type(t) {
+                return false;
+            }
+            let r = self.resolve_structured_type_members(t);
+            return r.properties.is_empty() && r.call_signatures.is_empty() && r.construct_signatures.is_empty() && r.index_infos.is_empty();
+        }
+        if f.intersects(TypeFlags::NON_PRIMITIVE) {
             return true;
         }
-        if !self.flags(t).intersects(TypeFlags::OBJECT) {
-            return self.flags(t).intersects(TypeFlags::NON_PRIMITIVE) && false;
+        if f.intersects(TypeFlags::UNION) {
+            return self.ty(t).types().to_vec().into_iter().any(|m| self.is_empty_object_type(m));
         }
-        let r = self.resolve_structured_type_members(t);
-        r.properties.is_empty() && r.call_signatures.is_empty() && r.construct_signatures.is_empty() && r.index_infos.is_empty()
+        if f.intersects(TypeFlags::INTERSECTION) {
+            return self.ty(t).types().to_vec().into_iter().all(|m| self.is_empty_object_type(m));
+        }
+        false
     }
 
     fn is_function_object_type(&mut self, t: TypeId) -> bool {

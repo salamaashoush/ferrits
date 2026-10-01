@@ -369,6 +369,17 @@ impl<'a> Checker<'a> {
             .any(|d| matches!(self.kind(*d), AstKind::TSTypeAliasDeclaration(a) if matches!(a.type_annotation, TSType::TSIntrinsicKeyword(_))))
     }
 
+    /// `getTypeAliasInstantiation`.
+    pub(crate) fn get_type_alias_instantiation(&mut self, sym: SymbolId, args: Vec<TypeId>) -> TypeId {
+        let declared = self.get_declared_type_of_symbol(sym);
+        let params = self.links(sym).type_parameters.clone();
+        if params.is_empty() {
+            return declared;
+        }
+        let args = self.fill_missing_type_arguments(&params, args);
+        self.type_alias_instantiation(declared, &params, args)
+    }
+
     fn type_alias_instantiation(&mut self, declared: TypeId, params: &[TypeId], args: Vec<TypeId>) -> TypeId {
         let m = self.mapper(Mapper::Array { sources: params.to_vec(), targets: args });
         self.instantiate_type(declared, Some(m))

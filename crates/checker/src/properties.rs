@@ -426,7 +426,7 @@ impl Checker<'_> {
             && matches!(nodes.parent_kind(d.node), AstKind::VariableDeclaration(v) if v.kind == VariableDeclarationKind::Const)
     }
 
-    /// The index signatures of a type's apparent type.
+    /// `getIndexInfosOfType`.
     pub(crate) fn index_infos_of_type(&mut self, t: TypeId) -> Vec<IndexInfo> {
         let a = self.reduced_apparent_type(t);
         if !self.flags(a).intersects(TypeFlags::STRUCTURED_TYPE) {
@@ -435,14 +435,194 @@ impl Checker<'_> {
         self.resolve_structured_type_members(a).index_infos
     }
 
+    /// `getIndexInfoOfType`: the signature whose key is exactly `key`.
+    pub(crate) fn get_index_info_of_type(&mut self, t: TypeId, key: TypeId) -> Option<IndexInfo> {
+        self.index_infos_of_type(t).into_iter().find(|i| i.key == key)
+    }
+
+    /// `getIndexTypeOfTypeEx`.
+    pub(crate) fn get_index_type_of_type_or(&mut self, t: TypeId, key: TypeId, default: TypeId) -> TypeId {
+        self.get_index_info_of_type(t, key).map_or(default, |i| i.value)
+    }
+
+    /// `getApplicableIndexInfo`.
+    pub(crate) fn get_applicable_index_info(&mut self, t: TypeId, key: TypeId) -> Option<IndexInfo> {
+        let infos = self.index_infos_of_type(t);
+        self.find_applicable_index_info(&infos, key)
+    }
+
     /// `getApplicableIndexInfoForName`.
     pub(crate) fn applicable_index_info_for_name(&mut self, t: TypeId, name: &str) -> Option<IndexInfo> {
-        let infos = self.index_infos_of_type(t);
-        let numeric = name.parse::<f64>().is_ok_and(|n| crate::binder::number_name(n) == name);
-        if numeric && let Some(i) = infos.iter().find(|i| i.key == self.number) {
-            return Some(i.clone());
+        let key = self.get_literal_type(Literal::Str(name.to_string()));
+        self.get_applicable_index_info(t, key)
+    }
+
+    /// `findApplicableIndexInfo`: a `string` signature only where no other
+    /// applies, and several that apply as one whose value is their
+    /// intersection.
+    pub(crate) fn find_applicable_index_info(&mut self, infos: &[IndexInfo], key: TypeId) -> Option<IndexInfo> {
+        let mut string_info = None;
+        let mut applicable = Vec::new();
+        for info in infos {
+            if info.key == self.string {
+                string_info = Some(info.clone());
+            } else if self.is_applicable_index_type(key, info.key) {
+                applicable.push(info.clone());
+            }
         }
-        infos.into_iter().find(|i| i.key == self.string)
+        match applicable.len() {
+            0 => string_info.filter(|_| self.is_applicable_index_type(key, self.string)),
+            1 => applicable.pop(),
+            _ => {
+                let readonly = applicable.iter().all(|i| i.readonly);
+                let values: Vec<TypeId> = applicable.iter().map(|i| i.value).collect();
+                let value = self.get_intersection_type(&values, None);
+                Some(IndexInfo { key: self.unknown, value, readonly, declaration: None })
+            }
+        }
+    }
+
+    /// `isApplicableIndexType`: a `string` signature applies to keys
+    /// assignable to `string` or `number`, a `number` one to numbers,
+    /// `${number}` and numeric string literals.
+    pub(crate) fn is_applicable_index_type(&mut self, source: TypeId, target: TypeId) -> bool {
+        if self.is_type_assignable_to(source, target) {
+            return true;
+        }
+        if target == self.string {
+            return self.is_type_assignable_to(source, self.number);
+        }
+        if target == self.number {
+            if source == self.numeric_string_type() {
+                return true;
+            }
+            if let TypeData::Literal { value: Literal::Str(s), .. } = &self.ty(source).data {
+                return is_numeric_literal_name(s);
+            }
+        }
+        false
+    }
+
+    /// `numericStringType`: `${number}`.
+    pub(crate) fn numeric_string_type(&mut self) -> TypeId {
+        self.get_template_literal_type(vec![String::new(), String::new()], vec![self.number])
+    }
+
+    /// `getSignaturesOfType`.
+    pub(crate) fn get_signatures_of_type(&mut self, t: TypeId, construct: bool) -> Vec<SignatureId> {
+        let a = self.reduced_apparent_type(t);
+        self.get_signatures_of_structured_type(a, construct)
+    }
+
+    /// `getSignaturesOfStructuredType`.
+    pub(crate) fn get_signatures_of_structured_type(&mut self, t: TypeId, construct: bool) -> Vec<SignatureId> {
+        if !self.flags(t).intersects(TypeFlags::STRUCTURED_TYPE) {
+            return Vec::new();
+        }
+        let r = self.resolve_structured_type_members(t);
+        if construct { r.construct_signatures } else { r.call_signatures }
+    }
+
+    /// `typeHasCallOrConstructSignatures`.
+    pub(crate) fn type_has_call_or_construct_signatures(&mut self, t: TypeId) -> bool {
+        if !self.flags(t).intersects(TypeFlags::STRUCTURED_TYPE) {
+            return false;
+        }
+        let r = self.resolve_structured_type_members(t);
+        !r.call_signatures.is_empty() || !r.construct_signatures.is_empty()
+    }
+
+    /// `getNonMissingTypeOfSymbol`: without `exactOptionalPropertyTypes`
+    /// the missing type is `undefined` itself, so there is nothing to remove.
+    pub(crate) fn get_non_missing_type_of_symbol(&mut self, s: SymbolId) -> TypeId {
+        self.get_type_of_symbol(s)
+    }
+
+    /// `getTypeOfPropertyInType`.
+    pub(crate) fn get_type_of_property_in_type(&mut self, t: TypeId, name: &str) -> TypeId {
+        let t = self.apparent_type(t);
+        let prop = if self.flags(t).intersects(TypeFlags::UNION_OR_INTERSECTION) {
+            self.get_property_of_union_or_intersection_type(t, name, false)
+        } else {
+            self.get_property_of_object_type(t, name)
+        };
+        if let Some(p) = prop {
+            return self.get_type_of_symbol(p);
+        }
+        match self.applicable_index_info_for_name(t, name) {
+            Some(info) => info.value,
+            None => self.undefined,
+        }
+    }
+
+    /// `getDeclaringClass`.
+    pub(crate) fn declaring_class(&mut self, prop: SymbolId) -> Option<TypeId> {
+        let parent = self.symbols.get(prop).parent?;
+        if !self.symbols.get(parent).flags.intersects(SymbolFlags::CLASS) {
+            return None;
+        }
+        Some(self.get_declared_type_of_symbol(parent))
+    }
+
+    /// `forEachProperty`: a synthetic property's constituents, each by its
+    /// own constituents in turn.
+    pub(crate) fn for_each_property(&mut self, prop: SymbolId, f: &mut dyn FnMut(&mut Self, SymbolId) -> bool) -> bool {
+        if self.symbols.get(prop).check_flags.intersects(CheckFlags::SYNTHETIC_PROPERTY | CheckFlags::SYNTHETIC_METHOD) {
+            let Some(containing) = self.links.get(&prop).and_then(|l| l.containing_type) else { return false };
+            let name = self.symbols.get(prop).name.clone();
+            for t in self.ty(containing).types().to_vec() {
+                if let Some(p) = self.get_property_of_type(t, &name)
+                    && self.for_each_property(p, f)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+        f(self, prop)
+    }
+
+    /// `isValidOverrideOf`: every protected part of the target property is
+    /// declared in a class the source property's class derives from.
+    pub(crate) fn is_valid_override_of(&mut self, source: SymbolId, target: SymbolId) -> bool {
+        !self.for_each_property(target, &mut |c, tp| {
+            if c.declaration_modifier_flags(tp) & modifier::PROTECTED == 0 {
+                return false;
+            }
+            let base = c.declaring_class(tp);
+            !c.is_property_in_class_derived_from(source, base)
+        })
+    }
+
+    /// `isPropertyInClassDerivedFrom`.
+    fn is_property_in_class_derived_from(&mut self, prop: SymbolId, base: Option<TypeId>) -> bool {
+        self.for_each_property(prop, &mut |c, sp| match (c.declaring_class(sp), base) {
+            (Some(source_class), Some(base)) => c.has_base_type(source_class, base),
+            _ => false,
+        })
+    }
+
+    /// `compareProperties`.
+    pub(crate) fn compare_properties(&mut self, a: SymbolId, b: SymbolId, compare: &mut dyn FnMut(&mut Self, TypeId, TypeId) -> u8) -> u8 {
+        if a == b {
+            return crate::relater::TRUE;
+        }
+        let (ma, mb) = (self.declaration_modifier_flags(a) & modifier::NON_PUBLIC, self.declaration_modifier_flags(b) & modifier::NON_PUBLIC);
+        if ma != mb {
+            return crate::relater::FALSE;
+        }
+        if ma != 0 {
+            if self.target_symbol(a) != self.target_symbol(b) {
+                return crate::relater::FALSE;
+            }
+        } else if self.symbols.get(a).flags.intersects(SymbolFlags::OPTIONAL) != self.symbols.get(b).flags.intersects(SymbolFlags::OPTIONAL) {
+            return crate::relater::FALSE;
+        }
+        if self.is_readonly_symbol(a) != self.is_readonly_symbol(b) {
+            return crate::relater::FALSE;
+        }
+        let (ta, tb) = (self.get_non_missing_type_of_symbol(a), self.get_non_missing_type_of_symbol(b));
+        compare(self, ta, tb)
     }
 
     /// `getRestTypeOfTupleType`.
@@ -455,4 +635,9 @@ impl Checker<'_> {
         let rest: Vec<TypeId> = args[fixed_length..].to_vec();
         Some(self.get_union_type(&rest))
     }
+}
+
+/// `isNumericLiteralName`: the name is how its number prints.
+pub(crate) fn is_numeric_literal_name(name: &str) -> bool {
+    crate::binder::number_name(crate::jsnum::string_to_number(name)) == name
 }

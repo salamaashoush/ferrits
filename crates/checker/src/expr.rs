@@ -82,6 +82,7 @@ impl<'a> Checker<'a> {
     }
 
     pub fn check_expression(&mut self, f: FileId, e: &'a Expression<'a>) -> TypeId {
+        self.instantiation_count = 0;
         match e {
             Expression::StringLiteral(s) => self.fresh_literal(Literal::Str(s.value.to_string())),
             Expression::NumericLiteral(n) => self.fresh_literal(Literal::num(n.value)),
@@ -412,7 +413,11 @@ impl<'a> Checker<'a> {
                         AstKind::ObjectProperty(_) => {
                             let obj = nodes.parent_id(nodes.parent_id(anc));
                             if let AstKind::ObjectExpression(o) = nodes.kind(obj) {
-                                return self.check_expression_cached_by_kind(f, o);
+                                let t = match self.get_contextual_type(f, obj) {
+                                    Some(c) => self.get_non_nullable_type(c),
+                                    None => self.check_expression_cached_by_kind(f, o),
+                                };
+                                return self.get_widened_type(t);
                             }
                             return self.any;
                         }
@@ -902,14 +907,16 @@ impl<'a> Checker<'a> {
         }
         if tuple_like && flags.iter().all(|f| f.intersects(ElementFlags::REQUIRED | ElementFlags::OPTIONAL)) {
             let labels = vec![None; elements.len()];
-            return self.create_tuple_type(elements, flags, in_const, labels);
+            let t = self.create_tuple_type(elements, flags, in_const, labels);
+            return self.create_array_literal_type(t);
         }
         let element = if elements.is_empty() {
-            self.never
+            self.implicit_never
         } else {
             self.get_union_type_ex(&elements, UnionReduction::Subtype, None, None)
         };
-        self.create_array_type(element, in_const)
+        let t = self.create_array_type(element, in_const);
+        self.create_array_literal_type(t)
     }
 
     fn is_tuple_like(&mut self, t: TypeId) -> bool {
@@ -957,6 +964,14 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        let mut propagated = ObjectFlags::NONE;
+        for p in &o.properties {
+            if let ObjectPropertyKind::ObjectProperty(p) = p
+                && let Some(t) = self.node_types.get(&Self::decl(f, p.value.node_id()))
+            {
+                propagated |= self.object_flags(*t) & ObjectFlags::PROPAGATING_FLAGS;
+            }
+        }
         let sym = self.symbols.declared.get(&Self::decl(f, o.node_id())).copied();
         let spreads: Vec<&'a Expression<'a>> = o
             .properties
@@ -967,7 +982,7 @@ impl<'a> Checker<'a> {
             })
             .collect();
         let t = self.create_anonymous_type(sym, None);
-        self.types[t.0 as usize].object_flags |= ObjectFlags::OBJECT_LITERAL | ObjectFlags::FRESH_LITERAL;
+        self.types[t.0 as usize].object_flags |= ObjectFlags::OBJECT_LITERAL | ObjectFlags::FRESH_LITERAL | ObjectFlags::CONTAINS_OBJECT_OR_ARRAY_LITERAL | propagated;
         if spreads.is_empty() {
             return t;
         }
@@ -1084,7 +1099,7 @@ impl<'a> Checker<'a> {
     /// `getWidenedType` over a return type: an object literal's fresh
     /// literal properties widened.
     fn widen_for_return(&mut self, t: TypeId) -> TypeId {
-        t
+        self.get_widened_type(t)
     }
 
     pub fn create_promise_type(&mut self, t: TypeId) -> TypeId {

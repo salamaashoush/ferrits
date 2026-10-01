@@ -12,6 +12,7 @@
 //! `resolveStructuredTypeMembers` and `getTypeOfSymbol`, `instantiate.rs`
 //! `instantiateType`, `relater.rs` `relater.go`, `print.rs` `typeToString`.
 
+mod arrays;
 mod binder;
 mod call;
 mod check;
@@ -23,8 +24,9 @@ mod expr;
 mod facts;
 mod flow;
 mod flow_binder;
-mod inference;
 mod flags;
+mod inference;
+mod jsnum;
 mod generic;
 mod instantiate;
 mod libs;
@@ -40,6 +42,7 @@ mod signatures;
 mod symbol;
 mod template;
 mod types;
+mod widening;
 
 pub use binder::SourceFile;
 pub use libs::{closure as lib_closure, default_libs, lib};

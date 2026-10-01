@@ -30,6 +30,7 @@ impl<'a> Checker<'a> {
     }
 
     fn check_statement(&mut self, f: FileId, s: &'a Statement<'a>) {
+        self.instantiation_count = 0;
         match s {
             Statement::ExpressionStatement(e) => {
                 self.check_expression_cached(f, &e.expression);

@@ -89,16 +89,18 @@ pub struct Checker<'a> {
     pub(crate) references: FxHashMap<(TypeId, Vec<TypeId>), TypeId>,
     pub(crate) tuple_targets: FxHashMap<(Vec<ElementFlags>, bool), TypeId>,
     mapper_ids: FxHashMap<Mapper, MapperId>,
-    pub(crate) instantiations: FxHashMap<(TypeId, MapperId), TypeId>,
+    pub(crate) active_mappers: Vec<MapperId>,
+    pub(crate) active_mapper_caches: Vec<FxHashMap<TypeId, TypeId>>,
+    pub(crate) instantiation_count: u32,
     /// Anonymous types by their original and their outer type parameters'
     /// values.
-    pub(crate) object_instantiations: FxHashMap<(TypeId, Vec<TypeId>), TypeId>,
+    pub(crate) object_instantiations: FxHashMap<(TypeId, Vec<TypeId>, Option<Alias>), TypeId>,
     pub(crate) signature_instantiations: FxHashMap<(SignatureId, Vec<TypeId>), SignatureId>,
     pub(crate) instantiation_depth: u32,
     pub(crate) outer_params: FxHashMap<Decl, Vec<TypeId>>,
     pub(crate) relation_caches: crate::relater::RelationCaches,
     pub(crate) regular_literals: FxHashMap<TypeId, TypeId>,
-    pub(crate) variances: FxHashMap<TypeId, Vec<crate::relater::Variance>>,
+    pub(crate) widening: crate::widening::WideningCaches,
     pub(crate) markers: [Option<TypeId>; 3],
     pub(crate) anonymous_by_decl: FxHashMap<(Decl, Vec<SignatureId>, Vec<SignatureId>), TypeId>,
     pub options: Options,
@@ -138,6 +140,7 @@ pub struct Checker<'a> {
     /// `never` where a loop's incomplete type narrowed to nothing, and
     /// where no path reaches.
     pub(crate) silent_never: TypeId,
+    pub(crate) implicit_never: TypeId,
     pub(crate) unreachable_never: TypeId,
     /// The type every type parameter is in a permissive instantiation, which
     /// relates to everything both ways.
@@ -171,14 +174,16 @@ impl<'a> Checker<'a> {
             references: FxHashMap::default(),
             tuple_targets: FxHashMap::default(),
             mapper_ids: FxHashMap::default(),
-            instantiations: FxHashMap::default(),
+            active_mappers: Vec::new(),
+            active_mapper_caches: Vec::new(),
+            instantiation_count: 0,
             signature_instantiations: FxHashMap::default(),
             object_instantiations: FxHashMap::default(),
             instantiation_depth: 0,
             outer_params: FxHashMap::default(),
             relation_caches: crate::relater::RelationCaches::default(),
             regular_literals: FxHashMap::default(),
-            variances: FxHashMap::default(),
+            widening: crate::widening::WideningCaches::default(),
             markers: [None, None, None],
             anonymous_by_decl: FxHashMap::default(),
             options: Options::default(),
@@ -210,6 +215,7 @@ impl<'a> Checker<'a> {
             auto_array_type: placeholder,
             any_array_type: placeholder,
             silent_never: placeholder,
+            implicit_never: placeholder,
             unreachable_never: placeholder,
             wildcard: placeholder,
             no_constraint: placeholder,
@@ -245,6 +251,7 @@ impl<'a> Checker<'a> {
         c.auto_type = c.intrinsic(TypeFlags::ANY, "any");
         c.types[c.auto_type.0 as usize].object_flags = ObjectFlags::NON_INFERRABLE_TYPE;
         c.silent_never = c.intrinsic(TypeFlags::NEVER, "never");
+        c.implicit_never = c.intrinsic(TypeFlags::NEVER, "never");
         c.wildcard = c.intrinsic(TypeFlags::ANY, "any");
         c.no_constraint = c.add(Type::new(TypeFlags::OBJECT, TypeData::Object(ObjectKind::Anonymous { mapper: None, decl: None, target: None })));
         c.circular_constraint = c.add(Type::new(TypeFlags::OBJECT, TypeData::Object(ObjectKind::Anonymous { mapper: None, decl: None, target: None })));

@@ -430,6 +430,24 @@ impl<'a> Checker<'a> {
         out
     }
 
+    /// `isDistributionDependent`: a distributive conditional whose branches
+    /// name its check type.
+    pub(crate) fn is_distribution_dependent(&self, root: u32) -> bool {
+        let r = &self.generic.roots[root as usize];
+        if !r.is_distributive {
+            return false;
+        }
+        let check = r.check;
+        let (f, node) = self.conditional_node(root);
+        self.is_type_parameter_possibly_referenced(check, f, node.true_type.node_id())
+            || self.is_type_parameter_possibly_referenced(check, f, node.false_type.node_id())
+    }
+
+    /// The `infer` type parameters of a conditional's root.
+    pub(crate) fn conditional_infer_params(&self, root: u32) -> Vec<TypeId> {
+        self.generic.roots[root as usize].infer_params.clone()
+    }
+
     /// Whether a type parameter is one of a conditional's `infer`s, which
     /// is how its extends clause prints it.
     pub(crate) fn is_infer_type_parameter_of(&self, t: TypeId, root: u32) -> bool {
