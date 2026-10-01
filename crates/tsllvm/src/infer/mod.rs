@@ -3612,6 +3612,10 @@ pub struct Infer<'a> {
     /// `const ok = x !== undefined && ...`: a test held in a `const`, which
     /// narrows where the name is tested as it would have where it was written.
     condition_aliases: HashMap<SymbolId, (FileId, &'a Expression<'a>)>,
+    /// How deep inside a type argument `unify_ty` is, where an absence in
+    /// what it reads belongs to the type parameter rather than to a
+    /// parameter that may be left off.
+    unify_nested: u32,
     /// Final pass: record per-node reprs instead of only propagating.
     recording: bool,
     /// Which instantiation is being typed, or zero for the program itself.
@@ -3902,6 +3906,7 @@ fn analyze_once<'a>(
         yield_probe: None,
         narrowed: Narrowed::default(),
         condition_aliases: HashMap::default(),
+        unify_nested: 0,
         recording: false,
         scope: 0,
         this_sym: Vec::new(),

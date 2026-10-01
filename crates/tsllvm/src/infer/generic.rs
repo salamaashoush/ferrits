@@ -1041,7 +1041,9 @@ impl<'a> Infer<'a> {
             TSType::TSArrayType(a) => {
                 if let Ty::Array(e) = got.inner() {
                     let e = (**e).clone();
+                    self.unify_nested += 1;
                     self.unify_ty(&a.element_type, &e, names, out);
+                    self.unify_nested -= 1;
                 }
             }
             // `readonly` is a promise about writing and says nothing about
@@ -1152,7 +1154,20 @@ impl<'a> Infer<'a> {
                 let TSTypeName::IdentifierReference(id) = &r.type_name else { return };
                 let n = id.name.as_str();
                 if names.iter().any(|p| p == n) {
-                    out.entry(n.to_string()).or_insert_with(|| got.inner().clone());
+                    // Two arguments may each say what `T` is, one of them with
+                    // `undefined` in it, and `T` is then the wider: a cache of
+                    // `Promise<View>` beside a loader of `Promise<View |
+                    // undefined>` is `T = View | undefined`, as `tsc` infers.
+                    // At the top an absence is the parameter's own, `x?: T`;
+                    // inside a type argument it is what `T` holds.
+                    let found = if self.unify_nested > 0 { got.clone() } else { got.inner().clone() };
+                    match out.get_mut(n) {
+                        Some(held) if found.is_opt() && *found.inner() == *held => *held = found,
+                        Some(_) => {}
+                        None => {
+                            out.insert(n.to_string(), found);
+                        }
+                    }
                     return;
                 }
                 let passed: Vec<&'a TSType<'a>> = match &r.type_arguments {
@@ -1235,9 +1250,11 @@ impl<'a> Infer<'a> {
                         return;
                     }
                 };
+                self.unify_nested += 1;
                 for (w, g) in passed.iter().zip(&inner) {
                     self.unify_ty(w, g, names, out);
                 }
+                self.unify_nested -= 1;
             }
             _ => {}
         }
