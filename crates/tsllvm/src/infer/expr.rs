@@ -1756,17 +1756,6 @@ impl<'a> Infer<'a> {
                     self.err(f.span, "function expression needs a body");
                     return Ty::Error;
                 };
-                // A generator has a state machine and a frame; a function
-                // expression here is a closure over an environment and has
-                // neither. Saying so beats the `yield` outside a generator
-                // this would otherwise report from inside the body.
-                if f.generator {
-                    self.err(
-                        f.span,
-                        "a generator function expression is not supported yet: declare it as a `function*` and name it",
-                    );
-                    return Ty::Error;
-                }
                 // A named function expression binds its own name inside its
                 // own body, which is how `function fact(n) { ... fact(n-1) }`
                 // recurses without anything outside it having a name for it.

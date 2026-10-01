@@ -205,7 +205,7 @@ impl<'a> Builder<'a> {
         // a spawner that fills that frame in and hands back the promise. Its
         // frame carries the environment in slot zero and the parameters after
         // it, so the body reads all of them the same way.
-        let frame = lam.is_async.then(|| {
+        let frame = (lam.is_async || lam.is_generator).then(|| {
             let f = self.frames.len() as u32;
             let mut slots = vec![FrameSlot { ll: "ptr", ty: Ty::Undef, cell: false }];
             for (i, t) in lam.params.iter().enumerate() {
@@ -233,7 +233,11 @@ impl<'a> Builder<'a> {
             let spawner = self.build_lambda_spawner(&lam, frame, env_shape);
             self.swap_in(saved);
             self.extra.push(spawner?);
-            Ty::Promise(Box::new(lam.ret.clone()))
+            match (lam.is_generator, lam.is_async) {
+                (true, false) => Ty::Gen(Box::new(lam.yields.clone())),
+                (true, true) => Ty::AsyncGen(Box::new(lam.yields.clone())),
+                (false, _) => Ty::Promise(Box::new(lam.ret.clone())),
+            }
         } else {
             lam.ret.clone()
         };
@@ -469,7 +473,13 @@ impl<'a> Builder<'a> {
     /// The same shape `spawner_for` builds for a named `async function`, with
     /// the environment taking slot zero the way a method's receiver does.
     fn build_lambda_spawner(&mut self, lam: &crate::infer::Lambda, frame: u32, env_shape: u32) -> R<Body> {
-        let out = Ty::Promise(Box::new(lam.ret.clone()));
+        // A generator hands back the suspended state machine, and an async
+        // generator one whose every step is a promise.
+        let (out, helper, held) = match (lam.is_generator, lam.is_async) {
+            (true, false) => (Ty::Gen(Box::new(lam.yields.clone())), "ts_gen_new", lam.yields.clone()),
+            (true, true) => (Ty::AsyncGen(Box::new(lam.yields.clone())), "ts_agen_new", lam.yields.clone()),
+            (false, _) => (Ty::Promise(Box::new(lam.ret.clone())), "ts_spawn", lam.ret.clone()),
+        };
         self.body = Body::new(
             lam.ll_name.trim_start_matches('@').to_string(),
             (out.clone(), Repr::F64),
@@ -511,9 +521,9 @@ impl<'a> Builder<'a> {
                 RValue::Use(Operand::Copy(Place::Local(a))),
             ));
         }
-        self.used_rt.insert("ts_spawn");
+        self.used_rt.insert(helper);
         let call = self.rt_call(
-            "ts_spawn",
+            helper,
             vec![
                 Operand::Const(Const::FnRef(format!(
                     "{}.body",
@@ -521,7 +531,7 @@ impl<'a> Builder<'a> {
                 ))),
                 fr,
                 Operand::Const(Const::FnRef(format!("ts.drop.Frame.{frame}"))),
-                Operand::Const(Const::ValueOps(lam.ret.clone())),
+                Operand::Const(Const::ValueOps(held)),
             ],
             out.clone(),
             Repr::F64,
@@ -549,7 +559,9 @@ impl<'a> Builder<'a> {
                     param_lls.push(t.ll_repr(lam.param_repr.get(i).copied().unwrap_or(Repr::F64)));
                 }
                 self.body = Body::new(format!("{name}.body"), (lam.ret.clone(), lam.ret_repr));
-                self.body.is_async = true;
+                self.body.is_async = lam.is_async;
+                self.body.is_generator = lam.is_generator;
+                self.body.yields = lam.is_generator.then(|| lam.yields.clone());
                 self.body.coroutine = Some(Coroutine { frame: f, param_lls, state_slot: None });
                 self.body.env_shape = Some(env_shape);
                 let fr = self.body.new_local(Ty::Undef, Repr::F64, Some("frame".into()));

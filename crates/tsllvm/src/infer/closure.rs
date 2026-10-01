@@ -678,7 +678,42 @@ impl<'a> Infer<'a> {
             self.this_sym.push(t.clone());
         }
 
+        let is_generator = function_kind == crate::ty::FunctionKind::Generator;
+        // What a `function*`'s `yield`s hand over: its annotation's, the
+        // position's, or failing both what its body yields, read once quietly.
+        let yields = if is_generator {
+            let declared = ret_ann
+                .map(|a| self.resolve(&a.type_annotation))
+                .or_else(|| hint_fn.as_ref().map(|f| f.ret.clone()));
+            match declared.as_ref().map(Ty::inner) {
+                Some(Ty::Gen(t) | Ty::AsyncGen(t)) => (**t).clone(),
+                _ => {
+                    let quiet = std::mem::replace(&mut self.quiet, true);
+                    let prev_yield = self.yield_ty.replace(Ty::Unknown);
+                    let probe = self.yield_probe.replace(Vec::new());
+                    let prev_async = std::mem::replace(&mut self.in_async, is_async);
+                    let outer = self.narrowed.clone();
+                    if let LamBody::Block(b) = &body {
+                        self.tc_seq(&b.statements);
+                    }
+                    self.narrowed = outer;
+                    self.in_async = prev_async;
+                    let seen = std::mem::replace(&mut self.yield_probe, probe).unwrap_or_default();
+                    self.yield_ty = prev_yield;
+                    self.quiet = quiet;
+                    let seen: Vec<Ty> = seen.into_iter().filter(|t| *t != Ty::Error).collect();
+                    match seen.len() {
+                        0 => Ty::Undef,
+                        1 => seen.into_iter().next().unwrap_or(Ty::Undef),
+                        _ => Ty::Sum(self.intern_sum(seen)),
+                    }
+                }
+            }
+        } else {
+            Ty::Void
+        };
         let declared_ret = match ret_ann {
+            _ if is_generator => Some(Ty::Void),
             // `: any` on a closure inside a generic function's instance is
             // the implementation saying nothing, and the position says what
             // it answers; the body is typed against that rather than
@@ -723,11 +758,13 @@ impl<'a> Infer<'a> {
             (true, Ty::Promise(t)) => (**t).clone(),
             _ => ret,
         };
-        // An `async` function's declared return type is what it resolves to.
-        let outer_ret = if is_async {
-            Ty::Promise(Box::new(inner_ret.clone()))
-        } else {
-            inner_ret.clone()
+        // An `async` function's declared return type is what it resolves to,
+        // and a generator's is the generator.
+        let outer_ret = match (is_generator, is_async) {
+            (true, false) => Ty::Gen(Box::new(yields.clone())),
+            (true, true) => Ty::AsyncGen(Box::new(yields.clone())),
+            (false, true) => Ty::Promise(Box::new(inner_ret.clone())),
+            (false, false) => inner_ret.clone(),
         };
         // The same check a named function gets. Without it a lambda whose
         // return type came from the hint rather than from its own body -- which
@@ -781,6 +818,8 @@ impl<'a> Infer<'a> {
                 captures: Vec::new(),
                 captures_this: None,
                 is_async,
+                is_generator,
+                yields: yields.clone(),
                 // The same two the type below carries, so the builder reads
                 // them rather than working them out from `params` again.
                 rest,
@@ -810,6 +849,9 @@ impl<'a> Infer<'a> {
         }
         let prev = self.cur_fn.replace(FnKey::Lambda(node));
         let prev_async = std::mem::replace(&mut self.in_async, is_async);
+        // A `yield` belongs to the nearest function, so one in an arrow inside
+        // a generator is not the generator's.
+        let prev_yield = std::mem::replace(&mut self.yield_ty, is_generator.then(|| yields.clone()));
         let prev_hinted =
             std::mem::replace(&mut self.ret_hinted, ret_ann.is_none() && inner_ret == Ty::Bool);
         // What a lambda's body proves is about that body. It runs whenever it
@@ -837,6 +879,7 @@ impl<'a> Infer<'a> {
         self.cur_fn = prev;
         self.binds_arguments.pop();
         self.in_async = prev_async;
+        self.yield_ty = prev_yield;
         self.ret_hinted = prev_hinted;
         self.narrowed = outer;
 

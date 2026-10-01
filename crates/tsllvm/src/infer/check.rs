@@ -2080,13 +2080,6 @@ impl<'a> Infer<'a> {
                     self.err(f.span, "a nested function needs a body");
                     return;
                 };
-                if f.generator {
-                    self.err(
-                        f.span,
-                        "a nested generator function is not supported yet: declare it at top level",
-                    );
-                    return;
-                }
                 let Some(id) = &f.id else {
                     self.err(f.span, "a nested function needs a name");
                     return;

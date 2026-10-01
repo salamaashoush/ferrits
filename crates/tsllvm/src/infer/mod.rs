@@ -2894,6 +2894,11 @@ pub struct Lambda {
     /// spawner, and `ret` above is what the *body* answers with rather than
     /// what a caller gets, which is a promise of it.
     pub is_async: bool,
+    /// Whether the body is a `function*`, compiled as a generator's state
+    /// machine with a spawner in front that hands back the generator, and
+    /// what each `yield` hands over.
+    pub is_generator: bool,
+    pub yields: Ty,
     /// Whether the last parameter is a rest, and how few arguments a call may
     /// pass, as the type the checker answered for this lambda says.
     ///
