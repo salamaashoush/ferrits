@@ -14,10 +14,16 @@ use crate::symbol::{Decl, FileId, SymbolFlags};
 use crate::types::*;
 
 impl<'a> Checker<'a> {
+    /// An expression's type, kept per node. While a loop is being
+    /// analysed a type may rest on an incomplete one, so it is computed and
+    /// not kept, which is `tsc` checking a child rather than caching it.
     pub fn check_expression_cached(&mut self, f: FileId, e: &'a Expression<'a>) -> TypeId {
         let key = Self::decl(f, e.node_id());
         if let Some(t) = self.node_types.get(&key) {
             return *t;
+        }
+        if !self.flow.loop_stack.is_empty() {
+            return self.get_type_of_expression(f, e);
         }
         let t = self.check_expression(f, e);
         self.node_types.insert(key, t);
@@ -25,7 +31,9 @@ impl<'a> Checker<'a> {
     }
 
     fn record(&mut self, f: FileId, node: oxc_syntax::node::NodeId, t: TypeId) {
-        self.node_types.insert(Self::decl(f, node), t);
+        if self.flow.loop_stack.is_empty() {
+            self.node_types.insert(Self::decl(f, node), t);
+        }
     }
 
     /// `checkExpressionForMutableLocation`: a literal widened unless the
@@ -103,7 +111,7 @@ impl<'a> Checker<'a> {
             }
             Expression::ParenthesizedExpression(p) => self.check_expression_cached(f, &p.expression),
             Expression::Identifier(id) => self.check_identifier(f, id),
-            Expression::ThisExpression(t) => self.check_this(f, t.node_id()),
+            Expression::ThisExpression(t) => self.check_this_type(f, t.node_id()),
             Expression::Super(s) => self.check_super(f, s.node_id()),
             Expression::UnaryExpression(u) => self.check_unary(f, u),
             Expression::UpdateExpression(u) => {
@@ -213,22 +221,94 @@ impl<'a> Checker<'a> {
 
     // ------------------------------------------------------- identifiers
 
+    /// `checkIdentifier`: a variable, parameter or import read through the
+    /// flow of the position it is read at.
     fn check_identifier(&mut self, f: FileId, id: &'a IdentifierReference<'a>) -> TypeId {
-        let Some(sym) = self.resolve_reference(f, id) else {
+        let Some(symbol) = self.resolve_reference(f, id) else {
             if id.name == "undefined" {
                 return self.undefined;
             }
             return self.error;
         };
-        if id.name == "undefined" && self.symbols.globals.get("undefined") == Some(&sym) {
+        if id.name == "undefined" && self.symbols.globals.get("undefined") == Some(&symbol) {
             return self.undefined;
         }
-        let sym = self.resolve_alias(sym);
-        let declared = self.get_type_of_symbol(sym);
-        if self.symbols.get(sym).flags.intersects(SymbolFlags::VARIABLE) || self.is_parameter(sym) {
-            return self.get_flow_type_of_identifier(f, id, sym, declared);
+        let flags = self.symbols.get(symbol).flags;
+        let is_alias = flags.intersects(SymbolFlags::ALIAS);
+        let target = self.resolve_alias(symbol);
+        let t = self.get_type_of_symbol(target);
+        let node = id.node_id();
+        let assignment_kind = self.assignment_target_kind(f, node);
+        let immediate = self.symbols.get(symbol).value_declaration;
+        let declaration = if flags.intersects(SymbolFlags::VARIABLE) || self.is_parameter(symbol) {
+            if assignment_kind == crate::flow::AssignmentKind::Definite {
+                return t;
+            }
+            immediate
+        } else if is_alias {
+            self.symbols.get(symbol).declarations.first().copied()
+        } else {
+            return t;
+        };
+        let Some(declaration) = declaration else { return t };
+        let t = self.get_narrowable_type_for_reference(t, f, node);
+        let is_parameter = self.is_parameter(symbol);
+        let declaration_container = if declaration.file == f { self.control_flow_container(f, declaration.node) } else { None };
+        let mut flow_container = self.control_flow_container(f, node);
+        let is_outer = declaration.file != f || flow_container != declaration_container;
+        let automatic = t == self.auto_type || t == self.auto_array_type;
+        let parent = self.nparent(f, node);
+        let in_non_null = matches!(self.sem(f).nodes().kind(parent), AstKind::TSNonNullExpression(_));
+        let automatic_in_non_null = automatic && in_non_null;
+        while let Some(c) = flow_container {
+            if declaration.file == f && Some(c) == declaration_container {
+                break;
+            }
+            if !self.is_function_expression_or_arrow_or_literal_method(f, c) {
+                break;
+            }
+            let extend = (self.is_constant_variable(symbol) && t != self.auto_array_type)
+                || (self.is_parameter_or_mutable_local_variable(symbol) && self.is_past_last_assignment(symbol, f, node));
+            if !extend {
+                break;
+            }
+            flow_container = self.control_flow_container(f, c);
         }
-        declared
+        let never_initialized = immediate.is_some_and(|d| self.is_never_initialized(d)) && !self.is_symbol_assigned_definitely(symbol);
+        let assume_initialized = is_parameter
+            || is_alias
+            || (is_outer && !never_initialized)
+            || (!automatic && (self.flags(t).intersects(TypeFlags::ANY_OR_UNKNOWN | TypeFlags::VOID) || self.is_in_type_query_or_type_node(f, node)))
+            || in_non_null
+            || self.has_definite_assignment_assertion(declaration)
+            || self.is_ambient_declaration(declaration);
+        let initial = if automatic_in_non_null {
+            self.undefined
+        } else if assume_initialized && is_parameter {
+            self.remove_optionality_from_declared_type(t, declaration)
+        } else if assume_initialized {
+            t
+        } else if automatic {
+            self.undefined
+        } else {
+            self.get_union_type(&[t, self.undefined])
+        };
+        let mut flow_type = self.get_flow_type_of_reference(f, node, t, Some(initial), flow_container);
+        if automatic_in_non_null {
+            flow_type = self.get_non_nullable_type(flow_type);
+        }
+        if automatic && !self.is_evolving_array_operation_target(f, node) {
+            if flow_type == self.auto_type || flow_type == self.auto_array_type {
+                return self.convert_auto_to_any(flow_type);
+            }
+        } else if !assume_initialized && !self.contains_undefined_type(t) && self.contains_undefined_type(flow_type) {
+            self.error_at(f, id.span, format!("Variable '{}' is used before being assigned.", id.name));
+            return t;
+        }
+        if assignment_kind != crate::flow::AssignmentKind::None {
+            return self.base_type_of_literal(flow_type);
+        }
+        flow_type
     }
 
     fn is_parameter(&self, sym: crate::symbol::SymbolId) -> bool {
@@ -238,17 +318,87 @@ impl<'a> Checker<'a> {
             .is_some_and(|d| matches!(self.kind(d), AstKind::FormalParameter(_) | AstKind::FormalParameterRest(_)))
     }
 
-    /// The type a variable holds where it is read; narrowing by the flow
-    /// graph is the next port, so this is its declared type for now.
-    fn get_flow_type_of_identifier(&mut self, _f: FileId, _id: &'a IdentifierReference<'a>, _sym: crate::symbol::SymbolId, declared: TypeId) -> TypeId {
-        declared
+    /// A `let` with no initializer, no `!` and no loop to assign it.
+    fn is_never_initialized(&self, d: Decl) -> bool {
+        let AstKind::VariableDeclarator(v) = self.kind(d) else { return false };
+        if !matches!(v.id, BindingPattern::BindingIdentifier(_)) || v.init.is_some() || v.definite {
+            return false;
+        }
+        let nodes = self.sem(d.file).nodes();
+        let stmt = nodes.parent_id(nodes.parent_id(d.node));
+        if matches!(nodes.kind(stmt), AstKind::ForInStatement(_) | AstKind::ForOfStatement(_)) {
+            return false;
+        }
+        self.is_mutable_local_variable_declaration(d)
+    }
+
+    fn has_definite_assignment_assertion(&self, d: Decl) -> bool {
+        matches!(self.kind(d), AstKind::VariableDeclarator(v) if v.definite)
+    }
+
+    /// A declaration in a `.d.ts` file or under `declare`.
+    fn is_ambient_declaration(&self, d: Decl) -> bool {
+        if self.files[d.file as usize].name.ends_with(".d.ts") {
+            return true;
+        }
+        let nodes = self.sem(d.file).nodes();
+        nodes.ancestor_ids(d.node).any(|a| match nodes.kind(a) {
+            AstKind::VariableDeclaration(v) => v.declare,
+            AstKind::TSNamespaceDeclaration(m) => m.declare,
+            AstKind::TSExternalModuleDeclaration(m) => m.declare,
+            AstKind::TSGlobalDeclaration(_) => true,
+            _ => false,
+        })
+    }
+
+    /// `IsInTypeQuery` or `isInAmbientOrTypeNode`.
+    fn is_in_type_query_or_type_node(&self, f: FileId, node: oxc_syntax::node::NodeId) -> bool {
+        let nodes = self.sem(f).nodes();
+        nodes.ancestor_ids(node).any(|a| {
+            matches!(
+                nodes.kind(a),
+                AstKind::TSTypeQuery(_) | AstKind::TSInterfaceDeclaration(_) | AstKind::TSTypeAliasDeclaration(_) | AstKind::TSTypeLiteral(_)
+            )
+        })
+    }
+
+    /// `removeOptionalityFromDeclaredType`: a parameter with an initializer
+    /// that cannot be `undefined` is not `undefined` where it is read.
+    fn remove_optionality_from_declared_type(&mut self, t: TypeId, d: Decl) -> TypeId {
+        let AstKind::FormalParameter(p) = self.kind(d) else { return t };
+        let Some(init) = &p.initializer else { return t };
+        if !self.has_type_facts(t, TypeFacts::IS_UNDEFINED) {
+            return t;
+        }
+        let contains_undefined = match self.flow.initializer_is_undefined.get(&d) {
+            Some(Some(v)) => *v,
+            // An initializer that reads its own parameter is circular, which
+            // `tsc` answers as containing `undefined`.
+            Some(None) => true,
+            None => {
+                self.flow.initializer_is_undefined.insert(d, None);
+                let it = self.check_expression_cached(d.file, init);
+                let v = self.has_type_facts(it, TypeFacts::IS_UNDEFINED);
+                self.flow.initializer_is_undefined.insert(d, Some(v));
+                v
+            }
+        };
+        if contains_undefined {
+            return t;
+        }
+        self.get_type_with_facts(t, TypeFacts::NE_UNDEFINED)
+    }
+
+    pub(crate) fn contains_undefined_type(&self, t: TypeId) -> bool {
+        let t = if self.flags(t).intersects(TypeFlags::UNION) { self.ty(t).types()[0] } else { t };
+        self.flags(t).intersects(TypeFlags::UNDEFINED)
     }
 
     // -------------------------------------------------------------- this
 
     /// `checkThisExpression`: the class's `this` type in an instance member,
     /// its static side in a static one.
-    fn check_this(&mut self, f: FileId, node: oxc_syntax::node::NodeId) -> TypeId {
+    pub(crate) fn check_this_type(&mut self, f: FileId, node: oxc_syntax::node::NodeId) -> TypeId {
         let nodes = self.sem(f).nodes();
         let mut is_static = false;
         for anc in nodes.ancestor_ids(node) {
@@ -582,7 +732,7 @@ impl<'a> Checker<'a> {
     // ---------------------------------------------------- property access
 
     /// `checkPropertyAccessExpressionOrQualifiedName`, without diagnostics.
-    pub fn check_property_access(&mut self, _f: FileId, object: TypeId, name: &str, _node: oxc_syntax::node::NodeId, write: bool) -> TypeId {
+    pub fn check_property_access(&mut self, f: FileId, object: TypeId, name: &str, node: oxc_syntax::node::NodeId, write: bool) -> TypeId {
         let apparent = self.apparent_type(object);
         let apparent = self.get_non_nullable_type(apparent);
         if self.flags(apparent).intersects(TypeFlags::ANY) {
@@ -590,23 +740,51 @@ impl<'a> Checker<'a> {
         }
         match self.get_property_of_type(apparent, name) {
             Some(p) => {
-                let _ = write;
-                self.get_type_of_symbol(p)
+                let t = self.get_type_of_symbol(p);
+                self.get_flow_type_of_access_expression(f, node, Some(p), t)
             }
             None => {
                 let r = self.resolve_structured_type_members(apparent);
                 match r.index_infos.iter().find(|i| i.key == self.string).map(|i| i.value) {
                     Some(v) => {
-                        if self.options.no_unchecked_indexed_access && !write {
-                            self.get_union_type(&[v, self.undefined])
-                        } else {
-                            v
-                        }
+                        let t = if self.options.no_unchecked_indexed_access && !write { self.get_union_type(&[v, self.undefined]) } else { v };
+                        self.get_flow_type_of_access_expression(f, node, None, t)
                     }
                     None => self.error,
                 }
             }
         }
+    }
+
+    /// `getFlowTypeOfAccessExpression`: a property read narrowed by the
+    /// flow of the access expression that reads it.
+    fn get_flow_type_of_access_expression(&mut self, f: FileId, node: oxc_syntax::node::NodeId, prop: Option<crate::symbol::SymbolId>, prop_type: TypeId) -> TypeId {
+        let kind = self.assignment_target_kind(f, node);
+        if kind == crate::flow::AssignmentKind::Definite {
+            return prop_type;
+        }
+        if let Some(p) = prop {
+            let flags = self.symbols.get(p).flags;
+            if !flags.intersects(SymbolFlags::VARIABLE | SymbolFlags::PROPERTY | SymbolFlags::ACCESSOR)
+                && !(flags.intersects(SymbolFlags::METHOD) && self.flags(prop_type).intersects(TypeFlags::UNION))
+            {
+                return prop_type;
+            }
+        }
+        if !self.is_flow_reference(f, node) {
+            return prop_type;
+        }
+        let t = self.get_narrowable_type_for_reference(prop_type, f, node);
+        let flow = self.get_flow_type_of_reference(f, node, t, None, None);
+        if kind != crate::flow::AssignmentKind::None { self.base_type_of_literal(flow) } else { flow }
+    }
+
+    /// Whether a node is an access expression flow analysis can follow.
+    fn is_flow_reference(&self, f: FileId, node: oxc_syntax::node::NodeId) -> bool {
+        matches!(
+            self.sem(f).nodes().kind(node),
+            AstKind::StaticMemberExpression(_) | AstKind::ComputedMemberExpression(_) | AstKind::PrivateFieldExpression(_)
+        )
     }
 
     fn check_element_access(&mut self, f: FileId, object: TypeId, index: TypeId, node: oxc_syntax::node::NodeId, write: bool) -> TypeId {
@@ -639,11 +817,8 @@ impl<'a> Checker<'a> {
             .map(|i| i.value);
         match info {
             Some(v) => {
-                if self.options.no_unchecked_indexed_access && !write {
-                    self.get_union_type(&[v, self.undefined])
-                } else {
-                    v
-                }
+                let t = if self.options.no_unchecked_indexed_access && !write { self.get_union_type(&[v, self.undefined]) } else { v };
+                self.get_flow_type_of_access_expression(f, node, None, t)
             }
             None => self.any,
         }
@@ -755,7 +930,7 @@ impl<'a> Checker<'a> {
     /// The element type a `for..of` or a spread reads off an iterable that
     /// is not an array: its `[Symbol.iterator]()`'s answer, approximated by
     /// the first type argument of an iterable reference.
-    fn iterated_type(&mut self, t: TypeId) -> Option<TypeId> {
+    pub(crate) fn iterated_type(&mut self, t: TypeId) -> Option<TypeId> {
         if self.flags(t).intersects(TypeFlags::STRING_LIKE) {
             return Some(self.string);
         }

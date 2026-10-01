@@ -20,6 +20,8 @@ mod contextual;
 mod declared;
 mod expr;
 mod facts;
+mod flow;
+mod flow_binder;
 mod inference;
 mod flags;
 mod instantiate;

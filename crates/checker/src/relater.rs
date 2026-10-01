@@ -180,7 +180,7 @@ impl Checker<'_> {
         false
     }
 
-    fn is_empty_anonymous_object_type(&mut self, t: TypeId) -> bool {
+    pub(crate) fn is_empty_anonymous_object_type(&mut self, t: TypeId) -> bool {
         self.object_flags(t).intersects(ObjectFlags::ANONYMOUS) && self.is_empty_object_type(t)
     }
 

@@ -144,3 +144,66 @@ fn type_argument_inference() {
         ],
     );
 }
+
+/// The type of each bare `x;` statement, in source order: what flow
+/// analysis makes of `x` at that point.
+fn flow_types_of(src: &str) -> Vec<String> {
+    let alloc: &'static Allocator = Box::leak(Box::default());
+    let mut files = Vec::new();
+    for (name, text) in crate::libs::closure("es2024") {
+        let program = Parser::new(alloc, text, SourceType::d_ts()).parse().program;
+        let program: &'static Program<'static> = alloc.alloc(program);
+        let semantic = Box::leak(Box::new(SemanticBuilder::new().with_build_nodes(true).build(program).semantic));
+        files.push(SourceFile { name: format!("lib.{name}.d.ts"), program, semantic });
+    }
+    let text: &'static str = alloc.alloc_str(src);
+    let program = Parser::new(alloc, text, SourceType::ts()).parse().program;
+    let program: &'static Program<'static> = alloc.alloc(program);
+    let semantic: &'static oxc_semantic::Semantic<'static> = Box::leak(Box::new(SemanticBuilder::new().with_build_nodes(true).build(program).semantic));
+    files.push(SourceFile { name: "main.ts".into(), program, semantic });
+    let me = (files.len() - 1) as u32;
+    let mut c = Checker::new(files);
+    let mut out = Vec::new();
+    for node in semantic.nodes().iter() {
+        if let oxc_ast::AstKind::ExpressionStatement(s) = node.kind()
+            && let Expression::Identifier(id) = &s.expression
+        {
+            let t = c.type_at_node(me, id.node_id()).expect("a checked reference has a type");
+            out.push(c.type_to_string(t));
+        }
+    }
+    out
+}
+
+fn check_flow(src: &str, want: &[&str]) {
+    let got = flow_types_of(src);
+    assert_eq!(got, want, "\nsource:\n{src}");
+}
+
+#[test]
+fn narrowing_by_typeof_truthiness_and_equality() {
+    check_flow(
+        "declare const a: string | number; if (typeof a === \"string\") { a; } else { a; } a;",
+        &["string", "number", "string | number"],
+    );
+    check_flow("declare const b: string | undefined; if (b) { b; } else { b; } if (b !== undefined) { b; }", &["string", "string | undefined", "string"]);
+    check_flow("declare const c: \"x\" | \"y\" | 1; if (c === \"x\") { c; } else { c; }", &["\"x\"", "\"y\" | 1"]);
+}
+
+#[test]
+fn assignments_and_loops() {
+    check_flow("let x: string | number = 1; x; x = \"a\"; x;", &["number", "string"]);
+    check_flow("let y: string | number = 1; while (Math.random()) { y; y = \"s\"; } y;", &["string | number", "string | number"]);
+    check_flow("let z; z = 1; z; z = \"s\"; z;", &["number", "string"]);
+}
+
+#[test]
+fn evolving_arrays_and_discriminants() {
+    check_flow("const d = []; d.push(1); d.push(\"s\"); d;", &["(string | number)[]"]);
+    check_flow(
+        "type S = { kind: \"a\"; a: number } | { kind: \"b\"; b: string }; declare const s: S; if (s.kind === \"a\") { s; } else { s; }",
+        &["{ kind: \"a\"; a: number; }", "{ kind: \"b\"; b: string; }"],
+    );
+    check_flow("declare const e: Date | string; if (e instanceof Date) { e; } else { e; }", &["Date", "string"]);
+    check_flow("function isS(v: unknown): v is string { return typeof v === \"string\"; } declare const g: string | number; if (isS(g)) { g; } else { g; }", &["string", "number"]);
+}

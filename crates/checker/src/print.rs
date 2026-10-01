@@ -172,6 +172,7 @@ impl Checker<'_> {
                 seen.pop();
                 s
             }
+            ObjectKind::EvolvingArray { element } => format!("{}[]", self.print(*element, Ctx::Element, seen)),
         }
     }
 

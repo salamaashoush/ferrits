@@ -262,7 +262,7 @@ impl Checker<'_> {
     }
 
     /// `{} | null | undefined`, what `unknown` is narrowed as.
-    fn unknown_union(&mut self) -> TypeId {
+    pub(crate) fn unknown_union(&mut self) -> TypeId {
         self.get_union_type(&[self.empty_object, self.null, self.undefined])
     }
 

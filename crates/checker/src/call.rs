@@ -163,6 +163,11 @@ impl<'a> Checker<'a> {
             inst = self.instantiate_candidate(f, node, cand, type_args, &arg_types);
             self.resolved_signatures.insert(key, Some(inst));
         }
+        // A resolution flow analysis asked for may rest on a loop's
+        // incomplete types, so it is not kept.
+        if !self.flow.loop_stack.is_empty() {
+            self.resolved_signatures.remove(&key);
+        }
         Some(inst)
     }
 

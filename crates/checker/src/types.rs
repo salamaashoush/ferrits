@@ -190,6 +190,9 @@ pub enum ObjectKind {
         decl: Option<crate::symbol::Decl>,
         target: Option<TypeId>,
     },
+    /// The array a `let x = []` holds as pushes and index assignments grow
+    /// it, which flow analysis finalizes and nothing else sees.
+    EvolvingArray { element: TypeId },
 }
 
 #[derive(Clone, Debug)]

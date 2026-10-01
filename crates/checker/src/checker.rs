@@ -100,6 +100,8 @@ pub struct Checker<'a> {
     pub(crate) deferred: Vec<Decl>,
     /// The signature each call picked, `None` while it is being resolved.
     pub(crate) resolved_signatures: FxHashMap<Decl, Option<SignatureId>>,
+    pub(crate) effects_signatures: FxHashMap<Decl, Option<SignatureId>>,
+    pub(crate) flow: crate::flow::FlowCaches,
     _files: std::marker::PhantomData<&'a ()>,
 
     pub any: TypeId,
@@ -121,6 +123,15 @@ pub struct Checker<'a> {
     pub non_primitive: TypeId,
     /// `{}`, the empty object type.
     pub empty_object: TypeId,
+    /// The declared type of a `let x;` whose type flow analysis follows,
+    /// and of a `let x = []`.
+    pub(crate) auto_type: TypeId,
+    pub(crate) auto_array_type: TypeId,
+    pub(crate) any_array_type: TypeId,
+    /// `never` where a loop's incomplete type narrowed to nothing, and
+    /// where no path reaches.
+    pub(crate) silent_never: TypeId,
+    pub(crate) unreachable_never: TypeId,
 }
 
 impl<'a> Checker<'a> {
@@ -159,6 +170,8 @@ impl<'a> Checker<'a> {
             checked_files: rustc_hash::FxHashSet::default(),
             deferred: Vec::new(),
             resolved_signatures: FxHashMap::default(),
+            effects_signatures: FxHashMap::default(),
+            flow: crate::flow::FlowCaches::default(),
             _files: std::marker::PhantomData,
             any: placeholder,
             error: placeholder,
@@ -178,6 +191,11 @@ impl<'a> Checker<'a> {
             never: placeholder,
             non_primitive: placeholder,
             empty_object: placeholder,
+            auto_type: placeholder,
+            auto_array_type: placeholder,
+            any_array_type: placeholder,
+            silent_never: placeholder,
+            unreachable_never: placeholder,
         };
         // In the order `checker.go` makes them, which is the order the
         // intrinsics sort in where their flags agree.
@@ -203,6 +221,15 @@ impl<'a> Checker<'a> {
         c.empty_object = c.add(Type::new(TypeFlags::OBJECT, TypeData::Object(ObjectKind::Anonymous { mapper: None, decl: None, target: None })));
         c.types[c.empty_object.0 as usize].object_flags = ObjectFlags::ANONYMOUS;
         c.resolved.insert(c.empty_object, Resolved::default());
+        c.auto_type = c.intrinsic(TypeFlags::ANY, "any");
+        c.types[c.auto_type.0 as usize].object_flags = ObjectFlags::NON_INFERRABLE_TYPE;
+        c.silent_never = c.intrinsic(TypeFlags::NEVER, "never");
+        c.unreachable_never = c.intrinsic(TypeFlags::NEVER, "never");
+        c.any_array_type = c.create_array_type(c.any, false);
+        c.auto_array_type = c.create_array_type(c.auto_type, false);
+        if c.auto_array_type == c.any_array_type {
+            c.auto_array_type = c.add(Type::new(TypeFlags::OBJECT, TypeData::Object(ObjectKind::Anonymous { mapper: None, decl: None, target: None })));
+        }
         c
     }
 
