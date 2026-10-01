@@ -23,6 +23,7 @@ mod mapper;
 mod members;
 mod ops;
 mod print;
+mod query;
 mod relater;
 mod symbol;
 mod types;

@@ -245,7 +245,7 @@ impl<'a> Builder<'a> {
                         self.emit(StmtKind::Eval(refuse));
                         self.terminate(Term::Unreachable);
                         self.start(good);
-                        Ok((RValue::Use(v), w.clone(), r))
+                        Ok((RValue::Use(v), w, r))
                     }
                     // A class narrowed to one under it. TypeScript does not
                     // look and node reads whatever is there; a wrong layout

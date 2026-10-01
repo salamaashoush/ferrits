@@ -76,6 +76,8 @@ pub struct Checker<'a> {
     pub(crate) tuple_targets: FxHashMap<(Vec<ElementFlags>, bool), TypeId>,
     mapper_ids: FxHashMap<Mapper, MapperId>,
     pub(crate) instantiations: FxHashMap<(TypeId, MapperId), TypeId>,
+    /// Per file, every expression by its node (`query.rs`).
+    pub(crate) expressions: FxHashMap<u32, FxHashMap<oxc_syntax::node::NodeId, &'a oxc_ast::ast::Expression<'a>>>,
 
     pub any: TypeId,
     pub error: TypeId,
@@ -121,6 +123,7 @@ impl<'a> Checker<'a> {
             tuple_targets: FxHashMap::default(),
             mapper_ids: FxHashMap::default(),
             instantiations: FxHashMap::default(),
+            expressions: FxHashMap::default(),
             any: placeholder,
             error: placeholder,
             unknown: placeholder,
