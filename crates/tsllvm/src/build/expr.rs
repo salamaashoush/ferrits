@@ -226,6 +226,27 @@ impl<'a> Builder<'a> {
                         let (urv, ut, ur) = self.convert(rv, got, r, &Ty::Unknown, Repr::F64);
                         self.checked_narrow(urv, ut, ur, &w)
                     }
+                    // An array asserted to hold at least `n`: the positions
+                    // under `n` are read as present, so a shorter one stops
+                    // here, the way a class asserted to a subclass does.
+                    Some(w) if !got.is_opt() && matches!(&w, Ty::ArrayMin(array, _) if **array == got) => {
+                        let Ty::ArrayMin(_, least) = w.clone() else { unreachable!("matched above") };
+                        let v = self.materialise(rv, got.clone(), r);
+                        let len = self.into_temp(RValue::Len(v.clone()), Ty::Num, Repr::Int);
+                        let ok = self.into_temp(
+                            RValue::Binary(BinOp::Ge, len, Operand::Const(Const::Int(least as i64))),
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        let (good, bad) = (self.fresh(), self.fresh());
+                        self.terminate(Term::If { cond: ok, then: good, else_: bad });
+                        self.start(bad);
+                        let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                        self.emit(StmtKind::Eval(refuse));
+                        self.terminate(Term::Unreachable);
+                        self.start(good);
+                        Ok((RValue::Use(v), w.clone(), r))
+                    }
                     // A class narrowed to one under it. TypeScript does not
                     // look and node reads whatever is there; a wrong layout
                     // here is a wrong load, so the assertion is the test

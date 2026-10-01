@@ -2156,50 +2156,26 @@ impl<'a> Infer<'a> {
                     }
                     return;
                 }
-                // `const [a, ...r] = xs` binds `r` to the rest as an array,
-                // which is `xs.slice(n)`. A tuple source would give each of
-                // the remaining elements its own type and there is nowhere to
-                // put them, so that one is named rather than approximated.
                 if let Some(rest) = &ap.rest {
-                    match ty.inner() {
-                        Ty::Array(e) | Ty::Gen(e) | Ty::Iter(e) => {
-                            let t = Ty::Array(e.clone());
-                            self.bind_pattern(&rest.argument, t, mutable);
-                        }
-                        // `const [head, ...tail] = t` over a tuple: the rest
-                        // is the elements it did not name, which is a tuple of
-                        // its own and has somewhere to put each type. The
-                        // length is known, so this is a fixed set of reads and
-                        // not a slice.
-                        Ty::Tuple(items) => {
-                            let at = ap.elements.len().min(items.len());
-                            let t = Ty::Tuple(items.slice(at..items.len()));
-                            self.bind_pattern(&rest.argument, t, mutable);
-                        }
-                        other => self.err(
-                            rest.span,
-                            format!("a rest element of `{}` is not supported", self.a.show(other)),
-                        ),
+                    match self.element_rest(&ty, ap.elements.len()) {
+                        Ok(t) => self.bind_pattern(&rest.argument, t, mutable),
+                        Err(msg) => self.err(rest.span, msg),
                     }
                 }
-                if let Ty::Tuple(ts) = ty.inner() {
-                    let ts = ts.clone();
-                    for (i, el) in ap.elements.iter().enumerate() {
-                        let Some(el) = el else { continue };
-                        let t = ts.get(i).cloned().unwrap_or(Ty::Undef);
-                        self.bind_pattern(el, t, mutable);
-                    }
-                    return;
-                }
-                let elem = match ty.inner() {
-                    Ty::Array(e) | Ty::Gen(e) | Ty::Iter(e) => (**e).clone().opt(),
-                    other => {
-                        self.err(ap.span, format!("cannot destructure a `{}` as an array", self.a.show(other)));
-                        Ty::Error
-                    }
-                };
-                for el in ap.elements.iter().flatten() {
-                    self.bind_pattern(el, elem.clone(), mutable);
+                let mut refused = false;
+                for (i, el) in ap.elements.iter().enumerate() {
+                    let Some(el) = el else { continue };
+                    let t = match self.element_type(&ty, super::element::At::Pattern(i), false) {
+                        Ok(t) => t,
+                        Err(msg) => {
+                            if !refused {
+                                self.err(ap.span, msg);
+                                refused = true;
+                            }
+                            Ty::Error
+                        }
+                    };
+                    self.bind_pattern(el, t, mutable);
                 }
             }
         }

@@ -127,6 +127,15 @@ impl<'a> Infer<'a> {
         // `typeof x === "string"` decides which member of a sum is in the
         // cell, and the other branch keeps the rest.
         if let Some((target, word)) = typeof_test(&b.left, &b.right).or_else(|| typeof_test(&b.right, &b.left)) {
+            // `typeof a?.b === "number"`: a chain that stopped answers
+            // `"undefined"`, so a branch where it answered anything else is
+            // one where every base in front of it is there.
+            if (word == "undefined") != (eq == assume)
+                && matches!(target.without_parentheses(), Expression::ChainExpression(_))
+                && self.is_chain_base(target.without_parentheses(), r)
+            {
+                return present(t);
+            }
             return self.is_reference(target, r).then(|| self.by_typeof(t, &word, eq == assume)).flatten();
         }
         if strict {

@@ -36,6 +36,7 @@ pub mod check;
 mod call;
 pub(crate) use call::{asserted_keyed, asserted_member, same_receiver};
 mod expr;
+mod element;
 pub use expr::class_constructed;
 mod repr;
 mod bce;

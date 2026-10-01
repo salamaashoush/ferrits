@@ -1,0 +1,110 @@
+//! What reading a position of an indexable value gives, asked once for every
+//! syntax that reads one: `x[i]`, `const [a, b] = x`, `[a, b] = x`.
+//!
+//! `tsc` answers all three with `getIndexedAccessType` under
+//! `noUncheckedIndexedAccess`: a position a length is known to cover holds
+//! the element, any other may be missing. The three used to answer it each
+//! for themselves and disagreed, a match result destructuring in one and
+//! not another and `[A, A, ...A[]]` covering its first two in none.
+
+use super::*;
+
+/// Which position is read.
+#[derive(Clone, Copy)]
+pub(super) enum At {
+    /// An index written as a literal, `x[1]`.
+    Literal(usize),
+    /// The `i`th element of an array pattern, which reads past the end of a
+    /// tuple as `undefined` where a literal index is an error.
+    Pattern(usize),
+    /// An index the program computes.
+    Computed,
+}
+
+impl At {
+    fn position(self) -> Option<usize> {
+        match self {
+            At::Literal(i) | At::Pattern(i) => Some(i),
+            At::Computed => None,
+        }
+    }
+}
+
+impl<'a> Infer<'a> {
+    /// The element at `at`, or why there is none. `proven` is an index the
+    /// loop-shape analysis showed in range, or `--unchecked-index`.
+    pub(super) fn element_type(&mut self, obj: &Ty, at: At, proven: bool) -> Result<Ty, String> {
+        let maybe = |t: Ty| if proven { t } else { t.opt() };
+        Ok(match indexable(obj) {
+            Ty::Any => Ty::Any,
+            Ty::Error => Ty::Error,
+            // An out-of-range argument is undefined, which any already admits.
+            Ty::Arguments => Ty::Any,
+            Ty::Tuple(ts) => match at {
+                At::Literal(i) | At::Pattern(i) if i < ts.len() => ts[i].clone(),
+                At::Pattern(_) => Ty::Undef,
+                At::Literal(_) => return Err("a tuple index must be a literal in range".into()),
+                At::Computed => match self.join_types(ts.iter().cloned().collect()) {
+                    Some(t) => maybe(t),
+                    None => {
+                        return Err("the positions of this tuple have no one type a computed index can read".into());
+                    }
+                },
+            },
+            // `[A, A, ...A[]]`: the positions under the minimum are there.
+            Ty::ArrayMin(array, least) => {
+                let Ty::Array(e) = &**array else { return Err(format!("`{}` has no elements", self.a.show(obj))) };
+                match at.position() {
+                    Some(i) if i < *least => (**e).clone(),
+                    _ => maybe((**e).clone()),
+                }
+            }
+            // A group that did not take part is missing; the whole match,
+            // `RegExpExecArray`'s `0: string`, is always there.
+            Ty::MatchResult => match at.position() {
+                Some(0) => Ty::Str,
+                _ => Ty::Str.opt(),
+            },
+            Ty::Array(e) => match at {
+                At::Pattern(_) => (**e).clone().opt(),
+                _ => maybe((**e).clone()),
+            },
+            Ty::Gen(e) | Ty::Iter(e) if matches!(at, At::Pattern(_)) => (**e).clone().opt(),
+            // A typed array's element is a `number` at every width but the
+            // `BigInt64Array` pair, whose values are not numbers at any size.
+            Ty::TypedArray(p) => maybe(p.elem_ty()),
+            // `s[i]` is the character there, or nothing.
+            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) if !matches!(at, At::Pattern(_)) => maybe(Ty::Str),
+            other => return Err(format!("cannot destructure a `{}` as an array", self.a.show(other))),
+        })
+    }
+
+    /// What a rest element after `from` named positions binds.
+    pub(super) fn element_rest(&mut self, obj: &Ty, from: usize) -> Result<Ty, String> {
+        Ok(match indexable(obj) {
+            Ty::Any => Ty::Array(Box::new(Ty::Any)),
+            Ty::Error => Ty::Error,
+            Ty::Array(e) | Ty::Gen(e) | Ty::Iter(e) => Ty::Array(e.clone()),
+            Ty::ArrayMin(array, _) => (**array).clone(),
+            Ty::MatchResult => Ty::Array(Box::new(Ty::Str.opt())),
+            // The elements it did not name, which is a tuple of its own and
+            // has somewhere to put each type.
+            Ty::Tuple(items) => {
+                let at = from.min(items.len());
+                Ty::Tuple(items.slice(at..items.len()))
+            }
+            other => return Err(format!("a rest element of `{}` is not supported", self.a.show(other))),
+        })
+    }
+}
+
+/// The value a read indexes: past an absence, which the caller has reported
+/// or proved away, and past an indexed access to what it names, but not past
+/// the length a `[A, ...A[]]` guarantees, which is the point of asking here.
+fn indexable(t: &Ty) -> &Ty {
+    match t {
+        Ty::Opt(inner, _) => indexable(inner),
+        Ty::Indexed { object, .. } => indexable(object),
+        other => other,
+    }
+}

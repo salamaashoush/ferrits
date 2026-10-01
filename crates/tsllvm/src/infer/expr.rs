@@ -729,6 +729,9 @@ impl<'a> Infer<'a> {
                     && !crate::ty::reads_unknown_slots(&got, &want)
                     && got != want
                     && !literal_narrowing(&got, &want)
+                    // `parts as [Bin, Bin, ...Bin[]]`: the same array, its
+                    // length tested where the assertion is written.
+                    && !matches!((&got, &want), (g @ Ty::Array(_), Ty::ArrayMin(w, _)) if literal_narrowing(g, w))
                     && !self.compatible(&got, &want)
                     && !(matches!(got.inner(), Ty::Iface(_)) && self.compatible(&want, &got))
                     && !self.rebrand(&got, &want)
@@ -2760,30 +2763,20 @@ impl<'a> Infer<'a> {
             AssignmentTarget::ArrayAssignmentTarget(p) => {
                 for (i, el) in p.elements.iter().enumerate() {
                     let Some(el) = el else { continue };
-                    let part = match ty.inner() {
-                        Ty::Tuple(items) => items.get(i).cloned().unwrap_or(Ty::Undef),
-                        Ty::Array(e) | Ty::Gen(e) | Ty::Iter(e) => (**e).clone().opt(),
-                        Ty::Error => Ty::Error,
-                        other => {
-                            self.err(p.span, format!("cannot destructure a `{}` as an array", self.a.show(other)));
+                    let part = match self.element_type(&ty, super::element::At::Pattern(i), false) {
+                        Ok(t) => t,
+                        Err(msg) => {
+                            self.err(p.span, msg);
                             return;
                         }
                     };
                     self.tc_assign_default(el, part, span);
                 }
                 if let Some(rest) = &p.rest {
-                    let left = match ty.inner() {
-                        Ty::Array(e) | Ty::Gen(e) | Ty::Iter(e) => Ty::Array(e.clone()),
-                        Ty::Tuple(items) => {
-                            let at = p.elements.len().min(items.len());
-                            Ty::Tuple(items.slice(at..items.len()))
-                        }
-                        other => {
-                            self.err(rest.span, format!("a rest element of `{}` is not supported", self.a.show(other)));
-                            return;
-                        }
-                    };
-                    self.tc_assign_into(&rest.target, left, span);
+                    match self.element_rest(&ty, p.elements.len()) {
+                        Ok(left) => self.tc_assign_into(&rest.target, left, span),
+                        Err(msg) => self.err(rest.span, msg),
+                    }
                 }
             }
             AssignmentTarget::ObjectAssignmentTarget(p) => {
@@ -3991,55 +3984,21 @@ impl<'a> Infer<'a> {
                 format!("array index must be a number, found `{idx}`"),
             );
         }
+        let at = match m.expression.without_parentheses() {
+            Expression::NumericLiteral(n) if n.value >= 0.0 && n.value.fract() == 0.0 => {
+                super::element::At::Literal(n.value as usize)
+            }
+            _ => super::element::At::Computed,
+        };
+        let proven = self.unchecked_index || self.a.unchecked.contains(&node);
         match obj.inner() {
-            // A tuple index written as a literal is a compile-time constant,
-            // so the element type is exact and the read cannot be missing.
-            // One the source computes, `t[i]`, is what `tsc` answers as the
-            // union of every position, and missing where the index may be
-            // past the end, which is the rule an array is under.
-            Ty::Tuple(ts) => {
-                let ts = ts.clone();
-                match &m.expression {
-                    Expression::NumericLiteral(n) if (n.value as usize) < ts.len() => {
-                        ts[n.value as usize].clone()
-                    }
-                    Expression::NumericLiteral(_) => {
-                        self.err(m.span, "a tuple index must be a literal in range");
+            Ty::Tuple(_) | Ty::MatchResult | Ty::Arguments | Ty::Array(_) | Ty::TypedArray(_) => {
+                match self.element_type(&obj, at, proven) {
+                    Ok(t) => t,
+                    Err(msg) => {
+                        self.err(m.span, msg);
                         Ty::Error
                     }
-                    _ => match self.join_types(ts.iter().cloned().collect()) {
-                        Some(t) if self.unchecked_index || self.a.unchecked.contains(&node) => t,
-                        Some(t) => t.opt(),
-                        None => {
-                            self.err(m.span, "the positions of this tuple have no one type a computed index can read");
-                            Ty::Error
-                        }
-                    },
-                }
-            }
-            // A match result is an array of the groups, and a group that did
-            // not take part is missing, so an element is optional whatever the
-            // index analysis proved.
-            Ty::MatchResult => Ty::Str.opt(),
-            // An out-of-range argument is undefined, which any already admits.
-            Ty::Arguments => Ty::Any,
-            // Proven in range by the loop-shape analysis, so the read cannot
-            // be missing.
-            Ty::Array(e) => {
-                if self.unchecked_index || self.a.unchecked.contains(&node) {
-                    (**e).clone()
-                } else {
-                    (**e).clone().opt()
-                }
-            }
-            // A typed array's element is a `number` at every width but the
-            // `BigInt64Array` pair, whose values are not numbers at any size.
-            Ty::TypedArray(p) => {
-                let e = p.elem_ty();
-                if self.unchecked_index || self.a.unchecked.contains(&node) {
-                    e
-                } else {
-                    e.opt()
                 }
             }
             // Indexing a union, which `tsc` reads as the union of what each

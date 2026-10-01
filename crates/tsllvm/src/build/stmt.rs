@@ -794,7 +794,12 @@ impl<'a> Builder<'a> {
         let Some(base) = src.local() else {
             return err(self.file, span, "this destructuring source is not supported yet in the MIR builder");
         };
-        match src_ty.inner() {
+        // A match result is an array of its groups, each a string or missing.
+        let src_ty = &match src_ty.inner() {
+            Ty::MatchResult => Ty::Array(Box::new(Ty::Str.opt())),
+            other => other.clone(),
+        };
+        match src_ty {
             // A tuple has a fixed layout, so each position is a field.
             Ty::Tuple(items) => {
                 let Some(ety) = items.get(at).cloned() else {
