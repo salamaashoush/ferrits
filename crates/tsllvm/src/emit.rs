@@ -695,6 +695,9 @@ impl<'a> Emitter<'a> {
             if crate::regex::emit::first_byte(re).is_some() {
                 self.rt_used("ts_re_skip");
             }
+            if re.backtrack || crate::regex::emit::needs_decoder(re) {
+                self.rt_used("ts_re_lre_find");
+            }
             self.rt_used("ts_str_flatten");
             self.rt_used("ts_str_bytes");
             m.push_str(&crate::regex::emit::matcher(re, &format!("ts.re.{i}")));

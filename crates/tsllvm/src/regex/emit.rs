@@ -36,6 +36,10 @@ pub struct Gen<'a> {
     label: u32,
     /// The alloca each capture group's start and end live in.
     groups: Vec<(String, String)>,
+    /// Whether a decoded character above the BMP hands the attempt to
+    /// libregexp: without `u` such a character is two UTF-16 units, which a
+    /// matcher stepping over code points cannot see.
+    astral: bool,
 }
 
 /// How much subject has to be left before finding the next candidate is worth
@@ -114,9 +118,70 @@ pub fn needs_decoder(re: &Regex) -> bool {
 
 /// The whole function for one pattern.
 pub fn matcher(re: &Regex, sym: &str) -> String {
-    let mut g =
-        Gen { re, body: String::new(), slots: Vec::new(), tmp: 0, label: 0, groups: Vec::new() };
+    if re.backtrack {
+        return backtracking(re, sym);
+    }
+    let mut g = Gen {
+        re,
+        body: String::new(),
+        slots: Vec::new(),
+        tmp: 0,
+        label: 0,
+        groups: Vec::new(),
+        astral: false,
+    };
     g.build(sym)
+}
+
+/// The pattern's text, its flags and the slot its bytecode is kept in, for a
+/// matcher that runs on libregexp all or part of the time.
+fn lre_globals(re: &Regex, sym: &str) -> String {
+    fn bytes(text: &str) -> String {
+        let mut out = String::new();
+        for b in text.bytes() {
+            if (b.is_ascii_graphic() && b != b'"' && b != b'\\') || b == b' ' {
+                out.push(b as char);
+            } else {
+                let _ = write!(out, "\\{b:02X}");
+            }
+        }
+        out
+    }
+    let flags = re.flags.text();
+    format!(
+        "\n@{sym}.src = private unnamed_addr constant [{} x i8] c\"{}\"\n\
+         @{sym}.flags = private unnamed_addr constant [{} x i8] c\"{}\"\n\
+         @{sym}.bc = internal global ptr null\n",
+        re.source.len(),
+        bytes(&re.source),
+        flags.len(),
+        bytes(&flags)
+    )
+}
+
+/// The call that matches through libregexp, answering what the matcher would.
+fn lre_call(re: &Regex, sym: &str, out: &str) -> String {
+    format!(
+        "{out} = call i64 @ts_re_lre_find(ptr @{sym}.bc, ptr @{sym}.src, i64 {}, ptr @{sym}.flags, \
+         i64 {}, ptr %d, i64 %len, i64 %from, ptr %caps)",
+        re.source.len(),
+        re.flags.text().len()
+    )
+}
+
+/// The same signature over libregexp, for a pattern `Regex::backtrack` marks.
+/// The bytecode is compiled on the first call and held in a global of its own.
+fn backtracking(re: &Regex, sym: &str) -> String {
+    format!(
+        "{}define internal i64 @{sym}(ptr noundef %d, i64 %len, i64 %from, ptr %caps) #0 {{\n\
+         entry:\n  {}\n  ret i64 %r\n}}\n\
+         define internal i1 @{sym}.test(ptr noundef %s) #0 {{\nentry:\n  \
+         %d = call ptr @ts_str_flatten(ptr %s)\n  %n = call i64 @ts_str_bytes(ptr %s)\n  \
+         %at = call i64 @{sym}(ptr %d, i64 %n, i64 0, ptr null)\n  %ok = icmp sge i64 %at, 0\n  \
+         ret i1 %ok\n}}\n",
+        lre_globals(re, sym),
+        lre_call(re, sym, "%r")
+    )
 }
 
 impl Gen<'_> {
@@ -290,6 +355,12 @@ impl Gen<'_> {
         }
         self.at("nomatch");
         self.line("ret i64 -1");
+        if self.astral {
+            self.at("astral");
+            let call = lre_call(self.re, sym, "%astral.at");
+            self.line(call);
+            self.line("ret i64 %astral.at");
+        }
 
         let body = std::mem::take(&mut self.body);
         let mut slots = String::new();
@@ -308,8 +379,9 @@ impl Gen<'_> {
              %at = call i64 @{sym}(ptr %d, i64 %n, i64 0, ptr null)\n  \
              %ok = icmp sge i64 %at, 0\n  ret i1 %ok\n}}\n"
         );
+        let globals = if self.astral { lre_globals(self.re, sym) } else { String::new() };
         format!(
-            "\ndefine internal i64 @{sym}(ptr noundef %d, i64 %len, i64 %from, \
+            "{globals}\ndefine internal i64 @{sym}(ptr noundef %d, i64 %len, i64 %from, \
              ptr %caps) #0 {{\nentry:\n{slots}  br label %top\ntop:\n{body}}}\n{wrapper}"
         )
     }
@@ -429,6 +501,12 @@ impl Gen<'_> {
         self.line(format!("{cp} = lshr i64 {packed}, 3"));
         let w = self.t();
         self.line(format!("{w} = and i64 {packed}, 7"));
+        self.astral = true;
+        let four = self.t();
+        self.line(format!("{four} = icmp eq i64 {w}, 4"));
+        let bmp = self.l("bmp");
+        self.line(format!("br i1 {four}, label %astral, label %{bmp}"));
+        self.at(&bmp);
         let whit = self.ranges_test(&cp, &wide);
         let wtake = self.l("wtake");
         let (wyes, wno) =

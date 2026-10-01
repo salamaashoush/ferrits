@@ -1,15 +1,15 @@
 //! Regular expressions, parsed here and compiled where they are written.
 //!
-//! `src/api/regexp.rs` carries why nothing is vendored. What this file is, is
-//! the subset that can be compiled without a backtracking stack: a sequence of
-//! single-character tests, groups, alternation, and quantifiers over a single
-//! character. A greedy quantifier over one character is a count and a walk
-//! back, which needs no stack at all, and that covers every pattern real code
-//! writes to pick apart a command line.
+//! `src/api/regexp.rs` carries the measurements. What this file compiles is
+//! the subset that needs no backtracking stack: a sequence of single-character
+//! tests, groups, alternation, and quantifiers over a single character. A
+//! greedy quantifier over one character is a count and a walk back, which
+//! needs no stack at all, and that covers every pattern real code writes to
+//! pick apart a command line.
 //!
-//! Everything outside it is refused by name. A backreference and a lookaround
-//! need the stack, and a pattern that needs one says so rather than being
-//! matched approximately.
+//! Everything else ECMAScript allows, a backreference, lookaround, a count
+//! over a group, `u` and `v`, is read by oxc's parser for its groups and
+//! matched by libregexp behind the same signature: `Regex::backtrack`.
 
 pub mod emit;
 
@@ -27,6 +27,11 @@ pub struct Flags {
     /// each pattern attempted where the cursor is, and the one that matches
     /// moves it on.
     pub sticky: bool,
+    /// `u`: the pattern reads code points, and `\p{...}` and `\u{...}` mean
+    /// what they say.
+    pub unicode: bool,
+    /// `v`: `u` with set operations in a class.
+    pub unicode_sets: bool,
 }
 
 impl Flags {
@@ -55,6 +60,12 @@ impl Flags {
         }
         if self.dot_all {
             out.push('s');
+        }
+        if self.unicode {
+            out.push('u');
+        }
+        if self.unicode_sets {
+            out.push('v');
         }
         // Last, which is where the specification's `dgimsuvy` puts it.
         if self.sticky {
@@ -143,6 +154,16 @@ pub struct Regex {
     /// How many capture groups, so the emitted matcher knows how many pairs of
     /// positions to keep.
     pub groups: u32,
+    /// Matched by libregexp in the runtime rather than by emitted code: the
+    /// pattern needs a backtracking stack or reads code points, and `alts` is
+    /// empty. The matcher keeps the emitted one's signature, so nothing that
+    /// calls one can tell.
+    pub backtrack: bool,
+    /// Each group that a match can leave out, by number: one under an
+    /// alternation, a count that may be zero, or a negative lookaround. A
+    /// replacement function is handed `undefined` for it, so its parameter
+    /// is `string | undefined` where every other group's is a `string`.
+    pub optional: Vec<u32>,
 }
 
 /// Which accessor of a `RegExp` object a pattern written down answers for
@@ -179,13 +200,27 @@ pub fn accessor(prop: &str) -> Option<Accessor> {
         "multiline" => Accessor::Flag(|f| f.multiline),
         "dotAll" => Accessor::Flag(|f| f.dot_all),
         "sticky" => Accessor::Flag(|f| f.sticky),
-        "unicode" | "hasIndices" => Accessor::Flag(|_| false),
+        "unicode" => Accessor::Flag(|f| f.unicode),
+        "unicodeSets" => Accessor::Flag(|f| f.unicode_sets),
+        "hasIndices" => Accessor::Flag(|_| false),
         "lastIndex" => Accessor::Zero,
         _ => return None,
     })
 }
 
+/// The most capture groups a matcher fills; `TS_RE_MAX_CAPS` in
+/// `runtime/regex.c` is the room every caller keeps for them.
+pub const MAX_GROUPS: u32 = 64;
+
 pub fn parse(source: &str, flags: &str) -> Result<Regex, String> {
+    let re = parse_any(source, flags)?;
+    if re.groups > MAX_GROUPS {
+        return Err(format!("a pattern with more than {MAX_GROUPS} capture groups is not supported"));
+    }
+    Ok(re)
+}
+
+fn parse_any(source: &str, flags: &str) -> Result<Regex, String> {
     let mut f = Flags::default();
     for c in flags.chars() {
         match c {
@@ -194,18 +229,108 @@ pub fn parse(source: &str, flags: &str) -> Result<Regex, String> {
             'm' => f.multiline = true,
             's' => f.dot_all = true,
             'y' => f.sticky = true,
-            'd' | 'u' | 'v' => {
-                return Err(format!("the `{c}` flag is not supported yet"));
-            }
+            'u' => f.unicode = true,
+            'v' => f.unicode_sets = true,
+            'd' => return Err("the `d` flag is not supported yet".to_string()),
             other => return Err(format!("`{other}` is not a regular expression flag")),
         }
     }
-    let mut p = Parser { s: source.chars().collect(), i: 0, groups: 0, names: Vec::new(), flags: f };
-    let alts = p.alternation()?;
-    if p.i < p.s.len() {
-        return Err(format!("unbalanced `{}` in this pattern", p.s[p.i]));
+    if !f.unicode && !f.unicode_sets {
+        let mut p = Parser { s: source.chars().collect(), i: 0, groups: 0, names: Vec::new(), flags: f };
+        if let Ok(alts) = p.alternation()
+            && p.i == p.s.len()
+        {
+            let mut optional = Vec::new();
+            optional_groups(&alts, alts.len() > 1, &mut optional);
+            return Ok(Regex {
+                source: source.to_string(),
+                flags: f,
+                names: p.names,
+                alts,
+                groups: p.groups,
+                backtrack: false,
+                optional,
+            });
+        }
     }
-    Ok(Regex { source: source.to_string(), flags: f, names: p.names, alts, groups: p.groups })
+    backtracking(source, flags, f)
+}
+
+fn optional_groups(alts: &[Vec<Node>], under: bool, out: &mut Vec<u32>) {
+    for alt in alts {
+        for n in alt {
+            if let Node::Group { index, alts: inner } = n {
+                if under && let Some(g) = index {
+                    out.push(*g);
+                }
+                optional_groups(inner, under || inner.len() > 1, out);
+            }
+        }
+    }
+}
+
+/// A pattern the emitted code cannot match, read by the ECMAScript grammar
+/// for its groups and refused here when that grammar refuses it, so a pattern
+/// that would throw a `SyntaxError` where it is written is a compile error.
+fn backtracking(source: &str, flags: &str, f: Flags) -> Result<Regex, String> {
+    use oxc_regular_expression::ast::{Disjunction, LookAroundAssertionKind, Term};
+    struct Seen {
+        groups: u32,
+        names: Vec<(String, u32)>,
+        optional: Vec<u32>,
+    }
+    fn walk(d: &Disjunction<'_>, under: bool, seen: &mut Seen) {
+        let under = under || d.body.len() > 1;
+        for alt in &d.body {
+            for t in &alt.body {
+                term(t, under, seen);
+            }
+        }
+    }
+    fn term(t: &Term<'_>, under: bool, seen: &mut Seen) {
+        match t {
+            Term::CapturingGroup(g) => {
+                seen.groups += 1;
+                if let Some(n) = &g.name {
+                    seen.names.push((n.to_string(), seen.groups));
+                }
+                if under {
+                    seen.optional.push(seen.groups);
+                }
+                walk(&g.body, under, seen);
+            }
+            Term::IgnoreGroup(g) => walk(&g.body, under, seen),
+            Term::LookAroundAssertion(l) => {
+                let negative = matches!(
+                    l.kind,
+                    LookAroundAssertionKind::NegativeLookahead | LookAroundAssertionKind::NegativeLookbehind
+                );
+                walk(&l.body, under || negative, seen);
+            }
+            Term::Quantifier(q) => term(&q.body, under || q.min == 0, seen),
+            _ => {}
+        }
+    }
+    let allocator = oxc_allocator::Allocator::default();
+    let pattern = oxc_regular_expression::LiteralParser::new(
+        &allocator,
+        source,
+        Some(flags),
+        oxc_regular_expression::Options::default(),
+    )
+    .parse()
+    .map_err(|e| e.to_string())?;
+    let mut seen = Seen { groups: 0, names: Vec::new(), optional: Vec::new() };
+    walk(&pattern.body, false, &mut seen);
+    Ok(Regex {
+        source: source.to_string(),
+        flags: f,
+        names: seen.names,
+        alts: Vec::new(),
+        groups: seen.groups,
+        backtrack: true,
+        optional: seen.optional,
+    })
 }
 
 struct Parser {

@@ -137,11 +137,20 @@ int main(void) {
   search("Q", "..........................................................Q", 58);
   search("Q", "..........................................................", -1);
 
-  // Outside the subset, refused by name rather than matched approximately.
-  refused("(a)\\1");
-  refused("foo(?=bar)");
-  refused("foo(?<=bar)");
-  refused("(ab)+c");
+  // Outside the tree, matched by libregexp rather than refused: a
+  // backreference, lookaround, a count over a group, and `u`.
+  check("(a)\\1", "", "xaa", 1);
+  check("(a)\\1", "", "xab", 0);
+  check("foo(?=bar)", "", "foobar", 1);
+  check("foo(?=bar)", "", "foobaz", 0);
+  check("(?<=bar)foo", "", "barfoo", 1);
+  check("(?<=bar)foo", "", "bazfoo", 0);
+  check("(ab)+c", "", "xababc", 1);
+  check("(ab)+c", "", "xac", 0);
+  check("^\\p{Lu}$", "u", "\xc3\x89", 1);
+  search("(?<!x)y", "xyay", 3);
+
+  // Not a pattern at all, which both engines refuse.
   refused("a{3,1}");
   refused("[a-");
   refused("(a");

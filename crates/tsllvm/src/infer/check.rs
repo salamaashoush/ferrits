@@ -2562,9 +2562,18 @@ impl<'a> Infer<'a> {
                             if let Some(e) = d.init.as_ref() {
                                 self.a.ty.insert(e.node_id(), Ty::RegExp);
                             }
+                            self.a.regex_object_of.insert(s, i);
                         }
                         Some(i) => {
                             self.a.regex_of.insert(s, i);
+                        }
+                        // A name that can be assigned holds one pattern and
+                        // then another, so it holds the object.
+                        None if d.init.as_ref().is_some_and(|e| self.regex_at(e).is_some()) => {
+                            ty = Ty::RegExp;
+                            if let Some(e) = d.init.as_ref() {
+                                self.a.ty.insert(e.node_id(), Ty::RegExp);
+                            }
                         }
                         None => self.err(
                             d.span,
@@ -2572,6 +2581,14 @@ impl<'a> Infer<'a> {
                              `const` bound to one written down",
                         ),
                     }
+                }
+                // `const re = new RegExp("a+", "g")`: an object, over a
+                // pattern known here as well as a literal is.
+                if ty == Ty::RegExp
+                    && decl.kind == VariableDeclarationKind::Const
+                    && let Some(i) = d.init.as_ref().and_then(|e| self.regex_at(e))
+                {
+                    self.a.regex_object_of.insert(s, i);
                 }
                 // `using r = x` calls `r[Symbol.dispose]()` at scope exit, so
                 // the value has to have one. `null` and `undefined` are the

@@ -62,7 +62,13 @@ impl<'a> Infer<'a> {
         // A pattern that arrived as a string has no group count and no flags
         // until it is built, and two of these answer a different type depending
         // on them. Those say so; the rest are the same either way.
-        if *at.inner() == Ty::RegExp {
+        // An object over a pattern written down has the pattern's group count
+        // and flags, so it is asked what the pattern itself would be. A
+        // sticky one is the exception: where it matches is its `lastIndex`.
+        let known = self
+            .known_pattern(first)
+            .is_some_and(|i| !self.a.regexes[i as usize].flags.sticky);
+        if *at.inner() == Ty::RegExp && !known {
             return Some(match prop {
                 "search" => Ty::Num,
                 "split" => Ty::Array(Box::new(Ty::Str)),
@@ -110,7 +116,7 @@ impl<'a> Infer<'a> {
                 }
             });
         }
-        let global = self.regex_at(first).is_some_and(|i| self.a.regexes[i as usize].flags.global);
+        let global = self.known_pattern(first).is_some_and(|i| self.a.regexes[i as usize].flags.global);
         Some(match prop {
             "replace" | "replaceAll" => {
                 let Some(rep) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
@@ -121,10 +127,13 @@ impl<'a> Infer<'a> {
                 // its groups. The callback's parameters are typed from the
                 // pattern, which is what makes `(_, c) => c.toUpperCase()`
                 // compile without an annotation on `c`.
-                let groups = self
-                    .regex_at(first)
-                    .map_or(0, |i| self.a.regexes[i as usize].groups as usize);
-                let mut params = vec![Ty::Str; groups + 1];
+                let mut params = vec![Ty::Str];
+                if let Some(i) = self.known_pattern(first) {
+                    let re = &self.a.regexes[i as usize];
+                    params.extend((1..=re.groups).map(|g| {
+                        if re.optional.contains(&g) { Ty::Str.opt() } else { Ty::Str }
+                    }));
+                }
                 // node hands the offset and the whole subject after the
                 // groups, and a callback may take them.
                 params.push(Ty::Num);
@@ -203,5 +212,16 @@ impl<'a> Infer<'a> {
         let Expression::Identifier(id) = e else { return None };
         let sym = self.sym_of(id)?;
         self.a.regex_of.get(&sym).copied()
+    }
+
+    /// The pattern an expression is or holds, where it was written down: a
+    /// pattern itself, or a `const` bound to an object over one.
+    pub(super) fn known_pattern(&self, e: &Expression<'a>) -> Option<u32> {
+        if let Some(i) = self.regex_at(e) {
+            return Some(i);
+        }
+        let Expression::Identifier(id) = e else { return None };
+        let sym = self.sym_of(id)?;
+        self.a.regex_object_of.get(&sym).copied()
     }
 }

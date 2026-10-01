@@ -9,7 +9,8 @@
 // those needs a backtracking stack that grows with the subject, so the
 // recursion here is bounded by how deeply the *pattern* nests and never by how
 // long the subject is. That is the same property that lets the compiled path
-// emit straight-line code, and it is why neither supports a backreference.
+// emit straight-line code. A pattern that needs the stack, a backreference
+// or lookaround or a count over a group, goes to libregexp below instead.
 //
 // What makes it fast is not the walk. It is that a pattern whose alternatives
 // all begin on one literal byte skips to the next one with `memchr` instead of
@@ -22,8 +23,12 @@
 #include "regexp.h"
 #include "except.h"
 
+#include "libregexp.h"
+
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 // ------------------------------------------------------------------ the tree
@@ -138,6 +143,15 @@ struct TsRegExp {
   // one builds its own here.
   char *names;
   size_t names_len;
+  // libregexp's bytecode, for a pattern the tree cannot match: lookaround, a
+  // backreference, a count over a group, or the `u` and `v` flags. Null for
+  // every pattern the tree or an emitted matcher answers.
+  uint8_t *bc;
+  uint8_t unicode, unicode_sets;
+  // The same pattern on libregexp, compiled the first time a subject holds a
+  // character above the BMP: without `u` that is two UTF-16 units, which the
+  // tree, stepping over code points, cannot see.
+  uint8_t *astral;
 };
 
 typedef int64_t (*TsReFn)(const char *d, int64_t len, int64_t from, int64_t *caps);
@@ -888,8 +902,34 @@ static int match_verified(const M *m, int64_t at, uint32_t skip, int64_t *caps, 
 
 // One attempt per starting position, with the prefilter deciding which
 // positions are worth attempting at all.
+static int64_t lre_search(const uint8_t *bc, const unsigned char *d, int64_t len, int64_t from,
+                          int ascii, int64_t *caps, int64_t *end);
+
+static uint8_t *lre_build(const char *src, int64_t n, int flags, char *err, int err_len);
+static int lre_flags_of(const char *flags, int64_t n, int *bad);
+
+static int has_astral(const unsigned char *d, int64_t len) {
+  for (int64_t k = 0; k < len; k++) {
+    if (d[k] >= 0xF0) return 1;
+  }
+  return 0;
+}
+
 static int64_t search_from(const TsRegExp *r, const unsigned char *d, int64_t len, int64_t from,
                            int ascii, int64_t *caps, int64_t *end) {
+  if (r->bc) return lre_search(r->bc, d, len, from, ascii, caps, end);
+  if (!ascii && has_astral(d, len)) {
+    TsRegExp *w = (TsRegExp *)(uintptr_t)r;
+    if (!w->astral) {
+      int bad = 0;
+      char err[128];
+      w->astral = lre_build(ts_str_flatten(r->source), ts_str_bytes(r->source),
+                            lre_flags_of(ts_str_flatten(r->flags_text), ts_str_bytes(r->flags_text), &bad), err,
+                            sizeof err);
+      if (!w->astral) trap("a pattern the tree matches would not compile on libregexp");
+    }
+    return lre_search(w->astral, d, len, from, 0, caps, end);
+  }
   M m = {d, len, r, ascii};
   int anchored = r->anchored;
   int64_t at = from;
@@ -931,6 +971,208 @@ static int64_t search_from(const TsRegExp *r, const unsigned char *d, int64_t le
     at += w;
   }
   return -1;
+}
+
+// ------------------------------------------------------------- libregexp
+
+// What libregexp asks of its host. The interpreter keeps its backtracking
+// stack on the heap past a small static one, so the C stack only grows with
+// the pattern's nesting while compiling, and a pattern is bounded by its text.
+bool lre_check_stack_overflow(void *opaque, size_t alloca_size) {
+  (void)opaque;
+  (void)alloca_size;
+  return false;
+}
+
+int lre_check_timeout(void *opaque) {
+  (void)opaque;
+  return 0;
+}
+
+void *lre_realloc(void *opaque, void *ptr, size_t size) {
+  (void)opaque;
+  if (size == 0) {
+    free(ptr);
+    return NULL;
+  }
+  return realloc(ptr, size);
+}
+
+static int lre_flags_of(const char *flags, int64_t n, int *bad) {
+  int f = 0;
+  for (int64_t k = 0; k < n; k++) {
+    switch (flags[k]) {
+      case 'g': f |= LRE_FLAG_GLOBAL; break;
+      case 'i': f |= LRE_FLAG_IGNORECASE; break;
+      case 'm': f |= LRE_FLAG_MULTILINE; break;
+      case 's': f |= LRE_FLAG_DOTALL; break;
+      case 'u': f |= LRE_FLAG_UNICODE; break;
+      case 'v': f |= LRE_FLAG_UNICODE_SETS; break;
+      case 'y': f |= LRE_FLAG_STICKY; break;
+      case 'd': f |= LRE_FLAG_INDICES; break;
+      default: *bad = 1; break;
+    }
+  }
+  return f;
+}
+
+static int all_ascii(const unsigned char *d, int64_t len) {
+  int64_t k = 0;
+  for (; k + 8 <= len; k += 8) {
+    uint64_t w;
+    memcpy(&w, d + k, 8);
+    if (w & 0x8080808080808080ull) return 0;
+  }
+  for (; k < len; k++) {
+    if (d[k] & 0x80) return 0;
+  }
+  return 1;
+}
+
+// One match at or after `from`, every offset in bytes as the rest of the
+// runtime counts them.
+//
+// libregexp reads Latin-1 or UTF-16, and a string here is UTF-8. ASCII is the
+// same bytes in either, so an ASCII subject is handed over as it is. Anything
+// else is widened to UTF-16 for the attempt, with a table back from each unit
+// to the byte it began at; a lone surrogate is three bytes here and one unit
+// there, which the table carries like any other character.
+static int64_t lre_search(const uint8_t *bc, const unsigned char *d, int64_t len, int64_t from,
+                          int ascii, int64_t *caps, int64_t *end) {
+  if (from > len) return -1;
+  int ncap = lre_get_capture_count(bc);
+  int alloc = lre_get_alloc_count(bc);
+  uint8_t *stack_caps[64];
+  uint8_t **cap = alloc <= 64 ? stack_caps : malloc(sizeof(uint8_t *) * (size_t)alloc);
+  int64_t at = -1;
+  if (ascii || all_ascii(d, len)) {
+    int rc = lre_exec(cap, bc, d, (int)from, (int)len, 0, NULL);
+    if (rc == 1) {
+      at = cap[0] - d;
+      *end = cap[1] - d;
+      if (caps) {
+        for (int k = 0; k < ncap; k++) {
+          caps[2 * k] = cap[2 * k] ? cap[2 * k] - d : -1;
+          caps[2 * k + 1] = cap[2 * k + 1] ? cap[2 * k + 1] - d : -1;
+        }
+      }
+    } else if (rc < 0) {
+      if (cap != stack_caps) free(cap);
+      tsi_throw_named("RangeError", "Maximum call stack size exceeded");
+    }
+  } else {
+    uint16_t *u = malloc(sizeof(uint16_t) * (size_t)(len + 1));
+    int64_t *byte = malloc(sizeof(int64_t) * (size_t)(len + 2));
+    int64_t n = 0, start = -1;
+    for (int64_t k = 0; k < len;) {
+      if (k == from) start = n;
+      unsigned c = d[k];
+      int64_t w = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+      if (k + w > len) w = len - k;
+      uint32_t cp = c;
+      if (w == 2) cp = ((c & 0x1Fu) << 6) | (d[k + 1] & 0x3Fu);
+      else if (w == 3) cp = ((c & 0x0Fu) << 12) | ((uint32_t)(d[k + 1] & 0x3Fu) << 6) | (d[k + 2] & 0x3Fu);
+      else if (w == 4)
+        cp = ((c & 0x07u) << 18) | ((uint32_t)(d[k + 1] & 0x3Fu) << 12) | ((uint32_t)(d[k + 2] & 0x3Fu) << 6)
+             | (d[k + 3] & 0x3Fu);
+      if (cp >= 0x10000) {
+        cp -= 0x10000;
+        byte[n] = k;
+        u[n++] = (uint16_t)(0xD800 + (cp >> 10));
+        byte[n] = k + w;
+        u[n++] = (uint16_t)(0xDC00 + (cp & 0x3FF));
+      } else {
+        byte[n] = k;
+        u[n++] = (uint16_t)cp;
+      }
+      k += w;
+    }
+    byte[n] = len;
+    if (start < 0) start = n;
+    int rc = lre_exec(cap, bc, (const uint8_t *)u, (int)start, (int)n, 1, NULL);
+    if (rc == 1) {
+      const uint8_t *base = (const uint8_t *)u;
+      at = byte[(cap[0] - base) / 2];
+      *end = byte[(cap[1] - base) / 2];
+      if (caps) {
+        for (int k = 0; k < ncap; k++) {
+          caps[2 * k] = cap[2 * k] ? byte[(cap[2 * k] - base) / 2] : -1;
+          caps[2 * k + 1] = cap[2 * k + 1] ? byte[(cap[2 * k + 1] - base) / 2] : -1;
+        }
+      }
+    }
+    free(u);
+    free(byte);
+    if (rc < 0) {
+      if (cap != stack_caps) free(cap);
+      tsi_throw_named("RangeError", "Maximum call stack size exceeded");
+    }
+  }
+  if (cap != stack_caps) free(cap);
+  return at;
+}
+
+// libregexp reads the pattern up to a terminator as well as up to its length,
+// and neither a string here nor the emitter's constant carries one. Without
+// `u` or `v` it reads units rather than code points, so a character above the
+// BMP is handed over as its two surrogates, each in three bytes, as QuickJS
+// hands it its own strings.
+static uint8_t *lre_build(const char *src, int64_t n, int flags, char *err, int err_len) {
+  int units = !(flags & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS));
+  char *text = malloc((size_t)n * 2 + 1);
+  size_t m = 0;
+  for (int64_t k = 0; k < n;) {
+    unsigned char c = (unsigned char)src[k];
+    if (units && c >= 0xF0 && k + 4 <= n) {
+      uint32_t cp = ((c & 0x07u) << 18) | ((uint32_t)(src[k + 1] & 0x3F) << 12)
+                    | ((uint32_t)(src[k + 2] & 0x3F) << 6) | (uint32_t)(src[k + 3] & 0x3F);
+      cp -= 0x10000;
+      uint32_t half[2] = {0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF)};
+      for (int h = 0; h < 2; h++) {
+        text[m++] = (char)(0xE0 | (half[h] >> 12));
+        text[m++] = (char)(0x80 | ((half[h] >> 6) & 0x3F));
+        text[m++] = (char)(0x80 | (half[h] & 0x3F));
+      }
+      k += 4;
+    } else {
+      text[m++] = (char)c;
+      k++;
+    }
+  }
+  text[m] = 0;
+  int bc_len;
+  uint8_t *bc = lre_compile(&bc_len, err, err_len, text, m, flags, NULL);
+  free(text);
+  return bc;
+}
+
+// The matcher the compiler emits for a pattern written down that the emitted
+// code cannot match: the bytecode is compiled the first time the pattern is
+// used and kept in the global the emitter gave it, so a pattern in a loop is
+// compiled once. Two threads reaching it at once each compile one, and the
+// one that loses the exchange frees its own.
+int64_t ts_re_lre_find(void *cache, const char *src, int64_t src_len, const char *flags, int64_t flags_len,
+                       const char *d, int64_t len, int64_t from, int64_t *caps) {
+  _Atomic(uint8_t *) *slot = cache;
+  uint8_t *bc = atomic_load_explicit(slot, memory_order_acquire);
+  if (!bc) {
+    int bad = 0;
+    char err[128];
+    uint8_t *mine = lre_build(src, src_len, lre_flags_of(flags, flags_len, &bad), err, sizeof err);
+    if (!mine) {
+      fprintf(stderr, "tsllvm: /%.*s/%.*s: %s\n", (int)src_len, src, (int)flags_len, flags, err);
+      trap("a pattern the compiler checked would not compile");
+    }
+    uint8_t *none = NULL;
+    if (atomic_compare_exchange_strong_explicit(slot, &none, mine, memory_order_acq_rel, memory_order_acquire)) {
+      bc = mine;
+    } else {
+      free(mine);
+      bc = none;
+    }
+  }
+  int64_t end = 0;
+  return lre_search(bc, (const unsigned char *)d, len, from, 0, caps, &end);
 }
 
 // The literal every match has to begin with, as far as it goes.
@@ -1036,6 +1278,8 @@ static TsString *canon_flags(TsRegExp *r) {
   if (r->ignore_case) buf[n++] = 'i';
   if (r->multiline) buf[n++] = 'm';
   if (r->dot_all) buf[n++] = 's';
+  if (r->unicode) buf[n++] = 'u';
+  if (r->unicode_sets) buf[n++] = 'v';
   if (r->sticky) buf[n++] = 'y';
   buf[n] = 0;
   char *out = tsi_bump_k((size_t)n + 1, TS_K_STR_DATA);
@@ -1069,8 +1313,76 @@ TsRegExp *ts_regexp_new_compiled(TsString *source, TsString *flags, void *fn, in
       case 'i': r->ignore_case = 1; break;
       case 'm': r->multiline = 1; break;
       case 's': r->dot_all = 1; break;
+      case 'u': r->unicode = 1; break;
+      case 'v': r->unicode_sets = 1; break;
       case 'y': r->sticky = 1; break;
       default: break;
+    }
+  }
+  ts_str_dup(source);
+  r->source = source;
+  r->flags_text = canon_flags(r);
+  return r;
+}
+
+static _Thread_local char g_lre_err[160];
+
+// The pattern on libregexp, for what the tree does not match. Its own message
+// where it refuses, since it is the engine that read the whole pattern.
+static TsRegExp *lre_try(TsString *source, TsString *flags) {
+  const char *fd = ts_str_flatten(flags);
+  int64_t fl = ts_str_bytes(flags);
+  int bad = 0;
+  int f = lre_flags_of(fd, fl, &bad);
+  if (bad) {
+    g_regexp_err = "that is not a regular expression flag";
+    return NULL;
+  }
+  char err[128];
+  uint8_t *bc = lre_build(ts_str_flatten(source), ts_str_bytes(source), f, err, sizeof err);
+  if (!bc) {
+    snprintf(g_lre_err, sizeof g_lre_err, "%s", err);
+    g_regexp_err = g_lre_err;
+    return NULL;
+  }
+  TsRegExp *r = tsi_bump_k(sizeof(TsRegExp), TS_K_OBJECT);
+  memset(r, 0, sizeof(TsRegExp));
+  r->rc = 1;
+  r->kind = TS_OBJ_REGEXP;
+  r->bc = bc;
+  r->global = (f & LRE_FLAG_GLOBAL) != 0;
+  r->ignore_case = (f & LRE_FLAG_IGNORECASE) != 0;
+  r->multiline = (f & LRE_FLAG_MULTILINE) != 0;
+  r->dot_all = (f & LRE_FLAG_DOTALL) != 0;
+  r->unicode = (f & LRE_FLAG_UNICODE) != 0;
+  r->unicode_sets = (f & LRE_FLAG_UNICODE_SETS) != 0;
+  r->sticky = (f & LRE_FLAG_STICKY) != 0;
+  r->groups = (uint32_t)(lre_get_capture_count(bc) - 1);
+  if (r->groups > 64) {
+    free(bc);
+    tsi_bump_free(r, sizeof(TsRegExp));
+    g_regexp_err = "a pattern with more than 64 capture groups is not supported";
+    return NULL;
+  }
+  const char *names = lre_get_groupnames(bc);
+  if (names) {
+    size_t want = 1;
+    const char *q = names;
+    for (uint32_t k = 1; k <= r->groups; k++) {
+      size_t l = strlen(q);
+      want += l + 1;
+      q += l + LRE_GROUP_NAME_TRAILER_LEN;
+    }
+    r->names = tsi_bump_k(want, TS_K_MISC);
+    r->names_len = want;
+    r->names[0] = 0;
+    size_t at = 1;
+    q = names;
+    for (uint32_t k = 1; k <= r->groups; k++) {
+      size_t l = strlen(q);
+      memcpy(r->names + at, q, l + 1);
+      at += l + 1;
+      q += l + LRE_GROUP_NAME_TRAILER_LEN;
     }
   }
   ts_str_dup(source);
@@ -1113,15 +1425,15 @@ TsRegExp *tsi_regexp_try(TsString *source, TsString *flags) {
       case 'm': r->multiline = 1; break;
       case 's': r->dot_all = 1; break;
       case 'y': r->sticky = 1; break;
-      case 'd':
       case 'u':
-      case 'v': g_regexp_err = "that regular expression flag is not supported yet"; break;
+      case 'v': r->unicode = 1; break;
+      case 'd': g_regexp_err = "that regular expression flag is not supported yet"; break;
       default: g_regexp_err = "that is not a regular expression flag"; break;
     }
   }
-  if (g_regexp_err) {
+  if (g_regexp_err || r->unicode) {
     tsi_bump_free(r, sizeof(TsRegExp));
-    return NULL;
+    return g_regexp_err ? NULL : lre_try(source, flags);
   }
 
   // The pattern as code points, so a class range is over characters.
@@ -1147,11 +1459,17 @@ TsRegExp *tsi_regexp_try(TsString *source, TsString *flags) {
   }
   tsi_bump_free(cps, cps_bytes);
   if (!ok) {
-    g_regexp_err = p.err;
+    tsi_bump_free(p.names, (size_t)p.nnames * sizeof(char *));
     ts_regexp_drop(r);
-    return NULL;
+    return lre_try(source, flags);
   }
   r->groups = p.groups;
+  if (r->groups > 64) {
+    tsi_bump_free(p.names, (size_t)p.nnames * sizeof(char *));
+    ts_regexp_drop(r);
+    g_regexp_err = "a pattern with more than 64 capture groups is not supported";
+    return NULL;
+  }
   int any_name = 0;
   for (uint32_t k = 0; k <= p.groups && k < p.nnames; k++) {
     if (p.names[k]) any_name = 1;
@@ -1251,6 +1569,8 @@ void ts_regexp_drop(TsRegExp *r) {
   // Zero length means the emitter owns them.
   if (r->names && r->names_len) tsi_bump_free(r->names, r->names_len);
   if (r->blocks) tsi_bump_free(r->blocks, r->capblocks * sizeof(Block));
+  free(r->bc);
+  free(r->astral);
   tsi_bump_free(r, sizeof(TsRegExp));
 }
 
@@ -1264,7 +1584,7 @@ static void tsi_regexp_seek(TsRegExp *r, const char *d, int64_t n, int ascii);
 int32_t ts_regexp_test(TsRegExp *r, TsString *subject) {
   const char *d = ts_str_flatten(subject);
   int64_t n = ts_str_bytes(subject);
-  int64_t caps[2 + 2 * 16];
+  int64_t caps[2 + 2 * 64];
   // A sticky pattern keeps a cursor for the same reason a global one does, and
   // the difference between them is where it may match rather than whether it
   // remembers: `g` searches forward from `lastIndex` and `y` only tries it.
@@ -1463,10 +1783,9 @@ int32_t ts_regexp_global(TsRegExp *r) { return r->global; }
 int32_t ts_regexp_ignore_case(TsRegExp *r) { return r->ignore_case; }
 int32_t ts_regexp_multiline(TsRegExp *r) { return r->multiline; }
 int32_t ts_regexp_dot_all(TsRegExp *r) { return r->dot_all; }
-// Declared and always false: `y` and `u` are flags this engine refuses at
-// construction, so a pattern that has one never gets this far.
 int32_t ts_regexp_sticky(TsRegExp *r) { return r->sticky; }
-int32_t ts_regexp_unicode(TsRegExp *r) { (void)r; return 0; }
+int32_t ts_regexp_unicode(TsRegExp *r) { return r->unicode; }
+int32_t ts_regexp_unicode_sets(TsRegExp *r) { return r->unicode_sets; }
 int32_t ts_regexp_has_indices(TsRegExp *r) { (void)r; return 0; }
 
 // `RegExp.escape`, which answers a pattern matching the argument literally.

@@ -2175,6 +2175,10 @@ pub struct Analysis {
     pub regexes: Vec<crate::regex::Regex>,
     pub regex_at: HashMap<NodeId, u32>,
     pub regex_of: HashMap<SymbolId, u32>,
+    /// A `const` bound to an object over a pattern written down, `g` or `y`
+    /// making it one: the pattern is still known, for what does not read the
+    /// object's `lastIndex`.
+    pub regex_object_of: HashMap<SymbolId, u32>,
     /// What each `Intl` construction resolved its options to, and which one a
     /// `resolvedOptions()` belongs to.
     ///

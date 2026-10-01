@@ -19,6 +19,9 @@ pub static MEMBERS: &[Rt] = &[
     // The literal first byte a match must begin with, found rather than
     // tested for at every position.
     rt("ts_re_skip", "i64", &["ptr", "i64", "i64", "i32"], Flag::NOUNWIND),
+    // A pattern written down that the emitted code cannot match: libregexp
+    // over the pattern's own cached bytecode, behind the matcher's signature.
+    rt("ts_re_lre_find", "i64", &["ptr", "ptr", "i64", "ptr", "i64", "ptr", "i64", "i64", "ptr"], Flag::NOUNWIND),
     // The two a matcher reaches for itself, which is why they are here rather
     // than with the other string helpers: what calls them is emitted IR.
     rt("ts_str_bytes", "i64", &["ptr"], Flag::NOUNWIND),
@@ -26,7 +29,7 @@ pub static MEMBERS: &[Rt] = &[
     rt("ts_re_test", "i32", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_re_search", "double", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_re_find", "i64", &["ptr", "ptr", "ptr", "i64", "ptr"], Flag::NOUNWIND),
-    rt("ts_re_replace", "ptr", &["ptr", "ptr", "ptr", "i32", "ptr", "i32"], Flag::NOUNWIND),
+    rt("ts_re_replace", "ptr", &["ptr", "ptr", "ptr", "i32", "ptr", "i32", "ptr"], Flag::NOUNWIND),
     rt("ts_re_split", "ptr", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_re_match", "ptr", &["ptr", "ptr", "ptr", "i32"], Flag::NOUNWIND),
     // `exec`, and a `match` without `g`, which answer an array carrying where
@@ -63,6 +66,7 @@ pub static MEMBERS: &[Rt] = &[
     rt("ts_regexp_dot_all", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_regexp_sticky", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_regexp_unicode", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_regexp_unicode_sets", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_regexp_has_indices", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_regexp_escape", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_regexp_last_index", "i64", &["ptr"], Flag::NOUNWIND),

@@ -42,3 +42,8 @@ for (const b of [0x41, 0x00, 0x3d, 0xd8]) {
 }
 const decoded = half.write(Buffer.from(bytes, "latin1")) + half.end();
 console.log("utf16 end   :", decoded.length, decoded.charCodeAt(decoded.length - 1));
+
+// A pattern without `u` reads a pair as two units, and one that matches a
+// single unit matches half of it in JavaScript. Here the half has no spelling,
+// so the match takes the pair whole: one replacement where node makes two.
+console.log("replace     :", "a😀b".replace(/[^ab]/g, "_"));

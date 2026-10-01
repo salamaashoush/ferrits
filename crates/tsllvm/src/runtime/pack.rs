@@ -183,6 +183,9 @@ pub fn vendor_include() -> Vec<String> {
         format!("-I{}", dir.join("vendor/opus/include").display()),
         format!("-I{}", dir.join("vendor/libyuv/include").display()),
         format!("-I{}", dir.join("vendor/skcms").display()),
+        // As a system header: its inline helpers are libregexp's code and
+        // not this project's, so this project's warnings do not apply.
+        format!("-isystem{}", dir.join("vendor/libregexp").display()),
         format!("-I{}", dir.join("vendor/libjpeg-turbo/src").display()),
         // libvpx's, libaom's and dav1d's public headers, which the codec
         // units include; their private ones stay on their own units' path.

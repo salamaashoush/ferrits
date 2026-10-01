@@ -112,7 +112,7 @@ impl<'a> Builder<'a> {
                 };
                 let rv = self.rt_call(
                     "ts_re_replace",
-                    vec![recv.clone(), fnref, rx, Operand::Const(Const::Int(0)), with, global],
+                    vec![recv.clone(), fnref, rx, Operand::Const(Const::Int(0)), with, global, Operand::Const(Const::Undef)],
                     Ty::Str,
                     Repr::F64,
                 );
@@ -230,15 +230,25 @@ impl<'a> Builder<'a> {
         // The matcher, as the pair every helper takes: a pattern written down is
         // the function the emitter wrote for it, and one that arrived as a
         // string is the object the runtime parsed. Exactly one is set.
-        let dynamic = self
+        let object = self
             .a
             .ty
             .get(&first.node_id())
             .is_some_and(|t| *t.inner() == Ty::RegExp);
-        if dynamic {
+        let known = self.known_pattern(first).filter(|i| !self.a.regexes[*i as usize].flags.sticky);
+        if object && known.is_none() {
             return self.dynamic_regex_method(recv, prop, c, first, ty, repr, span);
         }
-        let Some(i) = self.regex_at(first) else { return Ok(None) };
+        let Some(i) = self.known_pattern(first) else { return Ok(None) };
+        // The object's own pattern, matched by its matcher. What the object
+        // keeps is `lastIndex`, which a global operation leaves at zero.
+        if object && self.a.regexes[i as usize].flags.global {
+            let (prv, pt, pr) = self.expr(first)?;
+            let rx = self.materialise(prv, pt, pr);
+            let zero = Operand::Const(Const::F64(0f64.to_bits()));
+            let call = self.rt_call("ts_regexp_set_last_index", vec![rx, zero], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(call));
+        }
         let re = self.a.regexes[i as usize].clone();
         let fnref = self.matcher(i);
         let rx = null_rx();
@@ -299,12 +309,12 @@ impl<'a> Builder<'a> {
                 };
                 let rt = self.node_ty_opt(rep.node_id()).unwrap_or(Ty::Str);
                 if matches!(rt.inner(), Ty::Fn(_)) {
-                    if re.groups > 4 {
+                    if re.groups > 16 {
                         return err(
                             self.file,
                             span,
                             "a replacement function is called with one argument per group, \
-                             and more than four groups is not built yet",
+                             and more than sixteen groups is not built yet",
                         );
                     }
                     let (crv, ct, cr) = self.expr(rep)?;
@@ -326,6 +336,7 @@ impl<'a> Builder<'a> {
                 } else {
                     let (rv, t, r) = self.expr_as(rep, &Ty::Str, Repr::F64)?;
                     let with = self.materialise(rv, t, r);
+                    let names = self.names_operand(i);
                     let rv = self.rt_call(
                         "ts_re_replace",
                         vec![
@@ -335,6 +346,7 @@ impl<'a> Builder<'a> {
                             Operand::Const(Const::Int(i64::from(re.groups))),
                             with,
                             Operand::Const(Const::Bool(global)),
+                            names,
                         ],
                         Ty::Str,
                         Repr::F64,
@@ -377,5 +389,16 @@ impl<'a> Builder<'a> {
         let Expression::Identifier(id) = e else { return None };
         let sym = self.sym_of_ref(id)?;
         self.a.regex_of.get(&sym).copied()
+    }
+
+    /// The pattern an expression is or holds, where it was written down: a
+    /// pattern itself, or a `const` bound to an object over one.
+    pub(in crate::build) fn known_pattern(&self, e: &Expression<'a>) -> Option<u32> {
+        if let Some(i) = self.regex_at(e) {
+            return Some(i);
+        }
+        let Expression::Identifier(id) = e else { return None };
+        let sym = self.sym_of_ref(id)?;
+        self.a.regex_object_of.get(&sym).copied()
     }
 }

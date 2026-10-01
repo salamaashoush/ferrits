@@ -108,9 +108,10 @@ static TsString *re_take(ReBuf *b) {
 // of every group written into `caps`.
 typedef int64_t (*TsReFn)(const char *d, int64_t len, int64_t from, int64_t *caps);
 
-// Sixteen groups is what fits without asking the caller for room. A pattern
-// with more is refused where it is written, so nothing here can overflow it.
-#define TS_RE_MAX_CAPS 16
+// What fits without asking the caller for room. A pattern with more groups is
+// refused where it is written and where it is built, so nothing here can
+// overflow it.
+#define TS_RE_MAX_CAPS 64
 
 // One matcher, whichever engine holds it.
 //
@@ -168,10 +169,24 @@ static int64_t after(const char *d, int64_t len, int64_t start, int64_t end) {
   return end + (c < 0x80 ? 1 : w);
 }
 
+// The group a name in a replacement refers to, or -1. `names` is one name
+// per group from the whole match on, NUL-separated, an empty one for a group
+// with no name.
+static int named_group(const char *names, int32_t ngroups, const char *name, size_t len) {
+  const char *p = names;
+  for (int g = 0; g <= ngroups; g++) {
+    size_t l = strlen(p);
+    if (l == len && memcmp(p, name, len) == 0) return g;
+    p += l + 1;
+  }
+  return -1;
+}
+
 // One replacement written into the buffer, expanding what the standard calls
-// `GetSubstitution`: `$$` is a dollar, `$&` the whole match, and `$1` a group.
-static void expand(ReBuf *out, const char *d, TsString *rep, const int64_t *caps,
-                   int32_t ngroups) {
+// `GetSubstitution`: `$$` is a dollar, `$&` the whole match, `` $` `` and `$'`
+// what comes before and after it, `$1` a group and `$<name>` a named one.
+static void expand(ReBuf *out, const char *d, int64_t len, TsString *rep, const int64_t *caps,
+                   int32_t ngroups, const char *names) {
   const char *r = ts_str_flatten(rep);
   int64_t n = rep->len;
   for (int64_t i = 0; i < n; i++) {
@@ -186,6 +201,21 @@ static void expand(ReBuf *out, const char *d, TsString *rep, const int64_t *caps
     } else if (c == '&') {
       re_put(out, d + caps[0], (size_t)(caps[1] - caps[0]));
       i++;
+    } else if (c == '`') {
+      re_put(out, d, (size_t)caps[0]);
+      i++;
+    } else if (c == '\'') {
+      re_put(out, d + caps[1], (size_t)(len - caps[1]));
+      i++;
+    } else if (c == '<' && names) {
+      const char *close = memchr(r + i + 2, '>', (size_t)(n - i - 2));
+      if (!close) {
+        re_put(out, r + i, 1);
+        continue;
+      }
+      int g = named_group(names, ngroups, r + i + 2, (size_t)(close - (r + i + 2)));
+      if (g > 0 && caps[2 * g] >= 0) re_put(out, d + caps[2 * g], (size_t)(caps[2 * g + 1] - caps[2 * g]));
+      i = close - r;
     } else if (c >= '0' && c <= '9') {
       int g = c - '0';
       int64_t used = 1;
@@ -208,11 +238,12 @@ static void expand(ReBuf *out, const char *d, TsString *rep, const int64_t *caps
 }
 
 TsString *ts_re_replace(TsString *s, void *fn, TsRegExp *rx, int32_t ngroups, TsString *rep,
-                        int32_t global) {
+                        int32_t global, TsString *namestr) {
   if (!s) return NULL;
   const char *d = ts_str_flatten(s);
   int64_t len = s->len;
   ngroups = re_groups(rx, ngroups);
+  const char *names = rx ? tsi_regexp_names(rx) : namestr ? ts_str_flatten(namestr) : NULL;
   int64_t caps[2 + 2 * TS_RE_MAX_CAPS];
   ReBuf out = {0};
   int64_t at = 0;
@@ -222,7 +253,7 @@ TsString *ts_re_replace(TsString *s, void *fn, TsRegExp *rx, int32_t ngroups, Ts
     if (start < 0) break;
     any = 1;
     re_put(&out, d + at, (size_t)(start - at));
-    expand(&out, d, rep, caps, ngroups);
+    expand(&out, d, len, rep, caps, ngroups, names);
     at = after(d, len, start, caps[1]);
     if (!global) break;
     // An empty match keeps the character it stood before.
@@ -364,13 +395,15 @@ void *ts_match_groups(TsArray *a) {
   TsMatch *m = (TsMatch *)(void *)a;
   if (!m->names) return NULL;
   TsMap *g = ts_map_new(1, &ts_elem_str, &ts_elem_str);
+  // node's `groups` has no prototype, and prints as one that has none.
+  tsi_map_null_proto(g);
   const char *p = m->names;
   for (int64_t i = 0; i < a->len; i++) {
     size_t n = strlen(p);
     if (n) {
       char *kb = tsi_bump_k(n + 1, TS_K_STR_DATA);
       memcpy(kb, p, n + 1);
-      TsString *key = tsi_str_known(kb, (int64_t)n, (int64_t)n);
+      TsString *key = tsi_str_known(kb, (int64_t)n, tsi_utf8_measure(kb, n));
       TsString *val = ts_load_ptr(a->data + i * TS_PTR);
       if (val) ts_str_dup(val);
       uint64_t *slot = ts_map_insert(g, 0, key);
@@ -503,33 +536,81 @@ TsArray *ts_re_match_all(TsString *s, void *fn, TsRegExp *rx) {
 // The arity is a case per group count rather than anything variadic: the
 // compiler gives the lambda the full parameter list from the pattern, so the
 // two agree by construction, and a call through a pointer has to know its
-// signature. Five groups is where the cases stop, and a pattern with more is
+// signature. Sixteen groups is where the cases stop, and a pattern with more is
 // refused where it is written.
-#define TS_RE_FN_MAX_GROUPS 4
+#define TS_RE_FN_MAX_GROUPS 16
 
 static TsString *call_replacer(TsClosureRef c, int32_t n, TsString **g, double at,
                                TsString *s) {
   void *e = c.env;
   switch (n) {
     case 0: {
-      TsString *(*f)(void *, TsString *, double, TsString *, int64_t) = (TsString * (*)(void *, TsString *, double, TsString *, int64_t)) c.code;
+      TsString *(*f)(void *, TsString *, double, TsString *, int64_t) = (TsString * (*)(void *, TsString *, double, TsString *, int64_t))c.code;
       return f(e, g[0], at, s, 3);
     }
     case 1: {
-      TsString *(*f)(void *, TsString *, TsString *, double, TsString *, int64_t) = (TsString * (*)(void *, TsString *, TsString *, double, TsString *, int64_t)) c.code;
+      TsString *(*f)(void *, TsString *, TsString *, double, TsString *, int64_t) = (TsString * (*)(void *, TsString *, TsString *, double, TsString *, int64_t))c.code;
       return f(e, g[0], g[1], at, s, 4);
     }
     case 2: {
-      TsString *(*f)(void *, TsString *, TsString *, TsString *, double, TsString *, int64_t) = (TsString * (*)(void *, TsString *, TsString *, TsString *, double, TsString *, int64_t)) c.code;
+      TsString *(*f)(void *, TsString *, TsString *, TsString *, double, TsString *, int64_t) = (TsString * (*)(void *, TsString *, TsString *, TsString *, double, TsString *, int64_t))c.code;
       return f(e, g[0], g[1], g[2], at, s, 5);
     }
     case 3: {
-      TsString *(*f)(void *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t) = (TsString * (*)(void *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t)) c.code;
+      TsString *(*f)(void *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t) = (TsString * (*)(void *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t))c.code;
       return f(e, g[0], g[1], g[2], g[3], at, s, 6);
     }
-    default: {
-      TsString *(*f)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t) = (TsString * (*)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t)) c.code;
+    case 4: {
+      TsString *(*f)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t) = (TsString * (*)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t))c.code;
       return f(e, g[0], g[1], g[2], g[3], g[4], at, s, 7);
+    }
+    case 5: {
+      TsString *(*f)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t) = (TsString * (*)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t))c.code;
+      return f(e, g[0], g[1], g[2], g[3], g[4], g[5], at, s, 8);
+    }
+    case 6: {
+      TsString *(*f)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t) = (TsString * (*)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t))c.code;
+      return f(e, g[0], g[1], g[2], g[3], g[4], g[5], g[6], at, s, 9);
+    }
+    case 7: {
+      TsString *(*f)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t) = (TsString * (*)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t))c.code;
+      return f(e, g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], at, s, 10);
+    }
+    case 8: {
+      TsString *(*f)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t) = (TsString * (*)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t))c.code;
+      return f(e, g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8], at, s, 11);
+    }
+    case 9: {
+      TsString *(*f)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t) = (TsString * (*)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t))c.code;
+      return f(e, g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8], g[9], at, s, 12);
+    }
+    case 10: {
+      TsString *(*f)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t) = (TsString * (*)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t))c.code;
+      return f(e, g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8], g[9], g[10], at, s, 13);
+    }
+    case 11: {
+      TsString *(*f)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t) = (TsString * (*)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t))c.code;
+      return f(e, g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8], g[9], g[10], g[11], at, s, 14);
+    }
+    case 12: {
+      TsString *(*f)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t) = (TsString * (*)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t))c.code;
+      return f(e, g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8], g[9], g[10], g[11], g[12], at, s, 15);
+    }
+    case 13: {
+      TsString *(*f)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t) = (TsString * (*)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t))c.code;
+      return f(e, g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8], g[9], g[10], g[11], g[12], g[13], at, s, 16);
+    }
+    case 14: {
+      TsString *(*f)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t) = (TsString * (*)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t))c.code;
+      return f(e, g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8], g[9], g[10], g[11], g[12], g[13], g[14], at, s, 17);
+    }
+    case 15: {
+      TsString *(*f)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t) = (TsString * (*)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t))c.code;
+      return f(e, g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15], at, s, 18);
+    }
+    default: {
+      TsString *(*f)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t) = (TsString * (*)(void *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, TsString *, double, TsString *, int64_t))c.code;
+      return f(e, g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15], g[16], at, s, 19);
     }
   }
 }

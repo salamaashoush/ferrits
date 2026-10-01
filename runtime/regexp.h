@@ -10,10 +10,9 @@
 // be found. What that costs is this file mirroring `crates/tsllvm/src/regex/mod.rs`, which
 // `runtime/tests/regexp_test.c` is what holds together.
 //
-// What it does not do is what the compiled path also refuses: a backreference
-// and a lookaround need a backtracking stack. There the refusal is a compile
-// error naming it; here the pattern is not known until it arrives, so it is a
-// `SyntaxError` naming the same thing.
+// What the tree does not match, a backreference, lookaround, a count over a
+// group, `u` and `v`, it hands to libregexp, as the compiled path does; a
+// pattern neither accepts is a `SyntaxError` carrying libregexp's reason.
 
 #ifndef TS_REGEXP_H
 #define TS_REGEXP_H

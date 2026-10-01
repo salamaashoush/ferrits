@@ -128,7 +128,8 @@ the answer.
 - A string is UTF-8, so a surrogate pair cannot be cut in half: `.length` and
   indexing are UTF-16 code units, as node's are, but `slice` and `charAt`
   through the middle of a pair answer nothing where node hands the half back,
-  and a `StringDecoder` fed half a pair answers U+FFFD.
+  a pattern without `u` that matches one unit of a pair matches the pair, and
+  a `StringDecoder` fed half a pair answers U+FFFD.
   `tests/divergent/surrogates.ts`. An unpaired surrogate a program writes,
   reads out of JSON or builds with `fromCharCode` is kept, as WTF-8, and
   written back the way node writes it. `tests/conformance/json_surrogates.ts`.

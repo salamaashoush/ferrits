@@ -37,13 +37,11 @@
 //! subjects above did not pay for it: the walk is one load and one compare per
 //! position, which is less than the attempt it replaces.
 //!
-//! It also settles the semantics. No C engine implements ECMAScript's, so
-//! vendoring one is a divergence the conformance suite would find; a pattern
-//! compiled here is written against the specification because there is nothing
-//! else it could be written against.
-//!
-//! What is compiled is a pattern known where it is written, which is every one
-//! of them in clap-ts. A pattern that is not is a compile error naming it.
+//! What is compiled is the subset `src/regex/mod.rs` names, which is every
+//! pattern in clap-ts. The rest of ECMAScript's patterns run on QuickJS-ng's
+//! libregexp, vendored under `runtime/vendor/libregexp`: it is an ECMAScript
+//! engine rather than a Perl one, so it answers what node answers, and it is
+//! what a pattern built at run time outside the subset goes through too.
 
 use super::*;
 
@@ -101,7 +99,7 @@ members! {
             Lower::Rt("ts_regexp_set_last_index", &[Arg::Recv, Arg::At(0)]);
     
         // The `v` flag's own accessor, which the nine above do not cover.
-        prop unicodeSets() -> Bool = Lower::Todo;
+        prop unicodeSets() -> Bool = Lower::Rt("ts_regexp_unicode_sets", &[Arg::Recv]);
         // `/ab+c/gi` written back out, which is `source` and `flags` with the
         // slashes between them. The helper was `assert.throws`'s, matching a
         // thrown error against a pattern; it is the member's now and the

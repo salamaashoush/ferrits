@@ -2429,8 +2429,11 @@ pub const NASM_UNITS: [&str; 84] = [
     "zlib/zutil.c",
 ];
 
-pub const VENDOR_UNITS: [&str; 201] = [
+pub const VENDOR_UNITS: [&str; 203] = [
     "vendor/picohttpparser/picohttpparser.c",
+    // QuickJS-ng's libregexp, which matches what the compiled matcher cannot.
+    "vendor/libregexp/libregexp.c",
+    "vendor/libregexp/libunicode.c",
     // PFFFT, Chromium's copy: Web Audio's periodic waves, and the analyser's
     // and convolver's transforms.
     "vendor/pffft/pffft.c",

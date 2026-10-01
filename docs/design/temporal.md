@@ -71,9 +71,9 @@ rule string for the years past the last one, so a lookup is a binary search.
 `zoned.ts` is `ZonedDateTime`, the only class where a wall clock and a point on
 the timeline are different things.
 
-The regexp engine has no backtracking stack, so the ISO duration parser is a
-scan, which is also where the ordering rule lives: `P1M1Y` is not a duration
-and a pattern allowing each part independently would have taken it.
+The ISO duration parser is a scan rather than a pattern, which is also where
+the ordering rule lives: `P1M1Y` is not a duration and a pattern allowing
+each part independently would have taken it.
 
 ## Four calendar rules, measured rather than guessed
 
