@@ -2073,20 +2073,7 @@ impl<'a> Infer<'a> {
                 }
             }
             BindingPattern::AssignmentPattern(ap) => {
-                // A default removes `undefined` from what the binding can be.
-                let inner = match ty.nullish() {
-                    Some(n) if n.undef => {
-                        let rest = Nullish { null: n.null, undef: false };
-                        if rest.null {
-                            ty.inner().clone().opt_with(rest)
-                        } else {
-                            ty.inner().clone()
-                        }
-                    }
-                    _ => ty,
-                };
-                let got = self.tc_expr(&ap.right, Some(&inner));
-                self.check_assign(ap.right.span(), &got, &inner);
+                let inner = self.tc_default(ty, &ap.right);
                 self.bind_pattern(&ap.left, inner, mutable);
             }
             // `const { join, sep } = builtin.path`: a module's members taken
@@ -2376,7 +2363,15 @@ impl<'a> Infer<'a> {
                             }
                             continue;
                         }
-                        self.tc_expr(e, None)
+                        let listed = match (&d.id, e.without_parentheses()) {
+                            (BindingPattern::ArrayPattern(_), Expression::ArrayExpression(list)) => Some(list.node_id()),
+                            _ => None,
+                        };
+                        let outer = self.tuple_context;
+                        self.tuple_context = listed.or(outer);
+                        let got = self.tc_expr(e, None);
+                        self.tuple_context = outer;
+                        got
                     }
                     (None, None) => {
                         self.err(d.span, "a destructuring declaration needs an initializer");

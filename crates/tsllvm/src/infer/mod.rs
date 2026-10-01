@@ -3648,7 +3648,7 @@ pub struct Infer<'a> {
     flow_any: HashMap<(FileId, u32, NodeId), bool>,
     /// Whether a binding is written from another function, by file and the
     /// file's own symbol.
-    flow_elsewhere: HashMap<(FileId, SymbolId), bool>,
+    flow_last_write: HashMap<(FileId, SymbolId), flow::LastWrite>,
     /// What a reference held at each label a walk joined at, by file,
     /// scope, label, reference and its declared type hashed, for later walks
     /// passing the same label: `tsc`'s flow type cache. Valid while
@@ -3967,7 +3967,7 @@ fn typed<'a>(
         flow_refs: flow::Refs::default(),
         flow_ref_at: HashMap::default(),
         flow_any: HashMap::default(),
-        flow_elsewhere: HashMap::default(),
+        flow_last_write: HashMap::default(),
         flow_labels: HashMap::default(),
         flow_epoch: 0,
         flow_stored: HashSet::default(),

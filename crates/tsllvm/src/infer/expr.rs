@@ -2827,7 +2827,13 @@ impl<'a> Infer<'a> {
     }
 
     /// What a position is once its default has stood in for `undefined`.
-    fn tc_default(&mut self, part: Ty, init: &'a Expression<'a>) -> Ty {
+    /// What a pattern's default leaves its part: `undefined` taken out and
+    /// the default standing in for it, or the default itself where nothing
+    /// but `undefined` was there, `[1, undefined]` read as a tuple.
+    pub(super) fn tc_default(&mut self, part: Ty, init: &'a Expression<'a>) -> Ty {
+        if matches!(part, Ty::Undef | Ty::Void) {
+            return self.tc_expr(init, None);
+        }
         let inner = match part.nullish() {
             Some(n) if n.undef => {
                 let rest = Nullish { null: n.null, undef: false };

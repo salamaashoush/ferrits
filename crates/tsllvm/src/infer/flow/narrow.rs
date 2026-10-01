@@ -656,12 +656,12 @@ impl<'a> Infer<'a> {
     }
 }
 
-/// What a value is where it is known to be there.
+/// What the base of an optional chain is where the chain reached its end:
+/// there, `?.` stopping at `null` as well as at `undefined`.
 pub(in crate::infer) fn present(t: &Ty) -> Option<Ty> {
-    let have = t.nullish()?;
-    if !have.undef || matches!(t, Ty::Null | Ty::Undef) {
-        return None;
+    t.nullish()?;
+    if matches!(t, Ty::Null | Ty::Undef) {
+        return Some(Ty::Never);
     }
-    let left = Nullish { null: have.null, undef: false };
-    Some(if left.null { t.inner().clone().opt_with(left) } else { t.inner().clone() })
+    Some(t.inner().clone())
 }

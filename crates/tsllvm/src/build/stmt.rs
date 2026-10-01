@@ -610,24 +610,8 @@ impl<'a> Builder<'a> {
                 Ok(())
             }
             BindingPattern::AssignmentPattern(p) => {
-                // `{ x = 1 }` takes the default when the field is undefined.
-                let is_missing = self.is_undefined(src.clone(), src_ty);
-                let out = self.temp(src_ty.clone(), src_repr);
-                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(src)));
-                let use_default = self.fresh();
-                let done = self.fresh();
-                self.terminate(Term::If { cond: is_missing, then: use_default, else_: done });
-                self.start(use_default);
-                let (rv, _, _) = self.expr_as(&p.right, src_ty, src_repr)?;
-                self.emit(StmtKind::Assign(Place::Local(out), rv));
-                self.terminate(Term::Goto(done));
-                self.start(done);
-                self.bind_pattern(
-                    &p.left,
-                    Operand::Copy(Place::Local(out)),
-                    src_ty,
-                    src_repr,
-                )
+                let (v, ty, repr) = self.defaulted(src, src_ty, src_repr, &p.right)?;
+                self.bind_pattern(&p.left, v, &ty, repr)
             }
         }
     }

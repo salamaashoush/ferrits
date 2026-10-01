@@ -316,6 +316,9 @@ impl<'a> Binder<'a> {
 
     fn function_node(&mut self, f: &'a Function<'a>, inline: bool) {
         if let Some(body) = &f.body {
+            if f.is_declaration() {
+                self.g.hoisted.insert(f.node_id());
+            }
             self.function(f.node_id(), &f.params, Body::Block(body), inline);
         }
     }

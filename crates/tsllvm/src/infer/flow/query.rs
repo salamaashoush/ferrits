@@ -8,7 +8,10 @@
 
 use std::rc::Rc;
 
+use oxc_ast::AstKind;
 use oxc_ast::ast::*;
+use oxc_span::GetSpan;
+use oxc_syntax::symbol::SymbolId;
 
 use super::facts::{Facts, FileFacts, NOT_LINEAR, bit};
 use super::refs::RefId;
@@ -55,6 +58,9 @@ pub(in crate::infer) enum Flowed {
 #[derive(Clone, Copy)]
 pub(in crate::infer) enum Settled<'a> {
     Known(bool),
+    /// Across a closure written as an expression and not across one that is
+    /// hoisted: a `let` read past its last assignment.
+    Expressions,
     Of(&'a Expression<'a>),
 }
 
@@ -178,7 +184,7 @@ impl<'a> Infer<'a> {
                 Flow::Start(func) => {
                     if let Some(func) = func
                         && let Some(created) = w.g.created.get(func)
-                        && self.is_settled(w)
+                        && self.is_settled(w, *func)
                     {
                         f = *created;
                         continue;
@@ -395,30 +401,44 @@ impl<'a> Infer<'a> {
         self.join_flow_types(found, &t).unwrap_or(t)
     }
 
-    fn is_settled(&mut self, w: &mut Walk<'_, 'a>) -> bool {
-        let known = match w.settled {
+    fn is_settled(&mut self, w: &mut Walk<'_, 'a>, func: oxc_syntax::node::NodeId) -> bool {
+        if let Settled::Of(reference) = w.settled {
+            w.settled = self.settled_capture(reference);
+        }
+        match w.settled {
             Settled::Known(b) => b,
-            Settled::Of(reference) => self.settled_capture(reference),
-        };
-        w.settled = Settled::Known(known);
-        known
+            Settled::Expressions => !w.g.hoisted.contains(&func),
+            Settled::Of(_) => unreachable!(),
+        }
     }
 
     /// A captured binding is read at its narrowing where the function was
-    /// made only where nothing can have changed it since: a `const`, or a
-    /// binding nothing writes.
-    fn settled_capture(&self, reference: &'a Expression<'a>) -> bool {
+    /// made only where nothing can have changed it since: a `const`, a
+    /// binding nothing writes, or `tsc`'s `isPastLastAssignment`, a `let`
+    /// every write of which is in its own function and before the read.
+    fn settled_capture(&mut self, reference: &'a Expression<'a>) -> Settled<'a> {
         let mut e = reference;
         loop {
             match e {
                 Expression::Identifier(id) => {
-                    return self.sym_of(id).is_some_and(|s| !self.a.var_mut.get(&s).copied().unwrap_or(true) || !self.written_anywhere(id));
+                    let Some(s) = self.sym_of(id) else { return Settled::Known(false) };
+                    if !self.a.var_mut.get(&s).copied().unwrap_or(true) || !self.written_anywhere(id) {
+                        return Settled::Known(true);
+                    }
+                    let scoping = self.sem().scoping();
+                    let Some(local) = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else {
+                        return Settled::Known(false);
+                    };
+                    return match self.last_write(local) {
+                        LastWrite::At(end) if end < id.span.start => Settled::Expressions,
+                        _ => Settled::Known(false),
+                    };
                 }
                 Expression::StaticMemberExpression(m) => e = &m.object,
                 Expression::PrivateFieldExpression(m) => e = &m.object,
                 Expression::ComputedMemberExpression(m) => e = &m.object,
                 Expression::ParenthesizedExpression(p) => e = &p.expression,
-                _ => return false,
+                _ => return Settled::Known(false),
             }
         }
     }
@@ -437,7 +457,16 @@ impl<'a> Infer<'a> {
     /// at its declaration is a test folded away while compiling.
     fn written_in_another_function(&mut self, b: &BindingIdentifier<'a>) -> bool {
         let Some(local) = b.symbol_id.get() else { return true };
-        if let Some(known) = self.flow_elsewhere.get(&(self.file, local)) {
+        matches!(self.last_write(local), LastWrite::Elsewhere)
+    }
+
+    /// Where a binding's last write ends, `markNodeAssignments`: a write
+    /// inside a statement counts as the end of the outermost statement
+    /// between it and the declaration, so one in a loop reaches the loop's
+    /// end, and a write from another function, or an `export { x }` that
+    /// hands the binding to a reader who sees it change, is never past.
+    fn last_write(&mut self, local: SymbolId) -> LastWrite {
+        if let Some(known) = self.flow_last_write.get(&(self.file, local)) {
             return *known;
         }
         let scoping = self.sem().scoping();
@@ -452,13 +481,69 @@ impl<'a> Infer<'a> {
             }
         };
         let home = function_of(scoping.symbol_scope_id(local));
-        let elsewhere = scoping
-            .get_resolved_references(local)
-            .filter(|r| r.is_write())
-            .any(|r| function_of(nodes.get_node(r.node_id()).scope_id()) != home);
-        self.flow_elsewhere.insert((self.file, local), elsewhere);
-        elsewhere
+        let declared = nodes.kind(scoping.symbol_declaration(local)).span().start;
+        let mut last = LastWrite::None;
+        let mut exported = false;
+        for r in scoping.get_resolved_references(local) {
+            let node = r.node_id();
+            exported |= matches!(nodes.parent_kind(node), AstKind::ExportSpecifier(_));
+            if !r.is_write() {
+                continue;
+            }
+            if function_of(nodes.get_node(node).scope_id()) != home {
+                last = LastWrite::Elsewhere;
+                break;
+            }
+            let mut end = nodes.kind(node).span().start;
+            let mut at = node;
+            loop {
+                let kind = nodes.kind(at);
+                if kind.span().start <= declared {
+                    break;
+                }
+                if matches!(
+                    kind,
+                    AstKind::VariableDeclaration(_)
+                        | AstKind::ExpressionStatement(_)
+                        | AstKind::IfStatement(_)
+                        | AstKind::DoWhileStatement(_)
+                        | AstKind::WhileStatement(_)
+                        | AstKind::ForStatement(_)
+                        | AstKind::ForInStatement(_)
+                        | AstKind::ForOfStatement(_)
+                        | AstKind::WithStatement(_)
+                        | AstKind::SwitchStatement(_)
+                        | AstKind::TryStatement(_)
+                ) || matches!(kind, AstKind::Class(c) if c.is_declaration())
+                {
+                    end = kind.span().end;
+                }
+                let parent = nodes.parent_id(at);
+                if parent == at {
+                    break;
+                }
+                at = parent;
+            }
+            last = match last {
+                LastWrite::At(prev) => LastWrite::At(prev.max(end)),
+                _ => LastWrite::At(end),
+            };
+        }
+        if exported && !matches!(last, LastWrite::Elsewhere) {
+            last = LastWrite::Exported;
+        }
+        self.flow_last_write.insert((self.file, local), last);
+        last
     }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::infer) enum LastWrite {
+    None,
+    At(u32),
+    /// Named by an `export { x }`, whose reader sees it change.
+    Exported,
+    Elsewhere,
 }
 
 /// The base of a `?.` or the left of a `??`, known present or known absent.

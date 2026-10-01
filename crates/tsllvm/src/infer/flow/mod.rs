@@ -17,7 +17,7 @@ mod query;
 mod refs;
 
 pub(in crate::infer) use facts::FileFacts;
-pub(in crate::infer) use query::{Flowed, Settled};
+pub(in crate::infer) use query::{Flowed, LastWrite, Settled};
 pub(in crate::infer) use refs::Refs;
 
 use oxc_ast::ast::*;
@@ -100,6 +100,9 @@ pub struct Graph<'a> {
     /// The node current at the end of each function body that can reach its
     /// end.
     pub ends: HashMap<NodeId, FlowId>,
+    /// The function declarations, made where their block starts and so
+    /// before any assignment in it.
+    pub hoisted: rustc_hash::FxHashSet<NodeId>,
     /// Each `const` whose initialiser is a test, by the file's own symbol:
     /// a test naming one reads what the initialiser reads.
     pub aliases: HashMap<oxc_syntax::symbol::SymbolId, &'a Expression<'a>>,

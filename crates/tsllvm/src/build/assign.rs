@@ -488,9 +488,9 @@ impl<'a> Builder<'a> {
                             named.push(name.to_string());
                             let (rv, fty, fr) = self.pattern_member(src.clone(), src_ty, name, pi.span)?;
                             let part = self.materialise(rv, fty.clone(), fr);
-                            let part = match &pi.init {
+                            let (part, fty, fr) = match &pi.init {
                                 Some(init) => self.defaulted(part, &fty, fr, init)?,
-                                None => part,
+                                None => (part, fty, fr),
                             };
                             let (place, ty, repr) = self.ident_place(&pi.binding)?;
                             let (rv, _, _) = self.convert(RValue::Use(part), fty, fr, &ty, repr);
@@ -528,8 +528,8 @@ impl<'a> Builder<'a> {
     fn assign_default(&mut self, el: &'a AssignmentTargetMaybeDefault<'a>, part: Operand, ty: &Ty, repr: Repr) -> R<()> {
         match el {
             AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => {
-                let part = self.defaulted(part, ty, repr, &d.init)?;
-                self.assign_pattern(&d.binding, part, ty, repr)
+                let (part, ty, repr) = self.defaulted(part, ty, repr, &d.init)?;
+                self.assign_pattern(&d.binding, part, &ty, repr)
             }
             other => match other.as_assignment_target() {
                 Some(target) => self.assign_pattern(target, part, ty, repr),
@@ -539,7 +539,11 @@ impl<'a> Builder<'a> {
     }
 
     /// A part of a pattern with its default standing in where it is `undefined`.
-    fn defaulted(&mut self, part: Operand, ty: &Ty, repr: Repr, init: &'a Expression<'a>) -> R<Operand> {
+    pub(in crate::build) fn defaulted(&mut self, part: Operand, ty: &Ty, repr: Repr, init: &'a Expression<'a>) -> R<(Operand, Ty, Repr)> {
+        if matches!(ty, Ty::Undef | Ty::Void) {
+            let (rv, ty, repr) = self.expr(init)?;
+            return Ok((self.into_temp(rv, ty.clone(), repr), ty, repr));
+        }
         let missing = self.is_undefined(part.clone(), ty);
         let out = self.temp(ty.clone(), repr);
         self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(part)));
@@ -550,7 +554,7 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Assign(Place::Local(out), rv));
         self.terminate(Term::Goto(done));
         self.start(done);
-        Ok(Operand::Copy(Place::Local(out)))
+        Ok((Operand::Copy(Place::Local(out)), ty.clone(), repr))
     }
 
     fn target_place(&mut self, t: &'a AssignmentTarget<'a>) -> R<(Place, Ty, Repr)> {
