@@ -1403,8 +1403,9 @@ impl<'a> Infer<'a> {
                         // The expression is worth what was stored, which `tsc`
                         // types as the right side: `set(k, (v = f()))` hands
                         // over a `string` where `v` may also be absent.
-                        let worth = (target.is_opt() && !got.is_opt() && got.widen_lits() == *target.inner())
-                            .then(|| target.inner().clone());
+                        let present = target.inner();
+                        let worth = (target.is_opt() && !got.is_opt() && got.widen_lits() == *present)
+                            .then(|| present.clone());
                         match self.assign_key(&a.left) {
                             Some(key) => {
                                 self.clear_path(&key);

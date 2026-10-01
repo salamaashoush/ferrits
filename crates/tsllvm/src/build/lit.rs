@@ -1101,13 +1101,13 @@ impl<'a> Builder<'a> {
             Some(_) => crate::infer::shape_presence_words(self.a, si) as usize,
             None => sshape.fields.len().div_ceil(32),
         };
-        let words: Vec<LocalId> = (0..nwords)
-            .map(|_| {
-                let w = self.temp(Ty::Num, Repr::Int);
-                self.emit(StmtKind::Assign(Place::Local(w), RValue::Use(Operand::Const(Const::Int(0)))));
-                w
-            })
-            .collect();
+        let words: Vec<LocalId> = std::iter::repeat_with(|| {
+            let w = self.temp(Ty::Num, Repr::Int);
+            self.emit(StmtKind::Assign(Place::Local(w), RValue::Use(Operand::Const(Const::Int(0)))));
+            w
+        })
+        .take(nwords)
+        .collect();
         let there = self.fresh();
         let done = self.fresh();
         let src = match arg {
