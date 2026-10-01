@@ -5042,17 +5042,15 @@ impl<'a> Infer<'a> {
                 // says, so the flatten is decided at compile time and
                 // there is no test at run time.
                 "flatMap" => {
-                    let want = hint
-                        .and_then(|h| h.inner().clone().into_elem())
-                        .unwrap_or(Ty::Never);
-                    let cbh = Ty::Fn(Box::new(crate::ty::FnTy::new(
-                        vec![e, Ty::Num, recv.clone()],
-                        want,
-                    )));
                     let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) else {
                         self.err(c.span, "`flatMap` needs a callback");
                         return Ty::Error;
                     };
+                    let want = hint.and_then(|h| h.inner().clone().into_elem());
+                    let cbh = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                        vec![e, Ty::Num, recv.clone()],
+                        flat_map_answer(cb, want),
+                    )));
                     let got = self.tc_expr(cb, Some(&cbh));
                     let Ty::Fn(f) = got.inner() else {
                         self.err(cb.span(), "`flatMap` needs a function");
@@ -5151,15 +5149,15 @@ impl<'a> Infer<'a> {
                 // answering `U[]` is flattened and one answering `U` is
                 // not, and which of the two it wrote is what decides it.
                 "flatMap" => {
-                    let want = match hint.map(crate::api::elem_of) {
-                        Some(t) if t != Ty::Num => t,
-                        _ => Ty::Never,
-                    };
-                    let cbh = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![e, Ty::Num], want)));
                     let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) else {
                         self.err(c.span, "`flatMap` needs a callback");
                         return Ty::Error;
                     };
+                    let want = match hint.map(crate::api::elem_of) {
+                        Some(t) if t != Ty::Num => Some(t),
+                        _ => None,
+                    };
+                    let cbh = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![e, Ty::Num], flat_map_answer(cb, want))));
                     let got = self.tc_expr(cb, Some(&cbh));
                     let Ty::Fn(f) = got.inner() else {
                         self.err(cb.span(), "`flatMap` needs a function");
@@ -7779,4 +7777,26 @@ pub(crate) fn same_receiver(object: &Expression<'_>, recv: &Expression<'_>) -> b
         (Expression::ThisExpression(_), Expression::ThisExpression(_)) => true,
         _ => false,
     }
+}
+
+/// What a `flatMap` callback is expected to answer, which `tsc` writes
+/// `U | readonly U[]`: the list of `U` where the callback answers a list it
+/// writes out, and nothing said where it answers anything else, a single
+/// expected type being wrong for one of the two.
+fn flat_map_answer(cb: &Expression<'_>, want: Option<Ty>) -> Ty {
+    let Some(want) = want else { return Ty::Never };
+    let answers_list = match cb.without_parentheses() {
+        Expression::ArrowFunctionExpression(a) => match &a.body {
+            ArrowFunctionBody::FunctionBody(b) => returns_list(&b.statements),
+            other => other.as_expression().is_some_and(|e| matches!(e.without_parentheses(), Expression::ArrayExpression(_))),
+        },
+        Expression::FunctionExpression(f) => f.body.as_ref().is_some_and(|b| returns_list(&b.statements)),
+        _ => false,
+    };
+    if answers_list { Ty::Array(Box::new(want)) } else { Ty::Never }
+}
+
+fn returns_list(stmts: &[Statement<'_>]) -> bool {
+    stmts.iter().any(|s| matches!(s, Statement::ReturnStatement(r)
+        if r.argument.as_ref().is_some_and(|e| matches!(e.without_parentheses(), Expression::ArrayExpression(_)))))
 }

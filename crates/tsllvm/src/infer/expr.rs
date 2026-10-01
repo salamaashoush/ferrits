@@ -788,6 +788,15 @@ impl<'a> Infer<'a> {
                             return t;
                         }
                     }
+                    // A `const` not typed yet, read while signatures are
+                    // collected (`function f(win = WIN)`), says the signature
+                    // is read again once every initializer is typed.
+                    if !self.initializers_ready
+                        && self.var_ty_of(s).is_none()
+                        && self.const_initializers.contains_key(&s)
+                    {
+                        self.sig_deferred = true;
+                    }
                     self.ensure_const_type(s);
                     self.ensure_fn_expando(s);
                     // An earlier parameter, read by a later one's default
@@ -914,7 +923,16 @@ impl<'a> Infer<'a> {
                 }
             },
             Expression::AwaitExpression(a) => {
-                let t = self.tc_expr(&a.argument, None);
+                // The operand answers to the awaited context, which is `tsc`'s
+                // rule: `return await new Promise((resolve) => ...)` in a body
+                // declared `Promise<number>` settles with a `number`. Only for
+                // what builds or returns a promise, the other operands of an
+                // `await` being values the context says nothing about.
+                let awaited = hint
+                    .filter(|_| matches!(a.argument.without_parentheses(), Expression::NewExpression(_) | Expression::CallExpression(_)))
+                    .filter(|h| !matches!(h.inner(), Ty::Void | Ty::Unknown | Ty::Any | Ty::Promise(_)))
+                    .map(|h| Ty::Promise(Box::new(h.clone())));
+                let t = self.tc_expr(&a.argument, awaited.as_ref());
                 if matches!(t.inner(), Ty::Unknown) {
                     let promise = Ty::Promise(Box::new(Ty::Unknown));
                     for source in &self.a.described {

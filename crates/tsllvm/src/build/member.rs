@@ -354,7 +354,8 @@ impl<'a> Builder<'a> {
             // for `process` itself and was told there is no such value.
             Expression::StaticMemberExpression(m)
                 if self.module_of(&m.object).is_some()
-                    || self.namespace_of(&m.object).is_some() =>
+                    || self.namespace_of(&m.object).is_some()
+                    || self.global_module_read(m) =>
             {
                 self.expr(object)?
             }
@@ -387,12 +388,16 @@ impl<'a> Builder<'a> {
         Ok((o, ty.inner().clone(), repr))
     }
 
+    /// `globalThis.process`, a module held as a value.
+    fn global_module_read(&self, m: &StaticMemberExpression<'a>) -> bool {
+        matches!(&m.object, Expression::Identifier(g) if g.name == "globalThis" && self.sym_of_ref(g).is_none())
+            && crate::infer::global_module(m.property.name.as_str()).is_some()
+    }
+
     pub(in crate::build) fn static_member(&mut self, m: &'a StaticMemberExpression<'a>) -> R<(RValue, Ty, Repr)> {
-        // `globalThis.process`, a module held as a value: one per module, so
-        // the word carries nothing and what reads it reads the type.
-        if let Expression::Identifier(g) = &m.object
-            && g.name == "globalThis"
-            && self.sym_of_ref(g).is_none()
+        // One per module, so the word carries nothing and what reads it
+        // reads the type.
+        if self.global_module_read(m)
             && let Some(module) = crate::infer::global_module(m.property.name.as_str())
         {
             return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Module(module), Repr::F64));
