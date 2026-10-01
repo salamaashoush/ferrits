@@ -50,7 +50,7 @@ impl Checker<'_> {
 
     /// `visitAndTransformType`'s guard: instantiations of one anonymous
     /// type or conditional nested more than ten deep print as `...`.
-    fn print_nested(&mut self, key: (bool, u32), body: impl FnOnce(&mut Self) -> String) -> String {
+    fn print_nested(&mut self, key: crate::generic::PrintIdentity, body: impl FnOnce(&mut Self) -> String) -> String {
         let depth = self.generic.print_depths.get(&key).copied().unwrap_or(0);
         if depth > 10 {
             return "...".to_string();
@@ -106,7 +106,7 @@ impl Checker<'_> {
             }
             TypeData::Conditional { root, check, extends, .. } => {
                 let (root, check, extends) = (*root, *check, *extends);
-                self.print_nested((false, root), |c| c.print_conditional(t, root, check, extends, ctx, seen))
+                self.print_nested(crate::generic::PrintIdentity::Conditional(root), |c| c.print_conditional(t, root, check, extends, ctx, seen))
             }
             TypeData::Substitution { base, constraint } if self.flags(*constraint).intersects(TypeFlags::UNKNOWN) => {
                 format!("NoInfer<{}>", self.print(*base, Ctx::Top, seen))
@@ -133,7 +133,11 @@ impl Checker<'_> {
             TypeData::Object(kind) => match (kind, ty.symbol) {
                 (ObjectKind::Anonymous { .. } | ObjectKind::Mapped { .. }, Some(sym)) => {
                     let kind = kind.clone();
-                    self.print_nested((true, sym.0), |c| c.print_object(t, &ty, &kind, ctx, seen))
+                    self.print_nested(crate::generic::PrintIdentity::Symbol(sym), |c| c.print_object(t, &ty, &kind, ctx, seen))
+                }
+                (ObjectKind::Mapped { decl, .. }, None) => {
+                    let kind = kind.clone();
+                    self.print_nested(crate::generic::PrintIdentity::Mapped(*decl), |c| c.print_object(t, &ty, &kind, ctx, seen))
                 }
                 _ => self.print_object(t, &ty, kind, ctx, seen),
             },
@@ -244,14 +248,11 @@ impl Checker<'_> {
             }
             ObjectKind::EvolvingArray { element } => format!("{}[]", self.print(*element, Ctx::Element, seen)),
             ObjectKind::Mapped { .. } => {
-                if self.is_generic_mapped_type(t) {
-                    return self.print_mapped(t, seen);
-                }
                 if seen.contains(&t) {
                     return "...".to_string();
                 }
                 seen.push(t);
-                let s = self.print_anonymous(t, ctx, seen);
+                let s = if self.is_generic_mapped_type(t) { self.print_mapped(t, seen) } else { self.print_anonymous(t, ctx, seen) };
                 seen.pop();
                 s
             }
@@ -312,15 +313,6 @@ impl Checker<'_> {
         }
         let ro = if self.is_readonly_symbol(p) { "readonly " } else { "" };
         format!("{ro}{name}{q}: {};", self.print(t, Ctx::Top, seen))
-    }
-
-    fn is_readonly_symbol(&self, p: SymbolId) -> bool {
-        let Some(d) = self.symbols.get(p).declarations.first().copied() else { return false };
-        match self.kind(d) {
-            oxc_ast::AstKind::TSPropertySignature(s) => s.readonly,
-            oxc_ast::AstKind::PropertyDefinition(s) => s.readonly,
-            _ => false,
-        }
     }
 
     pub fn remove_undefined(&mut self, t: TypeId) -> TypeId {

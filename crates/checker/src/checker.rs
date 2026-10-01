@@ -146,6 +146,7 @@ pub struct Checker<'a> {
     pub(crate) circular_constraint: TypeId,
     pub(crate) string_number_symbol: TypeId,
     pub(crate) generic: crate::generic::GenericCaches,
+    pub(crate) properties: crate::properties::PropertyCaches,
 }
 
 impl<'a> Checker<'a> {
@@ -215,6 +216,7 @@ impl<'a> Checker<'a> {
             circular_constraint: placeholder,
             string_number_symbol: placeholder,
             generic: crate::generic::GenericCaches::default(),
+            properties: crate::properties::PropertyCaches::default(),
         };
         // In the order `checker.go` makes them, which is the order the
         // intrinsics sort in where their flags agree.
@@ -532,34 +534,56 @@ impl<'a> Checker<'a> {
     /// flattening, `never` and `any` absorbing, primitives of disjoint
     /// domains reducing to `never`, and duplicates.
     pub fn get_intersection_type(&mut self, types: &[TypeId], alias: Option<Alias>) -> TypeId {
-        let mut set: Vec<TypeId> = Vec::new();
-        let mut includes = TypeFlags::NONE;
-        for &t in types {
-            let members: Vec<TypeId> = match &self.ty(t).data {
-                TypeData::Intersection { types } => types.clone(),
-                _ => vec![t],
-            };
-            for m in members {
-                let f = self.flags(m);
-                includes |= f & TypeFlags::INCLUDES_MASK;
-                if f.intersects(TypeFlags::UNKNOWN) {
-                    continue;
-                }
-                if !set.contains(&m) {
-                    set.push(m);
-                }
-            }
-        }
+        self.get_intersection_type_ex(types, false, alias)
+    }
+
+    /// `getIntersectionTypeEx`, with `IntersectionFlagsNoConstraintReduction`
+    /// as the one flag a caller sets.
+    pub(crate) fn get_intersection_type_ex(&mut self, types: &[TypeId], no_constraint_reduction: bool, alias: Option<Alias>) -> TypeId {
+        let mut set: Vec<TypeId> = Vec::with_capacity(types.len());
+        let includes = self.add_types_to_intersection(&mut set, TypeFlags::NONE, types);
         if includes.intersects(TypeFlags::NEVER) {
+            return if set.contains(&self.silent_never) { self.silent_never } else { self.never };
+        }
+        let disjoint = TypeFlags::NON_PRIMITIVE
+            | TypeFlags::STRING_LIKE
+            | TypeFlags::NUMBER_LIKE
+            | TypeFlags::BIG_INT_LIKE
+            | TypeFlags::BOOLEAN_LIKE
+            | TypeFlags::ES_SYMBOL_LIKE
+            | TypeFlags::VOID_LIKE
+            | TypeFlags::NULL;
+        let excludes = |d: TypeFlags| includes.intersects(d) && includes.intersects(disjoint.without(d));
+        if (includes.intersects(TypeFlags::NULLABLE) && includes.intersects(TypeFlags::OBJECT | TypeFlags::NON_PRIMITIVE | TypeFlags::INCLUDES_EMPTY_OBJECT))
+            || excludes(TypeFlags::NON_PRIMITIVE)
+            || excludes(TypeFlags::STRING_LIKE)
+            || excludes(TypeFlags::NUMBER_LIKE)
+            || excludes(TypeFlags::BIG_INT_LIKE)
+            || excludes(TypeFlags::ES_SYMBOL_LIKE)
+            || excludes(TypeFlags::VOID_LIKE)
+        {
+            return self.never;
+        }
+        if includes.intersects(TypeFlags::TEMPLATE_LITERAL | TypeFlags::STRING_MAPPING) && includes.intersects(TypeFlags::STRING_LITERAL) && self.extract_redundant_template_literals(&mut set) {
             return self.never;
         }
         if includes.intersects(TypeFlags::ANY) {
-            return self.any;
+            return if includes.intersects(TypeFlags::INCLUDES_WILDCARD) {
+                self.wildcard
+            } else if includes.intersects(TypeFlags::INCLUDES_ERROR) {
+                self.error
+            } else {
+                self.any
+            };
         }
-        let disjoint = [TypeFlags::STRING_LIKE, TypeFlags::NUMBER_LIKE, TypeFlags::BIG_INT_LIKE, TypeFlags::BOOLEAN_LIKE, TypeFlags::ES_SYMBOL_LIKE, TypeFlags::VOID_LIKE, TypeFlags::NULL];
-        let domains = disjoint.iter().filter(|d| includes.intersects(**d)).count();
-        if domains > 1 || (domains == 1 && includes.intersects(TypeFlags::NON_PRIMITIVE)) {
-            return self.never;
+        if (includes.intersects(TypeFlags::STRING) && includes.intersects(TypeFlags::STRING_LITERAL | TypeFlags::TEMPLATE_LITERAL | TypeFlags::STRING_MAPPING))
+            || (includes.intersects(TypeFlags::NUMBER) && includes.intersects(TypeFlags::NUMBER_LITERAL))
+            || (includes.intersects(TypeFlags::BIG_INT) && includes.intersects(TypeFlags::BIG_INT_LITERAL))
+            || (includes.intersects(TypeFlags::ES_SYMBOL) && includes.intersects(TypeFlags::UNIQUE_ES_SYMBOL))
+            || (includes.intersects(TypeFlags::VOID) && includes.intersects(TypeFlags::UNDEFINED))
+            || (includes.intersects(TypeFlags::INCLUDES_EMPTY_OBJECT) && includes.intersects(TypeFlags::DEFINITELY_NON_NULLABLE))
+        {
+            self.remove_redundant_supertypes(&mut set, includes);
         }
         if set.is_empty() {
             return self.unknown;
@@ -567,30 +591,255 @@ impl<'a> Checker<'a> {
         if set.len() == 1 {
             return set[0];
         }
-        // A union among them distributes: `(A | B) & C` is `(A & C) | (B & C)`.
-        if let Some(at) = set.iter().position(|t| self.flags(*t).intersects(TypeFlags::UNION)) {
-            let union = set[at];
-            let members = self.ty(union).types().to_vec();
-            let mut parts = Vec::new();
-            for m in members {
-                let mut with = set.clone();
-                with[at] = m;
-                parts.push(self.get_intersection_type(&with, None));
+        if set.len() == 2 && !no_constraint_reduction {
+            let var_index = if self.flags(set[0]).intersects(TypeFlags::TYPE_VARIABLE) { 0 } else { 1 };
+            let (variable, primitive) = (set[var_index], set[1 - var_index]);
+            let pf = self.flags(primitive);
+            if self.flags(variable).intersects(TypeFlags::TYPE_VARIABLE)
+                && ((pf.intersects(TypeFlags::PRIMITIVE | TypeFlags::NON_PRIMITIVE) && !self.is_generic_string_like_type(primitive))
+                    || includes.intersects(TypeFlags::INCLUDES_EMPTY_OBJECT))
+                && let Some(constraint) = self.base_constraint_of_type(variable)
+                && self.every_type(constraint, |c, x| c.flags(x).intersects(TypeFlags::PRIMITIVE | TypeFlags::NON_PRIMITIVE) || c.is_empty_anonymous_object_type(x))
+            {
+                if self.is_type_strict_subtype_of(constraint, primitive) {
+                    return variable;
+                }
+                let some_sub = self.flags(constraint).intersects(TypeFlags::UNION) && self.some_type(constraint, |c, n| c.is_type_strict_subtype_of(n, primitive));
+                if !some_sub && !self.is_type_strict_subtype_of(primitive, constraint) {
+                    return self.never;
+                }
             }
-            return self.get_union_type_ex(&parts, UnionReduction::Literal, alias, None);
         }
-        set.sort_by(|a, b| self.compare_types(*a, *b));
         let key = (set.clone(), alias.clone());
         if let Some(id) = self.intersections.get(&key) {
             return *id;
         }
-        let propagated = self.propagating_flags(&set);
-        let mut t = Type::new(TypeFlags::INTERSECTION, TypeData::Intersection { types: set });
-        t.object_flags = propagated;
-        t.alias = alias;
-        let id = self.add(t);
-        self.intersections.insert(key, id);
-        id
+        let result = if includes.intersects(TypeFlags::UNION) {
+            if self.intersect_unions_of_primitive_types(&mut set) {
+                self.get_intersection_type_ex(&set, no_constraint_reduction, alias)
+            } else if set.iter().all(|t| self.is_union_with(*t, TypeFlags::UNDEFINED, 1)) {
+                let filtered: Vec<TypeId> = set.iter().map(|t| self.filter_type(*t, |c, x| !c.flags(x).intersects(TypeFlags::UNDEFINED))).collect();
+                let i = self.get_intersection_type_ex(&filtered, no_constraint_reduction, None);
+                self.get_union_type_ex(&[i, self.undefined], UnionReduction::Literal, alias, None)
+            } else if set.iter().all(|t| self.is_union_with(*t, TypeFlags::NULL, 2)) {
+                let filtered: Vec<TypeId> = set.iter().map(|t| self.filter_type(*t, |c, x| !c.flags(x).intersects(TypeFlags::NULL))).collect();
+                let i = self.get_intersection_type_ex(&filtered, no_constraint_reduction, None);
+                self.get_union_type_ex(&[i, self.null], UnionReduction::Literal, alias, None)
+            } else if set.len() >= 3 && types.len() > 2 {
+                let middle = set.len() / 2;
+                let a = self.get_intersection_type_ex(&set[..middle], no_constraint_reduction, None);
+                let b = self.get_intersection_type_ex(&set[middle..], no_constraint_reduction, None);
+                self.get_intersection_type_ex(&[a, b], no_constraint_reduction, alias)
+            } else {
+                if self.cross_product_union_size(&set) >= 100_000 {
+                    return self.error;
+                }
+                let constituents = self.cross_product_intersections(&set, no_constraint_reduction);
+                let origin = if constituents.iter().any(|t| self.flags(*t).intersects(TypeFlags::INTERSECTION))
+                    && self.constituent_count_of_types(&constituents) > self.constituent_count_of_types(&set)
+                {
+                    let mut ty = Type::new(TypeFlags::INTERSECTION, TypeData::Intersection { types: set.clone() });
+                    ty.object_flags = self.propagating_flags(&set);
+                    Some(self.add(ty))
+                } else {
+                    None
+                };
+                self.get_union_type_ex(&constituents, UnionReduction::Literal, alias, origin)
+            }
+        } else {
+            let propagated = self.propagating_flags(types);
+            let mut t = Type::new(TypeFlags::INTERSECTION, TypeData::Intersection { types: set });
+            t.object_flags = propagated;
+            t.alias = alias;
+            self.add(t)
+        };
+        self.intersections.insert(key, result);
+        result
+    }
+
+    /// `addTypesToIntersection`: flattened, regular literals, `{}` once,
+    /// two distinct units reduced to `never`.
+    fn add_types_to_intersection(&mut self, set: &mut Vec<TypeId>, includes: TypeFlags, types: &[TypeId]) -> TypeFlags {
+        let mut includes = includes;
+        for &t in types {
+            let t = self.get_regular_type(t);
+            let flags = self.flags(t);
+            if flags.intersects(TypeFlags::INTERSECTION) {
+                let members = self.ty(t).types().to_vec();
+                includes = self.add_types_to_intersection(set, includes, &members);
+                continue;
+            }
+            if self.is_empty_anonymous_object_type(t) {
+                if !includes.intersects(TypeFlags::INCLUDES_EMPTY_OBJECT) {
+                    includes |= TypeFlags::INCLUDES_EMPTY_OBJECT;
+                    set.push(t);
+                }
+                continue;
+            }
+            if flags.intersects(TypeFlags::ANY_OR_UNKNOWN) {
+                if t == self.wildcard {
+                    includes |= TypeFlags::INCLUDES_WILDCARD;
+                }
+                if t == self.error {
+                    includes |= TypeFlags::INCLUDES_ERROR;
+                }
+            } else if !set.contains(&t) {
+                if flags.intersects(TypeFlags::UNIT) && includes.intersects(TypeFlags::UNIT) {
+                    includes |= TypeFlags::NON_PRIMITIVE;
+                }
+                set.push(t);
+            }
+            includes |= flags & TypeFlags::INCLUDES_MASK;
+        }
+        includes
+    }
+
+    fn remove_redundant_supertypes(&mut self, set: &mut Vec<TypeId>, includes: TypeFlags) {
+        let mut i = set.len();
+        while i > 0 {
+            i -= 1;
+            let t = set[i];
+            let f = self.flags(t);
+            let remove = (f.intersects(TypeFlags::STRING) && includes.intersects(TypeFlags::STRING_LITERAL | TypeFlags::TEMPLATE_LITERAL | TypeFlags::STRING_MAPPING))
+                || (f.intersects(TypeFlags::NUMBER) && includes.intersects(TypeFlags::NUMBER_LITERAL))
+                || (f.intersects(TypeFlags::BIG_INT) && includes.intersects(TypeFlags::BIG_INT_LITERAL))
+                || (f.intersects(TypeFlags::ES_SYMBOL) && includes.intersects(TypeFlags::UNIQUE_ES_SYMBOL))
+                || (f.intersects(TypeFlags::VOID) && includes.intersects(TypeFlags::UNDEFINED))
+                || (self.is_empty_anonymous_object_type(t) && includes.intersects(TypeFlags::DEFINITELY_NON_NULLABLE));
+            if remove {
+                set.remove(i);
+            }
+        }
+    }
+
+    /// `extractRedundantTemplateLiterals`: true where the intersection of
+    /// the literals and the patterns is empty.
+    fn extract_redundant_template_literals(&mut self, set: &mut Vec<TypeId>) -> bool {
+        let literals: Vec<TypeId> = set.iter().copied().filter(|t| self.flags(*t).intersects(TypeFlags::STRING_LITERAL)).collect();
+        let mut i = set.len();
+        while i > 0 {
+            i -= 1;
+            let t = set[i];
+            if !self.flags(t).intersects(TypeFlags::TEMPLATE_LITERAL | TypeFlags::STRING_MAPPING) {
+                continue;
+            }
+            for &l in &literals {
+                if self.is_type_subtype_of(l, t) {
+                    set.remove(i);
+                    break;
+                }
+                if self.is_pattern_literal_type(t) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// `intersectUnionsOfPrimitiveTypes`.
+    fn intersect_unions_of_primitive_types(&mut self, set: &mut Vec<TypeId>) -> bool {
+        let Some(index) = set.iter().position(|t| self.object_flags(*t).intersects(ObjectFlags::PRIMITIVE_UNION)) else { return false };
+        let mut unions = vec![set[index]];
+        let mut i = index + 1;
+        while i < set.len() {
+            if self.object_flags(set[i]).intersects(ObjectFlags::PRIMITIVE_UNION) {
+                unions.push(set.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        if unions.len() == 1 {
+            return false;
+        }
+        let mut checked = Vec::new();
+        let mut result: Vec<TypeId> = Vec::new();
+        for &u in &unions {
+            for t in self.ty(u).types().to_vec() {
+                if checked.contains(&t) {
+                    continue;
+                }
+                checked.push(t);
+                if unions.iter().all(|u| self.primitive_union_contains(*u, t)) && !result.contains(&t) {
+                    result.push(t);
+                }
+            }
+        }
+        result.sort_by(|a, b| self.compare_types(*a, *b));
+        set[index] = self.get_union_type_from_sorted_list(result, ObjectFlags::PRIMITIVE_UNION, None, None);
+        true
+    }
+
+    /// `unionContainsType` with `matchSymbol`.
+    fn primitive_union_contains(&self, union: TypeId, t: TypeId) -> bool {
+        let types = self.ty(union).types();
+        if types.contains(&t) {
+            return true;
+        }
+        let f = self.flags(t);
+        let primitive = if f.intersects(TypeFlags::STRING_LITERAL) {
+            Some(self.string)
+        } else if f.intersects(TypeFlags::ENUM | TypeFlags::NUMBER_LITERAL) {
+            Some(self.number)
+        } else if f.intersects(TypeFlags::BIG_INT_LITERAL) {
+            Some(self.bigint)
+        } else if f.intersects(TypeFlags::UNIQUE_ES_SYMBOL) {
+            Some(self.es_symbol)
+        } else {
+            None
+        };
+        primitive.is_some_and(|p| types.contains(&p))
+    }
+
+    fn is_union_with(&self, t: TypeId, kind: TypeFlags, within: usize) -> bool {
+        self.flags(t).intersects(TypeFlags::UNION) && self.ty(t).types().iter().take(within).any(|m| self.flags(*m).intersects(kind))
+    }
+
+    fn cross_product_union_size(&self, types: &[TypeId]) -> usize {
+        let mut size: usize = 1;
+        for t in types {
+            if self.flags(*t).intersects(TypeFlags::UNION) {
+                size = size.saturating_mul(self.ty(*t).types().len());
+            } else if self.flags(*t).intersects(TypeFlags::NEVER) {
+                return 0;
+            }
+        }
+        size
+    }
+
+    fn cross_product_intersections(&mut self, types: &[TypeId], no_constraint_reduction: bool) -> Vec<TypeId> {
+        let count = self.cross_product_union_size(types);
+        let mut out = Vec::new();
+        for i in 0..count {
+            let mut constituents = types.to_vec();
+            let mut n = i;
+            for j in (0..types.len()).rev() {
+                if self.flags(types[j]).intersects(TypeFlags::UNION) {
+                    let members = self.ty(types[j]).types();
+                    constituents[j] = members[n % members.len()];
+                    n /= members.len();
+                }
+            }
+            let t = self.get_intersection_type_ex(&constituents, no_constraint_reduction, None);
+            if !self.flags(t).intersects(TypeFlags::NEVER) {
+                out.push(t);
+            }
+        }
+        out
+    }
+
+    fn constituent_count(&self, t: TypeId) -> usize {
+        let ty = self.ty(t);
+        if !ty.flags.intersects(TypeFlags::UNION_OR_INTERSECTION) || ty.alias.is_some() {
+            return 1;
+        }
+        if let TypeData::Union { origin: Some(o), .. } = ty.data {
+            return self.constituent_count(o);
+        }
+        self.constituent_count_of_types(ty.types())
+    }
+
+    fn constituent_count_of_types(&self, types: &[TypeId]) -> usize {
+        types.iter().map(|t| self.constituent_count(*t)).sum()
     }
 
     // ------------------------------------------------------------- ordering

@@ -1843,7 +1843,7 @@ impl<'a> Checker<'a> {
                 let Some(ot) = ot else { return false };
                 let apparent = self.apparent_type(ot);
                 match self.get_property_of_type(apparent, &name) {
-                    Some(p) => self.is_readonly_property(p),
+                    Some(p) => self.is_readonly_symbol(p),
                     None => false,
                 }
             }
@@ -2998,26 +2998,23 @@ impl<'a> Checker<'a> {
         false
     }
 
-    /// `isDiscriminantProperty`: a property of a union whose types differ
-    /// across its members and include a literal.
+    /// `isDiscriminantProperty`: a union property whose types differ across
+    /// the union and include a literal.
     pub(crate) fn is_discriminant_property(&mut self, t: TypeId, name: &str) -> bool {
         if !self.flags(t).intersects(TypeFlags::UNION) {
             return false;
         }
-        let members = self.ty(t).types().to_vec();
-        let mut types = Vec::new();
-        for m in members {
-            let apparent = self.apparent_type(m);
-            if let Some(p) = self.get_property_of_type(apparent, name) {
-                types.push(self.get_type_of_symbol(p));
-            }
-        }
-        if types.is_empty() {
+        let Some(p) = self.get_union_or_intersection_property(t, name, false) else { return false };
+        let flags = self.symbols.get(p).check_flags;
+        if !flags.intersects(crate::symbol::CheckFlags::SYNTHETIC_PROPERTY) {
             return false;
         }
-        let non_uniform = types.iter().any(|x| *x != types[0]);
-        let literal = types.iter().any(|x| is_literal_type(self, *x) || self.flags(*x).intersects(TypeFlags::TEMPLATE_LITERAL));
-        non_uniform && literal && !types.iter().any(|x| self.flags(*x).intersects(TypeFlags::INSTANTIABLE))
+        let non_uniform_and_literal = crate::symbol::CheckFlags::HAS_NON_UNIFORM_TYPE | crate::symbol::CheckFlags::HAS_LITERAL_PART;
+        if !flags.contains(non_uniform_and_literal) {
+            return false;
+        }
+        let pt = self.get_type_of_symbol(p);
+        !self.is_generic_type(pt)
     }
 
     pub(crate) fn get_type_of_property_of_type(&mut self, t: TypeId, name: &str) -> Option<TypeId> {
@@ -3046,18 +3043,6 @@ impl<'a> Checker<'a> {
             return Some(i.value);
         }
         r.index_infos.iter().find(|i| i.key == self.string).map(|i| i.value)
-    }
-
-    fn is_readonly_property(&self, p: SymbolId) -> bool {
-        let s = self.symbols.get(p);
-        if s.flags.intersects(SymbolFlags::GET_ACCESSOR) && !s.flags.intersects(SymbolFlags::SET_ACCESSOR) {
-            return true;
-        }
-        s.value_declaration.is_some_and(|d| match self.kind(d) {
-            AstKind::PropertyDefinition(p) => p.readonly,
-            AstKind::TSPropertySignature(p) => p.readonly,
-            _ => false,
-        })
     }
 }
 

@@ -9,6 +9,15 @@ use crate::conditional::ConditionalRoot;
 use crate::mapper::Mapper;
 use crate::types::*;
 
+/// What `visitAndTransformType` counts nesting by: a conditional type's
+/// root, an anonymous type's symbol, a mapped type's declaration.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum PrintIdentity {
+    Conditional(u32),
+    Symbol(crate::symbol::SymbolId),
+    Mapped(crate::symbol::Decl),
+}
+
 #[derive(Default)]
 pub(crate) struct GenericCaches {
     base_constraints: FxHashMap<TypeId, TypeId>,
@@ -32,7 +41,7 @@ pub(crate) struct GenericCaches {
     pub(crate) printing_infer: Vec<u32>,
     /// How deep each anonymous type's symbol or conditional root is in the
     /// type being printed.
-    pub(crate) print_depths: FxHashMap<(bool, u32), u32>,
+    pub(crate) print_depths: FxHashMap<PrintIdentity, u32>,
 }
 
 impl Checker<'_> {

@@ -386,63 +386,6 @@ impl<'a> Checker<'a> {
 
     // -------------------------------------------------------- properties
 
-    pub fn get_properties_of_type(&mut self, t: TypeId) -> Vec<SymbolId> {
-        let t = self.apparent_type(t);
-        self.resolve_structured_type_members(t).properties
-    }
-
-    pub fn get_property_of_type(&mut self, t: TypeId, name: &str) -> Option<SymbolId> {
-        let t = self.apparent_type(t);
-        if self.flags(t).intersects(TypeFlags::UNION) {
-            return self.union_property(t, name);
-        }
-        let r = self.resolve_structured_type_members(t);
-        let found = r.properties.into_iter().find(|p| self.symbols.get(*p).name == name);
-        if found.is_some() {
-            return found;
-        }
-        // `Function` and `Object` members of anything callable or an object.
-        if !r.call_signatures.is_empty() || !r.construct_signatures.is_empty() {
-            let function = self.global_type("Function")?;
-            let fr = self.resolve_structured_type_members(function);
-            if let Some(p) = fr.properties.into_iter().find(|p| self.symbols.get(*p).name == name) {
-                return Some(p);
-            }
-        }
-        let object = self.global_type("Object")?;
-        if object == t {
-            return None;
-        }
-        let or = self.resolve_structured_type_members(object);
-        or.properties.into_iter().find(|p| self.symbols.get(*p).name == name)
-    }
-
-    /// A property every member of a union has, its type their union
-    /// (`createUnionOrIntersectionProperty`).
-    fn union_property(&mut self, t: TypeId, name: &str) -> Option<SymbolId> {
-        let members = self.ty(t).types().to_vec();
-        let mut types = Vec::new();
-        let mut first = None;
-        let mut optional = false;
-        for m in members {
-            let p = self.get_property_of_type(m, name)?;
-            first.get_or_insert(p);
-            optional |= self.symbols.get(p).flags.intersects(SymbolFlags::OPTIONAL);
-            types.push(self.get_type_of_symbol(p));
-        }
-        let first = first?;
-        let mut sym = crate::symbol::Symbol::new(SymbolFlags::PROPERTY | SymbolFlags::TRANSIENT, name);
-        if optional {
-            sym.flags |= SymbolFlags::OPTIONAL;
-        }
-        sym.declarations = self.symbols.get(first).declarations.clone();
-        sym.check_flags = CheckFlags::SYNTHETIC_PROPERTY;
-        let id = self.symbols.add(sym);
-        let ty = self.get_union_type(&types);
-        self.links(id).ty = Some(ty);
-        Some(id)
-    }
-
     pub fn global_type(&mut self, name: &str) -> Option<TypeId> {
         let s = self.global_symbol(name)?;
         Some(self.get_declared_type_of_symbol(s))

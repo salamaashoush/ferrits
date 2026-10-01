@@ -279,7 +279,7 @@ impl<'a> Checker<'a> {
                 let prop_optional = modifiers_prop.is_some_and(|p| c.symbols.get(p).flags.intersects(SymbolFlags::OPTIONAL));
                 let is_optional = modifiers & INCLUDE_OPTIONAL != 0 || (modifiers & EXCLUDE_OPTIONAL == 0 && prop_optional);
                 let is_readonly = modifiers & INCLUDE_READONLY != 0
-                    || (modifiers & EXCLUDE_READONLY == 0 && modifiers_prop.is_some_and(|p| c.is_readonly_symbol_for_mapping(p)));
+                    || (modifiers & EXCLUDE_READONLY == 0 && modifiers_prop.is_some_and(|p| c.is_readonly_symbol(p)));
                 let strip_optional = !is_optional && prop_optional;
                 let mut sym = Symbol::new(SymbolFlags::PROPERTY | if is_optional { SymbolFlags::OPTIONAL } else { SymbolFlags::NONE }, name.clone());
                 sym.check_flags = CheckFlags::MAPPED
@@ -347,18 +347,6 @@ impl<'a> Checker<'a> {
             }
         }
         r
-    }
-
-    fn is_readonly_symbol_for_mapping(&self, p: SymbolId) -> bool {
-        let s = self.symbols.get(p);
-        if s.check_flags.intersects(CheckFlags::READONLY) {
-            return true;
-        }
-        s.value_declaration.is_some_and(|d| match self.kind(d) {
-            AstKind::TSPropertySignature(x) => x.readonly,
-            AstKind::PropertyDefinition(x) => x.readonly,
-            _ => false,
-        })
     }
 
     /// `isValidIndexKeyType`.

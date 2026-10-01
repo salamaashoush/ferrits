@@ -107,6 +107,7 @@ flags! {
         NON_INFERRABLE_TYPE = 1 << 18;
         MEMBERS_RESOLVED = 1 << 21;
         CONTAINS_INTERSECTIONS = 1 << 25;
+        CONTAINS_SPREAD = 1 << 26;
 
         CLASS_OR_INTERFACE = (1 << 0) | (1 << 1);
         REQUIRES_WIDENING = (1 << 16) | (1 << 17);

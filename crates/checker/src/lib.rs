@@ -33,6 +33,7 @@ mod mapper;
 mod members;
 mod ops;
 mod print;
+mod properties;
 mod query;
 mod relater;
 mod signatures;

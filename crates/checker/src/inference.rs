@@ -378,10 +378,11 @@ impl Checker<'_> {
         let save_expanding = n.expanding;
         n.source_stack.push(source);
         n.target_stack.push(target);
-        if self.is_deeply_nested_for_inference(source, &n.source_stack) {
+        let (sources, targets) = (n.source_stack.clone(), n.target_stack.clone());
+        if self.is_deeply_nested_type(source, &sources, 2) {
             n.expanding |= 1;
         }
-        if self.is_deeply_nested_for_inference(target, &n.target_stack) {
+        if self.is_deeply_nested_type(target, &targets, 2) {
             n.expanding |= 2;
         }
         if n.expanding != 3 {
@@ -394,11 +395,6 @@ impl Checker<'_> {
         n.expanding = save_expanding;
         n.visited.insert((source, target), n.inference_priority);
         n.inference_priority = n.inference_priority.min(save_priority);
-    }
-
-    fn is_deeply_nested_for_inference(&self, t: TypeId, stack: &[TypeId]) -> bool {
-        let sym = self.ty(t).symbol;
-        sym.is_some() && stack.iter().filter(|s| self.ty(**s).symbol == sym).count() >= 2
     }
 
     /// `inferFromObjectTypes`.
