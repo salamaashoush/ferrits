@@ -1541,7 +1541,11 @@ impl<'a> Infer<'a> {
             Expression::NewExpression(n) => self.tc_new(n, hint),
             Expression::StaticMemberExpression(m) => self.tc_static_member(m),
             Expression::ComputedMemberExpression(m) => {
-                self.tc_computed_member(m, e.node_id())
+                let t = self.tc_computed_member(m, e.node_id());
+                match self.element_key(m).and_then(|k| self.narrowed.get(&k).cloned()) {
+                    Some(n) => n,
+                    None => t,
+                }
             }
             Expression::ArrayExpression(a) => {
                 if self.tuple_context == Some(a.node_id()) && a.elements.iter().all(|element| element.as_expression().is_some()) {
@@ -4673,6 +4677,7 @@ impl<'a> Infer<'a> {
             Expression::ThisExpression(_) => Some("this".into()),
             Expression::StaticMemberExpression(m) => self.member_key(m),
             Expression::PrivateFieldExpression(p) => self.private_key(p),
+            Expression::ComputedMemberExpression(m) => self.element_key(m),
             Expression::ParenthesizedExpression(p) => self.path_key(&p.expression),
             // `a?.b` names the same path `a.b` does. The `?.` is about what
             // happens when `a` is absent, not about which value is being
@@ -4680,10 +4685,31 @@ impl<'a> Infer<'a> {
             Expression::ChainExpression(c) => match &c.expression {
                 ChainElement::StaticMemberExpression(m) => self.member_key(m),
                 ChainElement::PrivateFieldExpression(p) => self.private_key(p),
+                ChainElement::ComputedMemberExpression(m) => self.element_key(m),
                 _ => None,
             },
             _ => None,
         }
+    }
+
+    /// `m[4]` and `o["k"]`, an element read by a key written down, which a
+    /// test narrows the way it narrows `o.k`.
+    fn element_key(&self, m: &ComputedMemberExpression<'_>) -> Option<String> {
+        // An array's element and a match's group. A record's value is held
+        // boxed where it may be absent, and a narrowed read of one is not
+        // built.
+        if !self.ty_at_opt(m.object.node_id()).is_some_and(|t| {
+            matches!(t.inner(), Ty::Array(_) | Ty::ArrayMin(..) | Ty::Tuple(_) | Ty::MatchResult)
+        }) {
+            return None;
+        }
+        let key = match m.expression.without_parentheses() {
+            Expression::NumericLiteral(n) if n.value >= 0.0 && n.value.fract() == 0.0 => format!("{}", n.value as u64),
+            Expression::StringLiteral(l) => l.value.to_string(),
+            _ => return None,
+        };
+        let base = self.path_key(&m.object)?;
+        Some(format!("{base}.{key}"))
     }
 
     /// Every base of an optional chain, narrowed to say it is there.
@@ -4701,9 +4727,11 @@ impl<'a> Infer<'a> {
         let inner = match e {
             Expression::ChainExpression(c) => match &c.expression {
                 ChainElement::StaticMemberExpression(m) => &m.object,
+                ChainElement::ComputedMemberExpression(m) => &m.object,
                 _ => return,
             },
             Expression::StaticMemberExpression(m) => &m.object,
+            Expression::ComputedMemberExpression(m) => &m.object,
             Expression::ParenthesizedExpression(p) => {
                 return self.narrow_chain_bases(&p.expression, out)
             }
@@ -4780,6 +4808,14 @@ impl<'a> Infer<'a> {
             AssignmentTarget::PrivateFieldExpression(p) => {
                 if let Some(k) = self.private_key(p) {
                     self.clear_path(&k);
+                }
+            }
+            // A store through a computed key may land on any element, so
+            // every element of the base that was narrowed is forgotten.
+            AssignmentTarget::ComputedMemberExpression(m) => {
+                if let Some(base) = self.path_key(&m.object) {
+                    let children = format!("{base}.");
+                    self.narrowed.retain(|path, _| !path.starts_with(&children));
                 }
             }
             _ => {}
@@ -4975,6 +5011,52 @@ impl<'a> Infer<'a> {
     /// Flow narrowing for the shapes that actually appear in code:
     /// `if (x)`, `if (x !== null)`, and their negations.
     pub(super) fn narrow(&mut self, test: &'a Expression<'a>, positive: bool) -> Vec<(String, Option<Ty>)> {
+        use BinaryOperator as B;
+        // `a?.b === x` where `x` cannot be absent: the chain reached its end
+        // on the branch where the two are equal, so every base in front of it
+        // is there. `state?.hash === hash && state.complete` is the shape.
+        if let Expression::BinaryExpression(b) = test.without_parentheses()
+            && matches!(b.operator, B::StrictEquality | B::Equality | B::StrictInequality | B::Inequality)
+            && matches!(b.operator, B::StrictEquality | B::Equality) == positive
+        {
+            let loose = matches!(b.operator, B::Equality | B::Inequality);
+            let mut bases = Vec::new();
+            for (chain, other) in [(&b.left, &b.right), (&b.right, &b.left)] {
+                if matches!(chain.without_parentheses(), Expression::ChainExpression(_))
+                    && self.never_absent(other, loose)
+                {
+                    self.narrow_chain_bases(chain.without_parentheses(), &mut bases);
+                }
+            }
+            if !bases.is_empty() {
+                bases.extend(self.narrow_core(test, positive));
+                return bases;
+            }
+        }
+        self.narrow_core(test, positive)
+    }
+
+    /// Whether a compared value is one that cannot be `undefined`, or under
+    /// `==` cannot be `null` either.
+    fn never_absent(&self, e: &Expression<'_>, loose: bool) -> bool {
+        match e.without_parentheses() {
+            Expression::StringLiteral(_)
+            | Expression::NumericLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::TemplateLiteral(_) => true,
+            Expression::NullLiteral(_) => !loose,
+            Expression::Identifier(id) if id.name == "undefined" => false,
+            other => self.ty_at_opt(other.node_id()).is_some_and(|t| {
+                !matches!(t.inner(), Ty::Undef | Ty::Null | Ty::Void | Ty::Unknown | Ty::Any | Ty::Error)
+                    && match t.nullish() {
+                        None => true,
+                        Some(n) => !n.undef && !(loose && n.null),
+                    }
+            }),
+        }
+    }
+
+    fn narrow_core(&mut self, test: &'a Expression<'a>, positive: bool) -> Vec<(String, Option<Ty>)> {
         use BinaryOperator as B;
         // Parentheses are a node here, and every test below asks what kind of
         // expression it has. `a && (b || c)` reached this with the `||` behind
@@ -5302,7 +5384,8 @@ impl<'a> Infer<'a> {
         let (target, want_nonnull, remove) = match test {
             Expression::Identifier(_)
             | Expression::StaticMemberExpression(_)
-            | Expression::PrivateFieldExpression(_) => (test, true, Nullish::BOTH),
+            | Expression::PrivateFieldExpression(_)
+            | Expression::ComputedMemberExpression(_) => (test, true, Nullish::BOTH),
             // `if (options?.make)` is true only where `options` is there and
             // `make` is, so the branch that took it has both: the path is the
             // one `options.make` names and the bases below narrow the chain.
@@ -6105,6 +6188,7 @@ impl<'a> Infer<'a> {
             Expression::ThisExpression(_) => {
                 self.this_sym.last().cloned().unwrap_or(Ty::Num)
             }
+            Expression::ComputedMemberExpression(m) => self.ty_at_opt(m.node_id()).unwrap_or(Ty::Num),
             Expression::PrivateFieldExpression(p) => {
                 let name = format!("#{}", p.field.name);
                 match self.path_ty(&p.object).inner() {
