@@ -1646,6 +1646,30 @@ impl<'a> Visit<'a> for FlowBinder<'_, 'a> {
     fn visit_ts_module_block(&mut self, it: &TSModuleBlock<'a>) {
         self.bind_isolated_container(|b| b.bind_statements_functions_first(&it.body));
     }
+
+    // A signature written in a type is a control flow container of its
+    // own whose start leads nowhere, so a `typeof x` in it reads `x`
+    // unnarrowed (`getContainerFlags`).
+
+    fn visit_ts_call_signature_declaration(&mut self, it: &TSCallSignatureDeclaration<'a>) {
+        self.bind_function_container(it.node_id(), false, false, false, |b| walk::walk_ts_call_signature_declaration(b, it));
+    }
+
+    fn visit_ts_construct_signature_declaration(&mut self, it: &TSConstructSignatureDeclaration<'a>) {
+        self.bind_function_container(it.node_id(), false, false, false, |b| walk::walk_ts_construct_signature_declaration(b, it));
+    }
+
+    fn visit_ts_method_signature(&mut self, it: &TSMethodSignature<'a>) {
+        self.bind_function_container(it.node_id(), false, false, false, |b| walk::walk_ts_method_signature(b, it));
+    }
+
+    fn visit_ts_function_type(&mut self, it: &TSFunctionType<'a>) {
+        self.bind_function_container(it.node_id(), false, false, false, |b| walk::walk_ts_function_type(b, it));
+    }
+
+    fn visit_ts_constructor_type(&mut self, it: &TSConstructorType<'a>) {
+        self.bind_function_container(it.node_id(), false, false, false, |b| walk::walk_ts_constructor_type(b, it));
+    }
 }
 
 impl<'a> FlowBinder<'_, 'a> {

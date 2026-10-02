@@ -2540,6 +2540,11 @@ impl<'a> Checker<'a> {
         for a in nodes.ancestor_ids(node) {
             match nodes.kind(a) {
                 AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) if !self.is_iife(f, a) => return Some(a),
+                AstKind::TSCallSignatureDeclaration(_)
+                | AstKind::TSConstructSignatureDeclaration(_)
+                | AstKind::TSMethodSignature(_)
+                | AstKind::TSFunctionType(_)
+                | AstKind::TSConstructorType(_) => return Some(a),
                 AstKind::TSModuleBlock(_) | AstKind::Program(_) | AstKind::PropertyDefinition(_) => return Some(a),
                 _ => {}
             }
