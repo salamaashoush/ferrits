@@ -46,14 +46,47 @@ pub fn on<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     Ok(b.module_word(crate::loader::Dep::Builtin("process")))
 }
 
-/// `process.getBuiltinModule("node:fs")`: the module the checker typed the
-/// call as, which is a value with nothing in it.
+/// `process.getBuiltinModule("node:fs")`, the module the checker typed it as.
+///
+/// That is a value with nothing in it. A specifier the program computed is
+/// looked up among every spelling node accepts, and answers a module or
+/// `undefined`.
 pub fn builtin_module<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    if let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) {
-        let (rv, t, r) = b.expr(e)?;
-        let _ = b.materialise(rv, t, r);
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`getBuiltinModule` needs a specifier");
+    };
+    match cx.ty.inner() {
+        Ty::Module(crate::loader::Dep::AnyBuiltin) => {
+            let (rv, t, r) = b.expr_as(e, &Ty::Str, Repr::F64)?;
+            let spec = b.materialise(rv, t, r);
+            let list = super::module::list_of(b, &crate::api::builtin_module_spellings());
+            let known = b.rt_call("ts_str_array_has", vec![list, spec], Ty::Bool, Repr::Int);
+            let known = b.into_temp(known, Ty::Bool, Repr::Int);
+            let out = b.temp(cx.ty.clone(), Repr::F64);
+            let (found, missing, join) = (b.fresh(), b.fresh(), b.fresh());
+            b.terminate(Term::If { cond: known, then: found, else_: missing });
+            b.start(found);
+            let (word, _, _) = b.module_word(crate::loader::Dep::AnyBuiltin);
+            b.emit(StmtKind::Assign(Place::Local(out), word));
+            b.terminate(Term::Goto(join));
+            b.start(missing);
+            b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))));
+            b.terminate(Term::Goto(join));
+            b.start(join);
+            Ok((RValue::Use(Operand::Copy(Place::Local(out))), cx.ty, Repr::F64))
+        }
+        Ty::Module(dep) => {
+            let dep = *dep;
+            let (rv, t, r) = b.expr(e)?;
+            let _ = b.materialise(rv, t, r);
+            Ok(b.module_word(dep))
+        }
+        _ => {
+            let (rv, t, r) = b.expr(e)?;
+            let _ = b.materialise(rv, t, r);
+            Ok((RValue::Use(Operand::Const(Const::Undef)), cx.ty, Repr::F64))
+        }
     }
-    Ok((RValue::Use(Operand::Const(Const::Undef)), cx.ty, Repr::F64))
 }
 
 /// `process.cpuUsage()` and `process.cpuUsage(previous)`.

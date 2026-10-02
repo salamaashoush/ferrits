@@ -45,6 +45,12 @@ pub enum Dep {
     File(FileId),
     /// A `node:` module the runtime already implements.
     Builtin(&'static str),
+    /// One of node's modules, which one decided as the program runs:
+    /// `process.getBuiltinModule(id)` with a specifier that is not written
+    /// out. A namespace holds no state, so a value of one is any of them
+    /// and goes wherever a particular module is wanted; reading a member
+    /// through it needs the module, and is refused.
+    AnyBuiltin,
     /// A `.wasm` file, by its index in `Graph::wasm`.
     ///
     /// The bytes are on disk when the compiler runs, so the module's own type

@@ -125,7 +125,7 @@ members! {
         // non-writable or an accessor, and a layout has none of those to
         // describe or to be given.
         fn getOwnPropertyDescriptor(Str, Str) -> Str = Lower::Refused(DESCRIPTOR);
-        fn defineProperty(Str, Str, Str) -> Str = Lower::Refused(DESCRIPTOR);
+        fn defineProperty(_, _, _) -> _ from define_property_ty = Lower::Custom(crate::build::lower::object::define_property);
         fn defineProperties(Str, Str) -> Str = Lower::Refused(DESCRIPTOR);
         // The keys are whatever the array holds, which is not known until the
         // program runs, so the answer is a record and not a layout.
@@ -183,6 +183,47 @@ fn set_prototype_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     r.compatible(prototype, &Ty::Unknown);
     r.compatible(target, &Ty::Unknown);
     Ok(result)
+}
+
+/// `Object.defineProperty(o, key, descriptor)` over properties whose type
+/// names one value, a module's namespace: whatever the descriptor defines
+/// such a property as, by a value or a getter, it already holds that value,
+/// so there is nothing to store and nothing for a getter to compute. That is
+/// what a table of lazily loaded modules is. Any other property is one a
+/// layout cannot make an accessor of.
+fn define_property_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let [target, _, descriptor] = r.args() else {
+        return Err("`Object.defineProperty` takes an object, a key and a descriptor".into());
+    };
+    let (target, descriptor) = (target.clone(), descriptor.clone());
+    let fields = match target.inner() {
+        Ty::Shape(i) | Ty::Iface(i) => r.fields_of(*i),
+        _ => return Err(format!("`Object.defineProperty` is declared and not built: {DESCRIPTOR}")),
+    };
+    let named: Vec<crate::infer::Field> = match r.written_name(1) {
+        Some(key) => fields.into_iter().filter(|f| f.name == key).collect(),
+        None => fields,
+    };
+    if named.is_empty() || !named.iter().all(|f| crate::ty::single_valued(&f.ty)) {
+        return Err(format!("`Object.defineProperty` is declared and not built: {DESCRIPTOR}"));
+    }
+    let Ty::Shape(d) = descriptor.inner() else {
+        return Err("a property's descriptor is an object written at the call".into());
+    };
+    let described = r.fields_of(*d);
+    let defined = described.iter().find_map(|f| match (f.name.as_str(), f.ty.inner()) {
+        ("value", t) => Some(t.clone()),
+        ("get", Ty::Fn(g)) => Some(g.ret.clone()),
+        _ => None,
+    });
+    if let Some(t) = defined {
+        for f in &named {
+            if !r.compatible(&t, &f.ty) {
+                return Err(format!("`{}` holds a `{}`, and the descriptor defines it as a `{}`", f.name, r.show(&f.ty), r.show(&t)));
+            }
+        }
+    }
+    Ok(target)
 }
 
 /// The layout the argument is, or the message saying it is not one.

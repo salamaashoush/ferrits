@@ -777,9 +777,17 @@ impl<'a> Builder<'a> {
 
         let mut fields = Vec::new();
         for (i, v) in values.into_iter().enumerate() {
-            fields.push(match v {
-                Some(o) => o,
-                None => zero_of(&shape.fields[i].ty, shape.fields[i].repr),
+            fields.push(match (v, &shape.fields[i].ty) {
+                (Some(o), _) => o,
+                // A property whose type names one value holds it whether or
+                // not the literal wrote it: `{} as Builtin` asserted it is
+                // there, and the type says what it is.
+                (None, Ty::Module(dep)) => {
+                    written.set(i);
+                    let (rv, ty, repr) = self.module_word(*dep);
+                    self.materialise(rv, ty, repr)
+                }
+                (None, _) => zero_of(&shape.fields[i].ty, shape.fields[i].repr),
             });
         }
         written.order = self.literal_order(o.node_id(), idx);

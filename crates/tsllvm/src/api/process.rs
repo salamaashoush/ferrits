@@ -240,12 +240,10 @@ fn process_on_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 /// What `getBuiltinModule` answers: the module its specifier names, or
 /// `undefined` for one node does not have.
 fn builtin_module_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    // A specifier the program computed names one of node's modules, which
+    // one decided as it runs, or none.
     let Some(spec) = r.written_name(0) else {
-        return Err(
-            "`getBuiltinModule` answers the module its argument names, so the specifier has to be \
-             written at the call"
-                .into(),
-        );
+        return Ok(Ty::Module(crate::loader::Dep::AnyBuiltin).opt());
     };
     Ok(match crate::api::normalise_specifier(&spec) {
         Some(m) => Ty::Module(crate::loader::Dep::Builtin(m)),

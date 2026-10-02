@@ -22,6 +22,28 @@ pub fn set_prototype<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr
     Ok((RValue::Use(target), ty, repr))
 }
 
+/// `Object.defineProperty` over properties whose type names one value.
+///
+/// The arguments are evaluated for what they do and the object is answered,
+/// the property already holding what any descriptor could define it as.
+pub fn define_property<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let mut target = None;
+    for arg in &cx.call.arguments {
+        let Some(e) = arg.as_expression() else {
+            return err(b.file, cx.span, "`Object.defineProperty` takes no spread");
+        };
+        let (rv, ty, repr) = b.expr(e)?;
+        let v = b.materialise(rv, ty.clone(), repr);
+        if target.is_none() {
+            target = Some((v, ty, repr));
+        }
+    }
+    let Some((v, ty, repr)) = target else {
+        return err(b.file, cx.span, "`Object.defineProperty` takes an object");
+    };
+    Ok((RValue::Use(v), ty, repr))
+}
+
 impl<'a> Builder<'a> {
     fn set_function_prototype(&mut self, function: Operand, parent: Operand, ty: &Ty) -> R<()> {
         if matches!(ty.inner(), Ty::Unknown) {

@@ -2273,6 +2273,7 @@ impl std::fmt::Display for Ty {
                 write!(f, "({}) => {}", ps.join(", "), sig.ret.name())
             }
             Ty::Module(crate::loader::Dep::Builtin(m)) => write!(f, "typeof import(\"node:{m}\")"),
+            Ty::Module(crate::loader::Dep::AnyBuiltin) => write!(f, "a node module"),
             Ty::Module(m) => write!(f, "typeof import({m:?})"),
             Ty::Statement(_) => f.write_str("StatementSync"),
             Ty::Sql => f.write_str("SQL"),
@@ -2926,6 +2927,12 @@ pub fn type_of_name(t: &Ty) -> &'static str {
 /// which names the property its digits spell.
 pub fn record_key(t: &Ty) -> bool {
     !t.is_opt() && matches!(t.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Num | Ty::NumSet(_) | Ty::Error)
+}
+
+/// Whether a property of this type carries no state: its type names one
+/// value, a module's namespace, so what holds it is decided by the type.
+pub fn single_valued(t: &Ty) -> bool {
+    matches!(t, Ty::Module(_))
 }
 
 /// Whether `got as want` reads a container of `unknown`s out at an element

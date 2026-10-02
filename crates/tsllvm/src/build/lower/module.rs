@@ -55,7 +55,7 @@ pub fn builtin_modules<'a>(
 
 /// The module names as an array of interned literals, in the order the caller
 /// put them in: node's, which `api::builtin_module_names` is what settles.
-fn list_of<'a>(b: &mut Builder<'a>, names: &[String]) -> Operand {
+pub(super) fn list_of<'a>(b: &mut Builder<'a>, names: &[String]) -> Operand {
     let items: Vec<Operand> =
         names.iter().map(|n| Operand::Const(Const::Str(b.intern(n)))).collect();
     b.into_temp(

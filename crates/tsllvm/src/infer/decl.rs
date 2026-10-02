@@ -183,7 +183,7 @@ impl<'a> Infer<'a> {
                             // A node builtin has no default export; `import fs
                             // from "node:fs"` is what CommonJS interop means
                             // and it names the module itself.
-                            Dep::Builtin(_) => {
+                            Dep::Builtin(_) | Dep::AnyBuiltin => {
                                 if let Some(sym) = self.binding_sym(&ds.local) {
                                     self.a.namespaces.insert(sym, dep);
                                 }
@@ -380,6 +380,11 @@ impl<'a> Infer<'a> {
             }
             Dep::Wasm(w) => {
                 self.bind_wasm_import(w, name, local, span);
+                return;
+            }
+            // No specifier names it: it is what a call answers.
+            Dep::AnyBuiltin => {
+                self.err(span, "which of node's modules this is is decided as the program runs, so nothing can be imported from it");
                 return;
             }
             Dep::Napi(_, dts) => dts,
@@ -589,7 +594,7 @@ impl<'a> Infer<'a> {
                 Statement::ExportFromDeclaration(d) => {
                     let from = match self.dep_of(d.source.value.as_str()) {
                         Some(Dep::File(f)) => f,
-                        Some(Dep::Builtin(_)) => {
+                        Some(Dep::Builtin(_) | Dep::AnyBuiltin) => {
                             self.err(d.span, "re-exporting a node builtin is not supported");
                             continue;
                         }
@@ -863,6 +868,10 @@ impl<'a> Infer<'a> {
         node: NodeId,
     ) -> Ty {
         match dep {
+            Dep::AnyBuiltin => {
+                self.err(span, format!("which of node's modules this is is decided as the program runs, so `{prop}` cannot be read through it"));
+                Ty::Error
+            }
             Dep::Builtin(m) => match crate::infer::port_property(&self.a, self.file, m, prop)
                 .or_else(|| crate::api::property(m, prop))
                 .or_else(|| crate::api::find(m, prop).and_then(crate::api::Member::value_type))
@@ -945,6 +954,10 @@ impl<'a> Infer<'a> {
         let (params, ret, min, variadic) = match dep {
             Dep::Napi(_, dts) => {
                 return self.tc_module_call(Dep::File(dts), prop, c, span, hint);
+            }
+            Dep::AnyBuiltin => {
+                self.err(span, format!("which of node's modules this is is decided as the program runs, so `{prop}` cannot be called through it"));
+                return Ty::Error;
             }
             Dep::Builtin(m) => match self.api_callable(m, prop, span) {
                 Some(sg) => (sg.params, sg.ret, sg.min, sg.variadic),
@@ -1060,7 +1073,7 @@ impl<'a> Infer<'a> {
                 }
                 Dep::File(file) | Dep::Napi(_, file) => self.exports[file as usize]
                     .get(member.right.name.as_str()).and_then(|export| export.module),
-                Dep::Wasm(_) => None,
+                Dep::Wasm(_) | Dep::AnyBuiltin => None,
             },
             _ => None,
         }

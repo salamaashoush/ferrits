@@ -157,6 +157,10 @@ impl TypeRelation<'_> {
             // the event's by a checked read, so `MessageEvent<Point>` is a
             // `MessageEvent<any>` and a listener of either is the same entry.
             (Ty::PortEvent(_), Ty::PortEvent(_)) => true,
+            // A namespace holds no state, so one of node's modules decided as
+            // the program runs is any particular one: what it is read as is
+            // the type, and the word is the same.
+            (Ty::Module(crate::loader::Dep::AnyBuiltin), Ty::Module(_)) => true,
             // The same for the handles: what a pair says is how a message is
             // typed where it is written and read, never how it travels, so a
             // worker paired by its file's listeners is a bare `Worker`.

@@ -2102,9 +2102,14 @@ impl<'a> Infer<'a> {
                     // `undefined` already, so `cause?: unknown` and `cause:
                     // unknown` are one field here and its absence is the
                     // null pointer either way.
+                    //
+                    // A property whose type names one value is there in a
+                    // literal asserted at the layout, `{} as Builtin`: the
+                    // assertion claims it and the type says what it holds.
                     let mut ok = true;
                     for f in &w.fields {
-                        if !fields.iter().any(|g| g.name == f.name) && !f.ty.is_opt() && f.ty != Ty::Unknown {
+                        let claimed = self.asserted_literal == Some(o.node_id()) && crate::ty::single_valued(&f.ty);
+                        if !fields.iter().any(|g| g.name == f.name) && !f.ty.is_opt() && f.ty != Ty::Unknown && !claimed {
                             self.err(o.span, format!("missing property `{}`", f.name));
                             ok = false;
                         }

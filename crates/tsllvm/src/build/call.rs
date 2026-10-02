@@ -2480,6 +2480,7 @@ impl<'a> Builder<'a> {
     ) -> R<(RValue, Ty, Repr)> {
         let module = match dep {
             Dep::Builtin(m) => m,
+            Dep::AnyBuiltin => return err(self.file, c.span, "which of node's modules this is is decided as the program runs, so no member can be read through it"),
             // An addon's surface is the declaration file beside it, so the
             // question is asked of that file. What differs is only where the
             // body comes from, and `declare_napi` has already said so by
@@ -3167,6 +3168,7 @@ impl<'a> Builder<'a> {
     ) -> R<(RValue, Ty, Repr)> {
         let module = match dep {
             Dep::Builtin(m) => m,
+            Dep::AnyBuiltin => return err(self.file, span, "which of node's modules this is is decided as the program runs, so no member can be read through it"),
             Dep::Napi(_, dts) => {
                 return self.module_property(Dep::File(dts), name, span, node);
             }

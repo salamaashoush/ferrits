@@ -1694,7 +1694,7 @@ impl<'a> Infer<'a> {
                             Dep::Napi(_, dts) => self.a.exports[dts as usize]
                                 .get(m.property.name.as_str())
                                 .and_then(|e| e.class.clone()),
-                            Dep::Builtin(_) | Dep::Wasm(_) => None,
+                            Dep::Builtin(_) | Dep::Wasm(_) | Dep::AnyBuiltin => None,
                         })
                         .unwrap_or_default(),
                     _ => String::new(),
@@ -2258,7 +2258,7 @@ impl<'a> Infer<'a> {
                     Dep::Napi(_, dts) => self.a.exports[dts as usize]
                         .get(&prop)
                         .and_then(|e| e.func.clone()),
-                    Dep::Builtin(_) => None,
+                    Dep::Builtin(_) | Dep::AnyBuiltin => None,
                 };
                 let Some(key) = key.filter(|k| self.a.fns.contains_key(k)) else {
                     return self.rp_args(c);
