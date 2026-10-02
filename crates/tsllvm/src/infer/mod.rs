@@ -2767,10 +2767,10 @@ pub fn global_module(name: &str) -> Option<&'static str> {
     }
 }
 
-pub(crate) struct DeferredJoin<'a> {
+pub(crate) struct DeferredJoin {
     at: u32,
     parts: Vec<Ty>,
-    written: Vec<&'a TSType<'a>>,
+    written: Vec<Span>,
     span: Span,
     file: FileId,
 }
@@ -3353,7 +3353,7 @@ pub struct Infer<'a> {
     /// `I & J` read before `I` or `J` was whole, which happens to a member of
     /// one interface naming two others whose `extends` is merged later. The
     /// layout is reserved where it is written and filled once both are.
-    deferred_joins: Vec<DeferredJoin<'a>>,
+    deferred_joins: Vec<DeferredJoin>,
     interface_headers: HashMap<u32, InterfaceHeaderState>,
     interface_projections: HashSet<(u32, String)>,
     /// A `function f<T>(...)`, by name. It has no signature until a call site

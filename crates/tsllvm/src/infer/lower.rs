@@ -169,10 +169,43 @@ impl<'a> Infer<'a> {
             let shown = self.checked().checker.type_to_string(t);
             return Err(format!("`{shown}` holds itself, and a layout cannot"));
         }
+        // Inside an instance infer has bound type parameters by name, and a
+        // type mentioning them is what it comes to under those bindings:
+        // `Exclude<R, never>` with `R` bound is resolved by the check stage
+        // before it is read, as `T` alone always was.
+        // What no instance binds is read at its constraint, as a written
+        // generic signature's parameters are (`own_type_params`).
+        let bound = self.bound_names();
+        let at = self.checked().checker.instantiate_by_names(t, &bound);
+        let at = self.checked().checker.instantiate_at_constraints(at);
+        if at != t {
+            return self.lower(span, at);
+        }
         self.checked().lowering.push(t);
         let r = self.lower_view(span, t);
         self.checked().lowering.pop();
         r
+    }
+
+    /// The type parameters infer has bound where it is typing, raised into
+    /// the check stage, the innermost binding of each name; one with no
+    /// type the check stage can be handed is left unbound.
+    fn bound_names(&mut self) -> Vec<(String, checker::TypeId)> {
+        let mut names: Vec<(String, Ty)> = Vec::new();
+        for scope in self.type_params.iter().rev() {
+            for (n, t) in scope {
+                if !names.iter().any(|(m, _)| m == n) {
+                    names.push((n.clone(), t.clone()));
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(names.len());
+        for (n, t) in names {
+            if let Some(r) = self.raise(&t) {
+                out.push((n, r));
+            }
+        }
+        out
     }
 
     fn lower_view(&mut self, span: Span, t: checker::TypeId) -> Result<Ty, String> {
@@ -203,16 +236,23 @@ impl<'a> Infer<'a> {
                 self.assemble_union(span, u)
             }
             V::Array { element, .. } => Ty::Array(Box::new(self.lower(span, element)?)),
+            // Read as a written tuple is: `close_tuple` and `spread_into_tuple`
+            // are the one rule for a rest, a spread and the array a rest
+            // last leaves.
             V::Tuple { elements, .. } => {
                 let mut tuple = TupleTy::default();
-                for e in elements {
-                    if e.rest {
-                        return Err("a tuple with a rest element has no fixed offsets".into());
-                    }
+                let mut open = None;
+                let last = elements.len().saturating_sub(1);
+                for (i, e) in elements.iter().enumerate() {
                     let lowered = self.lower(span, e.t)?;
-                    tuple.push(if e.optional { lowered.opt() } else { lowered }, e.optional);
+                    if e.rest || e.variadic {
+                        let spread = if e.rest { Ty::Array(Box::new(lowered)) } else { lowered };
+                        self.spread_into_tuple(&mut tuple, &mut open, &spread, i == last)?;
+                    } else {
+                        tuple.push(if e.optional { lowered.opt() } else { lowered }, e.optional);
+                    }
                 }
-                Ty::Tuple(tuple)
+                self.close_tuple(tuple, open).map_err(|(message, _)| message)?
             }
             V::Reference { name, from_lib: true, args, .. } => {
                 let mut lowered = Vec::with_capacity(args.len());
@@ -230,25 +270,39 @@ impl<'a> Infer<'a> {
                     None => self.lower_object(span, t)?,
                 }
             }
+            // A program's own class is the one infer laid out for its
+            // declaration, instantiated with the lowered arguments where it is
+            // generic, by the path a reference written there takes.
             V::Class { name, declaration, args } => {
-                if !args.is_empty() {
-                    return Err(format!("`{name}` is generic, and its instantiations are not lowered yet"));
-                }
-                let unit = self.checked().unit_of.get(declaration.file as usize).copied().flatten();
-                match unit.and_then(|u| self.class_key_in(&name, u).cloned()) {
-                    Some(k) => Ty::Class(k),
-                    None => return Err(format!("`{name}` is a class this compiler has not laid out")),
+                let Some(unit) = self.checked().unit_of.get(declaration.file as usize).copied().flatten() else {
+                    return Err(format!("`{name}` is a class this compiler has not laid out"));
+                };
+                if args.is_empty() {
+                    match self.class_key_in(&name, unit).cloned() {
+                        Some(k) => Ty::Class(k),
+                        None => return Err(format!("`{name}` is a class this compiler has not laid out")),
+                    }
+                } else {
+                    let lowered = self.lower_all(span, &args)?;
+                    let quiet = std::mem::replace(&mut self.quiet, true);
+                    let r = self.class_ref(span, &name, super::decl::Written::Types(&lowered), unit);
+                    self.quiet = quiet;
+                    r.ok_or_else(|| format!("`{name}` has no instance for these arguments"))?
                 }
             }
             // A program's own interface is the type infer gave its
             // declaration, read by its name where it is declared, as a
             // reference written there would be.
             V::Reference { name, declaration: Some(d), from_lib: false, args }
-                if args.is_empty()
-                    && let Some(unit) = self.checked().unit_of.get(d.file as usize).copied().flatten() =>
+                if let Some(unit) = self.checked().unit_of.get(d.file as usize).copied().flatten() =>
             {
+                let lowered = self.lower_all(span, &args)?;
                 let quiet = std::mem::replace(&mut self.quiet, true);
-                let r = self.type_ref_with_params(span, None, &name, unit, false);
+                let r = if lowered.is_empty() {
+                    self.type_ref_with_params(span, None, &name, unit, false)
+                } else {
+                    self.instantiate(&name, span, super::decl::Written::Types(&lowered), unit)
+                };
                 self.quiet = quiet;
                 match r {
                     Ty::Error => self.lower_object(span, t)?,
@@ -257,18 +311,43 @@ impl<'a> Infer<'a> {
             }
             V::Reference { .. } | V::Object(_) => self.lower_object(span, t)?,
             V::Enum(_) => return Err("an enum is not lowered yet".into()),
-            V::Intersection(_) => match self.split_in_witness(t) {
+            V::Intersection(parts) => match self.split_in_witness(t) {
                 (rest, names) if !names.is_empty() => self.lower(span, rest)?,
-                _ => return Err("an intersection is not lowered yet".into()),
+                // The parts lowered, and joined by the rule a written `&`
+                // is: `intersect` decides what the value is held as.
+                _ => {
+                    let lowered = self.lower_all(span, &parts)?;
+                    let spans = vec![span; lowered.len()];
+                    let quiet = std::mem::replace(&mut self.quiet, true);
+                    let before = self.quiet_errors;
+                    let r = self.intersect(lowered, &spans, span);
+                    let failed = self.quiet_errors != before;
+                    self.quiet = quiet;
+                    if failed || r == Ty::Error {
+                        return Err("an intersection with no layout".into());
+                    }
+                    r
+                }
             },
-            V::UniqueSymbol(_) => return Err("a unique symbol is not lowered yet".into()),
+            // A pattern over strings is a string, as a written template
+            // literal type with such a hole is.
+            V::StringPattern => Ty::Str,
+            // A unique symbol is the one its declaration made, which infer
+            // keyed when it typed that declaration.
+            V::UniqueSymbol(name, declaration) => match declaration.and_then(|d| self.declared_unique_symbol(d)) {
+                Some(t) => t,
+                None => return Err(format!("`{name}` is a unique symbol no declaration of this program made")),
+            },
             V::BigIntLiteral(_) => Ty::BigInt,
             V::NonPrimitive => Ty::Sum(self.intern_sum(crate::ty::object_members())),
             // A type parameter is what the instantiation being typed bound
             // it to.
+            // Bound by name where an instance binds it and otherwise read at
+            // its constraint above; one the check stage could not hand over
+            // is the instance's own binding.
             V::TypeParameter(n) => match self.type_params.iter().rev().find_map(|s| s.get(&n)) {
                 Some(t) => t.clone(),
-                None => return Err(format!("`{n}` is a type parameter, which the instantiation decides")),
+                None => return Err(format!("`{n}` is a type parameter with no binding")),
             },
             V::Other(shown) => return Err(format!("`{shown}` has no representation here")),
         })
@@ -277,45 +356,78 @@ impl<'a> Infer<'a> {
     /// An object type: a function where it has only call or construct
     /// signatures, a record where it has only an index signature, and a
     /// layout of its properties otherwise.
+    /// An object type, read as a type literal written with its members is:
+    /// call or construct signatures make a function, its widest where there
+    /// are several, carrying any properties beside it; an index signature
+    /// alone is a record; anything else is a layout of its properties.
     fn lower_object(&mut self, span: Span, t: checker::TypeId) -> Result<Ty, String> {
         let o = self.checked().checker.object_view(t);
-        if o.properties.is_empty() && o.string_index.is_none() && o.number_index.is_none() {
-            let (sigs, construct) = if o.constructs.is_empty() { (o.calls.clone(), false) } else { (o.constructs.clone(), true) };
-            if sigs.len() == 1 {
-                let mut f = self.lower_signature(span, &sigs[0])?;
-                f.construct = construct;
-                return Ok(Ty::Fn(Box::new(f)));
+        let (sigs, construct) = if o.constructs.is_empty() { (o.calls.clone(), false) } else { (o.constructs.clone(), true) };
+        if !sigs.is_empty() {
+            let mut fns = Vec::with_capacity(sigs.len());
+            for s in &sigs {
+                fns.push(self.lower_signature(span, s)?);
             }
-            if sigs.len() > 1 {
-                return Err("an overloaded function type is not lowered yet".into());
+            let mut f = match fns.len() {
+                1 => fns.remove(0),
+                _ => self.widest_signature(fns).ok_or("overloads with no widest signature")?,
+            };
+            f.construct = construct;
+            if !o.properties.is_empty() {
+                let fields = self.lower_fields(span, &o.properties)?;
+                f.properties = Some(self.intern_shape(fields));
             }
+            return Ok(Ty::Fn(Box::new(f)));
         }
         if o.properties.is_empty()
-            && o.calls.is_empty()
-            && o.constructs.is_empty()
             && let Some(v) = o.string_index
         {
             return Ok(Ty::Dict(Box::new(self.lower(span, v)?)));
         }
-        if !o.calls.is_empty() || !o.constructs.is_empty() {
-            return Err("a callable object with properties is not lowered yet".into());
-        }
-        let mut fields = Vec::with_capacity(o.properties.len());
-        for p in o.properties {
+        let fields = self.lower_fields(span, &o.properties)?;
+        let index_value = match o.string_index {
+            Some(v) => Some(self.lower(span, v)?),
+            None => None,
+        };
+        let iface = !o.properties.is_empty() && o.properties.iter().all(|p| p.method);
+        let i = self.intern_layout(fields, super::decl::LayoutOptions { iface, index_value, spelled: true, ..Default::default() });
+        Ok(self.a.shape_ty(i))
+    }
+
+    fn lower_fields(&mut self, span: Span, properties: &[checker::PropertyView]) -> Result<Vec<Field>, String> {
+        let mut fields = Vec::with_capacity(properties.len());
+        for p in properties {
             let mut ty = self.lower(span, p.t)?;
             if p.optional {
                 ty = ty.opt_with(Nullish::UNDEF);
             }
-            fields.push(Field { optional: p.optional, name: p.name, ty, repr: Repr::Int });
+            fields.push(Field { optional: p.optional, name: p.name.clone(), ty, repr: Repr::Int });
         }
-        let i = self.intern_spelled(fields);
-        Ok(self.a.shape_ty(i))
+        Ok(fields)
     }
 
+    /// A signature, its own type parameters bound to their constraints as a
+    /// written one's are (`own_type_params`): a closure has one entry, so a
+    /// generic one is read at the widest it admits.
     fn lower_signature(&mut self, span: Span, s: &checker::SignatureView) -> Result<FnTy, String> {
-        if s.type_parameters > 0 {
-            return Err("a generic signature is not lowered yet".into());
+        let mut scope: rustc_hash::FxHashMap<String, Ty> = s.type_parameters.iter().map(|(n, _)| (n.clone(), Ty::Unknown)).collect();
+        self.type_params.push(scope.clone());
+        for (n, c) in &s.type_parameters {
+            if let Some(c) = c
+                && let Ok(t) = self.lower(span, *c)
+            {
+                scope.insert(n.clone(), t);
+            }
         }
+        if let Some(top) = self.type_params.last_mut() {
+            *top = scope;
+        }
+        let r = self.lower_signature_in_scope(span, s);
+        self.type_params.pop();
+        r
+    }
+
+    fn lower_signature_in_scope(&mut self, span: Span, s: &checker::SignatureView) -> Result<FnTy, String> {
         let mut params = Vec::with_capacity(s.params.len());
         for p in &s.params {
             params.push(self.lower(span, *p)?);
@@ -568,7 +680,7 @@ impl<'a> Infer<'a> {
                 V::Boolean => left.kinds |= 1 << 3,
                 V::BooleanLiteral(b) => left.bools.push(b),
                 V::BigInt | V::BigIntLiteral(_) => left.kinds |= 1 << 4,
-                V::EsSymbol | V::UniqueSymbol(_) => left.kinds |= 1 << 5,
+                V::EsSymbol | V::UniqueSymbol(..) => left.kinds |= 1 << 5,
                 V::Enum(_) => left.kinds |= (1 << 1) | (1 << 2),
                 _ => left.objects.push(m),
             }
@@ -862,6 +974,24 @@ impl<'a> Infer<'a> {
             }
         }
         out
+    }
+
+    /// The type infer gave the variable a `unique symbol` was declared by.
+    fn declared_unique_symbol(&mut self, d: checker::Decl) -> Option<Ty> {
+        let unit = self.checked().unit_of.get(d.file as usize).copied().flatten()?;
+        let local = match self.checked().checker.sem(d.file).nodes().kind(d.node) {
+            oxc_ast::AstKind::VariableDeclarator(v) => match &v.id {
+                oxc_ast::ast::BindingPattern::BindingIdentifier(id) => id.symbol_id.get()?,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let global = oxc_syntax::symbol::SymbolId::from_usize(local.index() + self.graph.units[unit as usize].sym_base);
+        self.a.var_ty.get(&global).cloned().filter(|t| matches!(t, Ty::UniqueSym(_)))
+    }
+
+    fn lower_all(&mut self, span: Span, ts: &[checker::TypeId]) -> Result<Vec<Ty>, String> {
+        ts.iter().map(|t| self.lower(span, *t)).collect()
     }
 
     /// A parameter's type as the check stage reads it off its contextual

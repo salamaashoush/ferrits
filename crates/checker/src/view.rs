@@ -21,7 +21,11 @@ pub enum TypeView {
     Boolean,
     EsSymbol,
     NonPrimitive,
-    UniqueSymbol(String),
+    /// A `unique symbol`, by its name and the declaration that made it.
+    UniqueSymbol(String, Option<Decl>),
+    /// `` `${number} day` `` and `Uppercase<string>`: a pattern over
+    /// strings with a hole no literal fills.
+    StringPattern,
     StringLiteral(String),
     NumberLiteral(f64),
     BigIntLiteral(String),
@@ -50,7 +54,10 @@ pub enum TypeView {
 pub struct TupleElement {
     pub t: TypeId,
     pub optional: bool,
+    /// `...T[]`, where `t` is the element type.
     pub rest: bool,
+    /// `...T`, where `t` is the tuple or array spread.
+    pub variadic: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -77,12 +84,18 @@ pub struct SignatureView {
     pub min_args: usize,
     pub rest: bool,
     pub ret: TypeId,
-    pub type_parameters: usize,
+    /// Each type parameter's name and constraint, where it has one.
+    pub type_parameters: Vec<(String, Option<TypeId>)>,
 }
 
 impl Checker<'_> {
     /// What `t` is, one level deep.
     pub fn view(&mut self, t: TypeId) -> TypeView {
+        // `NoInfer<T>` and a conditional's substitution hold what their base
+        // holds; only inference reads them apart.
+        if let TypeData::Substitution { base, .. } = self.ty(t).data {
+            return self.view(base);
+        }
         let f = self.flags(t);
         if f.intersects(TypeFlags::ANY) {
             return TypeView::Any;
@@ -143,7 +156,11 @@ impl Checker<'_> {
             return TypeView::EsSymbol;
         }
         if let TypeData::UniqueSymbol { name } = &self.ty(t).data {
-            return TypeView::UniqueSymbol(name.clone());
+            let declaration = self.ty(t).symbol.and_then(|s| self.symbols.get(s).declarations.first().copied());
+            return TypeView::UniqueSymbol(name.clone(), declaration);
+        }
+        if f.intersects(TypeFlags::TEMPLATE_LITERAL | TypeFlags::STRING_MAPPING) {
+            return TypeView::StringPattern;
         }
         if f.intersects(TypeFlags::NON_PRIMITIVE) {
             return TypeView::NonPrimitive;
@@ -172,7 +189,12 @@ impl Checker<'_> {
             let elements = args
                 .iter()
                 .zip(element_flags)
-                .map(|(t, f)| TupleElement { t: *t, optional: f.intersects(ElementFlags::OPTIONAL), rest: f.intersects(ElementFlags::VARIABLE) })
+                .map(|(t, f)| TupleElement {
+                    t: *t,
+                    optional: f.intersects(ElementFlags::OPTIONAL),
+                    rest: f.intersects(ElementFlags::REST),
+                    variadic: f.intersects(ElementFlags::VARIADIC),
+                })
                 .collect();
             return TypeView::Tuple { elements, readonly: *readonly };
         }
@@ -246,7 +268,15 @@ impl Checker<'_> {
         let sig = self.signature(s).clone();
         let params = sig.parameters.iter().map(|p| self.get_type_of_symbol(*p)).collect();
         let ret = self.return_type_of_signature(s);
-        SignatureView { params, min_args: sig.min_argument_count, rest: sig.has_rest, ret, type_parameters: sig.type_parameters.len() }
+        let type_parameters = sig
+            .type_parameters
+            .iter()
+            .map(|tp| {
+                let name = self.ty(*tp).symbol.map(|s| self.symbols.get(s).name.clone()).unwrap_or_default();
+                (name, self.constraint_of_type_parameter(*tp))
+            })
+            .collect();
+        SignatureView { params, min_args: sig.min_argument_count, rest: sig.has_rest, ret, type_parameters }
     }
 
     /// The call signatures of a type, as the compiler reads them.

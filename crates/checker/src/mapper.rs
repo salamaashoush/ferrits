@@ -29,4 +29,10 @@ pub enum Mapper {
     /// (`nonFixingMapper`).
     Fixing(crate::inference::InferenceContextId),
     NonFixing(crate::inference::InferenceContextId),
+    /// Each type parameter whose name is listed to the type beside it: a
+    /// host's own instantiation, whose scopes bind parameters by name.
+    Names(Vec<(String, TypeId)>),
+    /// Every type parameter to its constraint, or `unknown` where it has
+    /// none: a generic read at the widest it admits.
+    Constraints,
 }

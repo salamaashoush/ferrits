@@ -164,6 +164,28 @@ impl Checker<'_> {
         self.symbols.globals.insert(name.to_string(), id);
     }
 
+    /// `t` with each type parameter it mentions that `names` binds replaced
+    /// by the type bound, then resolved as `tsc` resolves an instantiation:
+    /// a conditional, an indexed access or `NoInfer` over a bound parameter
+    /// is the type it comes to. `t` itself where it mentions none.
+    pub fn instantiate_by_names(&mut self, t: TypeId, names: &[(String, TypeId)]) -> TypeId {
+        if names.is_empty() || !self.could_contain_type_variables(t, &mut Default::default()) {
+            return t;
+        }
+        let m = self.mapper(crate::mapper::Mapper::Names(names.to_vec()));
+        self.instantiate_type(t, Some(m))
+    }
+
+    /// `t` with every type parameter it still mentions read at its
+    /// constraint, resolved as an instantiation is.
+    pub fn instantiate_at_constraints(&mut self, t: TypeId) -> TypeId {
+        if !self.could_contain_type_variables(t, &mut Default::default()) {
+            return t;
+        }
+        let m = self.mapper(crate::mapper::Mapper::Constraints);
+        self.instantiate_type(t, Some(m))
+    }
+
     /// Whether two types are one type, a fresh literal and its regular
     /// twin being one.
     pub fn same_type(&mut self, a: TypeId, b: TypeId) -> bool {

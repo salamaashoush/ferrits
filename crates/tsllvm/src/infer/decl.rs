@@ -10,16 +10,16 @@ use super::*;
 use super::ALIAS_DEPTH;
 
 #[derive(Default)]
-struct LayoutOptions {
-    iface: bool,
-    null_proto: bool,
-    cells: Vec<crate::infer::Cell>,
-    brands: Vec<Ty>,
-    ordered: bool,
-    index_value: Option<Ty>,
+pub(super) struct LayoutOptions {
+    pub(super) iface: bool,
+    pub(super) null_proto: bool,
+    pub(super) cells: Vec<crate::infer::Cell>,
+    pub(super) brands: Vec<Ty>,
+    pub(super) ordered: bool,
+    pub(super) index_value: Option<Ty>,
     /// The fields come from a type the program wrote rather than from a value
     /// it made, so their order is a declaration's.
-    spelled: bool,
+    pub(super) spelled: bool,
 }
 
 /// Borrowed property metadata; materialize a type only when a projection keeps it.
@@ -2526,7 +2526,7 @@ impl<'a> Infer<'a> {
     /// single arity to widen to, and a union of the parameters at some
     /// position may be more members than a cell has tags. Either way the
     /// member stays refused by name, which is the answer it had.
-    fn widest_signature(&mut self, sigs: Vec<crate::ty::FnTy>) -> Option<crate::ty::FnTy> {
+    pub(super) fn widest_signature(&mut self, sigs: Vec<crate::ty::FnTy>) -> Option<crate::ty::FnTy> {
         // One signature is its own widest, rest or no rest; it is here at
         // all so a generic one has a set for its syntax to be filed under.
         if let [only] = &sigs[..] {
@@ -3985,11 +3985,11 @@ impl<'a> Infer<'a> {
     /// The span and the arguments are parameters rather than a type reference,
     /// because an `extends` clause is the other syntax for the same thing and
     /// is not a `TSTypeReference`.
-    fn instantiate(
+    pub(super) fn instantiate(
         &mut self,
         name: &str,
         span: Span,
-        written: &[&'a TSType<'a>],
+        written: Written<'_, 'a>,
         home: FileId,
     ) -> Ty {
         if self.member_read_pending { return Ty::Error; }
@@ -4305,7 +4305,7 @@ impl<'a> Infer<'a> {
         name: &str,
         home: FileId,
         params: &[crate::infer::TypeParam<'a>],
-        written: &[&'a TSType<'a>],
+        written: Written<'_, 'a>,
     ) -> Option<HashMap<String, Ty>> {
         if written.len() > params.len() {
             self.err(
@@ -4334,24 +4334,25 @@ impl<'a> Infer<'a> {
                 me.file = save;
                 ty
             };
-            let t = match (written.get(i), p.default, p.constraint) {
+            let arg = written.get(i);
+            let any = matches!(arg, Some(WrittenArg::Syntax(TSType::TSAnyKeyword(_))) | Some(WrittenArg::Type(Ty::Any)));
+            let t = match (arg, p.default, p.constraint) {
                 // `CommandDef<any>` says the argument does not matter, and
                 // what a constrained parameter is when it does not matter is
                 // the constraint: that is the most general type the
                 // declaration accepts. Without this the argument would be
                 // `unknown`, which satisfies no constraint and makes every use
                 // of it inside the body an error about the wrong thing.
-                (Some(TSType::TSAnyKeyword(_)), _, Some(c)) => {
-                    in_scope(self, c, &out)
-                }
+                (Some(_), _, Some(c)) if any => in_scope(self, c, &out),
                 // The same sentence for a parameter with nothing to fall back
                 // to. What a type argument that does not matter is, when the
                 // declaration says nothing about it, is `unknown`: the type
                 // the parameter already has where no argument is written at
                 // all, and the one the refusal points at. A value that lands
                 // in one still cannot be read without a test.
-                (Some(TSType::TSAnyKeyword(_)), _, None) => Ty::Unknown,
-                (Some(w), _, _) => self.resolve(w),
+                (Some(_), _, None) if any => Ty::Unknown,
+                (Some(WrittenArg::Syntax(w)), _, _) => self.resolve(w),
+                (Some(WrittenArg::Type(t)), _, _) => t,
                 // The same thing said as a default rather than at a use.
                 // `E extends Env = any` is a declaration declining to repeat
                 // itself, and what it declines to repeat is `Env`: no other
@@ -4375,6 +4376,55 @@ impl<'a> Infer<'a> {
             out.insert(p.name.clone(), t);
         }
         Some(out)
+    }
+
+    /// A spread in a tuple, `...T`: a tuple's elements are spliced in, and
+    /// an array last leaves the tuple open over its element, at the minimum
+    /// it holds. Anything else has no length to put later positions at.
+    pub(super) fn spread_into_tuple(
+        &self,
+        elems: &mut crate::ty::TupleTy,
+        open: &mut Option<(Ty, usize)>,
+        spread: &Ty,
+        last: bool,
+    ) -> Result<(), String> {
+        match spread.inner() {
+            Ty::Tuple(items) => {
+                elems.extend(items);
+                Ok(())
+            }
+            Ty::Array(elem) if last => {
+                *open = Some(((**elem).clone(), spread.minimum_len()));
+                Ok(())
+            }
+            other => Err(format!(
+                "a tuple spread needs a tuple; `{}` has no length, so the elements after it are at no fixed offset",
+                self.a.show(other)
+            )),
+        }
+    }
+
+    /// A tuple once its elements are read. One left open by an array last is
+    /// that array where every fixed position holds its element: the same
+    /// array at run time, with a minimum length an `A[]` does not have.
+    pub(super) fn close_tuple(
+        &self,
+        elems: crate::ty::TupleTy,
+        open: Option<(Ty, usize)>,
+    ) -> Result<Ty, (String, crate::ty::TupleTy)> {
+        let Some((elem, rest_minimum)) = open else { return Ok(Ty::Tuple(elems)) };
+        let array = Ty::Array(Box::new(elem.clone()));
+        if elems.iter().all(|e| *e == elem) {
+            let minimum = elems.required_count() + rest_minimum;
+            return Ok(if minimum == 0 { array } else { Ty::ArrayMin(Box::new(array), minimum) });
+        }
+        let shown = self.a.show(&array).to_string();
+        Err((
+            format!(
+                "a tuple spread needs a tuple; `{shown}` has no length, and the positions before it do not all hold its element type, so this is neither a tuple nor that array"
+            ),
+            elems,
+        ))
     }
 
     /// One pattern, reusing an entry when the same pattern was written before.
@@ -5134,7 +5184,7 @@ impl<'a> Infer<'a> {
         self.intern_layout(fields, LayoutOptions { null_proto: true, cells, ..Default::default() })
     }
 
-    fn intern_layout(&mut self, fields: Vec<Field>, options: LayoutOptions) -> u32 {
+    pub(super) fn intern_layout(&mut self, fields: Vec<Field>, options: LayoutOptions) -> u32 {
         let LayoutOptions { iface, null_proto, cells, brands, ordered, index_value, spelled } = options;
         let keys = js_key_order(fields.iter().map(|f| f.name.clone()).collect());
         // The cells travel with the fields through the sort, so what is
@@ -5488,7 +5538,7 @@ impl<'a> Infer<'a> {
                     Some(a) => a.params.iter().collect(),
                     None => Vec::new(),
                 };
-                return self.instantiate(&n, span, &written, home);
+                return self.instantiate(&n, span, Written::Syntax(&written), home);
             }
             if let Some(k) = self.a.enum_scope[file].get(&n) {
                 // An enum holding both kinds is a value that is either, which
@@ -5525,7 +5575,7 @@ impl<'a> Infer<'a> {
                     Some(a) => a.params.iter().collect(),
                     None => Vec::new(),
                 };
-                return self.class_ref(span, &n, &written, home).unwrap_or(Ty::Error);
+                return self.class_ref(span, &n, Written::Syntax(&written), home).unwrap_or(Ty::Error);
             }
             // An alias written in another file names types in that file's
             // scope, so it is resolved there rather than here.
@@ -5978,20 +6028,8 @@ impl<'a> Infer<'a> {
                         // after it has no offsets at all. Both stay refused.
                         TSTupleElement::TSRestType(r) => {
                             let e = self.resolve(&r.type_annotation);
-                            match e.inner() {
-                                Ty::Tuple(items) => elems.extend(items),
-                                Ty::Array(elem) if i == last => open = Some(((**elem).clone(), e.minimum_len())),
-                                other => {
-                                    let shown = self.a.show(other).to_string();
-                                    self.err(
-                                        r.span,
-                                        format!(
-                                            "a tuple spread needs a tuple; `{shown}` has \
-                                             no length, so the elements after it are at \
-                                             no fixed offset"
-                                        ),
-                                    );
-                                }
+                            if let Err(message) = self.spread_into_tuple(&mut elems, &mut open, &e, i == last) {
+                                self.err(r.span, message);
                             }
                         }
                         other => match other.as_ts_type() {
@@ -6003,23 +6041,13 @@ impl<'a> Infer<'a> {
                         },
                     }
                 }
-                if let Some((elem, rest_minimum)) = open {
-                    let array = Ty::Array(Box::new(elem.clone()));
-                    if elems.iter().all(|e| *e == elem) {
-                        let minimum = elems.required_count() + rest_minimum;
-                        return if minimum == 0 { array } else { Ty::ArrayMin(Box::new(array), minimum) };
+                match self.close_tuple(elems, open) {
+                    Ok(t) => t,
+                    Err((message, elems)) => {
+                        self.err(t.span, message);
+                        Ty::Tuple(elems)
                     }
-                    let shown = self.a.show(&array).to_string();
-                    self.err(
-                        t.span,
-                        format!(
-                            "a tuple spread needs a tuple; `{shown}` has no length, and the \
-                             positions before it do not all hold its element type, so this \
-                             is neither a tuple nor that array"
-                        ),
-                    );
                 }
-                Ty::Tuple(elems)
             }
             // `[x: number, y?: string]`. A label is documentation: TypeScript
             // erases it, and two tuples differing only in their labels are one
@@ -6527,91 +6555,8 @@ impl<'a> Infer<'a> {
             // ask for.
             TSType::TSIntersectionType(i) => {
                 let all: Vec<Ty> = i.types.iter().map(|t| self.resolve(t)).collect();
-                if all.contains(&Ty::Never) { return Ty::Never; }
-                if all.contains(&Ty::Any) { return Ty::Any; }
-                // `{}` in an intersection says the value is not null and
-                // nothing else, so it joins no field to a layout and narrows
-                // no primitive. `type CustomHeader = string & {}` is what a
-                // library writes to keep a union of literals suggesting them
-                // while still accepting any string, and Hono's headers are
-                // that; without this it read as `&` over a string.
-                //
-                // An empty shape with a name is not this: it may be an
-                // interface whose body has not been read yet, and dropping
-                // that would answer before the answer exists.
-                //
-                // `unknown` joins nothing for the same reason one level up:
-                // it is the top of the lattice, so `unknown & T` is `T` and
-                // `tsc` writes exactly that.
-                let empty = |me: &Self, t: &Ty| match t {
-                    Ty::Shape(i) => {
-                        let sh = &me.a.shapes[*i as usize];
-                        sh.name.is_none() && sh.fields.is_empty()
-                    }
-                    _ => false,
-                };
-                let excludes_nullish = all.iter().any(|ty| empty(self, ty));
-                let kept: Vec<usize> = (0..all.len())
-                    .filter(|k| all[*k] != Ty::Unknown && !empty(self, &all[*k])).collect();
-                if kept.is_empty() {
-                    return if excludes_nullish { self.non_nullable(i.span, Ty::Unknown) } else { Ty::Unknown };
-                }
-                let parts: Vec<Ty> = kept.iter().map(|k| {
-                    let ty = all[*k].clone();
-                    if excludes_nullish { self.non_nullable(i.span, ty) } else { ty }
-                }).collect();
-                if parts.len() == 1 { return parts[0].clone(); }
-                let written: Vec<&'a TSType<'a>> =
-                    kept.iter().map(|k| &i.types[*k]).collect();
-                if let Some(intersection) = parts.iter().skip(1)
-                    .try_fold(parts[0].clone(), |left, right| left.intersect_primitive(right))
-                {
-                    return intersection;
-                }
-                // One part that is not a layout, beside layouts that hold no
-                // fields, is that part. `ContextVariableMap & Record<string,
-                // unknown>` is the shape, where the interface is empty and
-                // declared so that a program can augment it: `tsc` answers the
-                // record, and every field this could have merged in is one the
-                // empty side does not have.
-                //
-                // Only where a part is not a layout, which is the case this is
-                // an error in today. A named empty shape is otherwise kept,
-                // because it may be an interface this pass has not read the
-                // body of, and answering early there would answer wrongly for
-                // a program that works.
-                let mut outsiders =
-                    parts.iter().filter(|p| !matches!(p.inner(), Ty::Shape(_)));
-                if let (Some(one), None) = (outsiders.next(), outsiders.next()) {
-                    let one = one.clone();
-                    let rest_empty = parts.iter().all(|p| match p.inner() {
-                        Ty::Shape(i) => self.a.shapes[*i as usize].fields.is_empty(),
-                        _ => true,
-                    });
-                    if rest_empty {
-                        return one;
-                    }
-                    // A primitive beside layouts is the primitive: `bigint &
-                    // Brand<"Size">` is how Effect brands one, and the field
-                    // the brand declares is never in the value, which is a
-                    // number at run time and nothing else. A property hung on
-                    // a primitive is then refused where it is read, by name,
-                    // rather than the type it was read through.
-                    if matches!(
-                        one.inner(),
-                        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Num | Ty::NumSet(_)
-                            | Ty::Bool | Ty::BoolLit(_) | Ty::BigInt | Ty::Symbol
-                    ) {
-                        return one;
-                    }
-                }
-                // `{ a } & (B | C)` is `({ a } & B) | ({ a } & C)`, which is
-                // TypeScript's own rule and the shape every AST declaration
-                // reaches for: `FormalParameter` is `{ decorators? }` joined
-                // to a union of four patterns. Without the distribution the
-                // union is refused for not being a layout, which is true of
-                // the union and false of every member of it.
-                self.join_distributed(&parts, &written, i.span)
+                let spans: Vec<Span> = i.types.iter().map(|t| t.span()).collect();
+                self.intersect(all, &spans, i.span)
             }            // `v is string` and `asserts v is string`. What the call answers is
             // a `boolean` and nothing respectively; what it *proves* is read
             // off the same annotation by `predicate_of`, which has the
@@ -6674,12 +6619,101 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// `A & B` once its parts are read, written or lowered from the check
+    /// stage: one rule for what an intersection is held as.
+    pub(super) fn intersect(&mut self, all: Vec<Ty>, spans: &[Span], span: Span) -> Ty {
+        if all.contains(&Ty::Never) { return Ty::Never; }
+        if all.contains(&Ty::Any) { return Ty::Any; }
+        // `{}` in an intersection says the value is not null and
+        // nothing else, so it joins no field to a layout and narrows
+        // no primitive. `type CustomHeader = string & {}` is what a
+        // library writes to keep a union of literals suggesting them
+        // while still accepting any string, and Hono's headers are
+        // that; without this it read as `&` over a string.
+        //
+        // An empty shape with a name is not this: it may be an
+        // interface whose body has not been read yet, and dropping
+        // that would answer before the answer exists.
+        //
+        // `unknown` joins nothing for the same reason one level up:
+        // it is the top of the lattice, so `unknown & T` is `T` and
+        // `tsc` writes exactly that.
+        let empty = |me: &Self, t: &Ty| match t {
+            Ty::Shape(i) => {
+                let sh = &me.a.shapes[*i as usize];
+                sh.name.is_none() && sh.fields.is_empty()
+            }
+            _ => false,
+        };
+        let excludes_nullish = all.iter().any(|ty| empty(self, ty));
+        let kept: Vec<usize> = (0..all.len())
+            .filter(|k| all[*k] != Ty::Unknown && !empty(self, &all[*k])).collect();
+        if kept.is_empty() {
+            return if excludes_nullish { self.non_nullable(span, Ty::Unknown) } else { Ty::Unknown };
+        }
+        let parts: Vec<Ty> = kept.iter().map(|k| {
+            let ty = all[*k].clone();
+            if excludes_nullish { self.non_nullable(span, ty) } else { ty }
+        }).collect();
+        if parts.len() == 1 { return parts[0].clone(); }
+        let written: Vec<Span> = kept.iter().map(|k| spans[*k]).collect();
+        if let Some(intersection) = parts.iter().skip(1)
+            .try_fold(parts[0].clone(), |left, right| left.intersect_primitive(right))
+        {
+            return intersection;
+        }
+        // One part that is not a layout, beside layouts that hold no
+        // fields, is that part. `ContextVariableMap & Record<string,
+        // unknown>` is the shape, where the interface is empty and
+        // declared so that a program can augment it: `tsc` answers the
+        // record, and every field this could have merged in is one the
+        // empty side does not have.
+        //
+        // Only where a part is not a layout, which is the case this is
+        // an error in today. A named empty shape is otherwise kept,
+        // because it may be an interface this pass has not read the
+        // body of, and answering early there would answer wrongly for
+        // a program that works.
+        let mut outsiders =
+            parts.iter().filter(|p| !matches!(p.inner(), Ty::Shape(_)));
+        if let (Some(one), None) = (outsiders.next(), outsiders.next()) {
+            let one = one.clone();
+            let rest_empty = parts.iter().all(|p| match p.inner() {
+                Ty::Shape(i) => self.a.shapes[*i as usize].fields.is_empty(),
+                _ => true,
+            });
+            if rest_empty {
+                return one;
+            }
+            // A primitive beside layouts is the primitive: `bigint &
+            // Brand<"Size">` is how Effect brands one, and the field
+            // the brand declares is never in the value, which is a
+            // number at run time and nothing else. A property hung on
+            // a primitive is then refused where it is read, by name,
+            // rather than the type it was read through.
+            if matches!(
+                one.inner(),
+                Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Num | Ty::NumSet(_)
+                    | Ty::Bool | Ty::BoolLit(_) | Ty::BigInt | Ty::Symbol
+            ) {
+                return one;
+            }
+        }
+        // `{ a } & (B | C)` is `({ a } & B) | ({ a } & C)`, which is
+        // TypeScript's own rule and the shape every AST declaration
+        // reaches for: `FormalParameter` is `{ decorators? }` joined
+        // to a union of four patterns. Without the distribution the
+        // union is refused for not being a layout, which is true of
+        // the union and false of every member of it.
+        self.join_distributed(&parts, &written, span)
+    }
+
     /// `&` over parts one of which may be a union, distributed: `{ a } & (B
     /// | C)` is `({ a } & B) | ({ a } & C)`, which is TypeScript's own rule
     /// and the shape every AST declaration reaches for. Recursive, because
     /// a member may be a union itself: `Issue & { input }` where `Issue` is
     /// a union whose members include one.
-    fn join_distributed(&mut self, parts: &[Ty], written: &[&'a TSType<'a>], span: Span) -> Ty {
+    fn join_distributed(&mut self, parts: &[Ty], written: &[Span], span: Span) -> Ty {
         if parts.iter().any(|part| matches!(part, Ty::Indexed { .. }))
             || (parts.iter().any(|part| matches!(part, Ty::Class(_)))
                 && parts.iter().any(|part| matches!(part, Ty::Dict(_))))
@@ -6779,7 +6813,7 @@ impl<'a> Infer<'a> {
     /// Split out of the `&` arm because the distribution over a union calls it
     /// once per member: the union itself is not a layout and each of its
     /// members is, which is the whole of what `(A | B) & C` means.
-    fn join_shapes(&mut self, parts: &[Ty], written: &[&'a TSType<'a>], span: Span) -> Ty {
+    fn join_shapes(&mut self, parts: &[Ty], written: &[Span], span: Span) -> Ty {
         if parts.iter().any(|p| matches!(p.inner(), Ty::Shape(i) | Ty::Iface(i) if self.interface_pending(*i))) {
             let at = self.a.shapes.len() as u32;
             self.a.shapes.push(Shape::default());
@@ -6836,11 +6870,11 @@ impl<'a> Infer<'a> {
                 }
                 Ty::Class(class) => {
                     let joined = parts.iter().map(|part| self.a.show(part).to_string()).collect::<Vec<_>>().join(" & ");
-                    self.err(t.span(), format!("`&` joins object types; `{joined}` needs an intersection view that preserves class `{class}`"));
+                    self.err(*t, format!("`&` joins object types; `{joined}` needs an intersection view that preserves class `{class}`"));
                     return Ty::Error;
                 }
                 _ => {
-                    self.err(t.span(), format!("`&` joins object types, and `{p}` is not one"));
+                    self.err(*t, format!("`&` joins object types, and `{p}` is not one"));
                     return Ty::Error;
                 }
             };
@@ -6893,7 +6927,7 @@ impl<'a> Infer<'a> {
                     Some(k) => {
                         let own = fields[k].ty.clone();
                         self.err(
-                            t.span(),
+                            *t,
                             format!(
                                 "`{}` is `{}` on one side of the `&` and `{}` on the \
                                  other, and neither is the other",
@@ -7903,7 +7937,7 @@ impl<'a> Infer<'a> {
                     None => Vec::new(),
                 };
                 let Some(args) =
-                    self.bind_type_args(class.span, &g.name, g.file, &g.params, &written)
+                    self.bind_type_args(class.span, &g.name, g.file, &g.params, Written::Syntax(&written))
                 else {
                     return;
                 };
@@ -12597,5 +12631,36 @@ impl<'a> Infer<'a> {
             return Some(self.property_key_ty(span));
         }
         None
+    }
+}
+
+/// Type arguments as a use wrote them or as types already read: a reference
+/// in the source, or one the check stage answered and lowering hands over.
+/// Both bind through `bind_type_args`, so a default, a constraint and `any`
+/// mean the same either way.
+#[derive(Clone, Copy)]
+pub(super) enum Written<'w, 'a> {
+    Syntax(&'w [&'a TSType<'a>]),
+    Types(&'w [Ty]),
+}
+
+pub(super) enum WrittenArg<'a> {
+    Syntax(&'a TSType<'a>),
+    Type(Ty),
+}
+
+impl<'a> Written<'_, 'a> {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Written::Syntax(w) => w.len(),
+            Written::Types(t) => t.len(),
+        }
+    }
+
+    pub(super) fn get(&self, i: usize) -> Option<WrittenArg<'a>> {
+        match self {
+            Written::Syntax(w) => w.get(i).map(|t| WrittenArg::Syntax(t)),
+            Written::Types(t) => t.get(i).cloned().map(WrittenArg::Type),
+        }
     }
 }

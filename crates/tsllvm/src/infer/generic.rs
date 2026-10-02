@@ -1692,7 +1692,7 @@ impl<'a> Infer<'a> {
         &mut self,
         span: Span,
         name: &str,
-        written: &[&'a TSType<'a>],
+        written: super::decl::Written<'_, 'a>,
         home: FileId,
     ) -> Option<Ty> {
         let g = self.generic_class_in(name, home)?;

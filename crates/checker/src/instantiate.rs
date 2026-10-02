@@ -35,6 +35,26 @@ impl Checker<'_> {
             Mapper::NonFixing(ctx) => self.map_through_inference(ctx, t, false),
             Mapper::ReportUnreliable => self.report_marker(t, false),
             Mapper::ReportUnmeasurable => self.report_marker(t, true),
+            Mapper::Constraints => {
+                if !self.flags(t).intersects(TypeFlags::TYPE_PARAMETER) {
+                    return t;
+                }
+                match self.constraint_of_type_parameter(t) {
+                    // A constraint naming parameters is read the same way.
+                    Some(c) => {
+                        let m = self.mapper(Mapper::Constraints);
+                        self.instantiate_type(c, Some(m))
+                    }
+                    None => self.unknown,
+                }
+            }
+            Mapper::Names(names) => {
+                if !self.flags(t).intersects(TypeFlags::TYPE_PARAMETER) {
+                    return t;
+                }
+                let Some(name) = self.ty(t).symbol.map(|s| self.symbols.get(s).name.clone()) else { return t };
+                names.iter().find(|(n, _)| *n == name).map_or(t, |(_, to)| *to)
+            }
         }
     }
 
