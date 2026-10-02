@@ -188,11 +188,6 @@ impl Checker<'_> {
         false
     }
 
-    fn is_function_object_type(&mut self, t: TypeId) -> bool {
-        let r = self.resolve_structured_type_members(t);
-        !r.call_signatures.is_empty() || !r.construct_signatures.is_empty()
-    }
-
     /// `filterType`: the constituents that pass, the origin kept where it can
     /// be.
     pub fn filter_type(&mut self, t: TypeId, mut keep: impl FnMut(&mut Self, TypeId) -> bool) -> TypeId {

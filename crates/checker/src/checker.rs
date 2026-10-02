@@ -23,8 +23,18 @@ pub struct Options {
 /// and its labels.
 pub(crate) type TupleKey = (Vec<ElementFlags>, bool, Vec<Option<String>>);
 
-/// A union's constituents, its origin and its alias, which together name it.
-type UnionKey = (Vec<TypeId>, Option<TypeId>, Option<Alias>);
+/// A union's constituents, its origin and its alias, which together name it
+/// (`getUnionKey`): an origin that is a union or an intersection is keyed by
+/// its members, since one is made afresh each time the union is asked for.
+type UnionKey = (Vec<TypeId>, OriginKey, Option<Alias>);
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum OriginKey {
+    None,
+    Union,
+    Intersection,
+    Other(TypeId, Vec<TypeId>),
+}
 
 /// One error, at a span of one file.
 #[derive(Clone, Debug)]
@@ -227,6 +237,11 @@ pub struct Checker<'a> {
     pub(crate) non_inferrable_any: TypeId,
     /// `patternForType`: the pattern a pattern's implied type came from.
     pub(crate) pattern_for_type: FxHashMap<TypeId, (crate::symbol::FileId, oxc_syntax::node::NodeId)>,
+    /// `iterationTypesCache`, keyed by the type and the cached use flags.
+    pub(crate) iteration_types_cache: FxHashMap<(TypeId, u32), crate::iteration::IterationTypes>,
+    /// `NodeCheckFlagsInCheckIdentifier`: the references whose destructured
+    /// parent type is being asked for.
+    pub(crate) in_check_identifier: rustc_hash::FxHashSet<crate::symbol::Decl>,
     /// `contextualBindingPatterns`: the patterns whose implied types are
     /// being computed.
     pub(crate) contextual_binding_patterns: Vec<(crate::symbol::FileId, &'a oxc_ast::ast::BindingPattern<'a>)>,
@@ -353,6 +368,8 @@ impl<'a> Checker<'a> {
             any_array_type: placeholder,
             non_inferrable_any: placeholder,
             pattern_for_type: FxHashMap::default(),
+            iteration_types_cache: FxHashMap::default(),
+            in_check_identifier: rustc_hash::FxHashSet::default(),
             contextual_binding_patterns: Vec::new(),
             silent_never: placeholder,
             implicit_never: placeholder,
@@ -391,6 +408,7 @@ impl<'a> Checker<'a> {
         c.auto_type = c.intrinsic(TypeFlags::ANY, "any");
         c.types[c.auto_type.0 as usize].object_flags = ObjectFlags::NON_INFERRABLE_TYPE;
         c.silent_never = c.intrinsic(TypeFlags::NEVER, "never");
+        c.types[c.silent_never.0 as usize].object_flags |= ObjectFlags::NON_INFERRABLE_TYPE;
         c.implicit_never = c.intrinsic(TypeFlags::NEVER, "never");
         c.wildcard = c.intrinsic(TypeFlags::ANY, "any");
         c.non_inferrable_any = c.intrinsic(TypeFlags::ANY, "any");
@@ -619,11 +637,53 @@ impl<'a> Checker<'a> {
                 return self.never;
             }
         }
+        let mut origin = origin;
+        if origin.is_none() && includes.intersects(TypeFlags::UNION) {
+            let mut named = Vec::new();
+            self.add_named_unions(&mut named, types);
+            let reduced: Vec<TypeId> = set.iter().copied().filter(|t| !named.iter().any(|u| self.ty(*u).types().contains(t))).collect();
+            if alias.is_none() && named.len() == 1 && reduced.is_empty() {
+                return named[0];
+            }
+            // A denormalized origin is kept only where the union was made
+            // from named unions that do not overlap.
+            let named_count: usize = named.iter().map(|u| self.ty(*u).types().len()).sum();
+            if named_count + reduced.len() == set.len() {
+                let mut listed = reduced;
+                for u in named {
+                    if let Err(i) = listed.binary_search_by(|x| self.compare_types(*x, u)) {
+                        listed.insert(i, u);
+                    }
+                }
+                let mut t = Type::new(TypeFlags::UNION, TypeData::Union { types: listed, origin: None });
+                t.object_flags = ObjectFlags::NONE;
+                origin = Some(self.add(t));
+            }
+        }
         let mut object_flags = if includes.intersects(TypeFlags::NOT_PRIMITIVE_UNION) { ObjectFlags::NONE } else { ObjectFlags::PRIMITIVE_UNION };
         if includes.intersects(TypeFlags::INTERSECTION) {
             object_flags |= ObjectFlags::CONTAINS_INTERSECTIONS;
         }
         self.get_union_type_from_sorted_list(set, object_flags, alias, origin)
+    }
+
+    /// `addNamedUnions`: the unions among `types` that carry a name, an
+    /// alias or an origin that is not itself a union, looking through the
+    /// constituents of an origin that is.
+    fn add_named_unions(&self, named: &mut Vec<TypeId>, types: &[TypeId]) {
+        for &t in types {
+            let ty = self.ty(t);
+            if let TypeData::Union { origin, .. } = &ty.data {
+                if ty.alias.is_some() || origin.is_some_and(|o| !self.flags(o).intersects(TypeFlags::UNION)) {
+                    if !named.contains(&t) {
+                        named.push(t);
+                    }
+                } else if let Some(o) = origin {
+                    let members = self.ty(*o).types().to_vec();
+                    self.add_named_unions(named, &members);
+                }
+            }
+        }
     }
 
     pub(crate) fn get_union_type_from_sorted_list(&mut self, types: Vec<TypeId>, object_flags: ObjectFlags, alias: Option<Alias>, origin: Option<TypeId>) -> TypeId {
@@ -632,7 +692,12 @@ impl<'a> Checker<'a> {
             [one] => return *one,
             _ => {}
         }
-        let key = (types.clone(), origin, alias.clone());
+        let key = match origin {
+            None => (types.clone(), OriginKey::None, alias.clone()),
+            Some(o) if self.flags(o).intersects(TypeFlags::UNION) => (self.ty(o).types().to_vec(), OriginKey::Union, alias.clone()),
+            Some(o) if self.flags(o).intersects(TypeFlags::INTERSECTION) => (self.ty(o).types().to_vec(), OriginKey::Intersection, alias.clone()),
+            Some(o) => (Vec::new(), OriginKey::Other(o, types.clone()), alias.clone()),
+        };
         if let Some(id) = self.unions.get(&key) {
             return *id;
         }

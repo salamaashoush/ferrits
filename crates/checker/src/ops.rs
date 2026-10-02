@@ -102,7 +102,14 @@ impl Checker<'_> {
         }
         if self.flags(t).intersects(TypeFlags::STRUCTURED_TYPE) {
             let apparent = if self.flags(t).intersects(TypeFlags::OBJECT) { t } else { self.apparent_type(t) };
+            // An enum object's reverse mapping is no key of it
+            // (`enumNumberIndexInfo`, left out by identity).
+            let enum_object = matches!(self.ty(apparent).data, TypeData::Object(ObjectKind::Anonymous { .. }))
+                && self.ty(apparent).symbol.is_some_and(|s| self.symbols.get(s).flags.intersects(crate::symbol::SymbolFlags::ENUM));
             for info in self.resolve_structured_type_members(apparent).index_infos {
+                if enum_object && info.key == self.number && info.value == self.string && info.readonly && info.declaration.is_none() {
+                    continue;
+                }
                 if self.is_key_type_included(info.key, include) {
                     if info.key == self.string && include.intersects(TypeFlags::NUMBER) {
                         types.push(self.get_union_type(&[self.string, self.number]));

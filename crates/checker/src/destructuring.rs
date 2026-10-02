@@ -113,7 +113,7 @@ impl<'a> Checker<'a> {
     /// `checkArrayLiteralAssignment`.
     fn check_array_literal_assignment(&mut self, f: FileId, a: &'a ArrayAssignmentTarget<'a>, source: TypeId) -> TypeId {
         self.pattern_literal_type(f, a.node_id());
-        let element_type = self.destructured_element_type(source);
+        let element_type = self.check_iterated_type_or_element_type(crate::iteration::usage::DESTRUCTURING | crate::iteration::usage::POSSIBLY_OUT_OF_BOUNDS, source);
         for (i, e) in a.elements.iter().enumerate() {
             let Some(e) = e else { continue };
             let has_default = matches!(e, AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(_));
@@ -132,22 +132,16 @@ impl<'a> Checker<'a> {
             let t = if self.every_type(source, |c, x| c.is_tuple_type(x)) {
                 self.map_type(source, |c, x| c.slice_tuple_type(x, index, 0))
             } else {
-                self.create_array_type(element_type, false)
+                let in_bounds = if self.options.no_unchecked_indexed_access {
+                    self.check_iterated_type_or_element_type(crate::iteration::usage::DESTRUCTURING, source)
+                } else {
+                    element_type
+                };
+                self.create_array_type(in_bounds, false)
             };
             self.check_destructuring_assignment(f, &rest.target, t);
         }
         source
-    }
-
-    /// `checkIteratedTypeOrElementType` for destructuring, as far as the
-    /// iteration protocol is built here.
-    pub(crate) fn destructured_element_type(&mut self, source: TypeId) -> TypeId {
-        // Iteration reads a generic type through its constraint.
-        let source = if self.flags(source).intersects(TypeFlags::INSTANTIABLE) || self.is_generic_mapped_type(source) { self.apparent_type(source) } else { source };
-        if self.is_array_like_type(source) {
-            return self.get_indexed_access_type(source, self.number);
-        }
-        self.iterated_type(source).unwrap_or(self.error)
     }
 
     /// The literal type of a property's name (`getLiteralTypeFromPropertyName`).
@@ -283,7 +277,7 @@ impl<'a> Checker<'a> {
                 types.push(spread);
                 flags.push(ElementFlags::VARIADIC);
             } else {
-                let element = self.get_index_info_of_type(spread, self.number).map(|i| i.value).or_else(|| self.iterated_type(spread)).unwrap_or(self.unknown);
+                let element = self.get_index_info_of_type(spread, self.number).map(|i| i.value).or_else(|| self.get_iterated_type_or_element_type(crate::iteration::usage::ALLOWS_SYNC_ITERABLES, spread)).unwrap_or(self.unknown);
                 types.push(element);
                 flags.push(ElementFlags::REST);
             }
@@ -405,14 +399,7 @@ impl<'a> Checker<'a> {
             }
             BindingPattern::ArrayPattern(a) => {
                 if a.elements.is_empty() {
-                    let iterable = self.global_symbol("Iterable");
-                    return match iterable {
-                        Some(s) => {
-                            let target = self.get_declared_type_of_symbol(s);
-                            self.create_type_reference(target, vec![self.any])
-                        }
-                        None => self.any_array_type,
-                    };
+                    return self.create_iterable_type(self.any).unwrap_or(self.any_array_type);
                 }
                 let min_length =
                     a.elements.iter().rposition(|e| e.as_ref().is_some_and(|e| !matches!(e, BindingPattern::AssignmentPattern(_)))).map_or(0, |i| i + 1);

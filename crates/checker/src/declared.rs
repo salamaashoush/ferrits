@@ -33,10 +33,22 @@ impl<'a> Checker<'a> {
     /// the global of that name (`resolveName` past the last scope).
     pub fn resolve_reference(&self, f: FileId, id: &IdentifierReference<'a>) -> Option<SymbolId> {
         let scoping = self.sem(f).scoping();
-        match id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) {
-            Some(s) => Some(self.local(f, s)),
-            None => self.symbols.globals.get(id.name.as_str()).copied(),
+        if let Some(s) = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) {
+            return Some(self.local(f, s));
         }
+        // A namespace body sees what the namespace's other declarations
+        // export, which oxc's scopes, one per declaration, do not hold.
+        let nodes = self.sem(f).nodes();
+        for a in nodes.ancestor_ids(id.node_id()) {
+            if let AstKind::TSNamespaceDeclaration(_) = nodes.kind(a)
+                && let Some(ns) = self.symbols.declared.get(&Decl { file: f, node: a })
+                && let Some(s) = self.symbols.get(*ns).exports.as_ref().and_then(|e| e.get(id.name.as_str()))
+                && self.symbols.get(*s).flags.intersects(SymbolFlags::MODULE_MEMBER)
+            {
+                return Some(*s);
+            }
+        }
+        self.symbols.globals.get(id.name.as_str()).copied()
     }
 
     /// The symbol a binding identifier declares.
@@ -68,7 +80,26 @@ impl<'a> Checker<'a> {
         if depth > 32 {
             return None;
         }
-        let d = *self.symbols.get(s).declarations.first()?;
+        // `getDeclarationOfAliasSymbol`: an alias merged with a variable
+        // is resolved by its import. Two imports of one name are one
+        // symbol here and two in tsc, whose scope keeps the first.
+        let decls = &self.symbols.get(s).declarations;
+        let d = decls
+            .iter()
+            .find(|d| {
+                matches!(
+                    self.kind(**d),
+                    AstKind::ImportSpecifier(_) | AstKind::ImportDefaultSpecifier(_) | AstKind::ImportNamespaceSpecifier(_) | AstKind::TSImportEqualsDeclaration(_)
+                )
+            })
+            .or(decls.first())
+            .copied()?;
+        self.alias_target_of_declaration(d, depth)
+    }
+
+    /// What one alias declaration names. Two `import x = ...` of one name
+    /// are one symbol here and two in tsc, so each is asked by its own.
+    pub(crate) fn alias_target_of_declaration(&self, d: Decl, depth: u32) -> Option<SymbolId> {
         let sem = self.sem(d.file);
         let nodes = sem.nodes();
         // The specifier's import declaration names the module.
@@ -323,11 +354,15 @@ impl<'a> Checker<'a> {
 
     /// `getTypeFromTypeQueryNode`: the widened type of the name checked as
     /// an expression, instantiated where the query has type arguments.
-    fn type_from_type_query(&mut self, f: FileId, q: &'a TSTypeQuery<'a>) -> TypeId {
+    pub(crate) fn type_from_type_query(&mut self, f: FileId, q: &'a TSTypeQuery<'a>) -> TypeId {
         let t = match &q.expr_name {
             TSTypeQueryExprName::IdentifierReference(id) => self.check_type_query_name(f, id),
             TSTypeQueryExprName::QualifiedName(name) => self.check_qualified_name(f, name),
-            TSTypeQueryExprName::ThisExpression(this) => self.check_this_type(f, this.node_id()),
+            TSTypeQueryExprName::ThisExpression(this) => {
+                let t = self.check_this_type(f, this.node_id());
+                self.record(f, this.node_id(), t);
+                t
+            }
             TSTypeQueryExprName::TSImportType(_) => return self.error,
         };
         let t = match &q.type_arguments {
@@ -353,7 +388,11 @@ impl<'a> Checker<'a> {
         let left = match &name.left {
             TSTypeName::IdentifierReference(id) => self.check_type_query_name(f, id),
             TSTypeName::QualifiedName(inner) => self.check_qualified_name(f, inner),
-            TSTypeName::ThisExpression(this) => self.check_this_type(f, this.node_id()),
+            TSTypeName::ThisExpression(this) => {
+                let t = self.check_this_type(f, this.node_id());
+                self.record(f, this.node_id(), t);
+                t
+            }
         };
         let left = self.check_non_null_type(left);
         let t = self.check_property_access(f, left, name.right.name.as_str(), name.node_id(), crate::expr::CheckMode::NORMAL);
@@ -984,11 +1023,12 @@ impl<'a> Checker<'a> {
         if !self.push_resolution(Resolving::Declared(sym)) {
             return self.error;
         }
-        let Some(d) = self.symbols.get(sym).declarations.first().copied() else {
-            self.pop_resolution();
-            return self.error;
-        };
-        let AstKind::TSTypeAliasDeclaration(decl) = self.kind(d) else {
+        // A namespace of the same name merges with the alias.
+        let found = self.symbols.get(sym).declarations.iter().find_map(|d| match self.kind(*d) {
+            AstKind::TSTypeAliasDeclaration(decl) => Some((*d, decl)),
+            _ => None,
+        });
+        let Some((d, decl)) = found else {
             self.pop_resolution();
             return self.error;
         };
@@ -1254,6 +1294,16 @@ impl<'a> Checker<'a> {
         if let TypeData::Object(ObjectKind::Anonymous { decl: d, .. }) = &mut self.types[id.0 as usize].data {
             *d = Some(decl);
         }
+        // A function expression given properties by assignments to the
+        // `const` it initialises has them as members.
+        if let Some(sym) = self.symbols.declared.get(&decl).copied()
+            && self.symbols.get(sym).exports.as_ref().is_some_and(|e| !e.is_empty())
+        {
+            let properties = self.members_of_symbol(sym, true).properties;
+            if let Some(r) = self.resolved.get_mut(&id) {
+                r.properties = properties;
+            }
+        }
         self.anonymous_by_decl.insert(key, id);
         id
     }
@@ -1301,7 +1351,10 @@ impl<'a> Checker<'a> {
             };
             parameters.extend(s);
         }
-        let resolved_return = ret.map(|r| self.get_type_from_type_node(f, r));
+        // A declaration's written return type is read when it is asked for
+        // (`getReturnTypeOfSignature`), which is what lets `typeof f<T>`
+        // name the function it is the return type of.
+        let resolved_return = if decl.is_some() { None } else { ret.map(|r| self.get_type_from_type_node(f, r)) };
         let has_literal_types = params.items.iter().any(|p| matches!(p.type_annotation.as_deref(), Some(a) if matches!(a.type_annotation, TSType::TSLiteralType(_))));
         let this_parameter = decl.and_then(|d| self.this_parameter_of(d));
         let sig = Signature {

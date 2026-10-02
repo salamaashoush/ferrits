@@ -14,6 +14,29 @@ impl Checker<'_> {
     pub fn type_at_node(&mut self, f: FileId, node: NodeId) -> Option<TypeId> {
         self.check_source_file(f);
         let d = Decl { file: f, node };
+        // A `this` parameter's name is its annotation's type.
+        if let AstKind::TSThisParameter(p) = self.sem(f).nodes().kind(node) {
+            return Some(match &p.type_annotation {
+                Some(a) => self.get_type_from_type_node(f, &a.type_annotation),
+                None => self.any,
+            });
+        }
+        // A name a `typeof` reads, and its parts, are typed as the query
+        // checks them.
+        if matches!(self.sem(f).nodes().kind(node), AstKind::TSQualifiedName(_) | AstKind::ThisExpression(_)) {
+            let nodes = self.sem(f).nodes();
+            let mut at = node;
+            while let AstKind::TSQualifiedName(_) = nodes.parent_kind(at) {
+                at = nodes.parent_id(at);
+            }
+            if let AstKind::TSTypeQuery(q) = nodes.parent_kind(at) {
+                if let Some(t) = self.node_types.get(&d) {
+                    return Some(*t);
+                }
+                self.type_from_type_query(f, q);
+                return self.node_types.get(&d).copied();
+            }
+        }
         let parent = self.sem(f).nodes().parent_id(node);
         // The type writer asks a class's `extends` expression for the base
         // type the class takes from it, and the expression's own type only
@@ -62,7 +85,7 @@ impl Checker<'_> {
             // spread is the element type of what it spreads.
             AstKind::SpreadElement(sp) if !matches!(self.sem(f).nodes().kind(parent), AstKind::ObjectExpression(_)) => {
                 let t = self.get_type_of_expression(f, &sp.argument);
-                return Some(self.destructured_element_type(t));
+                return Some(self.check_iterated_type_or_element_type(crate::iteration::usage::SPREAD, t));
             }
             AstKind::BindingIdentifier(id) => {
                 let s = self.binding_symbol(f, id)?;
@@ -76,6 +99,21 @@ impl Checker<'_> {
                 };
                 if type_declaration {
                     return Some(self.get_declared_type_of_symbol(s));
+                }
+                // Two `import x = ...` of one name are two aliases in tsc,
+                // each typed by what it names (`getTypeOfAlias`).
+                let duplicate_aliases = {
+                    let decls = &self.symbols.get(s).declarations;
+                    decls.len() > 1 && decls.iter().all(|d| matches!(self.kind(*d), AstKind::TSImportEqualsDeclaration(_)))
+                };
+                if duplicate_aliases && let AstKind::TSImportEqualsDeclaration(_) = self.sem(f).nodes().kind(parent) {
+                    let Some(target) = self.alias_target_of_declaration(Decl { file: f, node: parent }, 0) else { return Some(self.error) };
+                    let target = self.resolve_alias(target);
+                    return Some(if self.symbols.get(target).flags.intersects(crate::symbol::SymbolFlags::VALUE) {
+                        self.get_type_of_symbol(target)
+                    } else {
+                        self.error
+                    });
                 }
                 return Some(self.get_type_of_symbol(s));
             }
@@ -117,6 +155,13 @@ impl Checker<'_> {
                 if let AstKind::BindingProperty(b) = self.sem(f).nodes().kind(parent)
                     && !b.shorthand
                 {
+                    // A computed one, `["x"]`, is an expression.
+                    if b.computed
+                        && let Some(e) = b.key.as_expression()
+                    {
+                        let t = self.check_expression_cached(f, e);
+                        return Some(self.get_regular_type_of_literal_type(t));
+                    }
                     return Some(self.error);
                 }
                 // The middle of a qualified name in a type, `Y` in `X.Y.Z`,
@@ -169,14 +214,12 @@ impl Checker<'_> {
         while let AstKind::TSQualifiedName(_) = nodes.parent_kind(decl) {
             decl = nodes.parent_id(decl);
         }
-        let AstKind::TSImportEqualsDeclaration(e) = nodes.parent_kind(decl) else { return None };
+        let AstKind::TSImportEqualsDeclaration(_) = nodes.parent_kind(decl) else { return None };
         let s = if top == decl {
-            let alias = self.binding_symbol(f, &e.id)?;
-            let target = self.resolve_alias(alias);
-            if target == alias {
-                return Some(self.error);
-            }
-            target
+            let import = nodes.parent_id(decl);
+            let target = self.alias_target_of_declaration(Decl { file: f, node: import }, 0);
+            let Some(target) = target else { return Some(self.error) };
+            self.resolve_alias(target)
         } else {
             self.entity_symbol_at(f, node, 0)?
         };

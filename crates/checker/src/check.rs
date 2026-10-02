@@ -175,6 +175,9 @@ impl<'a> Checker<'a> {
 
     pub(crate) fn check_variable_declaration(&mut self, f: FileId, v: &'a VariableDeclaration<'a>) {
         for d in &v.declarations {
+            if let Some(a) = &d.type_annotation {
+                self.get_type_from_type_node(f, &a.type_annotation);
+            }
             if let Some(init) = &d.init {
                 self.check_expression_cached(f, init);
             }
@@ -222,7 +225,45 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// `checkTypeParameters`: each type parameter's type is made before
+    /// anything its signature names, which is the order types are created
+    /// in and so the order a union lists them in.
+    pub(crate) fn check_type_parameters(&mut self, f: FileId, tps: Option<&'a TSTypeParameterDeclaration<'a>>) {
+        let Some(tps) = tps else { return };
+        for tp in &tps.params {
+            if let Some(s) = self.binding_symbol(f, &tp.name) {
+                self.get_declared_type_of_symbol(s);
+            }
+            if let Some(c) = &tp.constraint {
+                self.get_type_from_type_node(f, c);
+            }
+            if let Some(d) = &tp.default {
+                self.get_type_from_type_node(f, d);
+            }
+        }
+    }
+
+    /// `checkSignatureDeclaration` as far as the types it makes: the type
+    /// parameters, then each parameter's annotation, then the return type's.
+    fn check_signature_types(&mut self, f: FileId, func: &'a Function<'a>) {
+        self.check_type_parameters(f, func.type_parameters.as_deref());
+        for p in &func.params.items {
+            if let Some(a) = &p.type_annotation {
+                self.get_type_from_type_node(f, &a.type_annotation);
+            }
+        }
+        if let Some(r) = &func.params.rest
+            && let Some(a) = &r.type_annotation
+        {
+            self.get_type_from_type_node(f, &a.type_annotation);
+        }
+        if let Some(r) = &func.return_type {
+            self.get_type_from_type_node(f, &r.type_annotation);
+        }
+    }
+
     pub(crate) fn check_function_body(&mut self, f: FileId, func: &'a Function<'a>) {
+        self.check_signature_types(f, func);
         self.check_parameters(f, &func.params);
         if let Some(b) = &func.body {
             self.check_statements(f, &b.statements);

@@ -51,6 +51,16 @@ pub(crate) struct GenericCaches {
     pub(crate) print_depths: FxHashMap<PrintIdentity, u32>,
     /// `approximateLength` of the type being printed.
     pub(crate) print_length: usize,
+    /// Set while reusing a written annotation that turns out not to be
+    /// reusable where the type is printed.
+    pub(crate) reuse_failed: bool,
+    /// The parameters and type parameters of the signatures being printed,
+    /// innermost last, which names inside them see (`enterNewScope`'s fake
+    /// scope).
+    pub(crate) print_fake_scopes: Vec<Vec<(String, crate::symbol::SymbolId)>>,
+    /// The mapper of the innermost instantiated signature being printed: a
+    /// written type parameter it maps elsewhere is not the type printed.
+    pub(crate) print_mapper: Option<crate::mapper::MapperId>,
     /// `typeParameterNames`, `typeParameterNamesByText` and
     /// `typeParameterNamesByTextNextNameCount`: the names type parameters
     /// print with, scoped to the signature being printed.

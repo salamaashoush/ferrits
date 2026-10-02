@@ -8,6 +8,7 @@ use oxc_ast::ast::*;
 use oxc_syntax::node::NodeId;
 use oxc_syntax::operator::{AssignmentOperator, LogicalOperator, UnaryOperator};
 
+use crate::iteration::IterationTypeKind;
 use crate::checker::Checker;
 use crate::expr::CheckMode;
 use crate::inference::InferenceContextId;
@@ -66,9 +67,30 @@ impl<'a> Checker<'a> {
             AstKind::PropertyDefinition(p) if p.value.as_ref().is_some_and(|i| i.node_id() == node) => self.contextual_type_for_initializer(f, parent, flags),
             AstKind::ArrowFunctionExpression(_) | AstKind::ReturnStatement(_) => self.contextual_type_for_return_expression(f, node, flags),
             AstKind::AwaitExpression(_) => self.contextual_type_for_await_operand(f, parent, flags),
+            AstKind::YieldExpression(y) => self.contextual_type_for_yield_operand(f, parent, y.delegate, flags),
             // The default in a pattern, `x = d`, is the right of the
             // assignment tsc reads it as, typed by what it assigns to.
             AstKind::AssignmentTargetWithDefault(w) if w.init.node_id() == node => Some(self.check_assignment_target(f, &w.binding)),
+            // A binding element's initializer (`getContextualTypeForInitializerExpression`).
+            AstKind::AssignmentPattern(ap) if ap.right.node_id() == node => {
+                let element = match nodes.parent_kind(parent) {
+                    AstKind::BindingProperty(_) => nodes.parent_id(parent),
+                    AstKind::ArrayPattern(_) => parent,
+                    _ => return None,
+                };
+                if let Some(t) = self.contextual_type_for_binding_element(f, element, flags) {
+                    return Some(t);
+                }
+                let has_elements = match &ap.left {
+                    BindingPattern::ObjectPattern(o) => !o.properties.is_empty() || o.rest.is_some(),
+                    BindingPattern::ArrayPattern(a) => !a.elements.is_empty() || a.rest.is_some(),
+                    _ => false,
+                };
+                if flags.has(ContextFlags::SKIP_BINDING_PATTERNS) || !has_elements {
+                    return None;
+                }
+                Some(self.get_type_from_binding_pattern(f, &ap.left, true))
+            }
             AstKind::CallExpression(c) if c.callee.node_id() != node => self.contextual_type_for_argument(f, parent, node),
             // `getContextualTypeForSubstitutionExpression`: a tag's
             // substitution is its argument.
@@ -330,6 +352,65 @@ impl<'a> Checker<'a> {
         Some(self.get_type_from_binding_pattern(f, pattern, true))
     }
 
+    /// `getContextualTypeForBindingElement`: the element's property, or its
+    /// position, of the contextual type of what its pattern destructures.
+    /// `element` is the `BindingProperty` of an object pattern or the
+    /// element itself of an array pattern.
+    fn contextual_type_for_binding_element(&mut self, f: FileId, element: NodeId, flags: ContextFlags) -> Option<TypeId> {
+        let nodes = self.sem(f).nodes();
+        let pattern = match nodes.kind(element) {
+            AstKind::BindingProperty(_) => nodes.parent_id(element),
+            _ => nodes.parent_id(element),
+        };
+        let mut holder = nodes.parent_id(pattern);
+        if let AstKind::AssignmentPattern(_) = nodes.kind(holder) {
+            holder = nodes.parent_id(holder);
+        }
+        let parent_type = match nodes.kind(holder) {
+            AstKind::VariableDeclarator(v) => match self.contextual_type_for_variable_like_declaration(f, holder, flags) {
+                Some(t) => Some(t),
+                None => v.init.as_ref().map(|i| self.check_expression_cached(f, i)),
+            },
+            AstKind::FormalParameter(p) => match self.contextual_type_for_variable_like_declaration(f, holder, flags) {
+                Some(t) => Some(t),
+                None => p.initializer.as_ref().map(|i| self.check_expression_cached(f, i)),
+            },
+            // A nested pattern: the property or position its pattern
+            // holds it at.
+            AstKind::BindingProperty(_) => self.contextual_type_for_binding_element(f, holder, flags),
+            AstKind::ArrayPattern(_) => {
+                let inner = if matches!(nodes.kind(nodes.parent_id(pattern)), AstKind::AssignmentPattern(_)) { nodes.parent_id(pattern) } else { pattern };
+                self.contextual_type_for_binding_element(f, inner, flags)
+            }
+            _ => None,
+        }?;
+        let nodes = self.sem(f).nodes();
+        match nodes.kind(element) {
+            AstKind::BindingProperty(bp) => {
+                if bp.computed && !matches!(&bp.key, PropertyKey::StringLiteral(_) | PropertyKey::NumericLiteral(_)) {
+                    return None;
+                }
+                let name = crate::binder::property_key_name(&bp.key)?;
+                self.get_type_of_property_of_type(parent_type, &name)
+            }
+            _ => {
+                let AstKind::ArrayPattern(a) = nodes.kind(pattern) else { return None };
+                let index = a.elements.iter().position(|e| e.as_ref().is_some_and(|e| binding_pattern_node(e) == element))?;
+                // An element whose name is itself a pattern has no name to
+                // read a contextual type by.
+                let name = match a.elements.get(index) {
+                    Some(Some(BindingPattern::AssignmentPattern(ap))) => Some(&ap.left),
+                    Some(Some(p)) => Some(p),
+                    _ => None,
+                };
+                if let Some(BindingPattern::ObjectPattern(_) | BindingPattern::ArrayPattern(_)) = name {
+                    return None;
+                }
+                self.contextual_type_for_element_expression(Some(parent_type), index, -1, -1, -1)
+            }
+        }
+    }
+
     /// `getContextualTypeForVariableLikeDeclaration`.
     fn contextual_type_for_variable_like_declaration(&mut self, f: FileId, declaration: NodeId, _flags: ContextFlags) -> Option<TypeId> {
         match self.sem(f).nodes().kind(declaration) {
@@ -346,10 +427,13 @@ impl<'a> Checker<'a> {
     /// `getContextualTypeForReturnExpression`.
     fn contextual_type_for_return_expression(&mut self, f: FileId, node: NodeId, flags: ContextFlags) -> Option<TypeId> {
         let func = self.enclosing_function(f, node)?;
-        let ret = self.contextual_return_type_ex(func, flags)?;
+        let mut ret = self.contextual_return_type_ex(func, flags)?;
         let (is_async, is_generator) = self.function_flags(func);
         if is_generator {
-            return None;
+            if self.flags(ret).intersects(TypeFlags::UNION) {
+                ret = self.filter_type(ret, |c, t| c.get_iteration_type_of_generator_function_return_type(IterationTypeKind::Return, t, is_async).is_some());
+            }
+            ret = self.get_iteration_type_of_generator_function_return_type(IterationTypeKind::Return, ret, is_async)?;
         }
         if is_async {
             let awaited = self.map_type_opt(ret, &mut |c, t| c.get_awaited_type_no_alias(t), false)?;
@@ -357,6 +441,36 @@ impl<'a> Checker<'a> {
             return Some(self.get_union_type(&[awaited, like]));
         }
         Some(ret)
+    }
+
+    /// `getContextualTypeForYieldOperand`.
+    fn contextual_type_for_yield_operand(&mut self, f: FileId, node: NodeId, is_star: bool, flags: ContextFlags) -> Option<TypeId> {
+        let func = self.enclosing_function(f, node)?;
+        let (is_async, _) = self.function_flags(func);
+        let mut ret = self.contextual_return_type_ex(func, flags)?;
+        if !is_star && self.flags(ret).intersects(TypeFlags::UNION) {
+            ret = self.filter_type(ret, |c, t| c.get_iteration_type_of_generator_function_return_type(IterationTypeKind::Return, t, is_async).is_some());
+        }
+        if is_star {
+            let types = self.get_iteration_types_of_generator_function_return_type(ret, is_async);
+            let y = types.yield_type.unwrap_or(self.silent_never);
+            let r = self.get_contextual_type_ex(f, node, flags).unwrap_or(self.silent_never);
+            let n = types.next_type.unwrap_or(self.unknown);
+            let generator = self.create_generator_type(y, r, n, false);
+            if is_async {
+                let async_generator = self.create_generator_type(y, r, n, true);
+                return Some(self.get_union_type(&[generator, async_generator]));
+            }
+            return Some(generator);
+        }
+        self.get_iteration_type_of_generator_function_return_type(IterationTypeKind::Yield, ret, is_async)
+    }
+
+    /// `getContextualIterationType`.
+    pub(crate) fn contextual_iteration_type(&mut self, kind: IterationTypeKind, func: Decl) -> Option<TypeId> {
+        let (is_async, _) = self.function_flags(func);
+        let ret = self.contextual_return_type(func)?;
+        self.get_iteration_type_of_generator_function_return_type(kind, ret, is_async)
     }
 
     /// `getContextualTypeForAwaitOperand`.
@@ -407,6 +521,26 @@ impl<'a> Checker<'a> {
 
     /// `getContextualTypeForAssignmentExpression`.
     fn contextual_type_for_assignment_expression(&mut self, f: FileId, a: &'a AssignmentExpression<'a>) -> Option<TypeId> {
+        // An assignment declaration (`F.id = expr`, which the binder made a
+        // property of `F`) has no contextual type unless `F` is a variable
+        // with an annotation, which gives one without a circularity.
+        if self.symbols.declared.contains_key(&Self::decl(f, a.node_id())) {
+            let object = match &a.left {
+                AssignmentTarget::StaticMemberExpression(m) => &m.object,
+                AssignmentTarget::ComputedMemberExpression(m) => &m.object,
+                _ => return None,
+            };
+            let Expression::Identifier(id) = object else { return None };
+            let symbol = self.resolve_reference(f, id)?;
+            let d = self.symbols.get(symbol).value_declaration?;
+            let AstKind::VariableDeclarator(v) = self.kind(d) else { return None };
+            let annotation = v.type_annotation.as_ref()?;
+            let declared = self.get_type_from_type_node(d.file, &annotation.type_annotation);
+            return match &a.left {
+                AssignmentTarget::StaticMemberExpression(m) => self.get_type_of_property_of_contextual_type_ex(declared, m.property.name.as_str(), None),
+                _ => Some(self.check_assignment_target(f, &a.left)),
+            };
+        }
         if let AssignmentTarget::StaticMemberExpression(m) = &a.left
             && let Expression::ThisExpression(t) = &m.object
         {
@@ -635,7 +769,7 @@ impl<'a> Checker<'a> {
                 {
                     return Some(pt);
                 }
-                c.array_element_type(t).or_else(|| c.iterated_type(t))
+                c.get_iterated_type_or_element_type(crate::iteration::usage::ALLOWS_SYNC_ITERABLES, t)
             },
             true,
         )
@@ -693,7 +827,13 @@ impl<'a> Checker<'a> {
             && !self.is_resolving_return_type_of_signature(sig)
         {
             let r = self.return_type_of_signature(sig);
-            let (is_async, _) = self.function_flags(func);
+            let (is_async, is_generator) = self.function_flags(func);
+            if is_generator {
+                return Some(self.filter_type(r, |c, t| {
+                    c.flags(t).intersects(TypeFlags::ANY_OR_UNKNOWN | TypeFlags::VOID | TypeFlags::INSTANTIABLE_NON_PRIMITIVE)
+                        || c.generator_instantiation_assignable_to_return_type(t, is_async)
+                }));
+            }
             if is_async {
                 return Some(self.filter_type(r, |c, t| {
                     c.flags(t).intersects(TypeFlags::ANY_OR_UNKNOWN | TypeFlags::VOID | TypeFlags::INSTANTIABLE_NON_PRIMITIVE)
@@ -1209,5 +1349,14 @@ fn is_possibly_discriminant_value(e: &Expression<'_>) -> bool {
         Expression::StaticMemberExpression(m) => is_possibly_discriminant_value(&m.object),
         Expression::ParenthesizedExpression(p) => is_possibly_discriminant_value(&p.expression),
         _ => false,
+    }
+}
+
+fn binding_pattern_node(p: &BindingPattern<'_>) -> NodeId {
+    match p {
+        BindingPattern::BindingIdentifier(b) => b.node_id(),
+        BindingPattern::ObjectPattern(o) => o.node_id(),
+        BindingPattern::ArrayPattern(a) => a.node_id(),
+        BindingPattern::AssignmentPattern(a) => a.node_id(),
     }
 }

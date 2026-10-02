@@ -294,6 +294,9 @@ impl Checker<'_> {
                             format!("...{}[]", self.print(*a, Ctx::Element, seen))
                         } else if f.intersects(ElementFlags::VARIADIC) {
                             format!("...{}", self.print(*a, Ctx::Top, seen))
+                        } else if f.intersects(ElementFlags::OPTIONAL) && label.is_none() {
+                            // `parenthesizeTypeOfOptionalType`: `(A | B)?`.
+                            self.print(*a, Ctx::Element, seen)
                         } else {
                             self.print(*a, Ctx::Top, seen)
                         };
@@ -316,7 +319,21 @@ impl Checker<'_> {
                 }
                 let name = ty.symbol.map(|s| self.qualified_name(s)).unwrap_or_default();
                 self.generic.print_length += name.len();
-                let arity = self.interface_type_parameters(*target).len().min(args.len());
+                let params = self.interface_type_parameters(*target);
+                let mut arity = params.len().min(args.len());
+                // Arguments that are their parameters' defaults are left out
+                // of the iterables that grew from one type parameter to
+                // three, so their emit stays what it was.
+                let iterable = ["Iterable", "IterableIterator", "AsyncIterable", "AsyncIterableIterator"].iter().any(|n| self.is_reference_to_global(t, n));
+                if iterable {
+                    while arity > 0 {
+                        let Some(d) = self.default_of_type_parameter(params[arity - 1]) else { break };
+                        if !self.is_type_identical_to(args[arity - 1], d) {
+                            break;
+                        }
+                        arity -= 1;
+                    }
+                }
                 if arity == 0 {
                     return name;
                 }
@@ -488,6 +505,9 @@ impl Checker<'_> {
             let any = self.elided();
             return format!("{ro}{name}{q}: {any};");
         }
+        if let Some(text) = self.reused_declaration_type(p) {
+            return format!("{ro}{name}{q}: {text};");
+        }
         let mut t = self.get_type_of_symbol(p);
         // The `undefined` an optional property adds is left out where the
         // property has a declaration whose written type is reused; one with
@@ -553,7 +573,21 @@ impl Checker<'_> {
         // `enterNewScope`: names a signature gives its type parameters are
         // seen by what it contains and forgotten by its siblings.
         let saved = self.generic.print_tp_names.clone();
+        let sig = self.signature(s).clone();
+        let mut fake: Vec<(String, SymbolId)> = sig.parameters.iter().map(|p| (self.symbols.get(*p).name.clone(), *p)).collect();
+        for tp in &sig.type_parameters {
+            if let Some(sym) = self.ty(*tp).symbol {
+                fake.push((self.symbols.get(sym).name.clone(), sym));
+            }
+        }
+        self.generic.print_fake_scopes.push(fake);
+        let saved_mapper = self.generic.print_mapper;
+        if sig.mapper.is_some() {
+            self.generic.print_mapper = sig.mapper;
+        }
         let out = self.signature_to_string_in_scope(s, arrow, seen);
+        self.generic.print_mapper = saved_mapper;
+        self.generic.print_fake_scopes.pop();
         self.generic.print_tp_names = saved;
         out
     }
@@ -627,11 +661,37 @@ impl Checker<'_> {
         format!("{}_{index}", sym.name)
     }
 
+    /// `serializeTypeForDeclaration` reusing a symbol's written annotation.
+    fn reused_declaration_type(&mut self, s: SymbolId) -> Option<String> {
+        self.generic.print_enclosing?;
+        let d = self.symbols.get(s).value_declaration?;
+        let (annotation, optional) = self.declaration_annotation(d)?;
+        let t = self.get_type_of_symbol(s);
+        self.reused_annotation_text(d.file, annotation, t, optional)
+    }
+
+    /// `serializeReturnTypeForSignature` reusing the written return type of
+    /// a signature that is its declaration's own.
+    fn reused_return_type(&mut self, s: SignatureId) -> Option<String> {
+        self.generic.print_enclosing?;
+        let sig = self.signature(s).clone();
+        if sig.mapper.is_some() || sig.target.is_some() {
+            return None;
+        }
+        let d = sig.declaration?;
+        let annotation = self.declaration_return_annotation(d)?;
+        if let oxc_ast::ast::TSType::TSTypePredicate(_) = annotation {
+            return Some(self.type_node_text(d.file, annotation));
+        }
+        let r = self.return_type_of_signature(s);
+        self.reused_annotation_text(d.file, annotation, r, false)
+    }
+
     /// `typeParameterToName` with `GenerateNamesForShadowedTypeParams`: a
     /// type parameter's name, suffixed `_1`, `_2`... where the text is
     /// already taken in this scope or names another type parameter where
     /// the type is printed.
-    fn type_parameter_name(&mut self, tp: TypeId) -> String {
+    pub(crate) fn type_parameter_name(&mut self, tp: TypeId) -> String {
         if let Some(n) = self.generic.print_tp_names.by_type.get(&tp) {
             return n.clone();
         }
@@ -669,8 +729,13 @@ impl Checker<'_> {
             self.generic.print_length += name.len() + 2;
             let rest = sig.has_rest && i + 1 == n;
             let optional = !rest && i >= sig.min_argument_count;
-            let t = self.parameter_type_for_printing(*p);
-            let text = self.print(t, Ctx::Top, seen);
+            let text = match self.reused_declaration_type(*p) {
+                Some(text) => text,
+                None => {
+                    let t = self.parameter_type_for_printing(*p);
+                    self.print(t, Ctx::Top, seen)
+                }
+            };
             params.push(if rest {
                 format!("...{name}: {text}")
             } else if optional {
@@ -691,12 +756,15 @@ impl Checker<'_> {
             });
         }
         let _ = write!(out, "({})", params.join(", "));
-        let ret = match self.get_type_predicate_of_signature(s) {
-            Some(p) => self.type_predicate_to_string(&p, seen),
-            None => {
-                let r = self.return_type_of_signature(s);
-                self.print(r, Ctx::Top, seen)
-            }
+        let ret = match self.reused_return_type(s) {
+            Some(text) => text,
+            None => match self.get_type_predicate_of_signature(s) {
+                Some(p) => self.type_predicate_to_string(&p, seen),
+                None => {
+                    let r = self.return_type_of_signature(s);
+                    self.print(r, Ctx::Top, seen)
+                }
+            },
         };
         if arrow {
             let _ = write!(out, " => {ret}");
@@ -747,7 +815,12 @@ impl Checker<'_> {
     fn type_parameter_to_string(&mut self, tp: TypeId, seen: &mut Vec<TypeId>) -> String {
         let mut out = self.type_parameter_name(tp);
         if let Some(c) = self.constraint_of_type_parameter(tp) {
-            let _ = write!(out, " extends {}", self.print(c, Ctx::Top, seen));
+            let reused = self.constraint_declaration(tp).and_then(|(f, node)| self.reused_type_node_text(f, node, c));
+            let text = match reused {
+                Some(text) => text,
+                None => self.print(c, Ctx::Top, seen),
+            };
+            let _ = write!(out, " extends {text}");
         }
         if let Some(d) = self.default_of_type_parameter(tp) {
             let _ = write!(out, " = {}", self.print(d, Ctx::Top, seen));
@@ -792,7 +865,10 @@ impl Checker<'_> {
                 };
                 self.instantiate_type(combined, mapper)
             }
-            _ => self.inferred_return_type(s),
+            _ => match sig.declaration.and_then(|d| self.declaration_return_annotation(d).map(|a| (d.file, a))) {
+                Some((f, a)) => self.get_type_from_type_node(f, a),
+                None => self.inferred_return_type(s),
+            },
         };
         if !self.pop_resolution() {
             t = self.any;
@@ -892,6 +968,14 @@ fn binding_pattern_text(p: &oxc_ast::ast::BindingPattern<'_>) -> String {
                     let value = binding_pattern_text(&prop.value);
                     if prop.shorthand {
                         value
+                    } else if prop.computed {
+                        let key = match &prop.key {
+                            oxc_ast::ast::PropertyKey::StringLiteral(s) => format!("\"{}\"", s.value),
+                            oxc_ast::ast::PropertyKey::NumericLiteral(n) => crate::binder::number_name(n.value),
+                            oxc_ast::ast::PropertyKey::Identifier(i) => i.name.to_string(),
+                            other => crate::binder::property_key_name(other).unwrap_or_default(),
+                        };
+                        format!("[{key}]: {value}")
                     } else {
                         let key = match &prop.key {
                             oxc_ast::ast::PropertyKey::StaticIdentifier(i) => i.name.to_string(),

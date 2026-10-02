@@ -135,8 +135,31 @@ impl<'a> Checker<'a> {
             AstKind::CallExpression(c) => self.resolve_call_expression(f, c, mode),
             AstKind::NewExpression(n) => self.resolve_new_expression(f, n, mode),
             AstKind::TaggedTemplateExpression(t) => self.resolve_tagged_template_expression(f, t, mode),
+            AstKind::BinaryExpression(b) if b.operator == BinaryOperator::Instanceof => self.resolve_instanceof_expression(f, b, mode),
             _ => self.unknown_signature,
         }
+    }
+
+    /// `resolveInstanceofExpression`.
+    fn resolve_instanceof_expression(&mut self, f: FileId, b: &'a BinaryExpression<'a>, mode: CheckMode) -> SignatureId {
+        let right = self.check_expression(f, &b.right);
+        if !self.flags(right).intersects(TypeFlags::ANY)
+            && let Some(method) = self.has_instance_method_of_object_type(right)
+        {
+            let apparent = self.apparent_type(method);
+            if self.is_error_type(apparent) {
+                return self.resolve_error_call(f, b.node_id());
+            }
+            let call_signatures = self.get_signatures_of_type(apparent, false);
+            let construct_count = self.get_signatures_of_type(apparent, true).len();
+            if self.is_untyped_function_call(method, apparent, call_signatures.len(), construct_count) {
+                return self.resolve_untyped_call(f, b.node_id());
+            }
+            if !call_signatures.is_empty() {
+                return self.resolve_call(f, b.node_id(), call_signatures, mode);
+            }
+        }
+        self.any_signature
     }
 
     /// `resolveTaggedTemplateExpression`.
@@ -269,6 +292,10 @@ impl<'a> Checker<'a> {
                 for e in &t.quasi.expressions {
                     self.check_expression(f, e);
                 }
+                return self.any_signature;
+            }
+            AstKind::BinaryExpression(b) => {
+                self.check_expression(f, &b.left);
                 return self.any_signature;
             }
             _ => return self.any_signature,
@@ -538,7 +565,7 @@ impl<'a> Checker<'a> {
 
     /// `checkIteratedTypeOrElementType` for a spread.
     fn spread_element_type(&mut self, t: TypeId) -> TypeId {
-        self.array_element_type(t).or_else(|| self.iterated_type(t)).unwrap_or(self.any)
+        self.check_iterated_type_or_element_type(crate::iteration::usage::SPREAD, t)
     }
 
     /// `getThisArgumentOfCall` and `getThisArgumentType`: the object a
@@ -546,6 +573,9 @@ impl<'a> Checker<'a> {
     fn this_argument_type(&mut self, f: FileId, node: NodeId) -> TypeId {
         let callee = match self.sem(f).nodes().kind(node) {
             AstKind::CallExpression(c) => &c.callee,
+            // `x instanceof C` calls `C[Symbol.hasInstance]` with `C` as
+            // its `this`.
+            AstKind::BinaryExpression(b) => return self.check_expression_cached(f, &b.right),
             _ => return self.void,
         };
         let mut callee = callee;
@@ -684,6 +714,8 @@ impl<'a> Checker<'a> {
                 out.extend(t.quasi.expressions.iter().map(Arg::Expr));
                 return out;
             }
+            // `x instanceof C` calls `C[Symbol.hasInstance](x)`.
+            AstKind::BinaryExpression(b) => return vec![Arg::Expr(&b.left)],
             _ => return Vec::new(),
         };
         let written: Vec<Arg<'a>> = args

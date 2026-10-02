@@ -133,11 +133,26 @@ impl<'a> Checker<'a> {
         initial: Option<TypeId>,
         container: Option<NodeId>,
     ) -> TypeId {
+        self.get_flow_type_of_reference_at(f, reference, declared, initial, container, reference)
+    }
+
+    /// `getFlowTypeOfReferenceEx` with the flow node of `location`, which
+    /// is not the reference where a binding pattern stands for the
+    /// variables it declares.
+    pub(crate) fn get_flow_type_of_reference_at(
+        &mut self,
+        f: FileId,
+        reference: NodeId,
+        declared: TypeId,
+        initial: Option<TypeId>,
+        container: Option<NodeId>,
+        location: NodeId,
+    ) -> TypeId {
         if self.flow.disabled {
             return self.error;
         }
         let g = self.flow_graph(f);
-        let Some(flow) = g.flow_of.get(&reference).copied() else {
+        let Some(flow) = g.flow_of.get(&location).copied() else {
             return declared;
         };
         let mut st = FlowState {
@@ -923,6 +938,16 @@ impl<'a> Checker<'a> {
         let object = self.global_type("Object").unwrap_or(self.error);
         if !self.is_type_derived_from(right_type, object) {
             return t;
+        }
+        // A `[Symbol.hasInstance]` whose first parameter is a type
+        // predicate narrows by that predicate.
+        if let Some(sig) = self.get_instanceof_effects_signature(f, b)
+            && let Some(p) = self.get_type_predicate_of_signature(sig)
+            && p.kind == PredicateKind::Identifier
+            && p.parameter_index == Some(0)
+            && let Some(pt) = p.ty
+        {
+            return self.get_narrowed_type(t, pt, assume_true, true);
         }
         let function = self.global_type("Function").unwrap_or(self.error);
         if !self.is_type_derived_from(right_type, function) {
@@ -1801,8 +1826,83 @@ impl<'a> Checker<'a> {
                 _ => None,
             },
             AstKind::BindingProperty(p) => crate::binder::property_key_name(&p.key),
+            AstKind::BindingIdentifier(_) => {
+                let AstKind::ArrayPattern(a) = self.nkind(f, self.nparent(f, access)) else { return None };
+                let index = a.elements.iter().position(|e| e.as_ref().is_some_and(|e| matches!(e, BindingPattern::BindingIdentifier(b) if b.node_id() == access)))?;
+                Some(index.to_string())
+            }
             _ => None,
         }
+    }
+
+    /// `getNarrowedTypeOfSymbol`: a variable destructured from a union,
+    /// const or a parameter never assigned, is read off the union as the
+    /// conditions on its siblings narrow it.
+    pub(crate) fn get_narrowed_type_of_symbol(&mut self, f: FileId, s: SymbolId, location: NodeId) -> TypeId {
+        let t = self.get_type_of_symbol(s);
+        let Some(d) = self.symbols.get(s).value_declaration else { return t };
+        if d.file != f {
+            return t;
+        }
+        // The declaration a destructured name has is its parameter or
+        // declarator; the element is its identifier in the pattern.
+        let pattern = match self.nkind(f, d.node) {
+            AstKind::FormalParameter(p) => &p.pattern,
+            AstKind::VariableDeclarator(v) => &v.id,
+            _ => return t,
+        };
+        let Some(element) = pattern.get_binding_identifiers().into_iter().find(|b| self.binding_symbol(f, b) == Some(s)).map(|b| b.node_id()) else {
+            return t;
+        };
+        let parent = self.nparent(f, element);
+        let pattern = match self.nkind(f, parent) {
+            AstKind::BindingProperty(_) => self.nparent(f, parent),
+            AstKind::ArrayPattern(_) => parent,
+            _ => return t,
+        };
+        let count = match self.nkind(f, pattern) {
+            AstKind::ObjectPattern(o) => o.properties.len() + usize::from(o.rest.is_some()),
+            AstKind::ArrayPattern(a) => a.elements.len() + usize::from(a.rest.is_some()),
+            _ => return t,
+        };
+        if count < 2 {
+            return t;
+        }
+        let mut root = self.nparent(f, pattern);
+        while let AstKind::BindingProperty(_) | AstKind::ObjectPattern(_) | AstKind::ArrayPattern(_) | AstKind::AssignmentPattern(_) | AstKind::BindingRestElement(_) =
+            self.nkind(f, root)
+        {
+            root = self.nparent(f, root);
+        }
+        let is_parameter = matches!(self.nkind(f, root), AstKind::FormalParameter(_));
+        let constant = matches!(self.nkind(f, root), AstKind::VariableDeclarator(_))
+            && matches!(self.nkind(f, self.nparent(f, root)), AstKind::VariableDeclaration(v) if v.kind == VariableDeclarationKind::Const);
+        if !constant && !is_parameter {
+            return t;
+        }
+        let key = Self::decl(f, location);
+        if !self.in_check_identifier.insert(key) {
+            return t;
+        }
+        let parent_type = self.declared_type_of_binding(f, pattern);
+        let constraint = self.map_type(parent_type, |c, x| c.base_constraint_or_type(x));
+        self.in_check_identifier.remove(&key);
+        if !self.flags(constraint).intersects(TypeFlags::UNION) || (is_parameter && self.is_some_symbol_assigned(f, root)) {
+            return t;
+        }
+        let narrowed = self.get_flow_type_of_reference_at(f, pattern, constraint, Some(constraint), None, location);
+        if self.flags(narrowed).intersects(TypeFlags::NEVER) {
+            return self.never;
+        }
+        self.binding_element_type_from_parent(f, element, None, Some(narrowed))
+    }
+
+    /// `isSomeSymbolAssigned`: any variable a parameter's pattern declares
+    /// is assigned somewhere.
+    fn is_some_symbol_assigned(&mut self, f: FileId, parameter: NodeId) -> bool {
+        let AstKind::FormalParameter(p) = self.nkind(f, parameter) else { return false };
+        let ids: Vec<SymbolId> = p.pattern.get_binding_identifiers().iter().filter_map(|b| self.binding_symbol(f, b)).collect();
+        ids.into_iter().any(|s| self.is_symbol_assigned(s))
     }
 
     fn name_from_entity_name_expression(&mut self, f: FileId, e: &'a Expression<'a>) -> Option<String> {
@@ -1966,6 +2066,25 @@ impl<'a> Checker<'a> {
 
     fn candidate_discriminant_property_access(&mut self, st: &FlowState, expr: NodeId) -> Option<NodeId> {
         let f = st.f;
+        // A binding pattern standing for its variables
+        // (`getNarrowedTypeOfSymbol`): a sibling variable it declares, with
+        // no default and not a rest, is a candidate.
+        if matches!(self.nkind(f, st.reference), AstKind::ObjectPattern(_) | AstKind::ArrayPattern(_)) {
+            let AstKind::IdentifierReference(r) = self.nkind(f, expr) else { return None };
+            let sym = self.resolve_reference(f, r)?;
+            let element = match self.nkind(f, st.reference) {
+                AstKind::ObjectPattern(o) => o.properties.iter().find_map(|p| match &p.value {
+                    BindingPattern::BindingIdentifier(b) if self.binding_symbol(f, b) == Some(sym) => Some(p.node_id()),
+                    _ => None,
+                }),
+                AstKind::ArrayPattern(a) => a.elements.iter().flatten().find_map(|e| match e {
+                    BindingPattern::BindingIdentifier(b) if self.binding_symbol(f, b) == Some(sym) => Some(b.node_id()),
+                    _ => None,
+                }),
+                _ => None,
+            };
+            return element;
+        }
         if self.is_access_expression(f, expr) {
             let object = self.access_object(f, expr)?;
             if self.is_matching_reference(f, st.reference, object) {
@@ -2117,28 +2236,12 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// `checkRightHandSideOfForOf`.
     pub(crate) fn check_right_hand_side_of_for_of(&mut self, f: FileId, s: &'a ForOfStatement<'a>) -> TypeId {
         let t = self.check_expression_cached(f, &s.right);
-        self.iterated_or_element_type(t).unwrap_or(self.error)
-    }
-
-    pub(crate) fn iterated_or_element_type(&mut self, t: TypeId) -> Option<TypeId> {
-        if self.flags(t).intersects(TypeFlags::ANY) {
-            return Some(t);
-        }
-        if self.flags(t).intersects(TypeFlags::UNION) {
-            let members = self.ty(t).types().to_vec();
-            let mut out = Vec::new();
-            for m in members {
-                out.push(self.iterated_or_element_type(m)?);
-            }
-            return Some(self.get_union_type(&out));
-        }
-        if self.is_tuple_type(t) {
-            let args = self.type_arguments(t);
-            return Some(self.get_union_type(&args));
-        }
-        self.array_element_type(t).or_else(|| self.iterated_type(t))
+        let t = self.check_non_null_type(t);
+        let usage = if s.r#await { crate::iteration::usage::FOR_AWAIT_OF } else { crate::iteration::usage::FOR_OF };
+        self.check_iterated_type_or_element_type(usage, t)
     }
 
     pub(crate) fn type_of_destructured_property(&mut self, t: TypeId, name: &str) -> TypeId {
@@ -2157,16 +2260,8 @@ impl<'a> Checker<'a> {
         {
             return e;
         }
-        match self.iterated_or_element_type(t) {
-            Some(e) => {
-                if self.options.no_unchecked_indexed_access {
-                    self.get_union_type(&[e, self.undefined])
-                } else {
-                    e
-                }
-            }
-            None => self.error,
-        }
+        let e = self.check_iterated_type_or_element_type(crate::iteration::usage::DESTRUCTURING, t);
+        self.include_undefined_in_index_signature(e)
     }
 
     fn tuple_element_type(&mut self, t: TypeId, index: usize) -> Option<TypeId> {
@@ -2189,7 +2284,7 @@ impl<'a> Checker<'a> {
     }
 
     pub(crate) fn type_of_destructured_spread_expression(&mut self, t: TypeId) -> TypeId {
-        let e = self.iterated_or_element_type(t).unwrap_or(self.error);
+        let e = self.check_iterated_type_or_element_type(crate::iteration::usage::DESTRUCTURING, t);
         self.create_array_type(e, false)
     }
 
@@ -2834,6 +2929,30 @@ impl<'a> Checker<'a> {
         sig
     }
 
+    /// `getEffectsSignature` for `instanceof`: the `[Symbol.hasInstance]`
+    /// method of the right side, where it predicates or never returns.
+    fn get_instanceof_effects_signature(&mut self, f: FileId, b: &'a BinaryExpression<'a>) -> Option<SignatureId> {
+        let key = Self::decl(f, b.node_id());
+        if let Some(s) = self.effects_signatures.get(&key) {
+            return *s;
+        }
+        self.effects_signatures.insert(key, None);
+        let right = self.get_type_of_expression(f, &b.right);
+        let sigs = match self.has_instance_method_of_object_type(right) {
+            Some(m) => self.get_signatures_of_type(m, false),
+            None => Vec::new(),
+        };
+        let mut sig = None;
+        if sigs.len() == 1 && self.signature(sigs[0]).type_parameters.is_empty() {
+            sig = Some(sigs[0]);
+        } else if sigs.iter().any(|s| self.has_type_predicate_or_never_return_type(*s)) {
+            sig = Some(self.get_resolved_signature(f, b.node_id(), crate::expr::CheckMode::NORMAL));
+        }
+        let sig = sig.filter(|s| self.has_type_predicate_or_never_return_type(*s));
+        self.effects_signatures.insert(key, sig);
+        sig
+    }
+
     fn check_expression_cached_call(&mut self, f: FileId, call: &'a CallExpression<'a>) {
         self.check_call_expression(f, call, crate::expr::CheckMode::NORMAL);
     }
@@ -3094,9 +3213,29 @@ impl<'a> Checker<'a> {
             return sf.intersects(TypeFlags::OBJECT | TypeFlags::NON_PRIMITIVE) && !self.is_empty_anonymous_object_type(source);
         }
         if Some(target) == self.global_type("Function") {
-            return sf.intersects(TypeFlags::OBJECT) && !self.resolve_structured_type_members(source).call_signatures.is_empty();
+            return sf.intersects(TypeFlags::OBJECT) && self.is_function_object_type(source);
         }
-        self.has_base_type(source, target)
+        if self.has_base_type(source, target) {
+            return true;
+        }
+        if self.is_array_type(target) && !self.is_readonly_array_type(target) {
+            let readonly = self.global_type("ReadonlyArray");
+            return readonly.is_some_and(|r| self.is_type_derived_from(source, r));
+        }
+        false
+    }
+
+    /// `isFunctionObjectType`.
+    pub(crate) fn is_function_object_type(&mut self, t: TypeId) -> bool {
+        if self.object_flags(t).intersects(ObjectFlags::EVOLVING_ARRAY) {
+            return false;
+        }
+        let r = self.resolve_structured_type_members(t);
+        if !r.call_signatures.is_empty() || !r.construct_signatures.is_empty() {
+            return true;
+        }
+        let has_bind = r.properties.iter().any(|p| self.symbols.get(*p).name == "bind");
+        has_bind && self.global_type("Function").is_some_and(|f| self.is_type_subtype_of(t, f))
     }
 
     /// Whether `target` is `source`'s class or interface or one of its bases.

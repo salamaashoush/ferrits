@@ -8,7 +8,7 @@ use oxc_syntax::scope::ScopeId;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::checker::Checker;
-use crate::symbol::{FileId, SymbolFlags, SymbolId};
+use crate::symbol::{Decl, FileId, SymbolFlags, SymbolId};
 use crate::types::TypeId;
 
 /// A symbol table `someSymbolTableInScope` visits.
@@ -269,6 +269,185 @@ impl Checker<'_> {
             }
         };
         matches!((owner(a), owner(b)), (Some(x), Some(y)) if x == y)
+    }
+
+    /// The first symbol a name finds walking out from where the type is
+    /// printed.
+    pub(crate) fn first_symbol_named_at_site(&self, name: &str) -> Option<SymbolId> {
+        for scope in self.generic.print_fake_scopes.iter().rev() {
+            if let Some((_, s)) = scope.iter().find(|(n, _)| n == name) {
+                return Some(*s);
+            }
+        }
+        self.tables_in_scope().into_iter().find_map(|table| self.table_get(table, name))
+    }
+
+    /// `IsSymbolAccessible` from where the type is printed, without the
+    /// aliases declaration emit would make visible.
+    pub(crate) fn is_symbol_accessible(&self, s: SymbolId, meaning: SymbolFlags) -> bool {
+        self.generic.print_enclosing.is_none() || self.is_any_symbol_accessible(&[s], s, meaning, 0) == Some(true)
+    }
+
+    /// `IsAnySymbolAccessible`.
+    fn is_any_symbol_accessible(&self, symbols: &[SymbolId], initial: SymbolId, meaning: SymbolFlags, depth: u32) -> Option<bool> {
+        if symbols.is_empty() || depth > 32 {
+            return None;
+        }
+        let mut had_chain = false;
+        for &s in symbols {
+            if let Some(chain) = self.accessible_chain(s) {
+                had_chain = true;
+                if self.has_visible_declarations(chain[0]) {
+                    return Some(true);
+                }
+            }
+            let sym = self.symbols.get(s);
+            let is_module = sym.declarations.iter().any(|d| match self.kind(*d) {
+                AstKind::TSExternalModuleDeclaration(_) => true,
+                AstKind::Program(_) => self.files[d.file as usize].is_module(),
+                _ => false,
+            });
+            if is_module {
+                return Some(true);
+            }
+            let next = if s == initial { qualified_left_meaning(meaning) } else { meaning };
+            let containers: Vec<SymbolId> = sym.parent.into_iter().collect();
+            if let Some(r) = self.is_any_symbol_accessible(&containers, initial, next, depth + 1) {
+                return Some(r);
+            }
+        }
+        had_chain.then_some(false)
+    }
+
+    /// `hasVisibleDeclarations`, where an unexported statement whose
+    /// container is visible counts, as declaration emit would paint it.
+    fn has_visible_declarations(&self, s: SymbolId) -> bool {
+        self.symbols.get(s).declarations.iter().all(|d| {
+            if self.is_declaration_visible(*d) {
+                return true;
+            }
+            let nodes = self.sem(d.file).nodes();
+            let parent = nodes.parent_id(d.node);
+            let at = |node| Decl { file: d.file, node };
+            match self.kind(*d) {
+                AstKind::ImportSpecifier(_) | AstKind::ImportDefaultSpecifier(_) | AstKind::ImportNamespaceSpecifier(_) => {
+                    let import = nodes.ancestor_ids(d.node).find(|a| matches!(nodes.kind(*a), AstKind::ImportDeclaration(_)));
+                    import.is_some_and(|i| self.is_declaration_visible(at(nodes.parent_id(i))))
+                }
+                AstKind::VariableDeclarator(_) => {
+                    let statement = parent;
+                    !matches!(nodes.kind(nodes.parent_id(statement)), AstKind::ExportNamedDeclaration(_))
+                        && self.is_declaration_visible(at(nodes.parent_id(statement)))
+                }
+                AstKind::TSImportEqualsDeclaration(_)
+                | AstKind::Class(_)
+                | AstKind::Function(_)
+                | AstKind::TSNamespaceDeclaration(_)
+                | AstKind::TSTypeAliasDeclaration(_)
+                | AstKind::TSInterfaceDeclaration(_)
+                | AstKind::TSEnumDeclaration(_) => !self.has_export_parent(at(d.node)) && self.is_declaration_visible(at(parent)),
+                _ => false,
+            }
+        })
+    }
+
+    fn has_export_parent(&self, d: Decl) -> bool {
+        let nodes = self.sem(d.file).nodes();
+        let mut node = d.node;
+        if let AstKind::VariableDeclarator(_) = nodes.kind(node) {
+            node = nodes.parent_id(node);
+        }
+        matches!(nodes.kind(nodes.parent_id(node)), AstKind::ExportNamedDeclaration(_) | AstKind::ExportDefaultDeclaration(_))
+    }
+
+    /// `isDeclarationVisible`.
+    fn is_declaration_visible(&self, d: Decl) -> bool {
+        let nodes = self.sem(d.file).nodes();
+        let parent = |node| Decl { file: d.file, node: nodes.parent_id(node) };
+        match self.kind(d) {
+            AstKind::VariableDeclarator(_)
+            | AstKind::TSNamespaceDeclaration(_)
+            | AstKind::TSExternalModuleDeclaration(_)
+            | AstKind::TSGlobalDeclaration(_)
+            | AstKind::Class(_)
+            | AstKind::TSInterfaceDeclaration(_)
+            | AstKind::TSTypeAliasDeclaration(_)
+            | AstKind::Function(_)
+            | AstKind::TSEnumDeclaration(_)
+            | AstKind::TSImportEqualsDeclaration(_) => {
+                if let AstKind::VariableDeclarator(v) = self.kind(d) {
+                    let empty = match &v.id {
+                        oxc_ast::ast::BindingPattern::ObjectPattern(o) => o.properties.is_empty() && o.rest.is_none(),
+                        oxc_ast::ast::BindingPattern::ArrayPattern(a) => a.elements.is_empty() && a.rest.is_none(),
+                        _ => false,
+                    };
+                    if empty {
+                        return false;
+                    }
+                }
+                if matches!(self.kind(d), AstKind::TSGlobalDeclaration(_))
+                    || matches!(self.kind(d), AstKind::TSExternalModuleDeclaration(_) if self.files[d.file as usize].is_module())
+                {
+                    return true;
+                }
+                let container = self.declaration_container(d);
+                // `namespace A.B` exports `B` from `A`.
+                let dotted = matches!(self.kind(d), AstKind::TSNamespaceDeclaration(_)) && matches!(self.kind(container), AstKind::TSNamespaceDeclaration(_));
+                let ambient_member = !matches!(self.kind(d), AstKind::TSImportEqualsDeclaration(_))
+                    && !matches!(self.kind(container), AstKind::Program(_))
+                    && self.is_ambient_declaration(container);
+                if !self.has_export_parent(d) && !dotted && !ambient_member {
+                    return matches!(self.kind(container), AstKind::Program(_)) && !self.files[d.file as usize].is_module();
+                }
+                self.is_declaration_visible(container)
+            }
+            AstKind::PropertyDefinition(p) => p.accessibility.is_none_or(|a| a == oxc_ast::ast::TSAccessibility::Public) && self.is_declaration_visible(parent(d.node)),
+            AstKind::MethodDefinition(m) => m.accessibility.is_none_or(|a| a == oxc_ast::ast::TSAccessibility::Public) && self.is_declaration_visible(parent(d.node)),
+            AstKind::AccessorProperty(p) => p.accessibility.is_none_or(|a| a == oxc_ast::ast::TSAccessibility::Public) && self.is_declaration_visible(parent(d.node)),
+            AstKind::TSPropertySignature(_)
+            | AstKind::TSMethodSignature(_)
+            | AstKind::ClassBody(_)
+            | AstKind::TSInterfaceBody(_)
+            | AstKind::TSConstructSignatureDeclaration(_)
+            | AstKind::TSCallSignatureDeclaration(_)
+            | AstKind::TSIndexSignature(_)
+            | AstKind::FormalParameter(_)
+            | AstKind::FormalParameters(_)
+            | AstKind::TSModuleBlock(_)
+            | AstKind::TSFunctionType(_)
+            | AstKind::TSConstructorType(_)
+            | AstKind::TSTypeLiteral(_)
+            | AstKind::TSTypeReference(_)
+            | AstKind::TSArrayType(_)
+            | AstKind::TSTupleType(_)
+            | AstKind::TSUnionType(_)
+            | AstKind::TSIntersectionType(_)
+            | AstKind::TSParenthesizedType(_)
+            | AstKind::TSNamedTupleMember(_)
+            | AstKind::TSTypeAnnotation(_)
+            | AstKind::ExportNamedDeclaration(_)
+            | AstKind::ExportDefaultDeclaration(_) => self.is_declaration_visible(parent(d.node)),
+            AstKind::TSTypeParameter(_) | AstKind::Program(_) => true,
+            _ => false,
+        }
+    }
+
+    /// `getDeclarationContainer`: what holds the statement declaring `d`,
+    /// an `export` around it being part of the statement.
+    fn declaration_container(&self, d: Decl) -> Decl {
+        let nodes = self.sem(d.file).nodes();
+        let mut node = d.node;
+        while matches!(
+            nodes.kind(node),
+            AstKind::VariableDeclarator(_) | AstKind::ImportSpecifier(_) | AstKind::ImportDefaultSpecifier(_) | AstKind::ImportNamespaceSpecifier(_)
+        ) {
+            node = nodes.parent_id(node);
+        }
+        let mut container = nodes.parent_id(node);
+        if matches!(nodes.kind(container), AstKind::ExportNamedDeclaration(_) | AstKind::ExportDefaultDeclaration(_)) {
+            container = nodes.parent_id(container);
+        }
+        Decl { file: d.file, node: container }
     }
 }
 

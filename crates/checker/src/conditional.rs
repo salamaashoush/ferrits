@@ -488,7 +488,7 @@ fn is_simple_tuple(t: &TSTupleType<'_>) -> bool {
 
 /// The `infer` declarations in a conditional's extends clause that belong
 /// to it: those not in a nested conditional's own extends clause.
-fn collect_infer_types<'b, 'a>(t: &'b TSType<'a>, out: &mut Vec<&'b TSTypeParameter<'a>>) {
+pub(crate) fn collect_infer_types<'b, 'a>(t: &'b TSType<'a>, out: &mut Vec<&'b TSTypeParameter<'a>>) {
     struct Collector<'b, 'a> {
         out: Vec<&'b TSTypeParameter<'a>>,
         depth: u32,

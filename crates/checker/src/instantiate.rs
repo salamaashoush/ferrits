@@ -364,10 +364,12 @@ impl Checker<'_> {
         copy.value_declaration = original.value_declaration;
         copy.parent = original.parent;
         copy.check_flags = original.check_flags | CheckFlags::INSTANTIATED;
+        let name_type = self.links.get(&s).and_then(|l| l.name_type);
         let id = self.symbols.add(copy);
         let links = self.links(id);
         links.target = Some(target);
         links.mapper = Some(mapper);
+        links.name_type = name_type;
         id
     }
 

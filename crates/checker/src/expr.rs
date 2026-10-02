@@ -251,12 +251,7 @@ impl<'a> Checker<'a> {
                 let t = self.check_expression(f, &a.argument);
                 self.get_awaited_type(t)
             }
-            Expression::YieldExpression(y) => {
-                if let Some(a) = &y.argument {
-                    self.check_expression(f, a);
-                }
-                self.any
-            }
+            Expression::YieldExpression(y) => self.check_yield_expression(f, y),
             Expression::ImportExpression(i) => {
                 self.check_expression(f, &i.source);
                 let promise = self.global_symbol("Promise");
@@ -373,7 +368,7 @@ impl<'a> Checker<'a> {
             return self.non_inferrable_any;
         }
         let target = self.resolve_alias(symbol);
-        let t = self.get_type_of_symbol(target);
+        let t = self.get_narrowed_type_of_symbol(f, target, node);
         let assignment_kind = self.assignment_target_kind(f, node);
         // Only a mutable variable may be assigned; anything else is an error
         // whose type is the error type.
@@ -478,7 +473,7 @@ impl<'a> Checker<'a> {
     }
 
     /// A declaration in a `.d.ts` file or under `declare`.
-    fn is_ambient_declaration(&self, d: Decl) -> bool {
+    pub(crate) fn is_ambient_declaration(&self, d: Decl) -> bool {
         if self.files[d.file as usize].name.ends_with(".d.ts") {
             return true;
         }
@@ -737,7 +732,34 @@ impl<'a> Checker<'a> {
     fn check_binary(&mut self, f: FileId, b: &'a BinaryExpression<'a>, mode: CheckMode) -> TypeId {
         let left = self.check_expression_ex(f, &b.left, mode);
         let right = self.check_expression_ex(f, &b.right, mode);
+        if b.operator == BinaryOperator::Instanceof {
+            return self.check_instanceof_expression(f, b, left, right, mode);
+        }
         self.binary_result(b.operator, left, right)
+    }
+
+    /// `checkInstanceOfExpression`: a right side with a
+    /// `[Symbol.hasInstance]` method is checked as a call of it.
+    fn check_instanceof_expression(&mut self, f: FileId, b: &'a BinaryExpression<'a>, left: TypeId, right: TypeId, mode: CheckMode) -> TypeId {
+        if left == self.silent_never || right == self.silent_never {
+            return self.silent_never;
+        }
+        let signature = self.get_resolved_signature(f, b.node_id(), mode);
+        if signature == self.resolving_signature {
+            return self.silent_never;
+        }
+        self.boolean
+    }
+
+    /// `getSymbolHasInstanceMethodOfObjectType`.
+    pub(crate) fn has_instance_method_of_object_type(&mut self, t: TypeId) -> Option<TypeId> {
+        let name = self.property_name_for_known_symbol_name("hasInstance");
+        if !self.all_types_assignable_to_kind(t, TypeFlags::NON_PRIMITIVE) {
+            return None;
+        }
+        let p = self.get_property_of_type(t, &name)?;
+        let pt = self.get_type_of_symbol(p);
+        (!self.get_signatures_of_type(pt, false).is_empty()).then_some(pt)
     }
 
     /// `checkBinaryLikeExpression`'s result for an arithmetic, comparison,
@@ -1102,6 +1124,12 @@ impl<'a> Checker<'a> {
         if self.is_error_type(object) || object == self.silent_never {
             return object;
         }
+        // `isConstEnumObjectType`: a const enum is indexed by name only.
+        let const_enum = self.object_flags(object).intersects(ObjectFlags::ANONYMOUS)
+            && self.ty(object).symbol.is_some_and(|s| self.symbols.get(s).flags.intersects(SymbolFlags::CONST_ENUM));
+        if const_enum && !matches!(index_expression, Expression::StringLiteral(_)) && !matches!(index_expression, Expression::TemplateLiteral(t) if t.expressions.is_empty()) {
+            return self.error;
+        }
         let index = if self.is_for_in_variable_for_numeric_property_names(f, index_expression) { self.number } else { index };
         let flags = if kind == AssignmentKind::None {
             crate::ops::AF_EXPRESSION_POSITION
@@ -1228,7 +1256,7 @@ impl<'a> Checker<'a> {
                         types.push(spread);
                         flags.push(ElementFlags::VARIADIC);
                     } else {
-                        let e = self.array_element_type(spread).or_else(|| self.iterated_type(spread)).unwrap_or(self.any);
+                        let e = self.check_iterated_type_or_element_type(crate::iteration::usage::SPREAD, spread);
                         types.push(e);
                         flags.push(ElementFlags::REST);
                     }
@@ -1295,19 +1323,6 @@ impl<'a> Checker<'a> {
             return self.every_type(length, |c, x| c.flags(x).intersects(TypeFlags::NUMBER_LITERAL));
         }
         false
-    }
-
-    /// The element type a `for..of` or a spread reads off an iterable that
-    /// is not an array: its `[Symbol.iterator]()`'s answer, approximated by
-    /// the first type argument of an iterable reference.
-    pub(crate) fn iterated_type(&mut self, t: TypeId) -> Option<TypeId> {
-        if self.flags(t).intersects(TypeFlags::STRING_LIKE) {
-            return Some(self.string);
-        }
-        if let TypeData::Object(ObjectKind::Reference { args, .. }) = &self.ty(t).data {
-            return args.first().copied();
-        }
-        None
     }
 
     // --------------------------------------------------------- functions
@@ -1573,10 +1588,11 @@ impl<'a> Checker<'a> {
             },
             _ => return self.error,
         };
-        if is_generator {
-            return self.any;
-        }
         let mode = mode.without(CheckMode::SKIP_GENERIC_FUNCTIONS);
+        if is_generator {
+            let FnBody::Block(b) = body else { return self.error };
+            return self.get_generator_return_type_from_body(func, b, is_async, mode);
+        }
         let mut return_type = match body {
             FnBody::Expression(e) => {
                 let mut t = self.check_expression_cached_ex(func.file, e, mode);
@@ -1621,6 +1637,118 @@ impl<'a> Checker<'a> {
         }
         return_type = self.get_widened_type(return_type);
         if is_async { self.create_promise_type(return_type) } else { return_type }
+    }
+
+    /// `getReturnTypeFromBody` for a generator: a `Generator` of what it
+    /// yields, what it returns and what its `yield`s are sent.
+    fn get_generator_return_type_from_body(&mut self, func: Decl, body: &'a FunctionBody<'a>, is_async: bool, mode: CheckMode) -> TypeId {
+        use crate::iteration::IterationTypeKind;
+        let (returns, never_returning) = self.check_and_aggregate_return_expression_types(func, body, is_async, mode);
+        let fallback = if never_returning { self.never } else { self.void };
+        let mut return_type = (!returns.is_empty()).then(|| self.get_union_type_ex(&returns, UnionReduction::Subtype, None, None));
+        let (yields, nexts) = self.check_and_aggregate_yield_operand_types(func, body, is_async, mode);
+        let mut yield_type = (!yields.is_empty()).then(|| self.get_union_type_ex(&yields, UnionReduction::Subtype, None, None));
+        let mut next_type = (!nexts.is_empty()).then(|| self.get_intersection_type(&nexts, None));
+        let is_unit = |c: &mut Self, t: Option<TypeId>| t.is_some_and(|t| crate::flow::is_unit_type(c, t));
+        if is_unit(self, return_type) || is_unit(self, yield_type) || is_unit(self, next_type) {
+            let contextual_type = match self.contextual_signature_for_function_like(func) {
+                Some(cs) if Some(cs) != self.signature_of_declaration(func) => {
+                    let r = self.return_type_of_signature(cs);
+                    self.instantiate_contextual_type(Some(r), func.file, func.node, crate::contextual::ContextFlags::NONE)
+                }
+                _ => None,
+            };
+            yield_type = self.widened_literal_like_for_contextual_iteration_type(yield_type, contextual_type, IterationTypeKind::Yield, is_async);
+            return_type = self.widened_literal_like_for_contextual_iteration_type(return_type, contextual_type, IterationTypeKind::Return, is_async);
+            next_type = self.widened_literal_like_for_contextual_iteration_type(next_type, contextual_type, IterationTypeKind::Next, is_async);
+        }
+        let yield_type = yield_type.map(|t| self.get_widened_type(t)).unwrap_or(self.never);
+        let return_type = return_type.map(|t| self.get_widened_type(t)).unwrap_or(fallback);
+        let next_type = match next_type {
+            Some(t) => self.get_widened_type(t),
+            None => self.contextual_iteration_type(IterationTypeKind::Next, func).unwrap_or(self.unknown),
+        };
+        self.create_generator_type(yield_type, return_type, next_type, is_async)
+    }
+
+    /// `getWidenedLiteralLikeTypeForContextualIterationTypeIfNeeded`.
+    fn widened_literal_like_for_contextual_iteration_type(
+        &mut self,
+        t: Option<TypeId>,
+        contextual_return: Option<TypeId>,
+        kind: crate::iteration::IterationTypeKind,
+        is_async: bool,
+    ) -> Option<TypeId> {
+        let t = t?;
+        if !crate::flow::is_unit_type(self, t) {
+            return Some(t);
+        }
+        let contextual = contextual_return.and_then(|r| self.get_iteration_type_of_generator_function_return_type(kind, r, is_async));
+        Some(self.widened_literal_like_for_contextual(t, contextual))
+    }
+
+    /// `checkAndAggregateYieldOperandTypes`.
+    fn check_and_aggregate_yield_operand_types(&mut self, func: Decl, body: &'a FunctionBody<'a>, is_async: bool, mode: CheckMode) -> (Vec<TypeId>, Vec<TypeId>) {
+        let mut collector = YieldCollector { out: Vec::new() };
+        oxc_ast_visit::Visit::visit_function_body(&mut collector, body);
+        let mut yields = Vec::new();
+        let mut nexts = Vec::new();
+        for id in collector.out {
+            let AstKind::YieldExpression(y) = self.sem(func.file).nodes().kind(id) else { continue };
+            let mut t = match &y.argument {
+                Some(a) => self.check_expression_cached_ex(func.file, a, mode.without(CheckMode::SKIP_GENERIC_FUNCTIONS)),
+                None => self.undefined,
+            };
+            if let Some(a) = &y.argument
+                && self.is_const_context(func.file, a.node_id())
+            {
+                t = self.get_regular_type_of_literal_type(t);
+            }
+            let yielded = self.yielded_type_of_yield_expression(y.delegate, t, is_async);
+            if !yields.contains(&yielded) {
+                yields.push(yielded);
+            }
+            let next = if y.delegate {
+                let usage = if is_async { crate::iteration::usage::ASYNC_YIELD_STAR } else { crate::iteration::usage::YIELD_STAR };
+                self.get_iteration_types_of_iterable(t, usage).next_type
+            } else {
+                self.get_contextual_type(func.file, id)
+            };
+            if let Some(n) = next
+                && !nexts.contains(&n)
+            {
+                nexts.push(n);
+            }
+        }
+        (yields, nexts)
+    }
+
+    /// `checkYieldExpression`.
+    fn check_yield_expression(&mut self, f: FileId, y: &'a YieldExpression<'a>) -> TypeId {
+        use crate::iteration::IterationTypeKind;
+        let operand = match &y.argument {
+            Some(a) => self.check_expression(f, a),
+            None => self.undefined,
+        };
+        let Some(func) = self.enclosing_function(f, y.node_id()) else { return self.any };
+        let (is_async, is_generator) = self.function_flags(func);
+        if !is_generator {
+            return self.any;
+        }
+        let mut return_type = self.return_type_from_annotation_of(func);
+        if let Some(r) = return_type
+            && self.flags(r).intersects(TypeFlags::UNION)
+        {
+            return_type = Some(self.filter_type(r, |c, t| c.generator_instantiation_assignable_to_return_type(t, is_async)));
+        }
+        if y.delegate {
+            let usage = if is_async { crate::iteration::usage::ASYNC_YIELD_STAR } else { crate::iteration::usage::YIELD_STAR };
+            return self.get_iteration_type_of_iterable(usage, IterationTypeKind::Return, operand).unwrap_or(self.any);
+        }
+        if let Some(r) = return_type {
+            return self.get_iteration_type_of_generator_function_return_type(IterationTypeKind::Next, r, is_async).unwrap_or(self.any);
+        }
+        self.contextual_iteration_type(IterationTypeKind::Next, func).unwrap_or(self.any)
     }
 
     /// `checkAndAggregateReturnExpressionTypes`: the distinct types the
@@ -1977,4 +2105,33 @@ fn collect_returns_stmt<'a>(s: &'a Statement<'a>, out: &mut Vec<Option<&'a Expre
         }
         _ => {}
     }
+}
+
+/// `forEachYieldExpression`: the `yield`s of a body, not those of the
+/// functions in it.
+struct YieldCollector {
+    out: Vec<NodeId>,
+}
+
+impl<'a> oxc_ast_visit::Visit<'a> for YieldCollector {
+    fn visit_yield_expression(&mut self, it: &YieldExpression<'a>) {
+        self.out.push(it.node_id());
+        if let Some(a) = &it.argument {
+            self.visit_expression(a);
+        }
+    }
+
+    fn visit_function(&mut self, _: &Function<'a>, _: oxc_syntax::scope::ScopeFlags) {}
+
+    fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+
+    fn visit_ts_type(&mut self, _: &TSType<'a>) {}
+
+    fn visit_ts_enum_declaration(&mut self, _: &TSEnumDeclaration<'a>) {}
+
+    fn visit_ts_interface_declaration(&mut self, _: &TSInterfaceDeclaration<'a>) {}
+
+    fn visit_ts_namespace_declaration(&mut self, _: &TSNamespaceDeclaration<'a>) {}
+
+    fn visit_ts_type_alias_declaration(&mut self, _: &TSTypeAliasDeclaration<'a>) {}
 }

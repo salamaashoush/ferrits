@@ -134,6 +134,12 @@ fn declaration_flags(kind: &AstKind<'_>, binding: SymbolFlags) -> SymbolFlags {
     match kind {
         AstKind::Class(_) => SymbolFlags::CLASS,
         AstKind::Function(_) => SymbolFlags::FUNCTION,
+        // An import merged with a variable of its name is only the alias:
+        // the variable is the value declaration.
+        AstKind::TSImportEqualsDeclaration(_) | AstKind::ImportSpecifier(_) | AstKind::ImportDefaultSpecifier(_) | AstKind::ImportNamespaceSpecifier(_) => {
+            SymbolFlags::ALIAS
+        }
+        AstKind::VariableDeclarator(_) => binding.without(SymbolFlags::ALIAS | SymbolFlags::TYPE_PARAMETER | SymbolFlags::INTERFACE | SymbolFlags::TYPE_ALIAS),
         AstKind::TSInterfaceDeclaration(_) => SymbolFlags::INTERFACE,
         AstKind::TSTypeAliasDeclaration(_) => SymbolFlags::TYPE_ALIAS,
         AstKind::TSEnumDeclaration(e) if e.r#const => SymbolFlags::CONST_ENUM,
@@ -152,8 +158,10 @@ pub fn bind(files: &[SourceFile<'_>]) -> Symbols {
         bind_locals(&mut s, i as FileId, file);
     }
     for (i, file) in files.iter().enumerate() {
-        let mut members = Members { s: &mut s, file: i as FileId, ambient_file: file.name.ends_with(".d.ts") };
+        let mut members = Members { s: &mut s, file: i as FileId, ambient_file: file.name.ends_with(".d.ts"), expandos: Vec::new() };
         oxc_ast_visit::Visit::visit_program(&mut members, file.program);
+        let expandos = std::mem::take(&mut members.expandos);
+        bind_expandos(&mut s, i as FileId, file, expandos);
         bind_exports(&mut s, i as FileId, file);
     }
     s
@@ -206,6 +214,50 @@ fn bind_locals(s: &mut Symbols, file: FileId, f: &SourceFile<'_>) {
         s.locals.resize_with(file as usize + 1, Vec::new);
     }
     s.locals[file as usize] = map;
+}
+
+/// `bindDeferredExpandoAssignment`: `f.x = ...` where `f` is a function
+/// declaration declares `x` on it, unless a declaration that is not such an
+/// assignment already has the name.
+fn bind_expandos(s: &mut Symbols, file: FileId, f: &SourceFile<'_>, expandos: Vec<(oxc_syntax::node::NodeId, oxc_syntax::reference::ReferenceId, String)>) {
+    let scoping = f.semantic.scoping();
+    let nodes = f.semantic.nodes();
+    for (node, reference, name) in expandos {
+        let Some(oxc_symbol) = scoping.get_reference(reference).symbol_id() else { continue };
+        let target = s.locals[file as usize][oxc_symbol.index()];
+        let Some(d) = s.get(target).value_declaration else { continue };
+        if d.file != file {
+            continue;
+        }
+        // `getInitializerSymbol`: a function declaration, or a `const`
+        // initialised with a function expression, whose symbol takes it.
+        let target = match nodes.kind(d.node) {
+            AstKind::Function(func) if func.is_declaration() => target,
+            AstKind::VariableDeclarator(v) if matches!(nodes.parent_kind(d.node), AstKind::VariableDeclaration(list) if list.kind == VariableDeclarationKind::Const) => {
+                let init = match v.init.as_ref().map(|e| e.without_parentheses()) {
+                    Some(Expression::FunctionExpression(func)) => func.node_id(),
+                    Some(Expression::ArrowFunctionExpression(a)) => a.node_id(),
+                    _ => continue,
+                };
+                let decl = Decl { file, node: init };
+                match s.declared.get(&decl) {
+                    Some(id) => *id,
+                    None => {
+                        let id = s.add(Symbol::new(SymbolFlags::NONE, internal::FUNCTION));
+                        s.get_mut(id).add_declaration(decl, SymbolFlags::FUNCTION);
+                        s.declared.insert(decl, id);
+                        id
+                    }
+                }
+            }
+            _ => continue,
+        };
+        let existing = s.get(target).exports.as_ref().and_then(|e| e.get(&name)).copied();
+        if existing.is_some_and(|e| !s.get(e).flags.intersects(SymbolFlags::ASSIGNMENT)) {
+            continue;
+        }
+        s.declare_in(target, true, &name, Decl { file, node }, SymbolFlags::PROPERTY | SymbolFlags::ASSIGNMENT);
+    }
 }
 
 /// A module file's exports, each the local it names: `export const x` is the
@@ -306,9 +358,36 @@ struct Members<'s> {
     file: FileId,
     /// A declaration file, where every namespace is ambient.
     ambient_file: bool,
+    /// `fn.prop = value` statements, bound once the file's other
+    /// declarations are (`bindDeferredExpandoAssignments`): the assignment,
+    /// the reference to what it assigns a property of, and the name.
+    expandos: Vec<(oxc_syntax::node::NodeId, oxc_syntax::reference::ReferenceId, String)>,
 }
 
 impl<'a> Members<'_> {
+    /// `mergeSymbol`: `source`'s declarations, flags and tables become
+    /// `target`'s, and every declaration that named `source` names `target`.
+    fn merge_symbol(&mut self, target: SymbolId, source: SymbolId) {
+        let src = self.s.get(source).clone();
+        for d in &src.declarations {
+            self.s.declared.insert(*d, target);
+        }
+        let t = self.s.get_mut(target);
+        t.flags |= src.flags;
+        t.declarations.extend(src.declarations.iter().copied());
+        if t.value_declaration.is_none() {
+            t.value_declaration = src.value_declaration;
+        }
+        for (table, from) in [(&mut t.members, src.members), (&mut t.exports, src.exports)] {
+            if let Some(from) = from {
+                let into = table.get_or_insert_with(Default::default);
+                for (name, s) in from {
+                    into.entry(name).or_insert(s);
+                }
+            }
+        }
+    }
+
     fn decl(&self, node: oxc_syntax::node::NodeId) -> Decl {
         Decl { file: self.file, node }
     }
@@ -380,6 +459,31 @@ impl<'a> Members<'_> {
 }
 
 impl<'a> oxc_ast_visit::Visit<'a> for Members<'_> {
+    fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+        // `getAssignmentDeclarationKind`'s property assignment: a name or a
+        // literal element of a plain name.
+        if it.operator == oxc_syntax::operator::AssignmentOperator::Assign {
+            let target = match &it.left {
+                AssignmentTarget::StaticMemberExpression(m) => match &m.object {
+                    Expression::Identifier(id) => Some((id, m.property.name.to_string())),
+                    _ => None,
+                },
+                AssignmentTarget::ComputedMemberExpression(m) => match (&m.object, &m.expression) {
+                    (Expression::Identifier(id), Expression::StringLiteral(l)) => Some((id, l.value.to_string())),
+                    (Expression::Identifier(id), Expression::NumericLiteral(n)) => Some((id, number_name(n.value))),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((id, name)) = target
+                && let Some(r) = id.reference_id.get()
+            {
+                self.expandos.push((it.node_id(), r, name));
+            }
+        }
+        oxc_ast_visit::walk::walk_assignment_expression(self, it);
+    }
+
     fn visit_ts_interface_declaration(&mut self, it: &TSInterfaceDeclaration<'a>) {
         if let Some(owner) = self.owner_of(it.node_id()) {
             for sig in &it.body.body {
@@ -420,6 +524,13 @@ impl<'a> oxc_ast_visit::Visit<'a> for Members<'_> {
             Some(o) => o,
             None => self.anonymous(it.node_id(), internal::CLASS, SymbolFlags::CLASS),
         };
+        // `bindClassLikeDeclaration`: every class has a `prototype`.
+        let has_prototype = self.s.get(owner).exports.as_ref().is_some_and(|e| e.contains_key("prototype"));
+        if !has_prototype {
+            let id = self.s.add(Symbol::new(SymbolFlags::PROPERTY | SymbolFlags::PROTOTYPE, "prototype"));
+            self.s.get_mut(id).parent = Some(owner);
+            self.s.get_mut(owner).exports.get_or_insert_default().insert("prototype".to_string(), id);
+        }
         for el in &it.body.body {
             let (name, node, flags, is_static) = match el {
                 ClassElement::PropertyDefinition(p) => {
@@ -500,13 +611,66 @@ impl<'a> oxc_ast_visit::Visit<'a> for Members<'_> {
                 for id in declared_bindings(declaration) {
                     let Some(local) = id.symbol_id.get() else { continue };
                     let sym = self.s.locals[self.file as usize][local.index()];
-                    if let Some(t) = self.s.get_mut(owner).exports.as_mut() {
-                        t.insert(id.name.to_string(), sym);
+                    let existing = self.s.get(owner).exports.as_ref().and_then(|t| t.get(id.name.as_str())).copied();
+                    match existing {
+                        // Another declaration of the namespace exported the
+                        // name already: the two are one symbol (`mergeSymbol`).
+                        Some(target) if target != sym => {
+                            // Declarations that cannot merge, two classes, stay
+                            // apart, the first keeping the name.
+                            if !self.s.get(target).flags.intersects(excluded_symbol_flags(self.s.get(sym).flags)) {
+                                self.merge_symbol(target, sym);
+                                self.s.locals[self.file as usize][local.index()] = target;
+                            }
+                        }
+                        _ => {
+                            if let Some(t) = self.s.get_mut(owner).exports.as_mut() {
+                                t.insert(id.name.to_string(), sym);
+                            }
+                            self.s.get_mut(sym).parent = Some(owner);
+                        }
                     }
-                    self.s.get_mut(sym).parent = Some(owner);
                 }
             }
         }
         oxc_ast_visit::walk::walk_ts_namespace_declaration(self, it);
     }
+}
+
+/// `getExcludedSymbolFlags`: what a declaration of these flags cannot merge
+/// with.
+fn excluded_symbol_flags(flags: SymbolFlags) -> SymbolFlags {
+    use SymbolFlags as F;
+    let mut out = F::NONE;
+    if flags.intersects(F::BLOCK_SCOPED_VARIABLE) {
+        out |= F::VALUE;
+    }
+    if flags.intersects(F::FUNCTION_SCOPED_VARIABLE) {
+        out |= F::VALUE.without(F::FUNCTION_SCOPED_VARIABLE);
+    }
+    if flags.intersects(F::FUNCTION) {
+        out |= F::VALUE.without(F::FUNCTION | F::VALUE_MODULE | F::CLASS);
+    }
+    if flags.intersects(F::CLASS) {
+        out |= (F::VALUE | F::TYPE).without(F::VALUE_MODULE | F::INTERFACE | F::FUNCTION);
+    }
+    if flags.intersects(F::INTERFACE) {
+        out |= F::TYPE.without(F::INTERFACE | F::CLASS);
+    }
+    if flags.intersects(F::REGULAR_ENUM) {
+        out |= (F::VALUE | F::TYPE).without(F::REGULAR_ENUM | F::VALUE_MODULE);
+    }
+    if flags.intersects(F::CONST_ENUM) {
+        out |= (F::VALUE | F::TYPE).without(F::CONST_ENUM);
+    }
+    if flags.intersects(F::VALUE_MODULE) {
+        out |= F::VALUE.without(F::FUNCTION | F::CLASS | F::REGULAR_ENUM | F::VALUE_MODULE);
+    }
+    if flags.intersects(F::TYPE_ALIAS) {
+        out |= F::TYPE;
+    }
+    if flags.intersects(F::ALIAS) {
+        out |= F::ALIAS;
+    }
+    out
 }

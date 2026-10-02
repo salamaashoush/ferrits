@@ -78,9 +78,28 @@ impl<'a> Checker<'a> {
                 } else if flags.intersects(SymbolFlags::CLASS) {
                     self.static_side_members(sym)
                 } else if flags.intersects(SymbolFlags::FUNCTION | SymbolFlags::METHOD) {
-                    Resolved { call_signatures: self.signatures_of_symbol(sym), ..Resolved::default() }
+                    // A function has its exports: a merged namespace's, and
+                    // the properties assigned to it.
+                    let has_exports = self.symbols.get(sym).exports.as_ref().is_some_and(|e| !e.is_empty());
+                    let mut r = if has_exports { self.members_of_symbol(sym, true) } else { Resolved::default() };
+                    r.call_signatures = self.signatures_of_symbol(sym);
+                    r
                 } else if flags.intersects(SymbolFlags::ENUM | SymbolFlags::MODULE) {
-                    self.members_of_symbol(sym, true)
+                    let mut r = self.members_of_symbol(sym, true);
+                    // `enumNumberIndexInfo`: a numeric enum's object maps its
+                    // values back to their names.
+                    if flags.intersects(SymbolFlags::ENUM) && r.index_infos.is_empty() {
+                        let declared = self.get_declared_type_of_symbol(sym);
+                        let numeric = self.flags(declared).intersects(TypeFlags::ENUM)
+                            || r.properties.clone().into_iter().any(|p| {
+                                let t = self.get_type_of_symbol(p);
+                                self.flags(t).intersects(TypeFlags::NUMBER_LIKE)
+                            });
+                        if numeric {
+                            r.index_infos.push(IndexInfo { key: self.number, value: self.string, readonly: true, declaration: None });
+                        }
+                    }
+                    r
                 } else {
                     self.members_of_symbol(sym, false)
                 };
@@ -138,7 +157,7 @@ impl<'a> Checker<'a> {
 
     /// The members a symbol's table declares: properties in declaration order,
     /// and the signatures filed under the internal names.
-    fn members_of_symbol(&mut self, sym: SymbolId, exports: bool) -> Resolved {
+    pub(crate) fn members_of_symbol(&mut self, sym: SymbolId, exports: bool) -> Resolved {
         let table = {
             let s = self.symbols.get(sym);
             if exports { s.exports.clone() } else { s.members.clone() }
@@ -158,7 +177,12 @@ impl<'a> Checker<'a> {
         for late in self.late_bound_members(sym, exports) {
             entries.push((self.symbols.get(late).name.clone(), late));
         }
+        // A class's `prototype` is its first export, made before its
+        // members are bound.
         entries.sort_by_key(|(_, id)| {
+            if self.symbols.get(*id).flags.intersects(SymbolFlags::PROTOTYPE) {
+                return (0, 0);
+            }
             let d = self.symbols.get(*id).declarations.first().copied();
             d.map(|d| (d.file, self.node_start(d))).unwrap_or((u32::MAX, 0))
         });
@@ -691,6 +715,14 @@ impl<'a> Checker<'a> {
     /// `getTypeOfSymbol`'s dispatch, in its order.
     fn type_of_symbol_worker(&mut self, s: SymbolId, sym: &crate::symbol::Symbol) -> TypeId {
         let flags = sym.flags;
+        // `getTypeOfPrototypeProperty`: the class's instance type, its type
+        // parameters read as `any`.
+        if flags.intersects(SymbolFlags::PROTOTYPE) {
+            let Some(class) = sym.parent else { return self.error };
+            let declared = self.get_declared_type_of_symbol(class);
+            let params = self.interface_type_parameters(declared);
+            return if params.is_empty() { declared } else { self.create_type_reference(declared, vec![self.any; params.len()]) };
+        }
         if flags.intersects(SymbolFlags::ACCESSOR) {
             return self.type_of_accessors(sym);
         }
@@ -698,6 +730,9 @@ impl<'a> Checker<'a> {
             let Some(d) = sym.value_declaration.or_else(|| sym.declarations.first().copied()) else {
                 return self.error;
             };
+            if flags.intersects(SymbolFlags::ASSIGNMENT) && matches!(self.kind(d), AstKind::AssignmentExpression(_)) {
+                return self.widened_type_for_assignment_declaration(sym);
+            }
             return self.type_of_declaration(s, d);
         }
         if flags.intersects(SymbolFlags::FUNCTION | SymbolFlags::METHOD | SymbolFlags::CLASS | SymbolFlags::ENUM | SymbolFlags::VALUE_MODULE) {
@@ -715,6 +750,22 @@ impl<'a> Checker<'a> {
             return if target == s { self.error } else { self.get_type_of_symbol(target) };
         }
         self.error
+    }
+
+    /// `getWidenedTypeForAssignmentDeclaration`: what each `f.x = value`
+    /// assigns, as a mutable location reads it.
+    fn widened_type_for_assignment_declaration(&mut self, sym: &crate::symbol::Symbol) -> TypeId {
+        let mut types = Vec::new();
+        for d in &sym.declarations {
+            let AstKind::AssignmentExpression(a) = self.kind(*d) else { continue };
+            let t = self.check_expression_for_mutable_location(d.file, &a.right, crate::expr::CheckMode::NORMAL);
+            let t = if self.is_empty_array_literal_type(t) { self.any_array_type } else { t };
+            if !types.contains(&t) {
+                types.push(t);
+            }
+        }
+        let t = if types.is_empty() { self.any } else { self.get_union_type(&types) };
+        self.get_widened_type(t)
     }
 
     /// `getOptionalType`: `T | undefined`, where `undefined` is not already
@@ -1043,7 +1094,7 @@ impl<'a> Checker<'a> {
     }
 
     /// The declared type at a node of a declaration's binding pattern.
-    fn declared_type_of_binding(&mut self, f: crate::symbol::FileId, node: oxc_syntax::node::NodeId) -> TypeId {
+    pub(crate) fn declared_type_of_binding(&mut self, f: crate::symbol::FileId, node: oxc_syntax::node::NodeId) -> TypeId {
         let nodes = self.sem(f).nodes();
         let p = nodes.parent_id(node);
         match nodes.kind(p) {
@@ -1087,6 +1138,19 @@ impl<'a> Checker<'a> {
     /// `getBindingElementTypeFromParentType` for the element at `element`,
     /// which carries `default` where it is written with one.
     fn binding_element_type(&mut self, f: crate::symbol::FileId, element: oxc_syntax::node::NodeId, default: Option<&'a Expression<'a>>) -> TypeId {
+        self.binding_element_type_from_parent(f, element, default, None)
+    }
+
+    /// `getBindingElementTypeFromParentType`, from the type of what the
+    /// pattern destructures where one is given (a narrowed one, with no
+    /// tuple bounds checked), else the declared one.
+    pub(crate) fn binding_element_type_from_parent(
+        &mut self,
+        f: crate::symbol::FileId,
+        element: oxc_syntax::node::NodeId,
+        default: Option<&'a Expression<'a>>,
+        given_parent: Option<TypeId>,
+    ) -> TypeId {
         use crate::ops::{AF_ALLOW_MISSING, AF_EXPRESSION_POSITION};
         let nodes = self.sem(f).nodes();
         let container = nodes.parent_id(element);
@@ -1095,7 +1159,7 @@ impl<'a> Checker<'a> {
             AstKind::ArrayPattern(_) => (container, false),
             _ => return self.any,
         };
-        let mut parent_type = self.declared_type_of_binding(f, pattern);
+        let mut parent_type = given_parent.unwrap_or_else(|| self.declared_type_of_binding(f, pattern));
         if self.flags(parent_type).intersects(TypeFlags::ANY) {
             return parent_type;
         }
@@ -1113,7 +1177,7 @@ impl<'a> Checker<'a> {
                 parent_type = self.get_type_with_facts(parent_type, TypeFacts::NE_UNDEFINED);
             }
         }
-        let flags = AF_EXPRESSION_POSITION | if default.is_some() { AF_ALLOW_MISSING } else { 0 };
+        let flags = AF_EXPRESSION_POSITION | if default.is_some() || given_parent.is_some() { AF_ALLOW_MISSING } else { 0 };
         let t = match nodes.kind(pattern) {
             AstKind::ObjectPattern(o) if rest => {
                 let mut names = Vec::new();
@@ -1130,7 +1194,8 @@ impl<'a> Checker<'a> {
                 self.get_indexed_access_type_or_undefined_ex(parent_type, index, flags, Some((f, name)), None).unwrap_or(self.error)
             }
             AstKind::ArrayPattern(a) => {
-                let element_type = self.destructured_element_type(parent_type);
+                let usage = crate::iteration::usage::DESTRUCTURING | if rest { 0 } else { crate::iteration::usage::POSSIBLY_OUT_OF_BOUNDS };
+                let element_type = self.check_iterated_type_or_element_type(usage, parent_type);
                 if rest {
                     let index = a.elements.len();
                     let constraint = self.map_type(parent_type, |c, t| if c.flags(t).intersects(TypeFlags::INSTANTIABLE_NON_PRIMITIVE) { c.base_constraint_or_type(t) } else { t });

@@ -113,6 +113,7 @@ pub mod internal {
     pub const TYPE: &str = "\u{FE}type";
     pub const OBJECT: &str = "\u{FE}object";
     pub const CLASS: &str = "\u{FE}class";
+    pub const FUNCTION: &str = "\u{FE}function";
     pub const DEFAULT: &str = "default";
 }
 
