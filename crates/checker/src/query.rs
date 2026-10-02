@@ -49,6 +49,27 @@ impl Checker<'_> {
                 return Some(self.get_type_of_symbol(s));
             }
             AstKind::IdentifierReference(id) => {
+                // A name in a type, outside `typeof`, is no expression: the
+                // whole name is the type it names and a qualifier is nothing
+                // `getTypeOfNode` answers.
+                let nodes = self.sem(f).nodes();
+                let mut top = node;
+                while let AstKind::TSQualifiedName(_) = nodes.parent_kind(top) {
+                    top = nodes.parent_id(top);
+                }
+                match nodes.parent_kind(top) {
+                    AstKind::TSTypeQuery(_) => {}
+                    AstKind::TSTypeReference(_) | AstKind::TSInterfaceHeritage(_) | AstKind::TSClassImplements(_) | AstKind::TSImportType(_) => {
+                        if top != node {
+                            return Some(self.error);
+                        }
+                        let s = self.resolve_reference(f, id)?;
+                        let s = self.resolve_alias(s);
+                        return Some(self.get_declared_type_of_symbol(s));
+                    }
+                    _ if top != node => return Some(self.error),
+                    _ => {}
+                }
                 if let Some(t) = self.node_types.get(&d) {
                     return Some(*t);
                 }
