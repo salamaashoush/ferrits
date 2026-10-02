@@ -179,7 +179,7 @@ export class Rope {
     if (i < 0 || i >= n.count) return "";
     let at = i;
     while (!n.isLeaf) {
-      const l = n.left!;
+      const l: Node = n.left!;
       if (at < l.count) {
         n = l;
       } else {
@@ -202,7 +202,7 @@ export class Rope {
     if (n === undefined || i < 0 || i >= n.count) return;
     let at = i;
     while (!n.isLeaf) {
-      const l = n.left!;
+      const l: Node = n.left!;
       if (at < l.count) {
         n = l;
       } else {
