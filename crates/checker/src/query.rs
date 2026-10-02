@@ -8,13 +8,23 @@ use oxc_syntax::node::NodeId;
 
 use crate::checker::Checker;
 use crate::symbol::{Decl, FileId};
-use crate::types::TypeId;
+use crate::types::{ObjectKind, TypeData, TypeFlags, TypeId};
 
 impl Checker<'_> {
     pub fn type_at_node(&mut self, f: FileId, node: NodeId) -> Option<TypeId> {
         self.check_source_file(f);
         let d = Decl { file: f, node };
         let parent = self.sem(f).nodes().parent_id(node);
+        // The type writer asks a class's `extends` expression for the base
+        // type the class takes from it, and the expression's own type only
+        // where that is `any`.
+        if let AstKind::Class(c) = self.sem(f).nodes().kind(parent)
+            && c.heritage.as_ref().is_some_and(|h| h.expression.node_id() == node)
+            && let Some(t) = self.base_type_of_class_node(f, parent)
+            && !self.flags(t).intersects(TypeFlags::ANY)
+        {
+            return Some(t);
+        }
         // `getRegularTypeOfExpression`: the right side of a property access
         // is the access.
         let at = match self.sem(f).nodes().kind(parent) {
@@ -83,6 +93,13 @@ impl Checker<'_> {
                 if let Some(t) = self.node_types.get(&d) {
                     return Some(*t);
                 }
+                // The middle of a qualified name in a type, `Y` in `X.Y.Z`,
+                // is a qualifier too.
+                if let AstKind::TSQualifiedName(_) = self.sem(f).nodes().kind(parent)
+                    && matches!(self.sem(f).nodes().parent_kind(parent), AstKind::TSQualifiedName(_))
+                {
+                    return Some(self.error);
+                }
                 // A member's name is its symbol's type.
                 let nodes = self.sem(f).nodes();
                 let parent = nodes.parent_id(node);
@@ -93,5 +110,18 @@ impl Checker<'_> {
             _ => {}
         }
         self.node_types.get(&d).copied()
+    }
+
+    /// `getTypeOfNode` for a class's `ExpressionWithTypeArguments`: its
+    /// first base type with the class's `this`.
+    fn base_type_of_class_node(&mut self, f: FileId, class: NodeId) -> Option<TypeId> {
+        let sym = self.symbols.declared.get(&Decl { file: f, node: class }).copied()?;
+        let class_type = self.get_declared_type_of_symbol(sym);
+        let base = self.get_base_types(class_type).first().copied()?;
+        let this = match &self.ty(class_type).data {
+            TypeData::Object(ObjectKind::Interface { this_type, .. }) => *this_type,
+            _ => None,
+        };
+        Some(self.get_type_with_this_argument(base, this))
     }
 }

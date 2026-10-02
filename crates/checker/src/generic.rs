@@ -44,6 +44,9 @@ pub(crate) struct GenericCaches {
     pub(crate) print_depths: FxHashMap<PrintIdentity, u32>,
     /// `approximateLength` of the type being printed.
     pub(crate) print_length: usize,
+    /// The node a type is printed for, which decides how far its names are
+    /// qualified.
+    pub(crate) print_enclosing: Option<(crate::symbol::FileId, oxc_syntax::node::NodeId)>,
     /// `reverseMappedStack`: the reverse mapped properties being printed.
     pub(crate) reverse_mapped_stack: Vec<crate::symbol::SymbolId>,
 }

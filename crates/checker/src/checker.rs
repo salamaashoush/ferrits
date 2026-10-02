@@ -79,6 +79,8 @@ pub(crate) enum Resolving {
     Type(SymbolId),
     Declared(SymbolId),
     Return(SignatureId),
+    BaseTypes(TypeId),
+    BaseConstructor(TypeId),
 }
 
 pub struct Checker<'a> {
@@ -90,6 +92,14 @@ pub struct Checker<'a> {
     pub links: FxHashMap<SymbolId, SymbolLinks>,
     pub diagnostics: Vec<Diagnostic>,
     pub(crate) resolved: FxHashMap<TypeId, Resolved>,
+    /// `resolvedBaseTypes` of classes and interfaces, and the bases found so
+    /// far for one being resolved.
+    pub(crate) base_types: FxHashMap<TypeId, Vec<TypeId>>,
+    pub(crate) base_types_partial: FxHashMap<TypeId, Vec<TypeId>>,
+    /// `resolvedBaseConstructorType`.
+    pub(crate) base_constructor_types: FxHashMap<TypeId, TypeId>,
+    /// Per file, the scope each scope-creating node creates.
+    pub(crate) created_scopes: FxHashMap<crate::symbol::FileId, FxHashMap<oxc_syntax::node::NodeId, oxc_syntax::scope::ScopeId>>,
     /// `typeResolutions`: what is being resolved, and whether it has met
     /// itself since it started.
     pub(crate) resolving: Vec<(Resolving, bool)>,
@@ -238,6 +248,10 @@ impl<'a> Checker<'a> {
             links: FxHashMap::default(),
             diagnostics: Vec::new(),
             resolved: FxHashMap::default(),
+            base_types: FxHashMap::default(),
+            base_types_partial: FxHashMap::default(),
+            base_constructor_types: FxHashMap::default(),
+            created_scopes: FxHashMap::default(),
             resolving: Vec::new(),
             resolution_start: 0,
             resolving_members: Vec::new(),
@@ -473,6 +487,8 @@ impl<'a> Checker<'a> {
             Resolving::Type(s) => self.links.get(&s).is_some_and(|l| l.ty.is_some()),
             Resolving::Declared(s) => self.links.get(&s).is_some_and(|l| l.declared.is_some()),
             Resolving::Return(s) => self.signature(s).resolved_return.is_some(),
+            Resolving::BaseTypes(t) => self.base_types.contains_key(&t),
+            Resolving::BaseConstructor(t) => self.base_constructor_types.contains_key(&t),
         }
     }
 

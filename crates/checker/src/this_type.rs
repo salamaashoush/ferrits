@@ -334,7 +334,7 @@ impl<'a> Checker<'a> {
 }
 
 /// Whether `child` is the computed key of a member `kind` is.
-fn is_computed_key_of(kind: &AstKind<'_>, child: NodeId) -> bool {
+pub(crate) fn is_computed_key_of(kind: &AstKind<'_>, child: NodeId) -> bool {
     let key = match kind {
         AstKind::MethodDefinition(m) if m.computed => &m.key,
         AstKind::PropertyDefinition(p) if p.computed => &p.key,

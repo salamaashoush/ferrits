@@ -384,7 +384,8 @@ impl Checker<'_> {
             return *done;
         }
         let params = self.signature(s).type_parameters.clone();
-        let m = self.mapper(Mapper::Array { sources: params, targets: args.clone() });
+        let targets = if args.len() < params.len() { self.fill_missing_type_arguments(&params, args.clone()) } else { args.clone() };
+        let m = self.mapper(Mapper::Array { sources: params, targets });
         let inst = self.instantiate_signature_ex(s, m, true);
         self.signature_instantiations.insert((s, args), inst);
         inst

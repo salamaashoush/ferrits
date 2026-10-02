@@ -24,19 +24,40 @@ enum Ctx {
 }
 
 impl Checker<'_> {
-    /// A symbol's name as a type prints it: qualified by the namespaces it
-    /// was declared in (`symbolToString` from outside them).
+    /// A symbol's name as a type prints it, its meaning a type's.
     pub fn qualified_name(&self, s: SymbolId) -> String {
+        self.qualified_name_for(s, SymbolFlags::TYPE)
+    }
+
+    /// A symbol's name qualified by the namespaces it was declared in as
+    /// far as its name alone does not reach it from where the type is
+    /// printed (`lookupSymbolChain`), and fully from nowhere. The left of a
+    /// qualified name is looked up as a namespace, or as a value where the
+    /// whole is one (`getQualifiedLeftMeaning`).
+    pub(crate) fn qualified_name_for(&self, s: SymbolId, meaning: SymbolFlags) -> String {
         let sym = self.symbols.get(s);
         match sym.parent {
             Some(p)
                 if self.symbols.get(p).flags.intersects(SymbolFlags::MODULE)
-                    && !self.symbols.get(p).name.starts_with('"') =>
+                    && !self.symbols.get(p).name.starts_with('"')
+                    && !self.is_accessible_by_name(s, meaning) =>
             {
-                format!("{}.{}", self.qualified_name(p), sym.name)
+                let left = if meaning == SymbolFlags::VALUE { SymbolFlags::VALUE } else { SymbolFlags::NAMESPACE };
+                format!("{}.{}", self.qualified_name_for(p, left), sym.name)
             }
             _ => sym.name.clone(),
         }
+    }
+
+    /// `typeToString` for a type shown at `node`, its names as short as
+    /// they can be from there.
+    pub fn type_to_string_at(&mut self, t: TypeId, f: crate::symbol::FileId, node: oxc_syntax::node::NodeId) -> String {
+        let parent = self.sem(f).nodes().parent_id(node);
+        self.ensure_created_scopes(f);
+        let saved = self.generic.print_enclosing.replace((f, parent));
+        let s = self.type_to_string(t);
+        self.generic.print_enclosing = saved;
+        s
     }
 
     /// A type printed inside another, sharing its cycle guard.
@@ -304,7 +325,7 @@ impl Checker<'_> {
                 if let Some(s) = ty.symbol {
                     let sym = self.symbols.get(s);
                     if sym.flags.intersects(SymbolFlags::CLASS | SymbolFlags::ENUM | SymbolFlags::VALUE_MODULE) {
-                        return format!("typeof {}", self.qualified_name(s));
+                        return format!("typeof {}", self.qualified_name_for(s, SymbolFlags::VALUE));
                     }
                 }
                 if seen.contains(&t) {

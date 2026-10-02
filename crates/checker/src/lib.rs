@@ -12,6 +12,7 @@
 //! `resolveStructuredTypeMembers` and `getTypeOfSymbol`, `instantiate.rs`
 //! `instantiateType`, `relater.rs` `relater.go`, `print.rs` `typeToString`.
 
+mod accessibility;
 mod arrays;
 mod awaited;
 mod binder;

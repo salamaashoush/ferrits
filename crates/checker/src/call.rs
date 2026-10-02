@@ -141,6 +141,27 @@ impl<'a> Checker<'a> {
     /// `resolveCallExpression`.
     fn resolve_call_expression(&mut self, f: FileId, c: &'a CallExpression<'a>, mode: CheckMode) -> SignatureId {
         if matches!(c.callee, Expression::Super(_)) {
+            let super_type = self.check_expression(f, &c.callee);
+            if self.flags(super_type).intersects(TypeFlags::ANY) && super_type != self.error {
+                for a in &c.arguments {
+                    if let Some(e) = a.as_expression() {
+                        self.check_expression(f, e);
+                    }
+                }
+                return self.any_signature;
+            }
+            // The candidates are the base constructor's signatures of the
+            // arity the `extends` clause's type arguments give.
+            if super_type != self.error
+                && let Some((cf, heritage)) = self.containing_class_heritage(f, c.node_id())
+            {
+                let args: Vec<TypeId> = match &heritage.type_arguments {
+                    Some(a) => a.params.iter().map(|x| self.get_type_from_type_node(cf, x)).collect(),
+                    None => Vec::new(),
+                };
+                let constructors = self.get_instantiated_constructors_for_type_arguments(super_type, args);
+                return self.resolve_call(f, c.node_id(), constructors, mode);
+            }
             return self.resolve_untyped_call(f, c.node_id());
         }
         let func_type = self.check_expression(f, &c.callee);

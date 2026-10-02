@@ -310,6 +310,9 @@ impl<'a> Checker<'a> {
             Some(a) => a.params.iter().map(|t| self.get_type_from_type_node(f, t)).collect(),
             None => Vec::new(),
         };
+        if !self.is_intrinsic_alias(sym) && !self.type_arguments_fit(sym, args.len()) {
+            return self.error;
+        }
         // `getTypeFromTypeAliasReference`: an instantiation that is the whole
         // of another alias is named by it, unless that alias is local and the
         // instantiated one is not.
@@ -377,6 +380,31 @@ impl<'a> Checker<'a> {
     /// arguments, an alias instantiated, or the declared type.
     pub fn type_reference_to_symbol(&mut self, sym: SymbolId, args: Vec<TypeId>) -> TypeId {
         self.type_reference_to_symbol_ex(sym, args, None)
+    }
+
+    /// Whether a reference written with `count` type arguments fits what
+    /// it names: between the required and declared type parameters of a
+    /// generic class, interface or alias, and none for anything else
+    /// (`getTypeFromClassOrInterfaceReference`, `getTypeFromTypeAliasReference`
+    /// and `checkNoTypeArguments`, which answer the error type otherwise).
+    pub(crate) fn type_arguments_fit(&mut self, sym: SymbolId, count: usize) -> bool {
+        let flags = self.symbols.get(sym).flags;
+        let params = if flags.intersects(SymbolFlags::CLASS | SymbolFlags::INTERFACE) {
+            let declared = self.get_declared_type_of_symbol(sym);
+            match &self.ty(declared).data {
+                TypeData::Object(ObjectKind::Interface { local_type_parameters, .. }) => local_type_parameters.clone(),
+                _ => Vec::new(),
+            }
+        } else if flags.intersects(SymbolFlags::TYPE_ALIAS) {
+            self.get_declared_type_of_symbol(sym);
+            self.links(sym).type_parameters.clone()
+        } else {
+            return true;
+        };
+        if params.is_empty() {
+            return count == 0;
+        }
+        count >= self.min_type_argument_count(&params) && count <= params.len()
     }
 
     /// `isLocalTypeAlias`: declared inside a function.

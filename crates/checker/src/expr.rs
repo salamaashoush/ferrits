@@ -371,6 +371,11 @@ impl<'a> Checker<'a> {
         let t = self.get_type_of_symbol(target);
         let node = id.node_id();
         let assignment_kind = self.assignment_target_kind(f, node);
+        // Only a mutable variable may be assigned; anything else is an error
+        // whose type is the error type.
+        if assignment_kind != AssignmentKind::None && (!flags.intersects(SymbolFlags::VARIABLE) || self.is_readonly_symbol(symbol)) {
+            return self.error;
+        }
         let immediate = self.symbols.get(symbol).value_declaration;
         let declaration = if flags.intersects(SymbolFlags::VARIABLE) || self.is_parameter(symbol) {
             if assignment_kind == crate::flow::AssignmentKind::Definite {
@@ -528,16 +533,112 @@ impl<'a> Checker<'a> {
 
     // -------------------------------------------------------------- this
 
-    fn check_super(&mut self, f: FileId, node: oxc_syntax::node::NodeId) -> TypeId {
+    /// `checkSuperExpression`, its diagnostics aside: the base type with
+    /// the class's `this` in an instance member, the base constructor in a
+    /// static one or a `super(...)` call, `any` in an object literal and the
+    /// error type where `super` cannot be.
+    fn check_super(&mut self, f: FileId, node: NodeId) -> TypeId {
         let nodes = self.sem(f).nodes();
-        for anc in nodes.ancestor_ids(node) {
-            if let AstKind::Class(_) = nodes.kind(anc) {
-                let Some(sym) = self.symbols.declared.get(&Self::decl(f, anc)).copied() else { return self.any };
-                let declared = self.get_declared_type_of_symbol(sym);
-                return self.get_base_types(declared).first().copied().unwrap_or(self.any);
+        let parent = nodes.parent_id(node);
+        let is_call = matches!(nodes.kind(parent), AstKind::CallExpression(c) if c.callee.node_id() == node);
+        let immediate = self.super_container(f, node);
+        let mut container = immediate;
+        if !is_call {
+            while let Some(c) = container
+                && matches!(nodes.kind(c), AstKind::ArrowFunctionExpression(_))
+            {
+                container = self.super_container(f, c);
             }
         }
-        self.any
+        let Some(container) = container else { return self.error };
+        let kind = nodes.kind(container);
+        let is_constructor = matches!(kind, AstKind::MethodDefinition(m) if m.kind == MethodDefinitionKind::Constructor);
+        let is_static = match kind {
+            AstKind::MethodDefinition(m) => m.r#static,
+            AstKind::PropertyDefinition(p) => p.r#static,
+            AstKind::AccessorProperty(p) => p.r#static,
+            AstKind::StaticBlock(_) => true,
+            _ => false,
+        };
+        let member_of_class = matches!(nodes.parent_kind(container), AstKind::ClassBody(_));
+        let member_of_object = matches!(nodes.parent_kind(container), AstKind::ObjectExpression(_));
+        let legal = if is_call {
+            is_constructor
+        } else if member_of_class {
+            matches!(kind, AstKind::MethodDefinition(_) | AstKind::PropertyDefinition(_) | AstKind::AccessorProperty(_) | AstKind::StaticBlock(_))
+        } else {
+            member_of_object
+        };
+        if !legal {
+            return self.error;
+        }
+        if member_of_object {
+            return self.any;
+        }
+        let class = nodes.parent_id(nodes.parent_id(container));
+        let AstKind::Class(c) = nodes.kind(class) else { return self.error };
+        let Some(heritage) = &c.heritage else { return self.error };
+        if matches!(heritage.expression.without_parentheses(), Expression::NullLiteral(_)) {
+            return if is_call { self.error } else { self.null };
+        }
+        let Some(sym) = self.symbols.declared.get(&Self::decl(f, class)).copied() else { return self.error };
+        let class_type = self.get_declared_type_of_symbol(sym);
+        let Some(base) = self.get_base_types(class_type).first().copied() else { return self.error };
+        if is_constructor && nodes.ancestor_kinds(node).any(|k| matches!(k, AstKind::FormalParameters(_))) {
+            return self.error;
+        }
+        if is_static || is_call {
+            return self.get_base_constructor_type_of_class(class_type);
+        }
+        let this = match &self.ty(class_type).data {
+            TypeData::Object(ObjectKind::Interface { this_type, .. }) => *this_type,
+            _ => None,
+        };
+        self.get_type_with_this_argument(base, this)
+    }
+
+    /// `getSuperContainer` stopping on functions, with a method's function
+    /// answered as the member it is the body of.
+    fn super_container(&self, f: FileId, node: NodeId) -> Option<NodeId> {
+        let nodes = self.sem(f).nodes();
+        let mut child = node;
+        let mut skip_to: Option<NodeId> = None;
+        for anc in nodes.ancestor_ids(node) {
+            if let Some(target) = skip_to {
+                child = anc;
+                if anc != target {
+                    continue;
+                }
+                skip_to = None;
+                continue;
+            }
+            let kind = nodes.kind(anc);
+            if crate::this_type::is_computed_key_of(&kind, child) {
+                // A computed name is outside its member and its class.
+                skip_to = Some(nodes.parent_id(nodes.parent_id(anc)));
+                child = anc;
+                continue;
+            }
+            match kind {
+                AstKind::Function(_) => {
+                    let member = nodes.parent_id(anc);
+                    return Some(match nodes.kind(member) {
+                        AstKind::MethodDefinition(_) => member,
+                        AstKind::ObjectProperty(p) if p.method || p.kind != PropertyKind::Init => member,
+                        _ => anc,
+                    });
+                }
+                AstKind::ArrowFunctionExpression(_)
+                | AstKind::PropertyDefinition(_)
+                | AstKind::AccessorProperty(_)
+                | AstKind::StaticBlock(_)
+                | AstKind::TSPropertySignature(_)
+                | AstKind::TSMethodSignature(_) => return Some(anc),
+                _ => {}
+            }
+            child = anc;
+        }
+        None
     }
 
     // ------------------------------------------------------------ unary

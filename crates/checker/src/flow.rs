@@ -3129,7 +3129,7 @@ impl<'a> Checker<'a> {
         self.flags(t).intersects(TypeFlags::OBJECT) && !self.resolve_structured_type_members(t).call_signatures.is_empty()
     }
 
-    fn is_constructor_type(&mut self, t: TypeId) -> bool {
+    pub(crate) fn is_constructor_type(&mut self, t: TypeId) -> bool {
         if self.flags(t).intersects(TypeFlags::OBJECT | TypeFlags::INTERSECTION) && !self.resolve_structured_type_members(t).construct_signatures.is_empty() {
             return true;
         }

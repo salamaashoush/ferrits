@@ -434,55 +434,200 @@ impl<'a> Checker<'a> {
     }
 
     /// `getBaseTypes`: what a class or interface extends.
+    /// `getBaseTypes`: a class's base is what its `extends` expression
+    /// constructs, an interface's the types its `extends` names, each left
+    /// out where it would make the type its own base.
     pub fn get_base_types(&mut self, t: TypeId) -> Vec<TypeId> {
-        let Some(sym) = self.ty(t).symbol else { return Vec::new() };
-        let decls = self.symbols.get(sym).declarations.clone();
-        let mut out = Vec::new();
-        for d in decls {
-            match self.kind(d) {
-                AstKind::TSInterfaceDeclaration(i) => {
-                    for h in &i.extends {
-                        let args: Vec<TypeId> = match &h.type_arguments {
-                            Some(a) => a.params.iter().map(|t| self.get_type_from_type_node(d.file, t)).collect(),
-                            None => Vec::new(),
-                        };
-                        if let Some(sym) = self.resolve_type_name(d.file, &h.type_name) {
-                            out.push(self.type_reference_to_symbol(sym, args));
-                        }
-                    }
-                }
-                AstKind::Class(c) => {
-                    if let Some(h) = &c.heritage
-                        && let Some(b) = self.heritage_type(d.file, &h.expression, h.type_arguments.as_deref())
-                    {
-                        out.push(b);
-                    }
-                }
-                _ => {}
-            }
+        if let Some(b) = self.base_types.get(&t) {
+            return b.clone();
         }
+        let Some(sym) = self.ty(t).symbol else { return Vec::new() };
+        let flags = self.symbols.get(sym).flags;
+        if !self.object_flags(t).intersects(ObjectFlags::CLASS | ObjectFlags::INTERFACE) || !flags.intersects(SymbolFlags::CLASS | SymbolFlags::INTERFACE) {
+            return Vec::new();
+        }
+        if !self.push_resolution(Resolving::BaseTypes(t)) {
+            return self.base_types_partial.get(&t).cloned().unwrap_or_default();
+        }
+        self.base_types_partial.insert(t, Vec::new());
+        if flags.intersects(SymbolFlags::CLASS) {
+            self.resolve_base_types_of_class(t);
+        }
+        if flags.intersects(SymbolFlags::INTERFACE) {
+            self.resolve_base_types_of_interface(t);
+        }
+        self.pop_resolution();
+        let out = self.base_types_partial.remove(&t).unwrap_or_default();
+        // Members resolved while the bases were not yet known are resolved
+        // again (`ObjectFlagsMembersResolved` cleared).
+        self.resolved.remove(&t);
+        self.base_types.insert(t, out.clone());
         out
     }
 
-    fn heritage_type(&mut self, f: crate::symbol::FileId, e: &'a Expression<'a>, args: Option<&'a TSTypeParameterInstantiation<'a>>) -> Option<TypeId> {
-        let sym = match e {
-            Expression::Identifier(id) => {
-                let s = self.resolve_reference(f, id)?;
-                self.resolve_alias(s)
-            }
-            Expression::StaticMemberExpression(m) => {
-                let Expression::Identifier(id) = &m.object else { return None };
-                let s = self.resolve_reference(f, id)?;
-                let s = self.resolve_alias(s);
-                *self.symbols.get(s).exports.as_ref()?.get(m.property.name.as_str())?
-            }
-            _ => return None,
+    fn add_base_type(&mut self, t: TypeId, base: TypeId) {
+        self.base_types_partial.entry(t).or_default().push(base);
+    }
+
+    /// `getBaseTypeNodeOfClass`: the class declaration's `extends`.
+    fn base_type_node_of_class(&self, t: TypeId) -> Option<(crate::symbol::FileId, &'a ClassHeritage<'a>)> {
+        let sym = self.ty(t).symbol?;
+        self.symbols.get(sym).declarations.iter().find_map(|d| match self.kind(*d) {
+            AstKind::Class(c) => c.heritage.as_ref().map(|h| (d.file, h)),
+            _ => None,
+        })
+    }
+
+    /// `resolveBaseTypesOfClass`.
+    fn resolve_base_types_of_class(&mut self, t: TypeId) {
+        let ctor = self.get_base_constructor_type_of_class(t);
+        let ctor = self.apparent_type(ctor);
+        if !self.flags(ctor).intersects(TypeFlags::OBJECT | TypeFlags::INTERSECTION | TypeFlags::ANY) {
+            return;
+        }
+        let Some((f, heritage)) = self.base_type_node_of_class(t) else { return };
+        let type_arguments: Vec<TypeId> = match &heritage.type_arguments {
+            Some(a) => a.params.iter().map(|x| self.get_type_from_type_node(f, x)).collect(),
+            None => Vec::new(),
         };
-        let args: Vec<TypeId> = match args {
+        let ctor_symbol = self.ty(ctor).symbol;
+        let class_symbol = ctor_symbol.filter(|s| self.symbols.get(*s).flags.intersects(SymbolFlags::CLASS));
+        let base = if let Some(s) = class_symbol
+            && self.are_all_outer_type_parameters_applied(s)
+        {
+            if !self.type_arguments_fit(s, type_arguments.len()) {
+                return;
+            }
+            self.type_reference_to_symbol(s, type_arguments)
+        } else if self.flags(ctor).intersects(TypeFlags::ANY) {
+            ctor
+        } else {
+            let constructors = self.get_instantiated_constructors_for_type_arguments(ctor, type_arguments);
+            let Some(&first) = constructors.first() else { return };
+            self.return_type_of_signature(first)
+        };
+        if base == self.error {
+            return;
+        }
+        let reduced = self.get_reduced_type(base);
+        if !self.is_valid_base_type(reduced) {
+            return;
+        }
+        if t == reduced || self.has_base_type(reduced, t) {
+            return;
+        }
+        self.add_base_type(t, reduced);
+    }
+
+    /// `getInstantiatedConstructorsForTypeArguments`: the construct
+    /// signatures taking as many type arguments as were written, instantiated
+    /// with them.
+    pub(crate) fn get_instantiated_constructors_for_type_arguments(&mut self, t: TypeId, type_arguments: Vec<TypeId>) -> Vec<SignatureId> {
+        let count = type_arguments.len();
+        let signatures: Vec<SignatureId> = self
+            .get_signatures_of_type(t, true)
+            .into_iter()
+            .filter(|sig| {
+                let params = self.signature(*sig).type_parameters.clone();
+                count >= self.min_type_argument_count(&params) && count <= params.len()
+            })
+            .collect();
+        signatures
+            .into_iter()
+            .map(|sig| if self.signature(sig).type_parameters.is_empty() { sig } else { self.get_signature_instantiation(sig, type_arguments.clone()) })
+            .collect()
+    }
+
+    /// The `extends` clause of the class around a node.
+    pub(crate) fn containing_class_heritage(&self, f: crate::symbol::FileId, node: oxc_syntax::node::NodeId) -> Option<(crate::symbol::FileId, &'a ClassHeritage<'a>)> {
+        let nodes = self.sem(f).nodes();
+        nodes.ancestor_kinds(node).find_map(|k| match k {
+            AstKind::Class(c) => Some(c.heritage.as_ref().map(|h| (f, h))),
+            _ => None,
+        })?
+    }
+
+    /// `areAllOuterTypeParametersApplied` for a class's declared type, whose
+    /// arguments are its own type parameters: true only where it has no outer
+    /// ones.
+    fn are_all_outer_type_parameters_applied(&mut self, class: SymbolId) -> bool {
+        let declared = self.get_declared_type_of_symbol(class);
+        match &self.ty(declared).data {
+            TypeData::Object(ObjectKind::Interface { outer_type_parameters, .. }) => outer_type_parameters.is_empty(),
+            _ => true,
+        }
+    }
+
+    /// `getBaseConstructorTypeOfClass`: what the `extends` expression is,
+    /// where it can be constructed.
+    pub(crate) fn get_base_constructor_type_of_class(&mut self, t: TypeId) -> TypeId {
+        if let Some(c) = self.base_constructor_types.get(&t) {
+            return *c;
+        }
+        let Some((f, heritage)) = self.base_type_node_of_class(t) else {
+            self.base_constructor_types.insert(t, self.undefined);
+            return self.undefined;
+        };
+        if !self.push_resolution(Resolving::BaseConstructor(t)) {
+            return self.error;
+        }
+        let ctor = self.check_expression(f, &heritage.expression);
+        if self.flags(ctor).intersects(TypeFlags::OBJECT | TypeFlags::INTERSECTION) {
+            self.resolve_structured_type_members(ctor);
+        }
+        if !self.pop_resolution() {
+            return *self.base_constructor_types.entry(t).or_insert(self.error);
+        }
+        let valid = self.flags(ctor).intersects(TypeFlags::ANY) || ctor == self.null || self.is_constructor_type(ctor);
+        *self.base_constructor_types.entry(t).or_insert(if valid { ctor } else { self.error })
+    }
+
+    /// `resolveBaseTypesOfInterface`.
+    fn resolve_base_types_of_interface(&mut self, t: TypeId) {
+        let Some(sym) = self.ty(t).symbol else { return };
+        let decls = self.symbols.get(sym).declarations.clone();
+        for d in decls {
+            let AstKind::TSInterfaceDeclaration(i) = self.kind(d) else { continue };
+            for h in &i.extends {
+                let base = self.heritage_type_of_interface(d.file, h);
+                let base = self.get_reduced_type(base);
+                if base == self.error || !self.is_valid_base_type(base) {
+                    continue;
+                }
+                if t != base && !self.has_base_type(base, t) {
+                    self.add_base_type(t, base);
+                }
+            }
+        }
+    }
+
+    /// The type an interface's `extends` element names.
+    fn heritage_type_of_interface(&mut self, f: crate::symbol::FileId, h: &'a TSInterfaceHeritage<'a>) -> TypeId {
+        let args: Vec<TypeId> = match &h.type_arguments {
             Some(a) => a.params.iter().map(|t| self.get_type_from_type_node(f, t)).collect(),
             None => Vec::new(),
         };
-        Some(self.type_reference_to_symbol(sym, args))
+        let sym = self.resolve_type_name(f, &h.type_name);
+        match sym {
+            Some(s) => self.type_reference_to_symbol(s, args),
+            None => self.error,
+        }
+    }
+
+    /// `isValidBaseType`.
+    fn is_valid_base_type(&mut self, t: TypeId) -> bool {
+        if self.flags(t).intersects(TypeFlags::TYPE_PARAMETER)
+            && let Some(c) = self.base_constraint_of_type(t)
+        {
+            return self.is_valid_base_type(c);
+        }
+        if self.flags(t).intersects(TypeFlags::OBJECT | TypeFlags::NON_PRIMITIVE | TypeFlags::ANY) {
+            return !self.is_generic_mapped_type(t);
+        }
+        if self.flags(t).intersects(TypeFlags::INTERSECTION) {
+            return self.ty(t).types().to_vec().into_iter().all(|m| self.is_valid_base_type(m));
+        }
+        false
     }
 
     // -------------------------------------------------------- properties
