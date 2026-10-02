@@ -11,7 +11,11 @@ use crate::types::*;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ctx {
     Top,
-    /// A union member: a function type needs parentheses.
+    /// A conditional type's check or extends type, at `TypePrecedenceUnion`:
+    /// a function type needs parentheses.
+    Check,
+    /// A union member, at `TypePrecedenceTypeOperator`: an intersection or
+    /// a function type needs parentheses.
     Union,
     /// An intersection member: a union does too.
     Intersection,
@@ -128,7 +132,7 @@ impl Checker<'_> {
             TypeData::Intersection { types } => {
                 let text = self.print_bare_list(types, Ctx::Intersection, seen);
                 let s = text.join(" & ");
-                if ctx == Ctx::Element { format!("({s})") } else { s }
+                if matches!(ctx, Ctx::Union | Ctx::Element) && types.len() > 1 { format!("({s})") } else { s }
             }
             TypeData::TypeParameter { is_this: true, .. } => "this".to_string(),
             TypeData::TypeParameter { .. } => {
@@ -203,9 +207,9 @@ impl Checker<'_> {
     }
 
     fn print_conditional(&mut self, t: TypeId, root: u32, check: TypeId, extends: TypeId, ctx: Ctx, seen: &mut Vec<TypeId>) -> String {
-        let check_text = self.print(check, Ctx::Union, seen);
+        let check_text = self.print(check, Ctx::Check, seen);
         self.generic.printing_infer.push(root);
-        let extends_text = self.print(extends, Ctx::Union, seen);
+        let extends_text = self.print(extends, Ctx::Check, seen);
         self.generic.printing_infer.pop();
         let true_type = self.true_type_from_conditional_type(t);
         let false_type = self.false_type_from_conditional_type(t);
@@ -379,11 +383,11 @@ impl Checker<'_> {
         if r.properties.is_empty() && r.index_infos.is_empty() {
             if r.call_signatures.len() == 1 && r.construct_signatures.is_empty() {
                 let s = self.signature_to_string(r.call_signatures[0], true, seen);
-                return if matches!(ctx, Ctx::Union | Ctx::Intersection | Ctx::Element) { format!("({s})") } else { s };
+                return if matches!(ctx, Ctx::Check | Ctx::Union | Ctx::Intersection | Ctx::Element) { format!("({s})") } else { s };
             }
             if r.construct_signatures.len() == 1 && r.call_signatures.is_empty() {
                 let s = format!("new {}", self.signature_to_string(r.construct_signatures[0], true, seen));
-                return if matches!(ctx, Ctx::Union | Ctx::Intersection | Ctx::Element) { format!("({s})") } else { s };
+                return if matches!(ctx, Ctx::Check | Ctx::Union | Ctx::Intersection | Ctx::Element) { format!("({s})") } else { s };
             }
             if r.call_signatures.is_empty() && r.construct_signatures.is_empty() {
                 return "{}".to_string();
