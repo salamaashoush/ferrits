@@ -62,7 +62,7 @@ pub use checker::{Checker, Diagnostic, Options};
 pub use relater::Relation;
 pub use symbol::{Decl, FileId, Symbol, SymbolFlags, SymbolId};
 pub use types::{TypeFlags, TypeId};
-pub use view::{ObjectView, PropertyView, SignatureView, TupleElement, TypeView};
+pub use view::{ObjectView, PredicateView, PropertyView, SignatureView, TupleElement, TypeView};
 
 #[cfg(test)]
 mod tests;

@@ -172,7 +172,10 @@ fn filter_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     // them, which is what `shapes.filter(isTall)` has to be for `s.h` to be
     // read off what it answers.
     let tagged = matches!(elem.inner(), Ty::Sum(_) | Ty::Unknown | Ty::Union(_));
-    if !tagged || proved == **elem {
+    // A pointer that may be absent is the same word as one that is not, so
+    // an array of the one is an array of the other once the absent are gone.
+    let present = elem.is_opt() && proved == *elem.inner() && crate::rc::runtime_counts(&proved);
+    if !(tagged || present) || proved == **elem {
         return Ok(recv);
     }
     Ok(Ty::Array(Box::new(proved)))

@@ -179,6 +179,19 @@ impl<'a> Infer<'a> {
         self.lower(Span::default(), t).ok()
     }
 
+    /// What the check stage says calling `callee` proves.
+    pub(super) fn checked_predicate(&mut self, callee: &oxc_ast::ast::Expression<'a>) -> Option<super::Predicate> {
+        let unit = self.file;
+        let c = self.checked();
+        let file = (*c.file_of.get(unit as usize)?)?;
+        let p = c.checker.predicate_at(file, callee.node_id())?;
+        let ty = match p.t {
+            Some(t) => self.lower(oxc_span::GetSpan::span(callee), t).ok()?,
+            None => Ty::Unknown,
+        };
+        Some(super::Predicate { param: p.parameter.unwrap_or(0), ty, asserts: p.asserts, bare: p.t.is_none(), on_this: p.on_this })
+    }
+
     /// The representation a checked type is held in, or why it has none.
     pub(super) fn lower(&mut self, span: Span, t: checker::TypeId) -> Result<Ty, String> {
         if let Some(stood) = self.checked().standing_for.get(&t) {

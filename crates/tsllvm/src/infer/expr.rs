@@ -4567,54 +4567,11 @@ impl<'a> Infer<'a> {
         fits.then(|| want.clone())
     }
 
+    /// What calling `callee` proves, as the check stage reads it off the
+    /// callee's one signature: written, or inferred from a body whose one
+    /// `return` is a test of a parameter.
     pub(super) fn callee_predicate(&mut self, callee: &'a Expression<'a>) -> Option<Predicate> {
-        match callee {
-            Expression::Identifier(id) => {
-                if let Some(p) =
-                    self.fn_sig(id.name.as_str()).and_then(|s| s.predicate.clone())
-                {
-                    return Some(p);
-                }
-                let s = self.sym_of(id)?;
-                self.a.var_predicate.get(&s).cloned()
-            }
-            Expression::StaticMemberExpression(m) => {
-                // `Option.isSome(o)`, where the guard is a name another module
-                // exported. It is the same declaration a named import reaches,
-                // so it carries the same predicate; this path knew only a
-                // method's, and a library exporting one module per data
-                // structure writes every guard the other way.
-                let name = m.property.name.as_str();
-                if let Some(dep) = self.module_of(&m.object)
-                    && let crate::loader::Dep::File(f) = dep
-                    && let Some(e) = self.a.exports.get(f as usize).and_then(|x| x.get(name))
-                {
-                    if let Some(k) = &e.func
-                        && let Some(p) = self.a.fns.get(k).and_then(|s| s.predicate.clone())
-                    {
-                        return Some(p);
-                    }
-                    if let Some(v) = e.var
-                        && let Some(p) = self.a.var_predicate.get(&v).cloned()
-                    {
-                        return Some(p);
-                    }
-                }
-                let recv = self.path_ty(&m.object);
-                let Ty::Class(c) = recv.inner() else { return None };
-                self.a
-                    .classes
-                    .get(c)
-                    .and_then(|ci| ci.methods.get(name))
-                    .and_then(|sig| sig.predicate.clone())
-            }
-            // A guard written where it is handed over:
-            // `xs.filter((s): s is Tall => "h" in s)`.
-            Expression::ArrowFunctionExpression(f) => self.predicate_of(f.return_type.as_deref(), &f.params),
-            Expression::FunctionExpression(f) => self.predicate_of(f.return_type.as_deref(), &f.params),
-            Expression::ParenthesizedExpression(p) => self.callee_predicate(&p.expression),
-            _ => None,
-        }
+        self.checked_predicate(callee.without_parentheses())
     }
 
     /// The type a subset of a union's members makes: one member is that
@@ -4722,97 +4679,6 @@ impl<'a> Infer<'a> {
             _ => None,
         }
     }
-
-    /// The declared type of an access path, ignoring any narrowing.
-    fn path_ty(&mut self, e: &Expression<'_>) -> Ty {
-        match e {
-            Expression::Identifier(id) => self
-                .sym_of(id)
-                .and_then(|s| self.var_ty_of(s).cloned())
-                .unwrap_or(Ty::Num),
-            Expression::ThisExpression(_) => {
-                self.this_sym.last().cloned().unwrap_or(Ty::Num)
-            }
-            Expression::ComputedMemberExpression(m) => self.ty_at_opt(m.node_id()).unwrap_or(Ty::Num),
-            Expression::PrivateFieldExpression(p) => {
-                let name = format!("#{}", p.field.name);
-                match self.path_ty(&p.object).inner() {
-                    Ty::Class(c) => self.class_path_member(c, &name).unwrap_or(Ty::Num),
-                    _ => Ty::Num,
-                }
-            }
-            Expression::StaticMemberExpression(m) => {
-                // A member is declared by whatever its base was read as, which
-                // a test may have narrowed: `x.count` after `typeof x ===
-                // "number"` ruled the number out is `Opts`'s field, where the
-                // base's own declaration is a union that has no such field.
-                let obj = match self.ty_at_opt(m.object.node_id()) {
-                    Some(t) => t,
-                    None => self.path_ty(&m.object),
-                };
-                let prop = m.property.name.as_str();
-                match obj.inner() {
-                    Ty::Shape(i) => self.a.shapes[*i as usize]
-                        .field(prop)
-                        .map(|(_, f)| f.ty.clone())
-                        .unwrap_or(Ty::Num),
-                    Ty::Class(c) => self.class_path_member(c, prop).unwrap_or(Ty::Num),
-                    // A field every member of a union of layouts holds, which
-                    // is any of theirs: `step.value !== undefined` narrows
-                    // what `step.value` reads next.
-                    other if self.a.layout_members(other).is_some() => {
-                        let members = self.a.layout_members(other).unwrap_or_default();
-                        let mut parts = UnionParts::default();
-                        for member in &members {
-                            let held = match member {
-                                Ty::Shape(i) => self.a.shapes[*i as usize].field(prop).map(|(_, f)| f.ty.clone()),
-                                Ty::Class(c) => self.class_path_member(c, prop),
-                                _ => None,
-                            };
-                            match held {
-                                Some(t) => self.collect_member(t, &mut parts),
-                                None => return Ty::Num,
-                            }
-                        }
-                        self.assemble_union(m.span, parts)
-                    }
-                    // A property the table declares rather than a field of a
-                    // layout: `process.stdout.columns` is one, and answering
-                    // `number` for it left `typeof it === "number"` with
-                    // nothing to narrow.
-                    other => crate::api::property_on(other, prop)
-                        .map_or(Ty::Num, |m| (m.ret)(other)),
-                }
-            }
-            Expression::ParenthesizedExpression(p) => self.path_ty(&p.expression),
-            // `a?.b` is the same path `a.b` is: `path_key` answers the same
-            // key for both, so this has to answer the same type or a test on
-            // the optional form narrows nothing. What differs is only that an
-            // absent base makes the whole thing absent, which is the option
-            // the property already carries or one this adds.
-            Expression::ChainExpression(c) => match &c.expression {
-                ChainElement::StaticMemberExpression(m) => {
-                    let base = self.path_ty(&m.object);
-                    let prop = m.property.name.as_str();
-                    let field = match base.inner() {
-                        Ty::Shape(i) => self.a.shapes[*i as usize]
-                            .field(prop)
-                            .map(|(_, f)| f.ty.clone()),
-                        Ty::Class(cn) => self.class_path_member(cn, prop),
-                        _ => None,
-                    };
-                    match field {
-                        Some(t) if base.is_opt() => t.opt_with(crate::ty::Nullish::UNDEF),
-                        Some(t) => t,
-                        None => Ty::Num,
-                    }
-                }
-                _ => Ty::Num,
-            },
-            _ => Ty::Num,
-        }
-    }
-
 }
 
 /// The union of two string literal types, or `None` if either is something

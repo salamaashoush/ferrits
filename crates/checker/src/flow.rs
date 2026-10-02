@@ -54,6 +54,8 @@ pub(crate) struct FlowCaches {
     /// Whether a parameter's initializer can be `undefined`, `None` while
     /// it is being checked (`parameterInitializerContainsUndefined`).
     pub(crate) initializer_is_undefined: FxHashMap<Decl, Option<bool>>,
+    /// `resolvedTypePredicate`, `None` inside while it is being inferred.
+    predicates: FxHashMap<SignatureId, Option<TypePredicate>>,
 }
 
 struct FlowState {
@@ -3069,6 +3071,16 @@ impl<'a> Checker<'a> {
 
     /// `getTypePredicateOfSignature`.
     pub(crate) fn get_type_predicate_of_signature(&mut self, s: SignatureId) -> Option<TypePredicate> {
+        if let Some(p) = self.flow.predicates.get(&s) {
+            return p.clone();
+        }
+        self.flow.predicates.insert(s, None);
+        let p = self.resolve_type_predicate_of_signature(s);
+        self.flow.predicates.insert(s, p.clone());
+        p
+    }
+
+    fn resolve_type_predicate_of_signature(&mut self, s: SignatureId) -> Option<TypePredicate> {
         let sig = self.signature(s).clone();
         if let (Some(target), Some(m)) = (sig.target, sig.mapper) {
             let p = self.get_type_predicate_of_signature(target)?;
@@ -3076,7 +3088,12 @@ impl<'a> Checker<'a> {
             return Some(TypePredicate { ty, ..p });
         }
         let d = sig.declaration?;
-        let ret = self.return_type_node_of(d)?;
+        let Some(ret) = self.return_type_node_of(d) else {
+            // A function that says nothing of what it answers may still
+            // answer a test of one of its parameters.
+            let boolean = sig.resolved_return.is_none_or(|r| self.flags(r).intersects(TypeFlags::BOOLEAN));
+            return if boolean && !sig.parameters.is_empty() { self.get_type_predicate_from_body(d) } else { None };
+        };
         let TSType::TSTypePredicate(p) = ret else { return None };
         let ty = p.type_annotation.as_ref().map(|a| self.get_type_from_type_node(d.file, &a.type_annotation));
         let (kind, parameter_name, parameter_index) = match &p.parameter_name {
@@ -3087,6 +3104,60 @@ impl<'a> Checker<'a> {
             }
         };
         Some(TypePredicate { kind, parameter_name, parameter_index, ty })
+    }
+
+    /// `checkIfExpressionRefinesParameter`: what `expr` being true makes of
+    /// the parameter declared at `param`, where that is narrower than its
+    /// declared type and `expr` being false leaves nothing of it.
+    pub(crate) fn check_if_expression_refines_parameter(&mut self, func: Decl, expr: NodeId, param: NodeId, declared: TypeId) -> Option<TypeId> {
+        let true_type = self.flow_type_under_condition(func, expr, param, declared, declared, true);
+        if true_type == declared {
+            return None;
+        }
+        let false_type = self.flow_type_under_condition(func, expr, param, declared, true_type, false);
+        let false_type = self.get_reduced_type(false_type);
+        self.flags(false_type).intersects(TypeFlags::NEVER).then_some(true_type)
+    }
+
+    /// A reference's type where `expr`, the condition a function answers,
+    /// is `assume_true`: the condition flow node `tsc` makes for it, over
+    /// the flow the expression or its statement was bound at.
+    fn flow_type_under_condition(&mut self, func: Decl, expr: NodeId, reference: NodeId, declared: TypeId, initial: TypeId, assume_true: bool) -> TypeId {
+        if self.flow.disabled {
+            return self.error;
+        }
+        let f = func.file;
+        let g = self.flow_graph(f);
+        // A `return`'s flow where the expression has none of its own; an
+        // arrow's expression body starts afresh, the parameter at `initial`.
+        let parent = self.nparent(f, expr);
+        let antecedent = g.flow_of.get(&expr).copied().or_else(|| {
+            matches!(self.nkind(f, parent), AstKind::ReturnStatement(_)).then(|| g.flow_of.get(&parent).copied()).flatten()
+        });
+        let mut st = FlowState {
+            f,
+            g,
+            reference,
+            declared,
+            initial,
+            container: Some(func.node),
+            ref_key: None,
+            depth: 0,
+            shared_start: self.flow.shared.len(),
+            reduce_labels: Vec::new(),
+        };
+        let at = match antecedent {
+            Some(a) => self.get_type_at_flow_node(&mut st, a).t,
+            None => initial,
+        };
+        let t = if self.flags(at).intersects(TypeFlags::NEVER) {
+            at
+        } else {
+            let at = self.finalize_evolving_array_type(at);
+            self.narrow_type(&mut st, at, expr, assume_true)
+        };
+        self.flow.shared.truncate(st.shared_start);
+        t
     }
 
     fn return_type_from_annotation(&mut self, s: SignatureId) -> Option<TypeId> {

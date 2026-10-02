@@ -90,7 +90,33 @@ pub struct SignatureView {
     pub type_parameters: Vec<(String, Option<TypeId>)>,
 }
 
+/// What a call of a function proves: `x is T`, `this is T`, `asserts x`.
+#[derive(Clone, Debug)]
+pub struct PredicateView {
+    /// Which parameter, for one about a parameter.
+    pub parameter: Option<usize>,
+    pub on_this: bool,
+    pub asserts: bool,
+    /// `None` for a bare `asserts x`, which proves only that it is there.
+    pub t: Option<TypeId>,
+}
+
 impl Checker<'_> {
+    /// What calling the function at `node` proves, written or inferred from
+    /// its body, where it has one signature that proves something.
+    pub fn predicate_at(&mut self, f: crate::symbol::FileId, node: oxc_syntax::node::NodeId) -> Option<PredicateView> {
+        let t = self.type_at_node(f, node)?;
+        let [s] = self.get_signatures_of_type(t, false)[..] else { return None };
+        let p = self.get_type_predicate_of_signature(s)?;
+        use crate::flow::PredicateKind;
+        Some(PredicateView {
+            parameter: p.parameter_index,
+            on_this: matches!(p.kind, PredicateKind::This | PredicateKind::AssertsThis),
+            asserts: matches!(p.kind, PredicateKind::AssertsThis | PredicateKind::AssertsIdentifier),
+            t: p.ty,
+        })
+    }
+
     /// What `t` is, one level deep.
     pub fn view(&mut self, t: TypeId) -> TypeView {
         // `NoInfer<T>` and a conditional's substitution hold what their base

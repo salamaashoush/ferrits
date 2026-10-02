@@ -1595,6 +1595,79 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The body of a function or an arrow.
+    fn function_body(&self, func: Decl) -> Option<FnBody<'a>> {
+        match self.kind(func) {
+            AstKind::Function(x) => x.body.as_deref().map(FnBody::Block),
+            AstKind::ArrowFunctionExpression(x) => match &x.body {
+                ArrowFunctionBody::FunctionBody(b) => Some(FnBody::Block(b)),
+                other => other.as_expression().map(FnBody::Expression),
+            },
+            _ => None,
+        }
+    }
+
+    /// `getTypePredicateFromBody`: `x is T` for a function whose one
+    /// `return` is a test that narrows a parameter to `T` when it is true
+    /// and leaves nothing of `T` when it is false.
+    pub(crate) fn get_type_predicate_from_body(&mut self, d: Decl) -> Option<crate::flow::TypePredicate> {
+        let func = self.function_of(d)?;
+        if let AstKind::MethodDefinition(m) = self.sem(func.file).nodes().parent_kind(func.node)
+            && m.kind != MethodDefinitionKind::Method
+        {
+            return None;
+        }
+        if self.function_flags(func) != (false, false) {
+            return None;
+        }
+        let single = match self.function_body(func)? {
+            FnBody::Expression(e) => e,
+            FnBody::Block(b) => {
+                let mut returns = Vec::new();
+                collect_returns(&b.statements, &mut returns);
+                let [Some(e)] = returns.as_slice() else { return None };
+                if self.function_has_implicit_return(func) {
+                    return None;
+                }
+                *e
+            }
+        };
+        self.check_if_expression_refines_any_parameter(func, single)
+    }
+
+    /// `checkIfExpressionRefinesAnyParameter`.
+    fn check_if_expression_refines_any_parameter(&mut self, func: Decl, expr: &'a Expression<'a>) -> Option<crate::flow::TypePredicate> {
+        let expr = expr.without_parentheses();
+        let t = self.check_expression_cached(func.file, expr);
+        if !self.flags(t).intersects(TypeFlags::BOOLEAN) {
+            return None;
+        }
+        let params: &'a FormalParameters<'a> = match self.kind(func) {
+            AstKind::Function(x) => &x.params,
+            AstKind::ArrowFunctionExpression(x) => &x.params,
+            _ => return None,
+        };
+        for (i, p) in params.items.iter().enumerate() {
+            let BindingPattern::BindingIdentifier(id) = &p.pattern else { continue };
+            let Some(sym) = self.node_symbol(func.file, id.node_id()) else { continue };
+            let declared = self.get_type_of_symbol(sym);
+            // Refining `x: boolean` to `x is true` or `x is false` says
+            // nothing worth saying.
+            if self.flags(declared).intersects(TypeFlags::BOOLEAN) || self.is_symbol_assigned(sym) {
+                continue;
+            }
+            if let Some(narrowed) = self.check_if_expression_refines_parameter(func, expr.node_id(), id.node_id(), declared) {
+                return Some(crate::flow::TypePredicate {
+                    kind: crate::flow::PredicateKind::Identifier,
+                    parameter_name: Some(id.name.to_string()),
+                    parameter_index: Some(i),
+                    ty: Some(narrowed),
+                });
+            }
+        }
+        None
+    }
+
     /// `getReturnTypeFromBody`.
     pub(crate) fn get_return_type_from_body(&mut self, d: Decl, mode: CheckMode) -> TypeId {
         let Some(func) = self.function_of(d) else { return self.any };
