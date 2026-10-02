@@ -302,7 +302,7 @@ fn run_case(libs: &[(String, &'static Program<'static>, &'static Semantic<'stati
         let mut got = None;
         for id in ids {
             if let Some(ty) = c.type_at_node(me, *id) {
-                let shown = c.type_to_string(ty);
+                let shown = c.type_to_string_at(ty, me, *id);
                 if shown == e.ty {
                     got = Some(shown);
                     break;
@@ -354,7 +354,35 @@ fn is_part_of_type_node_in_parent(nodes: &oxc_semantic::AstNodes<'_>, id: oxc_sy
 /// A declaration's name with no value meaning (`getMeaningFromDeclaration`):
 /// an interface's or a type parameter's.
 fn has_no_value_meaning(nodes: &oxc_semantic::AstNodes<'_>, id: oxc_syntax::node::NodeId) -> bool {
-    matches!(nodes.parent_kind(id), oxc_ast::AstKind::TSInterfaceDeclaration(_) | oxc_ast::AstKind::TSTypeParameter(_))
+    match nodes.parent_kind(id) {
+        oxc_ast::AstKind::TSInterfaceDeclaration(_) | oxc_ast::AstKind::TSTypeParameter(_) => true,
+        oxc_ast::AstKind::TSNamespaceDeclaration(n) => !namespace_is_instantiated(n),
+        _ => false,
+    }
+}
+
+/// `getModuleInstanceState(...) == ModuleInstanceStateInstantiated`: a
+/// namespace holding only types, const enums and namespaces like itself
+/// declares no value.
+fn namespace_is_instantiated(n: &oxc_ast::ast::TSNamespaceDeclaration<'_>) -> bool {
+    use oxc_ast::ast::{Declaration, Statement, TSNamespaceDeclarationBody};
+    let statements = match &n.body {
+        TSNamespaceDeclarationBody::TSModuleBlock(block) => &block.body,
+        TSNamespaceDeclarationBody::TSNamespaceDeclaration(inner) => return namespace_is_instantiated(inner),
+    };
+    let declaration_is_instantiated = |d: &Declaration<'_>| match d {
+        Declaration::TSInterfaceDeclaration(_) | Declaration::TSTypeAliasDeclaration(_) => false,
+        Declaration::TSEnumDeclaration(e) => !e.r#const,
+        Declaration::TSNamespaceDeclaration(inner) => namespace_is_instantiated(inner),
+        _ => true,
+    };
+    statements.iter().any(|s| match s {
+        Statement::ExportDeclaration(e) => declaration_is_instantiated(&e.declaration),
+        other => match other.as_declaration() {
+            Some(d) => declaration_is_instantiated(d),
+            None => !matches!(other, Statement::EmptyStatement(_)),
+        },
+    })
 }
 
 fn is_type_syntax(k: oxc_ast::AstKind<'_>) -> bool {
