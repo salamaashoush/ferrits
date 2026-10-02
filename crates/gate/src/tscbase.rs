@@ -270,12 +270,20 @@ fn run_case(libs: &[(String, &'static Program<'static>, &'static Semantic<'stati
             | oxc_ast::AstKind::TSIndexSignatureName(_) => {
                 is_part_of_type_node(nodes, n.id()) || has_no_value_meaning(nodes, n.id())
             }
+            // `isExpressionNode`: a qualified name a type query reads, and
+            // a `this` it starts with, are expressions.
+            oxc_ast::AstKind::TSQualifiedName(_) | oxc_ast::AstKind::ThisExpression(_) if in_type_query_name(nodes, n.id()) => false,
+            // A `this` parameter's name is a declaration's name.
+            oxc_ast::AstKind::TSThisParameter(_) => false,
             k => is_type_syntax(k) || is_never_written(k) || nodes.ancestor_kinds(n.id()).any(is_type_syntax),
         };
         if skip {
             continue;
         }
-        let span = n.kind().span();
+        let span = match n.kind() {
+            oxc_ast::AstKind::TSThisParameter(p) => p.this_span,
+            k => k.span(),
+        };
         let t = text.get(span.start as usize..span.end as usize).unwrap_or("").replace(['\r', '\n'], "");
         let spans = by_text.entry(t).or_default();
         match spans.iter_mut().find(|(s, e, _)| *s == span.start && *e == span.end) {
@@ -330,6 +338,18 @@ fn run_case(libs: &[(String, &'static Program<'static>, &'static Semantic<'stati
         tally.clean += 1;
     } else {
         let _ = writeln!(report, "{name}\n{lines}");
+    }
+}
+
+/// Whether a node is the name a `typeof` reads, or a left part of it.
+fn in_type_query_name(nodes: &oxc_semantic::AstNodes<'_>, id: oxc_syntax::node::NodeId) -> bool {
+    let mut at = id;
+    loop {
+        match nodes.parent_kind(at) {
+            oxc_ast::AstKind::TSQualifiedName(_) => at = nodes.parent_id(at),
+            oxc_ast::AstKind::TSTypeQuery(_) => return true,
+            _ => return false,
+        }
     }
 }
 
