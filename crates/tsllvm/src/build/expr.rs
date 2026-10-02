@@ -686,7 +686,11 @@ impl<'a> Builder<'a> {
             self.emit(StmtKind::Eval(rv));
             return self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, want, wr);
         }
-        if is_opt_num(&ty) && matches!(want, Ty::Null | Ty::Undef) {
+        // A value narrowed to its absence is that absence, whatever the
+        // present half would have been held as: a `delete` leaves a
+        // `boolean | undefined` field `undefined`. A `null | undefined` is
+        // the pointer it is, which a cast may have named the other one.
+        if ty.is_opt() && !matches!(ty.inner(), Ty::Null | Ty::Undef) && matches!(want, Ty::Null | Ty::Undef) {
             self.materialise(rv, ty, repr);
             let value = if *want == Ty::Null { Const::Null } else { Const::Undef };
             return (RValue::Use(Operand::Const(value)), want.clone(), wr);
