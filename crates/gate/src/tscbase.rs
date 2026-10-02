@@ -234,7 +234,14 @@ fn run_case(libs: &[(String, &'static Program<'static>, &'static Semantic<'stati
     }
     let entries = parse_baseline(expected);
     let alloc = Allocator::default();
-    let program = Parser::new(&alloc, text, SourceType::ts()).parse().program;
+    let parsed = Parser::new(&alloc, text, SourceType::ts()).parse();
+    // A case oxc cannot parse cleanly is tsc's error recovery against
+    // oxc's, which no checker change moves.
+    if parsed.fatal_error || !parsed.diagnostics.is_empty() {
+        *tally.skipped.entry("oxc syntax errors".into()).or_default() += 1;
+        return;
+    }
+    let program = parsed.program;
     let semantic = SemanticBuilder::new().with_build_nodes(true).build(&program).semantic;
     let mut files: Vec<checker::SourceFile<'_>> = libs
         .iter()
@@ -254,7 +261,10 @@ fn run_case(libs: &[(String, &'static Program<'static>, &'static Semantic<'stati
         // property's name inside a function type or a type literal is
         // written out, the name of a type it references is not.
         let skip = match n.kind() {
-            oxc_ast::AstKind::IdentifierName(_) | oxc_ast::AstKind::IdentifierReference(_) | oxc_ast::AstKind::BindingIdentifier(_) => {
+            oxc_ast::AstKind::IdentifierName(_)
+            | oxc_ast::AstKind::IdentifierReference(_)
+            | oxc_ast::AstKind::BindingIdentifier(_)
+            | oxc_ast::AstKind::TSIndexSignatureName(_) => {
                 is_part_of_type_node(nodes, n.id()) || has_no_value_meaning(nodes, n.id())
             }
             k => is_type_syntax(k) || nodes.ancestor_kinds(n.id()).any(is_type_syntax),

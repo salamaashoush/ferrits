@@ -27,6 +27,8 @@ impl Checker<'_> {
             return Some(self.get_regular_type(t));
         }
         match self.kind(d) {
+            // An index signature's parameter, whose type is its annotation.
+            AstKind::TSIndexSignatureName(n) => return Some(self.get_type_from_type_node(f, &n.type_annotation.type_annotation)),
             // `checkSpreadExpression`: an array's or an argument list's
             // spread is the element type of what it spreads.
             AstKind::SpreadElement(sp) if !matches!(self.sem(f).nodes().kind(parent), AstKind::ObjectExpression(_)) => {
