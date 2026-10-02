@@ -385,7 +385,7 @@ impl Checker<'_> {
         let mut params = Vec::new();
         let n = sig.parameters.len();
         for (i, p) in sig.parameters.iter().enumerate() {
-            let name = self.symbols.get(*p).name.clone();
+            let name = self.parameter_name_for_printing(*p);
             let rest = sig.has_rest && i + 1 == n;
             let optional = !rest && i >= sig.min_argument_count;
             let t = self.parameter_type_for_printing(*p);
@@ -412,6 +412,19 @@ impl Checker<'_> {
             let _ = write!(out, ": {ret}");
         }
         out
+    }
+
+    /// A parameter's name as the node builder writes it: a destructured
+    /// one is its pattern with the initializers left out.
+    fn parameter_name_for_printing(&self, p: SymbolId) -> String {
+        let sym = self.symbols.get(p);
+        if let Some(d) = sym.value_declaration
+            && let oxc_ast::AstKind::FormalParameter(fp) = self.kind(d)
+            && fp.pattern.get_binding_identifier().is_none()
+        {
+            return binding_pattern_text(&fp.pattern);
+        }
+        sym.name.clone()
     }
 
     /// `serializeTypeForDeclaration` for a parameter: the type its
@@ -566,4 +579,47 @@ fn property_name_text(name: &str) -> String {
 /// `isIdentifierText`.
 fn is_identifier_text(name: &str) -> bool {
     name.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$') && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
+/// A binding pattern as `cloneBindingName` writes it, initializers elided.
+fn binding_pattern_text(p: &oxc_ast::ast::BindingPattern<'_>) -> String {
+    use oxc_ast::ast::BindingPattern as B;
+    match p {
+        B::BindingIdentifier(id) => id.name.to_string(),
+        B::AssignmentPattern(a) => binding_pattern_text(&a.left),
+        B::ObjectPattern(o) => {
+            let mut parts: Vec<String> = o
+                .properties
+                .iter()
+                .map(|prop| {
+                    let value = binding_pattern_text(&prop.value);
+                    if prop.shorthand {
+                        value
+                    } else {
+                        let key = match &prop.key {
+                            oxc_ast::ast::PropertyKey::StaticIdentifier(i) => i.name.to_string(),
+                            oxc_ast::ast::PropertyKey::StringLiteral(s) => format!("\"{}\"", s.value),
+                            oxc_ast::ast::PropertyKey::NumericLiteral(n) => crate::binder::number_name(n.value),
+                            other => match crate::binder::property_key_name(other) {
+                                Some(n) => format!("[{n}]"),
+                                None => "[]".to_string(),
+                            },
+                        };
+                        format!("{key}: {value}")
+                    }
+                })
+                .collect();
+            if let Some(r) = &o.rest {
+                parts.push(format!("...{}", binding_pattern_text(&r.argument)));
+            }
+            if parts.is_empty() { "{}".to_string() } else { format!("{{ {} }}", parts.join(", ")) }
+        }
+        B::ArrayPattern(a) => {
+            let mut parts: Vec<String> = a.elements.iter().map(|e| e.as_ref().map(binding_pattern_text).unwrap_or_default()).collect();
+            if let Some(r) = &a.rest {
+                parts.push(format!("...{}", binding_pattern_text(&r.argument)));
+            }
+            format!("[{}]", parts.join(", "))
+        }
+    }
 }

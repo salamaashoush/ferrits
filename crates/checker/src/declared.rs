@@ -953,10 +953,41 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// `getDefaultFromTypeParameter`: an instantiated type parameter's is
+    /// its target's instantiated the same way; a default that needs itself
+    /// is none.
     pub fn default_of_type_parameter(&mut self, tp: TypeId) -> Option<TypeId> {
-        let (f, decl) = self.type_parameter_declaration(tp)?;
-        let d = decl.default.as_ref()?;
-        Some(self.get_type_from_type_node(f, d))
+        if !self.flags(tp).intersects(TypeFlags::TYPE_PARAMETER) {
+            return None;
+        }
+        match self.type_parameter_defaults.get(&tp) {
+            Some(DefaultState::Resolved(d)) => return *d,
+            Some(DefaultState::Resolving) => {
+                self.type_parameter_defaults.insert(tp, DefaultState::Resolved(None));
+                return None;
+            }
+            None => {}
+        }
+        if let TypeData::TypeParameter { target: Some(target), mapper, .. } = self.ty(tp).data {
+            let d = self.default_of_type_parameter(target).map(|d| self.instantiate_type(d, mapper));
+            self.type_parameter_defaults.insert(tp, DefaultState::Resolved(d));
+            return d;
+        }
+        self.type_parameter_defaults.insert(tp, DefaultState::Resolving);
+        let node = self.ty(tp).symbol.and_then(|s| {
+            self.symbols.get(s).declarations.clone().into_iter().find_map(|d| match self.kind(d) {
+                AstKind::TSTypeParameter(p) => p.default.as_ref().map(|t| (d.file, t)),
+                _ => None,
+            })
+        });
+        let d = node.map(|(f, t)| self.get_type_from_type_node(f, t));
+        if !matches!(self.type_parameter_defaults.get(&tp), Some(DefaultState::Resolved(_))) {
+            self.type_parameter_defaults.insert(tp, DefaultState::Resolved(d));
+        }
+        match self.type_parameter_defaults.get(&tp) {
+            Some(DefaultState::Resolved(d)) => *d,
+            _ => None,
+        }
     }
 
     /// The `this` type where `this` is written as a type.
@@ -1068,7 +1099,7 @@ impl<'a> Checker<'a> {
 
     /// A parameter's symbol: its binding, or for a destructured one a symbol
     /// of its own named for its position.
-    fn parameter_symbol(&mut self, f: FileId, p: &'a FormalParameter<'a>) -> Option<SymbolId> {
+    pub(crate) fn parameter_symbol(&mut self, f: FileId, p: &'a FormalParameter<'a>) -> Option<SymbolId> {
         if let Some(id) = p.pattern.get_binding_identifier() {
             return self.binding_symbol(f, id);
         }
@@ -1076,7 +1107,12 @@ impl<'a> Checker<'a> {
         if let Some(s) = self.symbols.declared.get(&decl) {
             return Some(*s);
         }
-        let mut sym = crate::symbol::Symbol::new(SymbolFlags::FUNCTION_SCOPED_VARIABLE, "__0");
+        let nodes = self.sem(f).nodes();
+        let index = match nodes.parent_kind(p.node_id()) {
+            AstKind::FormalParameters(list) => list.items.iter().position(|x| x.node_id() == p.node_id()).unwrap_or(0),
+            _ => 0,
+        };
+        let mut sym = crate::symbol::Symbol::new(SymbolFlags::FUNCTION_SCOPED_VARIABLE, format!("__{index}"));
         sym.add_declaration(decl, SymbolFlags::FUNCTION_SCOPED_VARIABLE);
         let id = self.symbols.add(sym);
         self.symbols.declared.insert(decl, id);
@@ -1172,4 +1208,11 @@ impl TupleNormalizer {
         self.flags.push(flags);
         self.labels.push(label);
     }
+}
+
+/// `resolvedDefaultType`: being resolved, or resolved to a default or none.
+#[derive(Clone, Copy)]
+pub(crate) enum DefaultState {
+    Resolving,
+    Resolved(Option<TypeId>),
 }

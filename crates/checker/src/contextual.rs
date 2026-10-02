@@ -322,7 +322,7 @@ impl<'a> Checker<'a> {
             return None;
         }
         if is_async {
-            let awaited = self.map_type(ret, |c, t| c.get_awaited_type(t));
+            let awaited = self.map_type_opt(ret, &mut |c, t| c.get_awaited_type_no_alias(t), false)?;
             let like = self.create_promise_like_type(awaited);
             return Some(self.get_union_type(&[awaited, like]));
         }
@@ -332,7 +332,7 @@ impl<'a> Checker<'a> {
     /// `getContextualTypeForAwaitOperand`.
     fn contextual_type_for_await_operand(&mut self, f: FileId, await_node: NodeId, flags: ContextFlags) -> Option<TypeId> {
         let contextual = self.get_contextual_type_ex(f, await_node, flags)?;
-        let awaited = self.get_awaited_type(contextual);
+        let awaited = self.get_awaited_type_no_alias(contextual)?;
         let like = self.create_promise_like_type(awaited);
         Some(self.get_union_type(&[awaited, like]))
     }
@@ -341,7 +341,8 @@ impl<'a> Checker<'a> {
     fn create_promise_like_type(&mut self, t: TypeId) -> TypeId {
         match self.global_symbol("PromiseLike") {
             Some(s) => {
-                let promised = self.get_awaited_type(t);
+                let unwrapped = self.unwrap_awaited_type(t);
+                let promised = self.get_awaited_type_no_alias(unwrapped).unwrap_or(self.unknown);
                 self.type_reference_to_symbol(s, vec![promised])
             }
             None => self.unknown,
@@ -665,7 +666,8 @@ impl<'a> Checker<'a> {
             let (is_async, _) = self.function_flags(func);
             if is_async {
                 return Some(self.filter_type(r, |c, t| {
-                    c.flags(t).intersects(TypeFlags::ANY_OR_UNKNOWN | TypeFlags::VOID | TypeFlags::INSTANTIABLE_NON_PRIMITIVE) || c.promised_type(t).is_some()
+                    c.flags(t).intersects(TypeFlags::ANY_OR_UNKNOWN | TypeFlags::VOID | TypeFlags::INSTANTIABLE_NON_PRIMITIVE)
+                        || c.get_promised_type_of_promise(t).and_then(|p| c.get_awaited_type_no_alias(p)).is_some()
                 }));
             }
             return Some(r);
@@ -681,14 +683,6 @@ impl<'a> Checker<'a> {
     /// `isResolvingReturnTypeOfSignature`.
     fn is_resolving_return_type_of_signature(&self, s: SignatureId) -> bool {
         self.signature(s).resolved_return.is_none() && self.find_resolution_cycle_start(crate::checker::Resolving::Return(s)).is_some()
-    }
-
-    /// The promise's value where `t` is a `Promise` (`getPromisedTypeOfPromise`
-    /// for the global promise).
-    fn promised_type(&self, t: TypeId) -> Option<TypeId> {
-        let TypeData::Object(ObjectKind::Reference { target, args }) = &self.ty(t).data else { return None };
-        let s = self.ty(*target).symbol?;
-        (self.global_symbol("Promise") == Some(s) && args.len() == 1).then(|| args[0])
     }
 
     /// `getImmediatelyInvokedFunctionExpression`: the call a function

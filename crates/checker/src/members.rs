@@ -588,6 +588,13 @@ impl<'a> Checker<'a> {
     fn type_for_variable_like_declaration(&mut self, s: SymbolId, d: Decl, include_optionality: bool) -> Option<TypeId> {
         let f = d.file;
         let kind = self.kind(d);
+        if let AstKind::FormalParameter(p) = kind
+            && p.pattern.get_binding_identifier().is_none()
+            && self.symbols.declared.get(&d) != Some(&s)
+        {
+            let node = self.find_binding_identifier(f, &p.pattern, s)?;
+            return Some(self.declared_type_of_binding(f, node));
+        }
         if let AstKind::VariableDeclarator(v) = kind {
             if !matches!(v.id, BindingPattern::BindingIdentifier(_)) {
                 return Some(self.type_of_binding_element(s, d));
@@ -836,6 +843,10 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
+            AstKind::FormalParameter(fp) => match self.parameter_symbol(f, fp) {
+                Some(param) => self.get_type_of_symbol(param),
+                None => self.any,
+            },
             AstKind::AssignmentPattern(a) => {
                 let t = self.declared_type_of_binding(f, p);
                 let non_undefined = self.get_type_with_facts(t, crate::facts::TypeFacts::NE_UNDEFINED);

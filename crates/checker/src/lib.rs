@@ -13,6 +13,7 @@
 //! `instantiateType`, `relater.rs` `relater.go`, `print.rs` `typeToString`.
 
 mod arrays;
+mod awaited;
 mod binder;
 mod call;
 mod check;

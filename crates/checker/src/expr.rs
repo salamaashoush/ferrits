@@ -1384,7 +1384,12 @@ impl<'a> Checker<'a> {
                 if self.is_const_context(func.file, e.node_id()) {
                     t = self.get_regular_type(t);
                 }
-                if is_async { self.get_awaited_type(t) } else { t }
+                if is_async {
+                    let awaited = self.awaited_type_no_alias_or_error(t);
+                    self.unwrap_awaited_type(awaited)
+                } else {
+                    t
+                }
             }
             FnBody::Block(b) => {
                 let (types, never_returning) = self.check_and_aggregate_return_expression_types(func, b, is_async, mode);
@@ -1393,7 +1398,7 @@ impl<'a> Checker<'a> {
                 }
                 if types.is_empty() {
                     let contextual = self.contextual_return_type(func);
-                    let unwrapped = contextual.map(|c| if is_async { self.get_awaited_type(c) } else { c }).unwrap_or(self.void);
+                    let unwrapped = contextual.map(|c| if is_async { self.awaited_type_no_alias_or_error(c) } else { c }).unwrap_or(self.void);
                     let t = if contextual.is_some() && self.some_type(unwrapped, |c, x| c.flags(x).intersects(TypeFlags::UNDEFINED)) { self.undefined } else { self.void };
                     return if is_async { self.create_promise_type(t) } else { t };
                 }
@@ -1410,21 +1415,13 @@ impl<'a> Checker<'a> {
                 }
             };
             let contextual_type = match contextual_type {
-                Some(c) if is_async => self.promised_type_of(c),
+                Some(c) if is_async => self.get_promised_type_of_promise(c),
                 other => other,
             };
             return_type = self.widened_literal_like_for_contextual(return_type, contextual_type);
         }
         return_type = self.get_widened_type(return_type);
         if is_async { self.create_promise_type(return_type) } else { return_type }
-    }
-
-    /// The value of a `Promise` reference, `getPromisedTypeOfPromise` for
-    /// the global promise.
-    fn promised_type_of(&self, t: TypeId) -> Option<TypeId> {
-        let TypeData::Object(ObjectKind::Reference { target, args }) = &self.ty(t).data else { return None };
-        let s = self.ty(*target).symbol?;
-        (self.global_symbol("Promise") == Some(s) && args.len() == 1).then(|| args[0])
     }
 
     /// `checkAndAggregateReturnExpressionTypes`: the distinct types the
@@ -1456,7 +1453,8 @@ impl<'a> Checker<'a> {
             }
             let mut t = self.check_expression_cached_ex(func.file, expr, mode);
             if is_async {
-                t = self.get_awaited_type(t);
+                let awaited = self.awaited_type_no_alias_or_error(t);
+                t = self.unwrap_awaited_type(awaited);
             }
             if self.flags(t).intersects(TypeFlags::NEVER) {
                 has_return_of_type_never = true;
@@ -1679,23 +1677,6 @@ impl<'a> Checker<'a> {
             Some(p) => self.type_reference_to_symbol(p, vec![t]),
             None => self.any,
         }
-    }
-
-    /// `getAwaitedType`: what `await` gives, the promise's value followed
-    /// through nested promises.
-    pub fn get_awaited_type(&mut self, t: TypeId) -> TypeId {
-        if self.flags(t).intersects(TypeFlags::UNION) {
-            return self.map_type(t, |c, m| c.get_awaited_type(m));
-        }
-        if let TypeData::Object(ObjectKind::Reference { target, args }) = self.ty(t).data.clone()
-            && let Some(s) = self.ty(target).symbol
-        {
-            let name = self.symbols.get(s).name.clone();
-            if (name == "Promise" || name == "PromiseLike") && self.global_symbol(&name) == Some(s) && args.len() == 1 {
-                return self.get_awaited_type(args[0]);
-            }
-        }
-        t
     }
 
     /// `checkStatement` for a body met inside an expression.

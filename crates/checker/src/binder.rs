@@ -139,7 +139,10 @@ fn declaration_flags(kind: &AstKind<'_>, binding: SymbolFlags) -> SymbolFlags {
         AstKind::TSEnumDeclaration(e) if e.r#const => SymbolFlags::CONST_ENUM,
         AstKind::TSEnumDeclaration(_) => SymbolFlags::REGULAR_ENUM,
         AstKind::TSNamespaceDeclaration(_) => binding & SymbolFlags::MODULE,
-        _ => binding,
+        AstKind::TSTypeParameter(_) => SymbolFlags::TYPE_PARAMETER,
+        // A binding oxc merged with a type of its name takes only its own
+        // meaning from it, so the type's declaration is never the value's.
+        _ => binding.without(SymbolFlags::TYPE_PARAMETER | SymbolFlags::INTERFACE | SymbolFlags::TYPE_ALIAS),
     }
 }
 
@@ -181,10 +184,15 @@ fn bind_locals(s: &mut Symbols, file: FileId, f: &SourceFile<'_>) {
             }
         };
         for node in scoping.symbol_declarations(id) {
-            let flags = declaration_flags(&nodes.kind(node), binding);
+            let kind = nodes.kind(node);
+            let flags = declaration_flags(&kind, binding);
             let decl = Decl { file, node };
             s.get_mut(sid).add_declaration(decl, if flags.is_empty() { binding } else { flags });
-            s.declared.insert(decl, sid);
+            // A destructured parameter declares each name in its pattern, and
+            // is itself the declaration of the parameter, not of any of them.
+            if !matches!(kind, AstKind::FormalParameter(p) if p.pattern.get_binding_identifier().is_none()) {
+                s.declared.insert(decl, sid);
+            }
         }
         map.push(sid);
     }
