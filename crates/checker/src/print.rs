@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 
 use crate::checker::Checker;
-use crate::symbol::{SymbolFlags, SymbolId};
+use crate::symbol::{CheckFlags, SymbolFlags, SymbolId};
 use crate::types::*;
 
 /// What the position being printed needs a type in it to be wrapped for.
@@ -43,8 +43,12 @@ impl Checker<'_> {
     pub fn type_to_string(&mut self, t: TypeId) -> String {
         let mut seen = Vec::new();
         let saved = std::mem::take(&mut self.generic.print_depths);
+        let saved_length = std::mem::take(&mut self.generic.print_length);
+        let saved_stack = std::mem::take(&mut self.generic.reverse_mapped_stack);
         let s = self.print(t, Ctx::Top, &mut seen);
         self.generic.print_depths = saved;
+        self.generic.print_length = saved_length;
+        self.generic.reverse_mapped_stack = saved_stack;
         s
     }
 
@@ -53,7 +57,7 @@ impl Checker<'_> {
     fn print_nested(&mut self, key: crate::generic::PrintIdentity, body: impl FnOnce(&mut Self) -> String) -> String {
         let depth = self.generic.print_depths.get(&key).copied().unwrap_or(0);
         if depth > 10 {
-            return "...".to_string();
+            return self.elided();
         }
         self.generic.print_depths.insert(key, depth + 1);
         let s = body(self);
@@ -61,15 +65,44 @@ impl Checker<'_> {
         s
     }
 
+    /// The printer counts what it has written the way the node builder's
+    /// `approximateLength` does, by the leaves and names it writes, so a
+    /// type that would print without end stops at the builder's limit.
     fn print(&mut self, t: TypeId, ctx: Ctx, seen: &mut Vec<TypeId>) -> String {
+        let s = self.print_worker(t, ctx, seen);
+        if matches!(
+            self.ty(t).data,
+            TypeData::Intrinsic { .. } | TypeData::Literal { .. } | TypeData::ComputedEnum { .. } | TypeData::UniqueSymbol { .. } | TypeData::TypeParameter { .. }
+        ) {
+            self.generic.print_length += s.len();
+        }
+        s
+    }
+
+    /// `checkTruncationLength` under `NoTruncation`, which the baselines
+    /// are written with.
+    fn truncating(&self) -> bool {
+        self.generic.print_length > NO_TRUNCATION_MAXIMUM_LENGTH
+    }
+
+    /// `createElidedInformationPlaceholder` under `NoTruncation`: `any`,
+    /// its `/*elided*/` comment removed as the baselines' printer removes
+    /// comments.
+    fn elided(&mut self) -> String {
+        self.generic.print_length += 3;
+        "any".to_string()
+    }
+
+    fn print_worker(&mut self, t: TypeId, ctx: Ctx, seen: &mut Vec<TypeId>) -> String {
         let ty = self.ty(t).clone();
         if let Some(alias) = &ty.alias {
             let name = self.qualified_name(alias.symbol);
+            self.generic.print_length += name.len();
             if alias.args.is_empty() {
                 return name;
             }
-            let args: Vec<String> = alias.args.iter().map(|a| self.print(*a, Ctx::Top, seen)).collect();
-            return format!("{name}<{}>", args.join(", "));
+            let args = self.print_type_list(&alias.args, seen);
+            return format!("{name}<{args}>");
         }
         if t == self.boolean {
             return "boolean".to_string();
@@ -88,12 +121,12 @@ impl Checker<'_> {
             TypeData::UniqueSymbol { .. } => "unique symbol".to_string(),
             TypeData::Union { types, .. } => {
                 let parts = self.format_union_types(types);
-                let text: Vec<String> = parts.iter().map(|p| self.print(*p, Ctx::Union, seen)).collect();
+                let text = self.print_bare_list(&parts, Ctx::Union, seen);
                 let s = text.join(" | ");
                 if matches!(ctx, Ctx::Intersection | Ctx::Element) && parts.len() > 1 { format!("({s})") } else { s }
             }
             TypeData::Intersection { types } => {
-                let text: Vec<String> = types.iter().map(|p| self.print(*p, Ctx::Intersection, seen)).collect();
+                let text = self.print_bare_list(types, Ctx::Intersection, seen);
                 let s = text.join(" & ");
                 if ctx == Ctx::Element { format!("({s})") } else { s }
             }
@@ -109,6 +142,7 @@ impl Checker<'_> {
                     None => format!("infer {name}"),
                 }
             }
+            TypeData::Conditional { .. } if self.truncating() => self.elided(),
             TypeData::Conditional { root, check, extends, .. } => {
                 let (root, check, extends) = (*root, *check, *extends);
                 self.print_nested(crate::generic::PrintIdentity::Conditional(root), |c| c.print_conditional(t, root, check, extends, ctx, seen))
@@ -243,12 +277,13 @@ impl Checker<'_> {
                     return if readonly { format!("readonly {s}") } else { s };
                 }
                 let name = ty.symbol.map(|s| self.qualified_name(s)).unwrap_or_default();
+                self.generic.print_length += name.len();
                 let arity = self.interface_type_parameters(*target).len().min(args.len());
                 if arity == 0 {
                     return name;
                 }
-                let text: Vec<String> = args[..arity].iter().map(|a| self.print(*a, Ctx::Top, seen)).collect();
-                format!("{name}<{}>", text.join(", "))
+                let text = self.print_type_list(&args[..arity], seen);
+                format!("{name}<{text}>")
             }
             ObjectKind::Interface { local_type_parameters, .. } => {
                 // A generic class or interface is a reference to itself over
@@ -269,7 +304,7 @@ impl Checker<'_> {
                     }
                 }
                 if seen.contains(&t) {
-                    return "...".to_string();
+                    return self.elided();
                 }
                 seen.push(t);
                 let s = self.print_anonymous(t, ctx, seen);
@@ -279,7 +314,7 @@ impl Checker<'_> {
             ObjectKind::EvolvingArray { element } => format!("{}[]", self.print(*element, Ctx::Element, seen)),
             ObjectKind::ReverseMapped { .. } => {
                 if seen.contains(&t) {
-                    return "...".to_string();
+                    return self.elided();
                 }
                 seen.push(t);
                 let s = self.print_anonymous(t, ctx, seen);
@@ -288,7 +323,7 @@ impl Checker<'_> {
             }
             ObjectKind::Mapped { .. } => {
                 if seen.contains(&t) {
-                    return "...".to_string();
+                    return self.elided();
                 }
                 seen.push(t);
                 let s = if self.is_generic_mapped_type(t) { self.print_mapped(t, seen) } else { self.print_anonymous(t, ctx, seen) };
@@ -298,7 +333,48 @@ impl Checker<'_> {
         }
     }
 
+    /// `mapToTypeNodes` over type arguments: one `any` once truncating.
+    fn print_type_list(&mut self, list: &[TypeId], seen: &mut Vec<TypeId>) -> String {
+        if self.truncating() {
+            return self.elided();
+        }
+        let mut out = Vec::with_capacity(list.len());
+        for (i, t) in list.iter().enumerate() {
+            if self.truncating() && i + 3 < list.len() {
+                out.push(self.elided());
+                out.push(self.print(list[list.len() - 1], Ctx::Top, seen));
+                break;
+            }
+            out.push(self.print(*t, Ctx::Top, seen));
+        }
+        out.join(", ")
+    }
+
+    /// `mapToTypeNodes` over a union's or an intersection's members: the
+    /// first, an elision and the last once truncating.
+    fn print_bare_list(&mut self, list: &[TypeId], ctx: Ctx, seen: &mut Vec<TypeId>) -> Vec<String> {
+        if self.truncating() && list.len() > 2 {
+            let first = self.print(list[0], ctx, seen);
+            let middle = self.elided();
+            let last = self.print(list[list.len() - 1], ctx, seen);
+            return vec![first, middle, last];
+        }
+        let mut out = Vec::with_capacity(list.len());
+        for (i, t) in list.iter().enumerate() {
+            if self.truncating() && i + 3 < list.len() {
+                out.push(self.elided());
+                out.push(self.print(list[list.len() - 1], ctx, seen));
+                break;
+            }
+            out.push(self.print(*t, ctx, seen));
+        }
+        out
+    }
+
     fn print_anonymous(&mut self, t: TypeId, ctx: Ctx, seen: &mut Vec<TypeId>) -> String {
+        if self.truncating() {
+            return "{}".to_string();
+        }
         let r = self.resolve_structured_type_members(t);
         if r.properties.is_empty() && r.index_infos.is_empty() {
             if r.call_signatures.len() == 1 && r.construct_signatures.is_empty() {
@@ -320,9 +396,10 @@ impl Checker<'_> {
         for s in &r.construct_signatures {
             members.push(format!("new {};", self.signature_to_string(*s, false, seen)));
         }
+        let reverse_mapped = self.object_flags(t).intersects(ObjectFlags::REVERSE_MAPPED);
         for i in &r.index_infos {
             let key = self.print(i.key, Ctx::Top, seen);
-            let value = self.print(i.value, Ctx::Top, seen);
+            let value = if reverse_mapped { self.elided() } else { self.print(i.value, Ctx::Top, seen) };
             let ro = if i.readonly { "readonly " } else { "" };
             let name = i
                 .declaration
@@ -347,6 +424,7 @@ impl Checker<'_> {
             Some(s) => format!("[{}]", self.symbol_access_name(s)),
             None => property_name_text(&sym.name),
         };
+        self.generic.print_length += name.len() + 2;
         if sym.flags.intersects(SymbolFlags::METHOD) {
             let t = self.get_type_of_symbol(p);
             let r = self.resolve_structured_type_members(t);
@@ -356,12 +434,51 @@ impl Checker<'_> {
                 return sigs.join(" ");
             }
         }
+        let ro = if self.is_readonly_symbol(p) { "readonly " } else { "" };
+        if self.should_use_placeholder_for_property(p) {
+            let any = self.elided();
+            return format!("{ro}{name}{q}: {any};");
+        }
         let mut t = self.get_type_of_symbol(p);
         if optional {
             t = self.remove_undefined(t);
         }
-        let ro = if self.is_readonly_symbol(p) { "readonly " } else { "" };
-        format!("{ro}{name}{q}: {};", self.print(t, Ctx::Top, seen))
+        let reverse_mapped = sym.check_flags.intersects(CheckFlags::REVERSE_MAPPED);
+        if reverse_mapped {
+            self.generic.reverse_mapped_stack.push(p);
+        }
+        let text = self.print(t, Ctx::Top, seen);
+        if reverse_mapped {
+            self.generic.reverse_mapped_stack.pop();
+        }
+        format!("{ro}{name}{q}: {text};")
+    }
+
+    /// `shouldUsePlaceholderForProperty`: a reverse mapped property already
+    /// being printed, one nested in a mapping over a type that is not
+    /// anonymous, or one deep in properties from the same mapped type.
+    fn should_use_placeholder_for_property(&mut self, p: SymbolId) -> bool {
+        if !self.symbols.get(p).check_flags.intersects(CheckFlags::REVERSE_MAPPED) {
+            return false;
+        }
+        let stack = &self.generic.reverse_mapped_stack;
+        if stack.contains(&p) {
+            return true;
+        }
+        if let Some(last) = stack.last()
+            && let Some((property, _, _)) = self.links.get(last).and_then(|l| l.reverse_mapped)
+            && !self.object_flags(property).intersects(ObjectFlags::ANONYMOUS)
+        {
+            return true;
+        }
+        if stack.len() < MAX_REVERSE_MAPPED_NESTING_INSPECTION_DEPTH {
+            return false;
+        }
+        let Some((_, mapped, _)) = self.links.get(&p).and_then(|l| l.reverse_mapped) else { return false };
+        let Some(mapped_symbol) = self.ty(mapped).symbol else { return false };
+        stack.iter().rev().take(MAX_REVERSE_MAPPED_NESTING_INSPECTION_DEPTH + 1).any(|prop| {
+            self.links.get(prop).and_then(|l| l.reverse_mapped).is_some_and(|(_, m, _)| self.ty(m).symbol == Some(mapped_symbol))
+        })
     }
 
     pub fn remove_undefined(&mut self, t: TypeId) -> TypeId {
@@ -395,6 +512,7 @@ impl Checker<'_> {
         let n = sig.parameters.len();
         for (i, p) in sig.parameters.iter().enumerate() {
             let name = self.parameter_name_for_printing(*p);
+            self.generic.print_length += name.len() + 2;
             let rest = sig.has_rest && i + 1 == n;
             let optional = !rest && i >= sig.min_argument_count;
             let t = self.parameter_type_for_printing(*p);
@@ -427,11 +545,14 @@ impl Checker<'_> {
     /// one is its pattern with the initializers left out.
     fn parameter_name_for_printing(&self, p: SymbolId) -> String {
         let sym = self.symbols.get(p);
-        if let Some(d) = sym.value_declaration
-            && let oxc_ast::AstKind::FormalParameter(fp) = self.kind(d)
-            && fp.pattern.get_binding_identifier().is_none()
-        {
-            return binding_pattern_text(&fp.pattern);
+        if let Some(d) = sym.value_declaration {
+            match self.kind(d) {
+                oxc_ast::AstKind::FormalParameter(fp) if fp.pattern.get_binding_identifier().is_none() => return binding_pattern_text(&fp.pattern),
+                oxc_ast::AstKind::FormalParameterRest(r) if r.rest.argument.get_binding_identifier().is_none() => {
+                    return binding_pattern_text(&r.rest.argument);
+                }
+                _ => {}
+            }
         }
         sym.name.clone()
     }
@@ -632,3 +753,9 @@ fn binding_pattern_text(p: &oxc_ast::ast::BindingPattern<'_>) -> String {
         }
     }
 }
+
+/// `MAX_REVERSE_MAPPED_NESTING_INSPECTION_DEPTH`.
+const MAX_REVERSE_MAPPED_NESTING_INSPECTION_DEPTH: usize = 3;
+
+/// `noTruncationMaximumTruncationLength`.
+const NO_TRUNCATION_MAXIMUM_LENGTH: usize = 1_000_000;

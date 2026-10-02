@@ -42,6 +42,10 @@ pub(crate) struct GenericCaches {
     /// How deep each anonymous type's symbol or conditional root is in the
     /// type being printed.
     pub(crate) print_depths: FxHashMap<PrintIdentity, u32>,
+    /// `approximateLength` of the type being printed.
+    pub(crate) print_length: usize,
+    /// `reverseMappedStack`: the reverse mapped properties being printed.
+    pub(crate) reverse_mapped_stack: Vec<crate::symbol::SymbolId>,
 }
 
 impl Checker<'_> {
