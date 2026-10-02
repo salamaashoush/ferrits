@@ -267,7 +267,7 @@ fn run_case(libs: &[(String, &'static Program<'static>, &'static Semantic<'stati
             | oxc_ast::AstKind::TSIndexSignatureName(_) => {
                 is_part_of_type_node(nodes, n.id()) || has_no_value_meaning(nodes, n.id())
             }
-            k => is_type_syntax(k) || nodes.ancestor_kinds(n.id()).any(is_type_syntax),
+            k => is_type_syntax(k) || is_never_written(k) || nodes.ancestor_kinds(n.id()).any(is_type_syntax),
         };
         if skip {
             continue;
@@ -383,6 +383,33 @@ fn namespace_is_instantiated(n: &oxc_ast::ast::TSNamespaceDeclaration<'_>) -> bo
             None => !matches!(other, Statement::EmptyStatement(_)),
         },
     })
+}
+
+/// A node tsc's type writer never writes, being neither an expression, an
+/// identifier nor a declaration's name, whose text could still match one
+/// that it does: `var { x } = o` beside `({ x } = o)`.
+fn is_never_written(k: oxc_ast::AstKind<'_>) -> bool {
+    use oxc_ast::AstKind as K;
+    matches!(
+        k,
+        K::VariableDeclarator(_)
+            | K::AssignmentPattern(_)
+            | K::BindingProperty(_)
+            | K::BindingRestElement(_)
+            | K::ObjectPattern(_)
+            | K::ArrayPattern(_)
+            | K::FormalParameter(_)
+            | K::FormalParameterRest(_)
+            | K::ObjectProperty(_)
+            | K::PropertyDefinition(_)
+            | K::MethodDefinition(_)
+            | K::AccessorProperty(_)
+            | K::TSEnumMember(_)
+            | K::ImportSpecifier(_)
+            | K::ExportSpecifier(_)
+            | K::AssignmentTargetPropertyProperty(_)
+            | K::AssignmentTargetPropertyIdentifier(_)
+    )
 }
 
 fn is_type_syntax(k: oxc_ast::AstKind<'_>) -> bool {
