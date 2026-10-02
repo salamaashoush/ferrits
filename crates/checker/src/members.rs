@@ -588,11 +588,16 @@ impl<'a> Checker<'a> {
     fn type_for_variable_like_declaration(&mut self, s: SymbolId, d: Decl, include_optionality: bool) -> Option<TypeId> {
         let f = d.file;
         let kind = self.kind(d);
-        if let AstKind::FormalParameter(p) = kind
-            && p.pattern.get_binding_identifier().is_none()
+        let pattern = match kind {
+            AstKind::FormalParameter(p) => Some(&p.pattern),
+            AstKind::FormalParameterRest(r) => Some(&r.rest.argument),
+            _ => None,
+        };
+        if let Some(pattern) = pattern
+            && pattern.get_binding_identifier().is_none()
             && self.symbols.declared.get(&d) != Some(&s)
         {
-            let node = self.find_binding_identifier(f, &p.pattern, s)?;
+            let node = self.find_binding_identifier(f, pattern, s)?;
             return Some(self.declared_type_of_binding(f, node));
         }
         if let AstKind::VariableDeclarator(v) = kind {
@@ -905,6 +910,11 @@ impl<'a> Checker<'a> {
             }
             AstKind::BindingRestElement(_) => {
                 let pattern = nodes.parent_id(p);
+                if let AstKind::FormalParameterRest(rest) = nodes.kind(pattern) {
+                    let AstKind::FormalParameters(list) = nodes.parent_kind(pattern) else { return self.any };
+                    let param = self.rest_pattern_parameter_symbol(f, rest, list.items.len());
+                    return self.get_type_of_symbol(param);
+                }
                 let parent = self.declared_type_of_binding(f, pattern);
                 match nodes.kind(pattern) {
                     AstKind::ArrayPattern(_) => self.type_of_destructured_spread_expression(parent),

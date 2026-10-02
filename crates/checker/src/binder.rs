@@ -188,9 +188,15 @@ fn bind_locals(s: &mut Symbols, file: FileId, f: &SourceFile<'_>) {
             let flags = declaration_flags(&kind, binding);
             let decl = Decl { file, node };
             s.get_mut(sid).add_declaration(decl, if flags.is_empty() { binding } else { flags });
-            // A destructured parameter declares each name in its pattern, and
-            // is itself the declaration of the parameter, not of any of them.
-            if !matches!(kind, AstKind::FormalParameter(p) if p.pattern.get_binding_identifier().is_none()) {
+            // A destructured parameter, rest or not, declares each name in
+            // its pattern, and is itself the declaration of the parameter, not
+            // of any of them.
+            let destructured = match &kind {
+                AstKind::FormalParameter(p) => p.pattern.get_binding_identifier().is_none(),
+                AstKind::FormalParameterRest(r) => r.rest.argument.get_binding_identifier().is_none(),
+                _ => false,
+            };
+            if !destructured {
                 s.declared.insert(decl, sid);
             }
         }

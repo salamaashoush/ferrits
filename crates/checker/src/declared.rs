@@ -653,6 +653,11 @@ impl<'a> Checker<'a> {
                 n.add(t, flags, label);
             } else if let Some(info) = self.tuple_info(t) {
                 let spread = self.element_types(t);
+                // A tuple of ten thousand elements or more is too large to
+                // represent, which tsc reports and answers as the error type.
+                if spread.len() + n.types.len() >= 10_000 {
+                    return self.error;
+                }
                 let spread_labels = match &self.ty(self.reference_target(t).expect("a tuple")).data {
                     TypeData::Object(ObjectKind::TupleTarget { labels, .. }) => labels.clone(),
                     _ => Vec::new(),
@@ -823,10 +828,15 @@ impl<'a> Checker<'a> {
         // that declared it; anything else keeps its own name.
         // An array or tuple written as the alias's whole type is a deferred
         // reference in `tsc`, which carries the alias too.
-        let deferred = matches!(
-            &decl.type_annotation,
-            TSType::TSTupleType(_) | TSType::TSArrayType(_)
-        ) || matches!(&decl.type_annotation, TSType::TSTypeOperatorType(op) if matches!(op.type_annotation, TSType::TSTupleType(_) | TSType::TSArrayType(_)));
+        // A tuple with a variadic element is normalized instead, and
+        // carries no alias.
+        let deferred_node = |t: &TSType<'_>| match t {
+            TSType::TSArrayType(_) => true,
+            TSType::TSTupleType(tuple) => !tuple.element_types.iter().any(is_variadic_tuple_element),
+            _ => false,
+        };
+        let deferred = deferred_node(&decl.type_annotation)
+            || matches!(&decl.type_annotation, TSType::TSTypeOperatorType(op) if deferred_node(&op.type_annotation));
         // `getAliasSymbolForTypeNode`: only a type the written node itself
         // creates is named, so `type K = keyof any` is the union it was.
         let mut node = &decl.type_annotation;
@@ -1112,11 +1122,12 @@ impl<'a> Checker<'a> {
             }
         }
         let has_rest = params.rest.is_some();
-        if let Some(rest) = &params.rest
-            && let Some(id) = rest.rest.argument.get_binding_identifier()
-            && let Some(s) = self.binding_symbol(f, id)
-        {
-            parameters.push(s);
+        if let Some(rest) = &params.rest {
+            let s = match rest.rest.argument.get_binding_identifier() {
+                Some(id) => self.binding_symbol(f, id),
+                None => Some(self.rest_pattern_parameter_symbol(f, rest, params.items.len())),
+            };
+            parameters.extend(s);
         }
         let resolved_return = ret.map(|r| self.get_type_from_type_node(f, r));
         let has_literal_types = params.items.iter().any(|p| matches!(p.type_annotation.as_deref(), Some(a) if matches!(a.type_annotation, TSType::TSLiteralType(_))));
@@ -1168,6 +1179,20 @@ impl<'a> Checker<'a> {
 
     /// A parameter's symbol: its binding, or for a destructured one a symbol
     /// of its own named for its position.
+    /// A destructured rest parameter's symbol, named by its position as a
+    /// destructured parameter is.
+    pub(crate) fn rest_pattern_parameter_symbol(&mut self, f: FileId, rest: &'a FormalParameterRest<'a>, index: usize) -> SymbolId {
+        let decl = Self::decl(f, rest.node_id());
+        if let Some(s) = self.symbols.declared.get(&decl) {
+            return *s;
+        }
+        let mut sym = crate::symbol::Symbol::new(SymbolFlags::FUNCTION_SCOPED_VARIABLE, format!("__{index}"));
+        sym.add_declaration(decl, SymbolFlags::FUNCTION_SCOPED_VARIABLE);
+        let id = self.symbols.add(sym);
+        self.symbols.declared.insert(decl, id);
+        id
+    }
+
     pub(crate) fn parameter_symbol(&mut self, f: FileId, p: &'a FormalParameter<'a>) -> Option<SymbolId> {
         if let Some(id) = p.pattern.get_binding_identifier() {
             return self.binding_symbol(f, id);
@@ -1284,4 +1309,34 @@ impl TupleNormalizer {
 pub(crate) enum DefaultState {
     Resolving,
     Resolved(Option<TypeId>),
+}
+
+/// `isVariadicTupleElement`: a `...T` whose `T` is not written as an array.
+fn is_variadic_tuple_element(e: &TSTupleElement<'_>) -> bool {
+    let rest = match e {
+        TSTupleElement::TSRestType(r) => &r.type_annotation,
+        TSTupleElement::TSNamedTupleMember(m) => match &m.element_type {
+            TSTupleElement::TSRestType(r) => &r.type_annotation,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    let inner = match rest {
+        TSType::TSNamedTupleMember(m) => m.element_type.as_ts_type(),
+        other => Some(other),
+    };
+    inner.is_none_or(|t| array_element_type_node(t).is_none())
+}
+
+/// `getArrayElementTypeNode`.
+fn array_element_type_node<'b>(t: &'b TSType<'b>) -> Option<&'b TSType<'b>> {
+    match t {
+        TSType::TSParenthesizedType(p) => array_element_type_node(&p.type_annotation),
+        TSType::TSTupleType(tuple) if tuple.element_types.len() == 1 => match &tuple.element_types[0] {
+            TSTupleElement::TSRestType(r) => array_element_type_node(&r.type_annotation),
+            _ => None,
+        },
+        TSType::TSArrayType(a) => Some(&a.element_type),
+        _ => None,
+    }
 }
