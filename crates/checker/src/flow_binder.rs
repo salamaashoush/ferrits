@@ -734,9 +734,20 @@ impl<'s, 'a> FlowBinder<'s, 'a> {
         }
     }
 
-    /// `isOutermostOptionalChain`.
+    /// An optional chain that `isOutermostOptionalChain`: its parent is not
+    /// one, is the `?.` that starts one, or does not continue through it.
     fn is_outermost_optional_chain(&self, id: NodeId) -> bool {
-        self.is_optional_chain_node(id) && matches!(self.kind(self.sem.nodes().parent_id(id)), AstKind::ChainExpression(_))
+        if !self.is_optional_chain_node(id) {
+            return false;
+        }
+        let p = self.sem.nodes().parent_id(id);
+        if !self.is_optional_chain_node(p) {
+            return true;
+        }
+        match ChainNode::of_kind(self.kind(p)) {
+            Some(n) => n.is_root() || expr_id(n.object()) != id,
+            None => true,
+        }
     }
 
     /// `isTopLevelLogicalExpression`.

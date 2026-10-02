@@ -479,6 +479,7 @@ impl<'a> Checker<'a> {
     /// `narrowType`.
     fn narrow_type(&mut self, st: &mut FlowState, t: TypeId, expr: NodeId, assume_true: bool) -> TypeId {
         let f = st.f;
+
         let parent = self.nparent(f, expr);
         let is_coalesce_left = match self.nkind(f, parent) {
             AstKind::LogicalExpression(l) => l.operator == LogicalOperator::Coalesce && expr_id(&l.left) == expr,
@@ -516,6 +517,10 @@ impl<'a> Checker<'a> {
             | AstKind::PrivateFieldExpression(_) => self.narrow_type_by_truthiness(st, t, expr, assume_true),
             AstKind::CallExpression(c) => self.narrow_type_by_call_expression(st, t, c, assume_true),
             AstKind::ParenthesizedExpression(p) => self.narrow_type(st, t, expr_id(&p.expression), assume_true),
+            AstKind::ChainExpression(_) => {
+                let inner = self.skip_chain_expression(f, expr);
+                self.narrow_type(st, t, inner, assume_true)
+            }
             AstKind::TSNonNullExpression(n) => self.narrow_type(st, t, expr_id(&n.expression), assume_true),
             AstKind::TSSatisfiesExpression(s) => self.narrow_type(st, t, expr_id(&s.expression), assume_true),
             AstKind::BinaryExpression(b) => self.narrow_type_by_binary_expression(st, t, b, assume_true),
@@ -1669,7 +1674,7 @@ impl<'a> Checker<'a> {
     }
 
     /// The node a chain element continues from, for optional chains.
-    fn chain_object(&self, f: FileId, id: NodeId) -> Option<NodeId> {
+    pub(crate) fn chain_object(&self, f: FileId, id: NodeId) -> Option<NodeId> {
         match self.nkind(f, id) {
             AstKind::StaticMemberExpression(m) => Some(expr_id(&m.object)),
             AstKind::ComputedMemberExpression(m) => Some(expr_id(&m.object)),
@@ -1680,7 +1685,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn is_chain_root(&self, f: FileId, id: NodeId) -> bool {
+    pub(crate) fn is_chain_root(&self, f: FileId, id: NodeId) -> bool {
         match self.nkind(f, id) {
             AstKind::StaticMemberExpression(m) => m.optional,
             AstKind::ComputedMemberExpression(m) => m.optional,
@@ -1692,6 +1697,11 @@ impl<'a> Checker<'a> {
 
     /// Whether a node is part of an optional chain, at or past its `?.`.
     pub(crate) fn is_optional_chain_node(&self, f: FileId, id: NodeId) -> bool {
+        // A trailing `!` ends a chain rather than continuing it: it is part of
+        // the chain only where another access follows (`tryReparseOptionalChain`).
+        if matches!(self.nkind(f, id), AstKind::TSNonNullExpression(_)) && matches!(self.nkind(f, self.sem(f).nodes().parent_id(id)), AstKind::ChainExpression(_)) {
+            return false;
+        }
         let mut node = id;
         loop {
             let nodes = self.sem(f).nodes();
@@ -1712,7 +1722,7 @@ impl<'a> Checker<'a> {
         false
     }
 
-    fn is_expression_of_optional_chain_root(&self, f: FileId, id: NodeId) -> bool {
+    pub(crate) fn is_expression_of_optional_chain_root(&self, f: FileId, id: NodeId) -> bool {
         let p = self.nparent(f, id);
         self.is_chain_root(f, p) && self.chain_object(f, p) == Some(id) && self.is_optional_chain_node(f, p)
     }
@@ -1855,7 +1865,7 @@ impl<'a> Checker<'a> {
     }
 
     pub(crate) fn optional_chain_contains_reference(&mut self, f: FileId, source: NodeId, target: NodeId) -> bool {
-        let mut s = source;
+        let mut s = self.skip_chain_expression(f, source);
         while self.is_optional_chain_node(f, s) {
             let Some(o) = self.chain_object(f, s) else { return false };
             s = o;
@@ -1866,10 +1876,26 @@ impl<'a> Checker<'a> {
         false
     }
 
+    /// The outermost access a `ChainExpression` wraps, which is the node
+    /// `tsc`'s tree has in its place.
+    pub(crate) fn skip_chain_expression(&self, f: FileId, id: NodeId) -> NodeId {
+        match self.nkind(f, id) {
+            AstKind::ChainExpression(c) => match &c.expression {
+                ChainElement::CallExpression(x) => x.node_id(),
+                ChainElement::TSNonNullExpression(x) => x.node_id(),
+                ChainElement::ComputedMemberExpression(x) => x.node_id(),
+                ChainElement::StaticMemberExpression(x) => x.node_id(),
+                ChainElement::PrivateFieldExpression(x) => x.node_id(),
+            },
+            _ => id,
+        }
+    }
+
     /// `getReferenceCandidate`.
     fn reference_candidate(&self, f: FileId, id: NodeId) -> NodeId {
         match self.nkind(f, id) {
             AstKind::ParenthesizedExpression(p) => self.reference_candidate(f, expr_id(&p.expression)),
+            AstKind::ChainExpression(_) => self.reference_candidate(f, self.skip_chain_expression(f, id)),
             AstKind::AssignmentExpression(a)
                 if matches!(
                     a.operator,
@@ -2785,7 +2811,7 @@ impl<'a> Checker<'a> {
                 let sym = self.resolve_alias(sym);
                 self.get_explicit_type_of_symbol(sym)
             }
-            Expression::ThisExpression(t) => Some(self.check_expression_cached_this(f, t.node_id())),
+            Expression::ThisExpression(t) => self.explicit_this_type(f, t.node_id()),
             Expression::StaticMemberExpression(m) => {
                 let t = self.get_type_of_dotted_name(f, &m.object)?;
                 let apparent = self.apparent_type(t);
@@ -2805,13 +2831,6 @@ impl<'a> Checker<'a> {
             },
             _ => None,
         }
-    }
-
-    fn check_expression_cached_this(&mut self, f: FileId, node: NodeId) -> TypeId {
-        if let Some(t) = self.node_types.get(&Self::decl(f, node)) {
-            return *t;
-        }
-        self.check_this_type(f, node)
     }
 
     fn get_explicit_type_of_symbol(&mut self, sym: SymbolId) -> Option<TypeId> {

@@ -153,6 +153,9 @@ pub struct Checker<'a> {
     pub(crate) silent_never_signature: SignatureId,
     /// `anyFunctionType`: a context sensitive function skipped by inference.
     pub(crate) any_function_type: TypeId,
+    /// `optionalType`: the `undefined` an access inside an optional chain
+    /// carries until the chain ends.
+    pub(crate) optional_type: TypeId,
     /// `createUnionSignature`'s answers, by the signatures united.
     pub(crate) union_signatures: FxHashMap<Vec<SignatureId>, SignatureId>,
     /// Late-bound members by container and static side.
@@ -267,6 +270,7 @@ impl<'a> Checker<'a> {
             resolving_signature: SignatureId(0),
             silent_never_signature: SignatureId(0),
             any_function_type: placeholder,
+            optional_type: placeholder,
             union_signatures: FxHashMap::default(),
             late_bound: FxHashMap::default(),
             awaited_caches: Default::default(),
@@ -351,6 +355,7 @@ impl<'a> Checker<'a> {
         c.unknown_signature = c.add_signature(Signature { resolved_return: Some(c.error), ..Signature::default() });
         c.resolving_signature = c.add_signature(Signature { resolved_return: Some(c.any), ..Signature::default() });
         c.silent_never_signature = c.add_signature(Signature { resolved_return: Some(c.silent_never), ..Signature::default() });
+        c.optional_type = c.intrinsic(TypeFlags::UNDEFINED, "undefined");
         c.any_function_type = c.add(Type::new(TypeFlags::OBJECT, TypeData::Object(ObjectKind::Anonymous { mapper: None, decl: None, target: None })));
         c.types[c.any_function_type.0 as usize].object_flags = ObjectFlags::ANONYMOUS | ObjectFlags::NON_INFERRABLE_TYPE;
         c.resolved.insert(c.any_function_type, Resolved::default());

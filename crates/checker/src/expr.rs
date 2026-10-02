@@ -74,7 +74,7 @@ impl<'a> Checker<'a> {
         t
     }
 
-    fn record(&mut self, f: FileId, node: oxc_syntax::node::NodeId, t: TypeId) {
+    pub(crate) fn record(&mut self, f: FileId, node: oxc_syntax::node::NodeId, t: TypeId) {
         if self.flow.loop_stack.is_empty() {
             self.node_types.insert(Self::decl(f, node), t);
         }
@@ -189,6 +189,16 @@ impl<'a> Checker<'a> {
             }
             Expression::ArrayExpression(a) => self.check_array_literal(f, a, mode),
             Expression::ObjectExpression(o) => self.check_object_literal(f, o, mode),
+            Expression::StaticMemberExpression(m) if self.is_optional_chain(f, e.node_id()) => {
+                self.check_member_chain(f, &m.object, e.node_id(), crate::chain::ChainAccess::Property(m.property.name.to_string(), m.property.node_id()))
+            }
+            Expression::PrivateFieldExpression(m) if self.is_optional_chain(f, e.node_id()) => {
+                self.check_member_chain(f, &m.object, e.node_id(), crate::chain::ChainAccess::Property(format!("#{}", m.field.name), m.field.node_id()))
+            }
+            Expression::ComputedMemberExpression(m) if self.is_optional_chain(f, e.node_id()) => {
+                self.check_member_chain(f, &m.object, e.node_id(), crate::chain::ChainAccess::Element(&m.expression))
+            }
+            Expression::TSNonNullExpression(n) if self.is_optional_chain(f, e.node_id()) => self.check_non_null_chain(f, n),
             Expression::StaticMemberExpression(m) => {
                 let object = self.check_non_null_expression(f, &m.object);
                 let t = self.check_property_access(f, object, m.property.name.as_str(), e.node_id(), false);
@@ -516,70 +526,6 @@ impl<'a> Checker<'a> {
     }
 
     // -------------------------------------------------------------- this
-
-    /// `checkThisExpression`: the class's `this` type in an instance member,
-    /// its static side in a static one.
-    pub(crate) fn check_this_type(&mut self, f: FileId, node: oxc_syntax::node::NodeId) -> TypeId {
-        let nodes = self.sem(f).nodes();
-        let mut is_static = false;
-        for anc in nodes.ancestor_ids(node) {
-            match nodes.kind(anc) {
-                AstKind::ArrowFunctionExpression(_) => continue,
-                AstKind::Function(func) => {
-                    let parent = nodes.parent_kind(anc);
-                    match parent {
-                        AstKind::MethodDefinition(m) => {
-                            is_static = m.r#static;
-                            continue;
-                        }
-                        AstKind::ObjectProperty(_) => {
-                            let obj = nodes.parent_id(nodes.parent_id(anc));
-                            if let AstKind::ObjectExpression(o) = nodes.kind(obj) {
-                                let t = match self.get_contextual_type(f, obj) {
-                                    Some(c) => self.get_non_nullable_type(c),
-                                    None => self.check_expression_cached_by_kind(f, o),
-                                };
-                                return self.get_widened_type(t);
-                            }
-                            return self.any;
-                        }
-                        _ => {
-                            let _ = func;
-                            return self.any;
-                        }
-                    }
-                }
-                AstKind::PropertyDefinition(p) => {
-                    is_static = p.r#static;
-                }
-                AstKind::StaticBlock(_) => is_static = true,
-                AstKind::Class(_) => {
-                    let Some(sym) = self.symbols.declared.get(&Self::decl(f, anc)).copied() else { return self.any };
-                    if is_static {
-                        return self.get_type_of_symbol(sym);
-                    }
-                    let declared = self.get_declared_type_of_symbol(sym);
-                    if let TypeData::Object(ObjectKind::Interface { this_type: Some(t), .. }) = &self.ty(declared).data {
-                        return *t;
-                    }
-                    return declared;
-                }
-                AstKind::Program(_) => return self.undefined,
-                _ => {}
-            }
-        }
-        self.any
-    }
-
-    fn check_expression_cached_by_kind(&mut self, f: FileId, o: &'a ObjectExpression<'a>) -> TypeId {
-        let key = Self::decl(f, o.node_id());
-        if let Some(t) = self.node_types.get(&key) {
-            return *t;
-        }
-        let t = self.check_object_literal(f, o, CheckMode::NORMAL);
-        self.node_types.insert(key, t);
-        t
-    }
 
     fn check_super(&mut self, f: FileId, node: oxc_syntax::node::NodeId) -> TypeId {
         let nodes = self.sem(f).nodes();
@@ -926,7 +872,7 @@ impl<'a> Checker<'a> {
         )
     }
 
-    fn check_element_access(&mut self, f: FileId, object: TypeId, index: TypeId, node: oxc_syntax::node::NodeId, write: bool) -> TypeId {
+    pub(crate) fn check_element_access(&mut self, f: FileId, object: TypeId, index: TypeId, node: oxc_syntax::node::NodeId, write: bool) -> TypeId {
         let object = self.get_non_nullable_type(object);
         if self.flags(object).intersects(TypeFlags::ANY) {
             return object;
@@ -963,43 +909,22 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// A chain's type is its outermost access's, checked as the chain it is.
     fn check_chain(&mut self, f: FileId, c: &'a ChainExpression<'a>) -> TypeId {
+        use crate::chain::ChainAccess;
         match &c.expression {
             ChainElement::StaticMemberExpression(m) => {
-                let object = self.check_expression(f, &m.object);
-                let t = self.check_property_access(f, object, m.property.name.as_str(), m.node_id(), false);
-                self.record(f, m.property.node_id(), t);
-                self.optional_result(object, t, m.optional)
+                self.check_member_chain(f, &m.object, m.node_id(), ChainAccess::Property(m.property.name.to_string(), m.property.node_id()))
             }
-            ChainElement::ComputedMemberExpression(m) => {
-                let object = self.check_expression(f, &m.object);
-                let index = self.check_expression(f, &m.expression);
-                let t = self.check_element_access(f, object, index, m.node_id(), false);
-                self.optional_result(object, t, m.optional)
-            }
+            ChainElement::ComputedMemberExpression(m) => self.check_member_chain(f, &m.object, m.node_id(), ChainAccess::Element(&m.expression)),
             ChainElement::PrivateFieldExpression(m) => {
-                let object = self.check_expression(f, &m.object);
-                let t = self.check_property_access(f, object, &format!("#{}", m.field.name), m.node_id(), false);
-                self.optional_result(object, t, m.optional)
+                self.check_member_chain(f, &m.object, m.node_id(), ChainAccess::Property(format!("#{}", m.field.name), m.field.node_id()))
             }
-            ChainElement::CallExpression(call) => {
-                let callee = self.check_expression(f, &call.callee);
-                let t = self.check_call_expression(f, call, CheckMode::NORMAL);
-                self.optional_result(callee, t, call.optional)
-            }
+            ChainElement::CallExpression(call) => self.check_call_expression(f, call, CheckMode::NORMAL),
             ChainElement::TSNonNullExpression(n) => {
                 let t = self.check_expression(f, &n.expression);
                 self.get_non_nullable_type(t)
             }
-        }
-    }
-
-    /// `a?.b`: the property's type, or `undefined` where `a` may be absent.
-    fn optional_result(&mut self, object: TypeId, t: TypeId, optional: bool) -> TypeId {
-        if optional && self.has_type_facts(object, TypeFacts::EQ_UNDEFINED_OR_NULL) {
-            self.get_union_type(&[t, self.undefined])
-        } else {
-            t
         }
     }
 

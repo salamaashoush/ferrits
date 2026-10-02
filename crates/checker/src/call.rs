@@ -80,7 +80,10 @@ impl<'a> Checker<'a> {
                 return self.any;
             }
         }
-        let return_type = self.return_type_of_signature(signature);
+        let mut return_type = self.return_type_of_signature(signature);
+        if let AstKind::CallExpression(c) = self.sem(f).nodes().kind(node) {
+            return_type = self.chain_call_return_type(f, c, return_type);
+        }
         if self.flags(return_type).intersects(TypeFlags::ES_SYMBOL_LIKE)
             && let AstKind::CallExpression(c) = self.sem(f).nodes().kind(node)
             && self.is_symbol_or_symbol_for_call(f, c)
@@ -140,10 +143,8 @@ impl<'a> Checker<'a> {
         if matches!(c.callee, Expression::Super(_)) {
             return self.resolve_untyped_call(f, c.node_id());
         }
-        let mut func_type = self.check_expression(f, &c.callee);
-        if c.optional {
-            func_type = self.get_non_nullable_type(func_type);
-        }
+        let func_type = self.check_expression(f, &c.callee);
+        let func_type = self.get_optional_expression_type(func_type, f, c.callee.node_id());
         let func_type = self.check_non_null_type(func_type);
         if func_type == self.silent_never {
             return self.silent_never_signature;
