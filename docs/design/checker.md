@@ -1,12 +1,11 @@
 # The checker
 
-`crates/tsllvm/src/infer/` is this compiler's own type checker, and it is
-meant to answer what TypeScript answers. It is not `tsc` and is not going to
-be replaced by it. This document is why, how far apart the two are, measured,
-and how that distance is closed: by porting what `tsc` does, one subsystem
-at a time, rather than rediscovering it one program at a time.
-[types.md](types.md) is what the types *are* here; this is how the checker
-that produces them is built.
+The checker is the compiler's check stage, `crates/checker`: `tsc`'s rules
+running over the program the loader built, so the compiler compiles what
+`tsc` accepts. It is not `tsc` and is not going to be replaced by it. This
+document is why, how the stage sits between the loader and infer, and the
+order in which infer's own typing is replaced by it.
+[types.md](types.md) is what the types are held as here.
 
 ## Why it is this project's own
 
@@ -101,47 +100,53 @@ oxc's syntax, and `getFlowTypeOfReference` over this checker's types, with the
 narrowing rules that already exist moved from writing the map to answering
 for one type at one condition.
 
-## The port
+## The check stage
 
-Ported rules on top of a type model `tsc` does not have converge slowly: the
-same question ("what does position `i` hold", "is this a string") was being
-answered in five places, one per syntax, because `Ty` is a layout and the
-answers differ by layout. So the checker is being ported whole, as two
-stages with a boundary between them.
+The checker is a stage of the compiler, and its purpose is that the compiler
+compiles more of what `tsc` accepts. The measure is refusals on real programs,
+`unjs/upm` first, then Hono and Effect, with `just check` green. Agreement
+with `tsc`'s printed types is not a measure of anything this compiler does.
 
-**`crates/checker` is `tsc`'s checker**, over oxc's syntax and nothing of
-this compiler's: types are `tsc`'s (`TypeFlags`, `ObjectFlags`, unions kept
-sorted and interned, references to generic targets, type parameters,
-indexed access, conditional and mapped types), symbols are `tsc`'s with
-declaration merging, and every answer is computed on demand as `tsc`'s is
-(`getTypeOfSymbol`, `getTypeFromTypeNode`, `checkExpression` under a
-contextual type, `inferTypes`, `isTypeRelatedTo`, `getFlowTypeOfReference`).
-Each file follows its Go counterpart in `internal/checker/` closely enough
-that a rule can be found in both by name. It has no `unsafe`, no layouts and
-no runtime: it answers what TypeScript answers and nothing else, which is
-what makes "same as `tsc`" a property of one crate that can be tested.
+**`crates/checker` is the check stage.** It holds `tsc`'s rules ported from
+`internal/checker` in the TypeScript Go source, and each file follows its Go
+counterpart closely enough that a rule can be found in both by name. The
+rules are types and symbols with declaration merging, declared types from
+type nodes, relations, `checkExpression` under a contextual type, call
+resolution and `inferTypes`, and `getFlowTypeOfReference` over the flow graph
+its binder builds. It runs over the loader's graph. The units are the loader's, a
+specifier means what `Unit::deps` resolved it to, and a node id is the
+loader's program-wide one, so a node infer asks about is the node the checker
+typed.
 
-**The builtins are `tsc`'s too.** A program is checked against the lib
-declaration files `tsc` uses (`lib.es*.d.ts`, `lib.dom.d.ts` where the
-program uses the DOM, and `@types/node`), so `Array.prototype.map`'s type
-is the one in `lib.es5.d.ts` and not a line here that says the same thing
-differently. They are bundled from the Go source's `internal/bundled/libs`
-and parsed once per cache; types in them are resolved only where a program
-reaches them, as `tsc` resolves them.
+**The standard library is `tsc`'s declarations.** `lib.es*.d.ts`, bundled in
+`crates/checker/libs/` from the Go source, is the type of `Array`, `Promise`
+and the rest, and `@types/node` is the type of a `node:` module. Both are read
+for types only: `crates/tsllvm/src/api/` still says how each member lowers,
+and where the two disagree the table decides what is compiled and the
+declaration only what is checked.
 
-**Layout is the second stage.** `crates/tsllvm` lowers each checked type to
-the representation it is held in (`ty::Ty`, as now), and a type with no
-representation is the compile error naming it, so the contract's refusals
-stay where they are. The API table keeps saying how a member *lowers*,
-keyed by the lib declaration it implements, and stops saying what its type
-is. A table entry and a lib declaration that disagree about arity cannot
-both exist, because the table no longer has a signature to disagree with.
+**infer is how a checked type is held.** It lowers each checked type to
+`ty::Ty`: a primitive to its `Ty`, an object type to a `Shape`, a union to a
+`Union`, a signature to `Fn`, a reference to `Array` or another builtin to
+that builtin. A type with no representation is a compile error naming it,
+which keeps the contract's refusals where they are. infer also decides what
+only a compiler decides: layouts and field order, integer or double
+(`repr.rs`), escape, bounds checks, monomorphisation (`generic.rs`), and the
+surfaces this compiler has and `tsc` does not.
 
-**How it lands.** The new crate grows beside `infer/`, which stays what the
-builder reads until the switch. Progress is `tsdiff` with the comparison
-tightened from kinds of value to `typeToString` equality, against `tsc` on
-`tests/` and `unjs/upm`, and `tsc`'s own diagnostics: a program `tsc`
-accepts has to check clean. The order follows what everything else stands
-on: types and symbols; declared types and type nodes; relations; expression
-checking with contextual types and signature resolution; inference; flow
-narrowing moved onto the new types; then lowering, and `infer/` removed.
+**What is replaced, in order.** Each step switches infer to the check stage
+for one area, deletes what it replaced, and is measured on upm's refusals.
+
+1. The check stage reads the loader's graph: units, resolution, node ids,
+   and the lib declarations. No behaviour changes.
+2. `lower`, from a checked type to `ty::Ty`, with its refusals.
+3. Narrowing: infer reads what a reference holds from the check stage, and
+   `infer/flow/` is deleted.
+4. Calls: overloads, generic inference and contextual callbacks from the
+   check stage, and `call.rs` keeps only the answers a literal argument
+   decides that `tsc` cannot express.
+5. Declarations and the remaining expressions: `decl.rs` keeps classes as
+   layouts, `expr.rs` keeps the contract's refusals.
+
+infer is done when it is the walk, `lower`, layouts and the passes listed
+above, and none of its own typing is left.

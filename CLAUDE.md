@@ -12,8 +12,9 @@ compatibility contract, every named divergence, and the invariants that
 produce a wrong answer rather than an error when broken.
 
 The areas, by document. `types.md`, `classes.md` and `generics.md` are the
-type system and what the closed world is worth; `checker.md` is how the
-checker producing it is held to `tsc`, measured by `just tsdiff`. `refcount.md`,
+type system and what the closed world is worth; `checker.md` is the check
+stage, `tsc`'s rules running inside the compiler, and the order infer's own
+typing is replaced in. `refcount.md`,
 `optimisations.md` and `unwinding.md` are the MIR passes: Perceus-style
 counting, what the types buy, and table-driven unwinding with the project's
 own personality. `concurrency.md` is async as state machines and the loop's
@@ -44,6 +45,47 @@ counts in `docs/roadmap.md`, and the `ledger` group in `just ready` fails when
 the committed JSON stops being what the compiler answers. Read the ledger
 rather than trusting a number in prose. A grep over `crates/tsllvm/src/api/`
 is not the same question and gets it wrong in both directions.
+
+## Type checking is a stage of this compiler
+
+**The goal is a compiler that compiles more of what `tsc` accepts.** `tsc` is
+the reference for which rules hold; it is not the product, and this project
+is not a type checker. Progress is measured by refusals on real programs,
+`unjs/upm` first, then Hono and Effect, with `just check` green. Nothing else
+counts as progress on checking.
+
+**`crates/checker` is the compiler's check stage.** It holds `tsc`'s rules,
+ported from typescript-go's `internal/checker` (relations, inference, call
+resolution, contextual types, narrowing, declaration merging), and it runs
+over the graph the loader built: the loader's units, its module resolution
+(`Unit::deps`) and its program-wide node ids. It does not read files, resolve
+specifiers or have an entry point of its own, and it is not a second front
+end beside the compiler.
+
+The pipeline is four stages, and each owns one question:
+
+- **load** (`loader.rs`): which files, parsed, and what each specifier names.
+- **check** (`crates/checker`): what every node, symbol and signature is, as
+  `tsc` types it, narrowing included.
+- **infer** (`crates/tsllvm/src/infer/`): how each checked type is held. It
+  lowers a checked type to `ty::Ty` and decides layouts, integer or double,
+  escape, bounds checks and the surfaces only this compiler has, and it makes
+  the contract's refusals: a type with no representation is a compile error
+  naming it.
+- **build**: code from what infer decided.
+
+infer's own typing (`infer/flow/`, the type answers in `call.rs`, `expr.rs`,
+`check.rs` and `decl.rs`) is being replaced by the check stage one area at a
+time. Each step deletes what it replaced and is measured on upm's refusals.
+`docs/design/checker.md` has the order.
+
+**Not this work:** matching `tsc`'s printed types (`typeToString`, annotation
+reuse, renamed type parameters), raising a score on `tsc`'s own test corpus,
+or a harness, a hook or an environment variable that runs the checker beside
+the compiler instead of as its stage. `cargo gate tscbase` stays as a
+regression check on ported rules and is not a goal. Printing exists for error
+messages only. When asked to put the checker in the compiler, put it in the
+compiler.
 
 ## The compatibility contract
 
