@@ -240,6 +240,21 @@ impl<'a> Infer<'a> {
                     None => return Err(format!("`{name}` is a class this compiler has not laid out")),
                 }
             }
+            // A program's own interface is the type infer gave its
+            // declaration, read by its name where it is declared, as a
+            // reference written there would be.
+            V::Reference { name, declaration: Some(d), from_lib: false, args }
+                if args.is_empty()
+                    && let Some(unit) = self.checked().unit_of.get(d.file as usize).copied().flatten() =>
+            {
+                let quiet = std::mem::replace(&mut self.quiet, true);
+                let r = self.type_ref_with_params(span, None, &name, unit, false);
+                self.quiet = quiet;
+                match r {
+                    Ty::Error => self.lower_object(span, t)?,
+                    r => r,
+                }
+            }
             V::Reference { .. } | V::Object(_) => self.lower_object(span, t)?,
             V::Enum(_) => return Err("an enum is not lowered yet".into()),
             V::Intersection(_) => match self.split_in_witness(t) {
@@ -518,18 +533,11 @@ impl<'a> Infer<'a> {
             return declared.clone();
         }
         let members = match self.checked().checker.view(n) {
-            // A union every part of which a test ruled out is `never`, which
-            // an exhaustive `switch` assigns to a `never`. A single type
-            // ruled out is a branch an instantiation never takes, and is
-            // still typed as what it would hold.
-            V::Never => {
-                let single = match declared {
-                    Ty::StrSet(v) => v.len() < 2,
-                    Ty::NumSet(v) => v.len() < 2,
-                    t => !matches!(t, Ty::Sum(_) | Ty::Union(_) | Ty::Opt(..) | Ty::Bool),
-                };
-                return if single { declared.clone() } else { Ty::Never };
-            }
+            // A literal tested against itself, `version !== 5` over data
+            // read from outside, is a value that is there where the test
+            // fails; `tsc` calls the branch `never` and the program reads it.
+            V::Never if matches!(declared, Ty::StrLit(_) | Ty::BoolLit(_)) || matches!(declared, Ty::NumSet(v) if v.len() == 1) => return declared.clone(),
+            V::Never => return Ty::Never,
             V::Union(ms) => ms,
             _ => vec![n],
         };
@@ -836,6 +844,38 @@ impl<'a> Infer<'a> {
         fields.iter().all(|f| f.optional || f.ty.is_opt() || view.properties.iter().any(|p| p.name == f.name))
     }
 
+    /// A call's type arguments as the check stage inferred them, each that
+    /// lowers; those that say nothing, `any`, are left to be read otherwise.
+    pub(super) fn checked_type_arguments(&mut self, span: Span, call: NodeId) -> Vec<(String, Ty)> {
+        let unit = self.file as usize;
+        let Some(file) = self.checked().file_of.get(unit).copied().flatten() else { return Vec::new() };
+        let Some(args) = self.checked().checker.inferred_type_arguments(file, call) else { return Vec::new() };
+        let mut out = Vec::new();
+        for (name, t) in args {
+            if matches!(self.checked().checker.view(t), checker::TypeView::Any) {
+                continue;
+            }
+            if let Ok(l) = self.lower(span, t)
+                && !matches!(l, Ty::Error | Ty::Any)
+            {
+                out.push((name, l));
+            }
+        }
+        out
+    }
+
+    /// A parameter's type as the check stage reads it off its contextual
+    /// signature; nothing where that says nothing, `any`, or lowers to no
+    /// layout.
+    pub(super) fn checked_parameter(&mut self, pattern: &oxc_ast::ast::BindingPattern<'a>) -> Option<Ty> {
+        let oxc_ast::ast::BindingPattern::BindingIdentifier(id) = pattern else { return None };
+        let t = self.checked_type(id.node_id())?;
+        if matches!(self.checked().checker.view(t), checker::TypeView::Any) {
+            return None;
+        }
+        self.lower(id.span, t).ok().filter(|t| !matches!(t, Ty::Error | Ty::Any))
+    }
+
     /// The binding a program's own guard is about, for the builder to keep
     /// the tag test on: `Analysis::predicate_narrowed`.
     pub(super) fn note_guarded_argument(&mut self, c: &'a oxc_ast::ast::CallExpression<'a>) {
@@ -1093,6 +1133,14 @@ impl<'a> Infer<'a> {
             Ty::Set(v) => {
                 let v = self.raise(v)?;
                 self.checked().checker.global_type_of("Set", vec![v])?
+            }
+            Ty::Gen(v) => {
+                let v = self.raise(v)?;
+                self.checked().checker.global_type_of("Generator", vec![v])?
+            }
+            Ty::AsyncGen(v) => {
+                let v = self.raise(v)?;
+                self.checked().checker.global_type_of("AsyncGenerator", vec![v])?
             }
             // `{}` is the check stage's "anything not nullish", which a
             // layout with no fields is not.

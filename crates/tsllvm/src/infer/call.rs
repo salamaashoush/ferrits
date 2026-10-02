@@ -4748,7 +4748,7 @@ impl<'a> Infer<'a> {
                     // back `5,6`.
                     if let Some(cb) = c.arguments.get(1).and_then(|a| a.as_expression()) {
                         let value = match t.inner() {
-                            Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) => (**x).clone(),
+                            Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) | Ty::Gen(x) => (**x).clone(),
                             Ty::Str => Ty::Str,
                             Ty::TypedArray(p) => p.elem_ty(),
                             // The `{ length: n }` form has no values in
@@ -4786,7 +4786,7 @@ impl<'a> Infer<'a> {
                         return Ty::Array(Box::new(f.ret.clone()));
                     }
                     return match t.inner() {
-                        Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) => Ty::Array(x.clone()),
+                        Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) | Ty::Gen(x) => Ty::Array(x.clone()),
                         Ty::Str => Ty::Array(Box::new(Ty::Str)),
                         // A typed array is an iterable of its element,
                         // which for every width but the `BigInt64Array`
@@ -4808,6 +4808,9 @@ impl<'a> Infer<'a> {
                             };
                             Ty::Array(Box::new(elem))
                         }
+                        // A source that never arrives, a branch the narrowing
+                        // ruled out, makes no array either.
+                        Ty::Never => Ty::Never,
                         other => {
                             self.err(e.span(), format!("`Array.from` cannot take a `{}`", self.a.show(other)));
                             Ty::Error
@@ -6909,7 +6912,7 @@ impl<'a> Infer<'a> {
             let before = self.errors.len();
             let quiet = std::mem::replace(&mut self.quiet, true);
             let bound = self.read_type_args(
-                c.span,
+                super::generic::CallSite { span: c.span, node: Some(c.node_id()) },
                 &g.name,
                 &member.params,
                 member.file,
@@ -6997,7 +7000,7 @@ impl<'a> Infer<'a> {
         self.type_params.extend(member.env.iter().cloned());
         let before = self.errors.len();
         let bound = self.read_type_args(
-            c.span,
+            super::generic::CallSite { span: c.span, node: Some(c.node_id()) },
             "this function",
             &member.params,
             member.file,

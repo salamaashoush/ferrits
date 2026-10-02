@@ -233,7 +233,7 @@ impl<'a> Infer<'a> {
         let outer = self.class_args.get(cname).cloned().unwrap_or_default();
         self.type_params.push(outer.clone());
         let args = self.read_type_args(
-            c.span,
+            CallSite { span: c.span, node: Some(c.node_id()) },
             prop,
             &params,
             file,
@@ -503,7 +503,7 @@ impl<'a> Infer<'a> {
             None => Vec::new(),
         };
         self.read_type_args(
-            c.span,
+            CallSite { span: c.span, node: Some(c.node_id()) },
             &g.name,
             &g.params,
             g.file,
@@ -527,7 +527,7 @@ impl<'a> Infer<'a> {
     /// question.
     pub(super) fn read_type_args(
         &mut self,
-        span: Span,
+        site: CallSite,
         gname: &str,
         gparams: &[TypeParam<'a>],
         gfile: FileId,
@@ -537,6 +537,7 @@ impl<'a> Infer<'a> {
         ctx: Option<&Ty>,
     ) -> Option<HashMap<String, Ty>> {
         let Decl { params: decl_params, rest: decl_rest, ret: decl_ret, on_value } = decl;
+        let CallSite { span, node: call } = site;
         let mut out: HashMap<String, Ty> = HashMap::default();
         for (p, w) in gparams.iter().zip(written) {
             let t = self.resolve(w);
@@ -609,6 +610,20 @@ impl<'a> Infer<'a> {
             }
             self.const_ctx = saved;
             self.quiet = quiet;
+        }
+        // What the check stage inferred for the call, for a parameter the
+        // arguments above left unsettled: tsc's inference reads a function
+        // argument's return, which this unification cannot. A parameter both
+        // settle keeps the reading above, whose widening picks the layout a
+        // record type argument is held as.
+        if out.len() < g_params.len()
+            && let Some(call) = call
+        {
+            for (name, t) in self.checked_type_arguments(span, call) {
+                if g_params.iter().any(|p| p.name == name) && !out.contains_key(&name) {
+                    out.insert(name, t);
+                }
+            }
         }
         // What the position the call sits in says, where the arguments left a
         // parameter unsettled. `none()` takes no argument at all and Effect
@@ -1543,6 +1558,14 @@ impl<'a> Infer<'a> {
 
         let save_file = self.file;
         let save_params = std::mem::take(&mut self.type_params);
+        // A class expression's base is what its heritage evaluates to in the
+        // scope that wrote it, which is where its node is filed; an instance
+        // made from a call elsewhere reads it there.
+        let home = self.a.local_class_nodes.keys().find(|(_, n)| *n == g.decl.node_id()).map(|(s, _)| *s);
+        let save_scope = self.scope;
+        if let Some(home) = home {
+            self.scope = home;
+        }
         self.file = g.file;
         self.type_params.push(args.clone());
         self.class_depth += 1;
@@ -1552,6 +1575,7 @@ impl<'a> Infer<'a> {
         self.type_params.pop();
         self.type_params = save_params;
         self.file = save_file;
+        self.scope = save_scope;
 
         // Where the declarations are still being collected this runs before
         // `resolve_hierarchy` and where a use is being typed it runs long
@@ -1644,7 +1668,7 @@ impl<'a> Infer<'a> {
         let empty: &'a [FormalParameter<'a>] = &[];
         let save = self.file;
         let args = self.read_type_args(
-            n.span,
+            CallSite { span: n.span, node: Some(n.node_id()) },
             &g.name,
             &g.params,
             g.file,
@@ -1859,4 +1883,12 @@ fn holds_layout(t: &Ty) -> bool {
         Ty::Tuple(items) => items.iter().any(holds_layout),
         _ => false,
     }
+}
+
+/// Where type arguments are read for: the span a refusal names and the call
+/// whose inference the check stage holds, absent for a heritage clause.
+#[derive(Clone, Copy)]
+pub(super) struct CallSite {
+    pub span: Span,
+    pub node: Option<NodeId>,
 }

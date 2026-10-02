@@ -2178,7 +2178,7 @@ impl<'a> Builder<'a> {
                     // mapped call is the *source's* element type and
                     // not the answer's.
                     let src_ty = match at.inner() {
-                        Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) => {
+                        Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) | Ty::Gen(x) => {
                             Ty::Array(Box::new((**x).clone()))
                         }
                         Ty::Str => Ty::Array(Box::new(Ty::Str)),
@@ -2235,6 +2235,28 @@ impl<'a> Builder<'a> {
                                 );
                             };
                             self.append_all(dst, o, &elem, er, m.span)?;
+                            RValue::Use(out)
+                        }
+                        // Drained a step at a time, as `[...g]` drains one.
+                        Ty::Gen(el) => {
+                            let el = (**el).clone();
+                            let er = self.elem_r(&el);
+                            let (size, _) = el.layout(er, self.a.target);
+                            let seed = self.rt_call(
+                                "ts_array_new",
+                                vec![
+                                    Operand::Const(Const::Int(size as i64)),
+                                    Operand::Const(Const::Int(0)),
+                                    elem_ops_operand(&el),
+                                ],
+                                ty.clone(),
+                                Repr::F64,
+                            );
+                            let out = self.into_temp(seed, ty.clone(), Repr::F64);
+                            let Some(dst) = out.local() else {
+                                return err(self.file, m.span, "`Array.from` needs its answer in a local");
+                            };
+                            self.drain_iterator(dst, (o, el.clone(), crate::build::stmt::SyncIterator::Generator), &el, er)?;
                             RValue::Use(out)
                         }
                         other => {

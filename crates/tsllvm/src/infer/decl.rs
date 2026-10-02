@@ -5464,7 +5464,7 @@ impl<'a> Infer<'a> {
         name: &str, home: FileId,
     ) -> Ty { self.type_ref_with_params(span, targs, name, home, false) }
 
-    fn type_ref_with_params(
+    pub(super) fn type_ref_with_params(
         &mut self, span: Span, targs: Option<&'a TSTypeParameterInstantiation<'a>>,
         name: &str, home: FileId, parameters: bool,
     ) -> Ty {
@@ -7871,7 +7871,9 @@ impl<'a> Infer<'a> {
             }
             return;
         }
-        let runtime_base = if self.a.local_class_nodes.contains_key(&(self.scope, class.node_id()))
+        // A local class, or an instance of a generic one, extends whatever
+        // its heritage evaluates to, which may be a value made at run time.
+        let runtime_base = if (self.a.local_class_nodes.contains_key(&(self.scope, class.node_id())) || self.a.class_origin.contains_key(name))
             && self.class_value(&h.expression).is_none()
             && self.generic_class_value(&h.expression).is_none()
         {
@@ -7953,7 +7955,7 @@ impl<'a> Infer<'a> {
                         let depth = self.type_params.len();
                         self.type_params.extend(member.env.iter().cloned());
                         let bound = self.read_type_args(
-                            expression.span(),
+                            super::generic::CallSite { span: expression.span(), node: None },
                             key,
                             &member.params,
                             member.file,

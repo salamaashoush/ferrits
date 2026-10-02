@@ -556,10 +556,16 @@ impl<'a> Infer<'a> {
                             from_default = true;
                             Ty::Unknown
                         }
-                        None => {
-                            self.err(p.span, "cannot infer this parameter's type; annotate it");
-                            Ty::Error
-                        }
+                        // What the check stage reads from the position, a
+                        // callable intersection's signature or an overload
+                        // tsc picked, where infer found no signature itself.
+                        None => match self.checked_parameter(&p.pattern) {
+                            Some(t) => t,
+                            None => {
+                                self.err(p.span, "cannot infer this parameter's type; annotate it");
+                                Ty::Error
+                            }
+                        },
                     },
                 },
             };
@@ -947,7 +953,7 @@ impl<'a> Infer<'a> {
         };
         let name = f.id.as_ref().map(|i| i.name.to_string()).unwrap_or_default();
         let Some(args) = self.read_type_args(
-            c.span,
+            super::generic::CallSite { span: c.span, node: Some(c.node_id()) },
             &name,
             &params,
             file,

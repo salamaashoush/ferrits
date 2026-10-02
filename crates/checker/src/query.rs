@@ -48,6 +48,22 @@ impl Checker<'_> {
         self.type_predicate_argument(&p, c)
     }
 
+    /// What a call's type parameters were inferred as, by name, where the
+    /// signature it resolved to is an instance of a generic one.
+    pub fn inferred_type_arguments(&mut self, f: FileId, call: NodeId) -> Option<Vec<(String, TypeId)>> {
+        self.check_source_file(f);
+        let s = self.get_resolved_signature(f, call, crate::expr::CheckMode::NORMAL);
+        let sig = self.signature(s).clone();
+        let (target, mapper) = (sig.target?, sig.mapper?);
+        let params = self.signature(target).type_parameters.clone();
+        let mut out = Vec::with_capacity(params.len());
+        for p in params {
+            let name = self.ty(p).symbol.map(|s| self.symbols.get(s).name.clone())?;
+            out.push((name, self.instantiate_type(p, Some(mapper))));
+        }
+        Some(out)
+    }
+
     /// The pattern a destructured name read at `node` came out of, where a
     /// test on a sibling narrows it.
     pub fn destructured_at(&mut self, f: FileId, node: NodeId) -> Option<NodeId> {

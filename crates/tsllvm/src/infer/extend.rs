@@ -952,7 +952,7 @@ impl<'a> Infer<'a> {
         self.file = decl_file;
         self.type_params.push(outer.clone());
         let args = self.read_type_args(
-            c.span,
+            super::generic::CallSite { span: c.span, node: Some(c.node_id()) },
             name,
             mtp,
             decl_file,

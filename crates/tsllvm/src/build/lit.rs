@@ -1434,7 +1434,7 @@ impl<'a> Builder<'a> {
     /// instead of a body: there is no intermediate array, because the only
     /// reason to build one would be to copy it into this one. A generator that
     /// never ends does not end here either, which is what it does in node.
-    fn drain_iterator(&mut self, out: LocalId, (iterator, source, kind): (Operand, Ty, SyncIterator), elem: &Ty, elem_repr: Repr) -> R<()> {
+    pub(in crate::build) fn drain_iterator(&mut self, out: LocalId, (iterator, source, kind): (Operand, Ty, SyncIterator), elem: &Ty, elem_repr: Repr) -> R<()> {
         let head = self.fresh();
         let body = self.fresh();
         let end = self.fresh();
