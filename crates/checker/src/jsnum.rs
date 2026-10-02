@@ -154,6 +154,45 @@ fn to_decimal(digits: &str, radix: u32) -> String {
     out.iter().rev().map(|d| char::from(b'0' + d)).collect()
 }
 
+/// `Number::toString` in radix 10: the shortest digits that read back as
+/// the number, placed as ECMAScript places them.
+pub(crate) fn number_to_string(v: f64) -> String {
+    if v.is_nan() {
+        return "NaN".to_string();
+    }
+    if v.is_infinite() {
+        return if v > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
+    }
+    if v == 0.0 {
+        return "0".to_string();
+    }
+    if v < 0.0 {
+        return format!("-{}", number_to_string(-v));
+    }
+    // Rust's `{:e}` is the shortest round-tripping form, `d.ddde±x`.
+    let sci = format!("{v:e}");
+    let (mantissa, exponent) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let k = digits.len() as i64;
+    let n = exponent.parse::<i64>().unwrap_or(0) + 1;
+    if k <= n && n <= 21 {
+        return format!("{digits}{}", "0".repeat((n - k) as usize));
+    }
+    if 0 < n && n <= 21 {
+        let (a, b) = digits.split_at(n as usize);
+        return format!("{a}.{b}");
+    }
+    if -6 < n && n <= 0 {
+        return format!("0.{}{digits}", "0".repeat((-n) as usize));
+    }
+    let e = n - 1;
+    let sign = if e < 0 { "-" } else { "+" };
+    if k == 1 {
+        return format!("{digits}e{sign}{}", e.abs());
+    }
+    format!("{}.{}e{sign}{}", &digits[..1], &digits[1..], e.abs())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,5 +221,18 @@ mod tests {
         assert!(is_valid_big_int_string("-31", true));
         assert!(!is_valid_big_int_string("0x1f", true));
         assert!(!is_valid_big_int_string("-0", true));
+    }
+
+    #[test]
+    fn number_to_string_as_ecmascript() {
+        assert_eq!(number_to_string(f64::INFINITY), "Infinity");
+        assert_eq!(number_to_string(f64::NEG_INFINITY), "-Infinity");
+        assert_eq!(number_to_string(1e21), "1e+21");
+        assert_eq!(number_to_string(123456789012345680000.0), "123456789012345680000");
+        assert_eq!(number_to_string(0.000001), "0.000001");
+        assert_eq!(number_to_string(1e-7), "1e-7");
+        assert_eq!(number_to_string(1.5e-7), "1.5e-7");
+        assert_eq!(number_to_string(4.23), "4.23");
+        assert_eq!(number_to_string(-0.0), "0");
     }
 }

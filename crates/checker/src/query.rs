@@ -39,7 +39,7 @@ impl Checker<'_> {
         };
         if let Some(e) = self.expressions.get(&at).copied() {
             let t = self.get_type_of_expression(f, e);
-            return Some(self.get_regular_type(t));
+            return Some(self.get_regular_type_of_literal_type(t));
         }
         match self.kind(d) {
             // A tag's template, which no check reads as an expression: its
@@ -62,7 +62,7 @@ impl Checker<'_> {
             // spread is the element type of what it spreads.
             AstKind::SpreadElement(sp) if !matches!(self.sem(f).nodes().kind(parent), AstKind::ObjectExpression(_)) => {
                 let t = self.get_type_of_expression(f, &sp.argument);
-                return Some(self.array_element_type(t).or_else(|| self.iterated_type(t)).unwrap_or(self.any));
+                return Some(self.destructured_element_type(t));
             }
             AstKind::BindingIdentifier(id) => {
                 let s = self.binding_symbol(f, id)?;

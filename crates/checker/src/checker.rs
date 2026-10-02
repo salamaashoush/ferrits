@@ -100,6 +100,8 @@ pub struct Checker<'a> {
     pub(crate) base_constructor_types: FxHashMap<TypeId, TypeId>,
     /// `unresolvedSymbols` by dotted path, and `errorTypes` by alias.
     pub(crate) unresolved_symbols: FxHashMap<String, SymbolId>,
+    /// `regularType` of unions.
+    pub(crate) regular_unions: FxHashMap<TypeId, TypeId>,
     /// The aliases among the globals, the candidates `getSymbolTableAliases`
     /// gives for the global table.
     pub(crate) global_aliases: Vec<SymbolId>,
@@ -267,6 +269,7 @@ impl<'a> Checker<'a> {
             base_types_partial: FxHashMap::default(),
             base_constructor_types: FxHashMap::default(),
             unresolved_symbols: FxHashMap::default(),
+            regular_unions: FxHashMap::default(),
             global_aliases: Vec::new(),
             global_aliases_known: false,
             error_types: FxHashMap::default(),
@@ -558,6 +561,20 @@ impl<'a> Checker<'a> {
             TypeData::Literal { regular: Some(r), .. } | TypeData::ComputedEnum { regular: Some(r), .. } => *r,
             _ => t,
         }
+    }
+
+    /// `getRegularTypeOfLiteralType`, which for a union is the union of its
+    /// members' regular types.
+    pub(crate) fn get_regular_type_of_literal_type(&mut self, t: TypeId) -> TypeId {
+        if !self.flags(t).intersects(TypeFlags::UNION) {
+            return self.get_regular_type(t);
+        }
+        if let Some(r) = self.regular_unions.get(&t) {
+            return *r;
+        }
+        let r = self.map_type(t, |c, x| c.get_regular_type(x));
+        self.regular_unions.insert(t, r);
+        r
     }
 
     pub fn is_fresh_literal(&self, t: TypeId) -> bool {

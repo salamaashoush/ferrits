@@ -142,6 +142,8 @@ impl<'a> Checker<'a> {
     /// `checkIteratedTypeOrElementType` for destructuring, as far as the
     /// iteration protocol is built here.
     pub(crate) fn destructured_element_type(&mut self, source: TypeId) -> TypeId {
+        // Iteration reads a generic type through its constraint.
+        let source = if self.flags(source).intersects(TypeFlags::INSTANTIABLE) || self.is_generic_mapped_type(source) { self.apparent_type(source) } else { source };
         if self.is_array_like_type(source) {
             return self.get_indexed_access_type(source, self.number);
         }

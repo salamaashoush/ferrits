@@ -297,7 +297,7 @@ pub fn property_key_name(key: &PropertyKey<'_>) -> Option<String> {
 
 /// A numeric property name as JavaScript spells it.
 pub fn number_name(v: f64) -> String {
-    if v.fract() == 0.0 && v.abs() < 1e21 { format!("{}", v as i64) } else { format!("{v}") }
+    crate::jsnum::number_to_string(v)
 }
 
 /// The walk that files members under their owners.

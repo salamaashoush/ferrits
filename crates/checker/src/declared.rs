@@ -357,8 +357,10 @@ impl<'a> Checker<'a> {
         };
         let left = self.check_non_null_type(left);
         let t = self.check_property_access(f, left, name.right.name.as_str(), name.node_id(), crate::expr::CheckMode::NORMAL);
-        self.record(f, name.node_id(), t);
-        self.record(f, name.right.node_id(), t);
+        // `getRegularTypeOfExpression`, as the type writer asks for it.
+        let regular = self.get_regular_type_of_literal_type(t);
+        self.record(f, name.node_id(), regular);
+        self.record(f, name.right.node_id(), regular);
         t
     }
 

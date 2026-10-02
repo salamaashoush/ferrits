@@ -224,7 +224,7 @@ impl Checker<'_> {
         }
         let Some(parent) = s.parent else { return s.name };
         let parent_name = self.qualified_name(parent);
-        if self.get_declared_type_of_symbol(parent) == self.get_regular_type(t) {
+        if self.get_declared_type_of_symbol(parent) == t {
             return parent_name;
         }
         if is_identifier_text(&s.name) {
@@ -247,7 +247,7 @@ impl Checker<'_> {
 
     /// `formatUnionTypes`: `true | false` as `boolean`, and `null` and
     /// `undefined` moved to the end.
-    fn format_union_types(&self, types: &[TypeId]) -> Vec<TypeId> {
+    fn format_union_types(&mut self, types: &[TypeId]) -> Vec<TypeId> {
         let mut out = Vec::new();
         let mut flags = TypeFlags::NONE;
         let mut i = 0;
@@ -256,13 +256,19 @@ impl Checker<'_> {
             let f = self.flags(t);
             flags |= f;
             if !f.intersects(TypeFlags::NULLABLE) {
-                if f.intersects(TypeFlags::BOOLEAN_LITERAL)
-                    && i + 2 <= types.len()
-                    && self.get_regular_type(types[i + 1]) == self.true_
-                {
-                    out.push(self.boolean);
-                    i += 2;
-                    continue;
+                // A run of all of `boolean`'s or an enum's members is written
+                // as the type they make up.
+                if f.intersects(TypeFlags::BOOLEAN_LITERAL | TypeFlags::ENUM_LIKE) {
+                    let base = if f.intersects(TypeFlags::BOOLEAN_LITERAL) { self.boolean } else { self.base_type_of_enum_like_type(t) };
+                    if self.flags(base).intersects(TypeFlags::UNION) {
+                        let members = self.ty(base).types().to_vec();
+                        let count = members.len();
+                        if i + count <= types.len() && self.get_regular_type(types[i + count - 1]) == self.get_regular_type(members[count - 1]) {
+                            out.push(base);
+                            i += count;
+                            continue;
+                        }
+                    }
                 }
                 out.push(t);
             }
@@ -332,7 +338,10 @@ impl Checker<'_> {
                 if let Some(s) = ty.symbol {
                     let sym = self.symbols.get(s);
                     if sym.flags.intersects(SymbolFlags::CLASS | SymbolFlags::ENUM | SymbolFlags::VALUE_MODULE) {
-                        return format!("typeof {}", self.qualified_name_for(s, SymbolFlags::VALUE));
+                        // A type query is written at type operator
+                        // precedence, so an array of one is `(typeof E)[]`.
+                        let q = format!("typeof {}", self.qualified_name_for(s, SymbolFlags::VALUE));
+                        return if ctx == Ctx::Element { format!("({q})") } else { q };
                     }
                 }
                 if seen.contains(&t) {
@@ -549,6 +558,75 @@ impl Checker<'_> {
         out
     }
 
+    /// `getExpandedParameters`: a rest parameter of a tuple type written as
+    /// the parameters its elements are, named by their labels, and nothing
+    /// where a variable element would land before the last.
+    fn expanded_rest_parameters(&mut self, s: SignatureId) -> Option<Vec<(String, TypeId, bool, bool)>> {
+        let sig = self.signature(s).clone();
+        if !sig.has_rest {
+            return None;
+        }
+        let rest_symbol = *sig.parameters.last()?;
+        let rest_type = self.get_type_of_symbol(rest_symbol);
+        let info = self.tuple_info(rest_type)?;
+        let elements = self.element_types(rest_type);
+        let labels = match self.reference_target(rest_type).map(|t| &self.ty(t).data) {
+            Some(TypeData::Object(ObjectKind::TupleTarget { labels, .. })) => labels.clone(),
+            _ => Vec::new(),
+        };
+        let mut names: Vec<String> = (0..elements.len())
+            .map(|i| match labels.get(i).cloned().flatten() {
+                Some(l) => l,
+                None => self.tuple_element_label_from_rest(rest_symbol, i, info.element_flags[i]),
+            })
+            .collect();
+        // `getUniqAssociatedNamesFromTupleType`.
+        let mut unique = rustc_hash::FxHashSet::default();
+        let mut duplicates = Vec::new();
+        for (i, n) in names.iter().enumerate() {
+            if !unique.insert(n.clone()) {
+                duplicates.push(i);
+            }
+        }
+        let mut counters: rustc_hash::FxHashMap<String, usize> = rustc_hash::FxHashMap::default();
+        for i in duplicates {
+            let base = names[i].clone();
+            let mut counter = counters.get(&base).copied().unwrap_or(1);
+            let name = loop {
+                let candidate = format!("{base}_{counter}");
+                if unique.insert(candidate.clone()) {
+                    break candidate;
+                }
+                counter += 1;
+            };
+            names[i] = name.clone();
+            counters.insert(name, counter + 1);
+        }
+        let mut out = Vec::new();
+        for (i, e) in elements.into_iter().enumerate() {
+            let flags = info.element_flags[i];
+            let variable = flags.intersects(ElementFlags::VARIABLE);
+            if variable && i + 1 != info.element_flags.len() {
+                return None;
+            }
+            let t = if flags.intersects(ElementFlags::REST) { self.create_array_type(e, false) } else { e };
+            out.push((names[i].clone(), t, variable, !variable && flags.intersects(ElementFlags::OPTIONAL)));
+        }
+        Some(out)
+    }
+
+    /// `getTupleElementLabel` without a labeled declaration: from the rest
+    /// parameter's own name or pattern, else `name_index`.
+    fn tuple_element_label_from_rest(&self, rest: SymbolId, index: usize, flags: ElementFlags) -> String {
+        let sym = self.symbols.get(rest);
+        if let Some(d) = sym.value_declaration
+            && let oxc_ast::AstKind::FormalParameterRest(r) = self.kind(d)
+        {
+            return label_from_binding(&r.rest.argument, true, index, flags);
+        }
+        format!("{}_{index}", sym.name)
+    }
+
     /// `typeParameterToName` with `GenerateNamesForShadowedTypeParams`: a
     /// type parameter's name, suffixed `_1`, `_2`... where the text is
     /// already taken in this scope or names another type parameter where
@@ -584,12 +662,25 @@ impl Checker<'_> {
             params.push(format!("this: {}", self.print(t, Ctx::Top, seen)));
         }
         let n = sig.parameters.len();
-        for (i, p) in sig.parameters.iter().enumerate() {
+        let expanded = self.expanded_rest_parameters(s);
+        let fixed = if expanded.is_some() { n - 1 } else { n };
+        for (i, p) in sig.parameters.iter().take(fixed).enumerate() {
             let name = self.parameter_name_for_printing(*p);
             self.generic.print_length += name.len() + 2;
             let rest = sig.has_rest && i + 1 == n;
             let optional = !rest && i >= sig.min_argument_count;
             let t = self.parameter_type_for_printing(*p);
+            let text = self.print(t, Ctx::Top, seen);
+            params.push(if rest {
+                format!("...{name}: {text}")
+            } else if optional {
+                format!("{name}?: {text}")
+            } else {
+                format!("{name}: {text}")
+            });
+        }
+        for (name, t, rest, optional) in expanded.unwrap_or_default() {
+            self.generic.print_length += name.len() + 2;
             let text = self.print(t, Ctx::Top, seen);
             params.push(if rest {
                 format!("...{name}: {text}")
@@ -776,7 +867,9 @@ impl Checker<'_> {
 
 fn property_name_text(name: &str) -> String {
     let ident = is_identifier_text(name);
-    let numeric = !name.is_empty() && name.chars().all(|c| c.is_ascii_digit());
+    // `createPropertyNameNodeForIdentifierOrLiteral`: a numeric literal
+    // name that is not negative prints bare.
+    let numeric = crate::properties::is_numeric_literal_name(name) && crate::jsnum::string_to_number(name) >= 0.0;
     if ident || numeric { name.to_string() } else { format!("\"{name}\"") }
 }
 
@@ -833,3 +926,33 @@ const MAX_REVERSE_MAPPED_NESTING_INSPECTION_DEPTH: usize = 3;
 
 /// `noTruncationMaximumTruncationLength`.
 const NO_TRUNCATION_MAXIMUM_LENGTH: usize = 1_000_000;
+
+/// `getTupleElementLabelFromBindingElement`.
+fn label_from_binding(p: &oxc_ast::ast::BindingPattern<'_>, dot_dot_dot: bool, index: usize, flags: ElementFlags) -> String {
+    use oxc_ast::ast::BindingPattern as B;
+    match p {
+        B::BindingIdentifier(id) => {
+            let name = id.name.to_string();
+            if dot_dot_dot {
+                if flags.intersects(ElementFlags::VARIABLE) { name } else { format!("{name}_{index}") }
+            } else if flags.intersects(ElementFlags::FIXED) {
+                name
+            } else {
+                format!("{name}_n")
+            }
+        }
+        B::ArrayPattern(a) if dot_dot_dot => {
+            let count = a.elements.len();
+            if index < count {
+                if let Some(Some(e)) = a.elements.get(index) {
+                    return label_from_binding(e, false, index, flags);
+                }
+            } else if let Some(rest) = &a.rest {
+                return label_from_binding(&rest.argument, true, index - count, flags);
+            }
+            format!("arg_{index}")
+        }
+        B::AssignmentPattern(ap) => label_from_binding(&ap.left, dot_dot_dot, index, flags),
+        _ => format!("arg_{index}"),
+    }
+}
