@@ -41,6 +41,8 @@ pub enum TypeView {
     Class { name: String, declaration: Decl, args: Vec<TypeId> },
     /// A class itself as a value, `typeof A`: its constructor and statics.
     ClassStatic { name: String, declaration: Decl },
+    /// A source file's module namespace, `typeof import("./a")`.
+    Namespace(crate::symbol::FileId),
     /// A reference to a generic interface the standard library or the
     /// program declares, `Promise<T>`, `Map<K, V>`, by name and arguments.
     Reference { name: String, declaration: Option<Decl>, from_lib: bool, args: Vec<TypeId> },
@@ -227,6 +229,11 @@ impl Checker<'_> {
             return TypeView::Tuple { elements, readonly: *readonly };
         }
         let symbol = self.ty(t).symbol;
+        if let Some(s) = symbol
+            && let Some(file) = self.symbols.file_symbols.iter().position(|m| *m == Some(s))
+        {
+            return TypeView::Namespace(file as crate::symbol::FileId);
+        }
         let declaration = |c: &Self, s| c.symbols.get(s).declarations.first().copied();
         match self.ty(t).data.clone() {
             TypeData::Object(ObjectKind::Reference { target, args }) => {

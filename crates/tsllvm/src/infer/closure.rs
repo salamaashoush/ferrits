@@ -395,11 +395,15 @@ impl<'a> Infer<'a> {
     /// which is the body typed the way the full pass types it. The answer is
     /// their join, `undefined` joining it where one is bare or a path runs off
     /// the end, which is `tsc`'s.
-    pub(super) fn body_return_ty(&mut self, func: NodeId, stmts: &'a [Statement<'a>]) -> Option<Ty> {
+    ///
+    /// `context` is what the position the function was written in says it
+    /// answers, which types a `return` the way it types any expression and
+    /// imposes nothing: `() => []` where an array is wanted.
+    pub(super) fn body_return_ty(&mut self, func: NodeId, stmts: &'a [Statement<'a>], context: Option<&Ty>) -> Option<Ty> {
         let quiet = std::mem::replace(&mut self.quiet, true);
-        let outer = self.return_collect.replace((self.cur_fn.clone(), Vec::new()));
+        let outer = self.return_collect.replace((self.cur_fn.clone(), Vec::new(), context.cloned()));
         self.tc_seq(stmts);
-        let mut found = std::mem::replace(&mut self.return_collect, outer).map(|(_, all)| all).unwrap_or_default();
+        let mut found = std::mem::replace(&mut self.return_collect, outer).map(|(_, all, _)| all).unwrap_or_default();
         self.quiet = quiet;
         // A path off the end answers `undefined` as a bare `return` does.
         let falls_off = {
@@ -421,7 +425,11 @@ impl<'a> Infer<'a> {
     /// does: `{ a: 1 }` and `{ b: "" }` answer `{ a: number; b?: undefined }`
     /// or the other, so every member has every field a reader may test.
     fn join_returns(&mut self, func: NodeId, found: Vec<(bool, Ty)>) -> Option<Ty> {
-        let first = found.first()?.1.clone();
+        // A body with no `return` that cannot run off its end answers
+        // `never`, which the check stage says of a function expression.
+        let Some(first) = found.first().map(|(_, t)| t.clone()) else {
+            return self.checked_body_return(func).filter(|t| *t == Ty::Never);
+        };
         let valued: Vec<Ty> = found
             .iter()
             .filter(|(bare, t)| !bare && !matches!(t, Ty::Error | Ty::Void))
@@ -758,11 +766,18 @@ impl<'a> Infer<'a> {
                 .map(|f| f.ret.clone())
                 .filter(|t| *t != Ty::Never && !matches!(t, Ty::Awaitable(_))),
         };
+        // A position that takes the value or a promise of it still says what
+        // the value is, which a `return` is typed against without being held
+        // to it.
+        let context = match hint_fn.as_ref().map(|f| &f.ret) {
+            Some(Ty::Awaitable(t)) => Some((**t).clone()),
+            _ => None,
+        };
         let ret = match declared_ret {
             Some(t) => t,
             None => match &body {
-                LamBody::Expr(e) => self.tc_expr(e, None),
-                LamBody::Block(b) => self.body_return_ty(node, &b.statements).unwrap_or(Ty::Void),
+                LamBody::Expr(e) => self.tc_expr(e, context.as_ref()),
+                LamBody::Block(b) => self.body_return_ty(node, &b.statements, context.as_ref()).unwrap_or(Ty::Void),
             },
         };
         // What the body itself answers, which for an `async` one is what its

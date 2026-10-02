@@ -175,7 +175,7 @@ impl<'a> Infer<'a> {
         let prev = self.cur_fn.replace(FnKey::Free(name.to_string()));
         let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
         let found = match body_syntax {
-            LamBody::Block(block) => self.body_return_ty(body.node_id(), &block.statements),
+            LamBody::Block(block) => self.body_return_ty(body.node_id(), &block.statements, None),
             LamBody::Expr(expr) => Some(self.tc_expr(expr, None)),
         };
         if let Some(class) = self.callable_return_origin(body) {
@@ -388,7 +388,7 @@ impl<'a> Infer<'a> {
                         self.bind_params(&method.value.params, &sig.params);
                         let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
                         let found = method.value.body.as_ref()
-                            .and_then(|body| self.body_return_ty(method.value.node_id(), &body.statements));
+                            .and_then(|body| self.body_return_ty(method.value.node_id(), &body.statements, None));
                         self.in_async = prev_async;
                         found
                     }
@@ -1514,12 +1514,13 @@ impl<'a> Infer<'a> {
                 self.tc_expr(&e.expression, None);
             }
             Statement::ReturnStatement(r) => {
-                if self.return_collect.as_ref().is_some_and(|(owner, _)| *owner == self.cur_fn) {
+                if self.return_collect.as_ref().is_some_and(|(owner, _, _)| *owner == self.cur_fn) {
+                    let context = self.return_collect.as_ref().and_then(|(_, _, c)| c.clone());
                     let found = match &r.argument {
-                        Some(e) => (false, self.tc_expr(e, None)),
+                        Some(e) => (false, self.tc_expr(e, context.as_ref())),
                         None => (true, Ty::Void),
                     };
-                    if let Some((_, all)) = &mut self.return_collect {
+                    if let Some((_, all, _)) = &mut self.return_collect {
                         all.push(found);
                     }
                     return;

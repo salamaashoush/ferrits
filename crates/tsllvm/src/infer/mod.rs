@@ -2881,7 +2881,9 @@ impl Shape {
 
 /// The function a gathering of `return`s started in, and each `return` it
 /// found with whether it was bare.
-type ReturnsSeen = (Option<FnKey>, Vec<(bool, Ty)>);
+/// The function whose `return`s are being read, what each answered, and
+/// the type the position the function was written in gives what it returns.
+type ReturnsSeen = (Option<FnKey>, Vec<(bool, Ty)>, Option<Ty>);
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum FnKey {

@@ -192,6 +192,18 @@ impl<'a> Infer<'a> {
         Some(super::Predicate { param: p.parameter.unwrap_or(0), ty, asserts: p.asserts, bare: p.t.is_none(), on_this: p.on_this })
     }
 
+    pub(super) fn checked_is_any(&mut self, t: checker::TypeId) -> bool {
+        matches!(self.checked().checker.view(t), checker::TypeView::Any)
+    }
+
+    /// The check stage's type of the optional chain a node is the end of.
+    pub(super) fn checked_chain_type(&mut self, node: NodeId) -> Option<checker::TypeId> {
+        let unit = self.graph.unit(self.file);
+        let parent = unit.semantic.nodes().parent_id(unit.local_node_id(node)?);
+        let oxc_ast::AstKind::ChainExpression(chain) = unit.semantic.nodes().kind(parent) else { return None };
+        self.checked_type(chain.node_id())
+    }
+
     /// The representation a checked type is held in, or why it has none.
     pub(super) fn lower(&mut self, span: Span, t: checker::TypeId) -> Result<Ty, String> {
         if let Some(stood) = self.checked().standing_for.get(&t) {
@@ -260,10 +272,21 @@ impl<'a> Infer<'a> {
             V::NumberLiteral(_) => Ty::Num,
             V::BooleanLiteral(b) => Ty::BoolLit(b),
             V::Union(members) => {
+                let lowered = self.lower_all(span, &members)?;
+                // `never[]` holds nothing, so beside another array it adds
+                // nothing: it is what an empty literal infers to where tsc
+                // leaves it unwidened, `p.catch(() => [])` and `xs ?? []`.
+                let empty = |t: &Ty| matches!(t, Ty::Array(e) if **e == Ty::Never);
+                let other_array = lowered.iter().any(|t| matches!(t.inner(), Ty::Array(_)) && !empty(t));
                 let mut u = UnionParts::default();
-                for m in members {
-                    let lowered = self.lower(span, m)?;
-                    self.collect_member(lowered, &mut u);
+                for t in lowered {
+                    if other_array && empty(&t) {
+                        continue;
+                    }
+                    // A `void` beside values is the `undefined` a function
+                    // answering nothing leaves: `p.then(f, () => {})`.
+                    let t = if t == Ty::Void { Ty::Undef } else { t };
+                    self.collect_member(t, &mut u);
                 }
                 self.assemble_union(span, u)
             }
@@ -307,7 +330,16 @@ impl<'a> Infer<'a> {
             // generic, by the path a reference written there takes.
             V::Class { name, declaration, args } => {
                 let Some(unit) = self.checked().unit_of.get(declaration.file as usize).copied().flatten() else {
-                    return Err(format!("`{name}` is a class this compiler has not laid out"));
+                    // A class a declaration file writes, `Dirent` in node's,
+                    // is the builtin this compiler holds for that name, with
+                    // its type arguments where the builtin takes them.
+                    let lowered = self.lower_all(span, &args)?;
+                    let quiet = std::mem::replace(&mut self.quiet, true);
+                    let builtin = self
+                        .builtin_named(span, &name, &mut super::decl::TypeArgs::Lowered(&lowered))
+                        .or_else(|| self.builtin_named(span, &name, &mut super::decl::TypeArgs::Lowered(&[])));
+                    self.quiet = quiet;
+                    return builtin.ok_or_else(|| format!("`{name}` is a class this compiler has not laid out"));
                 };
                 if args.is_empty() {
                     match self.class_key_in(&name, unit).cloned() {
@@ -341,6 +373,10 @@ impl<'a> Infer<'a> {
                     r => r,
                 }
             }
+            V::Namespace(file) => match self.checked().unit_of.get(file as usize).copied().flatten() {
+                Some(unit) => Ty::Module(crate::loader::Dep::File(unit)),
+                None => return Err("a declaration file's namespace is not a value here".to_string()),
+            },
             // A class as a value is what infer gives one named as a value.
             V::ClassStatic { name, declaration } => {
                 let key = self.checked().unit_of.get(declaration.file as usize).copied().flatten().and_then(|u| self.class_key_in(&name, u).cloned());

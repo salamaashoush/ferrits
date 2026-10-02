@@ -4326,6 +4326,120 @@ impl<'a> Infer<'a> {
     /// that annotates it gets that, one that reads the reason only as a value
     /// gets `unknown`, which holds a reason of any kind, and one that reads a
     /// member off it gets the `Error` it has to be for that to mean anything.
+    /// `p.then(f, g)` and `p.catch(g)`: the callbacks typed against what the
+    /// promise settles with and what a rejection hands over, and the chained
+    /// promise settling with what the check stage says, `Promise<T | R>` as
+    /// `tsc` forms it. A handler that only throws adds nothing to it, and one
+    /// answering a promise adds what that settles with. Each callback's
+    /// return is typed against that value without being held to it, so
+    /// `readdir(d).catch(() => [])` is an array of entries.
+    fn promise_reaction_ty(&mut self, c: &'a CallExpression<'a>, m: &'a StaticMemberExpression<'a>, prop: &str, value: &Ty) -> Ty {
+        // A call in an optional chain is typed as the chain is, absent where
+        // the chain stopped; what it settles with is the promise's either way.
+        let checked = self.checked_type(c.node_id()).or_else(|| self.checked_chain_type(c.node_id()));
+        // The receiver read as `any` there and as a promise here: what the
+        // paths answer decides it, below.
+        let settled = match checked.map(|t| if self.checked_is_any(t) { Ok(Ty::Promise(Box::new(Ty::Any))) } else { self.lower(c.span, t) }) {
+            Some(Ok(t)) => match t.inner() {
+                Ty::Promise(v) => Ok((**v).clone()),
+                other => Err(format!("it is a `{}`", self.a.show(other))),
+            },
+            Some(Err(why)) => Err(why),
+            None => Err("the check stage has no type for it".to_string()),
+        };
+        let context = settled.clone().map_or(Ty::Never, |v| Ty::Awaitable(Box::new(v)));
+        let mut answers: Vec<(Span, Ty)> = Vec::new();
+        let (fulfilled, rejected) = match prop {
+            "then" => (c.arguments.first().and_then(|a| a.as_expression()), c.arguments.get(1).and_then(|a| a.as_expression())),
+            _ => (None, c.arguments.first().and_then(|a| a.as_expression())),
+        };
+        if prop == "then" {
+            if c.arguments.len() > 2 {
+                self.err(m.span, "`then` takes two callbacks at most");
+            }
+            let Some(e) = fulfilled else {
+                self.err(m.span, "`then` takes a callback");
+                return Ty::Error;
+            };
+            // A promise that settles with nothing hands its callback nothing:
+            // a `void` parameter is not a value and not a parameter LLVM has.
+            let params = if *value == Ty::Void { Vec::new() } else { vec![value.clone()] };
+            let cb = Ty::Fn(Box::new(crate::ty::FnTy::new(params, context.clone())));
+            let got = self.tc_expr(e, Some(&cb));
+            let Ty::Fn(f) = got.inner() else {
+                self.err(e.span(), format!("`then` takes a function, found `{}`", self.a.show(&got)));
+                return Ty::Error;
+            };
+            if f.params.len() > 1 {
+                self.err(e.span(), "`then`'s callback takes one argument");
+            }
+            if *value == Ty::Void && !f.params.is_empty() {
+                self.err(e.span(), "`then`'s callback takes no argument here: the promise settles with nothing");
+            }
+            if let Some(want) = f.params.first()
+                && !self.compatible(value, want)
+            {
+                self.err(e.span(), format!("`then`'s callback takes `{}`, but the promise settles with `{value}`", self.a.show(want)));
+            }
+            answers.push((e.span(), f.ret.clone()));
+        } else {
+            answers.push((m.span, value.clone()));
+        }
+        if let Some(e) = rejected {
+            let reason = self.catch_reason(e);
+            let cb = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![reason], context)));
+            // The reaction reads the reason out of an `unknown`, whatever the
+            // handler reads it as.
+            self.throwable(&Ty::Class("Error".into()));
+            let got = self.tc_expr(e, Some(&cb));
+            let Ty::Fn(f) = got.inner() else {
+                self.err(e.span(), format!("`{prop}` takes a function, found `{}`", self.a.show(&got)));
+                return Ty::Error;
+            };
+            if f.params.len() > 1 {
+                self.err(e.span(), format!("`{prop}`'s handler takes one argument"));
+            }
+            answers.push((e.span(), f.ret.clone()));
+        } else if prop == "catch" {
+            self.err(m.span, "`catch` takes a handler");
+            return Ty::Error;
+        }
+        let settled = match settled {
+            Ok(settled) => settled,
+            Err(why) => {
+                self.err(c.span, format!("what this `{prop}` settles with has no representation here: {why}"));
+                return Ty::Error;
+            }
+        };
+        let answers: Vec<(Span, Ty)> = answers
+            .into_iter()
+            .map(|(span, answer)| {
+                let answer = match answer {
+                    Ty::Promise(r) => *r,
+                    t if t.inner() == &Ty::Void && settled != Ty::Void => Ty::Undef,
+                    other => other,
+                };
+                (span, answer)
+            })
+            .collect();
+        // `any` is the check stage knowing nothing, a rejection reason read
+        // as one leaking into what a handler answers; where every path
+        // answers one type, that is what the promise settles with.
+        let settled = match (&settled, answers.iter().filter(|(_, a)| *a != Ty::Never).map(|(_, a)| a).collect::<Vec<_>>().as_slice()) {
+            (Ty::Any, [first, rest @ ..]) if rest.iter().all(|a| a == first) => (*first).clone(),
+            _ => settled,
+        };
+        // Each path is converted into the value the chained promise settles
+        // with by the reaction, so each has to be one of it: a callback
+        // answering nothing answers `undefined`.
+        for (span, answer) in answers {
+            if answer != Ty::Never && !self.compatible(&answer, &settled) {
+                self.err(span, format!("this answers `{}`, but the promise `{prop}` makes settles with `{}`", self.a.show(&answer), self.a.show(&settled)));
+            }
+        }
+        Ty::Promise(Box::new(settled))
+    }
+
     fn catch_reason(&mut self, handler: &'a Expression<'a>) -> Ty {
         let params = match handler.without_parentheses() {
             Expression::ArrowFunctionExpression(f) => &f.params,
@@ -5229,175 +5343,8 @@ impl<'a> Infer<'a> {
         // mechanism rather than two. The chained promise is the task's own.
         if let Ty::Promise(v) = &recv {
             let value = (**v).clone();
-            if prop == "then" {
-                // A promise that settles with nothing hands its callback
-                // nothing. Offering the parameter anyway made the lambda
-                // take a `void`, which is not a value and not a parameter
-                // LLVM has: `p.then(() => {})` over a `Promise<void>`
-                // emitted a module that did not verify.
-                let params =
-                    if value == Ty::Void { Vec::new() } else { vec![value.clone()] };
-                // `Never` in the hint's result, which is how a position
-                // asks for the body's own answer rather than imposing one.
-                // `Void` was imposing it: `p.then((s) => s.toUpperCase())`
-                // came back a `Promise<void>` whatever the body returned,
-                // and the chained promise then awaited to nothing.
-                let cb = Ty::Fn(Box::new(crate::ty::FnTy::new(params, Ty::Never)));
-                let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
-                    self.err(m.span, "`then` takes a callback");
-                    return Ty::Error;
-                };
-                let got = self.tc_expr(e, Some(&cb));
-                let Ty::Fn(f) = got.inner() else {
-                    self.err(e.span(), format!("`then` takes a function, found `{}`", self.a.show(&got)));
-                    return Ty::Error;
-                };
-                if f.params.len() > 1 {
-                    self.err(e.span(), "`then`'s callback takes one argument");
-                }
-                if value == Ty::Void && !f.params.is_empty() {
-                    self.err(
-                        e.span(),
-                        "`then`'s callback takes no argument here: the promise \
-                         settles with nothing",
-                    );
-                }
-                if let Some(want) = f.params.first()
-                    && !self.compatible(&value, want)
-                {
-                    self.err(
-                        e.span(),
-                        format!("`then`'s callback takes `{}`, but the promise settles with `{value}`", self.a.show(want)),
-                    );
-                }
-                // A callback answering with a promise *chains*: the
-                // promise `then` hands back adopts it rather than settling
-                // with it, so `p.then(step).then(step)` is a
-                // `Promise<number>` at every link where `step` answers
-                // one. Without the flattening the second link was handed a
-                // `Promise<number>` where its parameter said `number`, and
-                // `step(1).then(step).then(step)` did not compile.
-                let ret = match f.ret.inner() {
-                    Ty::Promise(r) => (**r).clone(),
-                    _ => f.ret.clone(),
-                };
-                // The second callback, which a rejection of this promise
-                // reaches and a throw from the first does not. What the
-                // chained promise settles with is either callback's answer.
-                if let Some(onrejected) = c.arguments.get(1).and_then(|a| a.as_expression()) {
-                    if c.arguments.len() > 2 {
-                        self.err(m.span, "`then` takes two callbacks at most");
-                    }
-                    let reason = self.catch_reason(onrejected);
-                    let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![reason], Ty::Never)));
-                    self.throwable(&Ty::Class("Error".into()));
-                    let got = self.tc_expr(onrejected, Some(&hint));
-                    let Ty::Fn(g) = got.inner() else {
-                        self.err(onrejected.span(), format!("`then` takes a function, found `{}`", self.a.show(&got)));
-                        return Ty::Error;
-                    };
-                    let other = match g.ret.inner() {
-                        Ty::Promise(r) => (**r).clone(),
-                        _ => g.ret.clone(),
-                    };
-                    if other == ret || other == Ty::Never {
-                        return Ty::Promise(Box::new(ret));
-                    }
-                    if ret == Ty::Never {
-                        return Ty::Promise(Box::new(other));
-                    }
-                    if ret == Ty::Void && other == Ty::Void {
-                        return Ty::Promise(Box::new(Ty::Void));
-                    }
-                    let undefined = |t: &Ty| if *t == Ty::Void { Ty::Undef } else { t.clone() };
-                    let mut parts = super::UnionParts::default();
-                    self.collect_member(undefined(&ret), &mut parts);
-                    self.collect_member(undefined(&other), &mut parts);
-                    let joined = self.assemble_union(onrejected.span(), parts);
-                    return Ty::Promise(Box::new(joined));
-                }
-                return Ty::Promise(Box::new(ret));
-            }
-            if prop == "catch" {
-                let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
-                    self.err(m.span, "`catch` takes a handler");
-                    return Ty::Error;
-                };
-                // `Never` asks for the handler's own answer, as `then`'s
-                // hint does: the promise `catch` hands back settles with
-                // either, so the handler's type is half of it rather
-                // than something the promise's type constrains.
-                let reason = self.catch_reason(e);
-                // An array the promise settles with is what an empty one the
-                // handler answers is read as: `readdir(d).catch(() => [])`,
-                // where `tsc` has `never[]` and the union is the array.
-                let answer = if matches!(value.inner(), Ty::Array(_)) { value.clone() } else { Ty::Never };
-                let cb = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![reason], answer)));
-                let got = self.tc_expr(e, Some(&cb));
-                let Ty::Fn(f) = got.inner() else {
-                    self.err(e.span(), format!("`catch` takes a function, found `{}`", self.a.show(&got)));
-                    return Ty::Error;
-                };
-                // The reaction reads the reason out of an `unknown`, whatever
-                // the handler reads it as.
-                self.throwable(&Ty::Class("Error".into()));
-                if f.params.len() > 1 {
-                    self.err(e.span(), "`catch`'s handler takes one argument");
-                }
-                // TypeScript answers `Promise<T | U>` here. A union of two
-                // unrelated types has no single representation, so the
-                // handler has to answer with something the promise could
-                // already have settled with, and a mismatch is named.
-                //
-                // A handler answering with nothing used to be let through,
-                // which is how `p.catch(() => {})` on a `Promise<number>`
-                // compiled: the reaction then read a double the handler had
-                // never written and trapped on it. Where the promise itself
-                // settles with nothing there is nothing to answer with and
-                // `compatible` says so, so this needs no exception for it.
-                // A promise that can never fulfil has no value to union
-                // with, and `never | R` is `R`: `Promise.reject(e)` is a
-                // `Promise<never>` and `.catch(() => 1)` is a
-                // `Promise<number>` here as it is in tsc. Comparing the
-                // two instead reported a union with no representation,
-                // which is the right answer for two real types and the
-                // wrong one for the empty one.
-                // A handler answering with a promise chains, exactly as
-                // `then`'s callback does: the promise `catch` hands back
-                // adopts it rather than settling with it.
-                let ret = match f.ret.inner() {
-                    Ty::Promise(r) => (**r).clone(),
-                    _ => f.ret.clone(),
-                };
-                if value == Ty::Never {
-                    return Ty::Promise(Box::new(ret));
-                }
-                if ret != f.ret && self.compatible(&ret, &value) {
-                    return Ty::Promise(Box::new(value));
-                }
-                // Otherwise the answer is either, which is `T | U` as tsc
-                // has it: the reaction converts whichever path ran into
-                // the union. A handler that answers nothing answers
-                // `undefined`, so `p.catch(() => {})`, the usual way to
-                // swallow a failure, is `T | undefined`.
-                if !(value == Ty::Void && f.ret == Ty::Void) && !self.compatible(&f.ret, &value) {
-                    let undefined = |t: &Ty| if *t == Ty::Void { Ty::Undef } else { t.clone() };
-                    let mut parts = super::UnionParts::default();
-                    self.collect_member(undefined(&value), &mut parts);
-                    self.collect_member(undefined(&f.ret), &mut parts);
-                    let joined = self.assemble_union(e.span(), parts);
-                    return Ty::Promise(Box::new(joined));
-                }
-                if !self.compatible(&f.ret, &value) {
-                    let ret = f.ret.clone();
-                    self.err(
-                        e.span(),
-                        format!(
-                            "`catch`'s handler answers with `{ret}`, but the promise settles with `{value}`"
-                        ),
-                    );
-                }
-                return Ty::Promise(Box::new(value));
+            if prop == "then" || prop == "catch" {
+                return self.promise_reaction_ty(c, m, &prop, &value);
             }
             if prop == "finally" {
                 let cb = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![], Ty::Void)));
