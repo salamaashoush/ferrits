@@ -86,7 +86,7 @@ impl Checker<'_> {
     /// `getObjectTypeInstantiation`: one instantiation per set of values of
     /// the type parameters the declaration can see, however the mapper that
     /// produced them was composed.
-    fn object_type_instantiation(&mut self, t: TypeId, m: MapperId) -> TypeId {
+    fn object_type_instantiation(&mut self, t: TypeId, m: MapperId, alias_override: Option<Alias>) -> TypeId {
         let (mapper, decl, target, mapped) = match self.ty(t).data.clone() {
             TypeData::Object(ObjectKind::Anonymous { mapper, decl: Some(decl), target }) => (mapper, decl, target.unwrap_or(t), false),
             TypeData::Object(ObjectKind::Mapped { mapper, decl, target }) => (mapper, decl, target.unwrap_or(t), true),
@@ -104,7 +104,7 @@ impl Checker<'_> {
             };
             args.push(self.instantiate_type(x, Some(m)));
         }
-        let alias = self.instantiate_alias(t, m);
+        let alias = alias_override.or_else(|| self.instantiate_alias(t, m));
         if args == params && alias == self.ty(target).alias {
             return target;
         }
@@ -195,22 +195,56 @@ impl Checker<'_> {
         Some(Alias { symbol: alias.symbol, args })
     }
 
+    /// `instantiateTypeWithAlias`: an instantiation named by an alias of
+    /// its own rather than its original's, which is what an alias whose
+    /// whole type instantiates another one is.
+    pub(crate) fn instantiate_type_with_alias(&mut self, t: TypeId, m: MapperId, alias: Option<Alias>) -> TypeId {
+        let Some(alias) = alias else { return self.instantiate_type(t, Some(m)) };
+        let alias_has_variables = self.ty(t).alias.as_ref().is_some_and(|a| a.args.iter().any(|x| self.could_contain_type_variables(*x, &mut FxHashMap::default())));
+        if !self.could_contain_type_variables(t, &mut FxHashMap::default()) && !alias_has_variables {
+            return t;
+        }
+        if self.instantiation_depth == 100 || self.instantiation_count >= 5_000_000 {
+            return self.error;
+        }
+        let key = (t, m, alias.clone());
+        if let Some(done) = self.alias_instantiations.get(&key) {
+            return *done;
+        }
+        self.instantiation_count += 1;
+        self.instantiation_depth += 1;
+        let out = self.instantiate_worker_ex(t, m, Some(alias));
+        self.instantiation_depth -= 1;
+        self.alias_instantiations.insert(key, out);
+        out
+    }
+
     fn instantiate_worker(&mut self, t: TypeId, m: MapperId) -> TypeId {
+        self.instantiate_worker_ex(t, m, None)
+    }
+
+    fn instantiate_worker_ex(&mut self, t: TypeId, m: MapperId, alias: Option<Alias>) -> TypeId {
         match self.ty(t).data.clone() {
             TypeData::TypeParameter { .. } => self.map_through(m, t),
             TypeData::Union { types, .. } => {
                 let mapped: Vec<TypeId> = types.iter().map(|x| self.instantiate_type(*x, Some(m))).collect();
-                let alias = self.instantiate_alias(t, m);
+                if mapped == types && alias.as_ref().map(|a| a.symbol) == self.ty(t).alias.as_ref().map(|a| a.symbol) {
+                    return t;
+                }
+                let alias = alias.or_else(|| self.instantiate_alias(t, m));
                 self.get_union_type_ex(&mapped, crate::checker::UnionReduction::Literal, alias, None)
             }
             TypeData::Intersection { types } => {
                 let mapped: Vec<TypeId> = types.iter().map(|x| self.instantiate_type(*x, Some(m))).collect();
-                let alias = self.instantiate_alias(t, m);
+                if mapped == types && alias.as_ref().map(|a| a.symbol) == self.ty(t).alias.as_ref().map(|a| a.symbol) {
+                    return t;
+                }
+                let alias = alias.or_else(|| self.instantiate_alias(t, m));
                 self.get_intersection_type(&mapped, alias)
             }
             TypeData::Object(ObjectKind::Reference { target, args }) => {
                 let mapped: Vec<TypeId> = args.iter().map(|x| self.instantiate_type(*x, Some(m))).collect();
-                let alias = self.instantiate_alias(t, m);
+                let alias = alias.or_else(|| self.instantiate_alias(t, m));
                 if mapped == args && alias == self.ty(t).alias {
                     return t;
                 }
@@ -220,7 +254,7 @@ impl Checker<'_> {
                     None => r,
                 }
             }
-            TypeData::Object(ObjectKind::Anonymous { .. }) => self.object_type_instantiation(t, m),
+            TypeData::Object(ObjectKind::Anonymous { .. }) => self.object_type_instantiation(t, m, alias),
             TypeData::Index { target } => {
                 let x = self.instantiate_type(target, Some(m));
                 self.get_index_type(x)
@@ -228,13 +262,13 @@ impl Checker<'_> {
             TypeData::IndexedAccess { object, index } => {
                 let o = self.instantiate_type(object, Some(m));
                 let i = self.instantiate_type(index, Some(m));
-                let alias = self.instantiate_alias(t, m);
+                let alias = alias.or_else(|| self.instantiate_alias(t, m));
                 self.get_indexed_access_type_for_node(o, i, alias)
             }
-            TypeData::Object(ObjectKind::Mapped { .. }) => self.object_type_instantiation(t, m),
+            TypeData::Object(ObjectKind::Mapped { .. }) => self.object_type_instantiation(t, m, alias),
             TypeData::Conditional { mapper, .. } => {
                 let combined = self.combine_mappers(mapper, m);
-                self.conditional_type_instantiation(t, combined, false, None)
+                self.conditional_type_instantiation(t, combined, false, alias)
             }
             TypeData::TemplateLiteral { texts, types } => {
                 let mapped = types.iter().map(|x| self.instantiate_type(*x, Some(m))).collect();
@@ -384,7 +418,7 @@ impl Checker<'_> {
         let out = Signature {
             declaration: sig.declaration,
             type_parameters: fresh,
-            this_parameter: sig.this_parameter,
+            this_parameter: sig.this_parameter.map(|p| self.instantiate_symbol(p, mapper)),
             parameters,
             min_argument_count: sig.min_argument_count,
             has_rest: sig.has_rest,

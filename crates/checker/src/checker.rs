@@ -159,6 +159,8 @@ pub struct Checker<'a> {
     pub(crate) late_bound: FxHashMap<(SymbolId, bool), Vec<SymbolId>>,
     pub(crate) awaited_caches: crate::awaited::AwaitedCaches,
     pub(crate) type_parameter_defaults: FxHashMap<TypeId, crate::declared::DefaultState>,
+    /// `instantiateTypeWithAlias`'s answers, by type, mapper and alias.
+    pub(crate) alias_instantiations: FxHashMap<(TypeId, MapperId, Alias), TypeId>,
     /// `uniqueESSymbolTypes`.
     pub(crate) unique_symbols: FxHashMap<SymbolId, TypeId>,
     /// `resolvedSymbol` of an access expression: the property it read.
@@ -269,6 +271,7 @@ impl<'a> Checker<'a> {
             late_bound: FxHashMap::default(),
             awaited_caches: Default::default(),
             type_parameter_defaults: FxHashMap::default(),
+            alias_instantiations: FxHashMap::default(),
             unique_symbols: FxHashMap::default(),
             resolved_symbols: FxHashMap::default(),
             resolved_signatures: FxHashMap::default(),

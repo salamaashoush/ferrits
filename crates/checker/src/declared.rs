@@ -280,7 +280,15 @@ impl<'a> Checker<'a> {
             Some(a) => a.params.iter().map(|t| self.get_type_from_type_node(f, t)).collect(),
             None => Vec::new(),
         };
-        let t = self.type_reference_to_symbol(sym, args);
+        // `getTypeFromTypeAliasReference`: an instantiation that is the whole
+        // of another alias is named by it, unless that alias is local and the
+        // instantiated one is not.
+        let t = if self.symbols.get(sym).flags.intersects(SymbolFlags::TYPE_ALIAS) && !self.links(sym).type_parameters.is_empty() {
+            let new_alias = self.alias_for_type_node(f, r.node_id()).filter(|a| self.is_local_type_alias(sym) || !self.is_local_type_alias(a.symbol));
+            self.type_reference_to_symbol_ex(sym, args, new_alias)
+        } else {
+            self.type_reference_to_symbol(sym, args)
+        };
         self.conditional_flow_type_of_type(t, f, r.node_id())
     }
 
@@ -338,6 +346,18 @@ impl<'a> Checker<'a> {
     /// `getTypeReferenceType`: a class or interface instantiated with the
     /// arguments, an alias instantiated, or the declared type.
     pub fn type_reference_to_symbol(&mut self, sym: SymbolId, args: Vec<TypeId>) -> TypeId {
+        self.type_reference_to_symbol_ex(sym, args, None)
+    }
+
+    /// `isLocalTypeAlias`: declared inside a function.
+    fn is_local_type_alias(&self, sym: SymbolId) -> bool {
+        self.symbols.get(sym).declarations.iter().any(|d| {
+            matches!(self.kind(*d), AstKind::TSTypeAliasDeclaration(_))
+                && self.sem(d.file).nodes().ancestor_kinds(d.node).any(|k| matches!(k, AstKind::Function(_) | AstKind::ArrowFunctionExpression(_)))
+        })
+    }
+
+    fn type_reference_to_symbol_ex(&mut self, sym: SymbolId, args: Vec<TypeId>, new_alias: Option<Alias>) -> TypeId {
         let flags = self.symbols.get(sym).flags;
         if flags.intersects(SymbolFlags::CLASS | SymbolFlags::INTERFACE) {
             let declared = self.get_declared_type_of_symbol(sym);
@@ -362,7 +382,7 @@ impl<'a> Checker<'a> {
                 return declared;
             }
             let args = self.fill_missing_type_arguments(&params, args);
-            return self.type_alias_instantiation(declared, &params, args);
+            return self.type_alias_instantiation(declared, &params, args, new_alias);
         }
         if flags.intersects(SymbolFlags::TYPE_PARAMETER | SymbolFlags::ENUM) {
             return self.get_declared_type_of_symbol(sym);
@@ -387,12 +407,12 @@ impl<'a> Checker<'a> {
             return declared;
         }
         let args = self.fill_missing_type_arguments(&params, args);
-        self.type_alias_instantiation(declared, &params, args)
+        self.type_alias_instantiation(declared, &params, args, None)
     }
 
-    fn type_alias_instantiation(&mut self, declared: TypeId, params: &[TypeId], args: Vec<TypeId>) -> TypeId {
+    fn type_alias_instantiation(&mut self, declared: TypeId, params: &[TypeId], args: Vec<TypeId>, alias: Option<Alias>) -> TypeId {
         let m = self.mapper(Mapper::Array { sources: params.to_vec(), targets: args });
-        self.instantiate_type(declared, Some(m))
+        self.instantiate_type_with_alias(declared, m, alias)
     }
 
     /// A copy of a type under an alias, interned where the type is.
@@ -807,8 +827,29 @@ impl<'a> Checker<'a> {
             &decl.type_annotation,
             TSType::TSTupleType(_) | TSType::TSArrayType(_)
         ) || matches!(&decl.type_annotation, TSType::TSTypeOperatorType(op) if matches!(op.type_annotation, TSType::TSTupleType(_) | TSType::TSArrayType(_)));
+        // `getAliasSymbolForTypeNode`: only a type the written node itself
+        // creates is named, so `type K = keyof any` is the union it was.
+        let mut node = &decl.type_annotation;
+        loop {
+            match node {
+                TSType::TSParenthesizedType(p) => node = &p.type_annotation,
+                TSType::TSTypeOperatorType(op) if op.operator == TSTypeOperatorOperator::Readonly => node = &op.type_annotation,
+                _ => break,
+            }
+        }
+        let creates = match node {
+            TSType::TSUnionType(_)
+            | TSType::TSIntersectionType(_)
+            | TSType::TSTypeLiteral(_)
+            | TSType::TSFunctionType(_)
+            | TSType::TSConstructorType(_)
+            | TSType::TSMappedType(_) => true,
+            // A conditional, an indexed access and a generic alias's
+            // instantiation take the alias as they are made.
+            _ => false,
+        };
         let named = deferred
-            || matches!(self.ty(t).data, TypeData::Union { .. } | TypeData::Intersection { .. } | TypeData::Object(ObjectKind::Anonymous { .. }));
+            || (creates && matches!(self.ty(t).data, TypeData::Union { .. } | TypeData::Intersection { .. } | TypeData::Object(ObjectKind::Anonymous { .. })));
         if named && self.ty(t).alias.is_none() {
             return self.with_alias(t, Alias { symbol: sym, args: params });
         }
@@ -1079,6 +1120,7 @@ impl<'a> Checker<'a> {
         }
         let resolved_return = ret.map(|r| self.get_type_from_type_node(f, r));
         let has_literal_types = params.items.iter().any(|p| matches!(p.type_annotation.as_deref(), Some(a) if matches!(a.type_annotation, TSType::TSLiteralType(_))));
+        let this_parameter = decl.and_then(|d| self.this_parameter_of(d));
         let sig = Signature {
             declaration: decl,
             type_parameters,
@@ -1088,6 +1130,7 @@ impl<'a> Checker<'a> {
             resolved_return,
             is_construct,
             has_literal_types,
+            this_parameter,
             ..Signature::default()
         };
         let id = self.add_signature(sig);
@@ -1095,6 +1138,32 @@ impl<'a> Checker<'a> {
             self.signature_of.insert(d, id);
         }
         id
+    }
+
+    /// A declared `this` parameter's symbol, typed by its annotation.
+    fn this_parameter_of(&mut self, d: Decl) -> Option<SymbolId> {
+        let this: &'a TSThisParameter<'a> = match self.kind(d) {
+            AstKind::Function(x) => x.this_param.as_deref()?,
+            AstKind::MethodDefinition(m) => m.value.this_param.as_deref()?,
+            AstKind::TSFunctionType(x) => x.this_param.as_deref()?,
+            AstKind::TSMethodSignature(x) => x.this_param.as_deref()?,
+            AstKind::TSCallSignatureDeclaration(x) => x.this_param.as_ref()?,
+            _ => return None,
+        };
+        let decl = Self::decl(d.file, this.node_id());
+        if let Some(s) = self.symbols.declared.get(&decl) {
+            return Some(*s);
+        }
+        let mut sym = crate::symbol::Symbol::new(SymbolFlags::FUNCTION_SCOPED_VARIABLE, "this");
+        sym.add_declaration(decl, SymbolFlags::FUNCTION_SCOPED_VARIABLE);
+        let id = self.symbols.add(sym);
+        self.symbols.declared.insert(decl, id);
+        let t = match &this.type_annotation {
+            Some(a) => self.get_type_from_type_node(d.file, &a.type_annotation),
+            None => self.any,
+        };
+        self.links(id).ty = Some(t);
+        Some(id)
     }
 
     /// A parameter's symbol: its binding, or for a destructured one a symbol

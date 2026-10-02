@@ -84,10 +84,8 @@ impl Checker<'_> {
             }
             TypeData::Literal { value, .. } => literal_text(value),
             TypeData::ComputedEnum { .. } => "number".to_string(),
-            TypeData::UniqueSymbol { name } => match self.ty(t).symbol {
-                Some(s) => format!("typeof {}", self.symbol_access_name(s)),
-                None => format!("typeof {name}"),
-            },
+            // The baselines are written with `AllowUniqueESSymbolType`.
+            TypeData::UniqueSymbol { .. } => "unique symbol".to_string(),
             TypeData::Union { types, .. } => {
                 let parts = self.format_union_types(types);
                 let text: Vec<String> = parts.iter().map(|p| self.print(*p, Ctx::Union, seen)).collect();
@@ -326,7 +324,14 @@ impl Checker<'_> {
             let key = self.print(i.key, Ctx::Top, seen);
             let value = self.print(i.value, Ctx::Top, seen);
             let ro = if i.readonly { "readonly " } else { "" };
-            members.push(format!("{ro}[x: {key}]: {value};"));
+            let name = i
+                .declaration
+                .and_then(|d| match self.kind(d) {
+                    oxc_ast::AstKind::TSIndexSignature(s) => Some(s.parameter.name.to_string()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| "x".to_string());
+            members.push(format!("{ro}[{name}: {key}]: {value};"));
         }
         for p in &r.properties {
             members.push(self.property_to_string(*p, seen));
@@ -383,6 +388,10 @@ impl Checker<'_> {
             let _ = write!(out, "<{}>", tps.join(", "));
         }
         let mut params = Vec::new();
+        if let Some(this) = sig.this_parameter {
+            let t = self.get_type_of_symbol(this);
+            params.push(format!("this: {}", self.print(t, Ctx::Top, seen)));
+        }
         let n = sig.parameters.len();
         for (i, p) in sig.parameters.iter().enumerate() {
             let name = self.parameter_name_for_printing(*p);
