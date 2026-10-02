@@ -248,7 +248,16 @@ fn run_case(libs: &[(String, &'static Program<'static>, &'static Semantic<'stati
     for n in nodes.iter() {
         // A node in type syntax is not one the baseline asks about
         // (`isPartOfTypeNode`), and would take another's place in the count.
-        if nodes.ancestor_kinds(n.id()).any(is_type_syntax) {
+        // A name is judged by `isPartOfTypeNode` itself: a parameter's or a
+        // property's name inside a function type or a type literal is
+        // written out, the name of a type it references is not.
+        let skip = match n.kind() {
+            oxc_ast::AstKind::IdentifierName(_) | oxc_ast::AstKind::IdentifierReference(_) | oxc_ast::AstKind::BindingIdentifier(_) => {
+                is_part_of_type_node(nodes, n.id()) || has_no_value_meaning(nodes, n.id())
+            }
+            k => is_type_syntax(k) || nodes.ancestor_kinds(n.id()).any(is_type_syntax),
+        };
+        if skip {
             continue;
         }
         let span = n.kind().span();
@@ -307,6 +316,33 @@ fn run_case(libs: &[(String, &'static Program<'static>, &'static Semantic<'stati
     } else {
         let _ = writeln!(report, "{name}\n{lines}");
     }
+}
+
+/// `isPartOfTypeNode` for a name.
+fn is_part_of_type_node(nodes: &oxc_semantic::AstNodes<'_>, id: oxc_syntax::node::NodeId) -> bool {
+    use oxc_ast::AstKind as K;
+    let parent = nodes.parent_id(id);
+    match nodes.kind(parent) {
+        K::TSQualifiedName(q) if q.right.node_id() == id => is_part_of_type_node_in_parent(nodes, parent),
+        _ => is_part_of_type_node_in_parent(nodes, id),
+    }
+}
+
+/// `isPartOfTypeNodeInParent`.
+fn is_part_of_type_node_in_parent(nodes: &oxc_semantic::AstNodes<'_>, id: oxc_syntax::node::NodeId) -> bool {
+    use oxc_ast::AstKind as K;
+    match nodes.parent_kind(id) {
+        K::TSTypeQuery(_) => false,
+        K::TSImportType(_) => true,
+        K::TSInterfaceHeritage(_) | K::TSClassImplements(_) => true,
+        k => is_type_syntax(k) && !matches!(k, K::TSTypeAnnotation(_) | K::TSTypeParameterDeclaration(_) | K::TSTypeParameterInstantiation(_)),
+    }
+}
+
+/// A declaration's name with no value meaning (`getMeaningFromDeclaration`):
+/// an interface's or a type parameter's.
+fn has_no_value_meaning(nodes: &oxc_semantic::AstNodes<'_>, id: oxc_syntax::node::NodeId) -> bool {
+    matches!(nodes.parent_kind(id), oxc_ast::AstKind::TSInterfaceDeclaration(_) | oxc_ast::AstKind::TSTypeParameter(_))
 }
 
 fn is_type_syntax(k: oxc_ast::AstKind<'_>) -> bool {
