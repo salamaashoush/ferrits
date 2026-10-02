@@ -4,7 +4,6 @@
 
 use oxc_ast::AstKind;
 use oxc_ast::ast::*;
-use oxc_semantic::Semantic;
 
 use crate::checker::{Checker, Resolving};
 use crate::mapper::Mapper;
@@ -12,8 +11,8 @@ use crate::symbol::{Decl, FileId, SymbolFlags, SymbolId};
 use crate::types::*;
 
 impl<'a> Checker<'a> {
-    pub fn sem(&self, f: FileId) -> &'a Semantic<'a> {
-        self.files[f as usize].semantic
+    pub fn sem(&self, f: FileId) -> crate::nodes::FileSemantic<'a> {
+        self.files[f as usize].sem()
     }
 
     pub fn kind(&self, d: Decl) -> AstKind<'a> {
@@ -178,8 +177,12 @@ impl<'a> Checker<'a> {
         Some(s)
     }
 
-    /// The file a relative specifier names among the program's files.
+    /// The file a specifier names among the program's files: the one the
+    /// host resolved it to, else a relative path among them.
     fn module_file(&self, from: FileId, spec: &str) -> Option<FileId> {
+        if let Some(f) = self.module_resolutions.get(&(from, spec.to_string())) {
+            return Some(*f);
+        }
         let base = std::path::Path::new(&self.files[from as usize].name).parent()?.to_path_buf();
         let wanted = base.join(spec);
         let wanted = normalize(&wanted);

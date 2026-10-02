@@ -248,9 +248,9 @@ fn run_case(libs: &[(String, &'static Program<'static>, &'static Semantic<'stati
     let semantic = SemanticBuilder::new().with_build_nodes(true).build(&program).semantic;
     let mut files: Vec<checker::SourceFile<'_>> = libs
         .iter()
-        .map(|(n, p, s)| checker::SourceFile { name: n.clone(), program: p, semantic: s })
+        .map(|(n, p, s)| checker::SourceFile { name: n.clone(), program: p, semantic: s, node_base: 0 })
         .collect();
-    files.push(checker::SourceFile { name: format!("{name}.ts"), program: &program, semantic: &semantic });
+    files.push(checker::SourceFile { name: format!("{name}.ts"), program: &program, semantic: &semantic, node_base: 0 });
     let me = (files.len() - 1) as u32;
     // Every node by its text, each distinct span once, in oxc's node order,
     // which is pre-order as the baseline's walk is: the k-th line about a

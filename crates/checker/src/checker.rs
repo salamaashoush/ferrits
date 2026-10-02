@@ -95,6 +95,9 @@ pub(crate) enum Resolving {
 
 pub struct Checker<'a> {
     pub files: Vec<SourceFile<'a>>,
+    /// What the host resolved each file's specifiers to, where it is the
+    /// one that resolves modules (`resolveExternalModuleName`).
+    pub module_resolutions: FxHashMap<(crate::symbol::FileId, String), crate::symbol::FileId>,
     pub symbols: Symbols,
     pub types: Vec<Type>,
     pub signatures: Vec<Signature>,
@@ -273,6 +276,7 @@ impl<'a> Checker<'a> {
         let placeholder = TypeId(0);
         let mut c = Checker {
             files,
+            module_resolutions: FxHashMap::default(),
             symbols,
             types: Vec::new(),
             signatures: Vec::new(),
@@ -1258,6 +1262,6 @@ impl<'a> Checker<'a> {
 
     pub(crate) fn node_start(&self, d: Decl) -> u32 {
         use oxc_span::GetSpan;
-        self.files[d.file as usize].semantic.nodes().kind(d.node).span().start
+        self.files[d.file as usize].sem().nodes().kind(d.node).span().start
     }
 }

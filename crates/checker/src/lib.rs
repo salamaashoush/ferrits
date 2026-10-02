@@ -38,6 +38,7 @@ mod iteration;
 mod libs;
 mod mapped;
 mod mapper;
+pub mod nodes;
 mod members;
 mod object_literal;
 mod ops;

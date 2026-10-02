@@ -37,7 +37,7 @@ impl Checker<'_> {
         let scoping = self.sem(f).scoping();
         let mut map = FxHashMap::default();
         for scope in scoping.scope_descendants_from_root() {
-            map.insert(scoping.get_node_id(scope), scope);
+            map.insert(self.sem(f).scope_node(scope), scope);
         }
         self.created_scopes.insert(f, map);
     }

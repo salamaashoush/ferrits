@@ -20,9 +20,17 @@ pub struct SourceFile<'a> {
     pub name: String,
     pub program: &'a Program<'a>,
     pub semantic: &'a Semantic<'a>,
+    /// What the compiler adds to this file's own node numbers to make the
+    /// program-wide ids its syntax carries (`Unit::node_base`).
+    pub node_base: usize,
 }
 
-impl SourceFile<'_> {
+impl<'a> SourceFile<'a> {
+    /// The file's `Semantic` under the program's node numbering.
+    pub fn sem(&self) -> crate::nodes::FileSemantic<'a> {
+        crate::nodes::FileSemantic::new(self.semantic, self.node_base)
+    }
+
     /// A file with an `import` or an `export` is a module, and its top level
     /// is its own; any other declares into the global scope.
     pub fn is_module(&self) -> bool {
@@ -171,8 +179,8 @@ pub fn bind(files: &[SourceFile<'_>]) -> Symbols {
 /// into the globals by name, which is how `interface Array<T>` in eleven lib
 /// files is one interface.
 fn bind_locals(s: &mut Symbols, file: FileId, f: &SourceFile<'_>) {
-    let scoping = f.semantic.scoping();
-    let nodes = f.semantic.nodes();
+    let scoping = f.sem().scoping();
+    let nodes = f.sem().nodes();
     let root = scoping.root_scope_id();
     let global = !f.is_module();
     let mut map = Vec::with_capacity(scoping.symbols_len());
@@ -191,7 +199,7 @@ fn bind_locals(s: &mut Symbols, file: FileId, f: &SourceFile<'_>) {
                 sid
             }
         };
-        for node in scoping.symbol_declarations(id) {
+        for node in f.sem().symbol_declarations(id) {
             let kind = nodes.kind(node);
             let flags = declaration_flags(&kind, binding);
             let decl = Decl { file, node };
@@ -220,8 +228,8 @@ fn bind_locals(s: &mut Symbols, file: FileId, f: &SourceFile<'_>) {
 /// declaration declares `x` on it, unless a declaration that is not such an
 /// assignment already has the name.
 fn bind_expandos(s: &mut Symbols, file: FileId, f: &SourceFile<'_>, expandos: Vec<(oxc_syntax::node::NodeId, oxc_syntax::reference::ReferenceId, String)>) {
-    let scoping = f.semantic.scoping();
-    let nodes = f.semantic.nodes();
+    let scoping = f.sem().scoping();
+    let nodes = f.sem().nodes();
     for (node, reference, name) in expandos {
         let Some(oxc_symbol) = scoping.get_reference(reference).symbol_id() else { continue };
         let target = s.locals[file as usize][oxc_symbol.index()];
@@ -272,7 +280,7 @@ fn bind_exports(s: &mut Symbols, file: FileId, f: &SourceFile<'_>) {
     let module = s.add(Symbol::new(SymbolFlags::VALUE_MODULE, format!("\"{}\"", f.name)));
     s.get_mut(module).exports = Some(SymbolTable::default());
     s.file_symbols[file as usize] = Some(module);
-    let scoping = f.semantic.scoping();
+    let scoping = f.sem().scoping();
     let local_of = |s: &Symbols, id: &BindingIdentifier<'_>| -> Option<SymbolId> {
         Some(s.locals[file as usize][id.symbol_id.get()?.index()])
     };

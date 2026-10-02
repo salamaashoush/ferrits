@@ -9,7 +9,6 @@
 use oxc_ast::AstKind;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
-use oxc_semantic::Semantic;
 use oxc_syntax::node::NodeId;
 use oxc_syntax::operator::{AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator};
 use oxc_syntax::scope::ScopeFlags;
@@ -109,9 +108,10 @@ struct ActiveLabel {
     continue_target: Option<FlowId>,
 }
 
-pub fn bind_flow<'a>(semantic: &Semantic<'a>, program: &Program<'a>) -> FlowGraph {
+pub fn bind_flow<'a>(semantic: crate::nodes::FileSemantic<'a>, program: &Program<'a>) -> FlowGraph {
     let mut b = FlowBinder {
         sem: semantic,
+        _file: std::marker::PhantomData,
         g: FlowGraph::default(),
         current: UNREACHABLE_FLOW,
         break_target: None,
@@ -133,7 +133,8 @@ pub fn bind_flow<'a>(semantic: &Semantic<'a>, program: &Program<'a>) -> FlowGrap
 }
 
 struct FlowBinder<'s, 'a> {
-    sem: &'s Semantic<'a>,
+    sem: crate::nodes::FileSemantic<'a>,
+    _file: std::marker::PhantomData<&'s ()>,
     g: FlowGraph,
     current: FlowId,
     break_target: Option<FlowId>,
@@ -1015,7 +1016,7 @@ pub fn is_entity_name_expression(e: &Expression<'_>) -> bool {
 }
 
 /// `isNarrowableReference`, for the binder and the checker alike.
-pub fn is_narrowable_reference(sem: &Semantic<'_>, id: NodeId) -> bool {
+pub fn is_narrowable_reference(sem: crate::nodes::FileSemantic<'_>, id: NodeId) -> bool {
     match sem.nodes().kind(id) {
         AstKind::IdentifierReference(_) | AstKind::ThisExpression(_) | AstKind::Super(_) | AstKind::ImportMeta(_) | AstKind::NewTarget(_) => true,
         AstKind::StaticMemberExpression(m) => is_narrowable_reference(sem, expr_id(&m.object)),

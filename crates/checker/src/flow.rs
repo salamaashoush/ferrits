@@ -103,7 +103,7 @@ impl<'a> Checker<'a> {
             return Rc::clone(g);
         }
         let file = &self.files[i];
-        let g = Rc::new(crate::flow_binder::bind_flow(file.semantic, file.program));
+        let g = Rc::new(crate::flow_binder::bind_flow(file.sem(), file.program));
         self.flow.graphs[i] = Some(Rc::clone(&g));
         g
     }
