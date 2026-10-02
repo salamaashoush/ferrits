@@ -267,10 +267,14 @@ impl Checker<'_> {
                 return Some(self.get_type_of_property_of_contextual_type_ex(object, name, None).unwrap_or(self.any));
             }
             if let Some(p) = self.get_property_of_type(object, name) {
-                if let Some((f, node)) = access
-                    && flags & AF_CACHE_SYMBOL != 0
-                {
-                    self.resolved_symbols.insert(Self::decl(f, node), p);
+                if let Some((f, node)) = access {
+                    let kind = self.assignment_target_kind(f, node);
+                    if self.is_assignment_to_readonly_entity(f, node, p, kind) {
+                        return None;
+                    }
+                    if flags & AF_CACHE_SYMBOL != 0 {
+                        self.resolved_symbols.insert(Self::decl(f, node), p);
+                    }
                 }
                 let t = self.get_type_of_symbol(p);
                 if let Some((f, node)) = access

@@ -259,15 +259,45 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// `getTypeFromTypeQueryNode`: the widened type of the name checked as
+    /// an expression, instantiated where the query has type arguments.
     fn type_from_type_query(&mut self, f: FileId, q: &'a TSTypeQuery<'a>) -> TypeId {
-        let TSTypeQueryExprName::IdentifierReference(id) = &q.expr_name else { return self.error };
-        match self.resolve_reference(f, id) {
-            Some(s) => {
-                let s = self.resolve_alias(s);
-                self.get_type_of_symbol(s)
+        let t = match &q.expr_name {
+            TSTypeQueryExprName::IdentifierReference(id) => self.check_type_query_name(f, id),
+            TSTypeQueryExprName::QualifiedName(name) => self.check_qualified_name(f, name),
+            TSTypeQueryExprName::ThisExpression(this) => self.check_this_type(f, this.node_id()),
+            TSTypeQueryExprName::TSImportType(_) => return self.error,
+        };
+        let t = match &q.type_arguments {
+            Some(a) => {
+                let args: Vec<TypeId> = a.params.iter().map(|x| self.get_type_from_type_node(f, x)).collect();
+                self.instantiate_type_with_type_arguments(t, &args)
             }
-            None => self.error,
-        }
+            None => t,
+        };
+        let widened = self.get_widened_type(t);
+        self.get_regular_type(widened)
+    }
+
+    fn check_type_query_name(&mut self, f: FileId, id: &'a IdentifierReference<'a>) -> TypeId {
+        let t = self.check_identifier(f, id, crate::expr::CheckMode::NORMAL);
+        self.record(f, id.node_id(), t);
+        t
+    }
+
+    /// `checkQualifiedName` in a type query: a property access written
+    /// with dots in a type.
+    fn check_qualified_name(&mut self, f: FileId, name: &'a TSQualifiedName<'a>) -> TypeId {
+        let left = match &name.left {
+            TSTypeName::IdentifierReference(id) => self.check_type_query_name(f, id),
+            TSTypeName::QualifiedName(inner) => self.check_qualified_name(f, inner),
+            TSTypeName::ThisExpression(this) => self.check_this_type(f, this.node_id()),
+        };
+        let left = self.check_non_null_type(left);
+        let t = self.check_property_access(f, left, name.right.name.as_str(), name.node_id(), crate::expr::CheckMode::NORMAL);
+        self.record(f, name.node_id(), t);
+        self.record(f, name.right.node_id(), t);
+        t
     }
 
     // --------------------------------------------------------- references
@@ -384,8 +414,9 @@ impl<'a> Checker<'a> {
             let args = self.fill_missing_type_arguments(&params, args);
             return self.type_alias_instantiation(declared, &params, args, new_alias);
         }
-        if flags.intersects(SymbolFlags::TYPE_PARAMETER | SymbolFlags::ENUM) {
-            return self.get_declared_type_of_symbol(sym);
+        if flags.intersects(SymbolFlags::TYPE_PARAMETER | SymbolFlags::ENUM | SymbolFlags::ENUM_MEMBER) {
+            let declared = self.get_declared_type_of_symbol(sym);
+            return self.get_regular_type(declared);
         }
         self.error
     }

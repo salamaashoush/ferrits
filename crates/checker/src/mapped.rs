@@ -284,8 +284,10 @@ impl<'a> Checker<'a> {
                 if let Some(p) = modifiers_prop
                     && link_declarations
                 {
+                    // Declarations only: with no value declaration the
+                    // property's modifiers are its check flags, so `-readonly`
+                    // takes effect.
                     sym.declarations = c.symbols.get(p).declarations.clone();
-                    sym.value_declaration = c.symbols.get(p).value_declaration;
                 }
                 let id = c.symbols.add(sym);
                 let l = c.links(id);

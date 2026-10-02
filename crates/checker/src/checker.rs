@@ -220,7 +220,14 @@ pub struct Checker<'a> {
 
 impl<'a> Checker<'a> {
     pub fn new(files: Vec<SourceFile<'a>>) -> Self {
-        let symbols = crate::binder::bind(&files);
+        let mut symbols = crate::binder::bind(&files);
+        // `globalThisSymbol`: a module whose exports are the globals, itself
+        // among them.
+        let mut global_this = crate::symbol::Symbol::new(crate::symbol::SymbolFlags::MODULE, "globalThis");
+        global_this.check_flags = crate::symbol::CheckFlags::READONLY;
+        let global_this = symbols.add(global_this);
+        symbols.globals.insert("globalThis".to_string(), global_this);
+        symbols.get_mut(global_this).exports = Some(symbols.globals.clone());
         let placeholder = TypeId(0);
         let mut c = Checker {
             files,

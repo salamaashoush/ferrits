@@ -143,6 +143,17 @@ impl<'a> Checker<'a> {
             if exports { s.exports.clone() } else { s.members.clone() }
         };
         let mut entries: Vec<(String, SymbolId)> = table.map(|t| t.into_iter().collect()).unwrap_or_default();
+        // `globalThis` has the globals a `var` declares, not the block scoped
+        // ones nor an ambient module.
+        if exports && Some(sym) == self.global_symbol("globalThis") {
+            entries.retain(|(_, id)| {
+                let s = self.symbols.get(*id);
+                !s.flags.intersects(SymbolFlags::BLOCK_SCOPED)
+                    && !(s.flags.intersects(SymbolFlags::VALUE_MODULE)
+                        && !s.declarations.is_empty()
+                        && s.declarations.iter().all(|d| matches!(self.kind(*d), AstKind::TSExternalModuleDeclaration(_))))
+            });
+        }
         for late in self.late_bound_members(sym, exports) {
             entries.push((self.symbols.get(late).name.clone(), late));
         }
@@ -161,8 +172,8 @@ impl<'a> Checker<'a> {
                 }
                 internal::CONSTRUCTOR => {}
                 _ => {
-                    let s = self.symbols.get(id);
-                    if s.flags.intersects(SymbolFlags::TYPE_PARAMETER) {
+                    // `getNamedMembers`: only what has a value is a property.
+                    if !self.symbol_is_value(id) {
                         continue;
                     }
                     r.properties.push(id);
@@ -170,6 +181,19 @@ impl<'a> Checker<'a> {
             }
         }
         r
+    }
+
+    /// `symbolIsValue`.
+    pub(crate) fn symbol_is_value(&mut self, s: SymbolId) -> bool {
+        let flags = self.symbols.get(s).flags;
+        if flags.intersects(SymbolFlags::VALUE) {
+            return true;
+        }
+        if flags.intersects(SymbolFlags::ALIAS) {
+            let target = self.resolve_alias(s);
+            return target != s && self.symbols.get(target).flags.intersects(SymbolFlags::VALUE);
+        }
+        false
     }
 
     /// `getResolvedMembersOrExportsOfSymbol`'s late-bound half: a member

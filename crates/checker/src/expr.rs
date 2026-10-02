@@ -355,7 +355,7 @@ impl<'a> Checker<'a> {
 
     /// `checkIdentifier`: a variable, parameter or import read through the
     /// flow of the position it is read at.
-    fn check_identifier(&mut self, f: FileId, id: &'a IdentifierReference<'a>, mode: CheckMode) -> TypeId {
+    pub(crate) fn check_identifier(&mut self, f: FileId, id: &'a IdentifierReference<'a>, mode: CheckMode) -> TypeId {
         let Some(symbol) = self.resolve_reference(f, id) else {
             if id.name == "undefined" {
                 return self.undefined;
@@ -844,10 +844,59 @@ impl<'a> Checker<'a> {
             }
             Some(p) => {
                 self.resolved_symbols.insert(Self::decl(f, node), p);
+                if self.is_assignment_to_readonly_entity(f, node, p, kind) {
+                    return self.error;
+                }
                 if kind == AssignmentKind::Definite { self.get_write_type_of_symbol(p) } else { self.get_type_of_symbol(p) }
             }
         };
         self.get_flow_type_of_access_expression(f, node, prop, prop_type, mode)
+    }
+
+    /// `isAssignmentToReadonlyEntity`: a readonly property assigned outside
+    /// the constructor of the class declaring it, or a member of a
+    /// namespace import.
+    pub(crate) fn is_assignment_to_readonly_entity(&mut self, f: FileId, expr: NodeId, symbol: SymbolId, kind: AssignmentKind) -> bool {
+        if kind == AssignmentKind::None {
+            return false;
+        }
+        let object = self.access_object_expression(f, expr);
+        if self.is_readonly_symbol(symbol) {
+            let sym = self.symbols.get(symbol);
+            if sym.flags.intersects(SymbolFlags::PROPERTY) && matches!(object, Some(Expression::ThisExpression(_))) {
+                let value_declaration = sym.value_declaration;
+                let nodes = self.sem(f).nodes();
+                let ctor = self.control_flow_container(f, expr).filter(|c| {
+                    matches!(nodes.parent_kind(*c), AstKind::MethodDefinition(m) if m.kind == MethodDefinitionKind::Constructor)
+                });
+                let Some(ctor) = ctor else { return true };
+                if let Some(d) = value_declaration.filter(|d| d.file == f) {
+                    let method = nodes.parent_id(ctor);
+                    let local_property = nodes.parent_id(method) == nodes.parent_id(d.node);
+                    let local_parameter_property = matches!(nodes.kind(d.node), AstKind::FormalParameter(_))
+                        && nodes.ancestor_ids(d.node).any(|a| a == ctor);
+                    return !(local_property || local_parameter_property);
+                }
+            }
+            return true;
+        }
+        if let Some(Expression::Identifier(id)) = object.map(|o| o.without_parentheses())
+            && let Some(s) = self.resolve_reference(f, id)
+            && self.symbols.get(s).flags.intersects(SymbolFlags::ALIAS)
+        {
+            return self.symbols.get(s).declarations.iter().any(|d| matches!(self.kind(*d), AstKind::ImportNamespaceSpecifier(_)));
+        }
+        false
+    }
+
+    /// The object an access expression reads from.
+    fn access_object_expression(&self, f: FileId, node: NodeId) -> Option<&'a Expression<'a>> {
+        match self.sem(f).nodes().kind(node) {
+            AstKind::StaticMemberExpression(m) => Some(&m.object),
+            AstKind::ComputedMemberExpression(m) => Some(&m.object),
+            AstKind::PrivateFieldExpression(m) => Some(&m.object),
+            _ => None,
+        }
     }
 
     /// `isMethodAccessForCall`.
