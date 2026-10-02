@@ -279,6 +279,14 @@ pub struct Signature {
     pub mapper: Option<crate::mapper::MapperId>,
     pub is_construct: bool,
     pub is_abstract: bool,
+    /// `SignatureFlagsHasLiteralTypes`: a parameter annotated with a literal
+    /// type, which overload resolution tries first.
+    pub has_literal_types: bool,
+    /// `SignatureFlagsIsNonInferrable`.
+    pub non_inferrable: bool,
+    /// `CompositeSignature`: the signatures of a union's or an
+    /// intersection's members this one stands for, and which of the two.
+    pub composite: Option<(bool, Vec<SignatureId>)>,
 }
 
 /// An index signature: `[key: string]: T`.

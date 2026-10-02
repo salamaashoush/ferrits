@@ -17,6 +17,10 @@ pub struct Options {
     pub no_unchecked_indexed_access: bool,
 }
 
+/// `getTupleKey`: a tuple target's element kinds, whether it is readonly
+/// and its labels.
+pub(crate) type TupleKey = (Vec<ElementFlags>, bool, Vec<Option<String>>);
+
 /// A union's constituents, its origin and its alias, which together name it.
 type UnionKey = (Vec<TypeId>, Option<TypeId>, Option<Alias>);
 
@@ -99,7 +103,7 @@ pub struct Checker<'a> {
     unions: FxHashMap<UnionKey, TypeId>,
     intersections: FxHashMap<(Vec<TypeId>, Option<Alias>), TypeId>,
     pub(crate) references: FxHashMap<(TypeId, Vec<TypeId>), TypeId>,
-    pub(crate) tuple_targets: FxHashMap<(Vec<ElementFlags>, bool), TypeId>,
+    pub(crate) tuple_targets: FxHashMap<TupleKey, TypeId>,
     mapper_ids: FxHashMap<Mapper, MapperId>,
     pub(crate) active_mappers: Vec<MapperId>,
     pub(crate) active_mapper_caches: Vec<FxHashMap<TypeId, TypeId>>,
@@ -126,6 +130,35 @@ pub struct Checker<'a> {
     pub(crate) context_checked: FxHashSet<Decl>,
     /// `checkComputedPropertyName`'s answer per name.
     pub(crate) computed_names: FxHashMap<Decl, TypeId>,
+    /// `contextualInfos`: contextual types pushed for a node, a cache or an
+    /// override of what its position would say.
+    pub(crate) contextual_infos: Vec<crate::contextual::ContextualInfo>,
+    /// `inferenceContextInfos`: the inference under way for the nodes below
+    /// each.
+    pub(crate) inference_context_infos: Vec<crate::contextual::InferenceContextInfo>,
+    pub(crate) discriminated_contextual_types: FxHashMap<(Decl, TypeId), TypeId>,
+    /// `contextFreeTypes`.
+    pub(crate) context_free_types: FxHashMap<Decl, TypeId>,
+    /// `NodeFlagsContainsThis`: the functions whose own `this` is read, for
+    /// the files scanned so far.
+    pub(crate) contains_this: FxHashSet<Decl>,
+    pub(crate) this_scanned: FxHashSet<u32>,
+    /// `isolatedSignatureType`.
+    pub(crate) isolated_signature_types: FxHashMap<SignatureId, TypeId>,
+    pub(crate) any_signature: SignatureId,
+    pub(crate) unknown_signature: SignatureId,
+    /// `resolvingSignature`: what a call answers while it is being resolved,
+    /// and what a deferred generic call answers.
+    pub(crate) resolving_signature: SignatureId,
+    pub(crate) silent_never_signature: SignatureId,
+    /// `anyFunctionType`: a context sensitive function skipped by inference.
+    pub(crate) any_function_type: TypeId,
+    /// `createUnionSignature`'s answers, by the signatures united.
+    pub(crate) union_signatures: FxHashMap<Vec<SignatureId>, SignatureId>,
+    /// Late-bound members by container and static side.
+    pub(crate) late_bound: FxHashMap<(SymbolId, bool), Vec<SymbolId>>,
+    /// `uniqueESSymbolTypes`.
+    pub(crate) unique_symbols: FxHashMap<SymbolId, TypeId>,
     /// `resolvedSymbol` of an access expression: the property it read.
     pub(crate) resolved_symbols: FxHashMap<Decl, SymbolId>,
     /// The signature each call picked, `None` while it is being resolved.
@@ -218,6 +251,21 @@ impl<'a> Checker<'a> {
             deferred_seen: FxHashSet::default(),
             context_checked: FxHashSet::default(),
             computed_names: FxHashMap::default(),
+            contextual_infos: Vec::new(),
+            inference_context_infos: Vec::new(),
+            discriminated_contextual_types: FxHashMap::default(),
+            context_free_types: FxHashMap::default(),
+            contains_this: FxHashSet::default(),
+            this_scanned: FxHashSet::default(),
+            isolated_signature_types: FxHashMap::default(),
+            any_signature: SignatureId(0),
+            unknown_signature: SignatureId(0),
+            resolving_signature: SignatureId(0),
+            silent_never_signature: SignatureId(0),
+            any_function_type: placeholder,
+            union_signatures: FxHashMap::default(),
+            late_bound: FxHashMap::default(),
+            unique_symbols: FxHashMap::default(),
             resolved_symbols: FxHashMap::default(),
             resolved_signatures: FxHashMap::default(),
             effects_signatures: FxHashMap::default(),
@@ -292,6 +340,13 @@ impl<'a> Checker<'a> {
         if c.auto_array_type == c.any_array_type {
             c.auto_array_type = c.add(Type::new(TypeFlags::OBJECT, TypeData::Object(ObjectKind::Anonymous { mapper: None, decl: None, target: None })));
         }
+        c.any_signature = c.add_signature(Signature { resolved_return: Some(c.any), ..Signature::default() });
+        c.unknown_signature = c.add_signature(Signature { resolved_return: Some(c.error), ..Signature::default() });
+        c.resolving_signature = c.add_signature(Signature { resolved_return: Some(c.any), ..Signature::default() });
+        c.silent_never_signature = c.add_signature(Signature { resolved_return: Some(c.silent_never), ..Signature::default() });
+        c.any_function_type = c.add(Type::new(TypeFlags::OBJECT, TypeData::Object(ObjectKind::Anonymous { mapper: None, decl: None, target: None })));
+        c.types[c.any_function_type.0 as usize].object_flags = ObjectFlags::ANONYMOUS | ObjectFlags::NON_INFERRABLE_TYPE;
+        c.resolved.insert(c.any_function_type, Resolved::default());
         c
     }
 

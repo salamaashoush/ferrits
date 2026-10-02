@@ -35,6 +35,8 @@ impl<'a> Checker<'a> {
     pub(crate) fn check_object_literal(&mut self, f: FileId, o: &'a ObjectExpression<'a>, mode: CheckMode) -> TypeId {
         let node = o.node_id();
         self.check_node_deferred(Self::decl(f, node));
+        self.push_cached_contextual_type(f, node);
+        let contextual = self.get_apparent_type_of_contextual_type(f, node, crate::contextual::ContextFlags::NONE);
         let literal = self.symbols.declared.get(&Self::decl(f, node)).copied();
         let in_const = self.is_const_context(f, node);
         let check_flags = if in_const { CheckFlags::READONLY } else { CheckFlags::NONE };
@@ -83,6 +85,15 @@ impl<'a> Checker<'a> {
                 PropertyKind::Init => {
                     let t = if p.method { self.check_expression_ex(f, &p.value, mode) } else { self.check_expression_for_mutable_location(f, &p.value, mode) };
                     object_flags |= self.object_flags(t) & ObjectFlags::PROPAGATING_FLAGS;
+                    if contextual.is_some()
+                        && mode.has(CheckMode::INFERENTIAL)
+                        && !mode.has(CheckMode::SKIP_CONTEXT_SENSITIVE)
+                        && !p.shorthand
+                        && self.is_context_sensitive(f, &p.value)
+                        && let Some(ctx) = self.get_inference_context(f, node)
+                    {
+                        self.inference_context_mut(ctx).intra_expression_sites.push((Self::decl(f, p.value.node_id()), t));
+                    }
                     let name_type = computed_name_type.filter(|n| self.flags(*n).intersects(LITERAL_PROPERTY_NAME));
                     let (name, base_flags) = match original {
                         Some(o) => (self.symbols.get(o).name.clone(), self.symbols.get(o).flags),
@@ -142,6 +153,7 @@ impl<'a> Checker<'a> {
             }
             run.properties.push(member);
         }
+        self.pop_contextual_type();
         if spread == self.error {
             return self.error;
         }
@@ -361,7 +373,7 @@ impl<'a> Checker<'a> {
     }
 
     /// `getUnionIndexInfos`.
-    fn get_union_index_infos(&mut self, types: &[TypeId]) -> Vec<IndexInfo> {
+    pub(crate) fn get_union_index_infos(&mut self, types: &[TypeId]) -> Vec<IndexInfo> {
         let mut result = Vec::new();
         for info in self.index_infos_of_type(types[0]) {
             let key = info.key;

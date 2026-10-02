@@ -167,6 +167,9 @@ impl Checker<'_> {
     pub fn is_empty_object_type(&mut self, t: TypeId) -> bool {
         let f = self.flags(t);
         if f.intersects(TypeFlags::OBJECT) {
+            if t == self.any_function_type {
+                return false;
+            }
             if self.is_generic_mapped_type(t) {
                 return false;
             }
@@ -210,11 +213,39 @@ impl Checker<'_> {
         if self.flags(t).intersects(TypeFlags::NEVER) || keep(self, t) { t } else { self.never }
     }
 
-    /// `mapType`: each constituent through `f`, the results unioned.
     /// `mapType`: each constituent of a union through `f`, the union's
     /// origin where it has one; `never` is left alone.
     pub fn map_type(&mut self, t: TypeId, mut f: impl FnMut(&mut Self, TypeId) -> TypeId) -> TypeId {
         self.map_type_ex(t, &mut f, false)
+    }
+
+    /// `mapTypeEx` where `f` may answer nothing for a constituent, which
+    /// drops it; nothing at all where every constituent was dropped.
+    pub(crate) fn map_type_opt(&mut self, t: TypeId, f: &mut dyn FnMut(&mut Self, TypeId) -> Option<TypeId>, no_reductions: bool) -> Option<TypeId> {
+        if self.flags(t).intersects(TypeFlags::NEVER) {
+            return Some(t);
+        }
+        if !self.flags(t).intersects(TypeFlags::UNION) {
+            return f(self, t);
+        }
+        let types = match &self.ty(t).data {
+            TypeData::Union { origin: Some(o), .. } if self.flags(*o).intersects(TypeFlags::UNION) => self.ty(*o).types().to_vec(),
+            _ => self.ty(t).types().to_vec(),
+        };
+        let mut out = Vec::with_capacity(types.len());
+        let mut changed = false;
+        for m in types {
+            let x = if self.flags(m).intersects(TypeFlags::UNION) { self.map_type_opt(m, f, no_reductions) } else { f(self, m) };
+            changed |= x != Some(m);
+            out.extend(x);
+        }
+        if !changed {
+            return Some(t);
+        }
+        if out.is_empty() {
+            return None;
+        }
+        Some(self.get_union_type_ex(&out, if no_reductions { UnionReduction::None } else { UnionReduction::Literal }, None, None))
     }
 
     /// `mapTypeEx`.

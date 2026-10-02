@@ -40,6 +40,7 @@ const P_IMPLIES_COMBINATION: Priority = P_RETURN_TYPE | P_MAPPED_TYPE_CONSTRAINT
 pub(crate) const IF_NONE: u8 = 0;
 pub(crate) const IF_NO_DEFAULT: u8 = 1 << 0;
 pub(crate) const IF_ANY_DEFAULT: u8 = 1 << 1;
+pub(crate) const IF_SKIPPED_GENERIC_FUNCTION: u8 = 1 << 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct InfoId(u32);
@@ -87,6 +88,12 @@ pub(crate) struct InferenceContext {
     pub mapper: MapperId,
     pub non_fixing_mapper: MapperId,
     pub intra_expression_sites: Vec<(Decl, TypeId)>,
+    /// What was inferred from the call's contextual type alone, which a
+    /// contextual type inside the arguments is instantiated with.
+    pub return_mapper: Option<MapperId>,
+    pub outer_return_mapper: Option<MapperId>,
+    /// Type parameters of generic function arguments the result takes on.
+    pub inferred_type_parameters: Vec<TypeId>,
 }
 
 /// Everything inference keeps between calls.
@@ -124,6 +131,14 @@ enum Action {
 }
 
 impl Checker<'_> {
+    pub(crate) fn inference_info(&self, i: InfoId) -> &InferenceInfo {
+        &self.inference.infos[i.0 as usize]
+    }
+
+    pub(crate) fn inference_info_mut(&mut self, i: InfoId) -> &mut InferenceInfo {
+        &mut self.inference.infos[i.0 as usize]
+    }
+
     fn info(&self, i: InfoId) -> &InferenceInfo {
         &self.inference.infos[i.0 as usize]
     }
@@ -167,8 +182,64 @@ impl Checker<'_> {
         let id = InferenceContextId(self.inference.contexts.len() as u32);
         let mapper = self.mapper(Mapper::Fixing(id));
         let non_fixing_mapper = self.mapper(Mapper::NonFixing(id));
-        self.inference.contexts.push(InferenceContext { inferences, signature, flags, compare, mapper, non_fixing_mapper, intra_expression_sites: Vec::new() });
+        self.inference.contexts.push(InferenceContext {
+            inferences,
+            signature,
+            flags,
+            compare,
+            mapper,
+            non_fixing_mapper,
+            intra_expression_sites: Vec::new(),
+            return_mapper: None,
+            outer_return_mapper: None,
+            inferred_type_parameters: Vec::new(),
+        });
         id
+    }
+
+    /// `hasInferenceCandidates`.
+    pub(crate) fn has_inference_candidates(&self, info: InfoId) -> bool {
+        let i = self.info(info);
+        !i.candidates.is_empty() || !i.contra_candidates.is_empty()
+    }
+
+    /// `hasInferenceCandidatesOrDefault`.
+    pub(crate) fn has_inference_candidates_or_default(&mut self, info: InfoId) -> bool {
+        let tp = self.info(info).type_parameter;
+        self.has_inference_candidates(info) || self.default_of_type_parameter(tp).is_some()
+    }
+
+    /// `cloneInferenceContext`.
+    pub(crate) fn clone_inference_context(&mut self, ctx: Option<InferenceContextId>, extra_flags: u8) -> Option<InferenceContextId> {
+        let ctx = ctx?;
+        let c = self.inference_context(ctx).clone();
+        let infos: Vec<InfoId> = c.inferences.iter().map(|i| self.new_info(self.info(*i).clone())).collect();
+        Some(self.new_inference_context_worker(infos, c.signature, c.flags | extra_flags, c.compare))
+    }
+
+    /// `cloneInferredPartOfContext`.
+    pub(crate) fn clone_inferred_part_of_context(&mut self, ctx: InferenceContextId) -> Option<InferenceContextId> {
+        let c = self.inference_context(ctx).clone();
+        let inferred: Vec<InfoId> = c.inferences.iter().copied().filter(|i| self.has_inference_candidates(*i)).collect();
+        if inferred.is_empty() {
+            return None;
+        }
+        let infos: Vec<InfoId> = inferred.iter().map(|i| self.new_info(self.info(*i).clone())).collect();
+        Some(self.new_inference_context_worker(infos, c.signature, c.flags, c.compare))
+    }
+
+    /// `createOuterReturnMapper`.
+    pub(crate) fn create_outer_return_mapper(&mut self, ctx: InferenceContextId) -> MapperId {
+        if let Some(m) = self.inference_context(ctx).outer_return_mapper {
+            return m;
+        }
+        let clone = self.clone_inference_context(Some(ctx), IF_NONE).expect("a context to clone");
+        let mut mapper = self.inference_context(clone).mapper;
+        if let Some(r) = self.inference_context(ctx).return_mapper {
+            mapper = self.mapper(Mapper::Merged(r, mapper));
+        }
+        self.inference_context_mut(ctx).outer_return_mapper = Some(mapper);
+        mapper
     }
 
     /// What `Mapper::Fixing` and `Mapper::NonFixing` answer

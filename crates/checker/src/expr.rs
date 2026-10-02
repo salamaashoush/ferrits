@@ -20,11 +20,31 @@ pub(crate) struct CheckMode(u32);
 
 impl CheckMode {
     pub(crate) const NORMAL: Self = Self(0);
+    pub(crate) const CONTEXTUAL: Self = Self(1);
     pub(crate) const INFERENTIAL: Self = Self(2);
+    pub(crate) const SKIP_CONTEXT_SENSITIVE: Self = Self(4);
+    pub(crate) const SKIP_GENERIC_FUNCTIONS: Self = Self(8);
 
     /// `mode & bits`.
     pub(crate) fn only(self, bits: Self) -> Self {
         Self(self.0 & bits.0)
+    }
+
+    pub(crate) fn has(self, bits: Self) -> bool {
+        self.0 & bits.0 != 0
+    }
+
+    /// `mode &^ bits`.
+    pub(crate) fn without(self, bits: Self) -> Self {
+        Self(self.0 & !bits.0)
+    }
+}
+
+impl std::ops::BitOr for CheckMode {
+    type Output = Self;
+
+    fn bitor(self, o: Self) -> Self {
+        Self(self.0 | o.0)
     }
 }
 
@@ -86,7 +106,7 @@ impl<'a> Checker<'a> {
 
     /// `isLiteralOfContextualType`: the contextual type holds literals of the
     /// candidate's kind, or a type parameter constrained to them.
-    fn is_literal_of_contextual_type(&mut self, candidate: TypeId, contextual: TypeId) -> bool {
+    pub(crate) fn is_literal_of_contextual_type(&mut self, candidate: TypeId, contextual: TypeId) -> bool {
         let cf = self.flags(contextual);
         if cf.intersects(TypeFlags::UNION_OR_INTERSECTION) {
             let members = self.ty(contextual).types().to_vec();
@@ -116,7 +136,8 @@ impl<'a> Checker<'a> {
     pub(crate) fn check_expression_ex(&mut self, f: FileId, e: &'a Expression<'a>, mode: CheckMode) -> TypeId {
         self.instantiation_count = 0;
         self.expressions.insert(Self::decl(f, e.node_id()), e);
-        self.check_expression_worker(f, e, mode)
+        let uninstantiated = self.check_expression_worker(f, e, mode);
+        self.instantiate_type_with_single_generic_call_signature(f, e, uninstantiated, mode)
     }
 
     /// `checkExpressionWorker`.
@@ -187,11 +208,11 @@ impl<'a> Checker<'a> {
                 self.check_element_access(f, object, index, e.node_id(), false)
             }
             Expression::ChainExpression(c) => self.check_chain(f, c),
-            Expression::CallExpression(c) => self.check_call_expression(f, c),
-            Expression::NewExpression(n) => self.check_new_expression(f, n),
+            Expression::CallExpression(c) => self.check_call_expression(f, c, mode),
+            Expression::NewExpression(n) => self.check_new_expression(f, n, mode),
             Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
                 let d = Self::decl(f, e.node_id());
-                self.check_function_expression(d)
+                self.check_function_expression(d, mode)
             }
             Expression::ClassExpression(c) => {
                 self.check_class(f, c);
@@ -963,7 +984,7 @@ impl<'a> Checker<'a> {
             }
             ChainElement::CallExpression(call) => {
                 let callee = self.check_expression(f, &call.callee);
-                let t = self.check_call_expression(f, call);
+                let t = self.check_call_expression(f, call, CheckMode::NORMAL);
                 self.optional_result(callee, t, call.optional)
             }
             ChainElement::TSNonNullExpression(n) => {
@@ -984,65 +1005,95 @@ impl<'a> Checker<'a> {
 
     // ---------------------------------------------------------- literals
 
-    /// `checkArrayLiteral`: the union of the elements, widened where the
-    /// position is mutable, as an array; a tuple where the contextual type or
-    /// a `const` context asks for one.
+    /// `checkArrayLiteral`: a tuple where the position or a `const` context
+    /// asks for one, otherwise an array of the elements' union.
     fn check_array_literal(&mut self, f: FileId, a: &'a ArrayExpression<'a>, mode: CheckMode) -> TypeId {
-        let in_const = self.is_const_context(f, a.node_id());
-        let contextual = self.get_contextual_type(f, a.node_id());
-        let tuple_like = in_const || contextual.is_some_and(|c| self.is_tuple_like(c));
-        let mut elements = Vec::new();
-        let mut flags = Vec::new();
+        let node = a.node_id();
+        self.push_cached_contextual_type(f, node);
+        let in_const = self.is_const_context(f, node);
+        let contextual = self.get_apparent_type_of_contextual_type(f, node, crate::contextual::ContextFlags::NONE);
+        let in_tuple_context = self.is_spread_into_call_or_new(f, node)
+            || contextual.is_some_and(|c| {
+                self.some_type(c, |c, t| {
+                    c.is_tuple_like_type(t)
+                        || (c.is_generic_mapped_type(t) && c.name_type_from_mapped_type(t).is_none() && c.homomorphic_type_variable_of(t).is_some())
+                })
+            });
+        let mut types = Vec::with_capacity(a.elements.len());
+        let mut flags = Vec::with_capacity(a.elements.len());
         for el in &a.elements {
             match el {
                 ArrayExpressionElement::SpreadElement(s) => {
-                    let t = self.check_expression_ex(f, &s.argument, mode);
-                    match self.array_element_type(t).or_else(|| self.iterated_type(t)) {
-                        Some(e) => {
-                            elements.push(e);
-                            flags.push(ElementFlags::REST);
-                        }
-                        None => {
-                            elements.push(t);
-                            flags.push(ElementFlags::VARIADIC);
-                        }
+                    let spread = self.check_expression_ex(f, &s.argument, mode);
+                    if self.is_array_like_type(spread) {
+                        types.push(spread);
+                        flags.push(ElementFlags::VARIADIC);
+                    } else {
+                        let e = self.array_element_type(spread).or_else(|| self.iterated_type(spread)).unwrap_or(self.any);
+                        types.push(e);
+                        flags.push(ElementFlags::REST);
                     }
                 }
                 ArrayExpressionElement::Elision(_) => {
-                    elements.push(self.undefined);
-                    flags.push(ElementFlags::OPTIONAL);
+                    types.push(self.undefined);
+                    flags.push(ElementFlags::REQUIRED);
                 }
                 other => {
                     let Some(x) = other.as_expression() else { continue };
                     let t = self.check_expression_for_mutable_location(f, x, mode);
-                    elements.push(t);
+                    types.push(t);
                     flags.push(ElementFlags::REQUIRED);
+                    if in_tuple_context
+                        && mode.has(CheckMode::INFERENTIAL)
+                        && !mode.has(CheckMode::SKIP_CONTEXT_SENSITIVE)
+                        && self.is_context_sensitive(f, x)
+                        && let Some(ctx) = self.get_inference_context(f, node)
+                    {
+                        self.inference_context_mut(ctx).intra_expression_sites.push((Self::decl(f, x.node_id()), t));
+                    }
                 }
             }
         }
-        if tuple_like && flags.iter().all(|f| f.intersects(ElementFlags::REQUIRED | ElementFlags::OPTIONAL)) {
-            let labels = vec![None; elements.len()];
-            let t = self.create_tuple_type(elements, flags, in_const, labels);
+        self.pop_contextual_type();
+        if in_const || in_tuple_context {
+            let readonly = in_const && !contextual.is_some_and(|c| self.some_type(c, |c, t| c.is_mutable_array_like_type(t)));
+            let labels = vec![None; types.len()];
+            let t = self.create_tuple_type(types, flags, readonly, labels);
             return self.create_array_literal_type(t);
         }
-        let element = if elements.is_empty() {
+        let element = if types.is_empty() {
             self.implicit_never
         } else {
-            self.get_union_type_ex(&elements, UnionReduction::Subtype, None, None)
+            for (i, t) in types.iter_mut().enumerate() {
+                if flags[i].intersects(ElementFlags::VARIADIC) {
+                    *t = self.get_indexed_access_type_or_undefined(*t, self.number, None).unwrap_or(self.any);
+                }
+            }
+            self.get_union_type_ex(&types, UnionReduction::Subtype, None, None)
         };
         let t = self.create_array_type(element, in_const);
         self.create_array_literal_type(t)
     }
 
-    fn is_tuple_like(&mut self, t: TypeId) -> bool {
-        if let TypeData::Object(ObjectKind::Reference { target, .. }) = &self.ty(t).data
-            && matches!(self.ty(*target).data, TypeData::Object(ObjectKind::TupleTarget { .. }))
-        {
+    /// `isSpreadIntoCallOrNew`.
+    fn is_spread_into_call_or_new(&self, f: FileId, node: oxc_syntax::node::NodeId) -> bool {
+        let nodes = self.sem(f).nodes();
+        let mut parent = nodes.parent_id(node);
+        while matches!(nodes.kind(parent), AstKind::ParenthesizedExpression(_)) {
+            parent = nodes.parent_id(parent);
+        }
+        matches!(nodes.kind(parent), AstKind::SpreadElement(_)) && matches!(nodes.parent_kind(parent), AstKind::CallExpression(_) | AstKind::NewExpression(_))
+    }
+
+    /// `isTupleLikeType`.
+    fn is_tuple_like_type(&mut self, t: TypeId) -> bool {
+        if self.is_tuple_type(t) || self.get_property_of_type(t, "0").is_some() {
             return true;
         }
-        if self.flags(t).intersects(TypeFlags::UNION) {
-            let members = self.ty(t).types().to_vec();
-            return members.into_iter().any(|m| self.is_tuple_like(m));
+        if self.is_array_like_type(t)
+            && let Some(length) = self.get_type_of_property_of_type(t, "length")
+        {
+            return self.every_type(length, |c, x| c.flags(x).intersects(TypeFlags::NUMBER_LITERAL));
         }
         false
     }
@@ -1062,21 +1113,55 @@ impl<'a> Checker<'a> {
 
     // --------------------------------------------------------- functions
 
-    /// A function expression or an arrow: an anonymous type with its one
-    /// signature, the body checked.
-    pub(crate) fn check_function_expression(&mut self, d: Decl) -> TypeId {
+    /// `checkFunctionExpressionOrObjectLiteralMethod`. A context sensitive
+    /// function met while inference skips them answers `anyFunctionType`,
+    /// or a signature carrying only what its body returns where that could
+    /// still inform the inference.
+    pub(crate) fn check_function_expression(&mut self, d: Decl, mode: CheckMode) -> TypeId {
         self.check_node_deferred(d);
+        if mode.has(CheckMode::SKIP_CONTEXT_SENSITIVE) && self.is_context_sensitive_function_like(d) {
+            if self.return_type_node(d).is_none()
+                && !self.has_context_sensitive_parameters(d)
+                && let Some(contextual) = self.contextual_signature(d)
+            {
+                let ret = self.return_type_of_signature(contextual);
+                if self.could_contain_type_variables(ret, &mut rustc_hash::FxHashMap::default()) {
+                    if let Some(t) = self.context_free_types.get(&d) {
+                        return *t;
+                    }
+                    let return_type = self.get_return_type_from_body(d, mode);
+                    let sig = self.add_signature(Signature { resolved_return: Some(return_type), non_inferrable: true, ..Signature::default() });
+                    let symbol = self.symbols.declared.get(&d).copied();
+                    let t = self.create_anonymous_type(symbol, None);
+                    self.types[t.0 as usize].object_flags |= ObjectFlags::NON_INFERRABLE_TYPE;
+                    self.resolved.insert(t, Resolved { call_signatures: vec![sig], ..Resolved::default() });
+                    self.context_free_types.insert(d, t);
+                    return t;
+                }
+            }
+            return self.any_function_type;
+        }
         let Some(sig) = self.signature_of_declaration(d) else { return self.error };
-        self.contextually_check_function_expression(d, sig);
+        self.contextually_check_function_expression(d, sig, mode);
         self.anonymous_for(d, vec![sig], Vec::new())
     }
 
-    /// `contextuallyCheckFunctionExpressionOrObjectLiteralMethod`: the
-    /// parameters typed and the return type taken from the body while the
-    /// contextual signature in force is the one the check was started
-    /// under, once per function. Read later, the contextual type may be an
-    /// instantiation inferred from this very function.
-    fn contextually_check_function_expression(&mut self, d: Decl, sig: SignatureId) {
+    /// A function's own return type annotation.
+    fn return_type_node(&self, d: Decl) -> Option<&'a TSType<'a>> {
+        match self.kind(d) {
+            AstKind::Function(func) => func.return_type.as_ref().map(|r| &r.type_annotation),
+            AstKind::ArrowFunctionExpression(a) => a.return_type.as_ref().map(|r| &r.type_annotation),
+            AstKind::MethodDefinition(m) => m.value.return_type.as_ref().map(|r| &r.type_annotation),
+            _ => None,
+        }
+    }
+
+    /// `contextuallyCheckFunctionExpressionOrObjectLiteralMethod`: once per
+    /// function, its parameters are assigned the types its contextual
+    /// signature gives them, inferences are drawn from what it annotates,
+    /// and its return type is taken from its body while that contextual
+    /// signature is the one in force.
+    fn contextually_check_function_expression(&mut self, d: Decl, sig: SignatureId, mode: CheckMode) {
         if self.context_checked.contains(&d) {
             return;
         }
@@ -1084,24 +1169,146 @@ impl<'a> Checker<'a> {
         if !self.context_checked.insert(d) {
             return;
         }
-        for p in self.signature(sig).parameters.clone() {
-            self.get_type_of_symbol(p);
+        let inference = self.get_inference_context(d.file, d.node);
+        if self.is_context_sensitive_function_like(d) {
+            match contextual {
+                Some(cs) => {
+                    let mut instantiated = None;
+                    if mode.has(CheckMode::INFERENTIAL)
+                        && let Some(ctx) = inference
+                    {
+                        self.infer_from_annotated_parameters_and_return(sig, cs, ctx);
+                        if let Some(rest) = self.effective_rest_type(cs)
+                            && self.flags(rest).intersects(TypeFlags::TYPE_PARAMETER)
+                        {
+                            let m = self.inference_context(ctx).non_fixing_mapper;
+                            instantiated = Some(self.instantiate_signature(cs, m));
+                        }
+                    }
+                    let instantiated = match (instantiated, inference) {
+                        (Some(i), _) => i,
+                        (None, Some(ctx)) => {
+                            let m = self.inference_context(ctx).mapper;
+                            self.instantiate_signature(cs, m)
+                        }
+                        (None, None) => cs,
+                    };
+                    self.assign_contextual_parameter_types(sig, instantiated);
+                }
+                None => self.assign_non_contextual_parameter_types(sig),
+            }
+        } else if let Some(cs) = contextual
+            && self.signature(sig).type_parameters.is_empty()
+            && self.signature(cs).parameters.len() > self.signature(sig).parameters.len()
+            && mode.has(CheckMode::INFERENTIAL)
+            && let Some(ctx) = inference
+        {
+            self.infer_from_annotated_parameters_and_return(sig, cs, ctx);
         }
-        let annotated = match self.kind(d) {
-            AstKind::Function(func) => func.return_type.is_some(),
-            AstKind::ArrowFunctionExpression(a) => a.return_type.is_some(),
-            _ => true,
-        };
-        if contextual.is_some() && !annotated && self.signature(sig).resolved_return.is_none() {
-            let r = self.inferred_return_type(sig);
+        if contextual.is_some() && self.return_type_from_annotation_of(d).is_none() && self.signature(sig).resolved_return.is_none() {
+            let r = self.get_return_type_from_body(d, mode);
             self.signatures[sig.0 as usize].resolved_return.get_or_insert(r);
         }
     }
 
-    /// A deferred function body, checked once the expression around it is.
+    /// `inferFromAnnotatedParametersAndReturn`.
+    fn infer_from_annotated_parameters_and_return(&mut self, sig: SignatureId, context: SignatureId, ctx: crate::inference::InferenceContextId) {
+        let s = self.signature(sig).clone();
+        let length = s.parameters.len() - usize::from(s.has_rest);
+        for i in 0..length {
+            let Some(d) = self.symbols.get(s.parameters[i]).value_declaration else { continue };
+            let AstKind::FormalParameter(p) = self.kind(d) else { continue };
+            let Some(annotation) = &p.type_annotation else { continue };
+            let declared = self.get_type_from_type_node(d.file, &annotation.type_annotation);
+            let source = if p.optional { self.get_optional_type(declared) } else { declared };
+            let target = self.type_at_position(context, i);
+            self.infer_types(ctx, source, target, crate::inference::P_NONE, false);
+        }
+        if let Some(d) = s.declaration
+            && let Some(ret) = self.return_type_node(d)
+        {
+            let source = self.get_type_from_type_node(d.file, ret);
+            let target = self.return_type_of_signature(context);
+            self.infer_types(ctx, source, target, crate::inference::P_NONE, false);
+        }
+    }
+
+    /// `assignContextualParameterTypes`.
+    fn assign_contextual_parameter_types(&mut self, sig: SignatureId, context: SignatureId) {
+        let context_params = self.signature(context).type_parameters.clone();
+        if !context_params.is_empty() {
+            if !self.signature(sig).type_parameters.is_empty() {
+                return;
+            }
+            self.signatures[sig.0 as usize].type_parameters = context_params;
+        }
+        let s = self.signature(sig).clone();
+        let length = s.parameters.len() - usize::from(s.has_rest);
+        for i in 0..length {
+            let parameter = s.parameters[i];
+            let Some(d) = self.symbols.get(parameter).value_declaration else { continue };
+            let AstKind::FormalParameter(p) = self.kind(d) else { continue };
+            if p.type_annotation.is_some() {
+                continue;
+            }
+            let mut t = self.try_type_at_position(context, i);
+            if let Some(ct) = t
+                && let Some(init) = &p.initializer
+            {
+                let mut initializer_type = self.check_expression_cached(d.file, init);
+                if !self.is_type_assignable_to(initializer_type, ct) {
+                    initializer_type = self.get_widened_literal_type(initializer_type);
+                    if self.is_type_assignable_to(ct, initializer_type) {
+                        t = Some(initializer_type);
+                    }
+                }
+            }
+            self.assign_parameter_type(parameter, t);
+        }
+        if s.has_rest
+            && let Some(&parameter) = s.parameters.last()
+            && let Some(d) = self.symbols.get(parameter).value_declaration
+            && matches!(self.kind(d), AstKind::FormalParameterRest(r) if r.type_annotation.is_none())
+        {
+            let t = self.rest_type_at_position(context, length, false);
+            self.assign_parameter_type(parameter, Some(t));
+        }
+    }
+
+    /// `assignNonContextualParameterTypes`.
+    fn assign_non_contextual_parameter_types(&mut self, sig: SignatureId) {
+        for p in self.signature(sig).parameters.clone() {
+            self.assign_parameter_type(p, None);
+        }
+    }
+
+    /// `assignParameterType`.
+    fn assign_parameter_type(&mut self, parameter: crate::symbol::SymbolId, contextual: Option<TypeId>) {
+        if self.links.get(&parameter).is_some_and(|l| l.ty.is_some()) {
+            return;
+        }
+        let t = match contextual {
+            Some(t) => t,
+            None => self.get_type_of_symbol(parameter),
+        };
+        if self.links.get(&parameter).is_some_and(|l| l.ty.is_some()) {
+            return;
+        }
+        let optional = self.symbols.get(parameter).value_declaration.is_some_and(|d| matches!(self.kind(d), AstKind::FormalParameter(p) if p.initializer.is_none() && p.optional));
+        let t = if optional { self.get_optional_type(t) } else { t };
+        self.links(parameter).ty = Some(t);
+    }
+
+    /// A deferred function body, checked once the expression around it is
+    /// (`checkFunctionExpressionOrObjectLiteralMethodDeferred`).
     pub(crate) fn check_function_expression_body(&mut self, d: Decl) {
         match self.kind(d) {
             AstKind::ArrowFunctionExpression(a) => {
+                if a.return_type.is_none()
+                    && let Some(sig) = self.signature_of_declaration(d)
+                {
+                    self.return_type_of_signature(sig);
+                }
                 self.check_parameters(d.file, &a.params);
                 match &a.body {
                     ArrowFunctionBody::FunctionBody(b) => {
@@ -1116,63 +1323,355 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            AstKind::Function(func) => self.check_function_body(d.file, func),
+            AstKind::Function(func) => {
+                if func.return_type.is_none()
+                    && func.body.is_some()
+                    && let Some(sig) = self.signature_of_declaration(d)
+                {
+                    self.return_type_of_signature(sig);
+                }
+                self.check_function_body(d.file, func);
+            }
+            AstKind::CallExpression(_) | AstKind::NewExpression(_) => {
+                self.resolve_untyped_call(d.file, d.node);
+            }
             _ => {}
         }
     }
 
-    /// A signature with no annotated return: the union of what its return
-    /// statements give, widened, `void` where there is none (the inferred
-    /// return type of `getReturnTypeFromBody`).
+    /// The return type of a signature with no annotation: its body's.
     pub(crate) fn inferred_return_type(&mut self, s: SignatureId) -> TypeId {
-        let Some(d) = self.signature(s).declaration else { return self.any };
-        let (body, is_async, is_generator): (Option<&'a FunctionBody<'a>>, bool, bool) = match self.kind(d) {
-            AstKind::Function(func) => (func.body.as_deref(), func.r#async, func.generator),
-            AstKind::MethodDefinition(m) => (m.value.body.as_deref(), m.value.r#async, m.value.generator),
-            AstKind::ArrowFunctionExpression(a) => match &a.body {
-                ArrowFunctionBody::FunctionBody(b) => (Some(&**b), a.r#async, false),
-                other => {
-                    let Some(e) = other.as_expression() else { return self.any };
-                    let t = self.check_expression_cached(d.file, e);
-                    let contextual = self.contextual_return_type(d);
-                    let t = self.widened_literal_like_for_contextual(t, contextual);
-                    let t = self.widen_for_return(t);
-                    return if a.r#async { self.create_promise_type(t) } else { t };
-                }
+        match self.signature(s).declaration {
+            Some(d) => self.get_return_type_from_body(d, CheckMode::NORMAL),
+            None => self.any,
+        }
+    }
+
+    /// The function a declaration's body belongs to: a method's is its value.
+    fn function_of(&self, d: Decl) -> Option<Decl> {
+        match self.kind(d) {
+            AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) => Some(d),
+            AstKind::MethodDefinition(m) => Some(Self::decl(d.file, m.value.node_id())),
+            _ => None,
+        }
+    }
+
+    /// `getReturnTypeFromBody`.
+    pub(crate) fn get_return_type_from_body(&mut self, d: Decl, mode: CheckMode) -> TypeId {
+        let Some(func) = self.function_of(d) else { return self.any };
+        let (is_async, is_generator) = self.function_flags(func);
+        let body = match self.kind(func) {
+            AstKind::Function(x) => match x.body.as_deref() {
+                Some(b) => FnBody::Block(b),
+                None => return self.error,
             },
-            _ => (None, false, false),
+            AstKind::ArrowFunctionExpression(x) => match &x.body {
+                ArrowFunctionBody::FunctionBody(b) => FnBody::Block(b),
+                other => match other.as_expression() {
+                    Some(e) => FnBody::Expression(e),
+                    None => return self.error,
+                },
+            },
+            _ => return self.error,
         };
-        let Some(body) = body else { return self.any };
         if is_generator {
             return self.any;
         }
-        let mut returns = Vec::new();
-        collect_returns(&body.statements, &mut returns);
-        let t = if returns.is_empty() {
-            self.void
-        } else {
-            let contextual = self.contextual_return_type(d);
-            let mut types = Vec::new();
-            for r in returns {
-                match r {
-                    Some(e) => {
-                        let t = self.check_expression_cached(d.file, e);
-                        let t = if is_async { self.get_awaited_type(t) } else { t };
-                        types.push(self.widened_literal_like_for_contextual(t, contextual));
-                    }
-                    None => types.push(self.undefined),
+        let mode = mode.without(CheckMode::SKIP_GENERIC_FUNCTIONS);
+        let mut return_type = match body {
+            FnBody::Expression(e) => {
+                let mut t = self.check_expression_cached_ex(func.file, e, mode);
+                if self.is_const_context(func.file, e.node_id()) {
+                    t = self.get_regular_type(t);
                 }
+                if is_async { self.get_awaited_type(t) } else { t }
             }
-            let t = self.get_union_type_ex(&types, UnionReduction::Subtype, None, None);
-            self.widen_for_return(t)
+            FnBody::Block(b) => {
+                let (types, never_returning) = self.check_and_aggregate_return_expression_types(func, b, is_async, mode);
+                if never_returning {
+                    return if is_async { self.create_promise_type(self.never) } else { self.never };
+                }
+                if types.is_empty() {
+                    let contextual = self.contextual_return_type(func);
+                    let unwrapped = contextual.map(|c| if is_async { self.get_awaited_type(c) } else { c }).unwrap_or(self.void);
+                    let t = if contextual.is_some() && self.some_type(unwrapped, |c, x| c.flags(x).intersects(TypeFlags::UNDEFINED)) { self.undefined } else { self.void };
+                    return if is_async { self.create_promise_type(t) } else { t };
+                }
+                self.get_union_type_ex(&types, UnionReduction::Subtype, None, None)
+            }
         };
-        if is_async { self.create_promise_type(t) } else { t }
+        if crate::flow::is_unit_type(self, return_type) {
+            let contextual_type = match self.contextual_signature_for_function_like(func) {
+                None => None,
+                Some(cs) if Some(cs) == self.signature_of_declaration(func) => Some(return_type),
+                Some(cs) => {
+                    let r = self.return_type_of_signature(cs);
+                    self.instantiate_contextual_type(Some(r), func.file, func.node, crate::contextual::ContextFlags::NONE)
+                }
+            };
+            let contextual_type = match contextual_type {
+                Some(c) if is_async => self.promised_type_of(c),
+                other => other,
+            };
+            return_type = self.widened_literal_like_for_contextual(return_type, contextual_type);
+        }
+        return_type = self.get_widened_type(return_type);
+        if is_async { self.create_promise_type(return_type) } else { return_type }
     }
 
-    /// `getWidenedType` over a return type: an object literal's fresh
-    /// literal properties widened.
-    fn widen_for_return(&mut self, t: TypeId) -> TypeId {
-        self.get_widened_type(t)
+    /// The value of a `Promise` reference, `getPromisedTypeOfPromise` for
+    /// the global promise.
+    fn promised_type_of(&self, t: TypeId) -> Option<TypeId> {
+        let TypeData::Object(ObjectKind::Reference { target, args }) = &self.ty(t).data else { return None };
+        let s = self.ty(*target).symbol?;
+        (self.global_symbol("Promise") == Some(s) && args.len() == 1).then(|| args[0])
+    }
+
+    /// `checkAndAggregateReturnExpressionTypes`: the distinct types the
+    /// return statements give, and whether the function never returns.
+    fn check_and_aggregate_return_expression_types(&mut self, func: Decl, body: &'a FunctionBody<'a>, is_async: bool, mode: CheckMode) -> (Vec<TypeId>, bool) {
+        let mut aggregated: Vec<TypeId> = Vec::new();
+        let mut has_return_with_no_expression = self.function_has_implicit_return(func);
+        let mut has_return_of_type_never = false;
+        let mut returns = Vec::new();
+        collect_returns(&body.statements, &mut returns);
+        let own_symbol = self.function_symbol(func);
+        for r in returns {
+            let Some(e) = r else {
+                has_return_with_no_expression = true;
+                continue;
+            };
+            let mut expr = e.without_parentheses();
+            if is_async && let Expression::AwaitExpression(a) = expr {
+                expr = a.argument.without_parentheses();
+            }
+            if let Expression::CallExpression(c) = expr
+                && let Expression::Identifier(id) = &c.callee
+                && own_symbol.is_some()
+                && self.resolve_reference(func.file, id).map(|s| self.resolve_alias(s)) == own_symbol
+                && (!self.is_function_expression_or_arrow_decl(func) || self.is_constant_reference_expr(func.file, &c.callee))
+            {
+                has_return_of_type_never = true;
+                continue;
+            }
+            let mut t = self.check_expression_cached_ex(func.file, expr, mode);
+            if is_async {
+                t = self.get_awaited_type(t);
+            }
+            if self.flags(t).intersects(TypeFlags::NEVER) {
+                has_return_of_type_never = true;
+            }
+            if self.is_const_context(func.file, expr.node_id()) {
+                t = self.get_regular_type(t);
+            }
+            if !aggregated.contains(&t) {
+                aggregated.push(t);
+            }
+        }
+        if aggregated.is_empty() && !has_return_with_no_expression && (has_return_of_type_never || self.may_return_never(func)) {
+            return (Vec::new(), true);
+        }
+        if !aggregated.is_empty() && has_return_with_no_expression && !aggregated.contains(&self.undefined) {
+            aggregated.push(self.undefined);
+        }
+        (aggregated, false)
+    }
+
+    /// `functionHasImplicitReturn`: the end of the body is reachable.
+    fn function_has_implicit_return(&mut self, func: Decl) -> bool {
+        let g = self.flow_graph(func.file);
+        match g.end_flow.get(&func.node).copied() {
+            Some(end) => self.is_reachable_flow_node(func.file, &g, end),
+            None => false,
+        }
+    }
+
+    /// `mayReturnNever`: a function expression, an arrow or an object
+    /// literal method, which no declared signature promises a value for.
+    fn may_return_never(&self, func: Decl) -> bool {
+        match self.kind(func) {
+            AstKind::ArrowFunctionExpression(_) => true,
+            AstKind::Function(x) => {
+                let parent = self.sem(func.file).nodes().parent_kind(func.node);
+                match parent {
+                    AstKind::MethodDefinition(_) => false,
+                    AstKind::ObjectProperty(_) => true,
+                    _ => x.is_expression(),
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn is_function_expression_or_arrow_decl(&self, func: Decl) -> bool {
+        match self.kind(func) {
+            AstKind::ArrowFunctionExpression(_) => true,
+            AstKind::Function(x) => x.is_expression() && !matches!(self.sem(func.file).nodes().parent_kind(func.node), AstKind::MethodDefinition(_)),
+            _ => false,
+        }
+    }
+
+    /// The symbol a function is the value of: its own name, or the
+    /// variable a function expression initialises.
+    fn function_symbol(&self, func: Decl) -> Option<crate::symbol::SymbolId> {
+        if let Some(s) = self.symbols.declared.get(&func) {
+            return Some(*s);
+        }
+        let parent = self.sem(func.file).nodes().parent_id(func.node);
+        match self.sem(func.file).nodes().kind(parent) {
+            AstKind::VariableDeclarator(v) => v.id.get_binding_identifier().and_then(|id| self.binding_symbol(func.file, id)),
+            _ => None,
+        }
+    }
+
+    /// `isConstantReference` for a callee.
+    fn is_constant_reference_expr(&mut self, f: FileId, e: &'a Expression<'a>) -> bool {
+        match e {
+            Expression::Identifier(id) => match self.resolve_reference(f, id) {
+                Some(s) => self.is_constant_variable(s) || (self.is_parameter_or_mutable_local_variable(s) && !self.is_symbol_assigned(s)),
+                None => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// `instantiateTypeWithSingleGenericCallSignature`: a generic function
+    /// passed where a non-generic one is expected, instantiated in the
+    /// context of the signature expected.
+    fn instantiate_type_with_single_generic_call_signature(&mut self, f: FileId, e: &'a Expression<'a>, t: TypeId, mode: CheckMode) -> TypeId {
+        if !mode.has(CheckMode::INFERENTIAL) && !mode.has(CheckMode::SKIP_GENERIC_FUNCTIONS) {
+            return t;
+        }
+        let call = self.get_single_signature(t, false, true);
+        let construct = self.get_single_signature(t, true, true);
+        let Some(signature) = call.or(construct) else { return t };
+        if self.signature(signature).type_parameters.is_empty() {
+            return t;
+        }
+        let Some(contextual) = self.get_apparent_type_of_contextual_type(f, e.node_id(), crate::contextual::ContextFlags::NO_CONSTRAINTS) else { return t };
+        let present = self.get_non_nullable_type(contextual);
+        let Some(contextual_signature) = self.get_single_signature(present, call.is_none(), false) else { return t };
+        if !self.signature(contextual_signature).type_parameters.is_empty() {
+            return t;
+        }
+        if mode.has(CheckMode::SKIP_GENERIC_FUNCTIONS) {
+            self.skipped_generic_function(f, e.node_id(), mode);
+            return self.any_function_type;
+        }
+        let Some(ctx) = self.get_inference_context(f, e.node_id()) else { return t };
+        let return_signature = match self.inference_context(ctx).signature {
+            Some(s) => {
+                let r = self.return_type_of_signature(s);
+                self.get_single_call_or_construct_signature(r)
+            }
+            None => None,
+        };
+        let infos = self.inference_context(ctx).inferences.clone();
+        if let Some(rs) = return_signature
+            && self.signature(rs).type_parameters.is_empty()
+            && !infos.iter().all(|i| self.has_inference_candidates(*i))
+        {
+            let own = self.signature(signature).type_parameters.clone();
+            let unique = self.get_unique_type_parameters(ctx, &own);
+            let instantiated = self.get_signature_instantiation(signature, unique.clone());
+            let params: Vec<TypeId> = infos.iter().map(|i| self.inference_info(*i).type_parameter).collect();
+            let fresh = self.new_inference_context(&params, None, crate::inference::IF_NONE, None);
+            for (source, target) in self.parameter_type_pairs(instantiated, contextual_signature) {
+                self.infer_types(fresh, source, target, crate::inference::P_NONE, true);
+            }
+            let fresh_infos = self.inference_context(fresh).inferences.clone();
+            if fresh_infos.iter().any(|i| self.has_inference_candidates(*i)) {
+                for (source, target) in self.return_type_pairs(instantiated, contextual_signature) {
+                    self.infer_types(fresh, source, target, crate::inference::P_NONE, false);
+                }
+                let overlapping = infos.iter().zip(&fresh_infos).any(|(a, b)| self.has_inference_candidates(*a) && self.has_inference_candidates(*b));
+                if !overlapping {
+                    for (i, info) in infos.iter().enumerate() {
+                        if !self.has_inference_candidates(*info) && self.has_inference_candidates(fresh_infos[i]) {
+                            let merged = self.inference_info(fresh_infos[i]).clone();
+                            *self.inference_info_mut(*info) = merged;
+                        }
+                    }
+                    self.inference_context_mut(ctx).inferred_type_parameters.extend(unique);
+                    return self.get_or_create_type_from_signature(instantiated);
+                }
+            }
+        }
+        let inst = self.instantiate_signature_in_context_of(signature, contextual_signature, Some(ctx));
+        self.get_or_create_type_from_signature(inst)
+    }
+
+    /// `instantiateSignatureInContextOf`.
+    pub(crate) fn instantiate_signature_in_context_of(&mut self, signature: SignatureId, contextual: SignatureId, outer: Option<crate::inference::InferenceContextId>) -> SignatureId {
+        let params = self.signature(signature).type_parameters.clone();
+        let ctx = self.new_inference_context(&params, Some(signature), crate::inference::IF_NONE, None);
+        let rest = self.effective_rest_type(contextual);
+        let mapper = outer.map(|o| {
+            if rest.is_some_and(|r| self.flags(r).intersects(TypeFlags::TYPE_PARAMETER)) {
+                self.inference_context(o).non_fixing_mapper
+            } else {
+                self.inference_context(o).mapper
+            }
+        });
+        let source = match mapper {
+            Some(m) => self.instantiate_signature(contextual, m),
+            None => contextual,
+        };
+        for (s, t) in self.parameter_type_pairs(source, signature) {
+            self.infer_types(ctx, s, t, crate::inference::P_NONE, false);
+        }
+        if outer.is_none() {
+            for (s, t) in self.return_type_pairs(contextual, signature) {
+                self.infer_types(ctx, s, t, crate::inference::P_RETURN_TYPE, false);
+            }
+        }
+        let inferred = self.get_inferred_types(ctx);
+        let args = self.fill_missing_type_arguments(&params, inferred);
+        self.get_signature_instantiation(signature, args)
+    }
+
+    /// `getUniqueTypeParameters`: a type parameter whose name the outer
+    /// call has already taken on is renamed.
+    fn get_unique_type_parameters(&mut self, ctx: crate::inference::InferenceContextId, params: &[TypeId]) -> Vec<TypeId> {
+        let taken: Vec<String> = self.inference_context(ctx).inferred_type_parameters.iter().filter_map(|t| self.ty(*t).symbol.map(|s| self.symbols.get(s).name.clone())).collect();
+        let mut result: Vec<TypeId> = Vec::with_capacity(params.len());
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        for &tp in params {
+            let Some(symbol) = self.ty(tp).symbol else {
+                result.push(tp);
+                continue;
+            };
+            let name = self.symbols.get(symbol).name.clone();
+            let in_result = |c: &Self, n: &str| result.iter().any(|r| c.ty(*r).symbol.is_some_and(|s| c.symbols.get(s).name == n));
+            if taken.contains(&name) || in_result(self, &name) {
+                let mut i = 1;
+                let mut candidate = format!("{name}_{i}");
+                while taken.contains(&candidate) || in_result(self, &candidate) {
+                    i += 1;
+                    candidate = format!("{name}_{i}");
+                }
+                let renamed = self.symbols.add(crate::symbol::Symbol::new(crate::symbol::SymbolFlags::TYPE_PARAMETER, candidate));
+                let mut copy = self.ty(tp).clone();
+                copy.symbol = Some(renamed);
+                copy.data = TypeData::TypeParameter { constraint: None, is_this: false, target: Some(tp), mapper: None };
+                let fresh = self.add(copy);
+                old.push(tp);
+                new.push(fresh);
+                result.push(fresh);
+            } else {
+                result.push(tp);
+            }
+        }
+        if !new.is_empty() {
+            let m = self.mapper(crate::mapper::Mapper::Array { sources: old, targets: new.clone() });
+            for t in new {
+                if let TypeData::TypeParameter { mapper, .. } = &mut self.types[t.0 as usize].data {
+                    *mapper = Some(m);
+                }
+            }
+        }
+        result
     }
 
     pub fn create_promise_type(&mut self, t: TypeId) -> TypeId {
@@ -1252,6 +1751,12 @@ fn bigint_text(raw: &str) -> String {
         let _ = write!(out, "{limb:09}");
     }
     out
+}
+
+/// A function's body: a block, or an arrow's expression.
+enum FnBody<'a> {
+    Block(&'a FunctionBody<'a>),
+    Expression(&'a Expression<'a>),
 }
 
 pub(crate) fn collect_returns<'a>(stmts: &'a [Statement<'a>], out: &mut Vec<Option<&'a Expression<'a>>>) {

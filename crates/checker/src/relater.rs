@@ -2327,6 +2327,14 @@ impl Checker<'_> {
         if r.relation == Relation::Identity {
             return self.signatures_identical_to(r, source, target, construct);
         }
+        // `anyFunctionType` stands for a function inference skipped, and is a
+        // subtype of every function type.
+        if source == self.any_function_type {
+            return TRUE;
+        }
+        if target == self.any_function_type {
+            return FALSE;
+        }
         let ss = self.get_signatures_of_type(source, construct);
         let ts = self.get_signatures_of_type(target, construct);
         if construct && !ss.is_empty() && !ts.is_empty() {
@@ -2459,7 +2467,7 @@ impl Checker<'_> {
         let (stp, ttp) = (self.signature(source).type_parameters.clone(), self.signature(target).type_parameters.clone());
         if !stp.is_empty() && stp != ttp {
             target = self.canonical_signature(target);
-            source = self.instantiate_signature_in_context_of(source, target);
+            source = self.instantiate_signature_in_context_of(source, target, None);
         }
         let source_count = self.parameter_count(source);
         let source_rest = self.non_array_rest_type(source);
@@ -2616,7 +2624,7 @@ impl Checker<'_> {
     }
 
     /// `hasEffectiveRestParameter`.
-    fn has_effective_rest_parameter(&mut self, s: SignatureId) -> bool {
+    pub(crate) fn has_effective_rest_parameter(&mut self, s: SignatureId) -> bool {
         let sig = self.signature(s).clone();
         if !sig.has_rest || sig.parameters.is_empty() {
             return false;
@@ -2668,7 +2676,7 @@ impl Checker<'_> {
     }
 
     /// `getThisTypeOfSignature`.
-    fn this_type_of_signature(&mut self, s: SignatureId) -> Option<TypeId> {
+    pub(crate) fn this_type_of_signature(&mut self, s: SignatureId) -> Option<TypeId> {
         let this = self.signature(s).this_parameter?;
         Some(self.get_type_of_symbol(this))
     }
@@ -2713,22 +2721,6 @@ impl Checker<'_> {
             return s;
         }
         self.get_signature_instantiation(s, vec![self.any; params.len()])
-    }
-
-    /// `instantiateSignatureInContextOf` without an inference context: a
-    /// generic source's type parameters inferred from the target's
-    /// parameter and return types.
-    fn instantiate_signature_in_context_of(&mut self, source: SignatureId, target: SignatureId) -> SignatureId {
-        let params = self.signature(source).type_parameters.clone();
-        let ctx = self.new_inference_context(&params, Some(source), crate::inference::IF_NONE, None);
-        for (s, t) in self.parameter_type_pairs(target, source) {
-            self.infer_types(ctx, s, t, crate::inference::P_NONE, false);
-        }
-        for (s, t) in self.return_type_pairs(target, source) {
-            self.infer_types(ctx, s, t, crate::inference::P_RETURN_TYPE, false);
-        }
-        let targets = self.get_inferred_types(ctx);
-        self.get_signature_instantiation(source, targets)
     }
 
     /// `compareSignaturesIdentical`.

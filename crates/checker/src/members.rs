@@ -88,6 +88,8 @@ impl<'a> Checker<'a> {
                     None => base,
                 }
             }
+            TypeData::Union { types, .. } => self.resolve_union_type_members(types),
+            TypeData::Intersection { types } => self.resolve_intersection_type_members(types),
             _ => Resolved::default(),
         }
     }
@@ -140,8 +142,10 @@ impl<'a> Checker<'a> {
             let s = self.symbols.get(sym);
             if exports { s.exports.clone() } else { s.members.clone() }
         };
-        let Some(table) = table else { return Resolved::default() };
-        let mut entries: Vec<(String, SymbolId)> = table.into_iter().collect();
+        let mut entries: Vec<(String, SymbolId)> = table.map(|t| t.into_iter().collect()).unwrap_or_default();
+        for late in self.late_bound_members(sym, exports) {
+            entries.push((self.symbols.get(late).name.clone(), late));
+        }
         entries.sort_by_key(|(_, id)| {
             let d = self.symbols.get(*id).declarations.first().copied();
             d.map(|d| (d.file, self.node_start(d))).unwrap_or((u32::MAX, 0))
@@ -166,6 +170,62 @@ impl<'a> Checker<'a> {
             }
         }
         r
+    }
+
+    /// `getResolvedMembersOrExportsOfSymbol`'s late-bound half: a member
+    /// whose computed name has a literal or a unique symbol type is bound
+    /// under the name that type gives it, declarations of one name merged.
+    fn late_bound_members(&mut self, sym: SymbolId, is_static: bool) -> Vec<SymbolId> {
+        if let Some(v) = self.late_bound.get(&(sym, is_static)) {
+            return v.clone();
+        }
+        // A name that needs its own container's members finds none.
+        self.late_bound.insert((sym, is_static), Vec::new());
+        let decls = self.symbols.late_members.get(&sym).cloned().unwrap_or_default();
+        let mut out: Vec<SymbolId> = Vec::new();
+        for (decl, flags, st) in decls {
+            if st != is_static {
+                continue;
+            }
+            let Some(key) = self.computed_key_expression(decl) else { continue };
+            if !crate::enums::is_entity_name_expression(key) {
+                continue;
+            }
+            let t = self.check_computed_property_name(decl.file, key);
+            if !self.flags(t).intersects(TypeFlags::STRING_LITERAL | TypeFlags::NUMBER_LITERAL | TypeFlags::UNIQUE_ES_SYMBOL) {
+                continue;
+            }
+            let Some(name) = self.property_name_of_type(t) else { continue };
+            let existing = out.iter().copied().find(|s| self.symbols.get(*s).name == name && !self.symbols.get(*s).flags.intersects(crate::symbol::excludes(flags)));
+            let id = match existing {
+                Some(id) => id,
+                None => {
+                    let mut s = crate::symbol::Symbol::new(SymbolFlags::NONE, name);
+                    s.check_flags = CheckFlags::LATE;
+                    s.parent = Some(sym);
+                    let id = self.symbols.add(s);
+                    out.push(id);
+                    id
+                }
+            };
+            self.symbols.get_mut(id).add_declaration(decl, flags);
+            self.links(id).name_type = Some(t);
+            self.symbols.declared.insert(decl, id);
+        }
+        self.late_bound.insert((sym, is_static), out.clone());
+        out
+    }
+
+    /// The expression a member's computed name is.
+    fn computed_key_expression(&self, d: Decl) -> Option<&'a Expression<'a>> {
+        match self.kind(d) {
+            AstKind::TSPropertySignature(p) if p.computed => p.key.as_expression(),
+            AstKind::TSMethodSignature(m) if m.computed => m.key.as_expression(),
+            AstKind::PropertyDefinition(p) if p.computed => p.key.as_expression(),
+            AstKind::MethodDefinition(m) if m.computed => m.key.as_expression(),
+            AstKind::AccessorProperty(p) if p.computed => p.key.as_expression(),
+            _ => None,
+        }
     }
 
     fn static_side_members(&mut self, class: SymbolId) -> Resolved {
@@ -299,34 +359,45 @@ impl<'a> Checker<'a> {
 
     /// A tuple's members: its positions, `length`, and `Array`'s over the
     /// union of its elements (the tuple target's base type).
+    /// `createTupleTargetType`'s members with the reference's arguments:
+    /// an element property for each position before the first variable
+    /// one, `length`, and the array the tuple extends, all readonly for a
+    /// readonly tuple.
     fn tuple_members(&mut self, target: TypeId, args: Vec<TypeId>) -> Resolved {
-        let TypeData::Object(ObjectKind::TupleTarget { element_flags, fixed_length, .. }) = self.ty(target).data.clone() else {
+        let TypeData::Object(ObjectKind::TupleTarget { element_flags, min_length, readonly, .. }) = self.ty(target).data.clone() else {
             return Resolved::default();
         };
-        let element = self.get_union_type(&args);
-        let array = self.create_array_type(element, false);
+        let arity = element_flags.len();
+        let element = self.get_union_type(&args[..arity.min(args.len())]);
+        let array = self.create_array_type(element, readonly);
         let mut r = self.resolve_structured_type_members(array);
+        let check_flags = if readonly { CheckFlags::READONLY } else { CheckFlags::NONE };
         let mut props = Vec::new();
+        let mut combined = ElementFlags::NONE;
         for (i, (arg, flags)) in args.iter().zip(&element_flags).enumerate() {
-            if !flags.intersects(ElementFlags::FIXED) {
-                continue;
+            combined |= *flags;
+            if combined.intersects(ElementFlags::VARIABLE) {
+                break;
             }
             let mut sym = crate::symbol::Symbol::new(SymbolFlags::PROPERTY | SymbolFlags::TRANSIENT, i.to_string());
             if flags.intersects(ElementFlags::OPTIONAL) {
                 sym.flags |= SymbolFlags::OPTIONAL;
             }
+            sym.check_flags = check_flags;
             let id = self.symbols.add(sym);
             let t = if flags.intersects(ElementFlags::OPTIONAL) { self.add_optionality(*arg) } else { *arg };
             self.links(id).ty = Some(t);
             props.push(id);
         }
         let length = {
-            let sym = crate::symbol::Symbol::new(SymbolFlags::PROPERTY | SymbolFlags::TRANSIENT, "length");
+            let mut sym = crate::symbol::Symbol::new(SymbolFlags::PROPERTY | SymbolFlags::TRANSIENT, "length");
+            sym.check_flags = check_flags;
             let id = self.symbols.add(sym);
-            let t = if element_flags.iter().all(|f| f.intersects(ElementFlags::REQUIRED)) && fixed_length == element_flags.len() {
-                self.get_literal_type(Literal::num(fixed_length as f64))
-            } else {
+            let t = if element_flags.iter().any(|f| f.intersects(ElementFlags::VARIABLE)) {
                 self.number
+            } else {
+                let literals: Vec<TypeId> = (min_length..=arity).map(|n| self.get_literal_type(Literal::num(n as f64))).collect();
+                self.get_union_type(&literals)
             };
             self.links(id).ty = Some(t);
             id

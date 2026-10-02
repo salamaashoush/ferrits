@@ -263,7 +263,7 @@ impl<'a> Checker<'a> {
     }
 
     /// The symbol a name or a dotted name is, as a value.
-    fn entity_symbol(&mut self, f: FileId, e: &'a Expression<'a>) -> Option<SymbolId> {
+    pub(crate) fn entity_symbol(&mut self, f: FileId, e: &'a Expression<'a>) -> Option<SymbolId> {
         match e.without_parentheses() {
             Expression::Identifier(id) => self.resolve_reference(f, id).map(|s| self.resolve_alias(s)),
             Expression::StaticMemberExpression(m) => {
@@ -312,7 +312,7 @@ fn skip_outer_expressions<'b, 'a>(e: &'b Expression<'a>) -> &'b Expression<'a> {
     e
 }
 
-fn is_entity_name_expression(e: &Expression<'_>) -> bool {
+pub(crate) fn is_entity_name_expression(e: &Expression<'_>) -> bool {
     match e {
         Expression::Identifier(_) => true,
         Expression::StaticMemberExpression(m) => is_entity_name_expression(&m.object),

@@ -44,6 +44,7 @@ mod signatures;
 mod symbol;
 mod template;
 mod types;
+mod union_signatures;
 mod widening;
 
 pub use binder::SourceFile;

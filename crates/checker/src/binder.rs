@@ -55,6 +55,10 @@ pub struct Symbols {
     /// The symbol a declaration made where it is not a binding: a member, a
     /// signature, an anonymous type or object literal.
     pub declared: FxHashMap<Decl, SymbolId>,
+    /// Members whose name is computed, by owner: what the checker late
+    /// binds once the name's type is known. Each carries the flags it
+    /// would have been declared with and whether it is static.
+    pub late_members: FxHashMap<SymbolId, Vec<(Decl, SymbolFlags, bool)>>,
 }
 
 impl Symbols {
@@ -312,12 +316,20 @@ impl<'a> Members<'_> {
         id
     }
 
+    fn late(&mut self, owner: SymbolId, node: oxc_syntax::node::NodeId, flags: SymbolFlags, is_static: bool) {
+        let decl = self.decl(node);
+        self.s.late_members.entry(owner).or_default().push((decl, flags, is_static));
+    }
+
     fn signature_member(&mut self, owner: SymbolId, sig: &TSSignature<'a>) {
         match sig {
             TSSignature::TSPropertySignature(p) => {
-                if let Some(name) = property_key_name(&p.key) {
-                    let flags = if p.optional { SymbolFlags::PROPERTY | SymbolFlags::OPTIONAL } else { SymbolFlags::PROPERTY };
-                    self.s.declare_in(owner, false, &name, self.decl(p.node_id()), flags);
+                let flags = if p.optional { SymbolFlags::PROPERTY | SymbolFlags::OPTIONAL } else { SymbolFlags::PROPERTY };
+                match property_key_name(&p.key) {
+                    Some(name) => {
+                        self.s.declare_in(owner, false, &name, self.decl(p.node_id()), flags);
+                    }
+                    None => self.late(owner, p.node_id(), flags, false),
                 }
             }
             TSSignature::TSMethodSignature(m) => {
@@ -329,6 +341,14 @@ impl<'a> Members<'_> {
                     };
                     let flags = if m.optional { flags | SymbolFlags::OPTIONAL } else { flags };
                     self.s.declare_in(owner, false, &name, self.decl(m.node_id()), flags);
+                } else {
+                    let flags = match m.kind {
+                        TSMethodSignatureKind::Get => SymbolFlags::GET_ACCESSOR,
+                        TSMethodSignatureKind::Set => SymbolFlags::SET_ACCESSOR,
+                        TSMethodSignatureKind::Method => SymbolFlags::METHOD,
+                    };
+                    let flags = if m.optional { flags | SymbolFlags::OPTIONAL } else { flags };
+                    self.late(owner, m.node_id(), flags, false);
                 }
             }
             TSSignature::TSCallSignatureDeclaration(c) => {
@@ -410,7 +430,10 @@ impl<'a> oxc_ast_visit::Visit<'a> for Members<'_> {
                 ClassElement::TSIndexSignature(i) => (Some(internal::INDEX.to_string()), i.node_id(), SymbolFlags::SIGNATURE, i.r#static),
                 ClassElement::StaticBlock(_) => continue,
             };
-            let Some(name) = name else { continue };
+            let Some(name) = name else {
+                self.late(owner, node, flags, is_static);
+                continue;
+            };
             self.s.declare_in(owner, is_static || flags == SymbolFlags::CONSTRUCTOR, &name, self.decl(node), flags);
             // A parameter property is a member too.
             if let ClassElement::MethodDefinition(m) = el

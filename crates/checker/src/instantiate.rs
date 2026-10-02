@@ -209,9 +209,13 @@ impl Checker<'_> {
                 self.get_intersection_type(&mapped, alias)
             }
             TypeData::Object(ObjectKind::Reference { target, args }) => {
-                let mapped = args.iter().map(|x| self.instantiate_type(*x, Some(m))).collect();
-                let r = self.create_type_reference(target, mapped);
-                match self.instantiate_alias(t, m) {
+                let mapped: Vec<TypeId> = args.iter().map(|x| self.instantiate_type(*x, Some(m))).collect();
+                let alias = self.instantiate_alias(t, m);
+                if mapped == args && alias == self.ty(t).alias {
+                    return t;
+                }
+                let r = self.create_normalized_type_reference(target, mapped);
+                match alias {
                     Some(alias) => self.with_alias(r, alias),
                     None => r,
                 }
@@ -374,7 +378,9 @@ impl Checker<'_> {
             }
         }
         let parameters = sig.parameters.iter().map(|p| self.instantiate_symbol(*p, mapper)).collect();
-        let resolved_return = sig.resolved_return.map(|r| self.instantiate_type(r, Some(mapper)));
+        // The return type is instantiated when it is asked for: instantiating
+        // it here through an inference's fixing mapper would fix what the
+        // return type mentions before the arguments have been inferred from.
         let out = Signature {
             declaration: sig.declaration,
             type_parameters: fresh,
@@ -382,11 +388,14 @@ impl Checker<'_> {
             parameters,
             min_argument_count: sig.min_argument_count,
             has_rest: sig.has_rest,
-            resolved_return,
+            resolved_return: None,
             target: Some(s),
             mapper: Some(mapper),
             is_construct: sig.is_construct,
             is_abstract: sig.is_abstract,
+            has_literal_types: sig.has_literal_types,
+            non_inferrable: sig.non_inferrable,
+            composite: None,
         };
         self.add_signature(out)
     }

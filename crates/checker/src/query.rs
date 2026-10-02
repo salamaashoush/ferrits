@@ -27,6 +27,12 @@ impl Checker<'_> {
             return Some(self.get_regular_type(t));
         }
         match self.kind(d) {
+            // `checkSpreadExpression`: an array's or an argument list's
+            // spread is the element type of what it spreads.
+            AstKind::SpreadElement(sp) if !matches!(self.sem(f).nodes().kind(parent), AstKind::ObjectExpression(_)) => {
+                let t = self.get_type_of_expression(f, &sp.argument);
+                return Some(self.array_element_type(t).or_else(|| self.iterated_type(t)).unwrap_or(self.any));
+            }
             AstKind::BindingIdentifier(id) => {
                 let s = self.binding_symbol(f, id)?;
                 // `isTypeDeclarationName`: a class declaration's, an

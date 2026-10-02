@@ -1648,12 +1648,6 @@ impl<'a> Checker<'a> {
         r
     }
 
-    /// `getContextFreeTypeOfExpression`: the type with no contextual type
-    /// in effect.
-    fn get_context_free_type_of_expression(&mut self, f: FileId, e: &'a Expression<'a>) -> TypeId {
-        self.get_type_of_expression(f, e)
-    }
-
     // -------------------------------------------------------- references
 
     pub(crate) fn skip_parens(&self, f: FileId, id: NodeId) -> NodeId {
@@ -2303,7 +2297,7 @@ impl<'a> Checker<'a> {
     }
 
     /// `isSymbolOrSymbolForCall`: `Symbol()` and `Symbol.for()`.
-    fn is_symbol_or_symbol_for_call(&mut self, f: FileId, c: &'a CallExpression<'a>) -> bool {
+    pub(crate) fn is_symbol_or_symbol_for_call(&mut self, f: FileId, c: &'a CallExpression<'a>) -> bool {
         let callee = c.callee.without_parentheses();
         let left = match callee {
             Expression::Identifier(id) if id.name == "Symbol" => callee,
@@ -2768,7 +2762,7 @@ impl<'a> Checker<'a> {
     }
 
     fn check_expression_cached_call(&mut self, f: FileId, call: &'a CallExpression<'a>) {
-        self.check_call_expression(f, call);
+        self.check_call_expression(f, call, crate::expr::CheckMode::NORMAL);
     }
 
     fn has_type_predicate_or_never_return_type(&mut self, s: SignatureId) -> bool {

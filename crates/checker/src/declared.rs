@@ -171,7 +171,17 @@ impl<'a> Checker<'a> {
                     let t = self.get_type_from_type_node(f, &op.type_annotation);
                     self.get_index_type(t)
                 }
-                TSTypeOperatorOperator::Unique => self.es_symbol,
+                TSTypeOperatorOperator::Unique => {
+                    if !matches!(op.type_annotation, TSType::TSSymbolKeyword(_)) {
+                        return self.error;
+                    }
+                    let nodes = self.sem(f).nodes();
+                    let mut parent = nodes.parent_id(op.node_id());
+                    while matches!(nodes.kind(parent), AstKind::TSParenthesizedType(_) | AstKind::TSTypeAnnotation(_)) {
+                        parent = nodes.parent_id(parent);
+                    }
+                    self.es_symbol_like_type_for_node(f, parent)
+                }
             },
             TSType::TSTypeReference(r) => self.type_from_type_reference(f, r),
             TSType::TSTypeLiteral(l) => {
@@ -409,6 +419,38 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// `getESSymbolLikeTypeForNode`: a `const` or a `readonly` property
+    /// declared `unique symbol`, or initialised by `Symbol()`, has a symbol
+    /// type of its own.
+    pub(crate) fn es_symbol_like_type_for_node(&mut self, f: FileId, node: oxc_syntax::node::NodeId) -> TypeId {
+        let symbol = match self.sem(f).nodes().kind(node) {
+            AstKind::VariableDeclarator(v) => {
+                let constant = matches!(self.sem(f).nodes().parent_kind(node), AstKind::VariableDeclaration(d) if d.kind == VariableDeclarationKind::Const);
+                let in_statement = !matches!(
+                    self.sem(f).nodes().parent_kind(self.sem(f).nodes().parent_id(node)),
+                    AstKind::ForStatement(_) | AstKind::ForInStatement(_) | AstKind::ForOfStatement(_)
+                );
+                match &v.id {
+                    BindingPattern::BindingIdentifier(id) if constant && in_statement => self.binding_symbol(f, id),
+                    _ => None,
+                }
+            }
+            AstKind::PropertyDefinition(p) if p.readonly && p.r#static => self.symbols.declared.get(&Self::decl(f, node)).copied(),
+            AstKind::TSPropertySignature(p) if p.readonly => self.symbols.declared.get(&Self::decl(f, node)).copied(),
+            _ => None,
+        };
+        let Some(symbol) = symbol else { return self.es_symbol };
+        if let Some(t) = self.unique_symbols.get(&symbol) {
+            return *t;
+        }
+        let name = format!("__@{}@{}", self.symbols.get(symbol).name, symbol.0);
+        let mut ty = Type::new(TypeFlags::UNIQUE_ES_SYMBOL, TypeData::UniqueSymbol { name });
+        ty.symbol = Some(symbol);
+        let t = self.add(ty);
+        self.unique_symbols.insert(symbol, t);
+        t
+    }
+
     /// `fillMissingTypeArguments`: each argument not written is its
     /// parameter's default, instantiated over the ones before it, or
     /// `unknown` where there is none.
@@ -526,13 +568,112 @@ impl<'a> Checker<'a> {
         ((name == "Array" || name == "ReadonlyArray") && self.global_symbol(name) == Some(s)).then(|| args[0])
     }
 
+    /// `createTupleTypeEx`.
     pub fn create_tuple_type(&mut self, types: Vec<TypeId>, flags: Vec<ElementFlags>, readonly: bool, labels: Vec<Option<String>>) -> TypeId {
+        // `[...X[]]` is `X[]`.
+        if flags.len() == 1 && flags[0].intersects(ElementFlags::REST) {
+            return self.create_array_type(types[0], readonly);
+        }
         let target = self.tuple_target(&flags, readonly, labels);
-        self.create_type_reference(target, types)
+        if types.is_empty() {
+            return self.create_type_reference(target, types);
+        }
+        self.create_normalized_tuple_type(target, types)
+    }
+
+    /// `createNormalizedTypeReference`.
+    pub(crate) fn create_normalized_type_reference(&mut self, target: TypeId, args: Vec<TypeId>) -> TypeId {
+        if matches!(self.ty(target).data, TypeData::Object(ObjectKind::TupleTarget { .. })) {
+            return self.create_normalized_tuple_type(target, args);
+        }
+        self.create_type_reference(target, args)
+    }
+
+    /// `createNormalizedTupleType`: variadic elements that are tuples are
+    /// spread into the tuple and those that are arrays become a rest
+    /// element, so a tuple has one of the two layouts `tsc` allows.
+    fn create_normalized_tuple_type(&mut self, target: TypeId, element_types: Vec<TypeId>) -> TypeId {
+        let TypeData::Object(ObjectKind::TupleTarget { element_flags, readonly, labels, .. }) = self.ty(target).data.clone() else {
+            return self.create_type_reference(target, element_types);
+        };
+        let combined = element_flags.iter().fold(ElementFlags::NONE, |a, f| a | *f);
+        if !combined.intersects(ElementFlags::NON_REQUIRED) {
+            return self.create_type_reference(target, element_types);
+        }
+        if combined.intersects(ElementFlags::VARIADIC) {
+            for (i, &e) in element_types.iter().enumerate() {
+                if i < element_flags.len() && element_flags[i].intersects(ElementFlags::VARIADIC) && self.flags(e).intersects(TypeFlags::NEVER | TypeFlags::UNION) {
+                    let check: Vec<TypeId> = element_types
+                        .iter()
+                        .enumerate()
+                        .map(|(j, t)| if j < element_flags.len() && element_flags[j].intersects(ElementFlags::VARIADIC) { *t } else { self.unknown })
+                        .collect();
+                    if self.check_cross_product_union(&check) {
+                        let types = element_types.clone();
+                        return self.map_type(e, |c, t| {
+                            let mut v = types.clone();
+                            v[i] = t;
+                            c.create_normalized_tuple_type(target, v)
+                        });
+                    }
+                }
+            }
+        }
+        let mut n = TupleNormalizer::new();
+        let arity = element_flags.len().min(element_types.len());
+        for i in 0..arity {
+            let (t, flags, label) = (element_types[i], element_flags[i], labels.get(i).cloned().flatten());
+            if !flags.intersects(ElementFlags::VARIADIC) {
+                n.add(t, flags, label);
+                continue;
+            }
+            if self.flags(t).intersects(TypeFlags::ANY) {
+                n.add(t, ElementFlags::REST, label);
+            } else if self.flags(t).intersects(TypeFlags::INSTANTIABLE_NON_PRIMITIVE) || self.is_generic_mapped_type(t) {
+                n.add(t, flags, label);
+            } else if let Some(info) = self.tuple_info(t) {
+                let spread = self.element_types(t);
+                let spread_labels = match &self.ty(self.reference_target(t).expect("a tuple")).data {
+                    TypeData::Object(ObjectKind::TupleTarget { labels, .. }) => labels.clone(),
+                    _ => Vec::new(),
+                };
+                for (j, s) in spread.into_iter().enumerate() {
+                    n.add(s, info.element_flags[j], spread_labels.get(j).cloned().flatten());
+                }
+            } else {
+                let s = if self.is_array_like_type(t) { self.get_index_type_of_type_or(t, self.number, self.error) } else { self.error };
+                n.add(s, ElementFlags::REST, label);
+            }
+        }
+        for i in 0..n.last_required.max(0) as usize {
+            if n.flags[i].intersects(ElementFlags::OPTIONAL) {
+                n.flags[i] = ElementFlags::REQUIRED;
+            }
+        }
+        if n.first_rest >= 0 && n.first_rest < n.last_optional_or_rest {
+            let (first, last) = (n.first_rest as usize, n.last_optional_or_rest as usize);
+            let mut types = Vec::with_capacity(last - first + 1);
+            for i in first..=last {
+                let t = n.types[i];
+                types.push(if n.flags[i].intersects(ElementFlags::VARIADIC) { self.get_indexed_access_type(t, self.number) } else { t });
+            }
+            n.types[first] = self.get_union_type(&types);
+            n.types.drain(first + 1..=last);
+            n.flags.drain(first + 1..=last);
+            n.labels.drain(first + 1..=last);
+        }
+        if element_types.len() > element_flags.len() {
+            n.types.push(element_types[element_flags.len()]);
+        }
+        if n.flags.len() == 1 && n.flags[0].intersects(ElementFlags::REST) {
+            return self.create_array_type(n.types[0], readonly);
+        }
+        let normalized = self.tuple_target(&n.flags, readonly, n.labels);
+        self.create_type_reference(normalized, n.types)
     }
 
     fn tuple_target(&mut self, flags: &[ElementFlags], readonly: bool, labels: Vec<Option<String>>) -> TypeId {
-        let key = (flags.to_vec(), readonly);
+        let key = (flags.to_vec(), readonly, labels.clone());
         if let Some(t) = self.tuple_targets.get(&key) {
             return *t;
         }
@@ -540,7 +681,7 @@ impl<'a> Checker<'a> {
         for _ in flags {
             params.push(self.add(Type::new(TypeFlags::TYPE_PARAMETER, TypeData::TypeParameter { constraint: None, is_this: false, target: None, mapper: None })));
         }
-        let min_length = flags.iter().filter(|f| f.intersects(ElementFlags::REQUIRED)).count();
+        let min_length = flags.iter().filter(|f| f.intersects(ElementFlags::REQUIRED | ElementFlags::VARIADIC)).count();
         let fixed_length = flags.iter().take_while(|f| f.intersects(ElementFlags::FIXED)).count();
         let mut t = Type::new(
             TypeFlags::OBJECT,
@@ -906,6 +1047,7 @@ impl<'a> Checker<'a> {
             parameters.push(s);
         }
         let resolved_return = ret.map(|r| self.get_type_from_type_node(f, r));
+        let has_literal_types = params.items.iter().any(|p| matches!(p.type_annotation.as_deref(), Some(a) if matches!(a.type_annotation, TSType::TSLiteralType(_))));
         let sig = Signature {
             declaration: decl,
             type_parameters,
@@ -914,6 +1056,7 @@ impl<'a> Checker<'a> {
             has_rest,
             resolved_return,
             is_construct,
+            has_literal_types,
             ..Signature::default()
         };
         let id = self.add_signature(sig);
@@ -997,4 +1140,36 @@ fn normalize(p: &std::path::Path) -> String {
         }
     }
     out.join("/").replace("//", "/")
+}
+
+/// `TupleNormalizer`.
+struct TupleNormalizer {
+    types: Vec<TypeId>,
+    flags: Vec<ElementFlags>,
+    labels: Vec<Option<String>>,
+    last_required: isize,
+    first_rest: isize,
+    last_optional_or_rest: isize,
+}
+
+impl TupleNormalizer {
+    fn new() -> Self {
+        TupleNormalizer { types: Vec::new(), flags: Vec::new(), labels: Vec::new(), last_required: -1, first_rest: -1, last_optional_or_rest: -1 }
+    }
+
+    fn add(&mut self, t: TypeId, flags: ElementFlags, label: Option<String>) {
+        let index = self.types.len() as isize;
+        if flags.intersects(ElementFlags::REQUIRED) {
+            self.last_required = index;
+        }
+        if flags.intersects(ElementFlags::REST) && self.first_rest < 0 {
+            self.first_rest = index;
+        }
+        if flags.intersects(ElementFlags::OPTIONAL | ElementFlags::REST) {
+            self.last_optional_or_rest = index;
+        }
+        self.types.push(t);
+        self.flags.push(flags);
+        self.labels.push(label);
+    }
 }

@@ -87,7 +87,9 @@ impl Checker<'_> {
             if skip_augment {
                 return None;
             }
-            let function = if !r.call_signatures.is_empty() {
+            let function = if t == self.any_function_type {
+                self.global_type("Function")
+            } else if !r.call_signatures.is_empty() {
                 self.global_type("CallableFunction").or_else(|| self.global_type("Function"))
             } else if !r.construct_signatures.is_empty() {
                 self.global_type("NewableFunction").or_else(|| self.global_type("Function"))

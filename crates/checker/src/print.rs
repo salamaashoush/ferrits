@@ -84,7 +84,10 @@ impl Checker<'_> {
             }
             TypeData::Literal { value, .. } => literal_text(value),
             TypeData::ComputedEnum { .. } => "number".to_string(),
-            TypeData::UniqueSymbol { name } => format!("typeof {name}"),
+            TypeData::UniqueSymbol { name } => match self.ty(t).symbol {
+                Some(s) => format!("typeof {}", self.symbol_access_name(s)),
+                None => format!("typeof {name}"),
+            },
             TypeData::Union { types, .. } => {
                 let parts = self.format_union_types(types);
                 let text: Vec<String> = parts.iter().map(|p| self.print(*p, Ctx::Union, seen)).collect();
@@ -335,7 +338,10 @@ impl Checker<'_> {
         let sym = self.symbols.get(p).clone();
         let optional = sym.flags.intersects(SymbolFlags::OPTIONAL);
         let q = if optional { "?" } else { "" };
-        let name = property_name_text(&sym.name);
+        let name = match self.links.get(&p).and_then(|l| l.name_type).and_then(|n| self.ty(n).symbol.filter(|_| self.flags(n).intersects(TypeFlags::UNIQUE_ES_SYMBOL))) {
+            Some(s) => format!("[{}]", self.symbol_access_name(s)),
+            None => property_name_text(&sym.name),
+        };
         if sym.flags.intersects(SymbolFlags::METHOD) {
             let t = self.get_type_of_symbol(p);
             let r = self.resolve_structured_type_members(t);
@@ -464,10 +470,19 @@ impl Checker<'_> {
         if !self.push_resolution(crate::checker::Resolving::Return(s)) {
             return self.error;
         }
-        let mut t = match (sig.target, sig.mapper) {
-            (Some(target), Some(m)) => {
+        let mut t = match (sig.target, sig.mapper, &sig.composite) {
+            (Some(target), Some(m), _) => {
                 let base = self.return_type_of_signature(target);
                 self.instantiate_type(base, Some(m))
+            }
+            (_, mapper, Some((is_union, list))) => {
+                let returns: Vec<TypeId> = list.iter().map(|x| self.return_type_of_signature(*x)).collect();
+                let combined = if *is_union {
+                    self.get_union_type_ex(&returns, crate::checker::UnionReduction::Subtype, None, None)
+                } else {
+                    self.get_intersection_type(&returns, None)
+                };
+                self.instantiate_type(combined, mapper)
             }
             _ => self.inferred_return_type(s),
         };
@@ -517,6 +532,31 @@ fn literal_text(v: &Literal) -> String {
 
 /// A property name as a type literal prints it: an identifier as itself,
 /// anything else quoted.
+impl Checker<'_> {
+    /// How a symbol is reached from where types are printed: a member of an
+    /// interface through the variable of that interface's type, as
+    /// `Symbol.iterator`, a namespace's or a class's member through it.
+    fn symbol_access_name(&mut self, s: SymbolId) -> String {
+        let sym = self.symbols.get(s).clone();
+        let Some(parent) = sym.parent else { return sym.name };
+        let parent_flags = self.symbols.get(parent).flags;
+        if parent_flags.intersects(SymbolFlags::INTERFACE) {
+            let declared = self.get_declared_type_of_symbol(parent);
+            let globals: Vec<(String, SymbolId)> = self.symbols.globals.iter().map(|(n, g)| (n.clone(), *g)).collect();
+            for (name, g) in globals {
+                if self.symbols.get(g).flags.intersects(SymbolFlags::VARIABLE) && self.get_type_of_symbol(g) == declared {
+                    return format!("{name}.{}", sym.name);
+                }
+            }
+            return sym.name;
+        }
+        if parent_flags.intersects(SymbolFlags::CLASS | SymbolFlags::VALUE_MODULE | SymbolFlags::ENUM) {
+            return format!("{}.{}", self.symbol_access_name(parent), sym.name);
+        }
+        sym.name
+    }
+}
+
 fn property_name_text(name: &str) -> String {
     let ident = is_identifier_text(name);
     let numeric = !name.is_empty() && name.chars().all(|c| c.is_ascii_digit());
