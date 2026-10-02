@@ -58,7 +58,16 @@ impl<'a> Checker<'a> {
         target
     }
 
-    fn alias_target(&self, s: SymbolId) -> Option<SymbolId> {
+    pub(crate) fn alias_target(&self, s: SymbolId) -> Option<SymbolId> {
+        self.alias_target_at_depth(s, 0)
+    }
+
+    /// `alias_target` counting the aliases followed, so a cycle of them
+    /// resolves to nothing rather than without end.
+    fn alias_target_at_depth(&self, s: SymbolId, depth: u32) -> Option<SymbolId> {
+        if depth > 32 {
+            return None;
+        }
         let d = *self.symbols.get(s).declarations.first()?;
         let sem = self.sem(d.file);
         let nodes = sem.nodes();
@@ -72,6 +81,39 @@ impl<'a> Checker<'a> {
                 }
                 AstKind::ImportDefaultSpecifier(_) => break (nodes.parent_id(at), Some("default".to_string())),
                 AstKind::ImportNamespaceSpecifier(_) => break (nodes.parent_id(at), None),
+                // `import x = A.B` names an entity; `import x = require("m")`
+                // a module.
+                AstKind::TSImportEqualsDeclaration(e) => {
+                    return match &e.module_reference {
+                        // A lone name must be a namespace
+                        // (`getSymbolOfPartOfRightHandSideOfImportEquals`).
+                        TSModuleReference::IdentifierReference(id) => self
+                            .resolve_entity_without_caching(d.file, id, &[], depth + 1)
+                            .filter(|t| self.symbols.get(*t).flags.intersects(SymbolFlags::NAMESPACE)),
+                        TSModuleReference::QualifiedName(q) => {
+                            let mut names = Vec::new();
+                            let mut left = &q.left;
+                            names.push(q.right.name.as_str());
+                            loop {
+                                match left {
+                                    TSTypeName::QualifiedName(inner) => {
+                                        names.push(inner.right.name.as_str());
+                                        left = &inner.left;
+                                    }
+                                    TSTypeName::IdentifierReference(id) => {
+                                        names.reverse();
+                                        break self.resolve_entity_without_caching(d.file, id, &names, depth + 1);
+                                    }
+                                    TSTypeName::ThisExpression(_) => break None,
+                                }
+                            }
+                        }
+                        TSModuleReference::ExternalModuleReference(r) => {
+                            let file = self.module_file(d.file, r.expression.value.as_str())?;
+                            self.symbols.file_symbols[file as usize]
+                        }
+                    };
+                }
                 AstKind::Program(_) => return None,
                 _ => at = nodes.parent_id(at),
             }
@@ -83,6 +125,26 @@ impl<'a> Checker<'a> {
             None => Some(module),
             Some(name) => self.symbols.get(module).exports.as_ref()?.get(&name).copied(),
         }
+    }
+
+    /// An entity name's symbol, `A` then each export along `.B.C`, through
+    /// aliases on the way without caching them, since this runs where only
+    /// a shared borrow is held.
+    fn resolve_entity_without_caching(&self, f: FileId, id: &IdentifierReference<'a>, rest: &[&str], depth: u32) -> Option<SymbolId> {
+        if depth > 32 {
+            return None;
+        }
+        let mut s = self.resolve_reference(f, id)?;
+        if self.symbols.get(s).flags.intersects(SymbolFlags::ALIAS) {
+            s = self.links.get(&s).and_then(|l| l.target).or_else(|| self.alias_target_at_depth(s, depth + 1))?;
+        }
+        for name in rest {
+            s = self.symbols.get(s).exports.as_ref()?.get(*name).copied()?;
+            if self.symbols.get(s).flags.intersects(SymbolFlags::ALIAS) {
+                s = self.links.get(&s).and_then(|l| l.target).or_else(|| self.alias_target_at_depth(s, depth + 1))?;
+            }
+        }
+        Some(s)
     }
 
     /// The file a relative specifier names among the program's files.

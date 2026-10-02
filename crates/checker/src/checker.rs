@@ -100,6 +100,10 @@ pub struct Checker<'a> {
     pub(crate) base_constructor_types: FxHashMap<TypeId, TypeId>,
     /// `unresolvedSymbols` by dotted path, and `errorTypes` by alias.
     pub(crate) unresolved_symbols: FxHashMap<String, SymbolId>,
+    /// The aliases among the globals, the candidates `getSymbolTableAliases`
+    /// gives for the global table.
+    pub(crate) global_aliases: Vec<SymbolId>,
+    pub(crate) global_aliases_known: bool,
     pub(crate) error_types: FxHashMap<Alias, TypeId>,
     /// Per file, the scope each scope-creating node creates.
     pub(crate) created_scopes: FxHashMap<crate::symbol::FileId, FxHashMap<oxc_syntax::node::NodeId, oxc_syntax::scope::ScopeId>>,
@@ -255,6 +259,8 @@ impl<'a> Checker<'a> {
             base_types_partial: FxHashMap::default(),
             base_constructor_types: FxHashMap::default(),
             unresolved_symbols: FxHashMap::default(),
+            global_aliases: Vec::new(),
+            global_aliases_known: false,
             error_types: FxHashMap::default(),
             created_scopes: FxHashMap::default(),
             resolving: Vec::new(),

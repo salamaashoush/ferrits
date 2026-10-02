@@ -42,13 +42,12 @@ impl Checker<'_> {
                 None => sym.name.clone(),
             };
         }
+        if let Some(name) = self.accessible_name(s, meaning) {
+            return name;
+        }
         match sym.parent {
-            Some(p)
-                if self.symbols.get(p).flags.intersects(SymbolFlags::MODULE)
-                    && !self.symbols.get(p).name.starts_with('"')
-                    && !self.is_accessible_by_name(s, meaning) =>
-            {
-                let left = if meaning == SymbolFlags::VALUE { SymbolFlags::VALUE } else { SymbolFlags::NAMESPACE };
+            Some(p) if self.symbols.get(p).flags.intersects(SymbolFlags::MODULE) && !self.symbols.get(p).name.starts_with('"') => {
+                let left = crate::accessibility::qualified_left_meaning(meaning);
                 format!("{}.{}", self.qualified_name_for(p, left), sym.name)
             }
             _ => sym.name.clone(),

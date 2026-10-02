@@ -278,6 +278,7 @@ fn declared_bindings<'x>(d: &'x Declaration<'x>) -> Vec<&'x BindingIdentifier<'x
         Declaration::TSInterfaceDeclaration(i) => vec![&i.id],
         Declaration::TSEnumDeclaration(e) => vec![&e.id],
         Declaration::TSNamespaceDeclaration(m) => vec![&m.id],
+        Declaration::TSImportEqualsDeclaration(i) => vec![&i.id],
         _ => Vec::new(),
     }
 }

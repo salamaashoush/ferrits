@@ -25,6 +25,11 @@ impl Checker<'_> {
         {
             return Some(t);
         }
+        // A name in `import x = A.B.C`: the whole is what the alias names, a
+        // qualifier the namespace it names.
+        if let Some(t) = self.type_of_import_equals_name(f, node) {
+            return Some(t);
+        }
         // `getRegularTypeOfExpression`: the right side of a property access
         // is the access.
         let at = match self.sem(f).nodes().kind(parent) {
@@ -123,5 +128,74 @@ impl Checker<'_> {
             _ => None,
         };
         Some(self.get_type_with_this_argument(base, this))
+    }
+
+    fn type_of_import_equals_name(&mut self, f: FileId, node: NodeId) -> Option<TypeId> {
+        let nodes = self.sem(f).nodes();
+        if !matches!(nodes.kind(node), AstKind::IdentifierReference(_) | AstKind::IdentifierName(_)) {
+            return None;
+        }
+        let mut top = node;
+        while let AstKind::TSQualifiedName(q) = nodes.parent_kind(top) {
+            let qid = nodes.parent_id(top);
+            // A qualified name's left is a qualifier; its right climbs.
+            if type_name_node_id(&q.left) == top {
+                break;
+            }
+            top = qid;
+        }
+        let mut decl = top;
+        while let AstKind::TSQualifiedName(_) = nodes.parent_kind(decl) {
+            decl = nodes.parent_id(decl);
+        }
+        let AstKind::TSImportEqualsDeclaration(e) = nodes.parent_kind(decl) else { return None };
+        let s = if top == decl {
+            let alias = self.binding_symbol(f, &e.id)?;
+            let target = self.resolve_alias(alias);
+            if target == alias {
+                return Some(self.error);
+            }
+            target
+        } else {
+            self.entity_symbol_at(f, node, 0)?
+        };
+        // `isInRightSideOfImportOrExportAssignment`: the type it declares,
+        // or its value's where it declares none.
+        let declared = self.get_declared_type_of_symbol(s);
+        Some(if self.is_error_type(declared) { self.get_type_of_symbol(s) } else { declared })
+    }
+
+    /// The symbol a part of an entity name stands for, by its left.
+    fn entity_symbol_at(&mut self, f: FileId, node: NodeId, depth: u32) -> Option<crate::symbol::SymbolId> {
+        if depth > 32 {
+            return None;
+        }
+        let nodes = self.sem(f).nodes();
+        match nodes.kind(node) {
+            AstKind::IdentifierReference(id) => {
+                let s = self.resolve_reference(f, id)?;
+                Some(self.resolve_alias(s))
+            }
+            AstKind::IdentifierName(n) => {
+                let AstKind::TSQualifiedName(q) = nodes.parent_kind(node) else { return None };
+                let left = self.entity_symbol_at(f, type_name_node_id(&q.left), depth + 1)?;
+                let s = self.symbols.get(left).exports.as_ref()?.get(n.name.as_str()).copied()?;
+                Some(self.resolve_alias(s))
+            }
+            AstKind::TSQualifiedName(q) => {
+                let left = self.entity_symbol_at(f, type_name_node_id(&q.left), depth + 1)?;
+                let s = self.symbols.get(left).exports.as_ref()?.get(q.right.name.as_str()).copied()?;
+                Some(self.resolve_alias(s))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn type_name_node_id(name: &oxc_ast::ast::TSTypeName<'_>) -> NodeId {
+    match name {
+        oxc_ast::ast::TSTypeName::IdentifierReference(id) => id.node_id(),
+        oxc_ast::ast::TSTypeName::QualifiedName(q) => q.node_id(),
+        oxc_ast::ast::TSTypeName::ThisExpression(t) => t.node_id(),
     }
 }
