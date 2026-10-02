@@ -342,7 +342,15 @@ impl TypeRelation<'_> {
                 !members.is_empty() && members.iter().all(|m| self.compatible(m, w))
             }
             (g, Ty::Sum(_) | Ty::Unknown) => match self.a.tagged_members(want) {
-                Some(ms) => ms.iter().any(|m| self.compatible(g, m)),
+                // A sum carrying the described box, `object`, tags a record
+                // or an array by its shape as `unknown` does, whatever its
+                // slots hold: the container carries that word.
+                Some(ms) => {
+                    ms.iter().any(|m| self.compatible(g, m))
+                        || (crate::ty::shape_tagged(want, &ms)
+                            && crate::ty::unknown_member_for(g).is_some_and(|u| ms.contains(&u))
+                            && self.compatible(g, &Ty::Unknown))
+                }
                 None => false,
             },
             // A value with the methods a structural type names is one of it.
