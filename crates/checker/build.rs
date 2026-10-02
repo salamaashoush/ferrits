@@ -21,6 +21,31 @@ fn main() {
         writeln!(out, "    ({short:?}, include_str!({:?})),", dir.join(&n).display().to_string()).expect("writing to a string");
     }
     out.push_str("];\n");
+    // The declarations of node's own modules and globals, `@types/node` and
+    // the `undici-types` it imports, each by its path under `types/`.
+    let types = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("types");
+    println!("cargo:rerun-if-changed={}", types.display());
+    let mut files = Vec::new();
+    collect(&types, &types, &mut files);
+    files.sort();
+    out.push_str("pub static TYPES: &[(&str, &str)] = &[\n");
+    for (rel, abs) in files {
+        writeln!(out, "    ({rel:?}, include_str!({abs:?})),").expect("writing to a string");
+    }
+    out.push_str("];\n");
     let dest = std::path::Path::new(&std::env::var("OUT_DIR").expect("cargo sets OUT_DIR")).join("libs.rs");
     std::fs::write(dest, out).expect("OUT_DIR is writable");
+}
+
+fn collect(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.filter_map(|e| e.ok()) {
+        let p = e.path();
+        if p.is_dir() {
+            collect(root, &p, out);
+        } else if p.to_string_lossy().ends_with(".d.ts") {
+            let rel = p.strip_prefix(root).expect("under the root").to_string_lossy().to_string();
+            out.push((rel, p.display().to_string()));
+        }
+    }
 }

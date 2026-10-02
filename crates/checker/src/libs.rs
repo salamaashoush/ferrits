@@ -63,3 +63,38 @@ pub fn default_libs(target: Option<&str>, libs: &[String]) -> Vec<(&'static str,
     };
     closure(&entry)
 }
+
+/// The library files `default_libs` names, parsed and kept for the life of
+/// the process, which is how long a compilation reads them.
+pub fn parse_libs(target: Option<&str>, libs: &[String]) -> Vec<crate::SourceFile<'static>> {
+    let mut out = Vec::new();
+    for (name, text) in default_libs(target, libs) {
+        let alloc: &'static oxc_allocator::Allocator = Box::leak(Box::default());
+        let parsed = oxc_parser::Parser::new(alloc, text, oxc_span::SourceType::d_ts()).parse();
+        let program: &'static oxc_ast::ast::Program<'static> = alloc.alloc(parsed.program);
+        let semantic = oxc_semantic::SemanticBuilder::new().with_build_nodes(true).build(program).semantic;
+        let semantic: &'static oxc_semantic::Semantic<'static> = Box::leak(Box::new(semantic));
+        out.push(crate::SourceFile { name: format!("lib.{name}.d.ts"), program, semantic, node_base: 0 });
+    }
+    out
+}
+
+/// Where the bundled declarations of node's surface are named from, so a
+/// relative import between them resolves among them.
+pub const TYPES_ROOT: &str = "/@tsllvm/types";
+
+/// Node's declarations, `@types/node` and the `undici-types` it imports,
+/// parsed and kept for the life of the process. Read for types only: the
+/// compiler's own table decides how each member is compiled.
+pub fn parse_node_types() -> Vec<crate::SourceFile<'static>> {
+    let mut out = Vec::new();
+    for (rel, text) in TYPES {
+        let alloc: &'static oxc_allocator::Allocator = Box::leak(Box::default());
+        let parsed = oxc_parser::Parser::new(alloc, text, oxc_span::SourceType::d_ts()).parse();
+        let program: &'static oxc_ast::ast::Program<'static> = alloc.alloc(parsed.program);
+        let semantic = oxc_semantic::SemanticBuilder::new().with_build_nodes(true).build(program).semantic;
+        let semantic: &'static oxc_semantic::Semantic<'static> = Box::leak(Box::new(semantic));
+        out.push(crate::SourceFile { name: format!("{TYPES_ROOT}/{rel}"), program, semantic, node_base: 0 });
+    }
+    out
+}

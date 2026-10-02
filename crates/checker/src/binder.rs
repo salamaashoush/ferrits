@@ -67,6 +67,12 @@ pub struct Symbols {
     /// binds once the name's type is known. Each carries the flags it
     /// would have been declared with and whether it is static.
     pub late_members: FxHashMap<SymbolId, Vec<(Decl, SymbolFlags, bool)>>,
+    /// `declare module "x" { ... }` in a global script, by name, every block
+    /// of one name merged into one module symbol.
+    pub ambient_modules: FxHashMap<String, SymbolId>,
+    /// `export * from "x"`: the module symbol, the file the specifier is
+    /// read in, and the specifier, which the checker resolves.
+    pub export_stars: Vec<(SymbolId, FileId, String)>,
 }
 
 impl Symbols {
@@ -187,13 +193,17 @@ fn bind_locals(s: &mut Symbols, file: FileId, f: &SourceFile<'_>) {
     for id in scoping.symbol_ids() {
         let name = scoping.symbol_name(id);
         let binding = translate(scoping.symbol_flags(id));
-        let at_top = scoping.symbol_scope_id(id) == root;
-        let existing = if global && at_top { s.globals.get(name).copied() } else { None };
+        // A `declare global { }` block declares into the globals as a
+        // script's top level does.
+        let scope = scoping.symbol_scope_id(id);
+        let at_top = scope == root || matches!(nodes.kind(f.sem().scope_node(scope)), AstKind::TSGlobalDeclaration(_));
+        let into_globals = at_top && (global || scope != root);
+        let existing = if into_globals { s.globals.get(name).copied() } else { None };
         let sid = match existing {
             Some(g) => g,
             None => {
                 let sid = s.add(Symbol::new(SymbolFlags::NONE, name));
-                if global && at_top {
+                if into_globals {
                     s.globals.insert(name.to_string(), sid);
                 }
                 sid
@@ -269,17 +279,54 @@ fn bind_expandos(s: &mut Symbols, file: FileId, f: &SourceFile<'_>, expandos: Ve
 }
 
 /// A module file's exports, each the local it names: `export const x` is the
-/// local `x`, `export { a as b }` is `a` under `b`.
+/// local `x`, `export { a as b }` is `a` under `b`, and a re-export is an
+/// alias of what the other module exports. A global script's
+/// `declare module "x" { }` is a module of that name, every block of it one
+/// symbol.
 fn bind_exports(s: &mut Symbols, file: FileId, f: &SourceFile<'_>) {
     if s.file_symbols.len() <= file as usize {
         s.file_symbols.resize(file as usize + 1, None);
     }
     if !f.is_module() {
+        for stmt in &f.program.body {
+            let Statement::TSExternalModuleDeclaration(m) = stmt else { continue };
+            let Some(body) = &m.body else { continue };
+            let name = m.id.value.to_string();
+            let module = match s.ambient_modules.get(&name) {
+                Some(id) => *id,
+                None => {
+                    let id = s.add(Symbol::new(SymbolFlags::VALUE_MODULE | SymbolFlags::NAMESPACE_MODULE, format!("\"{name}\"")));
+                    s.get_mut(id).exports = Some(SymbolTable::default());
+                    s.ambient_modules.insert(name, id);
+                    id
+                }
+            };
+            s.get_mut(module).add_declaration(Decl { file, node: m.node_id() }, SymbolFlags::VALUE_MODULE);
+            // `setExportContextFlag`: a block with no export declaration of
+            // its own exports everything it declares.
+            let implicit = !body.body.iter().any(|st| {
+                matches!(
+                    st,
+                    Statement::ExportNamedDeclaration(_)
+                        | Statement::ExportAllDeclaration(_)
+                        | Statement::ExportFromDeclaration(_)
+                        | Statement::ExportDefaultDeclaration(_)
+                        | Statement::TSExportAssignment(_)
+                )
+            });
+            bind_module_statements(s, file, f, module, &body.body, implicit);
+        }
         return;
     }
     let module = s.add(Symbol::new(SymbolFlags::VALUE_MODULE, format!("\"{}\"", f.name)));
     s.get_mut(module).exports = Some(SymbolTable::default());
     s.file_symbols[file as usize] = Some(module);
+    bind_module_statements(s, file, f, module, &f.program.body, false);
+}
+
+/// What one module body exports into `module`, the declarations it writes
+/// unmarked too where `implicit` says the body is an ambient module's.
+fn bind_module_statements(s: &mut Symbols, file: FileId, f: &SourceFile<'_>, module: SymbolId, body: &[Statement<'_>], implicit: bool) {
     let scoping = f.sem().scoping();
     let local_of = |s: &Symbols, id: &BindingIdentifier<'_>| -> Option<SymbolId> {
         Some(s.locals[file as usize][id.symbol_id.get()?.index()])
@@ -293,7 +340,16 @@ fn bind_exports(s: &mut Symbols, file: FileId, f: &SourceFile<'_>) {
             table.insert(name.to_string(), id);
         }
     };
-    for stmt in &f.program.body {
+    // A re-export is an alias whose declaration says what it re-exports.
+    let alias = |s: &mut Symbols, name: &str, node: oxc_syntax::node::NodeId| -> SymbolId {
+        let id = s.add(Symbol::new(SymbolFlags::NONE, name));
+        let decl = Decl { file, node };
+        s.get_mut(id).add_declaration(decl, SymbolFlags::ALIAS);
+        s.get_mut(id).parent = Some(module);
+        s.declared.insert(decl, id);
+        id
+    };
+    for stmt in body {
         match stmt {
             Statement::ExportDeclaration(e) => {
                 for id in declared_bindings(&e.declaration) {
@@ -311,6 +367,21 @@ fn bind_exports(s: &mut Symbols, file: FileId, f: &SourceFile<'_>) {
                     }
                 }
             }
+            Statement::ExportFromDeclaration(e) => {
+                for spec in &e.specifiers {
+                    let name = spec.exported.name().to_string();
+                    let id = alias(s, &name, spec.node_id());
+                    put(s, &name, id);
+                }
+            }
+            Statement::ExportAllDeclaration(e) => match &e.exported {
+                Some(exported) => {
+                    let name = exported.name().to_string();
+                    let id = alias(s, &name, e.node_id());
+                    put(s, &name, id);
+                }
+                None => s.export_stars.push((module, file, e.source.value.to_string())),
+            },
             Statement::ExportDefaultDeclaration(e) => {
                 let named = match &e.declaration {
                     ExportDefaultDeclarationKind::FunctionDeclaration(f) => f.id.as_ref().and_then(|i| local_of(s, i)),
@@ -321,6 +392,15 @@ fn bind_exports(s: &mut Symbols, file: FileId, f: &SourceFile<'_>) {
                 };
                 if let Some(id) = named {
                     put(s, internal::DEFAULT, id);
+                }
+            }
+            other if implicit => {
+                if let Some(d) = other.as_declaration() {
+                    for id in declared_bindings(d) {
+                        if let Some(sym) = local_of(s, id) {
+                            put(s, id.name.as_str(), sym);
+                        }
+                    }
                 }
             }
             _ => {}

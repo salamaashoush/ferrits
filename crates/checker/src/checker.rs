@@ -434,6 +434,7 @@ impl<'a> Checker<'a> {
         c.any_function_type = c.add(Type::new(TypeFlags::OBJECT, TypeData::Object(ObjectKind::Anonymous { mapper: None, decl: None, target: None })));
         c.types[c.any_function_type.0 as usize].object_flags = ObjectFlags::ANONYMOUS | ObjectFlags::NON_INFERRABLE_TYPE;
         c.resolved.insert(c.any_function_type, Resolved::default());
+        c.merge_export_stars();
         c
     }
 

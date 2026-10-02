@@ -47,6 +47,7 @@ mod properties;
 mod query;
 mod relater;
 mod reuse;
+mod view;
 mod signatures;
 mod symbol;
 mod template;
@@ -56,11 +57,12 @@ mod union_signatures;
 mod widening;
 
 pub use binder::SourceFile;
-pub use libs::{closure as lib_closure, default_libs, lib};
+pub use libs::{closure as lib_closure, default_libs, lib, parse_libs, parse_node_types};
 pub use checker::{Checker, Diagnostic, Options};
 pub use relater::Relation;
 pub use symbol::{Decl, FileId, Symbol, SymbolFlags, SymbolId};
 pub use types::{TypeFlags, TypeId};
+pub use view::{ObjectView, PropertyView, SignatureView, TupleElement, TypeView};
 
 #[cfg(test)]
 mod tests;

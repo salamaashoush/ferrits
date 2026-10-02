@@ -111,6 +111,9 @@ impl<'a> Checker<'a> {
                 }
                 AstKind::ImportDefaultSpecifier(_) => break (nodes.parent_id(at), Some("default".to_string())),
                 AstKind::ImportNamespaceSpecifier(_) => break (nodes.parent_id(at), None),
+                // `export { a as b } from "m"` and `export * as ns from "m"`.
+                AstKind::ExportSpecifier(sp) => break (nodes.parent_id(at), Some(sp.local.name().to_string())),
+                AstKind::ExportAllDeclaration(_) => break (at, None),
                 // `import x = A.B` names an entity; `import x = require("m")`
                 // a module.
                 AstKind::TSImportEqualsDeclaration(e) => {
@@ -138,22 +141,96 @@ impl<'a> Checker<'a> {
                                 }
                             }
                         }
-                        TSModuleReference::ExternalModuleReference(r) => {
-                            let file = self.module_file(d.file, r.expression.value.as_str())?;
-                            self.symbols.file_symbols[file as usize]
-                        }
+                        TSModuleReference::ExternalModuleReference(r) => self.module_symbol(d.file, r.expression.value.as_str()),
                     };
                 }
                 AstKind::Program(_) => return None,
                 _ => at = nodes.parent_id(at),
             }
         };
-        let AstKind::ImportDeclaration(import) = nodes.kind(spec) else { return None };
-        let file = self.module_file(d.file, import.source.value.as_str())?;
-        let module = self.symbols.file_symbols[file as usize]?;
-        match imported {
-            None => Some(module),
-            Some(name) => self.symbols.get(module).exports.as_ref()?.get(&name).copied(),
+        let source = match nodes.kind(spec) {
+            AstKind::ImportDeclaration(import) => import.source.value.as_str(),
+            AstKind::ExportFromDeclaration(export) => export.source.value.as_str(),
+            AstKind::ExportAllDeclaration(export) => export.source.value.as_str(),
+            _ => return None,
+        };
+        let module = self.module_symbol(d.file, source)?;
+        let found = match imported {
+            None => return Some(module),
+            Some(name) => self.symbols.get(module).exports.as_ref()?.get(&name).copied()?,
+        };
+        // `resolveAlias` follows a re-export to what it re-exports.
+        if self.symbols.get(found).flags.intersects(SymbolFlags::ALIAS) && found != d_symbol(self, d) {
+            return self.alias_target_at_depth(found, depth + 1).or(Some(found));
+        }
+        Some(found)
+    }
+
+    /// The symbol an import type names: the module, or the export its
+    /// qualifier reaches through it.
+    pub(crate) fn import_type_symbol(&mut self, f: FileId, i: &'a TSImportType<'a>) -> Option<SymbolId> {
+        let module = self.module_symbol(f, i.source.value.as_str())?;
+        fn names<'b>(q: &'b TSImportTypeQualifier<'b>, out: &mut Vec<&'b str>) {
+            match q {
+                TSImportTypeQualifier::Identifier(id) => out.push(id.name.as_str()),
+                TSImportTypeQualifier::QualifiedName(n) => {
+                    names(&n.left, out);
+                    out.push(n.right.name.as_str());
+                }
+            }
+        }
+        let mut path = Vec::new();
+        if let Some(q) = &i.qualifier {
+            names(q, &mut path);
+        }
+        let mut s = module;
+        for name in path {
+            let next = self.symbols.get(s).exports.as_ref()?.get(name).copied()?;
+            s = self.resolve_alias(next);
+        }
+        Some(s)
+    }
+
+    /// `resolveExternalModuleName`: the module a specifier names from a
+    /// file, a file the host resolved or a `declare module` of that name.
+    pub(crate) fn module_symbol(&self, from: FileId, spec: &str) -> Option<SymbolId> {
+        if let Some(file) = self.module_file(from, spec)
+            && let Some(m) = self.symbols.file_symbols.get(file as usize).copied().flatten()
+        {
+            return Some(m);
+        }
+        self.symbols.ambient_modules.get(spec).copied()
+    }
+
+    /// The module resolution the host made, and the exports `export *`
+    /// brings in under it (`getExportsOfModule`'s export stars), each name
+    /// a module exports itself winning over one a star brings.
+    pub fn set_module_resolutions(&mut self, resolutions: rustc_hash::FxHashMap<(FileId, String), FileId>) {
+        self.module_resolutions = resolutions;
+        self.merge_export_stars();
+    }
+
+    pub(crate) fn merge_export_stars(&mut self) {
+        let stars = self.symbols.export_stars.clone();
+        for _ in 0..64 {
+            let mut changed = false;
+            for (module, file, spec) in &stars {
+                let Some(target) = self.module_symbol(*file, spec) else { continue };
+                let entries: Vec<(String, SymbolId)> = match &self.symbols.get(target).exports {
+                    Some(e) => e.iter().filter(|(n, _)| n.as_str() != crate::symbol::internal::DEFAULT).map(|(n, s)| (n.clone(), *s)).collect(),
+                    None => continue,
+                };
+                let exports = self.symbols.get_mut(*module).exports.get_or_insert_default();
+                for (n, s) in entries {
+                    if let std::collections::hash_map::Entry::Vacant(e) = exports.entry(n) {
+                        e.insert(s);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
         }
     }
 
@@ -182,6 +259,11 @@ impl<'a> Checker<'a> {
     fn module_file(&self, from: FileId, spec: &str) -> Option<FileId> {
         if let Some(f) = self.module_resolutions.get(&(from, spec.to_string())) {
             return Some(*f);
+        }
+        // A package among the bundled declarations, `undici-types`.
+        if !spec.starts_with('.') && !spec.starts_with('/') {
+            let index = format!("{}/{spec}/index.d.ts", crate::libs::TYPES_ROOT);
+            return self.files.iter().position(|f| f.name == index).map(|i| i as FileId);
         }
         let base = std::path::Path::new(&self.files[from as usize].name).parent()?.to_path_buf();
         let wanted = base.join(spec);
@@ -324,6 +406,19 @@ impl<'a> Checker<'a> {
             }
             TSType::TSThisType(t) => self.this_type_at(f, t.node_id()),
             TSType::TSTypeQuery(q) => self.type_from_type_query(f, q),
+            // `import("m").T`: a type the module exports.
+            TSType::TSImportType(i) => {
+                if i.qualifier.is_none() {
+                    return self.error;
+                }
+                let Some(sym) = self.import_type_symbol(f, i) else { return self.error };
+                let sym = self.resolve_alias(sym);
+                let args: Vec<TypeId> = match &i.type_arguments {
+                    Some(a) => a.params.iter().map(|x| self.get_type_from_type_node(f, x)).collect(),
+                    None => Vec::new(),
+                };
+                if args.is_empty() { self.get_declared_type_of_symbol(sym) } else { self.type_reference_to_symbol(sym, args) }
+            }
             TSType::TSNamedTupleMember(m) => match m.element_type.as_ts_type() {
                 Some(t) => self.get_type_from_type_node(f, t),
                 None => self.error,
@@ -366,7 +461,14 @@ impl<'a> Checker<'a> {
                 self.record(f, this.node_id(), t);
                 t
             }
-            TSTypeQueryExprName::TSImportType(_) => return self.error,
+            // `typeof import("m")` and `typeof import("m").x`.
+            TSTypeQueryExprName::TSImportType(i) => match self.import_type_symbol(f, i) {
+                Some(sym) => {
+                    let sym = self.resolve_alias(sym);
+                    self.get_type_of_symbol(sym)
+                }
+                None => return self.error,
+            },
         };
         let t = match &q.type_arguments {
             Some(a) => {
@@ -1567,4 +1669,10 @@ fn array_element_type_node<'b>(t: &'b TSType<'b>) -> Option<&'b TSType<'b>> {
         TSType::TSArrayType(a) => Some(&a.element_type),
         _ => None,
     }
+}
+
+/// The symbol an alias declaration declared, which a re-export chain must not
+/// come back to.
+fn d_symbol(c: &Checker<'_>, d: Decl) -> SymbolId {
+    c.symbols.declared.get(&d).copied().unwrap_or(SymbolId(u32::MAX))
 }
