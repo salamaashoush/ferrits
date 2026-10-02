@@ -172,6 +172,26 @@ impl<'a> Builder<'a> {
                     {
                         self.checked_narrow(rv, got, r, &w)
                     }
+                    // `x as T` over a `T | undefined` is `x!` written the other
+                    // way round, and the value is looked at where `!` looks.
+                    Some(w) if got.is_opt()
+                        && !w.is_opt()
+                        && !matches!(got.inner(), Ty::Sum(_) | Ty::Unknown)
+                        && (*got.inner() == w || got.inner().assignable_to(&w))
+                        && crate::infer::Infer::downcast_base(self.a, &got, &w).is_none() =>
+                    {
+                        let node = e.node_id();
+                        let wr = self.node_repr(node);
+                        let r = if got.inner().is_ptr() { r } else { Repr::F64 };
+                        let read = self.read_after(node);
+                        if !got.inner().is_ptr() && read.is_none() {
+                            return Ok(self.convert(rv, got, r, &w, wr));
+                        }
+                        let o = self.materialise(rv, got.clone(), r);
+                        self.assert_present_reading(o.clone(), &got, read)?;
+                        let from = if got.inner().is_ptr() || got.inner().is_num() { got.inner().clone() } else { got.clone() };
+                        Ok(self.convert(RValue::Use(o), from, r, &w, wr))
+                    }
                     Some(w) if matches!(w.inner(), Ty::Iface(_)) => {
                         let wr = self.node_repr(e.node_id());
                         Ok(self.convert(rv, got, r, &w, wr))
