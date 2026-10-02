@@ -74,10 +74,14 @@ The pipeline is four stages, and each owns one question:
   naming it.
 - **build**: code from what infer decided.
 
-infer's own typing (`infer/flow/`, the type answers in `call.rs`, `expr.rs`,
-`check.rs` and `decl.rs`) is being replaced by the check stage one area at a
-time. Each step deletes what it replaced and is measured on upm's refusals.
-`docs/design/checker.md` has the order.
+**One implementation of each rule.** Inference, narrowing, relations and
+call resolution exist once, in the check stage, and nothing keeps a second
+copy for compatibility. When the check stage takes over an area, infer's
+version of it is deleted in the same change, and code moves or is extracted
+between the crates wherever that leaves one owner. infer's own typing
+(`infer/flow/`, the type answers in `call.rs`, `expr.rs`, `check.rs` and
+`decl.rs`) is being replaced this way one area at a time, each step measured
+on upm's refusals. `docs/design/checker.md` has the order.
 
 **Not this work:** matching `tsc`'s printed types (`typeToString`, annotation
 reuse, renamed type parameters), raising a score on `tsc`'s own test corpus,
