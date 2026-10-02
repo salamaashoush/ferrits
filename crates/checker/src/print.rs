@@ -132,7 +132,7 @@ impl Checker<'_> {
                 format!("{name}<{}>", self.print(*target, Ctx::Top, seen))
             }
             TypeData::Index { target } => format!("keyof {}", self.print(*target, Ctx::Element, seen)),
-            TypeData::IndexedAccess { object, index } => {
+            TypeData::IndexedAccess { object, index, .. } => {
                 format!("{}[{}]", self.print(*object, Ctx::Element, seen), self.print(*index, Ctx::Top, seen))
             }
             TypeData::Object(kind) => match (kind, ty.symbol) {

@@ -84,8 +84,11 @@ fn run(repo: &Path, rest: &[String]) -> bool {
             None => {
                 let Ok(expected) = std::fs::read_to_string(&baseline) else { continue };
                 let opts = options(&text);
+                let strict_option = |name: &str| opts.get(name).map_or(opts.get("strict").is_none_or(|v| v != "false"), |v| v == "true");
                 let checker_options = checker::Options {
                     no_unchecked_indexed_access: opts.get("nouncheckedindexedaccess").is_some_and(|v| v == "true"),
+                    no_implicit_any: strict_option("noimplicitany"),
+                    strict_property_initialization: strict_option("strictpropertyinitialization"),
                 };
                 let lib_files = libs.for_case(&opts);
                 run_case(&lib_files, &name, &text, &expected, checker_options, &mut tally, &mut report);

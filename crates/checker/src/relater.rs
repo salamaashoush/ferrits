@@ -1403,7 +1403,7 @@ impl Checker<'_> {
             }
             match (self.ty(source).data.clone(), self.ty(target).data.clone()) {
                 (TypeData::Index { target: a }, TypeData::Index { target: b }) => return self.is_related_to(r, a, b, RF_BOTH),
-                (TypeData::IndexedAccess { object: so, index: si }, TypeData::IndexedAccess { object: to, index: ti }) => {
+                (TypeData::IndexedAccess { object: so, index: si, .. }, TypeData::IndexedAccess { object: to, index: ti, .. }) => {
                     let mut result = self.is_related_to(r, so, to, RF_BOTH);
                     if result != FALSE {
                         result &= self.is_related_to(r, si, ti, RF_BOTH);
@@ -1525,7 +1525,7 @@ impl Checker<'_> {
                     return result;
                 }
                 if self.is_mapped_type_generic_indexed_access(source)
-                    && let TypeData::IndexedAccess { object, index } = self.ty(source).data
+                    && let TypeData::IndexedAccess { object, index, .. } = self.ty(source).data
                     && let Some(ic) = self.constraint_of_type(index)
                 {
                     let a = self.get_indexed_access_type(object, ic);
@@ -1656,8 +1656,8 @@ impl Checker<'_> {
                 }
                 return Some(FALSE);
             }
-        } else if let TypeData::IndexedAccess { object: to, index: ti } = self.ty(target).data {
-            if let TypeData::IndexedAccess { object: so, index: si } = self.ty(source).data {
+        } else if let TypeData::IndexedAccess { object: to, index: ti, .. } = self.ty(target).data {
+            if let TypeData::IndexedAccess { object: so, index: si, .. } = self.ty(source).data {
                 let mut result = self.is_related_to(r, so, to, RF_BOTH);
                 if result != FALSE {
                     result &= self.is_related_to(r, si, ti, RF_BOTH);
@@ -1770,7 +1770,7 @@ impl Checker<'_> {
             return None;
         }
         let tp = self.type_parameter_from_mapped_type(target);
-        if !keys_remapped && matches!(self.ty(template).data, TypeData::IndexedAccess { object, index } if object == source && index == tp) {
+        if !keys_remapped && matches!(self.ty(template).data, TypeData::IndexedAccess { object, index, .. } if object == source && index == tp) {
             return Some(TRUE);
         }
         if self.is_generic_mapped_type(source) {
@@ -1790,7 +1790,7 @@ impl Checker<'_> {
         }
         let non_null = self.filter_type(template, |c, x| !c.flags(x).intersects(TypeFlags::NULLABLE));
         if !keys_remapped
-            && let TypeData::IndexedAccess { object, index } = self.ty(non_null).data
+            && let TypeData::IndexedAccess { object, index, .. } = self.ty(non_null).data
             && index == tp
         {
             let result = self.is_related_to(r, source, object, RF_TARGET);

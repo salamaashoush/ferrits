@@ -60,20 +60,17 @@ impl<'a> Checker<'a> {
     }
 
     /// `checkPropertyAccessChain` and its element and private siblings.
-    pub(crate) fn check_member_chain(&mut self, f: FileId, object: &'a Expression<'a>, node: NodeId, access: ChainAccess<'a>) -> TypeId {
+    pub(crate) fn check_member_chain(&mut self, f: FileId, object: &'a Expression<'a>, node: NodeId, access: ChainAccess<'a>, mode: crate::expr::CheckMode) -> TypeId {
         let left = self.check_expression(f, object);
         let non_optional = self.get_optional_expression_type(left, f, object.node_id());
         let present = self.check_non_null_type(non_optional);
         let t = match access {
             ChainAccess::Property(name, name_node) => {
-                let t = self.check_property_access(f, present, &name, node, false);
+                let t = self.check_property_access(f, present, &name, node, mode);
                 self.record(f, name_node, t);
                 t
             }
-            ChainAccess::Element(index) => {
-                let i = self.check_expression(f, index);
-                self.check_element_access(f, present, i, node, false)
-            }
+            ChainAccess::Element(index) => self.check_element_access(f, present, index, node, mode),
         };
         self.propagate_optional_type_marker(t, f, node, non_optional != left)
     }

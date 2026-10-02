@@ -259,11 +259,11 @@ impl Checker<'_> {
                 let x = self.instantiate_type(target, Some(m));
                 self.get_index_type(x)
             }
-            TypeData::IndexedAccess { object, index } => {
+            TypeData::IndexedAccess { object, index, access_flags } => {
                 let o = self.instantiate_type(object, Some(m));
                 let i = self.instantiate_type(index, Some(m));
                 let alias = alias.or_else(|| self.instantiate_alias(t, m));
-                self.get_indexed_access_type_for_node(o, i, alias)
+                self.get_indexed_access_type_or_undefined_ex(o, i, access_flags, None, alias).unwrap_or(self.unknown)
             }
             TypeData::Object(ObjectKind::Mapped { .. }) => self.object_type_instantiation(t, m, alias),
             TypeData::Conditional { mapper, .. } => {

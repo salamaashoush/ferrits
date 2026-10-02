@@ -691,7 +691,7 @@ impl<'a> Checker<'a> {
 
     /// `isMappedTypeGenericIndexedAccess`.
     pub(crate) fn is_mapped_type_generic_indexed_access(&mut self, t: TypeId) -> bool {
-        let TypeData::IndexedAccess { object, index } = self.ty(t).data else { return false };
+        let TypeData::IndexedAccess { object, index, .. } = self.ty(t).data else { return false };
         if !self.object_flags(object).intersects(ObjectFlags::MAPPED) {
             return false;
         }

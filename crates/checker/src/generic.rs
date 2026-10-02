@@ -26,7 +26,7 @@ pub(crate) struct GenericCaches {
     pub(crate) restrictive_instantiations: FxHashMap<TypeId, TypeId>,
     pub(crate) permissive_instantiations: FxHashMap<TypeId, TypeId>,
     pub(crate) index_types: FxHashMap<(TypeId, bool), TypeId>,
-    pub(crate) indexed_access: FxHashMap<(TypeId, TypeId, Option<Alias>), TypeId>,
+    pub(crate) indexed_access: FxHashMap<(TypeId, TypeId, u32, Option<Alias>), TypeId>,
     pub(crate) template_literals: FxHashMap<(Vec<String>, Vec<TypeId>), TypeId>,
     pub(crate) string_mappings: FxHashMap<(crate::symbol::SymbolId, TypeId), TypeId>,
     pub(crate) substitutions: FxHashMap<(TypeId, TypeId), TypeId>,
@@ -245,14 +245,14 @@ impl Checker<'_> {
                     _ => Some(self.string),
                 }
             }
-            TypeData::IndexedAccess { object, index } => {
+            TypeData::IndexedAccess { object, index, access_flags } => {
                 if self.is_mapped_type_generic_indexed_access(t) {
                     let s = self.substitute_indexed_mapped_type(object, index);
                     return self.next_base_constraint(Some(s), stack);
                 }
                 let base_object = self.next_base_constraint(Some(object), stack)?;
                 let base_index = self.next_base_constraint(Some(index), stack)?;
-                let access = self.get_indexed_access_type_or_undefined(base_object, base_index, None);
+                let access = self.get_indexed_access_type_or_undefined_ex(base_object, base_index, access_flags, None, None);
                 self.next_base_constraint(access, stack)
             }
             TypeData::Conditional { .. } => {
@@ -386,20 +386,20 @@ impl Checker<'_> {
         if !self.has_non_circular_base_constraint(t) {
             return None;
         }
-        let TypeData::IndexedAccess { object, index } = self.ty(t).data else { return None };
+        let TypeData::IndexedAccess { object, index, access_flags } = self.ty(t).data else { return None };
         if self.is_mapped_type_generic_indexed_access(t) {
             return Some(self.substitute_indexed_mapped_type(object, index));
         }
         if let Some(ic) = self.simplified_type_or_constraint(index)
             && ic != index
-            && let Some(x) = self.get_indexed_access_type_or_undefined(object, ic, None)
+            && let Some(x) = self.get_indexed_access_type_or_undefined_ex(object, ic, access_flags, None, None)
         {
             return Some(x);
         }
         if let Some(oc) = self.simplified_type_or_constraint(object)
             && oc != object
         {
-            return self.get_indexed_access_type_or_undefined(oc, index, None);
+            return self.get_indexed_access_type_or_undefined_ex(oc, index, access_flags, None, None);
         }
         None
     }
@@ -448,7 +448,7 @@ impl Checker<'_> {
     }
 
     fn simplified_indexed_access_type_worker(&mut self, t: TypeId, writing: bool) -> TypeId {
-        let TypeData::IndexedAccess { object, index } = self.ty(t).data else { return t };
+        let TypeData::IndexedAccess { object, index, .. } = self.ty(t).data else { return t };
         let object_type = self.get_simplified_type(object, writing);
         let index_type = self.get_simplified_type(index, writing);
         if self.flags(index_type).intersects(TypeFlags::UNION) {
@@ -578,7 +578,7 @@ impl Checker<'_> {
     pub(crate) fn actual_type_variable(&mut self, t: TypeId) -> TypeId {
         match self.ty(t).data {
             TypeData::Substitution { base, .. } => self.actual_type_variable(base),
-            TypeData::IndexedAccess { object, index } => {
+            TypeData::IndexedAccess { object, index, .. } => {
                 let (o, i) = (self.actual_type_variable(object), self.actual_type_variable(index));
                 if o == object && i == index { t } else { self.get_indexed_access_type(o, i) }
             }

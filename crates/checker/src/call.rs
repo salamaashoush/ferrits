@@ -686,7 +686,7 @@ impl<'a> Checker<'a> {
                     self.contextual_type_for_element_expression(Some(rest_type), i - index, (arg_count - index) as isize, -1, -1).unwrap_or(self.unknown)
                 } else {
                     let n = self.get_literal_type(Literal::num((i - index) as f64));
-                    self.get_indexed_access_type(rest_type, n)
+                    self.get_indexed_access_type_or_undefined_ex(rest_type, n, crate::ops::AF_CONTEXTUAL, None, None).unwrap_or(self.unknown)
                 };
                 let arg_type = self.check_argument_with_contextual_type(f, arg, contextual, ctx, mode);
                 let primitive = in_const

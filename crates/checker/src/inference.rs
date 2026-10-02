@@ -434,7 +434,7 @@ impl Checker<'_> {
             let simplified = self.get_simplified_type(target, false);
             if simplified != target {
                 self.infer_from_types(n, source, simplified);
-            } else if let TypeData::IndexedAccess { object, index } = self.ty(target).data {
+            } else if let TypeData::IndexedAccess { object, index, .. } = self.ty(target).data {
                 let index = self.get_simplified_type(index, false);
                 if self.flags(index).intersects(TypeFlags::INSTANTIABLE) {
                     let object = self.get_simplified_type(object, false);
@@ -463,7 +463,7 @@ impl Checker<'_> {
             n.priority |= P_LITERAL_KEYOF;
             self.infer_from_contravariant_types(n, empty, t);
             n.priority = save;
-        } else if let (TypeData::IndexedAccess { object: so, index: si }, TypeData::IndexedAccess { object: to, index: ti }) = (&sd, &td) {
+        } else if let (TypeData::IndexedAccess { object: so, index: si, .. }, TypeData::IndexedAccess { object: to, index: ti, .. }) = (&sd, &td) {
             self.infer_from_types(n, *so, *to);
             self.infer_from_types(n, *si, *ti);
         } else if let (TypeData::StringMapping { symbol: ss, target: st }, TypeData::StringMapping { symbol: ts, target: tt }) = (&sd, &td) {
@@ -1294,7 +1294,7 @@ impl Checker<'_> {
             let property_type = self.get_type_of_symbol(p);
             let TypeData::Index { target: ct } = self.ty(constraint).data else { continue };
             let (links_mapped, links_constraint) = match self.ty(ct).data {
-                TypeData::IndexedAccess { object, index }
+                TypeData::IndexedAccess { object, index, .. }
                     if self.flags(object).intersects(TypeFlags::TYPE_PARAMETER) && self.flags(index).intersects(TypeFlags::TYPE_PARAMETER) =>
                 {
                     let replaced = self.replace_indexed_access(mapped, ct, object);
@@ -1337,7 +1337,7 @@ impl Checker<'_> {
 
     /// `replaceIndexedAccess`.
     fn replace_indexed_access(&mut self, instantiable: TypeId, t: TypeId, replacement: TypeId) -> TypeId {
-        let TypeData::IndexedAccess { object, index } = self.ty(t).data else { return instantiable };
+        let TypeData::IndexedAccess { object, index, .. } = self.ty(t).data else { return instantiable };
         let zero = self.get_literal_type(Literal::num(0.0));
         let tuple = self.create_tuple_type(vec![replacement], vec![ElementFlags::REQUIRED], false, Vec::new());
         let m = self.mapper(Mapper::Array { sources: vec![index, object], targets: vec![zero, tuple] });

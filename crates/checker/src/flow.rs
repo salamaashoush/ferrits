@@ -342,7 +342,7 @@ impl<'a> Checker<'a> {
             AstKind::BindingIdentifier(_) => self.get_initial_type(st.f, node),
             _ => self.get_assigned_type(st.f, node),
         };
-        self.get_narrowable_type_for_reference(t, st.f, st.reference)
+        self.get_narrowable_type_for_reference(t, st.f, st.reference, crate::expr::CheckMode::NORMAL)
     }
 
     fn is_empty_array_assignment(&self, f: FileId, node: NodeId) -> bool {
@@ -2233,12 +2233,20 @@ impl<'a> Checker<'a> {
         members.into_iter().any(|m| self.is_type_assignable_to(m, target))
     }
 
-    /// `getNarrowableTypeForReference`: a type parameter constrained to a
-    /// union reads as its constraint where it is about to be dereferenced.
-    pub(crate) fn get_narrowable_type_for_reference(&mut self, t: TypeId, f: FileId, reference: NodeId) -> TypeId {
-        let generic_with_union = self.some_type(t, |c, x| c.is_generic_type_with_union_constraint(x));
-        if generic_with_union && self.is_constraint_position(f, reference) {
-            return self.map_type(t, |c, x| c.base_constraint_of_type(x).unwrap_or(x));
+    /// `getNarrowableTypeForReference`: a generic type constrained to a
+    /// union reads as its constraint where it is about to be dereferenced
+    /// or where what it is assigned to is not generic, so the flow can
+    /// narrow the constraint.
+    pub(crate) fn get_narrowable_type_for_reference(&mut self, t: TypeId, f: FileId, reference: NodeId, mode: crate::expr::CheckMode) -> TypeId {
+        let t = match self.ty(t).data {
+            TypeData::Substitution { base, constraint } if self.flags(constraint).intersects(TypeFlags::UNKNOWN) => base,
+            _ => t,
+        };
+        let substitute = !mode.has(crate::expr::CheckMode::INFERENTIAL)
+            && self.some_type(t, |c, x| c.is_generic_type_with_union_constraint(x))
+            && (self.is_constraint_position(t, f, reference) || self.has_contextual_type_with_no_generic_types(f, reference));
+        if substitute {
+            return self.map_type(t, |c, x| c.base_constraint_or_type(x));
         }
         t
     }
@@ -2248,19 +2256,53 @@ impl<'a> Checker<'a> {
             let members = self.ty(t).types().to_vec();
             return members.into_iter().any(|m| self.is_generic_type_with_union_constraint(m));
         }
-        self.flags(t).intersects(TypeFlags::INSTANTIABLE)
-            && self.base_constraint_of_type(t).is_some_and(|c| self.flags(c).intersects(TypeFlags::NULLABLE | TypeFlags::UNION))
+        self.flags(t).intersects(TypeFlags::INSTANTIABLE) && {
+            let c = self.base_constraint_or_type(t);
+            self.flags(c).intersects(TypeFlags::NULLABLE | TypeFlags::UNION)
+        }
     }
 
-    fn is_constraint_position(&self, f: FileId, node: NodeId) -> bool {
+    fn is_generic_type_without_nullable_constraint(&mut self, t: TypeId) -> bool {
+        if self.flags(t).intersects(TypeFlags::INTERSECTION) {
+            let members = self.ty(t).types().to_vec();
+            return members.into_iter().any(|m| self.is_generic_type_without_nullable_constraint(m));
+        }
+        self.flags(t).intersects(TypeFlags::INSTANTIABLE) && {
+            let c = self.base_constraint_or_type(t);
+            !self.maybe_type_of_kind(c, TypeFlags::NULLABLE)
+        }
+    }
+
+    /// `isConstraintPosition`. `obj[x]` with both generic is left `T[K]`.
+    fn is_constraint_position(&mut self, t: TypeId, f: FileId, node: NodeId) -> bool {
         let p = self.nparent(f, node);
         match self.nkind(f, p) {
             AstKind::StaticMemberExpression(m) => expr_id(&m.object) == node,
             AstKind::PrivateFieldExpression(m) => expr_id(&m.object) == node,
             AstKind::CallExpression(c) => expr_id(&c.callee) == node,
             AstKind::NewExpression(n) => expr_id(&n.callee) == node,
-            AstKind::ComputedMemberExpression(m) => expr_id(&m.object) == node,
+            AstKind::ComputedMemberExpression(m) if expr_id(&m.object) == node => {
+                let both_generic = self.some_type(t, |c, x| c.is_generic_type_without_nullable_constraint(x)) && {
+                    let i = self.get_type_of_expression(f, &m.expression);
+                    self.is_generic_index_type(i)
+                };
+                !both_generic
+            }
             _ => false,
+        }
+    }
+
+    /// `hasContextualTypeWithNoGenericTypes`.
+    fn has_contextual_type_with_no_generic_types(&mut self, f: FileId, node: NodeId) -> bool {
+        if !matches!(
+            self.nkind(f, node),
+            AstKind::IdentifierReference(_) | AstKind::StaticMemberExpression(_) | AstKind::ComputedMemberExpression(_)
+        ) {
+            return false;
+        }
+        match self.get_contextual_type_ex(f, node, crate::contextual::ContextFlags::NONE) {
+            Some(c) => !self.is_generic_type(c),
+            None => false,
         }
     }
 

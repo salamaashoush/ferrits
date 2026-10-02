@@ -1,8 +1,22 @@
 //! Type operators: `keyof` (`getIndexType`), `T[K]`
 //! (`getIndexedAccessType`), and the widening of literal types.
 
+use oxc_syntax::node::NodeId;
+
 use crate::checker::Checker;
+use crate::symbol::FileId;
 use crate::types::*;
+
+/// `AccessFlags`.
+pub(crate) const AF_NONE: u32 = 0;
+pub(crate) const AF_INCLUDE_UNDEFINED: u32 = 1 << 0;
+pub(crate) const AF_NO_INDEX_SIGNATURES: u32 = 1 << 1;
+pub(crate) const AF_WRITING: u32 = 1 << 2;
+pub(crate) const AF_CACHE_SYMBOL: u32 = 1 << 3;
+pub(crate) const AF_ALLOW_MISSING: u32 = 1 << 4;
+pub(crate) const AF_EXPRESSION_POSITION: u32 = 1 << 5;
+pub(crate) const AF_CONTEXTUAL: u32 = 1 << 8;
+pub(crate) const AF_PERSISTENT: u32 = AF_INCLUDE_UNDEFINED;
 
 impl Checker<'_> {
     /// `getIndexType`: `keyof T`.
@@ -133,8 +147,22 @@ impl Checker<'_> {
         self.get_indexed_access_type_or_undefined(object, index, alias).unwrap_or(self.error)
     }
 
-    /// `getIndexedAccessTypeOrUndefined`.
+    /// `getIndexedAccessTypeOrUndefined`, outside any expression.
     pub(crate) fn get_indexed_access_type_or_undefined(&mut self, object: TypeId, index: TypeId, alias: Option<Alias>) -> Option<TypeId> {
+        self.get_indexed_access_type_or_undefined_ex(object, index, AF_NONE, None, alias)
+    }
+
+    /// `getIndexedAccessTypeOrUndefined`. `access` is the element access
+    /// expression the type is read at, which resolves a generic object
+    /// eagerly through its constraint and reads the property's flow type.
+    pub(crate) fn get_indexed_access_type_or_undefined_ex(
+        &mut self,
+        object: TypeId,
+        index: TypeId,
+        flags: u32,
+        access: Option<(FileId, NodeId)>,
+        alias: Option<Alias>,
+    ) -> Option<TypeId> {
         if object == self.wildcard || index == self.wildcard {
             return Some(self.wildcard);
         }
@@ -147,15 +175,20 @@ impl Checker<'_> {
         } else {
             index
         };
-        if self.should_defer_indexed_access_type(object, index) {
+        let mut flags = flags;
+        if self.options.no_unchecked_indexed_access && flags & AF_EXPRESSION_POSITION != 0 {
+            flags |= AF_INCLUDE_UNDEFINED;
+        }
+        if self.should_defer_indexed_access_type(object, index, access.is_some()) {
             if self.flags(object).intersects(TypeFlags::ANY_OR_UNKNOWN) {
                 return Some(object);
             }
-            let key = (object, index, alias.clone());
+            let access_flags = flags & AF_PERSISTENT;
+            let key = (object, index, access_flags, alias.clone());
             if let Some(t) = self.generic.indexed_access.get(&key) {
                 return Some(*t);
             }
-            let mut ty = Type::new(TypeFlags::INDEXED_ACCESS, TypeData::IndexedAccess { object, index });
+            let mut ty = Type::new(TypeFlags::INDEXED_ACCESS, TypeData::IndexedAccess { object, index, access_flags });
             ty.alias = alias;
             let t = self.add(ty);
             self.generic.indexed_access.insert(key, t);
@@ -166,11 +199,14 @@ impl Checker<'_> {
             let members = self.ty(index).types().to_vec();
             let mut types = Vec::with_capacity(members.len());
             for m in members {
-                types.push(self.property_type_for_index_type(object, apparent, m)?);
+                types.push(self.property_type_for_index_type(object, apparent, m, access, flags)?);
+            }
+            if flags & AF_WRITING != 0 {
+                return Some(self.get_intersection_type(&types, alias));
             }
             return Some(self.get_union_type_ex(&types, crate::checker::UnionReduction::Literal, alias, None));
         }
-        self.property_type_for_index_type(object, apparent, index)
+        self.property_type_for_index_type(object, apparent, index, access, flags | AF_CACHE_SYMBOL)
     }
 
     fn is_string_index_signature_only_type(&mut self, t: TypeId) -> bool {
@@ -186,10 +222,15 @@ impl Checker<'_> {
         false
     }
 
-    /// `shouldDeferIndexedAccessType` for an access written as a type.
-    fn should_defer_indexed_access_type(&mut self, object: TypeId, index: TypeId) -> bool {
+    /// `shouldDeferIndexedAccessType`: an access in an expression is
+    /// resolved through a generic object's constraint unless its index is
+    /// generic or it reads past a generic tuple's fixed part.
+    fn should_defer_indexed_access_type(&mut self, object: TypeId, index: TypeId, in_expression: bool) -> bool {
         if self.is_generic_index_type(index) {
             return true;
+        }
+        if in_expression {
+            return self.is_generic_tuple_type(object) && !self.index_type_less_than(index, self.total_fixed_element_count(object));
         }
         self.is_generic_object_type(object) && !(self.is_tuple_type(object) && self.index_type_less_than(index, self.total_fixed_element_count(object)))
     }
@@ -217,66 +258,114 @@ impl Checker<'_> {
         })
     }
 
-    /// `getPropertyTypeForIndexType`.
-    fn property_type_for_index_type(&mut self, original: TypeId, object: TypeId, index: TypeId) -> Option<TypeId> {
-        if let Some(name) = self.property_name_of_type(index) {
-            if let Some(p) = self.get_property_of_type(object, &name) {
-                return Some(self.get_type_of_symbol(p));
+    /// `getPropertyTypeForIndexType`, its diagnostics aside.
+    fn property_type_for_index_type(&mut self, original: TypeId, object: TypeId, index: TypeId, access: Option<(FileId, NodeId)>, flags: u32) -> Option<TypeId> {
+        let _ = original;
+        let prop_name = self.property_name_of_type(index);
+        if let Some(name) = &prop_name {
+            if flags & AF_CONTEXTUAL != 0 {
+                return Some(self.get_type_of_property_of_contextual_type_ex(object, name, None).unwrap_or(self.any));
             }
-            if self.every_type(object, |c, x| c.is_tuple_type(x))
-                && let Ok(i) = name.parse::<usize>()
-                && i.to_string() == name
-                && let Some(e) = self.tuple_element_type_out_of_start(object, i)
-            {
-                return Some(e);
+            if let Some(p) = self.get_property_of_type(object, name) {
+                if let Some((f, node)) = access
+                    && flags & AF_CACHE_SYMBOL != 0
+                {
+                    self.resolved_symbols.insert(Self::decl(f, node), p);
+                }
+                let t = self.get_type_of_symbol(p);
+                if let Some((f, node)) = access
+                    && self.assignment_target_kind(f, node) != crate::flow::AssignmentKind::Definite
+                {
+                    return Some(self.get_flow_type_of_reference(f, node, t, None, None));
+                }
+                return Some(t);
+            }
+            if self.every_type(object, |c, x| c.is_tuple_type(x)) && crate::properties::is_numeric_literal_name(name) {
+                let i = crate::jsnum::string_to_number(name);
+                if i < 0.0 {
+                    let fixed = self.every_type(object, |c, x| c.tuple_info(x).is_some_and(|t| !t.combined_flags.intersects(ElementFlags::VARIABLE)));
+                    if access.is_some() && fixed && flags & AF_ALLOW_MISSING == 0 && self.is_tuple_type(object) {
+                        return Some(self.undefined);
+                    }
+                } else {
+                    let missing = (flags & AF_INCLUDE_UNDEFINED != 0).then_some(self.undefined);
+                    return Some(self.tuple_element_type_out_of_start_count(object, i, missing));
+                }
             }
         }
-        let _ = original;
         if !self.flags(index).intersects(TypeFlags::NULLABLE)
             && self.is_type_assignable_to_kind(index, TypeFlags::STRING_LIKE | TypeFlags::NUMBER_LIKE | TypeFlags::ES_SYMBOL_LIKE, false)
         {
             if self.flags(object).intersects(TypeFlags::ANY | TypeFlags::NEVER) {
                 return Some(object);
             }
-            if self.flags(object).intersects(TypeFlags::STRUCTURED_TYPE) {
-                let r = self.resolve_structured_type_members(object);
-                let numeric = self.flags(index).intersects(TypeFlags::NUMBER_LIKE);
-                let info = r
-                    .index_infos
-                    .iter()
-                    .find(|i| numeric && i.key == self.number)
-                    .or_else(|| r.index_infos.iter().find(|i| i.key == index))
-                    .or_else(|| r.index_infos.iter().find(|i| i.key == self.string));
-                if let Some(i) = info {
-                    return Some(i.value);
+            let info = self.get_applicable_index_info(object, index).or_else(|| self.get_index_info_of_type(object, self.string));
+            if let Some(info) = info {
+                if flags & AF_NO_INDEX_SIGNATURES != 0 && info.key != self.number {
+                    return None;
                 }
+                if access.is_some() && info.key == self.string && !self.is_type_assignable_to_kind(index, TypeFlags::STRING | TypeFlags::NUMBER, false) {
+                    return Some(if flags & AF_INCLUDE_UNDEFINED != 0 { self.get_union_type(&[info.value, self.undefined]) } else { info.value });
+                }
+                let own_enum_member = self.ty(object).symbol.is_some_and(|s| {
+                    self.symbols.get(s).flags.intersects(crate::symbol::SymbolFlags::REGULAR_ENUM | crate::symbol::SymbolFlags::CONST_ENUM)
+                        && self.flags(index).intersects(TypeFlags::ENUM_LITERAL)
+                        && self.ty(index).symbol.and_then(|m| self.symbols.get(m).parent) == Some(s)
+                });
+                if flags & AF_INCLUDE_UNDEFINED != 0 && !own_enum_member {
+                    return Some(self.get_union_type(&[info.value, self.undefined]));
+                }
+                return Some(info.value);
             }
             if self.flags(index).intersects(TypeFlags::NEVER) {
                 return Some(self.never);
             }
-            return None;
+            if access.is_some() && !self.is_const_enum_object_type(object) {
+                if self.is_object_literal_type(object) {
+                    if self.options.no_implicit_any && self.flags(index).intersects(TypeFlags::STRING_LITERAL | TypeFlags::NUMBER_LITERAL) {
+                        return Some(self.undefined);
+                    }
+                    if self.flags(index).intersects(TypeFlags::NUMBER | TypeFlags::STRING) {
+                        let props = self.resolve_structured_type_members(object).properties;
+                        let mut types: Vec<TypeId> = props.into_iter().map(|p| self.get_type_of_symbol(p)).collect();
+                        types.push(self.undefined);
+                        return Some(self.get_union_type(&types));
+                    }
+                }
+                return None;
+            }
+        }
+        if flags & AF_ALLOW_MISSING != 0 && self.is_object_literal_type(object) {
+            return Some(self.undefined);
+        }
+        if self.flags(index).intersects(TypeFlags::ANY) {
+            return Some(index);
         }
         None
     }
 
-    /// The element a tuple has at an index past its fixed part, its rest.
-    fn tuple_element_type_out_of_start(&mut self, t: TypeId, index: usize) -> Option<TypeId> {
-        if self.flags(t).intersects(TypeFlags::UNION) {
-            let members = self.ty(t).types().to_vec();
-            let mut out = Vec::new();
-            for m in members {
-                out.push(self.tuple_element_type_out_of_start(m, index)?);
+    /// `isConstEnumObjectType`.
+    fn is_const_enum_object_type(&self, t: TypeId) -> bool {
+        self.object_flags(t).intersects(ObjectFlags::ANONYMOUS)
+            && self.ty(t).symbol.is_some_and(|s| self.symbols.get(s).flags.intersects(crate::symbol::SymbolFlags::CONST_ENUM))
+    }
+
+    /// `isObjectLiteralType`.
+    fn is_object_literal_type(&self, t: TypeId) -> bool {
+        self.object_flags(t).intersects(ObjectFlags::OBJECT_LITERAL)
+    }
+
+    /// `getTupleElementTypeOutOfStartCount`: a tuple's rest past its fixed
+    /// part, `undefined` where it has none.
+    fn tuple_element_type_out_of_start_count(&mut self, t: TypeId, index: f64, missing: Option<TypeId>) -> TypeId {
+        self.map_type(t, |c, x| {
+            let Some(info) = c.tuple_info(x) else { return c.undefined };
+            let Some(rest) = c.element_type_of_slice_of_tuple_type(x, info.fixed_length, 0, false, false) else { return c.undefined };
+            match missing {
+                Some(m) if index >= c.total_fixed_element_count(x) as f64 => c.get_union_type(&[rest, m]),
+                _ => rest,
             }
-            return Some(self.get_union_type(&out));
-        }
-        let TypeData::Object(ObjectKind::Reference { target, args }) = self.ty(t).data.clone() else { return None };
-        let TypeData::Object(ObjectKind::TupleTarget { element_flags, .. }) = self.ty(target).data.clone() else { return None };
-        let rest = element_flags.iter().position(|f| f.intersects(ElementFlags::VARIABLE))?;
-        if index < rest {
-            return None;
-        }
-        let tail: Vec<TypeId> = args[rest..].to_vec();
-        Some(self.get_union_type(&tail))
+        })
     }
 
     /// `getWidenedLiteralType`: a literal as its primitive, where it is fresh

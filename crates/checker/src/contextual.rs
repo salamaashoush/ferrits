@@ -370,7 +370,7 @@ impl<'a> Checker<'a> {
             let rest_index = sig.parameters.len() - 1;
             let rest = self.get_type_of_symbol(sig.parameters[rest_index]);
             let i = self.get_literal_type(Literal::num((index - rest_index) as f64));
-            return Some(self.get_indexed_access_type(rest, i));
+            return Some(self.get_indexed_access_type_or_undefined_ex(rest, i, crate::ops::AF_CONTEXTUAL, None, None).unwrap_or(self.unknown));
         }
         Some(self.type_at_position(signature, index))
     }

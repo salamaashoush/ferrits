@@ -225,7 +225,7 @@ impl Checker<'_> {
                     }
                 }
                 None if is_union => {
-                    if let Some(info) = self.applicable_index_info_for_name(t, name) {
+                    if let Some(info) = (!is_late_bound_name(name)).then(|| self.applicable_index_info_for_name(t, name)).flatten() {
                         prop_flags = prop_flags.without(SymbolFlags::ACCESSOR) | SymbolFlags::PROPERTY;
                         check_flags |= CheckFlags::WRITE_PARTIAL | if info.readonly { CheckFlags::READONLY } else { CheckFlags::NONE };
                         if self.is_tuple_type(t) {
@@ -455,6 +455,9 @@ impl Checker<'_> {
 
     /// `getApplicableIndexInfoForName`.
     pub(crate) fn applicable_index_info_for_name(&mut self, t: TypeId, name: &str) -> Option<IndexInfo> {
+        if is_late_bound_name(name) {
+            return self.get_applicable_index_info(t, self.es_symbol);
+        }
         let key = self.get_literal_type(Literal::Str(name.to_string()));
         self.get_applicable_index_info(t, key)
     }
@@ -637,4 +640,10 @@ impl Checker<'_> {
 /// `isNumericLiteralName`: the name is how its number prints.
 pub(crate) fn is_numeric_literal_name(name: &str) -> bool {
     crate::binder::number_name(crate::jsnum::string_to_number(name)) == name
+}
+
+/// `isLateBoundName`: the name a property keyed by a unique symbol is
+/// stored under.
+pub(crate) fn is_late_bound_name(name: &str) -> bool {
+    name.starts_with("__@")
 }

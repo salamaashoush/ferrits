@@ -6,11 +6,13 @@ use std::fmt::Write as _;
 
 use oxc_ast::AstKind;
 use oxc_ast::ast::*;
+use oxc_syntax::node::NodeId;
 use oxc_syntax::operator::{AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator};
 
 use crate::checker::{Checker, UnionReduction};
 use crate::facts::TypeFacts;
-use crate::symbol::{Decl, FileId, SymbolFlags};
+use crate::flow::AssignmentKind;
+use crate::symbol::{Decl, FileId, SymbolFlags, SymbolId};
 use crate::types::*;
 
 /// `CheckMode`: how an expression is being checked, which decides what a
@@ -159,7 +161,7 @@ impl<'a> Checker<'a> {
                 self.call_result_of_type(tag, &[])
             }
             Expression::ParenthesizedExpression(p) => self.check_expression_ex(f, &p.expression, mode),
-            Expression::Identifier(id) => self.check_identifier(f, id),
+            Expression::Identifier(id) => self.check_identifier(f, id, mode),
             Expression::ThisExpression(t) => self.check_this_type(f, t.node_id()),
             Expression::Super(s) => self.check_super(f, s.node_id()),
             Expression::UnaryExpression(u) => self.check_unary(f, u),
@@ -190,34 +192,33 @@ impl<'a> Checker<'a> {
             Expression::ArrayExpression(a) => self.check_array_literal(f, a, mode),
             Expression::ObjectExpression(o) => self.check_object_literal(f, o, mode),
             Expression::StaticMemberExpression(m) if self.is_optional_chain(f, e.node_id()) => {
-                self.check_member_chain(f, &m.object, e.node_id(), crate::chain::ChainAccess::Property(m.property.name.to_string(), m.property.node_id()))
+                self.check_member_chain(f, &m.object, e.node_id(), crate::chain::ChainAccess::Property(m.property.name.to_string(), m.property.node_id()), mode)
             }
             Expression::PrivateFieldExpression(m) if self.is_optional_chain(f, e.node_id()) => {
-                self.check_member_chain(f, &m.object, e.node_id(), crate::chain::ChainAccess::Property(format!("#{}", m.field.name), m.field.node_id()))
+                self.check_member_chain(f, &m.object, e.node_id(), crate::chain::ChainAccess::Property(format!("#{}", m.field.name), m.field.node_id()), mode)
             }
             Expression::ComputedMemberExpression(m) if self.is_optional_chain(f, e.node_id()) => {
-                self.check_member_chain(f, &m.object, e.node_id(), crate::chain::ChainAccess::Element(&m.expression))
+                self.check_member_chain(f, &m.object, e.node_id(), crate::chain::ChainAccess::Element(&m.expression), mode)
             }
             Expression::TSNonNullExpression(n) if self.is_optional_chain(f, e.node_id()) => self.check_non_null_chain(f, n),
             Expression::StaticMemberExpression(m) => {
                 let object = self.check_non_null_expression(f, &m.object);
-                let t = self.check_property_access(f, object, m.property.name.as_str(), e.node_id(), false);
+                let t = self.check_property_access(f, object, m.property.name.as_str(), e.node_id(), mode);
                 self.record(f, m.property.node_id(), t);
                 t
             }
             Expression::PrivateFieldExpression(m) => {
                 let object = self.check_non_null_expression(f, &m.object);
                 let name = format!("#{}", m.field.name);
-                let t = self.check_property_access(f, object, &name, e.node_id(), false);
+                let t = self.check_property_access(f, object, &name, e.node_id(), mode);
                 self.record(f, m.field.node_id(), t);
                 t
             }
             Expression::ComputedMemberExpression(m) => {
                 let object = self.check_non_null_expression(f, &m.object);
-                let index = self.check_expression(f, &m.expression);
-                self.check_element_access(f, object, index, e.node_id(), false)
+                self.check_element_access(f, object, &m.expression, e.node_id(), mode)
             }
-            Expression::ChainExpression(c) => self.check_chain(f, c),
+            Expression::ChainExpression(c) => self.check_chain(f, c, mode),
             Expression::CallExpression(c) => self.check_call_expression(f, c, mode),
             Expression::NewExpression(n) => self.check_new_expression(f, n, mode),
             Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
@@ -354,7 +355,7 @@ impl<'a> Checker<'a> {
 
     /// `checkIdentifier`: a variable, parameter or import read through the
     /// flow of the position it is read at.
-    fn check_identifier(&mut self, f: FileId, id: &'a IdentifierReference<'a>) -> TypeId {
+    fn check_identifier(&mut self, f: FileId, id: &'a IdentifierReference<'a>, mode: CheckMode) -> TypeId {
         let Some(symbol) = self.resolve_reference(f, id) else {
             if id.name == "undefined" {
                 return self.undefined;
@@ -382,7 +383,7 @@ impl<'a> Checker<'a> {
             return t;
         };
         let Some(declaration) = declaration else { return t };
-        let t = self.get_narrowable_type_for_reference(t, f, node);
+        let t = self.get_narrowable_type_for_reference(t, f, node, mode);
         let is_parameter = self.is_parameter(symbol);
         let declaration_container = if declaration.file == f { self.control_flow_container(f, declaration.node) } else { None };
         let mut flow_container = self.control_flow_container(f, node);
@@ -739,28 +740,27 @@ impl<'a> Checker<'a> {
     pub(crate) fn check_assignment_target(&mut self, f: FileId, t: &'a AssignmentTarget<'a>) -> TypeId {
         match t {
             AssignmentTarget::AssignmentTargetIdentifier(id) => {
-                let ty = self.check_identifier(f, id);
+                let ty = self.check_identifier(f, id, CheckMode::NORMAL);
                 self.record(f, id.node_id(), ty);
                 ty
             }
             AssignmentTarget::StaticMemberExpression(m) => {
                 let object = self.check_non_null_expression(f, &m.object);
-                let ty = self.check_property_access(f, object, m.property.name.as_str(), m.node_id(), true);
+                let ty = self.check_property_access(f, object, m.property.name.as_str(), m.node_id(), CheckMode::NORMAL);
                 self.record(f, m.node_id(), ty);
                 self.record(f, m.property.node_id(), ty);
                 ty
             }
             AssignmentTarget::ComputedMemberExpression(m) => {
                 let object = self.check_non_null_expression(f, &m.object);
-                let index = self.check_expression(f, &m.expression);
-                let ty = self.check_element_access(f, object, index, m.node_id(), true);
+                let ty = self.check_element_access(f, object, &m.expression, m.node_id(), CheckMode::NORMAL);
                 self.record(f, m.node_id(), ty);
                 ty
             }
             AssignmentTarget::PrivateFieldExpression(m) => {
                 let object = self.check_non_null_expression(f, &m.object);
                 let name = format!("#{}", m.field.name);
-                let ty = self.check_property_access(f, object, &name, m.node_id(), true);
+                let ty = self.check_property_access(f, object, &name, m.node_id(), CheckMode::NORMAL);
                 self.record(f, m.node_id(), ty);
                 ty
             }
@@ -779,7 +779,7 @@ impl<'a> Checker<'a> {
     fn check_simple_assignment_target(&mut self, f: FileId, t: &'a SimpleAssignmentTarget<'a>) -> TypeId {
         match t {
             SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => {
-                let ty = self.check_identifier(f, id);
+                let ty = self.check_identifier(f, id, CheckMode::NORMAL);
                 self.record(f, id.node_id(), ty);
                 ty
             }
@@ -790,21 +790,20 @@ impl<'a> Checker<'a> {
             other => match other.as_member_expression() {
                 Some(MemberExpression::StaticMemberExpression(m)) => {
                     let object = self.check_non_null_expression(f, &m.object);
-                    let ty = self.check_property_access(f, object, m.property.name.as_str(), m.node_id(), false);
+                    let ty = self.check_property_access(f, object, m.property.name.as_str(), m.node_id(), CheckMode::NORMAL);
                     self.record(f, m.node_id(), ty);
                     self.record(f, m.property.node_id(), ty);
                     ty
                 }
                 Some(MemberExpression::ComputedMemberExpression(m)) => {
                     let object = self.check_non_null_expression(f, &m.object);
-                    let index = self.check_expression(f, &m.expression);
-                    let ty = self.check_element_access(f, object, index, m.node_id(), false);
+                    let ty = self.check_element_access(f, object, &m.expression, m.node_id(), CheckMode::NORMAL);
                     self.record(f, m.node_id(), ty);
                     ty
                 }
                 Some(MemberExpression::PrivateFieldExpression(m)) => {
                     let object = self.check_non_null_expression(f, &m.object);
-                    let ty = self.check_property_access(f, object, &format!("#{}", m.field.name), m.node_id(), false);
+                    let ty = self.check_property_access(f, object, &format!("#{}", m.field.name), m.node_id(), CheckMode::NORMAL);
                     self.record(f, m.node_id(), ty);
                     ty
                 }
@@ -816,36 +815,62 @@ impl<'a> Checker<'a> {
     // ---------------------------------------------------- property access
 
     /// `checkPropertyAccessExpressionOrQualifiedName`, without diagnostics.
-    pub fn check_property_access(&mut self, f: FileId, object: TypeId, name: &str, node: oxc_syntax::node::NodeId, write: bool) -> TypeId {
-        let apparent = self.apparent_type(object);
-        let apparent = self.get_non_nullable_type(apparent);
-        if self.flags(apparent).intersects(TypeFlags::ANY) {
-            return if apparent == self.error { self.error } else { apparent };
+    pub(crate) fn check_property_access(&mut self, f: FileId, left: TypeId, name: &str, node: NodeId, mode: CheckMode) -> TypeId {
+        let kind = self.assignment_target_kind(f, node);
+        let widened = if kind != AssignmentKind::None || self.is_method_access_for_call(f, node) { self.get_widened_type(left) } else { left };
+        let apparent = self.apparent_type(widened);
+        if self.flags(apparent).intersects(TypeFlags::ANY) || apparent == self.silent_never {
+            return apparent;
         }
-        match self.get_property_of_type(apparent, name) {
-            Some(p) => {
-                self.resolved_symbols.insert(Self::decl(f, node), p);
-                let t = self.get_type_of_symbol(p);
-                self.get_flow_type_of_access_expression(f, node, Some(p), t)
-            }
+        let prop = self.get_property_of_type(apparent, name);
+        let prop_type = match prop {
             None => {
-                let r = self.resolve_structured_type_members(apparent);
-                match r.index_infos.iter().find(|i| i.key == self.string).map(|i| i.value) {
-                    Some(v) => {
-                        let t = if self.options.no_unchecked_indexed_access && !write { self.get_union_type(&[v, self.undefined]) } else { v };
-                        self.get_flow_type_of_access_expression(f, node, None, t)
+                let info = if !name.starts_with('#') && (kind == AssignmentKind::None || !self.is_generic_object_type(left) || self.is_this_type_parameter(left)) {
+                    self.applicable_index_info_for_name(apparent, name)
+                } else {
+                    None
+                };
+                let Some(info) = info else {
+                    if self.ty(left).symbol.is_some() && self.ty(left).symbol == self.global_symbol("globalThis") {
+                        return self.any;
                     }
-                    None => self.error,
+                    return self.error;
+                };
+                if self.options.no_unchecked_indexed_access && kind != AssignmentKind::Definite {
+                    self.get_union_type(&[info.value, self.undefined])
+                } else {
+                    info.value
                 }
             }
+            Some(p) => {
+                self.resolved_symbols.insert(Self::decl(f, node), p);
+                if kind == AssignmentKind::Definite { self.get_write_type_of_symbol(p) } else { self.get_type_of_symbol(p) }
+            }
+        };
+        self.get_flow_type_of_access_expression(f, node, prop, prop_type, mode)
+    }
+
+    /// `isMethodAccessForCall`.
+    fn is_method_access_for_call(&self, f: FileId, node: NodeId) -> bool {
+        let nodes = self.sem(f).nodes();
+        let mut node = node;
+        let mut parent = nodes.parent_id(node);
+        while let AstKind::ParenthesizedExpression(_) = nodes.kind(parent) {
+            node = parent;
+            parent = nodes.parent_id(parent);
+        }
+        match nodes.kind(parent) {
+            AstKind::CallExpression(c) => c.callee.node_id() == node,
+            AstKind::NewExpression(n) => n.callee.node_id() == node,
+            _ => false,
         }
     }
 
     /// `getFlowTypeOfAccessExpression`: a property read narrowed by the
     /// flow of the access expression that reads it.
-    fn get_flow_type_of_access_expression(&mut self, f: FileId, node: oxc_syntax::node::NodeId, prop: Option<crate::symbol::SymbolId>, prop_type: TypeId) -> TypeId {
+    fn get_flow_type_of_access_expression(&mut self, f: FileId, node: NodeId, prop: Option<SymbolId>, prop_type: TypeId, mode: CheckMode) -> TypeId {
         let kind = self.assignment_target_kind(f, node);
-        if kind == crate::flow::AssignmentKind::Definite {
+        if kind == AssignmentKind::Definite {
             return prop_type;
         }
         if let Some(p) = prop {
@@ -859,68 +884,153 @@ impl<'a> Checker<'a> {
         if !self.is_flow_reference(f, node) {
             return prop_type;
         }
-        let t = self.get_narrowable_type_for_reference(prop_type, f, node);
-        let flow = self.get_flow_type_of_reference(f, node, t, None, None);
-        if kind != crate::flow::AssignmentKind::None { self.base_type_of_literal(flow) } else { flow }
+        let prop_type = self.get_narrowable_type_for_reference(prop_type, f, node, mode);
+        let assume_uninitialized = prop.is_some_and(|p| self.assumes_uninitialized(f, node, p));
+        let initial = if assume_uninitialized { self.add_optionality_ex(prop_type) } else { prop_type };
+        let flow = self.get_flow_type_of_reference(f, node, prop_type, Some(initial), None);
+        if assume_uninitialized && !self.contains_undefined_type(prop_type) && self.contains_undefined_type(flow) {
+            return prop_type;
+        }
+        if kind != AssignmentKind::None { self.base_type_of_literal(flow) } else { flow }
+    }
+
+    /// Whether `this.x` in a constructor starts out `undefined`: `x` is
+    /// declared by its class without an initializer, so the constructor's
+    /// flow is what assigns it.
+    fn assumes_uninitialized(&self, f: FileId, node: NodeId, p: SymbolId) -> bool {
+        if !self.options.strict_property_initialization {
+            return false;
+        }
+        let Some(d) = self.symbols.get(p).value_declaration else { return false };
+        let nodes = self.sem(f).nodes();
+        let object_is_this = match nodes.kind(node) {
+            AstKind::StaticMemberExpression(m) => matches!(m.object, Expression::ThisExpression(_)),
+            AstKind::ComputedMemberExpression(m) => matches!(m.object, Expression::ThisExpression(_)),
+            AstKind::PrivateFieldExpression(m) => matches!(m.object, Expression::ThisExpression(_)),
+            _ => false,
+        };
+        if !object_is_this || d.file != f {
+            return false;
+        }
+        let AstKind::PropertyDefinition(prop) = nodes.kind(d.node) else { return false };
+        if prop.r#type == PropertyDefinitionType::TSAbstractPropertyDefinition || prop.definite || prop.value.is_some() || prop.r#static || prop.declare {
+            return false;
+        }
+        let Some(container) = self.control_flow_container(f, node) else { return false };
+        let method = nodes.parent_id(container);
+        matches!(nodes.kind(method), AstKind::MethodDefinition(m) if m.kind == MethodDefinitionKind::Constructor)
+            && nodes.parent_id(method) == nodes.parent_id(d.node)
     }
 
     /// Whether a node is an access expression flow analysis can follow.
-    fn is_flow_reference(&self, f: FileId, node: oxc_syntax::node::NodeId) -> bool {
+    fn is_flow_reference(&self, f: FileId, node: NodeId) -> bool {
         matches!(
             self.sem(f).nodes().kind(node),
             AstKind::StaticMemberExpression(_) | AstKind::ComputedMemberExpression(_) | AstKind::PrivateFieldExpression(_)
         )
     }
 
-    pub(crate) fn check_element_access(&mut self, f: FileId, object: TypeId, index: TypeId, node: oxc_syntax::node::NodeId, write: bool) -> TypeId {
-        let object = self.get_non_nullable_type(object);
-        if self.flags(object).intersects(TypeFlags::ANY) {
+    /// `checkElementAccessExpression`, without diagnostics.
+    pub(crate) fn check_element_access(&mut self, f: FileId, object: TypeId, index_expression: &'a Expression<'a>, node: NodeId, mode: CheckMode) -> TypeId {
+        let kind = self.assignment_target_kind(f, node);
+        let object = if kind != AssignmentKind::None || self.is_method_access_for_call(f, node) { self.get_widened_type(object) } else { object };
+        let index = self.check_expression(f, index_expression);
+        if object == self.error || object == self.silent_never {
             return object;
         }
-        // A literal key reads the property it names.
-        if let TypeData::Literal { value, .. } = self.ty(self.get_regular_type(index)).data.clone() {
-            let name = match value {
-                Literal::Str(s) => Some(s),
-                Literal::Num(bits) => Some(crate::binder::number_name(f64::from_bits(bits))),
-                _ => None,
-            };
-            if let Some(name) = name {
-                let apparent = self.apparent_type(object);
-                if self.get_property_of_type(apparent, &name).is_some() {
-                    return self.check_property_access(f, object, &name, node, write);
+        let index = if self.is_for_in_variable_for_numeric_property_names(f, index_expression) { self.number } else { index };
+        let flags = if kind == AssignmentKind::None {
+            crate::ops::AF_EXPRESSION_POSITION
+        } else {
+            let mut flags = crate::ops::AF_WRITING;
+            if kind == AssignmentKind::Compound {
+                flags |= crate::ops::AF_EXPRESSION_POSITION;
+            }
+            if self.is_generic_object_type(object) && !self.is_this_type_parameter(object) {
+                flags |= crate::ops::AF_NO_INDEX_SIGNATURES;
+            }
+            flags
+        };
+        let t = self.get_indexed_access_type_or_undefined_ex(object, index, flags, Some((f, node)), None).unwrap_or(self.error);
+        let prop = self.resolved_symbols.get(&Self::decl(f, node)).copied();
+        let t = self.get_flow_type_of_access_expression(f, node, prop, t, mode);
+        self.check_indexed_access_index_type(t)
+    }
+
+    /// `checkIndexedAccessIndexType`: an access left generic must index
+    /// with a key of its object, and is an error otherwise.
+    pub(crate) fn check_indexed_access_index_type(&mut self, t: TypeId) -> TypeId {
+        let TypeData::IndexedAccess { object, index, .. } = self.ty(t).data else { return t };
+        let object_index = if self.is_generic_mapped_type(object) && self.mapped_type_name_type_is_remapping(object) {
+            self.index_type_for_mapped_type(object, false)
+        } else {
+            self.get_index_type(object)
+        };
+        let has_number_index = self.get_index_info_of_type(object, self.number).is_some();
+        let every = self.every_type(index, |c, x| c.is_type_assignable_to(x, object_index) || (has_number_index && c.is_applicable_index_type(x, c.number)));
+        if every { t } else { self.error }
+    }
+
+    /// `isForInVariableForNumericPropertyNames`: `k` in `for (k in xs) xs[k]`
+    /// where `xs` has only numeric names reads as a number.
+    fn is_for_in_variable_for_numeric_property_names(&mut self, f: FileId, e: &'a Expression<'a>) -> bool {
+        let Expression::Identifier(id) = e.without_parentheses() else { return false };
+        let Some(symbol) = self.resolve_reference(f, id) else { return false };
+        if !self.symbols.get(symbol).flags.intersects(SymbolFlags::VARIABLE) {
+            return false;
+        }
+        let nodes = self.sem(f).nodes();
+        let mut child = e.node_id();
+        for a in nodes.ancestor_ids(e.node_id()).skip(1) {
+            if let AstKind::ForInStatement(s) = nodes.kind(a)
+                && s.body.node_id() == child
+                && self.for_in_variable_symbol(f, s) == Some(symbol)
+            {
+                let right = self.get_type_of_expression(f, &s.right);
+                if self.has_numeric_property_names(right) {
+                    return true;
                 }
             }
+            child = a;
         }
-        let apparent = self.apparent_type(object);
-        let r = self.resolve_structured_type_members(apparent);
-        let index_is_number = self.flags(index).intersects(TypeFlags::NUMBER_LIKE | TypeFlags::ANY);
-        let info = r
-            .index_infos
-            .iter()
-            .find(|i| i.key == self.number && index_is_number)
-            .or_else(|| r.index_infos.iter().find(|i| i.key == self.string))
-            .map(|i| i.value);
-        match info {
-            Some(v) => {
-                let t = if self.options.no_unchecked_indexed_access && !write { self.get_union_type(&[v, self.undefined]) } else { v };
-                self.get_flow_type_of_access_expression(f, node, None, t)
-            }
-            None => self.any,
+        false
+    }
+
+    /// `getForInVariableSymbol`.
+    fn for_in_variable_symbol(&mut self, f: FileId, s: &'a ForInStatement<'a>) -> Option<SymbolId> {
+        match &s.left {
+            ForStatementLeft::VariableDeclaration(v) => match &v.declarations.first()?.id {
+                BindingPattern::BindingIdentifier(id) => self.symbols.declared.get(&Self::decl(f, id.node_id())).copied(),
+                _ => None,
+            },
+            ForStatementLeft::AssignmentTargetIdentifier(id) => self.resolve_reference(f, id),
+            _ => None,
         }
     }
 
+    /// `isThisTypeParameter`.
+    fn is_this_type_parameter(&self, t: TypeId) -> bool {
+        matches!(self.ty(t).data, TypeData::TypeParameter { is_this: true, .. })
+    }
+
+    /// `hasNumericPropertyNames`.
+    fn has_numeric_property_names(&mut self, t: TypeId) -> bool {
+        let infos = self.index_infos_of_type(t);
+        infos.len() == 1 && infos[0].key == self.number
+    }
+
     /// A chain's type is its outermost access's, checked as the chain it is.
-    fn check_chain(&mut self, f: FileId, c: &'a ChainExpression<'a>) -> TypeId {
+    fn check_chain(&mut self, f: FileId, c: &'a ChainExpression<'a>, mode: CheckMode) -> TypeId {
         use crate::chain::ChainAccess;
         match &c.expression {
             ChainElement::StaticMemberExpression(m) => {
-                self.check_member_chain(f, &m.object, m.node_id(), ChainAccess::Property(m.property.name.to_string(), m.property.node_id()))
+                self.check_member_chain(f, &m.object, m.node_id(), ChainAccess::Property(m.property.name.to_string(), m.property.node_id()), mode)
             }
-            ChainElement::ComputedMemberExpression(m) => self.check_member_chain(f, &m.object, m.node_id(), ChainAccess::Element(&m.expression)),
+            ChainElement::ComputedMemberExpression(m) => self.check_member_chain(f, &m.object, m.node_id(), ChainAccess::Element(&m.expression), mode),
             ChainElement::PrivateFieldExpression(m) => {
-                self.check_member_chain(f, &m.object, m.node_id(), ChainAccess::Property(format!("#{}", m.field.name), m.field.node_id()))
+                self.check_member_chain(f, &m.object, m.node_id(), ChainAccess::Property(format!("#{}", m.field.name), m.field.node_id()), mode)
             }
-            ChainElement::CallExpression(call) => self.check_call_expression(f, call, CheckMode::NORMAL),
+            ChainElement::CallExpression(call) => self.check_call_expression(f, call, mode),
             ChainElement::TSNonNullExpression(n) => {
                 let t = self.check_expression(f, &n.expression);
                 self.get_non_nullable_type(t)

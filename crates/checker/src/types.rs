@@ -221,7 +221,9 @@ pub enum TypeData {
     Object(ObjectKind),
     TypeParameter { constraint: Option<TypeId>, is_this: bool, target: Option<TypeId>, mapper: Option<crate::mapper::MapperId> },
     Index { target: TypeId },
-    IndexedAccess { object: TypeId, index: TypeId },
+    /// `access_flags` holds only `AccessFlags.Persistent`: whether a read
+    /// under `noUncheckedIndexedAccess` adds `undefined` once resolved.
+    IndexedAccess { object: TypeId, index: TypeId, access_flags: u32 },
     /// `T extends U ? X : Y` left unresolved: its root names the syntax and
     /// what it was resolved against, the mapper what it is instantiated with.
     Conditional { root: u32, check: TypeId, extends: TypeId, mapper: Option<crate::mapper::MapperId>, combined: Option<crate::mapper::MapperId> },

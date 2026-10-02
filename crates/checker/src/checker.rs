@@ -15,6 +15,8 @@ use crate::types::*;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Options {
     pub no_unchecked_indexed_access: bool,
+    pub no_implicit_any: bool,
+    pub strict_property_initialization: bool,
 }
 
 /// `getTupleKey`: a tuple target's element kinds, whether it is readonly
@@ -39,6 +41,9 @@ pub struct Diagnostic {
 pub struct SymbolLinks {
     /// The type of the value the symbol declares (`getTypeOfSymbol`).
     pub ty: Option<TypeId>,
+    /// What an assignment to it may store, apart from `ty` only for a
+    /// setter annotated apart from its getter (`getWriteTypeOfSymbol`).
+    pub write_ty: Option<TypeId>,
     /// The type the symbol declares (`getDeclaredTypeOfSymbol`).
     pub declared: Option<TypeId>,
     /// A type alias's type parameters, filled with its declared type.
@@ -1030,7 +1035,7 @@ impl<'a> Checker<'a> {
             (TypeData::Literal { value: Literal::BigInt(x), .. }, TypeData::Literal { value: Literal::BigInt(y), .. }) => x.cmp(y),
             (TypeData::TypeParameter { .. }, TypeData::TypeParameter { .. }) => self.compare_symbols(t1.symbol, t2.symbol),
             (TypeData::Index { target: x }, TypeData::Index { target: y }) => self.compare_types(*x, *y),
-            (TypeData::IndexedAccess { object: o1, index: i1 }, TypeData::IndexedAccess { object: o2, index: i2 }) => {
+            (TypeData::IndexedAccess { object: o1, index: i1, .. }, TypeData::IndexedAccess { object: o2, index: i2, .. }) => {
                 self.compare_types(*o1, *o2).then_with(|| self.compare_types(*i1, *i2))
             }
             _ => Ordering::Equal,

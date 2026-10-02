@@ -756,6 +756,42 @@ impl<'a> Checker<'a> {
         self.any
     }
 
+    /// `getWriteTypeOfSymbol`, its union and intersection halves aside.
+    pub(crate) fn get_write_type_of_symbol(&mut self, s: SymbolId) -> TypeId {
+        let (flags, check_flags) = {
+            let sym = self.symbols.get(s);
+            (sym.flags, sym.check_flags)
+        };
+        if !flags.intersects(SymbolFlags::ACCESSOR) || check_flags.intersects(CheckFlags::SYNTHETIC_PROPERTY) {
+            return self.get_type_of_symbol(s);
+        }
+        if let Some(t) = self.links(s).write_ty {
+            return t;
+        }
+        let t = if check_flags.intersects(CheckFlags::INSTANTIATED) {
+            let (target, mapper) = {
+                let l = self.links(s);
+                (l.target, l.mapper)
+            };
+            match target {
+                Some(target) => {
+                    let base = self.get_write_type_of_symbol(target);
+                    self.instantiate_type(base, mapper)
+                }
+                None => self.error,
+            }
+        } else {
+            let decls = self.symbols.get(s).declarations.clone();
+            let setter = decls.into_iter().find_map(|d| self.accessor_function(d).filter(|(_, is_get)| !is_get).map(|(func, _)| func));
+            match setter.and_then(|d| self.annotated_accessor_type(d, false)) {
+                Some(t) => t,
+                None => self.get_type_of_symbol(s),
+            }
+        };
+        self.links(s).write_ty = Some(t);
+        t
+    }
+
     /// An accessor declaration's function and whether it is the getter.
     fn accessor_function(&self, d: Decl) -> Option<(Decl, bool)> {
         match self.kind(d) {
