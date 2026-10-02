@@ -546,6 +546,18 @@ impl<'a> Infer<'a> {
         let g_params = gparams;
         let g_name = gname;
         let g_file = gfile;
+        // What the check stage inferred for the call: tsc's inference over
+        // the same call, the arguments, a function argument's return and the
+        // position the call sits in.
+        if out.len() < g_params.len()
+            && let Some(call) = call
+        {
+            for (name, t) in self.checked_type_arguments(span, call) {
+                if g_params.iter().any(|p| p.name == name) && !out.contains_key(&name) {
+                    out.insert(name, t);
+                }
+            }
+        }
         if out.len() < g_params.len() {
             let names: Vec<String> = g_params.iter().map(|p| p.name.clone()).collect();
             // `<const T>` asks that what is read here keeps the literal types
@@ -610,20 +622,6 @@ impl<'a> Infer<'a> {
             }
             self.const_ctx = saved;
             self.quiet = quiet;
-        }
-        // What the check stage inferred for the call, for a parameter the
-        // arguments above left unsettled: tsc's inference reads a function
-        // argument's return, which this unification cannot. A parameter both
-        // settle keeps the reading above, whose widening picks the layout a
-        // record type argument is held as.
-        if out.len() < g_params.len()
-            && let Some(call) = call
-        {
-            for (name, t) in self.checked_type_arguments(span, call) {
-                if g_params.iter().any(|p| p.name == name) && !out.contains_key(&name) {
-                    out.insert(name, t);
-                }
-            }
         }
         // What the position the call sits in says, where the arguments left a
         // parameter unsettled. `none()` takes no argument at all and Effect
@@ -1692,7 +1690,7 @@ impl<'a> Infer<'a> {
         &mut self,
         span: Span,
         name: &str,
-        written: super::decl::Written<'_, 'a>,
+        written: super::decl::TypeArgs<'_, 'a>,
         home: FileId,
     ) -> Option<Ty> {
         let g = self.generic_class_in(name, home)?;

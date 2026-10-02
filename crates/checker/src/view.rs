@@ -39,6 +39,8 @@ pub enum TypeView {
     Tuple { elements: Vec<TupleElement>, readonly: bool },
     /// An instance of a class, by the declaration that names it.
     Class { name: String, declaration: Decl, args: Vec<TypeId> },
+    /// A class itself as a value, `typeof A`: its constructor and statics.
+    ClassStatic { name: String, declaration: Decl },
     /// A reference to a generic interface the standard library or the
     /// program declares, `Promise<T>`, `Map<K, V>`, by name and arguments.
     Reference { name: String, declaration: Option<Decl>, from_lib: bool, args: Vec<TypeId> },
@@ -214,6 +216,15 @@ impl Checker<'_> {
                     let from_lib = d.is_some_and(|d| self.files[d.file as usize].name.starts_with("lib."));
                     return TypeView::Reference { name, declaration: d, from_lib, args };
                 }
+            }
+            // `typeof A`: the type of the class symbol, which is its static
+            // side rather than an instance.
+            TypeData::Object(ObjectKind::Anonymous { .. })
+                if let Some(s) = symbol
+                    && self.symbols.get(s).flags.intersects(SymbolFlags::CLASS)
+                    && let Some(d) = declaration(self, s) =>
+            {
+                return TypeView::ClassStatic { name: self.symbols.get(s).name.clone(), declaration: d };
             }
             TypeData::Object(ObjectKind::Interface { .. }) => {
                 if let Some(s) = symbol {

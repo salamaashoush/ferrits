@@ -3989,7 +3989,7 @@ impl<'a> Infer<'a> {
         &mut self,
         name: &str,
         span: Span,
-        written: Written<'_, 'a>,
+        written: TypeArgs<'_, 'a>,
         home: FileId,
     ) -> Ty {
         if self.member_read_pending { return Ty::Error; }
@@ -4305,15 +4305,15 @@ impl<'a> Infer<'a> {
         name: &str,
         home: FileId,
         params: &[crate::infer::TypeParam<'a>],
-        written: Written<'_, 'a>,
+        written: TypeArgs<'_, 'a>,
     ) -> Option<HashMap<String, Ty>> {
-        if written.len() > params.len() {
+        if written.count() > params.len() {
             self.err(
                 span,
                 format!(
                     "`{name}` takes {} type argument(s) and was given {}",
                     params.len(),
-                    written.len()
+                    written.count()
                 ),
             );
             return None;
@@ -4334,25 +4334,24 @@ impl<'a> Infer<'a> {
                 me.file = save;
                 ty
             };
-            let arg = written.get(i);
-            let any = matches!(arg, Some(WrittenArg::Syntax(TSType::TSAnyKeyword(_))) | Some(WrittenArg::Type(Ty::Any)));
-            let t = match (arg, p.default, p.constraint) {
+            let any = written.is_any(i);
+            let given = i < written.count();
+            let t = match (given, p.default, p.constraint) {
                 // `CommandDef<any>` says the argument does not matter, and
                 // what a constrained parameter is when it does not matter is
                 // the constraint: that is the most general type the
                 // declaration accepts. Without this the argument would be
                 // `unknown`, which satisfies no constraint and makes every use
                 // of it inside the body an error about the wrong thing.
-                (Some(_), _, Some(c)) if any => in_scope(self, c, &out),
+                (true, _, Some(c)) if any => in_scope(self, c, &out),
                 // The same sentence for a parameter with nothing to fall back
                 // to. What a type argument that does not matter is, when the
                 // declaration says nothing about it, is `unknown`: the type
                 // the parameter already has where no argument is written at
                 // all, and the one the refusal points at. A value that lands
                 // in one still cannot be read without a test.
-                (Some(_), _, None) if any => Ty::Unknown,
-                (Some(WrittenArg::Syntax(w)), _, _) => self.resolve(w),
-                (Some(WrittenArg::Type(t)), _, _) => t,
+                (true, _, None) if any => Ty::Unknown,
+                (true, _, _) => written.get(self, i).unwrap_or(Ty::Error),
                 // The same thing said as a default rather than at a use.
                 // `E extends Env = any` is a declaration declining to repeat
                 // itself, and what it declines to repeat is `Env`: no other
@@ -4361,11 +4360,11 @@ impl<'a> Infer<'a> {
                 // lets `any` past every test, so it cannot accept a program
                 // `tsc` rejects. 57 of the 58 such defaults Hono reaches are
                 // this shape.
-                (None, Some(TSType::TSAnyKeyword(_)), Some(c)) => in_scope(self, c, &out),
-                (None, Some(TSType::TSAnyKeyword(_)), None) => Ty::Unknown,
-                (None, Some(d), _) => in_scope(self, d, &out),
-                (None, None, Some(c)) => in_scope(self, c, &out),
-                (None, None, None) => {
+                (false, Some(TSType::TSAnyKeyword(_)), Some(c)) => in_scope(self, c, &out),
+                (false, Some(TSType::TSAnyKeyword(_)), None) => Ty::Unknown,
+                (false, Some(d), _) => in_scope(self, d, &out),
+                (false, None, Some(c)) => in_scope(self, c, &out),
+                (false, None, None) => {
                     self.err(
                         span,
                         format!("`{name}` needs a type argument for `{}`", p.name),
@@ -5538,7 +5537,7 @@ impl<'a> Infer<'a> {
                     Some(a) => a.params.iter().collect(),
                     None => Vec::new(),
                 };
-                return self.instantiate(&n, span, Written::Syntax(&written), home);
+                return self.instantiate(&n, span, TypeArgs::Written(&written), home);
             }
             if let Some(k) = self.a.enum_scope[file].get(&n) {
                 // An enum holding both kinds is a value that is either, which
@@ -5575,7 +5574,7 @@ impl<'a> Infer<'a> {
                     Some(a) => a.params.iter().collect(),
                     None => Vec::new(),
                 };
-                return self.class_ref(span, &n, Written::Syntax(&written), home).unwrap_or(Ty::Error);
+                return self.class_ref(span, &n, TypeArgs::Written(&written), home).unwrap_or(Ty::Error);
             }
             // An alias written in another file names types in that file's
             // scope, so it is resolved there rather than here.
@@ -5710,7 +5709,8 @@ impl<'a> Infer<'a> {
             // every other builtin name unusable as a name of one's own.
             // A typed array takes no type argument: its element width is
             // the name.
-            if let Some(t) = self.builtin_named(span, &n, &mut TypeArgs::Written(targs)) {
+            let written: Vec<&'a TSType<'a>> = targs.map(|a| a.params.iter().collect()).unwrap_or_default();
+            if let Some(t) = self.builtin_named(span, &n, &mut TypeArgs::Written(&written)) {
                 return t;
             }
             // The namespace this body belongs to, whose own members a bare
@@ -7937,7 +7937,7 @@ impl<'a> Infer<'a> {
                     None => Vec::new(),
                 };
                 let Some(args) =
-                    self.bind_type_args(class.span, &g.name, g.file, &g.params, Written::Syntax(&written))
+                    self.bind_type_args(class.span, &g.name, g.file, &g.params, TypeArgs::Written(&written))
                 else {
                     return;
                 };
@@ -12164,22 +12164,39 @@ fn raises_system_errors(u: &crate::loader::Unit<'_>) -> bool {
 /// The type arguments a builtin name is given: as written, or already
 /// checked and lowered.
 pub(super) enum TypeArgs<'s, 'a> {
-    Written(Option<&'a TSTypeParameterInstantiation<'a>>),
+    Written(&'s [&'a TSType<'a>]),
     Lowered(&'s [Ty]),
 }
 
 impl<'a> TypeArgs<'_, 'a> {
-    fn count(&self) -> usize {
+    pub(super) fn count(&self) -> usize {
         match self {
-            TypeArgs::Written(w) => w.map_or(0, |a| a.params.len()),
+            TypeArgs::Written(w) => w.len(),
             TypeArgs::Lowered(l) => l.len(),
         }
     }
 
     fn get(&self, me: &mut Infer<'a>, i: usize) -> Option<Ty> {
         match self {
-            TypeArgs::Written(w) => w.and_then(|a| a.params.get(i)).map(|t| me.resolve(t)),
+            TypeArgs::Written(w) => w.get(i).map(|t| me.resolve(t)),
             TypeArgs::Lowered(l) => l.get(i).cloned(),
+        }
+    }
+
+    /// The `i`th argument as the source wrote it, where it was written.
+    pub(super) fn syntax(&self, i: usize) -> Option<&'a TSType<'a>> {
+        match self {
+            TypeArgs::Written(w) => w.get(i).copied(),
+            TypeArgs::Lowered(_) => None,
+        }
+    }
+
+    /// Whether the `i`th argument says it does not matter: `any`, written
+    /// or answered.
+    fn is_any(&self, i: usize) -> bool {
+        match self {
+            TypeArgs::Written(w) => matches!(w.get(i), Some(TSType::TSAnyKeyword(_))),
+            TypeArgs::Lowered(l) => matches!(l.get(i), Some(Ty::Any)),
         }
     }
 }
@@ -12506,7 +12523,15 @@ impl<'a> Infer<'a> {
                     Ty::NumSet(ns) => Some(ns.iter().map(|n| n.to_string()).collect()),
                     _ => None,
                 };
-                if let Some(names) = literal.filter(|names| !names.is_empty()) {
+                // Keys a type parameter names are built by the generic body a
+                // key at a time, `out[key(x)] ??= []` into a `{}`, so the
+                // value is the open map whatever the parameter is bound to.
+                let parametric = matches!(
+                    args.syntax(0),
+                    Some(TSType::TSTypeReference(r)) if matches!(&r.type_name, TSTypeName::IdentifierReference(id)
+                        if self.type_params.iter().any(|scope| scope.contains_key(id.name.as_str())))
+                );
+                if let Some(names) = literal.filter(|names| !names.is_empty() && !parametric) {
                     let fields = names
                         .into_iter()
                         .map(|name| Field { optional: false, name, ty: v.clone(), repr: Repr::Int })
@@ -12634,33 +12659,3 @@ impl<'a> Infer<'a> {
     }
 }
 
-/// Type arguments as a use wrote them or as types already read: a reference
-/// in the source, or one the check stage answered and lowering hands over.
-/// Both bind through `bind_type_args`, so a default, a constraint and `any`
-/// mean the same either way.
-#[derive(Clone, Copy)]
-pub(super) enum Written<'w, 'a> {
-    Syntax(&'w [&'a TSType<'a>]),
-    Types(&'w [Ty]),
-}
-
-pub(super) enum WrittenArg<'a> {
-    Syntax(&'a TSType<'a>),
-    Type(Ty),
-}
-
-impl<'a> Written<'_, 'a> {
-    pub(super) fn len(&self) -> usize {
-        match self {
-            Written::Syntax(w) => w.len(),
-            Written::Types(t) => t.len(),
-        }
-    }
-
-    pub(super) fn get(&self, i: usize) -> Option<WrittenArg<'a>> {
-        match self {
-            Written::Syntax(w) => w.get(i).map(|t| WrittenArg::Syntax(t)),
-            Written::Types(t) => t.get(i).cloned().map(WrittenArg::Type),
-        }
-    }
-}

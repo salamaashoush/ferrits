@@ -285,7 +285,7 @@ impl<'a> Infer<'a> {
                 } else {
                     let lowered = self.lower_all(span, &args)?;
                     let quiet = std::mem::replace(&mut self.quiet, true);
-                    let r = self.class_ref(span, &name, super::decl::Written::Types(&lowered), unit);
+                    let r = self.class_ref(span, &name, super::decl::TypeArgs::Lowered(&lowered), unit);
                     self.quiet = quiet;
                     r.ok_or_else(|| format!("`{name}` has no instance for these arguments"))?
                 }
@@ -301,12 +301,20 @@ impl<'a> Infer<'a> {
                 let r = if lowered.is_empty() {
                     self.type_ref_with_params(span, None, &name, unit, false)
                 } else {
-                    self.instantiate(&name, span, super::decl::Written::Types(&lowered), unit)
+                    self.instantiate(&name, span, super::decl::TypeArgs::Lowered(&lowered), unit)
                 };
                 self.quiet = quiet;
                 match r {
                     Ty::Error => self.lower_object(span, t)?,
                     r => r,
+                }
+            }
+            // A class as a value is what infer gives one named as a value.
+            V::ClassStatic { name, declaration } => {
+                let key = self.checked().unit_of.get(declaration.file as usize).copied().flatten().and_then(|u| self.class_key_in(&name, u).cloned());
+                match key {
+                    Some(k) => Ty::Fn(Box::new(self.class_value_type(&k))),
+                    None => return Err(format!("`typeof {name}` names a class this compiler has not laid out")),
                 }
             }
             V::Reference { .. } | V::Object(_) => self.lower_object(span, t)?,
