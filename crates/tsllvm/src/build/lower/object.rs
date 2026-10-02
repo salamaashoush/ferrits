@@ -277,6 +277,12 @@ impl<'a> Builder<'a> {
             };
             return Ok((rv, ty, repr));
         }
+        if prop == "keys" && !own_names && matches!(at.inner(), Ty::Sum(_) | Ty::Union(_)) {
+            return self.dispatch_members(o, at.inner(), ty, repr, c.span, |b, member, mt| {
+                let keys = b.own_keys(&member, &mt, c.span)?;
+                Ok((RValue::Use(keys), Ty::Array(Box::new(Ty::Str)), Repr::F64))
+            });
+        }
         if let Ty::Class(class) = at.inner()
             && prop == "keys" && !own_names
         {

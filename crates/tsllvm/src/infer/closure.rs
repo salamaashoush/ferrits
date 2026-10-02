@@ -395,7 +395,7 @@ impl<'a> Infer<'a> {
     /// which is the body typed the way the full pass types it. The answer is
     /// their join, `undefined` joining it where one is bare or a path runs off
     /// the end, which is `tsc`'s.
-    pub(super) fn body_return_ty(&mut self, stmts: &'a [Statement<'a>]) -> Option<Ty> {
+    pub(super) fn body_return_ty(&mut self, func: NodeId, stmts: &'a [Statement<'a>]) -> Option<Ty> {
         let quiet = std::mem::replace(&mut self.quiet, true);
         let outer = self.return_collect.replace((self.cur_fn.clone(), Vec::new()));
         self.tc_seq(stmts);
@@ -409,13 +409,18 @@ impl<'a> Infer<'a> {
         if !found.is_empty() && falls_off {
             found.push((true, Ty::Void));
         }
-        self.join_returns(found)
+        self.join_returns(func, found)
     }
 
     /// The one type a body's `return`s answer. One whose value is `void` is a
     /// call to a function that answers nothing, or to this one while its own
     /// answer is still being read, and says nothing about the rest.
-    fn join_returns(&mut self, found: Vec<(bool, Ty)>) -> Option<Ty> {
+    ///
+    /// Where two disagree the answer is their union as the check stage forms
+    /// it, which widens object literals against each other the way `tsc`
+    /// does: `{ a: 1 }` and `{ b: "" }` answer `{ a: number; b?: undefined }`
+    /// or the other, so every member has every field a reader may test.
+    fn join_returns(&mut self, func: NodeId, found: Vec<(bool, Ty)>) -> Option<Ty> {
         let first = found.first()?.1.clone();
         let valued: Vec<Ty> = found
             .iter()
@@ -427,7 +432,14 @@ impl<'a> Infer<'a> {
             if *t == joined || self.compatible(t, &joined) {
                 continue;
             }
-            joined = if self.compatible(&joined, t) { t.clone() } else { self.either(Span::default(), &joined, t) };
+            if self.compatible(&joined, t) {
+                joined = t.clone();
+                continue;
+            }
+            if let Some(checked) = self.checked_body_return(func) {
+                return Some(checked);
+            }
+            joined = self.either(Span::default(), &joined, t);
         }
         if found.iter().any(|(bare, _)| *bare) && !joined.is_opt() {
             joined = joined.opt();
@@ -750,7 +762,7 @@ impl<'a> Infer<'a> {
             Some(t) => t,
             None => match &body {
                 LamBody::Expr(e) => self.tc_expr(e, None),
-                LamBody::Block(b) => self.body_return_ty(&b.statements).unwrap_or(Ty::Void),
+                LamBody::Block(b) => self.body_return_ty(node, &b.statements).unwrap_or(Ty::Void),
             },
         };
         // What the body itself answers, which for an `async` one is what its

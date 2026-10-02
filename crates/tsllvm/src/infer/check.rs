@@ -175,7 +175,7 @@ impl<'a> Infer<'a> {
         let prev = self.cur_fn.replace(FnKey::Free(name.to_string()));
         let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
         let found = match body_syntax {
-            LamBody::Block(block) => self.body_return_ty(&block.statements),
+            LamBody::Block(block) => self.body_return_ty(body.node_id(), &block.statements),
             LamBody::Expr(expr) => Some(self.tc_expr(expr, None)),
         };
         if let Some(class) = self.callable_return_origin(body) {
@@ -388,7 +388,7 @@ impl<'a> Infer<'a> {
                         self.bind_params(&method.value.params, &sig.params);
                         let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
                         let found = method.value.body.as_ref()
-                            .and_then(|body| self.body_return_ty(&body.statements));
+                            .and_then(|body| self.body_return_ty(method.value.node_id(), &body.statements));
                         self.in_async = prev_async;
                         found
                     }
@@ -2102,21 +2102,9 @@ impl<'a> Infer<'a> {
                 }
             }
             BindingPattern::ObjectPattern(op) => {
-                // `const { x, ...rest } = p`: what is left is known here as
-                // exactly as `p` is, its own properties less the ones named,
-                // so `rest` is a layout of its own and not a table.
                 if let Some(rest) = &op.rest {
                     let named: Vec<String> = op.properties.iter().filter_map(|p| prop_name(&p.key)).collect();
-                    let left = match ty.inner() {
-                        Ty::Dict(v) => Some(Ty::Dict(v.clone())),
-                        other => self.a.enumerable_fields(other).map(|fields| {
-                            let kept = fields.into_iter().filter(|f| !named.contains(&f.name)).collect();
-                            let rest = self.intern_shape(kept);
-                            self.note_rest_orders(other, rest, &named);
-                            Ty::Shape(rest)
-                        }),
-                    };
-                    match left {
+                    match self.object_rest_ty(rest.node_id(), &ty, &named) {
                         Some(left) => self.bind_pattern(&rest.argument, left, mutable),
                         None => self.err(rest.span, format!("the rest of a `{}` is not supported", self.a.show(&ty))),
                     }

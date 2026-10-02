@@ -352,6 +352,11 @@ impl TypeRelation<'_> {
                     self.a.unions[*u as usize].members.iter().map(|(_, o)| self.a.member_ty(o)).collect();
                 !members.is_empty() && members.iter().all(|m| self.compatible(m, w))
             }
+            // A sum of objects into one layout: every member goes, each on
+            // its own terms, as a discriminated union's do.
+            (Ty::Sum(_), Ty::Shape(_)) => self.a.tagged_members(got).is_some_and(|ms| {
+                !ms.is_empty() && ms.iter().all(|m| self.compatible(m, want))
+            }),
             (g, Ty::Sum(_) | Ty::Unknown) => match self.a.tagged_members(want) {
                 // A sum carrying the described box, `object`, tags a record
                 // or an array by its shape as `unknown` does, whatever its

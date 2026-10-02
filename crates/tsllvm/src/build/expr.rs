@@ -862,19 +862,27 @@ impl<'a> Builder<'a> {
         }
         // A discriminated union into something that is not one: which
         // member is there is the layout number in the header, so this is a
-        // switch over it and each arm converts the member it holds.
-        if let Ty::Union(u) = ty.inner()
-            && !ty.is_opt()
-            && !want.is_opt()
-            && !matches!(want.inner(), Ty::Union(_) | Ty::Unknown)
-            // Not a narrowing to one of its own members, which a tag test
-            // has already decided and which is the pointer read back.
-            && !self.a.unions[*u as usize].members.iter().any(|(_, o)| match (o, want.inner()) {
-                (FieldOwner::Shape(i), Ty::Shape(j)) => i == j,
-                (FieldOwner::Class(c), Ty::Class(d)) => c == d,
-                _ => false,
-            })
-        {
+        // switch over it and each arm converts the member it holds. A sum of
+        // objects into one layout every member goes into is the same switch
+        // over its tag.
+        let union_into = match ty.inner() {
+            Ty::Union(u) => {
+                !matches!(want.inner(), Ty::Union(_) | Ty::Unknown)
+                    // Not a narrowing to one of its own members, which a tag
+                    // test has already decided and which is the pointer read
+                    // back.
+                    && !self.a.unions[*u as usize].members.iter().any(|(_, o)| match (o, want.inner()) {
+                        (FieldOwner::Shape(i), Ty::Shape(j)) => i == j,
+                        (FieldOwner::Class(c), Ty::Class(d)) => c == d,
+                        _ => false,
+                    })
+            }
+            g @ Ty::Sum(_) => {
+                matches!(want.inner(), Ty::Shape(_)) && self.a.tagged_members(g).is_some_and(|ms| !ms.contains(want.inner()))
+            }
+            _ => false,
+        };
+        if union_into && !ty.is_opt() && !want.is_opt() {
             let o = self.materialise(rv, ty.clone(), repr);
             let out = self.dispatch_members(o, &ty, want.clone(), wr, self.span, |b, value, member| {
                 Ok(b.convert(RValue::Use(value), member, Repr::F64, want, wr))

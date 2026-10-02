@@ -306,8 +306,20 @@ fn open_arg(r: &dyn Ret) -> bool {
     matches!(t.inner(), Ty::Sum(_)) && r.tagged_members(t.inner()).is_some_and(|ms| open_object(&ms))
 }
 
+/// A union every member of which has properties: its keys are those of
+/// whichever member the value holds.
+fn union_of_objects(r: &dyn Ret) -> bool {
+    match r.args().first().map(Ty::inner) {
+        Some(Ty::Union(_)) => true,
+        Some(t @ Ty::Sum(_)) => r.tagged_members(t).is_some_and(|ms| {
+            ms.iter().all(|m| matches!(m, Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_) | Ty::Dict(_) | Ty::Fn(_)))
+        }),
+        _ => false,
+    }
+}
+
 fn keys_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    if open_arg(r) {
+    if open_arg(r) || union_of_objects(r) {
         return Ok(Ty::Array(Box::new(Ty::Str)));
     }
     let class = if let Some(Ty::Class(name)) = r.args().first().map(Ty::inner).cloned() {

@@ -929,19 +929,40 @@ impl<'a> Builder<'a> {
         self.start(join);
     }
 
-    /// One field carried over by a spread, or by `Object.assign`.
-    ///
-    /// A property the source records as absent is not an own property there,
-    /// so it contributes nothing and whatever an earlier source put in the
-    /// slot stays: `{ ...a, ...b }` with `b.x` absent answers `a.x`, which is
-    /// what node does. This used to be an unconditional load, so the slot took
-    /// `b`'s `undefined` while the presence word, which is ORed across the
-    /// sources, went on claiming the property was there.
     /// What `const { x, ...rest } = p` binds `rest` to: `p`'s own properties
     /// less the ones named, read out of its layout into one of their own, each
     /// present exactly where it was present in `p`. A record's are copied and
-    /// the named ones taken back out, its names being data.
-    pub(in crate::build) fn object_rest(&mut self, src: &Operand, src_ty: &Ty, left: &Ty, named: &[String], span: Span) -> R<Operand> {
+    /// the named ones taken back out, its names being data. A union's is
+    /// each member's, switched on the member the value holds.
+    pub(in crate::build) fn object_rest(&mut self, at: NodeId, src: &Operand, src_ty: &Ty, left: &Ty, named: &[String], span: Span) -> R<Operand> {
+        if let Some(rests) = self.a.rest_members.get(&at).cloned() {
+            let (rv, ty, repr) = self.dispatch_members(src.clone(), src_ty.inner(), left.clone(), Repr::F64, span, |b, recv, member| {
+                let Some((_, rest)) = rests.iter().find(|(m, _)| *m == member) else {
+                    return err(b.file, span, format!("the rest of a `{member}` was not typed"));
+                };
+                let made = b.rest_at(&recv, &member, rest, named, span)?;
+                Ok((RValue::Use(made), rest.clone(), Repr::F64))
+            })?;
+            return Ok(self.materialise(rv, ty, repr));
+        }
+        self.rest_at(src, src_ty, left, named, span)
+    }
+
+    fn rest_at(&mut self, src: &Operand, src_ty: &Ty, left: &Ty, named: &[String], span: Span) -> R<Operand> {
+        // A rest at a layout that is a view is built at the layout and handed
+        // over as a witness of it, as a literal of one is.
+        if let Ty::Iface(idx) = left.inner()
+            && !self.a.is_method_shape(*idx)
+        {
+            let layout = Ty::Shape(*idx);
+            let made = self.layout_rest(src, src_ty, &layout, named, span)?;
+            let (rv, ty, repr) = self.convert(RValue::Use(made), layout, Repr::F64, left, Repr::F64);
+            return Ok(self.materialise(rv, ty, repr));
+        }
+        self.layout_rest(src, src_ty, left, named, span)
+    }
+
+    fn layout_rest(&mut self, src: &Operand, src_ty: &Ty, left: &Ty, named: &[String], span: Span) -> R<Operand> {
         if let Ty::Dict(value) = left.inner() {
             let copy = self.dict_new(value, left.clone());
             let copy = self.into_temp(copy, left.clone(), Repr::F64);
@@ -992,7 +1013,17 @@ impl<'a> Builder<'a> {
                     };
                     let (rv, ty, repr) = self.convert(rv, ty, repr, &want.ty, want.repr);
                     fields.push(self.materialise(rv, ty, repr));
-                    present.set(at);
+                    // A witness's value may not have an optional property,
+                    // and the rest has it exactly where that value does.
+                    if want.optional && self.a.has_property_adapter(&inner) {
+                        self.require_property_receiver(src.clone());
+                        let key = Operand::Const(Const::Str(self.intern(&want.name)));
+                        let has = self.object_has_property(src.clone(), &inner, key, true)?;
+                        let has = self.into_temp(has, Ty::Bool, Repr::Int);
+                        spread.push((has, vec![(0, at as u32)]));
+                    } else {
+                        present.set(at);
+                    }
                 }
             }
             _ => return err(self.file, span, format!("the rest of a `{src_ty}` is not supported")),
@@ -1010,6 +1041,14 @@ impl<'a> Builder<'a> {
         Ok(made)
     }
 
+    /// One field carried over by a spread, or by `Object.assign`.
+    ///
+    /// A property the source records as absent is not an own property there,
+    /// so it contributes nothing and whatever an earlier source put in the
+    /// slot stays: `{ ...a, ...b }` with `b.x` absent answers `a.x`, which is
+    /// what node does. This used to be an unconditional load, so the slot took
+    /// `b`'s `undefined` while the presence word, which is ORed across the
+    /// sources, went on claiming the property was there.
     pub(in crate::build) fn spread_field(
         &mut self,
         base: LocalId,

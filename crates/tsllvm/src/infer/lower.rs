@@ -169,6 +169,16 @@ impl<'a> Infer<'a> {
         Some(checker.get_union_type(&widened))
     }
 
+    /// What the check stage infers a function's body answers, where its
+    /// type has a representation.
+    pub(super) fn checked_body_return(&mut self, func: NodeId) -> Option<Ty> {
+        let unit = self.file;
+        let c = self.checked();
+        let file = (*c.file_of.get(unit as usize)?)?;
+        let t = c.checker.body_return_type(file, func)?;
+        self.lower(Span::default(), t).ok()
+    }
+
     /// The representation a checked type is held in, or why it has none.
     pub(super) fn lower(&mut self, span: Span, t: checker::TypeId) -> Result<Ty, String> {
         if let Some(stood) = self.checked().standing_for.get(&t) {

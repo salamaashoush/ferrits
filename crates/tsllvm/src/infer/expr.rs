@@ -2809,16 +2809,7 @@ impl<'a> Infer<'a> {
                     }
                 }
                 if let Some(rest) = &p.rest {
-                    let left = match ty.inner() {
-                        Ty::Dict(v) => Some(Ty::Dict(v.clone())),
-                        other => self.a.enumerable_fields(other).map(|fields| {
-                            let kept = fields.into_iter().filter(|f| !named.contains(&f.name)).collect();
-                            let rest = self.intern_shape(kept);
-                            self.note_rest_orders(other, rest, &named);
-                            Ty::Shape(rest)
-                        }),
-                    };
-                    match left {
+                    match self.object_rest_ty(rest.node_id(), &ty, &named) {
                         Some(left) => self.tc_assign_into(&rest.target, left, span),
                         None => self.err(rest.span, format!("the rest of a `{}` is not supported", self.a.show(&ty))),
                     }

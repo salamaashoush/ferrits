@@ -5300,6 +5300,53 @@ impl<'a> Infer<'a> {
 
     /// What is left of a value whose layout was made in more than one order
     /// is in each of them, less the names taken out.
+    /// What `{ ...rest }` takes out of a value of `ty` once `named` are
+    /// taken: its own properties less those, as a layout of their own, so
+    /// `rest` is known as exactly as the value is and is not a table. A
+    /// union's is the union of each member's, recorded under the rest's node
+    /// for the builder, which switches on the member the value holds.
+    pub(super) fn object_rest_ty(&mut self, at: NodeId, ty: &Ty, named: &[String]) -> Option<Ty> {
+        let members = match ty.inner() {
+            Ty::Dict(v) => return Some(Ty::Dict(v.clone())),
+            t @ Ty::Sum(_) => self.a.tagged_members(t)?,
+            Ty::Union(u) => {
+                let mut members: Vec<Ty> = Vec::new();
+                for (_, _, owner) in self.a.union_arms(*u) {
+                    let m = self.a.member_ty(&owner);
+                    if !members.contains(&m) {
+                        members.push(m);
+                    }
+                }
+                members
+            }
+            other => return self.member_rest_ty(other, named),
+        };
+        let mut rests = Vec::with_capacity(members.len());
+        for m in members {
+            let rest = self.member_rest_ty(&m, named)?;
+            rests.push((m, rest));
+        }
+        let mut distinct: Vec<Ty> = Vec::new();
+        for (_, r) in &rests {
+            if !distinct.contains(r) {
+                distinct.push(r.clone());
+            }
+        }
+        self.a.rest_members.insert(at, rests);
+        Some(match distinct.len() {
+            1 => distinct.remove(0),
+            _ => Ty::Sum(self.intern_sum(distinct)),
+        })
+    }
+
+    fn member_rest_ty(&mut self, ty: &Ty, named: &[String]) -> Option<Ty> {
+        let fields = self.a.enumerable_fields(ty)?;
+        let kept = fields.into_iter().filter(|f| !named.contains(&f.name)).collect();
+        let rest = self.intern_shape(kept);
+        self.note_rest_orders(ty, rest, named);
+        Some(Ty::Shape(rest))
+    }
+
     pub(super) fn note_rest_orders(&mut self, source: &Ty, rest: u32, named: &[String]) {
         let Ty::Shape(si) = source else { return };
         self.order_edges.push((*si, rest));

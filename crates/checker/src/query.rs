@@ -292,6 +292,21 @@ impl Checker<'_> {
         Some(if args.is_empty() { self.get_declared_type_of_symbol(s) } else { self.type_reference_to_symbol(s, args) })
     }
 
+    /// What a function's body answers as `tsc` infers its return type, the
+    /// value an `async` one's promise settles with. `None` for a generator,
+    /// whose answer is the `Generator` and not what it returns.
+    pub fn body_return_type(&mut self, f: FileId, node: NodeId) -> Option<TypeId> {
+        self.check_source_file(f);
+        let d = Decl { file: f, node };
+        let (is_async, is_generator) = self.function_flags(d);
+        if is_generator {
+            return None;
+        }
+        let s = self.signature_of_declaration(d)?;
+        let t = self.return_type_of_signature(s);
+        Some(if is_async { self.get_awaited_type(t) } else { t })
+    }
+
     pub fn type_at_node(&mut self, f: FileId, node: NodeId) -> Option<TypeId> {
         self.check_source_file(f);
         let d = Decl { file: f, node };

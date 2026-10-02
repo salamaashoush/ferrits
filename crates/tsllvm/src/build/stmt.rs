@@ -550,7 +550,7 @@ impl<'a> Builder<'a> {
                     let Some(sym) = self.sym_of(id) else { return Ok(()) };
                     let left = self.var_ty(sym);
                     let named: Vec<String> = o.properties.iter().filter_map(|p| crate::infer::prop_name(&p.key)).collect();
-                    let value = self.object_rest(&src, src_ty, &left, &named, rest.span)?;
+                    let value = self.object_rest(rest.node_id(), &src, src_ty, &left, &named, rest.span)?;
                     self.bind_pattern(&rest.argument, value, &left, Repr::F64)?;
                 }
                 Ok(())
@@ -632,7 +632,7 @@ impl<'a> Builder<'a> {
 
     /// One field of a union every member of which holds it, read through the
     /// tag and converted to `want`.
-    fn sum_member(&mut self, src: Operand, src_ty: &Ty, name: &str, want: &Ty, span: Span) -> R<(RValue, Ty, Repr)> {
+    pub(in crate::build) fn sum_member(&mut self, src: Operand, src_ty: &Ty, name: &str, want: &Ty, span: Span) -> R<(RValue, Ty, Repr)> {
         let want = want.clone();
         let target = want.clone();
         self.dispatch_members(src, src_ty.inner(), want, Repr::F64, span, move |b, value, member| {

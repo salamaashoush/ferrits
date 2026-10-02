@@ -1104,6 +1104,12 @@ impl Analysis {
         for t in a.narrow_call.values_mut() {
             *t = map(t);
         }
+        for rests in a.rest_members.values_mut() {
+            for (member, rest) in rests {
+                *member = map(member);
+                *rest = map(rest);
+            }
+        }
         for s in a.fns.values_mut() {
             s.params = s.params.iter().map(&map).collect();
             s.ret = map(&s.ret);
@@ -1905,6 +1911,9 @@ pub struct Analysis {
     /// order: which of its entries that spread is, and the order the literal
     /// writes for each of the source's.
     pub spread_orders: HashMap<NodeId, (u32, Vec<Vec<String>>)>,
+    /// An object rest over a union, by the rest's node: each member the
+    /// value may hold and the layout its rest takes.
+    pub rest_members: HashMap<NodeId, Vec<(Ty, Ty)>>,
     /// Class methods whose bodies read `this` or `super`, by symbol: a
     /// method read off an object as a value is called with no receiver, and
     /// one of these throws in node where it reads it.

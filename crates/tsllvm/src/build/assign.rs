@@ -486,7 +486,7 @@ impl<'a> Builder<'a> {
                         AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(pi) => {
                             let name = pi.binding.name.as_str();
                             named.push(name.to_string());
-                            let (rv, fty, fr) = self.pattern_member(src.clone(), src_ty, name, pi.span)?;
+                            let (rv, fty, fr) = self.assigned_member(src.clone(), src_ty, name, Some(&pi.binding), pi.init.is_some(), pi.span)?;
                             let part = self.materialise(rv, fty.clone(), fr);
                             let (part, fty, fr) = match &pi.init {
                                 Some(init) => self.defaulted(part, &fty, fr, init)?,
@@ -500,7 +500,15 @@ impl<'a> Builder<'a> {
                             let Some(name) = crate::infer::prop_name(&pp.name) else {
                                 return err(self.file, pp.span, "a computed key is not supported yet in the MIR builder");
                             };
-                            let (rv, fty, fr) = self.pattern_member(src.clone(), src_ty, &name, pp.span)?;
+                            let (target, defaulted) = match &pp.binding {
+                                AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => (Some(&d.binding), true),
+                                other => (other.as_assignment_target(), false),
+                            };
+                            let id = match target {
+                                Some(AssignmentTarget::AssignmentTargetIdentifier(id)) => Some(&**id),
+                                _ => None,
+                            };
+                            let (rv, fty, fr) = self.assigned_member(src.clone(), src_ty, &name, id, defaulted, pp.span)?;
                             named.push(name);
                             let part = self.materialise(rv, fty.clone(), fr);
                             self.assign_default(&pp.binding, part, &fty, fr)?;
@@ -512,7 +520,7 @@ impl<'a> Builder<'a> {
                     return err(self.file, rest.span, "the rest of an object is assigned to a name");
                 };
                 let (place, left, repr) = self.ident_place(id)?;
-                let value = self.object_rest(&src, src_ty, &left, &named, rest.span)?;
+                let value = self.object_rest(rest.node_id(), &src, src_ty, &left, &named, rest.span)?;
                 self.store_into(&place, RValue::Use(value), &left, repr);
                 Ok(())
             }
@@ -523,6 +531,23 @@ impl<'a> Builder<'a> {
                 Ok(())
             }
         }
+    }
+
+    /// One named part of a destructuring assignment's source. A union's is
+    /// read through the tag at the type of the name it is assigned to, which
+    /// may be absent where a default stands in for the absence.
+    fn assigned_member(
+        &mut self, src: Operand, src_ty: &Ty, name: &str, target: Option<&'a IdentifierReference<'a>>, defaulted: bool, span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        if !matches!(src_ty.inner(), Ty::Sum(_) | Ty::Union(_)) {
+            return self.pattern_member(src, src_ty, name, span);
+        }
+        let Some(id) = target else {
+            return err(self.file, span, format!("a part of a `{}` is assigned to a name", self.a.show(src_ty)));
+        };
+        let (_, ty, _) = self.ident_place(id)?;
+        let want = if defaulted && !ty.is_opt() { ty.opt() } else { ty };
+        self.sum_member(src, src_ty, name, &want, span)
     }
 
     fn assign_default(&mut self, el: &'a AssignmentTargetMaybeDefault<'a>, part: Operand, ty: &Ty, repr: Repr) -> R<()> {
