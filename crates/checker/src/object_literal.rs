@@ -37,6 +37,13 @@ impl<'a> Checker<'a> {
         self.check_node_deferred(Self::decl(f, node));
         self.push_cached_contextual_type(f, node);
         let contextual = self.get_apparent_type_of_contextual_type(f, node, crate::contextual::ContextFlags::NONE);
+        // `contextualTypeHasPattern`: typed by what an object pattern
+        // implies, a property takes the pattern's optionality.
+        let pattern_contextual = contextual.filter(|c| {
+            self.pattern_for_type.get(c).is_some_and(|(pf, pn)| {
+                matches!(self.sem(*pf).nodes().kind(*pn), AstKind::ObjectPattern(_) | AstKind::ObjectAssignmentTarget(_))
+            }) && !self.object_flags(*c).intersects(ObjectFlags::OBJECT_LITERAL_PATTERN_WITH_COMPUTED_PROPERTIES)
+        });
         let literal = self.symbols.declared.get(&Self::decl(f, node)).copied();
         let in_const = self.is_const_context(f, node);
         let check_flags = if in_const { CheckFlags::READONLY } else { CheckFlags::NONE };
@@ -117,6 +124,11 @@ impl<'a> Checker<'a> {
                             prop.parent = literal;
                             prop.value_declaration = Some(decl);
                         }
+                    }
+                    if let Some(c) = pattern_contextual
+                        && let Some(implied) = self.get_property_of_type(c, &prop.name)
+                    {
+                        prop.flags |= self.symbols.get(implied).flags & SymbolFlags::OPTIONAL;
                     }
                     let id = self.symbols.add(prop);
                     let links = self.links(id);
@@ -330,7 +342,7 @@ impl<'a> Checker<'a> {
     }
 
     /// `getSpreadSymbol`.
-    fn get_spread_symbol(&mut self, prop: SymbolId, readonly: bool) -> SymbolId {
+    pub(crate) fn get_spread_symbol(&mut self, prop: SymbolId, readonly: bool) -> SymbolId {
         let flags = self.symbols.get(prop).flags;
         let setonly = flags.intersects(SymbolFlags::SET_ACCESSOR) && !flags.intersects(SymbolFlags::GET_ACCESSOR);
         if !setonly && readonly == self.is_readonly_symbol(prop) {
@@ -357,7 +369,7 @@ impl<'a> Checker<'a> {
 
     /// `isSpreadableProperty`: not a class's method, accessor or private
     /// field.
-    fn is_spreadable_property(&self, prop: SymbolId) -> bool {
+    pub(crate) fn is_spreadable_property(&self, prop: SymbolId) -> bool {
         let s = self.symbols.get(prop);
         let private_class_element = s.declarations.iter().any(|d| match self.kind(*d) {
             AstKind::PropertyDefinition(p) => matches!(p.key, PropertyKey::PrivateIdentifier(_)),

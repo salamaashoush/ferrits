@@ -389,18 +389,24 @@ impl<'a> Checker<'a> {
             let inference_target = self.return_type_of_signature(signature);
             if self.could_contain_type_variables(inference_target, &mut FxHashMap::default()) {
                 let outer = self.get_inference_context(f, node);
-                let outer_clone = self.clone_inference_context(outer, IF_NO_DEFAULT);
-                let outer_mapper = outer_clone.map(|c| self.inference_context(c).mapper);
-                let instantiated = self.instantiate_type(contextual, outer_mapper);
-                let source = match self.get_single_call_signature(instantiated) {
-                    Some(cs) if !self.signature(cs).type_parameters.is_empty() => {
-                        let own = self.signature(cs).type_parameters.clone();
-                        let inst = self.get_signature_instantiation(cs, own);
-                        self.get_or_create_type_from_signature(inst)
-                    }
-                    _ => instantiated,
-                };
-                self.infer_types(ctx, source, inference_target, P_RETURN_TYPE, false);
+                // A return type inference from a binding pattern only shapes
+                // the contextual types of the arguments; it cannot stand on
+                // its own as the inference.
+                let from_binding_pattern = !skip_binding_patterns && self.get_contextual_type_ex(f, node, crate::contextual::ContextFlags::SKIP_BINDING_PATTERNS) != Some(contextual);
+                if !from_binding_pattern {
+                    let outer_clone = self.clone_inference_context(outer, IF_NO_DEFAULT);
+                    let outer_mapper = outer_clone.map(|c| self.inference_context(c).mapper);
+                    let instantiated = self.instantiate_type(contextual, outer_mapper);
+                    let source = match self.get_single_call_signature(instantiated) {
+                        Some(cs) if !self.signature(cs).type_parameters.is_empty() => {
+                            let own = self.signature(cs).type_parameters.clone();
+                            let inst = self.get_signature_instantiation(cs, own);
+                            self.get_or_create_type_from_signature(inst)
+                        }
+                        _ => instantiated,
+                    };
+                    self.infer_types(ctx, source, inference_target, P_RETURN_TYPE, false);
+                }
                 let flags = self.inference_context(ctx).flags;
                 let return_ctx = self.new_inference_context(&type_params, Some(signature), flags, None);
                 let outer_return_mapper = outer.map(|o| self.create_outer_return_mapper(o));

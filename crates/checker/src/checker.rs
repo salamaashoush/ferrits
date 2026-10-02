@@ -220,6 +220,14 @@ pub struct Checker<'a> {
     pub(crate) auto_type: TypeId,
     pub(crate) auto_array_type: TypeId,
     pub(crate) any_array_type: TypeId,
+    /// `nonInferrableAnyType`: a binding pattern's unannotated name, which
+    /// inference does not take a candidate from.
+    pub(crate) non_inferrable_any: TypeId,
+    /// `patternForType`: the pattern a pattern's implied type came from.
+    pub(crate) pattern_for_type: FxHashMap<TypeId, (crate::symbol::FileId, oxc_syntax::node::NodeId)>,
+    /// `contextualBindingPatterns`: the patterns whose implied types are
+    /// being computed.
+    pub(crate) contextual_binding_patterns: Vec<(crate::symbol::FileId, &'a oxc_ast::ast::BindingPattern<'a>)>,
     /// `never` where a loop's incomplete type narrowed to nothing, and
     /// where no path reaches.
     pub(crate) silent_never: TypeId,
@@ -340,6 +348,9 @@ impl<'a> Checker<'a> {
             auto_type: placeholder,
             auto_array_type: placeholder,
             any_array_type: placeholder,
+            non_inferrable_any: placeholder,
+            pattern_for_type: FxHashMap::default(),
+            contextual_binding_patterns: Vec::new(),
             silent_never: placeholder,
             implicit_never: placeholder,
             unreachable_never: placeholder,
@@ -379,6 +390,8 @@ impl<'a> Checker<'a> {
         c.silent_never = c.intrinsic(TypeFlags::NEVER, "never");
         c.implicit_never = c.intrinsic(TypeFlags::NEVER, "never");
         c.wildcard = c.intrinsic(TypeFlags::ANY, "any");
+        c.non_inferrable_any = c.intrinsic(TypeFlags::ANY, "any");
+        c.types[c.non_inferrable_any.0 as usize].object_flags |= ObjectFlags::NON_INFERRABLE_TYPE;
         c.no_constraint = c.add(Type::new(TypeFlags::OBJECT, TypeData::Object(ObjectKind::Anonymous { mapper: None, decl: None, target: None })));
         c.circular_constraint = c.add(Type::new(TypeFlags::OBJECT, TypeData::Object(ObjectKind::Anonymous { mapper: None, decl: None, target: None })));
         c.string_number_symbol = c.get_union_type(&[c.string, c.number, c.es_symbol]);

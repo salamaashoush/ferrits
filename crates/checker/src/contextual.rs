@@ -66,6 +66,9 @@ impl<'a> Checker<'a> {
             AstKind::PropertyDefinition(p) if p.value.as_ref().is_some_and(|i| i.node_id() == node) => self.contextual_type_for_initializer(f, parent, flags),
             AstKind::ArrowFunctionExpression(_) | AstKind::ReturnStatement(_) => self.contextual_type_for_return_expression(f, node, flags),
             AstKind::AwaitExpression(_) => self.contextual_type_for_await_operand(f, parent, flags),
+            // The default in a pattern, `x = d`, is the right of the
+            // assignment tsc reads it as, typed by what it assigns to.
+            AstKind::AssignmentTargetWithDefault(w) if w.init.node_id() == node => Some(self.check_assignment_target(f, &w.binding)),
             AstKind::CallExpression(c) if c.callee.node_id() != node => self.contextual_type_for_argument(f, parent, node),
             AstKind::NewExpression(c) if c.callee.node_id() != node => self.contextual_type_for_argument(f, parent, node),
             AstKind::TSAsExpression(a) => {
@@ -297,7 +300,25 @@ impl<'a> Checker<'a> {
 
     /// `getContextualTypeForInitializerExpression`.
     fn contextual_type_for_initializer(&mut self, f: FileId, declaration: NodeId, flags: ContextFlags) -> Option<TypeId> {
-        self.contextual_type_for_variable_like_declaration(f, declaration, flags)
+        if let Some(t) = self.contextual_type_for_variable_like_declaration(f, declaration, flags) {
+            return Some(t);
+        }
+        // An unannotated pattern contextually types its initializer with
+        // the type it implies.
+        let pattern = match self.sem(f).nodes().kind(declaration) {
+            AstKind::VariableDeclarator(v) => &v.id,
+            AstKind::FormalParameter(p) => &p.pattern,
+            _ => return None,
+        };
+        let has_elements = match pattern {
+            BindingPattern::ObjectPattern(o) => !o.properties.is_empty() || o.rest.is_some(),
+            BindingPattern::ArrayPattern(a) => !a.elements.is_empty() || a.rest.is_some(),
+            _ => false,
+        };
+        if flags.has(ContextFlags::SKIP_BINDING_PATTERNS) || !has_elements {
+            return None;
+        }
+        Some(self.get_type_from_binding_pattern(f, pattern, true))
     }
 
     /// `getContextualTypeForVariableLikeDeclaration`.

@@ -23,6 +23,7 @@ mod checker;
 mod conditional;
 mod contextual;
 mod declared;
+mod destructuring;
 mod enums;
 mod expr;
 mod facts;

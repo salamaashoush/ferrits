@@ -42,6 +42,11 @@ impl Checker<'_> {
             return Some(self.get_regular_type(t));
         }
         match self.kind(d) {
+            // A pattern being assigned to, and an element's default, which
+            // tsc reads as a literal and an assignment.
+            AstKind::ObjectAssignmentTarget(_) | AstKind::ArrayAssignmentTarget(_) | AstKind::AssignmentTargetWithDefault(_) => {
+                return self.node_types.get(&d).copied();
+            }
             // An index signature's parameter, whose type is its annotation.
             AstKind::TSIndexSignatureName(n) => return Some(self.get_type_from_type_node(f, &n.type_annotation.type_annotation)),
             // `checkSpreadExpression`: an array's or an argument list's
@@ -97,6 +102,13 @@ impl Checker<'_> {
             AstKind::IdentifierName(_) | AstKind::PrivateIdentifier(_) | AstKind::StringLiteral(_) | AstKind::NumericLiteral(_) => {
                 if let Some(t) = self.node_types.get(&d) {
                     return Some(*t);
+                }
+                // A binding element's property name, `x` in `{ x: y } = o`,
+                // is no expression and no declaration's name.
+                if let AstKind::BindingProperty(b) = self.sem(f).nodes().kind(parent)
+                    && !b.shorthand
+                {
+                    return Some(self.error);
                 }
                 // The middle of a qualified name in a type, `Y` in `X.Y.Z`,
                 // is a qualifier too.

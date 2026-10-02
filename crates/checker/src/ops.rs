@@ -261,13 +261,16 @@ impl Checker<'_> {
     /// `getPropertyTypeForIndexType`, its diagnostics aside.
     fn property_type_for_index_type(&mut self, original: TypeId, object: TypeId, index: TypeId, access: Option<(FileId, NodeId)>, flags: u32) -> Option<TypeId> {
         let _ = original;
+        // `accessExpression`: an access node that is an element access, which
+        // alone reads the property's flow type and checks the assignment.
+        let access_expression = access.filter(|(f, n)| matches!(self.sem(*f).nodes().kind(*n), oxc_ast::AstKind::ComputedMemberExpression(_)));
         let prop_name = self.property_name_of_type(index);
         if let Some(name) = &prop_name {
             if flags & AF_CONTEXTUAL != 0 {
                 return Some(self.get_type_of_property_of_contextual_type_ex(object, name, None).unwrap_or(self.any));
             }
             if let Some(p) = self.get_property_of_type(object, name) {
-                if let Some((f, node)) = access {
+                if let Some((f, node)) = access_expression {
                     let kind = self.assignment_target_kind(f, node);
                     if self.is_assignment_to_readonly_entity(f, node, p, kind) {
                         return None;
@@ -276,8 +279,8 @@ impl Checker<'_> {
                         self.resolved_symbols.insert(Self::decl(f, node), p);
                     }
                 }
-                let t = self.get_type_of_symbol(p);
-                if let Some((f, node)) = access
+                let t = if flags & AF_WRITING != 0 { self.get_write_type_of_symbol(p) } else { self.get_type_of_symbol(p) };
+                if let Some((f, node)) = access_expression
                     && self.assignment_target_kind(f, node) != crate::flow::AssignmentKind::Definite
                 {
                     return Some(self.get_flow_type_of_reference(f, node, t, None, None));
@@ -324,7 +327,7 @@ impl Checker<'_> {
             if self.flags(index).intersects(TypeFlags::NEVER) {
                 return Some(self.never);
             }
-            if access.is_some() && !self.is_const_enum_object_type(object) {
+            if access_expression.is_some() && !self.is_const_enum_object_type(object) {
                 if self.is_object_literal_type(object) {
                     if self.options.no_implicit_any && self.flags(index).intersects(TypeFlags::STRING_LITERAL | TypeFlags::NUMBER_LITERAL) {
                         return Some(self.undefined);

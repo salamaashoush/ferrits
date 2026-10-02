@@ -367,9 +367,12 @@ impl<'a> Checker<'a> {
         }
         let flags = self.symbols.get(symbol).flags;
         let is_alias = flags.intersects(SymbolFlags::ALIAS);
+        let node = id.node_id();
+        if !self.contextual_binding_patterns.is_empty() && self.is_reference_into_contextual_binding_pattern(f, node, symbol) {
+            return self.non_inferrable_any;
+        }
         let target = self.resolve_alias(symbol);
         let t = self.get_type_of_symbol(target);
-        let node = id.node_id();
         let assignment_kind = self.assignment_target_kind(f, node);
         // Only a mutable variable may be assigned; anything else is an error
         // whose type is the error type.
@@ -822,6 +825,12 @@ impl<'a> Checker<'a> {
     }
 
     fn check_assignment(&mut self, f: FileId, a: &'a AssignmentExpression<'a>, mode: CheckMode) -> TypeId {
+        if a.operator == AssignmentOperator::Assign
+            && matches!(a.left, AssignmentTarget::ObjectAssignmentTarget(_) | AssignmentTarget::ArrayAssignmentTarget(_))
+        {
+            let right = self.check_expression_ex(f, &a.right, mode);
+            return self.check_destructuring_assignment(f, &a.left, right);
+        }
         let left = self.check_assignment_target(f, &a.left);
         let right = self.check_expression_ex(f, &a.right, mode);
         match a.operator {
@@ -869,7 +878,8 @@ impl<'a> Checker<'a> {
             AssignmentTarget::TSAsExpression(a) => self.check_assignment_target_expr(f, &a.expression),
             AssignmentTarget::TSSatisfiesExpression(a) => self.check_assignment_target_expr(f, &a.expression),
             AssignmentTarget::TSTypeAssertion(a) => self.check_assignment_target_expr(f, &a.expression),
-            _ => self.any,
+            AssignmentTarget::ObjectAssignmentTarget(o) => self.pattern_literal_type(f, o.node_id()),
+            AssignmentTarget::ArrayAssignmentTarget(a) => self.pattern_literal_type(f, a.node_id()),
         }
     }
 

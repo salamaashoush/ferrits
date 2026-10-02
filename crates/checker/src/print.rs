@@ -470,7 +470,10 @@ impl Checker<'_> {
             return format!("{ro}{name}{q}: {any};");
         }
         let mut t = self.get_type_of_symbol(p);
-        if optional {
+        // The `undefined` an optional property adds is left out where the
+        // property has a declaration whose written type is reused; one with
+        // none, a pattern's implied property, prints all of its type.
+        if optional && !sym.declarations.is_empty() {
             t = self.remove_undefined(t);
         }
         let reverse_mapped = sym.check_flags.intersects(CheckFlags::REVERSE_MAPPED);

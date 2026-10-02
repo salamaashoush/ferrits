@@ -6,6 +6,7 @@ use oxc_ast::AstKind;
 use oxc_ast::ast::*;
 
 use crate::checker::{Checker, Resolving};
+use crate::facts::TypeFacts;
 use crate::mapper::Mapper;
 use crate::symbol::{CheckFlags, Decl, SymbolFlags, SymbolId, internal};
 use crate::types::*;
@@ -737,8 +738,21 @@ impl<'a> Checker<'a> {
                 };
                 self.get_widened_type(t)
             }
-            None if matches!(self.kind(d), AstKind::FormalParameterRest(_)) => self.any_array_type,
-            None => self.any,
+            None => {
+                // An unannotated pattern with nothing else to go by is the
+                // type it implies.
+                let pattern = match self.kind(d) {
+                    AstKind::FormalParameter(p) => Some(&p.pattern),
+                    AstKind::VariableDeclarator(v) => Some(&v.id),
+                    AstKind::FormalParameterRest(r) => Some(&r.rest.argument),
+                    _ => None,
+                };
+                match pattern {
+                    Some(p @ (BindingPattern::ObjectPattern(_) | BindingPattern::ArrayPattern(_))) => self.get_type_from_binding_pattern(d.file, p, false),
+                    _ if matches!(self.kind(d), AstKind::FormalParameterRest(_)) => self.any_array_type,
+                    _ => self.any,
+                }
+            }
         }
     }
 
@@ -1057,41 +1071,127 @@ impl<'a> Checker<'a> {
                 Some(param) => self.get_type_of_symbol(param),
                 None => self.any,
             },
-            AstKind::AssignmentPattern(a) => {
-                let t = self.declared_type_of_binding(f, p);
-                let non_undefined = self.get_type_with_facts(t, crate::facts::TypeFacts::NE_UNDEFINED);
-                let d = self.check_expression_cached(f, &a.right);
-                let d = self.get_widened_literal_type(d);
-                self.get_union_type(&[non_undefined, d])
-            }
-            AstKind::BindingProperty(bp) => {
+            AstKind::AssignmentPattern(a) if pattern_node(&a.left) == node => self.binding_element_type(f, p, Some(&a.right)),
+            AstKind::BindingRestElement(_) if matches!(nodes.parent_kind(p), AstKind::FormalParameterRest(_)) => {
                 let pattern = nodes.parent_id(p);
-                let parent = self.declared_type_of_binding(f, pattern);
-                match crate::binder::property_key_name(&bp.key) {
-                    Some(name) => self.type_of_destructured_property(parent, &name),
-                    None => self.any,
-                }
+                let AstKind::FormalParameterRest(rest) = nodes.kind(pattern) else { return self.any };
+                let AstKind::FormalParameters(list) = nodes.parent_kind(pattern) else { return self.any };
+                let param = self.rest_pattern_parameter_symbol(f, rest, list.items.len());
+                self.get_type_of_symbol(param)
             }
-            AstKind::ArrayPattern(a) => {
-                let parent = self.declared_type_of_binding(f, p);
-                let index = a.elements.iter().position(|e| e.as_ref().is_some_and(|e| pattern_node(e) == node)).unwrap_or(0);
-                self.type_of_destructured_array_element(parent, index)
-            }
-            AstKind::BindingRestElement(_) => {
-                let pattern = nodes.parent_id(p);
-                if let AstKind::FormalParameterRest(rest) = nodes.kind(pattern) {
-                    let AstKind::FormalParameters(list) = nodes.parent_kind(pattern) else { return self.any };
-                    let param = self.rest_pattern_parameter_symbol(f, rest, list.items.len());
-                    return self.get_type_of_symbol(param);
-                }
-                let parent = self.declared_type_of_binding(f, pattern);
-                match nodes.kind(pattern) {
-                    AstKind::ArrayPattern(_) => self.type_of_destructured_spread_expression(parent),
-                    _ => parent,
-                }
-            }
+            AstKind::BindingProperty(_) | AstKind::ArrayPattern(_) | AstKind::BindingRestElement(_) => self.binding_element_type(f, node, None),
             _ => self.any,
         }
+    }
+
+    /// `getBindingElementTypeFromParentType` for the element at `element`,
+    /// which carries `default` where it is written with one.
+    fn binding_element_type(&mut self, f: crate::symbol::FileId, element: oxc_syntax::node::NodeId, default: Option<&'a Expression<'a>>) -> TypeId {
+        use crate::ops::{AF_ALLOW_MISSING, AF_EXPRESSION_POSITION};
+        let nodes = self.sem(f).nodes();
+        let container = nodes.parent_id(element);
+        let (pattern, rest) = match nodes.kind(container) {
+            AstKind::BindingProperty(_) | AstKind::BindingRestElement(_) => (nodes.parent_id(container), matches!(nodes.kind(container), AstKind::BindingRestElement(_))),
+            AstKind::ArrayPattern(_) => (container, false),
+            _ => return self.any,
+        };
+        let mut parent_type = self.declared_type_of_binding(f, pattern);
+        if self.flags(parent_type).intersects(TypeFlags::ANY) {
+            return parent_type;
+        }
+        // A pattern with an initializer that cannot be `undefined` reads
+        // nothing `undefined` from the type it destructures.
+        let initializer = match nodes.parent_kind(pattern) {
+            AstKind::VariableDeclarator(v) => v.init.as_ref(),
+            AstKind::FormalParameter(p) => p.initializer.as_deref(),
+            AstKind::AssignmentPattern(a) => Some(&a.right),
+            _ => None,
+        };
+        if let Some(init) = initializer {
+            let t = self.get_type_of_expression(f, init);
+            if !self.get_type_facts(t, TypeFacts::EQ_UNDEFINED).intersects(TypeFacts::EQ_UNDEFINED) {
+                parent_type = self.get_type_with_facts(parent_type, TypeFacts::NE_UNDEFINED);
+            }
+        }
+        let flags = AF_EXPRESSION_POSITION | if default.is_some() { AF_ALLOW_MISSING } else { 0 };
+        let t = match nodes.kind(pattern) {
+            AstKind::ObjectPattern(o) if rest => {
+                let mut names = Vec::new();
+                for prop in &o.properties {
+                    names.push(self.binding_property_name_type(f, prop));
+                }
+                let reduced = self.get_reduced_type(parent_type);
+                self.get_rest_type(reduced, &names, None)
+            }
+            AstKind::ObjectPattern(_) => {
+                let AstKind::BindingProperty(prop) = nodes.kind(container) else { return self.any };
+                let index = self.binding_property_name_type(f, prop);
+                let name = prop.key.node_id();
+                self.get_indexed_access_type_or_undefined_ex(parent_type, index, flags, Some((f, name)), None).unwrap_or(self.error)
+            }
+            AstKind::ArrayPattern(a) => {
+                let element_type = self.destructured_element_type(parent_type);
+                if rest {
+                    let index = a.elements.len();
+                    let constraint = self.map_type(parent_type, |c, t| if c.flags(t).intersects(TypeFlags::INSTANTIABLE_NON_PRIMITIVE) { c.base_constraint_or_type(t) } else { t });
+                    if self.every_type(constraint, |c, t| c.is_tuple_type(t)) {
+                        self.map_type(constraint, |c, t| c.slice_tuple_type(t, index, 0))
+                    } else {
+                        self.create_array_type(element_type, false)
+                    }
+                } else {
+                    let index = a.elements.iter().position(|e| e.as_ref().is_some_and(|e| pattern_node(e) == element)).unwrap_or(0);
+                    if self.is_array_like_type(parent_type) {
+                        let index = self.get_literal_type(Literal::num(index as f64));
+                        self.get_indexed_access_type_or_undefined_ex(parent_type, index, flags, Some((f, element)), None).unwrap_or(self.error)
+                    } else {
+                        element_type
+                    }
+                }
+            }
+            _ => return self.any,
+        };
+        let Some(default) = default else { return t };
+        if self.binding_root_has_annotation(f, element) {
+            let d = self.check_expression_cached(f, default);
+            if !self.get_type_facts(d, TypeFacts::IS_UNDEFINED).intersects(TypeFacts::IS_UNDEFINED) {
+                return self.get_type_with_facts(t, TypeFacts::NE_UNDEFINED);
+            }
+            return t;
+        }
+        let present = self.get_type_with_facts(t, TypeFacts::NE_UNDEFINED);
+        let d = self.check_expression_cached(f, default);
+        let union = self.get_union_type_ex(&[present, d], crate::checker::UnionReduction::Subtype, None, None);
+        let constant = self.sem(f).nodes().ancestor_kinds(element).find_map(|k| match k {
+            AstKind::VariableDeclaration(v) => Some(matches!(v.kind, VariableDeclarationKind::Const | VariableDeclarationKind::Using | VariableDeclarationKind::AwaitUsing)),
+            AstKind::FormalParameter(_) | AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) => Some(false),
+            _ => None,
+        });
+        if constant == Some(true) { union } else { self.get_widened_literal_type(union) }
+    }
+
+    /// The literal type of a binding property's name.
+    fn binding_property_name_type(&mut self, f: crate::symbol::FileId, prop: &'a BindingProperty<'a>) -> TypeId {
+        if prop.computed
+            && let Some(e) = prop.key.as_expression()
+        {
+            return self.check_computed_property_name(f, e);
+        }
+        match crate::binder::property_key_name(&prop.key) {
+            Some(n) => self.get_literal_type(Literal::Str(n)),
+            None => self.error,
+        }
+    }
+
+    /// `walkUpBindingElementsAndPatterns(...).Type() != nil`: whether the
+    /// declaration a binding element belongs to is annotated.
+    fn binding_root_has_annotation(&self, f: crate::symbol::FileId, element: oxc_syntax::node::NodeId) -> bool {
+        self.sem(f).nodes().ancestor_kinds(element).find_map(|k| match k {
+            AstKind::VariableDeclarator(v) => Some(v.type_annotation.is_some()),
+            AstKind::FormalParameter(p) => Some(p.type_annotation.is_some()),
+            AstKind::FormalParameterRest(r) => Some(r.type_annotation.is_some()),
+            _ => None,
+        }) == Some(true)
     }
 
     /// `checkDeclarationInitializer`: the quick type where there is one,
