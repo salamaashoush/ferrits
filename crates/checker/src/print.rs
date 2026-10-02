@@ -36,6 +36,12 @@ impl Checker<'_> {
     /// whole is one (`getQualifiedLeftMeaning`).
     pub(crate) fn qualified_name_for(&self, s: SymbolId, meaning: SymbolFlags) -> String {
         let sym = self.symbols.get(s);
+        if sym.check_flags.intersects(CheckFlags::UNRESOLVED) {
+            return match sym.parent {
+                Some(p) => format!("{}.{}", self.qualified_name_for(p, meaning), sym.name),
+                None => sym.name.clone(),
+            };
+        }
         match sym.parent {
             Some(p)
                 if self.symbols.get(p).flags.intersects(SymbolFlags::MODULE)

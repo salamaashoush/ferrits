@@ -98,6 +98,9 @@ pub struct Checker<'a> {
     pub(crate) base_types_partial: FxHashMap<TypeId, Vec<TypeId>>,
     /// `resolvedBaseConstructorType`.
     pub(crate) base_constructor_types: FxHashMap<TypeId, TypeId>,
+    /// `unresolvedSymbols` by dotted path, and `errorTypes` by alias.
+    pub(crate) unresolved_symbols: FxHashMap<String, SymbolId>,
+    pub(crate) error_types: FxHashMap<Alias, TypeId>,
     /// Per file, the scope each scope-creating node creates.
     pub(crate) created_scopes: FxHashMap<crate::symbol::FileId, FxHashMap<oxc_syntax::node::NodeId, oxc_syntax::scope::ScopeId>>,
     /// `typeResolutions`: what is being resolved, and whether it has met
@@ -251,6 +254,8 @@ impl<'a> Checker<'a> {
             base_types: FxHashMap::default(),
             base_types_partial: FxHashMap::default(),
             base_constructor_types: FxHashMap::default(),
+            unresolved_symbols: FxHashMap::default(),
+            error_types: FxHashMap::default(),
             created_scopes: FxHashMap::default(),
             resolving: Vec::new(),
             resolution_start: 0,
@@ -458,6 +463,12 @@ impl<'a> Checker<'a> {
         }
         self.resolving.push((what, true));
         true
+    }
+
+    /// `isErrorType`: the error type, or one an unresolved name gave an
+    /// alias.
+    pub(crate) fn is_error_type(&self, t: TypeId) -> bool {
+        t == self.error || (self.flags(t).intersects(TypeFlags::ANY) && self.ty(t).alias.is_some())
     }
 
     /// `popTypeResolution`: false where the resolution met itself, so what

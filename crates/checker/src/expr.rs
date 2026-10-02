@@ -920,6 +920,9 @@ impl<'a> Checker<'a> {
         let kind = self.assignment_target_kind(f, node);
         let widened = if kind != AssignmentKind::None || self.is_method_access_for_call(f, node) { self.get_widened_type(left) } else { left };
         let apparent = self.apparent_type(widened);
+        if self.is_error_type(apparent) {
+            return self.error;
+        }
         if self.flags(apparent).intersects(TypeFlags::ANY) || apparent == self.silent_never {
             return apparent;
         }
@@ -1085,7 +1088,7 @@ impl<'a> Checker<'a> {
         let kind = self.assignment_target_kind(f, node);
         let object = if kind != AssignmentKind::None || self.is_method_access_for_call(f, node) { self.get_widened_type(object) } else { object };
         let index = self.check_expression(f, index_expression);
-        if object == self.error || object == self.silent_never {
+        if self.is_error_type(object) || object == self.silent_never {
             return object;
         }
         let index = if self.is_for_in_variable_for_numeric_property_names(f, index_expression) { self.number } else { index };

@@ -303,12 +303,14 @@ impl<'a> Checker<'a> {
     // --------------------------------------------------------- references
 
     fn type_from_type_reference(&mut self, f: FileId, r: &'a TSTypeReference<'a>) -> TypeId {
-        let Some(sym) = self.resolve_type_name(f, &r.type_name) else {
-            return self.error;
-        };
+        let resolved = self.resolve_type_name(f, &r.type_name);
         let args: Vec<TypeId> = match &r.type_arguments {
             Some(a) => a.params.iter().map(|t| self.get_type_from_type_node(f, t)).collect(),
             None => Vec::new(),
+        };
+        let Some(sym) = resolved else {
+            let Some(unresolved) = self.unresolved_symbol_for_entity_name(&r.type_name) else { return self.error };
+            return self.unresolved_error_type(unresolved, args);
         };
         if !self.is_intrinsic_alias(sym) && !self.type_arguments_fit(sym, args.len()) {
             return self.error;
@@ -380,6 +382,53 @@ impl<'a> Checker<'a> {
     /// arguments, an alias instantiated, or the declared type.
     pub fn type_reference_to_symbol(&mut self, sym: SymbolId, args: Vec<TypeId>) -> TypeId {
         self.type_reference_to_symbol_ex(sym, args, None)
+    }
+
+    /// `getUnresolvedSymbolForEntityName`: a type alias standing for a name
+    /// that resolves to nothing, one per dotted path, so the error type a
+    /// reference to it gets prints as written.
+    fn unresolved_symbol_for_entity_name(&mut self, name: &TSTypeName<'a>) -> Option<SymbolId> {
+        let (text, parent) = match name {
+            TSTypeName::IdentifierReference(id) => (id.name.to_string(), None),
+            TSTypeName::QualifiedName(q) => (q.right.name.to_string(), self.unresolved_symbol_for_entity_name(&q.left)),
+            TSTypeName::ThisExpression(_) => return None,
+        };
+        let path = match parent {
+            Some(p) => format!("{}.{text}", self.symbol_path(p)),
+            None => text.clone(),
+        };
+        if let Some(s) = self.unresolved_symbols.get(&path) {
+            return Some(*s);
+        }
+        let mut sym = crate::symbol::Symbol::new(SymbolFlags::TYPE_ALIAS, text);
+        sym.check_flags = crate::symbol::CheckFlags::UNRESOLVED;
+        sym.parent = parent;
+        let id = self.symbols.add(sym);
+        self.unresolved_symbols.insert(path, id);
+        Some(id)
+    }
+
+    /// `getSymbolPath`.
+    fn symbol_path(&self, s: SymbolId) -> String {
+        let sym = self.symbols.get(s);
+        match sym.parent {
+            Some(p) => format!("{}.{}", self.symbol_path(p), sym.name),
+            None => sym.name.clone(),
+        }
+    }
+
+    /// `getTypeFromTypeAliasReference` for an unresolved name: an error type
+    /// aliased to the name and its arguments.
+    fn unresolved_error_type(&mut self, sym: SymbolId, args: Vec<TypeId>) -> TypeId {
+        let alias = Alias { symbol: sym, args };
+        if let Some(t) = self.error_types.get(&alias) {
+            return *t;
+        }
+        let mut ty = Type::new(TypeFlags::ANY, TypeData::Intrinsic { name: "error" });
+        ty.alias = Some(alias.clone());
+        let t = self.add(ty);
+        self.error_types.insert(alias, t);
+        t
     }
 
     /// Whether a reference written with `count` type arguments fits what
