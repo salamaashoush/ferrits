@@ -153,12 +153,13 @@ impl<'a> Checker<'a> {
             Expression::RegExpLiteral(_) => self.global_type("RegExp").unwrap_or(self.error),
             Expression::TemplateLiteral(t) if t.expressions.is_empty() => self.fresh_literal(Literal::Str(template_text(t))),
             Expression::TemplateLiteral(t) => self.check_template_expression(f, e, t),
+            // `checkTaggedTemplateExpression`.
             Expression::TaggedTemplateExpression(t) => {
-                for x in &t.quasi.expressions {
-                    self.check_expression(f, x);
+                let signature = self.get_resolved_signature(f, t.node_id(), mode);
+                if signature == self.resolving_signature {
+                    return self.silent_never;
                 }
-                let tag = self.check_expression(f, &t.tag);
-                self.call_result_of_type(tag, &[])
+                self.return_type_of_signature(signature)
             }
             Expression::ParenthesizedExpression(p) => self.check_expression_ex(f, &p.expression, mode),
             Expression::Identifier(id) => self.check_identifier(f, id, mode),

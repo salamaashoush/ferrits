@@ -9,6 +9,13 @@ use crate::conditional::ConditionalRoot;
 use crate::mapper::Mapper;
 use crate::types::*;
 
+#[derive(Clone, Default)]
+pub(crate) struct PrintTypeParameterNames {
+    pub(crate) by_type: FxHashMap<TypeId, String>,
+    pub(crate) texts: rustc_hash::FxHashSet<String>,
+    pub(crate) next_count: FxHashMap<String, usize>,
+}
+
 /// What `visitAndTransformType` counts nesting by: a conditional type's
 /// root, an anonymous type's symbol, a mapped type's declaration.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -44,6 +51,10 @@ pub(crate) struct GenericCaches {
     pub(crate) print_depths: FxHashMap<PrintIdentity, u32>,
     /// `approximateLength` of the type being printed.
     pub(crate) print_length: usize,
+    /// `typeParameterNames`, `typeParameterNamesByText` and
+    /// `typeParameterNamesByTextNextNameCount`: the names type parameters
+    /// print with, scoped to the signature being printed.
+    pub(crate) print_tp_names: PrintTypeParameterNames,
     /// The node a type is printed for, which decides how far its names are
     /// qualified.
     pub(crate) print_enclosing: Option<(crate::symbol::FileId, oxc_syntax::node::NodeId)>,

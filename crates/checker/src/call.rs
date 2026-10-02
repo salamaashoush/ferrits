@@ -134,8 +134,27 @@ impl<'a> Checker<'a> {
         match self.sem(f).nodes().kind(node) {
             AstKind::CallExpression(c) => self.resolve_call_expression(f, c, mode),
             AstKind::NewExpression(n) => self.resolve_new_expression(f, n, mode),
+            AstKind::TaggedTemplateExpression(t) => self.resolve_tagged_template_expression(f, t, mode),
             _ => self.unknown_signature,
         }
+    }
+
+    /// `resolveTaggedTemplateExpression`.
+    fn resolve_tagged_template_expression(&mut self, f: FileId, t: &'a TaggedTemplateExpression<'a>, mode: CheckMode) -> SignatureId {
+        let tag = self.check_expression(f, &t.tag);
+        let apparent = self.apparent_type(tag);
+        if self.is_error_type(apparent) {
+            return self.resolve_error_call(f, t.node_id());
+        }
+        let call_signatures = self.get_signatures_of_type(apparent, false);
+        let construct_count = self.get_signatures_of_type(apparent, true).len();
+        if self.is_untyped_function_call(tag, apparent, call_signatures.len(), construct_count) {
+            return self.resolve_untyped_call(f, t.node_id());
+        }
+        if call_signatures.is_empty() {
+            return self.resolve_error_call(f, t.node_id());
+        }
+        self.resolve_call(f, t.node_id(), call_signatures, mode)
     }
 
     /// `resolveCallExpression`.
@@ -246,6 +265,12 @@ impl<'a> Checker<'a> {
         let args: &'a oxc_allocator::Vec<'a, Argument<'a>> = match self.sem(f).nodes().kind(node) {
             AstKind::CallExpression(c) => &c.arguments,
             AstKind::NewExpression(n) => &n.arguments,
+            AstKind::TaggedTemplateExpression(t) => {
+                for e in &t.quasi.expressions {
+                    self.check_expression(f, e);
+                }
+                return self.any_signature;
+            }
             _ => return self.any_signature,
         };
         for a in args {
@@ -272,6 +297,7 @@ impl<'a> Checker<'a> {
     /// `resolveCall`.
     fn resolve_call(&mut self, f: FileId, node: NodeId, signatures: Vec<SignatureId>, _mode: CheckMode) -> SignatureId {
         let type_arguments = match self.sem(f).nodes().kind(node) {
+            AstKind::TaggedTemplateExpression(t) => t.type_arguments.as_deref(),
             AstKind::CallExpression(c) => c.type_arguments.as_deref(),
             AstKind::NewExpression(n) => n.type_arguments.as_deref(),
             _ => None,
@@ -300,6 +326,20 @@ impl<'a> Checker<'a> {
         }
         let result = self.get_candidate_for_overload_failure(f, &mut s);
         self.resolved_signatures.insert(Self::decl(f, node), Some(result));
+        // An argument no candidate's arity let through was never checked;
+        // it still has the type it has on its own, contextually typed by the
+        // candidate the call fell back to.
+        for a in s.args.clone() {
+            match a {
+                Arg::Expr(e) if !self.expressions.contains_key(&Self::decl(f, e.node_id())) => {
+                    self.check_expression(f, e);
+                }
+                Arg::Spread(sp) if !self.expressions.contains_key(&Self::decl(f, sp.argument.node_id())) => {
+                    self.check_expression(f, &sp.argument);
+                }
+                _ => {}
+            }
+        }
         result
     }
 
@@ -636,6 +676,14 @@ impl<'a> Checker<'a> {
         let args: &'a oxc_allocator::Vec<'a, Argument<'a>> = match self.sem(f).nodes().kind(node) {
             AstKind::CallExpression(c) => &c.arguments,
             AstKind::NewExpression(n) => &n.arguments,
+            // A tag is called with the template's strings, then its
+            // substitutions.
+            AstKind::TaggedTemplateExpression(t) => {
+                let strings = self.global_type("TemplateStringsArray").unwrap_or(self.error);
+                let mut out = vec![Arg::Synthetic { node: t.quasi.node_id(), t: strings, spread: false }];
+                out.extend(t.quasi.expressions.iter().map(Arg::Expr));
+                return out;
+            }
             _ => return Vec::new(),
         };
         let written: Vec<Arg<'a>> = args
@@ -1031,20 +1079,6 @@ impl<'a> Checker<'a> {
             rest = self.rest_array_type_of_tuple_type(rest)?;
         }
         Some(self.get_index_type_of_type_or(rest, self.number, self.any))
-    }
-
-    /// The answer of calling a value with no arguments to look at, a tagged
-    /// template's tag.
-    pub(crate) fn call_result_of_type(&mut self, callee: TypeId, _args: &[TypeId]) -> TypeId {
-        let apparent = self.apparent_type(callee);
-        if self.flags(apparent).intersects(TypeFlags::ANY) {
-            return self.any;
-        }
-        let r = self.resolve_structured_type_members(apparent);
-        match r.call_signatures.first() {
-            Some(s) => self.return_type_of_signature(*s),
-            None => self.error,
-        }
     }
 
     /// `f<T>` without a call: each signature instantiated with the type

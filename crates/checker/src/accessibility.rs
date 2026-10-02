@@ -9,6 +9,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::checker::Checker;
 use crate::symbol::{FileId, SymbolFlags, SymbolId};
+use crate::types::TypeId;
 
 /// A symbol table `someSymbolTableInScope` visits.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -164,6 +165,110 @@ impl Checker<'_> {
             return None;
         }
         Some(chain.iter().map(|c| self.symbols.get(*c).name.as_str()).collect::<Vec<_>>().join("."))
+    }
+
+    /// `typeParameterShadowsOtherTypeParameterInScope`: whether a name,
+    /// looked up as a type where the type is printed, is another type
+    /// parameter.
+    pub(crate) fn type_parameter_shadows_other_in_scope(&self, name: &str, tp: TypeId) -> bool {
+        let Some((f, start)) = self.generic.print_enclosing else { return false };
+        let own = self.ty(tp).symbol;
+        let nodes = self.sem(f).nodes();
+        let mut child: Option<oxc_syntax::node::NodeId> = None;
+        let mut member: Option<oxc_syntax::node::NodeId> = None;
+        let mut computed_in: Option<oxc_syntax::node::NodeId> = None;
+        let mut location = Some(start);
+        while let Some(at) = location {
+            let kind = nodes.kind(at);
+            // A method is its function in tsc, whose locals hold its type
+            // parameters.
+            let own_function = match kind {
+                AstKind::MethodDefinition(m) => Some(m.value.node_id()),
+                AstKind::ObjectProperty(p) if p.method || p.kind != oxc_ast::ast::PropertyKind::Init => Some(p.value.node_id()),
+                _ => None,
+            };
+            if let Some(func) = own_function
+                && child.is_none()
+                && let Some(scope) = self.created_scopes.get(&f).and_then(|m| m.get(&func)).copied()
+                && let Some(found) = self.sem(f).scoping().get_binding(scope, name.into()).map(|b| self.local(f, b))
+                && self.symbols.get(found).flags.intersects(SymbolFlags::TYPE)
+            {
+                let flags = self.symbols.get(found).flags;
+                return flags.intersects(SymbolFlags::TYPE_PARAMETER) && Some(found) != own;
+            }
+            if matches!(nodes.parent_kind(at), AstKind::ClassBody(_)) {
+                member = Some(at);
+            }
+            // A member's computed name does not see its class's type
+            // parameters, nor does a static member or the `extends`
+            // expression (`resolveNameHelper`).
+            let interface_member_computed = match &kind {
+                AstKind::TSPropertySignature(p) => p.computed && child.is_some_and(|c| p.key.as_expression().is_some_and(|e| e.node_id() == c)),
+                AstKind::TSMethodSignature(m) => m.computed && child.is_some_and(|c| m.key.as_expression().is_some_and(|e| e.node_id() == c)),
+                _ => false,
+            };
+            if interface_member_computed {
+                computed_in = Some(nodes.parent_id(nodes.parent_id(at)));
+            }
+            if let Some(c) = child
+                && crate::this_type::is_computed_key_of(&kind, c)
+            {
+                computed_in = Some(nodes.parent_id(nodes.parent_id(at)));
+            }
+            let hides_type_parameters = match kind {
+                AstKind::Class(class) => {
+                    computed_in == Some(at)
+                        || child.is_some_and(|c| class.heritage.as_ref().is_some_and(|h| h.expression.node_id() == c))
+                        || member.is_some_and(|m| self.is_static_member(f, m))
+                }
+                AstKind::TSInterfaceDeclaration(_) => computed_in == Some(at),
+                _ => false,
+            };
+            let is_program = matches!(kind, AstKind::Program(_));
+            if let Some(scope) = self.created_scopes.get(&f).and_then(|m| m.get(&at)).copied()
+                && let Some(found) = self.sem(f).scoping().get_binding(scope, name.into()).map(|b| self.local(f, b))
+            {
+                let flags = self.symbols.get(found).flags;
+                if flags.intersects(SymbolFlags::TYPE) {
+                    if flags.intersects(SymbolFlags::TYPE_PARAMETER) && hides_type_parameters {
+                        return false;
+                    }
+                    return flags.intersects(SymbolFlags::TYPE_PARAMETER) && Some(found) != own && !own.is_some_and(|o| self.same_merged_type_parameter(found, o));
+                }
+            }
+            child = Some(at);
+            location = if is_program { None } else { Some(nodes.parent_id(at)) };
+        }
+        false
+    }
+
+    fn is_static_member(&self, f: FileId, node: oxc_syntax::node::NodeId) -> bool {
+        match self.sem(f).nodes().kind(node) {
+            AstKind::MethodDefinition(m) => m.r#static,
+            AstKind::PropertyDefinition(p) => p.r#static,
+            AstKind::AccessorProperty(p) => p.r#static,
+            AstKind::StaticBlock(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Two type parameters of declarations of one class or interface with
+    /// one name, which tsc's binder declares as a single member symbol.
+    fn same_merged_type_parameter(&self, a: SymbolId, b: SymbolId) -> bool {
+        if self.symbols.get(a).name != self.symbols.get(b).name {
+            return false;
+        }
+        let owner = |s: SymbolId| {
+            let d = *self.symbols.get(s).declarations.first()?;
+            let nodes = self.sem(d.file).nodes();
+            let list = nodes.parent_id(d.node);
+            let decl = nodes.parent_id(list);
+            match nodes.kind(decl) {
+                AstKind::TSInterfaceDeclaration(_) | AstKind::Class(_) => self.symbols.declared.get(&crate::symbol::Decl { file: d.file, node: decl }).copied(),
+                _ => None,
+            }
+        };
+        matches!((owner(a), owner(b)), (Some(x), Some(y)) if x == y)
     }
 }
 

@@ -42,6 +42,15 @@ impl Checker<'_> {
             return Some(self.get_regular_type(t));
         }
         match self.kind(d) {
+            // A tag's template, which no check reads as an expression: its
+            // text as a literal, or a string.
+            AstKind::TemplateLiteral(t) if matches!(self.sem(f).nodes().kind(parent), AstKind::TaggedTemplateExpression(_)) => {
+                if t.expressions.is_empty() {
+                    let text = t.quasis.iter().map(|q| q.value.cooked.as_ref().map_or_else(|| q.value.raw.to_string(), ToString::to_string)).collect::<String>();
+                    return Some(self.get_literal_type(crate::types::Literal::Str(text)));
+                }
+                return Some(self.string);
+            }
             // A pattern being assigned to, and an element's default, which
             // tsc reads as a literal and an assignment.
             AstKind::ObjectAssignmentTarget(_) | AstKind::ArrayAssignmentTarget(_) | AstKind::AssignmentTargetWithDefault(_) => {

@@ -75,10 +75,12 @@ impl Checker<'_> {
         let saved = std::mem::take(&mut self.generic.print_depths);
         let saved_length = std::mem::take(&mut self.generic.print_length);
         let saved_stack = std::mem::take(&mut self.generic.reverse_mapped_stack);
+        let saved_names = std::mem::take(&mut self.generic.print_tp_names);
         let s = self.print(t, Ctx::Top, &mut seen);
         self.generic.print_depths = saved;
         self.generic.print_length = saved_length;
         self.generic.reverse_mapped_stack = saved_stack;
+        self.generic.print_tp_names = saved_names;
         s
     }
 
@@ -162,7 +164,7 @@ impl Checker<'_> {
             }
             TypeData::TypeParameter { is_this: true, .. } => "this".to_string(),
             TypeData::TypeParameter { .. } => {
-                let name = ty.symbol.map(|s| self.symbols.get(s).name.clone()).unwrap_or_else(|| "T".into());
+                let name = self.type_parameter_name(t);
                 let is_infer = self.generic.printing_infer.last().is_some_and(|r| self.is_infer_type_parameter_of(t, *r));
                 if !is_infer {
                     return name;
@@ -356,7 +358,15 @@ impl Checker<'_> {
                     return self.elided();
                 }
                 seen.push(t);
-                let s = if self.is_generic_mapped_type(t) { self.print_mapped(t, seen) } else { self.print_anonymous(t, ctx, seen) };
+                let s = if self.is_generic_mapped_type(t) {
+                    // A mapped type's parameter is named in a scope of its own.
+                    let saved = self.generic.print_tp_names.clone();
+                    let s = self.print_mapped(t, seen);
+                    self.generic.print_tp_names = saved;
+                    s
+                } else {
+                    self.print_anonymous(t, ctx, seen)
+                };
                 seen.pop();
                 s
             }
@@ -531,6 +541,37 @@ impl Checker<'_> {
 
     /// `(a: T, b?: U) => R`, or `(a: T): R` as a member.
     pub fn signature_to_string(&mut self, s: SignatureId, arrow: bool, seen: &mut Vec<TypeId>) -> String {
+        // `enterNewScope`: names a signature gives its type parameters are
+        // seen by what it contains and forgotten by its siblings.
+        let saved = self.generic.print_tp_names.clone();
+        let out = self.signature_to_string_in_scope(s, arrow, seen);
+        self.generic.print_tp_names = saved;
+        out
+    }
+
+    /// `typeParameterToName` with `GenerateNamesForShadowedTypeParams`: a
+    /// type parameter's name, suffixed `_1`, `_2`... where the text is
+    /// already taken in this scope or names another type parameter where
+    /// the type is printed.
+    fn type_parameter_name(&mut self, tp: TypeId) -> String {
+        if let Some(n) = self.generic.print_tp_names.by_type.get(&tp) {
+            return n.clone();
+        }
+        let raw = self.ty(tp).symbol.map(|s| self.symbols.get(s).name.clone()).unwrap_or_else(|| "T".into());
+        let mut i = self.generic.print_tp_names.next_count.get(&raw).copied().unwrap_or(0);
+        let mut text = raw.clone();
+        while self.generic.print_tp_names.texts.contains(&text) || self.type_parameter_shadows_other_in_scope(&text, tp) {
+            i += 1;
+            text = format!("{raw}_{i}");
+        }
+        let names = &mut self.generic.print_tp_names;
+        names.next_count.insert(raw, i);
+        names.by_type.insert(tp, text.clone());
+        names.texts.insert(text.clone());
+        text
+    }
+
+    fn signature_to_string_in_scope(&mut self, s: SignatureId, arrow: bool, seen: &mut Vec<TypeId>) -> String {
         let sig = self.signature(s).clone();
         let mut out = String::new();
         if !sig.type_parameters.is_empty() {
@@ -613,7 +654,7 @@ impl Checker<'_> {
     /// `typeParameterToDeclaration`: the name, its constraint and its
     /// default.
     fn type_parameter_to_string(&mut self, tp: TypeId, seen: &mut Vec<TypeId>) -> String {
-        let mut out = self.ty(tp).symbol.map(|s| self.symbols.get(s).name.clone()).unwrap_or_else(|| "T".into());
+        let mut out = self.type_parameter_name(tp);
         if let Some(c) = self.constraint_of_type_parameter(tp) {
             let _ = write!(out, " extends {}", self.print(c, Ctx::Top, seen));
         }

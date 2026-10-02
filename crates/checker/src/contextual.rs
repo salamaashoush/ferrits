@@ -70,6 +70,15 @@ impl<'a> Checker<'a> {
             // assignment tsc reads it as, typed by what it assigns to.
             AstKind::AssignmentTargetWithDefault(w) if w.init.node_id() == node => Some(self.check_assignment_target(f, &w.binding)),
             AstKind::CallExpression(c) if c.callee.node_id() != node => self.contextual_type_for_argument(f, parent, node),
+            // `getContextualTypeForSubstitutionExpression`: a tag's
+            // substitution is its argument.
+            AstKind::TemplateLiteral(_) => {
+                let tagged = nodes.parent_id(parent);
+                match nodes.kind(tagged) {
+                    AstKind::TaggedTemplateExpression(_) => self.contextual_type_for_argument(f, tagged, node),
+                    _ => None,
+                }
+            }
             AstKind::NewExpression(c) if c.callee.node_id() != node => self.contextual_type_for_argument(f, parent, node),
             AstKind::TSAsExpression(a) => {
                 if is_const(&a.type_annotation) {
