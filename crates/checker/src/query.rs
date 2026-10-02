@@ -8,9 +8,252 @@ use oxc_syntax::node::NodeId;
 
 use crate::checker::Checker;
 use crate::symbol::{Decl, FileId};
-use crate::types::{ObjectKind, TypeData, TypeFlags, TypeId};
+use crate::types::{Literal, ObjectKind, TypeData, TypeFlags, TypeId};
 
 impl Checker<'_> {
+    /// What a reference is declared to hold, before any test or store on
+    /// the way to it narrows it: a name's declared type, or a property's
+    /// as its object declares it.
+    pub fn declared_type_at(&mut self, f: FileId, node: NodeId) -> Option<TypeId> {
+        self.check_source_file(f);
+        let nodes = self.sem(f).nodes();
+        match nodes.kind(node) {
+            AstKind::IdentifierReference(id) => {
+                let s = self.resolve_reference(f, id)?;
+                let s = self.resolve_alias(s);
+                Some(self.get_type_of_symbol(s))
+            }
+            AstKind::StaticMemberExpression(m) => {
+                let object = self.type_at_node(f, m.object.node_id())?;
+                let object = self.get_non_nullable_type(object);
+                self.get_type_of_property_of_type(object, m.property.name.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    /// The argument a program's own type guard is about at a call, `v` in
+    /// `isText(v)`: a claim the program makes rather than a test, which a
+    /// compiler keeps checking where the value is read. A guard the platform
+    /// declares is a test and is not one.
+    pub fn guarded_argument(&mut self, f: FileId, call: NodeId) -> Option<NodeId> {
+        self.check_source_file(f);
+        let AstKind::CallExpression(c) = self.sem(f).nodes().kind(call) else { return None };
+        let sig = self.get_effects_signature(f, c)?;
+        let declared = self.signature(sig).declaration?;
+        if self.files[declared.file as usize].name.starts_with("lib.") {
+            return None;
+        }
+        let p = self.get_type_predicate_of_signature(sig)?;
+        self.type_predicate_argument(&p, c)
+    }
+
+    /// The pattern a destructured name read at `node` came out of, where a
+    /// test on a sibling narrows it.
+    pub fn destructured_at(&mut self, f: FileId, node: NodeId) -> Option<NodeId> {
+        self.check_source_file(f);
+        let AstKind::IdentifierReference(id) = self.sem(f).nodes().kind(node) else { return None };
+        let s = self.resolve_reference(f, id)?;
+        self.narrowing_pattern(f, s).map(|at| at.pattern)
+    }
+
+    /// What a destructured name holds at `node`, its pattern's parent given
+    /// as `parent` and narrowed by the tests on the way there.
+    pub fn narrow_destructured(&mut self, f: FileId, node: NodeId, parent: TypeId) -> Option<TypeId> {
+        self.check_source_file(f);
+        let AstKind::IdentifierReference(id) = self.sem(f).nodes().kind(node) else { return None };
+        let s = self.resolve_reference(f, id)?;
+        let at = self.narrowing_pattern(f, s)?;
+        self.narrow_through_pattern(f, at, parent, node)
+    }
+
+    /// An object type holding these properties, by name, type and whether
+    /// each is optional, made as `new_object` and then filled so a type may
+    /// hold itself.
+    pub fn new_object(&mut self) -> TypeId {
+        let t = self.create_anonymous_type(None, None);
+        self.resolved.insert(t, crate::types::Resolved::default());
+        t
+    }
+
+    pub fn set_object_properties(&mut self, t: TypeId, properties: &[(String, TypeId, bool)]) {
+        use crate::symbol::{Symbol, SymbolFlags};
+        let mut ids = Vec::with_capacity(properties.len());
+        for (name, pt, optional) in properties {
+            let flags = SymbolFlags::PROPERTY | SymbolFlags::TRANSIENT | if *optional { SymbolFlags::OPTIONAL } else { SymbolFlags::NONE };
+            let id = self.symbols.add(Symbol::new(flags, name.clone()));
+            self.links(id).ty = Some(*pt);
+            ids.push(id);
+        }
+        self.resolved.insert(t, crate::types::Resolved { properties: ids, ..Default::default() });
+    }
+
+    /// A function type a host declares: its parameters' types, how many a
+    /// call must pass, whether the last is a rest, and its result.
+    pub fn function_type(&mut self, params: &[TypeId], min_args: usize, rest: bool, ret: TypeId) -> TypeId {
+        use crate::symbol::{Symbol, SymbolFlags};
+        let mut ids = Vec::with_capacity(params.len());
+        for (i, p) in params.iter().enumerate() {
+            let id = self.symbols.add(Symbol::new(SymbolFlags::FUNCTION_SCOPED_VARIABLE | SymbolFlags::TRANSIENT, format!("arg{i}")));
+            self.links(id).ty = Some(*p);
+            ids.push(id);
+        }
+        let s = self.add_signature(crate::types::Signature {
+            parameters: ids,
+            min_argument_count: min_args,
+            has_rest: rest,
+            resolved_return: Some(ret),
+            ..Default::default()
+        });
+        self.anonymous_with_signatures(vec![s], Vec::new())
+    }
+
+    /// Whether a declaration in play answers a module specifier or a global
+    /// name, which a host need not then declare.
+    pub fn knows_module(&self, spec: &str) -> bool {
+        self.symbols.ambient_modules.contains_key(spec)
+    }
+
+    pub fn knows_global(&self, name: &str) -> bool {
+        self.symbols.globals.contains_key(name)
+    }
+
+    /// A module a host declares, for a specifier no declaration answers:
+    /// its exports by name and the type of the value each is.
+    pub fn declare_host_module(&mut self, spec: &str, exports: &[(String, TypeId)]) {
+        use crate::symbol::{Symbol, SymbolFlags};
+        if self.symbols.ambient_modules.contains_key(spec) {
+            return;
+        }
+        let module = self.symbols.add(Symbol::new(SymbolFlags::VALUE_MODULE | SymbolFlags::TRANSIENT, format!("\"{spec}\"")));
+        let mut table = crate::symbol::SymbolTable::default();
+        for (name, t) in exports {
+            let id = self.symbols.add(Symbol::new(SymbolFlags::BLOCK_SCOPED_VARIABLE | SymbolFlags::TRANSIENT, name.clone()));
+            self.links(id).ty = Some(*t);
+            table.insert(name.clone(), id);
+        }
+        self.symbols.get_mut(module).exports = Some(table);
+        self.symbols.ambient_modules.insert(spec.to_string(), module);
+    }
+
+    /// A global type name a host declares, which the declarations in play do
+    /// not; a name they declare is left as they declare it.
+    pub fn declare_host_type(&mut self, name: &str, t: TypeId) {
+        use crate::symbol::{Symbol, SymbolFlags};
+        if self.symbols.globals.contains_key(name) {
+            return;
+        }
+        let id = self.symbols.add(Symbol::new(SymbolFlags::TYPE_ALIAS | SymbolFlags::TRANSIENT, name.to_string()));
+        self.links(id).declared = Some(t);
+        self.symbols.globals.insert(name.to_string(), id);
+    }
+
+    /// Whether two types are one type, a fresh literal and its regular
+    /// twin being one.
+    pub fn same_type(&mut self, a: TypeId, b: TypeId) -> bool {
+        a == b || self.get_regular_type_of_literal_type(a) == self.get_regular_type_of_literal_type(b)
+    }
+
+    /// What a reference holds where it is read had it been declared
+    /// `declared`: the check stage's narrowing over a declared type the host
+    /// gives, where the host knows more than the declaration says.
+    pub fn narrow_reference(&mut self, f: FileId, node: NodeId, declared: TypeId) -> TypeId {
+        self.check_source_file(f);
+        // A variable's flow starts where `checkIdentifier` starts it: a
+        // closure's read of one assigned after it reads the declared type.
+        if let AstKind::IdentifierReference(id) = self.sem(f).nodes().kind(node)
+            && let Some(symbol) = self.resolve_reference(f, id)
+        {
+            let symbol = self.resolve_alias(symbol);
+            let immediate = self.symbols.get(symbol).value_declaration;
+            if let Some(declaration) = immediate {
+                let start = self.identifier_flow_start(f, node, symbol, declaration, immediate, declared);
+                return self.get_flow_type_of_reference(f, node, declared, Some(start.initial), start.container);
+            }
+        }
+        self.get_flow_type_of_reference(f, node, declared, Some(declared), None)
+    }
+
+    /// `narrow_reference` with only the tests on the way narrowing, a store
+    /// leaving the declared type as it is: for a host whose binding holds
+    /// a cell a store does not change the type of.
+    pub fn narrow_reference_by_tests(&mut self, f: FileId, node: NodeId, declared: TypeId) -> TypeId {
+        let keep = std::mem::replace(&mut self.stores_keep_declared, true);
+        let t = self.narrow_reference(f, node, declared);
+        self.stores_keep_declared = keep;
+        t
+    }
+
+    /// `narrow_reference` with every assertion taken at its word, for a
+    /// host asking whether any value of `declared` can reach `node`.
+    pub fn narrow_reference_exact(&mut self, f: FileId, node: NodeId, declared: TypeId) -> TypeId {
+        let keep = std::mem::replace(&mut self.options.assertions_keep_impossible, false);
+        let t = self.narrow_reference(f, node, declared);
+        self.options.assertions_keep_impossible = keep;
+        t
+    }
+
+    /// Types a host builds to ask the check stage about: an intrinsic by
+    /// name, a literal, a union, an array, a global declared type.
+    pub fn intrinsic_type(&self, name: &str) -> Option<TypeId> {
+        Some(match name {
+            "string" => self.string,
+            "number" => self.number,
+            "boolean" => self.boolean,
+            "bigint" => self.bigint,
+            "symbol" => self.es_symbol,
+            "undefined" => self.undefined,
+            "null" => self.null,
+            "unknown" => self.unknown,
+            "any" => self.any,
+            "never" => self.never,
+            "void" => self.void,
+            "object" => self.non_primitive,
+            _ => return None,
+        })
+    }
+
+    pub fn string_literal_type(&mut self, v: &str) -> TypeId {
+        self.get_literal_type(Literal::Str(v.to_string()))
+    }
+
+    pub fn number_literal_type(&mut self, v: f64) -> TypeId {
+        self.get_literal_type(Literal::num(v))
+    }
+
+    pub fn boolean_literal_type(&self, v: bool) -> TypeId {
+        if v { self.true_ } else { self.false_ }
+    }
+
+    pub fn union_of(&mut self, types: &[TypeId]) -> TypeId {
+        self.get_union_type(types)
+    }
+
+    pub fn array_of(&mut self, element: TypeId) -> TypeId {
+        self.create_array_type(element, false)
+    }
+
+    /// `{ [key: string]: value }`.
+    pub fn string_record_of(&mut self, value: TypeId) -> TypeId {
+        let t = self.create_anonymous_type(None, None);
+        let index_infos = vec![crate::types::IndexInfo { key: self.string, value, readonly: false, declaration: None }];
+        self.resolved.insert(t, crate::types::Resolved { index_infos, ..Default::default() });
+        t
+    }
+
+    /// A global type by name, its type parameters given `args`.
+    pub fn global_type_of(&mut self, name: &str, args: Vec<TypeId>) -> Option<TypeId> {
+        let s = self.global_symbol(name)?;
+        if !self.symbols.get(s).flags.intersects(crate::symbol::SymbolFlags::TYPE) {
+            return None;
+        }
+        // A generic named bare is its defaults, `Uint8Array<ArrayBufferLike>`,
+        // as a reference written without arguments is.
+        let params = self.local_type_parameters_of_symbol(s);
+        let args = if params.is_empty() { args } else { self.fill_missing_type_arguments(&params, args) };
+        Some(if args.is_empty() { self.get_declared_type_of_symbol(s) } else { self.type_reference_to_symbol(s, args) })
+    }
+
     pub fn type_at_node(&mut self, f: FileId, node: NodeId) -> Option<TypeId> {
         self.check_source_file(f);
         let d = Decl { file: f, node };

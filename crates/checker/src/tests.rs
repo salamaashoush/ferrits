@@ -18,13 +18,13 @@ fn types_of(src: &str) -> Vec<String> {
         let program = Parser::new(alloc, text, SourceType::d_ts()).parse().program;
         let program: &'static Program<'static> = alloc.alloc(program);
         let semantic = Box::leak(Box::new(SemanticBuilder::new().with_build_nodes(true).build(program).semantic));
-        files.push(SourceFile { name: format!("lib.{name}.d.ts"), program, semantic, node_base: 0 });
+        files.push(SourceFile { name: format!("lib.{name}.d.ts"), program, semantic, node_base: 0, force_module: false });
     }
     let text: &'static str = alloc.alloc_str(src);
     let program = Parser::new(alloc, text, SourceType::ts()).parse().program;
     let program: &'static Program<'static> = alloc.alloc(program);
     let semantic = Box::leak(Box::new(SemanticBuilder::new().with_build_nodes(true).build(program).semantic));
-    files.push(SourceFile { name: "main.ts".into(), program, semantic, node_base: 0 });
+    files.push(SourceFile { name: "main.ts".into(), program, semantic, node_base: 0, force_module: false });
     let me = (files.len() - 1) as u32;
     let mut c = Checker::new(files);
     let mut out = Vec::new();
@@ -111,7 +111,7 @@ fn lib_globals() {
         let program = Parser::new(alloc, text, SourceType::d_ts()).parse().program;
         let program: &'static Program<'static> = alloc.alloc(program);
         let semantic = Box::leak(Box::new(SemanticBuilder::new().with_build_nodes(true).build(program).semantic));
-        files.push(SourceFile { name: format!("lib.{name}.d.ts"), program, semantic, node_base: 0 });
+        files.push(SourceFile { name: format!("lib.{name}.d.ts"), program, semantic, node_base: 0, force_module: false });
     }
     let n = files.len();
     let c = Checker::new(files);
@@ -154,13 +154,13 @@ fn flow_types_of(src: &str) -> Vec<String> {
         let program = Parser::new(alloc, text, SourceType::d_ts()).parse().program;
         let program: &'static Program<'static> = alloc.alloc(program);
         let semantic = Box::leak(Box::new(SemanticBuilder::new().with_build_nodes(true).build(program).semantic));
-        files.push(SourceFile { name: format!("lib.{name}.d.ts"), program, semantic, node_base: 0 });
+        files.push(SourceFile { name: format!("lib.{name}.d.ts"), program, semantic, node_base: 0, force_module: false });
     }
     let text: &'static str = alloc.alloc_str(src);
     let program = Parser::new(alloc, text, SourceType::ts()).parse().program;
     let program: &'static Program<'static> = alloc.alloc(program);
     let semantic: &'static oxc_semantic::Semantic<'static> = Box::leak(Box::new(SemanticBuilder::new().with_build_nodes(true).build(program).semantic));
-    files.push(SourceFile { name: "main.ts".into(), program, semantic, node_base: 0 });
+    files.push(SourceFile { name: "main.ts".into(), program, semantic, node_base: 0, force_module: false });
     let me = (files.len() - 1) as u32;
     let mut c = Checker::new(files);
     let mut out = Vec::new();

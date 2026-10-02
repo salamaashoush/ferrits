@@ -2065,6 +2065,11 @@ impl<'a> Infer<'a> {
     /// `T | undefined` because an array may be shorter than the pattern, which
     /// is what `tsc --noUncheckedIndexedAccess` says too.
     fn bind_pattern(&mut self, pat: &'a BindingPattern<'a>, ty: Ty, mutable: bool) {
+        if let BindingPattern::ObjectPattern(p) = pat {
+            self.pattern_parents.insert(p.node_id(), ty.clone());
+        } else if let BindingPattern::ArrayPattern(p) = pat {
+            self.pattern_parents.insert(p.node_id(), ty.clone());
+        }
         match pat {
             BindingPattern::BindingIdentifier(id) => {
                 if let Some(s) = self.binding_sym(id) {
@@ -2124,28 +2129,6 @@ impl<'a> Infer<'a> {
                     let Some(name) = prop_name(&prop.key) else { continue };
                     let ft = self.tc_member_of(ty.clone(), &name, prop.span);
                     self.bind_pattern(&prop.value, ft, mutable);
-                }
-                // A `const` pattern over a union of layouts: the names stay
-                // one value's fields, so a test on one says which member the
-                // others were read from.
-                let layouts = self.a.layout_members(ty.inner()).is_some_and(|ms| ms.len() > 1);
-                if !mutable && layouts {
-                    let names: Vec<(SymbolId, String)> = op
-                        .properties
-                        .iter()
-                        .filter(|p| !p.computed)
-                        .filter_map(|p| match &p.value {
-                            BindingPattern::BindingIdentifier(id) => Some((self.binding_sym(id)?, prop_name(&p.key)?)),
-                            _ => None,
-                        })
-                        .collect();
-                    if names.len() > 1 {
-                        let group = self.destructure_groups.len();
-                        for (s, _) in &names {
-                            self.destructured_in.insert(*s, group);
-                        }
-                        self.destructure_groups.push((ty.inner().clone(), names));
-                    }
                 }
             }
             BindingPattern::ArrayPattern(ap) => {
@@ -2543,16 +2526,6 @@ impl<'a> Infer<'a> {
                     );
                 }
                 let ty = self.with_expando(s, ty);
-                if decl.kind == VariableDeclarationKind::Const
-                    && ty.is_bool()
-                    && let Some(init) = &d.init
-                    && matches!(
-                        init.without_parentheses(),
-                        Expression::BinaryExpression(_) | Expression::LogicalExpression(_) | Expression::UnaryExpression(_)
-                    )
-                {
-                    self.condition_aliases.insert(s, (self.file, init));
-                }
                 self.set_var_ty(s, ty);
                 self.a
                     .var_mut

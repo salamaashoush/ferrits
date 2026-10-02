@@ -74,7 +74,7 @@ pub fn parse_libs(target: Option<&str>, libs: &[String]) -> Vec<crate::SourceFil
         let program: &'static oxc_ast::ast::Program<'static> = alloc.alloc(parsed.program);
         let semantic = oxc_semantic::SemanticBuilder::new().with_build_nodes(true).build(program).semantic;
         let semantic: &'static oxc_semantic::Semantic<'static> = Box::leak(Box::new(semantic));
-        out.push(crate::SourceFile { name: format!("lib.{name}.d.ts"), program, semantic, node_base: 0 });
+        out.push(crate::SourceFile { name: format!("lib.{name}.d.ts"), program, semantic, node_base: 0, force_module: false });
     }
     out
 }
@@ -94,7 +94,7 @@ pub fn parse_node_types() -> Vec<crate::SourceFile<'static>> {
         let program: &'static oxc_ast::ast::Program<'static> = alloc.alloc(parsed.program);
         let semantic = oxc_semantic::SemanticBuilder::new().with_build_nodes(true).build(program).semantic;
         let semantic: &'static oxc_semantic::Semantic<'static> = Box::leak(Box::new(semantic));
-        out.push(crate::SourceFile { name: format!("{TYPES_ROOT}/{rel}"), program, semantic, node_base: 0 });
+        out.push(crate::SourceFile { name: format!("{TYPES_ROOT}/{rel}"), program, semantic, node_base: 0, force_module: false });
     }
     out
 }

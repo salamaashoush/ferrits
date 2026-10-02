@@ -23,6 +23,9 @@ pub struct SourceFile<'a> {
     /// What the compiler adds to this file's own node numbers to make the
     /// program-wide ids its syntax carries (`Unit::node_base`).
     pub node_base: usize,
+    /// `moduleDetection: force`: a module whatever it holds, the way every
+    /// file a program runs as ECMAScript is.
+    pub force_module: bool,
 }
 
 impl<'a> SourceFile<'a> {
@@ -34,6 +37,9 @@ impl<'a> SourceFile<'a> {
     /// A file with an `import` or an `export` is a module, and its top level
     /// is its own; any other declares into the global scope.
     pub fn is_module(&self) -> bool {
+        if self.force_module {
+            return true;
+        }
         self.program.body.iter().any(|s| {
             matches!(
                 s,
@@ -394,6 +400,11 @@ fn bind_module_statements(s: &mut Symbols, file: FileId, f: &SourceFile<'_>, mod
                     put(s, internal::DEFAULT, id);
                 }
             }
+            // `export = x`: the module is what `x` is.
+            Statement::TSExportAssignment(e) => {
+                let id = alias(s, internal::EXPORT_EQUALS, e.node_id());
+                put(s, internal::EXPORT_EQUALS, id);
+            }
             other if implicit => {
                 if let Some(d) = other.as_declaration() {
                     for id in declared_bindings(d) {
@@ -634,11 +645,7 @@ impl<'a> oxc_ast_visit::Visit<'a> for Members<'_> {
                         MethodDefinitionKind::Method => SymbolFlags::METHOD,
                     };
                     let flags = if m.optional { flags | SymbolFlags::OPTIONAL } else { flags };
-                    let name = if m.kind == MethodDefinitionKind::Constructor {
-                        Some(internal::CONSTRUCTOR.to_string())
-                    } else {
-                        property_key_name(&m.key)
-                    };
+                    let name = if m.kind == MethodDefinitionKind::Constructor { Some(internal::CONSTRUCTOR.to_string()) } else { property_key_name(&m.key) };
                     (name, m.node_id(), flags, m.r#static)
                 }
                 ClassElement::TSIndexSignature(i) => (Some(internal::INDEX.to_string()), i.node_id(), SymbolFlags::SIGNATURE, i.r#static),

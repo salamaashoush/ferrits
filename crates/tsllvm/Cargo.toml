@@ -38,6 +38,9 @@ sqlcheck.workspace = true
 # the binder that does is `src/infer/pgbind.rs`.
 pgcheck.workspace = true
 miniz_oxide.workspace = true
+# The check stage: `tsc`'s rules over the graph the loader builds, which infer
+# lowers into layouts. `docs/design/checker.md`.
+checker.workspace = true
 # `tsllvm.toml`, for the reason `src/config.rs` gives.
 toml.workspace = true
 usage.workspace = true

@@ -321,7 +321,7 @@ impl<'a> Checker<'a> {
             if self.is_in_compound_like_assignment(f, node) {
                 t = self.base_type_of_literal(t);
             }
-            if self.flags(t).intersects(TypeFlags::UNION) {
+            if self.flags(t).intersects(TypeFlags::UNION) && !self.stores_keep_declared {
                 let assigned = self.get_initial_or_assigned_type(st, node);
                 return Some(FlowType { t: self.get_assignment_reduced_type(t, assigned), incomplete: false });
             }
@@ -392,7 +392,7 @@ impl<'a> Checker<'a> {
             } else {
                 t
             };
-            if narrowed == t {
+            if narrowed == t || (self.options.assertions_keep_impossible && self.flags(narrowed).intersects(TypeFlags::NEVER)) {
                 return Some(ft);
             }
             return Some(self.new_flow_type(narrowed, ft.incomplete));
@@ -429,7 +429,7 @@ impl<'a> Checker<'a> {
         t
     }
 
-    fn type_predicate_argument(&self, p: &TypePredicate, call: &'a CallExpression<'a>) -> Option<NodeId> {
+    pub(crate) fn type_predicate_argument(&self, p: &TypePredicate, call: &'a CallExpression<'a>) -> Option<NodeId> {
         match p.kind {
             PredicateKind::Identifier | PredicateKind::AssertsIdentifier => {
                 let i = p.parameter_index?;
@@ -609,15 +609,42 @@ impl<'a> Checker<'a> {
     fn narrow_type_by_call_expression(&mut self, st: &mut FlowState, t: TypeId, call: &'a CallExpression<'a>, assume_true: bool) -> TypeId {
         let f = st.f;
         if self.has_matching_argument(f, call, st.reference) {
-            let predicate = if assume_true || !self.is_optional_chain_node(f, call.node_id()) {
-                self.get_effects_signature(f, call).and_then(|s| self.get_type_predicate_of_signature(s))
-            } else {
-                None
-            };
+            let signature = if assume_true || !self.is_optional_chain_node(f, call.node_id()) { self.get_effects_signature(f, call) } else { None };
+            let predicate = signature.and_then(|s| self.get_type_predicate_of_signature(s));
             if let Some(p) = predicate
                 && matches!(p.kind, PredicateKind::This | PredicateKind::Identifier)
             {
-                return self.narrow_type_by_type_predicate(st, t, &p, call, assume_true);
+                let narrowed = self.narrow_type_by_type_predicate(st, t, &p, call, assume_true);
+                // A predicate the platform declares tests a brand, which an
+                // object literal's type, or the brand's own interface read
+                // as a shape, can have and not hold.
+                let brand = signature
+                    .and_then(|s| self.signature(s).declaration)
+                    .is_some_and(|d| self.files[d.file as usize].name.starts_with("lib."));
+                let about = self.type_predicate_argument(&p, call).is_some_and(|arg| self.is_matching_reference(f, st.reference, arg));
+                if self.options.brand_tests_keep_lookalikes && brand && !assume_true && about {
+                    // No array passes `Array.isArray`'s false branch, a
+                    // `readonly` one included, which `tsc` keeps.
+                    let narrowed = if p.ty.is_some_and(|pt| self.is_array_type(pt)) {
+                        self.filter_type(narrowed, |c, x| !c.is_array_or_tuple_type(x))
+                    } else {
+                        narrowed
+                    };
+                    let members = if self.flags(t).intersects(TypeFlags::UNION) { self.ty(t).types().to_vec() } else { vec![t] };
+                    let lookalikes: Vec<TypeId> = members
+                        .into_iter()
+                        .filter(|x| {
+                            Some(*x) == p.ty || (self.flags(*x).intersects(TypeFlags::OBJECT) && self.ty(*x).object_flags.intersects(ObjectFlags::ANONYMOUS))
+                        })
+                        .collect();
+                    if lookalikes.is_empty() {
+                        return narrowed;
+                    }
+                    let mut parts = vec![narrowed];
+                    parts.extend(lookalikes);
+                    return self.get_union_type(&parts);
+                }
+                return narrowed;
             }
         }
         t
@@ -1483,6 +1510,14 @@ impl<'a> Checker<'a> {
     /// reference, with its declared and initial types and container.
     fn flow_reference_key(&mut self, st: &FlowState) -> Option<String> {
         let mut out = String::new();
+        // A host's narrowing modes read stores and assertions apart, so
+        // they key apart.
+        if self.stores_keep_declared {
+            out.push('s');
+        }
+        if self.options.assertions_keep_impossible {
+            out.push('a');
+        }
         if self.write_flow_cache_key(st.f, &mut out, st.reference, st.declared, st.initial, st.container) { Some(out) } else { None }
     }
 
@@ -1840,33 +1875,44 @@ impl<'a> Checker<'a> {
     /// conditions on its siblings narrow it.
     pub(crate) fn get_narrowed_type_of_symbol(&mut self, f: FileId, s: SymbolId, location: NodeId) -> TypeId {
         let t = self.get_type_of_symbol(s);
-        let Some(d) = self.symbols.get(s).value_declaration else { return t };
-        if d.file != f {
+        let Some(at) = self.narrowing_pattern(f, s) else { return t };
+        let key = Self::decl(f, location);
+        if !self.in_check_identifier.insert(key) {
             return t;
+        }
+        let parent_type = self.declared_type_of_binding(f, at.pattern);
+        self.in_check_identifier.remove(&key);
+        self.narrow_through_pattern(f, at, parent_type, location).unwrap_or(t)
+    }
+
+    /// The pattern a destructured name was read out of, where a test on a
+    /// sibling it declares narrows the parent it came from.
+    pub(crate) fn narrowing_pattern(&mut self, f: FileId, s: SymbolId) -> Option<NarrowingPattern> {
+        let d = self.symbols.get(s).value_declaration?;
+        if d.file != f {
+            return None;
         }
         // The declaration a destructured name has is its parameter or
         // declarator; the element is its identifier in the pattern.
         let pattern = match self.nkind(f, d.node) {
             AstKind::FormalParameter(p) => &p.pattern,
             AstKind::VariableDeclarator(v) => &v.id,
-            _ => return t,
+            _ => return None,
         };
-        let Some(element) = pattern.get_binding_identifiers().into_iter().find(|b| self.binding_symbol(f, b) == Some(s)).map(|b| b.node_id()) else {
-            return t;
-        };
+        let element = pattern.get_binding_identifiers().into_iter().find(|b| self.binding_symbol(f, b) == Some(s)).map(|b| b.node_id())?;
         let parent = self.nparent(f, element);
         let pattern = match self.nkind(f, parent) {
             AstKind::BindingProperty(_) => self.nparent(f, parent),
             AstKind::ArrayPattern(_) => parent,
-            _ => return t,
+            _ => return None,
         };
         let count = match self.nkind(f, pattern) {
             AstKind::ObjectPattern(o) => o.properties.len() + usize::from(o.rest.is_some()),
             AstKind::ArrayPattern(a) => a.elements.len() + usize::from(a.rest.is_some()),
-            _ => return t,
+            _ => return None,
         };
         if count < 2 {
-            return t;
+            return None;
         }
         let mut root = self.nparent(f, pattern);
         while let AstKind::BindingProperty(_) | AstKind::ObjectPattern(_) | AstKind::ArrayPattern(_) | AstKind::AssignmentPattern(_) | AstKind::BindingRestElement(_) =
@@ -1878,23 +1924,24 @@ impl<'a> Checker<'a> {
         let constant = matches!(self.nkind(f, root), AstKind::VariableDeclarator(_))
             && matches!(self.nkind(f, self.nparent(f, root)), AstKind::VariableDeclaration(v) if v.kind == VariableDeclarationKind::Const);
         if !constant && !is_parameter {
-            return t;
+            return None;
         }
-        let key = Self::decl(f, location);
-        if !self.in_check_identifier.insert(key) {
-            return t;
-        }
-        let parent_type = self.declared_type_of_binding(f, pattern);
+        Some(NarrowingPattern { element, pattern, root, is_parameter })
+    }
+
+    /// An element's type read out of its parent as narrowed where `location`
+    /// is; nothing where the parent is not a union or a parameter's names are
+    /// assigned to.
+    pub(crate) fn narrow_through_pattern(&mut self, f: FileId, at: NarrowingPattern, parent_type: TypeId, location: NodeId) -> Option<TypeId> {
         let constraint = self.map_type(parent_type, |c, x| c.base_constraint_or_type(x));
-        self.in_check_identifier.remove(&key);
-        if !self.flags(constraint).intersects(TypeFlags::UNION) || (is_parameter && self.is_some_symbol_assigned(f, root)) {
-            return t;
+        if !self.flags(constraint).intersects(TypeFlags::UNION) || (at.is_parameter && self.is_some_symbol_assigned(f, at.root)) {
+            return None;
         }
-        let narrowed = self.get_flow_type_of_reference_at(f, pattern, constraint, Some(constraint), None, location);
+        let narrowed = self.get_flow_type_of_reference_at(f, at.pattern, constraint, Some(constraint), None, location);
         if self.flags(narrowed).intersects(TypeFlags::NEVER) {
-            return self.never;
+            return Some(self.never);
         }
-        self.binding_element_type_from_parent(f, element, None, Some(narrowed))
+        Some(self.binding_element_type_from_parent(f, at.element, None, Some(narrowed)))
     }
 
     /// `isSomeSymbolAssigned`: any variable a parameter's pattern declares
@@ -3425,4 +3472,14 @@ fn literal_text(k: AstKind<'_>) -> String {
 /// `isConstTypeReference`: `as const`.
 pub(crate) fn is_const_type_reference(t: &TSType<'_>) -> bool {
     matches!(t, TSType::TSTypeReference(r) if matches!(&r.type_name, TSTypeName::IdentifierReference(id) if id.name == "const"))
+}
+
+/// A destructured name's place: its element, the pattern, the declarator or
+/// parameter at the pattern's root, and whether that is a parameter.
+#[derive(Clone, Copy)]
+pub(crate) struct NarrowingPattern {
+    element: NodeId,
+    pub(crate) pattern: NodeId,
+    root: NodeId,
+    is_parameter: bool,
 }

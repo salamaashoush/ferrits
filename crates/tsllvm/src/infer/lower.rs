@@ -1,0 +1,1174 @@
+//! How a checked type is held.
+//!
+//! The check stage (`crates/checker`) says what a node is, as `tsc` types it,
+//! over the loader's graph. This is where that answer becomes the
+//! representation a value of it is held in, through the interning the rest of
+//! infer uses, so a type lowered here and the same type spelled in an
+//! annotation are one layout. A type with no representation is refused here,
+//! by name.
+
+use oxc_span::Span;
+use oxc_syntax::node::NodeId;
+
+use crate::loader::{Dep, FileId, Graph};
+use crate::ty::{FnTy, Nullish, Repr, TupleTy, Ty};
+
+use super::{Field, Infer, UnionParts};
+
+/// The check stage over a program.
+pub struct Checked<'a> {
+    pub checker: checker::Checker<'a>,
+    /// The checker's file for each unit; an ambient module's view has none,
+    /// its declarations being read in the file that wrote them.
+    file_of: Vec<Option<checker::FileId>>,
+    /// The unit each checker file is, `None` for a lib declaration file.
+    unit_of: Vec<Option<FileId>>,
+    /// Types being lowered, outermost first, which is how a type that holds
+    /// itself is caught.
+    lowering: Vec<checker::TypeId>,
+    /// Object types made to stand for a layout the check stage has no type
+    /// for, so a narrowing over infer's declared type can carry it and the
+    /// lowering hand it back.
+    standing: rustc_hash::FxHashMap<Ty, checker::TypeId>,
+    standing_for: rustc_hash::FxHashMap<checker::TypeId, Ty>,
+    raising: Vec<Ty>,
+    /// Whether a raise since this was cleared handed over a stand-in.
+    opaque: bool,
+}
+
+impl<'a> Checked<'a> {
+    pub fn new(graph: &'a Graph<'a>) -> Self {
+        let mut files = checker::parse_libs(Some("esnext"), &[]);
+        files.extend(checker::parse_node_types());
+        let mut unit_of: Vec<Option<FileId>> = vec![None; files.len()];
+        let mut file_of = Vec::with_capacity(graph.units.len());
+        for (i, unit) in graph.units.iter().enumerate() {
+            if unit.ambient.is_some() {
+                file_of.push(None);
+                continue;
+            }
+            file_of.push(Some(files.len() as checker::FileId));
+            unit_of.push(Some(i as FileId));
+            files.push(checker::SourceFile {
+                name: unit.path.display().to_string(),
+                program: unit.program,
+                semantic: &unit.semantic,
+                node_base: unit.node_base,
+                // Every file a program runs is an ECMAScript module, so its
+                // top level is its own; a declaration file may still declare
+                // into the global scope.
+                force_module: !unit.path.to_string_lossy().ends_with(".d.ts"),
+            });
+        }
+        let mut checker = checker::Checker::new(files);
+        checker.options = checker::Options {
+            no_unchecked_indexed_access: true,
+            no_implicit_any: true,
+            strict_property_initialization: true,
+            assertions_keep_impossible: true,
+            brand_tests_keep_lookalikes: true,
+        };
+        let mut resolutions = rustc_hash::FxHashMap::default();
+        for (unit, from) in graph.units.iter().zip(&file_of) {
+            let Some(from) = from else { continue };
+            for (spec, dep) in &unit.deps {
+                if let Dep::File(to) = dep
+                    && let Some(Some(to)) = file_of.get(*to as usize)
+                {
+                    resolutions.insert((*from, spec.clone()), *to);
+                }
+            }
+        }
+        checker.set_module_resolutions(resolutions);
+        Checked { checker, file_of, unit_of, lowering: Vec::new(), standing: Default::default(), standing_for: Default::default(), raising: Vec::new(), opaque: false }
+    }
+}
+
+impl<'a> Infer<'a> {
+    fn checked(&mut self) -> &mut Checked<'a> {
+        if self.checked.is_none() {
+            self.checked = Some(Box::new(Checked::new(self.graph)));
+            self.declare_host();
+        }
+        self.checked.as_mut().expect("made above")
+    }
+
+    /// What this compiler declares that no declaration file does, told to
+    /// the check stage before it reads a line: the `tsllvm:` modules the API
+    /// table is, and the builtin types a program names by a name only this
+    /// compiler knows, `GPUValue`.
+    fn declare_host(&mut self) {
+        let graph = self.graph;
+        let mut names = std::collections::BTreeSet::new();
+        let mut modules = std::collections::BTreeSet::new();
+        for unit in graph.units.iter().filter(|u| u.ambient.is_none()) {
+            for (spec, dep) in &unit.deps {
+                if let Dep::Builtin(m) = dep {
+                    modules.insert((spec.clone(), *m));
+                }
+            }
+            for node in unit.semantic.nodes().iter() {
+                if let oxc_ast::AstKind::TSTypeReference(r) = node.kind()
+                    && r.type_arguments.is_none()
+                    && let oxc_ast::ast::TSTypeName::IdentifierReference(id) = &r.type_name
+                    && id.reference_id.get().and_then(|rid| unit.semantic.scoping().get_reference(rid).symbol_id()).is_none()
+                {
+                    names.insert(id.name.to_string());
+                }
+            }
+        }
+        for name in names {
+            if self.checked().checker.knows_global(&name) {
+                continue;
+            }
+            let quiet = std::mem::replace(&mut self.quiet, true);
+            let t = self.builtin_named(Span::default(), &name, &mut super::decl::TypeArgs::Lowered(&[]));
+            self.quiet = quiet;
+            if let Some(t) = t
+                && let Some(raised) = self.raise(&t)
+            {
+                self.checked().checker.declare_host_type(&name, raised);
+            }
+        }
+        for (spec, m) in modules {
+            if self.checked().checker.knows_module(&spec) {
+                continue;
+            }
+            let mut exports = Vec::new();
+            for member in crate::api::members_of(m) {
+                // A result or parameters a rule works out per call have
+                // nothing true written in the signature, and say `any`.
+                let t = crate::api::property(m, member.name).unwrap_or_else(|| {
+                    let sig = member.sig(&Ty::Void);
+                    let ret = if member.ret_from.is_some() || member.return_inferred { Ty::Any } else { sig.ret };
+                    let params = if member.params_from.is_some() { vec![Ty::Any; sig.params.len()] } else { sig.params };
+                    Ty::Fn(Box::new(FnTy::with_rest(params, ret, sig.min, sig.variadic)))
+                });
+                if let Some(raised) = self.raise(&t) {
+                    exports.push((member.name.to_string(), raised));
+                }
+            }
+            self.checked().checker.declare_host_module(&spec, &exports);
+        }
+    }
+
+    /// What the check stage says `node` of the file being read is.
+    pub(super) fn checked_type(&mut self, node: NodeId) -> Option<checker::TypeId> {
+        let unit = self.file;
+        let c = self.checked();
+        let file = (*c.file_of.get(unit as usize)?)?;
+        c.checker.type_at_node(file, node)
+    }
+
+    /// The representation a checked type is held in, or why it has none.
+    pub(super) fn lower(&mut self, span: Span, t: checker::TypeId) -> Result<Ty, String> {
+        if let Some(stood) = self.checked().standing_for.get(&t) {
+            return Ok(stood.clone());
+        }
+        if self.checked().lowering.contains(&t) {
+            let shown = self.checked().checker.type_to_string(t);
+            return Err(format!("`{shown}` holds itself, and a layout cannot"));
+        }
+        self.checked().lowering.push(t);
+        let r = self.lower_view(span, t);
+        self.checked().lowering.pop();
+        r
+    }
+
+    fn lower_view(&mut self, span: Span, t: checker::TypeId) -> Result<Ty, String> {
+        use checker::TypeView as V;
+        let view = self.checked().checker.view(t);
+        Ok(match view {
+            V::Any => Ty::Any,
+            V::Unknown => Ty::Unknown,
+            V::Never => Ty::Never,
+            V::Void => Ty::Void,
+            V::Undefined => Ty::Undef,
+            V::Null => Ty::Null,
+            V::String => Ty::Str,
+            V::Number => Ty::Num,
+            V::BigInt => Ty::BigInt,
+            V::Boolean => Ty::Bool,
+            V::EsSymbol => Ty::Symbol,
+            V::StringLiteral(s) => Ty::StrLit(s),
+            V::NumberLiteral(n) if n.fract() == 0.0 && n.abs() < 9.0e15 => Ty::NumSet(vec![n as i64]),
+            V::NumberLiteral(_) => Ty::Num,
+            V::BooleanLiteral(b) => Ty::BoolLit(b),
+            V::Union(members) => {
+                let mut u = UnionParts::default();
+                for m in members {
+                    let lowered = self.lower(span, m)?;
+                    self.collect_member(lowered, &mut u);
+                }
+                self.assemble_union(span, u)
+            }
+            V::Array { element, .. } => Ty::Array(Box::new(self.lower(span, element)?)),
+            V::Tuple { elements, .. } => {
+                let mut tuple = TupleTy::default();
+                for e in elements {
+                    if e.rest {
+                        return Err("a tuple with a rest element has no fixed offsets".into());
+                    }
+                    let lowered = self.lower(span, e.t)?;
+                    tuple.push(if e.optional { lowered.opt() } else { lowered }, e.optional);
+                }
+                Ty::Tuple(tuple)
+            }
+            V::Reference { name, from_lib: true, args, .. } => {
+                let mut lowered = Vec::with_capacity(args.len());
+                for a in args {
+                    lowered.push(self.lower(span, a)?);
+                }
+                match self.builtin_named(span, &name, &mut super::decl::TypeArgs::Lowered(&lowered)) {
+                    Some(t) => t,
+                    // The platform's classes this compiler synthesises,
+                    // `AggregateError` among them, are classes here.
+                    None if lowered.is_empty() && self.a.classes.contains_key(name.as_str()) => Ty::Class(name.as_str().into()),
+                    // A declaration the platform writes that this compiler
+                    // holds no type of its own for is the layout of its
+                    // members.
+                    None => self.lower_object(span, t)?,
+                }
+            }
+            V::Class { name, declaration, args } => {
+                if !args.is_empty() {
+                    return Err(format!("`{name}` is generic, and its instantiations are not lowered yet"));
+                }
+                let unit = self.checked().unit_of.get(declaration.file as usize).copied().flatten();
+                match unit.and_then(|u| self.class_key_in(&name, u).cloned()) {
+                    Some(k) => Ty::Class(k),
+                    None => return Err(format!("`{name}` is a class this compiler has not laid out")),
+                }
+            }
+            V::Reference { .. } | V::Object(_) => self.lower_object(span, t)?,
+            V::Enum(_) => return Err("an enum is not lowered yet".into()),
+            V::Intersection(_) => match self.split_in_witness(t) {
+                (rest, names) if !names.is_empty() => self.lower(span, rest)?,
+                _ => return Err("an intersection is not lowered yet".into()),
+            },
+            V::UniqueSymbol(_) => return Err("a unique symbol is not lowered yet".into()),
+            V::BigIntLiteral(_) => Ty::BigInt,
+            V::NonPrimitive => Ty::Sum(self.intern_sum(crate::ty::object_members())),
+            // A type parameter is what the instantiation being typed bound
+            // it to.
+            V::TypeParameter(n) => match self.type_params.iter().rev().find_map(|s| s.get(&n)) {
+                Some(t) => t.clone(),
+                None => return Err(format!("`{n}` is a type parameter, which the instantiation decides")),
+            },
+            V::Other(shown) => return Err(format!("`{shown}` has no representation here")),
+        })
+    }
+
+    /// An object type: a function where it has only call or construct
+    /// signatures, a record where it has only an index signature, and a
+    /// layout of its properties otherwise.
+    fn lower_object(&mut self, span: Span, t: checker::TypeId) -> Result<Ty, String> {
+        let o = self.checked().checker.object_view(t);
+        if o.properties.is_empty() && o.string_index.is_none() && o.number_index.is_none() {
+            let (sigs, construct) = if o.constructs.is_empty() { (o.calls.clone(), false) } else { (o.constructs.clone(), true) };
+            if sigs.len() == 1 {
+                let mut f = self.lower_signature(span, &sigs[0])?;
+                f.construct = construct;
+                return Ok(Ty::Fn(Box::new(f)));
+            }
+            if sigs.len() > 1 {
+                return Err("an overloaded function type is not lowered yet".into());
+            }
+        }
+        if o.properties.is_empty()
+            && o.calls.is_empty()
+            && o.constructs.is_empty()
+            && let Some(v) = o.string_index
+        {
+            return Ok(Ty::Dict(Box::new(self.lower(span, v)?)));
+        }
+        if !o.calls.is_empty() || !o.constructs.is_empty() {
+            return Err("a callable object with properties is not lowered yet".into());
+        }
+        let mut fields = Vec::with_capacity(o.properties.len());
+        for p in o.properties {
+            let mut ty = self.lower(span, p.t)?;
+            if p.optional {
+                ty = ty.opt_with(Nullish::UNDEF);
+            }
+            fields.push(Field { optional: p.optional, name: p.name, ty, repr: Repr::Int });
+        }
+        let i = self.intern_spelled(fields);
+        Ok(self.a.shape_ty(i))
+    }
+
+    fn lower_signature(&mut self, span: Span, s: &checker::SignatureView) -> Result<FnTy, String> {
+        if s.type_parameters > 0 {
+            return Err("a generic signature is not lowered yet".into());
+        }
+        let mut params = Vec::with_capacity(s.params.len());
+        for p in &s.params {
+            params.push(self.lower(span, *p)?);
+        }
+        let ret = self.lower(span, s.ret)?;
+        let mut f = FnTy::new(params, ret);
+        f.min_args = s.min_args;
+        f.rest = s.rest;
+        Ok(f)
+    }
+}
+
+impl<'a> Infer<'a> {
+    /// What a reference holds where it is read: the check stage's narrowed
+    /// type of it, as the parts of the declared type it still admits. The
+    /// declared type keeps its layout; the check stage decides which of its
+    /// parts survive the tests and stores on the way to the read.
+    pub(super) fn flow_ty(&mut self, reference: &'a oxc_ast::ast::Expression<'a>, declared: &Ty) -> Option<Ty> {
+        // A store past a typed array's end is dropped, so a read of an
+        // element is never proved present by one: `a[9] = 7` and `a[9]` is
+        // still `undefined` on a four-element array.
+        if let oxc_ast::ast::Expression::ComputedMemberExpression(m) = reference
+            && declared.nullish().is_some()
+            && self.checked_type(m.object.node_id()).is_some_and(|o| {
+                let c = &mut self.checked().checker;
+                matches!(c.view(o), checker::TypeView::Reference { name, from_lib: true, .. } if crate::ty::Prim::from_name(&name).is_some() || name == "Buffer")
+            })
+        {
+            return Some(declared.clone());
+        }
+        use oxc_span::GetSpan;
+        let node = reference.node_id();
+        let mut n = self.checked_type(node)?;
+        let unit = self.file;
+        let file = (*self.checked().file_of.get(unit as usize)?)?;
+        if *declared == Ty::Unknown {
+            // A declared `unknown` the check stage left `unknown` was not
+            // narrowed; a store into one is not a test, and only a union is
+            // narrowed by what was assigned to it.
+            let c = &mut self.checked().checker;
+            if matches!(c.view(n), checker::TypeView::Unknown) && c.declared_type_at(file, node).is_some_and(|d| matches!(c.view(d), checker::TypeView::Unknown)) {
+                return Some(Ty::Unknown);
+            }
+            if let Some(t) = self.narrow_unknown(file, node) {
+                return Some(t);
+            }
+            // A test naming a type of its own, `instanceof Error`, answers
+            // that type and none of the box's shapes; it is what the value is
+            // unboxed to.
+            let span = reference.span();
+            return Some(match self.lower_narrowed(span, n) {
+                Ok((t, _)) if !matches!(t.inner(), Ty::Sum(_) | Ty::Error | Ty::Any | Ty::Unknown) => t,
+                _ => Ty::Unknown,
+            });
+        }
+        // A name destructured out of a union of layouts is narrowed by a test
+        // on its siblings, which reads the parent rather than the name.
+        if let Some(pattern) = self.checked().checker.destructured_at(file, node)
+            && let Some(parent) = self.pattern_parents.get(&pattern).cloned()
+            && let Some(raised) = self.raise(&parent)
+            && let Some(t) = self.checked().checker.narrow_destructured(file, node, raised)
+        {
+            let r = self.narrow_to(reference.span(), declared, t, true);
+            if r != *declared {
+                return Some(r);
+            }
+        }
+        // The narrowing runs over infer's declared type where it can be
+        // handed over whole: that is what the reference holds here, and the
+        // check stage's own declaration may lack a part of it, the
+        // `undefined` an `isTTY` is off a pipe. Where a layout can only be
+        // handed over as an opaque stand-in, the check stage's own reading
+        // decides, unless it says nothing at all.
+        self.checked().opaque = false;
+        let raised = if matches!(declared, Ty::Any) { None } else { self.raise(declared) };
+        let whole = !self.checked().opaque;
+        let literals = match raised {
+            Some(raised) if whole => {
+                let over = self.checked().checker.narrow_reference(file, node, raised);
+                let c = &mut self.checked().checker;
+                if !c.same_type(over, raised) {
+                    n = over;
+                    true
+                } else if c.declared_type_at(file, node).is_some_and(|d| !c.same_type(d, n)) {
+                    // A store the check stage reads in its own terms, a
+                    // generic `Promise<T>` assigned in the body declaring
+                    // `T`, narrows only there.
+                    true
+                } else {
+                    return Some(declared.clone());
+                }
+            }
+            _ => {
+                let declared_checked = self.checked().checker.declared_type_at(file, node);
+                let says_nothing = |c: &mut checker::Checker<'_>, t: checker::TypeId| matches!(c.view(t), checker::TypeView::Any | checker::TypeView::Unknown);
+                let vague = says_nothing(&mut self.checked().checker, n) || declared_checked.is_some_and(|d| says_nothing(&mut self.checked().checker, d));
+                match raised {
+                    Some(raised) if vague => {
+                        n = self.checked().checker.narrow_reference(file, node, raised);
+                        !self.checked().checker.same_type(n, raised)
+                    }
+                    _ => {
+                        // Nothing narrowed, and the check stage's own type
+                        // may hold other parts than infer's: a callback's
+                        // `null` where node passes `undefined`.
+                        if declared_checked.is_some_and(|d| self.checked().checker.same_type(d, n)) {
+                            return Some(declared.clone());
+                        }
+                        true
+                    }
+                }
+            }
+        };
+        Some(self.narrow_to(reference.span(), declared, n, literals))
+    }
+
+    /// An `unknown` is a cell holding one of a few shapes, `unknown_members`
+    /// and the described box, and a test narrows it to the shapes that pass.
+    /// The check stage narrows its own `unknown` to `object`, which cannot
+    /// tell an array from a record, so the shapes are raised into a union
+    /// and narrowed as one. Nothing where the reference is not narrowed or a
+    /// survivor is none of the shapes.
+    fn narrow_unknown(&mut self, file: checker::FileId, node: NodeId) -> Option<Ty> {
+        use checker::TypeView as V;
+        let parts = self.a.tagged_members(&Ty::Unknown)?;
+        let mut raised: Vec<(usize, checker::TypeId)> = Vec::new();
+        for (i, p) in parts.iter().enumerate() {
+            if *p != Ty::Described {
+                raised.push((i, self.raise(p)?));
+            }
+        }
+        // The box's other values are objects the check stage knows nothing
+        // more about. Beside the record and the array, `object` would be
+        // reduced into them, so it is asked about on its own: whether a
+        // non-array object passes the test.
+        let object = self.checked().checker.intrinsic_type("object")?;
+        let boxed = {
+            let c = &mut self.checked().checker;
+            let o = c.narrow_reference_exact(file, node, object);
+            !matches!(c.view(o), V::Never | V::Array { .. } | V::Tuple { .. })
+        };
+        let c = &mut self.checked().checker;
+        let mut all: Vec<_> = raised.iter().map(|r| r.1).collect();
+        all.push(c.intrinsic_type("undefined")?);
+        let union = c.union_of(&all);
+        let n = c.narrow_reference_by_tests(file, node, union);
+        if c.same_type(n, union) && boxed {
+            return None;
+        }
+        let leaves = match c.view(n) {
+            // No shape of the cell passes, `typeof x === "symbol"`: the
+            // check stage's own answer is the type the test named.
+            V::Never => return None,
+            V::Union(ms) => ms,
+            _ => vec![n],
+        };
+        let leaves: Vec<_> = leaves.into_iter().map(|l| self.split_in_witness(l).0).collect();
+        let c = &mut self.checked().checker;
+        let mut kept = vec![false; parts.len()];
+        if boxed && let Some(i) = parts.iter().position(|p| *p == Ty::Described) {
+            kept[i] = true;
+        }
+        let mut undef = false;
+        let position = |t: &Ty| parts.iter().position(|p| p == t);
+        for l in leaves {
+            if let Some(&(i, _)) = raised.iter().find(|r| c.same_type(r.1, l)) {
+                kept[i] = true;
+                continue;
+            }
+            let by_kind = match c.view(l) {
+                V::Undefined | V::Void => {
+                    undef = true;
+                    continue;
+                }
+                V::String | V::StringLiteral(_) => position(&Ty::Str),
+                V::Number | V::NumberLiteral(_) => position(&Ty::Num),
+                V::Boolean | V::BooleanLiteral(_) => position(&Ty::Bool),
+                V::Null => position(&Ty::Null),
+                // A test on the box's own `object` answers in the test's
+                // terms: `any[]` for `Array.isArray`, the guard's record.
+                V::Array { .. } | V::Tuple { .. } => position(&Ty::Array(Box::new(Ty::Unknown))),
+                V::Object(o) if o.properties.is_empty() && o.calls.is_empty() && o.string_index.is_some() => position(&Ty::Dict(Box::new(Ty::Unknown))),
+                V::Reference { name, from_lib: true, .. } if name == "Record" => position(&Ty::Dict(Box::new(Ty::Unknown))),
+                _ => None,
+            };
+            kept[by_kind?] = true;
+        }
+        let nullish = Nullish { null: false, undef };
+        let left: Vec<Ty> = parts.iter().zip(&kept).filter(|(_, k)| **k).map(|(p, _)| p.clone()).collect();
+        if left.len() == parts.len() && undef {
+            return Some(Ty::Unknown);
+        }
+        let base = match left.as_slice() {
+            [] if undef => return Some(Ty::Undef),
+            [] => return Some(Ty::Never),
+            // Only the box's other values pass: the test named a type, an
+            // `instanceof Map` or a guard's, and the value is that type
+            // whatever the box was given, `Map<any, any>` for a `Map`.
+            [Ty::Described] => return None,
+            [one] => one.clone(),
+            [Ty::Null, one] | [one, Ty::Null] if *one != Ty::Described => one.clone().opt_with(Nullish { null: true, undef }),
+            _ => Ty::Sum(self.intern_sum(left)),
+        };
+        Some(if undef { base.opt_with(nullish) } else { base })
+    }
+
+    /// `literals` says whether the check stage narrowed the reference at
+    /// all: a primitive narrows to literals only where a test proved them,
+    /// not where a declaration wrote what infer holds as the primitive.
+    fn narrow_to(&mut self, span: Span, declared: &Ty, n: checker::TypeId, literals: bool) -> Ty {
+        use checker::TypeView as V;
+        // A declared type already refused stays refused rather than
+        // narrowing to nothing.
+        if matches!(declared, Ty::Error) {
+            return declared.clone();
+        }
+        let members = match self.checked().checker.view(n) {
+            // A union every part of which a test ruled out is `never`, which
+            // an exhaustive `switch` assigns to a `never`. A single type
+            // ruled out is a branch an instantiation never takes, and is
+            // still typed as what it would hold.
+            V::Never => {
+                let single = match declared {
+                    Ty::StrSet(v) => v.len() < 2,
+                    Ty::NumSet(v) => v.len() < 2,
+                    t => !matches!(t, Ty::Sum(_) | Ty::Union(_) | Ty::Opt(..) | Ty::Bool),
+                };
+                return if single { declared.clone() } else { Ty::Never };
+            }
+            V::Union(ms) => ms,
+            _ => vec![n],
+        };
+        // What the check stage says is left, by kind: nullish parts and
+        // literals read off its view, objects lowered only where the
+        // declared type has more than one to tell apart.
+        let mut left = Left::default();
+        for m in members {
+            // A primitive beside layouts in an `&` is the primitive: a brand
+            // declares a field the value never holds.
+            let view = match self.checked().checker.view(m) {
+                V::Intersection(parts) => parts
+                    .into_iter()
+                    .map(|p| self.checked().checker.view(p))
+                    .find(|v| matches!(v, V::String | V::Number | V::BigInt | V::Boolean | V::EsSymbol | V::StringLiteral(_) | V::NumberLiteral(_) | V::BooleanLiteral(_)))
+                    .unwrap_or(V::Intersection(Vec::new())),
+                v => v,
+            };
+            match view {
+                V::Null => left.null = true,
+                V::Undefined | V::Void => left.undef = true,
+                V::Any | V::Unknown | V::TypeParameter(_) | V::Other(_) => return declared.clone(),
+                V::String => left.kinds |= 1 << 1,
+                V::StringLiteral(v) => left.strs.push(v),
+                V::Number => left.kinds |= 1 << 2,
+                V::NumberLiteral(v) if v.fract() == 0.0 && v.abs() < 9.0e15 => left.nums.push(v as i64),
+                V::NumberLiteral(_) => left.kinds |= 1 << 2,
+                V::Boolean => left.kinds |= 1 << 3,
+                V::BooleanLiteral(b) => left.bools.push(b),
+                V::BigInt | V::BigIntLiteral(_) => left.kinds |= 1 << 4,
+                V::EsSymbol | V::UniqueSymbol(_) => left.kinds |= 1 << 5,
+                V::Enum(_) => left.kinds |= (1 << 1) | (1 << 2),
+                _ => left.objects.push(m),
+            }
+        }
+        // `unknown` and `any` hold anything, so what is left is the narrowed
+        // type itself.
+        // A narrowing that leaves an open sum of objects is still the box
+        // the value is held in; only a type it can be unboxed to replaces it.
+        if matches!(declared.inner(), Ty::Any | Ty::Unknown) {
+            return match self.lower(span, n) {
+                Ok(t) if !matches!(t.inner(), Ty::Sum(_)) => t,
+                _ => declared.clone(),
+            };
+        }
+        let mut d = UnionParts::default();
+        self.collect_member(declared.clone(), &mut d);
+        let mut out = UnionParts::default();
+        out.n.null = d.n.null && left.null;
+        out.n.undef = d.n.undef && left.undef;
+        let mut dropped = out.n.null != d.n.null || out.n.undef != d.n.undef;
+        let objects: Vec<Ty> = d.members.iter().filter(|m| value_kind(m) == 7).cloned().collect();
+        // A union of layouts a field tells apart is narrowed by that field:
+        // the tags the check stage's objects still carry.
+        let tags = if objects.len() > 1 { self.narrowed_tags(&d.members, &left.objects) } else { None };
+        // Otherwise each of the check stage's objects is lowered and finds
+        // the declared part it is. One the declared parts only admit, a
+        // subclass `instanceof` or a guard proved, takes its part's place;
+        // one that lowers to nothing recognisable could be any of them.
+        let mut kept = vec![false; objects.len()];
+        let mut proved: Vec<Ty> = Vec::new();
+        let mut opaque = false;
+        let mut impossible = false;
+        if tags.is_none() {
+            for o in left.objects.clone() {
+                // `Set<number> & any[]`, an `Array.isArray` over a type no
+                // array is, holds no value.
+                if self.no_value(span, o) {
+                    impossible = true;
+                    continue;
+                }
+                // A part handed over whole comes back as itself.
+                if let Some(stood) = self.checked().standing_for.get(&o).cloned()
+                    && let Some(i) = objects.iter().position(|m| *m == stood)
+                {
+                    kept[i] = true;
+                    continue;
+                }
+                // An array is one of the declared arrays, whatever the test
+                // said its elements are: `Array.isArray` answers `any[]`.
+                // A record is one of the declared records the same way.
+                let (array, record) = {
+                    let c = &mut self.checked().checker;
+                    match c.view(o) {
+                        checker::TypeView::Array { .. } | checker::TypeView::Tuple { .. } => (true, false),
+                        checker::TypeView::Object(_) | checker::TypeView::Reference { .. } => {
+                            let v = c.object_view(o);
+                            (false, v.properties.is_empty() && v.calls.is_empty() && v.constructs.is_empty() && v.string_index.is_some())
+                        }
+                        _ => (false, false),
+                    }
+                };
+                // An array of `unknown`s a guard says more about, `tuple is
+                // BunTuple`, is read as what it said: its cells answer any
+                // type, tested where they are read.
+                if array
+                    && objects.iter().any(|m| *m.inner() == Ty::Array(Box::new(Ty::Unknown)))
+                    && let Ok(t) = self.lower(span, o)
+                    && matches!(t.inner(), Ty::Tuple(_) | Ty::Array(_))
+                    && !objects.contains(&t)
+                    && !matches!(t.inner(), Ty::Array(e) if matches!(**e, Ty::Any | Ty::Unknown))
+                {
+                    proved.push(t);
+                    continue;
+                }
+                let laid: Vec<usize> = if array {
+                    (0..objects.len()).filter(|i| matches!(objects[*i].inner(), Ty::Array(_) | Ty::Tuple(_))).collect()
+                } else if record && objects.iter().any(|m| matches!(m.inner(), Ty::Dict(_))) {
+                    (0..objects.len()).filter(|i| matches!(objects[*i].inner(), Ty::Dict(_))).collect()
+                } else {
+                    (0..objects.len()).filter(|i| self.lays_out(o, &objects[*i])).collect()
+                };
+                if !laid.is_empty() {
+                    laid.iter().for_each(|i| kept[*i] = true);
+                    continue;
+                }
+                let Ok((l, rooted)) = self.lower_narrowed(span, o) else {
+                    opaque = true;
+                    continue;
+                };
+                if rooted {
+                    proved.push(l);
+                    continue;
+                }
+                if let Some(i) = objects.iter().position(|m| *m == l) {
+                    kept[i] = true;
+                    continue;
+                }
+                let fits: Vec<usize> = (0..objects.len()).filter(|i| self.extends_type(&l, &objects[*i])).collect();
+                let nominal = !matches!(l.inner(), Ty::Shape(_) | Ty::Iface(_) | Ty::Dict(_) | Ty::Array(_) | Ty::Tuple(_) | Ty::Fn(_) | Ty::Sum(_) | Ty::Union(_));
+                match fits.as_slice() {
+                    // A layout an interface declares is what a class's
+                    // instance is erased into, and `instanceof` takes the
+                    // instance back out.
+                    [] if matches!(l.inner(), Ty::Class(_)) && objects.iter().any(|m| matches!(m.inner(), Ty::Shape(_) | Ty::Iface(_))) => proved.push(l),
+                    [] => opaque = true,
+                    [i] if nominal && !self.extends_type(&objects[*i], &l) => proved.push(l),
+                    _ => fits.iter().for_each(|i| kept[*i] = true),
+                }
+            }
+        }
+        let mut object = 0;
+        for member in d.members {
+            match value_kind(&member) {
+                7 => {
+                    let i = object;
+                    object += 1;
+                    let keep = !left.objects.is_empty()
+                        && match &tags {
+                            Some((field, values)) => self.tag_of(&member, field).is_none_or(|v| values.contains(&v)),
+                            None => opaque || kept[i],
+                        };
+                    if keep {
+                        self.collect_member(member, &mut out);
+                    } else {
+                        dropped = true;
+                    }
+                }
+                1 if literals && left.kinds & (1 << 1) == 0 && !left.strs.is_empty() && matches!(member, Ty::Str) => {
+                    dropped = true;
+                    for v in left.strs.clone() {
+                        out.lits.push(v);
+                    }
+                }
+                3 if literals && left.kinds & (1 << 3) == 0 && !left.bools.is_empty() && matches!(member, Ty::Bool) => {
+                    dropped = true;
+                    for b in left.bools.clone() {
+                        self.collect_member(Ty::BoolLit(b), &mut out);
+                    }
+                }
+                2 if literals && left.kinds & (1 << 2) == 0 && !left.nums.is_empty() && matches!(member, Ty::Num) => {
+                    dropped = true;
+                    out.nums.extend(left.nums.iter().copied());
+                }
+                k => {
+                    let present = left.kinds & (1 << k) != 0
+                        || match &member {
+                            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => !left.strs.is_empty(),
+                            Ty::Num | Ty::NumSet(_) => !left.nums.is_empty(),
+                            Ty::Bool | Ty::BoolLit(_) => !left.bools.is_empty(),
+                            _ => false,
+                        };
+                    if present {
+                        self.collect_member(member, &mut out);
+                    } else {
+                        dropped = true;
+                    }
+                }
+            }
+        }
+        for lit in d.lits {
+            if left.kinds & (1 << 1) != 0 || left.strs.contains(&lit) {
+                out.lits.push(lit);
+            } else {
+                dropped = true;
+            }
+        }
+        for num in d.nums {
+            if left.kinds & (1 << 2) != 0 || left.nums.contains(&num) {
+                out.nums.push(num);
+            } else {
+                dropped = true;
+            }
+        }
+        if !proved.is_empty() {
+            dropped = true;
+            for p in proved {
+                self.collect_member(p, &mut out);
+            }
+        }
+        // Every part survived, so the answer is the declared type as it was
+        // laid out rather than a union assembled again from its parts.
+        if !dropped {
+            return declared.clone();
+        }
+        // `null | undefined` alone has no layout to hold it apart from the
+        // type it was narrowed out of; it is read through that one.
+        if out.n.null && out.n.undef && out.members.is_empty() && out.lits.is_empty() && out.nums.is_empty() {
+            return declared.clone();
+        }
+        let r = self.assemble_union(span, out);
+        // Where the check stage holds a value infer's declared type has no
+        // part for, it typed something infer did not; nothing is proved.
+        if r == Ty::Never && !impossible {
+            return declared.clone();
+        }
+        r
+    }
+}
+
+impl<'a> Infer<'a> {
+    /// Whether the check stage's object is a layout's own type: every
+    /// literal it holds is the layout's, and each has every field the other
+    /// requires. A layout has no type the check stage can be handed, so
+    /// this is read off the two field lists rather than related.
+    fn lays_out(&mut self, o: checker::TypeId, m: &Ty) -> bool {
+        use checker::TypeView as V;
+        let owner = match m.inner() {
+            Ty::Shape(i) | Ty::Iface(i) => crate::mir::FieldOwner::Shape(*i),
+            _ => return false,
+        };
+        let fields = self.a.member_fields(&owner);
+        let (o, _) = self.split_in_witness(o);
+        let c = &mut self.checked().checker;
+        if !matches!(c.view(o), V::Object(_) | V::Reference { .. }) {
+            return false;
+        }
+        let view = c.object_view(o);
+        if !view.calls.is_empty() || !view.constructs.is_empty() {
+            return false;
+        }
+        for p in &view.properties {
+            let field = fields.iter().find(|f| f.name == p.name);
+            let as_literal = |v: V| match v {
+                V::StringLiteral(v) => Some(Ty::StrLit(v)),
+                V::NumberLiteral(n) if n.fract() == 0.0 && n.abs() < 9.0e15 => Some(Ty::NumSet(vec![n as i64])),
+                V::BooleanLiteral(b) => Some(Ty::BoolLit(b)),
+                _ => None,
+            };
+            // `false | undefined` is the literals it may hold too.
+            if let V::Union(ms) = c.view(p.t) {
+                let mut lits = Vec::new();
+                let mut only = true;
+                for m in ms {
+                    match c.view(m) {
+                        V::Undefined | V::Null => {}
+                        v => match as_literal(v) {
+                            Some(l) => lits.push(l),
+                            None => only = false,
+                        },
+                    }
+                }
+                if only
+                    && let Some(field) = fields.iter().find(|f| f.name == p.name)
+                    && matches!(field.ty.inner(), Ty::StrLit(_) | Ty::NumSet(_) | Ty::BoolLit(_))
+                    && !lits.contains(field.ty.inner())
+                {
+                    return false;
+                }
+            }
+            let literal = match c.view(p.t) {
+                v @ (V::StringLiteral(_) | V::NumberLiteral(_) | V::BooleanLiteral(_)) => as_literal(v),
+                V::Undefined => {
+                    if field.is_some_and(|f| !f.optional && !f.ty.is_opt()) {
+                        return false;
+                    }
+                    continue;
+                }
+                _ => None,
+            };
+            let Some(field) = field else {
+                if p.optional {
+                    continue;
+                }
+                return false;
+            };
+            if let Some(lit) = literal
+                && matches!(field.ty.inner(), Ty::StrLit(_) | Ty::NumSet(_) | Ty::BoolLit(_))
+                && *field.ty.inner() != lit
+            {
+                return false;
+            }
+        }
+        fields.iter().all(|f| f.optional || f.ty.is_opt() || view.properties.iter().any(|p| p.name == f.name))
+    }
+
+    /// The binding a program's own guard is about, for the builder to keep
+    /// the tag test on: `Analysis::predicate_narrowed`.
+    pub(super) fn note_guarded_argument(&mut self, c: &'a oxc_ast::ast::CallExpression<'a>) {
+        let unit = self.file as usize;
+        let Some(file) = self.checked().file_of.get(unit).copied().flatten() else { return };
+        let Some(at) = self.checked().checker.guarded_argument(file, c.node_id()) else { return };
+        let target = c.arguments.iter().filter_map(|a| a.as_expression()).find(|e| e.node_id() == at).or_else(|| match &c.callee {
+            oxc_ast::ast::Expression::StaticMemberExpression(m) if m.object.node_id() == at => Some(&m.object),
+            _ => None,
+        });
+        if let Some(oxc_ast::ast::Expression::Identifier(id)) = target.map(|e| e.without_parentheses())
+            && let Some(sym) = self.sym_of(id)
+        {
+            self.a.predicate_narrowed.insert(sym);
+        }
+    }
+
+    /// Whether an intersection is an array and a type no array is.
+    fn no_value(&mut self, span: Span, o: checker::TypeId) -> bool {
+        use checker::TypeView as V;
+        let V::Intersection(parts) = self.checked().checker.view(o) else { return false };
+        let mut array = false;
+        let mut other = false;
+        for p in parts {
+            if matches!(self.checked().checker.view(p), V::Array { .. } | V::Tuple { .. }) {
+                array = true;
+            } else if let Ok(t) = self.lower(span, p)
+                && !matches!(t.inner(), Ty::Array(_) | Ty::Tuple(_) | Ty::Any | Ty::Unknown | Ty::Dict(_) | Ty::Shape(_) | Ty::Iface(_) | Ty::Sum(_) | Ty::Union(_))
+                && value_kind(&t) == 7
+            {
+                other = true;
+            }
+        }
+        array && other
+    }
+
+    /// A narrowed object lowered, and whether it is a class below the
+    /// declared one: a class without a field an `in` test proved holds one
+    /// of the classes under it that declares it, a type where one does.
+    fn lower_narrowed(&mut self, span: Span, o: checker::TypeId) -> Result<(Ty, bool), String> {
+        let (rest, names) = self.split_in_witness(o);
+        let l = self.lower(span, rest)?;
+        if let (Ty::Class(c), [name]) = (l.inner(), names.as_slice())
+            && self.a.classes.get(c).is_some_and(|ci| ci.field(name).is_none())
+            && let [root] = Infer::field_roots(&self.a, c, name, false).as_slice()
+        {
+            return Ok((Ty::Class(root.clone()), true));
+        }
+        Ok((l, false))
+    }
+
+    /// `x` and the names an `in` test proved on it, where the check stage
+    /// answered `X & Record<"k", unknown>`: the record says only that the
+    /// key is there, which is not a layout.
+    fn split_in_witness(&mut self, t: checker::TypeId) -> (checker::TypeId, Vec<String>) {
+        use checker::TypeView as V;
+        let c = &mut self.checked().checker;
+        let V::Intersection(parts) = c.view(t) else { return (t, Vec::new()) };
+        let unknown = c.intrinsic_type("unknown");
+        let mut rest = Vec::new();
+        let mut names = Vec::new();
+        for p in parts {
+            let witness = matches!(c.view(p), V::Object(_) | V::Reference { .. }) && {
+                let o = c.object_view(p);
+                !o.properties.is_empty()
+                    && o.calls.is_empty()
+                    && o.constructs.is_empty()
+                    && o.string_index.is_none()
+                    && o.number_index.is_none()
+                    && o.properties.iter().all(|f| Some(f.t) == unknown)
+            };
+            if witness {
+                names.extend(c.object_view(p).properties.into_iter().map(|f| f.name));
+            } else {
+                rest.push(p);
+            }
+        }
+        match rest.as_slice() {
+            [one] if !names.is_empty() => (*one, names),
+            _ => (t, Vec::new()),
+        }
+    }
+
+    /// The literal a layout's field holds, where it holds one.
+    fn tag_of(&self, member: &Ty, field: &str) -> Option<String> {
+        let owner = match member {
+            Ty::Shape(i) => crate::mir::FieldOwner::Shape(*i),
+            Ty::Class(c) => crate::mir::FieldOwner::Class(c.clone()),
+            _ => return None,
+        };
+        let fields = self.a.member_fields(&owner);
+        fields.iter().find(|f| f.name == field).and_then(|f| super::decl::tag_literal(&f.ty))
+    }
+
+    /// The discriminant of a union of layouts, a field every part holds a
+    /// literal in, and the literals the check stage's narrowed objects
+    /// still hold there; nothing where the parts have no such field or an
+    /// object's field is not literals.
+    fn narrowed_tags(&mut self, declared: &[Ty], objects: &[checker::TypeId]) -> Option<(String, Vec<String>)> {
+        use checker::TypeView as V;
+        let parts: Vec<&Ty> = declared.iter().filter(|m| value_kind(m) == 7).collect();
+        let first = parts.first()?;
+        let owner = match first {
+            Ty::Shape(i) => crate::mir::FieldOwner::Shape(*i),
+            Ty::Class(c) => crate::mir::FieldOwner::Class(c.clone()),
+            _ => return None,
+        };
+        let candidates: Vec<String> = self.a.member_fields(&owner).iter().filter(|f| super::decl::tag_literal(&f.ty).is_some()).map(|f| f.name.clone()).collect();
+        'field: for field in candidates {
+            if !parts.iter().all(|p| self.tag_of(p, &field).is_some()) {
+                continue;
+            }
+            let mut values = Vec::new();
+            for o in objects {
+                let view = self.checked().checker.object_view(*o);
+                let Some(p) = view.properties.iter().find(|p| p.name == field) else { continue 'field };
+                let leaves = match self.checked().checker.view(p.t) {
+                    V::Union(ms) => ms,
+                    _ => vec![p.t],
+                };
+                for l in leaves {
+                    match self.checked().checker.view(l) {
+                        V::StringLiteral(v) => values.push(v),
+                        V::NumberLiteral(n) if n.fract() == 0.0 => values.push((n as i64).to_string()),
+                        _ => continue 'field,
+                    }
+                }
+            }
+            return Some((field, values));
+        }
+        None
+    }
+}
+
+impl<'a> Infer<'a> {
+    /// A held type as the check stage's type, where it has one: what infer
+    /// knows that the platform's declarations do not say.
+    fn raise(&mut self, t: &Ty) -> Option<checker::TypeId> {
+        // A union that holds itself, `Json` as an array of `Json`, has no
+        // type the check stage can be handed without an alias to name it.
+        if matches!(t, Ty::Sum(_) | Ty::Union(_)) {
+            if self.checked().raising.contains(t) {
+                return None;
+            }
+            self.checked().raising.push(t.clone());
+            let r = self.raise_one(t);
+            self.checked().raising.pop();
+            return r;
+        }
+        self.raise_one(t)
+    }
+
+    fn raise_one(&mut self, t: &Ty) -> Option<checker::TypeId> {
+        let c = &mut self.checked().checker;
+        let intrinsic = |c: &checker::Checker<'_>, n: &str| c.intrinsic_type(n);
+        Some(match t {
+            Ty::Str => intrinsic(c, "string")?,
+            Ty::Num => intrinsic(c, "number")?,
+            Ty::Bool => intrinsic(c, "boolean")?,
+            Ty::BigInt => intrinsic(c, "bigint")?,
+            Ty::Symbol => intrinsic(c, "symbol")?,
+            Ty::Null => intrinsic(c, "null")?,
+            Ty::Undef | Ty::Void => intrinsic(c, "undefined")?,
+            Ty::Unknown => intrinsic(c, "unknown")?,
+            Ty::Any => intrinsic(c, "any")?,
+            Ty::Never => intrinsic(c, "never")?,
+            Ty::StrLit(v) => c.string_literal_type(v),
+            Ty::StrSet(vs) => {
+                let ts: Vec<_> = vs.iter().map(|v| c.string_literal_type(v)).collect();
+                c.union_of(&ts)
+            }
+            Ty::NumSet(vs) => {
+                let ts: Vec<_> = vs.iter().map(|v| c.number_literal_type(*v as f64)).collect();
+                c.union_of(&ts)
+            }
+            Ty::BoolLit(b) => c.boolean_literal_type(*b),
+            Ty::Opt(inner, n) => {
+                let inner = self.raise(inner)?;
+                let c = &mut self.checked().checker;
+                let mut parts = vec![inner];
+                if n.null {
+                    parts.push(c.intrinsic_type("null")?);
+                }
+                if n.undef {
+                    parts.push(c.intrinsic_type("undefined")?);
+                }
+                c.union_of(&parts)
+            }
+            Ty::Sum(i) => {
+                let members = self.a.sums[*i as usize].members.clone();
+                let mut parts = Vec::with_capacity(members.len());
+                for m in &members {
+                    parts.push(self.raise(m)?);
+                }
+                self.checked().checker.union_of(&parts)
+            }
+            Ty::Fn(f) if !f.construct => {
+                let f = f.clone();
+                let mut params = Vec::with_capacity(f.params.len());
+                for p in &f.params {
+                    let t = match self.raise(p) {
+                        Some(t) => t,
+                        None => self.checked().checker.intrinsic_type("unknown")?,
+                    };
+                    params.push(t);
+                }
+                let ret = match self.raise(&f.ret) {
+                    Some(t) => t,
+                    None => self.checked().checker.intrinsic_type("unknown")?,
+                };
+                self.checked().checker.function_type(&params, f.min_args, f.rest, ret)
+            }
+            Ty::Union(u) => {
+                let owners: Vec<crate::mir::FieldOwner> = self.a.unions.get(*u as usize)?.members.iter().map(|(_, o)| o.clone()).collect();
+                let mut parts = Vec::with_capacity(owners.len());
+                for o in owners {
+                    let m = match o {
+                        crate::mir::FieldOwner::Shape(i) => Ty::Shape(i),
+                        crate::mir::FieldOwner::Class(c) => Ty::Class(c),
+                        _ => return None,
+                    };
+                    parts.push(self.raise(&m)?);
+                }
+                self.checked().checker.union_of(&parts)
+            }
+            Ty::Array(e) => {
+                let e = self.raise(e)?;
+                self.checked().checker.array_of(e)
+            }
+            Ty::Dict(v) => {
+                let v = self.raise(v)?;
+                self.checked().checker.string_record_of(v)
+            }
+            Ty::TypedArray(p) => c.global_type_of(p.name(), Vec::new())?,
+            Ty::ArrayBuffer => c.global_type_of("ArrayBuffer", Vec::new())?,
+            Ty::SharedArrayBuffer => c.global_type_of("SharedArrayBuffer", Vec::new())?,
+            Ty::DataView => c.global_type_of("DataView", Vec::new())?,
+            Ty::Date => c.global_type_of("Date", Vec::new())?,
+            Ty::RegExp => c.global_type_of("RegExp", Vec::new())?,
+            Ty::Blob => c.global_type_of("Blob", Vec::new())?,
+            Ty::File => c.global_type_of("File", Vec::new())?,
+            Ty::Url => c.global_type_of("URL", Vec::new())?,
+            Ty::Headers => c.global_type_of("Headers", Vec::new())?,
+            Ty::Request => c.global_type_of("Request", Vec::new())?,
+            Ty::Response => c.global_type_of("Response", Vec::new())?,
+            Ty::Promise(v) => {
+                let v = self.raise(v)?;
+                self.checked().checker.global_type_of("Promise", vec![v])?
+            }
+            Ty::Map(k, v) => {
+                let k = self.raise(k)?;
+                let v = self.raise(v)?;
+                self.checked().checker.global_type_of("Map", vec![k, v])?
+            }
+            Ty::Set(v) => {
+                let v = self.raise(v)?;
+                self.checked().checker.global_type_of("Set", vec![v])?
+            }
+            // `{}` is the check stage's "anything not nullish", which a
+            // layout with no fields is not.
+            Ty::Shape(i) | Ty::Iface(i) if !self.a.member_fields(&crate::mir::FieldOwner::Shape(*i)).is_empty() => {
+                if let Some(s) = self.checked().standing.get(t) {
+                    return Some(*s);
+                }
+                // A layout is its fields, so a test on one of them, a tag or
+                // an `in`, narrows it as it would the object type spelled.
+                let s = self.checked().checker.new_object();
+                self.checked().standing.insert(t.clone(), s);
+                self.checked().standing_for.insert(s, t.clone());
+                let fields = self.a.member_fields(&crate::mir::FieldOwner::Shape(*i));
+                let mut properties = Vec::with_capacity(fields.len());
+                for f in fields {
+                    let ft = match self.raise(&f.ty) {
+                        Some(ft) => ft,
+                        None => self.checked().checker.intrinsic_type("unknown")?,
+                    };
+                    properties.push((f.name.clone(), ft, f.optional));
+                }
+                self.checked().checker.set_object_properties(s, &properties);
+                s
+            }
+            // A platform type the declarations name, `MessagePort` or a
+            // synthesised `Error`, is the one they declare. A program's own
+            // class may share a name with one and is not it.
+            t if value_kind(t) == 7
+                && !matches!(t, Ty::Fn(_) | Ty::Shape(_) | Ty::Iface(_))
+                && (!matches!(t, Ty::Class(_)) || matches!(t, Ty::Class(c) if self.a.synth_errors.iter().any(|e| e.as_str() == c.as_str())))
+                && let Some(g) = { let name = t.to_string(); self.checked().checker.global_type_of(&name, Vec::new()) } =>
+            {
+                g
+            }
+            t if value_kind(t) == 7 && !matches!(t, Ty::Fn(_)) => {
+                let checked = self.checked();
+                checked.opaque = true;
+                if let Some(s) = checked.standing.get(t) {
+                    return Some(*s);
+                }
+                // Open to any key, so an `in` test keeps it where the
+                // layout's own fields are not something the check stage sees.
+                let unknown = checked.checker.intrinsic_type("unknown")?;
+                let s = checked.checker.string_record_of(unknown);
+                checked.standing.insert(t.clone(), s);
+                checked.standing_for.insert(s, t.clone());
+                s
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// The parts of a narrowed type, by kind.
+#[derive(Default)]
+struct Left {
+    null: bool,
+    undef: bool,
+    /// One bit per `value_kind` the check stage left whole.
+    kinds: u8,
+    strs: Vec<String>,
+    nums: Vec<i64>,
+    bools: Vec<bool>,
+    objects: Vec<checker::TypeId>,
+}
+
+/// The kind of value a part of a type is, which is what narrowing tells
+/// parts of one declared type apart by.
+fn value_kind(t: &Ty) -> u8 {
+    match t {
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => 1,
+        Ty::Num | Ty::NumSet(_) => 2,
+        Ty::Bool | Ty::BoolLit(_) => 3,
+        Ty::BigInt => 4,
+        Ty::Symbol | Ty::UniqueSym(_) => 5,
+        Ty::Null | Ty::Undef | Ty::Void => 6,
+        _ => 7,
+    }
+}

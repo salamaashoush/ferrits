@@ -17,6 +17,17 @@ pub struct Options {
     pub no_unchecked_indexed_access: bool,
     pub no_implicit_any: bool,
     pub strict_property_initialization: bool,
+    /// A compiler's reading of an assertion call that leaves a reference
+    /// `never`: the value is still there once the call returns, the
+    /// assertion having held over a value a cast lied about. `tsc` narrows
+    /// to `never`, and a type checker may; a compiler has to emit the read.
+    pub assertions_keep_impossible: bool,
+    /// The false branch of a brand test the platform declares reads as the
+    /// test it is at run time. `ArrayBuffer.isView` keeps the object literal
+    /// types that have the brand's shape, which may hold the brand or only
+    /// look like it and which `tsc` removes; `Array.isArray` removes every
+    /// array, a `readonly` one included, which `tsc` keeps.
+    pub brand_tests_keep_lookalikes: bool,
 }
 
 /// `getTupleKey`: a tuple target's element kinds, whether it is readonly
@@ -159,6 +170,8 @@ pub struct Checker<'a> {
     pub(crate) markers: [Option<TypeId>; 3],
     pub(crate) anonymous_by_decl: FxHashMap<(Decl, Vec<SignatureId>, Vec<SignatureId>), TypeId>,
     pub options: Options,
+    /// Set for the length of a host's tests-only narrowing query.
+    pub(crate) stores_keep_declared: bool,
     pub(crate) checked_files: rustc_hash::FxHashSet<u32>,
     /// Function expression bodies waiting to be checked (`checkNodeDeferred`).
     pub(crate) deferred: Vec<Decl>,
@@ -320,6 +333,7 @@ impl<'a> Checker<'a> {
             markers: [None, None, None],
             anonymous_by_decl: FxHashMap::default(),
             options: Options::default(),
+            stores_keep_declared: false,
             checked_files: rustc_hash::FxHashSet::default(),
             deferred: Vec::new(),
             deferred_seen: FxHashSet::default(),

@@ -114,6 +114,13 @@ impl<'a> Checker<'a> {
                 // `export { a as b } from "m"` and `export * as ns from "m"`.
                 AstKind::ExportSpecifier(sp) => break (nodes.parent_id(at), Some(sp.local.name().to_string())),
                 AstKind::ExportAllDeclaration(_) => break (at, None),
+                // `export = x` names an entity the module stands for.
+                AstKind::TSExportAssignment(e) => {
+                    return match &e.expression {
+                        Expression::Identifier(id) => self.resolve_entity_without_caching(d.file, id, &[], depth + 1),
+                        _ => None,
+                    };
+                }
                 // `import x = A.B` names an entity; `import x = require("m")`
                 // a module.
                 AstKind::TSImportEqualsDeclaration(e) => {
@@ -194,12 +201,16 @@ impl<'a> Checker<'a> {
     /// `resolveExternalModuleName`: the module a specifier names from a
     /// file, a file the host resolved or a `declare module` of that name.
     pub(crate) fn module_symbol(&self, from: FileId, spec: &str) -> Option<SymbolId> {
-        if let Some(file) = self.module_file(from, spec)
-            && let Some(m) = self.symbols.file_symbols.get(file as usize).copied().flatten()
-        {
-            return Some(m);
+        let module = match self.module_file(from, spec).and_then(|file| self.symbols.file_symbols.get(file as usize).copied().flatten()) {
+            Some(m) => m,
+            None => *self.symbols.ambient_modules.get(spec)?,
+        };
+        // `resolveExternalModuleSymbol`: a module with `export =` is what it
+        // exports.
+        if let Some(target) = self.symbols.get(module).exports.as_ref().and_then(|e| e.get(crate::symbol::internal::EXPORT_EQUALS)).copied() {
+            return self.alias_target_at_depth(target, 1).or(Some(module));
         }
-        self.symbols.ambient_modules.get(spec).copied()
+        Some(module)
     }
 
     /// The module resolution the host made, and the exports `export *`
@@ -1292,7 +1303,7 @@ impl<'a> Checker<'a> {
 
     /// The type parameters a reference to a class, an interface or an
     /// alias supplies arguments for.
-    fn local_type_parameters_of_symbol(&mut self, sym: SymbolId) -> Vec<TypeId> {
+    pub(crate) fn local_type_parameters_of_symbol(&mut self, sym: SymbolId) -> Vec<TypeId> {
         let flags = self.symbols.get(sym).flags;
         if flags.intersects(SymbolFlags::TYPE_ALIAS) {
             self.get_declared_type_of_symbol(sym);

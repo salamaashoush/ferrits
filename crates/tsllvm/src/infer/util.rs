@@ -352,14 +352,10 @@ impl<'a> Infer<'a> {
 
     pub(super) fn set_ty(&mut self, node: NodeId, t: Ty) -> Ty {
         let t = self.a.viewed_ty(&t);
-        let prev = if self.scope == 0 {
-            self.a.ty.insert(node, t.clone())
+        if self.scope == 0 {
+            self.a.ty.insert(node, t.clone());
         } else {
-            self.a.scoped_ty.insert((self.scope, node), t.clone())
-        };
-        // A flow answer read the types stores were recorded at.
-        if prev.is_some_and(|p| p != t) && self.flow_stored.contains(&node) {
-            self.flow_epoch += 1;
+            self.a.scoped_ty.insert((self.scope, node), t.clone());
         }
         t
     }

@@ -89,6 +89,8 @@ fn run(repo: &Path, rest: &[String]) -> bool {
                     no_unchecked_indexed_access: opts.get("nouncheckedindexedaccess").is_some_and(|v| v == "true"),
                     no_implicit_any: strict_option("noimplicitany"),
                     strict_property_initialization: strict_option("strictpropertyinitialization"),
+                    assertions_keep_impossible: false,
+                    brand_tests_keep_lookalikes: false,
                 };
                 let lib_files = libs.for_case(&opts);
                 run_case(&lib_files, &name, &text, &expected, checker_options, &mut tally, &mut report);
@@ -248,9 +250,9 @@ fn run_case(libs: &[(String, &'static Program<'static>, &'static Semantic<'stati
     let semantic = SemanticBuilder::new().with_build_nodes(true).build(&program).semantic;
     let mut files: Vec<checker::SourceFile<'_>> = libs
         .iter()
-        .map(|(n, p, s)| checker::SourceFile { name: n.clone(), program: p, semantic: s, node_base: 0 })
+        .map(|(n, p, s)| checker::SourceFile { name: n.clone(), program: p, semantic: s, node_base: 0, force_module: false })
         .collect();
-    files.push(checker::SourceFile { name: format!("{name}.ts"), program: &program, semantic: &semantic, node_base: 0 });
+    files.push(checker::SourceFile { name: format!("{name}.ts"), program: &program, semantic: &semantic, node_base: 0, force_module: false });
     let me = (files.len() - 1) as u32;
     // Every node by its text, each distinct span once, in oxc's node order,
     // which is pre-order as the baseline's walk is: the k-th line about a

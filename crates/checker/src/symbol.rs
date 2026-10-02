@@ -115,6 +115,8 @@ pub mod internal {
     pub const CLASS: &str = "\u{FE}class";
     pub const FUNCTION: &str = "\u{FE}function";
     pub const DEFAULT: &str = "default";
+    /// What `export = x` makes the module, in place of its exports.
+    pub const EXPORT_EQUALS: &str = "export=";
 }
 
 #[derive(Clone, Debug, Default)]

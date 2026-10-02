@@ -252,11 +252,17 @@ impl<'a> Checker<'a> {
                 self.get_awaited_type(t)
             }
             Expression::YieldExpression(y) => self.check_yield_expression(f, y),
+            // `checkImportCallExpression`: a promise of the module the
+            // specifier names, where it is a literal the host resolved.
             Expression::ImportExpression(i) => {
                 self.check_expression(f, &i.source);
+                let module = match &i.source {
+                    Expression::StringLiteral(s) => self.module_symbol(f, s.value.as_str()).map(|m| self.get_type_of_symbol(m)),
+                    _ => None,
+                };
                 let promise = self.global_symbol("Promise");
                 match promise {
-                    Some(p) => self.type_reference_to_symbol(p, vec![self.any]),
+                    Some(p) => self.type_reference_to_symbol(p, vec![module.unwrap_or(self.any)]),
                     None => self.any,
                 }
             }
@@ -388,6 +394,40 @@ impl<'a> Checker<'a> {
         };
         let Some(declaration) = declaration else { return t };
         let t = self.get_narrowable_type_for_reference(t, f, node, mode);
+        let start = self.identifier_flow_start(f, node, symbol, declaration, immediate, t);
+        let (initial, flow_container, assume_initialized, automatic, automatic_in_non_null) =
+            (start.initial, start.container, start.assume_initialized, start.automatic, start.automatic_in_non_null);
+        let mut flow_type = self.get_flow_type_of_reference(f, node, t, Some(initial), flow_container);
+        if automatic_in_non_null {
+            flow_type = self.get_non_nullable_type(flow_type);
+        }
+        if automatic && !self.is_evolving_array_operation_target(f, node) {
+            if flow_type == self.auto_type || flow_type == self.auto_array_type {
+                return self.convert_auto_to_any(flow_type);
+            }
+        } else if !assume_initialized && !self.contains_undefined_type(t) && self.contains_undefined_type(flow_type) {
+            self.error_at(f, id.span, format!("Variable '{}' is used before being assigned.", id.name));
+            return t;
+        }
+        if assignment_kind != crate::flow::AssignmentKind::None {
+            return self.base_type_of_literal(flow_type);
+        }
+        flow_type
+    }
+
+    /// Where a reference to a variable starts its flow and what the variable
+    /// holds there: the container a closure's read of a variable assigned no
+    /// later stretches out to, and the initial type (`checkIdentifier`).
+    pub(crate) fn identifier_flow_start(
+        &mut self,
+        f: FileId,
+        node: NodeId,
+        symbol: crate::symbol::SymbolId,
+        declaration: crate::symbol::Decl,
+        immediate: Option<crate::symbol::Decl>,
+        t: TypeId,
+    ) -> IdentifierFlowStart {
+        let is_alias = self.symbols.get(symbol).flags.intersects(SymbolFlags::ALIAS);
         let is_parameter = self.is_parameter(symbol);
         let declaration_container = if declaration.file == f { self.control_flow_container(f, declaration.node) } else { None };
         let mut flow_container = self.control_flow_container(f, node);
@@ -429,22 +469,7 @@ impl<'a> Checker<'a> {
         } else {
             self.get_union_type(&[t, self.undefined])
         };
-        let mut flow_type = self.get_flow_type_of_reference(f, node, t, Some(initial), flow_container);
-        if automatic_in_non_null {
-            flow_type = self.get_non_nullable_type(flow_type);
-        }
-        if automatic && !self.is_evolving_array_operation_target(f, node) {
-            if flow_type == self.auto_type || flow_type == self.auto_array_type {
-                return self.convert_auto_to_any(flow_type);
-            }
-        } else if !assume_initialized && !self.contains_undefined_type(t) && self.contains_undefined_type(flow_type) {
-            self.error_at(f, id.span, format!("Variable '{}' is used before being assigned.", id.name));
-            return t;
-        }
-        if assignment_kind != crate::flow::AssignmentKind::None {
-            return self.base_type_of_literal(flow_type);
-        }
-        flow_type
+        IdentifierFlowStart { initial, container: flow_container, assume_initialized, automatic, automatic_in_non_null }
     }
 
     fn is_parameter(&self, sym: crate::symbol::SymbolId) -> bool {
@@ -2134,4 +2159,13 @@ impl<'a> oxc_ast_visit::Visit<'a> for YieldCollector {
     fn visit_ts_namespace_declaration(&mut self, _: &TSNamespaceDeclaration<'a>) {}
 
     fn visit_ts_type_alias_declaration(&mut self, _: &TSTypeAliasDeclaration<'a>) {}
+}
+
+/// `identifier_flow_start`'s answer.
+pub(crate) struct IdentifierFlowStart {
+    pub(crate) initial: TypeId,
+    pub(crate) container: Option<NodeId>,
+    pub(crate) assume_initialized: bool,
+    pub(crate) automatic: bool,
+    pub(crate) automatic_in_non_null: bool,
 }

@@ -6113,6 +6113,7 @@ impl<'a> Infer<'a> {
 
     pub(super) fn tc_call(&mut self, c: &'a CallExpression<'a>, hint: Option<&Ty>) -> Ty {
         self.call_predicates.remove(&(self.scope, c.node_id()));
+        self.note_guarded_argument(c);
         // A call to an identity is its argument: `Analysis::identity_calls`.
         if let Some(arg) = self.identity_call(c) {
             self.a.identity_calls.insert((self.scope, c.node_id()));

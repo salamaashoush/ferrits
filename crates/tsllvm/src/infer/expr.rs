@@ -777,9 +777,6 @@ impl<'a> Infer<'a> {
                     {
                         return t;
                     }
-                    if let Some(t) = self.destructured_ty(s, e) {
-                        return t;
-                    }
                     if let Some((module, member)) = self.a.imports.get(&s).cloned() {
                         if let Some(t) =
                             crate::infer::port_property(&self.a, self.file, &module, &member)
@@ -1773,18 +1770,24 @@ impl<'a> Infer<'a> {
                 // the keys `r` has, which no layout knows. The keys go into a
                 // table rather than a layout, so nothing here interns a shape
                 // and the literal's own field list is never a type.
+                // Two records spread together hold either's values, as
+                // `{ ...packages, ...workspaces }` does in `tsc`.
                 let spread_dict = match hint.map(|h| h.inner()) {
                     Some(Ty::Dict(_)) => None,
-                    _ => o.properties.iter().find_map(|prop| {
-                        let ObjectPropertyKind::SpreadProperty(sp) = prop else { return None };
-                        match self.spread_source(&sp.argument) {
-                            (t, false) => match t.inner() {
-                                Ty::Dict(v) => Some(Ty::Dict(v.clone())),
-                                _ => None,
-                            },
-                            _ => None,
+                    _ => {
+                        let mut values = UnionParts::default();
+                        let mut any = false;
+                        for prop in &o.properties {
+                            let ObjectPropertyKind::SpreadProperty(sp) = prop else { continue };
+                            if let (t, false) = self.spread_source(&sp.argument)
+                                && let Ty::Dict(v) = t.inner()
+                            {
+                                any = true;
+                                self.collect_member((**v).clone(), &mut values);
+                            }
                         }
-                    }),
+                        any.then(|| Ty::Dict(Box::new(self.assemble_union(o.span, values))))
+                    }
                 };
                 let hint = spread_dict.as_ref().or(hint);
                 if let Some(Ty::Dict(v)) = hint.map(|h| h.inner()) {
@@ -3437,23 +3440,6 @@ impl<'a> Infer<'a> {
         })
     }
 
-    /// What `value instanceof Map` proves inside a replacer, where the value
-    /// being written can hold one kind of `Map`: that kind. A replacer is
-    /// handed what `JSON.stringify` was handed and nothing else, so the kinds
-    /// it can meet are read off that type while compiling, and `[...value]`
-    /// is then the typed walk it would be anywhere else. Outside a replacer,
-    /// and with several kinds in reach, the type stays `Map<any, any>` as
-    /// `tsc` has it.
-    pub(super) fn one_boxed(&self, named: Ty) -> Ty {
-        let Some(kinds) = &self.json_kinds else { return named };
-        let same = |t: &&Ty| matches!((&named, t.inner()), (Ty::Map(..), Ty::Map(..)) | (Ty::Set(_), Ty::Set(_)));
-        let mut kinds = kinds.iter().filter(same);
-        match (kinds.next(), kinds.next()) {
-            (Some(one), None) => one.clone(),
-            _ => named,
-        }
-    }
-
     /// The builtin type the right of an `instanceof` names, where it names one
     /// rather than a class. A name the program bound to a variable of its own
     /// is that variable and not the builtin, which is the rule `class_value`
@@ -4443,57 +4429,6 @@ impl<'a> Infer<'a> {
         }
     }
 
-    /// A name destructured with others out of one union of layouts, read
-    /// where a test on one of the others has ruled members out: what the
-    /// members still possible hold under this name.
-    fn destructured_ty(&mut self, s: SymbolId, read: &'a Expression<'a>) -> Option<Ty> {
-        let group = *self.destructured_in.get(&s)?;
-        let (source, names) = self.destructure_groups[group].clone();
-        let members = self.a.layout_members(&source)?;
-        let field = |me: &Self, member: &Ty, name: &str| match member {
-            Ty::Shape(i) => me.a.shapes[*i as usize].field(name).map(|(_, f)| f.ty.clone()),
-            Ty::Class(c) => me.a.classes.get(c).and_then(|ci| ci.field(name)).map(|(_, f)| f.ty.clone()),
-            _ => None,
-        };
-        let mut kept = Vec::new();
-        for member in &members {
-            let mut possible = true;
-            for (other, name) in &names {
-                if *other == s {
-                    continue;
-                }
-                let Some(declared) = self.var_ty_of(*other).cloned() else { continue };
-                let settled = crate::infer::flow::Settled::Known(!self.a.var_mut.get(other).copied().unwrap_or(true));
-                let Some(narrowed) = self
-                    .flow_ty_at(read, &format!("v{}", other.index()), &declared, settled)
-                    .filter(|t| *t != declared)
-                else {
-                    continue;
-                };
-                let Some(held) = field(self, member, name) else {
-                    possible = false;
-                    break;
-                };
-                if !self.compatible(&narrowed, &held) && !self.compatible(&held, &narrowed) {
-                    possible = false;
-                    break;
-                }
-            }
-            if possible {
-                kept.push(member.clone());
-            }
-        }
-        if kept.is_empty() || kept.len() == members.len() {
-            return None;
-        }
-        let mine = names.iter().find(|(o, _)| *o == s)?.1.clone();
-        let mut parts = UnionParts::default();
-        for member in &kept {
-            let held = field(self, member, &mine)?;
-            self.collect_member(held, &mut parts);
-        }
-        Some(self.assemble_union(Span::default(), parts))
-    }
 
     pub(super) fn truthy_part(&mut self, t: &Ty) -> Option<Ty> {
         match t {
@@ -4577,58 +4512,6 @@ impl<'a> Infer<'a> {
         None
     }
 
-    pub(super) fn path_key(&self, e: &Expression<'_>) -> Option<String> {
-        match e {
-            // A name with no binding is a global, and `process.stdout.columns`
-            // is as much a path as a local's field is. It is keyed apart from
-            // a symbol so the two cannot collide.
-            Expression::Identifier(id) => Some(
-                self.sym_of(id)
-                    .map_or_else(|| format!("g{}", id.name), |s| format!("v{}", s.index())),
-            ),
-            Expression::ThisExpression(_) => Some("this".into()),
-            Expression::StaticMemberExpression(m) => self.member_key(m),
-            Expression::PrivateFieldExpression(p) => self.private_key(p),
-            Expression::ComputedMemberExpression(m) => self.element_key(m),
-            Expression::ParenthesizedExpression(p) => self.path_key(&p.expression),
-            // `a?.b` names the same path `a.b` does. The `?.` is about what
-            // happens when `a` is absent, not about which value is being
-            // talked about, so a test on one narrows the other.
-            Expression::ChainExpression(c) => match &c.expression {
-                ChainElement::StaticMemberExpression(m) => self.member_key(m),
-                ChainElement::PrivateFieldExpression(p) => self.private_key(p),
-                ChainElement::ComputedMemberExpression(m) => self.element_key(m),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    /// `m[4]` and `o["k"]`, an element read by a key written down, which a
-    /// test narrows the way it narrows `o.k`.
-    fn element_key(&self, m: &ComputedMemberExpression<'_>) -> Option<String> {
-        // An array's element and a match's group. A record's value is held
-        // boxed where it may be absent, and a narrowed read of one is not
-        // built.
-        if !self.ty_at_opt(m.object.node_id()).is_some_and(|t| {
-            matches!(t.inner(), Ty::Array(_) | Ty::ArrayMin(..) | Ty::Tuple(_) | Ty::MatchResult)
-        }) {
-            return None;
-        }
-        let key = match m.expression.without_parentheses() {
-            Expression::NumericLiteral(n) if n.value >= 0.0 && n.value.fract() == 0.0 => format!("{}", n.value as u64),
-            Expression::StringLiteral(l) => l.value.to_string(),
-            _ => return None,
-        };
-        let base = self.path_key(&m.object)?;
-        Some(format!("{base}.{key}"))
-    }
-
-    pub(super) fn member_key(&self, m: &StaticMemberExpression<'_>) -> Option<String> {
-        let base = self.path_key(&m.object)?;
-        Some(format!("{base}.{}", m.property.name))
-    }
-
     /// The module an `import("...")` names, where its namespace can be a
     /// value: a file of the program or a builtin. The loader linked it ahead
     /// of time, so the promise is already settled with it.
@@ -4638,11 +4521,6 @@ impl<'a> Infer<'a> {
             dep @ (Dep::File(_) | Dep::Builtin(_)) => Some(dep),
             _ => None,
         }
-    }
-
-    pub(super) fn private_key(&self, p: &PrivateFieldExpression<'_>) -> Option<String> {
-        let base = self.path_key(&p.object)?;
-        Some(format!("{base}.#{}", p.field.name))
     }
 
     pub(super) fn tc_seq(&mut self, stmts: &'a [Statement<'a>]) {
@@ -4696,108 +4574,6 @@ impl<'a> Infer<'a> {
             self.tc_expr(arm, started);
         }
         fits.then(|| want.clone())
-    }
-
-    /// Whether every name an expression reads is bound once: a `const`, or a
-    /// parameter nothing assigns.
-    pub(super) fn reads_only_consts(&self, e: &Expression<'_>) -> bool {
-        use oxc_ast_visit::Visit;
-        struct Names<'s, 'a> {
-            me: &'s Infer<'a>,
-            ok: bool,
-        }
-        impl<'s, 'a, 'b> Visit<'b> for Names<'s, 'a> {
-            fn visit_identifier_reference(&mut self, id: &IdentifierReference<'b>) {
-                let scoping = self.me.sem().scoping();
-                let Some(local) = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else {
-                    return;
-                };
-                if !scoping.get_resolved_references(local).any(|r| r.is_write()) {
-                    return;
-                }
-                let s = self.me.a.aliased(self.me.global_sym(local));
-                if self.me.a.var_mut.get(&s).copied().unwrap_or(true) {
-                    self.ok = false;
-                }
-            }
-            fn visit_function(&mut self, _: &Function<'b>, _: oxc_syntax::scope::ScopeFlags) {}
-            fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'b>) {}
-        }
-        let mut names = Names { me: self, ok: true };
-        names.visit_expression(e);
-        names.ok
-    }
-
-    /// Whether a compared value is one that cannot be `undefined`, or under
-    /// `==` cannot be `null` either.
-    pub(super) fn never_absent(&self, e: &Expression<'_>, loose: bool) -> bool {
-        match e.without_parentheses() {
-            Expression::StringLiteral(_)
-            | Expression::NumericLiteral(_)
-            | Expression::BooleanLiteral(_)
-            | Expression::TemplateLiteral(_) => true,
-            Expression::NullLiteral(_) => !loose,
-            Expression::Identifier(id) if id.name == "undefined" => false,
-            other => self.ty_at_opt(other.node_id()).is_some_and(|t| {
-                !matches!(t.inner(), Ty::Undef | Ty::Null | Ty::Void | Ty::Unknown | Ty::Any | Ty::Error)
-                    && match t.nullish() {
-                        None => true,
-                        Some(n) => !n.undef && !(loose && n.null),
-                    }
-            }),
-        }
-    }
-
-    /// The type a surviving set of members makes: the whole type when nothing
-    /// was ruled out, that member when one is left, a sum of them when several
-    /// are, and `never` when the branch cannot be reached at all.
-    pub(super) fn tagged_of(&mut self, kept: Vec<Ty>, all: &[Ty], of: &Ty, left: Nullish) -> Ty {
-        let base = match kept.len() {
-            0 if !left.null && !left.undef => Ty::Never,
-            0 if left.null && !left.undef => Ty::Null,
-            0 => Ty::Undef,
-            1 => kept.into_iter().next().expect("one member"),
-            _ if kept == all && (*of != Ty::Unknown || left.undef) => of.clone(),
-            _ => Ty::Sum(self.intern_sum(kept)),
-        };
-        if left.null || left.undef { base.opt_with(left) } else { base }
-    }
-
-    /// The binding a program's guard is about, for the builder to keep the
-    /// tag test on: `Analysis::predicate_narrowed`.
-    pub(super) fn note_predicate_target(&mut self, arg: &'a Expression<'a>) {
-        if let Expression::Identifier(id) = arg.without_parentheses()
-            && let Some(sym) = self.sym_of(id)
-        {
-            self.a.predicate_narrowed.insert(sym);
-        }
-    }
-
-    /// The guard a callee declares, wherever it is written.
-    ///
-    /// Three shapes carry one: a `function` declaration, whose `FnSig` holds
-    /// it; a closure in a variable, where the binding does; and a method,
-    /// where the class's own table does.
-    pub(super) fn call_predicate(&mut self, call: &'a CallExpression<'a>) -> Option<Predicate> {
-        if let Some(predicate) = self.call_predicates.get(&(self.scope, call.node_id())) {
-            return Some(predicate.clone());
-        }
-        if let Some(key) = self.a.call_target.get(&(self.scope, call.node_id())).cloned() {
-            if let Some(predicate) = self.a.fns.get(&key).and_then(|sig| sig.predicate.clone()) {
-                return Some(predicate);
-            }
-            if let Expression::StaticMemberExpression(member) = &call.callee {
-                let receiver = self.path_ty(&member.object);
-                if let Ty::Class(class) = receiver.inner()
-                    && let Some(predicate) = self.a.classes.get(class)
-                        .and_then(|class| class.methods.get(&key))
-                        .and_then(|sig| sig.predicate.clone())
-                {
-                    return Some(predicate);
-                }
-            }
-        }
-        self.callee_predicate(&call.callee)
     }
 
     pub(super) fn callee_predicate(&mut self, callee: &'a Expression<'a>) -> Option<Predicate> {
@@ -5083,50 +4859,6 @@ fn object_literal_str(o: &ObjectExpression<'_>, name: &str) -> Option<String> {
         }
     }
     None
-}
-
-/// `x.tag === "lit"` decomposed into the object, the property and the literal.
-/// `typeof e` compared against a string literal, as the pair a narrowing needs.
-pub(super) fn typeof_test<'x>(
-    a: &'x Expression<'x>,
-    b: &'x Expression<'x>,
-) -> Option<(&'x Expression<'x>, String)> {
-    let Expression::UnaryExpression(u) = a else { return None };
-    if u.operator != UnaryOperator::Typeof {
-        return None;
-    }
-    let Expression::StringLiteral(sl) = b else { return None };
-    Some((&u.argument, sl.value.as_str().to_string()))
-}
-
-pub(super) fn union_tag_test<'a>(
-    member: &'a Expression<'a>,
-    lit: &Expression<'a>,
-) -> Option<(&'a Expression<'a>, String, String)> {
-    let Expression::StaticMemberExpression(m) = member else { return None };
-    // A discriminant may be a whole number as well as a string, and a union
-    // files either under its decimal text. `m.tag === 0` therefore narrows
-    // exactly as `m.kind === "circle"` does.
-    let want = match lit {
-        Expression::StringLiteral(sl) => sl.value.as_str().to_string(),
-        Expression::NumericLiteral(nl) => crate::infer::decl::whole(nl.value)?.to_string(),
-        _ => return None,
-    };
-    Some((&m.object, m.property.name.as_str().to_string(), want))
-}
-
-/// The value a `typeof` is asking about, for a `switch` whose discriminant is
-/// one: `switch (typeof x)` decides the same thing a chain of `===` does.
-pub(super) fn typeof_arg<'x>(e: &'x Expression<'x>) -> Option<&'x Expression<'x>> {
-    let Expression::UnaryExpression(u) = e else { return None };
-    (u.operator == UnaryOperator::Typeof).then(|| &u.argument)
-}
-
-/// `x.kind` on its own, for a `switch` discriminant: the `===` form pairs it
-/// with the literal, and a `switch` has the literals one per arm instead.
-pub(super) fn union_tag_of<'a>(e: &'a Expression<'a>) -> Option<(&'a Expression<'a>, String)> {
-    let Expression::StaticMemberExpression(m) = e else { return None };
-    Some((&m.object, m.property.name.as_str().to_string()))
 }
 
 /// `[]`, which is a list with nothing in it to read a type from.

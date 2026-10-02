@@ -52,7 +52,7 @@ use fill::Empty;
 mod expando;
 mod keylog;
 pub mod probe;
-pub mod flow;
+mod lower;
 
 // The pass files are where these live now; the crate has always named them
 // `infer::x`, so the module tree is not what callers see.
@@ -3171,6 +3171,12 @@ struct Slot {
 
 pub struct Infer<'a> {
     graph: &'a Graph<'a>,
+    /// The check stage over this program, made the first time a type is
+    /// asked of it.
+    checked: Option<Box<lower::Checked<'a>>>,
+    /// The value each destructuring pattern was read out of, which is the
+    /// parent a test on one of its names narrows.
+    pattern_parents: HashMap<NodeId, Ty>,
     /// Whether the expression being typed is the receiver `call` or `apply`
     /// drops, which is the one position a `function` expression's own `this`
     /// may be written in: a function value here carries no receiver, so
@@ -3262,8 +3268,6 @@ pub struct Infer<'a> {
     /// Names a `const` destructured out of one union of layouts, and the
     /// union: `const { done, value } = r` reads `value` as what the members
     /// still possible under the test on `done` hold.
-    destructure_groups: Vec<(Ty, Vec<(SymbolId, String)>)>,
-    destructured_in: HashMap<SymbolId, usize>,
     quiet_errors: u64,
     /// The file whose statements are being walked. Every name-keyed scope and
     /// every error reads it, so it is set once per file by each pass rather
@@ -3643,32 +3647,6 @@ pub struct Infer<'a> {
     /// Each instance's body, the file it is in and its scope, for the passes
     /// that walk bodies after typing.
     local_instance_fns: Vec<(FileId, u32, &'a Function<'a>)>,
-    /// Each file's flow graph, built the first time a read in it asks.
-    flows: Vec<Option<std::rc::Rc<flow::Graph<'a>>>>,
-    /// What each file's flow nodes write and read, worked out once per file.
-    flow_facts: Vec<Option<std::rc::Rc<flow::FileFacts>>>,
-    /// Every reference a flow question has named, interned.
-    flow_refs: flow::Refs,
-    /// The reference each node reads, where its path has no computed key.
-    flow_ref_at: HashMap<(FileId, NodeId), Option<u32>>,
-    /// Whether a stored value reads an `any`, by file, scope and node.
-    flow_any: HashMap<(FileId, u32, NodeId), bool>,
-    /// Whether a binding is written from another function, by file and the
-    /// file's own symbol.
-    flow_last_write: HashMap<(FileId, SymbolId), flow::LastWrite>,
-    /// What a reference held at each label a walk joined at, by file,
-    /// scope, label, reference and its declared type hashed, for later walks
-    /// passing the same label: `tsc`'s flow type cache. Valid while
-    /// `flow_epoch` stands, which moves whenever a stored value's recorded
-    /// type changes.
-    flow_labels: HashMap<flow::LabelKey, (u64, Option<flow::Flowed>)>,
-    flow_epoch: u64,
-    /// Every node a store takes its value from, whose type a flow answer
-    /// reads; a change to one moves `flow_epoch`.
-    flow_stored: HashSet<NodeId>,
-    /// `const ok = x !== undefined && ...`: a test held in a `const`, which
-    /// narrows where the name is tested as it would have where it was written.
-    condition_aliases: HashMap<SymbolId, (FileId, &'a Expression<'a>)>,
     /// How deep inside a type argument `unify_ty` is, where an absence in
     /// what it reads belongs to the type parameter rather than to a
     /// parameter that may be left off.
@@ -3859,13 +3837,13 @@ fn typed<'a>(
     let n = graph.units.len();
     let mut inf = Infer {
         graph,
+        checked: None,
+        pattern_parents: HashMap::default(),
         this_dropped: false,
         binds_arguments: Vec::new(),
         quiet: false,
         asserted_literal: None,
         cast_arity: None,
-        destructure_groups: Vec::new(),
-        destructured_in: HashMap::default(),
         quiet_errors: 0,
         runs_elsewhere: false,
         inferring_members: false,
@@ -3969,16 +3947,6 @@ fn typed<'a>(
         local_generic_instances: HashMap::default(),
         local_generic_owner: HashMap::default(),
         local_instance_fns: Vec::new(),
-        flows: Vec::new(),
-        flow_facts: Vec::new(),
-        flow_refs: flow::Refs::default(),
-        flow_ref_at: HashMap::default(),
-        flow_any: HashMap::default(),
-        flow_last_write: HashMap::default(),
-        flow_labels: HashMap::default(),
-        flow_epoch: 0,
-        flow_stored: HashSet::default(),
-        condition_aliases: HashMap::default(),
         unify_nested: 0,
         recording: false,
         scope: 0,

@@ -985,6 +985,7 @@ dependencies = [
 name = "tsllvm"
 version = "0.1.0"
 dependencies = [
+ "checker",
  "miniz_oxide",
  "num-bigint 0.4.8",
  "num-traits",
