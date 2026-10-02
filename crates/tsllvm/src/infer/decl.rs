@@ -803,7 +803,8 @@ impl<'a> Infer<'a> {
                 // constructor arm of its own, before the dotted lookup below
                 // reads `http.Agent.prototype` as a surface under that name.
                 if let Some(Dep::Builtin(module)) = self.module_of(&m.object)
-                    && crate::api::constructible(module, m.property.name.as_str())
+                    && (crate::api::constructible(module, m.property.name.as_str())
+                        || crate::api::module_with_class(m.property.name.as_str()) == Some(module))
                 {
                     return Some(m.property.name.to_string());
                 }
@@ -12454,8 +12455,8 @@ impl<'a> Infer<'a> {
             // so it is the pair a program that never annotates a listener
             // gets: a number each way, which is what a `postMessage`
             // takes until something says otherwise.
-            "Worker" => return Some(Ty::worker(Ty::Num, Ty::Num)),
-            "MessagePort" => return Some(Ty::message_port(Ty::Num, Ty::Num)),
+            "Worker" => return Some(Ty::worker(Ty::UNPAIRED, Ty::UNPAIRED)),
+            "MessagePort" => return Some(Ty::message_port(Ty::UNPAIRED, Ty::UNPAIRED)),
             "CryptoKey" => return Some(Ty::CryptoKey),
             "KeyObject" => return Some(Ty::KeyObject),
             // The pool and one of its connections, both spellable

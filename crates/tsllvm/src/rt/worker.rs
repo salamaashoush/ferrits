@@ -48,8 +48,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // Told once before the program's first statement, by the emitter, where
     // the program reaches any of the three below.
     rt("ts_port_want_inbox", "void", &[], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_port_receive_num", "double", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_port_receive_ptr", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_port_receive", "ptr", &["ptr"], f(f(Flag::NOUNWIND, Flag::LOOP), Flag::UNKNOWN)),
     rt("ts_port_has_message", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // A channel is a conversation with no thread under it, and its two ends
     // are ports like any other.
@@ -86,14 +85,14 @@ pub(super) static MEMBERS: &[Rt] = &[
     // neither of these claims `NOUNWIND`.
     rt("ts_worker_post_obj", "void", &["ptr", "ptr", "ptr", "ptr", "ptr"], Flag::LOOP),
     rt("ts_port_post_obj", "void", &["ptr", "ptr", "ptr", "ptr", "ptr"], Flag::LOOP),
-    rt("ts_worker_on_message", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_worker_on_message", "void", &["ptr", "ptr", "double", "ptr"], f(f(Flag::NOUNWIND, Flag::LOOP), Flag::UNKNOWN)),
     rt("ts_worker_on_exit", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_worker_on_error", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // `online`, which the worker posts through the same queue as a message
     // just before its own body runs, so it cannot arrive after one.
     rt("ts_worker_on_online", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_port_on_message", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_port_add_message", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_port_on_message", "void", &["ptr", "ptr", "double", "ptr"], f(f(Flag::NOUNWIND, Flag::LOOP), Flag::UNKNOWN)),
+    rt("ts_port_add_message", "void", &["ptr", "ptr", "double", "ptr"], f(f(Flag::NOUNWIND, Flag::LOOP), Flag::UNKNOWN)),
     // `parentPort`, which is null on the main thread and is how a program asks
     // which end of the conversation it is on without a flag of its own.
     rt("ts_worker_parent_port", "ptr", &[], f(Flag::NOUNWIND, Flag::LOOP)),

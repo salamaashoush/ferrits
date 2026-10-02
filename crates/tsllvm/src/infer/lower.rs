@@ -160,6 +160,15 @@ impl<'a> Infer<'a> {
         c.checker.type_at_node(file, node)
     }
 
+    /// The type values at these nodes of the file being read share, each
+    /// widened the way a declaration without an annotation widens it.
+    pub(super) fn checked_widened_union(&mut self, nodes: &[NodeId]) -> Option<checker::TypeId> {
+        let types = nodes.iter().map(|n| self.checked_type(*n)).collect::<Option<Vec<_>>>()?;
+        let checker = &mut self.checked().checker;
+        let widened: Vec<_> = types.into_iter().map(|t| checker.get_widened_literal_type(t)).collect();
+        Some(checker.get_union_type(&widened))
+    }
+
     /// The representation a checked type is held in, or why it has none.
     pub(super) fn lower(&mut self, span: Span, t: checker::TypeId) -> Result<Ty, String> {
         if let Some(stood) = self.checked().standing_for.get(&t) {

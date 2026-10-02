@@ -41,29 +41,28 @@ fn helper(what: &Ty, port: bool) -> Option<&'static str> {
 
 pub fn post<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let port = matches!(cx.recv_ty.inner(), Ty::MessagePort(..));
-    let want = crate::api::sends_of(&cx.recv_ty);
-    let Some(helper) = helper(&want, port) else {
-        // `crossable` is the one place that decides, so its reason is the one
-        // reported. A listener's annotation is refused where it is written and
-        // this is the same question asked of a type nothing annotated.
-        let why = crate::infer::crossable(b.a, &want)
-            .err()
-            .unwrap_or_else(|| format!("a `{}` has no helper", b.a.show(&want)));
-        return err(
-            b.file,
-            cx.span,
-            format!(
-                "this cannot cross a port: {why}. What crosses is read off the annotation on \
-                 the `message` listener at each end"
-            ),
-        );
-    };
     let recv = cx.receiver(b)?;
     let Some(arg) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
         return err(b.file, cx.span, "`postMessage` needs the message");
     };
+    // The message is what the sender holds, at the type it holds it: the copy
+    // and the element operations that go with it are that type's, and the
+    // other end reads it at its own annotation. An `any` is the cell it is.
+    let (rv, ty, r) = b.expr(arg)?;
+    let want = match ty.inner() {
+        Ty::Any => Ty::Unknown,
+        _ => ty.clone(),
+    };
+    let Some(helper) = helper(&want, port) else {
+        // `crossable` is the one place that decides, so its reason is the one
+        // reported.
+        let why = crate::infer::crossable(b.a, &want)
+            .err()
+            .unwrap_or_else(|| format!("a `{}` has no helper", b.a.show(&want)));
+        return err(b.file, cx.span, format!("this cannot cross a port: {why}"));
+    };
     let vr = if matches!(want.inner(), Ty::Bool | Ty::BoolLit(_)) { Repr::Int } else { Repr::F64 };
-    let (rv, ty, r) = b.expr_as(arg, &want, vr)?;
+    let (rv, ty, r) = b.convert(rv, ty, r, &want, vr);
     let v = b.materialise(rv, ty, r);
     // The copy is made in the runtime rather than here, and the two constants
     // are what it needs to make one: the walk for this layout, which the
@@ -107,9 +106,8 @@ pub fn post<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
 /// `receiveMessageOnPort(port)`, which takes one message off the port rather
 /// than waiting for the loop to deliver it.
 ///
-/// Two shapes, chosen by what the port carries, because a return value cannot
-/// tell a number from a pointer: `null` is a message a `string | null` may be.
-/// Which of them is a compile-time fact, so the branch is the emitter's.
+/// The message is the cell a listener would have been handed, under the
+/// `message` field of the record node puts it in.
 pub fn receive<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let Some(arg) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
         return err(b.file, cx.span, "`receiveMessageOnPort` needs a port");
@@ -140,16 +138,11 @@ pub fn receive<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     b.terminate(Term::If { cond: has, then: some, else_: none });
 
     b.start(some);
-    let (helper, ret, rr) = if crate::rc::runtime_counts(&carried) {
-        ("ts_port_receive_ptr", carried, Repr::F64)
-    } else {
-        ("ts_port_receive_num", carried.clone(), b.a.elem_repr(&carried))
-    };
-    // The number comes back as a `double` whatever the program's own
-    // representation is, so it is converted here rather than at the store.
-    let got = b.rt_call(helper, vec![port], ret.clone(), Repr::F64);
-    let got = b.materialise(got, ret.clone(), Repr::F64);
-    let got = b.coerce(got, ret, Repr::F64, rr);
+    // The cell a listener would have been handed, read at what the port
+    // carries by the checked read a listener's annotation makes.
+    let got = b.rt_call("ts_port_receive", vec![port], Ty::Unknown, Repr::F64);
+    let (got, ty, r) = b.convert(got, Ty::Unknown, Repr::F64, &carried, b.a.elem_repr(&carried));
+    let got = b.materialise(got, ty, r);
     let rec = b.into_temp(
         RValue::Object { shape, fields: vec![got], present: crate::mir::Presence::all(), spread: Vec::new(), on_stack: false },
         Ty::Shape(shape),

@@ -26,12 +26,10 @@ struct TsEvent {
   int32_t which;
   int32_t data_kind;
   TsString *type;
-  // A message's payload, under whichever `data_kind` names: a pointer here,
-  // released through `data_ops` where a port carried an object, or a number
-  // or a boolean in `num`.
+  // A message's payload, under whichever `data_kind` names, released through
+  // `data_ops`: a port's is the `unknown` cell the message crossed as.
   void *data;
   const TsElemOps *data_ops;
-  double num;
   TsString *origin;
   TsString *last_id;
   // A close: the code both ends settled on and the reason with it.
@@ -173,15 +171,13 @@ TsEvent *tsi_message_event(int32_t data_kind, void *data, TsString *origin,
   return e;
 }
 
-TsEvent *tsi_port_event(int32_t data_kind, double v, void *val, const TsElemOps *ops) {
+TsEvent *tsi_port_event(void *cell) {
   TsEvent *e = event_alloc("message", EV_MESSAGE);
-  e->data_kind = data_kind;
-  e->num = v;
-  if (data_kind == TS_EVDATA_VALUE && val) {
-    e->data = val;
-    e->data_ops = ops;
-    if (ops && ops->dup) ops->dup(val);
-    else ts_str_dup(val);
+  e->data_kind = TS_EVDATA_VALUE;
+  if (cell) {
+    e->data = cell;
+    e->data_ops = tsi_unknown_ops;
+    tsi_unknown_ops->dup(cell);
   }
   e->origin = ts_str_new_lit("");
   e->last_id = ts_str_new_lit("");
@@ -377,8 +373,6 @@ void *ts_event_data_blob(TsEvent *e) {
 
 // A port's `data`, by what crossed. The checker knows which from the event's
 // type, so each is a load; the value's reference is the caller's own.
-double ts_event_data_num(TsEvent *e) { return e->num; }
-int32_t ts_event_data_bool(TsEvent *e) { return e->num != 0; }
 void *ts_event_data_value(TsEvent *e) {
   void *v = e->data;
   if (!v) return NULL;

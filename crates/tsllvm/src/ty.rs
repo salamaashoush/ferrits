@@ -2762,6 +2762,9 @@ pub static BUILTINS: &[Builtin] = &[
 ];
 
 impl Ty {
+    /// What a port carries where nothing says: node's `any`.
+    pub const UNPAIRED: Ty = Ty::Any;
+
     /// A worker carrying what crosses each way: what `postMessage` on this
     /// handle takes, and what its `message` listener is handed.
     pub fn worker(to: Ty, from: Ty) -> Ty {

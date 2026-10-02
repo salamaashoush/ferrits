@@ -1,21 +1,22 @@
 //! What crosses a port, read off the annotation each end's `message` listener
-//! wrote.
+//! wrote, or off what is sent where no listener says.
 //!
 //! A member's signature is a function of its receiver and of nothing else, so
 //! `postMessage`'s parameter can only come from the type of the thing it is
 //! called on: `Ty::Worker` and `Ty::MessagePort` carry the pair, and this is
 //! what fills it.
 //!
-//! **The annotations are syntax, so there is no fixpoint here.** Four things
+//! **Nothing here needs a body typed, so there is no fixpoint.** Four things
 //! constrain the pair: the two `postMessage` arguments and the two listener
-//! annotations. The arguments need the checker, and the annotations do not, so
-//! this runs where every file's declarations are collected and before the
-//! first body is typed. That ordering is the point: the parent's
-//! `postMessage` is checked against what the worker's own listener declared,
-//! which is a file the parent never reads.
+//! annotations. The annotations are syntax and the arguments are what the
+//! check stage typed, so this runs where every file's declarations are
+//! collected and before the first body is typed. That ordering is the point:
+//! the parent's `postMessage` is checked against what the worker's own
+//! listener declared, which is a file the parent never reads.
 //!
-//! A pair nothing annotated is `number` each way, which is what a
-//! `postMessage` took before any of this and is still what it takes.
+//! The pair is a typing hint and not the message's representation: a message
+//! carries its own type, and the receiving end reads it as an `unknown`. A
+//! side nothing annotated or sent is `Ty::UNPAIRED`.
 
 use super::*;
 use oxc_ast::AstKind;
@@ -30,6 +31,7 @@ fn is_channel(ne: &NewExpression<'_>) -> bool {
 }
 
 /// Which end of a conversation a listener was registered on.
+#[derive(Clone, PartialEq)]
 enum End {
     /// `parentPort.on("message", ...)` in a worker's own file: what the thread
     /// that started it sends.
@@ -54,9 +56,58 @@ impl<'a> Infer<'a> {
             self.file = f;
             self.scan_worklet_names();
         }
+        let mut sends = Vec::new();
         for f in self.code.clone() {
             self.file = f;
-            self.scan_ports();
+            sends.extend(self.scan_ports().into_iter().map(|(end, arg)| (f, end, arg)));
+        }
+        self.fill_from_sends(sends);
+    }
+
+    /// The side of a conversation a listener on `end` hears, or the one a
+    /// `postMessage` on it sends, which is the side the other end hears: the
+    /// annotation on `port1`'s listener fills `port2`'s half, and a worklet
+    /// processor hears what its node sends.
+    fn slot(&mut self, end: &End, heard: bool) -> &mut Option<Ty> {
+        let (entry, first) = match end {
+            End::Parent => (self.a.ports.entry(self.file).or_insert((None, None)), heard),
+            End::Worker(f) => (self.a.ports.entry(*f).or_insert((None, None)), !heard),
+            End::Worklet(name, processor) => (self.a.worklet_ports.entry(name.clone()).or_insert((None, None)), *processor == heard),
+            End::Channel(at, which) => (self.a.channels.entry(*at).or_insert((None, None)), (*which == 0) != heard),
+        };
+        if first { &mut entry.0 } else { &mut entry.1 }
+    }
+
+    /// A side no listener annotated carries what is sent on it, as the check
+    /// stage types the arguments: a listener written with no annotation, or
+    /// with a bare `MessageEvent`, reads its data at the type every send
+    /// agrees on rather than as `any`. After every file's annotations,
+    /// because the parent's sends must not claim a side the worker's own
+    /// listener declares.
+    fn fill_from_sends(&mut self, sends: Vec<(FileId, End, &'a Expression<'a>)>) {
+        let mut sides: Vec<(FileId, End, Vec<&'a Expression<'a>>)> = Vec::new();
+        for (f, end, arg) in sends {
+            self.file = f;
+            if self.slot(&end, false).is_some() {
+                continue;
+            }
+            match sides.iter_mut().find(|(g, e, _)| *g == f && *e == end) {
+                Some((_, _, args)) => args.push(arg),
+                None => sides.push((f, end, vec![arg])),
+            }
+        }
+        for (f, end, args) in sides {
+            self.file = f;
+            let nodes: Vec<NodeId> = args.iter().map(|a| a.node_id()).collect();
+            let Some(union) = self.checked_widened_union(&nodes) else { continue };
+            // A send whose type has no representation, or one that cannot
+            // cross, leaves the side unpaired: `postMessage`'s own rule is
+            // where that is refused, at the send.
+            let Ok(ty) = self.lower(args[0].span(), union) else { continue };
+            if crossable(&self.a, &ty).is_err() || matches!(ty, Ty::Any | Ty::Unknown) {
+                continue;
+            }
+            *self.slot(&end, false) = Some(ty);
         }
     }
 
@@ -156,7 +207,7 @@ impl<'a> Infer<'a> {
     /// reason `fill.rs` uses one: a listener is registered wherever an
     /// expression may be, and the nodes carry the arena's lifetime so what
     /// comes back can be resolved after the scan.
-    fn scan_ports(&mut self) {
+    fn scan_ports(&mut self) -> Vec<(End, &'a Expression<'a>)> {
         // A handle bound by `new Worker(...)` is the one shape a parent's
         // listener can be traced through: the annotation is on `w.on(...)`
         // and the file it belongs to is on the `new`. A worker held in an
@@ -169,6 +220,7 @@ impl<'a> Infer<'a> {
         // `const { port1, port2 } = new MessageChannel()`, by which end.
         let mut ends: HashMap<SymbolId, (NodeId, usize)> = HashMap::default();
         let mut found: Vec<(End, &'a TSType<'a>)> = Vec::new();
+        let mut sent: Vec<(End, &'a Expression<'a>)> = Vec::new();
         for node in self.sem().nodes().iter() {
             match node.kind() {
                 AstKind::VariableDeclarator(d) => {
@@ -232,8 +284,15 @@ impl<'a> Infer<'a> {
                     }
                 }
                 AstKind::CallExpression(c) => {
-                    let Some(ann) = message_listener(c) else { continue };
                     let Expression::StaticMemberExpression(m) = &c.callee else { continue };
+                    if m.property.name == "postMessage"
+                        && let Some(arg) = c.arguments.first().and_then(|a| a.as_expression())
+                        && let Some(end) = self.end_of(&m.object, &handles, &channels, &ends)
+                    {
+                        sent.push((end, arg));
+                        continue;
+                    }
+                    let Some(ann) = message_listener(c) else { continue };
                     if let Some(end) = self.end_of(&m.object, &handles, &channels, &ends) {
                         found.push((end, ann));
                     }
@@ -254,7 +313,6 @@ impl<'a> Infer<'a> {
                 _ => {}
             }
         }
-        let here = self.file;
         for (end, ann) in found {
             let ty = self.resolve(ann);
             // Refused here rather than at the `postMessage`, because the
@@ -267,39 +325,16 @@ impl<'a> Infer<'a> {
             // Recorded whichever way, so the listener the annotation is on
             // still checks against it: the build has stopped either way, and
             // two errors for one mistake is worse than one.
-            let (f, slot) = match end {
-                End::Parent => (here, 0),
-                End::Worker(f) => (f, 1),
-                // The processor hears what the node sends, and the node what
-                // the processor sends.
-                End::Worklet(name, processor) => {
-                    let entry = self.a.worklet_ports.entry(name).or_insert((None, None));
-                    let side = if processor { &mut entry.0 } else { &mut entry.1 };
-                    if side.is_none() {
-                        *side = Some(ty);
-                    }
-                    continue;
-                }
-                // What a port *hears* is what the other end sends, so the
-                // annotation on `port1`'s listener fills `port2`'s half.
-                End::Channel(at, which) => {
-                    let entry = self.a.channels.entry(at).or_insert((None, None));
-                    let side = if which == 0 { &mut entry.1 } else { &mut entry.0 };
-                    if side.is_none() {
-                        *side = Some(ty);
-                    }
-                    continue;
-                }
-            };
-            let entry = self.a.ports.entry(f).or_insert((None, None));
-            let side = if slot == 0 { &mut entry.0 } else { &mut entry.1 };
+            //
             // The first annotation wins, which is what makes two listeners on
             // one port a redeclaration rather than a widening: they are handed
             // the same value and the second cannot make it two types.
+            let side = self.slot(&end, true);
             if side.is_none() {
                 *side = Some(ty);
             }
         }
+        sent
     }
 
     /// Which end a listener's receiver names, where it names one.

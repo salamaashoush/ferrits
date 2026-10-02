@@ -113,6 +113,16 @@ impl crate::api::Ret for RetCtx<'_, '_> {
         self.inf.a.viewed.contains(&shape) || self.inf.viewed.borrow().contains(&shape)
     }
     fn compatible(&self, got: &Ty, want: &Ty) -> bool { self.inf.compatible(got, want) }
+    fn message(&self, t: &Ty) -> Result<(), String> {
+        crate::infer::crossable(&self.inf.a, t)?;
+        // Read as an `unknown` at the other end, which is what files its type
+        // among those a box names and so gives it the id the message carries.
+        if self.inf.compatible(t, &Ty::Unknown) {
+            Ok(())
+        } else {
+            Err(format!("a `{}` has no id a message can carry", self.inf.a.show(t)))
+        }
+    }
     fn args(&self) -> &[Ty] {
         self.reads_call();
         &self.args
@@ -2261,7 +2271,7 @@ impl<'a> Infer<'a> {
         if cname == "Worker" {
             // What crosses this worker's port, which `src/infer/ports.rs` read
             // off the annotation on the `message` listener at each end.
-            let mut ty = Ty::worker(Ty::Num, Ty::Num);
+            let mut ty = Ty::worker(Ty::UNPAIRED, Ty::UNPAIRED);
             if let Some(f) = self.graph.worker_entry(self.file, n) {
                 ty = self.a.worker_ty(f);
             }
@@ -4193,9 +4203,15 @@ impl<'a> Infer<'a> {
         // and it is safe where a written-out one is not: there is no element
         // to widen, so nothing a rule reads off the argument can change.
         // `new Intl.ListFormat("en").formatToParts([])` is what wanted this.
-        let empty_list = |e: &Expression<'a>, t: &Ty| {
-            matches!(e, Expression::ArrayExpression(a) if a.elements.is_empty())
-                && matches!(t.inner(), Ty::Array(_))
+        //
+        // An object literal is the same case one level down: its fields have
+        // no type but the one the parameter gives them, and an empty list
+        // inside one is refused without it. `port.postMessage({ words: [] })`
+        // is what wanted this, the parameter being the paired message type.
+        let empty_list = |e: &Expression<'a>, t: &Ty| match e.without_parentheses() {
+            Expression::ArrayExpression(a) => a.elements.is_empty() && matches!(t.inner(), Ty::Array(_)),
+            Expression::ObjectExpression(_) => !matches!(t, Ty::Void | Ty::Any | Ty::Unknown),
+            _ => false,
         };
         // A member whose callback follows an *argument* rather than the
         // receiver says so, and is handed what has been typed so far: the

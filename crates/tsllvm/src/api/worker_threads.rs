@@ -17,22 +17,32 @@
 //! it, and a constant would have been wrong in exactly the file the feature
 //! exists for.
 //!
-//! **What crosses is in the type.** A member's signature is `(self.params)(recv)`,
-//! a function of its receiver and of nothing else, so `postMessage`'s parameter
-//! can only come from the type it is called on: `Ty::Worker` and
-//! `Ty::MessagePort` carry what this end sends and what its `message` listener
-//! is handed, and `src/infer/ports.rs` fills the pair from the annotation on
-//! that listener at each end.
+//! **A message describes itself.** It is copied by the type the sender holds
+//! it at, with that type's element operations, and the other end is handed
+//! the `unknown` cell it crossed as, read at the listener's own annotation by
+//! the checked read any `unknown` gets. So a send and a listener that disagree
+//! are a `TypeError` where the listener is handed the message, as a cast that
+//! lied is, rather than a reading of the wrong bytes.
 //!
-//! A `number` crosses as a word and a `string` crosses by being *shared*: it is
-//! immutable, so the second one node's structured clone would have made is one
-//! no program can tell from this, and `ts_share_str` moves its count into the
-//! encoding's negative half. An array or an object would have to be copied
-//! through a function the emitter does not write, so it is a compile error
-//! naming the annotation that asked for it: the alternative to a divergence is
-//! stopping.
+//! `Ty::Worker` and `Ty::MessagePort` still carry a pair, what this end sends
+//! and what its listener is handed, and `src/infer/ports.rs` fills it from the
+//! listeners' annotations and the sends. It is a typing hint only: what a
+//! literal argument and an unannotated listener are typed against. Two handles
+//! of one kind are one type whatever their pairs say.
 
 use super::*;
+
+/// What `postMessage` answers, once the message is one that can cross: it is
+/// cloned by the type the sender holds it at and read back at the other end's
+/// annotation, so all this asks is that the copy can be written and the type
+/// has the id the message carries.
+fn message_sent(r: &mut dyn Ret) -> Result<Ty, String> {
+    let Some(t) = r.args().first().cloned() else {
+        return Err("`postMessage` needs the message".into());
+    };
+    r.message(&t).map_err(|why| format!("this cannot cross a port: {why}"))?;
+    Ok(Ty::Void)
+}
 
 /// What `receiveMessageOnPort` answers: the port's own message type wrapped in
 /// the one-field record node puts it in, or `undefined`.
@@ -147,7 +157,7 @@ members! {
         // the sender is left with the detached buffer a transfer always
         // leaves. What expresses it is the memo the copy already keeps, seeded
         // with each buffer filed under itself.
-        opt1 postMessage(Sends, [ArrayBuffer]) -> Void =
+        opt1 postMessage(Sends, [ArrayBuffer]) -> _ from message_sent =
             Lower::Custom(crate::build::lower::worker::post);
         // Node's answers a promise carrying the exit code, and so does this:
         // 1 for a worker its parent stopped, which is what node reports for
@@ -207,7 +217,7 @@ members! {
     // Node has two because it has two heaps; one struct with a listener list
     // at each end says the same thing and cannot get the pairing wrong.
     "MessagePort.prototype" {
-        opt1 postMessage(Sends, [ArrayBuffer]) -> Void =
+        opt1 postMessage(Sends, [ArrayBuffer]) -> _ from message_sent =
             Lower::Custom(crate::build::lower::worker::post);
 
         // The standard's half, which node's port has as well: the listener is

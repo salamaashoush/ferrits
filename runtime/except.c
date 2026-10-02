@@ -2,6 +2,8 @@
 // frames between the throw and the catch.
 #include "rt.h"
 #include "except.h"
+
+#include <string.h>
 #include "text.h"
 
 #include <stdlib.h>
@@ -97,6 +99,16 @@ void *ts_exc_unknown_of(void *v, const TsElemOps *ops) {
     default: return tsi_unknown_desc(v, ops ? ops->desc : -1);
   }
   return tsi_unknown(v, slot);
+}
+
+void *tsi_unknown_num(double v) {
+  uint64_t bits;
+  memcpy(&bits, &v, sizeof bits);
+  if (bits == TS_OPT_NUM_UNDEF) return NULL;
+  if (bits == TS_OPT_NUM_NULL) return tsi_null;
+  void *cell = ts_alloc_raw(8, TS_OBJ_PLAIN);
+  memcpy(cell, &v, sizeof v);
+  return tsi_unknown(cell, TSI_UNK_NUM);
 }
 
 void *ts_current_exc_unknown(void) {

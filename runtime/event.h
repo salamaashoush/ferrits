@@ -29,14 +29,12 @@ extern const TsElemOps ts_elem_event;
 // opcode decides whether it is text, and the socket's `binaryType` decides
 // which of the other two binary is, which is a property of the socket rather
 // than of the message and is why its `data` is a union read at the access.
-// A port's is the last three, whatever the other end sent, and its type is
-// the event's own, so the read is a load of the one the checker knows.
+// A port's is the last: the `unknown` cell the message crossed as, read at
+// the event's own type where the program reads `data`.
 enum {
   TS_EVDATA_STRING = 0,
   TS_EVDATA_BUFFER = 1,
   TS_EVDATA_BLOB = 2,
-  TS_EVDATA_NUM = 3,
-  TS_EVDATA_BOOL = 4,
   TS_EVDATA_VALUE = 5
 };
 
@@ -47,7 +45,7 @@ TsEvent *tsi_message_event(int32_t data_kind, void *data, TsString *origin,
                            TsString *last_id);
 // A port's message: a number or a boolean in `v`, or a counted value released
 // through `ops`, a null `ops` being a shared string.
-TsEvent *tsi_port_event(int32_t data_kind, double v, void *val, const TsElemOps *ops);
+TsEvent *tsi_port_event(void *cell);
 TsEvent *tsi_close_event(int32_t code, TsString *reason, int32_t clean);
 // `error` is the program's own `Error`, or NULL where it declares none.
 TsEvent *tsi_error_event(TsString *message, void *error);

@@ -55,6 +55,16 @@ pub struct Event {
     pub set: &'static str,
 }
 
+impl Event {
+    /// Whether this listener is handed a message: a worker's or a port's
+    /// `message`, whose value arrives as the cell it crossed as. The checker
+    /// types the parameter by the port's pair, which is a hint; what the
+    /// runtime hands over is that cell, read at the listener's own type.
+    pub fn carries_message(&self) -> bool {
+        matches!(self.set, "ts_worker_on_message" | "ts_port_on_message")
+    }
+}
+
 /// A listener parameter. `Rec<Name>` is the one spelling `t!` cannot do,
 /// because a record is interned rather than named.
 macro_rules! ev_ty {

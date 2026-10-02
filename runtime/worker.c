@@ -510,38 +510,40 @@ typedef struct {
   const TsElemOps *ops;
 } PortDelivery;
 
+// What a message is to the program: the `unknown` cell its value and type
+// make, which is node's `any` and what every listener reads at its own
+// annotation. It takes the reference the message held.
+static void *message_cell(int32_t kind, double v, void *val, const TsElemOps *ops) {
+  switch (kind) {
+    case TS_MSG_BOOL: return tsi_unknown(v != 0 ? tsi_unknown_true : tsi_unknown_false, TSI_UNK_BOOL);
+    case TS_MSG_STR: return val ? tsi_unknown(val, TSI_UNK_STR) : NULL;
+    case TS_MSG_OBJ: return ts_exc_unknown_of(val, ops);
+    default: return tsi_unknown_num(v);
+  }
+}
+
 static void *port_event_of(void *ctx) {
   PortDelivery *d = ctx;
-  int32_t data = d->kind == TS_MSG_BOOL                               ? TS_EVDATA_BOOL
-                 : d->kind == TS_MSG_STR || d->kind == TS_MSG_OBJ ? TS_EVDATA_VALUE
-                                                                  : TS_EVDATA_NUM;
-  return tsi_port_event(data, d->v, d->val, d->kind == TS_MSG_OBJ ? d->ops : NULL);
+  return tsi_port_event(d->val);
 }
 
 static void delivered(void *p) {
   PortDelivery *d = p;
-  if (d->kind != TS_MSG_STR && d->kind != TS_MSG_OBJ) return;
-  if (d->ops && d->ops->drop) d->ops->drop(d->val);
-  else ts_str_drop(d->val);
+  if (d->val) tsi_unknown_ops->drop(d->val);
 }
 
 static void emit_port(void *p) {
   PortDelivery *d = p;
-  if (d->kind == TS_MSG_STR || d->kind == TS_MSG_OBJ) {
-    tsi_emit1_at(d->head, d->val, port_event_of, ts_event_drop, tsi_event_phase, d);
-  } else if (d->kind == TS_MSG_BOOL) {
-    tsi_emit_bool_at(d->head, d->v != 0, port_event_of, ts_event_drop, tsi_event_phase, d);
-  } else {
-    tsi_emit_num_at(d->head, d->v, port_event_of, ts_event_drop, tsi_event_phase, d);
-  }
+  tsi_emit1_at(d->head, d->val, port_event_of, ts_event_drop, tsi_event_phase, d);
 }
 
-// The one value a delivery has to hand over and then let go of. Every emitter
-// here passes a pointer argument borrowed, so the reference the message took
-// is the message's to give back, as a cleanup because a listener may throw.
+// The one value a delivery has to hand over and then let go of: the cell the
+// message makes. Every emitter here passes a pointer argument borrowed, so the
+// reference is the delivery's to give back, as a cleanup because a listener
+// may throw.
 static void emit_message(TsListener **head, int32_t kind, double v, void *val,
                          const TsElemOps *ops) {
-  PortDelivery d = {.head = head, .kind = kind, .v = v, .val = val, .ops = ops};
+  PortDelivery d = {.head = head, .kind = kind, .v = v, .val = message_cell(kind, v, val, ops), .ops = tsi_unknown_ops};
   tsi_protected(emit_port, delivered, &d);
 }
 
@@ -1323,33 +1325,21 @@ int32_t ts_port_has_message(void *p) {
   return m != NULL;
 }
 
-double ts_port_receive_num(void *p) {
+// The next message's cell, the same one a listener would have been handed.
+void *ts_port_receive(void *p) {
   TsPort *port = p;
   pthread_mutex_lock(&port->w->lock);
   TsMessage *m = first_message(port->w, port->side);
-  double v = 0;
+  void *cell = NULL;
   if (m) {
     m->taken = 1;
-    v = m->value;
-  }
-  pthread_mutex_unlock(&port->w->lock);
-  return v;
-}
-
-void *ts_port_receive_ptr(void *p) {
-  TsPort *port = p;
-  pthread_mutex_lock(&port->w->lock);
-  TsMessage *m = first_message(port->w, port->side);
-  void *val = NULL;
-  if (m) {
-    m->taken = 1;
-    // The reference the message held is the caller's now, which is why the
+    // The reference the message held is the cell's now, which is why the
     // delivery finds nothing to release.
-    val = m->val;
+    cell = message_cell(m->kind, m->value, m->val, m->ops);
     m->val = NULL;
   }
   pthread_mutex_unlock(&port->w->lock);
-  return val;
+  return cell;
 }
 
 // Whether a worker keeps the loop that started it up.

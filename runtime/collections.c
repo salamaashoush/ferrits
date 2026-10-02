@@ -2482,15 +2482,7 @@ static uint64_t map_key_unknown(const TsMap *m, const MapEntry *e) {
     if (any == TSI_ANY_BOOL) {
       return (uint64_t)(uintptr_t)tsi_unknown(e->kn != 0 ? tsi_unknown_true : tsi_unknown_false, TSI_UNK_BOOL);
     }
-    uint64_t bits;
-    memcpy(&bits, &e->kn, sizeof bits);
-    if (any == TSI_ANY_OPT_NUM) {
-      if (bits == TS_OPT_NUM_UNDEF) return 0;
-      if (bits == TS_OPT_NUM_NULL) return (uint64_t)(uintptr_t)tsi_null;
-    }
-    void *cell = ts_alloc_raw(8, TS_OBJ_PLAIN);
-    memcpy(cell, &e->kn, sizeof e->kn);
-    return (uint64_t)(uintptr_t)tsi_unknown(cell, TSI_UNK_NUM);
+    return (uint64_t)(uintptr_t)tsi_unknown_num(e->kn);
   }
   if (ops && ops->dup) ops->dup(e->ks);
   if (ops && ops->any == TSI_ANY_UNKNOWN) return (uint64_t)(uintptr_t)e->ks;

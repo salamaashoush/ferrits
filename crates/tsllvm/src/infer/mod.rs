@@ -1450,18 +1450,17 @@ impl Analysis {
     /// A handle on a worker whose file is this one: what `postMessage` on it
     /// takes, and what its `message` listener is handed.
     ///
-    /// A side nothing annotated is `number`, which is what a `postMessage`
-    /// took before either end could say otherwise.
+    /// A side nothing annotated is `Ty::UNPAIRED`.
     pub fn worker_ty(&self, f: FileId) -> Ty {
         let (to, from) = self.ports.get(&f).cloned().unwrap_or((None, None));
-        Ty::worker(to.unwrap_or(Ty::Num), from.unwrap_or(Ty::Num))
+        Ty::worker(to.unwrap_or(Ty::UNPAIRED), from.unwrap_or(Ty::UNPAIRED))
     }
 
     /// The same pair from the worker's own side, which is the parent's
     /// swapped: what the worker sends is what the parent's listener is handed.
     pub fn parent_port_ty(&self, f: FileId) -> Ty {
         let (to, from) = self.ports.get(&f).cloned().unwrap_or((None, None));
-        Ty::message_port(from.unwrap_or(Ty::Num), to.unwrap_or(Ty::Num))
+        Ty::message_port(from.unwrap_or(Ty::UNPAIRED), to.unwrap_or(Ty::UNPAIRED))
     }
 
     /// Whether two layouts are one in memory: the same fields under the same
@@ -1486,16 +1485,15 @@ impl Analysis {
     /// hears, and the processor's is the node's swapped.
     pub fn worklet_port_ty(&self, name: &str, processor: bool) -> Ty {
         let (to, from) = self.worklet_ports.get(name).cloned().unwrap_or((None, None));
-        let (to, from) = (to.unwrap_or(Ty::Num), from.unwrap_or(Ty::Num));
+        let (to, from) = (to.unwrap_or(Ty::UNPAIRED), from.unwrap_or(Ty::UNPAIRED));
         if processor { Ty::message_port(from, to) } else { Ty::message_port(to, from) }
     }
 
     /// What a channel made at this `new` carries: what `port1` sends and what
-    /// `port2` sends. A pair nothing annotated is `number` each way, which is
-    /// what a `postMessage` took before any of this and is still what it takes.
+    /// `port2` sends; a side nothing annotated is `Ty::UNPAIRED`.
     pub fn channel_ty(&self, at: NodeId) -> Ty {
         let (a, b) = self.channels.get(&at).cloned().unwrap_or((None, None));
-        Ty::message_channel(a.unwrap_or(Ty::Num), b.unwrap_or(Ty::Num))
+        Ty::message_channel(a.unwrap_or(Ty::UNPAIRED), b.unwrap_or(Ty::UNPAIRED))
     }
 
     /// The number a value of this layout carries in its `kind` word.

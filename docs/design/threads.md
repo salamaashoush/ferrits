@@ -98,23 +98,30 @@ as long as it has a `message` listener and a listener registered after the
 
 ## What crosses a port, and how the type knows
 
-A member's signature is a function of its receiver and of nothing else, so
-`postMessage`'s parameter can only come from the receiver's type.
-`Ty::Worker(To, From)` and `Ty::MessagePort(To, From)` hold what this end sends
-and what its `message` listener is handed, the port's being the worker's
-swapped. `Worker<In, Out>` was the obvious alternative and is `TS2558` under
-`tsc --strict`. `crates/tsllvm/src/infer/ports.rs` fills the pair from the
-annotation on the `message` listener at each end, `parentPort.on("message",
-(m: T))` in the worker's file and `w.on("message", (m: T))` beside the `new
-Worker`, before any body is typed; so a `postMessage` in the parent is checked
-against a parameter declared in a file the parent never reads, which only
-whole-program compilation can do. A pair is filled when either end annotates,
-so a parent that only sends is typed by the worker's listener. A message nobody
-listens for leaves the pair as `number` and reads as an ordinary type error at
-the send; reading the send sites too would need a second checking round.
+A message describes itself. The sender copies it by the type it holds it at,
+with that type's element operations, and the far end is handed the `unknown`
+cell it crossed as: a number in a cell of its own, a string shared under the
+string tag, a record or an array as the described box the copy made. A
+listener reads it at its own annotation through the checked read any
+`unknown` gets, so a send and a listener that disagree are a `TypeError` where
+the listener is handed the message, as a cast that lied is, rather than a
+reading of the wrong bytes. Go's channels and Rust's
+`mpsc` type the channel instead, which is a type argument here and `TS2558`
+under `tsc --strict`; Swift's `Sendable` is the closer model, a check at the
+send that the value can cross, which is `crossable` and the box id the
+`postMessage` rule asks for.
 
-A **number** crosses as a word and a **boolean** as its own emit shape,
-neither a double nor a pointer. A **string** is shared rather than copied: node
+`Ty::Worker(To, From)` and `Ty::MessagePort(To, From)` still carry a pair, but
+as a typing hint: what a literal argument is typed against and what an
+unannotated listener is handed. `crates/tsllvm/src/infer/ports.rs` fills it
+before any body is typed, from the annotation on the `message` listener at
+each end and, where no listener says, from the check stage's types of the
+`postMessage` arguments, so `ch.port1.onmessage = (e) => e.data + 1` reads the
+`number` that `port2` sends. A side nothing annotates or sends is `any`, as it
+is in node's own declarations, and two handles of one kind are one type
+whatever their pairs say.
+
+A **string** is shared rather than copied: node
 structured-clones every message, but a string is immutable, so the second one
 a clone would make is one no program can tell from this. `ts_share_str` at the
 send moves its count into the encoding's negative half and every dup and drop

@@ -253,6 +253,9 @@ pub trait Ret {
     /// Check a conversion required by the runtime representation, recording
     /// described values when the target is `unknown`.
     fn compatible(&self, got: &Ty, want: &Ty) -> bool { got.assignable_to(want) }
+    /// A value sent as a message: one the emitter can copy, whose type is
+    /// given the id a message carries so the other end can read it back.
+    fn message(&self, t: &Ty) -> Result<(), String> { Err(format!("a `{t}` cannot be sent here")) }
     /// The order that layout enumerates its properties in, which is not the
     /// order `fields_of` answers: that one is the layout's, which is
     /// alphabetical so two literals written with their keys in different
@@ -615,11 +618,11 @@ macro_rules! t {
     ($r:expr, Signal) => { Ty::Signal };
     ($r:expr, Immediate) => { Ty::Immediate };
     // Both ends carry what crosses each way. Where a line spells one bare it
-    // means the pair nothing has narrowed, which is a number each way.
-    ($r:expr, Worker) => { Ty::worker(Ty::Num, Ty::Num) };
+    // means the pair nothing has narrowed, `Ty::UNPAIRED` each way.
+    ($r:expr, Worker) => { Ty::worker(Ty::UNPAIRED, Ty::UNPAIRED) };
     ($r:expr, ParScope) => { Ty::ParScope };
-    ($r:expr, MessagePort) => { Ty::message_port(Ty::Num, Ty::Num) };
-    ($r:expr, MessageChannel) => { Ty::message_channel(Ty::Num, Ty::Num) };
+    ($r:expr, MessagePort) => { Ty::message_port(Ty::UNPAIRED, Ty::UNPAIRED) };
+    ($r:expr, MessageChannel) => { Ty::message_channel(Ty::UNPAIRED, Ty::UNPAIRED) };
     // The two ends of a channel, read off the channel's own pair. `port1`
     // sends the first half and hears the second; `port2` is that swapped,
     // which is what makes one `postMessage` on either end check against the
@@ -628,7 +631,10 @@ macro_rules! t {
     ($r:expr, Port2) => { crate::api::channel_end($r, 1) };
     // What crosses this end of a port, which is the receiver's own and is why
     // both ends carry the pair rather than taking two type arguments.
-    ($r:expr, Sends) => { crate::api::sends_of($r) };
+    // Where nothing pairs the port the argument is typed as written: it
+    // carries its own type, and a hint of `any` would read every field of a
+    // literal as one.
+    ($r:expr, Sends) => { match crate::api::sends_of($r) { Ty::Any => Ty::Void, t => t } };
     ($r:expr, Sent) => { crate::api::sent_to($r) };
     // The event a port's standard listener is handed, whose `data` is what
     // the other end sent.
@@ -1451,12 +1457,11 @@ fn prototype_surface(t: &Ty) -> Option<&'static str> {
 ///
 /// Both ends carry the pair, so a member's signature can read it: a
 /// signature is `(self.params)(recv)` and this is the receiver's own half.
-/// A receiver that is neither is a `number`, which is what a `postMessage`
-/// took before either end could say otherwise.
+/// A receiver that is neither has nothing pairing it: `Ty::UNPAIRED`.
 pub fn sends_of(recv: &Ty) -> Ty {
     match recv.inner() {
         Ty::Worker(to, _) | Ty::MessagePort(to, _) => (**to).clone(),
-        _ => Ty::Num,
+        _ => Ty::UNPAIRED,
     }
 }
 
@@ -1464,7 +1469,7 @@ pub fn sends_of(recv: &Ty) -> Ty {
 pub fn sent_to(recv: &Ty) -> Ty {
     match recv.inner() {
         Ty::Worker(_, from) | Ty::MessagePort(_, from) => (**from).clone(),
-        _ => Ty::Num,
+        _ => Ty::UNPAIRED,
     }
 }
 
@@ -1476,7 +1481,7 @@ pub fn sent_to(recv: &Ty) -> Ty {
 pub fn channel_end(recv: &Ty, which: usize) -> Ty {
     let (a, b) = match recv.inner() {
         Ty::MessageChannel(a, b) => ((**a).clone(), (**b).clone()),
-        _ => (Ty::Num, Ty::Num),
+        _ => (Ty::UNPAIRED, Ty::UNPAIRED),
     };
     if which == 0 { Ty::message_port(a, b) } else { Ty::message_port(b, a) }
 }

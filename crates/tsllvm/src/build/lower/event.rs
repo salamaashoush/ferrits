@@ -61,7 +61,14 @@ pub fn on<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     // The checker interned whatever records this listener takes, so the same
     // rule run here finds them rather than making a second shape with a
     // different id.
-    let want = crate::api::event::listener_ty_built(b.a, ev, &cx.recv_ty);
+    let mut want = crate::api::event::listener_ty_built(b.a, ev, &cx.recv_ty);
+    // A message arrives as the cell it crossed as, so the entry the runtime
+    // calls takes `any` and the program's listener is adapted to it.
+    if ev.carries_message()
+        && let Ty::Fn(f) = &mut want
+    {
+        f.params.iter_mut().for_each(|p| *p = Ty::Any);
+    }
     let Some(cbe) = cx.call.arguments.get(1).and_then(|a| a.as_expression()) else {
         return err(b.file, cx.span, "`on` needs a listener".to_string());
     };
@@ -71,7 +78,9 @@ pub fn on<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     // none is: the runtime builds that value and hands it over, so it needs
     // the pair the compiler emitted to release it afterwards. `Ty::Num` is not
     // counted, so asking for its operations is how null is spelled.
+    // A message is the `unknown` cell it crossed as.
     let carried = match &want {
+        _ if ev.carries_message() => Some(Ty::Unknown),
         Ty::Fn(f) => f.params.iter().find(|p| matches!(p, Ty::Shape(_))).cloned(),
         _ => None,
     };

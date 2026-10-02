@@ -152,6 +152,17 @@ impl TypeRelation<'_> {
             // exactly that value, so `resolve(undefined)` is what tsc accepts
             // beside `resolve()`, and only the second used to compile here.
             (Ty::Undef, Ty::Void) => true,
+            // A port's event is one object whatever its `data` is read as:
+            // the message in it carries its own type, and `data` is read at
+            // the event's by a checked read, so `MessageEvent<Point>` is a
+            // `MessageEvent<any>` and a listener of either is the same entry.
+            (Ty::PortEvent(_), Ty::PortEvent(_)) => true,
+            // The same for the handles: what a pair says is how a message is
+            // typed where it is written and read, never how it travels, so a
+            // worker paired by its file's listeners is a bare `Worker`.
+            (Ty::Worker(..), Ty::Worker(..))
+            | (Ty::MessagePort(..), Ty::MessagePort(..))
+            | (Ty::MessageChannel(..), Ty::MessageChannel(..)) => true,
             // A `File` is a `Blob` in the standard, and it is one here too:
             // the same object with two more fields, so everything that takes a
             // blob takes a file and needs no conversion to do it. Not the

@@ -29,10 +29,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_event_data_str", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_event_data_buffer", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_event_data_blob", "ptr", &["ptr"], Flag::NOUNWIND),
-    // A port's, whose type is the event's own, so the read is one of these
-    // three by that type rather than a switch.
-    rt("ts_event_data_num", "double", &["ptr"], Flag::NOUNWIND),
-    rt("ts_event_data_bool", "i32", &["ptr"], Flag::NOUNWIND),
+    // A port's, which is the `unknown` cell the message crossed as.
     rt("ts_event_data_value", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_event_origin", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_event_last_id", "ptr", &["ptr"], Flag::NOUNWIND),
