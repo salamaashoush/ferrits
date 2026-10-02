@@ -140,8 +140,10 @@ fn skip_reason(text: &str, baseline: &Path) -> Option<String> {
     if opts.contains_key("filename") {
         return Some("several files".into());
     }
-    let strict = opts.get("strict").is_some_and(|v| v == "true") || opts.get("strictnullchecks").is_some_and(|v| v == "true");
-    if !strict {
+    // tsgo's `strict` is on unless a case turns it off, and
+    // `strictNullChecks` follows it unless named itself.
+    let strict_null_checks = opts.get("strictnullchecks").map_or(opts.get("strict").is_none_or(|v| v != "false"), |v| v == "true");
+    if !strict_null_checks {
         return Some("not strict".into());
     }
     for unsupported in ["jsx", "allowjs", "checkjs", "experimentaldecorators", "isolateddeclarations"] {
@@ -151,9 +153,6 @@ fn skip_reason(text: &str, baseline: &Path) -> Option<String> {
     }
     if opts.get("exactoptionalpropertytypes").is_some_and(|v| v == "true") {
         return Some("@exactOptionalPropertyTypes".into());
-    }
-    if opts.get("strictnullchecks").is_some_and(|v| v == "false") {
-        return Some("not strict".into());
     }
     None
 }
