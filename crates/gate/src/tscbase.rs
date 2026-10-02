@@ -191,6 +191,9 @@ impl Libs {
             .unwrap_or_default();
         let target = opts.get("target").map(String::as_str);
         let mut out = Vec::new();
+        if opts.get("nolib").is_some_and(|v| v == "true") {
+            return out;
+        }
         for (name, text) in checker::default_libs(target, &libs) {
             let mut parsed = self.parsed.borrow_mut();
             let (p, s) = *parsed.entry(name).or_insert_with(|| {
