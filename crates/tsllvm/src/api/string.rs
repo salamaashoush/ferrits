@@ -99,7 +99,7 @@ members! {
             Lower::Rt("ts_str_split", &[Recv, At(0), AtOr(1, F(-1.0))]);
         fn repeat(Num) -> Str = Lower::Rt("ts_str_repeat", &[Recv, At(0)]);
         fn concat(Str) -> Str = Lower::Rt("ts_str_concat", &[Recv, At(0)]);
-        fn localeCompare(Str) -> Num = Lower::Rt("ts_str_cmp", &[Recv, At(0)]);
+        opt1 localeCompare(Str, _, Opts) -> Num = Lower::Custom(crate::build::lower::intl::locale_compare);
 
         // Two members and not one. `charAt` clamps and answers the empty
         // string outside the range; `at` counts a negative index back from the

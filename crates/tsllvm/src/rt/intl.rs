@@ -112,6 +112,14 @@ pub(super) static MEMBERS: &[Rt] = &[
     // `ucol_strcollUTF8` under it, so sorting an array of strings converts
     // nothing: a string here is already the form ICU compares.
     rt("ts_intl_collator_compare", "double", &["ptr", "ptr", "ptr"], Flag::NONE),
+    // `localeCompare(b, locales, options)`: a slot, the two strings, then
+    // what `ts_intl_collator_new` takes.
+    rt(
+        "ts_intl_collator_once",
+        "double",
+        &["ptr", "ptr", "ptr", "ptr", "double", "double", "double", "double", "double", "ptr"],
+        Flag::NONE,
+    ),
     rt("ts_intl_collator_locale", "ptr", &["ptr", "ptr", "ptr", "ptr"], Flag::NOUNWIND),
     // The three ICU keeps as attributes, read back off the collator: `th`
     // ignores punctuation without being asked, and the locale's `kn` and `kf`

@@ -361,10 +361,15 @@ static int tsi_available(const char *id, int surface) {
 
 /// ECMA-402's `BestAvailableLocale`: the longest prefix of the canonical form
 /// the data has, subtag by subtag.
+///
+/// ICU reads `LANG=C`, and a WASI host with no `LANG` at all, as
+/// `en_US_POSIX`, whose collation is code point order. V8 takes the POSIX
+/// variant for plain `en-US`, so node sorts and formats there as everywhere.
 static void tsi_default_locale(TsiLocale *out) {
   UErrorCode err = U_ZERO_ERROR;
   uloc_getBaseName(uloc_getDefault(), out->id, sizeof out->id, &err);
-  if (U_FAILURE(err) || out->id[0] == 0) snprintf(out->id, sizeof out->id, "en_US");
+  if (U_FAILURE(err) || out->id[0] == 0 || strcmp(out->id, "en_US_POSIX") == 0)
+    snprintf(out->id, sizeof out->id, "en_US");
 }
 
 /// The locale a constructor was given, or the host's where it was given none.
@@ -2595,6 +2600,45 @@ double ts_intl_collator_compare(TsCollator *c, TsString *a, TsString *b) {
     b ? tsi_cstr(b) : "", b ? (int32_t)ts_str_bytes(b) : 0, &err);
   if (U_FAILURE(err)) tsi_icu_failed(err);
   return r == UCOL_LESS ? -1 : (r == UCOL_GREATER ? 1 : 0);
+}
+
+/// `a.localeCompare(b, locales, options)`. A call site whose locale is written
+/// keeps its collator in `slot`; one reading its locale at run time has none,
+/// and the thread keeps the last collator it made for those, keyed by what
+/// made it, so a sort through a computed tag opens ICU once rather than per
+/// comparison.
+static _Thread_local TsCollator *tsi_compare_collator;
+static _Thread_local double tsi_compare_key[5];
+static _Thread_local char *tsi_compare_tag;
+static _Thread_local char *tsi_compare_collation;
+
+static bool tsi_same_text(const char *held, TsString *s) {
+  if (!held || !s) return !held && !s;
+  return strcmp(held, tsi_cstr(s)) == 0;
+}
+
+static char *tsi_copy_text(TsString *s) { return s ? strdup(tsi_cstr(s)) : NULL; }
+
+double ts_intl_collator_once(TsCollator **slot, TsString *a, TsString *b, TsString *tag, double usage,
+                             double sensitivity, double ignore_punct, double numeric, double case_first,
+                             TsString *collation) {
+  if (slot) {
+    if (!*slot) *slot = ts_intl_collator_new(tag, usage, sensitivity, ignore_punct, numeric, case_first, collation);
+    return ts_intl_collator_compare(*slot, a, b);
+  }
+  double key[5] = {usage, sensitivity, ignore_punct, numeric, case_first};
+  if (!tsi_compare_collator || memcmp(key, tsi_compare_key, sizeof key) != 0 ||
+      !tsi_same_text(tsi_compare_tag, tag) || !tsi_same_text(tsi_compare_collation, collation)) {
+    TsCollator *made = ts_intl_collator_new(tag, usage, sensitivity, ignore_punct, numeric, case_first, collation);
+    if (tsi_compare_collator) ts_intl_collator_drop(tsi_compare_collator);
+    free(tsi_compare_tag);
+    free(tsi_compare_collation);
+    tsi_compare_collator = made;
+    memcpy(tsi_compare_key, key, sizeof key);
+    tsi_compare_tag = tsi_copy_text(tag);
+    tsi_compare_collation = tsi_copy_text(collation);
+  }
+  return ts_intl_collator_compare(tsi_compare_collator, a, b);
 }
 
 // ------------------------------------------------------- relative time format

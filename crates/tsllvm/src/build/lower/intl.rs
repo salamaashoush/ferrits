@@ -760,27 +760,64 @@ pub fn collator_args<'a>(
     b: &mut Builder<'a>,
     n: &'a NewExpression<'a>,
 ) -> R<Vec<Operand>> {
-    let tag = locale_operand(b, n.arguments.first())?;
-    let opts = n.arguments.get(1).and_then(|a| a.as_expression());
-    let usage = index(b, opts, "usage", COLLATOR_USAGE, 0, n.span)?;
+    Ok(collator_parts(b, n.arguments.first(), n.arguments.get(1), n.span)?.0)
+}
+
+/// `a.localeCompare(b, locales, options)`, a collator made from the two.
+///
+/// The standard defines it as one built and asked once. The collator lives in
+/// the call site's slot where the locale is written, and the thread keeps its
+/// last one where it is not, so a sort comparing through it opens ICU once
+/// either way.
+pub fn locale_compare<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let Some(that) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`localeCompare` needs the string to compare with");
+    };
+    let (rv, t, r) = b.expr_as(that, &Ty::Str, Repr::F64)?;
+    let that = b.materialise(rv, t, r);
+    let locales = cx.call.arguments.get(1);
+    let (rest, key) = collator_parts(b, locales, cx.call.arguments.get(2), cx.span)?;
+    let mut args = vec![formatter_slot(b, locales, &format!("collator {key}")), recv, that];
+    args.extend(rest);
+    let rv = b.rt_call("ts_intl_collator_once", args, Ty::Num, Repr::F64);
+    Ok((rv, Ty::Num, Repr::F64))
+}
+
+/// The seven operands and the text that tells two collators apart, which is
+/// every option since each is written at the call.
+fn collator_parts<'a>(
+    b: &mut Builder<'a>,
+    locales: Option<&'a Argument<'a>>,
+    options: Option<&'a Argument<'a>>,
+    span: Span,
+) -> R<(Vec<Operand>, String)> {
+    let tag = locale_operand(b, locales)?;
+    let opts = options.and_then(|a| a.as_expression());
+    let usage = index(b, opts, "usage", COLLATOR_USAGE, 0, span)?;
     // The standard's default is `"variant"` for sorting and the locale's own
     // for searching, and ICU's is `variant` either way, so writing it out is
     // what makes the two agree.
-    let sensitivity = index(b, opts, "sensitivity", SENSITIVITY, 3, n.span)?;
+    let sensitivity = index(b, opts, "sensitivity", SENSITIVITY, 3, span)?;
     // All three of these are the locale's own where the call wrote nothing, so
     // the absence travels beside the values rather than folded into one of
     // them.
-    let ignore = tristate(b, opts, "ignorePunctuation", n.span)?;
-    let numeric = tristate(b, opts, "numeric", n.span)?;
-    let case_first = match index_written(b, opts, "caseFirst", CASE_FIRST, n.span)? {
+    let ignore = tristate(b, opts, "ignorePunctuation", span)?;
+    let numeric = tristate(b, opts, "numeric", span)?;
+    let case_first = match index_written(b, opts, "caseFirst", CASE_FIRST, span)? {
         Some(at) => at as f64,
         None => -1.0,
     };
-    let collation = match written(b, opts, "collation", n.span)? {
+    let written_collation = written(b, opts, "collation", span)?;
+    let key = format!(
+        "{usage} {sensitivity} {ignore} {numeric} {case_first} {}",
+        written_collation.as_deref().unwrap_or("")
+    );
+    let collation = match written_collation {
         Some(name) => Operand::Const(Const::Str(b.intern(&name))),
         None => Operand::Const(Const::Undef),
     };
-    Ok(vec![
+    let operands = vec![
         tag,
         folded(usage),
         folded(sensitivity),
@@ -788,7 +825,8 @@ pub fn collator_args<'a>(
         Operand::Const(Const::F64(numeric.to_bits())),
         Operand::Const(Const::F64(case_first.to_bits())),
         collation,
-    ])
+    ];
+    Ok((operands, key))
 }
 
 /// `new Intl.RelativeTimeFormat(locales, { numeric, style })`.
