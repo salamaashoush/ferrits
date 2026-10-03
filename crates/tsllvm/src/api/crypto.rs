@@ -17,7 +17,10 @@ members! {
     "crypto" {
         // Node 21's one-shot, and the shape a compiled program should reach
         // for: no `Hash` object, no streaming state, one call.
-        fn hash(Str, Bytes) -> Str = Lower::Rt("ts_crypto_hash_hex", &[At(0), At(1)]);
+        // The data is a string or bytes, and the third argument decides what
+        // comes back: hex where it is left off, a `Buffer` for `"buffer"`, and
+        // any other encoding a `Buffer` can be read in.
+        opt2 hash(Str, _, Str) -> _ from hash_ty = Lower::Custom(crate::build::lower::crypto::hash);
         fn randomUUID() -> Str = Lower::Rt("ts_crypto_random_uuid", &[]);
         fn randomBytes(Num) -> Buffer = Lower::Rt("ts_crypto_random_bytes", &[At(0)]);
         fn timingSafeEqual(Bytes, Bytes) -> Bool =
@@ -415,6 +418,27 @@ fn digest_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         Some(other) => Err(format!(
             "`digest` takes an encoding written out, and this is a `{other}`"
         )),
+    }
+}
+
+/// `hash(alg, data, outputEncoding)`.
+fn hash_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let args = r.args();
+    if let Some(data) = args.get(1)
+        && !matches!(data.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::TypedArray(_))
+    {
+        return Err(format!("`hash` digests a string or a typed array, and this is a `{data}`"));
+    }
+    if r.written_name(2).as_deref() == Some("buffer") {
+        return Ok(Ty::TypedArray(crate::ty::Prim::U8B));
+    }
+    match args.get(2).map(Ty::inner) {
+        None => Ok(Ty::Str),
+        Some(Ty::StrLit(e)) if e == "buffer" => Ok(Ty::TypedArray(crate::ty::Prim::U8B)),
+        Some(Ty::StrSet(es)) if es.iter().any(|e| e == "buffer") => {
+            Err("`hash` answers a `Buffer` for `\"buffer\"` and a string otherwise, so which one has to be written at the call".into())
+        }
+        Some(_) => Ok(Ty::Str),
     }
 }
 

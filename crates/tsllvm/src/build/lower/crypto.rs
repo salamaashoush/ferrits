@@ -54,6 +54,54 @@ pub fn digest<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     }
 }
 
+/// `hash(alg, data, outputEncoding)`, one `EVP_Digest`.
+///
+/// Hex has a helper of its own, `"buffer"` is the digest's bytes, and any
+/// other encoding is those bytes read the way `Buffer.prototype.toString`
+/// reads them.
+pub fn hash<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let (Some(alg), Some(data)) = (arg_at(&cx, 0), arg_at(&cx, 1)) else {
+        return err(b.file, cx.span, "`hash` takes an algorithm and the data to digest");
+    };
+    let enc = arg_at(&cx, 2);
+    let hex = match enc.map(Expression::without_parentheses) {
+        None => true,
+        Some(Expression::StringLiteral(s)) => s.value == "hex",
+        Some(_) => false,
+    };
+    let buffer = cx.ty.inner() == &Ty::TypedArray(crate::ty::Prim::U8B);
+    let (rv, t, r) = b.expr_as(alg, &Ty::Str, Repr::F64)?;
+    let alg = b.materialise(rv, t, r);
+    let (name, want) = match (hex, b.node_ty(data.node_id()).inner()) {
+        (true, Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) => ("ts_crypto_hash_str_hex", Ty::Str),
+        (true, _) => ("ts_crypto_hash_hex", Ty::TypedArray(crate::ty::Prim::U8)),
+        (false, Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) => ("ts_crypto_hash_str_bytes", Ty::Str),
+        (false, _) => ("ts_crypto_hash_bytes", Ty::TypedArray(crate::ty::Prim::U8)),
+    };
+    let (rv, t, r) = b.expr_as(data, &want, Repr::F64)?;
+    let data = b.materialise(rv, t, r);
+    if hex {
+        let rv = b.rt_call(name, vec![alg, data], Ty::Str, Repr::F64);
+        return Ok((rv, Ty::Str, Repr::F64));
+    }
+    let bytes_ty = Ty::TypedArray(crate::ty::Prim::U8B);
+    let rv = b.rt_call(name, vec![alg, data], bytes_ty.clone(), Repr::F64);
+    if buffer {
+        return Ok((rv, bytes_ty, Repr::F64));
+    }
+    let bytes = b.materialise(rv, bytes_ty, Repr::F64);
+    let Some(enc) = enc else { return err(b.file, cx.span, "`hash` needs an encoding here") };
+    let (rv, t, r) = b.expr_as(enc, &Ty::Str, Repr::F64)?;
+    let enc = b.materialise(rv, t, r);
+    let rv = b.rt_call(
+        "ts_buf_to_str",
+        vec![bytes, enc, Operand::Const(Const::F64(0f64.to_bits())), Operand::Const(Const::F64(f64::INFINITY.to_bits()))],
+        Ty::Str,
+        Repr::F64,
+    );
+    Ok((rv, Ty::Str, Repr::F64))
+}
+
 /// `randomInt(max)` and `randomInt(min, max)`, which is node's overloading of
 /// one function on how many arguments were written.
 ///
