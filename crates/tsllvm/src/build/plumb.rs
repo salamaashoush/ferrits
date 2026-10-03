@@ -345,14 +345,30 @@ impl<'a> Builder<'a> {
     /// declared.
     pub(in crate::build) fn ext_global_slot(
         &self,
-        obj: &Expression<'a>,
+        obj: &'a Expression<'a>,
         prop: &str,
     ) -> Option<crate::infer::ExtGlobal> {
-        let Expression::Identifier(o) = obj else { return None };
-        if !matches!(o.name.as_str(), "globalThis" | "global") {
+        crate::loader::global_object(obj)?;
+        self.a.ext_globals.get(prop).cloned()
+    }
+
+    /// A builtin or a library global read as a property of the global object:
+    /// `globalThis.navigator`, `(globalThis as { Buffer?: typeof Buffer }).Buffer`.
+    pub(in crate::build) fn global_object_member(&mut self, obj: &'a Expression<'a>, prop: &str) -> Option<(RValue, Ty, Repr)> {
+        let (root, cast) = crate::loader::global_object(obj)?;
+        if self.sym_of_ref(root).is_some() {
             return None;
         }
-        self.a.ext_globals.get(prop).cloned()
+        if let Some(sym) = self.global_value(prop)
+            && let Some((name, ty, repr)) = self.globals.get(&sym).cloned()
+        {
+            return Some((RValue::Load(Place::Global(name)), ty, repr));
+        }
+        cast?;
+        if let Some(m) = crate::infer::global_module(prop) {
+            return Some(self.module_word(crate::loader::Dep::Builtin(m)));
+        }
+        crate::api::surface_name(prop).map(|s| self.module_word(crate::loader::Dep::Builtin(s)))
     }
 
     /// The builder's half of the same question, from the store that survives

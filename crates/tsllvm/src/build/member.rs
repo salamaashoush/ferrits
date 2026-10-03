@@ -394,7 +394,8 @@ impl<'a> Builder<'a> {
             Expression::StaticMemberExpression(m)
                 if self.module_of(&m.object).is_some()
                     || self.namespace_of(&m.object).is_some()
-                    || self.global_module_read(m) =>
+                    || self.global_module_read(m)
+                    || crate::loader::global_object(&m.object).is_some() =>
             {
                 self.expr(object)?
             }
@@ -459,6 +460,9 @@ impl<'a> Builder<'a> {
         // `globalThis.x`, which reads the same slot the bare name does.
         if let Some(g) = self.ext_global_slot(&m.object, prop) {
             return Ok((RValue::Load(Place::Global(g.slot)), g.ty, g.repr));
+        }
+        if let Some(read) = self.global_object_member(&m.object, prop) {
+            return Ok(read);
         }
         // `super.v` is the base's accessor called on this instance. It never
         // goes through the vtable, which is the whole point of writing it:

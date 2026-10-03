@@ -2338,6 +2338,24 @@ impl Unit<'_> {
     }
 }
 
+/// The global object an expression is, `globalThis` or `global` or a cast
+/// of one, `(globalThis as { k?: T })`, with the outermost cast, whose type
+/// is what the program reads members of it at.
+pub fn global_object<'a>(e: &'a Expression<'a>) -> Option<(&'a IdentifierReference<'a>, Option<&'a TSAsExpression<'a>>)> {
+    let mut cast = None;
+    let mut at = see_parens(e);
+    loop {
+        match at {
+            Expression::TSAsExpression(a) => {
+                cast.get_or_insert(&**a);
+                at = see_parens(&a.expression);
+            }
+            Expression::Identifier(id) if matches!(id.name.as_str(), "globalThis" | "global") => return Some((id, cast)),
+            _ => return None,
+        }
+    }
+}
+
 /// The expression a pair of parentheses is around, however many there are.
 pub fn see_parens<'a>(e: &'a Expression<'a>) -> &'a Expression<'a> {
     match e {
@@ -2846,6 +2864,13 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
             && let Some(g) = crate::api::global_library_member(it.property.name.as_str())
         {
             self.members.insert(g);
+        }
+        // `globalThis.navigator` names the global as the bare name does.
+        if let Some((root, _)) = global_object(&it.object)
+            && root.reference_id.get().is_some_and(|r| self.sem.scoping().get_reference(r).symbol_id().is_none())
+            && let Some(name) = crate::api::libs::global_name(it.property.name.as_str())
+        {
+            self.globals.insert(name);
         }
         walk::walk_static_member_expression(self, it);
     }

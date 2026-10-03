@@ -2651,13 +2651,38 @@ impl<'a> Infer<'a> {
         }
     }
 
-    /// The type of `globalThis.x` where `x` is a global the program declared.
-    pub(super) fn ext_global_ty(&self, obj: &'a Expression<'a>, prop: &str) -> Option<Ty> {
-        let Expression::Identifier(o) = obj else { return None };
-        if !matches!(o.name.as_str(), "globalThis" | "global") {
+    /// The type of a property of the global object: a global the program
+    /// declared, a library global, and through a cast of the object a builtin
+    /// or a property the program gives it, `(globalThis as { k?: T }).k`,
+    /// which is a global of the program's own as `declare global` makes one.
+    pub(super) fn ext_global_ty(&mut self, obj: &'a Expression<'a>, prop: &str) -> Option<Ty> {
+        let (root, cast) = crate::loader::global_object(obj)?;
+        if self.sym_of(root).is_some() {
             return None;
         }
-        self.a.ext_globals.get(prop).map(|g| g.ty.clone())
+        if let Some(g) = self.a.ext_globals.get(prop) {
+            return Some(g.ty.clone());
+        }
+        if let Some(sym) = self.global_value(prop) {
+            return self.var_ty_of(sym).cloned();
+        }
+        let cast = cast?;
+        if let Some(m) = crate::infer::global_module(prop) {
+            return Some(Ty::Module(Dep::Builtin(m)));
+        }
+        if let Some(surface) = crate::api::surface_name(prop) {
+            return Some(Ty::Module(Dep::Builtin(surface)));
+        }
+        let want = self.resolve(&cast.type_annotation);
+        let ty = match want.inner() {
+            Ty::Shape(i) | Ty::Iface(i) => self.a.shapes[*i as usize].field(prop).map(|(_, f)| f.ty.clone())?,
+            _ => return None,
+        };
+        self.a.ext_globals.insert(
+            prop.to_string(),
+            crate::infer::ExtGlobal { slot: format!("g.ext.{}", crate::infer::extend::sanitise_global(prop)), ty: ty.clone(), repr: Repr::F64 },
+        );
+        Some(ty)
     }
 
     /// `"m" in X.prototype`, as the surface and the member it asks about.
@@ -2709,7 +2734,7 @@ impl<'a> Infer<'a> {
         if let Expression::Identifier(id) = &m.object {
             // Unless the program declared `x`, in which case there is a slot
             // to store into and this is the write that fills it.
-            if self.ext_global_ty(&m.object, prop).is_some() {
+            if self.a.ext_globals.contains_key(prop) {
                 return None;
             }
             if matches!(id.name.as_str(), "globalThis" | "global") {
