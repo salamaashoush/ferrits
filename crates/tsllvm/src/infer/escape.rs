@@ -772,10 +772,21 @@ impl<'a> Infer<'a> {
         };
         Escapes {
             keeps_this: sc.this,
+            // A parameter held as a witness or read as a view keeps what it
+            // was handed whatever the body does: the caller's conversion wraps
+            // the value in a witness holding a reference to it, and releasing
+            // that witness releases the value, so it cannot live in a frame.
             keeps: slots
                 .iter()
                 .map(|s| match s {
-                    Some(sym) => rest || sc.escaped.contains(sym),
+                    Some(sym) => {
+                        rest || sc.escaped.contains(sym)
+                            || self.a.var_ty.get(sym).is_some_and(|t| match t.inner() {
+                                Ty::Iface(_) => true,
+                                Ty::Shape(i) => self.a.viewed.contains(i) || self.viewed.borrow().contains(i),
+                                _ => false,
+                            })
+                    }
                     None => true,
                 })
                 .collect(),
