@@ -242,6 +242,21 @@ impl<'a> Infer<'a> {
         self.lower(span, widened).ok()
     }
 
+    /// The literal type the check stage gives the value at `node`, where it
+    /// gives one: a `const` initialised with `1` is `1` there, which a
+    /// position wanting that literal takes and infer's widened `number` does
+    /// not.
+    pub(super) fn checked_literal(&mut self, node: NodeId, span: Span) -> Option<Ty> {
+        use checker::TypeView as V;
+        let t = self.checked_type(node)?;
+        match self.checked().checker.view(t) {
+            V::StringLiteral(_) | V::NumberLiteral(_) | V::BooleanLiteral(_) | V::Union(_) => {}
+            _ => return None,
+        }
+        let lowered = self.lower(span, t).ok()?;
+        matches!(lowered, Ty::StrLit(_) | Ty::StrSet(_) | Ty::NumSet(_) | Ty::BoolLit(_)).then_some(lowered)
+    }
+
     /// The check stage's type of the optional chain a node is the end of.
     pub(super) fn checked_chain_type(&mut self, node: NodeId) -> Option<checker::TypeId> {
         let unit = self.graph.unit(self.file);

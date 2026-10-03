@@ -1,21 +1,9 @@
-// tsllvm-refuses: expected `"en" | "fr"`, found `string`
-//
 // A `const` bound to a string literal keeps that literal as its type in
-// TypeScript and widens to `string` here, so a call passing the binding is
-// refused where `tsc` takes it. `tsc --strict` reports nothing about this
-// file, which is what makes it a gap rather than a difference of opinion.
-//
-// The fix is not the obvious one. Keeping the literal would change the type of
-// every `const` in every program, and TypeScript only gets away with that
-// because a literal type there is *fresh*: it widens again the moment it
-// reaches a mutable binding or a return position. Without that notion,
-// `let copy = code` below would be `"fr"` and the line after it would fail,
-// and a function returning `code` would answer `"fr"` where tsc answers
-// `string`. So this waits on freshness rather than on the narrowing.
-//
-// `NEXT-ICU.md` is where it matters and why it is not blocking there: reading
-// a locale out of a binding is a question about the call site, which
-// `written_name` already asks, rather than a question about the type.
+// TypeScript, so a call passing the binding where the literal is wanted is
+// taken. Here the binding holds a `string` and is read at the literal the
+// check stage gives it only where a position wants one, which is what
+// TypeScript's freshness amounts to: `let copy = code` below is a `string`,
+// and so is a function returning `code`.
 
 function pick(locale: "en" | "fr"): string {
   return locale;

@@ -777,6 +777,19 @@ impl<'a> Infer<'a> {
                     {
                         return t;
                     }
+                    // A position wanting a literal reads the literal a binding
+                    // holds, `{ version: VERSION }` under `version: 1`, where
+                    // infer widened the binding's own type.
+                    if let Some(want) = hint
+                        && matches!(want.inner(), Ty::StrLit(_) | Ty::StrSet(_) | Ty::NumSet(_) | Ty::BoolLit(_))
+                        && let Some(declared) = self.var_ty_of(s).cloned()
+                        && !matches!(declared.inner(), Ty::StrLit(_) | Ty::StrSet(_) | Ty::NumSet(_) | Ty::BoolLit(_))
+                        && let Some(t) = self.checked_literal(e.node_id(), id.span)
+                        && t.widen_lits() == declared.widen_lits()
+                        && self.compatible(&t, want)
+                    {
+                        return t;
+                    }
                     if let Some((module, member)) = self.a.imports.get(&s).cloned() {
                         if let Some(t) =
                             crate::infer::port_property(&self.a, self.file, &module, &member)
