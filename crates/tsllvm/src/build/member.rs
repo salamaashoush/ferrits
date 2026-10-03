@@ -462,7 +462,7 @@ impl<'a> Builder<'a> {
             if let Some(read) = self.static_read(&c, prop) {
                 return Ok(read);
             }
-            if let Some(member) = crate::api::find(&c, prop).filter(|m| m.value.is_some()) {
+            if let Some(member) = crate::api::find(&c, prop).filter(|m| m.value.is_some() || m.plain_call()) {
                 return self.api_as_value(member, m.span);
             }
             return err(self.file, m.span, format!("`{c}` has no static `{prop}`"));
@@ -535,7 +535,7 @@ impl<'a> Builder<'a> {
         // module's property is, because a static surface and a module differ
         // only in whether a program may import one.
         if let Some(global) = self.global_name(&m.object)
-            && let Some(member) = crate::api::find(&global, prop).filter(|m| m.value.is_some())
+            && let Some(member) = crate::api::find(&global, prop).filter(|m| m.value.is_some() || m.plain_call())
         {
             return self.api_as_value(member, m.span);
         }

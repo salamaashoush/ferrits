@@ -2078,7 +2078,7 @@ impl<'a> Loader<'a> {
         let global_script = declaration && ambient.is_none() && !program.body.iter().any(is_external_module_indicator);
         if ambient.is_none() { self.by_path.insert(path.clone(), id); }
         self.units.push(Unit {
-            bindings: crate::compilation::Bindings::new(program),
+            bindings: crate::compilation::Bindings::new(program, &semantic),
             declaration,
             global_script,
             ambient,

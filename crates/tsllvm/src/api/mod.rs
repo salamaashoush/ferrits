@@ -405,8 +405,23 @@ pub struct Member {
 }
 
 impl Member {
+    /// Whether the member is one runtime call over its arguments as written,
+    /// with nothing read off a receiver or a call site: such a member read as
+    /// a value is a function making that call.
+    pub fn plain_call(&self) -> bool {
+        let Lower::Rt(_, spec) = self.lower else { return false };
+        self.ret_from.is_none()
+            && self.params_from.is_none()
+            && !self.is_property
+            && !self.is_variadic
+            && !self.is_rest
+            && spec.iter().all(|a| matches!(a, Arg::At(_) | Arg::AtOr(..) | Arg::Const(_) | Arg::Ops | Arg::OpsOf(_)))
+    }
+
     pub fn value_type(&self) -> Option<Ty> {
-        self.value?;
+        if self.value.is_none() && !self.plain_call() {
+            return None;
+        }
         let params = (self.params)(&Ty::Void).into_iter()
             .map(|ty| if ty == Ty::Void { Ty::Unknown } else { ty }).collect();
         Some(Ty::Fn(Box::new(crate::ty::FnTy::with_rest(

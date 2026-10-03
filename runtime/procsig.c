@@ -22,6 +22,28 @@
 #include <stdint.h>
 #include <string.h>
 
+// The listeners for an event this runtime never emits, kept by name so that
+// `off` finds them and `listenerCount` counts them, which node does.
+typedef struct {
+  char *name;
+  TsListener *head;
+} Unemitted;
+static Unemitted *unemitted;
+static int unemitted_len, unemitted_cap;
+
+static TsListener **unemitted_list(const char *n, bool make) {
+  for (int i = 0; i < unemitted_len; i++)
+    if (!strcmp(unemitted[i].name, n)) return &unemitted[i].head;
+  if (!make) return NULL;
+  if (unemitted_len == unemitted_cap) {
+    unemitted_cap = unemitted_cap ? unemitted_cap * 2 : 4;
+    unemitted = realloc(unemitted, (size_t)unemitted_cap * sizeof *unemitted);
+    if (!unemitted) trap("out of memory");
+  }
+  unemitted[unemitted_len] = (Unemitted){strdup(n), NULL};
+  return &unemitted[unemitted_len++].head;
+}
+
 #if TS_HAS_CHILD
 
 #include <errno.h>
@@ -50,6 +72,7 @@ static int signal_watching;
 static TsListener *exit_listeners;
 static bool exit_hooked;
 static bool exit_ran;
+
 
 static void on_signal(int sig) {
   int saved = errno;
@@ -125,10 +148,26 @@ void ts_process_on(TsString *name, void *cb, double mode) {
     return;
   }
   int sig = tsi_signal_number(n);
-  if (sig <= 0 || sig >= PROCSIG_MAX || sig == SIGKILL || sig == SIGSTOP) return;
+  if (sig <= 0 || sig >= PROCSIG_MAX || sig == SIGKILL || sig == SIGSTOP) {
+    tsi_listen(unemitted_list(n, true), cb, (int32_t)mode);
+    return;
+  }
   if (!signal_names[sig]) signal_names[sig] = strdup(n);
   tsi_listen(&signal_listeners[sig], cb, (int32_t)mode);
   catch_sync(sig);
+}
+
+// `process.listenerCount(name)`.
+double ts_process_listener_count(TsString *name) {
+  const char *n = tsi_cstr(name);
+  if (!strcmp(n, "exit")) return (double)tsi_listener_count(exit_listeners);
+  int sig = tsi_signal_number(n);
+  if (sig > 0 && sig < PROCSIG_MAX && sig != SIGKILL && sig != SIGSTOP)
+    return (double)tsi_listener_count(signal_listeners[sig]);
+  // node prints a warning through a listener of its own, which counts.
+  double own = !strcmp(n, "warning") ? 1 : 0;
+  TsListener **list = unemitted_list(n, false);
+  return own + (list ? (double)tsi_listener_count(*list) : 0);
 }
 
 void tsi_procsig_ready(void *tag, int32_t what) {
@@ -150,10 +189,17 @@ void tsi_procsig_ready(void *tag, int32_t what) {
 
 #else
 
+// Nothing here is emitted, and every registration is still kept by name so
+// that `off` and `listenerCount` answer node's.
 void ts_process_on(TsString *name, void *cb, double mode) {
-  (void)name;
-  (void)cb;
-  (void)mode;
+  tsi_listen(unemitted_list(tsi_cstr(name), true), cb, (int32_t)mode);
+}
+
+double ts_process_listener_count(TsString *name) {
+  const char *n = tsi_cstr(name);
+  double own = !strcmp(n, "warning") ? 1 : 0;
+  TsListener **list = unemitted_list(n, false);
+  return own + (list ? (double)tsi_listener_count(*list) : 0);
 }
 
 void tsi_procsig_ready(void *tag, int32_t what) {

@@ -11,6 +11,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_exit", "void", &["double"], f(Flag::NORETURN, Flag::NOUNWIND)),
     // `runtime/procsig.c`: a listener for a signal by name, or `exit`.
     rt("ts_process_on", "void", &["ptr", "ptr", "double"], Flag::NONE),
+    rt("ts_process_listener_count", "double", &["ptr"], Flag::NOUNWIND),
     rt("ts_abort", "void", &[], f(Flag::NORETURN, Flag::NOUNWIND)),
     rt("ts_cwd", "ptr", &[], Flag::NOUNWIND),
     // The one here that reports what the kernel refused, as a thrown `Error`.
@@ -74,7 +75,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_umask", "double", &["double", "i64"], Flag::NOUNWIND),
     // A signal name this platform has not got is a `TypeError`, and a kernel
     // refusal is an `Error`.
-    rt("ts_kill", "void", &["double", "ptr"], Flag::NONE),
+    rt("ts_kill", "void", &["double", "ptr"], Flag::UNKNOWN),
     rt("ts_emit_warning", "void", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_rss", "double", &[], Flag::NOUNWIND),
     rt("ts_memory_usage", "ptr", &["ptr"], Flag::NOUNWIND),

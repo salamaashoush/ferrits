@@ -12310,6 +12310,7 @@ fn raises_system_errors(u: &crate::loader::Unit<'_>) -> bool {
     u.deps.iter().any(|(_, d)| matches!(d, crate::loader::Dep::Builtin(m) if MODULES.contains(m)))
         || u.source.contains("chdir")
         || u.source.contains("fetch")
+        || u.source.contains("kill")
 }
 
 /// The type arguments a builtin name is given: as written, or already

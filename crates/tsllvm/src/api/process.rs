@@ -107,8 +107,11 @@ members! {
         // declared parameter can say: node also takes a number, and a
         // parameter that is `string | number` would need a union the table
         // cannot spell. A number written here is an error naming the type.
-        opt1 kill(Num, Str) -> Void =
-            Lower::Rt("ts_kill", &[At(0), AtOr(1, S("SIGTERM"))]);
+        fn listenerCount(Str) -> Num = Lower::Rt("ts_process_listener_count", &[At(0)]);
+        // The signal is a name or a number, which the runtime reads off the
+        // `unknown` it arrives as; left off it is `SIGTERM`.
+        opt1 kill(Num, Unknown) -> Void =
+            Lower::Rt("ts_kill", &[At(0), AtOr(1, Lit::Undef)]);
 
         opt1 emitWarning(Str, Str) -> Void =
             Lower::Rt("ts_emit_warning", &[At(0), AtOr(1, Lit::Undef)]);

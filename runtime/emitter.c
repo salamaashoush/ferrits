@@ -109,6 +109,12 @@ int32_t tsi_listen_shapes(const TsListener *head) {
   return bits;
 }
 
+int64_t tsi_listener_count(TsListener *head) {
+  int64_t n = 0;
+  for (; head; head = head->next) n++;
+  return n;
+}
+
 void tsi_listeners_free(TsListener **head) {
   TsListener *l = *head;
   *head = NULL;

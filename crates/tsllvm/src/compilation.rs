@@ -142,7 +142,60 @@ impl Query {
 pub struct Bindings(BTreeMap<SymbolId, String>);
 
 impl Bindings {
-    pub fn new(program: &Program<'_>) -> Self {
+    pub fn new(program: &Program<'_>, semantic: &Semantic<'_>) -> Self {
+        let mut out = Self::imports(program);
+        // A `const` bound to a module or a member of one names it, as an
+        // import does: `const proc = globalThis.process`, then
+        // `typeof proc?.on`. A `const` is never assigned, so the name is that
+        // path wherever it is read.
+        for node in semantic.nodes().iter() {
+            let oxc_ast::AstKind::VariableDeclaration(v) = node.kind() else { continue };
+            if v.kind != VariableDeclarationKind::Const {
+                continue;
+            }
+            for d in &v.declarations {
+                let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init) else { continue };
+                let (Some(symbol), Some(path)) = (id.symbol_id.get(), out.path_of(init, semantic)) else { continue };
+                out.0.insert(symbol, path);
+            }
+        }
+        out
+    }
+
+    /// The module path an expression reads, where it reads one: a module
+    /// global, an import or a `const` already bound to one, and members of
+    /// those.
+    fn path_of(&self, e: &Expression<'_>, semantic: &Semantic<'_>) -> Option<String> {
+        match e.without_parentheses() {
+            Expression::Identifier(r) => {
+                let symbol = r.reference_id.get().and_then(|id| semantic.scoping().get_reference(id).symbol_id());
+                match symbol {
+                    Some(s) => self.0.get(&s).cloned(),
+                    None => crate::infer::global_module(r.name.as_str()).map(String::from),
+                }
+            }
+            Expression::StaticMemberExpression(m) => self.member_path_of(&m.object, m.property.name.as_str(), semantic),
+            Expression::ChainExpression(c) => match &c.expression {
+                ChainElement::StaticMemberExpression(m) => self.member_path_of(&m.object, m.property.name.as_str(), semantic),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn member_path_of(&self, object: &Expression<'_>, name: &str, semantic: &Semantic<'_>) -> Option<String> {
+        match object.without_parentheses() {
+            Expression::Identifier(g)
+                if matches!(g.name.as_str(), "globalThis" | "global")
+                    && g.reference_id.get().and_then(|id| semantic.scoping().get_reference(id).symbol_id()).is_none() =>
+            {
+                crate::infer::global_module(name).map(String::from)
+            }
+            object => Some(format!("{}.{name}", self.path_of(object, semantic)?)),
+        }
+    }
+
+    fn imports(program: &Program<'_>) -> Self {
         let mut out = Self::default();
         for stmt in &program.body {
             let Statement::ImportDeclaration(import) = stmt else {

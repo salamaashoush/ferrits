@@ -6164,6 +6164,22 @@ impl<'a> Infer<'a> {
         {
             return self.tc_symbol_call(c, &m.object, name, m.span);
         }
+        // `proc[on ? "on" : "off"](signal, f)`: a call of whichever of a
+        // builtin module's functions the key names, each typed as the call
+        // it is, which the builder makes by comparing the key.
+        if let Expression::ComputedMemberExpression(m) = &c.callee
+            && let Some(dep @ Dep::Builtin(_)) = self.module_of(&m.object)
+            && let Some(names) = self.literal_key_names(&m.expression)
+            && names.len() > 1
+        {
+            self.record_index_key(m.expression.node_id(), IndexKey::Set(names.clone()));
+            let mut parts = super::UnionParts::default();
+            for name in names {
+                let t = self.tc_module_call(dep, &name, c, m.span, hint);
+                self.collect_member(t, &mut parts);
+            }
+            return self.assemble_union(c.span, parts);
+        }
         // `o[k](...)` where `k` is a name the program wrote, which is the same
         // member `[k]() { ... }` declares. The index is read rather than
         // typed, exactly as the well-known one above is, and what is left is

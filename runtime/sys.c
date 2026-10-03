@@ -1579,21 +1579,49 @@ int tsi_signal_number(const char *name) {
 #ifdef __wasi__
 [[noreturn]]
 #endif
-void ts_kill(double pid, TsString *sig) {
-  const char *name = tsi_cstr(sig);
-  int n = tsi_signal_number(name);
-  if (n < 0) {
-    char buf[128];
-    snprintf(buf, sizeof buf, "Unknown signal: %s", name);
-    tsi_throw_named("TypeError", buf);
+void ts_kill(double pid, void *sig) {
+  // The signal as node takes it: a name, a number, or left off for
+  // `SIGTERM`. A number is sent as it is, `0` asking only whether the
+  // process is there.
+  int n;
+  uintptr_t bits = (uintptr_t)sig;
+  void *bare = (void *)(bits & ~(uintptr_t)7);
+  if (!sig) {
+    n = tsi_signal_number("SIGTERM");
+  } else if (tsi_unknown_slot[bits & 7] == TSI_UNK_NUM) {
+    double d;
+    memcpy(&d, bare, sizeof d);
+    n = (int)d;
+  } else if (tsi_unknown_slot[bits & 7] == TSI_UNK_STR) {
+    const char *name = tsi_cstr((TsString *)bare);
+    n = tsi_signal_number(name);
+    if (n < 0) {
+      char buf[128];
+      snprintf(buf, sizeof buf, "Unknown signal: %s", name);
+      tsi_throw_named("TypeError", buf);
+    }
+  } else {
+    tsi_throw_named("TypeError", "The \"signal\" argument must be of type string or number");
   }
 #ifdef __wasi__
   // WASI has no signals and no other process to send one to. node under a
   // WASI host cannot either, so what is refused is refused by name.
   (void)pid;
-  tsi_throw_named("Error", "ESRCH, WASI has no process to signal");
+  const TsSysCall call = {.syscall = "kill"};
+  tsi_throw_system("kill ESRCH", ESRCH, &call);
 #else
-  if (kill((pid_t)pid, n)) tsi_throw_named("Error", strerror(errno));
+  if (kill((pid_t)pid, n)) {
+    // node's system error: `kill ESRCH`, with the code and the call on it,
+    // which is how a program tells a dead process from one it may not signal.
+    const int err = errno;
+    const char *code;
+    const char *text;
+    tsi_uv_error(err, &code, &text);
+    char msg[64];
+    snprintf(msg, sizeof msg, "kill %s", code);
+    const TsSysCall call = {.syscall = "kill"};
+    tsi_throw_system(msg, err, &call);
+  }
 #endif
 }
 

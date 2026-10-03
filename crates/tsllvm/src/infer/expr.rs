@@ -3753,6 +3753,22 @@ impl<'a> Infer<'a> {
     /// trying to avoid. What the builder reads back is recorded here: by then
     /// `erase_literal_types` has turned every `StrLit` into `string`, so the
     /// name has to be kept rather than re-derived.
+    /// The names a key may be, where it is a string drawn from a set the
+    /// program wrote: the check stage keeps `on ? "on" : "off"` as the two
+    /// literals, where infer reads a conditional as the string it is.
+    pub(super) fn literal_key_names(&mut self, key: &'a Expression<'a>) -> Option<Vec<String>> {
+        let k = self.tc_expr(key, None);
+        let k = match k.inner() {
+            Ty::Str => self.checked_type(key.node_id()).and_then(|t| self.lower(key.span(), t).ok()).unwrap_or(k),
+            _ => k,
+        };
+        match k.inner() {
+            Ty::StrSet(names) => Some(names.clone()),
+            Ty::StrLit(name) => Some(vec![name.clone()]),
+            _ => None,
+        }
+    }
+
     fn keyed_name(&mut self, key: &'a Expression<'a>) -> (Ty, Option<String>) {
         let written = self.written_key(key);
         let k = self.tc_expr(key, None);

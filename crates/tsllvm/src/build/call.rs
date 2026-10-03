@@ -820,6 +820,35 @@ impl<'a> Builder<'a> {
         {
             return Ok(done);
         }
+        // A call of whichever of a module's functions the key names: the key
+        // compared once, and the call that name makes.
+        if let Expression::ComputedMemberExpression(m) = &c.callee
+            && let Some(dep) = self.module_of(&m.object)
+            && let Some(crate::infer::IndexKey::Set(names)) = self.a.index_plan(self.scope, m.expression.node_id()).cloned()
+        {
+            let (rv, kt, kr) = self.expr(&m.expression)?;
+            let key = self.materialise(rv, kt, kr);
+            let output = self.temp(ty.clone(), repr);
+            let join = self.fresh();
+            for name in names {
+                let literal = self.intern(&name);
+                let test = self.rt_call("ts_str_eq", vec![key.clone(), Operand::Const(Const::Str(literal))], Ty::Bool, Repr::Int);
+                let cond = self.into_temp(test, Ty::Bool, Repr::Int);
+                let (found, next) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond, then: found, else_: next });
+                self.start(found);
+                let (rv, got, r) = self.module_call(dep, &name, c, ty.clone(), repr)?;
+                let (rv, _, _) = self.convert(rv, got, r, &ty, repr);
+                self.emit(StmtKind::Assign(Place::Local(output), rv));
+                self.terminate(Term::Goto(join));
+                self.start(next);
+            }
+            let invalid = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(invalid));
+            self.terminate(Term::Unreachable);
+            self.start(join);
+            return Ok((RValue::Use(Operand::Copy(Place::Local(output))), ty, repr));
+        }
         if let Expression::StaticMemberExpression(m) = &c.callee {
             return self.member_call(c, m, ty, repr);
         }
@@ -2438,7 +2467,6 @@ impl<'a> Builder<'a> {
         let Some(Ty::Fn(signature)) = member.value_type() else {
             return err(self.file, span, format!("{}.{} is not available as a function value", member.surface, member.name));
         };
-        let lower = member.value.expect("callable API member");
         let symbol = format!("ts.api.{}.{}.value", sanitise(member.surface), sanitise(member.name));
         if !self.extra.iter().any(|body| body.name == symbol) {
             let saved = self.swap_out();
@@ -2447,15 +2475,21 @@ impl<'a> Builder<'a> {
             let env = self.body.new_local(Ty::Undef, Repr::F64, None);
             self.body.params.push(env);
             let mut values = Vec::new();
-            for ty in &signature.params {
+            for (i, ty) in signature.params.iter().enumerate() {
+                // A parameter the caller may leave off arrives as the absence
+                // a call pads with.
+                let ty = if i >= signature.min_args { ty.clone().opt() } else { ty.clone() };
                 let local = self.body.new_local(ty.clone(), Repr::F64, None);
                 self.body.params.push(local);
-                values.push((Operand::Copy(Place::Local(local)), ty.clone(), Repr::F64));
+                values.push((Operand::Copy(Place::Local(local)), ty, Repr::F64));
             }
             self.reserve_argc(signature.min_args < signature.params.len());
             let entry = self.fresh();
             self.start_entry(entry);
-            let result = lower(self, &values, span);
+            let result = match member.value {
+                Some(lower) => lower(self, &values, span),
+                None => self.plain_call_value(member, &signature, &values, span),
+            };
             if let Ok((rv, ty, repr)) = &result {
                 let (rv, ty, repr) = self.convert(rv.clone(), ty.clone(), *repr, &signature.ret, Repr::F64);
                 let value = self.into_temp(rv, ty, repr);
@@ -2468,6 +2502,56 @@ impl<'a> Builder<'a> {
         }
         let value = self.static_closure(symbol, crate::ty::FunctionKind::NonConstructor);
         Ok((value, Ty::Fn(signature), Repr::F64))
+    }
+
+    /// The body of a table member read as a value whose lowering is one
+    /// runtime call: each argument converted to what the helper takes, a
+    /// default standing in for one the caller left off.
+    fn plain_call_value(
+        &mut self, member: &'static crate::api::Member, signature: &crate::ty::FnTy, values: &[(Operand, Ty, Repr)], span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let crate::api::Lower::Rt(helper, spec) = member.lower else {
+            return err(self.file, span, format!("{}.{} is not available as a function value", member.surface, member.name));
+        };
+        let Some(rt) = crate::rt::find(helper) else {
+            return err(self.file, span, format!("the runtime has no `{helper}`"));
+        };
+        let argr = crate::api::rt_arg_reprs(spec, rt, signature.params.len());
+        let mut supplied = Vec::with_capacity(values.len());
+        for (i, (v, ty, r)) in values.iter().enumerate() {
+            let want = &signature.params[i];
+            let wr = argr.get(i).copied().unwrap_or(Repr::F64);
+            let default = spec.iter().find_map(|a| match a {
+                crate::api::Arg::AtOr(j, lit) if *j == i => Some(*lit),
+                _ => None,
+            });
+            let value = match default {
+                Some(lit) if ty.is_opt() && !want.is_opt() => {
+                    let missing = self.is_undefined(v.clone(), ty);
+                    let out = self.temp(want.clone(), wr);
+                    let (fill, given, join) = (self.fresh(), self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: missing, then: fill, else_: given });
+                    self.start(fill);
+                    let lit = Operand::Const(self.lit(lit));
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(lit)));
+                    self.terminate(Term::Goto(join));
+                    self.start(given);
+                    let (rv, _, _) = self.convert(RValue::Use(v.clone()), ty.inner().clone(), *r, want, wr);
+                    self.emit(StmtKind::Assign(Place::Local(out), rv));
+                    self.terminate(Term::Goto(join));
+                    self.start(join);
+                    Operand::Copy(Place::Local(out))
+                }
+                _ => {
+                    let (rv, t, r) = self.convert(RValue::Use(v.clone()), ty.clone(), *r, want, wr);
+                    self.materialise(rv, t, r)
+                }
+            };
+            supplied.push(value);
+        }
+        let args = self.table_args(spec, &supplied, supplied.len(), None, None, span, (member.surface, member.name), &signature.ret)?;
+        let rv = self.rt_call(rt.name, args, signature.ret.clone(), Repr::F64);
+        Ok((rv, signature.ret.clone(), Repr::F64))
     }
 
     pub(in crate::build) fn module_call(
@@ -3228,7 +3312,7 @@ impl<'a> Builder<'a> {
         let Some(m) = crate::api::find(module, name) else {
             return err(self.file, span, format!("`{module}.{name}` is not supported yet in the MIR builder"));
         };
-        if m.value.is_some() { return self.api_as_value(m, span); }
+        if m.value.is_some() || m.plain_call() { return self.api_as_value(m, span); }
         // The one property whose type is the asking file's rather than the
         // table's, through the same helper the checker asks.
         let ret = crate::infer::port_property(self.a, self.file, module, name)

@@ -143,5 +143,7 @@ void tsi_emit_bool_at(TsListener **head, bool v, TS_EMIT_HOOKS);
 // listener that captured its own emitter makes: an emitter calls it when it
 // reaches its terminal state rather than waiting for a count that never falls.
 void tsi_listeners_free(TsListener **head);
+// How many listeners a list holds, which is `listenerCount`.
+int64_t tsi_listener_count(TsListener *head);
 
 #endif
