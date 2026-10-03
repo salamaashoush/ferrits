@@ -1909,6 +1909,9 @@ pub struct Analysis {
     /// `(x as any)[k]` read through the cast: the member `x` has under `k`,
     /// which is what the cast was hiding from `tsc` and not from the value.
     pub cast_reads: HashSet<NodeId>,
+    /// `json.name` off a value `tsc` types `any` and this compiler holds as an
+    /// `unknown`: the property the value has at run time, read by name.
+    pub any_reads: HashSet<NodeId>,
     /// Calls through a method under `!` or `as`, `c.m!(x)` and `(c.m as F)(x)`,
     /// which are the method call once the types are gone.
     pub asserted_methods: HashSet<(u32, NodeId)>,
@@ -3666,6 +3669,15 @@ pub struct Infer<'a> {
     yield_probe: Option<Vec<Ty>>,
     /// Every generic function declared inside a body, by its binding.
     local_generics: HashMap<SymbolId, (FileId, &'a Function<'a>)>,
+    /// Every function declared in a body that is not generic, which a call
+    /// handing a structural parameter a wider layout compiles again for it.
+    local_plain: HashMap<SymbolId, (FileId, &'a Function<'a>)>,
+    /// The parameter types the next lambda typed takes in place of its
+    /// annotations: an instance of a body-local function made for a call.
+    forced_params: Option<Vec<Ty>>,
+    /// A `catch` handler typed to ask whether it reads a member off its
+    /// reason, which is the question a read off an `any` would answer away.
+    reason_probe: bool,
     /// Each one's instances, by the scope the call was typed in, the binding
     /// and the type arguments: the instance's scope and signature.
     local_generic_instances: HashMap<(u32, SymbolId, Vec<Ty>), (u32, crate::ty::FnTy)>,
@@ -3972,6 +3984,9 @@ fn typed<'a>(
         yield_ty: None,
         yield_probe: None,
         local_generics: HashMap::default(),
+        local_plain: HashMap::default(),
+        forced_params: None,
+        reason_probe: false,
         local_generic_instances: HashMap::default(),
         local_generic_owner: HashMap::default(),
         local_instance_fns: Vec::new(),

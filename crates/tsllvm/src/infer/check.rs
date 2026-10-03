@@ -1998,6 +1998,8 @@ impl<'a> Infer<'a> {
                 let Some(sym) = self.binding_sym(id) else { return };
                 if f.type_parameters.is_some() {
                     self.local_generics.insert(sym, (self.file, f));
+                } else {
+                    self.local_plain.insert(sym, (self.file, f));
                 }
                 if !self.a.var_ty.contains_key(&sym) {
                     let (params, ret) = self.in_own_type_params(f.type_parameters.as_deref(), |me| {

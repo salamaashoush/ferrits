@@ -1437,6 +1437,34 @@ void ts_check_initialized(void *value, TsString *message) {
 [[noreturn]] void ts_null_write(int32_t is_null, TsString *key);
 [[noreturn]] void ts_null_write(int32_t is_null, TsString *key) { null_access(is_null, key, 1); }
 
+// A property read off a value `tsc` types `any`, `JSON.parse(text).name`: a
+// record answers its entry and an array or a string its `length`, and any
+// other value `undefined`, as node reads a property a value lacks. `null` and
+// `undefined` throw the read's `TypeError`. The value is borrowed and what
+// comes back is a reference of the caller's own.
+void *ts_unknown_member(void *value, TsString *key);
+void *ts_unknown_member(void *value, TsString *key) {
+  const int slot = value ? tsi_unknown_slot[(uintptr_t)value & 7] : TSI_UNK_NULL;
+  if (!value || slot == TSI_UNK_NULL) null_access(value != NULL, key, 0);
+  void *bare = (void *)((uintptr_t)value & ~(uintptr_t)7);
+  const int length = strcmp(tsi_cstr(key), "length") == 0;
+  switch (slot) {
+    case TSI_UNK_REC: {
+      tsi_unknown_record_check(bare);
+      uint64_t *at = ts_map_slot((TsMap *)bare, 0, key);
+      void *held = at ? tsi_word_ptr(*at) : NULL;
+      if (held) tsi_unknown_ops->dup(held);
+      return held;
+    }
+    case TSI_UNK_ARR:
+      return length ? tsi_unknown_num((double)((TsArray *)bare)->len) : NULL;
+    case TSI_UNK_STR:
+      return length ? tsi_unknown_num((double)((TsString *)bare)->u16len) : NULL;
+    default:
+      return NULL;
+  }
+}
+
 // A call through a function the program said is there, `f!()` or
 // `(o.f as F)()`, which is not: node throws off the call rather than off a
 // read, naming the callee.

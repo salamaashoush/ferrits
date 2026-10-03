@@ -491,6 +491,7 @@ impl<'a> Infer<'a> {
         this_param: Option<Ty>,
     ) -> Ty {
         let is_arrow = function_kind == crate::ty::FunctionKind::Arrow;
+        let forced = self.forced_params.take();
         // Contextual typing: `xs.map(x => x * 2)` gets `x: number` from the
         // signature of `map`, so the annotation is optional in the common case.
         let hint_fn = match hint.map(|h| h.inner()) {
@@ -543,6 +544,7 @@ impl<'a> Infer<'a> {
         for (i, p) in params.items.iter().enumerate() {
             let mut from_default = false;
             let t = match &p.type_annotation {
+                _ if let Some(t) = forced.as_ref().and_then(|f| f.get(i)) => t.clone(),
                 // Inside a generic function's instance, the position says
                 // what the parameter is more exactly than the annotation
                 // does: the annotation is the implementation's bound and the
@@ -953,6 +955,70 @@ impl<'a> Infer<'a> {
 }
 
 impl<'a> Infer<'a> {
+    /// A call to a function declared inside a body that hands a structural
+    /// parameter a layout merely containing the declared one.
+    ///
+    /// `specialise_plain` compiles a top-level function again for such a
+    /// call; this is the same for one declared in a body, made the way an
+    /// instance of a body-local generic is, so it captures what the
+    /// declaration captures. `None` where every argument already fits.
+    pub(super) fn tc_local_specialised_call(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        sym: SymbolId,
+        f: &'a Function<'a>,
+    ) -> Option<Ty> {
+        let body = f.body.as_ref()?;
+        let Some(Ty::Fn(declared)) = self.a.var_ty.get(&sym).cloned() else { return None };
+        let over = self.param_overrides(c, &declared.params);
+        if over.is_empty() {
+            return None;
+        }
+        let mut params = declared.params.clone();
+        for (i, t) in over {
+            if let Some(slot) = params.get_mut(i) {
+                *slot = t;
+            }
+        }
+        let owner = self.local_generic_owner.get(&(self.scope, sym)).copied().unwrap_or(self.scope);
+        let at = (owner, sym, params.clone());
+        let (scope, ft) = match self.local_generic_instances.get(&at) {
+            Some(known) => known.clone(),
+            None => {
+                let outer = self.scope;
+                let scope = self.fresh_scope();
+                self.scope = scope;
+                let mut provisional = (*declared).clone();
+                provisional.params = params.clone();
+                self.local_generic_instances.insert(at.clone(), (scope, provisional));
+                self.local_generic_owner.insert((scope, sym), owner);
+                self.forced_params = Some(params);
+                let t = self.tc_lambda(
+                    f.node_id(),
+                    &f.params,
+                    LamBody::Block(body),
+                    f.return_type.as_deref(),
+                    f.r#async,
+                    None,
+                    GenericSyntax::Fn(f).function_kind(),
+                    None,
+                );
+                self.forced_params = None;
+                self.scope = outer;
+                let Ty::Fn(ft) = t else { return Some(Ty::Error) };
+                let ft = *ft;
+                self.local_generic_instances.insert(at, (scope, ft.clone()));
+                self.a.local_instances.entry((owner, sym)).or_default().push(scope);
+                self.local_instance_fns.push((self.file, scope, f));
+                (scope, ft)
+            }
+        };
+        self.a.local_calls.insert((self.scope, c.node_id()), super::LocalCall { scope, node: f.node_id(), sig: ft.clone() });
+        self.tc_expr(&c.callee, None);
+        self.tc_call_args_rest(c, &ft.params, ft.min_args, ft.rest, "this function");
+        Some(ft.ret.clone())
+    }
+
     /// A call to a generic function declared inside a body.
     ///
     /// `tsc` reads its type parameters off each call. The body here is typed

@@ -380,7 +380,7 @@ impl<'a> Infer<'a> {
     /// container: `Workspace[]` handed to `{ path, name }[]` is a body that
     /// walks `Workspace`s, and a body that stores a narrower value into one is
     /// a refusal in that body rather than a wrong answer here.
-    fn param_overrides(&mut self, c: &'a CallExpression<'a>, params: &[Ty]) -> Vec<(usize, Ty)> {
+    pub(super) fn param_overrides(&mut self, c: &'a CallExpression<'a>, params: &[Ty]) -> Vec<(usize, Ty)> {
         let mut out = Vec::new();
         for (i, want) in params.iter().enumerate() {
             // An argument left off says nothing about the layout.
@@ -424,7 +424,7 @@ impl<'a> Infer<'a> {
         }
         let present = match (w, g) {
             _ if w == g => return None,
-            (Ty::Shape(_), Ty::Shape(_)) if self.contains_layout(g, w) => g.clone(),
+            (Ty::Shape(_), _) if self.contains_layout(g, w) => g.clone(),
             (Ty::Unknown, _) if depth > 0 && !g.is_opt() => g.clone(),
             (Ty::Array(we), Ty::Array(ge)) => Ty::Array(Box::new(self.element_override(we, ge, depth)?)),
             (Ty::Set(we), Ty::Set(ge)) => Ty::Set(Box::new(self.element_override(we, ge, depth)?)),
@@ -468,11 +468,24 @@ impl<'a> Infer<'a> {
     }
 
     fn contains_layout(&mut self, got: &Ty, want: &Ty) -> bool {
-        let (Ty::Shape(w), Ty::Shape(gi)) = (want.inner(), got.inner()) else { return false };
+        let Ty::Shape(w) = want.inner() else { return false };
         let wf = match self.a.shapes.get(*w as usize) {
             Some(s) => s.fields.clone(),
             None => return false,
         };
+        // A builtin or a class reaching a layout of what it carries, a
+        // `Response` handed to `{ headers: { get(name): string | null } }`:
+        // the body compiled for the value reads the properties it has,
+        // where a layout would have needed them copied out at offsets.
+        let required = || wf.iter().filter(|f| !f.ty.is_opt());
+        if crate::ty::builtin(got.inner()).is_some() {
+            return !wf.is_empty() && required().all(|f| crate::api::property_on(got.inner(), &f.name).is_some());
+        }
+        if let Ty::Class(c) = got.inner() {
+            let Some(ci) = self.a.classes.get(c) else { return false };
+            return !wf.is_empty() && required().all(|f| ci.field(&f.name).is_some() || ci.getters.contains_key(&f.name));
+        }
+        let Ty::Shape(gi) = got.inner() else { return false };
         let gf = match self.a.shapes.get(*gi as usize) {
             Some(s) => s.fields.clone(),
             None => return false,

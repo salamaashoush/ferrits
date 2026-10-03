@@ -4467,7 +4467,9 @@ impl<'a> Infer<'a> {
         let quiet = std::mem::replace(&mut self.quiet, true);
         let before = self.quiet_errors;
         let probe = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![Ty::Unknown], Ty::Never)));
+        let probing = std::mem::replace(&mut self.reason_probe, true);
         self.tc_expr(handler, Some(&probe));
+        self.reason_probe = probing;
         let clean = self.quiet_errors == before;
         self.quiet_errors = before;
         self.quiet = quiet;
@@ -6487,6 +6489,12 @@ impl<'a> Infer<'a> {
                 && let Some((file, f)) = self.local_generics.get(&sym).copied()
             {
                 return self.tc_local_generic_call(c, sym, file, f, hint);
+            }
+            if let Some(sym) = self.sym_of(id)
+                && let Some((_, f)) = self.local_plain.get(&sym).copied()
+                && let Some(t) = self.tc_local_specialised_call(c, sym, f)
+            {
+                return t;
             }
             let shadowed = self.sym_of(id).is_some_and(|s| self.a.var_ty.contains_key(&s));
             // A generic function has no signature yet: which one this call

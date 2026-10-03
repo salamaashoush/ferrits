@@ -3899,7 +3899,21 @@ impl<'a> Infer<'a> {
         }
         // What the member is where the chain reaches it, on the value that
         // is there; the chain's own `undefined` is added once, at its root.
-        self.tc_member_of(obj.inner().clone(), &prop, m.span)
+        let mark = self.error_mark();
+        let t = self.tc_member_of(obj.inner().clone(), &prop, m.span);
+        // `JSON.parse(text).name`: `any` to `tsc`, an `unknown` here, and a
+        // property no rule reads off one is whatever the value holds under
+        // the name.
+        if self.error_mark() != mark
+            && !self.reason_probe
+            && *obj.inner() == Ty::Unknown
+            && self.checked_type(m.object.node_id()).is_some_and(|t| self.checked_is_any(t))
+        {
+            self.rollback_errors(mark);
+            self.a.any_reads.insert(m.node_id());
+            return Ty::Unknown;
+        }
+        t
     }
 
     /// The name a computed key names, where it names one, and the key's type

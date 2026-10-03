@@ -892,6 +892,11 @@ impl<'a> Builder<'a> {
             return Ok(self.convert(rv, t, Repr::F64, &ty, repr));
         }
 
+        if base == Ty::Unknown && self.a.any_reads.contains(&node) {
+            let key = Operand::Const(Const::Str(self.intern(prop)));
+            let rv = self.rt_call("ts_unknown_member", vec![o, key], Ty::Unknown, Repr::F64);
+            return Ok(self.convert(rv, Ty::Unknown, Repr::F64, &ty, repr));
+        }
         if let Ty::Iface(view) = &base
             && self.a.cast_reads.contains(&node)
         {
