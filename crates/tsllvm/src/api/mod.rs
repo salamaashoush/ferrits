@@ -418,6 +418,15 @@ impl Member {
             && spec.iter().all(|a| matches!(a, Arg::At(_) | Arg::AtOr(..) | Arg::Const(_) | Arg::Ops | Arg::OpsOf(_)))
     }
 
+    /// Whether the table says what leaving argument `i` off means: a default,
+    /// the receiver's length, or the helper being told it was not written.
+    /// An `undefined` there is the same as leaving it off, as TypeScript's
+    /// optional parameter is.
+    pub fn defaults_at(&self, i: usize) -> bool {
+        let Lower::Rt(_, spec) = self.lower else { return false };
+        i >= self.min && spec.iter().any(|a| matches!(a, Arg::AtOr(j, _) | Arg::AtOrLen(j) | Arg::Have(j) if *j == i))
+    }
+
     pub fn value_type(&self) -> Option<Ty> {
         if self.value.is_none() && !self.plain_call() {
             return None;

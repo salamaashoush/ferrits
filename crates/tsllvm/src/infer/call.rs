@@ -4092,6 +4092,7 @@ impl<'a> Infer<'a> {
                 // was `is_num()` when only `Math` and `String` reached here,
                 // which read "expected `string`, found `string`" the first
                 // time a surface with a string parameter did.
+                let want = if member.defaults_at(i) && !want.is_opt() { want.opt() } else { want };
                 self.check_assign(e.span(), &t, &want);
             }
         }
@@ -5692,7 +5693,8 @@ impl<'a> Infer<'a> {
                     }
                     Some(want) => {
                         let got = self.tc_expr(e, Some(want));
-                        self.check_assign(e.span(), &got, want);
+                        let want = if member.defaults_at(i) && !want.is_opt() { want.clone().opt() } else { want.clone() };
+                        self.check_assign(e.span(), &got, &want);
                     }
                     // Past the declared parameters, which is where a
                     // variadic member's arguments live. They still have to
@@ -6330,7 +6332,9 @@ impl<'a> Infer<'a> {
                         }
                         Some(want) => {
                             let got = self.tc_expr(e, Some(want));
-                            self.check_assign(e.span(), &got, want);
+                            let defaults = crate::api::find(&module, &member).is_some_and(|m| m.defaults_at(i));
+                            let want = if defaults && !want.is_opt() { want.clone().opt() } else { want.clone() };
+                            self.check_assign(e.span(), &got, &want);
                         }
                         None => {
                             self.tc_expr(e, None);

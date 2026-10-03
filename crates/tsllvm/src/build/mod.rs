@@ -293,6 +293,10 @@ pub struct Builder<'a> {
     /// only where it was called with no receiver: every read or write
     /// through `this` throws node's `TypeError` where it is.
     detached: bool,
+    /// The arguments of the call at this span that may be `undefined` where
+    /// the parameter is optional, each with its test: `args_as` makes them
+    /// and `table_args` puts the declared default in where one is absent.
+    absent_args: Option<(Span, Vec<(usize, Operand)>)>,
     /// Whether the read out of a tagged value being converted has had its
     /// test made already: `checked_narrow` sets it around the read it
     /// guarded, so `convert` does not guard it twice.

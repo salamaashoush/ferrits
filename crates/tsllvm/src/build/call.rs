@@ -595,6 +595,7 @@ impl<'a> Builder<'a> {
             .and_then(|a| a.as_expression())
             .is_some_and(|e| matches!(self.node_ty(e.node_id()).inner(), Ty::Fn(_)));
         let given = c.arguments.len();
+        let mut absent = Vec::new();
         for (i, arg) in c.arguments.iter().enumerate() {
             let Some(e) = arg.as_expression() else {
                 return err(self.file, c.span, "spread arguments are not supported yet in the MIR builder");
@@ -603,12 +604,31 @@ impl<'a> Builder<'a> {
                 .cloned()
                 .unwrap_or(Ty::Void);
             let wr = reprs.get(i).copied().unwrap_or(Repr::F64);
+            // An `undefined` where the parameter takes none, which the
+            // checker allows only where the table says what leaving the
+            // argument off means: tested here, and read past where present.
+            let held = self.node_ty(e.node_id());
+            if held.is_opt() && !want.is_opt() && want != Ty::Void && !matches!(held.inner(), Ty::Sum(_) | Ty::Unknown) {
+                let (rv, t, r) = self.expr(e)?;
+                // An optional number is boxed in a double whatever the repr
+                // the present one would have had.
+                let r = if t.inner().is_ptr() { r } else { Repr::F64 };
+                let raw = self.materialise(rv, t.clone(), r);
+                let missing = self.is_undefined(raw.clone(), &t);
+                absent.push((i, missing));
+                let from = if t.inner().is_ptr() || t.inner().is_num() { t.inner().clone() } else { t.clone() };
+                let (rv, t, r) = self.convert(RValue::Use(raw), from, r, &want, wr);
+                let o = self.materialise(rv, t, r);
+                out.push(o);
+                continue;
+            }
             let (rv, t, r) = self.expr_as(e, &want, wr)?;
             let o = self.materialise(rv, t.clone(), r);
             let later = self.rest_impure(c.arguments[i + 1..].iter().map(|a| a.as_expression()));
             let o = self.snapshot(o, &t, r, later);
             out.push(o);
         }
+        self.absent_args = (!absent.is_empty()).then_some((c.span, absent));
         Ok(out)
     }
 
@@ -2831,6 +2851,52 @@ impl<'a> Builder<'a> {
                     self.into_temp(RValue::Len(o.clone()), Ty::Num, Repr::Int)
                 }
             });
+        }
+        // An argument written and found `undefined` is one left off: the
+        // default, the receiver's length, or the helper told it is absent.
+        // The call's own, which a method's table half names by the member's
+        // span inside it.
+        let absent = match self.absent_args.take() {
+            Some((at, absent)) if at.start <= span.start && span.end <= at.end => absent,
+            _ => Vec::new(),
+        };
+        for (i, missing) in absent {
+            for (k, a) in spec.iter().enumerate() {
+                let fill = match a {
+                    crate::api::Arg::AtOr(j, lit) if *j == i => {
+                        let ty = match lit {
+                            crate::api::Lit::Str(_) => Ty::Str,
+                            crate::api::Lit::Bool(_) => Ty::Bool,
+                            crate::api::Lit::Undef => Ty::Unknown,
+                            _ => Ty::Num,
+                        };
+                        Some((Operand::Const(self.lit(*lit)), ty))
+                    }
+                    crate::api::Arg::AtOrLen(j) if *j == i => {
+                        recv.map(|o| (self.into_temp(RValue::Len(o.clone()), Ty::Num, Repr::Int), Ty::Num))
+                    }
+                    crate::api::Arg::Have(j) if *j == i => {
+                        out[k] = self.into_temp(RValue::Unary(UnOp::Not, missing.clone()), Ty::Bool, Repr::Int);
+                        None
+                    }
+                    _ => None,
+                };
+                let Some((default, ty)) = fill else { continue };
+                let repr = self.operand_repr(&out[k]);
+                let from = self.operand_repr(&default);
+                let (default, _, _) = self.convert(RValue::Use(default), ty.clone(), from, &ty, repr);
+                let value = self.temp(ty, repr);
+                let (gone, here, join) = (self.fresh(), self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: missing.clone(), then: gone, else_: here });
+                self.start(gone);
+                self.emit(StmtKind::Assign(Place::Local(value), default));
+                self.terminate(Term::Goto(join));
+                self.start(here);
+                self.emit(StmtKind::Assign(Place::Local(value), RValue::Use(out[k].clone())));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                out[k] = Operand::Copy(Place::Local(value));
+            }
         }
         Ok(out)
     }

@@ -1026,7 +1026,9 @@ impl<'a> Infer<'a> {
                 }
                 Some(want) => {
                     let got = self.tc_expr(e, Some(want));
-                    self.check_assign(e.span(), &got, want);
+                    let defaults = matches!(dep, Dep::Builtin(m) if crate::api::find(m, prop).is_some_and(|m| m.defaults_at(i)));
+                    let want = if defaults && !want.is_opt() { want.clone().opt() } else { want.clone() };
+                    self.check_assign(e.span(), &got, &want);
                 }
                 // Past the declared parameters, which is where a variadic
                 // member's arguments live. They still have to be typed:
