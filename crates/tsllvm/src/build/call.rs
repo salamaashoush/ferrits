@@ -1861,6 +1861,9 @@ impl<'a> Builder<'a> {
             return self.call_free(&sig, c, ty, repr).map(Some);
         }
         let (rv, rt, rr) = self.expr(&m.object)?;
+        if crate::infer::Infer::iterates_itself(&rt, name) {
+            return Ok(Some(self.convert(rv, rt, rr, &ty, repr)));
+        }
         let recv = self.materialise(rv, rt.clone(), rr);
         // A receiver that is not a class holds the member in a slot the
         // way it holds `o.m`, so `o[k](...)` is `o.m(...)` under the
@@ -1883,6 +1886,201 @@ impl<'a> Builder<'a> {
         };
         let rv = self.call_with(func, args, ty.clone(), repr);
         Ok(Some((rv, ty, repr)))
+    }
+
+    /// `Array.from(source, map)`, answering `ty`: an array-like length, a
+    /// string, a table, a typed array, a generator or an iterator, each read
+    /// as `[...source]` reads it, with the map applied per element where one
+    /// is written. A typed array's own `from` is this into a `number[]`.
+    pub(in crate::build) fn array_from(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        ty: Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let answer = ty.clone();
+        let Some(e) = c.arguments.first().and_then(|a| a.as_expression())
+        else {
+            return err(self.file, span, "`Array.from` takes one argument");
+        };
+        // The map, which node applies per element with the
+        // index beside it. Read by neither half of this
+        // compiler before, so it was silently dropped.
+        let mapper = c.arguments.get(1).and_then(|a| a.as_expression());
+        // `Array.from({ length: n })`, whose argument is a
+        // length rather than something to read values out
+        // of. The object never exists at run time: only
+        // the field is read, so what is emitted is the
+        // same allocation `new Array<T>(n)` is, and the
+        // payload arrives zeroed. `tests/divergent/
+        // array_holes.ts` records what that means for a
+        // slot nothing wrote.
+        if let Some(Ty::Shape(i)) = self.node_ty_opt(e.node_id()).as_ref().map(Ty::inner) {
+            let shape = self.a.shapes[*i as usize].clone();
+            if shape.fields.len() == 1 && shape.fields[0].name == "length" {
+                let Ty::Array(elem) = ty.inner().clone() else {
+                    return err(
+                        self.file,
+                        span,
+                        "`Array.from` over a length answers an array",
+                    );
+                };
+                let len = match e {
+                    Expression::ObjectExpression(o) => {
+                        let mut found = None;
+                        for p in &o.properties {
+                            let ObjectPropertyKind::ObjectProperty(p) = p
+                            else {
+                                continue;
+                            };
+                            if p.key.static_name().as_deref() != Some("length")
+                            {
+                                continue;
+                            }
+                            let (rv, t, r) =
+                                self.expr_as(&p.value, &Ty::Num, Repr::Int)?;
+                            found = Some(self.materialise(rv, t, r));
+                        }
+                        found
+                    }
+                    _ => None,
+                };
+                let Some(len) = len else {
+                    return err(
+                        self.file,
+                        span,
+                        "`Array.from` needs its length written out at the call",
+                    );
+                };
+                let len = self.to_int(len);
+                if let Some(cb) = mapper {
+                    // Nothing to read the values out of,
+                    // so the callback is handed the
+                    // `undefined` node hands it and the
+                    // index, which is what makes this
+                    // idiom a range.
+                    return self.array_from_map(
+                        None, len, cb, &ty, span,
+                    );
+                }
+                let rv = self.rt_call(
+                    "ts_array_new",
+                    vec![
+                        Operand::Const(Const::Int(elem.layout(Repr::F64, self.a.target).0 as i64)),
+                        len,
+                        Operand::Const(Const::AnyOps((*elem).clone())),
+                    ],
+                    ty.clone(),
+                    repr,
+                );
+                return Ok((rv, ty, repr));
+            }
+        }
+        let (rv, at, ar) = self.expr(e)?;
+        let o = self.materialise(rv, at.clone(), ar);
+        // The source array the map reads, which for a
+        // mapped call is the *source's* element type and
+        // not the answer's.
+        let src_ty = match at.inner() {
+            Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) | Ty::Gen(x) => {
+                Ty::Array(Box::new((**x).clone()))
+            }
+            Ty::Str => Ty::Array(Box::new(Ty::Str)),
+            Ty::TypedArray(p) => Ty::Array(Box::new(p.elem_ty())),
+            _ => ty.clone(),
+        };
+        let built = if mapper.is_some() { &src_ty } else { &ty };
+        let ty = built.clone();
+        let rv = match at.inner() {
+            Ty::Str => self.rt_call("ts_str_chars", vec![o], ty.clone(), repr),
+            Ty::Array(_) => RValue::Use(o),
+            Ty::Iter(el) => {
+                self.runtime_array(el, "Array.from", span)?;
+                self.rt_call("ts_iter_rest", vec![o], ty.clone(), repr)
+            }
+            // The same dense snapshot `for...of` over a
+            // set walks and `values()` builds, which is
+            // the whole of what a set has to hand over.
+            Ty::Set(el) => {
+                self.runtime_array(el, "Array.from", span)?;
+                self.rt_call(crate::build::lower::collection::set_snapshot(el), vec![o], ty.clone(), repr)
+            }
+            // A typed array's payload is its width and an
+            // ordinary array's is a `number`, so this is a
+            // copy element by element rather than a
+            // snapshot: the load widens where the store
+            // does not.
+            // An integer width copies exactly into either
+            // payload; a float one needs the payload of doubles
+            // the representation pass asked for.
+            Ty::TypedArray(p) => {
+                let elem = p.elem_ty();
+                if p.is_float() {
+                    self.runtime_array(&elem, "Array.from", span)?;
+                }
+                let er = self.elem_r(&elem);
+                let (size, _) = elem.layout(er, self.a.target);
+                let seed = self.rt_call(
+                    "ts_array_new",
+                    vec![
+                        Operand::Const(Const::Int(size as i64)),
+                        Operand::Const(Const::Int(0)),
+                        elem_ops_operand(&elem),
+                    ],
+                    ty.clone(),
+                    Repr::F64,
+                );
+                let out = self.into_temp(seed, ty.clone(), Repr::F64);
+                let Some(dst) = out.local() else {
+                    return err(
+                        self.file,
+                        span,
+                        "`Array.from` needs its answer in a local",
+                    );
+                };
+                self.append_all(dst, o, &elem, er, span)?;
+                RValue::Use(out)
+            }
+            // Drained a step at a time, as `[...g]` drains one.
+            Ty::Gen(el) => {
+                let el = (**el).clone();
+                let er = self.elem_r(&el);
+                let (size, _) = el.layout(er, self.a.target);
+                let seed = self.rt_call(
+                    "ts_array_new",
+                    vec![
+                        Operand::Const(Const::Int(size as i64)),
+                        Operand::Const(Const::Int(0)),
+                        elem_ops_operand(&el),
+                    ],
+                    ty.clone(),
+                    Repr::F64,
+                );
+                let out = self.into_temp(seed, ty.clone(), Repr::F64);
+                let Some(dst) = out.local() else {
+                    return err(self.file, span, "`Array.from` needs its answer in a local");
+                };
+                self.drain_iterator(dst, (o, el.clone(), crate::build::stmt::SyncIterator::Generator), &el, er)?;
+                RValue::Use(out)
+            }
+            other => {
+                return err(self.file,
+                    span,
+                    format!("`Array.from` over {other} is not supported yet in the MIR builder"),
+                )
+            }
+        };
+        if let Some(cb) = mapper {
+            let src = self.into_temp(rv, ty.clone(), repr);
+            let len = self.into_temp(
+                RValue::Len(src.clone()),
+                Ty::Num,
+                Repr::Int,
+            );
+            return self.array_from_map(Some((src, ty)), len, cb, &answer, span);
+        }
+        Ok((rv, ty, repr))
     }
 
     /// A call through a member, `o.m(...)`: `m` is the member, which is the
@@ -2143,196 +2341,7 @@ impl<'a> Builder<'a> {
                         Repr::F64,
                     ));
                 }
-                "Array" if prop == "from" => {
-                    let Some(e) = c.arguments.first().and_then(|a| a.as_expression())
-                    else {
-                        return err(self.file, m.span, "`Array.from` takes one argument");
-                    };
-                    // The map, which node applies per element with the
-                    // index beside it. Read by neither half of this
-                    // compiler before, so it was silently dropped.
-                    let mapper = c.arguments.get(1).and_then(|a| a.as_expression());
-                    // `Array.from({ length: n })`, whose argument is a
-                    // length rather than something to read values out
-                    // of. The object never exists at run time: only
-                    // the field is read, so what is emitted is the
-                    // same allocation `new Array<T>(n)` is, and the
-                    // payload arrives zeroed. `tests/divergent/
-                    // array_holes.ts` records what that means for a
-                    // slot nothing wrote.
-                    if let Some(Ty::Shape(i)) = self.node_ty_opt(e.node_id()).as_ref().map(Ty::inner) {
-                        let shape = self.a.shapes[*i as usize].clone();
-                        if shape.fields.len() == 1 && shape.fields[0].name == "length" {
-                            let Ty::Array(elem) = ty.inner().clone() else {
-                                return err(
-                                    self.file,
-                                    m.span,
-                                    "`Array.from` over a length answers an array",
-                                );
-                            };
-                            let len = match e {
-                                Expression::ObjectExpression(o) => {
-                                    let mut found = None;
-                                    for p in &o.properties {
-                                        let ObjectPropertyKind::ObjectProperty(p) = p
-                                        else {
-                                            continue;
-                                        };
-                                        if p.key.static_name().as_deref() != Some("length")
-                                        {
-                                            continue;
-                                        }
-                                        let (rv, t, r) =
-                                            self.expr_as(&p.value, &Ty::Num, Repr::Int)?;
-                                        found = Some(self.materialise(rv, t, r));
-                                    }
-                                    found
-                                }
-                                _ => None,
-                            };
-                            let Some(len) = len else {
-                                return err(
-                                    self.file,
-                                    m.span,
-                                    "`Array.from` needs its length written out at the call",
-                                );
-                            };
-                            let len = self.to_int(len);
-                            if let Some(cb) = mapper {
-                                // Nothing to read the values out of,
-                                // so the callback is handed the
-                                // `undefined` node hands it and the
-                                // index, which is what makes this
-                                // idiom a range.
-                                return self.array_from_map(
-                                    None, len, cb, &ty, m.span,
-                                );
-                            }
-                            let rv = self.rt_call(
-                                "ts_array_new",
-                                vec![
-                                    Operand::Const(Const::Int(elem.layout(Repr::F64, self.a.target).0 as i64)),
-                                    len,
-                                    Operand::Const(Const::AnyOps((*elem).clone())),
-                                ],
-                                ty.clone(),
-                                repr,
-                            );
-                            return Ok((rv, ty, repr));
-                        }
-                    }
-                    let (rv, at, ar) = self.expr(e)?;
-                    let o = self.materialise(rv, at.clone(), ar);
-                    // The source array the map reads, which for a
-                    // mapped call is the *source's* element type and
-                    // not the answer's.
-                    let src_ty = match at.inner() {
-                        Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) | Ty::Gen(x) => {
-                            Ty::Array(Box::new((**x).clone()))
-                        }
-                        Ty::Str => Ty::Array(Box::new(Ty::Str)),
-                        Ty::TypedArray(p) => Ty::Array(Box::new(p.elem_ty())),
-                        _ => ty.clone(),
-                    };
-                    let built = if mapper.is_some() { &src_ty } else { &ty };
-                    let ty = built.clone();
-                    let rv = match at.inner() {
-                        Ty::Str => self.rt_call("ts_str_chars", vec![o], ty.clone(), repr),
-                        Ty::Array(_) => RValue::Use(o),
-                        Ty::Iter(el) => {
-                            self.runtime_array(el, "Array.from", m.span)?;
-                            self.rt_call("ts_iter_rest", vec![o], ty.clone(), repr)
-                        }
-                        // The same dense snapshot `for...of` over a
-                        // set walks and `values()` builds, which is
-                        // the whole of what a set has to hand over.
-                        Ty::Set(el) => {
-                            self.runtime_array(el, "Array.from", m.span)?;
-                            self.rt_call(crate::build::lower::collection::set_snapshot(el), vec![o], ty.clone(), repr)
-                        }
-                        // A typed array's payload is its width and an
-                        // ordinary array's is a `number`, so this is a
-                        // copy element by element rather than a
-                        // snapshot: the load widens where the store
-                        // does not.
-                        // An integer width copies exactly into either
-                        // payload; a float one needs the payload of doubles
-                        // the representation pass asked for.
-                        Ty::TypedArray(p) => {
-                            let elem = p.elem_ty();
-                            if p.is_float() {
-                                self.runtime_array(&elem, "Array.from", m.span)?;
-                            }
-                            let er = self.elem_r(&elem);
-                            let (size, _) = elem.layout(er, self.a.target);
-                            let seed = self.rt_call(
-                                "ts_array_new",
-                                vec![
-                                    Operand::Const(Const::Int(size as i64)),
-                                    Operand::Const(Const::Int(0)),
-                                    elem_ops_operand(&elem),
-                                ],
-                                ty.clone(),
-                                Repr::F64,
-                            );
-                            let out = self.into_temp(seed, ty.clone(), Repr::F64);
-                            let Some(dst) = out.local() else {
-                                return err(
-                                    self.file,
-                                    m.span,
-                                    "`Array.from` needs its answer in a local",
-                                );
-                            };
-                            self.append_all(dst, o, &elem, er, m.span)?;
-                            RValue::Use(out)
-                        }
-                        // Drained a step at a time, as `[...g]` drains one.
-                        Ty::Gen(el) => {
-                            let el = (**el).clone();
-                            let er = self.elem_r(&el);
-                            let (size, _) = el.layout(er, self.a.target);
-                            let seed = self.rt_call(
-                                "ts_array_new",
-                                vec![
-                                    Operand::Const(Const::Int(size as i64)),
-                                    Operand::Const(Const::Int(0)),
-                                    elem_ops_operand(&el),
-                                ],
-                                ty.clone(),
-                                Repr::F64,
-                            );
-                            let out = self.into_temp(seed, ty.clone(), Repr::F64);
-                            let Some(dst) = out.local() else {
-                                return err(self.file, m.span, "`Array.from` needs its answer in a local");
-                            };
-                            self.drain_iterator(dst, (o, el.clone(), crate::build::stmt::SyncIterator::Generator), &el, er)?;
-                            RValue::Use(out)
-                        }
-                        other => {
-                            return err(self.file,
-                                m.span,
-                                format!("`Array.from` over {other} is not supported yet in the MIR builder"),
-                            )
-                        }
-                    };
-                    if let Some(cb) = mapper {
-                        let src = self.into_temp(rv, ty.clone(), repr);
-                        let len = self.into_temp(
-                            RValue::Len(src.clone()),
-                            Ty::Num,
-                            Repr::Int,
-                        );
-                        let out_ty = self.node_ty(c.node_id());
-                        return self.array_from_map(
-                            Some((src, ty)),
-                            len,
-                            cb,
-                            &out_ty,
-                            m.span,
-                        );
-                    }
-                    return Ok((rv, ty, repr));
-                }
+                "Array" if prop == "from" => return self.array_from(c, ty, repr, m.span),
                 // Any static the table names. `Object`, `Promise`,
                 // `JSON` and `Date.now` were a case each here; a
                 // surface joins this by being declared now.

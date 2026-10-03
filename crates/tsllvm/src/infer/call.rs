@@ -4969,88 +4969,21 @@ impl<'a> Infer<'a> {
                     };
                     return Ty::Array(Box::new(t));
                 }
-                "Array" if prop == "from" => {
-                    let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
-                        self.err(c.span, "`Array.from` needs an argument");
-                        return Ty::Error;
-                    };
-                    let t = self.tc_expr(e, None);
-                    // `Array.from(xs, f)`, whose answer is what *`f`*
-                    // answers rather than what the source holds. The
-                    // second argument used to be read by neither half of
-                    // this compiler, so the map was silently dropped:
-                    // `Array.from([5, 6], (v, i) => v * 100 + i)` came
-                    // back `5,6`.
-                    if let Some(cb) = c.arguments.get(1).and_then(|a| a.as_expression()) {
-                        let value = match t.inner() {
-                            Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) | Ty::Gen(x) => (**x).clone(),
-                            Ty::Str => Ty::Str,
-                            Ty::TypedArray(p) => p.elem_ty(),
-                            // The `{ length: n }` form has no values in
-                            // it: node hands the callback `undefined` and
-                            // the index, which is what makes the idiom a
-                            // range rather than a map.
-                            _ => Ty::Undef,
-                        };
-                        // What the map answers is the element the position
-                        // wants, where it says: `const bins: Bin[] =
-                        // Array.from({ length }, () => ({ data: [] }))`.
-                        let answer = match hint.map(Ty::inner) {
-                            Some(Ty::Array(x)) => (**x).clone(),
-                            _ => Ty::Never,
-                        };
-                        let want = Ty::Fn(Box::new(crate::ty::FnTy::new(
-                            vec![value, Ty::Num],
-                            answer,
-                        )));
-                        let got = self.tc_expr(cb, Some(&want));
-                        let Ty::Fn(f) = got.inner() else {
-                            self.err(
-                                cb.span(),
-                                format!(
-                                    "`Array.from`'s second argument is the map, and this \
-                                     is a `{}`",
-                                    self.a.show(&got)
-                                ),
-                            );
-                            return Ty::Error;
-                        };
-                        if f.params.len() > 2 {
-                            self.err(cb.span(), "`Array.from`'s map takes a value and an index");
-                        }
-                        return Ty::Array(Box::new(f.ret.clone()));
+                "Array" if prop == "from" => return self.tc_array_from(c, hint),
+                // A typed array's `from` is `Array.from` into its width: the
+                // same sources, the same map, and every element a number.
+                name if prop == "from"
+                    && let Some(p) = crate::ty::Prim::from_name(name)
+                    && p != crate::ty::Prim::U8B
+                    && p.elem_ty() != Ty::BigInt =>
+                {
+                    let got = self.tc_array_from(c, Some(&Ty::Array(Box::new(Ty::Num))));
+                    if let Ty::Array(e) = got.inner()
+                        && !self.compatible(e, &Ty::Num)
+                    {
+                        self.err(c.span, format!("`{name}.from` stores numbers, and these are `{}`", self.a.show(e)));
                     }
-                    return match t.inner() {
-                        Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) | Ty::Gen(x) => Ty::Array(x.clone()),
-                        Ty::Str => Ty::Array(Box::new(Ty::Str)),
-                        // A typed array is an iterable of its element,
-                        // which for every width but the `BigInt64Array`
-                        // pair is a `number`.
-                        Ty::TypedArray(p) => Ty::Array(Box::new(p.elem_ty())),
-                        // `Array.from({ length: n })`, which is node's
-                        // array-like form and the one a program writes to
-                        // make a row of a fixed size. What it holds is
-                        // whatever the element type turns out to be, which
-                        // the annotation on the left says; there is
-                        // nothing in the argument to read it from.
-                        Ty::Shape(i)
-                            if self.a.shapes[*i as usize].fields.len() == 1
-                                && self.a.shapes[*i as usize].fields[0].name == "length" =>
-                        {
-                            let elem = match hint.map(Ty::inner) {
-                                Some(Ty::Array(x)) => (**x).clone(),
-                                _ => Ty::Num,
-                            };
-                            Ty::Array(Box::new(elem))
-                        }
-                        // A source that never arrives, a branch the narrowing
-                        // ruled out, makes no array either.
-                        Ty::Never => Ty::Never,
-                        other => {
-                            self.err(e.span(), format!("`Array.from` cannot take a `{}`", self.a.show(other)));
-                            Ty::Error
-                        }
-                    };
+                    return Ty::TypedArray(p);
                 }
                 // `ReadableStream.from(iterable)` takes an iterable of
                 // anything and answers a stream of it, which is a chunk
@@ -6104,6 +6037,105 @@ impl<'a> Infer<'a> {
         Some(sig.ret)
     }
 
+    /// `Array.from(source, map)`: what `[...source]` holds, or what the map
+    /// answers for each of its elements and their index.
+    pub(super) fn tc_array_from(&mut self, c: &'a CallExpression<'a>, hint: Option<&Ty>) -> Ty {
+        let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
+            self.err(c.span, "`Array.from` needs an argument");
+            return Ty::Error;
+        };
+        // Without a map the answer holds what the source does, so what the
+        // position wants is what an array literal there is typed against.
+        let source_hint = if c.arguments.len() < 2 { hint.filter(|h| matches!(h.inner(), Ty::Array(_))) } else { None };
+        let t = self.tc_expr(e, source_hint);
+        // `Array.from(xs, f)`, whose answer is what *`f`*
+        // answers rather than what the source holds. The
+        // second argument used to be read by neither half of
+        // this compiler, so the map was silently dropped:
+        // `Array.from([5, 6], (v, i) => v * 100 + i)` came
+        // back `5,6`.
+        if let Some(cb) = c.arguments.get(1).and_then(|a| a.as_expression()) {
+            let value = match t.inner() {
+                Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) | Ty::Gen(x) => (**x).clone(),
+                Ty::Str => Ty::Str,
+                Ty::TypedArray(p) => p.elem_ty(),
+                // The `{ length: n }` form has no values in
+                // it: node hands the callback `undefined` and
+                // the index, which is what makes the idiom a
+                // range rather than a map.
+                _ => Ty::Undef,
+            };
+            // What the map answers is the element the position
+            // wants, where it says: `const bins: Bin[] =
+            // Array.from({ length }, () => ({ data: [] }))`.
+            let answer = match hint.map(Ty::inner) {
+                Some(Ty::Array(x)) => (**x).clone(),
+                _ => Ty::Never,
+            };
+            let want = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                vec![value, Ty::Num],
+                answer,
+            )));
+            let got = self.tc_expr(cb, Some(&want));
+            let Ty::Fn(f) = got.inner() else {
+                self.err(
+                    cb.span(),
+                    format!(
+                        "`Array.from`'s second argument is the map, and this \
+                         is a `{}`",
+                        self.a.show(&got)
+                    ),
+                );
+                return Ty::Error;
+            };
+            if f.params.len() > 2 {
+                self.err(cb.span(), "`Array.from`'s map takes a value and an index");
+            }
+            return Ty::Array(Box::new(f.ret.clone()));
+        }
+        match t.inner() {
+            Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) | Ty::Gen(x) => Ty::Array(x.clone()),
+            Ty::Str => Ty::Array(Box::new(Ty::Str)),
+            // A typed array is an iterable of its element,
+            // which for every width but the `BigInt64Array`
+            // pair is a `number`.
+            Ty::TypedArray(p) => Ty::Array(Box::new(p.elem_ty())),
+            // `Array.from({ length: n })`, which is node's
+            // array-like form and the one a program writes to
+            // make a row of a fixed size. What it holds is
+            // whatever the element type turns out to be, which
+            // the annotation on the left says; there is
+            // nothing in the argument to read it from.
+            Ty::Shape(i)
+                if self.a.shapes[*i as usize].fields.len() == 1
+                    && self.a.shapes[*i as usize].fields[0].name == "length" =>
+            {
+                let elem = match hint.map(Ty::inner) {
+                    Some(Ty::Array(x)) => (**x).clone(),
+                    _ => Ty::Num,
+                };
+                Ty::Array(Box::new(elem))
+            }
+            // A source that never arrives, a branch the narrowing
+            // ruled out, makes no array either.
+            Ty::Never => Ty::Never,
+            other => {
+                self.err(e.span(), format!("`Array.from` cannot take a `{}`", self.a.show(other)));
+                Ty::Error
+            }
+        }
+    }
+
+    /// Whether `name` is the iteration member a value of this type answers
+    /// itself from.
+    pub(crate) fn iterates_itself(recv: &Ty, name: &str) -> bool {
+        match recv.inner() {
+            Ty::Gen(_) | Ty::Iter(_) => name == super::decl::ITERATOR,
+            Ty::AsyncGen(_) => name == super::decl::ASYNC_ITERATOR,
+            _ => false,
+        }
+    }
+
     /// `x[Symbol.iterator]()`, as the member call it is.
     ///
     /// Only a class of the program's own answers one: a builtin's iteration is
@@ -6118,6 +6150,16 @@ impl<'a> Infer<'a> {
     ) -> Ty {
         let recv = self.tc_expr(object, None);
         let shown = shown_key(name);
+        // An iterator is its own iterable: the iteration member of a
+        // generator, an async generator and a builtin iterator answers the
+        // receiver, which is how a function taking `AsyncIterable<T>` steps
+        // the generator it was handed.
+        if Self::iterates_itself(&recv, name) {
+            if !c.arguments.is_empty() {
+                self.err(span, format!("`[{shown}]()` takes no arguments"));
+            }
+            return recv;
+        }
         let Ty::Class(cls) = recv.inner().clone() else {
             self.err(
                 span,

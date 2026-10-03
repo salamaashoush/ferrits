@@ -317,19 +317,9 @@ pub fn static_from<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)>
             Repr::F64,
         )
     } else {
-        if cx.call.arguments.len() > 1 {
-            return err(
-                b.file,
-                cx.span,
-                "`from` here takes the values alone; a mapping function is not built yet, \
-                 and applying one is not the same array as not applying one",
-            );
-        }
-        let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
-            return err(b.file, cx.span, "`from` needs something to read the values from");
-        };
-        let want = Ty::Array(Box::new(Ty::Num));
-        let (rv, t, r) = b.expr_as(e, &want, Repr::F64)?;
+        let numbers = Ty::Array(Box::new(Ty::Num));
+        let (rv, t, r) = b.array_from(cx.call, numbers.clone(), Repr::F64, cx.span)?;
+        let (rv, t, r) = b.convert(rv, t, r, &numbers, Repr::F64);
         b.materialise(rv, t, r)
     };
     let ty = Ty::TypedArray(p);
