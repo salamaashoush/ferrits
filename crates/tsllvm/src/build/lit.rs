@@ -1382,28 +1382,8 @@ impl<'a> Builder<'a> {
         }
         // A generator is drained a step at a time rather than snapshotted
         // first: it may be endless, and an array of everything it will ever
-        // yield is not a thing to build on the way to building one. A class of
-        // the program's own is the same drain over the generator its iteration
-        // member answers, so `[...r]` and `for (const v of r)` reach it by one
-        // path.
-        let iterator = match st.inner() {
-            Ty::Gen(e) => Some((src.clone(), (**e).clone(), SyncIterator::Generator)),
-            Ty::Iter(e) => Some((src.clone(), (**e).clone(), SyncIterator::Iterator)),
-            Ty::Class(cname) => {
-                let cname = cname.clone();
-                match self.iteration_method(&src, &cname, false)? {
-                    Some((held, e, ty)) => Some((
-                        held,
-                        e,
-                        if matches!(ty, Ty::Iter(_)) { SyncIterator::Iterator } else { SyncIterator::Generator },
-                    )),
-                    None => {
-                        return err(self.file, sp.span, format!("`{cname}` has no `[Symbol.iterator]` to spread"));
-                    }
-                }
-            }
-            _ => None,
-        };
+        // yield is not a thing to build on the way to building one.
+        let iterator = self.sync_iterator_of(&src, &st, sp.span)?;
         if let Some(iterator) = iterator {
             return self.drain_iterator(out, iterator, elem, elem_repr);
         }
@@ -1472,6 +1452,66 @@ impl<'a> Builder<'a> {
             let value = b.materialise(rv, t, r);
             b.push_array(&array, value, elem, elem_repr);
             Ok(())
+        })
+    }
+
+    /// An expression read where an array of values is: an array or a tuple
+    /// as it is, and any other iterable as the array `[...e]` builds, each
+    /// element at its own representation. `Promise.all(map.values())` is the
+    /// case, the standard taking an iterable wherever it takes a list.
+    pub(in crate::build) fn expr_as_array(&mut self, e: &'a Expression<'a>) -> R<(RValue, Ty, Repr)> {
+        let (rv, t, r) = self.expr(e)?;
+        let walk = match t.inner() {
+            Ty::Map(..) => Some(Walk::Entries),
+            Ty::Set(_) => Some(Walk::Keys),
+            _ => None,
+        };
+        let elem = match t.inner() {
+            Ty::Map(k, v) => Ty::tuple(vec![(**k).clone(), (**v).clone()]),
+            Ty::Set(e) | Ty::Gen(e) | Ty::Iter(e) => (**e).clone(),
+            Ty::Class(c) => match self.a.iterator_method(c, false) {
+                Some((_, e)) => e,
+                None => return Ok((rv, t, r)),
+            },
+            _ => return Ok((rv, t, r)),
+        };
+        let src = self.materialise(rv, t.clone(), r);
+        let er = self.a.elem_repr(&elem);
+        let array = Ty::Array(Box::new(elem.clone()));
+        let out = self.growing_array(&array, &elem, er);
+        match walk {
+            Some(walk) => self.spread_table(out, src, &t, walk, &elem, er, e.span())?,
+            None => {
+                let Some(iterator) = self.sync_iterator_of(&src, &t, e.span())? else {
+                    return err(self.file, e.span(), format!("a `{t}` is not iterable"));
+                };
+                self.drain_iterator(out, iterator, &elem, er)?;
+            }
+        }
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), array, Repr::F64))
+    }
+
+    /// The iterator a value other than an array, a string or a table walks,
+    /// and how it is stepped: a generator, a builtin iterator, or the
+    /// generator a class of the program's own answers from its iteration
+    /// member, so `[...r]`, `new Set(r)` and `for (const v of r)` reach it by
+    /// one path.
+    pub(in crate::build) fn sync_iterator_of(&mut self, src: &Operand, st: &Ty, span: Span) -> R<Option<(Operand, Ty, SyncIterator)>> {
+        Ok(match st.inner() {
+            Ty::Gen(e) => Some((src.clone(), (**e).clone(), SyncIterator::Generator)),
+            Ty::Iter(e) => Some((src.clone(), (**e).clone(), SyncIterator::Iterator)),
+            Ty::Class(cname) => {
+                let cname = cname.clone();
+                match self.iteration_method(src, &cname, false)? {
+                    Some((held, e, ty)) => Some((
+                        held,
+                        e,
+                        if matches!(ty, Ty::Iter(_)) { SyncIterator::Iterator } else { SyncIterator::Generator },
+                    )),
+                    None => return err(self.file, span, format!("`{cname}` has no `[Symbol.iterator]` to walk")),
+                }
+            }
+            _ => None,
         })
     }
 

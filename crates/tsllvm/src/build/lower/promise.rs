@@ -727,7 +727,7 @@ impl<'a> Builder<'a> {
             return err(self.file, span, "`Promise.any` answers with a promise");
         };
         let value = *value;
-        let (arv, at, ar) = self.expr(arg)?;
+        let (arv, at, ar) = self.expr_as_array(arg)?;
         let ps_ty = at.clone();
         let ps = self.materialise(arv, at, ar);
 
@@ -1050,7 +1050,7 @@ impl<'a> Builder<'a> {
         let ok_lit = self.intern("fulfilled");
         let bad_lit = self.intern("rejected");
 
-        let (arv, at, ar) = self.expr(arg)?;
+        let (arv, at, ar) = self.expr_as_array(arg)?;
         let ps_ty = at.clone();
         let ps = self.materialise(arv, at, ar);
         let arr_ty = Ty::Array(Box::new(elem.clone()));
@@ -1397,7 +1397,7 @@ impl<'a> Builder<'a> {
                     else {
                         return err(self.file, span, "`Promise.all` takes an array");
                     };
-                    let (arv, at, ar) = self.expr(e)?;
+                    let (arv, at, ar) = self.expr_as_array(e)?;
                     let arr = self.materialise(arv, at.clone(), ar);
                     let Ty::Promise(inner) = ty.inner() else {
                         return err(self.file, span, "`Promise.all` answers with a promise");
@@ -1630,7 +1630,7 @@ impl<'a> Builder<'a> {
                     else {
                         return err(self.file, span, "`Promise.race` takes an array");
                     };
-                    let (arv, at, ar) = self.expr(e)?;
+                    let (arv, at, ar) = self.expr_as_array(e)?;
                     let arr = self.materialise(arv, at, ar);
                     let held = match ty.inner() {
                         Ty::Promise(t) => (**t).clone(),

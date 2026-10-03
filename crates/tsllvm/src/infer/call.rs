@@ -1025,9 +1025,9 @@ impl<'a> Infer<'a> {
         if self.compatible(got, &entries) {
             return;
         }
-        if let Ty::Array(source) = got.inner() {
+        if let Some(source) = self.iterable_elem(got) {
             let element = match &entries { Ty::Array(element) => element.as_ref(), _ => &entries };
-            if self.compatible(source, element) { return; }
+            if self.compatible(&source, element) { return; }
         }
         self.err(span, format!("a `{}` is built from a `{entries}`, and this is a `{}`", self.a.show(want), self.a.show(got)));
     }
@@ -3706,8 +3706,9 @@ impl<'a> Infer<'a> {
             };
             if cname == "Set" {
                 return match got.inner() {
-                    Ty::Array(e) => Ty::Set(e.clone()),
+                    Ty::Array(e) | Ty::Iter(e) | Ty::Gen(e) => Ty::Set(e.clone()),
                     Ty::Set(e) => Ty::Set(e.clone()),
+                    Ty::Class(_) if let Some(e) = self.iterable_elem(&got) => Ty::Set(Box::new(e)),
                     // A string is iterable and iterates by code point, so
                     // `new Set(".\\+*")` is the set of its characters. That is
                     // what node does and what the builder walks with
@@ -3724,7 +3725,7 @@ impl<'a> Infer<'a> {
                 };
             }
             return match got.inner() {
-                Ty::Array(e) => match e.inner() {
+                Ty::Array(e) | Ty::Iter(e) | Ty::Gen(e) => match e.inner() {
                     Ty::Tuple(items) if items.len() == 2 => {
                         Ty::Map(Box::new(items[0].clone()), Box::new(items[1].clone()))
                     }

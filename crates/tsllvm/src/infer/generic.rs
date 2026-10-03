@@ -109,6 +109,7 @@ impl<'a> Infer<'a> {
             Ty::TypedArray(_) => Some(Ty::Num),
             Ty::Str => Some(Ty::Str),
             Ty::Map(k, v) => Some(Ty::tuple(vec![(**k).clone(), (**v).clone()])),
+            Ty::Class(c) => self.a.iterator_method(c, false).map(|(_, e)| e),
             _ => None,
         }
     }

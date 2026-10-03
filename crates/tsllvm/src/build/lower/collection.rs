@@ -357,10 +357,22 @@ impl<'a> Builder<'a> {
         // iterates by code point. `ts_str_chars` is what `for...of` and `[...s]`
         // already answer with, so this is the array path with the array the
         // runtime makes rather than a second way to walk a string.
+        let mut built = false;
         let (src, got) = if *got.inner() == Ty::Str {
             let chars = Ty::Array(Box::new(Ty::Str));
             let rv = self.rt_call("ts_str_chars", vec![src], chars.clone(), Repr::F64);
             (self.materialise(rv, chars.clone(), Repr::F64), chars)
+        } else if let Some(iterator) = self.sync_iterator_of(&src, &got, span)? {
+            // Any other iterable, `map.keys()` or a generator, is drained into
+            // an array at the element's own representation, the way `[...it]`
+            // drains it, and the array is read as any other.
+            let elem = iterator.1.clone();
+            let er = self.a.elem_repr(&elem);
+            let array = Ty::Array(Box::new(elem.clone()));
+            let out = self.growing_array(&array, &elem, er);
+            self.drain_iterator(out, iterator, &elem, er)?;
+            built = true;
+            (Operand::Copy(Place::Local(out)), array)
         } else {
             (src, got)
         };
@@ -375,7 +387,7 @@ impl<'a> Builder<'a> {
         // decided, so reading it at the program's element representation would
         // be a wrong load. An array literal is the program's own and is
         // already at that representation, spread or not.
-        if !matches!(init.without_parentheses(), Expression::ArrayExpression(_)) {
+        if !built && !matches!(init.without_parentheses(), Expression::ArrayExpression(_)) {
             self.runtime_array(&elem, "a collection's entries", span)?;
         }
         let Some(base) = src.local() else {

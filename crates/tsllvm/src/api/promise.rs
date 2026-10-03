@@ -57,15 +57,16 @@ fn try_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     })
 }
 
-/// The value an array of promises holds, or the message saying the argument
-/// was not one. `Promise.all([p, q])` and `Promise.all([1, 2])` are both
-/// legal, the second being an array of values already settled.
+/// The value an iterable of promises holds, or the message saying the
+/// argument was not one. `Promise.all([p, q])` and `Promise.all([1, 2])` are
+/// both legal, the second being an array of values already settled, and so is
+/// `Promise.all(set)`: the standard takes any iterable.
 fn element(r: &dyn Ret, what: &str) -> Result<Ty, String> {
     let Some(t) = r.args().first() else {
-        return Err(format!("`Promise.{what}` needs an array of promises"));
+        return Err(format!("`Promise.{what}` needs an iterable of promises"));
     };
-    let Ty::Array(inner) = t.inner() else {
-        return Err(format!("`Promise.{what}` needs an array of promises"));
+    let (Ty::Array(inner) | Ty::Set(inner) | Ty::Iter(inner) | Ty::Gen(inner)) = t.inner() else {
+        return Err(format!("`Promise.{what}` needs an iterable of promises"));
     };
     Ok(match inner.inner() {
         Ty::Promise(v) => (**v).clone(),
