@@ -53,6 +53,23 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// Where each of the three places an error may go stands, for taking back
+    /// what a reading said once something else has answered it.
+    pub(super) fn error_mark(&self) -> (usize, u64, usize) {
+        let held = self.deferring_at.as_ref().and_then(|k| self.deferred_errs.get(k)).map_or(0, Vec::len);
+        (self.errors.len(), self.quiet_errors, held)
+    }
+
+    pub(super) fn rollback_errors(&mut self, (errors, quiet, held): (usize, u64, usize)) {
+        self.errors.truncate(errors);
+        self.quiet_errors = quiet;
+        if let Some(k) = self.deferring_at.clone()
+            && let Some(v) = self.deferred_errs.get_mut(&k)
+        {
+            v.truncate(held);
+        }
+    }
+
     /// Hold errors against this declaration from here until `defer_done`.
     ///
     /// Set per iteration rather than around a closure, because the walks these
@@ -299,6 +316,21 @@ impl<'a> Infer<'a> {
         Some(self.a.aliased(g))
     }
 
+    /// Where a type name is declared: in a function body, which infer does
+    /// not scope, by nothing the program wrote, a platform type, or at a
+    /// module's top level. The first two are the check stage's to resolve
+    /// where infer cannot; a top-level name infer cannot read is wrong in the
+    /// program, and stays refused.
+    pub(super) fn type_declared_where(&self, name: &TSTypeName<'a>) -> TypeDeclared {
+        let TSTypeName::IdentifierReference(id) = name else { return TypeDeclared::Module };
+        let scoping = self.sem().scoping();
+        match id.reference_id.get().and_then(|rid| scoping.get_reference(rid).symbol_id()) {
+            None => TypeDeclared::Nowhere,
+            Some(s) if scoping.symbol_scope_id(s) != scoping.root_scope_id() => TypeDeclared::Body,
+            Some(_) => TypeDeclared::Module,
+        }
+    }
+
     /// Whether a name refers to a `function` declaration of this file, which
     /// the symbol's own flags say without the declaration having been read.
     pub(super) fn local_is_function(&self, id: &IdentifierReference<'a>) -> bool {
@@ -542,4 +574,12 @@ impl<'a> Infer<'a> {
             }
         }
     }
+}
+
+/// Where a type name a program wrote is declared.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TypeDeclared {
+    Body,
+    Nowhere,
+    Module,
 }

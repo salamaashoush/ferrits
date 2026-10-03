@@ -6209,7 +6209,20 @@ impl<'a> Infer<'a> {
                 {
                     return Ty::Class(key.clone());
                 }
-                self.named_ty(r.span, &r.type_name, r.type_arguments.as_deref())
+                // A type a function body declares, which infer scopes only in
+                // part, or a platform type no table here names: the check
+                // stage's answer, where infer has none.
+                let declared = self.type_declared_where(&r.type_name);
+                let mark = self.error_mark();
+                let named = self.named_ty(r.span, &r.type_name, r.type_arguments.as_deref());
+                if named == Ty::Error
+                    && declared != super::util::TypeDeclared::Module
+                    && let Some(t) = self.checked_type_reference(r.node_id(), r.span)
+                {
+                    self.rollback_errors(mark);
+                    return t;
+                }
+                named
             }
             // `typeof f` in a type position: the type of the value that name
             // holds. A function, whether it was declared here, bound to a

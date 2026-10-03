@@ -521,7 +521,7 @@ impl<'a> Checker<'a> {
 
     // --------------------------------------------------------- references
 
-    fn type_from_type_reference(&mut self, f: FileId, r: &'a TSTypeReference<'a>) -> TypeId {
+    pub(crate) fn type_from_type_reference(&mut self, f: FileId, r: &'a TSTypeReference<'a>) -> TypeId {
         let resolved = self.resolve_type_name(f, &r.type_name);
         let args: Vec<TypeId> = match &r.type_arguments {
             Some(a) => a.params.iter().map(|t| self.get_type_from_type_node(f, t)).collect(),

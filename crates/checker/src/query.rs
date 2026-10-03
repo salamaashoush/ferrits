@@ -307,6 +307,13 @@ impl Checker<'_> {
         Some(if is_async { self.get_awaited_type(t) } else { t })
     }
 
+    /// The type a type reference written at `node` names, where it names one.
+    pub fn type_of_type_reference(&mut self, f: FileId, node: NodeId) -> Option<TypeId> {
+        let AstKind::TSTypeReference(r) = self.sem(f).nodes().kind(node) else { return None };
+        let t = self.type_from_type_reference(f, r);
+        (t != self.error).then_some(t)
+    }
+
     pub fn type_at_node(&mut self, f: FileId, node: NodeId) -> Option<TypeId> {
         self.check_source_file(f);
         let d = Decl { file: f, node };

@@ -196,6 +196,22 @@ impl<'a> Infer<'a> {
         matches!(self.checked().checker.view(t), checker::TypeView::Any)
     }
 
+    /// The type the check stage resolves a type reference written at `node`
+    /// to, lowered: one a function body declares, or a platform one this
+    /// compiler names nowhere else.
+    pub(super) fn checked_type_reference(&mut self, node: NodeId, span: Span) -> Option<Ty> {
+        let unit = self.file;
+        let c = self.checked();
+        let file = (*c.file_of.get(unit as usize)?)?;
+        let t = c.checker.type_of_type_reference(file, node)?;
+        // `any` is what an ill-formed reference resolves to, and never a
+        // platform type's answer.
+        if matches!(c.checker.view(t), checker::TypeView::Any) {
+            return None;
+        }
+        self.lower(span, t).ok()
+    }
+
     /// Whether the check stage types the value at `node` as an `Error`.
     pub(super) fn checked_is_error(&mut self, node: NodeId) -> bool {
         let Some(t) = self.checked_type(node) else { return false };

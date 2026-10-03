@@ -135,7 +135,8 @@ impl<'a> Builder<'a> {
                 Ok(())
             }
             Statement::BlockStatement(b) => self.scoped(&b.body),
-            Statement::EmptyStatement(_) => Ok(()),
+            // A type declared in a body is the checker's alone.
+            Statement::EmptyStatement(_) | Statement::TSTypeAliasDeclaration(_) | Statement::TSInterfaceDeclaration(_) => Ok(()),
             Statement::IfStatement(s) => self.if_stmt(s),
             Statement::WhileStatement(s) => self.while_stmt(s),
             Statement::DoWhileStatement(s) => self.do_while(s),
