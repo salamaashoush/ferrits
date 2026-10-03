@@ -9,7 +9,7 @@ use super::*;
 
 members! {
     "process" {
-        opt0 exit(Num) -> Never = Lower::Rt("ts_exit", &[AtOr(0, Lit::F64(0.0))]);
+        opt0 exit(Num) -> Never = Lower::Rt("ts_exit", &[AtOr(0, Lit::F64(0.0)), Have(0)]);
         fn cwd() -> Str = Lower::Rt("ts_cwd", &[]);
         fn chdir(Str) -> Void = Lower::Rt("ts_chdir", &[At(0)]);
         // `SIGABRT` rather than a non-zero exit, so that what a core dump names

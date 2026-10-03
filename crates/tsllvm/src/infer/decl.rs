@@ -1192,7 +1192,8 @@ impl<'a> Infer<'a> {
     /// the two-level version answered nothing for it.
     /// The surface an expression names, whether it is a module or a namespace
     /// inside one. What a member is looked up on when there is no receiver.
-    pub fn surface_target(&self, e: &Expression<'_>) -> Option<&'static str> {
+    pub fn surface_target<'e>(&self, e: &'e Expression<'e>) -> Option<&'static str> {
+        let e = crate::loader::see_asserted(e);
         match self.module_of(e) {
             Some(Dep::Builtin(m)) => Some(m),
             Some(_) => None,

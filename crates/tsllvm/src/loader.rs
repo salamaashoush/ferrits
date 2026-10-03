@@ -2356,6 +2356,16 @@ pub fn global_object<'a>(e: &'a Expression<'a>) -> Option<(&'a IdentifierReferen
     }
 }
 
+/// The expression under parentheses and `!`, which assert nothing of a
+/// module: `globalThis.process!` is `process`.
+pub fn see_asserted<'a>(e: &'a Expression<'a>) -> &'a Expression<'a> {
+    match e {
+        Expression::ParenthesizedExpression(p) => see_asserted(&p.expression),
+        Expression::TSNonNullExpression(n) => see_asserted(&n.expression),
+        other => other,
+    }
+}
+
 /// The expression a pair of parentheses is around, however many there are.
 pub fn see_parens<'a>(e: &'a Expression<'a>) -> &'a Expression<'a> {
     match e {

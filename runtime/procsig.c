@@ -44,6 +44,35 @@ static TsListener **unemitted_list(const char *n, bool make) {
   return &unemitted[unemitted_len++].head;
 }
 
+// `exit` listeners, which every target runs: at `process.exit(code)` with
+// its code, and as the process ends otherwise with `process.exitCode`.
+int32_t ts_exit_status(void);
+static TsListener *exit_listeners;
+static bool exit_hooked;
+static bool exit_ran;
+
+static void run_exit_listeners(void) {
+  if (exit_ran) return;
+  exit_ran = true;
+  tsi_emit_num(&exit_listeners, (double)ts_exit_status());
+}
+
+void tsi_procsig_exit(int code) {
+  if (exit_ran || !exit_listeners) return;
+  exit_ran = true;
+  tsi_emit_num(&exit_listeners, (double)code);
+}
+
+static bool listen_exit(const char *n, void *cb, double mode) {
+  if (strcmp(n, "exit")) return false;
+  tsi_listen(&exit_listeners, cb, (int32_t)mode);
+  if (!exit_hooked) {
+    exit_hooked = true;
+    atexit(run_exit_listeners);
+  }
+  return true;
+}
+
 #if TS_HAS_CHILD
 
 #include <errno.h>
@@ -69,10 +98,6 @@ static const char *signal_names[PROCSIG_MAX];
 static bool signal_caught[PROCSIG_MAX];
 static struct sigaction signal_before[PROCSIG_MAX];
 static int signal_watching;
-static TsListener *exit_listeners;
-static bool exit_hooked;
-static bool exit_ran;
-
 
 static void on_signal(int sig) {
   int saved = errno;
@@ -122,31 +147,12 @@ static void catch_sync(int sig) {
   watch_sync();
 }
 
-static void run_exit_listeners(void) {
-  if (exit_ran) return;
-  exit_ran = true;
-  tsi_emit_num(&exit_listeners, (double)ts_exit_status());
-}
-
-void tsi_procsig_exit(int code) {
-  if (exit_ran || !exit_listeners) return;
-  exit_ran = true;
-  tsi_emit_num(&exit_listeners, (double)code);
-}
-
 // `process.on(name, listener)`, `once` and `off`, by the event's name. A name
 // that is neither `exit` nor a signal this platform has is an event nothing
 // here emits, so the listener is never run, as it would not be in node.
 void ts_process_on(TsString *name, void *cb, double mode) {
   const char *n = tsi_cstr(name);
-  if (!strcmp(n, "exit")) {
-    tsi_listen(&exit_listeners, cb, (int32_t)mode);
-    if (!exit_hooked) {
-      exit_hooked = true;
-      atexit(run_exit_listeners);
-    }
-    return;
-  }
+  if (listen_exit(n, cb, mode)) return;
   int sig = tsi_signal_number(n);
   if (sig <= 0 || sig >= PROCSIG_MAX || sig == SIGKILL || sig == SIGSTOP) {
     tsi_listen(unemitted_list(n, true), cb, (int32_t)mode);
@@ -192,11 +198,14 @@ void tsi_procsig_ready(void *tag, int32_t what) {
 // Nothing here is emitted, and every registration is still kept by name so
 // that `off` and `listenerCount` answer node's.
 void ts_process_on(TsString *name, void *cb, double mode) {
-  tsi_listen(unemitted_list(tsi_cstr(name), true), cb, (int32_t)mode);
+  const char *n = tsi_cstr(name);
+  if (listen_exit(n, cb, mode)) return;
+  tsi_listen(unemitted_list(n, true), cb, (int32_t)mode);
 }
 
 double ts_process_listener_count(TsString *name) {
   const char *n = tsi_cstr(name);
+  if (!strcmp(n, "exit")) return (double)tsi_listener_count(exit_listeners);
   double own = !strcmp(n, "warning") ? 1 : 0;
   TsListener **list = unemitted_list(n, false);
   return own + (list ? (double)tsi_listener_count(*list) : 0);
@@ -207,6 +216,5 @@ void tsi_procsig_ready(void *tag, int32_t what) {
   (void)what;
 }
 
-void tsi_procsig_exit(int code) { (void)code; }
 
 #endif

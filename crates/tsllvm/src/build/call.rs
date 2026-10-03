@@ -3507,6 +3507,7 @@ impl<'a> Builder<'a> {
     /// The surface an expression names, module or namespace inside one.
     /// `src/infer/decl.rs::surface_target` is the half that decided this.
     pub(in crate::build) fn surface_target(&self, e: &'a Expression<'a>) -> Option<&'static str> {
+        let e = crate::loader::see_asserted(e);
         match self.module_of(e) {
             Some(Dep::Builtin(m)) => Some(m),
             Some(_) => None,

@@ -804,11 +804,6 @@ TsMap *ts_env(void) {
   return env_cache;
 }
 
-[[noreturn]] void ts_exit(double code) {
-  tsi_procsig_exit((int)code);
-  exit((int)code);
-}
-
 TsString *ts_cwd(void) {
   char buf[4096];
   if (!getcwd(buf, sizeof buf)) return ts_str_new_lit("");
@@ -1533,6 +1528,15 @@ void ts_set_exit_code(double v) { exit_code_slot = v; }
 
 int32_t ts_exit_status(void) {
   return exit_code_slot < 0 ? 0 : (int32_t)exit_code_slot;
+}
+
+// `process.exit(code)` sets `process.exitCode` first, so an `exit`
+// listener reads it; with no code it exits with the one already set.
+[[noreturn]] void ts_exit(double code, int32_t given) {
+  if (given) ts_set_exit_code(code);
+  int status = ts_exit_status();
+  tsi_procsig_exit(status);
+  exit(status);
 }
 
 // `process.abort()`: node raises `SIGABRT` so a core dump names the process
