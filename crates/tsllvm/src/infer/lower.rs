@@ -1427,6 +1427,32 @@ impl<'a> Infer<'a> {
             {
                 g
             }
+            // A builtin with no declaration of its own is what a library
+            // declaring one writes: a brand keyed by a symbol no program can
+            // name, beside the members its surface declares. An `in` test
+            // then reads it as it would the interface written out:
+            // `"identifier" in h` over a `JsValue` and an init dictionary is
+            // the dictionary.
+            t if crate::ty::builtin(t).is_some() => {
+                if let Some(s) = self.checked().standing.get(t) {
+                    return Some(*s);
+                }
+                let unknown = self.checked().checker.intrinsic_type("unknown")?;
+                let mut properties: Vec<(String, checker::TypeId, bool)> = vec![(format!("__@{t}@host"), unknown, false)];
+                for surface in crate::api::surfaces_for(t) {
+                    for m in crate::api::members_of(surface) {
+                        if !properties.iter().any(|p| p.0 == m.name) {
+                            properties.push((m.name.to_string(), unknown, false));
+                        }
+                    }
+                }
+                let checked = self.checked();
+                let s = checked.checker.new_object();
+                checked.standing.insert(t.clone(), s);
+                checked.standing_for.insert(s, t.clone());
+                checked.checker.set_object_properties(s, &properties);
+                s
+            }
             t if value_kind(t) == 7 && !matches!(t, Ty::Fn(_)) => {
                 let checked = self.checked();
                 checked.opaque = true;
