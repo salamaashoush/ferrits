@@ -1927,6 +1927,9 @@ pub struct Analysis {
     /// and the names the key may be, all of its members where it may be any
     /// string.
     pub namespace_index: HashMap<NodeId, (&'static str, Vec<String>, bool)>,
+    /// A table method called on a union every member of which has it, by
+    /// the call: each member and what its call answers.
+    pub union_calls: HashMap<NodeId, Vec<(Ty, Ty)>>,
     /// Class methods whose bodies read `this` or `super`, by symbol: a
     /// method read off an object as a value is called with no receiver, and
     /// one of these throws in node where it reads it.

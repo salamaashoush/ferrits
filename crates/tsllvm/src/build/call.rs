@@ -3750,6 +3750,16 @@ impl<'a> Builder<'a> {
         let base = crate::infer::Infer::member_receiver(self.a, base, &prop);
         let m_span = span;
 
+        if matches!(base, Ty::Sum(_) | Ty::Union(_))
+            && let Some(results) = self.a.union_calls.get(&c.node_id()).cloned()
+        {
+            return self.dispatch_members(recv, &base, ty, repr, span, |b, value, member| {
+                let Some((_, result)) = results.iter().find(|(m, _)| *m == member) else {
+                    return err(b.file, span, format!("`{prop}` was not typed on `{member}`"));
+                };
+                b.method_on((value, member, Repr::F64), &prop, c, result.clone(), Repr::F64, span)
+            });
+        }
         if let Some(methods) = self.a.union_methods(&base, &prop) {
             return self.dispatch_members(recv, &base, ty, repr, span, |b, value, member| {
                 let sig = &methods.iter().find(|(t, _)| *t == member).expect("checked union member").1;

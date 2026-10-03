@@ -4587,6 +4587,97 @@ impl<'a> Infer<'a> {
 
     /// A call through a member, `o.m(...)`: `m` is the member, which is the
     /// callee as written or the one under a `!` or an `as` around it.
+    /// The members a union value may be, one entry for each.
+    fn union_members_of(&self, t: &Ty) -> Option<Vec<Ty>> {
+        match t.inner() {
+            Ty::Sum(_) => self.a.tagged_members(t.inner()),
+            Ty::Union(u) => {
+                let mut out: Vec<Ty> = Vec::new();
+                for (_, _, owner) in self.a.union_arms(*u) {
+                    let m = self.a.member_ty(&owner);
+                    if !out.contains(&m) {
+                        out.push(m);
+                    }
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
+    /// A call of a table member on a receiver of type `recv`.
+    fn tc_table_method(&mut self, c: &'a CallExpression<'a>, member: &'static crate::api::Member, recv: &Ty, prop: &str) -> Ty {
+        let recv = recv.clone();
+        let prop = prop.to_string();
+        let sg = self.api_signature(member, &recv, c.span);
+        // A member with a `from` rule declares `_`, which is `void`:
+        // what it answers is what the rule computes. The static half
+        // and the module half both consult this and the method half
+        // did not, so `socket.address()` typed as `void`.
+        if let Some(t) = self.ret_rule_on(member, c, &recv) {
+            return t;
+        }
+        let n = c.arguments.len();
+        if n < sg.min || (!sg.variadic && n > sg.params.len()) {
+            self.err(
+                c.span,
+                format!("`{prop}` takes {}..{} argument(s), got {n}", sg.min, sg.params.len()),
+            );
+        }
+        // `f.call(this, ...)` and `f.apply(this, args)` drop the
+        // receiver: a function value here is a code pointer and an
+        // environment, with no slot for one. So the `this` written
+        // there is the one place a `function` expression's own `this`
+        // may be named, nothing being able to observe which value it
+        // was. Every other reading of it there stays refused.
+        let drops_this = matches!(prop.as_str(), "call" | "apply")
+            && matches!(recv.inner(), Ty::Fn(_));
+        for (i, arg) in c.arguments.iter().enumerate() {
+            // A spread stands for however many arguments it holds, so only
+            // a variadic member can take one, and what it holds has to be
+            // what the repeated last parameter is.
+            if let Argument::SpreadElement(sp) = arg {
+                let want = sg.params.last().cloned().unwrap_or(Ty::Unknown);
+                self.tc_spread_arg(sp, sg.variadic, &want);
+                continue;
+            }
+            let Some(e) = arg.as_expression() else { continue };
+            let prev = std::mem::replace(&mut self.this_dropped, drops_this && i == 0);
+            match sg.params.get(i) {
+                // A `_` parameter is the table saying it has nothing
+                // true to write in that position, which is what a
+                // member whose lowering reads the argument's own type
+                // declares: `res.end` takes a string or bytes and
+                // `writeHead` a reason or an object. The other two
+                // paths already read it this way.
+                Some(want) if *want == Ty::Void => {
+                    self.tc_expr(e, None);
+                }
+                Some(want) => {
+                    let got = self.tc_expr(e, Some(want));
+                    let want = if member.defaults_at(i) && !want.is_opt() { want.clone().opt() } else { want.clone() };
+                    self.check_assign(e.span(), &got, &want);
+                }
+                // Past the declared parameters, which is where a
+                // variadic member's arguments live. They still have to
+                // be typed: `build.rs` reads the type of each to decide
+                // how to write it, and one nobody typed is a literal
+                // with no layout. The last declared parameter is what
+                // they are, which is what makes `push` over a set of
+                // string literals accept one.
+                None => {
+                    let want = sg.params.last().cloned();
+                    let got = self.tc_expr(e, want.as_ref());
+                    if let Some(w) = &want {
+                        self.check_assign(e.span(), &got, w);
+                    }
+                }
+            }
+            self.this_dropped = prev;
+        }
+        sg.ret
+    }
+
     fn tc_member_call(
         &mut self,
         c: &'a CallExpression<'a>,
@@ -5647,73 +5738,7 @@ impl<'a> Infer<'a> {
         // name falls through to the arms below, which is where the
         // iterator, generator, promise and group methods still are.
         if let Some(member) = crate::api::method(&recv, &prop) {
-            let sg = self.api_signature(member, &recv, c.span);
-            // A member with a `from` rule declares `_`, which is `void`:
-            // what it answers is what the rule computes. The static half
-            // and the module half both consult this and the method half
-            // did not, so `socket.address()` typed as `void`.
-            if let Some(t) = self.ret_rule_on(member, c, &recv) {
-                return t;
-            }
-            let n = c.arguments.len();
-            if n < sg.min || (!sg.variadic && n > sg.params.len()) {
-                self.err(
-                    c.span,
-                    format!("`{prop}` takes {}..{} argument(s), got {n}", sg.min, sg.params.len()),
-                );
-            }
-            // `f.call(this, ...)` and `f.apply(this, args)` drop the
-            // receiver: a function value here is a code pointer and an
-            // environment, with no slot for one. So the `this` written
-            // there is the one place a `function` expression's own `this`
-            // may be named, nothing being able to observe which value it
-            // was. Every other reading of it there stays refused.
-            let drops_this = matches!(prop.as_str(), "call" | "apply")
-                && matches!(recv.inner(), Ty::Fn(_));
-            for (i, arg) in c.arguments.iter().enumerate() {
-                // A spread stands for however many arguments it holds, so only
-                // a variadic member can take one, and what it holds has to be
-                // what the repeated last parameter is.
-                if let Argument::SpreadElement(sp) = arg {
-                    let want = sg.params.last().cloned().unwrap_or(Ty::Unknown);
-                    self.tc_spread_arg(sp, sg.variadic, &want);
-                    continue;
-                }
-                let Some(e) = arg.as_expression() else { continue };
-                let prev = std::mem::replace(&mut self.this_dropped, drops_this && i == 0);
-                match sg.params.get(i) {
-                    // A `_` parameter is the table saying it has nothing
-                    // true to write in that position, which is what a
-                    // member whose lowering reads the argument's own type
-                    // declares: `res.end` takes a string or bytes and
-                    // `writeHead` a reason or an object. The other two
-                    // paths already read it this way.
-                    Some(want) if *want == Ty::Void => {
-                        self.tc_expr(e, None);
-                    }
-                    Some(want) => {
-                        let got = self.tc_expr(e, Some(want));
-                        let want = if member.defaults_at(i) && !want.is_opt() { want.clone().opt() } else { want.clone() };
-                        self.check_assign(e.span(), &got, &want);
-                    }
-                    // Past the declared parameters, which is where a
-                    // variadic member's arguments live. They still have to
-                    // be typed: `build.rs` reads the type of each to decide
-                    // how to write it, and one nobody typed is a literal
-                    // with no layout. The last declared parameter is what
-                    // they are, which is what makes `push` over a set of
-                    // string literals accept one.
-                    None => {
-                        let want = sg.params.last().cloned();
-                        let got = self.tc_expr(e, want.as_ref());
-                        if let Some(w) = &want {
-                            self.check_assign(e.span(), &got, w);
-                        }
-                    }
-                }
-                self.this_dropped = prev;
-            }
-            return sg.ret;
+            return self.tc_table_method(c, member, &recv, &prop);
         }
 
         // A member the *program* added to that surface, which is the same
@@ -5826,6 +5851,23 @@ impl<'a> Infer<'a> {
             sig.ret = crate::infer::decl::addon_ty(&sig.ret, &own);
             let what = format!("`{cname}.{prop}`");
             return self.tc_sig_call(c, &sig, &what);
+        }
+        // A table method on a union of surfaces that each have it: each
+        // member's call typed as the call it is, the builder switching on
+        // the member, `memos.delete(name)` over an array of four `Map`s.
+        if matches!(recv.inner(), Ty::Sum(_) | Ty::Union(_))
+            && let Some(members) = self.union_members_of(&recv)
+            && let Some(table) = members.iter().map(|m| crate::api::method(m, &prop)).collect::<Option<Vec<_>>>()
+        {
+            let mut results = Vec::new();
+            let mut parts = UnionParts::default();
+            for (member, table) in members.iter().zip(table) {
+                let t = self.tc_table_method(c, table, member, &prop);
+                results.push((member.clone(), t.clone()));
+                self.collect_member(t, &mut parts);
+            }
+            self.a.union_calls.insert(c.node_id(), results);
+            return self.assemble_union(c.span, parts);
         }
         if let Some(methods) = self.a.union_methods(&recv, &prop) {
             let mut results = Vec::new();
