@@ -1307,7 +1307,25 @@ impl<'a> Infer<'a> {
                 // other, which takes the position's hint instead:
                 // `ok ? undefined : { version: (v) => v }` as a `View | undefined`.
                 let after_absent = hint.filter(|_| matches!(a, Ty::Undef | Ty::Null));
-                let b = self.tc_expr(&c.alternate, after_absent.or(lit_hint).or(Some(&a)));
+                // The first arm's type is what the second is built at where it
+                // can be, which keeps a literal at a layout the first arm
+                // already has. It is a preference and not a requirement: an
+                // arm that cannot be one is typed as what it is, and the two
+                // join below.
+                let b = match after_absent.or(lit_hint) {
+                    Some(h) => self.tc_expr(&c.alternate, Some(h)),
+                    None => {
+                        let (quiet, counted) = (std::mem::replace(&mut self.quiet, true), self.quiet_errors);
+                        let b = self.tc_expr(&c.alternate, Some(&a));
+                        self.quiet = quiet;
+                        if self.quiet_errors == counted {
+                            b
+                        } else {
+                            self.quiet_errors = counted;
+                            self.tc_expr(&c.alternate, hint)
+                        }
+                    }
+                };
                 if let Some(j) = join_str_lits(&a, &b) {
                     return j;
                 }
