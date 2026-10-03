@@ -997,27 +997,6 @@ impl<'a> Infer<'a> {
         }
     }
 
-    /// The `Map` an array literal of pairs makes, where the program said
-    /// nothing about the types.
-    ///
-    /// Only the first pair is read here, and only to decide what the table
-    /// holds; every pair including that one is typed again below against the
-    /// answer, so a second pair of another shape is an error naming it rather
-    /// than something this quietly widened.
-    fn map_pairs_ty(&mut self, e: &'a Expression<'a>) -> Option<Ty> {
-        let Expression::ArrayExpression(a) = e.without_parentheses() else { return None };
-        let first = a.elements.first()?.as_expression()?;
-        let Expression::ArrayExpression(pair) = first.without_parentheses() else { return None };
-        if pair.elements.len() != 2 {
-            return None;
-        }
-        let k = pair.elements[0].as_expression()?;
-        let v = pair.elements[1].as_expression()?;
-        let kt = self.tc_expr(k, None).widen_lits();
-        let vt = self.tc_expr(v, None).widen_lits();
-        Some(Ty::Map(Box::new(kt), Box::new(vt)))
-    }
-
     /// What an initialiser for this collection looks like, so an array
     /// literal at the call is typed against the entries it is going to become
     /// rather than against nothing.
@@ -1032,6 +1011,14 @@ impl<'a> Infer<'a> {
     /// Whether the initialiser holds what the collection was declared to.
     fn check_init(&mut self, want: &Ty, got: &Ty, span: Span) {
         if matches!(got, Ty::Never) || self.compatible(got, want) {
+            return;
+        }
+        // A string iterates by code point, so it is a set's entries the way
+        // `ts_str_chars` walks it.
+        if let Ty::Set(e) = want
+            && got.is_str()
+            && self.compatible(&Ty::Str, e)
+        {
             return;
         }
         let entries = Self::init_hint(want);
@@ -3662,13 +3649,21 @@ impl<'a> Infer<'a> {
                 Some(t @ Ty::Map(..)) if cname == "Map" => Some(t.clone()),
                 _ => None,
             });
-            // `new Map([["a", 1]])` with nothing said about it. The literal
-            // has to be read as pairs before it is typed at all: an array of
-            // arrays unifies its elements, and `["a", 1]` unified is
-            // `string[]`, which is not what anybody wrote. So the first pair
-            // decides, and the rest are typed against it.
-            let want = match (&want, n.arguments.first().and_then(|a| a.as_expression())) {
-                (None, Some(e)) if cname == "Map" => self.map_pairs_ty(e),
+            // `new Map(xs.map((x) => [x.name, x]))` with nothing said about
+            // it. The entries are inferred against the constructor's
+            // signature, which reads `[x.name, x]` as a pair rather than an
+            // array of their union, and that inference is the check stage's.
+            // An initialiser that says nothing about its entries answers
+            // `any` there, and what does is what is put into it later.
+            let want = match (&want, n.arguments.first()) {
+                (None, Some(_)) => {
+                    let says = |t: &Ty| !matches!(t, Ty::Any | Ty::Error | Ty::Never);
+                    self.checked_lowered(n.node_id(), n.span).filter(|t| match t {
+                        Ty::Map(k, v) => says(k) && says(v),
+                        Ty::Set(e) => says(e),
+                        _ => false,
+                    })
+                }
                 _ => want,
             };
             let mut init = None;
@@ -4307,10 +4302,12 @@ impl<'a> Infer<'a> {
         let at = Some((self.file, c.span));
         let intl = self.intl_of_callee(&c.callee);
         // A call answering an empty record nothing has decided the values of
-        // yet, as the first argument: a member answering its target makes
-        // that call's record the one it answers, so it is made at that type.
+        // yet, or an empty literal, as the first argument: a member answering
+        // its target makes that record the one it answers, so it is made at
+        // that type.
         let undecided = match (args.first(), c.arguments.first().and_then(|a| a.as_expression())) {
             (Some(Ty::Dict(v)), Some(e @ Expression::CallExpression(_))) if **v == Ty::Never => Some(e.node_id()),
+            (Some(Ty::Shape(_)), Some(e @ Expression::ObjectExpression(o))) if o.properties.is_empty() => Some(e.node_id()),
             _ => None,
         };
         let answer = {
@@ -5140,7 +5137,7 @@ impl<'a> Infer<'a> {
         // hint down to it: `xs.fill(0)` is whatever `xs` is, so
         // `const xs: number[] = new Array(n).fill(0)` has the annotation
         // in hand where `new Array` needs it.
-        let recv_hint = if crate::api::returns_self(&prop) { hint } else { None };
+        let recv_hint = hint.filter(|h| crate::api::returns_self(h.inner(), &prop));
         let obj = match super_native {
             Some(native) => native,
             None => self.tc_expr(&m.object, recv_hint),

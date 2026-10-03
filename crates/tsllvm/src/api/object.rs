@@ -421,10 +421,17 @@ fn assign_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         return Err("`Object.assign` needs a target".into());
     };
     // An empty record nothing has decided the values of yet,
-    // `Object.create(null)`, takes the records copied into it.
-    if let Ty::Dict(value) = target.inner()
-        && **value == Ty::Never
-    {
+    // `Object.create(null)`, takes the records copied into it. So does `{}`
+    // where only records are copied into it, which is `{} & Record<K, V>` to
+    // `tsc` and is the record.
+    let records = args[1..].iter().all(|s| matches!(s.inner(), Ty::Dict(_) | Ty::Null | Ty::Undef | Ty::Void))
+        && args[1..].iter().any(|s| matches!(s.inner(), Ty::Dict(_)));
+    let undecided = match target.inner() {
+        Ty::Dict(value) => **value == Ty::Never,
+        Ty::Shape(si) => records && r.fields_of(*si).is_empty(),
+        _ => false,
+    };
+    if undecided {
         let mut held: Option<Ty> = None;
         for source in &args[1..] {
             match source.inner() {

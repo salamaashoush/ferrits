@@ -3030,6 +3030,20 @@ impl<'a> Infer<'a> {
                 members.push(Ty::NumSet(nums));
             }
         }
+        // A container of string literals beside the same container of
+        // strings is that container: `Record<string, "a" | "b">` holds the
+        // same words `Record<string, string>` does, so beside it the union says
+        // nothing more, and a sum of the two would tag one table two ways.
+        let widened = |t: &Ty| {
+            let wide = |e: &Ty| matches!(e, Ty::StrLit(_) | Ty::StrSet(_)).then_some(Ty::Str);
+            match t {
+                Ty::Dict(e) => wide(e).map(|e| Ty::Dict(Box::new(e))),
+                Ty::Array(e) => wide(e).map(|e| Ty::Array(Box::new(e))),
+                _ => None,
+            }
+        };
+        let wider: Vec<Ty> = members.iter().filter_map(widened).filter(|w| members.contains(w)).collect();
+        members.retain(|m| widened(m).is_none_or(|w| !wider.contains(&w)));
         // A union holding `unknown` beside shapes `unknown` already holds is
         // `unknown`: the cell tags every one of them, so there is nothing the
         // union says that the cell does not. It is an ordinary simplification
