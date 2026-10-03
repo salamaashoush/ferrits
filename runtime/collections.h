@@ -43,6 +43,7 @@ void tsi_map_persist(TsMap *m);
 // say it and a program can see the difference.
 void tsi_map_null_proto(TsMap *m);
 int32_t ts_map_is_null_proto(const TsMap *m);
+void ts_map_set_null_proto(TsMap *m);
 // The slot a key already has, or NULL. Unlike `insert` it neither adds an
 // entry nor releases the value that is there, which is what a caller that
 // wants to combine the two rather than replace one needs.

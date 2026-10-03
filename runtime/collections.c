@@ -1102,6 +1102,7 @@ static int32_t map_kind(int32_t key_kind, const TsElemOps *kops,
 }
 
 void tsi_map_null_proto(TsMap *m) { __atomic_fetch_or(&m->flags, 1u, __ATOMIC_RELAXED); }
+void ts_map_set_null_proto(TsMap *m) { tsi_map_null_proto(m); }
 int32_t ts_map_is_null_proto(const TsMap *m) { return (int32_t)(__atomic_load_n(&m->flags, __ATOMIC_RELAXED) & 1u); }
 
 TsMap *ts_map_new(int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops) {

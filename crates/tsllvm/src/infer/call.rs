@@ -173,6 +173,9 @@ impl crate::api::Ret for RetCtx<'_, '_> {
         self.reads_call();
         &self.recv
     }
+    fn wanted(&self) -> Option<Ty> {
+        self.inf.call_wanted.clone()
+    }
     fn proves(&self, n: usize) -> Option<Ty> {
         self.reads_call();
         self.proves.get(n).cloned().flatten()
@@ -4302,11 +4305,23 @@ impl<'a> Infer<'a> {
             .collect();
         let at = Some((self.file, c.span));
         let intl = self.intl_of_callee(&c.callee);
+        // A call answering an empty record nothing has decided the values of
+        // yet, as the first argument: a member answering its target makes
+        // that call's record the one it answers, so it is made at that type.
+        let undecided = match (args.first(), c.arguments.first().and_then(|a| a.as_expression())) {
+            (Some(Ty::Dict(v)), Some(e @ Expression::CallExpression(_))) if **v == Ty::Never => Some(e.node_id()),
+            _ => None,
+        };
         let answer = {
             let mut cx =
                 RetCtx { inf: self, args, type_args, names, opts, recv: recv.clone(), proves, at, intl, query_reads: None };
             rule(&mut cx)
         };
+        if let (Some(node), Ok(t @ Ty::Dict(v))) = (undecided, &answer)
+            && **v != Ty::Never
+        {
+            self.set_ty(node, t.clone());
+        }
         Some(match answer {
             Ok(t) => t,
             Err(msg) => {
@@ -4316,16 +4331,6 @@ impl<'a> Infer<'a> {
         })
     }
 
-    /// A record as a type a program can write the name of.
-    ///
-    /// Through the same `record::ty` every rule goes through, so the name and
-    /// the call that answers one reach a single interned shape rather than two
-    /// layouts that render the same.
-    /// What a `catch` handler reads its reason as. A promise rejects with
-    /// whatever it was given, and `tsc` types the parameter `any`: a handler
-    /// that annotates it gets that, one that reads the reason only as a value
-    /// gets `unknown`, which holds a reason of any kind, and one that reads a
-    /// member off it gets the `Error` it has to be for that to mean anything.
     /// `p.then(f, g)` and `p.catch(g)`: the callbacks typed against what the
     /// promise settles with and what a rejection hands over, and the chained
     /// promise settling with what the check stage says, `Promise<T | R>` as
@@ -4440,6 +4445,16 @@ impl<'a> Infer<'a> {
         Ty::Promise(Box::new(settled))
     }
 
+    /// A record as a type a program can write the name of.
+    ///
+    /// Through the same `record::ty` every rule goes through, so the name and
+    /// the call that answers one reach a single interned shape rather than two
+    /// layouts that render the same.
+    /// What a `catch` handler reads its reason as. A promise rejects with
+    /// whatever it was given, and `tsc` types the parameter `any`: a handler
+    /// that annotates it gets that, one that reads the reason only as a value
+    /// gets `unknown`, which holds a reason of any kind, and one that reads a
+    /// member off it gets the `Error` it has to be for that to mean anything.
     fn catch_reason(&mut self, handler: &'a Expression<'a>) -> Ty {
         let params = match handler.without_parentheses() {
             Expression::ArrowFunctionExpression(f) => &f.params,

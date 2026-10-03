@@ -3257,6 +3257,9 @@ pub struct Infer<'a> {
     /// what keeps `"number"` a `"number"` rather than a `string`.
     const_ctx: bool,
     tuple_context: Option<NodeId>,
+    /// What the call being typed is wanted as, which a table rule whose
+    /// answer `tsc` types as `any` takes its type from.
+    call_wanted: Option<Ty>,
     /// The types this pass saw cross into an `unknown` as a described box.
     ///
     /// Behind a cell because the assignability rule that decides it answers
@@ -3988,6 +3991,7 @@ fn typed<'a>(
         deleted: HashMap::default(),
         const_ctx: false,
         tuple_context: None,
+        call_wanted: None,
         exhaustive: HashSet::default(),
         boxed: std::cell::RefCell::new(std::collections::BTreeSet::new()),
         json_kinds: None,

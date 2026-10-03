@@ -117,7 +117,10 @@ members! {
         fn isFrozen(Str) -> Bool = Lower::Refused(FREEZE);
         fn setPrototypeOf(_, _) -> _ from set_prototype_ty = Lower::Custom(crate::build::lower::object::set_prototype);
         fn getPrototypeOf(Str) -> Str = Lower::Refused(PROTO);
-        fn create(Str) -> Str = Lower::Refused(PROTO);
+        // `Object.create(null)` is the dictionary a program makes so that a
+        // key may be `__proto__`, which a record here always may be; the
+        // record carries the flag node prints in front of one.
+        fn create(_) -> _ from create_ty = Lower::Custom(crate::build::lower::object::create);
         // Node's answer is an object with a null prototype, which
         // `console.log` prints as `[Object: null prototype] { ... }`.
         fn groupBy(Str, Str) -> Str = Lower::Refused(PROTO);
@@ -224,6 +227,21 @@ fn define_property_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         }
     }
     Ok(target)
+}
+
+/// `Object.create(null)`, which `tsc` types as `any`: a record of what the
+/// place it is written wants. Any other prototype is one an object here has
+/// no slot for.
+fn create_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    if !matches!(r.args(), [Ty::Null]) || r.args().len() != 1 {
+        return Err(format!("`Object.create` is declared and not built: {PROTO}"));
+    }
+    // Nothing yet decides what it holds where no place says: an empty
+    // record of `never`, which what fills it first decides.
+    Ok(match r.wanted().as_ref().map(Ty::inner) {
+        Some(t @ Ty::Dict(_)) => t.clone(),
+        _ => Ty::Dict(Box::new(Ty::Never)),
+    })
 }
 
 /// The layout the argument is, or the message saying it is not one.
@@ -402,6 +420,21 @@ fn assign_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     let Some(target) = args.first() else {
         return Err("`Object.assign` needs a target".into());
     };
+    // An empty record nothing has decided the values of yet,
+    // `Object.create(null)`, takes the records copied into it.
+    if let Ty::Dict(value) = target.inner()
+        && **value == Ty::Never
+    {
+        let mut held: Option<Ty> = None;
+        for source in &args[1..] {
+            match source.inner() {
+                Ty::Null | Ty::Undef | Ty::Void => {}
+                Ty::Dict(v) if held.as_ref().is_none_or(|h| h == &**v) => held = Some((**v).clone()),
+                _ => return Err(format!("`Object.assign` into an empty record takes records holding one type; got `{source}`")),
+            }
+        }
+        return Ok(Ty::Dict(Box::new(held.unwrap_or(Ty::Never))));
+    }
     if let Ty::Dict(value) = target.inner() {
         for source in &args[1..] {
             match source.inner() {

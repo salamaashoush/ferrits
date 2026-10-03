@@ -327,6 +327,9 @@ pub trait Ret {
     /// was written, and this is the one question a rule has to ask of all
     /// three at once.
     fn proves(&self, n: usize) -> Option<Ty>;
+    /// What the call is wanted as where it is written, for a member whose
+    /// answer `tsc` types as `any` and whose value is made to fit the place.
+    fn wanted(&self) -> Option<Ty> { None }
 }
 
 /// The result as a function of what was written at the call.

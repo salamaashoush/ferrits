@@ -22,6 +22,18 @@ pub fn set_prototype<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr
     Ok((RValue::Use(target), ty, repr))
 }
 
+/// `Object.create(null)`: an empty record marked as having no prototype.
+pub fn create<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Ty::Dict(value) = cx.ty.inner().clone() else {
+        return err(b.file, cx.span, "`Object.create(null)` answers a record");
+    };
+    let made = b.dict_new(&value, cx.ty.clone());
+    let made = b.into_temp(made, cx.ty.clone(), Repr::F64);
+    let mark = b.rt_call("ts_map_set_null_proto", vec![made.clone()], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(mark));
+    Ok((RValue::Use(made), cx.ty, Repr::F64))
+}
+
 /// `Object.defineProperty` over properties whose type names one value.
 ///
 /// The arguments are evaluated for what they do and the object is answered,

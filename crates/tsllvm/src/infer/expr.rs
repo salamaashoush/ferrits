@@ -1499,7 +1499,12 @@ impl<'a> Infer<'a> {
                 }
                 Ty::Num
             }
-            Expression::CallExpression(c) => self.tc_call(c, hint),
+            Expression::CallExpression(c) => {
+                let outer = std::mem::replace(&mut self.call_wanted, hint.cloned());
+                let t = self.tc_call(c, hint);
+                self.call_wanted = outer;
+                t
+            }
             Expression::NewExpression(n) => self.tc_new(n, hint),
             // A member read is its declared type, read off the object as the
             // object is here, narrowed by the tests and stores on the path to
