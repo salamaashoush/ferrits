@@ -9,6 +9,7 @@ fn qualified_api_queries_preserve_types_and_diagnostics() {
         "tests/types/t_typeof_surface_member.ts",
         "tests/types/t_typeof_const_below.ts",
         "tests/types/t_typeof_base_statics.ts",
+        "tests/types/t_typeof_call_dependent_return.ts",
         "tests/types/t_builtin_result_typeof.ts",
         "tests/types/u_returntype.ts",
         "tests/types/u_awaited.ts",
@@ -24,7 +25,6 @@ fn qualified_api_queries_preserve_types_and_diagnostics() {
         ("t_typeof_namespace_missing_reject.ts", "`path` has no member `salamaMissing`"),
         ("t_typeof_namespace_parameters_reject.ts", "expected `string`, found `number`"),
         ("t_typeof_fixed_parameters_reject.ts", "expected 2 tuple element(s), got 3"),
-        ("t_typeof_call_dependent_return.ts", "needs a declared result type"),
         ("t_typeof_prototype_receiver.ts", "needs a resolved namespace or receiver type"),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_tsllvm"))
