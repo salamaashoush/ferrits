@@ -941,12 +941,23 @@ impl<'a> Infer<'a> {
             // three paths that type a default already went through it and this
             // one did not, so a default naming a `const` nothing else read was
             // refused by the MIR builder.
+            //
+            // Inside the body the default has replaced an absent argument, so
+            // the parameter holds what the default may be: an unannotated one
+            // takes the default's own type, `undefined` and all where the
+            // default may be that, `size = ctx.pool`.
+            let own = match (&p.type_annotation, &p.pattern) {
+                (None, BindingPattern::BindingIdentifier(id)) => {
+                    self.binding_sym(id).and_then(|s| self.param_value.get(&s).cloned())
+                }
+                _ => None,
+            };
+            let inside = own.unwrap_or_else(|| ty.clone().without_undef());
             if let Some(init) = &p.initializer {
-                let want = ty.clone().without_undef();
-                let got = self.in_body_elsewhere(init, Some(&want));
-                self.check_assign(init.span(), &got, &want);
+                let got = self.in_body_elsewhere(init, Some(&inside));
+                self.check_assign(init.span(), &got, &inside);
             }
-            let bound = if p.initializer.is_some() { ty.clone().without_undef() } else { ty.clone() };
+            let bound = if p.initializer.is_some() { inside } else { ty.clone() };
             self.bind_pattern(&p.pattern, bound, true);
         }
         // The rest is the last type, and it is an ordinary array binding.

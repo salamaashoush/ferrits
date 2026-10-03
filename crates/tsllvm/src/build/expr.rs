@@ -2953,6 +2953,40 @@ impl<'a> Builder<'a> {
             }
         }
 
+        // Two numbers either of which may be absent. The absence is a NaN a
+        // float comparison calls unequal to itself, so two `undefined`s
+        // compared as numbers were unequal: whether both are absent the same
+        // way is asked first, and the numbers only where neither is.
+        if matches!(
+            b.operator,
+            BinaryOperator::StrictEquality | BinaryOperator::StrictInequality | BinaryOperator::Equality | BinaryOperator::Inequality
+        ) {
+            let (lt, rt) = (self.node_ty(node_id_of(&b.left)), self.node_ty(node_id_of(&b.right)));
+            if lt.is_opt() && rt.is_opt() && lt.inner().is_num() && rt.inner().is_num() {
+                let (lrv, lty, lr) = self.expr(&b.left)?;
+                let (lrv, lty, lr) = self.convert(lrv, lty, lr, &lt, Repr::F64);
+                let l = self.materialise(lrv, lty, lr);
+                let (rrv, rty, rr) = self.expr(&b.right)?;
+                let (rrv, rty, rr) = self.convert(rrv, rty, rr, &rt, Repr::F64);
+                let r = self.materialise(rrv, rty, rr);
+                let numbers = self.into_temp(RValue::Binary(BinOp::Eq, l.clone(), r.clone()), Ty::Bool, Repr::Int);
+                let strict = matches!(b.operator, BinaryOperator::StrictEquality | BinaryOperator::StrictInequality);
+                let absent = if strict {
+                    let (lu, ru) = (self.is_undefined(l.clone(), &lt), self.is_undefined(r.clone(), &rt));
+                    let undefs = self.into_temp(RValue::Binary(BinOp::BitAnd, lu, ru), Ty::Bool, Repr::Int);
+                    let (ln, rn) = (self.is_absent(l, &lt, crate::ty::Nullish::NULL), self.is_absent(r, &rt, crate::ty::Nullish::NULL));
+                    let nulls = self.into_temp(RValue::Binary(BinOp::BitAnd, ln, rn), Ty::Bool, Repr::Int);
+                    self.into_temp(RValue::Binary(BinOp::BitOr, undefs, nulls), Ty::Bool, Repr::Int)
+                } else {
+                    let (ln, rn) = (self.is_nullish(l, &lt), self.is_nullish(r, &rt));
+                    self.into_temp(RValue::Binary(BinOp::BitAnd, ln, rn), Ty::Bool, Repr::Int)
+                };
+                let same = self.into_temp(RValue::Binary(BinOp::BitOr, numbers, absent), Ty::Bool, Repr::Int);
+                let eq = matches!(b.operator, BinaryOperator::StrictEquality | BinaryOperator::Equality);
+                return Ok(if eq { (RValue::Use(same), Ty::Bool, Repr::Int) } else { (RValue::Unary(UnOp::Not, same), Ty::Bool, Repr::Int) });
+            }
+        }
+
         let op = match b.operator {
             BinaryOperator::Addition => BinOp::Add,
             BinaryOperator::Subtraction => BinOp::Sub,
