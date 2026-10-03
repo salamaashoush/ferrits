@@ -520,6 +520,38 @@ impl<'a> Builder<'a> {
                     let (rv, got, r) = self.await_value(Operand::Copy(Place::Local(output)), Ty::Unknown, Repr::F64)?;
                     return Ok(self.convert(rv, got, r, &ty, repr));
                 }
+                // A union holding a promise: each member becomes a promise of
+                // what the union settles to, the promise by its value view and
+                // anything else as one already settled, and that is awaited.
+                if let Some(members) = self.a.tagged_members(pt.inner())
+                    && members.iter().any(|m| matches!(m, Ty::Promise(_)))
+                {
+                    let promise = Ty::Promise(Box::new(ty.clone()));
+                    let source = pt.inner().clone();
+                    let held = if pt.is_opt() {
+                        let out = self.temp(promise.clone(), Repr::F64);
+                        let absent = self.is_nullish(p.clone(), &pt);
+                        let (gone, here, join) = (self.fresh(), self.fresh(), self.fresh());
+                        self.terminate(Term::If { cond: absent, then: gone, else_: here });
+                        self.start(gone);
+                        let rv = self.resolved_promise(p.clone(), pt.clone(), pr, promise.clone(), Repr::F64);
+                        self.emit(StmtKind::Assign(Place::Local(out), rv));
+                        self.terminate(Term::Goto(join));
+                        self.start(here);
+                        let (crv, ct, cr) = self.convert(RValue::Use(p), pt.clone(), pr, &source, Repr::F64);
+                        let inner = self.materialise(crv, ct, cr);
+                        let (rv, _, _) = self.promise_of_members(inner, &source, &promise, aw.span)?;
+                        self.emit(StmtKind::Assign(Place::Local(out), rv));
+                        self.terminate(Term::Goto(join));
+                        self.start(join);
+                        Operand::Copy(Place::Local(out))
+                    } else {
+                        let (rv, _, _) = self.promise_of_members(p, &source, &promise, aw.span)?;
+                        self.materialise(rv, promise.clone(), Repr::F64)
+                    };
+                    let (rv, got, r) = self.await_value(held, ty.clone(), Repr::F64)?;
+                    return Ok(self.convert(rv, got, r, &ty, repr));
+                }
                 // `await undefined` is `undefined`. A promise that may not be
                 // there is the absence first: handing the null pointer to
                 // `ts_await` read a promise that was never allocated, which is
@@ -1572,6 +1604,12 @@ impl<'a> Builder<'a> {
             // sum's drop had no arm for it.
             .or_else(|| {
                 members.iter().find(|m| crate::infer::check::sub_member(self.a, ty, m))
+            })
+            // A promise that never fulfils, `Promise.reject(e)`, carries no
+            // value to view, so it goes under whichever promise the sum names.
+            .or_else(|| match ty.inner() {
+                Ty::Promise(v) if **v == Ty::Never => members.iter().find(|m| matches!(m, Ty::Promise(_))),
+                _ => None,
             })
             // A `boolean` goes into whichever literal member the sum names.
             // The two share one slot and the value picks the singleton, so
@@ -3418,70 +3456,46 @@ impl<'a> Builder<'a> {
                 {
                     return Ok((RValue::Use(Operand::Const(Const::Bool(true))), Ty::Bool, Repr::Int));
                 }
-                // A record's entry comes out of the table. Nothing else here
-                // removes a key, because every other object's properties are
-                // its layout and a layout does not lose one.
+                // A chain that stops before the property deletes nothing and
+                // answers `true`, as node's does.
+                if let Expression::ChainExpression(c) = &u.argument {
+                    let out = self.temp(Ty::Bool, Repr::Int);
+                    let (bail, join) = (self.fresh(), self.fresh());
+                    let deleted = match &c.expression {
+                        ChainElement::ComputedMemberExpression(m) => {
+                            let base = self.chain_base(&m.object, m.optional, bail)?;
+                            self.delete_computed(base, m)?
+                        }
+                        ChainElement::StaticMemberExpression(m) => {
+                            let (o, ot, _) = self.chain_base(&m.object, m.optional, bail)?;
+                            let Some(local) = o.local() else {
+                                return err(self.file, m.span, "this `delete` target is not supported yet in the MIR builder");
+                            };
+                            let (place, fty, frepr) = self.field_place(local, &ot, m.property.name.as_str(), m.span)?;
+                            self.clear_property(place, &fty, frepr);
+                            Operand::Const(Const::Bool(true))
+                        }
+                        _ => return err(self.file, u.span, "`delete` is only defined on a declared property here"),
+                    };
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(deleted)));
+                    self.terminate(Term::Goto(join));
+                    self.start(bail);
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(true)))));
+                    self.terminate(Term::Goto(join));
+                    self.start(join);
+                    return Ok(self.convert(RValue::Use(Operand::Copy(Place::Local(out))), Ty::Bool, Repr::Int, &ty, repr));
+                }
                 if let Expression::ComputedMemberExpression(m) = &u.argument {
                     let (orv, ot, or_) = self.expr(&m.object)?;
-                    if matches!(ot.inner(), Ty::Dict(_)) {
-                        let d = self.materialise(orv, ot, or_);
-                        let k = self.record_key(&m.expression)?;
-                        let rv = self.rt_call(
-                            "ts_map_delete",
-                            vec![d, Operand::Const(Const::F64(0)), k],
-                            Ty::Bool,
-                            Repr::Int,
-                        );
-                        return Ok((rv, Ty::Bool, Repr::Int));
-                    }
-                    return err(
-                        self.file,
-                        u.span,
-                        "`delete` is only defined on a declared property here",
-                    );
+                    let o = self.materialise(orv, ot.clone(), or_);
+                    let deleted = self.delete_computed((o, ot, or_), m)?;
+                    return Ok(self.convert(RValue::Use(deleted), Ty::Bool, Repr::Int, &ty, repr));
                 }
                 let Expression::StaticMemberExpression(m) = &u.argument else {
                     return err(self.file, u.span, "`delete` is only defined on a declared property here");
                 };
                 let (place, fty, frepr) = self.member_place(m)?;
-                let undef = self.convert(
-                    RValue::Use(Operand::Const(Const::Undef)),
-                    Ty::Undef,
-                    Repr::F64,
-                    &fty,
-                    frepr,
-                );
-                let cleared = place.clone();
-                self.emit(StmtKind::Assign(place, undef.0));
-                // Storing `undefined` is what makes a property one, so the
-                // store above just claimed this is a property the object has.
-                // Removing it is the whole point of `delete`, and clearing the
-                // bit is what makes `Object.keys` and the printer agree with
-                // node about a property that is gone rather than empty.
-                if let Place::Field { base, index, owner } = &cleared
-                    && let Some(first) = self.presence_of(owner)
-                {
-                    let at = first + index / 32;
-                    let bits = self.into_temp(
-                        RValue::Load(Place::Field {
-                            base: *base,
-                            index: at,
-                            owner: owner.clone(),
-                        }),
-                        Ty::Num,
-                        Repr::Int,
-                    );
-                    let mask = !(1i64 << (index % 32));
-                    let gone = self.into_temp(
-                        RValue::Binary(BinOp::BitAnd, bits, Operand::Const(Const::Int(mask))),
-                        Ty::Num,
-                        Repr::Int,
-                    );
-                    self.emit(StmtKind::Assign(
-                        Place::Field { base: *base, index: at, owner: owner.clone() },
-                        RValue::Use(gone),
-                    ));
-                }
+                self.clear_property(place, &fty, frepr);
                 return Ok(self.convert(
                     RValue::Use(Operand::Const(Const::Bool(true))),
                     Ty::Bool,
@@ -4064,9 +4078,17 @@ impl<'a> Builder<'a> {
                 }
                 _ => None,
             };
+            // A primitive result of another kind than a primitive left is one
+            // infer built without the left, having proved the branch that
+            // keeps it never runs: `"" || 5` is a number. An object may still
+            // be read at another object's type, so only primitives say so.
+            let excluded = matches!(
+                (crate::ty::value_kind(&ty), crate::ty::value_kind(lt.inner())),
+                (Some(r), Some(l)) if r != l && r <= 5 && l <= 5
+            );
             let kept = if let Some(absent) = falsy {
                 self.convert(RValue::Use(lv), absent, lr, &ty, repr).0
-            } else if literal_can_be(&checked, l.operator != LogicalOperator::And) {
+            } else if !excluded && literal_can_be(&checked, l.operator != LogicalOperator::And) {
                 self.convert(RValue::Use(lv), lt, lr, &ty, repr).0
             } else {
                 RValue::Use(zero_of(&ty, repr))
@@ -4351,6 +4373,71 @@ impl<'a> Builder<'a> {
             (None, Some(nl)) => nl,
             (None, None) => Operand::Const(Const::Bool(false)),
         }
+    }
+
+    /// `delete o[k]`: an entry out of a record, or whichever of a few declared
+    /// properties a key naming them names.
+    fn delete_computed(&mut self, (o, ot, _): (Operand, Ty, Repr), m: &'a ComputedMemberExpression<'a>) -> R<Operand> {
+        if matches!(ot.inner(), Ty::Dict(_)) {
+            let k = self.record_key(&m.expression)?;
+            let rv = self.rt_call("ts_map_delete", vec![o, Operand::Const(Const::F64(0)), k], Ty::Bool, Repr::Int);
+            return Ok(self.into_temp(rv, Ty::Bool, Repr::Int));
+        }
+        if let Some(crate::infer::IndexKey::Set(names)) = self.a.index_plan(self.scope, m.expression.node_id()).cloned()
+            && let Some(base) = o.local()
+        {
+            let (krv, kt, kr) = self.expr(&m.expression)?;
+            let key = self.materialise(krv, kt, kr);
+            let span = m.span;
+            self.keyed_switch(&key, &names, &mut |b, name| {
+                let (place, fty, frepr) = b.field_place(base, &ot, name, span)?;
+                b.clear_property(place, &fty, frepr);
+                Ok(())
+            })?;
+            return Ok(Operand::Const(Const::Bool(true)));
+        }
+        err(self.file, m.span, "`delete` is only defined on a declared property here")
+    }
+
+    /// A declared property deleted: `undefined` stored, which is what reading
+    /// it answers afterwards, and its presence bit cleared, which is what
+    /// makes `Object.keys` and the printer agree with node that it is gone
+    /// rather than empty.
+    fn clear_property(&mut self, place: Place, fty: &Ty, frepr: Repr) {
+        let undef = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, fty, frepr);
+        let cleared = place.clone();
+        self.emit(StmtKind::Assign(place, undef.0));
+        if let Place::Field { base, index, owner } = &cleared
+            && let Some(first) = self.presence_of(owner)
+        {
+            let at = first + index / 32;
+            let bits = self.into_temp(
+                RValue::Load(Place::Field { base: *base, index: at, owner: owner.clone() }),
+                Ty::Num,
+                Repr::Int,
+            );
+            let mask = !(1i64 << (index % 32));
+            let gone = self.into_temp(
+                RValue::Binary(BinOp::BitAnd, bits, Operand::Const(Const::Int(mask))),
+                Ty::Num,
+                Repr::Int,
+            );
+            self.emit(StmtKind::Assign(Place::Field { base: *base, index: at, owner: owner.clone() }, RValue::Use(gone)));
+        }
+    }
+
+    /// A tagged value holding a promise among its members, as a promise of
+    /// `promise`'s value: the promise member through its value view and each
+    /// other member as a promise already settled with it.
+    fn promise_of_members(&mut self, value: Operand, source: &Ty, promise: &Ty, span: Span) -> R<(RValue, Ty, Repr)> {
+        let promise = promise.clone();
+        self.dispatch_members(value, source, promise.clone(), Repr::F64, span, |b, member_value, member| {
+            if matches!(member, Ty::Promise(_)) {
+                return Ok((RValue::Use(member_value), member, Repr::F64));
+            }
+            let rv = b.resolved_promise(member_value, member, Repr::F64, promise.clone(), Repr::F64);
+            Ok((rv, promise.clone(), Repr::F64))
+        })
     }
 
     pub(in crate::build) fn truthy(&mut self, o: Operand, ty: &Ty) -> Operand {

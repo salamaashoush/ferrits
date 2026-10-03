@@ -1084,6 +1084,22 @@ impl<'a> Builder<'a> {
                 let parts = self.concat_operands(&leaves)?;
                 RValue::AppendN(parts)
             }
+            // An assignment worth a narrower type than the place holds, which
+            // infer gives a binding wider than its right side: the value is
+            // built at that type, stored converted, and handed on as it was.
+            AssignmentOperator::Assign
+                if !discard
+                    && matches!(&a.left, AssignmentTarget::AssignmentTargetIdentifier(_))
+                    && self.node_ty(a.node_id()) != ty =>
+            {
+                let want = self.node_ty(a.node_id());
+                let wr = self.node_repr(a.node_id());
+                let (vrv, vt, vr) = self.expr_as(&a.right, &want, wr)?;
+                let value = self.materialise(vrv, vt.clone(), vr);
+                let (stored, _, _) = self.convert(RValue::Use(value.clone()), vt.clone(), vr, &ty, repr);
+                self.store_into(&place, stored, &ty, repr);
+                return Ok((RValue::Use(value), vt, vr));
+            }
             AssignmentOperator::Assign => self.expr_as(&a.right, &ty, repr)?.0,
             // The target is read once, and the right hand side is evaluated
             // only on the branch that stores, so `a[f()] ??= g()` calls `f`

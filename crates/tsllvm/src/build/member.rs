@@ -368,7 +368,7 @@ impl<'a> Builder<'a> {
 
     /// Evaluate the object a link is applied to, jumping to `bail` when the
     /// link is optional and the object is nullish.
-    fn chain_base(
+    pub(in crate::build) fn chain_base(
         &mut self,
         object: &'a Expression<'a>,
         optional: bool,

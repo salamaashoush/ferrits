@@ -2168,7 +2168,7 @@ impl<'a> Infer<'a> {
                     // A map, a set and a record are written out of the dense
                     // snapshot the runtime builds, at whatever depth in the
                     // value they sit, and the runtime fills one with doubles.
-                    // `console` demotes for the same reason one level up.
+                    // `console` prints out of the same snapshots.
                     "JSON" if prop == "stringify" => {
                         for arg in &c.arguments {
                             if let Some(e) = arg.as_expression() {
@@ -2184,12 +2184,13 @@ impl<'a> Infer<'a> {
                         for arg in &c.arguments {
                             if let Some(e) = arg.as_expression() {
                                 self.rp_expr(e);
-                                // Printing a map or a set walks the same dense
-                                // snapshot iterating one does, and the runtime
-                                // hands those back as doubles whatever the
-                                // fixpoint decided about the element.
+                                // Printing a map, a set or a record walks the
+                                // same dense snapshot iterating one does, at
+                                // whatever depth in the value it sits, and the
+                                // runtime hands those back as doubles whatever
+                                // the fixpoint decided about the element.
                                 if let Some(t) = self.ty_at_opt(e.node_id()) {
-                                    self.demote_for_snapshot(&t);
+                                    self.demote_for_written(&t, &mut Vec::new());
                                 }
                             }
                         }

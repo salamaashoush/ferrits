@@ -608,6 +608,22 @@ impl<'a> Infer<'a> {
                         self.set_ty(a.expression.node_id(), t.clone());
                         return t;
                     }
+                    // `"all" as const` is `"all"` and `7 as const` is `7`, so
+                    // `flag ? ("all" as const) : names` is the literal or the
+                    // list rather than a string or the list.
+                    let literal = match a.expression.without_parentheses() {
+                        Expression::StringLiteral(s) => Some(Ty::StrLit(s.value.to_string())),
+                        Expression::NumericLiteral(n) if n.value.fract() == 0.0 && n.value.abs() < 9.0e15 => {
+                            Some(Ty::NumSet(vec![n.value as i64]))
+                        }
+                        _ => None,
+                    };
+                    if let Some(t) = literal {
+                        let inner = a.expression.without_parentheses();
+                        let _ = self.tc_expr(inner, Some(&t));
+                        self.set_ty(inner.node_id(), t.clone());
+                        return t;
+                    }
                     // `[a, b] as const` is a pair rather than a list of
                     // whatever the two have in common, which is the whole
                     // reason a program writes it: without the assertion the
@@ -956,6 +972,33 @@ impl<'a> Infer<'a> {
                         }
                     }
                     return t;
+                }
+                // A union holding a promise awaits whichever member is there:
+                // the promise settles, and anything else is its own value,
+                // `await (cached ?? read())` over `string | Promise<string>`.
+                if let Some(members) = self.a.tagged_members(t.inner())
+                    && members.iter().any(|m| matches!(m, Ty::Promise(_)))
+                {
+                    let mut u = UnionParts::default();
+                    for m in &members {
+                        match m {
+                            Ty::Promise(inner) => self.collect_member((**inner).clone(), &mut u),
+                            other => self.collect_member(other.clone(), &mut u),
+                        }
+                    }
+                    if let Some(n) = t.nullish() {
+                        u.n = u.n.union(n);
+                    }
+                    let settled = self.assemble_union(a.span, u);
+                    let promise = Ty::Promise(Box::new(settled.clone()));
+                    for m in &members {
+                        if matches!(m, Ty::Promise(_)) {
+                            self.compatible(m, &promise);
+                        } else {
+                            self.compatible(m, &settled);
+                        }
+                    }
+                    return settled;
                 }
                 match t.inner() {
                     Ty::Promise(inner) => (**inner).clone(),
@@ -1444,6 +1487,18 @@ impl<'a> Infer<'a> {
                             .then(|| present.clone());
                         if let Some(worth) = worth {
                             return worth;
+                        }
+                        // A binding holding more than the right side's type
+                        // is worth the right side all the same:
+                        // `heads.set(k, (head = read(k)))` hands over the
+                        // promise where `head` may also be a string.
+                        let widened = got.widen_lits();
+                        if matches!(&a.left, AssignmentTarget::AssignmentTargetIdentifier(_))
+                            && widened != target
+                            && !matches!(widened.inner(), Ty::Never | Ty::Error | Ty::Any | Ty::Unknown)
+                            && self.compatible(&widened, &target)
+                        {
+                            return widened;
                         }
                     }
                     // Every arithmetic and bitwise operator the binary form
@@ -3600,37 +3655,66 @@ impl<'a> Infer<'a> {
 
     fn delete_target(&mut self, e: &'a Expression<'a>) -> DeleteTarget {
         match e {
-            Expression::ComputedMemberExpression(m) => {
-                let obj = self.tc_expr(&m.object, None);
-                // A record's entry is a property, so `delete d[k]` is the
-                // operation it looks like. A map's is not, and the message
-                // says which member removes one.
-                if matches!(obj.inner(), Ty::Dict(_)) {
-                    return DeleteTarget::DictEntry;
-                }
-                if matches!(obj.inner(), Ty::Map(..)) {
-                    return DeleteTarget::MapEntry;
-                }
-                DeleteTarget::Other
-            }
-            Expression::StaticMemberExpression(m) => {
-                let obj = self.tc_expr(&m.object, None);
-                let name = m.property.name.as_str();
-                let fields = match obj.inner() {
-                    Ty::Shape(idx) => self.a.shapes.get(*idx as usize).map(|s| &s.fields),
-                    Ty::Class(class) => self.a.classes.get(class).map(|c| &c.fields),
-                    _ => None,
-                };
-                let Some(f) = fields.and_then(|fields| fields.iter().find(|f| f.name == name)) else {
-                    return DeleteTarget::Other;
-                };
-                if f.ty.nullish().is_some_and(|n| n.undef) {
-                    DeleteTarget::Optional
-                } else {
-                    DeleteTarget::Fixed(name.to_string(), f.ty.clone())
-                }
-            }
+            // `delete kept?.packages[k]` deletes where the chain reaches and
+            // does nothing where it stops, so the target is the chain's last
+            // link.
+            Expression::ChainExpression(c) => match &c.expression {
+                ChainElement::ComputedMemberExpression(m) => self.delete_computed_target(m),
+                ChainElement::StaticMemberExpression(m) => self.delete_static_target(m),
+                _ => DeleteTarget::Other,
+            },
+            Expression::ComputedMemberExpression(m) => self.delete_computed_target(m),
+            Expression::StaticMemberExpression(m) => self.delete_static_target(m),
             _ => DeleteTarget::Other,
+        }
+    }
+
+    fn delete_computed_target(&mut self, m: &'a ComputedMemberExpression<'a>) -> DeleteTarget {
+        let obj = self.tc_expr(&m.object, None);
+        // A record's entry is a property, so `delete d[k]` is the
+        // operation it looks like. A map's is not, and the message
+        // says which member removes one.
+        if matches!(obj.inner(), Ty::Dict(_)) {
+            return DeleteTarget::DictEntry;
+        }
+        if matches!(obj.inner(), Ty::Map(..)) {
+            return DeleteTarget::MapEntry;
+        }
+        // A key naming one of a few properties, `delete manifest[group]`,
+        // deletes whichever it names, so every one of them has to admit
+        // `undefined`, as a single named one does.
+        if let Ty::Shape(idx) = obj.inner()
+            && let Some(names) = self.literal_key_names(&m.expression)
+        {
+            let shape = self.a.shapes[*idx as usize].clone();
+            for name in &names {
+                match shape.field(name) {
+                    Some((_, f)) if f.ty.nullish().is_some_and(|n| n.undef) => {}
+                    Some((_, f)) => return DeleteTarget::Fixed(name.clone(), f.ty.clone()),
+                    None => return DeleteTarget::Other,
+                }
+            }
+            self.record_index_key(m.expression.node_id(), IndexKey::Set(names));
+            return DeleteTarget::Optional;
+        }
+        DeleteTarget::Other
+    }
+
+    fn delete_static_target(&mut self, m: &'a StaticMemberExpression<'a>) -> DeleteTarget {
+        let obj = self.tc_expr(&m.object, None);
+        let name = m.property.name.as_str();
+        let fields = match obj.inner() {
+            Ty::Shape(idx) => self.a.shapes.get(*idx as usize).map(|s| &s.fields),
+            Ty::Class(class) => self.a.classes.get(class).map(|c| &c.fields),
+            _ => None,
+        };
+        let Some(f) = fields.and_then(|fields| fields.iter().find(|f| f.name == name)) else {
+            return DeleteTarget::Other;
+        };
+        if f.ty.nullish().is_some_and(|n| n.undef) {
+            DeleteTarget::Optional
+        } else {
+            DeleteTarget::Fixed(name.to_string(), f.ty.clone())
         }
     }
 
