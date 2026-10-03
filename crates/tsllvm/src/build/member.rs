@@ -92,6 +92,43 @@ impl<'a> Builder<'a> {
         Ok((RValue::Use(value), result, repr))
     }
 
+    /// A constant of a namespace named by a key known as the program runs:
+    /// the key compared against each name it may be, and `undefined` past
+    /// them where it may be any string.
+    fn namespace_index(&mut self, m: &'a ComputedMemberExpression<'a>, surface: &'static str, names: &[String], exhaustive: bool) -> R<(RValue, Ty, Repr)> {
+        let node = m.node_id();
+        let ty = self.node_ty(node);
+        let repr = self.node_repr(node);
+        let (rv, kt, kr) = self.expr(&m.expression)?;
+        let key = self.materialise(rv, kt, kr);
+        let output = self.temp(ty.clone(), repr);
+        let join = self.fresh();
+        for name in names {
+            let literal = self.intern(name);
+            let test = self.rt_call("ts_str_eq", vec![key.clone(), Operand::Const(Const::Str(literal))], Ty::Bool, Repr::Int);
+            let cond = self.into_temp(test, Ty::Bool, Repr::Int);
+            let (found, next) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond, then: found, else_: next });
+            self.start(found);
+            let (rv, got, r) = self.module_property(crate::loader::Dep::Builtin(surface), name, m.span, node)?;
+            let (rv, _, _) = self.convert(rv, got, r, &ty, repr);
+            self.emit(StmtKind::Assign(Place::Local(output), rv));
+            self.terminate(Term::Goto(join));
+            self.start(next);
+        }
+        if exhaustive {
+            let invalid = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(invalid));
+            self.terminate(Term::Unreachable);
+        } else {
+            let (rv, _, _) = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &ty, repr);
+            self.emit(StmtKind::Assign(Place::Local(output), rv));
+            self.terminate(Term::Goto(join));
+        }
+        self.start(join);
+        Ok((RValue::Use(Operand::Copy(Place::Local(output))), ty, repr))
+    }
+
     /// A record's key as the string it is looked up under. A number names the
     /// property its digits spell, as it does in node: `byLen[2]` and
     /// `byLen["2"]` are one entry.
@@ -1254,6 +1291,9 @@ impl<'a> Builder<'a> {
     }
 
     pub(in crate::build) fn computed_member(&mut self, m: &'a ComputedMemberExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        if let Some((surface, names, exhaustive)) = self.a.namespace_index.get(&m.node_id()).cloned() {
+            return self.namespace_index(m, surface, &names, exhaustive);
+        }
         if let Some(e) = self.enum_value(&m.object) {
             let info = self.a.enums[&e].clone();
             if let Expression::StringLiteral(name) = &m.expression {

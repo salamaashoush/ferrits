@@ -6358,6 +6358,13 @@ impl<'a> Infer<'a> {
                 {
                     return self.api_query_type(entry, q.span);
                 }
+                // `typeof Buffer`, a builtin's static side, which is the
+                // namespace reading the name as a value answers.
+                if self.sym_of(id).is_none()
+                    && let Some(surface) = crate::api::surface_name(&name)
+                {
+                    return Ty::Module(Dep::Builtin(surface));
+                }
                 self.err(q.span, format!("`typeof {name}` names nothing this file declares"));
                 Ty::Error
             }

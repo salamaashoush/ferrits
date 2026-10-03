@@ -2337,6 +2337,10 @@ impl<'a> Builder<'a> {
             if let Some(module) = crate::infer::global_module(id.name.as_str()) {
                 return Ok(self.module_word(Dep::Builtin(module)));
             }
+            // A builtin's static side read as a value.
+            if let Some(surface) = crate::api::surface_name(id.name.as_str()) {
+                return Ok(self.module_word(Dep::Builtin(surface)));
+            }
             return err(self.file, 
                 id.span,
                 format!("`{}` is not supported yet in the MIR builder", id.name),

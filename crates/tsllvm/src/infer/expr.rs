@@ -3788,6 +3788,41 @@ impl<'a> Infer<'a> {
         m: &'a ComputedMemberExpression<'a>,
         node: NodeId,
     ) -> Ty {
+        // `os.constants.signals[signal]`: a namespace of constants read by a
+        // key known as the program runs, which answers the constant the key
+        // names, or `undefined` for a name it does not have.
+        if let Expression::StaticMemberExpression(inner) = m.object.without_parentheses()
+            && self.global_name(&inner.object).is_none()
+            && let Some(ns) = self.namespace_of(&inner.object)
+            && let Some(surface) = crate::api::surface_name(&format!("{ns}.{}", inner.property.name))
+        {
+            let members: Vec<&'static crate::api::Member> =
+                crate::api::members_of(surface).into_iter().filter(|member| member.is_property).collect();
+            let k = self.tc_expr(&m.expression, Some(&Ty::Str));
+            let (names, exhaustive): (Vec<String>, bool) = match k.inner() {
+                Ty::StrLit(s) => (vec![s.clone()], true),
+                Ty::StrSet(set) => (set.clone(), true),
+                Ty::Str => (members.iter().map(|member| member.name.to_string()).collect(), false),
+                other => {
+                    self.err(m.expression.span(), format!("`{surface}` is read by a name, and this is a `{}`", self.a.show(other)));
+                    return Ty::Error;
+                }
+            };
+            let mut parts = UnionParts::default();
+            for name in &names {
+                let Some(member) = members.iter().find(|member| member.name == name.as_str()) else {
+                    if exhaustive {
+                        self.err(m.span, format!("`{surface}` has no `{name}`"));
+                    }
+                    continue;
+                };
+                self.collect_member((member.ret)(&Ty::Void), &mut parts);
+            }
+            let t = self.assemble_union(m.span, parts);
+            let names: Vec<String> = names.into_iter().filter(|n| members.iter().any(|member| member.name == n.as_str())).collect();
+            self.a.namespace_index.insert(node, (surface, names, exhaustive));
+            return if exhaustive { t } else { t.opt() };
+        }
         if let Some(receiver) = self.cast_property_member(&m.object, node) {
             let (_, name) = self.keyed_name(&m.expression);
             if let Some(name) = name {

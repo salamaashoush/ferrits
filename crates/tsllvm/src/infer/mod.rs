@@ -1922,6 +1922,11 @@ pub struct Analysis {
     /// An object rest over a union, by the rest's node: each member the
     /// value may hold and the layout its rest takes.
     pub rest_members: HashMap<NodeId, Vec<(Ty, Ty)>>,
+    /// A namespace of constants indexed by a key known as the program runs,
+    /// `os.constants.signals[signal]`, by the indexing node: the surface,
+    /// and the names the key may be, all of its members where it may be any
+    /// string.
+    pub namespace_index: HashMap<NodeId, (&'static str, Vec<String>, bool)>,
     /// Class methods whose bodies read `this` or `super`, by symbol: a
     /// method read off an object as a value is called with no receiver, and
     /// one of these throws in node where it reads it.

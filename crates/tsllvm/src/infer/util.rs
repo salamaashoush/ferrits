@@ -154,6 +154,12 @@ impl<'a> Infer<'a> {
             );
             return Ty::Error;
         }
+        // A builtin's static side read as a value, `const B = Buffer`: a
+        // namespace, as a module is, whose members are found by name and
+        // whose word carries nothing.
+        if let Some(surface) = crate::api::surface_name(name) {
+            return Ty::Module(Dep::Builtin(surface));
+        }
         if crate::api::has_surface(name) {
             self.err(
                 span,

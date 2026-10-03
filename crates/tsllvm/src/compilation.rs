@@ -258,6 +258,11 @@ impl Eval<'_, '_> {
         if crate::infer::global_module(&path).is_some() {
             return Some("object");
         }
+        // A builtin's static side: a class where it has a prototype to make
+        // instances from, `Buffer`, and a namespace where it has not, `Math`.
+        if api::surface_name(&path).is_some() && !path.contains('.') {
+            return Some(if api::surface_name(&format!("{path}.prototype")).is_some() { "function" } else { "object" });
+        }
         let member = self.member(expression)?;
         // A function of a built-in module, which is a function whatever
         // lowers it: `typeof globalThis.process?.getBuiltinModule`.
