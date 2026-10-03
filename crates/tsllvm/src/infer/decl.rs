@@ -5054,7 +5054,8 @@ impl<'a> Infer<'a> {
     /// this for free and one that does not is an error naming the pair.
     fn nodejs_type(&mut self, span: Span, targs: Option<&'a TSTypeParameterInstantiation<'a>>, name: &str) -> Ty {
         match name {
-            "ErrnoException" if self.a.classes.contains_key(ERRNO_ERROR) => Ty::Class(ERRNO_ERROR.into()),
+            // What a system error carries is laid out on `Error` itself.
+            "ErrnoException" if self.a.builtin_error => Ty::Class("Error".into()),
             "Timeout" | "Timer" => Ty::Timeout,
             "Immediate" => Ty::Immediate,
             "ProcessEnv" => crate::api::property("process", "env").unwrap_or(Ty::Error),
@@ -7698,6 +7699,95 @@ impl<'a> Infer<'a> {
                     ret_repr: Repr::F64, properties: None, predicate: None,
                 });
             }
+        }
+    }
+
+    /// The properties a program gives an error beyond what `Error` declares,
+    /// each an optional field of `Error` itself.
+    ///
+    /// node's errors carry what any code attached to them, and a program
+    /// does that all the time: `Object.assign(new Error(m), { code })`, or
+    /// `err.code = "ENOTFOUND"` on one read as `NodeJS.ErrnoException`. The
+    /// whole program is here, so the set of such properties is known, and
+    /// the check stage says which values are errors and what each property
+    /// holds. Laid out on `Error`, a property is absent until something sets
+    /// it, enumerates where it is set, and reads as `undefined` where it is
+    /// not, which is node's answer for an error nothing attached it to. The
+    /// fields node's own system errors carry are among them, so a value read
+    /// as `NodeJS.ErrnoException` is an `Error` and no cast to one can fail.
+    pub(super) fn error_properties(&mut self) {
+        if !self.a.builtin_error || !self.a.classes.contains_key("Error") {
+            return;
+        }
+        let mut found: Vec<(String, Ty)> = Vec::new();
+        let system = self.a.classes.contains_key(ERRNO_ERROR)
+            || self.graph.units.iter().any(|u| u.ambient.is_none() && u.source.contains("ErrnoException"));
+        if system {
+            found.extend(ERRNO_FIELDS.iter().map(|&(name, kind)| (name.to_string(), kind.ty())));
+        }
+        for f in self.code.clone() {
+            self.file = f;
+            let mut writes: Vec<(NodeId, Span, Vec<NodeId>)> = Vec::new();
+            let mut stores: Vec<(NodeId, NodeId, Span, String)> = Vec::new();
+            for node in self.sem().nodes().iter() {
+                match node.kind() {
+                    oxc_ast::AstKind::CallExpression(c) => {
+                        let Expression::StaticMemberExpression(m) = &c.callee else { continue };
+                        let Expression::Identifier(object) = &m.object else { continue };
+                        if object.name != "Object" || m.property.name != "assign" || self.sym_of(object).is_some() {
+                            continue;
+                        }
+                        let mut args = c.arguments.iter().filter_map(|a| a.as_expression());
+                        let Some(target) = args.next() else { continue };
+                        // `C.prototype` is typed as an instance and is the
+                        // slots every instance reads, not one error's own.
+                        if matches!(target.without_parentheses(), Expression::StaticMemberExpression(p) if p.property.name == "prototype") {
+                            continue;
+                        }
+                        writes.push((target.node_id(), c.span, args.map(|a| a.node_id()).collect()));
+                    }
+                    oxc_ast::AstKind::AssignmentExpression(a) => {
+                        let AssignmentTarget::StaticMemberExpression(m) = &a.left else { continue };
+                        stores.push((m.object.node_id(), m.node_id(), m.span, m.property.name.to_string()));
+                    }
+                    _ => {}
+                }
+            }
+            for (target, span, sources) in writes {
+                if !self.checked_is_error(target) {
+                    continue;
+                }
+                for source in sources {
+                    found.extend(self.checked_properties(source, span));
+                }
+            }
+            for (object, member, span, name) in stores {
+                if self.checked_is_error(object)
+                    && let Some(t) = self.checked_lowered(member, span)
+                {
+                    found.push((name, t));
+                }
+            }
+        }
+        let error = self.a.classes.get_mut("Error").expect("registered Error");
+        for (name, ty) in found {
+            if matches!(name.as_str(), "message" | "name" | "cause" | "stack") {
+                continue;
+            }
+            // Absent is the field's own state, so the type it holds is the
+            // value's with `undefined` written either way, and every error a
+            // program makes shares the field: a code from one set of
+            // literals and a code from another are both strings.
+            let ty = ty.inner().widen_lits().opt();
+            match error.fields.iter_mut().find(|f| f.name == name) {
+                Some(f) if f.ty == ty => {}
+                Some(f) => f.ty = Ty::Unknown,
+                None => error.fields.push(Field { optional: true, name, ty, repr: Repr::F64 }),
+            }
+        }
+        // Each of a system error's fields is now one every error has.
+        if let Some(errno) = self.a.classes.get_mut(ERRNO_ERROR) {
+            errno.fields.clear();
         }
     }
 

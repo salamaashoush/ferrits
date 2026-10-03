@@ -937,6 +937,14 @@ impl Analysis {
         }
     }
 
+    /// Whether `name` on an instance of `class` is one of the properties a
+    /// program attaches to an error, which an error has only where something
+    /// set it: read as `undefined` elsewhere, and tested for by its value.
+    pub fn attached_error_property(&self, class: &str, name: &str) -> bool {
+        (class == "Error" || Infer::derives_from(self, class, "Error"))
+            && self.classes.get("Error").and_then(|e| e.field(name)).is_some_and(|(_, f)| f.optional)
+    }
+
     pub fn has_property_adapter(&self, ty: &Ty) -> bool {
         match ty.inner() {
             Ty::Shape(_) | Ty::Dict(_) | Ty::Iface(_) | Ty::Fn(_) => true,
@@ -4183,6 +4191,7 @@ fn typed<'a>(
         }
         inf.resolve_base_expressions();
     }
+    inf.error_properties();
     inf.resolve_hierarchy();
     crate::rc::set_native_classes(
         inf.a.classes.keys()

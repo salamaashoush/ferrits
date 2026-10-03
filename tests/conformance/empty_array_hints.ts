@@ -6,8 +6,9 @@ import { readdir } from "node:fs/promises";
 async function list(dir: string): Promise<string[]> {
   return await readdir(dir).catch(() => []);
 }
-list("/nonexistent-dir-xyz").then((xs) => console.log(xs.length));
-list(".").then((xs) => console.log(xs.length >= 0));
+// One after the other: two reads racing print in whichever order they land.
+console.log((await list("/nonexistent-dir-xyz")).length);
+console.log((await list(".")).length >= 0);
 
 interface Bin { data: Uint8Array[]; files: string[]; weight: number }
 const bins: Bin[] = Array.from({ length: 3 }, () => ({ data: [], files: [], weight: 0 }));

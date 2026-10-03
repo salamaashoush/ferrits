@@ -2611,9 +2611,9 @@ impl<'a> Infer<'a> {
                             self.err(b.span, "`in` over a class needs a literal property name");
                             return Ty::Bool;
                         };
-                        // A system error's fields are properties only where
-                        // its call set them, so there the question has an answer.
-                        if c != crate::infer::decl::ERRNO_ERROR
+                        // An error's attached properties are there only where
+                        // something set them, so there the question has an answer.
+                        if !self.a.attached_error_property(c, &name)
                             && self.a.classes.get(c).and_then(|ci| ci.field(&name))
                                 .is_some_and(|(_, f)| f.ty.is_opt())
                         {

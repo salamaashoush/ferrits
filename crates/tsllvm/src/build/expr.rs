@@ -2780,8 +2780,8 @@ impl<'a> Builder<'a> {
                         let (yes, next) = (self.fresh(), self.fresh());
                         self.terminate(Term::If { cond: test, then: yes, else_: next });
                         self.start(yes);
-                        // A system error has only the fields its call set.
-                        let found = if root == crate::infer::decl::ERRNO_ERROR {
+                        // An error has only the properties something set.
+                        let found = if self.a.attached_error_property(&root, &name) {
                             let held = Ty::Class(root.clone());
                             let Some((rv, t, r)) = self.named_field_value(&subject, &held, &name, b.span)? else {
                                 return err(self.file, b.span, "a system error field has no slot");
@@ -2800,9 +2800,9 @@ impl<'a> Builder<'a> {
                     self.start(join);
                     return Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Bool, Repr::Int));
                 }
-                Ty::Class(c) if c == crate::infer::decl::ERRNO_ERROR => {
+                Ty::Class(c) if self.a.attached_error_property(c, &name) => {
                     let Some((rv, t, r)) = self.named_field_value(&subject, &ot, &name, b.span)? else {
-                        return err(self.file, b.span, "a system error field has no slot");
+                        return err(self.file, b.span, "an error's attached property has no slot");
                     };
                     let (boxed, bt, br) = self.convert(rv, t, r, &Ty::Unknown, Repr::F64);
                     let boxed = self.materialise(boxed, bt, br);
@@ -4189,7 +4189,7 @@ impl<'a> Builder<'a> {
 
     /// `"k" in x` where `x` holds a described box: true for a class or layout
     /// it may hold that declares `k`, asked of the id the box carries, and for
-    /// a system error only where its call set the field.
+    /// a property attached to an error only where something set it.
     fn described_has_field(&mut self, subject: &Operand, of: &Ty, name: &str, out: LocalId, span: Span) -> R<()> {
         let holders: Vec<Ty> = self.a.described.iter()
             .filter(|t| matches!(t, Ty::Class(_) | Ty::Shape(_)) && self.a.member_has_field(t, name))
@@ -4206,11 +4206,11 @@ impl<'a> Builder<'a> {
             let (yes, next) = (self.fresh(), self.fresh());
             self.terminate(Term::If { cond: is, then: yes, else_: next });
             self.start(yes);
-            let found = if holder == Ty::Class(crate::infer::decl::ERRNO_ERROR.into()) {
+            let found = if matches!(&holder, Ty::Class(c) if self.a.attached_error_property(c, name)) {
                 let raw = RValue::SumGet { value: subject.clone(), ty: holder.clone(), slot: crate::ty::SumSlot::Desc };
                 let object = self.into_temp(raw, holder.clone(), Repr::F64);
                 let Some((rv, t, r)) = self.named_field_value(&object, &holder, name, span)? else {
-                    return err(self.file, span, "a system error field has no slot");
+                    return err(self.file, span, "an error's attached property has no slot");
                 };
                 let (boxed, bt, br) = self.convert(rv, t, r, &Ty::Unknown, Repr::F64);
                 let boxed = self.materialise(boxed, bt, br);

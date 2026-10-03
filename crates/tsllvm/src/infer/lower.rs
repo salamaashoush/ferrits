@@ -196,6 +196,36 @@ impl<'a> Infer<'a> {
         matches!(self.checked().checker.view(t), checker::TypeView::Any)
     }
 
+    /// Whether the check stage types the value at `node` as an `Error`.
+    pub(super) fn checked_is_error(&mut self, node: NodeId) -> bool {
+        let Some(t) = self.checked_type(node) else { return false };
+        let c = &mut self.checked().checker;
+        let Some(error) = c.global_type_of("Error", Vec::new()) else { return false };
+        !matches!(c.view(t), checker::TypeView::Any | checker::TypeView::Unknown | checker::TypeView::Never) && c.is_type_assignable_to(t, error)
+    }
+
+    /// The properties of the object at `node` as the check stage types them,
+    /// each widened as a declaration widens it and lowered, where it lowers.
+    pub(super) fn checked_properties(&mut self, node: NodeId, span: Span) -> Vec<(String, Ty)> {
+        let Some(t) = self.checked_type(node) else { return Vec::new() };
+        let view = self.checked().checker.object_view(t);
+        let mut out = Vec::new();
+        for p in view.properties {
+            let widened = self.checked().checker.get_widened_literal_type(p.t);
+            if let Ok(ty) = self.lower(span, widened) {
+                out.push((p.name, ty));
+            }
+        }
+        out
+    }
+
+    /// The check stage's type of the value at `node`, lowered.
+    pub(super) fn checked_lowered(&mut self, node: NodeId, span: Span) -> Option<Ty> {
+        let t = self.checked_type(node)?;
+        let widened = self.checked().checker.get_widened_literal_type(t);
+        self.lower(span, widened).ok()
+    }
+
     /// The check stage's type of the optional chain a node is the end of.
     pub(super) fn checked_chain_type(&mut self, node: NodeId) -> Option<checker::TypeId> {
         let unit = self.graph.unit(self.file);

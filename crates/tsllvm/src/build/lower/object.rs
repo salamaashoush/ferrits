@@ -998,8 +998,19 @@ impl<'a> Builder<'a> {
             return Ok((RValue::Use(target), ty, Repr::F64));
         }
         let mut lowered: Vec<(Operand, Ty, FieldOwner)> = Vec::new();
-        for e in &args {
+        let mut viewed: Vec<(Operand, u32)> = Vec::new();
+        for (n, e) in args.iter().enumerate() {
             let (rv, at, ar) = self.expr(e)?;
+            // A source held as a view is read through it, a property at a
+            // time, since its layout is not the value's.
+            if n > 0
+                && let Ty::Iface(idx) = at.inner()
+                && !self.a.is_method_shape(*idx)
+            {
+                let idx = *idx;
+                viewed.push((self.materialise(rv, at, ar), idx));
+                continue;
+            }
             let Some(owner) = self.layout_owner(&at) else {
                 return err(self.file, span, format!("`Object.assign` needs an object with a declared layout, got `{at}`"));
             };
@@ -1014,7 +1025,13 @@ impl<'a> Builder<'a> {
             for (src, _, sowner) in &lowered[1..] {
                 self.assign_into(&target, &towner, src, sowner, span)?;
             }
+            for (src, idx) in viewed {
+                self.assign_viewed_into(&target, &towner, &src, idx, span)?;
+            }
             return Ok((RValue::Use(target), ty, Repr::F64));
+        }
+        if !viewed.is_empty() {
+            return err(self.file, span, "`Object.assign` from a view into a layout it does not fit is not built");
         }
         if !matches!(first.without_parentheses(), Expression::ObjectExpression(_)) {
             return err(
@@ -1135,6 +1152,46 @@ impl<'a> Builder<'a> {
             }
             Ok(())
         })
+    }
+
+    /// A source held as a view of layout `idx`, written into the target a
+    /// property at a time, each read through the view and stored only where
+    /// the value it views has it.
+    fn assign_viewed_into(&mut self, target: &Operand, towner: &FieldOwner, src: &Operand, idx: u32, span: Span) -> R<()> {
+        let Some(tfields) = self.layout_fields(towner) else {
+            return err(self.file, span, "unknown object layout");
+        };
+        let Some(tbase) = target.local() else {
+            return err(self.file, span, "an `Object.assign` argument has to be in a local");
+        };
+        let view = Ty::Iface(idx);
+        for f in self.a.shapes[idx as usize].fields.clone() {
+            let Some(at) = tfields.iter().position(|g| g.name == f.name) else {
+                return err(self.file, span, format!("`Object.assign`'s target has no property `{}`", f.name));
+            };
+            let want = tfields[at].clone();
+            let join = if f.optional {
+                self.require_property_receiver(src.clone());
+                let key = Operand::Const(Const::Str(self.intern(&f.name)));
+                let has = self.object_has_property(src.clone(), &view, key, true)?;
+                let has = self.into_temp(has, Ty::Bool, Repr::Int);
+                let (there, join) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: has, then: there, else_: join });
+                self.start(there);
+                Some(join)
+            } else {
+                None
+            };
+            let (rv, t, r) = self.member_value(src.clone(), &view, &f.name, &f.ty)?;
+            let (rv, t, r) = self.convert(rv, t, r, &want.ty, want.repr);
+            let v = self.materialise(rv, t, r);
+            self.emit(StmtKind::Assign(Place::Field { base: tbase, index: at as u32, owner: towner.clone() }, RValue::Use(v)));
+            if let Some(join) = join {
+                self.terminate(Term::Goto(join));
+                self.start(join);
+            }
+        }
+        Ok(())
     }
 
     /// One source written into the target, property by property.

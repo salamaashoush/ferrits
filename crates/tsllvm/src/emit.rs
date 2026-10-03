@@ -1413,10 +1413,14 @@ impl<'a> Emitter<'a> {
                 let _ = writeln!(entry, "  call void @ts_set_error_cause(i64 {})", offsets[bias + index]);
             }
             // Where a system error keeps each of the fields the runtime fills
-            // in, in `ERRNO_FIELDS`'s order.
-            if size != 0 && let Some(info) = self.a.classes.get(crate::infer::decl::ERRNO_ERROR).cloned() {
+            // in, in `ERRNO_FIELDS`'s order: `Error`'s own, which every error
+            // carries.
+            if size != 0
+                && self.a.classes.contains_key(crate::infer::decl::ERRNO_ERROR)
+                && let Some(info) = self.a.classes.get("Error").cloned()
+            {
                 let offsets = self.class_offsets(&info);
-                let bias = self.field_bias(&FieldOwner::Class(crate::infer::decl::ERRNO_ERROR.into())) as usize;
+                let bias = self.field_bias(&FieldOwner::Class("Error".into())) as usize;
                 let at: Vec<String> = crate::infer::decl::ERRNO_FIELDS
                     .iter()
                     .map(|(name, _)| {

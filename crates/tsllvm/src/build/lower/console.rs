@@ -1403,10 +1403,10 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Eval(rv));
         let rv = self.rt_call("ts_ins_begin", vec![Operand::Const(Const::Int(0))], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(rv));
-        // A system error has only the fields its call set, where a class's
-        // field is its own property however it was left.
-        let sparse = class == crate::infer::decl::ERRNO_ERROR;
+        // An error has only the properties something attached, where a
+        // class's field is its own property however it was left.
         for field in &own {
+            let sparse = self.a.attached_error_property(class, &field.name);
             let value = read(self, &field.name)?;
             let skip = match (&value, sparse) {
                 (Some((v, t, r)), true) => {
