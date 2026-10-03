@@ -346,14 +346,9 @@ impl<'a> Builder<'a> {
         // already calls an opaque pointer, and holding it as one keeps the
         // reference-counting walk from taking a reference to something there
         // is no reference to.
-        let held = self.into_temp(
-            RValue::IfaceSlot { witness: recv.clone(), slot },
-            Ty::Undef,
-            Repr::F64,
-        );
-        let nullish = self.is_nullish(held, &Ty::Undef);
+        let here = self.view_member_present(recv.clone(), shape, prop);
         let present = self.fresh();
-        self.terminate(Term::If { cond: nullish, then: bail, else_: present });
+        self.terminate(Term::If { cond: here, then: present, else_: bail });
         self.start(present);
         let Ty::Fn(f) = fty.inner().clone() else { unreachable!("just matched") };
         let (mut args, count) = self.closure_args(call, &f)?;

@@ -760,7 +760,6 @@ fn rvalue_names(rv: &RValue, impls: &dyn Fn(&str, u32) -> Vec<String>, out: &mut
             operand_names(value, out);
         }
         RValue::SumNew { value, .. } => operand_names(value, out),
-        RValue::IfaceSlot { witness, .. } => operand_names(witness, out),
         RValue::Call { func, args } => {
             callee_names(func, impls, out);
             for a in args {
@@ -1496,13 +1495,6 @@ pub enum RValue {
     /// nested views. Reading it is what makes `sink === process.stdout` the comparison it
     /// looks like, TypeScript's coercion being nothing at run time.
     IfaceIdentity(Operand),
-    /// One entry of a witness's table, as a value rather than as a call.
-    ///
-    /// An optional member is a null in the slot, so `s.flush?.()` is this read
-    /// and a test on it. Nothing counts what comes back: a witness table is a
-    /// module constant and the entry is a bare function pointer, which is why
-    /// this is an `RValue` and not a `Place` behind a `FieldOwner`.
-    IfaceSlot { witness: Operand, slot: u32 },
     /// The member out of the word, read as the type a tag test has proved it
     /// is. Only valid where that test has already happened.
     SumGet { value: Operand, ty: Ty, slot: crate::ty::SumSlot },
@@ -2010,7 +2002,6 @@ impl std::fmt::Display for RValue {
             RValue::IfaceNew { value, vtable } => write!(f, "witness {value} : {vtable}"),
             RValue::ViewOf { value, view } => write!(f, "view {value} as object#{view}"),
             RValue::IfaceIdentity(o) => write!(f, "witnessed {o}"),
-            RValue::IfaceSlot { witness, slot } => write!(f, "witness {witness}.{slot}"),
             RValue::SumGet { value, ty, .. } => write!(f, "sumget {value} as {ty}"),
             RValue::SumRetag { value, .. } => write!(f, "retag {value}"),
             RValue::Tuple { items, .. } => write!(f, "({})", join(items)),

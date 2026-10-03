@@ -580,7 +580,6 @@ fn rvalue(rv: &mut RValue, visit: &mut impl FnMut(&mut Place)) {
         | RValue::IfaceNew { value: o, .. }
         | RValue::ViewOf { value: o, .. }
         | RValue::IfaceIdentity(o)
-        | RValue::IfaceSlot { witness: o, .. }
         | RValue::SumGet { value: o, .. }
         | RValue::SumRetag { value: o, .. } => operand(o, visit),
         RValue::Binary(_, a, b) => {

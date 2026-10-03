@@ -5723,9 +5723,16 @@ impl<'a> Infer<'a> {
             // path rather than what the layout declares. Reading only the
             // declaration meant `if (c.f === undefined) return;` did not
             // let `c.f()` through.
+            // An optional method, `tag?(name)`, is a member rather than a
+            // field, so the path is asked about it at its own type: a test
+            // on `v.tag` proves `v.tag(name)` the way it proves a field.
             let optional = match &narrowed {
                 Some(t) => t.nullish().is_some_and(|n| n.undef),
-                None => declared_opt,
+                None if declared_opt => {
+                    let member = Ty::Fn(ft.clone()).opt();
+                    self.flow_ty(&c.callee, &member).is_none_or(|t| t.is_opt())
+                }
+                None => false,
             };
             // A rest parameter takes everything past the fixed ones, so
             // the check is the same one a call through a named function

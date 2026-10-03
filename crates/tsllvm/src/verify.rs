@@ -324,7 +324,6 @@ fn check_rvalue(body: &Body, rv: &RValue, n: LocalId, at: &str, p: &mut Vec<Prob
         | RValue::IfaceNew { value: o, .. }
         | RValue::ViewOf { value: o, .. }
         | RValue::IfaceIdentity(o)
-        | RValue::IfaceSlot { witness: o, .. }
         | RValue::NewCell(o)
         | RValue::Box(o, _)
         | RValue::Unbox(o, _)
@@ -519,7 +518,6 @@ fn reads_of_rvalue(rv: &RValue, op: &mut impl FnMut(&Operand)) {
         | RValue::IfaceNew { value: o, .. }
         | RValue::ViewOf { value: o, .. }
         | RValue::IfaceIdentity(o)
-        | RValue::IfaceSlot { witness: o, .. }
         | RValue::NewCell(o)
         | RValue::Box(o, _)
         | RValue::Unbox(o, _)

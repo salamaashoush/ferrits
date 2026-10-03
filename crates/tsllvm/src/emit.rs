@@ -6715,18 +6715,6 @@ impl<'a> Emitter<'a> {
             // The same walk `Callee::Bound` makes, stopping at the entry
             // rather than calling it: the table out of field 1 of the witness,
             // and the slot after the ownership and identity header.
-            RValue::IfaceSlot { witness, slot } => {
-                let (w, _) = self.operand(b, witness);
-                let tp = self.t();
-                self.line(format!("{tp} = getelementptr inbounds %TsIface, ptr {w}, i32 0, i32 1"));
-                let vt = self.t();
-                self.line(format!("{vt} = load ptr, ptr {tp}"));
-                let ep = self.t();
-                self.line(format!("{ep} = getelementptr inbounds ptr, ptr {vt}, i64 {}", slot + WitnessTable::HEADER_SLOTS));
-                let t = self.t();
-                self.line(format!("{t} = load ptr, ptr {ep}"));
-                (t, "ptr".into())
-            }
             RValue::Tuple { shape, items, length } => {
                 let size = self.layout_size(&FieldOwner::Tuple(*shape));
                 self.rt_used("ts_alloc");

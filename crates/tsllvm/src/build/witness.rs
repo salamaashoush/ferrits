@@ -15,6 +15,11 @@ pub(super) enum PropertyAccess {
     Inspect(u32),
     /// The value's own property names, as `Object.keys` answers them.
     Keys,
+    /// Whether the value holds the member as something to call, which an
+    /// optional method of a structural type asks before calling it: a table
+    /// is per layout, and whether a layout's optional field holds a function
+    /// is per value.
+    Present,
 }
 
 impl<'a> Builder<'a> {
@@ -147,6 +152,16 @@ impl<'a> Builder<'a> {
             }
             return;
         }
+        if access == PropertyAccess::Present {
+            let saved = self.swap_out();
+            let built = self.witness_present(&name, &receiver, &member);
+            self.swap_in(saved);
+            match built {
+                Ok(body) => self.extra.push(body),
+                Err(error) => self.refusals.push(error),
+            }
+            return;
+        }
         let held = self.a.data_member(&receiver, &member)
             .or_else(|| matches!(receiver.inner(), Ty::Fn(_) | Ty::Iface(_)).then_some(Ty::Unknown));
         if held.is_none() && access == PropertyAccess::Read && self.a.bound_method(&receiver, &member).is_some() {
@@ -157,6 +172,7 @@ impl<'a> Builder<'a> {
         let built = match access {
             PropertyAccess::Index | PropertyAccess::Has(_) => unreachable!("indexed queries use shared property adapters"),
             PropertyAccess::Json | PropertyAccess::Inspect(_) | PropertyAccess::Keys => unreachable!("walks are built above"),
+            PropertyAccess::Present => unreachable!("presence is built above"),
             PropertyAccess::Read => self.witness_getter(&name, &receiver, &member, held.as_ref(), &Ty::Unknown),
             PropertyAccess::Write => match held {
                 Some(held) => self.witness_setter(&name, &receiver, &member, &held, &Ty::Unknown),
@@ -168,6 +184,14 @@ impl<'a> Builder<'a> {
             Ok(body) => self.extra.push(body),
             Err(error) => self.refusals.push(error),
         }
+    }
+
+    /// Whether the value a witness carries holds `name` as a member to call.
+    pub(in crate::build) fn view_member_present(&mut self, recv: Operand, view: u32, name: &str) -> Operand {
+        let slot = self.view_property_slot(view, name, PropertyAccess::Present);
+        self.require_property_receiver(recv.clone());
+        let rv = self.closure_call(Callee::Bound { witness: recv, slot }, Vec::new(), 0, Ty::Bool, Repr::Int);
+        self.into_temp(rv, Ty::Bool, Repr::Int)
     }
 
     pub(in crate::build) fn view_property_get(&mut self, recv: Operand, view: u32, name: &str) -> (RValue, Ty, Repr) {
@@ -270,6 +294,22 @@ impl<'a> Builder<'a> {
         self.require_property_receiver(recv.clone());
         let rv = self.closure_call(Callee::Bound { witness: recv, slot }, Vec::new(), 0, Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(rv));
+    }
+
+    fn witness_present(&mut self, symbol: &str, receiver: &Ty, member: &str) -> R<Body> {
+        let target = crate::ty::FnTy::new(Vec::new(), Ty::Bool);
+        let (data, _, _) = self.start_adapter_body(symbol, &target, receiver.clone(), None);
+        let recv = Operand::Copy(Place::Local(data));
+        let rv = match self.a.data_member(receiver, member) {
+            Some(held) => {
+                let (rv, ty, repr) = self.member_value(recv, receiver, member, &held)?;
+                let value = self.materialise(rv, ty.clone(), repr);
+                let absent = self.is_nullish(value, &ty);
+                RValue::Unary(UnOp::Not, absent)
+            }
+            None => RValue::Use(Operand::Const(Const::Bool(self.a.bound_method(receiver, member).is_some()))),
+        };
+        Ok(self.finish_adapter_body(rv, Ty::Bool, Repr::Int, &Ty::Bool))
     }
 
     fn witness_getter(

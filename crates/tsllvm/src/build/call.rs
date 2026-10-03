@@ -4035,19 +4035,23 @@ impl<'a> Builder<'a> {
                     return err(self.file, m_span, format!("`{base}` has no method `{prop}`"));
                 };
                 // An optional member is a null in the slot where the value
-                // does not have it, so the call has to test the slot first.
-                // `optional_witness_call` is where that happens, and it is
-                // reached through `?.()`; the checker asks for one, so this is
-                // what a call that got past it without one would be.
+                // does not have it. `?.()` tests the slot in
+                // `optional_witness_call`; a plain call is one the checker
+                // let through because a test proved the member there, and the
+                // slot is tested anyway, failing as node's call does.
                 if f.ty.is_opt() {
-                    return err(
-                        self.file,
-                        m_span,
-                        format!(
-                            "`{base}.{prop}` is an optional method and may be absent; \
-                             call it with `?.()`"
-                        ),
-                    );
+                    let here = self.view_member_present(recv.clone(), *i, &prop);
+                    let present = self.fresh();
+                    let absent = self.fresh();
+                    self.terminate(Term::If { cond: here, then: present, else_: absent });
+                    self.start(absent);
+                    let span = c.callee.span();
+                    let text = &self.graph.unit(self.file).source[span.start as usize..span.end as usize];
+                    let message = self.intern(&format!("{text} is not a function"));
+                    let throw = self.rt_call("ts_not_a_function", vec![Operand::Const(Const::Str(message))], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(throw));
+                    self.terminate(Term::Unreachable);
+                    self.start(present);
                 }
                 let Ty::Fn(sig) = f.ty.inner().clone() else {
                     return err(self.file, m_span, format!("`{base}.{prop}` is not a method"));
