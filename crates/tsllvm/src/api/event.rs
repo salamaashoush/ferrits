@@ -357,6 +357,12 @@ events! {
     // same two, a code and a signal, and node reports one of them and never
     // both: a code with a null signal, or a null code with the signal's name.
     // `close` is not `exit` said twice, and waits for both output streams.
+    // A standard stream, whose one event is a write that failed: `EPIPE` once
+    // the reader of a pipe has gone.
+    args "WriteStream.prototype" {
+        error(Error) = "ts_stdio_on_error";
+    }
+
     args "ChildProcess.prototype" {
         spawn() = "ts_child_on_spawn";
         exit((Null<Num>), (Null<Str>)) = "ts_child_on_exit";

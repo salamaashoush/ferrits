@@ -26,6 +26,9 @@
 #include <errno.h>
 #include <string.h>
 #include "except.h"
+#include "async.h"
+#include "emitter.h"
+#include "fs.h"
 
 #include <stdlib.h>
 #ifndef __wasi__
@@ -165,6 +168,40 @@ void *ts_stdio_is_raw(TsStdio *s) {
   return box;
 }
 
+// A write that failed, `EPIPE` once the reader of a pipe has gone, reaches the
+// stream's `error` listeners a turn later as node's system error does. With
+// none it is an uncaught error, as node's unhandled `error` event is: the
+// loop that wrote runs to its end and the program then stops with exit 1.
+static void stdio_emit_error(void *ctx) {
+  TsStdio *s = ctx;
+  const int err = s->failed;
+  s->failed = 0;
+  const char *code;
+  const char *text;
+  tsi_uv_error(err, &code, &text);
+  char msg[64];
+  snprintf(msg, sizeof msg, "write %s", code);
+  const TsSysCall call = {.syscall = "write"};
+  void *error = tsi_system_error(msg, err, &call);
+  if (!s->on_error) {
+    tsi_uncaught(error, tsi_error_ops, 0);
+    return;
+  }
+  tsi_emit1(&s->on_error, error);
+  if (error && tsi_error_ops) tsi_error_ops->drop(error);
+}
+
+static void stdio_failed(TsStdio *s, int err) {
+  if (s->failed) return;
+  s->failed = err;
+  tsi_defer_tick(stdio_emit_error, s, NULL);
+}
+
+void ts_stdio_on_error(void *p, void *cb, double mode, const TsElemOps *ops) {
+  (void)ops;
+  tsi_listen(&((TsStdio *)p)->on_error, cb, (int32_t)mode);
+}
+
 // Everything buffered, then written. A short write is retried, and an
 // interrupted one is not an error: `write` answering EINTR has written
 // nothing and is asked again.
@@ -174,6 +211,7 @@ void tsi_stdio_flush(TsStdio *s) {
     ssize_t k = write(s->fd, s->buf.data + off, s->buf.len - off);
     if (k < 0) {
       if (errno == EINTR) continue;
+      stdio_failed(s, errno);
       break;
     }
     off += (size_t)k;
@@ -190,6 +228,7 @@ void tsi_stdio_big(TsStdio *s, const char *p, size_t n) {
     ssize_t k = write(s->fd, p + off, n - off);
     if (k < 0) {
       if (errno == EINTR) continue;
+      stdio_failed(s, errno);
       break;
     }
     off += (size_t)k;
@@ -208,6 +247,17 @@ int32_t ts_stdio_write(TsStdio *s, TsString *chunk) {
   tsi_stdio_flush(s);
   tsi_stdio_unlock(s);
   return 1;
+}
+
+void ts_next_tick(void *closure);
+
+// `write(chunk, callback)`: the callback is called a turn after the write, as
+// node calls it once the chunk is out, which is how a program waits for its
+// output before it exits.
+int32_t ts_stdio_write_then(TsStdio *s, TsString *chunk, void *callback) {
+  int32_t more = ts_stdio_write(s, chunk);
+  if (callback) ts_next_tick(callback);
+  return more;
 }
 
 int32_t ts_stdio_write_bytes(TsStdio *s, TsArray *chunk) {

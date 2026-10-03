@@ -913,9 +913,14 @@ impl Analysis {
         if !crate::api::thunkable(m) {
             return None;
         }
-        Some(crate::ty::FnTy::new(
+        // The table's own count of required arguments, so a member taking an
+        // optional callback, `write(chunk, cb?)`, still satisfies a method
+        // that names only the chunk.
+        Some(crate::ty::FnTy::with_rest(
             (m.params)(got.inner()),
             (m.ret)(got.inner()),
+            m.min,
+            false,
         ))
     }
 

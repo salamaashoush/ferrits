@@ -1,6 +1,6 @@
 //! `console` and the `util.inspect` behind it.
 
-use super::{Flag, Rt, rt};
+use super::{Flag, Rt, f, rt};
 
 pub(super) static MEMBERS: &[Rt] = &[
     // `util.inspect`, as a stack of frames the compiler drives. The walk is
@@ -65,6 +65,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_stdio_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_stdio_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_stdio_write", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_stdio_write_then", "i32", &["ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_stdio_on_error", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_stdio_write_bytes", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_stdio_fd", "double", &["ptr"], Flag::NOUNWIND),
     rt("ts_stdio_is_tty", "ptr", &["ptr"], Flag::NOUNWIND),

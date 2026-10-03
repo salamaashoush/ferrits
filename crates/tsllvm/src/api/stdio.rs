@@ -13,7 +13,12 @@ members! {
         // The answer is whether the caller may keep writing without waiting
         // for `drain`, and here it always may: the write has happened by the
         // time this returns, which is what node does on POSIX.
-        fn write(Str) -> Bool = Lower::Rt("ts_stdio_write", &[Recv, At(0)]);
+        // The callback is called a turn after the write, once the chunk is out.
+        opt1 write(Str, (Fn() -> Void)) -> Bool =
+            Lower::Rt("ts_stdio_write_then", &[Recv, At(0), AtOr(1, Lit::Undef)]);
+        fn on(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn once(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn off(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
 
         // A number on the three standard streams and *absent* on one a program
         // opened for itself, which is node's own shape rather than a choice

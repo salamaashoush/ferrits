@@ -5074,6 +5074,7 @@ impl<'a> Infer<'a> {
             // What a system error carries is laid out on `Error` itself.
             "ErrnoException" if self.a.builtin_error => Ty::Class("Error".into()),
             "Timeout" | "Timer" => Ty::Timeout,
+            "WriteStream" => Ty::Stdio,
             "Immediate" => Ty::Immediate,
             "ProcessEnv" => crate::api::property("process", "env").unwrap_or(Ty::Error),
             "Signals" | "Platform" | "Architecture" => Ty::Str,

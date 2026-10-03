@@ -766,6 +766,12 @@ void ts_init_argv(int argc, char **argv) {
   // runtime prints still does, and a program that mixes them wants them in
   // order.
   setvbuf(stdout, NULL, _IOLBF, 0);
+#ifndef __wasi__
+  // Node ignores `SIGPIPE`, so a write to a pipe whose reader has gone fails
+  // with `EPIPE` and reaches the stream's `error` event, where the default
+  // disposition killed the program with status 141 before it could.
+  signal(SIGPIPE, SIG_IGN);
+#endif
   argv_cache = ts_array_new(TS_PTR, 0, &ts_elem_str);
   argv_cache->rc = TS_RC_PERSISTENT;
   // process.argv[0] is the executable and [1] is the script; a compiled

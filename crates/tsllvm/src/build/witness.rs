@@ -726,13 +726,17 @@ impl<'a> Builder<'a> {
             let Some(method) = crate::api::method(receiver, member) else {
                 return err(self.file, self.span, "a witness entry needs a declared method");
             };
-            let crate::api::Lower::Rt(helper, _) = method.lower else {
+            let crate::api::Lower::Rt(helper, spec) = method.lower else {
                 return err(self.file, self.span, "a witness entry needs a callable runtime method");
             };
             let (reprs, repr) = crate::api::member_reprs(method, source.params.len())
                 .expect("a checked witness has a runtime signature");
-            let mut args = vec![recv];
-            args.extend(self.adapter_arguments(&input, source, &reprs));
+            // The table's own arguments, as a call written out would pass
+            // them: the receiver where the member names it and a default for
+            // a parameter the witness's signature leaves off.
+            let given = self.adapter_arguments(&input, source, &reprs);
+            let count = given.len();
+            let args = self.table_args(spec, &given, count, Some(&recv), Some(receiver), self.span, (method.surface, method.name), &source.ret)?;
             (self.rt_call(helper, args, source.ret.clone(), repr), source.ret.clone(), repr)
         };
         Ok(self.finish_adapter_body(rv, ret, repr, &target.ret))

@@ -1797,18 +1797,15 @@ pub fn extended_surface(name: &str) -> Option<&'static str> {
 /// A value satisfies a structural type by having its methods, and what crosses
 /// is an object holding one closure per method. The code behind each is a
 /// thunk the emitter writes, which it can do for a member that lowers to a
-/// runtime call taking the receiver and the arguments as they were written.
-/// Everything else, a lowering that is control flow and one that reorders or
-/// invents arguments, is refused where the value is assigned rather than left
-/// to fail at the link.
+/// runtime call whose arguments the table fills from the receiver and what
+/// the witness was handed: each in place, a default for one left off, or a
+/// constant. A lowering that is control flow, or one that reads the call's
+/// syntax, is refused where the value is assigned rather than left to fail at
+/// the link.
 pub fn thunkable(m: &Member) -> bool {
     let Lower::Rt(_, args) = m.lower else { return false };
     !m.is_variadic
-        && args.iter().enumerate().all(|(i, a)| match a {
-            Arg::Recv => i == 0,
-            Arg::At(n) => *n + 1 == i,
-            _ => false,
-        })
+        && args.iter().all(|a| matches!(a, Arg::Recv | Arg::At(_) | Arg::AtOr(..) | Arg::Const(_) | Arg::Have(_)))
 }
 
 pub fn find(module: &str, name: &str) -> Option<&'static Member> {

@@ -46,6 +46,10 @@ typedef struct TsStdio {
   // standard streams, and a line from each is two `write` calls on one
   // descriptor, which is fine, and two hands on one buffer, which is not.
   pthread_mutex_t lock;
+  // The `error` listeners, and the errno of a failed write waiting to reach
+  // them: node emits a stream's error a turn after the write that failed.
+  struct TsListener *on_error;
+  int32_t failed;
 } TsStdio;
 
 #define TS_FDS_HIGH 8192
