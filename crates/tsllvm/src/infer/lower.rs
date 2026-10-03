@@ -257,6 +257,52 @@ impl<'a> Infer<'a> {
         matches!(lowered, Ty::StrLit(_) | Ty::StrSet(_) | Ty::NumSet(_) | Ty::BoolLit(_)).then_some(lowered)
     }
 
+    /// What a `let x;` holds: every value assigned to it, each at the base
+    /// type of its literal as `tsc` widens an assignment to such a binding,
+    /// beside the `undefined` it starts as. `tsc` reads
+    /// the binding's type off the flow at each reference, which narrows this
+    /// one the same way; storage needs the one type all of them fit.
+    pub(super) fn checked_assigned(&mut self, id: &oxc_ast::ast::BindingIdentifier<'a>) -> Option<Ty> {
+        use oxc_ast::AstKind;
+        use oxc_span::GetSpan;
+        let local = id.symbol_id.get()?;
+        let sem = self.sem();
+        let nodes = sem.nodes();
+        let mut values: Vec<NodeId> = Vec::new();
+        let mut counted = false;
+        for &r in sem.scoping().get_resolved_reference_ids(local) {
+            let reference = sem.scoping().get_reference(r);
+            if !reference.is_write() {
+                continue;
+            }
+            let at = nodes.kind(reference.node_id()).span();
+            let written = nodes.ancestor_kinds(reference.node_id()).find_map(|k| match k {
+                AstKind::AssignmentExpression(a) if a.left.span() == at => Some(Some(a)),
+                AstKind::UpdateExpression(_) => Some(None),
+                _ => None,
+            })?;
+            // A compound assignment stores what the whole expression answers,
+            // `s += "b"` a string and `n ??= 0` the union of the two sides.
+            match written {
+                Some(a) if a.operator == oxc_syntax::operator::AssignmentOperator::Assign => values.push(a.right.node_id()),
+                Some(a) => values.push(a.node_id()),
+                None => counted = true,
+            }
+        }
+        if values.is_empty() {
+            return None;
+        }
+        let types = values.iter().map(|n| self.checked_type(*n)).collect::<Option<Vec<_>>>()?;
+        let checker = &mut self.checked().checker;
+        let based: Vec<_> = types.into_iter().map(|t| checker.base_type_of_literal(t)).collect();
+        let union = checker.get_union_type(&based);
+        let held = self.lower(id.span, union).ok()?;
+        if counted && !held.is_num() {
+            return None;
+        }
+        Some(held.opt())
+    }
+
     /// The check stage's type of the optional chain a node is the end of.
     pub(super) fn checked_chain_type(&mut self, node: NodeId) -> Option<checker::TypeId> {
         let unit = self.graph.unit(self.file);

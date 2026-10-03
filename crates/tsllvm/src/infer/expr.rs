@@ -1421,7 +1421,12 @@ impl<'a> Infer<'a> {
                 {
                     return self.tc_pattern_assign(a);
                 }
-                let target = self.tc_target(&a.left);
+                let mut target = self.tc_target(&a.left);
+                if (a.operator.is_arithmetic() || a.operator.is_bitwise())
+                    && let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left
+                {
+                    target = self.present_by_flow(target, id);
+                }
                 match a.operator {
                     AssignmentOperator::Assign => {
                         let got = self.tc_expr(&a.right, Some(&target));
@@ -1520,9 +1525,12 @@ impl<'a> Infer<'a> {
                 target
             }
             Expression::UpdateExpression(u) => {
-                let t = self.tc_simple_target(&u.argument);
+                let mut t = self.tc_simple_target(&u.argument);
                 if t.inner() == &Ty::Error {
                     return Ty::Error;
+                }
+                if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &u.argument {
+                    t = self.present_by_flow(t, id);
                 }
                 if !t.is_num() {
                     self.err(u.span, format!("`++`/`--` needs a number, found `{}`", self.a.show(&t)));
@@ -3149,6 +3157,19 @@ impl<'a> Infer<'a> {
                 self.err(other.span(), "unsupported assignment target");
                 Ty::Error
             }
+        }
+    }
+
+    /// A binding that may be absent, read where the flow says it is there:
+    /// `let n; n = 0; n++` steps the number `n` holds by then, as `tsc` reads
+    /// the reference.
+    fn present_by_flow(&mut self, t: Ty, id: &IdentifierReference<'a>) -> Ty {
+        if !t.is_opt() {
+            return t;
+        }
+        match self.checked_lowered(id.node_id(), id.span) {
+            Some(n) if !n.is_opt() && n.widen_lits() == t.inner().widen_lits() => t.inner().clone(),
+            _ => t,
         }
     }
 

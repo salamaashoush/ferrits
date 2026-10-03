@@ -1698,7 +1698,7 @@ impl Checker<'_> {
     }
 
     /// `getBaseTypeOfLiteralType`.
-    pub(crate) fn base_type_of_literal(&mut self, t: TypeId) -> TypeId {
+    pub fn base_type_of_literal(&mut self, t: TypeId) -> TypeId {
         let f = self.flags(t);
         if f.intersects(TypeFlags::ENUM_LIKE) {
             return self.base_type_of_enum_like_type(t);

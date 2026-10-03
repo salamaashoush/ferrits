@@ -2415,10 +2415,13 @@ impl<'a> Infer<'a> {
                     }
                     got
                 }
-                (None, None) => {
-                    self.err(d.span, "declaration needs a type or an initializer");
-                    Ty::Error
-                }
+                (None, None) => match self.checked_assigned(id) {
+                    Some(t) => t,
+                    None => {
+                        self.err(d.span, "declaration needs a type or an initializer");
+                        Ty::Error
+                    }
+                },
             };
             let mut ty = ty;
             if ty == Ty::Void {
