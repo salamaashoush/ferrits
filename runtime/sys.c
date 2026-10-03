@@ -1580,37 +1580,43 @@ int tsi_signal_number(const char *name) {
   return -1;
 }
 
-#ifdef __wasi__
-[[noreturn]]
-#endif
-void ts_kill(double pid, void *sig) {
-  // The signal as node takes it: a name, a number, or left off for
-  // `SIGTERM`. A number is sent as it is, `0` asking only whether the
-  // process is there.
-  int n;
+/// The signal as node takes it, `process.kill` and `subprocess.kill` alike:
+/// a name, a number, or left off for `SIGTERM`. A number is sent as it is,
+/// `0` asking only whether the process is there.
+int tsi_signal_arg(void *sig);
+int tsi_signal_arg(void *sig) {
   uintptr_t bits = (uintptr_t)sig;
   void *bare = (void *)(bits & ~(uintptr_t)7);
-  if (!sig) {
-    n = tsi_signal_number("SIGTERM");
-  } else if (tsi_unknown_slot[bits & 7] == TSI_UNK_NUM) {
+  if (!sig) return tsi_signal_number("SIGTERM");
+  if (tsi_unknown_slot[bits & 7] == TSI_UNK_NUM) {
     double d;
     memcpy(&d, bare, sizeof d);
-    n = (int)d;
-  } else if (tsi_unknown_slot[bits & 7] == TSI_UNK_STR) {
+    return (int)d;
+  }
+  if (tsi_unknown_slot[bits & 7] == TSI_UNK_STR) {
     const char *name = tsi_cstr((TsString *)bare);
-    n = tsi_signal_number(name);
+    int n = tsi_signal_number(name);
     if (n < 0) {
       char buf[128];
       snprintf(buf, sizeof buf, "Unknown signal: %s", name);
       tsi_throw_named("TypeError", buf);
     }
-  } else {
-    tsi_throw_named("TypeError", "The \"signal\" argument must be of type string or number");
+    return n;
   }
+  tsi_throw_named("TypeError", "The \"signal\" argument must be of type string or number");
+  return -1;
+}
+
+#ifdef __wasi__
+[[noreturn]]
+#endif
+void ts_kill(double pid, void *sig) {
+  int n = tsi_signal_arg(sig);
 #ifdef __wasi__
   // WASI has no signals and no other process to send one to. node under a
   // WASI host cannot either, so what is refused is refused by name.
   (void)pid;
+  (void)n;
   const TsSysCall call = {.syscall = "kill"};
   tsi_throw_system("kill ESRCH", ESRCH, &call);
 #else

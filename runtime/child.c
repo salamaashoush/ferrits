@@ -882,9 +882,11 @@ TsString *ts_child_signal_code(TsChildProcess *c) {
 // `kill([signal])`, whose default is `SIGTERM` and whose answer is whether the
 // signal was delivered. A child already reaped is `false` rather than an
 // error, which is node's answer.
-int32_t ts_child_kill(TsChildProcess *c, double sig) {
+int tsi_signal_arg(void *sig);
+
+int32_t ts_child_kill(TsChildProcess *c, void *sig) {
+  int which = tsi_signal_arg(sig);
   if (c->reaped || c->pid <= 0) return 0;
-  int which = sig > 0 ? (int)sig : SIGTERM;
   if (kill((pid_t)c->pid, which) != 0) return 0;
   c->killed = 1;
   return 1;

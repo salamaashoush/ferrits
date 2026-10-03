@@ -38,5 +38,5 @@ pub(super) static MEMBERS: &[Rt] = &[
     // absent-number payload `rt.h` names rather than a boxed double.
     rt("ts_child_exit_code", "double", &["ptr"], Flag::NOUNWIND),
     rt("ts_child_signal_code", "ptr", &["ptr"], Flag::NOUNWIND),
-    rt("ts_child_kill", "i32", &["ptr", "double"], Flag::NOUNWIND),
+    rt("ts_child_kill", "i32", &["ptr", "ptr"], Flag::UNKNOWN),
 ];

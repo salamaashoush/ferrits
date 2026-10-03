@@ -110,8 +110,8 @@ members! {
         // `SIGTERM` where none was named, which is node's default. The answer
         // is whether the signal went, and a child already reaped is `false`
         // rather than an error.
-        opt0 kill(Num) -> Bool =
-            Lower::Rt("ts_child_kill", &[Recv, AtOr(0, I(0))]);
+        opt0 kill(Unknown) -> Bool =
+            Lower::Rt("ts_child_kill", &[Recv, AtOr(0, Lit::Undef)]);
 
         fn on(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
         fn once(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
