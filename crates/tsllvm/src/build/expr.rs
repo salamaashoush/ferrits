@@ -4047,7 +4047,26 @@ impl<'a> Builder<'a> {
             // "y"` under `t: true`, left the result type without it, so the
             // branch is one no run takes and there is nothing to convert.
             let checked = self.node_ty_opt(node_id_of(&l.left)).unwrap_or_else(|| lt.clone());
-            let kept = if literal_can_be(&checked, l.operator != LogicalOperator::And) {
+            // An object is never falsy, so the left `&&` keeps when it may be
+            // absent is the absence and is converted as one: `o && o.k` with
+            // a number on the right answers `undefined` as a number's word,
+            // which converting the object's type had no rule for.
+            let falsy = match &lt {
+                Ty::Opt(held, n)
+                    if l.operator == LogicalOperator::And
+                        && (matches!(
+                            held.inner(),
+                            Ty::Array(_) | Ty::Tuple(_) | Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) | Ty::Union(_)
+                                | Ty::Dict(_) | Ty::Map(..) | Ty::Set(_) | Ty::Fn(_)
+                        ) || (crate::ty::builtin(held).is_some() && !matches!(**held, Ty::BigInt))) =>
+                {
+                    Some(if n.null { Ty::Null.opt_with(*n) } else { Ty::Undef })
+                }
+                _ => None,
+            };
+            let kept = if let Some(absent) = falsy {
+                self.convert(RValue::Use(lv), absent, lr, &ty, repr).0
+            } else if literal_can_be(&checked, l.operator != LogicalOperator::And) {
                 self.convert(RValue::Use(lv), lt, lr, &ty, repr).0
             } else {
                 RValue::Use(zero_of(&ty, repr))
@@ -4406,6 +4425,16 @@ impl<'a> Builder<'a> {
         // A `number | undefined` is a double whatever representation a plain
         // `number` was given, the two payloads being NaNs, so the width comes
         // from the type here rather than from what was selected for the local.
+        // A pointer that may be absent is absent under either sentinel its
+        // type admits. `null` is a singleton with an address of its own, so
+        // the comparison against `undefined` below made a `T[] | null`
+        // holding `null` truthy.
+        if let Ty::Opt(held, n) = ty
+            && !held.is_num()
+        {
+            let absent = self.nullish_test(o, *n);
+            return self.into_temp(RValue::Unary(UnOp::Not, absent), Ty::Bool, Repr::Int);
+        }
         let opt_num = ty.is_opt() && ty.inner().is_num();
         let num = ty.is_num() || opt_num;
         let doubles = opt_num || self.operand_repr(&o) == Repr::F64;
