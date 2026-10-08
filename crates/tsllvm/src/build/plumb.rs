@@ -78,6 +78,7 @@ impl<'a> Builder<'a> {
             frames: Vec::new(),
             frame_of: HashMap::default(),
             extra: Vec::new(),
+            lifted: HashSet::default(),
             refusals: Vec::new(),
             par_bodies: Vec::new(),
             param_cells: Vec::new(),

@@ -200,12 +200,13 @@ impl<'a> Builder<'a> {
             &lam.captures, lam.captures_this.as_ref(), lam.captures_arguments, false, span,
         )?;
 
+        let fresh = self.lifted.insert(lam.ll_name.clone());
         // An `async` lambda is a coroutine like an `async function`: the body
         // is a state machine over a heap frame and the name a caller reaches is
         // a spawner that fills that frame in and hands back the promise. Its
         // frame carries the environment in slot zero and the parameters after
         // it, so the body reads all of them the same way.
-        let frame = (lam.is_async || lam.is_generator).then(|| {
+        let frame = (fresh && (lam.is_async || lam.is_generator)).then(|| {
             let f = self.frames.len() as u32;
             let mut slots = vec![FrameSlot { ll: "ptr", ty: Ty::Undef, cell: false }];
             for (i, t) in lam.params.iter().enumerate() {
@@ -216,23 +217,27 @@ impl<'a> Builder<'a> {
             f
         });
 
-        let saved = self.swap_out();
-        self.detached = detached;
-        // A nested function is not the replacer, whatever it is nested in.
-        let replacer = std::mem::replace(&mut self.json_replacer_body, self.a.json_replacers.contains(&node));
-        let answering = std::mem::replace(&mut self.json_answering, false);
-        let built = self.build_lambda_body(&lam, env_shape, params, body, frame);
-        self.json_replacer_body = replacer;
-        self.json_answering = answering;
-        self.swap_in(saved);
-        let lifted = built?;
-        self.extra.push(lifted);
+        if fresh {
+            let saved = self.swap_out();
+            self.detached = detached;
+            // A nested function is not the replacer, whatever it is nested in.
+            let replacer = std::mem::replace(&mut self.json_replacer_body, self.a.json_replacers.contains(&node));
+            let answering = std::mem::replace(&mut self.json_answering, false);
+            let built = self.build_lambda_body(&lam, env_shape, params, body, frame);
+            self.json_replacer_body = replacer;
+            self.json_answering = answering;
+            self.swap_in(saved);
+            let lifted = built?;
+            self.extra.push(lifted);
+        }
 
-        let ret = if let Some(frame) = frame {
+        if let Some(frame) = frame {
             let saved = self.swap_out();
             let spawner = self.build_lambda_spawner(&lam, frame, env_shape);
             self.swap_in(saved);
             self.extra.push(spawner?);
+        }
+        let ret = if lam.is_async || lam.is_generator {
             match (lam.is_generator, lam.is_async) {
                 (true, false) => Ty::Gen(Box::new(lam.yields.clone())),
                 (true, true) => Ty::AsyncGen(Box::new(lam.yields.clone())),

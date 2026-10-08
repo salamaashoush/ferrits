@@ -356,6 +356,11 @@ pub struct Builder<'a> {
     pub frame_of: HashMap<String, u32>,
     /// Bodies lifted out of expressions, emitted alongside the rest.
     pub extra: Vec<Body>,
+    /// The function values whose bodies are already in `extra`. A statement
+    /// built more than once, a `finally` on each way out or a loop run once
+    /// per member of a union, reaches the same arrow each time, and its body
+    /// is still one function.
+    lifted: HashSet<String>,
     /// Every body `tsllvm:parallel` will run on a pool thread, checked once
     /// every body in the program is built rather than where the call is
     /// lowered: what one touches has to be followed through the calls it
