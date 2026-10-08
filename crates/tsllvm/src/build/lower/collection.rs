@@ -657,10 +657,14 @@ impl<'a> Builder<'a> {
         // The `BigInt64Array` pair loads its payload raw and builds the value
         // from it, so what is copied out is what the load answers rather than
         // the load. Every other width is already the element it hands over.
-        let load = match self.body.locals[base as usize].ty.inner() {
-            Ty::TypedArray(p) if p.is_big() => {
-                let p = *p;
-                self.elem_after_load(p, load).0
+        let load = match self.body.locals[base as usize].ty.inner().clone() {
+            Ty::TypedArray(p) if p.is_big() => self.elem_after_load(p, load).0,
+            // A `string[]` spread among a `Set<number>`'s values goes into a
+            // list of `string | number`, so each element is converted from the
+            // type the source holds rather than read as the one it goes into.
+            Ty::Array(from) => {
+                let from_repr = self.elem_r(&from);
+                self.convert(load, *from, from_repr, elem, elem_repr).0
             }
             _ => load,
         };
