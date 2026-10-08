@@ -24,7 +24,7 @@ node = "26.10.0"
 # `URI error` there. Files declare that with `bun-diverges`, and
 # `just conformance` fails a declaration that has stopped being true, so a bun
 # upgrade that fixed one would break the gate rather than pass it quietly.
-bun = "1.4.0"
+bun = "1.4.2"
 
 # The task runner the whole gate is spelled in. Nothing here reads a version
 # from it, so it tracks the newest.
