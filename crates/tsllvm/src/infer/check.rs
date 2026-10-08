@@ -1792,6 +1792,19 @@ impl<'a> Infer<'a> {
                             None => Ty::Error,
                         }
                     }
+                    // A union of iterables, `shims ?? []` or a table or its
+                    // entries, walks whichever it holds: the builder runs the
+                    // loop each member's own type gets. A tuple member is
+                    // held to the agreement a tuple walked alone is.
+                    Ty::Sum(_) if let Some(e) = self.union_iterable_elem(&arr) => {
+                        for member in self.a.tagged_members(arr.inner()).unwrap_or_default() {
+                            if let Ty::Tuple(items) = member {
+                                self.tuple_walk(&items, s.right.span(), "`for...of`");
+                            }
+                        }
+                        self.a.union_walks.insert(s.right.node_id());
+                        e
+                    }
                     other => {
                         self.err(
                             s.right.span(),

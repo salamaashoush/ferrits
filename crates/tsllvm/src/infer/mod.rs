@@ -1917,6 +1917,8 @@ pub struct Analysis {
     /// `json.name` off a value `tsc` types `any` and this compiler holds as an
     /// `unknown`: the property the value has at run time, read by name.
     pub any_reads: HashSet<NodeId>,
+    /// A `for...of` over a union of iterables.
+    pub union_walks: HashSet<NodeId>,
     /// Calls through a method under `!` or `as`, `c.m!(x)` and `(c.m as F)(x)`,
     /// which are the method call once the types are gone.
     pub asserted_methods: HashSet<(u32, NodeId)>,

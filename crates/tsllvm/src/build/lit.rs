@@ -1372,18 +1372,46 @@ impl<'a> Builder<'a> {
         }
         let (rv, st, sr) = self.expr(&sp.argument)?;
         let src = self.materialise(rv, st.clone(), sr);
+        self.append_iterable(out, src, &st, elem, elem_repr, sp.span)
+    }
+
+    /// Every value an iterable hands over, appended to the array in `out` as
+    /// `elem`, a union of iterables a member at a time.
+    fn append_iterable(
+        &mut self,
+        out: LocalId,
+        src: Operand,
+        st: &Ty,
+        elem: &Ty,
+        elem_repr: Repr,
+        span: Span,
+    ) -> R<()> {
+        let st = st.clone();
+        // A union of iterables is each member's values, whichever it holds.
+        if matches!(st.inner(), Ty::Sum(_)) {
+            let (rv, _, _) = self.dispatch_members(src, st.inner(), Ty::Void, Repr::Int, span, |b, member, ty| {
+                b.append_iterable(out, member, &ty, elem, elem_repr, span)?;
+                Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+            })?;
+            self.emit(StmtKind::Eval(rv));
+            return Ok(());
+        }
+        // An array that never holds anything adds nothing.
+        if matches!(st.inner(), Ty::Array(e) if **e == Ty::Never) {
+            return Ok(());
+        }
         let table_walk = match st.inner() {
             Ty::Map(..) => Some(Walk::Entries),
             Ty::Set(_) => Some(Walk::Keys),
             _ => None,
         };
         if let Some(walk) = table_walk {
-            return self.spread_table(out, src, &st, walk, elem, elem_repr, sp.span);
+            return self.spread_table(out, src, &st, walk, elem, elem_repr, span);
         }
         // A generator is drained a step at a time rather than snapshotted
         // first: it may be endless, and an array of everything it will ever
         // yield is not a thing to build on the way to building one.
-        let iterator = self.sync_iterator_of(&src, &st, sp.span)?;
+        let iterator = self.sync_iterator_of(&src, &st, span)?;
         if let Some(iterator) = iterator {
             return self.drain_iterator(out, iterator, elem, elem_repr);
         }
@@ -1419,9 +1447,9 @@ impl<'a> Builder<'a> {
                 Ok(())
             });
         } else {
-            return err(self.file, sp.span, format!("spreading {st} is not supported yet in the MIR builder"));
+            return err(self.file, span, format!("spreading {st} is not supported yet in the MIR builder"));
         };
-        self.append_all(out, src, elem, elem_repr, sp.span)
+        self.append_all(out, src, elem, elem_repr, span)
     }
 
     /// What a spread argument walks: the array or tuple it already is, or,

@@ -114,6 +114,36 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// What a union of iterables hands over, a member at a time: each member's
+    /// element, joined, with an array that never holds anything adding none.
+    /// `None` where a member is not iterable, `undefined` among them.
+    pub(super) fn union_iterable_elem(&mut self, t: &Ty) -> Option<Ty> {
+        if t.nullish().is_some() {
+            return None;
+        }
+        let members = self.a.tagged_members(t.inner())?;
+        let mut parts = super::UnionParts::default();
+        let mut any = false;
+        for m in &members {
+            if matches!(m, Ty::Array(e) if **e == Ty::Never) {
+                continue;
+            }
+            let e = match m {
+                Ty::Tuple(items) => {
+                    for item in items.iter() {
+                        self.collect_member(item.clone(), &mut parts);
+                    }
+                    any = true;
+                    continue;
+                }
+                other => self.iterable_elem(other)?,
+            };
+            self.collect_member(e, &mut parts);
+            any = true;
+        }
+        any.then(|| self.assemble_union(Span::default(), parts))
+    }
+
     /// The concrete iterable this argument is, where the parameter asks for
     /// any of them and the argument is not already one.
     ///

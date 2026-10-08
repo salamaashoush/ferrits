@@ -94,6 +94,11 @@ impl<'a> Infer<'a> {
     /// It is the walk `for...of` makes, refused by name where there is nothing
     /// to walk or where each step would have to be awaited.
     pub(super) fn spread_elem(&mut self, t: &Ty, span: Span) -> Ty {
+        if matches!(t.inner(), Ty::Sum(_))
+            && let Some(e) = self.union_iterable_elem(t)
+        {
+            return e;
+        }
         match t.inner() {
             Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) | Ty::Gen(x) => (**x).clone(),
             Ty::TypedArray(p) => p.elem_ty(),
@@ -1786,6 +1791,12 @@ impl<'a> Infer<'a> {
                     // holds, so what does is what is put into it later.
                     None => match self.settled_container(a.node_id(), Empty::Array) {
                         Some(t) => t,
+                        // `shims ?? []`, where `tsc` reads the literal as a
+                        // `never[]`: a list that holds nothing, which beside
+                        // another iterable adds nothing to walk.
+                        None if self.checked_lowered(a.node_id(), a.span).is_some_and(|t| matches!(&t, Ty::Array(e) if **e == Ty::Never)) => {
+                            Ty::Array(Box::new(Ty::Never))
+                        }
                         None => {
                             self.err(a.span, "empty array literal needs a type annotation");
                             Ty::Array(Box::new(Ty::Num))

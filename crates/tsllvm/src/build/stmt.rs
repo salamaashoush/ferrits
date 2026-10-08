@@ -1842,6 +1842,29 @@ impl<'a> Builder<'a> {
         }
         let (rv, subject_ty, sr) = self.expr(&s.right)?;
         let subject = self.materialise(rv, subject_ty.clone(), sr);
+        // A union of iterables runs the loop its member's own type gets, the
+        // body built once per member. Reading every member into one array
+        // first missed what the body added to a table or an array it walked,
+        // and never finished a generator that does not end.
+        if self.a.union_walks.contains(&s.right.node_id()) && matches!(subject_ty.inner(), Ty::Sum(_)) {
+            self.dispatch_members(subject, subject_ty.inner(), Ty::Void, Repr::Int, s.span, |b, member, ty| {
+                if !matches!(ty.inner(), Ty::Array(e) if **e == Ty::Never) {
+                    b.for_of_subject(s, d, member, ty)?;
+                }
+                Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+            })?;
+            return Ok(());
+        }
+        self.for_of_subject(s, d, subject, subject_ty)
+    }
+
+    fn for_of_subject(
+        &mut self,
+        s: &'a ForOfStatement<'a>,
+        d: &'a VariableDeclarator<'a>,
+        subject: Operand,
+        subject_ty: Ty,
+    ) -> R<()> {
         match subject_ty.inner().clone() {
             Ty::Set(_) if !s.r#await => return self.for_of_walk(s, d, subject, &subject_ty, Walk::Keys),
             Ty::Map(..) if !s.r#await => return self.for_of_walk(s, d, subject, &subject_ty, Walk::Entries),
