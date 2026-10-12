@@ -816,10 +816,12 @@ impl<'a> Builder<'a> {
             other => other.clone(),
         };
         match src_ty {
-            // A tuple has a fixed layout, so each position is a field.
+            // A tuple has a fixed layout, so each position is a field. One
+            // past its end is `undefined`, which is what the pattern was
+            // typed as binding there and what its default replaces.
             Ty::Tuple(items) => {
                 let Some(ety) = items.get(at).cloned() else {
-                    return err(self.file, span, format!("this tuple has no element {at}"));
+                    return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64));
                 };
                 let Some(&shape) = self.a.tuple_shape.get(items.as_slice()) else {
                     return err(self.file, span, "unknown tuple layout");
