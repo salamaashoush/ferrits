@@ -247,6 +247,16 @@ The gate never updates its baseline or the cached `last` table. An explicit
 benchmark comparison can use the same rules with
 `just bench core --gate --against benchmarks/core/baseline.x86_64.json`.
 
+## What programs are refused for
+
+`just refusals <entry>...` is a measurement and not a check: nothing passes
+or fails. Each program named is checked by the built compiler, a process
+each with its address space bounded, and what it is refused for is counted
+by the line of the compiler that refused it, the rule in the way of the most
+programs first. Every line goes to `target/gate/refusals.txt` under its
+rule. `docs/design/checker.md` says why the unit is the line and not the
+message.
+
 ## Found on the way
 
 Three bugs the old gate could not see, found by running everything at once:

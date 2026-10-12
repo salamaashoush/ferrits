@@ -21,6 +21,7 @@ mod tscbase;
 mod oracle;
 mod proc;
 mod program;
+mod refusals;
 mod sched;
 mod test262;
 
@@ -90,6 +91,9 @@ USAGE
                               site/src/data/ledger.json and the counts in docs/roadmap.md
     gate tsdiff [ENTRY...]    where this checker and tsc disagree about what a value
                               may be; the fixtures, or the programs named
+    gate refusals ENTRY...    what each program named is refused for, counted by the
+                              line of the compiler that refused it; `--through`
+                              reads on past declarations that were refused
     gate tscbase PATH [S]     crates/checker against tsc's own type baselines, from a
                               typescript-go checkout; cases whose name contains S
     gate list                 the groups and what each holds
@@ -173,11 +177,11 @@ fn parse(argv: &[String]) -> Args {
                 });
             }
             "-h" | "--help" => usage(),
-            s if s.starts_with('-') && !matches!(a.command.as_str(), "bench" | "ledger" | "tsdiff" | "tscbase") => {
+            s if s.starts_with('-') && !matches!(a.command.as_str(), "bench" | "ledger" | "tsdiff" | "tscbase" | "refusals") => {
                 fatal(&format!("unknown option {s}; `gate --help`"))
             }
             s if a.command.is_empty() => a.command = s.to_string(),
-            s if matches!(a.command.as_str(), "bench" | "cache" | "ledger" | "test262" | "tsdiff" | "tscbase") => a.rest.push(s.to_string()),
+            s if matches!(a.command.as_str(), "bench" | "cache" | "ledger" | "test262" | "tsdiff" | "tscbase" | "refusals") => a.rest.push(s.to_string()),
             s => a.groups.push(s.to_string()),
         }
     }
@@ -244,7 +248,7 @@ fn main() {
     let profile = match args.command.as_str() {
         "check" => args.profile.unwrap_or(Profile::Check),
         "ready" | "full" => args.profile.unwrap_or(Profile::Full),
-        "run" | "bench" | "tui-update" | "ledger" | "test262" | "tsdiff" | "tscbase" => args.profile.unwrap_or(Profile::Check),
+        "run" | "bench" | "tui-update" | "ledger" | "test262" | "tsdiff" | "tscbase" | "refusals" => args.profile.unwrap_or(Profile::Check),
         other => fatal(&format!("no command called {other}; `gate --help`")),
     };
     let jobs = args.jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get));
@@ -268,6 +272,10 @@ fn main() {
     }
     if args.command == "tsdiff" {
         let ok = tsdiff::main(&ctx, &args.rest);
+        std::process::exit(i32::from(!ok));
+    }
+    if args.command == "refusals" {
+        let ok = refusals::main(&ctx, &args.rest);
         std::process::exit(i32::from(!ok));
     }
     if args.command == "tscbase" {

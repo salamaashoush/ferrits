@@ -227,6 +227,15 @@ ledger:
 tsdiff *entries:
     cargo gate tsdiff {{entries}}
 
+# What each program named is refused for, counted by the line of the compiler
+# that refused it rather than by the message, so the rule in the way of the
+# most programs is the first row; every line goes to
+# `target/gate/refusals.txt` under its rule.
+[group("measure")]
+[doc("What real programs are refused for, counted by the rule that refused them")]
+refusals *entries:
+    cargo gate refusals {{entries}}
+
 # The Chrome every page fixture is held to: the current Stable release as
 # Google builds it, fetched once per release beside the gate's cache.
 [group("checks")]

@@ -52,7 +52,10 @@ is not the same question and gets it wrong in both directions.
 the reference for which rules hold; it is not the product, and this project
 is not a type checker. Progress is measured by refusals on real programs,
 `unjs/upm` first, then Hono and Effect, with `just check` green. Nothing else
-counts as progress on checking.
+counts as progress on checking. `just refusals <entry>...` counts them by the
+line of the compiler that refused, across as many programs as it is given,
+so the rule in the way of the most programs is the first row and a fix is a
+mechanism for a rule rather than a case for a line.
 
 **`crates/checker` is the compiler's check stage.** It holds `tsc`'s rules,
 ported from typescript-go's `internal/checker` (relations, inference, call
