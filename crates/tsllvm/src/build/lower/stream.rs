@@ -46,7 +46,24 @@ pub fn pipe_through<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)
                 return err(b.file, m_span, "`pipeThrough` needs a transform");
             };
             let (rv, aty, arepr) = b.expr(e)?;
-            let t = b.materialise(rv, aty, arepr);
+            let t = b.materialise(rv, aty.clone(), arepr);
+            // Any pair of a readable and a writable is piped through, which
+            // is what the Streams Standard asks of the argument: the pipe
+            // goes into the one and the other is the answer.
+            if !matches!(aty.inner(), Ty::TransformStream(..) | Ty::TextDecoderStream | Ty::TextEncoderStream) {
+                let half = |b: &mut Builder<'a>, name: &str| -> R<Operand> {
+                    let Some(held) = b.a.data_member(&aty, name) else {
+                        return err(b.file, m_span, format!("`pipeThrough` needs a `{name}` on what it pipes through"));
+                    };
+                    let (rv, ty, repr) = b.member_value(t.clone(), &aty, name, &held)?;
+                    Ok(b.materialise(rv, ty, repr))
+                };
+                let writable = half(b, "writable")?;
+                let readable = half(b, "readable")?;
+                let pipe = b.rt_call("ts_stream_pipe_into", vec![recv, writable], Ty::Void, Repr::Int);
+                b.emit(StmtKind::Eval(pipe));
+                return Ok(b.convert(RValue::Use(readable), ty.clone(), Repr::F64, &ty, repr));
+            }
             let rv = b.rt_call("ts_stream_pipe_through", vec![recv, t], ty.clone(), Repr::F64);
             Ok((rv, ty, repr))
 }

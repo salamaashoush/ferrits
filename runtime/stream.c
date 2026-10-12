@@ -303,6 +303,12 @@ char *tsi_stream_take_all(TsStream *s, int64_t *n) {
   return out;
 }
 
+// Whether a stream's source may still hand it more: the one case in which
+// `tsi_stream_take_all` has nothing to say yet.
+int tsi_stream_filling(TsStream *s) {
+  return s && s->state == STREAM_OPEN && !s->closing;
+}
+
 int tsi_stream_wants(TsStream *s) {
   return s && s->state == STREAM_OPEN && !s->closing && s->queued < s->mark;
 }
@@ -1917,6 +1923,11 @@ static TsPromise *pipe_start(TsStream *s, TsWritable *w, int want_done) {
 TsPromise *ts_stream_pipe_to(TsStream *s, TsWritable *w) {
   return pipe_start(s, w, 1);
 }
+
+// `pipeThrough` over a pair that is not a transform this runtime made: the
+// pipe into its writable half, with nobody holding the promise. The readable
+// half is the caller's to hand back, being a member it reads off the pair.
+void ts_stream_pipe_into(TsStream *s, TsWritable *w) { pipe_start(s, w, 0); }
 
 // `pipeThrough` is `pipeTo` into the transform's writable half with the
 // readable half handed back, which is the whole of it.

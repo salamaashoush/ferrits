@@ -257,6 +257,11 @@ pub struct Emitter<'a> {
     value_ops: std::collections::BTreeMap<Ty, String>,
     /// The LLVM type held in each module global.
     global_ll: HashMap<String, &'static str>,
+    /// The type of the place the statement being written stores a call's
+    /// result straight into, where that place is no local: a module binding
+    /// or a field. A call is typed by where it lands, and `place_ty` knows
+    /// only a local.
+    lands_in: Option<String>,
     /// The unwind edge the call being emitted carries, as the label it returns
     /// to and the pad it unwinds to. Set only while a `Term::Call` that has one
     /// is being written, which is what turns `call` into `invoke`.
@@ -429,6 +434,7 @@ impl<'a> Emitter<'a> {
             eops: std::collections::BTreeMap::new(),
             value_ops: std::collections::BTreeMap::new(),
             global_ll: HashMap::default(),
+            lands_in: None,
         }
     }
 
@@ -1880,7 +1886,14 @@ impl<'a> Emitter<'a> {
     fn stmt(&mut self, b: &Body, k: &StmtKind) {
         match k {
             StmtKind::Assign(place, rv) => {
+                // `export const isLinux = /^linux/.test(platform)` is a call
+                // stored straight into a module binding, and typed by no
+                // local it was a `call void` whose answer went nowhere.
+                if place_ty(b, place).is_none() && matches!(rv, RValue::Call { .. }) {
+                    self.lands_in = Some(self.place_ll(b, place));
+                }
                 let (v, ll) = self.rvalue(b, rv, place_ty(b, place));
+                self.lands_in = None;
                 // A void local has no slot, so nothing can be written to it.
                 let void_dest = place_ty(b, place).is_some_and(|(t, _)| matches!(t, Ty::Void | Ty::Never));
                 if ll != "void" && !void_dest {
@@ -7649,6 +7662,16 @@ impl<'a> Emitter<'a> {
         (obj, "ptr".into())
     }
 
+    /// The type a call answers at: that of the local it lands in, or of
+    /// the place its statement stores it straight into.
+    fn result_ll(&self, want: &Option<(Ty, Repr)>) -> String {
+        match (want, &self.lands_in) {
+            (Some((ty, repr)), _) => ty.ll_repr(*repr).to_string(),
+            (None, Some(place)) => place.clone(),
+            (None, None) => "void".to_string(),
+        }
+    }
+
     fn call(
         &mut self,
         b: &Body,
@@ -7703,10 +7726,8 @@ impl<'a> Emitter<'a> {
                 (t, sig.ret.into())
             }
             Callee::Static(name) => {
-                let ret_ll = want
-                    .as_ref()
-                    .map(|(t, r)| t.ll_repr(*r))
-                    .unwrap_or("void");
+                let ret_ll = self.result_ll(&want);
+                let ret_ll = ret_ll.as_str();
                 let mut parts = Vec::new();
                 for a in args {
                     let (v, ll) = self.operand(b, a);
@@ -7734,7 +7755,8 @@ impl<'a> Emitter<'a> {
                 self.line(format!("{ep} = getelementptr inbounds ptr, ptr {vt}, i64 {slot}"));
                 let f = self.t();
                 self.line(format!("{f} = load ptr, ptr {ep}"));
-                let ret_ll = want.as_ref().map(|(t, r)| t.ll_repr(*r)).unwrap_or("void");
+                let ret_ll = self.result_ll(&want);
+                let ret_ll = ret_ll.as_str();
                 let mut parts = Vec::new();
                 for a in args {
                     let (v, ll) = self.operand(b, a);
@@ -7780,7 +7802,8 @@ impl<'a> Emitter<'a> {
                 ));
                 let f = self.t();
                 self.line(format!("{f} = load ptr, ptr {ep}"));
-                let ret_ll = want.as_ref().map(|(t, r)| t.ll_repr(*r)).unwrap_or("void");
+                let ret_ll = self.result_ll(&want);
+                let ret_ll = ret_ll.as_str();
                 let mut parts = vec![format!("ptr {data}")];
                 let last = args.len().saturating_sub(1);
                 for (i, a) in args.iter().enumerate() {

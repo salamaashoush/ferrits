@@ -45,6 +45,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // somebody else is already reading or writing.
     rt("ts_stream_pipe_to", "ptr", &["ptr", "ptr"], Flag::LOOP),
     rt("ts_stream_pipe_through", "ptr", &["ptr", "ptr"], Flag::LOOP),
+    rt("ts_stream_pipe_into", "void", &["ptr", "ptr"], Flag::LOOP),
     // The writable side. `new_from` calls a `start` the program wrote and the
     // two locking helpers refuse a stream a writer already holds, so those are
     // the three that unwind.

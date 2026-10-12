@@ -286,7 +286,7 @@ impl<'a> Builder<'a> {
             .collect();
         for root in &self.par_bodies {
             if let Some(msg) = self.walk_parallel(&by_name, &globals, root) {
-                return Some(crate::infer::Error { file: root.file, span: root.span, msg });
+                return Some(crate::infer::Error::new(root.file, root.span, msg));
             }
         }
         None

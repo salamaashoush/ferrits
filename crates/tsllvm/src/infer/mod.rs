@@ -58,6 +58,7 @@ mod lower;
 // `infer::x`, so the module tree is not what callers see.
 pub use call::compression_format;
 pub use ports::{crossable, crossable_pointer, port_property};
+pub(crate) use util::max_errors;
 pub use closure::LamBody;
 pub use call::{written_name, written_prop};
 pub use sql::{Cell, SqlColumn};
@@ -69,6 +70,20 @@ pub struct Error {
     pub file: FileId,
     pub span: Span,
     pub msg: String,
+    /// The line of this compiler that raised it.
+    ///
+    /// A message names what the program wrote and two programs never write
+    /// the same thing, so messages do not count: `expected A, found B` is one
+    /// rule however many types it is said about. The line that said it is
+    /// the rule, and `cargo gate refusals` counts by it across programs.
+    pub origin: &'static std::panic::Location<'static>,
+}
+
+impl Error {
+    #[track_caller]
+    pub fn new(file: FileId, span: Span, msg: impl Into<String>) -> Self {
+        Self { file, span, msg: msg.into(), origin: std::panic::Location::caller() }
+    }
 }
 
 /// A user-written type guard: `function isStr(v: unknown): v is string`.
@@ -537,6 +552,13 @@ impl Analysis {
         crate::api::surface_name(name).or_else(|| crate::api::namespace_root(name))
     }
 
+    pub fn accessor_layout(&self, scope: u32, node: NodeId) -> Option<u32> {
+        self.scoped_accessor_layouts.get(&(scope, node))
+            .filter(|_| scope != 0)
+            .or_else(|| self.accessor_layouts.get(&node))
+            .copied()
+    }
+
     pub fn index_plan(&self, scope: u32, node: NodeId) -> Option<&IndexKey> {
         self.scoped_index_key.get(&(scope, node))
             .filter(|_| scope != 0)
@@ -823,12 +845,14 @@ impl Analysis {
                     .or_else(|| self.proto_slot(c, name).map(|(_, f)| f.ty))
             }
             Ty::Shape(s) | Ty::Iface(s) => {
-                self.shapes.get(*s as usize)?.field(name).map(|(_, f)| f.ty.clone())
+                let shape = self.shapes.get(*s as usize)?;
+                shape.field(name).map(|(_, f)| f.ty.clone()).or_else(|| shape.accessed(name))
             }
             Ty::Fn(sig) => sig
                 .properties
                 .and_then(|s| self.shapes.get(s as usize))
                 .and_then(|sh| sh.field(name).map(|(_, f)| f.ty.clone())),
+            other if name == "length" && crate::ty::has_own_length(other) => Some(Ty::Num),
             _ => crate::api::property_on(got.inner(), name).map(|member| (member.ret)(got.inner())),
         }
     }
@@ -990,6 +1014,20 @@ impl Analysis {
             Ty::Sum(u) if self.cell_sum != Some(*u) => self.sums[*u as usize].members.iter().all(|m| self.date_value(m)),
             _ => false,
         }
+    }
+
+    /// Which member of a tagged type this type is, for an assertion that
+    /// narrows one. `unknown`'s array member stands for any array and its
+    /// record member for any record, so a shape lands on the tag it went in
+    /// under.
+    pub fn tagged_member_of(&self, of: &Ty, ty: &Ty) -> Option<Ty> {
+        let members = self.tagged_members(of)?;
+        let want = ty.inner();
+        members
+            .iter()
+            .find(|m| *m == want)
+            .cloned()
+            .or_else(|| crate::ty::unknown_member_for(want).filter(|u| members.contains(u)))
     }
 
     pub fn tagged_members(&self, ty: &Ty) -> Option<Vec<Ty>> {
@@ -2089,6 +2127,11 @@ pub struct Analysis {
     /// are the same syntax and settle on different keys.
     pub index_key: HashMap<NodeId, IndexKey>,
     pub scoped_index_key: HashMap<(u32, NodeId), IndexKey>,
+    /// The layout a literal with accessors is built at, by the literal:
+    /// its data properties and the functions behind each accessor. What the
+    /// program sees is a view over it. Scoped as `scoped_ty` is.
+    pub accessor_layouts: HashMap<NodeId, u32>,
+    pub scoped_accessor_layouts: HashMap<(u32, NodeId), u32>,
     /// The text a top-level `const` was written with, where it was written
     /// with a string.
     ///
@@ -2241,6 +2284,10 @@ pub struct Analysis {
     /// nullish, which spreads nothing then. The literal's fields from it are
     /// optional, and the builder copies them only where the value is there.
     pub conditional_spreads: HashSet<NodeId>,
+    /// `...(x as any)` in a literal built at a declared layout: a spread of
+    /// a value whose properties are not known until the program runs. The
+    /// builder asks it for each property the layout declares.
+    pub dynamic_spreads: HashSet<NodeId>,
     /// What each `Intl` construction resolved its options to, and which one a
     /// `resolvedOptions()` belongs to.
     ///
@@ -2903,6 +2950,44 @@ impl Shape {
     pub fn field(&self, name: &str) -> Option<(usize, &Field)> {
         self.fields.iter().position(|f| f.name == name).map(|i| (i, &self.fields[i]))
     }
+
+    /// The function behind one half of an accessor this layout holds.
+    pub fn accessor(&self, getter: bool, name: &str) -> Option<(usize, &crate::ty::FnTy)> {
+        let (index, field) = self.field(&accessor_field(getter, name))?;
+        match &field.ty {
+            Ty::Fn(sig) => Some((index, sig)),
+            _ => None,
+        }
+    }
+
+    /// What a property behind an accessor is typed as: what its getter
+    /// answers, or what its setter takes where it has no getter, which is
+    /// `tsc`'s reading of one.
+    pub fn accessed(&self, name: &str) -> Option<Ty> {
+        self.accessor(true, name)
+            .map(|(_, sig)| sig.ret.clone())
+            .or_else(|| self.accessor(false, name).and_then(|(_, sig)| sig.params.first().cloned()))
+    }
+
+    /// Whether values of this layout hold accessors, so that its fields
+    /// are not its properties.
+    pub fn holds_accessors(&self) -> bool {
+        self.fields.iter().any(|field| field.name.starts_with('\0'))
+    }
+}
+
+/// The property a field is one half of an accessor of, and whether it is
+/// the getter's half.
+pub fn accessor_half(field: &str) -> Option<(bool, &str)> {
+    let half = field.strip_prefix('\0')?;
+    half.strip_prefix("get ").map(|name| (true, name)).or_else(|| half.strip_prefix("set ").map(|name| (false, name)))
+}
+
+/// The name a layout keeps one half of an accessor under. No property a
+/// program writes begins with U+0000 here, a literal that spells one being
+/// refused, so the two cannot meet.
+pub fn accessor_field(getter: bool, name: &str) -> String {
+    format!("\0{} {name}", if getter { "get" } else { "set" })
 }
 
 /// The function a gathering of `return`s started in, and each `return` it
@@ -3482,6 +3567,9 @@ pub struct Infer<'a> {
     /// Shapes are reserved before their body is read; completion can replace
     /// the reservation with a callable or dictionary type.
     instantiations: HashMap<InstantiationKey, Ty>,
+    /// The generic aliases whose bodies are being read, and for each the
+    /// layout reserved for it by a use of itself met on the way, if one was.
+    instances_open: HashMap<InstantiationKey, Option<u32>>,
     /// The instantiations made since a caller asked to be told, so it can undo
     /// them.
     ///
@@ -3944,6 +4032,7 @@ fn typed<'a>(
         pending_instances: Vec::new(),
         return_inference_depth: 0,
         instantiations: HashMap::default(),
+        instances_open: HashMap::default(),
         fresh_instances: None,
         base_unfilled: false,
         key_unnamed: false,
@@ -4350,10 +4439,20 @@ fn typed<'a>(
 }
 
 /// The types `typed` settled, and every error it reported on the way.
+///
+/// Twice where the first reading boxed anything, as `analyze` does: what an
+/// `unknown` may hold is only known once the program has been read, and a
+/// single reading reports every value handed to one as a refusal the
+/// compiler does not make.
 pub fn probe<'a>(graph: &'a Graph<'a>, opts: Options) -> (Analysis, Vec<Error>) {
-
     crate::rc::set_native_classes(HashMap::default());
-    match typed(graph, opts, &[], true) {
+    let first = typed(graph, opts, &[], true);
+    let boxed = match &first {
+        Ok(inf) => inf.boxed_types(),
+        Err((_, boxed)) => boxed.clone(),
+    };
+    let settled = if boxed.is_empty() { first } else { typed(graph, opts, &boxed, true) };
+    match settled {
         Ok(inf) => (inf.a, inf.errors),
         Err((errors, _)) => (Analysis::default(), errors),
     }

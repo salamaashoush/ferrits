@@ -800,6 +800,21 @@ impl<'a> Builder<'a> {
         Ok(Some((RValue::Load(Place::Field { base, index: index as u32, owner }), field.ty, field.repr)))
     }
 
+    /// The `length` a type has built in, as the integer it is, and `None`
+    /// for a type whose `length` would be a member it declares.
+    pub(in crate::build) fn own_length(&mut self, o: Operand, base: &Ty) -> Option<RValue> {
+        if !crate::ty::has_own_length(base) {
+            return None;
+        }
+        Some(match base {
+            // A string's length is in UTF-16 code units, which is only the
+            // byte count when it is all ASCII, so the runtime decides.
+            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => self.rt_call("ts_str_u16_len", vec![o], Ty::Num, Repr::Int),
+            Ty::Tuple(items) => RValue::Use(self.tuple_length(&o, items)),
+            _ => RValue::Len(o),
+        })
+    }
+
     pub(in crate::build) fn builtin_property_value(
         &mut self, o: Operand, base: Ty, m: &'static crate::api::Member,
         ty: &Ty, repr: Repr, span: Span,
@@ -967,30 +982,8 @@ impl<'a> Builder<'a> {
         // `class Box { get length() { ... } }` an error naming the MIR
         // builder, which is not where the property was.
         if prop == "length"
-            && matches!(
-                base,
-                Ty::Str
-                    | Ty::Array(_)
-                    | Ty::TypedArray(_)
-                    | Ty::MatchResult
-                    | Ty::Arguments
-                    | Ty::Tuple(_)
-            )
+            && let Some(rv) = self.own_length(o.clone(), &base)
         {
-            // A length is a plain integer whatever the surrounding expression
-            // wants it as, so it is produced as one and widened after. Claiming
-            // the wanted type here would hand a raw i64 to something expecting
-            // a pointer.
-            let rv = match base {
-                // A string's length is in UTF-16 code units, which is only the
-                // byte count when it is all ASCII, so the runtime decides.
-                Ty::Str => self.rt_call("ts_str_u16_len", vec![o], Ty::Num, Repr::Int),
-                Ty::Array(_) | Ty::TypedArray(_) | Ty::MatchResult | Ty::Arguments => {
-                    RValue::Len(o)
-                }
-                Ty::Tuple(items) => RValue::Use(self.tuple_length(&o, &items)),
-                _ => unreachable!("the match above is the same list"),
-            };
             return Ok(self.convert(rv, Ty::Num, Repr::Int, &ty, repr));
         }
 

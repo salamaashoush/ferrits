@@ -43,7 +43,8 @@ pub struct Typed {
 /// answers every site with how many errors the checker reported.
 pub fn program(entry: &Path) -> Result<(Vec<Typed>, usize), String> {
     let alloc = oxc_allocator::Allocator::default();
-    let (graph, load_errors) = crate::loader::load(entry, &alloc, &crate::driver::Options::default());
+    let opts = crate::driver::Options { read_only: true, ..crate::driver::Options::default() };
+    let (graph, load_errors) = crate::loader::load(entry, &alloc, &opts);
     if let Some(e) = load_errors.first() {
         return Err(e.msg.clone());
     }

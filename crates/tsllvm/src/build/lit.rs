@@ -167,17 +167,31 @@ impl<'a> Builder<'a> {
     fn unknown_array_as(&mut self, value: &Operand, elem: &Ty) -> R<Operand> {
         let slots = Ty::Array(Box::new(Ty::Unknown));
         self.narrow_guard(value, &Ty::Unknown, &slots);
-        let source = self.rt_call("ts_unknown_array", vec![value.clone()], slots.clone(), Repr::F64);
+        let source = self.sum_get(&Ty::Unknown, &slots, value.clone());
         let source = self.into_temp(source, slots, Repr::F64);
-        self.array_typed(&source, elem)
+        // Each element asked of the array, as a record's value is asked of
+        // the record: the tag says an array and nothing about its slots.
+        self.array_read(&source, elem, |b, index| {
+            b.rt_call("ts_array_unknown_at", vec![source.clone(), index], Ty::Unknown, Repr::F64)
+        })
     }
 
     fn unknown_record_as(&mut self, value: &Operand, elem: &Ty) -> R<Operand> {
         let slots = Ty::Dict(Box::new(Ty::Unknown));
         self.narrow_guard(value, &Ty::Unknown, &slots);
-        let source = self.rt_call("ts_unknown_record", vec![value.clone()], slots.clone(), Repr::F64);
+        let source = self.sum_get(&Ty::Unknown, &slots, value.clone());
         let source = self.into_temp(source, slots, Repr::F64);
         self.record_typed(&source, elem)
+    }
+
+    /// One value of a record that came out of an `unknown`, as an `unknown`.
+    ///
+    /// Asked of the record, because the tag it came under says a record and
+    /// nothing about its slots: one of another value type was handed the
+    /// function that reads a slot of its own as a tagged word on its way in,
+    /// and one of `unknown`s answers the slot itself.
+    pub(in crate::build) fn record_value(&mut self, record: Operand, key: Operand) -> RValue {
+        self.rt_call("ts_map_property_get", vec![record, key, Operand::Const(Const::Int(1))], Ty::Unknown, Repr::F64)
     }
 
     /// An object layout out of an `unknown`: the layout itself where that is
@@ -224,7 +238,7 @@ impl<'a> Builder<'a> {
         };
         self.terminate(Term::If { cond: is_record, then: record, else_: boxed });
         self.start(record);
-        let source = self.rt_call("ts_unknown_record", vec![value.clone()], slots.clone(), Repr::F64);
+        let source = self.sum_get(&Ty::Unknown, &slots, value.clone());
         let source = self.into_temp(source, slots, Repr::F64);
         let built = self.record_shape(&source, shape)?;
         self.terminate(Term::Return(Some(built)));
@@ -279,11 +293,22 @@ impl<'a> Builder<'a> {
         let Some(base) = array.local() else {
             return err(self.file, self.span, "this array is not supported yet in the MIR builder");
         };
+        self.array_read(array, elem, |_, index| RValue::Load(Place::Index { base, index: Box::new(index) }))
+    }
+
+    /// A new array of `elem`, each element the `unknown` that `read` answers
+    /// for its index, narrowed.
+    fn array_read(
+        &mut self,
+        array: &Operand,
+        elem: &Ty,
+        mut read: impl FnMut(&mut Self, Operand) -> RValue,
+    ) -> R<Operand> {
         let repr = self.elem_r(elem);
         let out = self.into_temp(RValue::Array { elem: elem.clone(), elem_repr: repr, items: Vec::new(), on_stack: false },
             Ty::Array(Box::new(elem.clone())), Repr::F64);
         self.each_index(array, |b, index| {
-            let load = RValue::Load(Place::Index { base, index: Box::new(index) });
+            let load = read(b, index);
             let value = b.narrowed_slot(load, elem, repr)?;
             b.push_array(&out, value, elem, repr);
             Ok(())
@@ -301,7 +326,7 @@ impl<'a> Builder<'a> {
         let base = keys.local().expect("`into_temp` answers a local");
         self.each_index(&keys, |b, index| {
             let key = b.into_temp(RValue::Load(Place::Index { base, index: Box::new(index) }), Ty::Str, Repr::F64);
-            let load = b.dict_get(record.clone(), key.clone(), &Ty::Unknown, Ty::Unknown, Repr::F64);
+            let load = b.record_value(record.clone(), key.clone());
             let value = b.narrowed_slot(load, elem, Repr::F64)?;
             b.dict_set(out.clone(), key, value);
             Ok(())
@@ -340,7 +365,7 @@ impl<'a> Builder<'a> {
         };
         self.shape_from(shape, order.as_deref(), |b, field| {
             let key = Operand::Const(Const::Str(b.intern(&field.name)));
-            let load = b.dict_get(record.clone(), key, &Ty::Unknown, Ty::Unknown, Repr::F64);
+            let load = b.record_value(record.clone(), key);
             Ok((b.into_temp(load, Ty::Unknown, Repr::F64), Ty::Unknown, Repr::F64))
         })
     }
@@ -422,14 +447,18 @@ impl<'a> Builder<'a> {
     /// An object of another type read into a layout: each of the layout's
     /// fields the object has, as an `unknown` narrowed into the field, and
     /// `undefined` for one it has not.
-    fn object_shape(&mut self, object: &Operand, from: &Ty, shape: u32) -> R<Operand> {
+    pub(in crate::build) fn object_shape(&mut self, object: &Operand, from: &Ty, shape: u32) -> R<Operand> {
         let from = from.clone();
         self.shape_from(shape, None, |b, field| {
             match b.named_field_value(object, &from, &field.name, Span::default())? {
                 // A field held as the layout holds it is handed over as it
-                // is; one of another type goes through an `unknown` and is
-                // narrowed into the layout's, as a record's value is.
-                Some((rv, t, r)) if b.compatible_as(&t, &field.ty) => Ok((b.materialise(rv, t.clone(), r), t, r)),
+                // is, and so is a view where the layout holds a layout,
+                // which the view's table reads into it; one of another type
+                // goes through an `unknown` and is narrowed into the
+                // layout's, as a record's value is.
+                Some((rv, t, r)) if b.compatible_as(&t, &field.ty) || b.view_into_layout(&t, &field.ty) => {
+                    Ok((b.materialise(rv, t.clone(), r), t, r))
+                }
                 Some((rv, t, r)) => {
                     let (rv, t, r) = b.convert(rv, t, r, &Ty::Unknown, Repr::F64);
                     Ok((b.materialise(rv, t, r), Ty::Unknown, Repr::F64))
@@ -441,7 +470,7 @@ impl<'a> Builder<'a> {
 
     /// Whether an object of this type can be read into the layout: it has
     /// every field the layout requires.
-    fn reads_into(&self, from: &Ty, shape: u32) -> bool {
+    pub(in crate::build) fn reads_into(&self, from: &Ty, shape: u32) -> bool {
         let Some(layout) = self.a.shapes.get(shape as usize) else { return false };
         let has = |name: &str| match from {
             Ty::Class(c) => self.a.classes.get(c).is_some_and(|ci| ci.field(name).is_some()),
@@ -453,6 +482,14 @@ impl<'a> Builder<'a> {
 
     fn compatible_as(&self, got: &Ty, want: &Ty) -> bool {
         got == want || (got.is_num() && want.is_num() && !got.is_opt() && !want.is_opt())
+    }
+
+    /// Whether `convert` takes a value of this type into the layout through
+    /// the entry a view's table carries for it.
+    fn view_into_layout(&self, got: &Ty, want: &Ty) -> bool {
+        matches!(got.inner(), Ty::Iface(_))
+            && matches!(want.inner(), Ty::Shape(i) if !self.a.shapes[*i as usize].iface)
+            && (!got.is_opt() || want.is_opt())
     }
 
     /// A layout's value read field by field. `order` is the list gathered for
@@ -485,13 +522,11 @@ impl<'a> Builder<'a> {
             let (held, held_ty, held_repr) = read(self, field)?;
             if tracks && field.may_be_absent() {
                 let (word, bit) = (index / 32, (index % 32) as u32);
-                let probe = if held_ty == Ty::Unknown || held_ty == Ty::Undef {
-                    held.clone()
-                } else {
-                    let (rv, t, r) = self.convert(RValue::Use(held.clone()), held_ty.clone(), held_repr, &Ty::Unknown, Repr::F64);
-                    self.materialise(rv, t, r)
-                };
-                let here = self.into_temp(RValue::Binary(BinOp::Ne, probe, Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+                // Asked of the value as it is held: an array of layouts has
+                // no `unknown` to become, and is `undefined` or is not all
+                // the same.
+                let gone = self.is_undefined(held.clone(), &held_ty);
+                let here = self.into_temp(RValue::Unary(UnOp::Not, gone), Ty::Bool, Repr::Int);
                 let (yes, next) = (self.fresh(), self.fresh());
                 self.terminate(Term::If { cond: here, then: yes, else_: next });
                 self.start(yes);
@@ -590,6 +625,14 @@ impl<'a> Builder<'a> {
         }
         let node = o.node_id();
         let ty = self.node_ty(node);
+        // A literal with accessors is built at the layout that holds the
+        // functions behind them and handed over as a witness of the one the
+        // program sees.
+        if let Some(behind) = self.a.accessor_layout(self.scope, node) {
+            let layout = Ty::Shape(behind);
+            let (rv, _, _) = self.object_lit_at(o, behind, layout.clone())?;
+            return Ok(self.convert(rv, layout, Repr::F64, &ty, Repr::F64));
+        }
         // A literal of a layout that is a view is built at the layout and
         // handed over as a witness of it, the way any value of that layout
         // is from then on.
@@ -678,6 +721,17 @@ impl<'a> Builder<'a> {
                 let ObjectPropertyKind::SpreadProperty(sp) = prop else {
                     return err(self.file, o.span, "this object literal entry is not supported yet in the MIR builder");
                 };
+                if self.a.dynamic_spreads.contains(&sp.argument.node_id()) {
+                    if shape.ordered || order_from.is_some() {
+                        return err(
+                            self.file,
+                            sp.span,
+                            "a spread of a value whose properties the run decides, into a layout that keeps its order per value, is not built",
+                        );
+                    }
+                    self.dynamic_spread(sp, idx, &shape, &mut values, &mut spread)?;
+                    continue;
+                }
                 if self.a.conditional_spreads.contains(&sp.argument.node_id()) {
                     if shape.ordered || order_from.is_some() {
                         return err(
@@ -761,6 +815,12 @@ impl<'a> Builder<'a> {
             };
             let Some(name) = self.key_name(&p.key) else {
                 return err(self.file, o.span, "a computed key is not supported yet in the MIR builder");
+            };
+            // One half of an accessor is the function behind it, under the
+            // name the layout keeps that half by.
+            let name = match p.kind {
+                PropertyKind::Init => name,
+                kind => crate::infer::accessor_field(kind == PropertyKind::Get, &name),
             };
             let Some(at) = shape.fields.iter().position(|f| f.name == name) else {
                 return err(self.file, o.span, format!("this layout has no field `{name}`"));
@@ -1214,6 +1274,108 @@ impl<'a> Builder<'a> {
             if !pairs.is_empty() {
                 spread.push((Operand::Copy(Place::Local(*word)), pairs));
             }
+        }
+        Ok(())
+    }
+
+    /// `...(x as any)` into a layout that is declared: each property the
+    /// layout names asked of the value as the program runs, and left as it
+    /// was where the value has not got it. `ts_spread_source` says whether
+    /// there is anything to ask and stops on a value this cannot read into
+    /// a layout; which properties it handed over is a word per thirty-two
+    /// fields, as a spread that may not happen hands them over.
+    ///
+    /// A property the layout requires and nothing wrote is the one thing
+    /// only the run can find missing, and it stops there: the slot would
+    /// hold a value of no type.
+    fn dynamic_spread(
+        &mut self,
+        sp: &'a SpreadElement<'a>,
+        idx: u32,
+        shape: &crate::infer::Shape,
+        values: &mut [Option<Operand>],
+        spread: &mut Vec<(Operand, Vec<(u32, u32)>)>,
+    ) -> R<()> {
+        let (rv, t, r) = self.expr(&sp.argument)?;
+        let (rv, t, r) = self.convert(rv, t, r, &Ty::Unknown, Repr::F64);
+        let value = self.materialise(rv, t, r);
+        let unwritten: Vec<bool> = values.iter().map(Option::is_none).collect();
+        let held: Vec<LocalId> = shape
+            .fields
+            .iter()
+            .zip(values.iter())
+            .map(|(want, before)| {
+                let local = self.temp(want.ty.clone(), want.repr);
+                let start = before.clone().unwrap_or_else(|| zero_of(&want.ty, want.repr));
+                self.emit(StmtKind::Assign(Place::Local(local), RValue::Use(start)));
+                local
+            })
+            .collect();
+        let words: Vec<LocalId> = std::iter::repeat_with(|| {
+            let word = self.temp(Ty::Num, Repr::Int);
+            self.emit(StmtKind::Assign(Place::Local(word), RValue::Use(Operand::Const(Const::Int(0)))));
+            word
+        })
+        .take(shape.fields.len().div_ceil(32))
+        .collect();
+        let names = self.layout_names(idx);
+        let gives = self.rt_call("ts_spread_source", vec![value.clone(), names], Ty::Bool, Repr::Int);
+        let gives = self.materialise(gives, Ty::Bool, Repr::Int);
+        let (there, done) = (self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: gives, then: there, else_: done });
+        self.start(there);
+        let slots = Ty::Dict(Box::new(Ty::Unknown));
+        let record = self.sum_get(&Ty::Unknown, &slots, value);
+        let record = self.into_temp(record, slots.clone(), Repr::F64);
+        for (at, want) in shape.fields.iter().enumerate() {
+            let key = Operand::Const(Const::Str(self.intern(&want.name)));
+            let has = self.object_has_property(record.clone(), &slots, key.clone(), false)?;
+            let has = self.materialise(has, Ty::Bool, Repr::Int);
+            let (take, next) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: has, then: take, else_: next });
+            self.start(take);
+            let load = self.record_value(record.clone(), key);
+            let given = self.narrowed_slot(load, &want.ty, want.repr)?;
+            self.emit(StmtKind::Assign(Place::Local(held[at]), RValue::Use(given)));
+            let word = words[at / 32];
+            let with = self.into_temp(
+                RValue::Binary(BinOp::BitOr, Operand::Copy(Place::Local(word)), Operand::Const(Const::Int(1i64 << (at % 32)))),
+                Ty::Num,
+                Repr::Int,
+            );
+            self.emit(StmtKind::Assign(Place::Local(word), RValue::Use(with)));
+            self.terminate(Term::Goto(next));
+            self.start(next);
+        }
+        self.terminate(Term::Goto(done));
+        self.start(done);
+        for (at, want) in shape.fields.iter().enumerate() {
+            if !unwritten[at] || want.may_be_absent() {
+                continue;
+            }
+            let bit = self.into_temp(
+                RValue::Binary(BinOp::BitAnd, Operand::Copy(Place::Local(words[at / 32])), Operand::Const(Const::Int(1i64 << (at % 32)))),
+                Ty::Num,
+                Repr::Int,
+            );
+            let given = self.into_temp(RValue::Binary(BinOp::Ne, bit, Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+            let (ok, missing) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: given, then: ok, else_: missing });
+            self.start(missing);
+            let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(refuse));
+            self.terminate(Term::Unreachable);
+            self.start(ok);
+        }
+        for (at, local) in held.iter().enumerate() {
+            values[at] = Some(Operand::Copy(Place::Local(*local)));
+        }
+        for (w, word) in words.iter().enumerate() {
+            let pairs: Vec<(u32, u32)> = (0..shape.fields.len())
+                .filter(|at| at / 32 == w)
+                .map(|at| ((at % 32) as u32, at as u32))
+                .collect();
+            spread.push((Operand::Copy(Place::Local(*word)), pairs));
         }
         Ok(())
     }

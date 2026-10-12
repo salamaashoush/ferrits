@@ -17,12 +17,27 @@ impl SyncIterator {
 }
 
 impl<'a> Builder<'a> {
+    /// One statement, and where it is refused the refusal is written down
+    /// and the statement after it is built all the same.
+    ///
+    /// A declaration is the exception. What it would have bound is bound to
+    /// nothing, so every later statement in its list would be refused for
+    /// reading a name that is not there, and those refusals are about this
+    /// compiler rather than about the program. Its refusal goes up to the
+    /// statement that holds the list, which is one the walk can step over.
     pub(in crate::build) fn stmt(&mut self, stmt: &'a Statement<'a>) -> R<()> {
-        self.stmt_inner(stmt)?;
-        match self.refused.take() {
+        let mark = self.mark();
+        let built = self.stmt_inner(stmt).and_then(|()| match self.refused.take() {
             Some((span, why)) => err(self.file, span, why),
             None => Ok(()),
+        });
+        let Err(e) = built else { return Ok(()) };
+        if self.full() || matches!(stmt, Statement::VariableDeclaration(_) | Statement::ClassDeclaration(_) | Statement::FunctionDeclaration(_)) {
+            return Err(e);
         }
+        self.record(e);
+        self.rewind(mark);
+        Ok(())
     }
 
     fn stmt_inner(&mut self, stmt: &'a Statement<'a>) -> R<()> {

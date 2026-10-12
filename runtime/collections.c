@@ -2440,6 +2440,16 @@ int64_t ts_array_unknown_next(void *value, int64_t position, uint64_t *out) {
   return 1;
 }
 
+// One element of the array an `unknown` holds, as an `unknown`, whatever the
+// array's own elements are: the read above, by index. What `x as string[]`
+// reads each element through, the array under the tag being as often a
+// `string[]` that was widened as one `JSON.parse` built.
+void *ts_array_unknown_at(void *value, int64_t index) {
+  uint64_t out = 0;
+  ts_array_unknown_next(value, index, &out);
+  return (void *)(uintptr_t)out;
+}
+
 [[noreturn]] void ts_not_iterable(void) { tsi_throw_named("TypeError", "value is not iterable"); }
 
 // A cursor over the entries in place, which is what `keys()`, `values()`

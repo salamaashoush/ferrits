@@ -104,6 +104,7 @@ int tsi_stream_disturbed(TsStream *s);
 // answer now. NULL for a stream whose source has not finished: that one has
 // nothing to say yet.
 char *tsi_stream_take_all(TsStream *s, int64_t *n);
+int tsi_stream_filling(TsStream *s);
 
 // The consumer giving up, which is what tells whatever is filling the stream
 // to stop rather than leaving it feeding one nobody drains. Answers the

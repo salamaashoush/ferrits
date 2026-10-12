@@ -714,22 +714,6 @@ impl<'a> Infer<'a> {
                 {
                     self.order_reads.borrow_mut().insert(want.clone());
                 }
-                let narrowing = (matches!(got.inner(), Ty::Sum(_) | Ty::Unknown)
-                    && (self.tagged_member_of(got.inner(), &want).is_some()
-                        || (*got.inner() == Ty::Unknown && self.a.reads_from_unknown(&want))))
-                    // A record of `unknown`s, which is what `"k" in u` leaves an
-                    // `unknown` as, read at a layout the way the `unknown` would
-                    // have been.
-                    || (matches!(got.inner(), Ty::Dict(v) if **v == Ty::Unknown)
-                        && !matches!(want.inner(), Ty::Dict(_))
-                        && self.a.reads_from_unknown(&want))
-                    // `u as object`, and any sum of members `unknown` has: the
-                    // tag says which one is in there.
-                    || (*got.inner() == Ty::Unknown
-                        && self.a.tagged_members(want.inner()).is_some_and(|ms| {
-                            let within = self.a.tagged_members(&Ty::Unknown).unwrap_or_default();
-                            ms.iter().all(|m| within.contains(m))
-                        }));
                 // `x as T` where `x` is `T | undefined` is `x!` written the
                 // other way round, and it is how a great deal of TypeScript
                 // is written: `f32[0] as number` after an indexed read, which
@@ -743,19 +727,19 @@ impl<'a> Infer<'a> {
                 // which the builder tests the way `instanceof` does and stops
                 // on where the value is something else.
                 let downcast = Self::downcast_base(&self.a, &got, &want).is_some();
-                if !narrowing
-                    && !downcast
+                if !downcast
                     && !unwrapping
                     && !indexed
                     && !crate::ty::reads_unknown_slots(&got, &want)
-                    && got != want
-                    && !literal_narrowing(&got, &want)
                     // `parts as [Bin, Bin, ...Bin[]]`: the same array, its
                     // length tested where the assertion is written.
-                    && !matches!((&got, &want), (g @ Ty::Array(_), Ty::ArrayMin(w, _)) if literal_narrowing(g, w))
-                    && !self.compatible(&got, &want)
+                    && !matches!((&got, &want), (g @ Ty::Array(_), Ty::ArrayMin(w, _)) if crate::relation::literal_narrowing(g, w))
                     && !(matches!(got.inner(), Ty::Iface(_)) && self.compatible(&want, &got))
                     && !self.rebrand(&got, &want)
+                    && !self.narrows_from_any(&got, &want)
+                    // Everything else an assertion reads is one rule, which
+                    // the builder asks again to make the reading.
+                    && self.type_relation().asserted(&got, &want).is_none()
                 {
                     let (g, w) = (self.a.show(&got), self.a.show(&want));
                     self.err(a.span, format!("cannot reinterpret `{g}` as `{w}`"));
@@ -1141,7 +1125,28 @@ impl<'a> Infer<'a> {
                     self.deleted.entry(sym).or_default().insert(name);
                     return Ty::Bool;
                 }
-                let a = self.tc_expr(&u.argument, None);
+                // `typeof window` where nothing binds the name and this
+                // runtime has no global of it. JavaScript answers
+                // `"undefined"` there and does not throw, which is what a
+                // program asking is counting on, so the name is read as the
+                // `undefined` it is and not refused for being absent.
+                let absent = match u.argument.without_parentheses() {
+                    Expression::Identifier(id) if u.operator == UnaryOperator::Typeof && self.no_such_global(&id.name) => {
+                        Some(self.error_mark())
+                    }
+                    _ => None,
+                };
+                let mut a = self.tc_expr(&u.argument, None);
+                if let Some(mark) = absent
+                    && a == Ty::Error
+                    && self.error_mark() != mark
+                {
+                    self.rollback_errors(mark);
+                    a = self.set_ty(u.argument.node_id(), Ty::Undef);
+                    if let Expression::Identifier(id) = u.argument.without_parentheses() {
+                        self.set_ty(id.node_id(), Ty::Undef);
+                    }
+                }
                 match u.operator {
                     UnaryOperator::LogicalNot => Ty::Bool,
                     // Unary `+` is the one operator a `bigint` does not have.
@@ -1233,7 +1238,22 @@ impl<'a> Infer<'a> {
                     };
                     match live {
                         Some(true) => return self.tc_expr(&l.right, hint),
-                        Some(false) => return Ty::Bool,
+                        // The left is the answer where the right is dead,
+                        // and a left that is a value is that value:
+                        // `globalThis.process || { env }` is the module and
+                        // `process.platform || ""` the string. One that is
+                        // a test, or that cannot be typed at all, is the
+                        // constant it was folded to.
+                        Some(false) => {
+                            let mark = self.error_mark();
+                            let quiet = std::mem::replace(&mut self.quiet, true);
+                            let left = self.tc_expr(&l.left, None);
+                            self.quiet = quiet;
+                            let clean = self.error_mark() == mark;
+                            self.rollback_errors(mark);
+                            let value = clean && !left.refused() && !left.is_bool() && !matches!(left, Ty::Void | Ty::Never);
+                            return if value { left } else { Ty::Bool };
+                        }
                         None => {}
                     }
                 }
@@ -1342,6 +1362,28 @@ impl<'a> Infer<'a> {
                     a = self.tc_expr(&c.consequent, Some(&alt));
                     b = alt;
                     return if self.compatible(&a, &b) { b } else { self.either(c.span, &a, &b) };
+                }
+                // An arm that is an object written out says less than one
+                // that already has a layout, as the empty list does: `typeof
+                // v === "string" ? { name: v } : v` is a list of whatever `v`
+                // is where the literal can be one of those, and built at a
+                // layout of its own it is two types where the program wrote
+                // one. So the arm with the layout goes first, and the literal
+                // is built at it wherever that types.
+                if hint.is_none()
+                    && matches!(c.consequent.without_parentheses(), Expression::ObjectExpression(_))
+                    && !matches!(c.alternate.without_parentheses(), Expression::ObjectExpression(_))
+                {
+                    let alt = self.tc_expr(&c.alternate, None);
+                    if matches!(&alt, Ty::Shape(_) | Ty::Iface(_)) {
+                        let (quiet, counted) = (std::mem::replace(&mut self.quiet, true), self.quiet_errors);
+                        let built = self.tc_expr(&c.consequent, Some(&alt));
+                        self.quiet = quiet;
+                        if self.quiet_errors == counted && built == alt {
+                            return alt;
+                        }
+                        self.quiet_errors = counted;
+                    }
                 }
                 let a = self.tc_expr(&c.consequent, hint);
                 if hint.is_none()
@@ -1999,6 +2041,10 @@ impl<'a> Infer<'a> {
                 let bound = std::mem::take(&mut self.bound_to).and_then(|(s, f)| f.is_none().then_some(s));
                 let mut fields: Vec<Field> = Vec::new();
                 let mut pending_methods: Vec<(String, &'a Function<'a>, Option<Ty>)> = Vec::new();
+                let mut accessors: Vec<(String, PropertyKind, &'a Function<'a>)> = Vec::new();
+                // The accessors nothing has said the type of yet, each held
+                // as an `unknown` until its getter's body answers.
+                let mut untyped: Vec<String> = Vec::new();
                 let mut spread_types: Vec<(usize, Ty)> = Vec::new();
                 let mut written_out: Vec<String> = Vec::new();
                 for (at_prop, prop) in o.properties.iter().enumerate() {
@@ -2016,6 +2062,34 @@ impl<'a> Infer<'a> {
                         spread_types.push((at_prop, from.clone()));
                         if let Ty::Class(name) = from.inner() {
                             self.a.observed_class_properties.insert(name.clone());
+                        }
+                        // A value of no known properties, spread where the
+                        // position says which there may be: `tsc` types the
+                        // literal `any` and takes it as the position's type,
+                        // and here it is built at that layout, each declared
+                        // property asked of the value as the program runs.
+                        // One the literal does not write may then come from
+                        // the spread, so it is a field of the literal as
+                        // the position declares it.
+                        //
+                        // A position that also takes any other key is a
+                        // view, and the literal a layout of its own under
+                        // it: what the position names is still what there
+                        // is to ask for.
+                        let named = want.clone().or_else(|| match hint.map(|h| h.inner()) {
+                            Some(Ty::Iface(i)) => Some(self.a.shapes[*i as usize].clone()),
+                            _ => None,
+                        });
+                        if matches!(from.inner(), Ty::Any | Ty::Unknown)
+                            && let Some(w) = named.as_ref()
+                        {
+                            self.a.dynamic_spreads.insert(sp.argument.node_id());
+                            for declared in &w.fields {
+                                if !fields.iter().any(|g| g.name == declared.name) {
+                                    fields.push(declared.clone());
+                                }
+                            }
+                            continue;
                         }
                         let Some(order) = self.a.enumerable_fields(from.inner()) else {
                             self.err(
@@ -2039,6 +2113,22 @@ impl<'a> Infer<'a> {
                             if conditional {
                                 f.optional = true;
                                 f.ty = f.ty.opt();
+                            }
+                            // A property the source may not have replaces
+                            // nothing where it is absent, so over a value an
+                            // earlier source put there for certain what the
+                            // position holds is that value or this one and
+                            // never the `undefined` of the absence:
+                            // `{ ...defaults, ...overrides }` under a
+                            // `Partial` of the same type is the type, which
+                            // is `tsc`'s `getSpreadType`. The builder already
+                            // copies such a property only where it is there.
+                            if f.optional
+                                && !conditional
+                                && fields.iter().any(|g| g.name == f.name && !g.may_be_absent())
+                            {
+                                f.optional = false;
+                                f.ty = f.ty.without_undef();
                             }
                             // A property the position declares is held at
                             // the declared type, as a written one is: the
@@ -2098,6 +2188,12 @@ impl<'a> Infer<'a> {
                         );
                         continue;
                     }
+                    // The names a layout keeps an accessor's halves under
+                    // begin with U+0000, so no property may.
+                    if name.starts_with('\0') {
+                        self.err(pr.span, "a property name beginning with U+0000 is reserved here for the functions behind an accessor");
+                        continue;
+                    }
                     written_out.push(name.clone());
                     let fhint = want.as_ref().and_then(|w| w.field(&name)).map(|(_, f)| f.ty.clone());
                     // A method takes the object it is called on as `this`,
@@ -2105,6 +2201,34 @@ impl<'a> Infer<'a> {
                     // its body waits until the other properties have said
                     // what that is. What goes in its place for now is the
                     // signature its annotations declare.
+                    // `get x() {}` and `set x(v) {}`: a property whose read
+                    // and write run a function with the object as `this`.
+                    // What the property holds is what the getter answers and
+                    // the setter takes, and like a method its body waits for
+                    // the layout the literal is about to be.
+                    if matches!(pr.kind, PropertyKind::Get | PropertyKind::Set)
+                        && let Expression::FunctionExpression(f) = &pr.value
+                    {
+                        let declared = fhint.clone().or_else(|| match pr.kind {
+                            PropertyKind::Get => f.return_type.as_ref().map(|a| self.resolve(&a.type_annotation)),
+                            _ => self.param_types(&f.params).into_iter().next(),
+                        });
+                        accessors.push((name.clone(), pr.kind, &**f));
+                        match (fields.iter_mut().find(|g| g.name == name), declared) {
+                            (Some(g), Some(ty)) if untyped.contains(&name) => {
+                                g.ty = ty;
+                                untyped.retain(|n| *n != name);
+                            }
+                            (Some(_), _) => {}
+                            (None, ty) => {
+                                if ty.is_none() {
+                                    untyped.push(name.clone());
+                                }
+                                fields.push(Field { optional: false, name, ty: ty.unwrap_or(Ty::Unknown), repr: Repr::Int });
+                            }
+                        }
+                        continue;
+                    }
                     if let Some(f) = literal_method(pr) {
                         let sig = self.provisional_method(f, fhint.as_ref());
                         pending_methods.push((name.clone(), f, fhint.clone()));
@@ -2185,6 +2309,21 @@ impl<'a> Infer<'a> {
                         }
                     }
                 }
+                // A getter nothing declared a type for answers what its body
+                // returns, read once quietly against the layout so far.
+                if !untyped.is_empty() {
+                    let quiet = std::mem::replace(&mut self.quiet, true);
+                    let provisional = Ty::Iface(self.intern_shape(fields.clone()));
+                    for (name, kind, f) in &accessors {
+                        if *kind != PropertyKind::Get || !untyped.contains(name) { continue; }
+                        let Ty::Fn(sig) = self.literal_method_ty(f, None, &provisional) else { continue };
+                        if let Some(g) = fields.iter_mut().find(|g| g.name == *name) {
+                            g.ty = sig.ret.clone();
+                        }
+                    }
+                    self.quiet = quiet;
+                }
+                let visible = fields.clone();
                 let written: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
                 self.note_literal_keys(o.node_id(), written.clone());
                 let variants = self.spread_variants(o, &spread_types);
@@ -2201,10 +2340,11 @@ impl<'a> Infer<'a> {
                     let beyond: Vec<&Field> = fields.iter().filter(|g| w.field(&g.name).is_none()).collect();
                     !beyond.is_empty() && beyond.iter().all(|g| !written_out.contains(&g.name))
                 });
+                let literal = 'literal: {
                 if spread_beyond {
                     let idx = self.intern_shape(fields);
                     self.note_spread_variants(o.node_id(), idx, &variants);
-                    return Ty::Shape(idx);
+                    break 'literal Ty::Shape(idx);
                 }
                 if let (Some(w), Some(i)) = (&want, target.as_ref().or(hint.map(|h| h.inner()))) {
                     // Missing optional fields default to null, so the literal
@@ -2249,14 +2389,19 @@ impl<'a> Infer<'a> {
                             let unbranded = self.intern_ordered(fields, iface, Vec::new());
                             self.note_key_order(unbranded, written);
                             self.note_spread_variants(o.node_id(), unbranded, &variants);
-                            return Ty::Shape(unbranded);
+                            break 'literal Ty::Shape(unbranded);
                         }
-                        return i.clone();
+                        break 'literal i.clone();
                     }
                 }
                 let idx = self.intern_shape(fields);
                 self.note_spread_variants(o.node_id(), idx, &variants);
                 Ty::Shape(idx)
+                };
+                if accessors.is_empty() {
+                    return literal;
+                }
+                self.accessor_literal(o, literal, visible, &accessors)
             }
             Expression::ImportExpression(i) => match self.imported_module(i) {
                 Some(dep) => Ty::Promise(Box::new(Ty::Module(dep))),
@@ -2363,6 +2508,61 @@ impl<'a> Infer<'a> {
         let got = self.tc_expr(&c.alternate, Some(&joined));
         self.check(c.alternate.span(), &got, &joined);
         Some(joined)
+    }
+
+    /// A literal with accessors, which is two layouts: the one a program
+    /// sees, where each accessor is the property it reads as, and the one
+    /// the value is built at, where it is the functions behind that
+    /// property. The first is a view from here on and the second what
+    /// stands behind it, so a read of the property is the view's entry and
+    /// the entry is a call.
+    fn accessor_literal(
+        &mut self,
+        o: &'a ObjectExpression<'a>,
+        literal: Ty,
+        visible: Vec<Field>,
+        accessors: &[(String, PropertyKind, &'a Function<'a>)],
+    ) -> Ty {
+        let (Ty::Shape(view) | Ty::Iface(view)) = literal.inner().clone() else { return literal };
+        let this_ty = Ty::Iface(view);
+        // In the order the literal wrote them, an accessor standing where
+        // its property does: that order is what enumerating the value walks.
+        let mut held: Vec<Field> = Vec::with_capacity(visible.len() + accessors.len());
+        for field in visible {
+            if !accessors.iter().any(|(name, ..)| *name == field.name) {
+                held.push(field);
+                continue;
+            }
+            let Some(declared) = self.a.shapes[view as usize].field(&field.name).map(|(_, f)| f.ty.clone()) else {
+                continue;
+            };
+            for (name, kind, f) in accessors.iter().filter(|(name, ..)| *name == field.name) {
+                let getter = *kind == PropertyKind::Get;
+                let hint = if getter {
+                    crate::ty::FnTy::new(Vec::new(), declared.clone())
+                } else {
+                    let taken = match self.param_types(&f.params).into_iter().next() {
+                        Some(written) if f.params.items.first().is_some_and(|p| p.type_annotation.is_some()) => written,
+                        _ => declared.clone(),
+                    };
+                    crate::ty::FnTy::new(vec![taken], Ty::Void)
+                };
+                let ty = self.literal_method_ty(f, Some(&Ty::Fn(Box::new(hint))), &this_ty);
+                if let (true, Ty::Fn(sig)) = (getter, &ty) {
+                    self.check_assign(f.span, &sig.ret, &declared);
+                }
+                held.push(Field { optional: false, name: crate::infer::accessor_field(getter, name), ty, repr: Repr::Int });
+            }
+        }
+        let behind = self.intern_shape(held);
+        self.viewed.borrow_mut().insert(view);
+        self.check_assign(o.span, &Ty::Shape(behind), &Ty::Shape(view));
+        if self.scope == 0 {
+            self.a.accessor_layouts.insert(o.node_id(), behind);
+        } else {
+            self.a.scoped_accessor_layouts.insert((self.scope, o.node_id()), behind);
+        }
+        literal
     }
 
     /// The `this` a `function(this: T)` declares, resolved.
@@ -3300,8 +3500,9 @@ impl<'a> Infer<'a> {
     }
 
     /// A key from a set of names writes whichever of those properties it
-    /// holds, so it takes what all of them take: one type, which is what a
-    /// `Record` over the set has. `None` where the key is not such a set.
+    /// holds, so it takes what all of them take: the one of their types every
+    /// other accepts, which each branch of the store converts to its own
+    /// property. `None` where the key is not such a set.
     fn tc_keyed_write(&mut self, m: &'a ComputedMemberExpression<'a>, obj: &Ty, k: &Ty) -> Option<Ty> {
         let Ty::StrSet(names) = k.inner().clone() else { return None };
         if !matches!(obj.inner(), Ty::Shape(_) | Ty::Class(_)) {
@@ -3309,13 +3510,10 @@ impl<'a> Infer<'a> {
         }
         self.record_index_key(m.expression.node_id(), IndexKey::Set(names.clone()));
         let types: Vec<Ty> = names.iter().map(|name| self.tc_member_of(obj.inner().clone(), name, m.span)).collect();
-        Some(match types.split_first() {
-            Some((first, rest)) if rest.iter().all(|t| t == first) => first.clone(),
-            _ => {
-                self.err(m.span, "the properties this key may name are of different types; write each by its name");
-                Ty::Error
-            }
-        })
+        Some(self.type_relation().taken_by_all(&types).unwrap_or_else(|| {
+            self.err(m.span, "the properties this key may name have no type in common to write; write each by its name");
+            Ty::Error
+        }))
     }
 
     fn tc_tagged(&mut self, t: &'a TaggedTemplateExpression<'a>) -> Ty {
@@ -4767,22 +4965,6 @@ impl<'a> Infer<'a> {
         }
     }
 
-    /// Which member of a tagged type this type is, for an assertion that
-    /// narrows one. `unknown`'s array member stands for any array and its
-    /// record member for any record, so a shape lands on the tag it went in
-    /// under.
-    pub(super) fn tagged_member_of(&self, of: &Ty, ty: &Ty) -> Option<Ty> {
-        let members = self.a.tagged_members(of)?;
-        let want = ty.inner();
-        members
-            .iter()
-            .find(|m| *m == want)
-            .cloned()
-            .or_else(|| {
-                crate::ty::unknown_member_for(want).filter(|u| members.contains(u))
-            })
-    }
-
     /// One arm of a ternary rebuilt at the other arm's layout.
     ///
     /// `first` says which arm is the literal, which is also which way the test
@@ -5002,29 +5184,5 @@ pub fn class_constructed(sig: &crate::ty::FnTy) -> Option<String> {
     match &sig.ret {
         Ty::Class(c) if sig.construct => Some(c.clone()),
         _ => None,
-    }
-}
-
-/// Whether `want` is `got` with a primitive narrowed to literals of it, at
-/// any depth: `string | undefined` as `"sha1" | "sha512" | undefined`,
-/// `Record<string, string>` as `Record<string, PeerKind>`. A literal is held
-/// as its primitive is, so the assertion reads the same bits, which is the
-/// part of `tsc`'s comparability that needs no conversion. An absence taken
-/// off inside a container is not in it: `Promise<T | undefined>` as
-/// `Promise<T>` would read an `undefined` as a `T` where node throws.
-fn literal_narrowing(got: &Ty, want: &Ty) -> bool {
-    if got == want {
-        return true;
-    }
-    match (got, want) {
-        (g, w) if g.is_str() && w.is_str() => true,
-        (g, w) if g.is_num() && w.is_num() => true,
-        (g, w) if g.is_bool() && w.is_bool() => true,
-        (Ty::Opt(g, gn), Ty::Opt(w, wn)) => gn == wn && literal_narrowing(g, w),
-        (Ty::Array(g), Ty::Array(w)) | (Ty::Dict(g), Ty::Dict(w)) | (Ty::Promise(g), Ty::Promise(w)) => {
-            literal_narrowing(g, w)
-        }
-        (Ty::Map(gk, gv), Ty::Map(wk, wv)) => literal_narrowing(gk, wk) && literal_narrowing(gv, wv),
-        _ => false,
     }
 }

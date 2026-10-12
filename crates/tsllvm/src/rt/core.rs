@@ -44,6 +44,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // `x!.p` where `x` is not there, naming the property the read was after.
     rt("ts_null_read", "void", &["i32", "ptr"], Flag::COLD),
     rt("ts_null_write", "void", &["i32", "ptr"], Flag::COLD),
+    rt("ts_getter_only", "void", &["ptr"], Flag::COLD),
     // A property of a value `tsc` types `any`, read by name off the cell.
     rt("ts_unknown_member", "ptr", &["ptr", "ptr"], Flag::UNKNOWN),
     // `f!()` where `f` is not there, which node throws off the call.

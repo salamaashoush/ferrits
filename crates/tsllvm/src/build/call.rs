@@ -2685,7 +2685,7 @@ impl<'a> Builder<'a> {
 
         match m.lower {
             crate::api::Lower::Query(kind) => {
-                let value = self.graph.compilation.query(kind, &self.graph.units[self.file as usize].path, c).map_err(|msg| crate::infer::Error { file: self.file, span: c.span, msg })?;
+                let value = self.graph.compilation.query(kind, &self.graph.units[self.file as usize].path, c).map_err(|msg| crate::infer::Error::new(self.file, c.span, msg))?;
                 Ok((RValue::Use(Operand::Const(Const::Bool(value))), Ty::Bool, Repr::F64))
             }
             crate::api::Lower::Rt(name, spec) => {
@@ -2934,7 +2934,7 @@ impl<'a> Builder<'a> {
         let what = (m.surface, m.name);
         match m.lower {
             crate::api::Lower::Query(kind) => {
-                let value = self.graph.compilation.query(kind, &self.graph.units[self.file as usize].path, c).map_err(|msg| crate::infer::Error { file: self.file, span: c.span, msg })?;
+                let value = self.graph.compilation.query(kind, &self.graph.units[self.file as usize].path, c).map_err(|msg| crate::infer::Error::new(self.file, c.span, msg))?;
                 Ok((RValue::Use(Operand::Const(Const::Bool(value))), Ty::Bool, Repr::F64))
             }
             crate::api::Lower::Rt(name, spec) => {
@@ -3634,7 +3634,7 @@ impl<'a> Builder<'a> {
         let (args, rest) = self.table_supplied(m, c, &params, &reprs)?;
         match m.lower {
             crate::api::Lower::Query(kind) => {
-                let value = self.graph.compilation.query(kind, &self.graph.units[self.file as usize].path, c).map_err(|msg| crate::infer::Error { file: self.file, span: c.span, msg })?;
+                let value = self.graph.compilation.query(kind, &self.graph.units[self.file as usize].path, c).map_err(|msg| crate::infer::Error::new(self.file, c.span, msg))?;
                 Ok((RValue::Use(Operand::Const(Const::Bool(value))), Ty::Bool, Repr::F64))
             }
             crate::api::Lower::Intrinsic(name) => Ok(self.convert(
@@ -4053,18 +4053,22 @@ impl<'a> Builder<'a> {
                     self.terminate(Term::Unreachable);
                     self.start(present);
                 }
-                let Ty::Fn(sig) = f.ty.inner().clone() else {
-                    return err(self.file, m_span, format!("`{base}.{prop}` is not a method"));
-                };
-                let (mut args, count) = self.closure_args(c, &sig)?;
-                // The witness's entry is bound to its value already, so the
-                // receiver slot a method entry would take is not passed.
-                if sig.this_param.is_some() {
-                    args.remove(0);
+                // A member that is a function among other things, which a
+                // test has settled on the function: what the view holds is
+                // the tagged word and not an entry to call, so it is read as
+                // the field it is and called through what comes out, below.
+                if let Ty::Fn(sig) = f.ty.inner().clone() {
+                    let (mut args, count) = self.closure_args(c, &sig)?;
+                    // The witness's entry is bound to its value already, so
+                    // the receiver slot a method entry would take is not
+                    // passed.
+                    if sig.this_param.is_some() {
+                        args.remove(0);
+                    }
+                    let func = Callee::Bound { witness: recv, slot };
+                    let rv = self.closure_call_n(func, args, count, ty.clone(), repr);
+                    return Ok((rv, ty, repr));
                 }
-                let func = Callee::Bound { witness: recv, slot };
-                let rv = self.closure_call_n(func, args, count, ty.clone(), repr);
-                return Ok((rv, ty, repr));
             }
             _ => {}
         }

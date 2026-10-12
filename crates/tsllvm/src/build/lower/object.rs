@@ -487,6 +487,26 @@ impl<'a> Builder<'a> {
             .iter()
             .filter_map(|k| shape.fields.iter().position(|f| &f.name == k))
             .collect();
+        // An accessor is one property under its own name, whichever halves
+        // it has, standing where the first of them was written.
+        if shape.holds_accessors() {
+            if prop != "keys" {
+                return err(self.file, span, format!("`Object.{prop}` of an object with accessors is not built yet: each value would be a call of its getter"));
+            }
+            let mut fields = shape.fields.clone();
+            let mut order = order;
+            order.retain(|&i| match crate::infer::accessor_half(&shape.fields[i].name) {
+                Some((false, name)) => shape.accessor(true, name).is_none(),
+                _ => true,
+            });
+            for field in &mut fields {
+                if let Some((_, name)) = crate::infer::accessor_half(&field.name) {
+                    field.name = name.to_string();
+                }
+            }
+            let rv = self.layout_keys(o, FieldOwner::Shape(idx), &order, &fields, ty.clone(), span)?;
+            return Ok((rv, ty, Repr::F64));
+        }
         if prop == "keys" {
             let rv = self.layout_keys(o, FieldOwner::Shape(idx), &order, &shape.fields, ty.clone(), span)?;
             return Ok((rv, ty, Repr::F64));

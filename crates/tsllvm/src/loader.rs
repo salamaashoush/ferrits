@@ -1044,7 +1044,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::driver::Option
         node_base: 1,
         sym_base: 0,
         timing: Timing::default(),
-        installed: false,
+        installed: opts.read_only,
         resolver: code,
         dts,
         dts_roots: Vec::new(),
@@ -1084,7 +1084,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::driver::Option
     // the key it is about, which is where a reader has to look anyway.
     let entry_id = l.units.len() as FileId;
     for msg in said {
-        l.errors.push(Error { file: entry_id, span: Span::new(0, 0), msg });
+        l.errors.push(Error::new(entry_id, Span::new(0, 0), msg));
     }
     // The same file once it is a unit, which is where the walk for
     // `worker_only` starts. `entry_id` above is what that id *will* be and is
@@ -1185,7 +1185,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::driver::Option
             let before = l.errors.len();
             let usage = if type_only { DependencyUse::Type } else { DependencyUse::Value };
             if let Err(msg) = compilation.features.check_import(&file, &spec) {
-                l.errors.push(Error { file: id, span, msg });
+                l.errors.push(Error::new(id, span, msg));
                 continue;
             }
             let dep = l.dep(&file, &spec, id, span, usage);
@@ -1951,13 +1951,13 @@ impl<'a> Loader<'a> {
         // syntaxes read the same text differently. Refusing is what the
         // contract asks for where an approximation would otherwise be silent.
         if let Some(sp) = proto_key(program) {
-            self.errors.push(Error {
-                file: id,
-                span: sp,
-                msg: "a `__proto__` key in an imported JSON file is not built: it is an own \
+            self.errors.push(Error::new(
+                id,
+                sp,
+                "a `__proto__` key in an imported JSON file is not built: it is an own \
                       property here and the prototype to an object literal"
                     .to_string(),
-            });
+            ));
         }
 
         Some(id)
@@ -1974,11 +1974,11 @@ impl<'a> Loader<'a> {
             Err(e) => {
                 match from {
                     Some((f, span)) => self.err(f, span, format!("{}: {e}", path.display())),
-                    None => self.errors.push(Error {
-                        file: 0,
-                        span: Span::default(),
-                        msg: format!("{}: {e}", path.display()),
-                    }),
+                    None => self.errors.push(Error::new(
+                        0,
+                        Span::default(),
+                        format!("{}: {e}", path.display()),
+                    )),
                 }
                 None
             }
@@ -2021,7 +2021,7 @@ impl<'a> Loader<'a> {
                 let span = d.labels.first().map_or(Span::default(), |l| {
                     Span::new(l.offset(), l.offset() + l.len())
                 });
-                self.errors.push(Error { file: id, span, msg: d.message.to_string() });
+                self.errors.push(Error::new(id, span, d.message.to_string()));
             }
         }
         self.register_program(path, source, parsed.program, json, None)
@@ -2055,7 +2055,7 @@ impl<'a> Loader<'a> {
                 let span = d.labels.last().map_or(Span::default(), |l| {
                     Span::new(l.offset(), l.offset() + l.len())
                 });
-                self.errors.push(Error { file: id, span, msg: d.message.to_string() });
+                self.errors.push(Error::new(id, span, d.message.to_string()));
             }
         }
         let semantic = built.semantic;
@@ -2242,8 +2242,9 @@ impl<'a> Loader<'a> {
         true
     }
 
+    #[track_caller]
     fn err(&mut self, file: FileId, span: Span, msg: String) {
-        self.errors.push(Error { file, span, msg });
+        self.errors.push(Error::new(file, span, msg));
     }
 }
 
@@ -2957,11 +2958,11 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
                 self.eager.insert(s.value.to_string());
                 self.out.push((s.value.to_string(), s.span));
             }
-            other => self.errors.push(Error {
-                file: self.file,
-                span: other.span(),
-                msg: "a computed `import()` cannot be resolved ahead of time".into(),
-            }),
+            other => self.errors.push(Error::new(
+                self.file,
+                other.span(),
+                "a computed `import()` cannot be resolved ahead of time",
+            )),
         }
         walk::walk_import_expression(self, it);
     }
@@ -2973,7 +2974,7 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
         if self.eval.member(&it.callee).is_some_and(|m| matches!(m.lower, crate::api::Lower::Query(_)))
             && let Err(msg) = self.eval.query(it)
         {
-            self.errors.push(Error { file: self.file, span: it.span, msg });
+            self.errors.push(Error::new(self.file, it.span, msg));
         }
         if let Expression::Identifier(id) = &it.callee {
             // A program that declares its own `require` means that one, not
@@ -2990,11 +2991,11 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
                         self.eager.insert(s.value.to_string());
                         self.out.push((s.value.to_string(), s.span));
                     }
-                    Some(other) => self.errors.push(Error {
-                        file: self.file,
-                        span: other.span(),
-                        msg: "a computed `require` cannot be resolved ahead of time".into(),
-                    }),
+                    Some(other) => self.errors.push(Error::new(
+                        self.file,
+                        other.span(),
+                        "a computed `require` cannot be resolved ahead of time",
+                    )),
                     None => {}
                 }
             }
@@ -3028,15 +3029,15 @@ impl<'a> Specs<'a, '_> {
     fn worker_arg(&mut self, it: &NewExpression<'a>) {
         let Some((lit, span, relative)) = worker_arg_of(it) else {
             let at = it.arguments.first().and_then(|a| a.as_expression());
-            self.errors.push(Error {
-                file: self.file,
-                span: at.map_or(it.span, |e| e.span()),
-                msg: "a worker's file is written as `\"./w.ts\"` or as \
+            self.errors.push(Error::new(
+                self.file,
+                at.map_or(it.span, |e| e.span()),
+                "a worker's file is written as `\"./w.ts\"` or as \
                       `new URL(\"./w.ts\", import.meta.url)`: it is compiled into this \
                       binary as an entry point of its own, so a specifier the program \
                       computes has nothing to compile"
-                    .into(),
-            });
+                    ,
+            ));
             return;
         };
         // Node's two rules, kept apart. The bare one is relative to the
@@ -3061,15 +3062,15 @@ impl<'a> Specs<'a, '_> {
     fn worklet_arg(&mut self, it: &CallExpression<'a>) {
         let Some((lit, span, relative)) = worklet_arg_of(it) else {
             let at = it.arguments.first().and_then(|a| a.as_expression());
-            self.errors.push(Error {
-                file: self.file,
-                span: at.map_or(it.span, |e| e.span()),
-                msg: "a worklet's module is written as `\"./p.ts\"` or as \
+            self.errors.push(Error::new(
+                self.file,
+                at.map_or(it.span, |e| e.span()),
+                "a worklet's module is written as `\"./p.ts\"` or as \
                       `new URL(\"./p.ts\", import.meta.url)`: it is compiled into this \
                       binary as an entry point of its own, so a specifier the program \
                       computes has nothing to compile"
-                    .into(),
-            });
+                    ,
+            ));
             return;
         };
         let resolved = if relative {
@@ -3207,11 +3208,11 @@ fn walk_order(units: &[Unit<'_>], cut: &HashSet<(FileId, FileId)>) -> Result<Wal
                             .map(|f| units[*f as usize].display())
                             .collect();
                         let importer = *id;
-                        return Err(Error {
-                            file: importer,
-                            span: Span::default(),
-                            msg: format!("import cycle: {}", names.join(" -> ")),
-                        });
+                        return Err(Error::new(
+                            importer,
+                            Span::default(),
+                            format!("import cycle: {}", names.join(" -> ")),
+                        ));
                     }
                     Mark::None => {
                         mark[k as usize] = Mark::Open;

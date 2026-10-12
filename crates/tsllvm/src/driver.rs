@@ -97,6 +97,12 @@ pub struct Options {
     /// The platform this build is for. `None` is the machine it runs on,
     /// which is every build that does not say otherwise.
     pub target: Option<String>,
+    /// Read the program as it is on disk and install nothing: a bare
+    /// specifier that does not resolve stays an error. For a caller that was
+    /// handed a tree to measure, where running its package manager writes a
+    /// lockfile and a `node_modules` into something it was only asked to
+    /// read. `TSLLVM_NO_INSTALL` is the same from outside the process.
+    pub read_only: bool,
 }
 
 /// The module the emitter wrote for a program, and what the link needs to
@@ -158,6 +164,12 @@ pub fn report(graph: &loader::Graph<'_>, e: &infer::Error) {
     let (line, col) = line_col(u.source, e.span.start as usize);
     eprintln!("{}:{line}:{col}: error: {}", u.display(), e.msg);
     eprintln!("  {}", u.source.lines().nth(line - 1).unwrap_or("").trim_end());
+    // The line of this compiler that raised it, which is `rustc`'s
+    // `-Z track-diagnostics`: for whoever is working on the compiler, and
+    // for `cargo gate refusals`, which counts programs by it.
+    if std::env::var_os("TSLLVM_TRACK_DIAGNOSTICS").is_some() {
+        eprintln!("  raised at {}:{}", e.origin.file(), e.origin.line());
+    }
 }
 
 /// Type checks the graph and lays out every type in it, or reports every
@@ -196,18 +208,12 @@ pub fn analyze(graph: &loader::Graph<'_>, opts: &Options) -> infer::Analysis {
 
 /// The mid-level representation, after the passes that shape it and before
 /// the emitter, as text.
-pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result<String, infer::Error> {
+pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result<String, Vec<infer::Error>> {
     use std::fmt::Write as _;
     let mut b = build::Builder::new(analysis, graph);
     b.declare_globals();
     b.declare_statics();
-    let mut all = b.build_functions()?;
-    all.extend(b.build_classes()?);
-    all.extend(b.build_spawners()?);
-    all.push(b.build_main()?);
-    all.extend(b.build_workers()?);
-    all.extend(b.build_detached()?);
-    all.extend(std::mem::take(&mut b.extra));
+    let mut all = b.build_all()?;
     let targets = devirt::targets(&all);
     for body in &mut all {
         devirt::run(body, &targets);
@@ -301,7 +307,7 @@ fn may_unwind(analysis: &infer::Analysis, bodies: &[mir::Body]) -> Unwinding {
     Unwinding { bodies: names, unwinding }
 }
 
-/// The whole module for a checked graph, or the error that stopped it.
+/// The whole module for a checked graph, or every refusal that stopped it.
 pub fn module(
     graph: &loader::Graph<'_>,
     analysis: &infer::Analysis,
@@ -312,8 +318,10 @@ pub fn module(
     let t1 = std::time::Instant::now();
     let (ir, icu) = match build_via_mir(graph, analysis, &module_name, opts.fast_math, opts.rc_check) {
         Ok(pair) => pair,
-        Err(e) => {
-            report(graph, &e);
+        Err(unreported) => {
+            for e in &unreported {
+                report(graph, e);
+            }
             std::process::exit(1);
         }
     };
@@ -1073,38 +1081,24 @@ fn dump_repr(a: &infer::Analysis, graph: &loader::Graph<'_>) {
 /// Build every body, check the graph, then emit. The verifier runs on the way
 /// out of the builder because a malformed graph emits happily and misbehaves
 /// later, which is much harder to trace back than a failure here.
+///
+/// The error is what stopped it and has not been reported yet.
 fn build_via_mir(
     graph: &loader::Graph<'_>,
     analysis: &infer::Analysis,
     module_name: &str,
     fast_math: bool,
     rc_check: bool,
-) -> Result<(String, icu::Needs), infer::Error> {
+) -> Result<(String, icu::Needs), Vec<infer::Error>> {
     let tp = std::time::Instant::now();
     let phase = std::env::var_os("TSLLVM_PHASES").is_some();
     let mut b = build::Builder::new(analysis, graph);
     b.declare_globals();
     b.declare_statics();
-    let mut bodies = b.build_functions()?;
-    bodies.extend(b.build_classes()?);
-    bodies.extend(b.build_spawners()?);
-    bodies.push(b.build_main()?);
-    // One per worker entry point, each an entry of its own so the dead-code
-    // walk below keeps it: nothing in the module names them, the caller being
-    // `ts_worker_start` through a pointer.
-    bodies.extend(b.build_workers()?);
-    // Last, because a witness entry lowered by any body above may ask for one.
-    bodies.extend(b.build_detached()?);
-    // Lambdas are lifted out of the expressions that made them.
-    bodies.extend(std::mem::take(&mut b.extra));
-    // What `convert` could not build. It answers a triple rather than an `R`,
-    // so a case it cannot lower is recorded rather than raised, and the first
-    // one is reported here: a value with nowhere to go in a union used to be
-    // handed through untagged, which reads back as tag zero and is never
-    // released.
-    if !b.refusals.is_empty() {
-        return Err(b.refusals.remove(0));
-    }
+    // The builder reports each refusal where it meets it, so what comes back
+    // of them here has been said already.
+    b.announce = true;
+    let Ok(mut bodies) = b.build_all() else { return Err(Vec::new()) };
     // What every `tsllvm:parallel` body touches, followed through the calls it
     // makes. Here rather than at the call it was lowered from, because that is
     // where the whole program is in hand: a recursive `join` is the shape the
@@ -1120,7 +1114,7 @@ fn build_via_mir(
         direct.push(devirt::run(body, &targets));
     }
     if let Some(e) = b.check_parallel(&bodies) {
-        return Err(e);
+        return Err(vec![e]);
     }
     // Before inlining takes the ramp apart and before the split makes the
     // generator a state machine, either of which leaves nothing to copy; and
@@ -1334,11 +1328,11 @@ fn build_via_mir(
                 }
                 Err(r) => {
                     let (file, lo, hi) = inst.from;
-                    return Err(infer::Error {
+                    return Err(vec![infer::Error::new(
                         file,
-                        span: oxc_span::Span::new(lo, hi),
-                        msg: format!("{}: {r}", inst.path),
-                    });
+                        oxc_span::Span::new(lo, hi),
+                        format!("{}: {r}", inst.path),
+                    )]);
                 }
             }
         }

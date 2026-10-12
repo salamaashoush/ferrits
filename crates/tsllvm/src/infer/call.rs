@@ -904,6 +904,10 @@ impl<'a> Infer<'a> {
             // A view is written as the value it holds, by that value's own
             // writer, which the view's tables carry an entry for.
             Ty::Iface(_) => None,
+            // A described box is written by the walk over the types the
+            // program boxes, which is what the sum holding one is handed to:
+            // `{}` and `object` are `unknown` with the absences taken out.
+            Ty::Described => None,
             Ty::Array(e) => self.json_unwritable(e, seen),
             Ty::Tuple(es) => es.iter().find_map(|e| self.json_unwritable(e, seen)),
             Ty::Shape(i) => {
@@ -5493,13 +5497,23 @@ impl<'a> Infer<'a> {
                 Ty::TransformStream(..) | Ty::TextDecoderStream | Ty::TextEncoderStream => {
                     (crate::api::in_of(&got), crate::api::out_of(&got))
                 }
-                other => {
-                    self.err(
-                        e.span(),
-                        format!("`pipeThrough` takes a `TransformStream`, a `TextDecoderStream` or a `TextEncoderStream`; this is a {}", self.a.show(other)),
-                    );
-                    return Ty::ReadableStream(Box::new(elem));
-                }
+                // Any pair of the two halves, which is all the Streams
+                // Standard asks of the argument.
+                other => match (
+                    self.a.data_member(&got, "writable").as_ref().map(Ty::inner),
+                    self.a.data_member(&got, "readable").as_ref().map(Ty::inner),
+                ) {
+                    (Some(Ty::WritableStream(takes)), Some(Ty::ReadableStream(gives))) if !got.is_opt() => {
+                        ((**takes).clone(), (**gives).clone())
+                    }
+                    _ => {
+                        self.err(
+                            e.span(),
+                            format!("`pipeThrough` takes a `readable` and a `writable` to pipe through; this is a {}", self.a.show(other)),
+                        );
+                        return Ty::ReadableStream(Box::new(elem));
+                    }
+                },
             };
             if takes != elem {
                 self.err(

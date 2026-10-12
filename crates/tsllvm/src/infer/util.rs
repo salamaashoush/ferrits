@@ -2,6 +2,7 @@
 //! order, and the lookups that answer out of `Analysis`.
 
 use super::*;
+use super::decl::declared_names;
 use oxc_ast::AstKind;
 
 /// How many diagnostics one run reports before it stops collecting.
@@ -11,7 +12,7 @@ use oxc_ast::AstKind;
 /// from compiling, though, because a file at the cap hides what is behind it
 /// and the count stops moving while the work does. `TSLLVM_MAX_ERRORS` is for
 /// that and for nothing a program should depend on.
-fn max_errors() -> usize {
+pub(crate) fn max_errors() -> usize {
     use std::sync::OnceLock;
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
@@ -20,6 +21,7 @@ fn max_errors() -> usize {
 }
 
 impl<'a> Infer<'a> {
+    #[track_caller]
     pub(super) fn err(&mut self, span: Span, msg: impl Into<String>) {
         if self.quiet {
             self.quiet_errors += 1;
@@ -34,13 +36,13 @@ impl<'a> Infer<'a> {
         // every large project turns on and which drops these outright. This
         // keeps them and moves them, so a program that does reach the broken
         // declaration is told what is wrong with it and where it asked.
-        if let Some(key) = self.deferring_at.clone() {
+        if let Some(key) = self.deferring_at.clone().or_else(|| self.declaration_around(span)) {
             let file = self.file;
-            self.deferred_errs.entry(key).or_default().push(Error {
+            self.deferred_errs.entry(key).or_default().push(Error::new(
                 file,
                 span,
-                msg: msg.into(),
-            });
+                msg,
+            ));
             return;
         }
         // A lambda's body is typed once while its call is inferred and again
@@ -49,8 +51,26 @@ impl<'a> Infer<'a> {
         let msg = msg.into();
         let file = self.file;
         if self.errors.len() < max_errors() && !self.errors.iter().any(|e| e.file == file && e.span == span && e.msg == msg) {
-            self.errors.push(Error { file, span, msg });
+            self.errors.push(Error::new(file, span, msg));
         }
+    }
+
+    /// The declaration of a declaration file that `span` is written in, by
+    /// the name a program reaches it under.
+    ///
+    /// Each walk over a declaration file says which declaration it is in
+    /// (`defer_to`), and a walk that does not would report a package's own
+    /// trouble to a program that never asked about it: an `import` at the top
+    /// of one of `undici-types`' files, for a name `node:stream` does not
+    /// export here, refused every program whose `tsconfig.json` lists a
+    /// package that reaches it. Where an error is written says which
+    /// declaration it is about without anyone having to.
+    fn declaration_around(&self, span: Span) -> Option<(FileId, String)> {
+        let unit = self.graph.unit(self.file);
+        if !unit.declaration {
+            return None;
+        }
+        Some((self.file, declared_around(&unit.program.body, span)?))
     }
 
     /// Where each of the three places an error may go stands, for taking back
@@ -102,6 +122,19 @@ impl<'a> Infer<'a> {
             let at = unit.display();
             self.err(span, format!("`{name}` is declared in {at}:{line}, where {}", e.msg));
         }
+    }
+
+    /// Whether a name that binds nothing is also no global this runtime has,
+    /// so that `typeof` of it is `"undefined"` as it is in node: the arms of
+    /// `undefined` below that answer something, and the ones that say the
+    /// name exists under another spelling, each answer no.
+    pub(super) fn no_such_global(&self, name: &str) -> bool {
+        name != "arguments"
+            && !self.a.ext_globals.contains_key(name)
+            && crate::infer::global_module(name).is_none()
+            && crate::api::surface_name(name).is_none()
+            && !crate::api::has_surface(name)
+            && crate::api::find("", name).is_none()
     }
 
     /// What an unresolved name most likely was, reported where it was written.
@@ -588,4 +621,35 @@ pub(super) enum TypeDeclared {
     Body,
     Nowhere,
     Module,
+}
+
+/// The name the top-level statement around `span` declares: the binding an
+/// `import` makes, what a declaration declares, and for an ambient module the
+/// same of the statement inside it.
+fn declared_around(body: &[Statement<'_>], span: Span) -> Option<String> {
+    let around = |at: Span| at.start <= span.start && span.end <= at.end;
+    let stmt = body.iter().find(|s| around(s.span()))?;
+    match stmt {
+        Statement::ImportDeclaration(d) => {
+            let locals: Vec<&BindingIdentifier<'_>> = d
+                .specifiers
+                .iter()
+                .flatten()
+                .map(|sp| match sp {
+                    ImportDeclarationSpecifier::ImportSpecifier(s) => &s.local,
+                    ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => &s.local,
+                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => &s.local,
+                })
+                .collect();
+            let written = d.specifiers.iter().flatten().zip(&locals).find(|(sp, _)| around(sp.span())).map(|(_, l)| *l);
+            written.or(locals.first().copied()).map(|l| l.name.to_string())
+        }
+        Statement::TSExternalModuleDeclaration(m) => match &m.body {
+            Some(block) => declared_around(&block.body, span),
+            None => None,
+        },
+        Statement::ExportDeclaration(d) => declared_names(&d.declaration).into_iter().next(),
+        Statement::ExportDefaultDeclaration(_) => Some("default".to_string()),
+        other => other.as_declaration().and_then(|d| declared_names(d).into_iter().next()),
+    }
 }

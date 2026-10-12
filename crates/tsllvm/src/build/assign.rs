@@ -704,8 +704,20 @@ impl<'a> Builder<'a> {
         };
         let (krv, kt, kr) = self.expr(&m.expression)?;
         let key = self.materialise(krv, kt, kr);
-        let Some(first) = names.first() else { return Ok(None) };
-        let (_, want, wr) = self.field_place(base, &ot, first, m.span)?;
+        // What the checker settled on: the one property type all the others
+        // take, each branch converting from it to the property it stores.
+        let mut held = Vec::with_capacity(names.len());
+        for name in &names {
+            let (_, ty, repr) = self.field_place(base, &ot, name, m.span)?;
+            held.push((ty, repr));
+        }
+        let types: Vec<Ty> = held.iter().map(|(ty, _)| ty.clone()).collect();
+        let alike = types.windows(2).all(|pair| pair[0] == pair[1]);
+        let Some(want) = self.taken_by_all(&types) else { return Ok(None) };
+        let Some(wr) = held.iter().find(|(ty, _)| *ty == want).map(|(_, repr)| *repr) else { return Ok(None) };
+        if !alike && a.operator != AssignmentOperator::Assign {
+            return err(self.file, m.span, "a compound assignment through a key naming properties of different types is not built yet; write each by its name");
+        }
         let node = m.node_id();
         let span = m.span;
         let read_ty = want.clone();
@@ -719,10 +731,12 @@ impl<'a> Builder<'a> {
             })?;
             Ok((RValue::Use(Operand::Copy(Place::Local(output))), read_ty.clone(), wr))
         };
+        let stored = want.clone();
         let write = &mut |b: &mut Self, v: Operand| -> R<()> {
             b.keyed_switch(&key, &names, &mut |b, name| {
                 let (place, ty, repr) = b.field_place(base, &ot, name, span)?;
-                b.store_into(&place, RValue::Use(v.clone()), &ty, repr);
+                let (rv, _, _) = b.convert(RValue::Use(v.clone()), stored.clone(), wr, &ty, repr);
+                b.store_into(&place, rv, &ty, repr);
                 Ok(())
             })
         };

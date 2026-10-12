@@ -3,6 +3,9 @@
 
 use super::*;
 
+/// One pass over the program that answers the bodies it built.
+type Stage<'a> = fn(&mut Builder<'a>) -> R<Vec<Body>>;
+
 impl<'a> Builder<'a> {
     /// Build the module's top level as a body named `main`.
     /// A top-level binding that no function reads can live in main's frame,
@@ -165,6 +168,34 @@ impl<'a> Builder<'a> {
             .collect()
     }
 
+    /// Every body of the program, or everything it was refused for.
+    ///
+    /// Each stage is kept going past what it refused, so the answer is the
+    /// whole list and not the first of it.
+    pub fn build_all(&mut self) -> Result<Vec<Body>, Vec<Error>> {
+        let stages: [Stage<'a>; 6] = [
+            Self::build_functions,
+            Self::build_classes,
+            Self::build_spawners,
+            |me| me.build_main().map(|main| vec![main]),
+            // One per worker entry point, each an entry of its own so the
+            // dead-code walk keeps it: nothing in the module names them, the
+            // caller being `ts_worker_start` through a pointer.
+            Self::build_workers,
+            // Last, because a witness entry lowered by any body above may ask
+            // for one.
+            Self::build_detached,
+        ];
+        let mut bodies = Vec::new();
+        for stage in stages {
+            let built = stage(self);
+            bodies.extend(self.kept(built).unwrap_or_default());
+        }
+        // Lambdas are lifted out of the expressions that made them.
+        bodies.extend(std::mem::take(&mut self.extra));
+        if self.refusals.is_empty() { Ok(bodies) } else { Err(std::mem::take(&mut self.refusals)) }
+    }
+
     /// Every module's top level, in dependency order, as one body. A module
     /// that another one imports has to have run before the statement that
     /// reads what it produced, and that order is the only thing that makes a
@@ -188,7 +219,8 @@ impl<'a> Builder<'a> {
         for entry in self.worker_entries() {
             let files = self.worker_files(entry);
             let name = crate::build::worker_body_name(entry);
-            out.push(self.build_top_level(name, &files)?);
+            let built = self.build_top_level(name, &files);
+            out.extend(self.kept(built));
             out.push(self.build_worker_end(entry));
         }
         Ok(out)
@@ -351,7 +383,15 @@ impl<'a> Builder<'a> {
                          block, whose closing brace is then where it is disposed",
                     );
                 }
-                self.stmt(stmt)?;
+                // A top-level declaration that was refused binds nothing, and
+                // the rest of its module reads what it would have bound; the
+                // next module is another program's worth of statements.
+                let mark = self.mark();
+                if let Err(e) = self.stmt(stmt) {
+                    self.record(e);
+                    self.rewind(mark);
+                    break;
+                }
             }
         }
         Ok(())
@@ -424,9 +464,11 @@ impl<'a> Builder<'a> {
                     let kind = Self::fn_kind(f.r#async, f.generator);
                     me.record_fn_meta(&format!("ts.{key}.thunk"), id.name.as_str(), Self::js_length(&f.params), kind, None);
                 }
-                out.push(me.build_one(&sig, &f.params, LamBody::Block(fbody), f.span)?);
+                let built = me.build_one(&sig, &f.params, LamBody::Block(fbody), f.span);
+                out.extend(me.kept(built));
                 if me.a.out_bodies.contains(&sig.ll_name) {
-                    out.push(me.build_one_out(&sig, &f.params, LamBody::Block(fbody), f.span)?);
+                    let built = me.build_one_out(&sig, &f.params, LamBody::Block(fbody), f.span);
+                    out.extend(me.kept(built));
                 }
             }
             Ok(out)
@@ -460,7 +502,8 @@ impl<'a> Builder<'a> {
             if let Some(w) = found
                 && let Some(fb) = &w.func.body
             {
-                out.push(self.build_extension(&inst.recv, &sig, &w.func.params, fb, w.span)?);
+                let built = self.build_extension(&inst.recv, &sig, &w.func.params, fb, w.span);
+                out.extend(self.kept(built));
             }
             self.scope = save_scope;
             self.file = save;
@@ -479,9 +522,8 @@ impl<'a> Builder<'a> {
         for inst in self.a.ext_bodies.clone() {
             let Some(sig) = self.a.fns.get(&inst.key).cloned() else { continue };
             let recv = (inst.recv != Ty::Void).then_some(inst.recv);
-            if let Some(b) = self.spawner_for(&sig, None, recv)? {
-                out.push(b);
-            }
+            let built = self.spawner_for(&sig, None, recv);
+            out.extend(self.kept(built).flatten());
         }
         Ok(out)
     }
@@ -593,7 +635,7 @@ impl<'a> Builder<'a> {
             self.file = save_file;
             self.scope = save_scope;
             if let Some(r) = built {
-                out.push(r?);
+                out.extend(self.kept(r));
             }
             // The same for a method as for a function: an `async` or generator
             // instance needs its spawner, and `spawners_of` cannot write one.
@@ -609,9 +651,7 @@ impl<'a> Builder<'a> {
                 let spawner = self.spawner_for(&sig, Some(&inst.class), None);
                 self.file = save_file;
                 self.scope = save_scope;
-                if let Some(b) = spawner? {
-                    out.push(b);
-                }
+                out.extend(self.kept(spawner).flatten());
             }
         }
         Ok(out)
@@ -659,10 +699,10 @@ impl<'a> Builder<'a> {
             self.file = save_file;
             self.scope = save_scope;
             if let Some(r) = built {
-                out.push(r?);
+                out.extend(self.kept(r));
             }
             if let Some(r) = built_out {
-                out.push(r?);
+                out.extend(self.kept(r));
             }
             // An `async` or generator instance needs its spawner too, which
             // `spawners_of` cannot write: it walks the declarations by the
@@ -676,9 +716,7 @@ impl<'a> Builder<'a> {
                 let spawner = self.spawner_for(&sig, None, None);
                 self.file = save_file;
                 self.scope = save_scope;
-                if let Some(b) = spawner? {
-                    out.push(b);
-                }
+                out.extend(self.kept(spawner).flatten());
             }
         }
         Ok(out)
@@ -853,7 +891,8 @@ impl<'a> Builder<'a> {
         let mut out = Vec::new();
         for (class, name) in crate::loader::top_level(body).iter().filter_map(|t| t.as_class()) {
             let Some(cname) = self.class_key(name).cloned() else { continue };
-            out.extend(self.one_class(class, &cname)?);
+            let built = self.one_class(class, &cname);
+            out.extend(self.kept(built).unwrap_or_default());
         }
         Ok(out)
     }
@@ -875,7 +914,7 @@ impl<'a> Builder<'a> {
             self.file = save_file;
             self.scope = save_scope;
             if let Some(r) = built {
-                out.extend(r?);
+                out.extend(self.kept(r).unwrap_or_default());
             }
         }
         Ok(out)
@@ -909,21 +948,11 @@ impl<'a> Builder<'a> {
                         if sig.ll_name != format!("@ts.{cname}.{}", crate::infer::symbolic(&mname)) {
                             continue;
                         }
-                        out.push(self.build_method(
-                            &cname,
-                            &sig,
-                            &m.value.params,
-                            fbody,
-                            m.span,
-                        )?);
+                        let built = self.build_method(&cname, &sig, &m.value.params, fbody, m.span);
+                        out.extend(self.kept(built));
                         if self.a.out_bodies.contains(&sig.ll_name) {
-                            out.push(self.build_method_out(
-                                &cname,
-                                &sig,
-                                &m.value.params,
-                                fbody,
-                                m.span,
-                            )?);
+                            let built = self.build_method_out(&cname, &sig, &m.value.params, fbody, m.span);
+                            out.extend(self.kept(built));
                         }
                         self.method_decls.insert(
                             sig.ll_name.clone(),
@@ -948,13 +977,8 @@ impl<'a> Builder<'a> {
                         if sig.ll_name != want {
                             continue;
                         }
-                        out.push(self.build_method(
-                            &cname,
-                            &sig,
-                            &m.value.params,
-                            fbody,
-                            m.span,
-                        )?);
+                        let built = self.build_method(&cname, &sig, &m.value.params, fbody, m.span);
+                        out.extend(self.kept(built));
                     }
                 }
             }
@@ -982,14 +1006,17 @@ impl<'a> Builder<'a> {
                 let Some(sig) = sig else { continue };
                 // A static method has no receiver, so it is an ordinary
                 // function under a name only the class can reach.
-                out.push(self.build_one(&sig, &m.value.params, LamBody::Block(fbody), m.span)?);
+                let built = self.build_one(&sig, &m.value.params, LamBody::Block(fbody), m.span);
+                out.extend(self.kept(built));
                 if self.a.out_bodies.contains(&sig.ll_name) {
-                    out.push(self.build_one_out(&sig, &m.value.params, LamBody::Block(fbody), m.span)?);
+                    let built = self.build_one_out(&sig, &m.value.params, LamBody::Block(fbody), m.span);
+                    out.extend(self.kept(built));
                 }
             }
 
             if info.has_ctor {
-                out.push(self.build_ctor(&cname, class, declared_ctor)?);
+                let built = self.build_ctor(&cname, class, declared_ctor);
+                out.extend(self.kept(built));
             }
         }
         Ok(out)

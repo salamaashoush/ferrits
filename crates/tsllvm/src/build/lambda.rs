@@ -227,8 +227,14 @@ impl<'a> Builder<'a> {
             self.json_replacer_body = replacer;
             self.json_answering = answering;
             self.swap_in(saved);
-            let lifted = built?;
-            self.extra.push(lifted);
+            // A lambda is a body of its own, so one that is refused is written
+            // down and the function it sits in is built past it: the closure
+            // below names a body nothing emitted, in a build that emits
+            // nothing.
+            match built {
+                Ok(lifted) => self.extra.push(lifted),
+                Err(e) => self.record(e),
+            }
         }
 
         if let Some(frame) = frame {
@@ -1036,9 +1042,8 @@ impl<'a> Builder<'a> {
                     continue;
                 }
                 let Some(sig) = self.fn_sig(id.name.as_str()).cloned() else { continue };
-                if let Some(b) = self.spawner_for(&sig, None, None)? {
-                    out.push(b);
-                }
+                let built = self.spawner_for(&sig, None, None);
+                out.extend(self.kept(built).flatten());
                 continue;
             }
             let Some((class, name)) = t.as_class() else { continue };
@@ -1067,9 +1072,8 @@ impl<'a> Builder<'a> {
                     continue;
                 }
                 let recv = (!m.r#static).then(|| cname.clone());
-                if let Some(b) = self.spawner_for(&sig, recv.as_deref(), None)? {
-                    out.push(b);
-                }
+                let built = self.spawner_for(&sig, recv.as_deref(), None);
+                out.extend(self.kept(built).flatten());
             }
         }
         Ok(out)
@@ -1105,9 +1109,7 @@ impl<'a> Builder<'a> {
             };
             self.file = file;
             self.scope = scope;
-            if let Some(body) = spawner? {
-                out.push(body);
-            }
+            out.extend(self.kept(spawner).flatten());
         }
         Ok(out)
     }

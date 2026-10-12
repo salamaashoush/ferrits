@@ -31,8 +31,22 @@ use crate::ty::{Repr, Ty};
 
 type R<T> = Result<T, Error>;
 
+#[track_caller]
 fn err<T>(file: FileId, span: Span, msg: impl Into<String>) -> R<T> {
-    Err(Error { file, span, msg: msg.into() })
+    Err(Error::new(file, span, msg))
+}
+
+/// How deep the builder stood when a statement began, which is what it goes
+/// back to when the statement is refused part way through.
+#[derive(Clone, Copy)]
+struct Mark {
+    file: FileId,
+    scope: u32,
+    loops: usize,
+    unwind: usize,
+    unwind_entry: usize,
+    cleanups: usize,
+    into_ret_slot: Option<(NodeId, LocalId)>,
 }
 
 /// Builder state parked while a lifted body is built.
@@ -376,6 +390,11 @@ pub struct Builder<'a> {
     /// it. That is a leak rather than a message, which is the one shape this
     /// compiler is not allowed to produce.
     pub refusals: Vec<crate::infer::Error>,
+    /// Report each refusal as it is written down rather than leaving the
+    /// caller to. The command line wants this and a caller that counts them
+    /// does not: a builder that kept going past a refusal and then met a bug
+    /// of its own has still said what the program was refused for.
+    pub announce: bool,
     /// Parameters that have to be moved into a cell once the entry block
     /// exists, because a closure captures and assigns them.
     param_cells: Vec<(LocalId, LocalId)>,
@@ -503,6 +522,7 @@ pub struct Builder<'a> {
     json_walks: [bool; 2],
 }
 
+mod assert;
 mod assign;
 mod body;
 mod call;

@@ -80,6 +80,7 @@ impl<'a> Builder<'a> {
             extra: Vec::new(),
             lifted: HashSet::default(),
             refusals: Vec::new(),
+            announce: false,
             par_bodies: Vec::new(),
             param_cells: Vec::new(),
             param_boxes: Vec::new(),
@@ -104,12 +105,88 @@ impl<'a> Builder<'a> {
     ///
     /// `convert` is the one, and `Builder::refusals` says why. The span is
     /// wherever the builder is standing, which is the statement being lowered.
+    #[track_caller]
     pub(in crate::build) fn refuse(&mut self, msg: impl Into<String>) {
-        self.refusals.push(crate::infer::Error {
+        self.record(crate::infer::Error::new(self.file, self.span, msg));
+    }
+
+    /// Write a refusal down, once.
+    ///
+    /// A body is built once per set of type arguments and again where a
+    /// caller wants the answer written into storage of its own, and each
+    /// building says the same thing about the same line.
+    pub(in crate::build) fn record(&mut self, e: Error) {
+        if self.full() || self.refusals.iter().any(|r| r.file == e.file && r.span == e.span && r.msg == e.msg) {
+            return;
+        }
+        if self.announce {
+            crate::driver::report(self.graph, &e);
+        }
+        self.refusals.push(e);
+    }
+
+    pub(in crate::build) fn full(&self) -> bool {
+        self.refusals.len() >= crate::infer::max_errors()
+    }
+
+    /// What a body's builder answered, or nothing with its refusal written
+    /// down, so the walk over the bodies goes on to the next.
+    ///
+    /// One refusal used to end the build, which made a program's distance
+    /// from compiling a number nobody could read: each fix uncovered the next
+    /// refusal and there was no telling how many were behind it. Bodies are
+    /// independent of each other, so a refused one costs the rest nothing.
+    /// What it leaves behind is the state of a body half built, and the next
+    /// one must not inherit a `try` it is not inside or a `this` it does not
+    /// have.
+    pub(in crate::build) fn kept<T>(&mut self, built: R<T>) -> Option<T> {
+        match built {
+            Ok(v) => Some(v),
+            Err(e) => {
+                self.record(e);
+                drop(self.swap_out());
+                self.unwind_entry.clear();
+                self.param_cells.clear();
+                self.param_boxes.clear();
+                self.param_patterns.clear();
+                self.last_using = None;
+                self.refused = None;
+                None
+            }
+        }
+    }
+
+    pub(in crate::build) fn mark(&self) -> Mark {
+        Mark {
             file: self.file,
-            span: self.span,
-            msg: msg.into(),
-        });
+            scope: self.scope,
+            loops: self.loops.len(),
+            unwind: self.unwind.len(),
+            unwind_entry: self.unwind_entry.len(),
+            cleanups: self.cleanups.len(),
+            into_ret_slot: self.into_ret_slot,
+        }
+    }
+
+    /// Stand where `mark` was taken, in a block of its own.
+    ///
+    /// The refused statement stopped wherever it was, which may be inside a
+    /// block it had already ended or one it opened for an arm. Nothing is
+    /// emitted from a build that refused anything, so what the fresh block
+    /// buys is only that the statements after it are built as code that runs,
+    /// and are held to everything a statement is held to.
+    pub(in crate::build) fn rewind(&mut self, m: Mark) {
+        self.file = m.file;
+        self.scope = m.scope;
+        self.loops.truncate(m.loops);
+        self.unwind.truncate(m.unwind);
+        self.unwind_entry.truncate(m.unwind_entry);
+        self.cleanups.truncate(m.cleanups);
+        self.into_ret_slot = m.into_ret_slot;
+        self.last_using = None;
+        self.refused = None;
+        let b = self.fresh();
+        self.start_entry(b);
     }
 
     pub(in crate::build) fn emit(&mut self, k: StmtKind) {

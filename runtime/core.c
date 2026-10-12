@@ -1437,6 +1437,15 @@ void ts_check_initialized(void *value, TsString *message) {
 [[noreturn]] void ts_null_write(int32_t is_null, TsString *key);
 [[noreturn]] void ts_null_write(int32_t is_null, TsString *key) { null_access(is_null, key, 1); }
 
+// A write to a property that has a getter and no setter, which a module's
+// strict mode makes a `TypeError` naming the property.
+[[noreturn]] void ts_getter_only(TsString *key);
+[[noreturn]] void ts_getter_only(TsString *key) {
+  static _Thread_local char text[256];
+  snprintf(text, sizeof text, "Cannot set property %s of #<Object> which has only a getter", tsi_cstr(key));
+  tsi_throw_named("TypeError", text);
+}
+
 // A property read off a value `tsc` types `any`, `JSON.parse(text).name`: a
 // record answers its entry and an array or a string its `length`, and any
 // other value `undefined`, as node reads a property a value lacks. `null` and

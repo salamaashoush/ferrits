@@ -1053,6 +1053,51 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// `typeof m.member` for a module `m`: the signature the table has for
+    /// one of node's, and the export's own value type for a file's.
+    ///
+    /// `typeof JSON.parse` names a signature rather than writing it out, and
+    /// `Parameters<typeof JSON.parse>[1]` is the reviver, which is how a
+    /// program says it takes the same one.
+    fn module_member_query(&mut self, dep: Dep, member: &str, span: Span) -> Option<Ty> {
+        match dep {
+            Dep::Builtin(module) => {
+                if crate::api::numeric_constant(module, member).is_some() {
+                    return Some(Ty::Num);
+                }
+                if let Some(ty) = crate::infer::port_property(&self.a, self.file, module, member) {
+                    return Some(ty);
+                }
+                if let Some(entry) = crate::api::find(module, member) {
+                    return Some(self.api_query_type(entry, span));
+                }
+                self.err(span, format!("`{module}` has no member `{member}`"));
+                Some(Ty::Error)
+            }
+            Dep::File(home) => {
+                let (var, func) = match self.exports[home as usize].get(member) {
+                    Some(e) => (e.var, e.func.clone()),
+                    None => (None, None),
+                };
+                if let Some(sym) = var {
+                    if let Some(t) = self.a.var_ty.get(&sym) {
+                        return Some(t.clone());
+                    }
+                    if let Some(t) = self.const_annotation_ty(sym) {
+                        return Some(t);
+                    }
+                    self.ensure_const_type(sym);
+                    if let Some(t) = self.a.var_ty.get(&sym) {
+                        return Some(t.clone());
+                    }
+                }
+                let sig = self.a.fns.get(&func?)?;
+                Some(Ty::Fn(Box::new(sig.as_value())))
+            }
+            _ => None,
+        }
+    }
+
     fn type_query_module(&self, name: &TSTypeName<'a>) -> Option<Dep> {
         match name {
             TSTypeName::IdentifierReference(id) => {
@@ -2953,11 +2998,21 @@ impl<'a> Infer<'a> {
                 let ms = self.a.unions.get(*u as usize)?.members.clone();
                 out.extend(ms.iter().map(|(_, o)| self.a.member_ty(o)));
             }
+            // `boolean` is `true | false` to `tsc`, and distributes as the
+            // two: `B extends true ? X : Y` over a `boolean` is `X | Y`.
+            Ty::Bool => out.push(Ty::Bool),
             // A parameter bound to one type is one test, and the option above
             // is the whole of what distributing over it buys.
             _ if out.is_empty() => return None,
             other => out.push(other.clone()),
         }
+        let out: Vec<Ty> = out
+            .into_iter()
+            .flat_map(|member| match member {
+                Ty::Bool => vec![Ty::BoolLit(true), Ty::BoolLit(false)],
+                other => vec![other],
+            })
+            .collect();
         if out.len() < 2 {
             return None;
         }
@@ -4096,6 +4151,32 @@ impl<'a> Infer<'a> {
                 self.instantiations.insert(id, ty.clone());
                 return ty;
             }
+            // An alias met again while its own body is being read, under the
+            // same arguments. Where the body is an object type the use is a
+            // reference to the layout the body will come to, reserved here
+            // and filled in when it has: `tsc` reads an object type's members
+            // when they are asked for, so `{ self: X<T>; get: Route<T> } & Y`
+            // with `Route<T>` answering an `X<T>` is an ordinary type there.
+            // Read as a rewrite instead it is its own body once per member
+            // per level, and ten members to the depth below is a build that
+            // ends when the machine's memory does.
+            let id: InstantiationKey = (
+                g.file,
+                name.to_string(),
+                g.params.iter().filter_map(|p| args.get(&p.name).cloned()).collect(),
+            );
+            if lays_out(g.body)
+                && let Some(reserved) = self.instances_open.get(&id).copied()
+            {
+                let idx = reserved.unwrap_or_else(|| {
+                    let idx = self.a.shapes.len() as u32;
+                    self.a.shapes.push(Shape { name: Some(name.to_string()), ..Default::default() });
+                    self.a.shape_origin.insert(idx, (name.to_string(), id.2.clone()));
+                    idx
+                });
+                self.instances_open.insert(id, Some(idx));
+                return self.a.shape_ty(idx);
+            }
             if self.alias_depth + 1 >= ALIAS_DEPTH {
                 self.err(
                     span,
@@ -4107,13 +4188,38 @@ impl<'a> Infer<'a> {
                 );
                 return Ty::Void;
             }
+            let outermost = !self.instances_open.contains_key(&id);
+            if outermost {
+                self.instances_open.insert(id.clone(), None);
+            }
             let save = self.file;
             self.file = g.file;
             self.type_params.push(args);
             let t = self.resolve(g.body);
             self.type_params.pop();
             self.file = save;
-            return t;
+            let reserved = if outermost { self.instances_open.remove(&id).flatten() } else { None };
+            let Some(idx) = reserved else { return t };
+            return match t.inner() {
+                Ty::Shape(built) | Ty::Iface(built) if !t.is_opt() => {
+                    let mut filled = self.a.shapes[*built as usize].clone();
+                    filled.name = Some(name.to_string());
+                    self.a.shapes[idx as usize] = filled;
+                    self.a.shape_ty(idx)
+                }
+                Ty::Error => t,
+                _ => {
+                    self.err(
+                        span,
+                        format!(
+                            "`{name}` holds itself and comes to `{}`, which is not a layout a \
+                             value of it could point back into",
+                            self.a.show(&t)
+                        ),
+                    );
+                    Ty::Error
+                }
+            };
         }
 
         let Some((from, d)) = self.generic_shapes[file].get(name).copied() else {
@@ -6311,44 +6417,37 @@ impl<'a> Infer<'a> {
                     // `typeof Internal.missing`, a member of a file the
                     // program imported as a namespace: the export's own
                     // value type, read the way the bare name below is read.
+                    // `typeof globalThis.process`: the module node puts on
+                    // the global object, under the prefix that says the
+                    // global is the one meant.
                     if let TSTypeQueryExprName::QualifiedName(qn) = &q.expr_name
-                        && let Some(Dep::Builtin(module)) = self.type_query_module(&qn.left)
+                        && let TSTypeName::IdentifierReference(root) = &qn.left
+                        && root.name == "globalThis"
+                        && self.sym_of(root).is_none()
+                        && let Some(m) = crate::infer::global_module(qn.right.name.as_str())
                     {
-                        let member = qn.right.name.as_str();
-                        if crate::api::numeric_constant(module, member).is_some() { return Ty::Num; }
-                        if let Some(ty) = crate::infer::port_property(&self.a, self.file, module, member) {
-                            return ty;
-                        }
-                        if let Some(entry) = crate::api::find(module, member) {
-                            return self.api_query_type(entry, q.span);
-                        }
-                        self.err(q.span, format!("`{module}` has no member `{member}`"));
-                        return Ty::Error;
+                        return Ty::Module(Dep::Builtin(m));
                     }
                     if let TSTypeQueryExprName::QualifiedName(qn) = &q.expr_name
-                        && let Some(Dep::File(home)) = self.type_query_module(&qn.left)
+                        && let Some(dep) = self.type_query_module(&qn.left)
+                        && let Some(t) = self.module_member_query(dep, qn.right.name.as_str(), q.span)
                     {
-                        let member = qn.right.name.as_str().to_string();
-                        let (var, func) = match self.exports[home as usize].get(&member) {
-                            Some(e) => (e.var, e.func.clone()),
-                            None => (None, None),
-                        };
-                        if let Some(sym) = var {
-                            if let Some(t) = self.a.var_ty.get(&sym) {
-                                return t.clone();
-                            }
-                            if let Some(t) = self.const_annotation_ty(sym) {
-                                return t;
-                            }
-                            self.ensure_const_type(sym);
-                            if let Some(t) = self.a.var_ty.get(&sym) {
-                                return t.clone();
-                            }
-                        }
-                        if let Some(key) = func
-                            && let Some(sig) = self.a.fns.get(&key)
+                        return t;
+                    }
+                    // `typeof import("node:util").styleText`: the same member,
+                    // of a module named where it is asked about rather than
+                    // by an `import` of its own.
+                    if let TSTypeQueryExprName::TSImportType(it) = &q.expr_name
+                        && let Some(TSImportTypeQualifier::Identifier(member)) = &it.qualifier
+                    {
+                        let spec = it.source.value.as_str();
+                        let dep = crate::api::normalise_specifier(spec)
+                            .map(Dep::Builtin)
+                            .or_else(|| self.graph.unit(self.file).dep(spec).filter(|d| matches!(d, Dep::File(_))));
+                        if let Some(dep) = dep
+                            && let Some(t) = self.module_member_query(dep, member.name.as_str(), q.span)
                         {
-                            return Ty::Fn(Box::new(sig.as_value()));
+                            return t;
                         }
                     }
                     if let TSTypeQueryExprName::QualifiedName(qn) = &q.expr_name
@@ -6745,9 +6844,19 @@ impl<'a> Infer<'a> {
             }
             _ => false,
         };
-        let excludes_nullish = all.iter().any(|ty| empty(self, ty));
+        // `object` beside a type that holds objects says the same and no
+        // more: `Task["stream"] & object` is the stream without the
+        // `undefined` its property admits. Beside a primitive it is `never`,
+        // which the parts below still answer by having nothing in common.
+        let object = Ty::Sum(self.intern_sum(crate::ty::object_members()));
+        let only_objects = |t: &Ty| matches!(
+            t.inner(),
+            Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) | Ty::Union(_) | Ty::Array(_) | Ty::Tuple(_) | Ty::Dict(_) | Ty::Fn(_)
+        );
+        let beside_objects = all.contains(&object) && all.iter().any(|ty| *ty != object && only_objects(ty));
+        let excludes_nullish = beside_objects || all.iter().any(|ty| empty(self, ty));
         let kept: Vec<usize> = (0..all.len())
-            .filter(|k| all[*k] != Ty::Unknown && !empty(self, &all[*k])).collect();
+            .filter(|k| all[*k] != Ty::Unknown && !empty(self, &all[*k]) && !(beside_objects && all[*k] == object)).collect();
         if kept.is_empty() {
             return if excludes_nullish { self.non_nullable(span, Ty::Unknown) } else { Ty::Unknown };
         }
@@ -6791,11 +6900,17 @@ impl<'a> Infer<'a> {
             // number at run time and nothing else. A property hung on
             // a primitive is then refused where it is read, by name,
             // rather than the type it was read through.
+            //
+            // A value the runtime lays out is the same, a program having
+            // no way to hang a property on one here: `Response &
+            // TypedResponse<T>` is how Hono says what a response carries,
+            // to the types alone, and no response holds those fields.
             if matches!(
                 one.inner(),
                 Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Num | Ty::NumSet(_)
                     | Ty::Bool | Ty::BoolLit(_) | Ty::BigInt | Ty::Symbol
-            ) {
+            ) || crate::ty::builtin(one.inner()).is_some()
+            {
                 return one;
             }
         }
@@ -8386,6 +8501,25 @@ impl<'a> Infer<'a> {
 
     /// The signatures `collect_fns` read while a class they name had its
     /// base still to resolve, read again now that every base is.
+    /// A signature read while some of what it names has no type yet, and
+    /// whether it has to be read again once that has one.
+    ///
+    /// The first reading stands a name with no type at a guess, and what it
+    /// reports about the guess is not about the program: `home =
+    /// builtin.os.homedir()` over an imported `const builtin = {} as Builtin`
+    /// was refused for a `number` having no `os`. The second reading says
+    /// whatever is true, so the first one's refusals are taken back.
+    fn provisionally<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> (T, bool) {
+        let outer = std::mem::take(&mut self.sig_deferred);
+        let mark = self.error_mark();
+        let read = read(self);
+        let again = std::mem::replace(&mut self.sig_deferred, outer);
+        if again {
+            self.rollback_errors(mark);
+        }
+        (read, again)
+    }
+
     pub(super) fn resolve_deferred_sigs(&mut self) {
         let saved_file = self.file;
         for (which, file, f) in std::mem::take(&mut self.deferred_sigs) {
@@ -8741,25 +8875,24 @@ impl<'a> Infer<'a> {
                                 .push(over);
                             continue;
                         }
-                        let deferred = std::mem::take(&mut self.sig_deferred);
-                        let (params, ret) = match self.declared_member(declared, m) {
+                        let ((params, ret), again) = self.provisionally(|me| match me.declared_member(declared, m) {
                             Some((p, r)) => (p, r.unwrap_or(Ty::Void)),
                             None => {
-                                let p = self.param_types(&f.params);
+                                let p = me.param_types(&f.params);
                                 let r = match &f.return_type {
-                                    Some(a) => self.resolve(&a.type_annotation),
+                                    Some(a) => me.resolve(&a.type_annotation),
                                     None => Ty::Void,
                                 };
                                 (p, r)
                             }
-                        };
+                        });
                         let n = params.len();
                         // A static and an instance method may share a name, so
                         // the two cannot share a symbol. The signature lives in
                         // `fns` like any other function's, which is what makes
                         // the representation fixpoint reach it.
                         let key = format!("{name}.static.{mname}");
-                        if std::mem::replace(&mut self.sig_deferred, deferred) {
+                        if again {
                             self.deferred_sigs.push((DeferredSig::Fn(key.clone()), self.file, f));
                         }
                         static_methods.insert(mname.clone(), key.clone());
@@ -8809,19 +8942,18 @@ impl<'a> Infer<'a> {
                             }
                             continue;
                         }
-                        let deferred = std::mem::take(&mut self.sig_deferred);
-                        let (params, ret_ann) = match self.declared_member(declared, m) {
+                        let ((params, ret_ann), again) = self.provisionally(|me| match me.declared_member(declared, m) {
                             Some(pair) => pair,
                             None => {
-                                let p = self.param_types(&f.params);
+                                let p = me.param_types(&f.params);
                                 let r = f
                                     .return_type
                                     .as_ref()
-                                    .map(|a| self.resolve(&a.type_annotation));
+                                    .map(|a| me.resolve(&a.type_annotation));
                                 (p, r)
                             }
-                        };
-                        if std::mem::replace(&mut self.sig_deferred, deferred)
+                        });
+                        if again
                             && m.kind == MethodDefinitionKind::Method
                             && let Some(mname) = self.key_name(&m.key)
                         {
@@ -10335,17 +10467,19 @@ impl<'a> Infer<'a> {
                 // `infer_params` reads them; what it cannot settle keeps the
                 // diagnostic the parameter has today.
                 None => {
-                    let mut missing = Vec::new();
-                    let deferred = std::mem::take(&mut self.sig_deferred);
-                    let p = self.param_types_where(&f.params, &mut missing);
-                    if !missing.is_empty() {
-                        self.defer_params(name.clone(), missing);
-                    }
-                    let r = match &f.return_type {
-                        Some(a) => self.resolve(&a.type_annotation),
-                        None => Ty::Void,
-                    };
-                    if std::mem::replace(&mut self.sig_deferred, deferred) {
+                    let ((p, r), again) = self.provisionally(|me| {
+                        let mut missing = Vec::new();
+                        let p = me.param_types_where(&f.params, &mut missing);
+                        if !missing.is_empty() {
+                            me.defer_params(name.clone(), missing);
+                        }
+                        let r = match &f.return_type {
+                            Some(a) => me.resolve(&a.type_annotation),
+                            None => Ty::Void,
+                        };
+                        (p, r)
+                    });
+                    if again {
                         self.deferred_sigs.push((DeferredSig::Fn(name.clone()), self.file, f));
                     }
                     (p, r)
@@ -10725,6 +10859,17 @@ fn recursive_container_body(body: &TSType<'_>, name: &str) -> bool {
 /// type position nobody thought of is covered rather than answered `false`. A
 /// method signature and a function type were two it used to miss, and missing
 /// one is a depth-bound error at every node the expansion reached by then.
+/// Whether a type written this way comes to a layout: an object type, or an
+/// intersection with one in it.
+fn lays_out(t: &TSType<'_>) -> bool {
+    match t {
+        TSType::TSTypeLiteral(_) => true,
+        TSType::TSParenthesizedType(p) => lays_out(&p.type_annotation),
+        TSType::TSIntersectionType(i) => i.types.iter().any(lays_out),
+        _ => false,
+    }
+}
+
 fn mentions_name(t: &TSType<'_>, want: &str) -> bool {
     struct Finder<'n> {
         want: &'n str,
@@ -10874,7 +11019,7 @@ fn export_name(n: &ModuleExportName<'_>) -> String {
 }
 
 /// The names one exported declaration introduces.
-fn declared_names(d: &Declaration<'_>) -> Vec<String> {
+pub(super) fn declared_names(d: &Declaration<'_>) -> Vec<String> {
     match d {
         Declaration::FunctionDeclaration(f) => {
             f.id.iter().map(|i| i.name.as_str().to_string()).collect()

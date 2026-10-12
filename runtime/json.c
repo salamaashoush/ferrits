@@ -2128,6 +2128,41 @@ int32_t ts_json_name_index(TsString *names, TsString *key) {
   return -1;
 }
 
+// What a value spread into an object of a declared layout has to give,
+// `{ name, ...(meta as any) }`, where what it is is only known here: nothing
+// for `null`, `undefined`, a number and a boolean, as JavaScript has it,
+// which is 0, and its entries for a record, which is 1.
+//
+// The layout has a slot for each property it declares and nowhere to keep
+// another. A record holding a key the layout does not name therefore stops
+// the program rather than losing the property, and so does a value of any
+// other kind, whose properties are not entries this can read.
+int32_t ts_spread_source(void *value, TsString *names) {
+  if (!value || value == tsi_null) return 0;
+  const int slot = tsi_unknown_slot[(uintptr_t)value & 7];
+  if (slot == TSI_UNK_NULL || slot == TSI_UNK_NUM || slot == TSI_UNK_BOOL) return 0;
+  if (slot != TSI_UNK_REC) {
+    tsi_throw_named("TypeError",
+                    "this value is spread into an object whose layout is declared, "
+                    "and only a record's properties can be read into one");
+  }
+  TsArray *keys = ts_record_keys((TsMap *)((uintptr_t)value & ~(uintptr_t)7));
+  for (int64_t i = 0; i < keys->len; i++) {
+    TsString *key;
+    memcpy(&key, keys->data + i * keys->elem_size, sizeof key);
+    if (ts_json_name_index(names, key) >= 0) continue;
+    char message[192];
+    snprintf(message, sizeof message,
+             "the value spread here has a property '%.*s' that the object it is "
+             "spread into does not declare, and has no slot for",
+             (int)(key->len > 64 ? 64 : key->len), (const char *)tsi_bytes(key));
+    ts_array_drop(keys);
+    tsi_throw_named("TypeError", message);
+  }
+  ts_array_drop(keys);
+  return 1;
+}
+
 int32_t ts_json_read_key(void *h, TsString *names, int32_t first, int32_t hint) {
   JsonR *r = h;
   for (;;) {

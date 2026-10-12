@@ -165,6 +165,13 @@ impl<'a> Builder<'a> {
                     _ => &t.expression,
                 };
                 let (rv, got, r) = self.expr(source)?;
+                let reading = want.as_ref().and_then(|w| self.asserted(&got, w)).filter(|reading| reading.composite());
+                if let (Some(reading), Some(w)) = (&reading, &want) {
+                    let wr = self.node_repr(e.node_id());
+                    let held = self.materialise(rv, got.clone(), r);
+                    let read = self.read_asserted(reading, held, &got, r, w, wr)?;
+                    return Ok((RValue::Use(read), w.clone(), wr));
+                }
                 match want {
                     Some(w)
                         if matches!(got.inner(), Ty::Sum(_) | Ty::Unknown)
@@ -755,7 +762,7 @@ impl<'a> Builder<'a> {
                         vec![value.clone(), Operand::Const(Const::FnRef(getter))], Ty::Void, Repr::Int);
                     self.emit(StmtKind::Eval(call));
                 }
-                Err(error) => self.refusals.push(error),
+                Err(error) => self.record(error),
             }
             RValue::Use(value)
         } else { rv };
@@ -767,7 +774,7 @@ impl<'a> Builder<'a> {
                         Operand::Const(Const::FnRef(query))], Ty::Void, Repr::Int);
                     self.emit(StmtKind::Eval(call));
                 }
-                Err(error) => self.refusals.push(error),
+                Err(error) => self.record(error),
             }
             RValue::Use(value)
         } else { rv };
@@ -777,6 +784,21 @@ impl<'a> Builder<'a> {
         if let Ty::Iface(shape) = ty.inner()
             && (*want.inner() == Ty::Unknown || (crate::ty::boxable(want.inner()) && !matches!(want.inner(), Ty::Iface(_))))
         {
+            // Into a layout of data members the view's table answers, which
+            // knows the value it stands over where an `unknown` would have
+            // to be asked: `Builder::witness_layout`.
+            if let Ty::Shape(target) = want.inner()
+                && !self.a.shapes[*target as usize].iface
+                && (!ty.is_opt() || want.is_opt())
+            {
+                if ty.is_opt() {
+                    return self.convert_optional(rv, ty, repr, want, wr);
+                }
+                let (shape, target) = (*shape, *target);
+                let value = self.materialise(rv, ty, repr);
+                let (rv, got, r) = self.view_layout(value, shape, target);
+                return self.convert(rv, got, r, want, wr);
+            }
             self.erase_view(*shape);
             let value = self.materialise(rv, ty, repr);
             let erased = self.rt_call("ts_iface_value", vec![value], Ty::Unknown, Repr::F64);
@@ -887,7 +909,7 @@ impl<'a> Builder<'a> {
                     self.convert(RValue::Use(array), array_ty, Repr::F64, want, wr)
                 }
                 Err(e) => {
-                    self.refusals.push(e);
+                    self.record(e);
                     (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
                 }
             };
@@ -907,7 +929,7 @@ impl<'a> Builder<'a> {
             return match self.array_tuple(&value, &items) {
                 Ok(tuple) => (RValue::Use(tuple), want.clone(), wr),
                 Err(e) => {
-                    self.refusals.push(e);
+                    self.record(e);
                     (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
                 }
             };
@@ -942,7 +964,7 @@ impl<'a> Builder<'a> {
             return match out {
                 Ok(x) => x,
                 Err(e) => {
-                    self.refusals.push(e);
+                    self.record(e);
                     (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
                 }
             };
@@ -1042,7 +1064,7 @@ impl<'a> Builder<'a> {
                         let out = match out {
                             Ok(x) => x,
                             Err(e) => {
-                                self.refusals.push(e);
+                                self.record(e);
                                 (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
                             }
                         };
@@ -1192,7 +1214,7 @@ impl<'a> Builder<'a> {
                 let v = self.materialise(rv, ty.clone(), repr);
                 if let Some(adapted) = self.unknown_as(&v, want, wr) {
                     return adapted.unwrap_or_else(|e| {
-                        self.refusals.push(e);
+                        self.record(e);
                         (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
                     });
                 }
@@ -1409,6 +1431,16 @@ impl<'a> Builder<'a> {
     fn convert_optional(
         &mut self, rv: RValue, ty: Ty, repr: Repr, want: &Ty, wr: Repr,
     ) -> (RValue, Ty, Repr) {
+        self.optional_through(rv, ty, repr, want, wr, |this, held, inner, ir| Ok(this.convert(held, inner, ir, want, wr)))
+            .unwrap_or_else(|_| unreachable!("a conversion does not refuse"))
+    }
+
+    /// An optional rebuilt around what `present` makes of its payload, each
+    /// absent value kept as the absence it was.
+    pub(in crate::build) fn optional_through(
+        &mut self, rv: RValue, ty: Ty, repr: Repr, want: &Ty, wr: Repr,
+        read: impl FnOnce(&mut Self, RValue, Ty, Repr) -> R<(RValue, Ty, Repr)>,
+    ) -> R<(RValue, Ty, Repr)> {
         let value = self.materialise(rv, ty.clone(), repr);
         let out = self.temp(want.clone(), wr);
         let present = self.fresh();
@@ -1442,11 +1474,11 @@ impl<'a> Builder<'a> {
         let inner = ty.inner().clone();
         let ir = if inner.is_num() { Repr::F64 } else { repr };
         let (held, _, _) = self.convert(RValue::Use(value), ty, repr, &inner, ir);
-        let (converted, _, _) = self.convert(held, inner, ir, want, wr);
+        let (converted, _, _) = read(self, held, inner, ir)?;
         self.emit(StmtKind::Assign(Place::Local(out), converted));
         self.terminate(Term::Goto(join));
         self.start(join);
-        (RValue::Use(Operand::Copy(Place::Local(out))), want.clone(), wr)
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), want.clone(), wr))
     }
 
     /// Which member of a tagged type a value goes in or comes out of.
@@ -1661,7 +1693,25 @@ impl<'a> Builder<'a> {
                 let widened = std::cell::RefCell::default();
                 let viewed = std::cell::RefCell::default();
                 let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false };
-                members.iter().find(|m| relation.member_converts(ty, m)).cloned()
+                members
+                    .iter()
+                    .find(|m| relation.member_converts(ty, m))
+                    // And last the relation itself, which is the rule that
+                    // let the assignment through and so the rule that says
+                    // where the value goes: a tuple under the array a sum
+                    // names, converted to it on the way in as an assignment
+                    // to a slot of the array's own type converts it.
+                    //
+                    // Not a value the box is for, under a cell tagged by
+                    // shape: a layout is a record to the relation, by a copy
+                    // of its fields, and an `unknown` holding that copy is
+                    // not holding the object. A box the analysis did not
+                    // count is the refusal below rather than a second value.
+                    .or_else(|| {
+                        let boxes = crate::ty::shape_tagged(of, &members) && crate::ty::boxable(ty.inner());
+                        members.iter().filter(|_| !boxes).find(|m| **m != Ty::Described && relation.compatible(ty, m))
+                    })
+                    .cloned()
             })
     }
 
@@ -2288,6 +2338,14 @@ impl<'a> Builder<'a> {
             // structural widening rather than demand an exact unknown descriptor.
             let (value, _, _) = if direct {
                 self.convert(value, source, Repr::F64, ty, repr)
+            } else if let Some(reading) = self.asserted(&source, ty).filter(|reading| *reading != crate::relation::Asserted::Widened) {
+                // A promise asserted to settle with a narrower type: the test
+                // the assertion could not make before there was a value. A
+                // source the relation takes as it is, an `any`, is not that
+                // and is tested below as the `unknown` it is held as.
+                let held = self.materialise(value, source.clone(), Repr::F64);
+                let read = self.read_asserted(&reading, held, &source, Repr::F64, ty, repr)?;
+                (RValue::Use(read), ty.clone(), repr)
             } else {
                 let (value, from, r) = self.convert(value, source, Repr::F64, &Ty::Unknown, Repr::F64);
                 let (value, from, r) = self.checked_narrow(value, from, r, ty)?;
@@ -3432,6 +3490,16 @@ impl<'a> Builder<'a> {
             UnaryOperator::LogicalNot => UnOp::Not,
             UnaryOperator::BitwiseNot => UnOp::BitNot,
             UnaryOperator::Typeof => {
+                // A name that binds nothing and is no global here, which
+                // the analysis read as the `undefined` it is: there is no
+                // variable to load.
+                if let Expression::Identifier(id) = u.argument.without_parentheses()
+                    && self.sym_of_ref(id).is_none()
+                    && self.node_ty_opt(id.node_id()) == Some(Ty::Undef)
+                {
+                    let word = self.intern("undefined");
+                    return Ok((RValue::Use(Operand::Const(Const::Str(word))), Ty::Str, Repr::F64));
+                }
                 let (rv, t, r) = self.expr(&u.argument)?;
                 return self.type_of(rv, t, r);
             }
@@ -4006,6 +4074,12 @@ impl<'a> Builder<'a> {
                 LogicalOperator::And if decided => return self.expr(&l.right),
                 LogicalOperator::Or if !decided => return self.expr(&l.right),
                 LogicalOperator::Coalesce => {}
+                // The left is the answer, and where the analysis read it
+                // as a value it is that value: `globalThis.process || { env }`
+                // is the module, `process.platform || ""` the string.
+                _ if self.node_ty_opt(node_id_of_logical(l)).is_some_and(|ty| !ty.is_bool()) => {
+                    return self.expr(&l.left);
+                }
                 _ => {
                     return Ok((
                         RValue::Use(Operand::Const(Const::Bool(decided))),
@@ -4219,14 +4293,14 @@ impl<'a> Builder<'a> {
     /// What a method read as a value is refused for, where its body does
     /// something with `this` its `.detached` variant cannot reproduce.
     pub(in crate::build) fn detached_refusal(file: FileId, span: Span, what: &str) -> Error {
-        Error {
+        Error::new(
             file,
             span,
-            msg: format!(
+            format!(
                 "a method read as a value whose body uses {what} is not built: called with no \
                  receiver, `this` there is `undefined`"
             ),
-        }
+        )
     }
 
     /// `this.x = v` in a method called with no receiver. node evaluates the

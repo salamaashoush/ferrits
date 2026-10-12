@@ -2946,6 +2946,15 @@ pub fn reads_unknown_slots(got: &Ty, want: &Ty) -> bool {
     }
 }
 
+/// Whether a type has a `length` of its own rather than one it declares: a
+/// string, an array and the values laid out as one.
+pub fn has_own_length(t: &Ty) -> bool {
+    matches!(
+        t,
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Array(_) | Ty::TypedArray(_) | Ty::MatchResult | Ty::Arguments | Ty::Tuple(_)
+    )
+}
+
 /// Which kind of value a type holds, where it holds exactly one.
 ///
 /// `None` for whatever decides at run time, a sum, an `unknown`, an optional,

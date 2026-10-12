@@ -918,6 +918,23 @@ impl<'a> Builder<'a> {
             for name in keys {
                 let Some(i) = sh.fields.iter().position(|f| &f.name == name) else { continue };
                 let f = sh.fields[i].clone();
+                // A property behind a getter is written as what the getter
+                // answers, called with the object, and one with only a
+                // setter reads `undefined` and is left out.
+                if let Some((getter, property)) = crate::infer::accessor_half(&f.name) {
+                    let Some(answer) = sh.accessor(true, property).map(|(_, sig)| sig.ret.clone()).filter(|_| getter) else {
+                        continue;
+                    };
+                    let (rv, ty, repr) = b.member_value(v.clone(), &Ty::Shape(idx), property, &answer)?;
+                    let value = b.materialise(rv, ty.clone(), repr);
+                    let read = crate::infer::Field { optional: false, name: property.to_string(), ty, repr };
+                    let outer = std::mem::replace(&mut b.json_key, JsonKey::Name(read.name.clone()));
+                    let written = b.json_field_value(w, value, &read, None, span);
+                    b.json_key = outer;
+                    written?;
+                    lead = None;
+                    continue;
+                }
                 if json_field_unwritten(&f.ty) {
                     continue;
                 }

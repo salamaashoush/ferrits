@@ -20,6 +20,9 @@ pub(super) enum PropertyAccess {
     /// is per layout, and whether a layout's optional field holds a function
     /// is per value.
     Present,
+    /// The value as this layout of data members, for code compiled against
+    /// the layout and handed the view.
+    Layout(u32),
 }
 
 impl<'a> Builder<'a> {
@@ -105,7 +108,7 @@ impl<'a> Builder<'a> {
         self.swap_in(saved);
         match built {
             Some(Ok(body)) => self.extra.push(body),
-            Some(Err(error)) => self.refusals.push(error),
+            Some(Err(error)) => self.record(error),
             None => self.witnesses.get_mut(symbol).expect("registered witness").entries[entry as usize] = None,
         }
     }
@@ -139,7 +142,7 @@ impl<'a> Builder<'a> {
             self.swap_in(saved);
             match built {
                 Ok(body) => self.extra.push(body),
-                Err(error) => self.refusals.push(error),
+                Err(error) => self.record(error),
             }
             return;
         }
@@ -148,7 +151,7 @@ impl<'a> Builder<'a> {
                 else { self.property_getter(&receiver) };
             match getter {
                 Ok(getter) => self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(getter),
-                Err(error) => self.refusals.push(error),
+                Err(error) => self.record(error),
             }
             return;
         }
@@ -158,7 +161,17 @@ impl<'a> Builder<'a> {
             self.swap_in(saved);
             match built {
                 Ok(body) => self.extra.push(body),
-                Err(error) => self.refusals.push(error),
+                Err(error) => self.record(error),
+            }
+            return;
+        }
+        if let PropertyAccess::Layout(target) = access {
+            let saved = self.swap_out();
+            let built = self.witness_layout(&name, &receiver, view, target);
+            self.swap_in(saved);
+            match built {
+                Ok(body) => self.extra.push(body),
+                Err(error) => self.record(error),
             }
             return;
         }
@@ -173,6 +186,7 @@ impl<'a> Builder<'a> {
             PropertyAccess::Index | PropertyAccess::Has(_) => unreachable!("indexed queries use shared property adapters"),
             PropertyAccess::Json | PropertyAccess::Inspect(_) | PropertyAccess::Keys => unreachable!("walks are built above"),
             PropertyAccess::Present => unreachable!("presence is built above"),
+            PropertyAccess::Layout(_) => unreachable!("a layout's entry is built above"),
             PropertyAccess::Read => self.witness_getter(&name, &receiver, &member, held.as_ref(), &Ty::Unknown),
             PropertyAccess::Write => match held {
                 Some(held) => self.witness_setter(&name, &receiver, &member, &held, &Ty::Unknown),
@@ -182,7 +196,7 @@ impl<'a> Builder<'a> {
         self.swap_in(saved);
         match built {
             Ok(body) => self.extra.push(body),
-            Err(error) => self.refusals.push(error),
+            Err(error) => self.record(error),
         }
     }
 
@@ -310,6 +324,53 @@ impl<'a> Builder<'a> {
             None => RValue::Use(Operand::Const(Const::Bool(self.a.bound_method(receiver, member).is_some()))),
         };
         Ok(self.finish_adapter_body(rv, Ty::Bool, Repr::Int, &Ty::Bool))
+    }
+
+    /// A view read into a layout of data members, through the entry each of
+    /// the view's tables carries for that layout.
+    pub(in crate::build) fn view_layout(&mut self, recv: Operand, view: u32, target: u32) -> (RValue, Ty, Repr) {
+        let slot = self.view_property_slot(view, "", PropertyAccess::Layout(target));
+        let want = self.a.shape_ty(target);
+        let rv = self.closure_call(Callee::Bound { witness: recv, slot }, Vec::new(), 0, want.clone(), Repr::F64);
+        (rv, want, Repr::F64)
+    }
+
+    /// The value a witness carries, as the layout that code compiled for
+    /// another type reads it at: `run(ctx: Context<Args>)` handed the
+    /// `Context<Record<string, Arg>>` its caller built.
+    ///
+    /// Which value is behind a view is the table's to know, so what would be
+    /// a search over every boxed type as the program runs is one entry a
+    /// receiver, written knowing it. The layout itself is handed over as it
+    /// is. The view's own layout is read a field at a time, a literal
+    /// written at a view being built at it, and so is a layout or a class
+    /// the program boxes, which is what an `unknown` holding one is read
+    /// from. Anything else is not the type the code named, and stops there.
+    fn witness_layout(&mut self, symbol: &str, receiver: &Ty, view: u32, target: u32) -> R<Body> {
+        let want = self.a.shape_ty(target);
+        let signature = crate::ty::FnTy::new(Vec::new(), want.clone());
+        let (data, _, _) = self.start_adapter_body(symbol, &signature, receiver.clone(), None);
+        let recv = Operand::Copy(Place::Local(data));
+        let reads = match receiver.inner() {
+            Ty::Shape(own) if self.a.same_shape_layout(*own, target) => {
+                return Ok(self.finish_adapter_body(RValue::Use(recv), want.clone(), Repr::F64, &want));
+            }
+            Ty::Iface(_) => {
+                let (rv, ty, repr) = self.convert(RValue::Use(recv), receiver.clone(), Repr::F64, &want, Repr::F64);
+                return Ok(self.finish_adapter_body(rv, ty, repr, &want));
+            }
+            Ty::Shape(own) => *own == view || self.a.described.contains(receiver.inner()),
+            Ty::Class(_) => self.a.described.contains(receiver.inner()),
+            _ => false,
+        };
+        if reads && self.reads_into(receiver.inner(), target) {
+            let built = self.object_shape(&recv, receiver.inner(), target)?;
+            return Ok(self.finish_adapter_body(RValue::Use(built), want.clone(), Repr::F64, &want));
+        }
+        let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(refuse));
+        self.terminate(Term::Unreachable);
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
     }
 
     fn witness_getter(
@@ -503,6 +564,11 @@ impl<'a> Builder<'a> {
     /// One data member read off a value of a known layout: a field of a
     /// layout or a class, a class getter, or a callable's property.
     pub(in crate::build) fn member_value(&mut self, recv: Operand, receiver: &Ty, member: &str, held: &Ty) -> R<(RValue, Ty, Repr)> {
+        if member == "length"
+            && let Some(length) = self.own_length(recv.clone(), receiver.inner())
+        {
+            return Ok(self.convert(length, Ty::Num, Repr::Int, held, Repr::F64));
+        }
         if let Some(property) = crate::api::property_on(receiver.inner(), member) {
             return self.builtin_property_value(recv, receiver.inner().clone(), property, held, Repr::F64, self.span);
         }
@@ -525,6 +591,34 @@ impl<'a> Builder<'a> {
         }
         if matches!(receiver.inner(), Ty::Fn(_)) {
             return Ok(self.function_property_get(recv, member, held, Repr::F64));
+        }
+        // A property behind an accessor: the getter the layout holds, called
+        // with the object as its receiver, or `undefined` where it has only
+        // a setter.
+        if let Ty::Shape(shape) = receiver.inner()
+            && self.a.shapes[*shape as usize].field(member).is_none()
+            && self.a.shapes[*shape as usize].accessed(member).is_some()
+        {
+            let Some(sig) = self.a.shapes[*shape as usize].accessor(true, member).map(|(_, sig)| sig.clone()) else {
+                // Where the position cannot hold `undefined` the read stops,
+                // as every read of a value its type does not name does.
+                if !held.nullish().is_some_and(|n| n.undef) && !matches!(held, Ty::Unknown | Ty::Any) {
+                    let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(refuse));
+                    self.terminate(Term::Unreachable);
+                    let after = self.fresh();
+                    self.start(after);
+                    return Ok((RValue::Use(zero_of(held, Repr::F64)), held.clone(), Repr::F64));
+                }
+                return Ok(self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, held, Repr::F64));
+            };
+            let getter = crate::infer::accessor_field(true, member);
+            let Some((rv, ty, repr)) = self.named_field_value(&recv, receiver, &getter, self.span)? else {
+                return err(self.file, self.span, format!("the getter behind `{member}` is not where its layout says"));
+            };
+            let callee = self.materialise(rv, ty, repr);
+            let rv = self.closure_call(Callee::Closure(callee), vec![recv], 0, sig.ret.clone(), Repr::F64);
+            return Ok(self.convert(rv, sig.ret, Repr::F64, held, Repr::F64));
         }
         if let Ty::Class(class) = receiver.inner()
             && let Some(g) = self.a.classes.get(class).and_then(|ci| ci.getters.get(member)).cloned()
@@ -562,6 +656,39 @@ impl<'a> Builder<'a> {
                 Ty::Void,
                 Repr::Int,
             );
+            self.emit(StmtKind::Eval(rv));
+            return Ok(());
+        }
+        // A property behind an accessor: the setter the layout holds, called
+        // with the object as its receiver, and a `TypeError` where it has
+        // only a getter.
+        if let Ty::Shape(shape) = receiver.inner()
+            && self.a.shapes[*shape as usize].field(member).is_none()
+            && self.a.shapes[*shape as usize].accessed(member).is_some()
+        {
+            let Some(sig) = self.a.shapes[*shape as usize].accessor(false, member).map(|(_, sig)| sig.clone()) else {
+                let name = self.intern(member);
+                let refuse = self.rt_call("ts_getter_only", vec![Operand::Const(Const::Str(name))], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(refuse));
+                self.terminate(Term::Unreachable);
+                let after = self.fresh();
+                self.start(after);
+                return Ok(());
+            };
+            let setter = crate::infer::accessor_field(false, member);
+            let Some((rv, ty, repr)) = self.named_field_value(&recv, receiver, &setter, self.span)? else {
+                return err(self.file, self.span, format!("the setter behind `{member}` is not where its layout says"));
+            };
+            let callee = self.materialise(rv, ty, repr);
+            let taken = sig.params.first().cloned().unwrap_or(Ty::Unknown);
+            // The property may read `undefined` where its setter takes none,
+            // so a value on its way in is looked at first.
+            if held.is_opt() && !taken.is_opt() && !matches!(taken, Ty::Unknown | Ty::Any) {
+                self.assert_present_reading(value.clone(), held, None)?;
+            }
+            let (value, ty, repr) = self.convert(RValue::Use(value), held.clone(), Repr::F64, &taken, Repr::F64);
+            let value = self.materialise(value, ty, repr);
+            let rv = self.closure_call(Callee::Closure(callee), vec![recv, value], 1, Ty::Void, Repr::Int);
             self.emit(StmtKind::Eval(rv));
             return Ok(());
         }

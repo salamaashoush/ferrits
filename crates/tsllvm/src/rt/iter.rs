@@ -29,6 +29,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_iter_adapt", "ptr", &["ptr", "ptr", "ptr", "ptr", "ptr"], Flag::UNKNOWN),
     rt("ts_iter_close", "void", &["ptr"], Flag::LOOP),
     rt("ts_array_unknown_next", "i64", &["ptr", "i64", "ptr"], Flag::UNKNOWN),
+    rt("ts_array_unknown_at", "ptr", &["ptr", "i64"], Flag::UNKNOWN),
     rt("ts_not_iterable", "void", &[], Flag::NONE),
     rt("ts_map_iter", "ptr", &["ptr", "ptr", "ptr"], Flag::UNKNOWN),
     // The typed cursors `keys()`, `values()` and `entries()` answer, whose

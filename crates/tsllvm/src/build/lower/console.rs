@@ -452,6 +452,25 @@ impl<'a> Builder<'a> {
     ) -> R<()> {
         for name in order {
             let Some((i, f)) = shape.field(name) else { continue };
+            // An accessor prints as what it is rather than what it would
+            // answer, which is node's way of not running a getter to print.
+            if let Some((getter, property)) = crate::infer::accessor_half(name) {
+                let other = shape.accessor(!getter, property).is_some();
+                if !getter && other {
+                    continue;
+                }
+                let word = match (getter, other) {
+                    (true, true) => "[Getter/Setter]",
+                    (true, false) => "[Getter]",
+                    _ => "[Setter]",
+                };
+                let (key, word) = (self.intern(property), self.intern(word));
+                for (helper, text) in [("ts_ins_key", key), ("ts_ins_word", word)] {
+                    let rv = self.rt_call(helper, vec![Operand::Const(Const::Str(text))], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(rv));
+                }
+                continue;
+            }
             let (fty, frepr) = (f.ty.clone(), f.repr);
             // A property the object never had is not printed, which is
             // node's answer and was the visible half of this: an

@@ -216,6 +216,7 @@ impl BuildOptions {
             tsan: self.tsan,
             fips_module: self.fips_module,
             target: self.target.as_ref().map(|t| tsllvm::target::Wasm::of(t).map_or_else(|| t.clone(), |w| w.name().to_string())),
+            read_only: std::env::var_os("TSLLVM_NO_INSTALL").is_some(),
         }
     }
 }
@@ -255,8 +256,10 @@ impl Run for Build {
             let text = match kind {
                 "mir" => match driver::mir_text(&graph, &analysis) {
                     Ok(text) => text,
-                    Err(e) => {
-                        driver::report(&graph, &e);
+                    Err(errors) => {
+                        for e in &errors {
+                            driver::report(&graph, e);
+                        }
                         std::process::exit(1);
                     }
                 },

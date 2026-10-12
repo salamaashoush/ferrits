@@ -176,6 +176,23 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// An array asserted to hold numbers, where its own type holds something
+    /// wider, stays the array it was. Its slots are doubles, an absence and a
+    /// tag each needing the whole word, so the numbers of the asserted type
+    /// are doubles with them.
+    fn demote_for_assertion(&mut self, got: &Ty, want: &Ty) {
+        match (got.inner(), want.inner()) {
+            (Ty::Array(from), Ty::Array(to)) | (Ty::Dict(from), Ty::Dict(to)) => {
+                if to.is_num() && !from.is_num() {
+                    self.demote_elem();
+                }
+                self.demote_for_assertion(&from.clone(), &to.clone());
+            }
+            (Ty::Promise(from), Ty::Promise(to)) => self.demote_for_assertion(&from.clone(), &to.clone()),
+            _ => {}
+        }
+    }
+
     /// Mark an inline callback and say what the loop feeds each parameter.
     ///
     /// The narrowing happens in the callee's prologue, so the only thing that
@@ -1443,10 +1460,13 @@ impl<'a> Infer<'a> {
             }
             Expression::TSAsExpression(a) => {
                 if let Some(got) = self.ty_at_opt(a.expression.node_id())
-                    && *got.inner() == Ty::Unknown
                     && let Some(want) = self.ty_at_opt(e.node_id())
                 {
-                    self.demote_for_read(&want, &mut Vec::new());
+                    if *got.inner() == Ty::Unknown {
+                        self.demote_for_read(&want, &mut Vec::new());
+                    } else {
+                        self.demote_for_assertion(&got, &want);
+                    }
                 }
                 let r = self.rp_operand(&a.expression, blind);
                 let stripped = self.ty_at_opt(a.expression.node_id()).is_some_and(|t| t.is_opt())

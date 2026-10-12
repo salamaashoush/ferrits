@@ -423,6 +423,11 @@ impl TypeRelation<'_> {
             // prefix, a class keeping its methods in a table and a witness
             // its value behind one, so a view is the one way in.
             (Ty::Class(_) | Ty::Iface(_), Ty::Shape(b)) => self.views(got, *b, false),
+            // A value the runtime lays out where a layout is wanted, a string
+            // or an array into a `{ length: number }`: it has the members the
+            // table declares for it and no offsets, so a view is the way in
+            // for it too.
+            (g, Ty::Shape(b)) if g.is_ptr() && crate::api::surface_of(&g.widen_lits()).is_some() => self.views(got, *b, false),
             (g, Ty::Opt(w, _)) => self.compatible(g, w),
             // `never` is the bottom type: nothing ever produces a value of it,
             // so it stands in wherever a value is wanted. `Promise.reject`
@@ -665,6 +670,92 @@ impl TypeRelation<'_> {
             && self.same_layout(*a, *b, &mut Vec::new())
     }
 
+    /// How `x as T` reads a value where no assignment would: the asserted type
+    /// is the narrower, or the two overlap inside a container.
+    ///
+    /// One rule for the checker and the builder, the first asking whether
+    /// there is a reading and the second making it. Every node is a test made
+    /// where the assertion is written, so a value that is not what it was
+    /// asserted to be stops the program rather than being read as it.
+    pub fn asserted(&self, got: &Ty, want: &Ty) -> Option<Asserted> {
+        if got == want || self.compatible(got, want) {
+            return Some(Asserted::Widened);
+        }
+        if literal_narrowing(got, want) {
+            return Some(Asserted::Renamed);
+        }
+        if self.tag_names(got, want) {
+            return Some(Asserted::Tagged);
+        }
+        let each = |from: &Ty, to: &Ty| self.asserted(from, to).map(Box::new);
+        match (got, want) {
+            (Ty::Opt(g, has), Ty::Opt(w, keeps)) if (!has.null || keeps.null) && (!has.undef || keeps.undef) => {
+                each(g, w).map(Asserted::Optional)
+            }
+            (Ty::Opt(g, _), w) if !w.is_opt() => each(g, w).map(Asserted::Present),
+            (g, Ty::Opt(w, _)) if !g.is_opt() => self.asserted(g, w),
+            (Ty::Array(g), Ty::Array(w)) | (Ty::Dict(g), Ty::Dict(w)) => each(g, w).map(Asserted::Each),
+            // A promise has nothing to test until it settles, so the test is
+            // made where it is awaited: the pair is a value view, which every
+            // read of a promise of the asserted type already asks about.
+            (Ty::Promise(g), Ty::Promise(w)) => {
+                self.asserted(g, w)?;
+                if !self.type_level {
+                    self.a.value_views.borrow_mut().insert((ValueProducer::Promise, (**g).clone(), (**w).clone()));
+                }
+                Some(Asserted::Settled)
+            }
+            (Ty::Sum(_) | Ty::Union(_), _) => {
+                let members: Vec<(Ty, Asserted)> = self.members_of(got).into_iter()
+                    .filter(|member| !matches!(member, Ty::Described | Ty::Null | Ty::Undef))
+                    .filter_map(|member| self.asserted(&member, want).map(|read| (member, read)))
+                    .collect();
+                (!members.is_empty()).then_some(Asserted::Members(members))
+            }
+            _ => None,
+        }
+    }
+
+    /// The one of these types every one of them takes, which is what a
+    /// store through a key naming several properties has to be: `tsc` asks
+    /// for the intersection of their types, and among types that are held
+    /// it is the narrowest of them or there is none.
+    pub fn taken_by_all(&self, types: &[Ty]) -> Option<Ty> {
+        types.iter().find(|one| types.iter().all(|other| *one == other || self.compatible(one, other))).cloned()
+    }
+
+    /// The types a tagged value holds one of: a sum's members, and the
+    /// layouts a discriminated union tells apart.
+    fn members_of(&self, tagged: &Ty) -> Vec<Ty> {
+        match tagged {
+            Ty::Union(union) => self.a.unions.get(*union as usize).map_or_else(Vec::new, |info| {
+                info.members.iter().map(|(_, owner)| self.a.member_ty(owner)).collect()
+            }),
+            other => self.a.tagged_members(other).unwrap_or_default(),
+        }
+    }
+
+    /// Whether the asserted type is what a tagged value's tag says it holds:
+    /// a member of a sum, or one of the shapes an `unknown` is.
+    fn tag_names(&self, got: &Ty, want: &Ty) -> bool {
+        let held = got.inner();
+        let reads = *held == Ty::Unknown && self.a.reads_from_unknown(want);
+        (matches!(held, Ty::Sum(_) | Ty::Unknown) && (self.a.tagged_member_of(held, want).is_some() || reads))
+            // A record of `unknown`s, which is what `"k" in u` leaves an
+            // `unknown` as, read at a layout the way the `unknown` would
+            // have been.
+            || (matches!(held, Ty::Dict(v) if **v == Ty::Unknown)
+                && !matches!(want.inner(), Ty::Dict(_))
+                && self.a.reads_from_unknown(want))
+            // `u as object`, and any sum of members `unknown` has: the tag
+            // says which one is in there.
+            || (*held == Ty::Unknown
+                && self.a.tagged_members(want.inner()).is_some_and(|members| {
+                    let within = self.a.tagged_members(&Ty::Unknown).unwrap_or_default();
+                    members.iter().all(|member| within.contains(member))
+                }))
+    }
+
     /// `satisfies`, asked from the builder: whether a value of this type
     /// may be read through the view without a conversion of its own.
     pub(crate) fn satisfies_view(&self, got: &Ty, i: u32) -> bool {
@@ -878,6 +969,63 @@ impl TypeRelation<'_> {
         });
         seen.pop();
         same
+    }
+}
+
+/// One step of reading a value at the type an assertion names.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Asserted {
+    /// What an assignment does: the asserted type takes the value as it is.
+    Widened,
+    /// The same bits under a narrower name, a primitive read as literals of
+    /// it. Nothing is tested, a literal being held as its primitive is.
+    Renamed,
+    /// The member a tagged value holds, which its tag is asked for.
+    Tagged,
+    /// An absence asserted away: the value is tested, then its payload read.
+    Present(Box<Asserted>),
+    /// An absence kept, and the payload read where there is one.
+    Optional(Box<Asserted>),
+    /// The members of a tagged value the asserted type takes, and how each
+    /// is read from there. A value holding any other member stops.
+    Members(Vec<(Ty, Asserted)>),
+    /// Each element of an array and each value of a record.
+    Each(Box<Asserted>),
+    /// What a promise settles with, read where it is awaited.
+    Settled,
+}
+
+impl Asserted {
+    /// Whether the reading is more than one conversion or one tag test,
+    /// which an assertion made before there was this rule and still makes.
+    pub fn composite(&self) -> bool {
+        match self {
+            Asserted::Widened | Asserted::Renamed | Asserted::Tagged => false,
+            Asserted::Present(payload) | Asserted::Optional(payload) => payload.composite(),
+            Asserted::Members(_) | Asserted::Each(_) | Asserted::Settled => true,
+        }
+    }
+}
+
+/// Whether `want` is `got` with a primitive narrowed to literals of it, at
+/// any depth: `string | undefined` as `"sha1" | "sha512" | undefined`,
+/// `Record<string, string>` as `Record<string, PeerKind>`. A literal is held
+/// as its primitive is, so the assertion reads the same bits, which is the
+/// part of `tsc`'s comparability that needs no conversion.
+pub(crate) fn literal_narrowing(got: &Ty, want: &Ty) -> bool {
+    if got == want {
+        return true;
+    }
+    match (got, want) {
+        (g, w) if g.is_str() && w.is_str() => true,
+        (g, w) if g.is_num() && w.is_num() => true,
+        (g, w) if g.is_bool() && w.is_bool() => true,
+        (Ty::Opt(g, gn), Ty::Opt(w, wn)) => gn == wn && literal_narrowing(g, w),
+        (Ty::Array(g), Ty::Array(w)) | (Ty::Dict(g), Ty::Dict(w)) | (Ty::Promise(g), Ty::Promise(w)) => {
+            literal_narrowing(g, w)
+        }
+        (Ty::Map(gk, gv), Ty::Map(wk, wv)) => literal_narrowing(gk, wk) && literal_narrowing(gv, wv),
+        _ => false,
     }
 }
 
