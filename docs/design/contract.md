@@ -151,6 +151,20 @@ the answer.
   later; reading a field it lacks answers `undefined` there and throws here.
   `tests/conformance/class_downcast.ts` and
   `tests/divergent/class_downcast_wrong.ts`.
+- An assertion through a container is checked where it is written too.
+  `xs as string[]` over a `(string | undefined)[]` asks each slot, and
+  `p as Promise<T>` over a `Promise<T | undefined>` asks where the promise
+  is awaited; a value that is not what was named stops, where node hands it
+  on and throws off its first use or never. The array is the same array
+  after it, so a write through either name reaches the other, except where
+  its slots are held differently under the two types, a `(number |
+  string)[]` read as a `string[]`, which is read into a new one.
+  `tests/conformance/assert_through_containers.ts` and
+  `tests/divergent/assertion_in_container.ts`.
+- A property with a setter and no getter, read: node answers `undefined`
+  and `tsc` types the read as what the setter takes, which no value here is
+  when the type has no `undefined` in it, so the read stops with a
+  `TypeError`. `tests/divergent/setter_only_read.ts`.
 - A call through a function value whose entry is a different shape is checked
   against the function behind it. The value is adapted into the entry the slot
   declares, and two things node does on its way into the body have no
@@ -215,6 +229,9 @@ the answer.
   fix. The slots of an array or record inside an `unknown` are read only if it
   went in as one of `unknown`s; one that came from a typed value throws a
   `TypeError` where node reads its elements. `tests/divergent/unknown_array.ts`.
+  An assertion naming what it holds is not that read: `u as string[]` and
+  `u as Config` build the copy an assertion already builds, and ask the
+  container what each slot is on the way, so either kind answers.
 - A class instance crossing a port or a `structuredClone` is copied into its
   class, where node's clone drops the prototype and `instanceof` answers false
   at the far end. `tests/divergent/clone_class.ts`.
@@ -222,6 +239,11 @@ the answer.
   layout: a valid document that is not the type is a `TypeError` where node
   answers the mistyped value, a property the type does not declare is dropped,
   and the names are listed in the type's order rather than the document's.
+- A value typed `any` spread into an object whose layout is declared,
+  `{ name, ...(meta as any) }`, is asked for each property the layout names.
+  A record holding a property the layout does not name is a `TypeError`
+  where node keeps the property, the layout having no slot for it, and so is
+  a value that is neither a record nor one of the values that spread nothing.
 - `JSON.parse` throws the program's one `Error` with `name` set to
   `SyntaxError`, and a document nested deeper than ten thousand is refused as a
   `RangeError` where node reads a million: the reader is iterative and the
