@@ -765,7 +765,6 @@ impl<'s, 'a> FlowBinder<'s, 'a> {
         let p = self.parent(node);
         !self.is_statement_condition(node, p)
             && !matches!(self.kind(p), AstKind::LogicalExpression(_))
-            && !matches!(self.kind(p), AstKind::AssignmentExpression(a) if a.operator.is_logical())
             && !(self.is_optional_chain_node(p) && ChainNode::of_kind(self.kind(p)).is_some_and(|n| expr_id(n.object()) == node))
     }
 
