@@ -35,20 +35,20 @@
   ],
   "counts": {
     "all": {
-      "built": 5224,
-      "declared": 1111,
-      "undeclared": 1458,
-      "no-type": 335,
+      "built": 5226,
+      "declared": 1112,
+      "undeclared": 1445,
+      "no-type": 323,
       "no-module": 165,
-      "unclear": 717,
+      "unclear": 739,
       "total": 9010
     },
     "realms": {
       "ecmascript": {
-        "built": 744,
+        "built": 745,
         "declared": 77,
-        "undeclared": 4,
-        "no-type": 44,
+        "undeclared": 20,
+        "no-type": 27,
         "no-module": 0,
         "unclear": 83,
         "total": 952
@@ -63,12 +63,12 @@
         "total": 584
       },
       "node": {
-        "built": 837,
-        "declared": 98,
-        "undeclared": 1380,
-        "no-type": 167,
+        "built": 838,
+        "declared": 99,
+        "undeclared": 1351,
+        "no-type": 172,
         "no-module": 165,
-        "unclear": 488,
+        "unclear": 510,
         "total": 3135
       },
       "tsllvm": {
@@ -103,7 +103,7 @@
         "total": 2
       },
       "ES2020": {
-        "built": 6,
+        "built": 7,
         "total": 7
       },
       "ES2021": {
@@ -141,28 +141,28 @@
     },
     "targets": {
       "wasm32-wasip1": {
-        "built": 1616,
+        "built": 1617,
         "refused": 133,
         "failed": 0,
-        "probed": 1749
+        "probed": 1750
       },
       "wasm32-wasip2": {
-        "built": 1714,
+        "built": 1715,
         "refused": 35,
         "failed": 0,
-        "probed": 1749
+        "probed": 1750
       },
       "wasm32-wasip3": {
-        "built": 1714,
+        "built": 1715,
         "refused": 35,
         "failed": 0,
-        "probed": 1749
+        "probed": 1750
       },
       "wasm32-wasip1-threads": {
-        "built": 1636,
+        "built": 1637,
         "refused": 113,
         "failed": 0,
-        "probed": 1749
+        "probed": 1750
       }
     }
   },
@@ -528,8 +528,7 @@
       "surface": "(syntax)",
       "name": "globalThis as the global object",
       "kind": "syntax",
-      "verdict": "no-type",
-      "reason": "`globalThis` is a type here rather than a value: there is no `globalThis` to call or read, only values that are one",
+      "verdict": "built",
       "edition": 2020,
       "proposal": "globalThis",
       "source": "probe"
@@ -9087,8 +9086,8 @@
       "surface": "RegExp",
       "name": "$1",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one",
+      "verdict": "undeclared",
+      "reason": "`RegExp.$1` is not supported",
       "engines": [
         "node",
         "bun"
@@ -9101,8 +9100,8 @@
       "surface": "RegExp",
       "name": "$2",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one",
+      "verdict": "undeclared",
+      "reason": "`RegExp.$2` is not supported",
       "engines": [
         "node",
         "bun"
@@ -9115,8 +9114,8 @@
       "surface": "RegExp",
       "name": "$3",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one",
+      "verdict": "undeclared",
+      "reason": "`RegExp.$3` is not supported",
       "engines": [
         "node",
         "bun"
@@ -9129,8 +9128,8 @@
       "surface": "RegExp",
       "name": "$4",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one",
+      "verdict": "undeclared",
+      "reason": "`RegExp.$4` is not supported",
       "engines": [
         "node",
         "bun"
@@ -9143,8 +9142,8 @@
       "surface": "RegExp",
       "name": "$5",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one",
+      "verdict": "undeclared",
+      "reason": "`RegExp.$5` is not supported",
       "engines": [
         "node",
         "bun"
@@ -9157,8 +9156,8 @@
       "surface": "RegExp",
       "name": "$6",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one",
+      "verdict": "undeclared",
+      "reason": "`RegExp.$6` is not supported",
       "engines": [
         "node",
         "bun"
@@ -9171,8 +9170,8 @@
       "surface": "RegExp",
       "name": "$7",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one",
+      "verdict": "undeclared",
+      "reason": "`RegExp.$7` is not supported",
       "engines": [
         "node",
         "bun"
@@ -9185,8 +9184,8 @@
       "surface": "RegExp",
       "name": "$8",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one",
+      "verdict": "undeclared",
+      "reason": "`RegExp.$8` is not supported",
       "engines": [
         "node",
         "bun"
@@ -9199,8 +9198,8 @@
       "surface": "RegExp",
       "name": "$9",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one",
+      "verdict": "undeclared",
+      "reason": "`RegExp.$9` is not supported",
       "engines": [
         "node",
         "bun"
@@ -9213,8 +9212,8 @@
       "surface": "RegExp",
       "name": "$_",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one",
+      "verdict": "undeclared",
+      "reason": "`RegExp.$_` is not supported",
       "engines": [
         "node",
         "bun"
@@ -9274,8 +9273,8 @@
       "surface": "RegExp",
       "name": "input",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one",
+      "verdict": "undeclared",
+      "reason": "`RegExp.input` is not supported",
       "engines": [
         "node",
         "bun"
@@ -9288,8 +9287,8 @@
       "surface": "RegExp",
       "name": "lastMatch",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one",
+      "verdict": "undeclared",
+      "reason": "`RegExp.lastMatch` is not supported",
       "engines": [
         "node",
         "bun"
@@ -9302,8 +9301,8 @@
       "surface": "RegExp",
       "name": "lastParen",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one",
+      "verdict": "undeclared",
+      "reason": "`RegExp.lastParen` is not supported",
       "engines": [
         "node",
         "bun"
@@ -9316,8 +9315,8 @@
       "surface": "RegExp",
       "name": "leftContext",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one",
+      "verdict": "undeclared",
+      "reason": "`RegExp.leftContext` is not supported",
       "engines": [
         "node",
         "bun"
@@ -9330,8 +9329,8 @@
       "surface": "RegExp",
       "name": "multiline",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one",
+      "verdict": "undeclared",
+      "reason": "`RegExp.multiline` is not supported",
       "engines": [
         "bun"
       ],
@@ -9343,8 +9342,8 @@
       "surface": "RegExp",
       "name": "rightContext",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one",
+      "verdict": "undeclared",
+      "reason": "`RegExp.rightContext` is not supported",
       "engines": [
         "node",
         "bun"
@@ -17369,7 +17368,7 @@
       "name": "",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "`number` is not callable",
+      "reason": "`typeof import(\"node:assert\")` is not callable",
       "engines": [
         "node"
       ],
@@ -17972,7 +17971,7 @@
       "name": "",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "`number` is not callable",
+      "reason": "`typeof import(\"node:assert.strict\")` is not callable",
       "engines": [
         "node"
       ],
@@ -19403,8 +19402,8 @@
       "surface": "node:buffer",
       "name": "Blob",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`Blob` is not a class",
+      "verdict": "unclear",
+      "reason": "`new Blob` needs its parts",
       "engines": [
         "node"
       ],
@@ -19434,8 +19433,8 @@
       "surface": "node:buffer",
       "name": "File",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`File` is not a class",
+      "verdict": "unclear",
+      "reason": "`new File` needs its parts",
       "engines": [
         "node"
       ],
@@ -21725,8 +21724,8 @@
       "surface": "node:console",
       "name": "Console",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`Console` is not a class",
+      "verdict": "unclear",
+      "reason": "`new Console` takes a stream to write to and optionally one for errors",
       "engines": [
         "node"
       ],
@@ -27905,7 +27904,7 @@
       "name": "",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "`number` is not callable",
+      "reason": "`typeof import(\"node:events\")` is not callable",
       "engines": [
         "node"
       ],
@@ -28333,8 +28332,8 @@
       "surface": "node:ffi",
       "name": "DynamicLibrary",
       "kind": "class",
-      "verdict": "no-type",
-      "reason": "`dlopen` is not defined. It is `node:ffi`'s: `import { dlopen } from \"node:ffi\"`",
+      "verdict": "unclear",
+      "reason": "`new DynamicLibrary` needs a path to open",
       "engines": [
         "node"
       ],
@@ -32844,8 +32843,8 @@
       "surface": "node:http",
       "name": "IncomingMessage",
       "kind": "class",
-      "verdict": "declared",
-      "reason": "`http.IncomingMessage` is declared but not implemented yet",
+      "verdict": "no-type",
+      "reason": "unknown class `IncomingMessage`",
       "engines": [
         "node"
       ],
@@ -32888,8 +32887,8 @@
       "surface": "node:http",
       "name": "OutgoingMessage",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`OutgoingMessage` is not a class",
+      "verdict": "no-type",
+      "reason": "unknown class `OutgoingMessage`",
       "engines": [
         "node"
       ],
@@ -32919,8 +32918,8 @@
       "surface": "node:http",
       "name": "ServerResponse",
       "kind": "class",
-      "verdict": "declared",
-      "reason": "`http.ServerResponse` is declared but not implemented yet",
+      "verdict": "no-type",
+      "reason": "unknown class `ServerResponse`",
       "engines": [
         "node"
       ],
@@ -39642,7 +39641,7 @@
       "name": "",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "`number` is not callable",
+      "reason": "`typeof import(\"node:module\")` is not callable",
       "engines": [
         "node"
       ],
@@ -44912,12 +44911,17 @@
       "surface": "node:process",
       "name": "getBuiltinModule",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "`getBuiltinModule` answers the module its argument names, so the specifier has to be written at the call",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -50249,7 +50253,7 @@
       "name": "",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "`number` is not callable",
+      "reason": "`typeof import(\"node:stream\")` is not callable",
       "engines": [
         "node"
       ],
@@ -50287,8 +50291,8 @@
       "surface": "node:stream",
       "name": "Readable",
       "kind": "class",
-      "verdict": "declared",
-      "reason": "`stream.Readable` is declared but not implemented yet",
+      "verdict": "no-type",
+      "reason": "unknown class `Readable`",
       "engines": [
         "node"
       ],
@@ -50326,8 +50330,8 @@
       "surface": "node:stream",
       "name": "Writable",
       "kind": "class",
-      "verdict": "declared",
-      "reason": "`stream.Writable` is declared but not implemented yet",
+      "verdict": "no-type",
+      "reason": "unknown class `Writable`",
       "engines": [
         "node"
       ],
@@ -52592,8 +52596,8 @@
       "surface": "node:stream/web",
       "name": "ByteLengthQueuingStrategy",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`ByteLengthQueuingStrategy` is not a class",
+      "verdict": "unclear",
+      "reason": "`ByteLengthQueuingStrategy` is not built yet: a chunk counts as one here, and counting its bytes instead is the `size` a strategy would carry",
       "engines": [
         "node"
       ],
@@ -52605,8 +52609,8 @@
       "surface": "node:stream/web",
       "name": "CompressionStream",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`CompressionStream` is not a class",
+      "verdict": "unclear",
+      "reason": "`new CompressionStream` needs its format",
       "engines": [
         "node"
       ],
@@ -52618,8 +52622,8 @@
       "surface": "node:stream/web",
       "name": "CountQueuingStrategy",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`CountQueuingStrategy` is not a class",
+      "verdict": "unclear",
+      "reason": "`CountQueuingStrategy` is not built yet; write the strategy out as `{ highWaterMark: n }`, which is what a chunk counting as one already means here",
       "engines": [
         "node"
       ],
@@ -52631,8 +52635,8 @@
       "surface": "node:stream/web",
       "name": "DecompressionStream",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`DecompressionStream` is not a class",
+      "verdict": "unclear",
+      "reason": "`new DecompressionStream` needs its format",
       "engines": [
         "node"
       ],
@@ -52644,8 +52648,8 @@
       "surface": "node:stream/web",
       "name": "ReadableByteStreamController",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`ReadableByteStreamController` is not a class",
+      "verdict": "unclear",
+      "reason": "the BYOB reader is not built yet: `read(view)` answers a view over the caller's own buffer, which is the aliasing question `subarray` also waits on",
       "engines": [
         "node"
       ],
@@ -52657,8 +52661,8 @@
       "surface": "node:stream/web",
       "name": "ReadableStream",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`ReadableStream` is not a class",
+      "verdict": "unclear",
+      "reason": "`new ReadableStream` needs a source here, as `{ pull(c) { ... } }`",
       "engines": [
         "node"
       ],
@@ -52670,8 +52674,8 @@
       "surface": "node:stream/web",
       "name": "ReadableStreamBYOBReader",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`ReadableStreamBYOBReader` is not a class",
+      "verdict": "unclear",
+      "reason": "the BYOB reader is not built yet: `read(view)` answers a view over the caller's own buffer, which is the aliasing question `subarray` also waits on",
       "engines": [
         "node"
       ],
@@ -52683,8 +52687,8 @@
       "surface": "node:stream/web",
       "name": "ReadableStreamBYOBRequest",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`ReadableStreamBYOBRequest` is not a class",
+      "verdict": "unclear",
+      "reason": "the BYOB reader is not built yet: `read(view)` answers a view over the caller's own buffer, which is the aliasing question `subarray` also waits on",
       "engines": [
         "node"
       ],
@@ -52696,8 +52700,8 @@
       "surface": "node:stream/web",
       "name": "ReadableStreamDefaultController",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`ReadableStreamDefaultController` is not a class",
+      "verdict": "declared",
+      "reason": "`ReadableStreamDefaultController` is declared but not implemented yet",
       "engines": [
         "node"
       ],
@@ -52709,8 +52713,8 @@
       "surface": "node:stream/web",
       "name": "ReadableStreamDefaultReader",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`ReadableStreamDefaultReader` is not a class",
+      "verdict": "unclear",
+      "reason": "`new ReadableStreamDefaultReader` needs a `ReadableStream` to lock",
       "engines": [
         "node"
       ],
@@ -52735,8 +52739,8 @@
       "surface": "node:stream/web",
       "name": "TextDecoderStream",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`TextDecoderStream` is not a class",
+      "verdict": "unclear",
+      "reason": "`TextDecoderStream` options have to be written out here, as `{ fatal: true }`",
       "engines": [
         "node"
       ],
@@ -52748,8 +52752,8 @@
       "surface": "node:stream/web",
       "name": "TextEncoderStream",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`TextEncoderStream` is not a class",
+      "verdict": "unclear",
+      "reason": "`new TextEncoderStream` takes no arguments; it is always UTF-8",
       "engines": [
         "node"
       ],
@@ -52761,8 +52765,8 @@
       "surface": "node:stream/web",
       "name": "TransformStream",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`TransformStream` is not a class",
+      "verdict": "unclear",
+      "reason": "`new TransformStream` needs a transformer here, as `{ transform(chunk, c) { ... } }`",
       "engines": [
         "node"
       ],
@@ -52774,8 +52778,8 @@
       "surface": "node:stream/web",
       "name": "TransformStreamDefaultController",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`TransformStreamDefaultController` is not a class",
+      "verdict": "declared",
+      "reason": "`TransformStreamDefaultController` is declared but not implemented yet",
       "engines": [
         "node"
       ],
@@ -52787,8 +52791,8 @@
       "surface": "node:stream/web",
       "name": "WritableStream",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`WritableStream` is not a class",
+      "verdict": "unclear",
+      "reason": "`new WritableStream` needs a sink here, as `{ write(chunk) { ... } }`",
       "engines": [
         "node"
       ],
@@ -52800,8 +52804,8 @@
       "surface": "node:stream/web",
       "name": "WritableStreamDefaultController",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`WritableStreamDefaultController` is not a class",
+      "verdict": "declared",
+      "reason": "`WritableStreamDefaultController` is declared but not implemented yet",
       "engines": [
         "node"
       ],
@@ -52813,8 +52817,8 @@
       "surface": "node:stream/web",
       "name": "WritableStreamDefaultWriter",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`WritableStreamDefaultWriter` is not a class",
+      "verdict": "unclear",
+      "reason": "`new WritableStreamDefaultWriter` needs a `WritableStream` to lock",
       "engines": [
         "node"
       ],
@@ -53562,8 +53566,8 @@
       "surface": "node:tls",
       "name": "SecureContext",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`SecureContext` is not a class",
+      "verdict": "declared",
+      "reason": "`SecureContext` is declared but not implemented yet",
       "engines": [
         "node"
       ],
@@ -54258,8 +54262,8 @@
       "surface": "node:url",
       "name": "URL",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`URL` is not a class",
+      "verdict": "unclear",
+      "reason": "`new URL` needs a URL to parse",
       "engines": [
         "node"
       ],
@@ -54284,8 +54288,8 @@
       "surface": "node:url",
       "name": "URLSearchParams",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`URLSearchParams` is not a class",
+      "verdict": "unclear",
+      "reason": "`new URLSearchParams` takes 1 argument(s) here and was given 2",
       "engines": [
         "node"
       ],
@@ -54541,8 +54545,8 @@
       "surface": "node:util",
       "name": "TextDecoder",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`TextDecoder` is not a class",
+      "verdict": "unclear",
+      "reason": "`TextDecoder` options have to be written out here, as `{ fatal: true }`",
       "engines": [
         "node"
       ],
@@ -54554,8 +54558,8 @@
       "surface": "node:util",
       "name": "TextEncoder",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`TextEncoder` is not a class",
+      "verdict": "unclear",
+      "reason": "`new TextEncoder` takes no arguments; it is always UTF-8",
       "engines": [
         "node"
       ],
@@ -56909,8 +56913,8 @@
       "surface": "node:worker_threads",
       "name": "BroadcastChannel",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`BroadcastChannel` is not a class",
+      "verdict": "no-type",
+      "reason": "unknown class `BroadcastChannel`",
       "engines": [
         "node"
       ],
@@ -56922,8 +56926,8 @@
       "surface": "node:worker_threads",
       "name": "MessageChannel",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`MessageChannel` is not a class",
+      "verdict": "unclear",
+      "reason": "`new MessageChannel` takes no arguments",
       "engines": [
         "node"
       ],
@@ -56935,8 +56939,8 @@
       "surface": "node:worker_threads",
       "name": "MessagePort",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`MessagePort` is not a class",
+      "verdict": "declared",
+      "reason": "`MessagePort` is declared but not implemented yet",
       "engines": [
         "node"
       ],
@@ -106033,7 +106037,7 @@
       "name": "pipeThrough",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "`pipeThrough` takes a `TransformStream`, a `TextDecoderStream` or a `TextEncoderStream`; this is a number",
+      "reason": "`pipeThrough` takes a `readable` and a `writable` to pipe through; this is a number",
       "engines": [
         "node"
       ],
@@ -110800,7 +110804,7 @@
       "name": "clearInterval",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "expected `Timeout`, found `(number) => number`",
+      "reason": "expected `Timeout | undefined`, found `(number) => number`",
       "engines": [
         "node"
       ],
@@ -110813,7 +110817,7 @@
       "name": "clearTimeout",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "expected `Timeout`, found `(number) => number`",
+      "reason": "expected `Timeout | undefined`, found `(number) => number`",
       "engines": [
         "node"
       ],

@@ -27,22 +27,22 @@ ES2027 is tracked against a pinned draft until publication.
 compiler tsllvm 0.1.0, surface from node 26.10.0 and bun 1.4.2
 
                             built  declared  undeclared  no-type  no-module  unclear    all
-ECMAScript                    744        77           4       44          0       83    952
+ECMAScript                    745        77          20       27          0       83    952
 Web APIs                      223        17          74      124          0      146    584
-node modules and globals      837        98        1380      167        165      488   3135
+node modules and globals      838        99        1351      172        165      510   3135
 tsllvm: modules              3420       919           0        0          0        0   4339
 
-wasm32-wasip1               1616 of 1749 built members compile, 133 refused by name, 0 failed
-wasm32-wasip2               1714 of 1749 built members compile, 35 refused by name, 0 failed
-wasm32-wasip3               1714 of 1749 built members compile, 35 refused by name, 0 failed
-wasm32-wasip1-threads       1636 of 1749 built members compile, 113 refused by name, 0 failed
+wasm32-wasip1               1617 of 1750 built members compile, 133 refused by name, 0 failed
+wasm32-wasip2               1715 of 1750 built members compile, 35 refused by name, 0 failed
+wasm32-wasip3               1715 of 1750 built members compile, 35 refused by name, 0 failed
+wasm32-wasip1-threads       1637 of 1750 built members compile, 113 refused by name, 0 failed
 
 ES2015                    23 of 25 built
 ES2016                     1 of 1 built
 ES2017                     3 of 3 built
 ES2018                     6 of 6 built
 ES2019                     2 of 2 built
-ES2020                     6 of 7 built
+ES2020                     7 of 7 built
 ES2021                     2 of 2 built
 ES2022                     4 of 6 built
 ES2023                     2 of 2 built
@@ -80,7 +80,7 @@ node:net                      29 of 55 built
 node:os                      145 of 146 built
 node:path                     13 of 28 built
 node:perf_hooks                0 of 40 built
-node:process                  73 of 244 built
+node:process                  74 of 244 built
 node:punycode                  0 of 7 built
 node:querystring               4 of 7 built
 node:readline                  2 of 18 built

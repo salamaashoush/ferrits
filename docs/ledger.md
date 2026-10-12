@@ -9,12 +9,12 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **5224** built
-- **1111** declared and refused by name
-- **1458** refused, and not in the API table at all
-- **335** on a type that does not exist here
+- **5226** built
+- **1112** declared and refused by name
+- **1445** refused, and not in the API table at all
+- **323** on a type that does not exist here
 - **165** on a module this compiler does not implement
-- **717** known to the checker, no probe could call them
+- **739** known to the checker, no probe could call them
 - 9010 members in all
 
 Every bucket but the first is a compile error naming the member, so the
@@ -31,7 +31,7 @@ surface's name. The `tsllvm:` realm is the table's word and is not on this
 axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 `tsllvm:parallel` except the threaded one, and `tsllvm:sql` on preview 1.
 
-### `wasm32-wasip1`: 1616 of 1749 built members compile, 133 refused by name
+### `wasm32-wasip1`: 1617 of 1750 built members compile, 133 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
@@ -49,7 +49,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebSocket`, 8: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `globals`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip2`: 1714 of 1749 built members compile, 35 refused by name
+### `wasm32-wasip2`: 1715 of 1750 built members compile, 35 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 2: `node:ffi`: a WebAssembly module opens no shared library
@@ -59,7 +59,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 4: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip3`: 1714 of 1749 built members compile, 35 refused by name
+### `wasm32-wasip3`: 1715 of 1750 built members compile, 35 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 2: `node:ffi`: a WebAssembly module opens no shared library
@@ -69,7 +69,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 4: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip1-threads`: 1636 of 1749 built members compile, 113 refused by name
+### `wasm32-wasip1-threads`: 1637 of 1750 built members compile, 113 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
@@ -185,7 +185,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `catch without a binding` built
 
 
-### ES2020: 6 of 7 built
+### ES2020: 7 of 7 built
 
 **BigInt**, 1 of 1.
 - `bigint literals and arithmetic` built
@@ -196,8 +196,8 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 **export * as ns**, 1 of 1.
 - `namespace re-export` built
 
-**globalThis**, 0 of 1.
-- `globalThis as the global object` no-type: `globalThis` is a type here rather than a value: there is no `globalThis` to call or read, only values that are one
+**globalThis**, 1 of 1.
+- `globalThis as the global object` built
 
 **import.meta**, 1 of 1.
 - `import.meta.url` built
@@ -343,7 +343,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 ### standard library through ES2025: 436 of 608 built
 
 ****, 436 of 608.
-2 undeclared, 27 no-type, 436 built, 67 unclear, 76 declared.
+11 no-type, 18 undeclared, 436 built, 67 unclear, 76 declared.
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
 - `Array.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
 - `Array.prototype.Symbol(Symbol.unscopables)` unclear: array index must be a number, found `symbol`
@@ -459,24 +459,24 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `$'` unclear: no probe could be written for this name
 - `$*` unclear: no probe could be written for this name
 - `$+` unclear: no probe could be written for this name
-- `$1` no-type: `RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one
-- `$2` no-type: `RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one
-- `$3` no-type: `RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one
-- `$4` no-type: `RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one
-- `$5` no-type: `RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one
-- `$6` no-type: `RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one
-- `$7` no-type: `RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one
-- `$8` no-type: `RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one
-- `$9` no-type: `RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one
-- `$_` no-type: `RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one
+- `$1` undeclared: `RegExp.$1` is not supported
+- `$2` undeclared: `RegExp.$2` is not supported
+- `$3` undeclared: `RegExp.$3` is not supported
+- `$4` undeclared: `RegExp.$4` is not supported
+- `$5` undeclared: `RegExp.$5` is not supported
+- `$6` undeclared: `RegExp.$6` is not supported
+- `$7` undeclared: `RegExp.$7` is not supported
+- `$8` undeclared: `RegExp.$8` is not supported
+- `$9` undeclared: `RegExp.$9` is not supported
+- `$_` undeclared: `RegExp.$_` is not supported
 - `$`` unclear: no probe could be written for this name
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
-- `input` no-type: `RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one
-- `lastMatch` no-type: `RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one
-- `lastParen` no-type: `RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one
-- `leftContext` no-type: `RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one
-- `multiline` no-type: `RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one
-- `rightContext` no-type: `RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one
+- `input` undeclared: `RegExp.input` is not supported
+- `lastMatch` undeclared: `RegExp.lastMatch` is not supported
+- `lastParen` undeclared: `RegExp.lastParen` is not supported
+- `leftContext` undeclared: `RegExp.leftContext` is not supported
+- `multiline` undeclared: `RegExp.multiline` is not supported
+- `rightContext` undeclared: `RegExp.rightContext` is not supported
 - `RegExp.prototype.Symbol(Symbol.match)` unclear: array index must be a number, found `symbol`
 - `RegExp.prototype.Symbol(Symbol.matchAll)` unclear: array index must be a number, found `symbol`
 - `RegExp.prototype.Symbol(Symbol.replace)` unclear: array index must be a number, found `symbol`
@@ -721,7 +721,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `from` unclear: `ReadableStream.from` is not built yet; `new ReadableStream({ start(c) { ... } })` is what enqueues a known sequence
 - `ReadableStream.prototype.Symbol(Symbol.asyncIterator)` unclear: array index must be a number, found `symbol`
 - `ReadableStream.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `ReadableStream.prototype.pipeThrough` unclear: `pipeThrough` takes a `TransformStream`, a `TextDecoderStream` or a `TextEncoderStream`; this is a number
+- `ReadableStream.prototype.pipeThrough` unclear: `pipeThrough` takes a `readable` and a `writable` to pipe through; this is a number
 - `ReadableStream.prototype.pipeTo` unclear: expected `WritableStream<Uint8Array>`, found `(number) => number`
 - `ReadableStream.prototype.values` declared: `ReadableStream.prototype.values` is declared and not built yet
 
@@ -917,8 +917,8 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `URLPattern` no-type: unknown class `URLPattern`
 - `WebAssembly` no-type: `WebAssembly` is a type here rather than a value: there is no `WebAssembly` to call or read, only values that are one
 - `WritableStreamDefaultController` declared: `WritableStreamDefaultController` is declared but not implemented yet
-- `clearInterval` unclear: expected `Timeout`, found `(number) => number`
-- `clearTimeout` unclear: expected `Timeout`, found `(number) => number`
+- `clearInterval` unclear: expected `Timeout | undefined`, found `(number) => number`
+- `clearTimeout` unclear: expected `Timeout | undefined`, found `(number) => number`
 - `fetch` unclear: `fetch` takes a URL, a string or a `Request`, and this is a `() => void`
 - `localStorage` no-type: `localStorage` is not defined
 - `sessionStorage` no-type: `sessionStorage` is not defined
@@ -932,7 +932,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 ### `node:assert`: 14 of 41 built
 
-- `(the module itself, called)` unclear: `number` is not callable
+- `(the module itself, called)` unclear: `typeof import("node:assert")` is not callable
 - `Assert` undeclared: `Assert` is not a class
 - `AssertionError` undeclared: `AssertionError` is not a class
 - `doesNotMatch` unclear: `assert.doesNotMatch` takes a regular expression; this is a `string`
@@ -962,7 +962,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 ### `node:assert/strict`: 14 of 22 built
 
-- `(the module itself, called)` unclear: `number` is not callable
+- `(the module itself, called)` unclear: `typeof import("node:assert.strict")` is not callable
 - `Assert` undeclared: `Assert` is not a class
 - `AssertionError` undeclared: `AssertionError` is not a class
 - `doesNotMatch` unclear: `assert.doesNotMatch` takes a regular expression; this is a `string`
@@ -1056,8 +1056,8 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 ### `node:buffer`: 59 of 122 built
 
-- `Blob` undeclared: `Blob` is not a class
-- `File` undeclared: `File` is not a class
+- `Blob` unclear: `new Blob` needs its parts
+- `File` unclear: `new File` needs its parts
 - `INSPECT_MAX_BYTES` undeclared: `buffer.INSPECT_MAX_BYTES` is not supported
 - `atob` undeclared: `buffer.atob` is not supported
 - `btoa` undeclared: `buffer.btoa` is not supported
@@ -1137,7 +1137,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 ### `node:console`: 18 of 46 built
 
-- `Console` undeclared: `Console` is not a class
+- `Console` unclear: `new Console` takes a stream to write to and optionally one for errors
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 - `context` undeclared: `console.context` is not supported
 - `createTask` undeclared: `console.createTask` is not supported
@@ -1524,7 +1524,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 ### `node:events`: 0 of 33 built
 
-- `(the module itself, called)` unclear: `number` is not callable
+- `(the module itself, called)` unclear: `typeof import("node:events")` is not callable
 - `EventEmitter` declared: `EventEmitter` is declared but not implemented yet
 - `EventEmitterAsyncResource` undeclared: `events.EventEmitterAsyncResource` is not supported
 - `addAbortListener` undeclared: `events.addAbortListener` is not supported
@@ -1560,7 +1560,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 ### `node:ffi`: 2 of 65 built
 
-- `DynamicLibrary` no-type: `dlopen` is not defined. It is `node:ffi`'s: `import { dlopen } from "node:ffi"`
+- `DynamicLibrary` unclear: `new DynamicLibrary` needs a path to open
 - `dlclose` unclear: expected `DynamicLibrary`, found `(number) => number`
 - `dlopen` unclear: `dlopen` takes 1..2 argument(s)
 - `dlsym` unclear: expected `DynamicLibrary`, found `null`
@@ -1700,10 +1700,10 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 ### `node:http`: 31 of 150 built
 
 - `CloseEvent` undeclared: `http.CloseEvent` is not supported
-- `IncomingMessage` declared: `http.IncomingMessage` is declared but not implemented yet
+- `IncomingMessage` no-type: unknown class `IncomingMessage`
 - `MessageEvent` undeclared: `http.MessageEvent` is not supported
-- `OutgoingMessage` undeclared: `OutgoingMessage` is not a class
-- `ServerResponse` declared: `http.ServerResponse` is declared but not implemented yet
+- `OutgoingMessage` no-type: unknown class `OutgoingMessage`
+- `ServerResponse` no-type: unknown class `ServerResponse`
 - `WebSocket` undeclared: `http.WebSocket` is not supported
 - `setGlobalProxyFromEnv` undeclared: `http.setGlobalProxyFromEnv` is not supported
 - `setMaxIdleHTTPParsers` undeclared: `http.setMaxIdleHTTPParsers` is not supported
@@ -2158,7 +2158,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 ### `node:module`: 2 of 33 built
 
-- `(the module itself, called)` unclear: `number` is not callable
+- `(the module itself, called)` unclear: `typeof import("node:module")` is not callable
 - `Module` undeclared: `Module` is not a class
 - `SourceMap` undeclared: `SourceMap` is not a class
 - `createRequire` declared: `module.createRequire` is declared and not built: this loads or resolves code by a name computed at run time, and every import here is resolved while compiling
@@ -2284,7 +2284,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:perf_hooks.constants.NODE_PERFORMANCE_MILESTONE_TIME_ORIGIN_TIMESTAMP` undeclared: `perf_hooks.constants` is not supported
 - `node:perf_hooks.constants.NODE_PERFORMANCE_MILESTONE_V8_START` undeclared: `perf_hooks.constants` is not supported
 
-### `node:process`: 73 of 244 built
+### `node:process`: 74 of 244 built
 
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 - `addUncaughtExceptionCaptureCallback` undeclared: `process.addUncaughtExceptionCaptureCallback` is not supported
@@ -2296,7 +2296,6 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `execve` undeclared: `process.execve` is not supported
 - `finalization` undeclared: `process.finalization` is not supported
 - `getActiveResourcesInfo` undeclared: `process.getActiveResourcesInfo` is not supported
-- `getBuiltinModule` unclear: `getBuiltinModule` answers the module its argument names, so the specifier has to be written at the call
 - `hasUncaughtExceptionCaptureCallback` declared: `process.hasUncaughtExceptionCaptureCallback` is declared and not built yet
 - `moduleLoadList` undeclared: `process.moduleLoadList` is not supported
 - `noProcessWarnings` undeclared: `process.noProcessWarnings` is not supported
@@ -2508,13 +2507,13 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 ### `node:stream`: 0 of 170 built
 
-- `(the module itself, called)` unclear: `number` is not callable
+- `(the module itself, called)` unclear: `typeof import("node:stream")` is not callable
 - `Duplex` no-type: unknown class `Duplex`
 - `PassThrough` no-type: unknown class `PassThrough`
-- `Readable` declared: `stream.Readable` is declared but not implemented yet
+- `Readable` no-type: unknown class `Readable`
 - `Stream` no-type: unknown class `Stream`
 - `Transform` no-type: unknown class `Transform`
-- `Writable` declared: `stream.Writable` is declared but not implemented yet
+- `Writable` no-type: unknown class `Writable`
 - `addAbortSignal` undeclared: `stream.addAbortSignal` is not supported
 - `compose` undeclared: `stream.compose` is not supported
 - `destroy` undeclared: `stream.destroy` is not supported
@@ -2689,24 +2688,24 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 ### `node:stream/web`: 0 of 18 built
 
-- `ByteLengthQueuingStrategy` undeclared: `ByteLengthQueuingStrategy` is not a class
-- `CompressionStream` undeclared: `CompressionStream` is not a class
-- `CountQueuingStrategy` undeclared: `CountQueuingStrategy` is not a class
-- `DecompressionStream` undeclared: `DecompressionStream` is not a class
-- `ReadableByteStreamController` undeclared: `ReadableByteStreamController` is not a class
-- `ReadableStream` undeclared: `ReadableStream` is not a class
-- `ReadableStreamBYOBReader` undeclared: `ReadableStreamBYOBReader` is not a class
-- `ReadableStreamBYOBRequest` undeclared: `ReadableStreamBYOBRequest` is not a class
-- `ReadableStreamDefaultController` undeclared: `ReadableStreamDefaultController` is not a class
-- `ReadableStreamDefaultReader` undeclared: `ReadableStreamDefaultReader` is not a class
+- `ByteLengthQueuingStrategy` unclear: `ByteLengthQueuingStrategy` is not built yet: a chunk counts as one here, and counting its bytes instead is the `size` a strategy would carry
+- `CompressionStream` unclear: `new CompressionStream` needs its format
+- `CountQueuingStrategy` unclear: `CountQueuingStrategy` is not built yet; write the strategy out as `{ highWaterMark: n }`, which is what a chunk counting as one already means here
+- `DecompressionStream` unclear: `new DecompressionStream` needs its format
+- `ReadableByteStreamController` unclear: the BYOB reader is not built yet: `read(view)` answers a view over the caller's own buffer, which is the aliasing question `subarray` also waits on
+- `ReadableStream` unclear: `new ReadableStream` needs a source here, as `{ pull(c) { ... } }`
+- `ReadableStreamBYOBReader` unclear: the BYOB reader is not built yet: `read(view)` answers a view over the caller's own buffer, which is the aliasing question `subarray` also waits on
+- `ReadableStreamBYOBRequest` unclear: the BYOB reader is not built yet: `read(view)` answers a view over the caller's own buffer, which is the aliasing question `subarray` also waits on
+- `ReadableStreamDefaultController` declared: `ReadableStreamDefaultController` is declared but not implemented yet
+- `ReadableStreamDefaultReader` unclear: `new ReadableStreamDefaultReader` needs a `ReadableStream` to lock
 - `ReadableStreamTee` undeclared: `ReadableStreamTee` is not a class
-- `TextDecoderStream` undeclared: `TextDecoderStream` is not a class
-- `TextEncoderStream` undeclared: `TextEncoderStream` is not a class
-- `TransformStream` undeclared: `TransformStream` is not a class
-- `TransformStreamDefaultController` undeclared: `TransformStreamDefaultController` is not a class
-- `WritableStream` undeclared: `WritableStream` is not a class
-- `WritableStreamDefaultController` undeclared: `WritableStreamDefaultController` is not a class
-- `WritableStreamDefaultWriter` undeclared: `WritableStreamDefaultWriter` is not a class
+- `TextDecoderStream` unclear: `TextDecoderStream` options have to be written out here, as `{ fatal: true }`
+- `TextEncoderStream` unclear: `new TextEncoderStream` takes no arguments; it is always UTF-8
+- `TransformStream` unclear: `new TransformStream` needs a transformer here, as `{ transform(chunk, c) { ... } }`
+- `TransformStreamDefaultController` declared: `TransformStreamDefaultController` is declared but not implemented yet
+- `WritableStream` unclear: `new WritableStream` needs a sink here, as `{ write(chunk) { ... } }`
+- `WritableStreamDefaultController` declared: `WritableStreamDefaultController` is declared but not implemented yet
+- `WritableStreamDefaultWriter` unclear: `new WritableStreamDefaultWriter` needs a `WritableStream` to lock
 
 ### `node:string_decoder`: 3 of 7 built
 
@@ -2743,7 +2742,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `DEFAULT_ECDH_CURVE` undeclared: `tls.DEFAULT_ECDH_CURVE` is not supported
 - `DEFAULT_MAX_VERSION` undeclared: `tls.DEFAULT_MAX_VERSION` is not supported
 - `DEFAULT_MIN_VERSION` undeclared: `tls.DEFAULT_MIN_VERSION` is not supported
-- `SecureContext` undeclared: `SecureContext` is not a class
+- `SecureContext` declared: `SecureContext` is declared but not implemented yet
 - `Server` declared: `tls.createServer` is declared and not built: node's `tls.createServer` answers an `EventEmitter` whose `secureConnection` event carries the socket; `tls.listen` and `server.accept(context)` are that server with the promise shape this module takes, and `https.createServer` is the event-shaped one over HTTP
 - `checkServerIdentity` unclear: `checkServerIdentity` takes the object `getPeerCertificate()` answers, and this is a `string`
 - `connect` unclear: `connect` takes a port, and this is a `string`
@@ -2799,9 +2798,9 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 ### `node:url`: 2 of 19 built
 
-- `URL` undeclared: `URL` is not a class
+- `URL` unclear: `new URL` needs a URL to parse
 - `URLPattern` undeclared: `URLPattern` is not a class
-- `URLSearchParams` undeclared: `URLSearchParams` is not a class
+- `URLSearchParams` unclear: `new URLSearchParams` takes 1 argument(s) here and was given 2
 - `Url` undeclared: `Url` is not a class
 - `domainToASCII` undeclared: `url.domainToASCII` is not supported
 - `domainToUnicode` undeclared: `url.domainToUnicode` is not supported
@@ -2821,8 +2820,8 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 - `MIMEParams` undeclared: `MIMEParams` is not a class
 - `MIMEType` undeclared: `MIMEType` is not a class
-- `TextDecoder` undeclared: `TextDecoder` is not a class
-- `TextEncoder` undeclared: `TextEncoder` is not a class
+- `TextDecoder` unclear: `TextDecoder` options have to be written out here, as `{ fatal: true }`
+- `TextEncoder` unclear: `new TextEncoder` takes no arguments; it is always UTF-8
 - `aborted` declared: `util.aborted` is declared and not built yet
 - `callbackify` declared: `util.callbackify` is declared and not built yet
 - `convertProcessSignalToExitCode` undeclared: `util.convertProcessSignalToExitCode` is not supported
@@ -2876,9 +2875,9 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 ### `node:worker_threads`: 14 of 37 built
 
-- `BroadcastChannel` undeclared: `BroadcastChannel` is not a class
-- `MessageChannel` undeclared: `MessageChannel` is not a class
-- `MessagePort` undeclared: `MessagePort` is not a class
+- `BroadcastChannel` no-type: unknown class `BroadcastChannel`
+- `MessageChannel` unclear: `new MessageChannel` takes no arguments
+- `MessagePort` declared: `MessagePort` is declared but not implemented yet
 - `SHARE_ENV` unclear: cannot declare a variable of type void
 - `Worker` unclear: `./w.ts` is not a file
 - `isMarkedAsUntransferable` declared: `worker_threads.isMarkedAsUntransferable` is declared and not built yet
