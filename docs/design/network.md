@@ -948,6 +948,41 @@ written. What would land without it is a one-in-one-out mapper, which
 `TransformStream` already does in full with a controller that can enqueue as
 often as it likes. `this` in an object literal comes first, or neither does.
 
+`Readable.from` over a generator or an async generator is the one `Readable`
+that is not an adapter. An array is pushed whole because its elements exist
+before the stream does; a generator's body is the program's own code, so when
+each step runs is a line printed in a different place, and node's answer is not
+one rule. Measured on node 26: a `for await` over an async generator finds it a
+step ahead, one over a sync generator finds it exactly level until a turn of
+the loop passes between two chunks, a `data` listener finds a sync generator a
+step ahead and an async one level, and a stream nothing reads never starts its
+generator. The web stream's appetite is one rule for every consumer and cannot
+say that, so `FromSource` in `runtime/nodestream.c` is node's object-mode
+`Readable` with a mark of one and `from.js` over it, cut down to the state such
+a stream reaches and with node's names so the two read side by side; each tick
+there is `tsi_defer_tick` here. A web stream is made only where `Readable.toWeb`
+or a `pipe` asks for one, and is fed the way node's adapter feeds one, by
+listening. Leaving a `for await` early destroys the stream, which is `return()`
+on a generator stopped at a `yield`, and `tests/conformance/readable_from_iterator.ts`
+holds every one of those orders to node.
+
+Three things there are not node's. An async generator has no `return()` or
+`throw()` in this compiler, so one behind a destroyed stream is let go rather
+than closed and its `finally` does not run, which is what a `break` out of a
+`for await` over one already does. `destroy(error)` closes a sync generator
+with `return()` where node calls `throw(error)`, so a `catch` around the
+`yield` it stopped at is not entered. And a builtin iterator, a `Set` and a
+`Map` are refused by name, nothing stepping one of those from the runtime.
+
+A zlib stream is not one of node's either, and it is what stops
+`readable.pipe(createGunzip())`. `createGunzip()` answers an object fed a
+chunk at a time whose `write` hands back what the chunk produced
+([crypto.md](crypto.md)), where node's is a `Transform` whose `write` answers
+whether to go on and whose output is read from the other side. The two cannot
+be one member, so `chunkSize` and the three marks beside it, which size
+node's `Transform` and nothing here, are refused by name, and a `pipe` into
+one is a type error naming the `Writable` it wanted.
+
 HTTP/3 is [http.md](http.md)'s, and the part of it that is this area's is the
 UDP path: `runtime/dgram.c` opens and polls `SOCK_DGRAM`, so the descriptor
 half exists, and what does not is a connection demultiplexed by QUIC connection

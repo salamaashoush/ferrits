@@ -620,8 +620,17 @@ exceed node's, and a program that writes it does not run there. The options
 object reads `level` and, on the one-shot shapes, `maxOutputLength`, and
 nothing else, because the window, the memory level and the strategy each
 change the bytes, so one accepted and ignored would be a wrong answer rather
-than a gap. Which names are options, and of which members, is one list in
-`crates/tsllvm/src/api/zlib.rs` that the type rule and the lowering both ask;
+than a gap. `chunkSize` and the three `highWaterMark` names change none of
+them and are refused for a different reason, which the refusal says: they size
+node's `Transform`, the chunks it hands on and what it buffers either side, and
+a stream here answers what each `write` produced. The object is read where the
+call wrote it, through any parentheses, `as` or `satisfies` around it.
+`{ level: 9 } as object` is typed `object`, which names no field, and is still
+`{ level: 9 }` on the page. So the type rule asks for the fields that were
+written (`Ret::written_fields`) and the lowering reads the same literal
+(`infer::written_object`). Which names are options, and of which members, is
+one list in `crates/tsllvm/src/api/zlib.rs` that the type rule and the
+lowering both ask;
 the defaults and the ranges are the runtime's, read the way node's
 `checkRangesOrGetDefault` reads them, so a NaN is the default and anything
 else out of range is node's `ERR_OUT_OF_RANGE` in node's words. Those words
