@@ -35,12 +35,12 @@
   ],
   "counts": {
     "all": {
-      "built": 5226,
+      "built": 5237,
       "declared": 1112,
-      "undeclared": 1445,
-      "no-type": 323,
+      "undeclared": 1434,
+      "no-type": 322,
       "no-module": 165,
-      "unclear": 739,
+      "unclear": 740,
       "total": 9010
     },
     "realms": {
@@ -54,21 +54,21 @@
         "total": 952
       },
       "web": {
-        "built": 223,
+        "built": 224,
         "declared": 17,
         "undeclared": 74,
-        "no-type": 124,
+        "no-type": 123,
         "no-module": 0,
         "unclear": 146,
         "total": 584
       },
       "node": {
-        "built": 838,
+        "built": 848,
         "declared": 99,
-        "undeclared": 1351,
+        "undeclared": 1340,
         "no-type": 172,
         "no-module": 165,
-        "unclear": 510,
+        "unclear": 511,
         "total": 3135
       },
       "tsllvm": {
@@ -141,28 +141,28 @@
     },
     "targets": {
       "wasm32-wasip1": {
-        "built": 1617,
-        "refused": 133,
+        "built": 1625,
+        "refused": 136,
         "failed": 0,
-        "probed": 1750
+        "probed": 1761
       },
       "wasm32-wasip2": {
-        "built": 1715,
+        "built": 1726,
         "refused": 35,
         "failed": 0,
-        "probed": 1750
+        "probed": 1761
       },
       "wasm32-wasip3": {
-        "built": 1715,
+        "built": 1726,
         "refused": 35,
         "failed": 0,
-        "probed": 1750
+        "probed": 1761
       },
       "wasm32-wasip1-threads": {
-        "built": 1637,
-        "refused": 113,
+        "built": 1645,
+        "refused": 116,
         "failed": 0,
-        "probed": 1750
+        "probed": 1761
       }
     }
   },
@@ -23413,12 +23413,17 @@
       "surface": "node:crypto",
       "name": "subtle",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`crypto.subtle` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26044,12 +26049,17 @@
       "surface": "node:dns",
       "name": "ADDRCONFIG",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns.ADDRCONFIG` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26070,12 +26080,17 @@
       "surface": "node:dns",
       "name": "ALL",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns.ALL` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26395,12 +26410,17 @@
       "surface": "node:dns",
       "name": "V4MAPPED",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns.V4MAPPED` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26434,8 +26454,8 @@
       "surface": "node:dns",
       "name": "lookup",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dns.lookup` is not supported",
+      "verdict": "unclear",
+      "reason": "`lookup` needs its callback, which is its last argument",
       "engines": [
         "node"
       ],
@@ -26460,12 +26480,17 @@
       "surface": "node:dns",
       "name": "promises",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`dns.promises` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -30181,12 +30206,17 @@
       "surface": "node:fs",
       "name": "promises",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`fs.promises` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -44147,12 +44177,17 @@
       "surface": "node:perf_hooks",
       "name": "performance",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`perf_hooks.performance` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -44898,12 +44933,17 @@
       "surface": "node:process",
       "name": "getActiveResourcesInfo",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`process.getActiveResourcesInfo` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -45259,12 +45299,17 @@
       "surface": "node:process",
       "name": "report",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`process.report` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -50499,12 +50544,17 @@
       "surface": "node:stream",
       "name": "promises",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`stream.promises` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -110522,12 +110572,17 @@
       "surface": "globals",
       "name": "SubtleCrypto",
       "kind": "class",
-      "verdict": "no-type",
-      "reason": "unknown class `SubtleCrypto`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",

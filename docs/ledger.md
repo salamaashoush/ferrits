@@ -9,12 +9,12 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **5226** built
+- **5237** built
 - **1112** declared and refused by name
-- **1445** refused, and not in the API table at all
-- **323** on a type that does not exist here
+- **1434** refused, and not in the API table at all
+- **322** on a type that does not exist here
 - **165** on a module this compiler does not implement
-- **739** known to the checker, no probe could call them
+- **740** known to the checker, no probe could call them
 - 9010 members in all
 
 Every bucket but the first is a compile error naming the member, so the
@@ -31,10 +31,11 @@ surface's name. The `tsllvm:` realm is the table's word and is not on this
 axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 `tsllvm:parallel` except the threaded one, and `tsllvm:sql` on preview 1.
 
-### `wasm32-wasip1`: 1617 of 1750 built members compile, 133 refused by name
+### `wasm32-wasip1`: 1625 of 1761 built members compile, 136 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
+- `node:dns`, 3: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:dns/promises`, 13: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:ffi`, 2: `node:ffi`: a WebAssembly module opens no shared library
 - `node:http`, 30: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it
@@ -49,7 +50,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebSocket`, 8: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `globals`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip2`: 1715 of 1750 built members compile, 35 refused by name
+### `wasm32-wasip2`: 1726 of 1761 built members compile, 35 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 2: `node:ffi`: a WebAssembly module opens no shared library
@@ -59,7 +60,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 4: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip3`: 1715 of 1750 built members compile, 35 refused by name
+### `wasm32-wasip3`: 1726 of 1761 built members compile, 35 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 2: `node:ffi`: a WebAssembly module opens no shared library
@@ -69,10 +70,11 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 4: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip1-threads`: 1637 of 1750 built members compile, 113 refused by name
+### `wasm32-wasip1-threads`: 1645 of 1761 built members compile, 116 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
+- `node:dns`, 3: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:dns/promises`, 13: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:ffi`, 2: `node:ffi`: a WebAssembly module opens no shared library
 - `node:http`, 30: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it
@@ -892,7 +894,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 - `WritableStreamDefaultWriter.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
-### `globals`: 38 of 66 built
+### `globals`: 39 of 66 built
 
 - `BroadcastChannel` no-type: unknown class `BroadcastChannel`
 - `ByteLengthQueuingStrategy` unclear: `ByteLengthQueuingStrategy` is not built yet: a chunk counts as one here, and counting its bytes instead is the `size` a strategy would carry
@@ -912,7 +914,6 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `ReadableStreamBYOBRequest` unclear: the BYOB reader is not built yet: `read(view)` answers a view over the caller's own buffer, which is the aliasing question `subarray` also waits on
 - `ReadableStreamDefaultController` declared: `ReadableStreamDefaultController` is declared but not implemented yet
 - `Storage` no-type: `localStorage` is not defined
-- `SubtleCrypto` no-type: unknown class `SubtleCrypto`
 - `TransformStreamDefaultController` declared: `TransformStreamDefaultController` is declared but not implemented yet
 - `URLPattern` no-type: unknown class `URLPattern`
 - `WebAssembly` no-type: `WebAssembly` is a type here rather than a value: there is no `WebAssembly` to call or read, only values that are one
@@ -1166,7 +1167,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:console.Console.prototype.trace` unclear: no receiver could be written for this surface
 - `node:console.Console.prototype.warn` unclear: no receiver could be written for this surface
 
-### `node:crypto`: 19 of 212 built
+### `node:crypto`: 20 of 212 built
 
 - `Certificate` undeclared: `Certificate` is not a class
 - `DiffieHellman` undeclared: `crypto.createDiffieHellman` is not supported
@@ -1227,7 +1228,6 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `setEngine` undeclared: `crypto.setEngine` is not supported
 - `setFips` undeclared: `crypto.setFips` is not supported
 - `sign` undeclared: `crypto.sign` is not supported
-- `subtle` undeclared: `crypto.subtle` is not supported
 - `verify` undeclared: `crypto.verify` is not supported
 - `webcrypto` undeclared: `crypto.webcrypto` is not supported
 - `node:crypto.Certificate.exportChallenge` undeclared: `Certificate` is not exported by `node:crypto`
@@ -1399,11 +1399,9 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:diagnostics_channel.Channel.prototype.unbindStore` undeclared: `Channel<unknown>` has no method `unbindStore`
 - `node:diagnostics_channel.Channel.prototype.withStoreScope` undeclared: `Channel<unknown>` has no method `withStoreScope`
 
-### `node:dns`: 0 of 65 built
+### `node:dns`: 4 of 65 built
 
-- `ADDRCONFIG` undeclared: `dns.ADDRCONFIG` is not supported
 - `ADDRGETNETWORKPARAMS` undeclared: `dns.ADDRGETNETWORKPARAMS` is not supported
-- `ALL` undeclared: `dns.ALL` is not supported
 - `BADFAMILY` undeclared: `dns.BADFAMILY` is not supported
 - `BADFLAGS` undeclared: `dns.BADFLAGS` is not supported
 - `BADHINTS` undeclared: `dns.BADHINTS` is not supported
@@ -1428,12 +1426,10 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `Resolver` undeclared: `Resolver` is not a class
 - `SERVFAIL` undeclared: `dns.SERVFAIL` is not supported
 - `TIMEOUT` undeclared: `dns.TIMEOUT` is not supported
-- `V4MAPPED` undeclared: `dns.V4MAPPED` is not supported
 - `getDefaultResultOrder` undeclared: `dns.getDefaultResultOrder` is not supported
 - `getServers` undeclared: `dns.getServers` is not supported
-- `lookup` undeclared: `dns.lookup` is not supported
+- `lookup` unclear: `lookup` needs its callback, which is its last argument
 - `lookupService` undeclared: `dns.lookupService` is not supported
-- `promises` undeclared: `dns.promises` is not supported
 - `resolve` undeclared: `dns.resolve` is not supported
 - `resolve4` undeclared: `dns.resolve4` is not supported
 - `resolve6` undeclared: `dns.resolve6` is not supported
@@ -1624,7 +1620,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:ffi.types.UINT_8` undeclared: `ffi.types` is not supported
 - `node:ffi.types.VOID` undeclared: `ffi.types` is not supported
 
-### `node:fs`: 124 of 187 built
+### `node:fs`: 125 of 187 built
 
 - `FileReadStream` undeclared: `fs.FileReadStream` is not supported
 - `FileWriteStream` undeclared: `fs.FileWriteStream` is not supported
@@ -1654,7 +1650,6 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `openAsBlob` declared: `fs.openAsBlob` is declared and not built yet
 - `openAsBlobSync` declared: `fs.openAsBlobSync` is declared and not built yet
 - `opendir` undeclared: `fs.opendir` is not supported
-- `promises` undeclared: `fs.promises` is not supported
 - `read` undeclared: `fs.read` is not supported
 - `readSync` unclear: expected `number`, found `string`
 - `readv` undeclared: `fs.readv` is not supported
@@ -2241,7 +2236,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:path.win32.sep` undeclared: `path.win32` is not supported
 - `node:path.win32.toNamespacedPath` undeclared: `path.win32` is not supported
 
-### `node:perf_hooks`: 0 of 40 built
+### `node:perf_hooks`: 1 of 40 built
 
 - `Performance` undeclared: `Performance` is not a class
 - `PerformanceEntry` undeclared: `PerformanceEntry` is not a class
@@ -2255,7 +2250,6 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `eventLoopUtilization` undeclared: `perf_hooks.eventLoopUtilization` is not supported
 - `importHistogram` undeclared: `perf_hooks.importHistogram` is not supported
 - `monitorEventLoopDelay` declared: `perf_hooks.monitorEventLoopDelay` is declared and not built yet
-- `performance` undeclared: `perf_hooks.performance` is not supported
 - `timerify` undeclared: `perf_hooks.timerify` is not supported
 - `node:perf_hooks.constants.NODE_PERFORMANCE_ENTRY_TYPE_DNS` undeclared: `perf_hooks.constants` is not supported
 - `node:perf_hooks.constants.NODE_PERFORMANCE_ENTRY_TYPE_GC` undeclared: `perf_hooks.constants` is not supported
@@ -2284,7 +2278,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:perf_hooks.constants.NODE_PERFORMANCE_MILESTONE_TIME_ORIGIN_TIMESTAMP` undeclared: `perf_hooks.constants` is not supported
 - `node:perf_hooks.constants.NODE_PERFORMANCE_MILESTONE_V8_START` undeclared: `perf_hooks.constants` is not supported
 
-### `node:process`: 74 of 244 built
+### `node:process`: 76 of 244 built
 
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 - `addUncaughtExceptionCaptureCallback` undeclared: `process.addUncaughtExceptionCaptureCallback` is not supported
@@ -2295,14 +2289,12 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `domain` undeclared: `process.domain` is not supported
 - `execve` undeclared: `process.execve` is not supported
 - `finalization` undeclared: `process.finalization` is not supported
-- `getActiveResourcesInfo` undeclared: `process.getActiveResourcesInfo` is not supported
 - `hasUncaughtExceptionCaptureCallback` declared: `process.hasUncaughtExceptionCaptureCallback` is declared and not built yet
 - `moduleLoadList` undeclared: `process.moduleLoadList` is not supported
 - `noProcessWarnings` undeclared: `process.noProcessWarnings` is not supported
 - `openStdin` undeclared: `process.openStdin` is not supported
 - `reallyExit` undeclared: `process.reallyExit` is not supported
 - `ref` undeclared: `process.ref` is not supported
-- `report` undeclared: `process.report` is not supported
 - `setSourceMapsEnabled` declared: `process.setSourceMapsEnabled` is declared and not built: a compiled program has no JavaScript frames for a source map to name
 - `setUncaughtExceptionCaptureCallback` declared: `process.setUncaughtExceptionCaptureCallback` is declared and not built yet
 - `sourceMapsEnabled` undeclared: `process.sourceMapsEnabled` is not supported
@@ -2505,7 +2497,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:sqlite.StatementSync.prototype.setReturnArrays` declared: `StatementSync.prototype.setReturnArrays` is declared and not built: what a statement answers is its type here, settled where it was prepared, and a call cannot change one a program is already compiled against; `Object.values` of a row reads it positionally
 - `node:sqlite.StatementSync.prototype.stat` unclear: expected `"autoindex" | "memused" | "reprepare" | "run" | "sort"`, found `"a"`
 
-### `node:stream`: 0 of 170 built
+### `node:stream`: 1 of 170 built
 
 - `(the module itself, called)` unclear: `typeof import("node:stream")` is not callable
 - `Duplex` no-type: unknown class `Duplex`
@@ -2526,7 +2518,6 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `isReadable` undeclared: `stream.isReadable` is not supported
 - `isWritable` undeclared: `stream.isWritable` is not supported
 - `pipeline` unclear: `pipeline` takes 3..3 argument(s)
-- `promises` undeclared: `stream.promises` is not supported
 - `setDefaultHighWaterMark` undeclared: `stream.setDefaultHighWaterMark` is not supported
 - `node:stream.Duplex.from` undeclared: `Duplex` is not exported by `node:stream`
 - `node:stream.Duplex.fromWeb` undeclared: `Duplex` is not exported by `node:stream`
