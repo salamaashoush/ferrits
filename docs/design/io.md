@@ -265,7 +265,18 @@ declared in `crates/tsllvm/src/api/stats.rs` and
 `crates/tsllvm/src/api/filehandle.rs`, and neither needed a helper per member:
 a `Stats` is fourteen numbers behind one accessor and seven mode tests behind
 another, with the index and the `S_IFMT` value passed as constants by the
-table. A `FileHandle` owns its descriptor. `close` gives it back and the drop
+table. `{ bigint: true }` on any `stat` answers node's second class, a
+`BigIntStats`, and it is a second surface over the same object rather than a
+second object: `TsStats` keeps the ten integers and the four `timespec`s as the
+kernel answered them, so `Stats` reads an inode as the 53 bits a double holds
+and `BigIntStats` reads all 64, and a time past 2262 is exact where its
+nanoseconds no longer fit a word. Which class a call answers is a result type,
+so the flag is read where it is written and a `bigint` that arrives as a value
+is refused by name; held as a value, `stat` is the call that wrote no options.
+`watchFile` still refuses the flag by name, a listener's parameters being
+declared rather than read off an option, and the callback forms take no options
+for the reason above.
+A `FileHandle` owns its descriptor. `close` gives it back and the drop
 closes it too, so a program that forgets to close one does not leak a
 descriptor per call, which is the failure that takes a process down rather than
 growing it, and `tests/leaks/fs_promises.ts` opens one per turn and never

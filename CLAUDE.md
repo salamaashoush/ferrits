@@ -340,8 +340,8 @@ unresolved-reference scan finds no reason to pull the module in;
 `GLOBAL_LIBRARY_MEMBERS` is the list of member names that carry it as well, and
 the four `Stats` instants are on it for the same reason. What those four needed
 from the table was a number rather than a type, which is `atimeNs` and its
-three siblings: node has them under `bigint: true` and this compiler has one
-`Stats` rather than two shapes of it.
+three siblings: node has them under `bigint: true` only, and here the plain
+`Stats` carries them as well as the `BigIntStats` that option answers.
 
 **A new builtin type** that carries no type of its own, which is most of them,
 is one row in `ty::BUILTINS` holding its surface, its `dup`/`drop` pair and its

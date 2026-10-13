@@ -46,7 +46,8 @@ into a file that names `toTemporalInstant` and never names `Temporal`. The four
 `Stats` instants are the same mechanism, and they read `atimeNs` and its
 siblings rather than the doubles, which are short about four hundred
 nanoseconds for any date since 1970; those are node's own names under
-`bigint: true` and are always here.
+`bigint: true` and are always here. A `BigIntStats` carries the same four
+instants, declared beside them.
 
 ## The library
 
