@@ -354,7 +354,15 @@ container carries the word that says what its slots hold, so a `string[]`
 crosses into an `unknown` for the cost of an `or` and keeps its identity; a
 container that came from a typed value has its slots read only after that
 word is asked, in the three places a payload is walked (narrowing, the
-printer, `JSON.stringify`).
+printer, `JSON.stringify`). An array of objects the compiler laid out says
+it by another word, `TSI_ANY_DESC`, beside the id a described box of that
+element carries. Those are a layout's, a class's and a discriminated union's.
+The operations already held the id for a caught exception, so a slot is read
+as a box of that id built around the object itself. `JSON.stringify`, the
+copy and a read back at the array's own type all go through it
+(`tests/conformance/object_arrays_under_unknown.ts`). An array of objects the
+runtime lays out, a `Date[]` or a `Uint8Array[]`, has the runtime's
+operations, which carry no id, and is still refused where it is widened.
 
 The seventh shape is the **described box**, `Ty::Described`: a pointer to a
 type id and a payload, with a table from the id to that type's counting pair,
