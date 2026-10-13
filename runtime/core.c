@@ -1413,7 +1413,9 @@ void ts_check_initialized(void *value, TsString *message) {
 // `TypeError` is the read's, naming the property it was after. The text is
 // built in a buffer the thread keeps, since a key has no length limit and
 // nothing after the throw could free one made here.
-[[noreturn]] static void null_access(int32_t is_null, TsString *key, int writing) {
+enum { NULL_READ, NULL_WRITE, NULL_IN };
+
+[[noreturn]] static void null_access(int32_t is_null, TsString *key, int access) {
   static _Thread_local char *text = NULL;
   static _Thread_local size_t room = 0;
   const char *name = tsi_cstr(key);
@@ -1424,18 +1426,25 @@ void ts_check_initialized(void *value, TsString *message) {
     text = grown;
     room = need;
   }
-  snprintf(text, room, writing ? "Cannot set properties of %s (setting '%s')" : "Cannot read properties of %s (reading '%s')",
-           is_null ? "null" : "undefined", name);
+  const char *absent = is_null ? "null" : "undefined";
+  if (access == NULL_IN) snprintf(text, room, "Cannot use 'in' operator to search for '%s' in %s", name, absent);
+  else
+    snprintf(text, room, access == NULL_WRITE ? "Cannot set properties of %s (setting '%s')" : "Cannot read properties of %s (reading '%s')",
+             absent, name);
   tsi_throw_named("TypeError", text);
 }
 
 [[noreturn]] void ts_null_read(int32_t is_null, TsString *key);
-[[noreturn]] void ts_null_read(int32_t is_null, TsString *key) { null_access(is_null, key, 0); }
+[[noreturn]] void ts_null_read(int32_t is_null, TsString *key) { null_access(is_null, key, NULL_READ); }
 
 // A write through a receiver that is not there, which a method called with
 // none makes: node's `TypeError` names the property it was setting.
 [[noreturn]] void ts_null_write(int32_t is_null, TsString *key);
-[[noreturn]] void ts_null_write(int32_t is_null, TsString *key) { null_access(is_null, key, 1); }
+[[noreturn]] void ts_null_write(int32_t is_null, TsString *key) { null_access(is_null, key, NULL_WRITE); }
+
+// `key in this` in the same method, which node refuses by its own name.
+[[noreturn]] void ts_null_in(int32_t is_null, TsString *key);
+[[noreturn]] void ts_null_in(int32_t is_null, TsString *key) { null_access(is_null, key, NULL_IN); }
 
 // A write to a property that has a getter and no setter, which a module's
 // strict mode makes a `TypeError` naming the property.

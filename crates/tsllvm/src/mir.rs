@@ -60,6 +60,12 @@ impl WitnessTable {
     pub const HEADER_SLOTS: u32 = 3;
 }
 
+/// The table `ts.view.<view>` answers for no object at all, which is the
+/// receiver of a method called off its object.
+pub fn absent_witness(view: u32) -> String {
+    format!("vt.{view}.undefined")
+}
+
 /// A function body. Methods, lambdas and the module's top level are all one of
 /// these; nothing about the CFG cares which it came from.
 #[derive(Debug)]

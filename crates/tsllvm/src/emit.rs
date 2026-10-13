@@ -2041,14 +2041,15 @@ impl<'a> Emitter<'a> {
         self.rt_used("ts_obj_dup");
         self.rt_used("ts_view_missing");
         let mut out = format!("\ndefine internal ptr @ts.view.{view}(ptr %p) #0 {{\nentry:\n");
-        // No object is no view, the way a method called off its object
-        // reads `this` as `undefined`: a body that never reads it runs.
-        out.push_str("  %isnull = icmp eq ptr %p, null\n  br i1 %isnull, label %none, label %read\nnone:\n  ret ptr null\nread:\n");
+        // No object is the view of `undefined`, the way a method called off
+        // its object reads `this`: a body that never reads through it runs,
+        // and one that does is in that table's entry, which throws.
+        out.push_str("  %isnull = icmp eq ptr %p, null\n  br i1 %isnull, label %none, label %read\nnone:\n  br label %make\nread:\n");
         out.push_str("  %kp = getelementptr inbounds i8, ptr %p, i64 -4\n  %k = load i32, ptr %kp\n");
         out.push_str("  %kind = and i32 %k, 255\n  %id0 = lshr i32 %k, 8\n  %id = and i32 %id0, 1048575\n");
         let _ = write!(out, "  %isw = icmp eq i32 %kind, {TS_OBJ_IFACE}\n  br i1 %isw, label %wit, label %lay\n");
         let mut blocks = String::new();
-        let mut phis: Vec<String> = Vec::new();
+        let mut phis: Vec<String> = vec![format!("[@{}, %none]", crate::mir::absent_witness(view))];
         let mut wit_arms: Vec<String> = Vec::new();
         let mut lay_arms: Vec<String> = Vec::new();
         for (n, arm) in arms.iter().enumerate() {
@@ -2067,9 +2068,7 @@ impl<'a> Emitter<'a> {
         );
         let _ = write!(out, "lay:\n  switch i32 %id, label %missing [{}]\n", lay_arms.join(" "));
         out.push_str(&blocks);
-        if phis.is_empty() {
-            out.push_str("make:\n  br label %missing\n");
-        } else {
+        {
             let _ = write!(out, "make:\n  %table = phi ptr {}\n", phis.join(", "));
             let _ = write!(out, "  call void @ts_obj_dup(ptr %p)\n  %w = call ptr @ts_alloc(i64 {})\n  store ptr %p, ptr %w\n", self.iface_size());
             out.push_str("  %tp = getelementptr inbounds %TsIface, ptr %w, i32 0, i32 1\n  store ptr %table, ptr %tp\n");

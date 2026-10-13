@@ -69,6 +69,9 @@ impl<'a> Builder<'a> {
         let operation = entry as usize / count;
         let field = self.a.shapes[view as usize].fields[slot].clone();
         let receiver = self.witnesses[symbol].receiver.clone();
+        if receiver == Ty::Undef {
+            return self.ensure_absent_entry(symbol, entry, operation, slot, &field);
+        }
         let held = self.a.data_member(&receiver, &field.name)
             .or_else(|| matches!(receiver.inner(), Ty::Fn(_)).then_some(Ty::Unknown));
         let source = if operation == 0 || (operation == 1 && held.is_none()) {
@@ -113,6 +116,87 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// One entry of the table a method's `this` is read through when it
+    /// was called with no receiver: the member's own entry, so the call
+    /// through it is the one any receiver takes, throwing what node throws
+    /// for a property of `undefined`.
+    fn ensure_absent_entry(&mut self, symbol: &str, entry: u32, operation: usize, slot: usize, field: &crate::infer::Field) {
+        let (name, target, helper) = match (operation, field.ty.inner()) {
+            (0, Ty::Fn(target)) => (format!("{symbol}.{slot}"), crate::ty::FnTy::clone(target), "ts_null_read"),
+            (0, _) => return,
+            (1, _) => (format!("{symbol}.get.{slot}"), crate::ty::FnTy::new(Vec::new(), field.ty.clone()), "ts_null_read"),
+            _ => (format!("{symbol}.set.{slot}"), crate::ty::FnTy::new(vec![field.ty.clone()], Ty::Void), "ts_null_write"),
+        };
+        let table = self.witnesses.get_mut(symbol).expect("registered witness");
+        if table.entries[entry as usize].is_some() { return; }
+        table.entries[entry as usize] = Some(name.clone());
+        let saved = self.swap_out();
+        self.start_adapter_body(&name, &target, Ty::Undef, None);
+        let key = Operand::Const(Const::Str(self.intern(&field.name)));
+        let throws = self.rt_call(helper, vec![Operand::Const(Const::Int(0)), key], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(throws));
+        self.terminate(Term::Unreachable);
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        self.extra.push(body);
+    }
+
+    /// The same for an operation the program asks of the value whole. Each
+    /// has the entry its slot is called at; `undefined` prints as itself,
+    /// and every other one is a read or a write through it.
+    fn absent_property(&mut self, name: &str, member: &str, access: PropertyAccess) {
+        let saved = self.swap_out();
+        let key = match access {
+            // The entry `property_adapter` writes, which a key is handed to.
+            PropertyAccess::Index | PropertyAccess::Has(_) => {
+                let ret = if access == PropertyAccess::Index { (Ty::Unknown, Repr::F64) } else { (Ty::Num, Repr::Int) };
+                self.body = Body::new(name.to_string(), ret);
+                let receiver = self.body.new_local(Ty::Undef, Repr::F64, None);
+                let key = self.body.new_local(Ty::Str, Repr::F64, None);
+                let count = self.body.new_local(Ty::Num, Repr::Int, None);
+                self.body.params.extend([receiver, key, count]);
+                let entry = self.fresh();
+                self.reachable.clear();
+                self.start_entry(entry);
+                Some(Operand::Copy(Place::Local(key)))
+            }
+            _ => {
+                let (params, ret) = match access {
+                    PropertyAccess::Keys => (Vec::new(), Ty::Array(Box::new(Ty::Str))),
+                    PropertyAccess::Present => (Vec::new(), Ty::Bool),
+                    PropertyAccess::Layout(target) => (Vec::new(), self.a.shape_ty(target)),
+                    PropertyAccess::Read => (Vec::new(), Ty::Unknown),
+                    PropertyAccess::Write => (vec![Ty::Unknown], Ty::Void),
+                    _ => (Vec::new(), Ty::Void),
+                };
+                self.start_adapter_body(name, &crate::ty::FnTy::new(params, ret), Ty::Undef, None);
+                matches!(access, PropertyAccess::Read | PropertyAccess::Write | PropertyAccess::Present)
+                    .then(|| Operand::Const(Const::Str(self.intern(member))))
+            }
+        };
+        let built = if let PropertyAccess::Inspect(depth) = access {
+            let absent = Operand::Const(Const::Undef);
+            self.ins_one(absent, &Ty::Undef, Repr::F64, depth).map(|()| self.terminate(Term::Return(None)))
+        } else {
+            let absent = Operand::Const(Const::Int(0));
+            let throws = match (access, key) {
+                (PropertyAccess::Write, Some(key)) => self.rt_call("ts_null_write", vec![absent, key], Ty::Void, Repr::Int),
+                (PropertyAccess::Has(_), Some(key)) => self.rt_call("ts_null_in", vec![absent, key], Ty::Void, Repr::Int),
+                (_, Some(key)) => self.rt_call("ts_null_read", vec![absent, key], Ty::Void, Repr::Int),
+                (_, None) => self.rt_call("ts_null_assert", vec![absent], Ty::Void, Repr::Int),
+            };
+            self.emit(StmtKind::Eval(throws));
+            self.terminate(Term::Unreachable);
+            Ok(())
+        };
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        match built {
+            Ok(()) => self.extra.push(body),
+            Err(error) => self.record(error),
+        }
+    }
+
     /// Extend the table only with property operations the program requests.
     /// Existing and future receivers share the same stable slots.
     pub(in crate::build) fn view_property_slot(&mut self, view: u32, name: &str, access: PropertyAccess) -> u32 {
@@ -134,6 +218,9 @@ impl<'a> Builder<'a> {
         let name = format!("{symbol}.property.{index}");
         table.properties[index] = Some(name.clone());
         let receiver = table.receiver.clone();
+        if receiver == Ty::Undef {
+            return self.absent_property(&name, &member, access);
+        }
         // What a view holds is written and printed as the value it is, with
         // every property it has, so the entry is that value's own walk.
         if matches!(access, PropertyAccess::Json | PropertyAccess::Inspect(_) | PropertyAccess::Keys) {
@@ -774,6 +861,7 @@ impl<'a> Builder<'a> {
             self.ensure_witness_table(&symbol, &ty, view);
             arms.push(crate::mir::ViewArm { is_view, id, table: symbol });
         }
+        self.ensure_witness_table(&crate::mir::absent_witness(view), &Ty::Undef, view);
         self.views.insert(view, arms);
     }
 
