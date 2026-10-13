@@ -914,7 +914,7 @@ impl<'a> Infer<'a> {
                 // already gets. `export const fromOption: <A>(self:
                 // Option<A>) => Array<A> = Option.toArray` is the shape.
                 if let Some(g) = e.generic_fn.clone()
-                    && let Some(t) = self.generic_as_value(&g, node)
+                    && let Some(t) = self.generic_as_value(&g, node, None)
                 {
                     return t;
                 }
@@ -3370,7 +3370,40 @@ impl<'a> Infer<'a> {
     /// The value type a bare name holds, for `typeof` in a type position:
     /// an import's, a binding's, a class's or a function's. `None` where the
     /// file binds nothing by that name.
-    fn query_value(&mut self, id: &IdentifierReference<'_>, span: Span) -> Option<Ty> {
+    /// The type a function declaration spells, read off the declaration:
+    /// `typeof f`, and `typeof f<A, B>` under the arguments written.
+    ///
+    /// Off the declaration and not the collected signature, because a member
+    /// written above the function names it before signatures are collected,
+    /// and because written arguments pick one instantiation of it.
+    fn function_query(&mut self, file: FileId, f: &'a Function<'a>, written: Vec<Ty>) -> Ty {
+        let save = std::mem::replace(&mut self.file, file);
+        let ret = f.return_type.as_deref().map(|r| &r.type_annotation);
+        let own = f.type_parameters.as_deref();
+        let scope = own.map(|ps| {
+            let mut scope = self.own_type_params(ps);
+            for (param, ty) in type_params_of(ps).into_iter().zip(&written) {
+                scope.insert(param.name, ty.clone());
+            }
+            scope
+        });
+        let pushed = scope.is_some();
+        self.type_params.extend(scope);
+        let mut sig = self.declared_signature(None, &f.params, ret);
+        sig.this_param = self.declared_receiver(f.this_param.as_deref()).map(Box::new);
+        if pushed {
+            self.type_params.pop();
+        }
+        // Left generic, a call through the value binds what is left as a
+        // call by name would.
+        if written.is_empty() {
+            self.attach_generic_signature(&mut sig, own, &f.params, ret);
+        }
+        self.file = save;
+        Ty::Fn(Box::new(sig))
+    }
+
+    fn query_value(&mut self, id: &IdentifierReference<'_>, span: Span, written: Vec<Ty>) -> Option<Ty> {
         let name = id.name.as_str().to_string();
         if let Some(sym) = self.sym_of(id) {
             if let Some((module, member)) = self.a.imports.get(&sym).cloned() {
@@ -3417,13 +3450,21 @@ impl<'a> Infer<'a> {
         if let Some(g) = self.generic_fns[self.file as usize].get(&name).cloned()
             && let GenericSyntax::Fn(f) = g.decl
         {
-            let save = self.file;
-            self.file = g.file;
-            let ret = f.return_type.as_deref().map(|r| &r.type_annotation);
-            let mut sig = self.declared_signature(f.type_parameters.as_deref(), &f.params, ret);
-            self.attach_generic_signature(&mut sig, f.type_parameters.as_deref(), &f.params, ret);
-            self.file = save;
-            return Some(Ty::Fn(Box::new(sig)));
+            return Some(self.function_query(g.file, f, written));
+        }
+        // A function this file declares further down than the member naming
+        // it, whose signature nothing has collected yet. One that says what
+        // it answers is what its declaration spells; one that does not is
+        // read off its body, which no pass has reached.
+        let body = &self.graph.unit(self.file).program.body;
+        if let Some(f) = crate::loader::top_level(body)
+            .iter()
+            .filter_map(|top| top.as_fn())
+            .find(|f| f.body.is_some() && f.id.as_ref().is_some_and(|id| id.name == name.as_str()))
+            && f.return_type.is_some()
+            && self.sym_of(id).is_some()
+        {
+            return Some(self.function_query(self.file, f, written));
         }
         // A `const` further down the file than the type that names it.
         // `interface Defect extends decodeTo<Unknown, typeof Json>` is
@@ -3453,7 +3494,7 @@ impl<'a> Infer<'a> {
     /// has in hand.
     fn query_path(&mut self, name: &TSTypeName<'_>, span: Span) -> Option<Ty> {
         match name {
-            TSTypeName::IdentifierReference(id) => self.query_value(id, span),
+            TSTypeName::IdentifierReference(id) => self.query_value(id, span, Vec::new()),
             TSTypeName::QualifiedName(qn) => {
                 let left = self.query_path(&qn.left, span)?;
                 Some(self.indexed_access(span, &left, &Ty::StrLit(qn.right.name.to_string())))
@@ -6635,7 +6676,11 @@ impl<'a> Infer<'a> {
                     return Ty::Error;
                 };
                 let name = id.name.as_str().to_string();
-                if let Some(t) = self.query_value(id, q.span) {
+                let written: Vec<Ty> = match &q.type_arguments {
+                    Some(arguments) => arguments.params.iter().map(|t| self.resolve(t)).collect(),
+                    None => Vec::new(),
+                };
+                if let Some(t) = self.query_value(id, q.span, written) {
                     return t;
                 }
                 // `typeof setTimeout`, a function on the global object, whose
@@ -7745,7 +7790,7 @@ impl<'a> Infer<'a> {
                 ll_name: "@ts.Error.toString".into(), min_args: 0, rest: false,
                 is_async: false, is_generator: false, yields: Ty::Void,
                 params: Vec::new(), ret: Ty::Str, param_repr: Vec::new(),
-                ret_repr: Repr::F64, properties: None, predicate: None,
+                ret_repr: Repr::F64, receiver: None, properties: None, predicate: None,
             },
         );
         self.a.error_string_methods.insert("@ts.Error.toString".into(), "Error".into());
@@ -7760,7 +7805,7 @@ impl<'a> Infer<'a> {
                 ll_name: ERROR_STACK_GETTER.into(), min_args: 0, rest: false,
                 is_async: false, is_generator: false, yields: Ty::Void,
                 params: Vec::new(), ret: Ty::Str, param_repr: Vec::new(),
-                ret_repr: Repr::F64, properties: None, predicate: None,
+                ret_repr: Repr::F64, receiver: None, properties: None, predicate: None,
             },
         );
         self.a.error_string_methods.insert(ERROR_STACK_GETTER.into(), "Error".into());
@@ -8020,7 +8065,7 @@ impl<'a> Infer<'a> {
                     reads_arguments: false, ll_name: "@ts.DOMException.get$code".into(),
                     min_args: 0, rest: false, is_async: false, is_generator: false,
                     yields: Ty::Void, params: vec![], ret: Ty::Num, param_repr: vec![],
-                    ret_repr: Repr::F64, properties: None, predicate: None,
+                    ret_repr: Repr::F64, receiver: None, properties: None, predicate: None,
                 });
             }
         }
@@ -9000,7 +9045,7 @@ impl<'a> Infer<'a> {
                                 ret,
                                 param_repr: vec![Repr::Int; n],
                                 ret_repr: Repr::Int,
-                                properties: None, predicate: None,
+                                receiver: None, properties: None, predicate: None,
                             }.with_argument_tail(),
                         );
                     }
@@ -9100,7 +9145,7 @@ impl<'a> Infer<'a> {
                                 ret,
                                 param_repr: vec![Repr::Int; n],
                                 ret_repr: Repr::Int,
-                    properties: None, predicate: None,
+                    receiver: None, properties: None, predicate: None,
                             }.with_argument_tail(),
                         );
                     }
@@ -9282,7 +9327,7 @@ impl<'a> Infer<'a> {
                                         ret,
                                         param_repr: vec![Repr::Int; n],
                                         ret_repr: Repr::Int,
-                                        properties: None, predicate: self
+                                        receiver: None, properties: None, predicate: self
                                             .predicate_of(f.return_type.as_deref(), &f.params),
                                     }.with_argument_tail(),
                                 );
@@ -9332,7 +9377,7 @@ impl<'a> Infer<'a> {
                                     ret,
                                     param_repr: vec![Repr::F64; n],
                                     ret_repr: Repr::F64,
-                                    properties: None, predicate: None,
+                                    receiver: None, properties: None, predicate: None,
                                 };
                                 if is_get {
                                     getters.insert(pname, sig);
@@ -10512,33 +10557,6 @@ impl<'a> Infer<'a> {
                 continue;
             };
             self.defer_to(id.name.as_str());
-            // A `this` parameter says what the receiver will be, and a
-            // function here has no receiver to say it about: one held in a
-            // field is a closure, and a closure carries its captures and not
-            // the object it was read from. That is the same reason `c.m` is
-            // not a value here, and giving one a receiver would be a second
-            // calling convention rather than an annotation.
-            if let Some(tp) = &f.this_param {
-                // `this: void` declares that the function takes no receiver,
-                // which is what a function here already is. It is a promise
-                // about the caller rather than a parameter, so it is read and
-                // nothing else: refusing it turned an annotation that agrees
-                // with this compiler into an error.
-                let takes_none = tp
-                    .type_annotation
-                    .as_ref()
-                    .map(|a| self.resolve(&a.type_annotation) == Ty::Void)
-                    .unwrap_or(false);
-                if !takes_none {
-                    self.err(
-                        tp.span,
-                        "a `this` parameter needs a receiver, and a function held in a \
-                         field is a closure here: it carries its captures and not the \
-                         object it was read from. Write it as a method on a class, or \
-                         declare `this: void`",
-                    );
-                }
-            }
             let local = id.name.as_str().to_string();
             // An overload signature: recorded as one of the call shapes the
             // name accepts, and deliberately not registered as a function.
@@ -10618,6 +10636,7 @@ impl<'a> Infer<'a> {
             let name = self.unique(&local);
             self.plain_fns.insert(name.clone(), (f, self.file));
             self.a.fn_scope[file].insert(local.clone(), name.clone());
+            let receiver = self.declared_receiver(f.this_param.as_deref());
             // A JavaScript file has no annotations, so where one is typed by
             // a declaration the signature comes from there. The types are
             // resolved with `file` set to the declaration's, because a name it
@@ -10717,7 +10736,7 @@ impl<'a> Infer<'a> {
                     ret,
                     param_repr: vec![Repr::Int; n],
                     ret_repr: Repr::Int,
-                    properties: None, predicate,
+                    receiver, properties: None, predicate,
                 }.with_argument_tail(),
             );
         }
@@ -12026,7 +12045,7 @@ impl Infer<'_> {
                                 ret: s.ret,
                                 param_repr: s.param_repr,
                                 ret_repr: s.ret_repr,
-                                properties: None, predicate: None,
+                                receiver: None, properties: None, predicate: None,
                             },
                         );
                     }

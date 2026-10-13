@@ -713,7 +713,7 @@ impl<'a> Builder<'a> {
                 let save_scope = self.scope;
                 self.file = inst.file;
                 self.scope = inst.scope;
-                let spawner = self.spawner_for(&sig, None, None);
+                let spawner = self.spawner_for(&sig, None, sig.receiver.clone());
                 self.file = save_file;
                 self.scope = save_scope;
                 out.extend(self.kept(spawner).flatten());
@@ -1404,7 +1404,7 @@ impl<'a> Builder<'a> {
                     "an `async` generic arrow needs a block body: write                      `async <A>(a: A) => { return e }`",
                 );
             };
-            return self.build_coroutine(sig, &name, params, fbody, span, None, None);
+            return self.build_coroutine(sig, &name, params, fbody, span, None, sig.receiver.clone());
         }
         let optional = out && matches!(&sig.ret, Ty::Opt(..));
         let (name, ret) = if out {
@@ -1434,6 +1434,16 @@ impl<'a> Builder<'a> {
             self.ret_slot = Some(slot);
         }
 
+        // The receiver a `this` parameter declared, ahead of the parameters
+        // as a closure's entry takes it.
+        self.this_local = None;
+        let mut pending_this = None;
+        if let Some(t) = &sig.receiver {
+            let (l, pending) = self.receiver_param(t);
+            self.this_local = l;
+            pending_this = pending.map(|p| (t.clone(), p));
+        }
+
         for (i, p) in params.items.iter().enumerate() {
             let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
             let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
@@ -1454,6 +1464,10 @@ impl<'a> Builder<'a> {
         let entry = self.fresh();
         self.reachable.clear();
         self.start_entry(entry);
+        if let Some((t, (raw, view))) = pending_this {
+            let l = self.receiver_view(&t, raw, view);
+            self.this_local = Some(l);
+        }
         self.create_param_cells();
         self.flush_param_cells();
         self.unpack_params()?;
@@ -1482,6 +1496,7 @@ impl<'a> Builder<'a> {
             }
             self.ret_slot = None;
             self.ret_slot_optional = false;
+            self.this_local = None;
             let _ = span;
             return Ok(std::mem::replace(
                 &mut self.body,
@@ -1516,6 +1531,7 @@ impl<'a> Builder<'a> {
         }
         self.ret_slot = None;
         self.ret_slot_optional = false;
+        self.this_local = None;
         let _ = span;
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
     }

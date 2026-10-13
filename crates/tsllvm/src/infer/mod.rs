@@ -137,6 +137,10 @@ pub struct FnSig {
     /// The members the program assigns to the function where it is declared,
     /// which its value carries: `g.label = "x"` beside `function g`.
     pub properties: Option<u32>,
+    /// What a `this` parameter declares the receiver as. The entry takes it
+    /// ahead of the parameters, and the function is reached as a value
+    /// only: `tsc` refuses a call that hands it no object.
+    pub receiver: Option<Ty>,
 }
 
 impl FnSig {
@@ -186,6 +190,7 @@ impl FnSig {
             self.rest,
         );
         value.properties = self.properties;
+        value.this_param = self.receiver.clone().map(Box::new);
         value
     }
 }
@@ -2492,6 +2497,15 @@ impl<'a> GenericSyntax<'a> {
         }
     }
 
+    pub fn this_param(&self) -> Option<&'a TSThisParameter<'a>> {
+        match self {
+            Self::Fn(f) => f.this_param.as_deref(),
+            Self::Arrow(_) => None,
+            Self::FnType(f) => f.this_param.as_deref(),
+            Self::Sig(c) => c.this_param.as_deref(),
+        }
+    }
+
     pub fn return_type(&self) -> Option<&'a TSTypeAnnotation<'a>> {
         match self {
             Self::Fn(f) => f.return_type.as_deref(),
@@ -3545,6 +3559,10 @@ pub struct Infer<'a> {
     /// by the class's key, until `apply_base_extras` makes them its own.
     base_extras: HashMap<String, Vec<Field>>,
     sig_deferred: bool,
+    /// Each `(x as any).m()` whose receiver was read as the one class
+    /// that has `m`, asked again once every instance exists: where it was
+    /// written, what `x` is, the member and the class answered.
+    any_receivers: Vec<(FileId, Span, Ty, String, String)>,
     deferred_sigs: Vec<(DeferredSig, FileId, &'a Function<'a>)>,
     const_initializers: HashMap<SymbolId, ConstInitializer<'a>>,
     /// Each parameter's declared type as its signature is read, which is
@@ -4040,6 +4058,7 @@ fn typed<'a>(
         pending_bases: Vec::new(),
         base_extras: HashMap::default(),
         sig_deferred: false,
+        any_receivers: Vec::new(),
         deferred_sigs: Vec::new(),
         const_initializers: HashMap::default(),
         param_declared: HashMap::default(),
@@ -4459,6 +4478,7 @@ fn typed<'a>(
             break;
         }
     }
+    inf.settle_any_receivers();
     Ok(inf)
 }
 

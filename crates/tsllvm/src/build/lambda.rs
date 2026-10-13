@@ -1042,7 +1042,7 @@ impl<'a> Builder<'a> {
                     continue;
                 }
                 let Some(sig) = self.fn_sig(id.name.as_str()).cloned() else { continue };
-                let built = self.spawner_for(&sig, None, None);
+                let built = self.spawner_for(&sig, None, sig.receiver.clone());
                 out.extend(self.kept(built).flatten());
                 continue;
             }
@@ -1152,10 +1152,14 @@ impl<'a> Builder<'a> {
             self.vars.clear();
             let mut args = Vec::new();
             let this_ty = recv_ty.or_else(|| self_class.map(|c| Ty::Class(c.to_string())));
+            // A receiver read through a view arrives as the object it is,
+            // and the frame holds the view, taken once there is a block.
+            let mut pending_this = None;
             if let Some(t) = this_ty {
-                let l = self.body.new_local(t, Repr::F64, Some("this".into()));
-                self.body.params.push(l);
-                args.push(l);
+                let (l, pending) = self.receiver_param(&t);
+                let slot = l.or(pending.map(|(raw, _)| raw)).expect("a receiver is a local or a raw one");
+                pending_this = pending.map(|p| (t, p, args.len()));
+                args.push(slot);
             }
             for (i, t) in sig.params.iter().enumerate() {
                 let r = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
@@ -1171,6 +1175,9 @@ impl<'a> Builder<'a> {
             let entry = self.fresh();
             self.reachable.clear();
             self.start_entry(entry);
+            if let Some((t, (raw, view), at)) = pending_this {
+                args[at] = self.receiver_view(&t, raw, view);
+            }
 
             let fr = self.into_temp(
                 RValue::Call {

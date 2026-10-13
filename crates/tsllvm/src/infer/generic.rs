@@ -16,6 +16,7 @@ impl<'a> Infer<'a> {
         let ConstInitializer { file, expression: initializer, annotation } = self.const_initializers.get(&symbol).copied()?;
         let public = annotation.and_then(|_| self.var_ty_of(symbol).cloned());
         if public.as_ref().is_some_and(|ty| !matches!(ty, Ty::Fn(_))) { return None; }
+        if Self::holds_instantiation(public.as_ref(), initializer) { return None; }
         let saved_file = self.file;
         self.file = file;
         let mut seen = HashSet::default();
@@ -27,6 +28,17 @@ impl<'a> Infer<'a> {
             if let Some(ty) = &public { self.set_var_ty(symbol, ty.clone()); }
             (source, public)
         })
+    }
+
+    /// Whether a binding annotated with one signature holds the
+    /// instantiation that signature names, which `generic_as_value` made
+    /// from it, rather than standing for the generic function. An
+    /// initialiser under an assertion was read with no position to
+    /// instantiate for, so a call through the binding is still the
+    /// function's own.
+    fn holds_instantiation(annotated: Option<&Ty>, initializer: &Expression<'_>) -> bool {
+        matches!(annotated, Some(Ty::Fn(f)) if f.overloads.is_none())
+            && !matches!(initializer.without_parentheses(), Expression::TSAsExpression(_))
     }
 
     fn generic_alias_source(&mut self, expression: &'a Expression<'a>, seen: &mut HashSet<SymbolId>) -> Option<(GenericFn<'a>, Option<Ty>)> {
@@ -48,6 +60,7 @@ impl<'a> Infer<'a> {
         let ConstInitializer { file, expression: initializer, annotation } = self.const_initializers.get(&symbol).copied()?;
         let public = annotation.and_then(|_| self.var_ty_of(symbol).cloned());
         if public.as_ref().is_some_and(|ty| !matches!(ty, Ty::Fn(_))) { return None; }
+        if Self::holds_instantiation(public.as_ref(), initializer) { return None; }
         let saved_file = self.file;
         self.file = file;
         let source = self.generic_alias_source(initializer, seen);
@@ -336,7 +349,7 @@ impl<'a> Infer<'a> {
                     ret,
                     param_repr: vec![Repr::Int; n],
                     ret_repr: Repr::Int,
-                    properties: None, predicate,
+                    receiver: None, properties: None, predicate,
                 }.with_argument_tail();
                 self.a.classes.get_mut(cname)?.methods.insert(mangled.clone(), sig);
                 // Every instantiation is a body the class walk never reaches,
@@ -1412,6 +1425,7 @@ impl<'a> Infer<'a> {
             None => Ty::Void,
         };
         let predicate = self.predicate_of(g.decl.return_type(), g.decl.params());
+        let receiver = self.declared_receiver(g.decl.this_param());
         self.composite = saved_composite;
         self.type_params.pop();
         self.file = save_file;
@@ -1443,7 +1457,7 @@ impl<'a> Infer<'a> {
                 ret,
                 param_repr: vec![Repr::Int; n],
                 ret_repr: Repr::Int,
-                properties: None, predicate,
+                receiver, properties: None, predicate,
             }.with_argument_tail(),
         );
         let (body_file, body) = g.code();
@@ -1521,6 +1535,7 @@ impl<'a> Infer<'a> {
         &mut self,
         g: &GenericFn<'a>,
         node: NodeId,
+        hint: Option<&Ty>,
     ) -> Option<Ty> {
         let save = self.file;
         self.file = g.file;
@@ -1528,7 +1543,40 @@ impl<'a> Infer<'a> {
             g.params.iter().map(|p| (p.name.clone(), Ty::Unknown)).collect();
         let quiet = std::mem::replace(&mut self.quiet, true);
         let once = self.bind_own_params(&g.params, seed, true);
-        let args = self.bind_own_params(&g.params, once, false);
+        let mut args = self.bind_own_params(&g.params, once, false);
+        // A position that declares a signature says what each parameter is
+        // there, and the value is that instantiation: `tsc` infers from the
+        // position's parameters to the declaration's, and its result where
+        // they left one unsaid.
+        if let Some(Ty::Fn(position)) = hint.map(Ty::inner)
+            && !position.any
+        {
+            let names: Vec<String> = g.params.iter().map(|p| p.name.clone()).collect();
+            let mut read: HashMap<String, Ty> = HashMap::default();
+            if let (Some(declared), Some(receiver)) = (
+                g.decl.this_param().and_then(|this| this.type_annotation.as_deref()),
+                position.this_param.as_deref(),
+            ) {
+                let receiver = match receiver {
+                    Ty::Iface(layout) => Ty::Shape(*layout),
+                    other => other.clone(),
+                };
+                self.unify_ty(&declared.type_annotation, &receiver, &names, &mut read);
+            }
+            for (declared, passed) in g.decl.params().items.iter().zip(&position.params) {
+                if let Some(annotation) = declared.type_annotation.as_deref() {
+                    self.unify_ty(&annotation.type_annotation, passed, &names, &mut read);
+                }
+            }
+            if let Some(annotation) = g.decl.return_type() {
+                let mut answered: HashMap<String, Ty> = HashMap::default();
+                self.unify_ty(&annotation.type_annotation, &position.ret, &names, &mut answered);
+                for (name, ty) in answered {
+                    read.entry(name).or_insert(ty);
+                }
+            }
+            args.extend(read.into_iter().filter(|(_, ty)| !matches!(ty, Ty::Error | Ty::Never)));
+        }
         self.quiet = quiet;
         self.file = save;
         let key = self.instantiate_fn(g, args, &[])?;

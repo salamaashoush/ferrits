@@ -60,6 +60,12 @@ impl<'a> Builder<'a> {
                 self.start(good);
                 (RValue::Use(value), want.clone(), repr)
             }
+            Asserted::Erased(read) => {
+                let (rv, ty, r) = self.convert(RValue::Use(value), got.clone(), repr, &Ty::Unknown, Repr::F64);
+                let held = self.materialise(rv, ty, r);
+                let read = self.read_asserted(read, held, &Ty::Unknown, Repr::F64, want, wr)?;
+                (RValue::Use(read), want.clone(), wr)
+            }
             Asserted::Present(payload) => {
                 let absent = self.is_nullish(value.clone(), got);
                 self.stop_where(absent);
@@ -245,7 +251,7 @@ impl<'a> Builder<'a> {
         match plan {
             Asserted::Renamed | Asserted::Settled | Asserted::Instance(_) => true,
             Asserted::Widened => got == want || matches!((got, want), (Ty::Shape(_) | Ty::Class(_), Ty::Union(_))),
-            Asserted::Tagged => false,
+            Asserted::Tagged | Asserted::Erased(_) => false,
             Asserted::Present(payload) => {
                 !crate::ty::opt_boxed(got.inner()) && self.held_alike(payload, got.inner(), want)
             }

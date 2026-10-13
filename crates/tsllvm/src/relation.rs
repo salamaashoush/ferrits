@@ -725,6 +725,16 @@ impl TypeRelation<'_> {
             (Ty::Opt(g, _), w) if !w.is_opt() => each(g, w).map(Asserted::Present),
             (g, Ty::Opt(w, _)) if !g.is_opt() => self.asserted(g, w),
             (Ty::Array(g), Ty::Array(w)) | (Ty::Dict(g), Ty::Dict(w)) => each(g, w).map(Asserted::Each),
+            // A view read as a class that has its members: the object the
+            // view is of is asked which class it is.
+            (Ty::Iface(view) | Ty::Shape(view), Ty::Class(_)) if self.satisfies_view(want, *view) => {
+                // Recorded as the widening it is, which is what gives every
+                // value behind the view the word the test reads.
+                if !self.compatible(got, &Ty::Unknown) {
+                    return None;
+                }
+                self.asserted(&Ty::Unknown, want).map(|read| Asserted::Erased(Box::new(read)))
+            }
             // A promise has nothing to test until it settles, so the test is
             // made where it is awaited: the pair is a value view, which every
             // read of a promise of the asserted type already asks about.
@@ -1108,6 +1118,9 @@ pub(crate) enum Asserted {
     /// A class read as one under it, which `instanceof` is asked for. The
     /// name is the class the test starts from.
     Instance(String),
+    /// What a view is of, read from there: the value behind it as the
+    /// tagged word every value is, and that word's own reading.
+    Erased(Box<Asserted>),
     /// An absence asserted away: the value is tested, then its payload read.
     Present(Box<Asserted>),
     /// An absence kept, and the payload read where there is one.
@@ -1128,7 +1141,7 @@ impl Asserted {
         match self {
             Asserted::Widened | Asserted::Renamed | Asserted::Tagged => false,
             Asserted::Present(payload) | Asserted::Optional(payload) => payload.composite(),
-            Asserted::Instance(_) | Asserted::Members(_) | Asserted::Each(_) | Asserted::Settled => true,
+            Asserted::Instance(_) | Asserted::Erased(_) | Asserted::Members(_) | Asserted::Each(_) | Asserted::Settled => true,
         }
     }
 }

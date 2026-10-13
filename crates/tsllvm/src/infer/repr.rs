@@ -271,11 +271,15 @@ impl<'a> Infer<'a> {
                     };
                     let Some(sig) = self.a.fns.get(&name).cloned() else { continue };
                     let prev = self.cur_fn.replace(FnKey::Free(name));
+                    self.this_sym.extend(sig.receiver.clone());
                     self.bind_param_reprs(&f.params, &sig.params, &sig.param_repr);
                     if let Some(b) = &f.body {
                         for s in &b.statements {
                             self.rp_stmt(s);
                         }
+                    }
+                    if sig.receiver.is_some() {
+                        self.this_sym.pop();
                     }
                     self.cur_fn = prev;
                 }
@@ -306,6 +310,7 @@ impl<'a> Infer<'a> {
     fn rp_generic_body(&mut self, g: GenericSyntax<'a>, key: String) {
         let Some(sig) = self.a.fns.get(&key).cloned() else { return };
         let prev = self.cur_fn.replace(FnKey::Free(key));
+        self.this_sym.extend(sig.receiver.clone());
         self.bind_param_reprs(g.params(), &sig.params, &sig.param_repr);
         match g.body() {
             Some(LamBody::Block(b)) => {
@@ -318,6 +323,9 @@ impl<'a> Infer<'a> {
                 self.demote_ret(r);
             }
             None => {}
+        }
+        if sig.receiver.is_some() {
+            self.this_sym.pop();
         }
         self.cur_fn = prev;
     }

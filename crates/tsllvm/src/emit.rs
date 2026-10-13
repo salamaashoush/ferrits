@@ -2105,6 +2105,12 @@ impl<'a> Emitter<'a> {
         let mut decls = vec!["ptr %env".to_string()];
         let mut args = Vec::new();
         let mut pre = String::new();
+        // The receiver a `this` parameter declared, where a closure's entry
+        // takes it: after the environment and ahead of the parameters.
+        if sig.receiver.is_some() {
+            decls.push("ptr %this".to_string());
+            args.push("ptr %this".to_string());
+        }
         for (i, (ty, r)) in sig.params.iter().zip(&sig.param_repr).enumerate() {
             let outer = if ty.is_num() { "double" } else { ty.ll() };
             decls.push(format!("{outer} %p{i}"));

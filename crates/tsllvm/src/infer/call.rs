@@ -4745,6 +4745,100 @@ impl<'a> Infer<'a> {
         sg.ret
     }
 
+    /// The classes that can stand behind a value of `held` and have a
+    /// method `member`, each the top of its own hierarchy: a class is itself
+    /// and what derives from it, and a view is every class with its members.
+    fn classes_behind(&self, held: &Ty, member: &str) -> Vec<String> {
+        let has = |class: &String| self.a.classes.get(class).is_some_and(|info| info.methods.contains_key(member));
+        let relation = self.type_relation();
+        let scratch = std::cell::RefCell::default();
+        let relation = crate::relation::TypeRelation { viewed: &scratch, ..relation };
+        let behind: Vec<String> = match held.inner() {
+            Ty::Class(base) => self
+                .a
+                .class_order
+                .iter()
+                .filter(|class| Self::derives_from(&self.a, class, base) && has(class))
+                .cloned()
+                .collect(),
+            Ty::Shape(view) | Ty::Iface(view) => self
+                .a
+                .class_order
+                .iter()
+                .filter(|class| has(class) && relation.satisfies_view(&Ty::Class((*class).clone()), *view))
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        };
+        behind
+            .iter()
+            .filter(|class| !behind.iter().any(|other| other != *class && Self::derives_from(&self.a, class, other)))
+            .cloned()
+            .collect()
+    }
+
+    /// `(x as any).m(...)`: the receiver read as the class that has `m`.
+    ///
+    /// The assertion forgets what `x` is for `tsc` and changes nothing
+    /// about the value, and the program is closed: the classes a value of
+    /// `x`'s type can be are all in hand, so the member is found among them
+    /// while compiling. The assertion is then the downcast to that class,
+    /// checked where it is written as every downcast is.
+    fn any_receiver(&mut self, object: &'a Expression<'a>, member: &str) -> Option<Ty> {
+        let Expression::TSAsExpression(asserted) = crate::loader::see_parens(object) else { return None };
+        if !matches!(asserted.type_annotation, TSType::TSAnyKeyword(_)) {
+            return None;
+        }
+        let held = self.tc_expr(&asserted.expression, None);
+        let classes = self.classes_behind(&held, member);
+        let [class] = classes.as_slice() else {
+            if classes.len() > 1 {
+                self.err(
+                    asserted.span,
+                    format!(
+                        "`{member}` is a method of {} here, and a call through `any` has one class to                          reach: assert the one meant",
+                        classes.iter().map(|class| format!("`{class}`")).collect::<Vec<_>>().join(" and ")
+                    ),
+                );
+                return Some(Ty::Error);
+            }
+            return None;
+        };
+        let class = Ty::Class(class.clone());
+        // Asked as the assertion to that class would be, which is also what
+        // records the reading for the builder to make.
+        self.type_relation().asserted(&held, &class)?;
+        let Ty::Class(name) = &class else { unreachable!("made a class above") };
+        self.any_receivers.push((self.file, asserted.span, held, member.to_string(), name.clone()));
+        self.set_ty(asserted.node_id(), class.clone());
+        self.set_ty(object.node_id(), class.clone());
+        Some(class)
+    }
+
+    /// The same question once every generic instance has been made: a class
+    /// instantiated after the call was read may have the member too, and the
+    /// call was compiled for one.
+    pub(super) fn settle_any_receivers(&mut self) {
+        for (file, span, held, member, answered) in std::mem::take(&mut self.any_receivers) {
+            let classes = self.classes_behind(&held, &member);
+            if classes.as_slice() != [answered.clone()] {
+                self.file = file;
+                self.err(
+                    span,
+                    format!(
+                        "`{member}` was read as `{answered}`'s here, and {} has it as well by the end of the                          program: assert the one meant",
+                        classes
+                            .iter()
+                            .filter(|class| **class != answered)
+                            .map(|class| format!("`{class}`"))
+                            .collect::<Vec<_>>()
+                            .join(" and ")
+                    ),
+                );
+            }
+        }
+    }
+
     fn tc_member_call(
         &mut self,
         c: &'a CallExpression<'a>,
@@ -5143,7 +5237,10 @@ impl<'a> Infer<'a> {
         let recv_hint = hint.filter(|h| crate::api::returns_self(h.inner(), &prop));
         let obj = match super_native {
             Some(native) => native,
-            None => self.tc_expr(&m.object, recv_hint),
+            None => match self.any_receiver(&m.object, &prop) {
+                Some(class) => class,
+                None => self.tc_expr(&m.object, recv_hint),
+            },
         };
         let opt_call = m.optional || c.optional;
         if obj.is_opt() && !matches!(obj, Ty::Null | Ty::Undef) && !opt_call {

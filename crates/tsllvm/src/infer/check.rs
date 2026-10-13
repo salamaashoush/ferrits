@@ -152,7 +152,11 @@ impl<'a> Infer<'a> {
         let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
         let prev_yield = self.yield_ty.replace(Ty::Unknown);
         let probe = self.yield_probe.replace(Vec::new());
+        self.this_sym.extend(sig.receiver.clone());
         self.tc_seq(&block.statements);
+        if sig.receiver.is_some() {
+            self.this_sym.pop();
+        }
         let seen = std::mem::replace(&mut self.yield_probe, probe).unwrap_or_default();
         self.yield_ty = prev_yield;
         self.in_async = prev_async;
@@ -174,10 +178,14 @@ impl<'a> Infer<'a> {
         self.bind_params(body.params(), &sig.params);
         let prev = self.cur_fn.replace(FnKey::Free(name.to_string()));
         let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
+        self.this_sym.extend(sig.receiver.clone());
         let found = match body_syntax {
             LamBody::Block(block) => self.body_return_ty(body.node_id(), &block.statements, None),
             LamBody::Expr(expr) => Some(self.tc_expr(expr, None)),
         };
+        if sig.receiver.is_some() {
+            self.this_sym.pop();
+        }
         if let Some(class) = self.callable_return_origin(body) {
             self.a.callable_returns.insert(name.to_string(), class);
         } else {
@@ -670,6 +678,9 @@ impl<'a> Infer<'a> {
             sig.is_generator.then(|| sig.yields.clone()),
         );
         let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
+        // What a `this` parameter declared, for the body and for an arrow
+        // in it that reads `this`.
+        self.this_sym.extend(sig.receiver.clone());
         match f.body() {
             Some(LamBody::Block(body)) => {
                 self.tc_seq(&body.statements);
@@ -693,6 +704,9 @@ impl<'a> Infer<'a> {
                 }
             }
             None => self.err(f.span(), "function needs a body"),
+        }
+        if sig.receiver.is_some() {
+            self.this_sym.pop();
         }
         self.yield_ty = prev_yield;
         self.in_async = prev_async;

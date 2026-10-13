@@ -849,7 +849,7 @@ impl<'a> Infer<'a> {
                                 let file = self.file as usize;
                                 match self.generic_fns[file].get(id.name.as_str()).cloned() {
                                     Some(g) => self
-                                        .generic_as_value(&g, id.node_id())
+                                        .generic_as_value(&g, id.node_id(), hint)
                                         .unwrap_or(Ty::Num),
                                     // A function declared inside a body,
                                     // below this use. It is bound where it
