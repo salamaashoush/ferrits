@@ -199,6 +199,28 @@ fn define_property_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         return Err("`Object.defineProperty` takes an object, a key and a descriptor".into());
     };
     let (target, descriptor) = (target.clone(), descriptor.clone());
+    // A getter on a function, where a property is the entry of a table and
+    // not a slot: the entry holds the getter and a read of the name calls it,
+    // so the function's type gains an accessor of that name.
+    if let (Ty::Fn(signature), Ty::Shape(d), Some(key)) = (target.inner(), descriptor.inner(), r.written_name(1)) {
+        let described = r.fields_of(*d);
+        let getter = described.iter().find_map(|f| match (f.name.as_str(), f.ty.inner()) {
+            ("get", Ty::Fn(g)) if g.params.is_empty() => Some(f.ty.clone()),
+            _ => None,
+        });
+        let plain = described.iter().all(|f| matches!(f.name.as_str(), "get" | "enumerable" | "configurable"));
+        if let (Some(getter), true) = (getter, plain) {
+            // What the table holds it as, which every read of the name calls.
+            r.compatible(&Ty::Fn(Box::new(crate::ty::FnTy::new(Vec::new(), Ty::Unknown))), &Ty::Unknown);
+            let mut fields: Vec<crate::infer::Field> = signature.properties.map(|p| ordered(r, p)).unwrap_or_default();
+            let name = crate::infer::accessor_field(true, &key);
+            fields.retain(|f| f.name != name && f.name != key);
+            fields.push(crate::infer::Field { optional: false, name, ty: getter, repr: crate::ty::Repr::F64 });
+            let mut signature = signature.clone();
+            signature.properties = Some(r.intern_shape(fields));
+            return Ok(Ty::Fn(signature));
+        }
+    }
     let fields = match target.inner() {
         Ty::Shape(i) | Ty::Iface(i) => r.fields_of(*i),
         _ => return Err(format!("`Object.defineProperty` is declared and not built: {DESCRIPTOR}")),

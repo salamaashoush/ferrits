@@ -3145,7 +3145,9 @@ pub fn describable(elem: &Ty) -> bool {
         return false;
     }
     match elem.inner() {
-        Ty::Array(e) => describable(e),
+        // An array in a slot is never the one being widened, so its own
+        // elements have to be ones it already says.
+        Ty::Array(e) => describable(e) && !told_where_widened(e),
         // A record reads its values as `unknown`s through the function it is
         // handed where it is widened itself, and one held in an array's slot
         // never is. Its values have to be ones the word alone reads.
@@ -3154,11 +3156,20 @@ pub fn describable(elem: &Ty) -> bool {
     }
 }
 
+/// Whether an array of this element says what it holds only once told.
+///
+/// The runtime made the element and gave the array its own operations, which
+/// for a typed array read as an array of arrays. `Builder::convert` tells the
+/// array where it goes into an `unknown`.
+pub fn told_where_widened(elem: &Ty) -> bool {
+    matches!(elem.inner(), Ty::TypedArray(_))
+}
+
 /// Whether a container of this element holds, at any depth, objects the
 /// compiler laid out, which are read by a described id rather than a word.
 fn holds_objects(elem: &Ty) -> bool {
     match elem.inner() {
-        Ty::Shape(_) | Ty::Class(_) | Ty::Union(_) => true,
+        Ty::Shape(_) | Ty::Class(_) | Ty::Union(_) | Ty::TypedArray(_) => true,
         Ty::Array(e) | Ty::Dict(e) => holds_objects(e),
         _ => false,
     }

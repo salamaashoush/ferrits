@@ -60,7 +60,7 @@ impl TypeRelation<'_> {
     fn describes_slots(&self, elem: &Ty) -> bool {
         match elem.inner() {
             Ty::Array(inner) => self.describes_slots(inner),
-            object @ (Ty::Shape(_) | Ty::Class(_) | Ty::Union(_)) => self.compatible(object, &Ty::Unknown),
+            object @ (Ty::Shape(_) | Ty::Class(_) | Ty::Union(_) | Ty::TypedArray(_)) => self.compatible(object, &Ty::Unknown),
             _ => true,
         }
     }
@@ -498,6 +498,12 @@ impl TypeRelation<'_> {
                     // what has to fit.
                     let statics_read = crate::infer::class_constructed(b).is_some();
                     if !self.a.shapes[want as usize].fields.iter().all(|field| {
+                        // A getter defined on the source answers the member
+                        // where it is read, so what it answers is what has to
+                        // fit.
+                        if let Some((_, getter)) = source.and_then(|shape| shape.accessor(true, &field.name)) {
+                            return self.compatible(&getter.ret, &field.ty);
+                        }
                         match source.and_then(|shape| shape.field(&field.name)) {
                             Some((_, found)) => self.compatible(&found.ty, &field.ty),
                             None if statics_read => match static_type(self.a, a, &field.name) {

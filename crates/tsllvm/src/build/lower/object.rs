@@ -39,6 +39,9 @@ pub fn create<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
 /// The arguments are evaluated for what they do and the object is answered,
 /// the property already holding what any descriptor could define it as.
 pub fn define_property<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    if let Some(defined) = define_function_getter(b, &cx)? {
+        return Ok(defined);
+    }
     let mut target = None;
     for arg in &cx.call.arguments {
         let Some(e) = arg.as_expression() else {
@@ -54,6 +57,41 @@ pub fn define_property<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Re
         return err(b.file, cx.span, "`Object.defineProperty` takes an object");
     };
     Ok((RValue::Use(v), ty, repr))
+}
+
+/// A getter defined on a function: the getter goes into the function's
+/// table under the accessor's name, where a read of the property finds it
+/// and calls it.
+fn define_function_getter<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<Option<(RValue, Ty, Repr)>> {
+    let [Some(function), Some(key), Some(descriptor)] =
+        [0, 1, 2].map(|i| cx.call.arguments.get(i).and_then(|a| a.as_expression()))
+    else {
+        return Ok(None);
+    };
+    if !matches!(b.node_ty(function.node_id()).inner(), Ty::Fn(_)) {
+        return Ok(None);
+    }
+    let Some(name) = crate::infer::written_name(key) else { return Ok(None) };
+    let accessor = crate::infer::accessor_field(true, &name);
+    let Ty::Fn(defined) = cx.ty.inner() else { return Ok(None) };
+    let holds = defined.properties.is_some_and(|p| b.a.shapes[p as usize].field(&accessor).is_some());
+    if !holds {
+        return Ok(None);
+    }
+    let (rv, ty, repr) = b.expr(function)?;
+    let target = b.materialise(rv, ty, repr);
+    let (rv, dt, dr) = b.expr(descriptor)?;
+    let described = b.materialise(rv, dt.clone(), dr);
+    let Some((getter, gt, gr)) = b.named_field_value(&described, &dt, "get", cx.span)? else {
+        return err(b.file, cx.span, "a getter's descriptor is an object written at the call");
+    };
+    // Held as a function answering an `unknown`, which is how every other
+    // property of a function is held: a read of the name through a type that
+    // declares it a plain member calls the getter without knowing what it was
+    // written to answer.
+    let (getter, gt, gr) = b.convert(getter, gt, gr, &crate::build::member::function_getter(), Repr::F64);
+    b.function_property_set(target.clone(), &accessor, getter, gt, gr);
+    Ok(Some((RValue::Use(target), cx.ty.clone(), Repr::F64)))
 }
 
 impl<'a> Builder<'a> {

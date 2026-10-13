@@ -2390,6 +2390,17 @@ void ts_iter_close(void *value) {
   it->pos = -1;
 }
 
+// An array of elements the runtime lays out, told the operations the program
+// has for that element where it goes into an `unknown`.
+//
+// `made` is the table the runtime gave it and `held` the element type's own,
+// which counts the same way and says what `made` cannot: that a slot is an
+// object of one type, and the id a box of it carries. An array that has been
+// told, or was handed another table, keeps what it has.
+void ts_array_holds(TsArray *a, const TsElemOps *made, const TsElemOps *held) {
+  if (a && (const void *)a != tsi_null && a->eops == made) a->eops = held;
+}
+
 int64_t ts_array_unknown_next(void *value, int64_t position, uint64_t *out) {
   TsArray *array = value;
   if (position >= array->len) return 0;

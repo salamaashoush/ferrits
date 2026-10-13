@@ -3,6 +3,12 @@
 
 use super::*;
 
+/// The type a getter defined on a function is held at: no parameters, and
+/// an `unknown` answered, whatever it was written to answer.
+pub(in crate::build) fn function_getter() -> Ty {
+    Ty::Fn(Box::new(crate::ty::FnTy::new(Vec::new(), Ty::Unknown)))
+}
+
 impl<'a> Builder<'a> {
     /// Dispatch an operation using the existing sum tag or object layout id.
     /// The receiver is evaluated once; only the selected arm executes.
@@ -779,6 +785,42 @@ impl<'a> Builder<'a> {
         self.convert(value, Ty::Unknown, Repr::F64, ty, repr)
     }
 
+    /// A property of a function as a program reads it: the entry of that
+    /// name, or what a getter defined under it answers.
+    ///
+    /// A getter is in the function's table under the accessor's name. Whether
+    /// the function at hand has one is not in a type that declares the member
+    /// plainly, so the table is asked, and only for a name some function in
+    /// this program was given a getter under.
+    pub(in crate::build) fn function_property_read(&mut self, function: Operand, name: &str, ty: &Ty, repr: Repr) -> R<(RValue, Ty, Repr)> {
+        let accessor = crate::infer::accessor_field(true, name);
+        if !self.a.shapes.iter().any(|sh| sh.field(&accessor).is_some()) {
+            return Ok(self.function_property_get(function, name, ty, repr));
+        }
+        let (rv, gt, gr) = self.function_property_get(function.clone(), &accessor, &Ty::Unknown, Repr::F64);
+        let held = self.materialise(rv, gt, gr);
+        let out = self.temp(ty.clone(), repr);
+        let (plain, got, join) = (self.fresh(), self.fresh(), self.fresh());
+        let absent = self.into_temp(RValue::Binary(BinOp::Eq, held.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+        self.terminate(Term::If { cond: absent, then: plain, else_: got });
+        self.start(plain);
+        let (rv, _, _) = self.function_property_get(function, name, ty, repr);
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(join));
+        self.start(got);
+        let getter = function_getter();
+        let (rv, gt, gr) = self.convert_unguarded(RValue::Use(held), Ty::Unknown, Repr::F64, &getter, Repr::F64);
+        let getter_value = self.materialise(rv, gt, gr);
+        let call = self.closure_call(Callee::Closure(getter_value), Vec::new(), 0, Ty::Unknown, Repr::F64);
+        let answered = self.into_temp(call, Ty::Unknown, Repr::F64);
+        let (rv, at, ar) = self.checked_narrow(RValue::Use(answered), Ty::Unknown, Repr::F64, ty)?;
+        let (rv, _, _) = self.convert(rv, at, ar, ty, repr);
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty.clone(), repr))
+    }
+
     pub(in crate::build) fn function_property_set(&mut self, function: Operand, name: &str, value: RValue, ty: Ty, repr: Repr) {
         self.check_function_property_storage(name);
         let (value, ty, repr) = self.convert(value, ty, repr, &Ty::Unknown, Repr::F64);
@@ -800,9 +842,12 @@ impl<'a> Builder<'a> {
         }
         if let Ty::Fn(signature) = base.inner() {
             let Some(shape) = signature.properties else { return Ok(None) };
-            let Some((_, field)) = self.a.shapes[shape as usize].field(name) else { return Ok(None) };
-            let field = field.clone();
-            return Ok(Some(self.function_property_get(recv.clone(), name, &field.ty, field.repr)));
+            let declared = self.a.shapes[shape as usize].accessor(true, name).map(|(_, sig)| sig.ret.clone());
+            let field = self.a.shapes[shape as usize].field(name).map(|(_, field)| field.clone());
+            let Some((ty, repr)) = declared.map(|ret| (ret, Repr::F64)).or(field.map(|f| (f.ty, f.repr))) else {
+                return Ok(None);
+            };
+            return self.function_property_read(recv.clone(), name, &ty, repr).map(Some);
         }
         let field = match base.inner() {
             Ty::Shape(shape) => self.a.shapes[*shape as usize].field(name).map(|(index, field)| (index, FieldOwner::Shape(*shape), field.clone())),
@@ -925,7 +970,7 @@ impl<'a> Builder<'a> {
             }
         }
         if matches!(&base, Ty::Fn(signature) if prop == "prototype" || self.a.cast_reads.contains(&node) || signature.properties.is_some_and(|shape| self.a.shapes[shape as usize].field(prop).is_some())) {
-            return Ok(self.function_property_get(o, prop, &ty, repr));
+            return self.function_property_read(o, prop, &ty, repr);
         }
         // A function's own name and length, which the table the program
         // writes for its functions answers.

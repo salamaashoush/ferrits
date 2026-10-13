@@ -797,7 +797,7 @@ impl<'a> Builder<'a> {
             };
         }
         if matches!(receiver.inner(), Ty::Fn(_)) {
-            return Ok(self.function_property_get(recv, member, held, Repr::F64));
+            return self.function_property_read(recv, member, held, Repr::F64);
         }
         // A property behind an accessor: the getter the layout holds, called
         // with the object as its receiver, or `undefined` where it has only

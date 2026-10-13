@@ -660,6 +660,28 @@ impl<'a> Builder<'a> {
             let value = if *want == Ty::Null { Const::Null } else { Const::Undef };
             return (RValue::Use(Operand::Const(value)), want.clone(), wr);
         }
+        // An array of typed arrays is the runtime's whoever made it, with the
+        // one table the runtime has for an array's elements. Going into an
+        // `unknown` it is told the element's own, which carries the id a
+        // typed array is boxed under.
+        let rv = match ty.inner() {
+            Ty::Array(elem) if *want == Ty::Unknown && crate::ty::told_where_widened(elem) => {
+                let value = self.materialise(rv, ty.clone(), repr);
+                let told = self.rt_call(
+                    "ts_array_holds",
+                    vec![
+                        value.clone(),
+                        Operand::Const(Const::ElemOps((**elem).clone())),
+                        Operand::Const(Const::ValueOps((**elem).clone())),
+                    ],
+                    Ty::Void,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Eval(told));
+                RValue::Use(value)
+            }
+            _ => rv,
+        };
         let rv = if matches!(ty.inner(), Ty::Dict(_)) && *want == Ty::Unknown {
             let value = self.materialise(rv, ty.clone(), repr);
             match self.property_getter(ty.inner()) {

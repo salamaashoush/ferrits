@@ -133,6 +133,10 @@ pub fn any_kind(t: &crate::ty::Ty, int_repr: bool) -> i32 {
         // this word. One the runtime lays out has the runtime's operations,
         // which carry neither.
         Ty::Shape(_) | Ty::Class(_) | Ty::Union(_) => 9,
+        // A typed array is the runtime's, and an array of them carries the
+        // runtime's operations, which say an array of arrays. It is told the
+        // type's where it is widened: `ty::told_where_widened`.
+        Ty::TypedArray(_) => 9,
         _ => 0,
     }
 }
