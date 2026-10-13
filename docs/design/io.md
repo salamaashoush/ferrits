@@ -59,7 +59,14 @@ was there made the order a race: a callback that queued an immediate and then
 more work for the pool saw that work's callback first if the work finished
 before the loop came back round, which is `stat 2 | immediate 1` for node's
 `immediate 1 | stat 2` on a busy machine
-(`tests/conformance/immediate_before_next_poll.ts`). Then the deadlock check,
+(`tests/conformance/immediate_before_next_poll.ts`). For the same reason one
+lot of completions is the list as it stood when the loop asked, taken whole
+before any of it runs, which is libuv's `uv__work_done`. A build with no
+threads runs the pool's work where it is submitted, so a completion that
+queued more met it finished in the same pass: a stream's open, finding the
+stream destroyed, closed it, and `close` came ahead of an immediate queued
+before either (`tests/conformance/stream_destroy_error.ts` in a browser
+build). Then the deadlock check,
 which asks whether anything is ready, watched,
 pending on a timer, or in flight on the pool, and returns if nothing is, which
 is what `ts_await` turns into exit status 13 for an unsettled top-level
@@ -280,8 +287,9 @@ second object: `TsStats` keeps the ten integers and the four `timespec`s as the
 kernel answered them, so `Stats` reads an inode as the 53 bits a double holds
 and `BigIntStats` reads all 64, and a time past 2262 is exact where its
 nanoseconds no longer fit a word. Which class a call answers is a result type,
-so the flag is read where it is written and a `bigint` that arrives as a value
-is refused by name; held as a value, `stat` is the call that wrote no options.
+so the flag is known while compiling, written out or a literal type in the
+options' own, and a `bigint` the run decides is refused by name; held as a
+value, `stat` is the call that wrote no options.
 `watchFile` still refuses the flag by name, a listener's parameters being
 declared rather than read off an option, and the callback forms take no options
 for the reason above.
@@ -356,7 +364,7 @@ has no way to be reached.
 
 `readFile(p)` answers a `Buffer` and `readFile(p, "utf8")` a string, which is
 node's rule: the encoding decides, and one declared parameter cannot say
-either, so each member is a rule that reads what was written and a lowering
+either, so each member is a rule that reads what it was handed and a lowering
 that picks between three helpers. The encodings are `Buffer.prototype.toString`'s,
 so hex, base64, latin1 and UTF-16 all read the way node reads them without a
 second implementation of any of them; an encoding that is not one of them is a
@@ -374,6 +382,72 @@ and each byte after the rejected lead is stray in turn.
 answers. The pass that validates is the pass that counts the UTF-16 length, so
 a file that is valid pays nothing for the check, and it runs on the pool thread
 where the bytes already are.
+
+### Options are values, and so are a module's functions
+
+An options object is a value like any other: written at the call, held in a
+variable, taken as a parameter, chosen by a condition, spread from another.
+`crates/tsllvm/src/build/options.rs` is the one reader every option of
+`node:fs` goes through, and how an option is read follows from where compiling
+can see it. Written out with every name written, it is read where it stands
+and no object is made, which is what a call has always lowered to. Held in a
+value, it is read off the value's type. A member typed `true` or `"utf8"` is a
+constant whatever variable holds the object, which is also what `tsc`'s
+overloads key on; one typed `boolean` or `number` is a load off the layout;
+and one that may be missing, or held in an object that may be, takes node's
+default where it is. So `recursive`, `force`, `mode`, `flag` and the name of
+an encoding may each be decided as the program runs. An option that is a
+result type may not: `withFileTypes`, `bigint` and whether a read has an
+encoding at all are literals in the type or the call is refused by name, and
+`@types/node` agrees, having an overload for each literal and for the rest
+none, or a union nothing here reads.
+
+A type says what a value has and never what it lacks. A slot of one layout may
+hold a wider one by the prefix rule, and node would read the option off the
+wider object, so a read of a name the slot's layout does not have and a layout
+held in its place does is refused by name, as a spread of such a slot is
+(`tests/types/options_wider_layout.ts`). A record and an `unknown` name no
+members at all and are refused the same way.
+
+Reading options this way found two that were being dropped. `writeFile` took
+`mode` and `flag` and applied neither, so `{ flag: "wx" }` overwrote a file
+that was there; both reach the `open` now, with node's refusal of a spelling
+that is no flag and of a mode that is no mode. And `mkdir` under `recursive`
+answers the first directory it had to make, where this answered nothing.
+`mkdir_walk` in `runtime/fs.c` is node's `MKDirpSync` for that reason: the path
+is tried whole and a missing parent is put back to be tried first, so the
+first `mkdir` to succeed is the answer, which a walk making each prefix in turn
+could only find by asking a second question of every one.
+
+The lowering is written against its arguments rather than against the call
+expression, `Lower::Args` in the table, because two more callers have no call
+expression to give it. A function of the module read as a value, `const mk =
+fsp.mkdir`, is a function over the member's parameters, its options the layout
+`api/record.rs` names for it with every member optional. A member whose result
+an option decides is, as a value, the call that wrote none, a function having
+one result. And a module where an interface is wanted, `const io: Io = fsp`,
+is one more receiver of a witness (`build/witness.rs`). A namespace holds
+nothing, so each entry is the function of that name called with the method's
+own parameters, the options among them read off the types the interface gives
+them, which is why `recursive: true` behind an interface costs nothing as the
+program runs. `api/typed.rs` answers what such a call is from types alone, to
+the relation deciding whether the module fits, and the relation keeps the
+answer for the builder writing the entry (`Analysis::module_methods`). The
+builder cannot ask again: a string literal type is erased once checking is
+over, and `readFile(p, encoding: "utf8")` is by then a read whose encoding is
+any text. For the same reason an option typed as one string is a constant to
+the rule and a value to the lowering, which reads the name as the program
+runs and picks nothing by it. `tests/conformance/module_as_interface.ts` is
+one body run through the module and through an object making the same calls
+blocking.
+
+What is left reads a literal still. `glob` evaluates its options in the order
+they were written, `watchFile` and the stream constructors refuse theirs one
+by one, and a write held as a value has no type for its data, a string or any
+typed array being a union the table cannot spell. Every other module's rules
+read the call's syntax, so their helpers, which go through the same reader,
+take options held in a name only where the rule beside them asks nothing of
+the literal.
 
 ### The error table is libuv's
 

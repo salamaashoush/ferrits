@@ -43,6 +43,16 @@ conversion callback, but their arrays use the same eight-byte slots across
 construction, growth and combinators. `void_array_storage.ts` covers copying
 between those producers and observing undefined values.
 
+The table is the type's own, `Const::ValueOps`, and a promise the runtime made
+does not carry it: the runtime has one table for every array, whatever is in
+it. So a runtime call typed as a promise, and handed no table to make it with,
+is followed by `ts_promise_holds`, which swaps the runtime's table for the
+type's. Without it a `Promise<Buffer>` out of `readFile`, awaited through a
+`Promise<unknown>`, matched no table the read knew: the bytes went on as an
+`unknown` that held nothing, answered `false` to `instanceof Uint8Array`, and
+were never let go of (`tests/conformance/promise_made_by_runtime_viewed.ts`,
+and the same name under `tests/leaks`).
+
 An `async` lambda is a coroutine with a frame carrying the environment in slot
 zero and a spawner under the name the caller reaches. A method written in an
 object literal carries its receiver in the slot after, which the spawner takes

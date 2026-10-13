@@ -86,10 +86,13 @@ the counts.
 Every method, static, global and node module is one line in
 `crates/tsllvm/src/api/`, carrying its signature and how it lowers, and the
 checker and the builder both read it, so the two cannot disagree about arity.
-There are four lowerings. `Rt` calls a runtime helper, naming its arguments by
+There are five lowerings. `Rt` calls a runtime helper, naming its arguments by
 position. `Intrinsic` is an LLVM intrinsic over doubles. `Custom` names the
 function under `crates/tsllvm/src/build/lower/` that lowers a member whose
-lowering is control flow. And `Todo` is declared and not built, with
+lowering is control flow, and `Args` is the same written against the member's
+arguments rather than the call that wrote them, which is what lets one
+function lower the call, the member held as a value and a module behind an
+interface ([io.md](io.md)). And `Todo` is declared and not built, with
 `Refused(reason)` beside it for a member declared and not going to be built,
 whose sentence is what a program is told. `just abi` holds the table against the runtime's C
 surface in-process: a helper a member names must exist and take the number of
