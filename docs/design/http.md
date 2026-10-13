@@ -270,9 +270,9 @@ init does not have is an error naming it. That is still the path a literal
 takes, and the code it emits did not change when the second path arrived.
 
 Every other init is a value. `RequestInit`, `ResponseInit` and `HeadersInit`
-are the types the check stage reads out of the platform's declarations, a
-layout of optional members and a union of a `Headers`, a record and an array
-of pairs, so an init is held in a variable, taken as a parameter, chosen by a
+are the types the check stage reads out of the platform's declarations: a
+layout of optional members, and a union of a `Headers`, a record and an array
+of pairs. So an init is held in a variable, taken as a parameter, chosen by a
 condition, spread from another or written under an assertion like any other
 object. Where it reaches a constructor or `fetch` the lowering reads the
 members the standard names off its layout, each `undefined` where the value

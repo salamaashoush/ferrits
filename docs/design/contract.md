@@ -336,22 +336,23 @@ the answer.
   to be inflated whole before any of it means anything.
 - `Headers.entries()`, `keys()` and `values()` answer arrays where node answers
   iterators; the order, the folding and where `set-cookie` sits are node's.
-- A `dispatcher` in the init of a `fetch` or a `Request` is undici's agent for
+- In the init of a `fetch` or a `Request`, `dispatcher` is undici's agent for
   the request, and requests here go out through one client. One that is
-  `undefined` or `null` is no dispatcher under node either and is read past;
-  one written where it cannot be absent is a compile error naming it; and one
+  `undefined` or `null` is no dispatcher under node either and is read past.
+  One written where it cannot be absent is a compile error naming it. One
   that turns out to be set as the program runs stops it with a `TypeError`
   naming it, where node sends the request through the agent.
-- A `Request` made from another carries the input's own `signal`, where node
+- Made from another, a `Request` carries the input's own `signal`, where node
   gives it one that follows the input's: `aborted` and `reason` agree and
   `===` does not. One whose body is a stream, or is still arriving, cannot be
   the input of another, and an init held in a value cannot bring a stream as
   its body: each is a `TypeError` where it is met, node taking both.
-- An init written out at the call is read while compiling and its helpers
-  cannot raise, so three checks the standard makes are made only for an init
-  held in a value: a method that is no token or is `CONNECT`, `TRACE` or
-  `TRACK`, a `GET` or a `HEAD` given a body, and a header whose name or value
-  is no header, whose value also keeps the white space round it. `new Request`
+- Where an init is written out at the call it is read while compiling and its
+  helpers cannot raise, so three checks the standard makes are made only for an init
+  held in a value. They are a method that is no token or is `CONNECT`,
+  `TRACE` or `TRACK`, a `GET` or a `HEAD` given a body, and a header whose
+  name or value is no header. Such a header's value also keeps the white
+  space round it. `new Request`
   keeps the URL it was given as written, where node parses and serialises it.
 - `Readable.toWeb` and `Writable.toWeb` hand over the stream that was
   underneath rather than wrapping it, so calling one twice answers the same
