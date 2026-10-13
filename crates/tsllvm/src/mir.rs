@@ -759,6 +759,10 @@ fn rvalue_names(rv: &RValue, impls: &dyn Fn(&str, u32) -> Vec<String>, out: &mut
                 operand_names(e, out);
             }
         }
+        RValue::Member { of, func, .. } => {
+            out.push(func.trim_start_matches('@').to_string());
+            operand_names(of, out);
+        }
         RValue::IsInstance { value, .. } | RValue::UnionTag { value, .. }
         | RValue::DescIs { value, .. } | RValue::SumGet { value, .. }
         | RValue::SumRetag { value, .. } | RValue::IfaceNew { value, .. }
@@ -1240,7 +1244,20 @@ pub enum ClosureKind {
     /// A fresh class constructor. Environment slot zero points back to this
     /// closure without owning it; instances retain the constructor instead.
     Class,
+    /// The first function of a family: functions declared in one body that
+    /// name one another share one environment, which this allocates. See
+    /// `RValue::Member`.
+    Founder,
 }
+
+/// The words a family's environment starts with, ahead of what it captured:
+/// its own release, one slot a member, and the mark that ends them.
+///
+/// A member's slot holds the closure that member is while one exists, without
+/// owning it, so two reads of one function are one object and the environment
+/// holds no reference back to the closures that hold it. `runtime/core.c` is
+/// the other reader of this layout.
+pub const FAMILY_HEAD: u32 = 1;
 
 #[derive(Debug, Clone)]
 pub struct IntegerExpr {
@@ -1397,6 +1414,22 @@ pub enum RValue {
     Len(Operand),
     /// Allocating a closure: the environment plus the code pointer.
     Closure { func: String, env: Vec<Operand>, env_shape: u32, kind: ClosureKind, function_kind: crate::ty::FunctionKind },
+    /// A function of a family as a value: the closure its slot in the
+    /// family's environment already holds, or a new one over that environment
+    /// where none is live.
+    ///
+    /// `of` is borrowed. It is the environment itself inside a member's body,
+    /// and a member's closure, whose environment is read out of it, where
+    /// `through` is set: the frame that declared the family holds no
+    /// environment of its own, only the closures.
+    Member {
+        of: Operand,
+        through: bool,
+        slot: u32,
+        env_shape: u32,
+        func: String,
+        function_kind: crate::ty::FunctionKind,
+    },
     /// A cell for a captured, assigned variable.
     NewCell(Operand),
     /// Widening a number or a boolean into `T | null`. There is no spare bit
@@ -2025,6 +2058,7 @@ impl std::fmt::Display for RValue {
             RValue::Tuple { items, .. } => write!(f, "({})", join(items)),
             RValue::Load(p) => write!(f, "{p}"),
             RValue::Len(o) => write!(f, "len {o}"),
+            RValue::Member { of, func, slot, .. } => write!(f, "member {func}[{slot}] of {of}"),
             RValue::IsInstance { value, class, .. } => write!(f, "{value} instanceof {class}"),
             RValue::Closure { func, env, .. } => write!(f, "closure {func}[{}]", join(env)),
             RValue::NewCell(o) => write!(f, "cell {o}"),

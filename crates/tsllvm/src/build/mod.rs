@@ -98,6 +98,43 @@ pub(in crate::build) enum Entry<'k> {
     Other { key: Operand, value: Operand },
 }
 
+/// The functions one body declares that name one another, and the one
+/// environment they are closures over: `Analysis::family_refs`.
+///
+/// The environment starts with `mir::FAMILY_HEAD` words of its own, then a
+/// slot a member, the mark that ends those, and then what the members
+/// captured between them, each at one index whichever member reads it.
+pub(in crate::build) struct Family {
+    env_shape: u32,
+    members: Vec<FamilyMember>,
+    captures: Vec<SymbolId>,
+}
+
+pub(in crate::build) struct FamilyMember {
+    sym: SymbolId,
+    func: String,
+    kind: crate::ty::FunctionKind,
+}
+
+impl Family {
+    /// The slot a member's closure is kept in while one is live.
+    fn member_slot(&self, sym: SymbolId) -> Option<u32> {
+        let at = self.members.iter().position(|m| m.sym == sym)?;
+        Some(crate::mir::FAMILY_HEAD + at as u32)
+    }
+
+    /// Where what the members captured starts: past the head, the members'
+    /// slots and the mark after them.
+    fn captures_at(&self) -> u32 {
+        crate::mir::FAMILY_HEAD + self.members.len() as u32 + 1
+    }
+
+    fn capture_slot(&self, sym: SymbolId) -> Option<u32> {
+        let at = self.captures.iter().position(|c| *c == sym)?;
+        Some(self.captures_at() + at as u32)
+    }
+}
+
 /// The runtime helpers one stepping loop is written against.
 ///
 /// `for await` is one lowering over two surfaces: an async generator and a
@@ -480,6 +517,8 @@ pub struct Builder<'a> {
     /// The function that reads an `unknown` at one discriminated union,
     /// named before its body is written so a union that holds itself calls it.
     union_readers: HashMap<u32, String>,
+    /// The family the next lambda built is a member of: see `Family`.
+    family: Option<std::rc::Rc<Family>>,
     /// For a layout that keeps what its type does not declare, the function
     /// that stores a property under a name only the run knows, and the one
     /// that answers a value's record of them, made where it had none.

@@ -68,6 +68,12 @@ impl<'a> Builder<'a> {
                 let Some(sym) = self.sym_of(id) else {
                     return err(self.file, f.span, "a nested function needs a binding");
                 };
+                // A member of a family is bound where its family is made:
+                // above here, or below where it captured something the list
+                // declares further down.
+                if self.a.family_refs.contains_key(&(self.scope, f.node_id())) {
+                    return Ok(());
+                }
                 // One that calls itself captures its own binding, which the
                 // checker boxed: the cell is made before the closure, the way
                 // a `const` whose initialiser captures it is, so the closure
@@ -304,14 +310,38 @@ impl<'a> Builder<'a> {
     /// throw, and a resource whose declaration had not run yet is a local with
     /// nothing in it.
     pub(in crate::build) fn scoped(&mut self, stmts: &'a [Statement<'a>]) -> R<()> {
-        let Some(i) = stmts.iter().position(is_using) else {
-            for st in stmts {
-                self.stmt(st)?;
+        // Planned once for the list and made as it is walked. A list may be
+        // built more than once, a `finally` on each way out of its `try`, and
+        // each of those is its own walk making its own closures.
+        let families = self.plan_families(stmts)?;
+        self.scoped_from(stmts, 0, &families)
+    }
+
+    /// The list from `from` on, up to the first `using`, which opens a scope
+    /// of its own over the rest.
+    fn scoped_from(
+        &mut self,
+        stmts: &'a [Statement<'a>],
+        from: usize,
+        families: &[(usize, Vec<&'a Function<'a>>)],
+    ) -> R<()> {
+        let head = stmts[from..].iter().position(is_using).map(|at| at + from);
+        for (at, st) in stmts.iter().enumerate().take(head.unwrap_or(stmts.len())).skip(from) {
+            for (_, members) in families.iter().filter(|(made, _)| *made == at) {
+                self.found_family(members)?;
+            }
+            self.stmt(st)?;
+        }
+        let Some(i) = head else {
+            // One whose captures the list's last statement declares is bound
+            // by nothing above it, and is made here so that it exists.
+            for (_, members) in families.iter().filter(|(made, _)| *made >= stmts.len()) {
+                self.found_family(members)?;
             }
             return Ok(());
         };
-        for st in &stmts[..i] {
-            self.stmt(st)?;
+        for (_, members) in families.iter().filter(|(made, _)| *made == i) {
+            self.found_family(members)?;
         }
         let Statement::VariableDeclaration(decl) = &stmts[i] else {
             return err(self.file, stmts[i].span(), "a `using` declaration was expected here");
@@ -320,7 +350,7 @@ impl<'a> Builder<'a> {
         let Some(resource) = self.last_using.take() else {
             // A declarator that bound nothing, which is a declaration the
             // checker has already reported on.
-            return self.scoped(&stmts[i + 1..]);
+            return self.scoped_from(stmts, i + 1, families);
         };
         let (local, ty) = resource;
 
@@ -338,7 +368,7 @@ impl<'a> Builder<'a> {
         self.unwind.push(pad_b);
         let depth = self.cleanups.len();
         self.cleanups.push(Cleanup::Dispose { local, ty: ty.clone(), unwind_depth: self.unwind.len() - 1 });
-        self.scoped(&stmts[i + 1..])?;
+        self.scoped_from(stmts, i + 1, families)?;
         self.cleanups.truncate(depth);
         self.unwind.pop();
         // The way out that ran no cleanups of its own.

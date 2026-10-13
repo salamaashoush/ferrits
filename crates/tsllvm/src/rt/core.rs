@@ -98,6 +98,12 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_set_unknown_layout", "void", &["ptr", "ptr", "ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_closure_new", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_closure_identity", "ptr", &["ptr"], Flag::NOUNWIND),
+    // A family of functions over one environment: the release every member
+    // carries, and one member as a value, which is the closure its slot
+    // already holds or a new one. The arguments after the slot are what a
+    // new one is made of: its code, its prototype and its header's kind.
+    rt("ts_family_env_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_closure_member", "ptr", &["ptr", "i32", "ptr", "i64", "i32"], Flag::NOUNWIND),
     // A class as a value: which class it is, by the entry it carries, and
     // the constructor it extends, borrowed from its environment.
     rt("ts_class_is", "i32", &["ptr", "ptr"], Flag::NOUNWIND),

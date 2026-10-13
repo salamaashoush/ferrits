@@ -196,9 +196,15 @@ impl<'a> Builder<'a> {
             }
         }
 
-        let (env_shape, env_values) = self.capture_environment(
-            &lam.captures, lam.captures_this.as_ref(), lam.captures_arguments, false, span,
-        )?;
+        // A member of a family is a closure over the family's environment,
+        // which whoever is building the family has laid out already.
+        let family = self.family.take();
+        let (env_shape, env_values) = match &family {
+            Some(family) => (family.env_shape, Vec::new()),
+            None => self.capture_environment(
+                &lam.captures, lam.captures_this.as_ref(), lam.captures_arguments, false, span,
+            )?,
+        };
 
         let fresh = self.lifted.insert(lam.ll_name.clone());
         // An `async` lambda is a coroutine like an `async function`: the body
@@ -232,7 +238,11 @@ impl<'a> Builder<'a> {
             // A nested function is not the replacer, whatever it is nested in.
             let replacer = std::mem::replace(&mut self.json_replacer_body, self.a.json_replacers.contains(&node));
             let answering = std::mem::replace(&mut self.json_answering, false);
-            let built = self.build_lambda_body(&lam, env_shape, params, body, frame);
+            let named = family.as_ref().map(|family| {
+                let named = self.a.family_refs.get(&(self.scope, node)).cloned().unwrap_or_default();
+                (std::rc::Rc::clone(family), named)
+            });
+            let built = self.build_lambda_body(&lam, env_shape, params, body, frame, named);
             self.json_replacer_body = replacer;
             self.json_answering = answering;
             self.swap_in(saved);
@@ -452,9 +462,251 @@ impl<'a> Builder<'a> {
     pub(in crate::build) fn bind_environment(
         &mut self, captures: &[SymbolId], env: LocalId, env_shape: u32, offset: usize,
     ) {
+        let slots: Vec<(SymbolId, u32)> =
+            captures.iter().enumerate().map(|(i, sym)| (*sym, (i + offset) as u32)).collect();
+        self.bind_environment_at(&slots, env, env_shape);
+    }
+
+    /// What a member of a family reads out of the family's environment: its
+    /// own captures, each at the index the family gave it, and each other
+    /// member it names, as the closure that member is.
+    fn bind_family(&mut self, lam: &crate::infer::Lambda, family: &Family, named: &[SymbolId], env: LocalId) -> R<()> {
+        let mut slots = Vec::new();
+        for sym in &lam.captures {
+            let Some(slot) = family.capture_slot(*sym) else {
+                return err(self.file, Span::default(), "a function's capture is missing from its family's environment");
+            };
+            slots.push((*sym, slot));
+        }
+        self.bind_environment_at(&slots, env, family.env_shape);
+        for sym in named {
+            let Some(member) = family.members.iter().find(|m| m.sym == *sym) else {
+                return err(
+                    self.file,
+                    Span::default(),
+                    format!(
+                        "`{}` is declared in another statement list than the function naming it, \
+                         which is not built",
+                        self.graph.symbol_name(*sym)
+                    ),
+                );
+            };
+            let ty = self.var_ty(*sym);
+            let repr = self.var_repr(*sym);
+            let l = self.body.new_local(ty, repr, Some(self.graph.symbol_name(*sym).to_string()));
+            self.emit(StmtKind::Assign(
+                Place::Local(l),
+                RValue::Member {
+                    of: Operand::Copy(Place::Local(env)),
+                    through: false,
+                    slot: family.member_slot(*sym).unwrap_or(0),
+                    env_shape: family.env_shape,
+                    func: member.func.clone(),
+                    function_kind: member.kind,
+                },
+            ));
+            self.vars.insert(*sym, l);
+        }
+        Ok(())
+    }
+
+    /// Every function declared in this statement list that is a member of a
+    /// family, bound ahead of the statement its family can first be made at.
+    ///
+    /// A declaration is hoisted, so a member is good from the top of the list.
+    /// What it captured by value is not: a `const` the list declares has no
+    /// value until its statement has run, so a family is made after the last
+    /// of those, which is the earliest a call into it could have run in
+    /// JavaScript without a `ReferenceError`.
+    pub(in crate::build) fn plan_families(&mut self, stmts: &'a [Statement<'a>]) -> R<Vec<(usize, Vec<&'a Function<'a>>)>> {
+        let mut found: Vec<(&'a Function<'a>, SymbolId)> = Vec::new();
+        for st in stmts {
+            let Statement::FunctionDeclaration(f) = st else { continue };
+            let Some(sym) = f.id.as_ref().and_then(|id| self.sym_of(id)) else { continue };
+            if self.a.family_refs.contains_key(&(self.scope, f.node_id())) {
+                found.push((f, sym));
+            }
+        }
+        if found.is_empty() {
+            return Ok(Vec::new());
+        }
+        // The members that name one another, transitively, are one family.
+        let mut group: Vec<usize> = (0..found.len()).collect();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (i, (f, _)) in found.iter().enumerate() {
+                let named = self.a.family_refs.get(&(self.scope, f.node_id())).cloned().unwrap_or_default();
+                for other in named {
+                    let Some(j) = found.iter().position(|(_, s)| *s == other) else { continue };
+                    let low = group[i].min(group[j]);
+                    if group[i] != low || group[j] != low {
+                        let (a, b) = (group[i], group[j]);
+                        group.iter_mut().filter(|g| **g == a || **g == b).for_each(|g| *g = low);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        let unit = self.graph.unit(self.file);
+        let scoping = unit.semantic.scoping();
+        let declared_at = |sym: SymbolId| -> Option<usize> {
+            let local = sym.index().checked_sub(unit.sym_base)?;
+            if local >= scoping.symbols_len() {
+                return None;
+            }
+            let at = scoping.symbol_span(oxc_semantic::SymbolId::from_usize(local));
+            stmts.iter().position(|st| st.span().start <= at.start && at.end <= st.span().end)
+        };
+        let mut out: Vec<(usize, Vec<&'a Function<'a>>)> = Vec::new();
+        let mut seen: Vec<usize> = Vec::new();
+        for &g in &group {
+            if seen.contains(&g) {
+                continue;
+            }
+            seen.push(g);
+            let members: Vec<&'a Function<'a>> =
+                found.iter().enumerate().filter(|(i, _)| group[*i] == g).map(|(_, (f, _))| *f).collect();
+            let mut at = 0;
+            for f in &members {
+                let Some(lam) = self.a.lambdas.get(&(self.scope, f.node_id())) else { continue };
+                for c in &lam.captures {
+                    if let Some(i) = declared_at(*c) {
+                        at = at.max(i + 1);
+                    }
+                }
+            }
+            out.push((at, members));
+        }
+        Ok(out)
+    }
+
+    /// One family, made: the environment, and each member's closure over it
+    /// bound to its name.
+    pub(in crate::build) fn found_family(&mut self, members: &[&'a Function<'a>]) -> R<()> {
+        let mut captures: Vec<SymbolId> = Vec::new();
+        let mut laid = Vec::new();
+        for f in members {
+            let (Some(body), Some(id)) = (&f.body, &f.id) else {
+                return err(self.file, f.span, "a nested function needs a body and a name");
+            };
+            let Some(sym) = self.sym_of(id) else {
+                return err(self.file, f.span, "a nested function needs a binding");
+            };
+            let Some(lam) = self.a.lambdas.get(&(self.scope, f.node_id())).cloned() else {
+                return err(self.file, f.span, "this function value is not supported yet in the MIR builder");
+            };
+            if lam.captures_this.is_some() || lam.captures_arguments {
+                return err(
+                    self.file,
+                    f.span,
+                    format!(
+                        "`{}` reads the `this` or the `arguments` of the function around it, which a \
+                         function declared in a body does not have",
+                        id.name
+                    ),
+                );
+            }
+            for c in &lam.captures {
+                if !captures.contains(c) {
+                    captures.push(*c);
+                }
+            }
+            laid.push((*f, body, sym, lam));
+        }
+        // The head, a slot a member and the mark, none of them counted, and
+        // then the captures as any environment lays them out.
+        let env_shape = self.capture_layout(&captures, None, false, false);
+        let raw = || crate::mir::EnvSlot { ll: "ptr", ty: Ty::Undef, cell: false };
+        let head = crate::mir::FAMILY_HEAD as usize + laid.len() + 1;
+        let slots = &mut self.envs[env_shape as usize];
+        for _ in 0..head {
+            slots.insert(0, raw());
+        }
+        let mut values = vec![Operand::Const(Const::Undef); head - 1];
+        values.push(Operand::Const(Const::Global("ts_family_env_drop")));
+        self.used_rt.insert("ts_family_env_drop");
+        let span = laid[0].0.span;
+        values.extend(self.capture_values(&captures, None, false, false, span)?);
+        let family = std::rc::Rc::new(Family {
+            env_shape,
+            members: laid
+                .iter()
+                .map(|(_, _, sym, lam)| FamilyMember {
+                    sym: *sym,
+                    func: lam.ll_name.trim_start_matches('@').to_string(),
+                    kind: lam.function_kind,
+                })
+                .collect(),
+            captures,
+        });
+        let mut founder: Option<Operand> = None;
+        for (i, (f, body, sym, lam)) in laid.iter().enumerate() {
+            let ty = self.var_ty(*sym);
+            let repr = self.var_repr(*sym);
+            let name = f.id.as_ref().map(|id| id.name.to_string());
+            let local = self.body.new_local(ty.clone(), repr, name);
+            self.emit(StmtKind::StorageLive(local));
+            self.family = Some(std::rc::Rc::clone(&family));
+            let (_, t, r) = self.lambda(f.node_id(), &f.params, LamBody::Block(body), f.span)?;
+            // Each body this one was compiled again as, for a call that
+            // handed it a wider layout. They are called with the environment
+            // of the closure made here, so each is a member the same way and
+            // has to have captured and named what the declaration did.
+            let instances = self.a.local_instances.get(&(self.scope, *sym)).cloned().unwrap_or_default();
+            let declared = self.a.family_refs.get(&(self.scope, f.node_id())).cloned();
+            for s in instances {
+                let same = self.a.lambdas.get(&(s, f.node_id())).is_some_and(|l| l.captures == lam.captures)
+                    && self.a.family_refs.get(&(s, f.node_id())).cloned() == declared;
+                if !same {
+                    return err(
+                        self.file,
+                        f.span,
+                        format!(
+                            "an instance of `{}` captures what its declaration does not, so it cannot \
+                             share its environment",
+                            self.graph.symbol_name(*sym)
+                        ),
+                    );
+                }
+                let outer = std::mem::replace(&mut self.scope, s);
+                self.family = Some(std::rc::Rc::clone(&family));
+                let built = self.lambda(f.node_id(), &f.params, LamBody::Block(body), f.span);
+                self.scope = outer;
+                built?;
+            }
+            let func = family.members[i].func.clone();
+            let rv = match &founder {
+                None => RValue::Closure {
+                    func,
+                    env: std::mem::take(&mut values),
+                    env_shape,
+                    kind: ClosureKind::Founder,
+                    function_kind: lam.function_kind,
+                },
+                Some(first) => RValue::Member {
+                    of: first.clone(),
+                    through: true,
+                    slot: crate::mir::FAMILY_HEAD + i as u32,
+                    env_shape,
+                    func,
+                    function_kind: lam.function_kind,
+                },
+            };
+            let made = self.into_temp(rv, t.clone(), r);
+            founder.get_or_insert_with(|| made.clone());
+            let (rv, _, _) = self.convert(RValue::Use(made), t, r, &ty, repr);
+            self.emit(StmtKind::Assign(Place::Local(local), rv));
+            self.vars.insert(*sym, local);
+        }
+        Ok(())
+    }
+
+    /// Captures read out of an environment at the slots given.
+    pub(in crate::build) fn bind_environment_at(&mut self, slots: &[(SymbolId, u32)], env: LocalId, env_shape: u32) {
         // Captures are read out of the environment into ordinary locals, so
         // the rest of the body does not have to know where they came from.
-        for (i, sym) in captures.iter().enumerate() {
+        for (sym, index) in slots {
             let ty = self.var_ty(*sym);
             let repr = self.var_repr(*sym);
             let boxed = self.a.boxed.contains(sym);
@@ -468,7 +720,7 @@ impl<'a> Builder<'a> {
             self.body.locals[l as usize].cell = boxed;
             let read = RValue::Load(Place::Field {
                 base: env,
-                index: (i + offset) as u32,
+                index: *index,
                 owner: FieldOwner::Env(env_shape),
             });
             // Every captured slot is held in the widest form, so a number
@@ -580,6 +832,54 @@ impl<'a> Builder<'a> {
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
     }
 
+    /// What a lifted body reads out of its environment, ahead of its
+    /// parameters: a default may read a capture, as `(io = pooled) => ...`
+    /// does, so the captures are bound before any default is applied.
+    fn bind_captured(
+        &mut self,
+        lam: &crate::infer::Lambda,
+        env: LocalId,
+        env_shape: u32,
+        family: Option<&(std::rc::Rc<Family>, Vec<SymbolId>)>,
+    ) -> R<()> {
+        // The receiver, out of the slot after the captures, into the local
+        // `this` reads from. Set before the captures so a body that reads both
+        // sees them in the order the environment holds them.
+        if let Some(t) = &lam.captures_this {
+            let l = self.body.new_local(t.clone(), Repr::F64, Some("this".into()));
+            self.emit(StmtKind::Assign(
+                Place::Local(l),
+                RValue::Load(Place::Field {
+                    base: env,
+                    index: lam.captures.len() as u32,
+                    owner: FieldOwner::Env(env_shape),
+                }),
+            ));
+            self.this_local = Some(l);
+        }
+        // And `arguments` out of the slot after that, for the arrow that reads
+        // the enclosing function's.
+        if lam.captures_arguments {
+            let l = self.body.new_local(Ty::Arguments, Repr::F64, Some("arguments".into()));
+            self.emit(StmtKind::Assign(
+                Place::Local(l),
+                RValue::Load(Place::Field {
+                    base: env,
+                    index: (lam.captures.len() + usize::from(lam.captures_this.is_some())) as u32,
+                    owner: FieldOwner::Env(env_shape),
+                }),
+            ));
+            self.arguments_local = Some(l);
+        }
+
+        match family {
+            None => self.bind_environment(&lam.captures, env, env_shape, 0),
+            Some((family, named)) => self.bind_family(lam, family, named, env)?,
+        }
+        Ok(())
+
+    }
+
     fn build_lambda_body(
         &mut self,
         lam: &crate::infer::Lambda,
@@ -587,8 +887,10 @@ impl<'a> Builder<'a> {
         params: &'a FormalParameters<'a>,
         body: LamBody<'a>,
         frame: Option<u32>,
+        family: Option<(std::rc::Rc<Family>, Vec<SymbolId>)>,
     ) -> R<Body> {
         let name = lam.ll_name.trim_start_matches('@').to_string();
+        self.arguments_local = None;
         let env;
         match frame {
             // A coroutine takes its frame and reads everything out of it.
@@ -625,6 +927,7 @@ impl<'a> Builder<'a> {
                     ));
                     self.this_local = Some(this);
                 }
+                self.bind_captured(lam, env, env_shape, family.as_ref())?;
                 for (i, p) in params.items.iter().enumerate() {
                     let ty = lam.params.get(i).cloned().unwrap_or(Ty::Void);
                     let repr = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
@@ -748,7 +1051,6 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        self.arguments_local = None;
         if lam.reads_arguments
             && let Some(argc) = self.body.argc
         {
@@ -758,6 +1060,7 @@ impl<'a> Builder<'a> {
         }
 
         if frame.is_none() {
+            self.bind_captured(lam, env, env_shape, family.as_ref())?;
             self.parameter_defaults(params, &lam.params, &lam.param_repr)?;
         }
 
@@ -787,38 +1090,6 @@ impl<'a> Builder<'a> {
             self.emit(StmtKind::Assign(Place::Local(held), rv));
             self.vars.insert(sym, held);
         }
-
-        // The receiver, out of the slot after the captures, into the local
-        // `this` reads from. Set before the captures so a body that reads both
-        // sees them in the order the environment holds them.
-        if let Some(t) = &lam.captures_this {
-            let l = self.body.new_local(t.clone(), Repr::F64, Some("this".into()));
-            self.emit(StmtKind::Assign(
-                Place::Local(l),
-                RValue::Load(Place::Field {
-                    base: env,
-                    index: lam.captures.len() as u32,
-                    owner: FieldOwner::Env(env_shape),
-                }),
-            ));
-            self.this_local = Some(l);
-        }
-        // And `arguments` out of the slot after that, for the arrow that reads
-        // the enclosing function's.
-        if lam.captures_arguments {
-            let l = self.body.new_local(Ty::Arguments, Repr::F64, Some("arguments".into()));
-            self.emit(StmtKind::Assign(
-                Place::Local(l),
-                RValue::Load(Place::Field {
-                    base: env,
-                    index: (lam.captures.len() + usize::from(lam.captures_this.is_some())) as u32,
-                    owner: FieldOwner::Env(env_shape),
-                }),
-            ));
-            self.arguments_local = Some(l);
-        }
-
-        self.bind_environment(&lam.captures, env, env_shape, 0);
 
         match body {
             LamBody::Block(fb) => {

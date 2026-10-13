@@ -318,7 +318,10 @@ fn produces_owned(rv: &RValue) -> bool {
         // caller holds the one and the witness holds the other.
         | RValue::IfaceNew { .. }
         // A view is fresh too; what it carries it took a reference to itself.
-        | RValue::ViewOf { .. } => true,
+        | RValue::ViewOf { .. }
+        // A family's function comes counted, whether its slot held one or
+        // this made it.
+        | RValue::Member { .. } => true,
         // Concatenation allocates; the other operators do not produce
         // references at all.
         RValue::Binary(op, ..) => *op == BinOp::Concat,
@@ -515,6 +518,7 @@ fn rvalue_reads(rv: &RValue, op: &mut impl FnMut(&Operand)) {
         RValue::Use(o)
         | RValue::Unary(_, o)
         | RValue::Len(o)
+        | RValue::Member { of: o, .. }
         | RValue::IsInstance { value: o, .. }
         | RValue::UnionTag { value: o, .. }
         | RValue::UnionIndex(o)

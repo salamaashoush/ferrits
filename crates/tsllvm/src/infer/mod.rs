@@ -2220,6 +2220,17 @@ pub struct Analysis {
     /// Captured variables that are also assigned, so they live in a heap cell
     /// shared between the closure and the frame that declared them.
     pub boxed: HashSet<SymbolId>,
+    /// The functions of its own family each function declared in a body
+    /// names, itself included, by the scope it was typed in and its node.
+    ///
+    /// A family is the functions one body declares. A declaration is hoisted,
+    /// so each may name any other wherever it is written, and a closure
+    /// holding the closure that holds it is a cycle counting never frees. So
+    /// the ones that name one another share one environment, and a name read
+    /// inside one is that environment under the other's code rather than a
+    /// capture: these are left out of `Lambda::captures`. A declaration with
+    /// an entry here is a member, whether or not the list is empty.
+    pub family_refs: HashMap<(u32, NodeId), Vec<SymbolId>>,
     /// A call through an overload-set value whose answer is narrower than the
     /// entry declares, by the call's node. The entry answers the widest of the
     /// set, one closure having one entry, and the signature the call matched
@@ -4014,6 +4025,12 @@ pub struct Infer<'a> {
     /// rather than the value, so the capture has to be a cell whichever way
     /// the variable was declared, and a `const` is otherwise copied.
     initializing: Vec<SymbolId>,
+    /// The member of a family whose body is being typed, and the family: see
+    /// `Analysis::family_refs`.
+    member_decl: Option<(NodeId, Vec<SymbolId>)>,
+    /// The declarations typed where a use above them asked, each until the
+    /// walk reaches where it is written.
+    hoisted_typed: HashSet<(u32, SymbolId)>,
     pub a: Analysis,
     pub errors: Vec<Error>,
     cur_fn: Option<FnKey>,
@@ -4396,6 +4413,8 @@ fn typed<'a>(
         shape_intern: HashMap::default(),
         lambda_n: 0,
         initializing: Vec::new(),
+        member_decl: None,
+        hoisted_typed: HashSet::default(),
         a: Analysis::default(),
         pg: None,
         pg_catalog: pgbind::PgCatalog::default(),

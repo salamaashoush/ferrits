@@ -963,7 +963,16 @@ impl<'a> Infer<'a> {
         // receiver of its own takes it from the call instead.
         let takes_this =
             self.this_sym.last().cloned().filter(|_| this_param.is_none() && reads_this(&body));
-        let caps = self.free_vars(params, &body);
+        let mut caps = self.free_vars(params, &body);
+        // A member of a family reaches the others, and itself, through the
+        // environment they share, so none of them is a capture.
+        if let Some((decl, family)) = &self.member_decl
+            && *decl == node
+        {
+            let named: Vec<SymbolId> = caps.iter().copied().filter(|c| family.contains(c)).collect();
+            caps.retain(|c| !family.contains(c));
+            self.a.family_refs.insert((self.scope, node), named);
+        }
         // A captured variable that is also assigned must be shared, not copied,
         // so it moves into a heap cell that both frames point at. Assigned
         // means written somewhere after its declaration, which a `let` and a
@@ -1036,6 +1045,10 @@ impl<'a> Infer<'a> {
                 self.local_generic_instances.insert(at.clone(), (scope, provisional));
                 self.local_generic_owner.insert((scope, sym), owner);
                 self.forced_params = Some(params);
+                // An instance of a member is a member: it reaches the others
+                // through the environment its declaration's closure holds.
+                let family = self.family_of(sym).map(|members| (f.node_id(), members));
+                let held = std::mem::replace(&mut self.member_decl, family);
                 let t = self.tc_lambda(
                     f.node_id(),
                     &f.params,
@@ -1046,6 +1059,7 @@ impl<'a> Infer<'a> {
                     GenericSyntax::Fn(f).function_kind(),
                     None,
                 );
+                self.member_decl = held;
                 self.forced_params = None;
                 self.scope = outer;
                 let Ty::Fn(ft) = t else { return Some(Ty::Error) };

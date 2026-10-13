@@ -976,8 +976,64 @@ void *ts_function_property_map_child(void *value) {
   return properties ? properties->own : NULL;
 }
 
+static void family_forget(TsClosureRef *c);
+
+// What a closure the collector proved unreachable lets go of. Its slot in a
+// family's environment goes as well: a function that held itself through a
+// property is collected while its family lives on.
 void ts_function_property_release_white(void *value) {
+  family_forget(value);
   function_properties_drop(value, 1);
+}
+
+// A family: the functions declared in one body that name one another, over
+// one environment.
+//
+// Each of them reaches the others through that environment, so it cannot
+// hold them: a closure holding an environment holding the closure is a cycle
+// counting never frees. What it holds instead is where each one is while one
+// exists, unowned, so that two reads of one function are one object with one
+// identity and one set of properties. The environment starts with its own
+// release, then a slot a member, then this function's own address, which is
+// what ends them and is what `crates/tsllvm/src/mir.rs` calls `FAMILY_HEAD`.
+void ts_family_env_drop(void *env) {
+  void (*release)(void *) = (void (*)(void *))((void **)env)[0];
+  release(env);
+}
+
+// A member that is going, taken out of its slot: the slot is not a reference,
+// so nothing else says the closure it names has gone.
+static void family_forget(TsClosureRef *c) {
+  if (c->edrop != ts_family_env_drop || !c->env) return;
+  for (void **slot = (void **)c->env + 1; *slot != (void *)ts_family_env_drop; slot++) {
+    if (*slot == c) {
+      *slot = NULL;
+      return;
+    }
+  }
+}
+
+// One of a family's functions as a value, counted: the closure its slot
+// holds, or a new one over the environment where none is live. A new one
+// takes a reference to the environment, as every member does.
+void *ts_closure_member(void *env, int32_t slot, void *code, int64_t prototype,
+                        int32_t kind) {
+  void **held = (void **)env + slot;
+  if (*held) {
+    ts_obj_dup(*held);
+    return *held;
+  }
+  TsClosureRef *c = ts_alloc(sizeof(TsClosureRef));
+  if (kind) ts_header(c)->kind = kind;
+  ts_obj_dup(env);
+  c->code = code;
+  c->env = env;
+  c->edrop = ts_family_env_drop;
+  c->identity = NULL;
+  c->properties = NULL;
+  c->prototype_desc = prototype;
+  *held = c;
+  return c;
 }
 
 void ts_closure_drop(void *p) {
@@ -988,6 +1044,7 @@ void ts_closure_drop(void *p) {
     return;
   }
   TsClosureRef *c = p;
+  family_forget(c);
   if (c->edrop) c->edrop(c->env);
   function_properties_drop(c, 0);
   if (traced) tsi_cycle_free(tsi_child_of(p, TS_CHILD_OBJECT));

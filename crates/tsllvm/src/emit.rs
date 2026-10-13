@@ -6973,7 +6973,24 @@ impl<'a> Emitter<'a> {
                 self.line(format!(
                     "{pd} = getelementptr inbounds %TsClosure, ptr {clo}, i32 0, i32 2"
                 ));
-                self.line(format!("store ptr @{ed}, ptr {pd}"));
+                if *kind == ClosureKind::Founder {
+                    // A family's environment keeps its own release in its
+                    // first word and this closure in the slot after it,
+                    // unowned. The release every member carries is the
+                    // runtime's, which is how the runtime knows one and
+                    // takes it out of its slot before it goes.
+                    self.rt_used("ts_family_env_drop");
+                    self.line(format!("store ptr @{ed}, ptr {envp}"));
+                    let slot = self.t();
+                    self.line(format!(
+                        "{slot} = getelementptr inbounds ptr, ptr {envp}, i64 {}",
+                        crate::mir::FAMILY_HEAD
+                    ));
+                    self.line(format!("store ptr {clo}, ptr {slot}"));
+                    self.line(format!("store ptr @ts_family_env_drop, ptr {pd}"));
+                } else {
+                    self.line(format!("store ptr @{ed}, ptr {pd}"));
+                }
                 let identity = if *kind == ClosureKind::Adapter {
                     let original = env.first().expect("an adapter captures its original closure");
                     let (original, _) = self.operand(b, original);
@@ -6997,6 +7014,34 @@ impl<'a> Emitter<'a> {
                     assert!(!env.is_empty(), "a class environment reserves its self slot");
                     self.line(format!("store ptr {clo}, ptr {envp}"));
                 }
+                (clo, "ptr".into())
+            }
+            RValue::Member { of, through, slot, env_shape, func, function_kind } => {
+                let prototype = match function_kind {
+                    crate::ty::FunctionKind::Ordinary => want.as_ref().map_or(-1, |(ty, _)| self.desc_id(ty)),
+                    crate::ty::FunctionKind::Generator => -2,
+                    crate::ty::FunctionKind::Arrow | crate::ty::FunctionKind::NonConstructor => -1,
+                };
+                let (held, _) = self.operand(b, of);
+                let envp = if *through {
+                    let at = self.t();
+                    self.line(format!("{at} = getelementptr inbounds %TsClosure, ptr {held}, i32 0, i32 1"));
+                    let envp = self.t();
+                    self.line(format!("{envp} = load ptr, ptr {at}"));
+                    envp
+                } else {
+                    held
+                };
+                // The environment's release is named so that it is emitted:
+                // the founder stored it, and nothing else in this body may.
+                self.layout_drop(&FieldOwner::Env(*env_shape));
+                let kind = self.kind_word(&FieldOwner::Closure).unwrap_or(0);
+                let sym = func.trim_start_matches('@');
+                self.rt_used("ts_closure_member");
+                let clo = self.t();
+                self.line(format!(
+                    "{clo} = call ptr @ts_closure_member(ptr {envp}, i32 {slot}, ptr @{sym}, i64 {prototype}, i32 {kind})"
+                ));
                 (clo, "ptr".into())
             }
             // The witness: the value and the table of its methods bound to

@@ -564,6 +564,7 @@ fn rvalue(rv: &mut RValue, visit: &mut impl FnMut(&mut Place)) {
         | RValue::Unary(_, o)
         | RValue::Cast { val: o, .. }
         | RValue::Len(o)
+        | RValue::Member { of: o, .. }
         | RValue::NewCell(o)
         | RValue::Box(o, _)
         | RValue::Unbox(o, _)

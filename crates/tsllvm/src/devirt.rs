@@ -34,7 +34,11 @@ pub fn targets(bodies: &[Body]) -> HashMap<Ty, Vec<String>> {
     for body in bodies {
         for block in &body.blocks {
             for stmt in &block.stmts {
-                let StmtKind::Assign(Place::Local(local), RValue::Closure { func, .. }) = &stmt.kind else { continue };
+                let StmtKind::Assign(Place::Local(local), RValue::Closure { func, .. } | RValue::Member { func, .. }) =
+                    &stmt.kind
+                else {
+                    continue;
+                };
                 let ty = body.ty_of(*local).inner();
                 if !matches!(ty, Ty::Fn(_)) { continue; }
                 let entry = targets.entry(ty.clone()).or_insert_with(|| Some(Vec::new()));
@@ -73,7 +77,9 @@ pub fn run(body: &mut Body, targets: &HashMap<Ty, Vec<String>>) -> usize {
         for st in &b.stmts {
             let StmtKind::Assign(Place::Local(l), rv) = &st.kind else { continue };
             match rv {
-                RValue::Closure { func, .. } => note(&mut known, *l, Some(func.clone())),
+                RValue::Closure { func, .. } | RValue::Member { func, .. } => {
+                    note(&mut known, *l, Some(func.clone()));
+                }
                 RValue::Use(o) => match o.place() {
                     Some(Place::Local(m)) => copies[*l as usize].push(*m),
                     _ => note(&mut known, *l, None),

@@ -311,6 +311,7 @@ fn check_rvalue(body: &Body, rv: &RValue, n: LocalId, at: &str, p: &mut Vec<Prob
         RValue::Use(o)
         | RValue::Unary(_, o)
         | RValue::Len(o)
+        | RValue::Member { of: o, .. }
         | RValue::IsInstance { value: o, .. }
         | RValue::UnionTag { value: o, .. }
         | RValue::UnionIndex(o)
@@ -505,6 +506,7 @@ fn reads_of_rvalue(rv: &RValue, op: &mut impl FnMut(&Operand)) {
         RValue::Use(o)
         | RValue::Unary(_, o)
         | RValue::Len(o)
+        | RValue::Member { of: o, .. }
         | RValue::IsInstance { value: o, .. }
         | RValue::UnionTag { value: o, .. }
         | RValue::UnionIndex(o)

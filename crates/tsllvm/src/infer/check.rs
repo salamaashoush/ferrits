@@ -2222,65 +2222,151 @@ impl<'a> Infer<'a> {
             | Statement::ExportFromDeclaration(_)
             | Statement::ExportAllDeclaration(_)
             | Statement::ExportDefaultDeclaration(_) => {}
-            // A function declared inside a body is a closure bound to its
-            // name where it is written, the way `const f = function f() {}`
-            // is, and `Context.Service`'s `function KeyClass() {}` is one.
-            // Where it is written and not at the top of the block: a
-            // declaration is hoisted in JavaScript, and a closure made at the
-            // top would capture by value whatever the block had not yet
-            // bound, so a use above the declaration is refused by name
-            // rather than answered with an empty slot.
+            // A function declared inside a body, typed here unless a use
+            // above it already asked.
             Statement::FunctionDeclaration(f) => {
-                let Some(b) = &f.body else {
-                    self.err(f.span, "a nested function needs a body");
+                let hoisted = f.id.as_ref().and_then(|id| self.binding_sym(id));
+                if hoisted.is_some_and(|sym| self.hoisted_typed.remove(&(self.scope, sym))) {
                     return;
-                };
-                let Some(id) = &f.id else {
-                    self.err(f.span, "a nested function needs a name");
-                    return;
-                };
-                let Some(sym) = self.binding_sym(id) else { return };
-                if f.type_parameters.is_some() {
-                    self.local_generics.insert(sym, (self.file, f));
-                } else {
-                    self.local_plain.insert(sym, (self.file, f));
                 }
-                if !self.a.var_ty.contains_key(&sym) {
-                    let (params, ret) = self.in_own_type_params(f.type_parameters.as_deref(), |me| {
-                        let params = me.param_types(&f.params);
-                        let ret = match &f.return_type {
-                            Some(a) => me.resolve(&a.type_annotation),
-                            None => Ty::Void,
-                        };
-                        (params, ret)
-                    });
-                    let t = self.with_expando(sym, Ty::Fn(Box::new(crate::ty::FnTy::new(params, ret))));
-                    self.a.var_ty.insert(sym, t);
-                }
-                // Its own name is being initialised while its body is typed,
-                // which is what makes a capture of it a cell: one that calls
-                // itself is `const f = (() => f())` arriving under another
-                // spelling, the closure being made before the binding holds
-                // it.
-                self.initializing.push(sym);
-                let t = self.in_own_type_params(f.type_parameters.as_deref(), |me| {
-                    me.tc_lambda(
-                        f.node_id(),
-                        &f.params,
-                        LamBody::Block(b),
-                        f.return_type.as_deref(),
-                        f.r#async,
-                        None,
-                        GenericSyntax::Fn(f).function_kind(),
-                        None,
-                    )
-                });
-                self.initializing.pop();
-                let t = self.with_expando(sym, t);
-                self.a.var_ty.insert(sym, t);
+                self.declare_local_fn(f);
             }
             other => self.err(other.span(), "this statement is outside the supported subset"),
         }
+    }
+
+    /// A function declared inside a body: the closure its name is bound to.
+    ///
+    /// A declaration is hoisted, so the name is good from the top of the body
+    /// that declares it. Which functions that body declares is its family,
+    /// and one of them naming another, or itself, is not a capture: see
+    /// `Analysis::family_refs`. A generic one, one something assigns to and
+    /// one a program gave properties are not members. Each of those is a
+    /// value of its own, bound where it is written, and naming itself there
+    /// is a capture of a binding still being initialised, which is a cell.
+    pub(super) fn declare_local_fn(&mut self, f: &'a Function<'a>) {
+        let Some(b) = &f.body else {
+            self.err(f.span, "a nested function needs a body");
+            return;
+        };
+        let Some(id) = &f.id else {
+            self.err(f.span, "a nested function needs a name");
+            return;
+        };
+        let Some(sym) = self.binding_sym(id) else { return };
+        if f.type_parameters.is_some() {
+            self.local_generics.insert(sym, (self.file, f));
+        } else {
+            self.local_plain.insert(sym, (self.file, f));
+        }
+        if !self.a.var_ty.contains_key(&sym) {
+            let (params, ret) = self.in_own_type_params(f.type_parameters.as_deref(), |me| {
+                let params = me.param_types(&f.params);
+                let ret = match &f.return_type {
+                    Some(a) => me.resolve(&a.type_annotation),
+                    None => Ty::Void,
+                };
+                (params, ret)
+            });
+            let t = self.with_expando(sym, Ty::Fn(Box::new(crate::ty::FnTy::new(params, ret))));
+            self.a.var_ty.insert(sym, t);
+        }
+        let family = self.family_of(sym);
+        let member = family.is_some();
+        let outer = std::mem::replace(&mut self.member_decl, family.map(|members| (f.node_id(), members)));
+        if !member {
+            self.initializing.push(sym);
+        }
+        let t = self.in_own_type_params(f.type_parameters.as_deref(), |me| {
+            me.tc_lambda(
+                f.node_id(),
+                &f.params,
+                LamBody::Block(b),
+                f.return_type.as_deref(),
+                f.r#async,
+                None,
+                GenericSyntax::Fn(f).function_kind(),
+                None,
+            )
+        });
+        if !member {
+            self.initializing.pop();
+        }
+        self.member_decl = outer;
+        let t = self.with_expando(sym, t);
+        self.a.var_ty.insert(sym, t);
+    }
+
+    /// The declaration a name is bound by, where that is a function declared
+    /// in a body of this file.
+    fn local_fn_decl(&self, sym: SymbolId) -> Option<&'a Function<'a>> {
+        let base = self.graph.unit(self.file).sym_base;
+        let local = oxc_semantic::SymbolId::from_usize(sym.index().checked_sub(base)?);
+        let scoping = self.sem().scoping();
+        if local.index() >= scoping.symbols_len() || !scoping.symbol_flags(local).is_function() {
+            return None;
+        }
+        match self.sem().nodes().kind(scoping.symbol_declaration(local)) {
+            oxc_ast::AstKind::Function(f) if f.is_declaration() => Some(f),
+            _ => None,
+        }
+    }
+
+    /// Whether a function declared in a body is one of that body's family.
+    fn family_member(&self, sym: SymbolId) -> bool {
+        !self.a.is_global.contains(&sym)
+            && !self.written(sym)
+            && !self.expandos.contains_key(&sym)
+            && self.local_fn_decl(sym).is_some_and(|f| f.type_parameters.is_none() && f.body.is_some())
+    }
+
+    /// The family a function declared in a body belongs to, itself included,
+    /// or nothing where it is not a member of one.
+    pub(super) fn family_of(&self, sym: SymbolId) -> Option<Vec<SymbolId>> {
+        if !self.family_member(sym) {
+            return None;
+        }
+        let base = self.graph.unit(self.file).sym_base;
+        let local = oxc_semantic::SymbolId::from_usize(sym.index() - base);
+        let scoping = self.sem().scoping();
+        let scope = scoping.symbol_scope_id(local);
+        let mut members: Vec<SymbolId> = scoping
+            .get_bindings(scope)
+            .values()
+            .map(|s| self.global_sym(*s))
+            .filter(|s| self.family_member(*s))
+            .collect();
+        members.sort_by_key(|s| s.index());
+        Some(members)
+    }
+
+    /// The type of a function declared in a body below where it is read.
+    ///
+    /// The name is bound from the top of that body, so the read is good. One
+    /// that says what it answers is read by its signature and typed where it
+    /// is written; one that does not is typed now, which is when everything
+    /// it may touch by the time it can run has been.
+    pub(super) fn hoisted_fn(&mut self, sym: SymbolId) -> Option<Ty> {
+        let f = self.local_fn_decl(sym)?;
+        if !self.family_member(sym) {
+            return None;
+        }
+        if f.return_type.is_some() {
+            let params = self.param_types(&f.params);
+            let ret = f.return_type.as_ref().map_or(Ty::Void, |a| self.resolve(&a.type_annotation));
+            let ret = match (f.r#async, f.generator) {
+                (true, false) if !matches!(ret, Ty::Promise(_)) => Ty::Promise(Box::new(ret)),
+                _ => ret,
+            };
+            let t = Ty::Fn(Box::new(crate::ty::FnTy::new(params, ret)));
+            self.a.var_ty.insert(sym, t.clone());
+            self.local_plain.insert(sym, (self.file, f));
+            return Some(t);
+        }
+        if self.hoisted_typed.insert((self.scope, sym)) {
+            self.declare_local_fn(f);
+        }
+        self.var_ty_of(sym).cloned()
     }
 
     fn cur_ret(&self) -> Ty {

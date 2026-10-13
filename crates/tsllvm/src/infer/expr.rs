@@ -885,6 +885,9 @@ impl<'a> Infer<'a> {
                                     // saying so beats the `number` an
                                     // unbound name answers.
                                     None if self.local_is_function(id) => {
+                                        if let Some(t) = self.hoisted_fn(s) {
+                                            return t;
+                                        }
                                         self.err(
                                             id.span,
                                             format!(
