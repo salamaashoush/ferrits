@@ -230,16 +230,21 @@ struct TsWorker {
   // is the parent's string shared rather than copied, for the reason a message
   // that is one is: a string here is immutable.
   TsString *name;
-  // What `new Worker(f, { workerData })` sent, which is a
-  // `SharedArrayBuffer` or nothing.
-  //
-  // It is the only value that crosses without being copied, and it is the one
-  // that may: a shared buffer's bytes are what both threads are meant to read,
-  // and its count is atomic for exactly this. Everything else a message
-  // carries is eight bytes. Held here rather than handed to the thread as an
-  // argument so the worker can ask for it whenever it likes, which is what
-  // node's `workerData` is.
-  TsBuffer *data;
+  // What `new Worker(f, { workerData })` sent, held as the message it would
+  // have been: a number, a boolean, a shared string, or the copy the thread
+  // that started the worker made, with the pair that lets go of it. Written
+  // before the thread exists and the thread's own from then on: it becomes
+  // the cell `workerData` reads as where the worker first asks, and is let
+  // go there where it never does.
+  int32_t has_data;
+  int32_t data_kind;
+  double data_value;
+  void *data;
+  const TsElemOps *data_ops;
+  // The file a worker chosen by a value was started on, where the compiler
+  // compiled no such file: the thread then fails as node's does for a file
+  // that is not there, and `entry` is null.
+  TsString *missing;
   // The `environmentData` this worker was started with, built by the thread
   // that started it and adopted by the thread that runs.
   TsEnvEntry *env;
@@ -418,7 +423,11 @@ static void worker_dup(TsWorker *w) {
 
 static void worker_free(TsWorker *w) {
   if (w->env) env_free(w->env);
-  if (w->data) ts_buffer_drop(w->data);
+  if (w->data) {
+    if (w->data_ops && w->data_ops->drop) w->data_ops->drop(w->data);
+    else ts_str_drop(w->data);
+  }
+  if (w->missing) ts_str_drop(w->missing);
   if (w->name) ts_str_drop(w->name);
   tsi_listeners_free(&w->on_message[TS_END_HOST]);
   tsi_listeners_free(&w->on_exit);
@@ -590,12 +599,21 @@ static void drop_failure(void *p) { tsi_error_ops->drop(((Failed *)p)->failure);
 
 static void port_closing(TsWorker *w, int32_t side, int32_t tell_other);
 
+// Whether an end is a worker's own handle rather than a port. A port holds
+// its loop up while it has a `message` listener and lets go when it closes; a
+// handle holds its loop until the thread has gone, whatever its port does,
+// which is what keeps a parent there to hear `exit`. A channel has no thread
+// and so no id.
+static int32_t is_handle(TsWorker *w, int32_t side) {
+  return side == TS_END_HOST && w->id != 0;
+}
+
 // One end told, on that end's own thread and in its loop's close phase.
 static void end_closed(TsWorker *w, int32_t side) {
   __atomic_store_n(&w->closed[side], 1, __ATOMIC_RELAXED);
   w->told[side] = 1;
   held_free(w, side);
-  if (w->holds[side]) {
+  if (w->holds[side] && !is_handle(w, side)) {
     TsQueue *q = queue_at(w, side);
     if (q) tsi_pool_hold(q, -1);
     w->holds[side] = 0;
@@ -641,8 +659,18 @@ static void deliver_to(void *p) {
       if (!__atomic_exchange_n(&w->closed[to], 1, __ATOMIC_RELAXED)) port_closing(w, to, 0);
       break;
     default:
-      if (!w->told[to]) emit_message(listeners_at(w, to), d->kind, d->v, d->val, d->ops);
-      else if (d->ops && d->ops->drop) d->ops->drop(d->val);
+      if (!w->told[to]) {
+        int had = *listeners_at(w, to) != NULL;
+        emit_message(listeners_at(w, to), d->kind, d->v, d->val, d->ops);
+        // A `once` listener goes as it is handed its message, and a port
+        // that lost its last listener that way stops holding its loop up as
+        // one that lost it to `off` does: a worker whose whole body is
+        // `parentPort.once("message", ...)` exits after the one.
+        if (!is_handle(w, to) && had && !*listeners_at(w, to)) {
+          port_hold(w, to, 0, 1);
+          w->started[to] = 0;
+        }
+      } else if (d->ops && d->ops->drop) d->ops->drop(d->val);
       else if (d->val) ts_str_drop(d->val);
       break;
   }
@@ -859,7 +887,22 @@ static void worker_uncaught(void *exc, const TsElemOps *ops, int32_t rejection) 
   if (w) __atomic_store_n(&w->stop, 1, __ATOMIC_RELAXED);
 }
 
-static void run_entry(void *arg) { ((TsWorker *)arg)->entry(); }
+// What `workerData` reads as on this thread: the cell a message of that value
+// would have been delivered as, made once so every read is the same object.
+static _Thread_local void *worker_data;
+
+static void run_entry(void *arg) {
+  TsWorker *w = arg;
+  if (w->entry) {
+    w->entry();
+    return;
+  }
+  // Node's own message, for a file that is not there. Its error also carries
+  // `code` and `requireStack`, which an `Error` here has no property for.
+  char text[4352];
+  snprintf(text, sizeof text, "Cannot find module '%s'", tsi_cstr(w->missing));
+  tsi_throw_named("Error", text);
+}
 
 // The thread. Everything above the loop is startup and everything below it is
 // the one message the parent is owed.
@@ -925,7 +968,19 @@ static void *worker_thread(void *arg) {
     while (!__atomic_load_n(&w->stop, __ATOMIC_RELAXED) && tsi_loop_alive()) tsi_loop_turn();
     // After the loop and not at the end of the body: the body registers
     // listeners and returns, and the loop is what runs them.
-    w->end();
+    if (w->end) w->end();
+  }
+  // `workerData`, as the cell the worker read or as what it never asked for.
+  if (worker_data) {
+    void *cell = worker_data;
+    worker_data = NULL;
+    tsi_unknown_ops->drop(cell);
+  }
+  if (w->data) {
+    void *data = w->data;
+    w->data = NULL;
+    if (w->data_ops && w->data_ops->drop) w->data_ops->drop(data);
+    else ts_str_drop(data);
   }
   tsi_function_properties_finish();
 
@@ -977,8 +1032,12 @@ static void *worker_thread(void *arg) {
   return NULL;
 }
 
-void *ts_worker_start(TsWorkerEntry entry, TsWorkerEntry end, TsBuffer *data,
-                      TsString *name) {
+// `new Worker(...)` is three steps, because the middle one is a `postMessage`
+// in everything but where the value lands: the worker with no thread under it
+// yet, then `workerData` copied by the helper its type picks, then the thread.
+// A copy can throw `DataCloneError`, and the worker is then one the caller
+// holds and lets go of, never having run.
+void *ts_worker_new(TsWorkerEntry entry, TsWorkerEntry end, TsString *name) {
   TsWorker *w = ts_alloc((int64_t)sizeof(TsWorker));
   memset(w, 0, sizeof *w);
   w->rc = 1;
@@ -986,15 +1045,6 @@ void *ts_worker_start(TsWorkerEntry entry, TsWorkerEntry end, TsBuffer *data,
   w->entry = entry;
   w->end = end;
   w->started[TS_END_HOST] = 1;
-  // A reference of the worker's own, taken here rather than handed over: the
-  // argument is an ordinary borrow at the call, so the parent releases its
-  // binding at whatever turns out to be its last use, and that is
-  // `new Worker(...)` itself for a program that never names the buffer again.
-  // Without this the worker read bytes the parent had already freed, and it
-  // read them straight away rather than eventually, which is the one mercy in
-  // it.
-  w->data = data;
-  if (data) ts_buffer_dup(data);
   w->env = env_snapshot();
   w->name = name;
   if (name) {
@@ -1003,10 +1053,101 @@ void *ts_worker_start(TsWorkerEntry entry, TsWorkerEntry end, TsBuffer *data,
   }
   w->id = (double)__atomic_fetch_add(&next_thread_id, 1, __ATOMIC_RELAXED);
   pthread_mutex_init(&w->lock, NULL);
+  return w;
+}
 
+// What the compiler wrote for each file a worker handed its file as a value
+// may run: the absolute path the file was compiled from, its top level, and
+// what lets go of the bindings that top level made.
+typedef struct {
+  const char *path;
+  TsWorkerEntry entry;
+  TsWorkerEntry end;
+} WorkerFile;
+
+static const WorkerFile *worker_files;
+static int64_t nworker_files;
+
+void ts_set_worker_files(const void *table, int64_t count) {
+  worker_files = table;
+  nworker_files = count;
+}
+
+// The same for a file named by a value: the path a `file:` URL or a string
+// came to, looked up among the files compiled into this binary. One that is
+// not among them starts a worker that fails as node's does for a file that is
+// not there, which for a file that is on disk and was never compiled is where
+// this parts from node.
+void *ts_worker_new_at(TsString *path, TsString *name) {
+  const char *p = tsi_cstr(path);
+  for (int64_t i = 0; i < nworker_files; i++) {
+    if (strcmp(worker_files[i].path, p) == 0) {
+      return ts_worker_new(worker_files[i].entry, worker_files[i].end, name);
+    }
+  }
+  TsWorker *w = ts_worker_new(NULL, NULL, name);
+  ts_share_str(path);
+  ts_str_dup(path);
+  w->missing = path;
+  return w;
+}
+
+TsString *ts_path_resolve1(TsString *a);
+
+// A worker's file written as a string, by node's rule and with node's
+// message: an absolute path, or one relative to the working directory that
+// says so.
+TsString *ts_worker_path(TsString *file) {
+  const char *f = tsi_cstr(file);
+  if (f[0] == '/' || strncmp(f, "./", 2) == 0 || strncmp(f, "../", 3) == 0) {
+    return ts_path_resolve1(file);
+  }
+  char text[4352];
+  snprintf(text, sizeof text,
+           "The worker script or module filename must be an absolute path or a relative path "
+           "starting with './' or '../'.%s Received \"%s\"",
+           strncmp(f, "file://", 7) == 0 ? " Wrap file:// URLs with `new URL`." : "", f);
+  tsi_throw_named("TypeError", text);
+}
+
+void ts_worker_data_num(void *p, double v) {
+  TsWorker *w = p;
+  w->has_data = 1;
+  w->data_kind = TS_MSG_VALUE;
+  w->data_value = v;
+}
+
+void ts_worker_data_bool(void *p, int32_t v) {
+  TsWorker *w = p;
+  w->has_data = 1;
+  w->data_kind = TS_MSG_BOOL;
+  w->data_value = v ? 1 : 0;
+}
+
+void ts_worker_data_str(void *p, void *sv) {
+  TsWorker *w = p;
+  w->has_data = 1;
+  w->data_kind = TS_MSG_STR;
+  if (sv) {
+    ts_share_str(sv);
+    ts_str_dup(sv);
+  }
+  w->data = sv;
+}
+
+void ts_worker_data_obj(void *p, void *v, const TsElemOps *ops, TsCloneFn f) {
+  TsWorker *w = p;
+  void *copy = ts_clone_value_with(v, f, NULL, ops);
+  w->has_data = 1;
+  w->data_kind = TS_MSG_OBJ;
+  w->data_ops = ops;
+  w->data = copy;
+}
+
+void ts_worker_run(void *p) {
+  TsWorker *w = p;
   w->parent = tsi_loop_queue();
   if (!w->parent) {
-    worker_free(w);
     tsi_throw_named("Error", "could not open the event loop this worker reports back to");
   }
   tsi_pool_hold(w->parent, 1);
@@ -1020,11 +1161,9 @@ void *ts_worker_start(TsWorkerEntry entry, TsWorkerEntry end, TsBuffer *data,
     worker_release(w);
     tsi_pool_hold(w->parent, -1);
     w->holds[TS_END_HOST] = 0;
-    worker_free(w);
     tsi_throw_named("Error", "could not start a worker thread");
   }
   pthread_detach(w->thread);
-  return w;
 }
 
 // One end to the other, whichever way round.
@@ -1503,14 +1642,23 @@ void *ts_worker_terminate(void *p) {
   return pr;
 }
 
-// `workerData`, which is null on the main thread and on a worker nothing was
-// sent. A reference of the caller's own, as every helper answering a counted
-// value hands one over.
+// `workerData`: null on the main thread, `undefined` on a worker nothing was
+// sent, and otherwise the `unknown` cell a message of that value would have
+// been, the same one at every read, which is node's answer to all three. A
+// reference of the caller's own, as every helper answering a counted value
+// hands one over.
 void *ts_worker_data(void) {
   TsWorker *w = self;
-  if (!w || !w->data) return tsi_null;
-  ts_buffer_dup(w->data);
-  return w->data;
+  if (!w) return tsi_null;
+  if (w->has_data) {
+    w->has_data = 0;
+    void *val = w->data;
+    w->data = NULL;
+    worker_data = message_cell(w->data_kind, w->data_value, val, w->data_ops);
+  }
+  void *cell = worker_data;
+  if (cell) tsi_unknown_ops->dup(cell);
+  return cell;
 }
 
 double ts_worker_thread_id(void *p) { return ((TsWorker *)p)->id; }

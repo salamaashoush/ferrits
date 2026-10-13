@@ -5,6 +5,15 @@ use super::*;
 use crate::build::lower::collection::Walk;
 use super::stmt::SyncIterator;
 
+/// The spread an object literal opens with, read before the literal is
+/// built: the value, the member of its union it is, and the order the
+/// literal writes this member's layout in.
+struct Spread<'s> {
+    value: Operand,
+    ty: Ty,
+    keys: &'s [String],
+}
+
 impl<'a> Builder<'a> {
     pub(in crate::build) fn tuple_length(&mut self, value: &Operand, items: &crate::ty::TupleTy) -> Operand {
         let shape = self.a.tuple_shape[items.as_slice()];
@@ -123,6 +132,7 @@ impl<'a> Builder<'a> {
         let adapts = match want.inner() {
             Ty::Array(e) | Ty::Dict(e) => **e != Ty::Unknown && **e != Ty::Any,
             Ty::Shape(i) => !self.a.shapes[*i as usize].iface,
+            Ty::Union(_) => true,
             _ => false,
         };
         if !adapts || matches!(want, Ty::ArrayMin(..) | Ty::Indexed { .. }) {
@@ -153,7 +163,8 @@ impl<'a> Builder<'a> {
             Ty::Array(elem) => self.unknown_array_as(value, elem)?,
             Ty::Dict(elem) => self.unknown_record_as(value, elem)?,
             Ty::Shape(shape) => self.unknown_shape_as(value, *shape)?,
-            _ => unreachable!("`unknown_as` admits these three"),
+            Ty::Union(union) => self.unknown_union_as(value, *union)?,
+            _ => unreachable!("`unknown_as` admits these four"),
         };
         let (rv, _, _) = self.convert(RValue::Use(built), inner, Repr::F64, want, wr);
         self.emit(StmtKind::Assign(Place::Local(out), rv));
@@ -281,6 +292,322 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Eval(refuse));
         self.terminate(Term::Unreachable);
         Ok(())
+    }
+
+    /// An `unknown` read at a union told apart by a discriminant.
+    ///
+    /// One function a union, for the reason a layout has one: a union may
+    /// hold itself.
+    fn unknown_union_as(&mut self, value: &Operand, union: u32) -> R<Operand> {
+        let want = Ty::Union(union);
+        let reader = self.union_reader(union)?;
+        let call = self.user_call(reader, vec![value.clone()], want.clone(), Repr::F64);
+        Ok(self.into_temp(call, want, Repr::F64))
+    }
+
+    fn union_reader(&mut self, union: u32) -> R<String> {
+        if let Some(name) = self.union_readers.get(&union) { return Ok(name.clone()); }
+        let name = format!("ts.unknown.union.{}", self.union_readers.len());
+        self.union_readers.insert(union, name.clone());
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), (Ty::Union(union), Repr::F64));
+        let input = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        self.body.params.push(input);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let built = self.unknown_union_read(&Operand::Copy(Place::Local(input)), union);
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        built?;
+        self.extra.push(body);
+        Ok(name)
+    }
+
+    /// The union and each of its members are handed back as they went in, a
+    /// member being the union's own value already. Anything else is an object
+    /// that says which member it is the way the program itself would ask:
+    /// the discriminant is read out of it, a record's by its key and another
+    /// layout's by its field, and the member that names is built out of it
+    /// field by field. Built rather than handed over even where the two are
+    /// laid out alike, because which member a value is, is the number in its
+    /// header. An object with no such property, or one no member names, stops
+    /// the program on the terms `x as T` does.
+    fn unknown_union_read(&mut self, value: &Operand, union: u32) -> R<()> {
+        let want = Ty::Union(union);
+        let info = self.a.unions[union as usize].clone();
+        let miss = self.fresh();
+        if let Some(is) = self.narrow_test(value, &Ty::Unknown, &want) {
+            let (yes, next) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: is, then: yes, else_: next });
+            self.start(yes);
+            let (rv, got, repr) = self.convert_unguarded(RValue::Use(value.clone()), Ty::Unknown, Repr::F64, &want, Repr::F64);
+            let held = self.materialise(rv, got, repr);
+            self.terminate(Term::Return(Some(held)));
+            self.start(next);
+        }
+        let members: Vec<Ty> = info
+            .members
+            .iter()
+            .filter_map(|(_, owner)| match owner {
+                FieldOwner::Shape(i) if !self.a.shapes[*i as usize].iface => Some(Ty::Shape(*i)),
+                FieldOwner::Class(c) => Some(Ty::Class(c.clone())),
+                _ => None,
+            })
+            .collect();
+        // Another union told apart by a discriminant, which a value narrowed
+        // where it was declared is: each of its members is one of this
+        // union's, and goes over as it is, or is the object of another type
+        // the literal it is told apart by names a member for.
+        let narrower: Vec<u32> = self
+            .a
+            .described
+            .iter()
+            .filter_map(|t| match t {
+                Ty::Union(other) if *other != union => Some(*other),
+                _ => None,
+            })
+            .collect();
+        for other in narrower {
+            let from = Ty::Union(other);
+            let Some(is) = self.narrow_test(value, &Ty::Unknown, &from) else { continue };
+            let (yes, next) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: is, then: yes, else_: next });
+            self.start(yes);
+            let (rv, got, repr) = self.convert_unguarded(RValue::Use(value.clone()), Ty::Unknown, Repr::F64, &from, Repr::F64);
+            let held = self.materialise(rv, got, repr);
+            let source = self.a.unions[other as usize].clone();
+            let (rv, got, repr) = self.dispatch_members(held, &from, want.clone(), Repr::F64, Span::default(), |b, object, member| {
+                if members.contains(&member) {
+                    return Ok((RValue::Use(object), member, Repr::F64));
+                }
+                let literal = source.members.iter().find(|(_, owner)| b.a.member_ty(owner) == member).map(|(literal, _)| literal);
+                let target = literal.filter(|_| source.tag == info.tag).and_then(|literal| info.member_of(literal));
+                if let Some(FieldOwner::Shape(shape)) = target
+                    && !b.a.shapes[shape as usize].iface
+                    && b.reads_into(&member, shape)
+                {
+                    let built = b.object_shape(&object, &member, shape)?;
+                    return Ok((RValue::Use(built), b.a.shape_ty(shape), Repr::F64));
+                }
+                let refuse = b.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                b.emit(StmtKind::Eval(refuse));
+                b.terminate(Term::Unreachable);
+                let dead = b.fresh();
+                b.start(dead);
+                Ok((RValue::Use(Operand::Const(Const::Undef)), want.clone(), Repr::F64))
+            })?;
+            let read = self.materialise(rv, got, repr);
+            self.terminate(Term::Return(Some(read)));
+            self.start(next);
+        }
+        let named = if info.numeric { Ty::Num } else { Ty::Str };
+        let names = |t: &Ty| if info.numeric { t.is_num() && !t.is_opt() } else { matches!(t, Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) };
+        if let Some((_, boxed)) = self.a.slot_of(&Ty::Unknown, &Ty::Described) {
+            let others: Vec<Ty> = self
+                .a
+                .described
+                .iter()
+                .filter(|t| matches!(t, Ty::Class(_) | Ty::Shape(_)) && !members.contains(t))
+                .filter(|t| self.a.data_member(t, &info.tag).is_some_and(|held| names(&held)))
+                .cloned()
+                .collect();
+            for (held, member) in members.iter().map(|m| (m, true)).chain(others.iter().map(|o| (o, false))) {
+                let ask = match held {
+                    Ty::Class(c) => crate::mir::DescAsk::Class(c.clone()),
+                    exact => crate::mir::DescAsk::Exact(exact.clone()),
+                };
+                let is = self.into_temp(RValue::DescIs { value: value.clone(), ask, tag: boxed }, Ty::Bool, Repr::Int);
+                let (yes, next) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: is, then: yes, else_: next });
+                self.start(yes);
+                let raw = RValue::SumGet { value: value.clone(), ty: held.clone(), slot: crate::ty::SumSlot::Desc };
+                let object = self.into_temp(raw, held.clone(), Repr::F64);
+                if member {
+                    let (rv, got, repr) = self.convert(RValue::Use(object), held.clone(), Repr::F64, &want, Repr::F64);
+                    let object = self.materialise(rv, got, repr);
+                    self.terminate(Term::Return(Some(object)));
+                } else {
+                    match self.named_field_value(&object, held, &info.tag, Span::default())? {
+                        Some((rv, t, r)) => {
+                            let (rv, t, r) = self.convert(rv, t, r, &named, Repr::F64);
+                            let tag = self.materialise(rv, t, r);
+                            self.union_member_named(&info, &want, &tag, miss, |b, shape| {
+                                if !b.reads_into(held, shape) {
+                                    return Ok(None);
+                                }
+                                b.object_shape(&object, held, shape).map(Some)
+                            })?;
+                        }
+                        None => self.terminate(Term::Goto(miss)),
+                    }
+                }
+                self.start(next);
+            }
+        }
+        let slots = Ty::Dict(Box::new(Ty::Unknown));
+        if let Some(is_record) = self.narrow_test(value, &Ty::Unknown, &slots) {
+            let (record, next) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: is_record, then: record, else_: next });
+            self.start(record);
+            let source = self.sum_get(&Ty::Unknown, &slots, value.clone());
+            let source = self.into_temp(source, slots.clone(), Repr::F64);
+            let key = Operand::Const(Const::Str(self.intern(&info.tag)));
+            let raw = self.record_value(source.clone(), key);
+            let raw = self.into_temp(raw, Ty::Unknown, Repr::F64);
+            match self.narrow_test(&raw, &Ty::Unknown, &named) {
+                Some(is) => {
+                    let typed = self.fresh();
+                    self.terminate(Term::If { cond: is, then: typed, else_: miss });
+                    self.start(typed);
+                    let (rv, t, r) = self.convert_unguarded(RValue::Use(raw), Ty::Unknown, Repr::F64, &named, Repr::F64);
+                    let tag = self.materialise(rv, t, r);
+                    self.union_member_named(&info, &want, &tag, miss, |b, shape| b.record_shape(&source, shape).map(Some))?;
+                }
+                None => self.terminate(Term::Goto(miss)),
+            }
+            self.start(next);
+        }
+        self.terminate(Term::Goto(miss));
+        self.start(miss);
+        let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(refuse));
+        self.terminate(Term::Unreachable);
+        Ok(())
+    }
+
+    /// The member a discriminant names, built by `read` and handed back as
+    /// the union; `miss` where no member names it or `read` has none to give.
+    fn union_member_named(
+        &mut self,
+        info: &crate::infer::UnionInfo,
+        want: &Ty,
+        tag: &Operand,
+        miss: BlockId,
+        mut read: impl FnMut(&mut Self, u32) -> R<Option<Operand>>,
+    ) -> R<()> {
+        for (literal, owner) in &info.members {
+            let FieldOwner::Shape(shape) = owner else { continue };
+            if self.a.shapes[*shape as usize].iface {
+                continue;
+            }
+            let same = if info.numeric {
+                let Ok(number) = literal.parse::<f64>() else { continue };
+                RValue::Binary(BinOp::Eq, tag.clone(), Operand::Const(Const::F64(number.to_bits())))
+            } else {
+                let literal = Operand::Const(Const::Str(self.intern(literal)));
+                self.rt_call("ts_str_eq", vec![tag.clone(), literal], Ty::Bool, Repr::Int)
+            };
+            let same = self.into_temp(same, Ty::Bool, Repr::Int);
+            let (is, next) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: same, then: is, else_: next });
+            self.start(is);
+            match read(self, *shape)? {
+                Some(built) => {
+                    let (rv, got, repr) = self.convert(RValue::Use(built), self.a.shape_ty(*shape), Repr::F64, want, Repr::F64);
+                    let held = self.materialise(rv, got, repr);
+                    self.terminate(Term::Return(Some(held)));
+                }
+                None => self.terminate(Term::Goto(miss)),
+            }
+            self.start(next);
+        }
+        self.terminate(Term::Goto(miss));
+        Ok(())
+    }
+
+    /// An `unknown` read at a union with no layout in common. The cell is
+    /// asked for each member in turn, and the one it holds is read out and
+    /// put under the union's tag for it. A layout that went in as another
+    /// one is then read into the first member it has the properties of,
+    /// field by field, as it is read into a layout named on its own: two
+    /// files each declaring the interface a message carries are two layouts.
+    /// A cell holding none of them stops the program, on the terms `x as T`
+    /// does.
+    pub(in crate::build) fn unknown_as_sum(&mut self, value: &Operand, want: &Ty, wr: Repr) -> R<(RValue, Ty, Repr)> {
+        let members = self.a.tagged_members(want.inner()).unwrap_or_default();
+        let out = self.temp(want.clone(), wr);
+        let join = self.fresh();
+        // The two values that are not there are one word either side, and
+        // their tag is the same zero, so each is asked for by the word.
+        let absent = want.nullish();
+        for (allowed, word, ty) in [
+            (absent.is_some_and(|n| n.undef), Const::Undef, Ty::Undef),
+            (absent.is_some_and(|n| n.null) || members.contains(&Ty::Null), Const::Null, Ty::Null),
+        ] {
+            if !allowed {
+                continue;
+            }
+            let is = self.into_temp(RValue::Binary(BinOp::Eq, value.clone(), Operand::Const(word.clone())), Ty::Bool, Repr::Int);
+            let (yes, next) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: is, then: yes, else_: next });
+            self.start(yes);
+            let (rv, _, _) = self.convert(RValue::Use(Operand::Const(word)), ty, Repr::F64, want, wr);
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(join));
+            self.start(next);
+        }
+        // An array, a record and a tuple are passed over: the cell says which
+        // of those shapes it holds and nothing of what is in it, so reading
+        // one out as a member would vouch for slots nothing asked about.
+        let contained = |m: &Ty| matches!(m.inner(), Ty::Array(_) | Ty::Dict(_) | Ty::Tuple(_));
+        for member in members.iter().filter(|m| **m != Ty::Null && !contained(m)) {
+            let Some(is) = self.narrow_test(value, &Ty::Unknown, member) else { continue };
+            let (yes, next) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: is, then: yes, else_: next });
+            self.start(yes);
+            let held = if member.is_num() {
+                Repr::F64
+            } else if member.is_bool() {
+                Repr::Int
+            } else {
+                wr
+            };
+            let (rv, got, repr) = self.convert_unguarded(RValue::Use(value.clone()), Ty::Unknown, Repr::F64, member, held);
+            let (rv, _, _) = self.convert(rv, got, repr, want, wr);
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(join));
+            self.start(next);
+        }
+        let layouts: Vec<u32> = members
+            .iter()
+            .filter_map(|m| match m {
+                Ty::Shape(i) if !self.a.shapes[*i as usize].iface => Some(*i),
+                _ => None,
+            })
+            .collect();
+        if !layouts.is_empty()
+            && let Some((_, tag)) = self.a.slot_of(&Ty::Unknown, &Ty::Described)
+        {
+            let boxed: Vec<(Ty, u32)> = self
+                .a
+                .described
+                .iter()
+                .filter(|t| matches!(t, Ty::Class(_) | Ty::Shape(_)) && !members.contains(t))
+                .filter_map(|t| layouts.iter().find(|i| self.reads_into(t, **i)).map(|i| (t.clone(), *i)))
+                .collect();
+            for (candidate, layout) in boxed {
+                let ask = match &candidate {
+                    Ty::Class(c) => crate::mir::DescAsk::Class(c.clone()),
+                    other => crate::mir::DescAsk::Exact(other.clone()),
+                };
+                let is = self.into_temp(RValue::DescIs { value: value.clone(), ask, tag }, Ty::Bool, Repr::Int);
+                let (yes, next) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: is, then: yes, else_: next });
+                self.start(yes);
+                let raw = RValue::SumGet { value: value.clone(), ty: candidate.clone(), slot: crate::ty::SumSlot::Desc };
+                let object = self.into_temp(raw, candidate.clone(), Repr::F64);
+                let built = self.object_shape(&object, &candidate, layout)?;
+                let (rv, _, _) = self.convert(RValue::Use(built), self.a.shape_ty(layout), Repr::F64, want, wr);
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                self.terminate(Term::Goto(join));
+                self.start(next);
+            }
+        }
+        let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(refuse));
+        self.terminate(Term::Unreachable);
+        self.start(join);
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), want.clone(), wr))
     }
 
     pub(in crate::build) fn narrowed_slot(&mut self, load: RValue, want: &Ty, repr: Repr) -> R<Operand> {
@@ -509,10 +836,14 @@ impl<'a> Builder<'a> {
             match b.named_field_value(object, &from, &field.name, Span::default())? {
                 // A field held as the layout holds it is handed over as it
                 // is, and so is a view where the layout holds a layout,
-                // which the view's table reads into it; one of another type
-                // goes through an `unknown` and is narrowed into the
-                // layout's, as a record's value is.
-                Some((rv, t, r)) if b.compatible_as(&t, &field.ty) || b.view_into_layout(&t, &field.ty) => {
+                // which the view's table reads into it, and one the layout's
+                // own type takes as it stands, a `Part[]` where the layout
+                // says `Part[] | undefined`; one of another type goes through
+                // an `unknown` and is narrowed into the layout's, as a
+                // record's value is.
+                Some((rv, t, r))
+                    if b.compatible_as(&t, &field.ty) || b.view_into_layout(&t, &field.ty) || t.assignable_to(&field.ty) =>
+                {
                     Ok((b.materialise(rv, t.clone(), r), t, r))
                 }
                 Some((rv, t, r)) => {
@@ -681,12 +1012,39 @@ impl<'a> Builder<'a> {
         }
         let node = o.node_id();
         let ty = self.node_ty(node);
+        // A literal that opens by spreading a union is each member's literal,
+        // built where the value is that member: the source is read once and
+        // what the literal writes after it is lowered under each arm.
+        if let Some(made) = self.a.spread_members.get(&node).cloned() {
+            let Some(ObjectPropertyKind::SpreadProperty(sp)) = o.properties.first() else {
+                return err(self.file, o.span, "a literal spreading a union opens with the spread");
+            };
+            let (rv, sty, sr) = self.expr(&sp.argument)?;
+            let src = self.materialise(rv, sty.clone(), sr);
+            return self.dispatch_members(src, sty.inner(), ty, Repr::F64, o.span, |b, recv, member| {
+                let Some((_, layout, keys)) = made.iter().find(|(m, _, _)| *m == member) else {
+                    return err(b.file, o.span, format!("a literal spreading a `{member}` was not typed"));
+                };
+                let given = Some(Spread { value: recv, ty: member, keys });
+                match layout.inner() {
+                    Ty::Shape(idx) => b.object_lit_at(o, *idx, layout.clone(), given),
+                    // A layout that is a view is built at the layout and
+                    // handed over as a witness of it.
+                    Ty::Iface(idx) => {
+                        let at = Ty::Shape(*idx);
+                        let (rv, _, _) = b.object_lit_at(o, *idx, at.clone(), given)?;
+                        Ok(b.convert(rv, at, Repr::F64, layout, Repr::F64))
+                    }
+                    _ => err(b.file, o.span, "a literal spreading a union is built at a layout"),
+                }
+            });
+        }
         // A literal with accessors is built at the layout that holds the
         // functions behind them and handed over as a witness of the one the
         // program sees.
         if let Some(behind) = self.a.accessor_layout(self.scope, node) {
             let layout = Ty::Shape(behind);
-            let (rv, _, _) = self.object_lit_at(o, behind, layout.clone())?;
+            let (rv, _, _) = self.object_lit_at(o, behind, layout.clone(), None)?;
             return Ok(self.convert(rv, layout, Repr::F64, &ty, Repr::F64));
         }
         // A literal of a layout that is a view is built at the layout and
@@ -694,13 +1052,13 @@ impl<'a> Builder<'a> {
         // is from then on.
         if let Ty::Iface(idx) = ty.inner().clone() {
             let layout = Ty::Shape(idx);
-            let (rv, _, _) = self.object_lit_at(o, idx, layout.clone())?;
+            let (rv, _, _) = self.object_lit_at(o, idx, layout.clone(), None)?;
             return Ok(self.convert(rv, layout, Repr::F64, &ty, Repr::F64));
         }
         let Ty::Shape(idx) = ty.inner().clone() else {
             return err(self.file, o.span, "an object literal of this type is not supported yet in the MIR builder");
         };
-        self.object_lit_at(o, idx, ty)
+        self.object_lit_at(o, idx, ty, None)
     }
 
     /// The literal built into storage the caller handed over, field by field,
@@ -712,7 +1070,7 @@ impl<'a> Builder<'a> {
         let Ty::Shape(idx) = self.body.ty_of(slot).clone() else {
             return err(self.file, o.span, "a result slot for a literal has to be a layout");
         };
-        let (rv, _, _) = self.object_lit_at(o, idx, Ty::Shape(idx))?;
+        let (rv, _, _) = self.object_lit_at(o, idx, Ty::Shape(idx), None)?;
         let RValue::Object { fields, present, spread, .. } = rv else {
             return err(self.file, o.span, "this literal cannot be built into the caller's storage");
         };
@@ -749,7 +1107,9 @@ impl<'a> Builder<'a> {
     }
 
     /// The literal built at one layout, whatever type the node answers.
-    fn object_lit_at(&mut self, o: &'a ObjectExpression<'a>, idx: u32, ty: Ty) -> R<(RValue, Ty, Repr)> {
+    /// `given` is the spread the literal opens with, where it is a union's:
+    /// already read, and known here as the member it is.
+    fn object_lit_at(&mut self, o: &'a ObjectExpression<'a>, idx: u32, ty: Ty, given: Option<Spread<'_>>) -> R<(RValue, Ty, Repr)> {
         let Some(shape) = self.a.shapes.get(idx as usize).cloned() else {
             return err(self.file, o.span, "unknown object layout");
         };
@@ -808,8 +1168,13 @@ impl<'a> Builder<'a> {
                     self.conditional_spread(sp, &shape, &mut values, &mut spread)?;
                     continue;
                 }
-                let (rv, sty, sr) = self.expr(&sp.argument)?;
-                let src = self.materialise(rv, sty.clone(), sr);
+                let (src, sty) = match &given {
+                    Some(g) if at_prop == 0 => (g.value.clone(), g.ty.clone()),
+                    _ => {
+                        let (rv, sty, sr) = self.expr(&sp.argument)?;
+                        (self.materialise(rv, sty.clone(), sr), sty)
+                    }
+                };
                 // A class instance or a view spreads its enumerable
                 // properties, each read the way `o.k` reads it; a layout's
                 // presence word is what the loop below carries, and neither
@@ -866,6 +1231,15 @@ impl<'a> Builder<'a> {
                     let known = self.a.spread_orders.get(&o.node_id()).is_some_and(|(at, orders)| {
                         *at as usize == at_prop && orders.len() == sshape.key_orders.len()
                     });
+                    if given.is_some() {
+                        return err(
+                            self.file,
+                            sp.span,
+                            "a spread of a union one of whose members was made in more than one property \
+                             order is not built: the copy's order is the member's, which the literal \
+                             has one layout for and no order of",
+                        );
+                    }
                     if !known {
                         return err(
                             self.file,
@@ -943,7 +1317,10 @@ impl<'a> Builder<'a> {
                 (None, _) => zero_of(&shape.fields[i].ty, shape.fields[i].repr),
             });
         }
-        written.order = self.literal_order(o.node_id(), idx);
+        written.order = match &given {
+            Some(g) => self.member_order(g.keys, idx),
+            None => self.literal_order(o.node_id(), idx),
+        };
         if shape.ordered {
             written.log = Some(steps);
         }

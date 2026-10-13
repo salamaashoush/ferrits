@@ -104,7 +104,7 @@ pub fn structured_clone<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, R
     if !crate::rc::runtime_counts(&ty) {
         return Ok((rv, ty, r));
     }
-    if let Err(why) = crate::infer::crossable(b.a, &ty) {
+    if let Err(why) = crate::infer::copyable(b.a, &ty) {
         return err(b.file, cx.span, format!("`structuredClone` cannot copy this: {why}"));
     }
     let v = b.materialise(rv, ty.clone(), r);

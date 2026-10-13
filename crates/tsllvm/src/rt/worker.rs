@@ -15,11 +15,28 @@ pub(super) static MEMBERS: &[Rt] = &[
     // bound. The second runs after the worker's loop has drained rather than
     // at the end of the first, because the loop is where the work happens and
     // a binding cleared before it would be freed under the first callback.
-    rt("ts_worker_start", "ptr", &["ptr", "ptr", "ptr", "ptr"], Flag::LOOP),
-    // `workerData`, which is the one value that crosses without being copied:
-    // a `SharedArrayBuffer`'s bytes are what both threads are meant to read
-    // and its count is atomic for exactly this.
-    rt("ts_worker_data", "ptr", &[], f(Flag::NOUNWIND, Flag::LOOP)),
+    //
+    // The worker, then what it is handed, then the thread: `workerData` is
+    // copied between the first and the last by the helper its type picks,
+    // exactly as a message is.
+    rt("ts_worker_new", "ptr", &["ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // The same for a file the program names by a value, found by its path
+    // among the rows the emitter wrote, which `ts_set_worker_files` hands
+    // over before the program's first statement.
+    rt("ts_worker_new_at", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_set_worker_files", "void", &["ptr", "i64"], Flag::LOOP),
+    // A file written as a string, which node resolves against the working
+    // directory and refuses unless it says it is a path.
+    rt("ts_worker_path", "ptr", &["ptr"], Flag::LOOP),
+    rt("ts_worker_data_num", "void", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_worker_data_bool", "void", &["ptr", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_worker_data_str", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // The copy can throw `DataCloneError`, and the thread can fail to start.
+    rt("ts_worker_data_obj", "void", &["ptr", "ptr", "ptr", "ptr"], Flag::LOOP),
+    rt("ts_worker_run", "void", &["ptr"], Flag::LOOP),
+    // `workerData` as the worker reads it: the `unknown` cell a message of
+    // that value would have been delivered as.
+    rt("ts_worker_data", "ptr", &[], f(f(Flag::NOUNWIND, Flag::LOOP), Flag::UNKNOWN)),
     // A message, in each direction. The same struct at both ends, so the pair
     // differs only in which loop it posts to.
     // The name `new Worker(f, { name })` gave a thread, answered at both ends

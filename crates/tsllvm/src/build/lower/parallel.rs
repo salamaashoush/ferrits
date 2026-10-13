@@ -352,6 +352,17 @@ impl<'a> Builder<'a> {
                     }
                     let Some(rv) = rv else { continue };
                     for g in read_globals(rv) {
+                        // A binding of a file a worker evaluates is the
+                        // thread's own, and a pool thread's copy is one
+                        // nothing ever wrote.
+                        if self.worker_globals.contains_key(&g) {
+                            let n = globals.get(g.as_str()).map_or(g.clone(), |(n, _)| n.clone());
+                            return Some(format!(
+                                "`{what}`'s body reads `{n}`{where_}, a module binding in a file a \
+                                 worker runs as well, so each thread has its own and the pool's \
+                                 threads have one nothing wrote. Read it into a local before the call"
+                            ));
+                        }
                         if root.shared.contains(&g) {
                             continue;
                         }

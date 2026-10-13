@@ -49,6 +49,14 @@ enum End {
     Worklet(String, bool),
 }
 
+/// What one file's scan found: each `postMessage` with the end it was sent on,
+/// and each `new Worker` on a file written at it with the `workerData` it
+/// hands over, where it writes one out.
+struct Scanned<'a> {
+    sent: Vec<(End, &'a Expression<'a>)>,
+    handed: Vec<(FileId, Option<&'a Expression<'a>>)>,
+}
+
 impl<'a> Infer<'a> {
     pub(super) fn ports_pass(&mut self) {
         self.worklet_bases();
@@ -57,11 +65,47 @@ impl<'a> Infer<'a> {
             self.scan_worklet_names();
         }
         let mut sends = Vec::new();
+        let mut handed = Vec::new();
         for f in self.code.clone() {
             self.file = f;
-            sends.extend(self.scan_ports().into_iter().map(|(end, arg)| (f, end, arg)));
+            let scanned = self.scan_ports();
+            sends.extend(scanned.sent.into_iter().map(|(end, arg)| (f, end, arg)));
+            handed.extend(scanned.handed.into_iter().map(|(entry, value)| (f, entry, value)));
         }
         self.fill_from_sends(sends);
+        self.fill_worker_data(handed);
+    }
+
+    /// What `workerData` is in a worker's own file: the type every
+    /// `new Worker` naming that file hands it, where each writes one and they
+    /// agree. A file some worker is started on by a value may be handed
+    /// anything, and a file nothing narrows reads node's `any`.
+    fn fill_worker_data(&mut self, handed: Vec<(FileId, FileId, Option<&'a Expression<'a>>)>) {
+        if self.graph.workers_by_value {
+            return;
+        }
+        let mut agreed: HashMap<FileId, Option<Ty>> = HashMap::default();
+        for (from, entry, value) in handed {
+            self.file = from;
+            let ty = value
+                .and_then(|e| self.checked_widened_union(&[e.node_id()]).map(|t| (e, t)))
+                .and_then(|(e, t)| self.lower(e.span(), t).ok())
+                .filter(|t| crossable(&self.a, t).is_ok() && !matches!(t, Ty::Any | Ty::Unknown));
+            match agreed.get(&entry) {
+                None => {
+                    agreed.insert(entry, ty);
+                }
+                Some(seen) if *seen != ty => {
+                    agreed.insert(entry, None);
+                }
+                Some(_) => {}
+            }
+        }
+        for (entry, ty) in agreed {
+            if let Some(ty) = ty {
+                self.a.worker_data.insert(entry, ty);
+            }
+        }
     }
 
     /// The side of a conversation a listener on `end` hears, or the one a
@@ -207,7 +251,7 @@ impl<'a> Infer<'a> {
     /// reason `fill.rs` uses one: a listener is registered wherever an
     /// expression may be, and the nodes carry the arena's lifetime so what
     /// comes back can be resolved after the scan.
-    fn scan_ports(&mut self) -> Vec<(End, &'a Expression<'a>)> {
+    fn scan_ports(&mut self) -> Scanned<'a> {
         // A handle bound by `new Worker(...)` is the one shape a parent's
         // listener can be traced through: the annotation is on `w.on(...)`
         // and the file it belongs to is on the `new`. A worker held in an
@@ -221,9 +265,29 @@ impl<'a> Infer<'a> {
         let mut ends: HashMap<SymbolId, (NodeId, usize)> = HashMap::default();
         let mut found: Vec<(End, &'a TSType<'a>)> = Vec::new();
         let mut sent: Vec<(End, &'a Expression<'a>)> = Vec::new();
+        // Each `new Worker` on a file written at it, with the `workerData` it
+        // hands over where it writes one out.
+        let mut handed: Vec<(FileId, Option<&'a Expression<'a>>)> = Vec::new();
+        // What `parentPort` was bound to, `const port = parentPort`, which is
+        // how a file that tests it for null once names it from then on.
+        let mut parents: HashSet<SymbolId> = HashSet::default();
         for node in self.sem().nodes().iter() {
             match node.kind() {
+                AstKind::NewExpression(ne) => {
+                    if let Some(f) = self.graph.worker_entry(self.file, ne)
+                        && self.names_worker(&ne.callee)
+                    {
+                        handed.push((f, worker_data_of(ne)));
+                    }
+                }
                 AstKind::VariableDeclarator(d) => {
+                    if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init)
+                        && self.end_of(init, &handles, &channels, &ends, &parents) == Some(End::Parent)
+                        && let Some(s) = self.binding_sym(id)
+                    {
+                        parents.insert(s);
+                        continue;
+                    }
                     let Some(Expression::NewExpression(ne)) = &d.init else { continue };
                     if let BindingPattern::ObjectPattern(p) = &d.id
                         && is_channel(ne)
@@ -287,13 +351,13 @@ impl<'a> Infer<'a> {
                     let Expression::StaticMemberExpression(m) = &c.callee else { continue };
                     if m.property.name == "postMessage"
                         && let Some(arg) = c.arguments.first().and_then(|a| a.as_expression())
-                        && let Some(end) = self.end_of(&m.object, &handles, &channels, &ends)
+                        && let Some(end) = self.end_of(&m.object, &handles, &channels, &ends, &parents)
                     {
                         sent.push((end, arg));
                         continue;
                     }
                     let Some(ann) = message_listener(c) else { continue };
-                    if let Some(end) = self.end_of(&m.object, &handles, &channels, &ends) {
+                    if let Some(end) = self.end_of(&m.object, &handles, &channels, &ends, &parents) {
                         found.push((end, ann));
                     }
                 }
@@ -306,7 +370,7 @@ impl<'a> Infer<'a> {
                         continue;
                     }
                     let Some(ann) = first_param(&a.right).and_then(event_data) else { continue };
-                    if let Some(end) = self.end_of(&m.object, &handles, &channels, &ends) {
+                    if let Some(end) = self.end_of(&m.object, &handles, &channels, &ends, &parents) {
                         found.push((end, ann));
                     }
                 }
@@ -334,7 +398,22 @@ impl<'a> Infer<'a> {
                 *side = Some(ty);
             }
         }
-        sent
+        Scanned { sent, handed }
+    }
+
+    /// Whether a `new`'s callee is `node:worker_threads`' `Worker`: the name
+    /// it was imported under, or a member of that name. The loader files a
+    /// worker's file for exactly these two, so a `new` it resolved one for
+    /// that is neither is a class of the program's own.
+    fn names_worker(&self, callee: &Expression<'a>) -> bool {
+        match callee {
+            Expression::Identifier(id) => self.sym_of(id).is_some_and(|s| {
+                self.a.ns_imports.get(&s).is_some_and(|n| n == "Worker")
+                    || self.a.imports.get(&s).is_some_and(|(m, n)| m == "worker_threads" && n == "Worker")
+            }),
+            Expression::StaticMemberExpression(m) => m.property.name == "Worker",
+            _ => false,
+        }
     }
 
     /// Which end a listener's receiver names, where it names one.
@@ -344,6 +423,7 @@ impl<'a> Infer<'a> {
         handles: &HashMap<SymbolId, FileId>,
         channels: &HashMap<SymbolId, NodeId>,
         ends: &HashMap<SymbolId, (NodeId, usize)>,
+        parents: &HashSet<SymbolId>,
     ) -> Option<End> {
         // `parentPort!` is how a program reads the one node types as nullable,
         // and it is the spelling every worker file has.
@@ -359,6 +439,9 @@ impl<'a> Infer<'a> {
                 }
                 if let Some(&(at, which)) = ends.get(&sym) {
                     return Some(End::Channel(at, which));
+                }
+                if parents.contains(&sym) {
+                    return Some(End::Parent);
                 }
                 // The worklet's global scope's `port`, which hears what
                 // `audioWorklet.port` sends.
@@ -410,11 +493,10 @@ impl<'a> Infer<'a> {
                     _ => None,
                 }
             }
-            // `wt.parentPort`, where the module was imported whole.
+            // `wt.parentPort`, where the module was imported whole, and
+            // `builtin.workers.parentPort`, where it is held as a value.
             Expression::StaticMemberExpression(m) if m.property.name == "parentPort" => {
-                let Expression::Identifier(ns) = &m.object else { return None };
-                let sym = self.sym_of(ns)?;
-                match self.a.namespaces.get(&sym) {
+                match self.module_of(&m.object) {
                     Some(Dep::Builtin("worker_threads")) => Some(End::Parent),
                     _ => None,
                 }
@@ -551,6 +633,19 @@ fn super_name(class: &Class<'_>) -> Option<String> {
 /// copy is refused by the *name of the field*, because that is where a program
 /// can fix it.
 pub fn crossable(a: &Analysis, t: &Ty) -> Result<(), String> {
+    whole(a, t, true)
+}
+
+/// The same question for `structuredClone`.
+///
+/// Its copy stays on its thread and is never read back out of a cell, so a
+/// union with no layout in common is copied as the member it is, whatever its
+/// members are.
+pub fn copyable(a: &Analysis, t: &Ty) -> Result<(), String> {
+    whole(a, t, false)
+}
+
+fn whole(a: &Analysis, t: &Ty, sent: bool) -> Result<(), String> {
     // What may be a whole message is narrower than what may be a field of one,
     // and only at the top: a message travels as a `double` or as a pointer,
     // and a `boolean` is neither. Inside a record it costs nothing, the copy
@@ -572,6 +667,13 @@ pub fn crossable(a: &Analysis, t: &Ty) -> Result<(), String> {
         Ty::Bool | Ty::BoolLit(_) => Ok(()),
         _ if crossable_pointer(t) => carriable(a, t, &mut Vec::new()),
         Ty::Opt(inner, _) if crossable_pointer(inner) => carriable(a, inner, &mut Vec::new()),
+        // A union whose members share no layout crosses as the `unknown` it
+        // widens into, which is the cell the far end is handed whatever was
+        // sent: each member has to be something that cell may hold.
+        Ty::Sum(_) if sent => whole_sum(a, t),
+        Ty::Opt(inner, _) if sent && matches!(**inner, Ty::Sum(_)) => whole_sum(a, inner),
+        Ty::Sum(_) => carriable(a, t, &mut Vec::new()),
+        Ty::Opt(inner, _) if matches!(**inner, Ty::Sum(_)) => carriable(a, inner, &mut Vec::new()),
         // What is left is one of two things and the walk tells them apart. A
         // type it cannot copy at all is refused for that, which is the more
         // useful reason and so is asked first. One it *can* copy is a value
@@ -590,6 +692,25 @@ pub fn crossable(a: &Analysis, t: &Ty) -> Result<(), String> {
 
 fn is_str(t: &Ty) -> bool {
     matches!(t, Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
+}
+
+/// A union with no layout in common as a whole message. It crosses as the
+/// `unknown` cell the far end is handed, and is read back out of it by asking
+/// the cell which member it holds, so each member has to be one the cell can
+/// say it is: a primitive under a tag of its own, or a layout in a described
+/// box. An array is neither, every array being one tag there whatever it
+/// holds, and a record or a tuple the same.
+fn whole_sum(a: &Analysis, t: &Ty) -> Result<(), String> {
+    let members = a.tagged_members(t).unwrap_or_default();
+    if let Some(m) = members.iter().find(|m| matches!(m.inner(), Ty::Array(_) | Ty::Dict(_) | Ty::Tuple(_))) {
+        return Err(format!(
+            "a `{}` is told apart at the far end by what the message is, and a `{}` in it arrives as \
+             any array or record does: send a record carrying the value",
+            a.show(t),
+            a.show(m)
+        ));
+    }
+    carriable(a, t, &mut Vec::new())
 }
 
 /// Whether a whole message of this type travels as a pointer to a copy.
@@ -619,6 +740,8 @@ pub fn crossable_pointer(t: &Ty) -> bool {
             | Ty::File
             | Ty::CryptoKey
             | Ty::Class(_)
+            // Whichever member the value is, by its own layout.
+            | Ty::Union(_)
             // Its copy is read off the value: see `runtime/clone.c`.
             | Ty::Unknown
     )
@@ -633,16 +756,9 @@ pub fn crossable_pointer(t: &Ty) -> bool {
 fn carriable(a: &Analysis, t: &Ty, seen: &mut Vec<String>) -> Result<(), String> {
     // `undefined` is the null pointer and `null` is a singleton the module
     // emits, so an optional *pointer* is the pointer and two addresses the
-    // walk already tests for. An optional number is a heap cell holding a
-    // double, which is a layout with no field list and so no walk.
+    // walk already tests for. An optional boolean is a heap cell holding its
+    // word, and its copy is a second cell: `runtime/clone.c`.
     if let Ty::Opt(inner, _) = t {
-        if crate::ty::opt_boxed(inner) {
-            return Err(format!(
-                "a `{}` is a boxed number rather than a pointer, and the copy is written \
-                 over a layout's fields",
-                a.show(t)
-            ));
-        }
         return carriable(a, inner, seen);
     }
     match t {
@@ -781,6 +897,38 @@ fn carriable(a: &Analysis, t: &Ty, seen: &mut Vec<String>) -> Result<(), String>
             seen.pop();
             out
         }
+        // A union of layouts is copied as whichever member the value is, the
+        // number in its header saying which, so what has to hold is that each
+        // member can be: node's clone has no limit on which object it is
+        // handed.
+        Ty::Union(u) => {
+            let key = format!("U{u}");
+            if seen.contains(&key) {
+                return Ok(());
+            }
+            seen.push(key);
+            let out = a
+                .union_arms(*u)
+                .into_iter()
+                .try_for_each(|(_, layout, _)| carriable(a, &a.member_ty(&layout), seen));
+            seen.pop();
+            out
+        }
+        // And a union with no layout in common is the member its tag names,
+        // copied by that member's own walk.
+        Ty::Sum(u) => {
+            let key = format!("T{u}");
+            if seen.contains(&key) {
+                return Ok(());
+            }
+            let Some(sum) = a.sums.get(*u as usize) else {
+                return Err(format!("a `{}` has no members in this program", a.show(t)));
+            };
+            seen.push(key);
+            let out = sum.members.iter().try_for_each(|m| carriable(a, m, seen));
+            seen.pop();
+            out
+        }
         other => Err(format!(
             "a `{}` is not a layout this compiler can copy: a message holds numbers, booleans, \
              strings, arrays, typed arrays, buffers, tables, tuples and records of those",
@@ -789,11 +937,12 @@ fn carriable(a: &Analysis, t: &Ty, seen: &mut Vec<String>) -> Result<(), String>
     }
 }
 
-/// The one module property whose type is a property of the *file* asking
+/// The two module properties whose type is a property of the *file* asking
 /// rather than of anything at the call.
 ///
 /// `parentPort` is the port a worker's own file reaches back through, so what
-/// crosses it is that file's pair swapped. `api::property` answers from the
+/// crosses it is that file's pair swapped, and `workerData` is what the
+/// `new Worker`s naming that file hand it. `api::property` answers from the
 /// table and the table has no file, so both halves of the compiler ask this
 /// first and fall through to the table for everything else. One function, so
 /// the two cannot disagree about what crosses.
@@ -801,7 +950,24 @@ pub fn port_property(a: &Analysis, file: FileId, module: &str, member: &str) -> 
     if module == "worker_threads" && member == "parentPort" {
         return Some(a.parent_port_ty(file).opt_with(Nullish::NULL));
     }
+    // Null beside it because the file may be evaluated by the main thread
+    // too, where `workerData` is null.
+    if module == "worker_threads" && member == "workerData" {
+        return a.worker_data.get(&file).map(|t| t.clone().opt_with(Nullish::NULL));
+    }
     None
+}
+
+/// The `workerData` a `new Worker(file, { workerData })` writes out, where
+/// its options are a literal that names one.
+fn worker_data_of<'a>(ne: &'a NewExpression<'a>) -> Option<&'a Expression<'a>> {
+    let Expression::ObjectExpression(o) = ne.arguments.get(1)?.as_expression()?.without_parentheses() else {
+        return None;
+    };
+    o.properties.iter().find_map(|p| match p {
+        ObjectPropertyKind::ObjectProperty(p) if p.key.static_name().as_deref() == Some("workerData") => Some(&p.value),
+        _ => None,
+    })
 }
 
 /// The annotation on the first parameter of a `message` listener, where the

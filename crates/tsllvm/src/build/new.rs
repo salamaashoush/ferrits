@@ -570,7 +570,8 @@ impl<'a> Builder<'a> {
                 // `new http.Agent(...)`, a builtin module's class the checker
                 // resolved the same way; see `new_target`.
                 Some(Dep::Builtin(module))
-                    if crate::api::constructible(module, m.property.name.as_str()) =>
+                    if crate::api::constructible(module, m.property.name.as_str())
+                        || crate::api::module_with_class(m.property.name.as_str()) == Some(module) =>
                 {
                     Some(m.property.name.to_string())
                 }
@@ -618,10 +619,10 @@ impl<'a> Builder<'a> {
         if self.a.classes.contains_key(&cname) {
             return self.new_class_expr(cname, n);
         }
-        // `new Worker("./work.ts")`, whose whole argument is resolved before
-        // the program runs: the specifier named a file, the file's module top
-        // level is a function this module already defines, and starting the
-        // worker is that function's address handed to a thread.
+        // `new Worker("./work.ts")`, whose file is compiled before the program
+        // runs: the file's module top level is a function this module already
+        // defines, and starting the worker is that function's address handed
+        // to a thread.
         //
         // There is no module resolution here, no parse and no bytecode, which
         // is the entire reason a worker costs 0.036 ms rather than 15.3.
@@ -635,46 +636,94 @@ impl<'a> Builder<'a> {
             return Ok((rv, ty, Repr::F64));
         }
         if cname == "Worker" {
-            let Some((lit, span, _)) = crate::loader::worker_arg_of(n) else {
-                return err(self.file, n.span, "`new Worker()` needs the file the worker runs");
+            // Its file first, as the arguments are written. A literal names
+            // the entry point the loader resolved; a value is a `file:` URL
+            // or a path, which comes to the absolute path the runtime finds
+            // one of the compiled files by.
+            enum Chosen {
+                Entry(FileId),
+                Path(Operand),
+            }
+            let chosen = match crate::loader::worker_arg_of(n) {
+                Some((lit, span, _)) => match self.graph.worker_entry(self.file, n) {
+                    Some(entry) => Chosen::Entry(entry),
+                    None => return err(self.file, span, format!("`{lit}` is not a file")),
+                },
+                None => {
+                    let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) else {
+                        return err(self.file, n.span, "`new Worker()` needs the file the worker runs");
+                    };
+                    let (rv, ty, r) = self.expr(e)?;
+                    let from_url = matches!(ty.inner(), Ty::Url);
+                    if !from_url && !matches!(ty.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
+                        return err(
+                            self.file,
+                            e.span(),
+                            format!("a worker's file is a path or a `file:` URL, and this is a `{}`", self.a.show(&ty)),
+                        );
+                    }
+                    let file = self.materialise(rv, ty, r);
+                    let path = if from_url {
+                        let href = self.rt_call("ts_url_href", vec![file], Ty::Str, Repr::F64);
+                        let href = self.materialise(href, Ty::Str, Repr::F64);
+                        self.rt_call("ts_file_url_to_path", vec![href], Ty::Str, Repr::F64)
+                    } else {
+                        self.rt_call("ts_worker_path", vec![file], Ty::Str, Repr::F64)
+                    };
+                    Chosen::Path(self.materialise(path, Ty::Str, Repr::F64))
+                }
             };
-            let Some(entry) = self.graph.worker_entry(self.file, n) else {
-                return err(self.file, span, format!("`{lit}` is not a file"));
-            };
-            let name = crate::build::worker_body_name(entry);
-            let end = crate::build::worker_end_name(entry);
+            // Then its options, in the order they are written. `name` is what
+            // the thread calls itself: a null rather than the empty string, so
+            // the runtime can tell "named nothing" from "named the empty
+            // string" without a comparison.
+            let mut named = Operand::Const(Const::Undef);
+            let mut data = None;
+            if let Some(opts) = n.arguments.get(1).and_then(|a| a.as_expression()) {
+                let Expression::ObjectExpression(o) = opts.without_parentheses() else {
+                    return err(self.file, n.span, "`new Worker` options have to be written out here, as `{ workerData }`");
+                };
+                for p in &o.properties {
+                    let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
+                    match p.key.static_name().as_deref() {
+                        Some("name") => {
+                            let (rv, t, r) = self.expr_as(&p.value, &Ty::Str, Repr::F64)?;
+                            named = self.materialise(rv, t, r);
+                        }
+                        Some("workerData") => {
+                            data = Some(crate::build::lower::worker::crossed(self, &p.value, p.value.span())?);
+                        }
+                        _ => {}
+                    }
+                }
+            }
             // The same pair the checker read, through the same helper: what
             // crosses this worker's port each way.
-            let ty = self.a.worker_ty(entry);
-            // `workerData`, or a null where the program sent nothing. The
-            // reference is handed over: `ts_worker_start` keeps it for the
-            // worker's life, so the buffer outlives the thread that reads it
-            // however the parent's own binding goes.
-            let opts = n.arguments.get(1).and_then(|a| a.as_expression());
-            let data = self
-                .option_as(opts, "workerData", &Ty::SharedArrayBuffer, Repr::F64, n.span)?
-                // A null pointer rather than this program's `null`, which is
-                // a singleton object: what the runtime asks is whether there
-                // is a buffer at all, and the singleton would answer yes.
-                .unwrap_or(Operand::Const(Const::Undef));
-            // What the thread calls itself. A null rather than the empty
-            // string, so the runtime can tell "named nothing" from "named the
-            // empty string" without a comparison.
-            let named = self
-                .option_as(opts, "name", &Ty::Str, Repr::F64, n.span)?
-                .unwrap_or(Operand::Const(Const::Undef));
-            let rv = self.rt_call(
-                "ts_worker_start",
-                vec![
-                    Operand::Const(Const::FnRef(name)),
-                    Operand::Const(Const::FnRef(end)),
-                    data,
-                    named,
-                ],
-                ty.clone(),
-                Repr::F64,
-            );
-            return Ok((rv, ty, Repr::F64));
+            let (made, ty) = match chosen {
+                Chosen::Entry(entry) => {
+                    let ty = self.a.worker_ty(entry);
+                    let args = vec![
+                        Operand::Const(Const::FnRef(crate::build::worker_body_name(entry))),
+                        Operand::Const(Const::FnRef(crate::build::worker_end_name(entry))),
+                        named,
+                    ];
+                    (self.rt_call("ts_worker_new", args, ty.clone(), Repr::F64), ty)
+                }
+                Chosen::Path(path) => {
+                    let ty = Ty::worker(Ty::UNPAIRED, Ty::UNPAIRED);
+                    (self.rt_call("ts_worker_new_at", vec![path, named], ty.clone(), Repr::F64), ty)
+                }
+            };
+            // The worker, then `workerData` copied to it by the helper its
+            // type picks, then the thread: a copy that throws leaves a worker
+            // that never ran, which this frame lets go of.
+            let worker = self.into_temp(made, ty.clone(), Repr::F64);
+            if let Some(data) = data {
+                crate::build::lower::worker::hand_over(self, worker.clone(), data);
+            }
+            let run = self.rt_call("ts_worker_run", vec![worker.clone()], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(run));
+            return Ok((RValue::Use(worker), ty, Repr::F64));
         }
         if cname == "AbortController" {
             let rv = self.rt_call_pure("ts_signal_new");

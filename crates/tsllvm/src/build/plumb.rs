@@ -40,6 +40,7 @@ impl<'a> Builder<'a> {
             fn_thunks: std::collections::BTreeSet::new(),
             property_getters: HashMap::default(),
             layout_readers: HashMap::default(),
+            union_readers: HashMap::default(),
             layout_setters: HashMap::default(),
             rest_openers: HashMap::default(),
             json_reviver: None,
@@ -551,16 +552,24 @@ impl<'a> Builder<'a> {
             .collect()
     }
 
-    /// The files whose top level is this program's start-up, which is every
-    /// one with code in it that a worker's entry point is not.
+    /// The files whose top level is this program's start-up, in the order
+    /// start-up evaluates them: what the entry reaches for a value over an
+    /// edge that is not a worker's.
     ///
     /// A worker's files are still compiled: their functions and classes are
     /// this binary's like any other. What is different is when their top level
     /// runs, which is on the thread the worker is rather than in `main`.
     pub(in crate::build) fn main_files(&self) -> Vec<FileId> {
-        self.code_files()
+        self.thread_files(self.graph.entry)
+    }
+
+    /// The files with code in them a thread starting at `root` evaluates, in
+    /// its own order.
+    fn thread_files(&self, root: FileId) -> Vec<FileId> {
+        self.graph
+            .evaluation_order(root)
             .into_iter()
-            .filter(|f| !self.graph.worker_only.contains(f))
+            .filter(|f| !self.graph.unit(*f).declaration)
             .collect()
     }
 
@@ -572,23 +581,12 @@ impl<'a> Builder<'a> {
     /// The files one worker runs, in the order their bodies run in: its own
     /// dependencies first and its entry point last.
     ///
-    /// Only the files nothing but a worker reaches. One an `import` also
-    /// reaches has already run, at start-up, on the main thread, and running
-    /// it again here would be a second initialisation of one set of bindings.
-    /// That case is refused rather than reached: see `worker_entry`.
+    /// Every file its entry reaches for a value, one start-up evaluates as
+    /// well included: a worker has its own instance of each module it
+    /// imports, so the file's top level runs here as it ran there, over
+    /// bindings that are this thread's.
     pub(in crate::build) fn worker_files(&self, entry: FileId) -> Vec<FileId> {
-        let mut want: std::collections::BTreeSet<FileId> = Default::default();
-        let mut stack = vec![entry];
-        want.insert(entry);
-        while let Some(id) = stack.pop() {
-            for (_, d) in &self.graph.unit(id).deps {
-                let crate::loader::Dep::File(f) = d else { continue };
-                if self.graph.worker_only.contains(f) && want.insert(*f) {
-                    stack.push(*f);
-                }
-            }
-        }
-        self.code_files().into_iter().filter(|f| want.contains(f)).collect()
+        self.thread_files(entry)
     }
 
     /// Runs over every file with code in it, in dependency order, with `file`
@@ -685,6 +683,21 @@ impl<'a> Builder<'a> {
             .literal_keys
             .get(&node)
             .and_then(|keys| sh.written_keys.iter().position(|w| w == keys))
+            .and_then(|at| sh.written_order.get(at).copied())
+            .unwrap_or(0)
+    }
+
+    /// The same for a literal that writes one of several layouts, whose node
+    /// names no one order: the checker handed over the order it writes this
+    /// layout in.
+    pub(in crate::build) fn member_order(&self, keys: &[String], shape: u32) -> u32 {
+        let Some(sh) = self.a.shapes.get(shape as usize) else { return 0 };
+        if sh.key_orders.len() <= 1 {
+            return 0;
+        }
+        sh.written_keys
+            .iter()
+            .position(|w| w == keys)
             .and_then(|at| sh.written_order.get(at).copied())
             .unwrap_or(0)
     }

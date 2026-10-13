@@ -179,6 +179,11 @@ pub struct Unit<'a> {
     /// only when called. node and `tsc` accept both and this refused the
     /// second.
     pub body_deps: HashSet<String>,
+    /// Which of those the source wrote and reaches only for a type, so the
+    /// file behind one is not evaluated on its account: `import type` is
+    /// erased before the program runs, and a module nothing else imports
+    /// never runs its top level.
+    pub type_deps: HashSet<String>,
     /// Which of those a `new Worker(...)` named rather than an `import`, from
     /// what the source wrote to what it resolves as.
     ///
@@ -197,7 +202,11 @@ pub struct Unit<'a> {
     /// one the compiler is standing in.
     /// `new Worker(new URL("./w.ts", import.meta.url))` is relative to the
     /// file, which is node's other rule and the spelling its own documentation
-    /// recommends, and the value is then the literal unchanged.
+    /// recommends, and the value is then the literal.
+    ///
+    /// Either value carries `ENTRY_EDGE` in front, so the edge is one of its
+    /// own in `deps`: a file may `import` what it also starts as a worker,
+    /// and the import is an edge start-up walks where the worker's is not.
     pub worker_specs: HashMap<String, String>,
     /// The same for `audioWorklet.addModule(...)`, whose file is an entry point
     /// of its own run on a context's rendering thread, under the same two
@@ -252,6 +261,10 @@ impl<'a> Unit<'a> {
     }
 }
 
+/// The edges cut out of a cycle to give the files an order: each from a file
+/// to one it names without reading it as its own body runs.
+pub type Cuts = HashSet<(FileId, FileId)>;
+
 pub struct Graph<'a> {
     pub units: Vec<Unit<'a>>,
     /// Dependency-first, which is the order module bodies run in.
@@ -269,19 +282,25 @@ pub struct Graph<'a> {
     pub wasm: Vec<crate::wasm::Instance>,
     /// Every `.node` addon it names, in the order their registration runs in.
     pub addons: Vec<Addon>,
-    /// The files whose top level is a *worker's* first statement rather than
-    /// this program's start-up.
+    /// The file the program starts at, whose top level is `main`'s last.
+    pub entry: FileId,
+    /// The edges cut to get `order`. A thread's own order steps over the same
+    /// ones.
+    pub cuts: Cuts,
+    /// The files some worker's entry reaches for a value, its own included:
+    /// the modules a second thread evaluates.
     ///
-    /// A file is one of these when nothing reaches it except a
-    /// `new Worker("...")`. Its module bindings are then per thread, because
-    /// the only threads that run them are the workers, and each of those wants
-    /// its own: shared-nothing is the whole shape, and a global two threads
-    /// write is exactly the data race a compile error is supposed to be.
-    ///
-    /// A file both an `import` and a `new Worker` reach is not one. It runs at
-    /// start-up like any other, its bindings are the program's, and a worker
-    /// reading them is refused where the worker names it.
-    pub worker_only: std::collections::BTreeSet<FileId>,
+    /// Node gives each worker its own instance of every module it imports,
+    /// so a binding in one of these is the thread's rather than the
+    /// program's, whether or not start-up evaluates the file as well: one
+    /// both sides import is two instances, each thread running its top level
+    /// and neither seeing what the other wrote. Empty for a program that
+    /// starts no worker, which is what makes this cost such a program nothing.
+    pub per_thread: std::collections::BTreeSet<FileId>,
+    /// Whether some `new Worker(...)` names its file by a value rather than
+    /// by one of the two literal spellings, so the file is found while the
+    /// program runs, among the ones `worker_table` lists.
+    pub workers_by_value: bool,
     /// What `tsllvm.toml` said, if the program has one. Read here rather than
     /// in `infer` because the loader is what has the entry's path, and the
     /// file it names is one more thing a compilation depends on.
@@ -315,6 +334,32 @@ impl<'a> Graph<'a> {
             }
         }
         out.into_iter().collect()
+    }
+
+    /// Every file a `new Worker(...)` could start, under the absolute path a
+    /// running program finds it by: what a `file:` URL or a path it computes
+    /// comes to. Worklet modules are not among them, a worker never being
+    /// started on one.
+    pub fn worker_table(&self) -> Vec<(String, FileId)> {
+        let mut out: std::collections::BTreeSet<(String, FileId)> = Default::default();
+        for u in &self.units {
+            for spec in u.worker_specs.values() {
+                if let Some(Dep::File(f)) = u.dep(spec) {
+                    out.insert((self.units[f as usize].path.to_string_lossy().into_owned(), f));
+                }
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// The files a thread whose first statement is `root`'s evaluates, in the
+    /// order it evaluates them: everything `root` reaches for a value over
+    /// edges that are not a worker's, each after what it imports, in the
+    /// order the imports are written. That is node's order for the thread, and
+    /// it is the thread's own: two threads importing the same two modules the
+    /// other way round evaluate them the other way round.
+    pub fn evaluation_order(&self, root: FileId) -> Vec<FileId> {
+        evaluation_order(&self.units, &self.cuts, root)
     }
 
     /// Every file an `audioWorklet.addModule(...)` names, with the key the
@@ -1086,9 +1131,9 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::driver::Option
     for msg in said {
         l.errors.push(Error::new(entry_id, Span::new(0, 0), msg));
     }
-    // The same file once it is a unit, which is where the walk for
-    // `worker_only` starts. `entry_id` above is what that id *will* be and is
-    // needed before the unit exists; this is the unit itself.
+    // The same file once it is a unit, which is where start-up's own walk
+    // begins. `entry_id` above is what that id *will* be and is needed before
+    // the unit exists; this is the unit itself.
     let entry_file = l.add(&entry, None);
     if entry_file.is_none() {
         return (
@@ -1098,7 +1143,10 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::driver::Option
                 cycle: false,
                 wasm: l.wasm,
                 addons: l.addons,
-                worker_only: Default::default(),
+                entry: 0,
+                cuts: Default::default(),
+                per_thread: Default::default(),
+                workers_by_value: false,
                 config,
                 compilation,
                 timing: l.timing,
@@ -1108,6 +1156,13 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::driver::Option
     }
 
     let mut next = 0;
+    // The files a `new URL("./w.ts", import.meta.url)` names, which are what a
+    // worker started with a value may run. They are loaded only where some
+    // `new Worker` is handed a value, which is not known until the last file
+    // is scanned, so they are filed where the walk would otherwise end and it
+    // carries on over what they bring.
+    let mut candidates: Vec<(FileId, String, Span, bool)> = Vec::new();
+    let mut workers_by_value = false;
     while next < l.units.len() {
         l.resolve_references();
         let id = next as FileId;
@@ -1117,6 +1172,9 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::driver::Option
             let u = &l.units[id as usize];
             specifiers(u, &compilation, id, &mut l.errors)
         };
+        workers_by_value |= scan.by_value;
+        candidates.extend(scan.candidates.into_iter().map(|(lit, span, relative)| (id, lit, span, relative)));
+        let direct = scan.direct;
         for (spec, name) in &scan.type_imports {
             let Some(module) = builtin(spec) else { continue };
             if crate::api::module_export(module, name).is_some() { continue; }
@@ -1184,11 +1242,12 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::driver::Option
             let worker = is_worker_key(&l.units[id as usize], &spec);
             let before = l.errors.len();
             let usage = if type_only { DependencyUse::Type } else { DependencyUse::Value };
-            if let Err(msg) = compilation.features.check_import(&file, &spec) {
+            let written = spec.strip_prefix(ENTRY_EDGE).unwrap_or(&spec);
+            if let Err(msg) = compilation.features.check_import(&file, written) {
                 l.errors.push(Error::new(id, span, msg));
                 continue;
             }
-            let dep = l.dep(&file, &spec, id, span, usage);
+            let dep = l.dep(&file, written, id, span, usage);
             // A bare `new Worker("./w.ts")` is relative to the working
             // directory, which is node's rule, so compiling from a directory
             // that is not the file's does not find it. Node fails the same way
@@ -1212,7 +1271,18 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::driver::Option
                 l.units[f as usize].worklet |= worklet;
             }
             if let Some(d) = dep {
+                if type_only {
+                    l.units[id as usize].type_deps.insert(spec.clone());
+                }
                 l.units[id as usize].deps.push((spec, d));
+            }
+        }
+        for (lit, span, relative) in direct {
+            l.entry_candidate(&compilation, id, &lit, relative, span);
+        }
+        if next == l.units.len() && workers_by_value {
+            for (from, lit, span, relative) in std::mem::take(&mut candidates) {
+                l.entry_candidate(&compilation, from, &lit, relative, span);
             }
         }
     }
@@ -1225,7 +1295,10 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::driver::Option
                 cycle: false,
                 wasm: l.wasm,
                 addons: l.addons,
-                worker_only: Default::default(),
+                entry: 0,
+                cuts: Default::default(),
+                per_thread: Default::default(),
+                workers_by_value: false,
                 config,
                 compilation,
                 timing: l.timing,
@@ -1240,24 +1313,31 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::driver::Option
     // A module with an import bound to a source file is instantiated at the
     // head of the earliest file that imports it, so that every file its
     // imports name has run and no file that calls it has.
-    if let Ok((order, _)) = &sorted {
+    if let Ok((order, cuts)) = &sorted {
+        // In the order start-up evaluates files, and past those in the order
+        // a worker's are collected, for a module only a worker imports.
+        let mut evaluated = evaluation_order(&l.units, cuts, entry);
+        evaluated.extend(order.iter().copied().filter(|f| !evaluated.contains(f)).collect::<Vec<_>>());
         for w in 0..l.wasm.len() {
             if !l.wasm[w].binds.iter().any(|b| matches!(b, crate::wasm::Bind::Module { .. })) {
                 continue;
             }
-            l.wasm[w].importer = order
+            l.wasm[w].importer = evaluated
                 .iter()
                 .copied()
                 .find(|f| l.units[*f as usize].deps.iter().any(|(_, d)| matches!(d, Dep::Wasm(x) if *x as usize == w)));
         }
     }
     match sorted {
-        Ok((order, cycle)) => (
+        Ok((order, cuts)) => (
             Graph {
-                worker_only: worker_only(&l.units, entry),
+                entry,
+                per_thread: per_thread(&l.units, &cuts),
+                workers_by_value,
                 units: l.units,
                 order,
-                cycle,
+                cycle: !cuts.is_empty(),
+                cuts,
                 wasm: l.wasm,
                 addons: l.addons,
                 config,
@@ -1273,7 +1353,10 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::driver::Option
                 cycle: false,
                 wasm: l.wasm,
                 addons: l.addons,
-                worker_only: Default::default(),
+                entry: 0,
+                cuts: Default::default(),
+                per_thread: Default::default(),
+                workers_by_value: false,
                 config,
                 compilation,
                 timing: l.timing,
@@ -1323,6 +1406,52 @@ struct Loader<'a> {
 }
 
 impl<'a> Loader<'a> {
+    /// A file a worker may be started on that no `new Worker` imported by
+    /// name is written around: one a `new URL("./w.ts", import.meta.url)`
+    /// names, which a worker handed a value may run, or one written at a
+    /// `new x.Worker(...)`. An entry point of its own either way, filed as a
+    /// literal `new Worker` files one.
+    ///
+    /// One that names no source file is left alone and says nothing: that
+    /// spelling of a URL is how a program names a data file beside itself
+    /// too, and `x.Worker` may be a class of the program's own.
+    fn entry_candidate(
+        &mut self,
+        compilation: &crate::compilation::Compilation,
+        from: FileId,
+        lit: &str,
+        relative: bool,
+        span: Span,
+    ) {
+        let key = worker_key(lit, relative);
+        if self.units[from as usize].worker_specs.contains_key(&key) {
+            return;
+        }
+        if relative && !(lit.starts_with("./") || lit.starts_with("../")) {
+            return;
+        }
+        let spec = if relative { lit.to_string() } else { absolute(Path::new(lit)).to_string_lossy().into_owned() };
+        let file = self.units[from as usize].path.clone();
+        if compilation.features.check_import(&file, &spec).is_err() {
+            return;
+        }
+        let Ok(found) = self.resolver.resolve_file(&file, &spec) else { return };
+        let source = found
+            .path()
+            .extension()
+            .is_some_and(|e| SOURCE_EXTS.contains(&e.to_string_lossy().as_ref()))
+            && !declaration_file(found.path());
+        if !source {
+            return;
+        }
+        let Some(dep) = self.dep(&file, &spec, from, span, DependencyUse::Value) else { return };
+        let edge = format!("{ENTRY_EDGE}{spec}");
+        let unit = &mut self.units[from as usize];
+        unit.worker_specs.insert(key, edge.clone());
+        unit.value_deps.insert(edge.clone());
+        unit.deps.push((edge, dep));
+    }
+
     /// `file` is the importer itself rather than its directory, because that
     /// is what carries a `tsconfig.json`: discovery walks up from the file, so
     /// `resolve_file` finds the `paths` map that `resolve` cannot see.
@@ -2095,6 +2224,7 @@ impl<'a> Loader<'a> {
             deps: Vec::new(),
             value_deps: HashSet::default(),
             body_deps: HashSet::default(),
+            type_deps: HashSet::default(),
             worker_specs: HashMap::default(),
             worklet_specs: HashMap::default(),
             worklet: false,
@@ -2598,6 +2728,15 @@ struct Scan {
     worklets: HashMap<String, String>,
     /// The global-backed libraries a member name reached for.
     members: HashSet<&'static str>,
+    /// Every `new URL("./w.ts", import.meta.url)` no `new Worker` is written
+    /// around: the literal, where it is, and whether it is relative to the
+    /// file, which these all are.
+    candidates: Vec<(String, Span, bool)>,
+    /// The same for a file written at a `new x.Worker(...)`, whose class is
+    /// known only by the member's name.
+    direct: Vec<(String, Span, bool)>,
+    /// Whether a `new Worker` here is handed a value for its file.
+    by_value: bool,
 }
 
 fn specifiers<'a>(
@@ -2624,6 +2763,9 @@ fn specifiers<'a>(
         workers: HashMap::default(),
         worklets: HashMap::default(),
         worker_names: HashSet::default(),
+        candidates: Vec::new(),
+        direct: Vec::new(),
+        by_value: false,
         depth: 0,
         types: 0,
         ambient_declarations,
@@ -2639,11 +2781,6 @@ fn specifiers<'a>(
         }
     }
     body.retain(|s| v.values.contains(s));
-    // A worker's file is not something this one waits for. Its top level is
-    // the other thread's first statement, so an ordering edge would be saying
-    // something that is not true, and a cycle through one is not a cycle.
-    let keys: HashSet<String> = v.workers.values().chain(v.worklets.values()).cloned().collect();
-    body.retain(|s| !keys.contains(s));
     Scan {
         globals: v.globals,
         type_imports: v.type_imports,
@@ -2653,6 +2790,9 @@ fn specifiers<'a>(
         workers: v.workers,
         worklets: v.worklets,
         members: v.members,
+        candidates: v.candidates,
+        direct: v.direct,
+        by_value: v.by_value,
     }
 }
 
@@ -2692,6 +2832,10 @@ struct Specs<'a, 'e> {
     /// argument of `new Worker("./x")` resolved and compiled as a second entry
     /// point, which is a file loaded because a name collided.
     worker_names: HashSet<String>,
+    /// See `Scan::candidates`, `Scan::direct` and `Scan::by_value`.
+    candidates: Vec<(String, Span, bool)>,
+    direct: Vec<(String, Span, bool)>,
+    by_value: bool,
     /// The specifiers an `audioWorklet.addModule(...)` named.
     worklets: HashMap<String, String>,
     /// Functions between here and the top level. A name read inside one is
@@ -2838,16 +2982,40 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
 
     /// `new Worker("./work.ts")`, which names a file the way an import does.
     ///
-    /// The specifier has to be a literal, and that is the same rule the rest
-    /// of this compiler follows: the file behind it is compiled into this
-    /// binary as an entry point of its own, so a name only the running program
-    /// knows has nothing to compile. A computed one is refused where it is
-    /// written.
+    /// The file behind it is compiled into this binary as an entry point of
+    /// its own, so it has to be one this scan can find. Written at the `new`,
+    /// it is that file. Handed over as a value, `new Worker(entry)`, it is one
+    /// of the files some `new URL("./w.ts", import.meta.url)` in the program
+    /// names, and which of them is settled while the program runs.
+    ///
+    /// The class is known here only by how it was imported, so
+    /// `new wt.Worker(...)` and `new builtin.workers.Worker(...)`, where the
+    /// module is held as a value, and a `Worker` taken out of one by a
+    /// binding, are read by the name: a class of the program's own under it
+    /// costs a file loaded and never started, and one whose literal names no
+    /// file says nothing.
     fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
-        if let Expression::Identifier(id) = &it.callee
-            && self.worker_names.contains(id.name.as_str())
-        {
-            self.worker_arg(it);
+        let named = matches!(&it.callee, Expression::Identifier(id) if self.worker_names.contains(id.name.as_str()));
+        let member = match &it.callee {
+            Expression::StaticMemberExpression(m) => m.property.name == "Worker",
+            Expression::Identifier(id) => {
+                let declared = id.reference_id.get().and_then(|r| self.sem.scoping().get_reference(r).symbol_id());
+                id.name == "Worker"
+                    && declared.is_some_and(|s| {
+                        let flags = self.sem.scoping().symbol_flags(s);
+                        !flags.is_class() && !flags.is_import()
+                    })
+            }
+            _ => false,
+        };
+        if named || member {
+            match worker_arg_of(it) {
+                Some((lit, span, relative)) if named => self.worker_arg(lit, span, relative),
+                Some((lit, span, relative)) => self.direct.push((lit.to_string(), span, relative)),
+                None => self.by_value |= !it.arguments.is_empty(),
+            }
+        } else if let Some((lit, span)) = meta_url_literal(it) {
+            self.candidates.push((lit.to_string(), span, true));
         }
         walk::walk_new_expression(self, it);
     }
@@ -3023,23 +3191,9 @@ impl<'a> Specs<'a, '_> {
     /// It is the one `tests/modules/worker` uses, and it is why that
     /// example matches node and bun from any directory.
     ///
-    /// Anything else is refused where it is written. The file behind the
-    /// specifier is compiled into this binary as an entry point of its own, so
-    /// a name only the running program knows has nothing to compile.
-    fn worker_arg(&mut self, it: &NewExpression<'a>) {
-        let Some((lit, span, relative)) = worker_arg_of(it) else {
-            let at = it.arguments.first().and_then(|a| a.as_expression());
-            self.errors.push(Error::new(
-                self.file,
-                at.map_or(it.span, |e| e.span()),
-                "a worker's file is written as `\"./w.ts\"` or as \
-                      `new URL(\"./w.ts\", import.meta.url)`: it is compiled into this \
-                      binary as an entry point of its own, so a specifier the program \
-                      computes has nothing to compile"
-                    ,
-            ));
-            return;
-        };
+    /// A file handed over as a value is not read here: see
+    /// `visit_new_expression`.
+    fn worker_arg(&mut self, lit: &str, span: Span, relative: bool) {
         // Node's two rules, kept apart. The bare one is relative to the
         // working directory, so it is resolved here, where the compiler's own
         // is the only one there is; the `import.meta.url` one is relative to
@@ -3050,9 +3204,10 @@ impl<'a> Specs<'a, '_> {
         } else {
             absolute(Path::new(lit)).to_string_lossy().into_owned()
         };
-        self.values.insert(resolved.clone());
-        self.workers.insert(worker_key(lit, relative), resolved.clone());
-        self.out.push((resolved, span));
+        let edge = format!("{ENTRY_EDGE}{resolved}");
+        self.values.insert(edge.clone());
+        self.workers.insert(worker_key(lit, relative), edge.clone());
+        self.out.push((edge, span));
     }
 
     /// The file `audioWorklet.addModule(...)` names, under the rules a worker's
@@ -3078,9 +3233,10 @@ impl<'a> Specs<'a, '_> {
         } else {
             absolute(Path::new(lit)).to_string_lossy().into_owned()
         };
-        self.values.insert(resolved.clone());
-        self.worklets.insert(worker_key(lit, relative), resolved.clone());
-        self.out.push((resolved, span));
+        let edge = format!("{ENTRY_EDGE}{resolved}");
+        self.values.insert(edge.clone());
+        self.worklets.insert(worker_key(lit, relative), edge.clone());
+        self.out.push((edge, span));
     }
 }
 
@@ -3129,11 +3285,11 @@ fn shortest(p: &Path) -> String {
 /// edge and walked again, which is what makes the order the right way round:
 /// cutting the edge the walk happened to close on would order the two files by
 /// which was reached first.
-fn order(units: &[Unit<'_>]) -> Result<(Vec<FileId>, bool), Error> {
-    let mut cut: HashSet<(FileId, FileId)> = HashSet::default();
+fn order(units: &[Unit<'_>]) -> Result<(Vec<FileId>, Cuts), Error> {
+    let mut cut = Cuts::default();
     loop {
         match walk_order(units, &cut)? {
-            Walked::Order(out) => return Ok((out, !cut.is_empty())),
+            Walked::Order(out) => return Ok((out, cut)),
             Walked::Cut(from, to) => {
                 cut.insert((from, to));
             }
@@ -3150,7 +3306,7 @@ enum Walked {
 }
 
 /// One pass of the walk.
-fn walk_order(units: &[Unit<'_>], cut: &HashSet<(FileId, FileId)>) -> Result<Walked, Error> {
+fn walk_order(units: &[Unit<'_>], cut: &Cuts) -> Result<Walked, Error> {
     #[derive(Clone, Copy, PartialEq)]
     enum Mark {
         None,
@@ -3232,48 +3388,79 @@ fn walk_order(units: &[Unit<'_>], cut: &HashSet<(FileId, FileId)>) -> Result<Wal
     Ok(Walked::Order(out))
 }
 
-/// What one file needs collected before it, which is its dependencies and the
-/// declaration standing beside each of them.
-///
-/// A `.js` and its `.d.ts` are one module read in two halves, and the type
-/// half is what a name in a signature is resolved against: `parser.d.ts` says
-/// `CommandDef` and means the interface `types.d.ts` exports, reached through
-/// a specifier naming `./types.js`. Without these edges the declaration is
-/// ordered by its code dependencies alone and lands before the declarations it
-/// names, which reads as `unknown type` on a package that is perfectly well
-/// typed.
-/// The files nothing reaches except a `new Worker(...)`.
-///
-/// Computed as the complement of what start-up can reach: a walk from the
-/// entry over every edge that is not a worker's leaves exactly the files whose
-/// top level runs on this program's own thread, and everything else is a
-/// worker's. Written this way round because the question is about what runs at
-/// start-up, and that is a property of the whole graph rather than of one
-/// edge: a file a worker names and an `import` also names runs at start-up
-/// like any other and is not in here.
-fn worker_only(units: &[Unit<'_>], entry: FileId) -> std::collections::BTreeSet<FileId> {
-    let mut seen: Vec<bool> = vec![false; units.len()];
-    let mut stack = vec![entry];
-    seen[entry as usize] = true;
-    while let Some(id) = stack.pop() {
-        for (spec, d) in &units[id as usize].deps {
-            if is_worker_key(&units[id as usize], spec) {
-                continue;
+/// Every file some worker or worklet evaluates. See `Graph::per_thread`.
+fn per_thread(units: &[Unit<'_>], cuts: &Cuts) -> std::collections::BTreeSet<FileId> {
+    let mut out: std::collections::BTreeSet<FileId> = Default::default();
+    for u in units {
+        for (spec, d) in &u.deps {
+            if let (true, Dep::File(f)) = (is_worker_key(u, spec), d)
+                && !out.contains(f)
+            {
+                out.extend(evaluation_order(units, cuts, *f));
             }
-            let (Dep::File(f) | Dep::Napi(_, f)) = d else { continue };
-            if !seen[*f as usize] {
-                seen[*f as usize] = true;
-                stack.push(*f);
-            }
-        }
-        if let Some(t) = units[id as usize].types
-            && !seen[t as usize]
-        {
-            seen[t as usize] = true;
-            stack.push(t);
         }
     }
-    (0..units.len() as FileId).filter(|f| !seen[*f as usize]).collect()
+    out
+}
+
+/// The files a module evaluates before its own body: what it imports, in the
+/// order the imports are written, and the declaration beside each.
+///
+/// An edge counts where the module behind it runs on its account. A worker's
+/// edge is another thread's first statement, and one the source reaches only
+/// for a type is erased before the program runs: node evaluates neither, so a
+/// file reached by nothing else has no top level here.
+fn evaluated_edges(units: &[Unit<'_>], id: FileId) -> Vec<FileId> {
+    let u = &units[id as usize];
+    let mut out: Vec<FileId> = Vec::new();
+    let mut push = |f: FileId| {
+        if f != id && !out.contains(&f) {
+            out.push(f);
+        }
+    };
+    if let Some(t) = u.types {
+        push(t);
+    }
+    for (spec, d) in &u.deps {
+        if is_worker_key(u, spec) || u.type_deps.contains(spec) {
+            continue;
+        }
+        let (Dep::File(f) | Dep::Napi(_, f)) = d else { continue };
+        push(*f);
+    }
+    out
+}
+
+/// See `Graph::evaluation_order`. An edge `order` cut is stepped over here
+/// too, and the file behind it is evaluated once the walk it was met on is
+/// done, lowest first, which is where `order` puts one nothing else reaches.
+fn evaluation_order(units: &[Unit<'_>], cuts: &Cuts, root: FileId) -> Vec<FileId> {
+    let mut seen = vec![false; units.len()];
+    let mut out: Vec<FileId> = Vec::new();
+    let mut later: std::collections::BTreeSet<FileId> = Default::default();
+    let mut next = Some(root);
+    while let Some(start) = next {
+        if !seen[start as usize] {
+            seen[start as usize] = true;
+            let mut stack: Vec<(FileId, Vec<FileId>, usize)> = vec![(start, evaluated_edges(units, start), 0)];
+            while let Some((id, kids, at)) = stack.last_mut() {
+                let Some(&kid) = kids.get(*at) else {
+                    out.push(*id);
+                    stack.pop();
+                    continue;
+                };
+                *at += 1;
+                if cuts.contains(&(*id, kid)) {
+                    later.insert(kid);
+                } else if !seen[kid as usize] {
+                    seen[kid as usize] = true;
+                    stack.push((kid, evaluated_edges(units, kid), 0));
+                }
+            }
+        }
+        next = later.pop_first();
+    }
+    out
 }
 
 /// How `new Worker(...)` named its file: the literal, where the span is, and
@@ -3304,16 +3491,27 @@ pub fn is_add_module(c: &CallExpression<'_>) -> bool {
 fn entry_arg_of<'a>(e: &'a Expression<'a>) -> Option<(&'a str, Span, bool)> {
     match e {
         Expression::StringLiteral(s) => Some((s.value.as_str(), s.span, false)),
-        Expression::NewExpression(u) if meta_url_relative(u) => {
-            let Some(Expression::StringLiteral(s)) = u.arguments.first().and_then(|a| a.as_expression())
-            else {
-                return None;
-            };
-            Some((s.value.as_str(), s.span, true))
-        }
+        Expression::NewExpression(u) => meta_url_literal(u).map(|(lit, span)| (lit, span, true)),
         _ => None,
     }
 }
+
+/// The literal a `new URL("./w.ts", import.meta.url)` names, which is node's
+/// spelling for a file beside this one, and where it is written.
+fn meta_url_literal<'a>(u: &'a NewExpression<'a>) -> Option<(&'a str, Span)> {
+    if !meta_url_relative(u) {
+        return None;
+    }
+    match u.arguments.first().and_then(|a| a.as_expression()) {
+        Some(Expression::StringLiteral(s)) => Some((s.value.as_str(), s.span)),
+        _ => None,
+    }
+}
+
+/// What a worker's or a worklet's file is filed under in `Unit::deps`, in
+/// front of the specifier it resolves as: an edge of its own beside an
+/// `import` of the same file. A NUL, which no specifier holds.
+pub const ENTRY_EDGE: &str = "\0entry:";
 
 /// What that pair is filed under in `Unit::worker_specs`.
 ///
@@ -3345,6 +3543,16 @@ fn is_worker_key(u: &Unit<'_>, spec: &str) -> bool {
     u.worker_specs.values().chain(u.worklet_specs.values()).any(|k| k == spec)
 }
 
+/// What one file needs collected before it, which is its dependencies and the
+/// declaration standing beside each of them.
+///
+/// A `.js` and its `.d.ts` are one module read in two halves, and the type
+/// half is what a name in a signature is resolved against: `parser.d.ts` says
+/// `CommandDef` and means the interface `types.d.ts` exports, reached through
+/// a specifier naming `./types.js`. Without these edges the declaration is
+/// ordered by its code dependencies alone and lands before the declarations it
+/// names, which reads as `unknown type` on a package that is perfectly well
+/// typed.
 fn deps_of(units: &[Unit<'_>], id: FileId) -> Vec<FileId> {
     let u = &units[id as usize];
     let mut v: Vec<FileId> = Vec::new();

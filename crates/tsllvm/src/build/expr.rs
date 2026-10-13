@@ -890,6 +890,21 @@ impl<'a> Builder<'a> {
             // Two tagged types whose members agree are the same value: the tag
             // in the cell is the member's own, so it reads the same in both.
             if tagged(&w) && tagged(&g) {
+                // An `unknown` read at a union naming a layout is not that:
+                // the layout is in a described box there and under a tag of
+                // its own in the union, so which member the cell holds is
+                // asked, as it is of any `unknown` read at a type.
+                if g == Ty::Unknown
+                    && !self.guarded
+                    && matches!(w, Ty::Sum(_))
+                    && self.a.tagged_members(&w).is_some_and(|ms| ms.iter().any(crate::ty::boxable))
+                {
+                    let v = self.materialise(rv, ty, repr);
+                    return self.unknown_as_sum(&v, want, wr).unwrap_or_else(|e| {
+                        self.record(e);
+                        (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
+                    });
+                }
                 // A member that goes under another by conversion, a layout
                 // into a view of it, is read out of its cell, converted, and
                 // put under the member it becomes; a retag would have kept a

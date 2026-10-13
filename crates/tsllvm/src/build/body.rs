@@ -37,13 +37,21 @@ impl<'a> Builder<'a> {
                     let ty = self.var_ty(sym);
                     let repr = self.var_repr(sym);
                     let name = self.unique_global(id.name.as_str());
-                    // A binding in a file only a worker reaches belongs to the
-                    // thread running it, so two workers on one file have two.
-                    if self.graph.worker_only.contains(&f) {
+                    // A binding in a file a worker evaluates belongs to the
+                    // thread running it: two workers on one file have two,
+                    // and one start-up evaluates as well is a third.
+                    if self.graph.per_thread.contains(&f) {
                         self.worker_globals.insert(name.clone(), (ty.clone(), repr));
                     }
                     self.globals.insert(sym, (name, ty, repr));
                 }
+            }
+        }
+        // A global the program declared is a property of the global object,
+        // and a worker has a global object of its own.
+        if !self.graph.per_thread.is_empty() {
+            for g in self.a.ext_globals.values() {
+                self.worker_globals.insert(g.slot.clone(), (g.ty.clone(), g.repr));
             }
         }
     }
@@ -53,18 +61,20 @@ impl<'a> Builder<'a> {
     /// the same one. A class evaluated where its function runs keeps its own
     /// on each constructor it makes.
     pub fn declare_statics(&mut self) {
-        // Which classes a worker's own files declared, so their statics are
-        // per thread for the same reason their module bindings are: two
-        // workers running one file each want their own.
+        // Which classes the files a worker evaluates declared, so their
+        // statics are per thread for the same reason their module bindings
+        // are: each thread running the file wants its own.
         let mut worker_classes: HashSet<String> = HashSet::default();
         for f in self.code_files() {
-            if !self.graph.worker_only.contains(&f) {
+            if !self.graph.per_thread.contains(&f) {
                 continue;
             }
             let body = &self.graph.unit(f).program.body;
             for stmt in crate::loader::top_level(body) {
-                if let Some((_, name)) = stmt.as_class() {
-                    worker_classes.insert(name.to_string());
+                if let Some((_, name)) = stmt.as_class()
+                    && let Some(key) = self.a.class_scope.get(f as usize).and_then(|scope| scope.get(name))
+                {
+                    worker_classes.insert(key.clone());
                 }
             }
         }
@@ -74,7 +84,7 @@ impl<'a> Builder<'a> {
                 && local.global
             {
                 let global = Self::constructor_global(name);
-                if self.graph.worker_only.contains(&local.file) {
+                if self.graph.per_thread.contains(&local.file) {
                     let ty = Ty::Fn(Box::new(ci.constructor_type()));
                     self.worker_globals.insert(global.clone(), (ty, Repr::F64));
                 }

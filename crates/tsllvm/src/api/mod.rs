@@ -819,6 +819,9 @@ macro_rules! t {
     // `ty::unknown_members` names, narrowed by `typeof`, `Array.isArray` or a
     // comparison with `null`. `JSON.parse` is what answers one.
     ($r:expr, Unknown) => { Ty::Unknown };
+    // The same cell where node's own declarations say `any`, so a member read
+    // off it is checked where it is read rather than refused.
+    ($r:expr, Any) => { Ty::Any };
     // An options bag read at the call rather than lowered as a value.
     //
     // It is `unknown` because the checker has no type for "an object literal

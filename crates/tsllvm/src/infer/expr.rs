@@ -2079,8 +2079,16 @@ impl<'a> Infer<'a> {
                                 _ => None,
                             },
                         );
+                        // A literal that opens with a spread and writes no
+                        // discriminant takes the one the spread brings, so
+                        // which member it is is the value's to say: it is
+                        // typed as what it holds, and its assignment to the
+                        // union is the structural one.
+                        let spread_first = written.is_none()
+                            && matches!(o.properties.first(), Some(ObjectPropertyKind::SpreadProperty(_)));
                         match found {
                             Some(i) => Some(i),
+                            None if spread_first => None,
                             None => {
                                 self.err(
                                     o.span,
@@ -2115,6 +2123,9 @@ impl<'a> Infer<'a> {
                 let mut untyped: Vec<String> = Vec::new();
                 let mut spread_types: Vec<(usize, Ty)> = Vec::new();
                 let mut written_out: Vec<String> = Vec::new();
+                // The members of a union the literal opens by spreading, each
+                // of which makes the literal a layout of its own.
+                let mut union_spread: Option<(Vec<Ty>, Span)> = None;
                 for (at_prop, prop) in o.properties.iter().enumerate() {
                     // `{ ...a, y: 2 }`. Every layout here is known at compile
                     // time, so a spread is the source's fields written out in
@@ -2156,6 +2167,32 @@ impl<'a> Infer<'a> {
                                 if !fields.iter().any(|g| g.name == declared.name) {
                                     fields.push(declared.clone());
                                 }
+                            }
+                            continue;
+                        }
+                        // A union of layouts spreads whichever member the
+                        // value is, and the literal is then that member's
+                        // properties under what it writes itself: one layout
+                        // for each, which is `tsc`'s spread over a union.
+                        // Only as the literal's first entry, since which
+                        // member it is is asked before anything else here
+                        // runs.
+                        if !conditional
+                            && !from.is_opt()
+                            && let Some(members) = self.a.layout_members(from.inner())
+                        {
+                            if at_prop != 0 {
+                                self.err(
+                                    sp.span,
+                                    format!(
+                                        "spreading `{}` is built where it opens the literal, `{{ ...value, more }}`: \
+                                         which member the value is decides the layout, and what is written \
+                                         before it has already run by then",
+                                        self.a.show(&from)
+                                    ),
+                                );
+                            } else {
+                                union_spread = Some((members, sp.span));
                             }
                             continue;
                         }
@@ -2340,6 +2377,18 @@ impl<'a> Infer<'a> {
                         None => fields.push(Field { optional: false, name, ty, repr: Repr::Int }),
                     }
                 }
+                if let Some((members, at)) = union_spread {
+                    if spread_types.len() > 1 || !pending_methods.is_empty() || !accessors.is_empty() {
+                        self.err(
+                            at,
+                            "a union spread into a literal that also has a second spread, a method or an \
+                             accessor is not built: each member of the union makes the literal a layout \
+                             of its own",
+                        );
+                        return Ty::Error;
+                    }
+                    return self.union_spread_literal(o, members, fields, at);
+                }
                 // The methods, each typed with `this` as the layout the
                 // literal takes: the hint's where there is one, else its
                 // own. Its own is not known until the methods have answered
@@ -2502,6 +2551,40 @@ impl<'a> Infer<'a> {
                 Ty::Error
             }
         }
+    }
+
+    /// A literal that opens by spreading a union of layouts: for each member,
+    /// the layout that member's properties make under what the literal
+    /// writes after them, and the union of those as its type. Recorded under
+    /// the literal for the builder, which switches on the member the value
+    /// holds the way a rest over a union does.
+    fn union_spread_literal(&mut self, o: &'a ObjectExpression<'a>, members: Vec<Ty>, written: Vec<Field>, at: Span) -> Ty {
+        let mut made: Vec<(Ty, Ty, Vec<String>)> = Vec::with_capacity(members.len());
+        let mut parts = UnionParts::default();
+        for member in members {
+            let Some(mut fields) = self.a.enumerable_fields(&member) else {
+                self.err(at, format!("spreading `{}` needs an object with a declared layout", self.a.show(&member)));
+                return Ty::Error;
+            };
+            // Written after the spread, so each replaces what the member put
+            // there, at the position the member gave it.
+            for f in &written {
+                match fields.iter_mut().find(|g| g.name == f.name) {
+                    Some(g) => {
+                        g.ty = f.ty.clone();
+                        g.optional = false;
+                    }
+                    None => fields.push(f.clone()),
+                }
+            }
+            let keys: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
+            let layout = self.intern_shape(fields);
+            let keys = self.note_member_keys(layout, keys);
+            self.collect_member(Ty::Shape(layout), &mut parts);
+            made.push((member, Ty::Shape(layout), keys));
+        }
+        self.a.spread_members.insert(o.node_id(), made);
+        self.assemble_union(o.span, parts)
     }
 
     /// What a spread hands over, and whether it may hand over nothing: a

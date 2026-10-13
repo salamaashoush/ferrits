@@ -131,6 +131,9 @@ pub struct Emitter<'a> {
     /// instructions each way and is of no use at all to a program that never
     /// asks, so the runtime is told once at start-up and skips it otherwise.
     drains_port: bool,
+    /// Whether some `new Worker` is handed its file as a value, which is what
+    /// reads the table of files a worker may be started on.
+    starts_worker_by_value: bool,
     builds_sql_cell: bool,
     ffi_pools: std::collections::HashMap<String, usize>,
     sql_cell_tags_written: bool,
@@ -421,6 +424,7 @@ impl<'a> Emitter<'a> {
             union_tables: std::collections::BTreeSet::new(),
             builds_unknown: false,
             drains_port: false,
+            starts_worker_by_value: false,
             builds_sql_cell: false,
             ffi_pools: std::collections::HashMap::new(),
             sql_cell_tags_written: false,
@@ -556,6 +560,7 @@ impl<'a> Emitter<'a> {
         self.drains_port = reaches_helper(bodies, |n| {
             matches!(n, "ts_port_receive_num" | "ts_port_receive_ptr" | "ts_port_has_message")
         });
+        self.starts_worker_by_value = reaches_helper(bodies, |n| n == "ts_worker_new_at");
         let desc_ops: Vec<_> = self.desc_types.clone().iter()
             .map(|ty| format!("ptr {}", self.elem_ops_symbol(ty))).collect();
         let mut m = String::new();
@@ -1389,6 +1394,27 @@ impl<'a> Emitter<'a> {
                 ));
                 self.rt_used("ts_set_worklet_modules");
                 let _ = writeln!(entry, "  call void @ts_set_worklet_modules(ptr @ts.worklet.modules, i64 {count})");
+            }
+            // And every file a worker handed its file as a value may run,
+            // under the path that value comes to, with the same pair.
+            if self.starts_worker_by_value && !self.a.worker_files.is_empty() {
+                let mut rows = Vec::new();
+                for (i, (path, file)) in self.a.worker_files.clone().into_iter().enumerate() {
+                    let symbol = format!("ts.worker.file.{i}");
+                    self.pending_globals.push(Self::napi_cstr(&symbol, &path));
+                    rows.push(format!(
+                        "{{ ptr, ptr, ptr }} {{ ptr @{symbol}, ptr @{}, ptr @{} }}",
+                        crate::build::worker_body_name(file),
+                        crate::build::worker_end_name(file)
+                    ));
+                }
+                let count = rows.len();
+                self.pending_globals.push(format!(
+                    "@ts.worker.files = private constant [{count} x {{ ptr, ptr, ptr }}] [{}]\n",
+                    rows.join(", ")
+                ));
+                self.rt_used("ts_set_worker_files");
+                let _ = writeln!(entry, "  call void @ts_set_worker_files(ptr @ts.worker.files, i64 {count})");
             }
             self.rt_used("ts_set_error_layout");
             let (off, name_off, size, vt, ops) = self.error_layout();
@@ -4279,6 +4305,12 @@ impl<'a> Emitter<'a> {
     /// that decides which types get here at all, so a type with no arm below
     /// is one that was already refused by name.
     fn clone_symbol(&mut self, t: &Ty) -> String {
+        // Asked of the optional rather than of what it is optional over: the
+        // cell is the value here, and what is inside it is one word.
+        if matches!(t, Ty::Opt(inner, _) if crate::ty::opt_boxed(inner)) {
+            self.rt_used("ts_clone_box");
+            return "@ts_clone_box".into();
+        }
         match t.inner() {
             Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
                 self.rt_used("ts_clone_str");
@@ -4534,6 +4566,8 @@ impl<'a> Emitter<'a> {
                 self.line(format!("ret ptr {out}"));
             }
             other => match self.layout_of(other) {
+                Some(FieldOwner::Union(u)) => self.union_clone(u),
+                Some(FieldOwner::Sum(_)) => self.sum_clone(other),
                 Some(owner) => {
                     // A class a value of this type may be a *subclass* of goes
                     // through its vtable first, for the reason the release
@@ -4675,12 +4709,21 @@ impl<'a> Emitter<'a> {
                 // nothing under it is a position here: its `cause` is an
                 // `unknown`, which has no field layout to walk.
                 Ty::Class(c) if c == "Error" => {}
-                // Walks that read their shape off the value rather than a
-                // layout, and memoise inside `runtime/clone.c`.
-                other if matches!(
-                    self.layout_of(other),
-                    Some(FieldOwner::Unknown | FieldOwner::Union(_) | FieldOwner::Sum(_))
-                ) => {}
+                // A walk that reads its shape off the value rather than a
+                // layout, and memoises inside `runtime/clone.c`.
+                other if matches!(self.layout_of(other), Some(FieldOwner::Unknown)) => {}
+                // A union is whichever member the value is, so each member
+                // is at this position as well as wherever else it is named,
+                // and one object may be reached both ways. Each is memoised.
+                other if matches!(self.layout_of(other), Some(FieldOwner::Union(_) | FieldOwner::Sum(_))) => {
+                    let members = match self.layout_of(other) {
+                        Some(FieldOwner::Union(u)) => {
+                            self.a.union_arms(u).into_iter().map(|(_, layout, _)| self.a.member_ty(&layout)).collect()
+                        }
+                        _ => self.a.tagged_members(other).unwrap_or_default(),
+                    };
+                    children.extend(members.into_iter().map(|m| (m, true)));
+                }
                 other => {
                     if let Some(owner) = self.layout_of(other) {
                         // A class a value may be a *subclass* of is copied by
@@ -4788,6 +4831,106 @@ impl<'a> Emitter<'a> {
             if !last {
                 let _ = writeln!(self.body, "{miss}:");
             }
+        }
+    }
+
+    /// The copy of a union of layouts, which is the copy of whichever member
+    /// the value is: the layout number in its `kind` word says which, as it
+    /// does for the release beside this, and each member is copied by its own
+    /// walk into its own layout, so the copy carries the same number.
+    fn union_clone(&mut self, union: u32) {
+        // A member that is a class is every class under it as well, a value
+        // of the union being whichever of them was built.
+        let mut arms: Vec<(u32, Ty)> = Vec::new();
+        for (_, layout, _) in self.a.union_arms(union) {
+            let mut kin: Vec<FieldOwner> = match &layout {
+                FieldOwner::Class(c) => self.hierarchy_of(c).into_iter().map(FieldOwner::Class).collect(),
+                _ => Vec::new(),
+            };
+            if !kin.contains(&layout) {
+                kin.push(layout);
+            }
+            for k in kin {
+                if let Some(id) = self.a.layout_id(&k)
+                    && !arms.iter().any(|(seen, _)| *seen == id)
+                {
+                    arms.push((id, self.a.member_ty(&k)));
+                }
+            }
+        }
+        let kp = self.t();
+        self.line(format!("{kp} = getelementptr inbounds i8, ptr %p, i64 -4"));
+        let kind = self.t();
+        self.line(format!("{kind} = load i32, ptr {kp}"));
+        let shifted = self.t();
+        self.line(format!("{shifted} = lshr i32 {kind}, 8"));
+        // The top bits of the word are the collector's.
+        let tag = self.t();
+        self.line(format!("{tag} = and i32 {shifted}, 1048575"));
+        let targets: Vec<String> = arms.iter().map(|(id, _)| format!("i32 {id}, label %um{id}")).collect();
+        // The default is unreachable: the number was written by the
+        // allocation of a member and nothing else can be here. It answers
+        // `undefined` rather than the pointer it was handed, which would be
+        // one object on two threads.
+        self.line(format!("switch i32 {tag}, label %umiss [ {} ]", targets.join(" ")));
+        self.body.push_str("umiss:\n");
+        self.line("ret ptr null");
+        for (id, ty) in arms {
+            let _ = writeln!(self.body, "um{id}:");
+            let f = self.clone_symbol(&ty);
+            let out = self.t();
+            self.line(format!("{out} = call ptr {f}(ptr %p, ptr %memo)"));
+            self.line(format!("ret ptr {out}"));
+        }
+    }
+
+    /// The copy of a union with no layout in common, which is a word with its
+    /// member's tag in the low bits: the member the tag names is copied by its
+    /// own walk and the copy takes the same tag. A `number` keeps a cell, so
+    /// its copy is a second one, and a member that owns nothing is the word
+    /// it was. `infer::ports::carriable` refuses a member no walk copies.
+    fn sum_clone(&mut self, sum: &Ty) {
+        let held: Vec<(Ty, crate::ty::SumSlot, u8)> = self
+            .a
+            .tagged_slots(sum)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(m, slot, _)| match slot {
+                crate::ty::SumSlot::Box => true,
+                crate::ty::SumSlot::Ptr => crate::rc::runtime_counts(m),
+                _ => false,
+            })
+            .collect();
+        let z = self.t();
+        self.line(format!("{z} = ptrtoint ptr %p to i64"));
+        let tag = self.t();
+        self.line(format!("{tag} = and i64 {z}, 7"));
+        let targets: Vec<String> = held.iter().map(|(_, _, t)| format!("i64 {t}, label %sm{t}")).collect();
+        self.line(format!("switch i64 {tag}, label %same [ {} ]", targets.join(" ")));
+        for (m, slot, t) in held {
+            let _ = writeln!(self.body, "sm{t}:");
+            let bare = self.untag("%p");
+            let copy = if slot == crate::ty::SumSlot::Box {
+                self.rt_used("ts_alloc_raw");
+                let cell = self.t();
+                self.line(format!("{cell} = call ptr @ts_alloc_raw(i64 8, i32 {TS_OBJ_PLAIN})"));
+                let v = self.t();
+                self.line(format!("{v} = load double, ptr {bare}"));
+                self.line(format!("store double {v}, ptr {cell}"));
+                cell
+            } else {
+                let f = self.clone_symbol(&m);
+                let c = self.t();
+                self.line(format!("{c} = call ptr {f}(ptr {bare}, ptr %memo)"));
+                c
+            };
+            let word = self.t();
+            self.line(format!("{word} = ptrtoint ptr {copy} to i64"));
+            let tagged = self.t();
+            self.line(format!("{tagged} = or i64 {word}, {t}"));
+            let out = self.t();
+            self.line(format!("{out} = inttoptr i64 {tagged} to ptr"));
+            self.line(format!("ret ptr {out}"));
         }
     }
 
@@ -5146,8 +5289,13 @@ impl<'a> Emitter<'a> {
         self.line(format!("{kp} = getelementptr inbounds i8, ptr %p, i64 -4"));
         let kind = self.t();
         self.line(format!("{kind} = load i32, ptr {kp}"));
+        // The number alone: a member the cycle collector walks carries a flag
+        // above it, and read with that the switch finds no arm and lets go of
+        // nothing.
+        let shifted = self.t();
+        self.line(format!("{shifted} = lshr i32 {kind}, 8"));
         let tag = self.t();
-        self.line(format!("{tag} = lshr i32 {kind}, 8"));
+        self.line(format!("{tag} = and i32 {shifted}, 1048575"));
         let arms: Vec<String> = drops
             .iter()
             .map(|(m, _)| format!("i32 {m}, label %m{m}"))

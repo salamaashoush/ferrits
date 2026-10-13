@@ -5666,6 +5666,15 @@ impl<'a> Infer<'a> {
         record_key_order(&mut self.a.shapes[shape as usize], js_key_order(names), true);
     }
 
+    /// Records an order a literal writes one of several layouts in, and
+    /// answers it as the builder will look it up: a literal spreading a union
+    /// writes a layout for each member, so its node has no one order.
+    pub(super) fn note_member_keys(&mut self, shape: u32, names: Vec<String>) -> Vec<String> {
+        let keys = js_key_order(names);
+        record_key_order(&mut self.a.shapes[shape as usize], keys.clone(), true);
+        keys
+    }
+
     /// Records the order an object literal wrote, for the builder to find
     /// which of its layout's orders the value is.
     pub(super) fn note_literal_keys(&mut self, node: NodeId, names: Vec<String>) {

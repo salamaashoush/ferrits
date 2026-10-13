@@ -137,16 +137,7 @@ impl crate::api::Ret for RetCtx<'_, '_> {
         self.inf.a.viewed.contains(&shape) || self.inf.viewed.borrow().contains(&shape)
     }
     fn compatible(&self, got: &Ty, want: &Ty) -> bool { self.inf.compatible(got, want) }
-    fn message(&self, t: &Ty) -> Result<(), String> {
-        crate::infer::crossable(&self.inf.a, t)?;
-        // Read as an `unknown` at the other end, which is what files its type
-        // among those a box names and so gives it the id the message carries.
-        if self.inf.compatible(t, &Ty::Unknown) {
-            Ok(())
-        } else {
-            Err(format!("a `{}` has no id a message can carry", self.inf.a.show(t)))
-        }
-    }
+    fn message(&self, t: &Ty) -> Result<(), String> { self.inf.sendable(t) }
     fn args(&self) -> &[Ty] {
         self.reads_call();
         &self.args
@@ -1920,53 +1911,67 @@ impl<'a> Infer<'a> {
         }
     }
 
-    /// What `new WASI` accepts, which is node's option list and no more.
-    /// A module binding a worker would be sharing with the thread that started
-    /// it, named, or nothing where the worker's files are its own.
+    /// What `new Worker` is handed beside its file.
     ///
-    /// The rule is about start-up rather than about the worker: a file only a
-    /// worker reaches runs its top level on the worker's thread and its
-    /// bindings are that thread's, which `Builder::worker_globals` is what
-    /// makes true. A file this program *also* imports ran at start-up, on the
-    /// main thread, and its bindings are one set of globals two threads would
-    /// then be reading and writing. That is the data race the whole-program
-    /// sharing analysis exists to find and it has to be a compile error, so a
-    /// worker reaching one is refused by the binding's own name.
-    ///
-    /// A shared file with no module binding at all is not one. Its functions
-    /// and classes are code, which both threads may run, and nothing about
-    /// running the same instructions twice is a race.
-    fn worker_reaches_shared(&self, entry: crate::loader::FileId) -> Option<String> {
-        let mut seen: std::collections::BTreeSet<crate::loader::FileId> = Default::default();
-        let mut stack = vec![entry];
-        seen.insert(entry);
-        while let Some(id) = stack.pop() {
-            if !self.graph.worker_only.contains(&id) && !self.graph.unit(id).declaration {
-                let body = &self.graph.unit(id).program.body;
-                for stmt in crate::loader::top_level(body) {
-                    let Some(Statement::VariableDeclaration(decl)) = stmt.as_stmt() else {
-                        continue;
-                    };
-                    let Some(d) = decl.declarations.first() else { continue };
-                    let BindingPattern::BindingIdentifier(name) = &d.id else { continue };
-                    return Some(format!(
-                        "this worker reads `{}`, which is imported by this program too, so \
-                         `{}` in it is one binding on two threads; a worker's files are \
-                         the ones nothing but `new Worker` reaches",
-                        self.graph.unit(id).display(),
-                        name.name
-                    ));
+    /// `workerData` is the value the worker starts with, and it is copied to
+    /// it as a message is, so it may be whatever a message may be. `name` is
+    /// what the thread calls itself, which `threadName` answers at both ends
+    /// and which `top` and `perf` also show.
+    fn tc_worker_options(&mut self, e: &'a Expression<'a>) {
+        let Expression::ObjectExpression(o) = e else {
+            self.err(e.span(), "`new Worker` options have to be written out here, as `{ workerData }`");
+            return;
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else {
+                self.err(e.span(), "`new Worker` options take no spread");
+                continue;
+            };
+            let Some(name) = p.key.static_name() else {
+                self.err(e.span(), "`new Worker` options take a plain name");
+                continue;
+            };
+            match name.as_ref() {
+                "workerData" => {
+                    let got = self.tc_expr(&p.value, None);
+                    let sent = if matches!(got.inner(), Ty::Any) { Ty::Unknown } else { got };
+                    if let Err(why) = self.sendable(&sent) {
+                        self.err(p.value.span(), format!("this cannot cross to a worker: {why}"));
+                    }
                 }
-            }
-            for (_, dep) in &self.graph.unit(id).deps {
-                let crate::loader::Dep::File(f) = dep else { continue };
-                if seen.insert(*f) {
-                    stack.push(*f);
+                "name" => {
+                    let got = self.tc_expr(&p.value, Some(&Ty::Str));
+                    self.check_assign(p.value.span(), &got, &Ty::Str);
                 }
+                _ => self.err(
+                    e.span(),
+                    format!("`new Worker` has no `{name}` option; it takes workerData and name"),
+                ),
             }
         }
-        None
     }
+
+    /// Whether a value of this type may be handed to another thread, as a
+    /// message or as `workerData`: its copy can be written, and it has the id
+    /// the far end reads it by.
+    pub(super) fn sendable(&self, t: &Ty) -> Result<(), String> {
+        crate::infer::crossable(&self.a, t)?;
+        // Read as an `unknown` at the other end, which is what files its type
+        // among those a box names and so gives it the id the message carries.
+        // A union with no layout in common is widened into one where it is
+        // sent, member by member, so each of them is what is filed.
+        let read = match self.a.tagged_members(t.inner()) {
+            Some(members) if matches!(t.inner(), Ty::Sum(_)) => members.iter().all(|m| self.compatible(m, &Ty::Unknown)),
+            _ => self.compatible(t, &Ty::Unknown),
+        };
+        if read {
+            Ok(())
+        } else {
+            Err(format!("a `{}` has no id a message can carry", self.a.show(t)))
+        }
+    }
+
+    /// What `new WASI` accepts, which is node's option list and no more.
     fn tc_wasi_options(&mut self, n: &'a NewExpression<'a>) {
         let Some(opts) = n.arguments.first().and_then(|a| a.as_expression()) else {
             return;
@@ -2363,54 +2368,51 @@ impl<'a> Infer<'a> {
         // `new Worker("./work.ts")`, which names an entry point this binary
         // already has rather than a file something goes and loads.
         //
-        // The loader resolved the specifier while it was walking imports, and
-        // it refused a computed one there: what is left to check here is what
-        // the file turned out to be. A file this program's own start-up also
-        // reaches has already run its top level on the main thread, so running
-        // it again on a worker's would be a second initialisation of one set of
-        // bindings, and a worker reading them would be reading what another
-        // thread writes. Both are refused by name.
+        // Written at the `new`, the loader resolved the file while it was
+        // walking imports. Handed over as a value, it is one of the files the
+        // program names with `new URL("./w.ts", import.meta.url)`, each
+        // compiled as an entry point, and which one is settled while the
+        // program runs. Either way the worker has its own instance of every
+        // module it imports, one this program's start-up evaluates as well
+        // included, so nothing about the file is left to refuse here.
         if cname == "Worker" {
             // What crosses this worker's port, which `src/infer/ports.rs` read
-            // off the annotation on the `message` listener at each end.
+            // off the annotation on the `message` listener at each end. A
+            // worker whose file is a value is any of them, and says nothing.
             let mut ty = Ty::worker(Ty::UNPAIRED, Ty::UNPAIRED);
-            if let Some(f) = self.graph.worker_entry(self.file, n) {
+            let entry = self.graph.worker_entry(self.file, n);
+            if let Some(f) = entry {
                 ty = self.a.worker_ty(f);
             }
-            // A specifier the loader could not read is already reported there,
-            // which is where it had to be a literal for the file to be
-            // compiled at all. Saying it twice would be two errors for one
-            // mistake.
-            if let Some((spec, span, _)) = crate::loader::worker_arg_of(n) {
-                match self.graph.worker_entry(self.file, n) {
-                    Some(f) if !self.graph.worker_only.contains(&f) => self.err(
-                        span,
-                        format!(
-                            "`{spec}` is imported by this program as well as run as a \
-                             worker, so its top level has already run on this thread and \
-                             its bindings are shared with it; a worker's file is reached \
-                             by `new Worker` and nothing else"
-                        ),
-                    ),
-                    Some(f) => {
-                        if let Some(msg) = self.worker_reaches_shared(f) {
-                            self.err(span, msg);
-                        }
+            match (crate::loader::worker_arg_of(n), n.arguments.first().and_then(|a| a.as_expression())) {
+                (Some((spec, span, _)), _) => {
+                    if entry.is_none() {
+                        self.err(span, format!("`{spec}` is not a file"));
                     }
-                    None => self.err(span, format!("`{spec}` is not a file")),
                 }
+                (None, Some(e)) => {
+                    let got = self.tc_expr(e, None);
+                    if !matches!(got.inner(), Ty::Url | Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
+                        self.err(
+                            e.span(),
+                            format!(
+                                "a worker's file is a path or a `file:` URL, and this is a `{}`",
+                                self.a.show(&got)
+                            ),
+                        );
+                    } else if !self.graph.workers_by_value || self.graph.worker_table().is_empty() {
+                        self.err(
+                            e.span(),
+                            "this worker's file is a value, and a worker runs a file compiled into \
+                             this binary: one the program names as `new URL(\"./w.ts\", \
+                             import.meta.url)`, which nothing here does",
+                        );
+                    }
+                }
+                (None, None) => self.err(n.span, "`new Worker` needs the file the worker runs"),
             }
-            // `workerData` is the one value a worker may be handed at birth:
-            // a `SharedArrayBuffer` and nothing else, it being the one thing
-            // that crosses a thread without being copied. `name` is what the
-            // thread calls itself, which `threadName` answers at both ends and
-            // which `top` and `perf` also show.
             if let Some(opts) = n.arguments.get(1).and_then(|a| a.as_expression()) {
-                self.check_options(
-                    opts,
-                    &[("workerData", Ty::SharedArrayBuffer), ("name", Ty::Str)],
-                    "new Worker",
-                );
+                self.tc_worker_options(opts);
             }
             if n.arguments.len() > 2 {
                 self.err(

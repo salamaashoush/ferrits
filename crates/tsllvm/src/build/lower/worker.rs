@@ -18,89 +18,161 @@
 use super::super::*;
 use super::Cx;
 
-/// Which helper a message of this type goes through.
+/// How a value of a type travels to another thread.
+#[derive(Clone, Copy, PartialEq)]
+enum Crossing {
+    Num,
+    Bool,
+    Str,
+    Copy,
+}
+
+/// Where a value that crosses lands: a worker's port from the thread that
+/// started it, a `MessagePort`, or the `workerData` of a worker not yet
+/// running.
+#[derive(Clone, Copy)]
+enum Landing {
+    Worker,
+    Port,
+    Data,
+}
+
+/// Which way a value of this type crosses.
 ///
 /// The order matters. `number | null` is a double carrying a payload no
 /// arithmetic produces, so it goes the way a number does; `string | null` is
 /// the string's own pointer, `null` being a singleton and `undefined` the null
 /// pointer.
-fn helper(what: &Ty, port: bool) -> Option<&'static str> {
-    let pick = |a, b| Some(if port { b } else { a });
+fn crossing(what: &Ty) -> Option<Crossing> {
     match what {
-        Ty::Num | Ty::NumSet(_) => pick("ts_worker_post", "ts_port_post"),
-        Ty::Bool | Ty::BoolLit(_) => pick("ts_worker_post_bool", "ts_port_post_bool"),
-        Ty::Opt(inner, _) if inner.is_num() => pick("ts_worker_post", "ts_port_post"),
-        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => pick("ts_worker_post_str", "ts_port_post_str"),
-        Ty::Opt(inner, _) if matches!(&**inner, Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) => {
-            pick("ts_worker_post_str", "ts_port_post_str")
-        }
-        _ if crate::infer::crossable_pointer(what) => pick("ts_worker_post_obj", "ts_port_post_obj"),
+        Ty::Num | Ty::NumSet(_) => Some(Crossing::Num),
+        Ty::Bool | Ty::BoolLit(_) => Some(Crossing::Bool),
+        Ty::Opt(inner, _) if inner.is_num() => Some(Crossing::Num),
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => Some(Crossing::Str),
+        Ty::Opt(inner, _) if matches!(&**inner, Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) => Some(Crossing::Str),
+        _ if crate::infer::crossable_pointer(what) => Some(Crossing::Copy),
         _ => None,
     }
 }
 
-pub fn post<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let port = matches!(cx.recv_ty.inner(), Ty::MessagePort(..));
-    let recv = cx.receiver(b)?;
-    let Some(arg) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
-        return err(b.file, cx.span, "`postMessage` needs the message");
+fn helper(how: Crossing, to: Landing) -> &'static str {
+    match (to, how) {
+        (Landing::Worker, Crossing::Num) => "ts_worker_post",
+        (Landing::Worker, Crossing::Bool) => "ts_worker_post_bool",
+        (Landing::Worker, Crossing::Str) => "ts_worker_post_str",
+        (Landing::Worker, Crossing::Copy) => "ts_worker_post_obj",
+        (Landing::Port, Crossing::Num) => "ts_port_post",
+        (Landing::Port, Crossing::Bool) => "ts_port_post_bool",
+        (Landing::Port, Crossing::Str) => "ts_port_post_str",
+        (Landing::Port, Crossing::Copy) => "ts_port_post_obj",
+        (Landing::Data, Crossing::Num) => "ts_worker_data_num",
+        (Landing::Data, Crossing::Bool) => "ts_worker_data_bool",
+        (Landing::Data, Crossing::Str) => "ts_worker_data_str",
+        (Landing::Data, Crossing::Copy) => "ts_worker_data_obj",
+    }
+}
+
+/// A value on its way to another thread: how it crosses, and what its helper
+/// is handed after the receiver.
+pub struct Crossed {
+    how: Crossing,
+    args: Vec<Operand>,
+}
+
+/// A value evaluated and made ready to cross.
+///
+/// It is what the sender holds, at the type it holds it: the copy and the
+/// element operations that go with it are that type's, and the other end
+/// reads it at its own annotation. An `any` is the cell it is, and two kinds
+/// of value are widened into one where they are sent, that being the form
+/// the far end is handed whatever crossed: a union with no layout in common,
+/// and a value the runtime lays out, whose counting operations are the
+/// runtime's own and carry no id for the far end to read it by. The copy is
+/// made in the runtime rather than here, and the two constants are what it
+/// needs to make one: the walk for this layout, which the emitter writes, and
+/// the counting pair the far end releases the result with.
+pub fn crossed<'a>(b: &mut Builder<'a>, e: &'a Expression<'a>, span: Span) -> R<Crossed> {
+    let (rv, ty, r) = b.expr(e)?;
+    let laid_out = |t: &Ty| {
+        matches!(t, Ty::Shape(_) | Ty::Class(_) | Ty::Tuple(_) | Ty::Union(_) | Ty::Array(_) | Ty::Dict(_) | Ty::Unknown)
     };
-    // The message is what the sender holds, at the type it holds it: the copy
-    // and the element operations that go with it are that type's, and the
-    // other end reads it at its own annotation. An `any` is the cell it is.
-    let (rv, ty, r) = b.expr(arg)?;
     let want = match ty.inner() {
-        Ty::Any => Ty::Unknown,
+        Ty::Any | Ty::Sum(_) => Ty::Unknown,
+        t if crate::infer::crossable_pointer(t) && !laid_out(t) => Ty::Unknown,
         _ => ty.clone(),
     };
-    let Some(helper) = helper(&want, port) else {
+    let Some(how) = crossing(&want) else {
         // `crossable` is the one place that decides, so its reason is the one
         // reported.
         let why = crate::infer::crossable(b.a, &want)
             .err()
             .unwrap_or_else(|| format!("a `{}` has no helper", b.a.show(&want)));
-        return err(b.file, cx.span, format!("this cannot cross a port: {why}"));
+        return err(b.file, span, format!("this cannot cross a port: {why}"));
     };
-    let vr = if matches!(want.inner(), Ty::Bool | Ty::BoolLit(_)) { Repr::Int } else { Repr::F64 };
+    let vr = if how == Crossing::Bool { Repr::Int } else { Repr::F64 };
     let (rv, ty, r) = b.convert(rv, ty, r, &want, vr);
     let v = b.materialise(rv, ty, r);
-    // The copy is made in the runtime rather than here, and the two constants
-    // are what it needs to make one: the walk for this layout, which the
-    // emitter writes, and the counting pair the message releases it with once
-    // the other end's listener has had it.
-    let args = if helper.ends_with("_obj") {
+    let mut args = vec![v];
+    if how == Crossing::Copy {
+        args.push(Operand::Const(Const::ElemOps(want.inner().clone())));
+        args.push(Operand::Const(Const::CloneOf(want)));
+    }
+    Ok(Crossed { how, args })
+}
+
+pub fn post<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let to = if matches!(cx.recv_ty.inner(), Ty::MessagePort(..)) { Landing::Port } else { Landing::Worker };
+    let recv = cx.receiver(b)?;
+    let Some(arg) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`postMessage` needs the message");
+    };
+    let Crossed { how, args: sent } = crossed(b, arg, cx.span)?;
+    let mut args = vec![recv];
+    args.extend(sent);
+    if how == Crossing::Copy {
         // The transfer list, or a null where the program wrote none. A buffer
         // in it is handed over before the walk starts and filed under itself,
         // so wherever the value reaches it the walk finds the moved buffer and
         // copies nothing.
-        let transfers = match cx.call.arguments.get(1).and_then(|a| a.as_expression()) {
+        args.push(match cx.call.arguments.get(1).and_then(|a| a.as_expression()) {
             Some(e) => {
                 let want = Ty::Array(Box::new(Ty::ArrayBuffer));
                 let (rv, ty, r) = b.expr_as(e, &want, Repr::F64)?;
                 b.materialise(rv, ty, r)
             }
             None => Operand::Const(Const::Undef),
-        };
-        vec![
-            recv,
-            v,
-            Operand::Const(Const::ElemOps(want.inner().clone())),
-            Operand::Const(Const::CloneOf(want.clone())),
-            transfers,
-        ]
-    } else {
-        if cx.call.arguments.len() > 1 {
-            return err(
-                b.file,
-                cx.span,
-                "a transfer list moves buffers, and this message carries none: a `number` and \
-                 a `string` cross without one",
-            );
-        }
-        vec![recv, v]
-    };
-    let rv = b.rt_call(helper, args, Ty::Void, Repr::Int);
+        });
+    } else if cx.call.arguments.len() > 1 {
+        return err(
+            b.file,
+            cx.span,
+            "a transfer list moves buffers, and this message carries none: a `number` and \
+             a `string` cross without one",
+        );
+    }
+    let rv = b.rt_call(helper(how, to), args, Ty::Void, Repr::Int);
     Ok((rv, Ty::Void, Repr::Int))
+}
+
+/// `workerData` on its way to a worker that has no thread yet, by the helper
+/// a message of that value would have gone through.
+pub fn hand_over<'a>(b: &mut Builder<'a>, worker: Operand, data: Crossed) {
+    let mut args = vec![worker];
+    args.extend(data.args);
+    let rv = b.rt_call(helper(data.how, Landing::Data), args, Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(rv));
+}
+
+/// `workerData` as a worker reads it: the cell the value crossed as, read at
+/// what `infer::port_property` says the asking file is handed by the checked
+/// read a listener's annotation makes.
+pub fn data<'a>(b: &mut Builder<'a>, _recv: Option<(Operand, Ty)>, _span: Span) -> R<(RValue, Ty, Repr)> {
+    let Some(want) = crate::infer::port_property(b.a, b.file, "worker_threads", "workerData") else {
+        let got = b.rt_call("ts_worker_data", Vec::new(), Ty::Any, Repr::F64);
+        return Ok((got, Ty::Any, Repr::F64));
+    };
+    let got = b.rt_call("ts_worker_data", Vec::new(), Ty::Unknown, Repr::F64);
+    Ok(b.convert(got, Ty::Unknown, Repr::F64, &want, b.a.elem_repr(&want)))
 }
 
 /// `receiveMessageOnPort(port)`, which takes one message off the port rather

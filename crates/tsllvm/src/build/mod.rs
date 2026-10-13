@@ -463,6 +463,9 @@ pub struct Builder<'a> {
     /// The function that builds each object layout, keyed by whether it reads
     /// an `unknown` or the document `JSON.parse` is given.
     layout_readers: HashMap<(u32, bool), String>,
+    /// The function that reads an `unknown` at one discriminated union,
+    /// named before its body is written so a union that holds itself calls it.
+    union_readers: HashMap<u32, String>,
     /// For a layout that keeps what its type does not declare, the function
     /// that stores a property under a name only the run knows, and the one
     /// that answers a value's record of them, made where it had none.
@@ -519,14 +522,14 @@ pub struct Builder<'a> {
     taken_globals: HashSet<String>,
     /// Globals a static field lives in, named by the class that declared it.
     static_globals: std::collections::BTreeMap<String, &'static str>,
-    /// The module globals that belong to a worker's own files, and how each
-    /// one is held.
+    /// The module globals of the files a worker evaluates, and how each one
+    /// is held.
     ///
     /// Shared-nothing means each worker thread has its own copy of the
     /// bindings its module bodies write, so these are emitted `thread_local`
-    /// and a second worker on the same file gets a second `count`. Only the
-    /// files nothing but a worker reaches are in here: one an `import` also
-    /// reaches is the program's and is refused where the worker names it.
+    /// and a second worker on the same file gets a second `count`. A file
+    /// start-up evaluates as well is in here too, the main thread's copy
+    /// being one more: `Graph::per_thread` is the set.
     ///
     /// The type and the representation are what a worker body clears them with
     /// as it ends. A module global is never released in `main`, the process

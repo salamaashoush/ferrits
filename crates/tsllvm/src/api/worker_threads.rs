@@ -87,20 +87,15 @@ members! {
         // conversation it is on without a flag of its own.
         prop parentPort() -> (Null<MessagePort>) =
             Lower::Rt("ts_worker_parent_port", &[]);
-        // What `new Worker(f, { workerData })` sent, which here is a
-        // `SharedArrayBuffer` or nothing.
+        // What `new Worker(f, { workerData })` sent, copied as a message is
+        // and read as one: node's `any`, which is the `unknown` cell the
+        // value crossed as, and a read at a type is the checked read a
+        // listener's annotation makes. Null on the main thread and
+        // `undefined` in a worker handed nothing, which is what node answers.
         //
-        // Node's is `any` and its own documentation shows a
-        // `SharedArrayBuffer` going through it, because that is the one value
-        // that may cross a thread without being copied: the bytes are what
-        // both threads are meant to read and the count is atomic for exactly
-        // this. Anything else is refused where the option is written, which
-        // makes the type here one rather than a union nothing could narrow.
-        //
-        // Null where nothing was sent and on the main thread, which is what
-        // node answers. A program reads it as `workerData!`, and so does the
-        // same program under `tsc --strict` against node's `any`.
-        prop workerData() -> (Null<SharedArrayBuffer>) = Lower::Rt("ts_worker_data", &[]);
+        // `infer::port_property` narrows it in a worker's own file, where
+        // every `new Worker` naming that file writes the same type.
+        prop workerData() -> Any = Lower::CustomProp(crate::build::lower::worker::data);
 
         // The rest of the surface, each needing a second thread to mean
         // anything. `receiveMessageOnPort` and `postMessageToThread` name a

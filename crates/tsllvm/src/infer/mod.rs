@@ -57,7 +57,7 @@ mod lower;
 // The pass files are where these live now; the crate has always named them
 // `infer::x`, so the module tree is not what callers see.
 pub use call::compression_format;
-pub use ports::{crossable, crossable_pointer, port_property};
+pub use ports::{copyable, crossable, crossable_pointer, port_property};
 pub(crate) use util::max_errors;
 pub use closure::{LamBody, static_element_reads_this};
 pub use call::{written_name, written_object, written_prop};
@@ -1416,6 +1416,12 @@ impl Analysis {
                 *rest = map(rest);
             }
         }
+        for made in a.spread_members.values_mut() {
+            for (member, layout, _) in made {
+                *member = map(member);
+                *layout = map(layout);
+            }
+        }
         for s in a.fns.values_mut() {
             s.params = s.params.iter().map(&map).collect();
             s.ret = map(&s.ret);
@@ -2225,6 +2231,10 @@ pub struct Analysis {
     /// An object rest over a union, by the rest's node: each member the
     /// value may hold and the layout its rest takes.
     pub rest_members: HashMap<NodeId, Vec<(Ty, Ty)>>,
+    /// An object literal that opens by spreading a union, by the literal's
+    /// node: each member the value may hold, the layout the literal is built
+    /// at for it, and the order it writes that layout's properties in.
+    pub spread_members: HashMap<NodeId, Vec<(Ty, Ty, Vec<String>)>>,
     /// A namespace of constants indexed by a key known as the program runs,
     /// `os.constants.signals[signal]`, by the indexing node: the surface,
     /// and the names the key may be, all of its members where it may be any
@@ -2277,6 +2287,12 @@ pub struct Analysis {
     /// side nothing annotated is `number`, which is what a `postMessage` took
     /// before any of this.
     pub ports: HashMap<FileId, (Option<Ty>, Option<Ty>)>,
+    /// What `workerData` is in a worker's own file, where every `new Worker`
+    /// naming it hands over one type. See `ports::fill_worker_data`.
+    pub worker_data: HashMap<FileId, Ty>,
+    /// Every file a worker handed its file as a value may run, under the
+    /// path the running program finds it by. Empty where no `new Worker` is.
+    pub worker_files: Vec<(String, FileId)>,
     /// The same pair for a `MessageChannel`, keyed by the `new` that made it.
     ///
     /// A worker's pair is keyed by its *file*, which is what joins two files
@@ -4709,6 +4725,9 @@ fn typed<'a>(
     // parent never reads.
     inf.ports_pass();
     inf.a.worklet_modules = graph.worklet_modules();
+    if graph.workers_by_value {
+        inf.a.worker_files = graph.worker_table();
+    }
 
     // Pass 0: prove which array accesses are in range. This is purely
     // syntactic, and it has to run first because whether `a[i]` has type `T`

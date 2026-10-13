@@ -38,6 +38,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     // A string is shared rather than copied, so this is the one clone that
     // answers what it was given.
     rt("ts_clone_str", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    // A `boolean | undefined`, which is a cell of its own where it is there:
+    // a second cell holding the same word.
+    rt("ts_clone_box", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     // An `unknown`, whose shape is read off the value: the tag, what a
     // container says its slots hold, and for a described box the walk the
     // emitter files under the box's id in `@tsi_desc_clone`.

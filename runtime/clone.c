@@ -169,6 +169,22 @@ void *ts_clone_str(void *s, void *memo) {
   return s;
 }
 
+// Where the memo keeps how long a view was before its buffer was transferred:
+// under the view's own address with the low bit set, which no object's is.
+static void *view_length_key(TsArray *a) { return (char *)a + 1; }
+
+// A `boolean | undefined`, which is a cell of eight bytes where it is there:
+// a pointer has the null address to be absent as and a number its spare NaNs,
+// and a boolean has neither. The copy is a second cell holding the same word,
+// and it needs no memo entry, a cell having no identity a program can ask of.
+void *ts_clone_box(void *p, void *memo) {
+  (void)memo;
+  if (!p || p == tsi_null) return p;
+  void *cell = ts_alloc(8);
+  memcpy(cell, p, 8);
+  return cell;
+}
+
 // The one entry a caller outside this file uses: the memo lives for the call
 // and the copy belongs to whoever asked. `ops` counts the root, which is what
 // lets go of a copy the walk could not finish.
@@ -217,6 +233,12 @@ static void *clone_with(void *p, TsCloneFn f, void *transfers, int32_t share,
     for (int64_t i = 0; i < list->len; i++) {
       TsBuffer *b = ts_load_ptr(list->data + i * list->elem_size);
       if (!b) continue;
+      // Its views read empty once it has moved, and a view the message
+      // carries arrives over the moved bytes at the length it had, so each
+      // length is filed first.
+      for (int64_t v = 0; v < b->nviews; v++) {
+        ts_clone_add(memo, view_length_key(b->views[v]), (void *)(uintptr_t)(b->views[v]->len + 1));
+      }
       ts_clone_add(memo, b, tsi_buffer_hand_over(b));
     }
   }
@@ -508,8 +530,13 @@ void *ts_clone_view(void *p, void *memo) {
   }
   TsBuffer *src = a->owner->buf;
   TsBuffer *b = src->shared ? ts_clone_shared(src, memo) : ts_clone_buffer(src, memo);
-  TsArray *d =
-      tsi_buffer_view_at(b, a->elem_size, a->owner->byte_offset, a->len, a->owner->tracking);
+  // A buffer on the transfer list moved before the walk began, and its views
+  // on this side read empty from then on: the copy views the bytes that moved
+  // at the length the view had, which the transfer filed.
+  int64_t n = a->len;
+  void *was = src->detached ? ts_clone_find(memo, view_length_key(a)) : NULL;
+  if (was) n = (int64_t)(uintptr_t)was - 1;
+  TsArray *d = tsi_buffer_view_at(b, a->elem_size, a->owner->byte_offset, n, a->owner->tracking);
   // Both clones answer with a reference of their own and the view took a
   // second; what is left after this is the view's.
   ts_buffer_drop(b);
