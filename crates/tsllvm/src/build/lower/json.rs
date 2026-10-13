@@ -21,11 +21,27 @@ impl<'a> Builder<'a> {
         let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
             return err(self.file, span, "`JSON.stringify` needs a value");
         };
+        let replacer = c.arguments.get(1).and_then(|a| a.as_expression());
+        let space = c.arguments.get(2).and_then(|a| a.as_expression());
+        self.json_stringify_of(e, replacer, space, span)
+    }
+
+    /// The same for a value, a replacer and a spacing named apart, which is
+    /// what a member that writes one argument of its own as JSON has:
+    /// `Response.json(value, init)` takes an init where `JSON.stringify`
+    /// takes a replacer.
+    pub(in crate::build) fn json_stringify_of(
+        &mut self,
+        e: &'a Expression<'a>,
+        replacer: Option<&'a Expression<'a>>,
+        space: Option<&'a Expression<'a>>,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
         let (rv, vty, vrepr) = self.expr(e)?;
         let v = self.materialise(rv, vty.clone(), vrepr);
         // The spacing, which is a number or a string and goes over as both so
         // the runtime needs no tag for which it was.
-        let (num, text) = match c.arguments.get(2).and_then(|a| a.as_expression()) {
+        let (num, text) = match space {
             Some(sp) => {
                 let (srv, sty, srepr) = self.expr(sp)?;
                 let s = self.materialise(srv, sty.clone(), srepr);
@@ -48,7 +64,7 @@ impl<'a> Builder<'a> {
         // a separator depend on the run, so a call that cannot indent has one
         // the compiler can write down: see `ts_json_lit_key` in `json.c`. A
         // spacing argument the checker did not settle keeps the dynamic path.
-        let compact = match c.arguments.get(2).and_then(|a| a.as_expression()) {
+        let compact = match space {
             None => true,
             Some(sp) => matches!(
                 self.node_ty_opt(sp.node_id()),
@@ -63,7 +79,7 @@ impl<'a> Builder<'a> {
         let spacing = Spacing { num, text, compact };
         // A replacer decides the document a value at a time, so it has a walk
         // of its own; `null` and `undefined` there are no replacer at all.
-        if let Some(replacer) = c.arguments.get(1).and_then(|a| a.as_expression())
+        if let Some(replacer) = replacer
             && !matches!(self.node_ty(replacer.node_id()).inner(), Ty::Null | Ty::Undef | Ty::Void)
         {
             let Spacing { num, text, .. } = spacing;

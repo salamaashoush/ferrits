@@ -21,7 +21,7 @@ const dec = new TextDecoder();
 
 const stream = await serve(0, (req) => {
   if (req.method === "OPTIONS") {
-    return new Response("", {
+    return new Response(null, {
       status: 204,
       headers: {
         "access-control-allow-origin": "*",

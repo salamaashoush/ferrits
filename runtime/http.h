@@ -180,6 +180,9 @@ extern const TsElemOps ts_elem_msg;
 void ts_msg_dup(void *p);
 void ts_msg_drop(void *p);
 void ts_msg_set_status(TsMessage *m, double code);
+// The status of a message read off a wire, which is the peer's own and is
+// held to the range alone: what a constructor's init may say is not asked.
+void tsi_msg_set_wire_status(TsMessage *m, int32_t code);
 // The method and the target on a request this file made, replaced in place.
 // An HTTP/2 request learns both from pseudo-headers rather than from a start
 // line, and they arrive after the object does.

@@ -10,6 +10,12 @@
 //! `method` and `body` are ordinary expressions, so both may be computed. What
 //! may not be is the *name* of an option: `fetch(u, { metod: "POST" })` is an
 //! error naming the key rather than a `GET` nobody meant.
+//!
+//! An init that is not written out, one held in a variable or built beside
+//! the call, is a value of a layout, and `request_made` reads the members the
+//! standard names off it as the program runs: the request is made from its
+//! input and each member applied to it, which is `new Request(input, init)`
+//! and the first step of `fetch(input, init)` alike.
 
 use super::super::*;
 use super::Cx;
@@ -23,12 +29,27 @@ pub fn fetch<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     // request is made to. Anything else is a type error the signature already
     // gave.
     let (rv, ty, repr) = b.expr(input)?;
+    let init = cx.call.arguments.get(1).and_then(|a| a.as_expression());
+    // An input that is one of several things, or an init held in a value:
+    // the request is made as `new Request(input, init)` makes it, which is
+    // the standard's own first step, and sent as a `Request` is.
+    if matches!(ty.inner(), Ty::Sum(_)) || init.is_some_and(read_as_value) {
+        let input = b.materialise(rv, ty.clone(), repr);
+        let req = request_made(b, input, &ty, init, cx.span, "fetch")?;
+        let out = Ty::Promise(Box::new(Ty::Response));
+        let rv = b.rt_call(
+            "ts_fetch_request",
+            vec![req, Operand::Const(Const::Int(-1)), Operand::Const(Const::Undef)],
+            out.clone(),
+            Repr::F64,
+        );
+        return Ok((rv, out, Repr::F64));
+    }
     // A `Request` the program built rather than an init written at the call.
     // Everything the request carries is read off it, which is why this is one
     // helper rather than a second client.
     if ty.inner() == &Ty::Request {
         let req = b.materialise(rv, ty, repr);
-        let init = cx.call.arguments.get(1).and_then(|a| a.as_expression());
         let init = read_init(b, cx.span, init, "fetch")?;
         if init.describes_message {
             return err(
@@ -62,7 +83,6 @@ pub fn fetch<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         }
     };
 
-    let init = cx.call.arguments.get(1).and_then(|a| a.as_expression());
     let init = read_init(b, cx.span, init, "fetch")?;
 
     let out = Ty::Promise(Box::new(Ty::Response));
@@ -398,10 +418,10 @@ fn literal_word(e: &Expression<'_>) -> Option<String> {
 /// that took a value at run time would need the second walk the compiler
 /// exists to avoid.
 pub fn response_json<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    if cx.call.arguments.is_empty() {
+    let Some(value) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
         return err(b.file, cx.span, "`Response.json` needs a value");
-    }
-    let (rv, _, _) = b.json_stringify(cx.call, cx.span)?;
+    };
+    let (rv, _, _) = b.json_stringify_of(value, None, None, cx.span)?;
     let text = b.into_temp(rv, Ty::Str, Repr::F64);
     let rv = b.rt_call("ts_response_new", vec![text], Ty::Response, Repr::F64);
     let res = b.into_temp(rv, Ty::Response, Repr::F64);
@@ -440,6 +460,15 @@ pub fn request_new<'a>(
         return err(b.file, n.span, "`new Request` needs a URL");
     };
     let (rv, ty, repr) = b.expr(input)?;
+    let init = n.arguments.get(1).and_then(|a| a.as_expression());
+    // Another `Request` as the input, an input that is one of several
+    // things, or an init held in a value: each member is applied to a
+    // request made from the input, where the path below builds one whole.
+    if matches!(ty.inner(), Ty::Request | Ty::Sum(_)) || init.is_some_and(read_as_value) {
+        let input = b.materialise(rv, ty.clone(), repr);
+        let req = request_made(b, input, &ty, init, n.span, "new Request")?;
+        return Ok((RValue::Use(req), Ty::Request, Repr::F64));
+    }
     let url = match ty.inner() {
         Ty::Url => {
             let u = b.materialise(rv, ty, repr);
@@ -451,7 +480,6 @@ pub fn request_new<'a>(
             b.materialise(rv, ty, repr)
         }
     };
-    let init = n.arguments.get(1).and_then(|a| a.as_expression());
     let init = read_init(b, n.span, init, "new Request")?;
     if init.stream_body {
         return err(
@@ -490,6 +518,354 @@ pub fn request_new<'a>(
     if let Some(v) = &init.referrer { apply(b, "ts_request_set_referrer", vec![v.clone()]); }
     if let Some(v) = &init.integrity { apply(b, "ts_request_set_integrity", vec![v.clone()]); }
     Ok((RValue::Use(req), Ty::Request, Repr::F64))
+}
+
+/// `new Request(input, init)` in general: a request made from its input, a
+/// string, a `URL` or another `Request`, with each member of the init
+/// applied to it and the checks that need all of them made at the end.
+///
+/// The init is read a member at a time either way. Written out at the call
+/// its properties are the members; held in a value they are the properties of
+/// its layout, each `undefined` where the value left it out, which the
+/// runtime reads as a member the init does not have.
+fn request_made<'a>(
+    b: &mut Builder<'a>,
+    input: Operand,
+    ty: &Ty,
+    init: Option<&'a Expression<'a>>,
+    span: Span,
+    what: &str,
+) -> R<Operand> {
+    // The request it was made from, where the input was one: what its body
+    // moves out of when the init brings none.
+    let from = b.temp(Ty::Request.opt(), Repr::F64);
+    b.emit(StmtKind::Assign(Place::Local(from), RValue::Use(Operand::Const(Const::Undef))));
+    let (rv, _, _) = request_of_input(b, input, ty.inner(), from, span, what)?;
+    let req = b.into_temp(rv, Ty::Request, Repr::F64);
+    if let Some(init) = init {
+        let mut members: Vec<(String, Operand, Ty)> = Vec::new();
+        if let Some(o) = super::http::written_out(init) {
+            for p in &o.properties {
+                let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
+                let Some(name) = p.key.static_name() else { continue };
+                if !REQUEST_MEMBERS.contains(&name.as_ref()) {
+                    return err(b.file, span, unread_member(what, &name));
+                }
+                let (rv, t, r) = b.expr(&p.value)?;
+                let (rv, _, _) = b.convert(rv, t.clone(), r, &t, Repr::F64);
+                members.push((name.to_string(), b.materialise(rv, t.clone(), Repr::F64), t));
+            }
+            apply_members(b, &req, members, span, what)?;
+        } else {
+            if dispatcher_written(b, init) {
+                return err(b.file, span, dispatcher_set(what));
+            }
+            let (rv, t, r) = b.expr(init)?;
+            let value = b.materialise(rv, t.clone(), r);
+            if !matches!(t.inner(), Ty::Shape(_) | Ty::Iface(_) | Ty::Undef | Ty::Void) || t.nullish().is_some_and(|n| n.null) {
+                return err(b.file, span, format!("`{what}`'s init is an object, and this is a `{}`", b.a.show(&t)));
+            }
+            b.where_present(value, &t, |b, value, held| {
+                for name in REQUEST_MEMBERS {
+                    if let Some((v, t)) = b.init_member(&value, held, name, span)? {
+                        members.push((name.to_string(), v, t));
+                    }
+                }
+                // A view declares what the platform's init does, which has
+                // no `dispatcher`; the value under it may still carry one,
+                // and that value is what is asked.
+                if let Ty::Iface(view) = held
+                    && !members.iter().any(|(name, _, _)| name == "dispatcher")
+                {
+                    let set = b.view_member_present(value.clone(), *view, "dispatcher");
+                    let absent = b.into_temp(RValue::Unary(UnOp::Not, set), Ty::Bool, Repr::Int);
+                    b.eval("ts_request_init_dispatcher", vec![absent]);
+                }
+                apply_members(b, &req, members, span, what)
+            })?;
+        }
+    }
+    b.eval("ts_request_init_done", vec![req.clone(), Operand::Copy(Place::Local(from))]);
+    Ok(req)
+}
+
+/// Whether an init is read a member at a time as the program runs: one held
+/// in a value, and one written out that names undici's `dispatcher`, whose
+/// answer is whether it was set.
+fn read_as_value(init: &Expression<'_>) -> bool {
+    match super::http::written_out(init) {
+        Some(o) => o.properties.iter().any(|p| {
+            matches!(p, ObjectPropertyKind::ObjectProperty(p) if p.key.static_name().is_some_and(|n| n == "dispatcher"))
+        }),
+        None => true,
+    }
+}
+
+/// What an init may say, in the order the members are applied: the method
+/// and the headers before the body, whose media type goes on only where the
+/// headers named none.
+const REQUEST_MEMBERS: [&str; 16] = [
+    "method", "headers", "body", "signal", "redirect", "cache", "credentials", "mode",
+    "referrerPolicy", "priority", "keepalive", "referrer", "integrity", "duplex", "window",
+    "dispatcher",
+];
+
+fn unread_member(what: &str, name: &str) -> String {
+    format!(
+        "`{what}` here reads `method`, `headers`, `body`, `redirect`, `duplex`, `signal`, \
+         `cache`, `credentials`, `mode`, `referrer`, `referrerPolicy`, `integrity`, \
+         `keepalive` and `priority`, and this object has a `{name}`"
+    )
+}
+
+fn request_of_input<'a>(
+    b: &mut Builder<'a>,
+    input: Operand,
+    held: &Ty,
+    from: LocalId,
+    span: Span,
+    what: &str,
+) -> R<(RValue, Ty, Repr)> {
+    let made = |b: &mut Builder<'a>, url: Operand| {
+        let undef = || Operand::Const(Const::Undef);
+        let args = vec![url, undef(), undef(), undef(), undef(), Operand::Const(Const::Bool(false))];
+        Ok((b.rt_call("ts_request_new", args, Ty::Request, Repr::F64), Ty::Request, Repr::F64))
+    };
+    match held {
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => made(b, input),
+        Ty::Url => {
+            let rv = b.rt_call("ts_url_href", vec![input], Ty::Str, Repr::F64);
+            let href = b.into_temp(rv, Ty::Str, Repr::F64);
+            made(b, href)
+        }
+        Ty::Request => {
+            b.emit(StmtKind::Assign(Place::Local(from), RValue::Use(input.clone())));
+            Ok((b.rt_call("ts_request_from", vec![input], Ty::Request, Repr::F64), Ty::Request, Repr::F64))
+        }
+        sum @ Ty::Sum(_) => b.dispatch_members(input, sum, Ty::Request, Repr::F64, span, |b, member, held| {
+            request_of_input(b, member, &held, from, span, what)
+        }),
+        other => err(
+            b.file,
+            span,
+            format!("`{what}` takes a string, a `URL` or a `Request`, and this is a `{}`", b.a.show(other)),
+        ),
+    }
+}
+
+fn apply_members<'a>(
+    b: &mut Builder<'a>,
+    req: &Operand,
+    members: Vec<(String, Operand, Ty)>,
+    span: Span,
+    what: &str,
+) -> R<()> {
+    for name in REQUEST_MEMBERS {
+        for (given, value, ty) in &members {
+            if given == name {
+                apply_member(b, req, name, value.clone(), ty, span, what)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One member of an init applied to the request. A member that may be
+/// `undefined` goes over as the null pointer `undefined` is, which every
+/// helper here reads as the init not having said.
+fn apply_member<'a>(
+    b: &mut Builder<'a>,
+    req: &Operand,
+    name: &str,
+    value: Operand,
+    ty: &Ty,
+    span: Span,
+    what: &str,
+) -> R<()> {
+    let held = ty.inner();
+    if matches!(held, Ty::Undef | Ty::Void) {
+        return Ok(());
+    }
+    let nullable = ty.nullish().is_some_and(|n| n.null);
+    let wrong = |b: &Builder<'a>, wants: &str| {
+        err(b.file, span, format!("`{name}` in the init `{what}` takes is {wants}, and this is a `{}`", b.a.show(ty)))
+    };
+    let word = |name: &str| match name {
+        "cache" => 0,
+        "credentials" => 1,
+        "mode" => 2,
+        "referrerPolicy" => 3,
+        _ => 4,
+    };
+    match name {
+        "method" | "redirect" | "referrer" | "integrity" | "cache" | "credentials" | "mode" | "referrerPolicy" | "priority" => {
+            if !held.is_str() || nullable {
+                return wrong(b, "a string");
+            }
+            match name {
+                "method" => b.eval("ts_request_init_method", vec![req.clone(), value]),
+                "redirect" => b.eval("ts_request_init_redirect", vec![req.clone(), value]),
+                "referrer" => b.eval("ts_request_init_referrer", vec![req.clone(), value]),
+                "integrity" => b.eval("ts_request_init_integrity", vec![req.clone(), value]),
+                _ => b.eval("ts_request_init_word", vec![req.clone(), Operand::Const(Const::Int(word(name))), value]),
+            }
+        }
+        "headers" => {
+            if !b.a.fills_headers(ty) {
+                return wrong(b, "a `Headers`, a record of strings, an array of `[name, value]` pairs or an object of strings");
+            }
+            b.where_present(value, ty, |b, value, held| {
+                let rv = b.rt_call("ts_headers_new", vec![], Ty::Headers, Repr::F64);
+                let filled = b.into_temp(rv, Ty::Headers, Repr::F64);
+                b.fill_headers(&filled, value, held, span, what)?;
+                b.eval("ts_request_init_headers", vec![req.clone(), filled]);
+                Ok(())
+            })?;
+        }
+        "body" => {
+            if let Some(member) = b.a.body_misfit(ty) {
+                return wrong(b, &format!("a body, which a `{}` is not", b.a.show(&member)));
+            }
+            if matches!(held, Ty::ReadableStream(_)) {
+                return err(
+                    b.file,
+                    span,
+                    "a `Request` holds its body, and a stream is read once: give the \
+                     stream to `fetch` instead, in an init written out at the call",
+                );
+            }
+            b.where_present(value, ty, |b, value, held| request_body(b, req, value, held, span))?;
+        }
+        "signal" => {
+            if !matches!(held, Ty::Signal | Ty::Null) {
+                return wrong(b, "an `AbortSignal` or `null`");
+            }
+            b.eval("ts_request_init_signal", vec![req.clone(), value]);
+        }
+        "keepalive" => {
+            if !held.is_bool() || nullable {
+                return wrong(b, "a boolean");
+            }
+            let absent = b.is_undefined(value.clone(), ty);
+            let on = b.truthy(value, ty);
+            b.eval("ts_request_init_keepalive", vec![req.clone(), absent, on]);
+        }
+        // Node asks for it beside a body that is a stream, which a `Request`
+        // here does not hold, so the word is checked and has nothing to do.
+        "duplex" => {
+            if !held.is_str() || nullable {
+                return wrong(b, "`\"half\"`");
+            }
+            b.eval("ts_request_init_duplex", vec![value]);
+        }
+        "window" => {
+            if *held != Ty::Null {
+                return wrong(b, "`null`");
+            }
+        }
+        // undici's own member, the agent a request goes out through. One
+        // that cannot be `undefined` is refused here, and one that may be is
+        // asked as the program runs, since ignoring one that was set would
+        // send the request some other way than the program said.
+        "dispatcher" => {
+            if !may_be_absent(b, ty) {
+                return err(b.file, span, dispatcher_set(what));
+            }
+            let absent = b.is_nullish(value, ty);
+            b.eval("ts_request_init_dispatcher", vec![absent]);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Whether a value of this type may be `undefined` or `null`, which for a
+/// `dispatcher` is not having one.
+fn may_be_absent(b: &Builder<'_>, ty: &Ty) -> bool {
+    match ty.inner() {
+        Ty::Unknown | Ty::Any | Ty::Null | Ty::Undef | Ty::Void => true,
+        sum @ Ty::Sum(_) => {
+            b.a.tagged_members(sum).is_some_and(|members| members.iter().any(|m| matches!(m, Ty::Undef | Ty::Null)))
+        }
+        _ => ty.nullish().is_some(),
+    }
+}
+
+fn dispatcher_set(what: &str) -> String {
+    format!(
+        "`{what}` sends through the runtime's own client, so a `dispatcher` in its init \
+         is not built: leave it out, or `undefined`"
+    )
+}
+
+/// A `dispatcher` written into an init asserted to be one, `{ ...init,
+/// dispatcher } as RequestInit`, where the value cannot be absent: known to
+/// be set while compiling, so refused here rather than as the program runs.
+fn dispatcher_written(b: &Builder<'_>, init: &Expression<'_>) -> bool {
+    let mut e = init.without_parentheses();
+    loop {
+        e = match e {
+            Expression::TSAsExpression(a) => a.expression.without_parentheses(),
+            Expression::TSSatisfiesExpression(a) => a.expression.without_parentheses(),
+            Expression::TSNonNullExpression(a) => a.expression.without_parentheses(),
+            _ => break,
+        };
+    }
+    let Expression::ObjectExpression(o) = e else { return false };
+    o.properties.iter().any(|p| {
+        matches!(p, ObjectPropertyKind::ObjectProperty(p)
+            if p.key.static_name().is_some_and(|n| n == "dispatcher")
+                && !may_be_absent(b, &b.node_ty(p.value.node_id())))
+    })
+}
+
+/// A body out of an init, whichever kind the type or the tag says, given to
+/// the request with the media type that kind brings.
+fn request_body<'a>(b: &mut Builder<'a>, req: &Operand, value: Operand, held: &Ty, span: Span) -> R<()> {
+    let undef = || Operand::Const(Const::Undef);
+    let plain = || Operand::Const(Const::Bool(false));
+    match held {
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
+            b.eval("ts_request_init_body", vec![req.clone(), value, undef(), plain()]);
+        }
+        Ty::TypedArray(_) => b.eval("ts_request_init_body", vec![req.clone(), undef(), value, plain()]),
+        Ty::ArrayBuffer => {
+            let bytes = b.buffer_bytes(value, None);
+            b.eval("ts_request_init_body", vec![req.clone(), undef(), bytes, plain()]);
+        }
+        Ty::Shape(layout) | Ty::Iface(layout) if b.a.is_buffer_view(*layout) => {
+            let bytes = b.view_bytes(&value, held, span)?;
+            b.eval("ts_request_init_body", vec![req.clone(), undef(), bytes, plain()]);
+        }
+        Ty::SearchParams => {
+            let rv = b.rt_call("ts_params_to_string", vec![value], Ty::Str, Repr::F64);
+            let text = b.into_temp(rv, Ty::Str, Repr::F64);
+            b.eval("ts_request_init_body", vec![req.clone(), text, undef(), Operand::Const(Const::Bool(true))]);
+        }
+        Ty::FormData(_) => {
+            let rv = b.rt_call("ts_formdata_boundary", vec![], Ty::Str, Repr::F64);
+            let boundary = b.into_temp(rv, Ty::Str, Repr::F64);
+            let bytes_ty = Ty::TypedArray(crate::ty::Prim::U8);
+            let rv = b.rt_call("ts_formdata_encode", vec![value, boundary.clone()], bytes_ty.clone(), Repr::F64);
+            let bytes = b.into_temp(rv, bytes_ty, Repr::F64);
+            b.eval("ts_request_init_body", vec![req.clone(), undef(), bytes, plain()]);
+            let rv = b.rt_call("ts_msg_headers", vec![req.clone()], Ty::Headers, Repr::F64);
+            let hs = b.into_temp(rv, Ty::Headers, Repr::F64);
+            b.eval("ts_formdata_content_type", vec![hs, boundary]);
+        }
+        Ty::Blob => b.eval("ts_request_init_blob", vec![req.clone(), value]),
+        // Known to be one only as the program runs, which is where it is
+        // refused: a request keeps its body and a stream is read once.
+        Ty::ReadableStream(_) => b.eval("ts_request_init_stream", vec![value]),
+        sum @ Ty::Sum(_) => {
+            b.dispatch_members(value, sum, Ty::Void, Repr::Int, span, |b, member, held| {
+                request_body(b, req, member, &held, span)?;
+                Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+            })?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// `http.request` and `http.get`, and the `https` pair, in all three of

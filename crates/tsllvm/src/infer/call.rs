@@ -1297,39 +1297,33 @@ impl<'a> Infer<'a> {
         }
     }
 
-    /// `new Response(body, { status, headers })`, checked at the call.
+    /// `new Response(body, init)`, the init checked where it is given.
     ///
-    /// The object has to be written out here rather than passed in, which is
-    /// what lets the names be read now: an option this does not have is an
-    /// error naming it, where a runtime read would have been a default nobody
-    /// asked for. What the values are is ordinary type checking.
+    /// Written out at the call its names are read now: an option this does
+    /// not have is an error naming it, and nothing is laid out for it. Any
+    /// other init is a value of a layout, a `ResponseInit` held in a variable
+    /// or built up beside the call, and the lowering reads the members the
+    /// standard names off it as the program runs.
     fn response_init(&mut self, e: &'a Expression<'a>) {
-        let Expression::ObjectExpression(o) = e else {
-            self.err(
-                e.span(),
-                "the init has to be written out at the call here, as `{ status: 404 }`",
-            );
+        let Some(o) = Self::written_out(e) else {
+            let hint = self.platform_type("ResponseInit", e.span());
+            let got = self.tc_expr(e, hint.as_ref());
+            self.init_value(e.span(), &got, "new Response", "{ status: 404 }");
             return;
         };
         for p in &o.properties {
-            let ObjectPropertyKind::ObjectProperty(p) = p else {
-                self.err(e.span(), "spreading into a `Response` init is not supported");
-                continue;
-            };
-            let Some(name) = p.key.static_name() else {
-                self.err(e.span(), "a computed key in a `Response` init is not supported");
-                continue;
-            };
+            let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
+            let Some(name) = p.key.static_name() else { continue };
             match name.as_ref() {
                 "status" => {
                     let got = self.tc_expr(&p.value, Some(&Ty::Num));
                     self.check(p.value.span(), &got, &Ty::Num);
                 }
+                "statusText" => {
+                    let got = self.tc_expr(&p.value, Some(&Ty::Str));
+                    self.check(p.value.span(), &got, &Ty::Str);
+                }
                 "headers" => self.response_init_headers(&p.value),
-                "statusText" => self.err(
-                    p.value.span(),
-                    "`statusText` is not built yet; the status line's words come from the code",
-                ),
                 other => self.err(
                     p.value.span(),
                     format!("`{other}` is not an option of a `Response` init"),
@@ -1338,25 +1332,67 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// An init written out at the call with every name written too, which is
+    /// the one read while compiling. A spread or a computed name makes it a
+    /// value like any other, whose members are known as the program runs.
+    pub(super) fn written_out(e: &'a Expression<'a>) -> Option<&'a ObjectExpression<'a>> {
+        let Expression::ObjectExpression(o) = e.without_parentheses() else { return None };
+        o.properties
+            .iter()
+            .all(|p| matches!(p, ObjectPropertyKind::ObjectProperty(p) if p.key.static_name().is_some()))
+            .then_some(&**o)
+    }
+
+    /// An init that is a value: a layout, or nothing where the position is
+    /// optional. What each member may be is the lowering's to read, since it
+    /// is what reads them.
+    pub(super) fn init_value(&mut self, span: Span, got: &Ty, what: &str, example: &str) {
+        let no_null = got.nullish().is_none_or(|n| !n.null);
+        if no_null && matches!(got.inner(), Ty::Shape(_) | Ty::Iface(_) | Ty::Undef | Ty::Void | Ty::Error) {
+            return;
+        }
+        self.err(
+            span,
+            format!(
+                "`{what}` takes its init as an object, written out as `{example}` or held in a value of that shape, and this is a {}",
+                self.a.show(got)
+            ),
+        );
+    }
+
     fn response_init_headers(&mut self, e: &'a Expression<'a>) {
-        let Expression::ObjectExpression(o) = e else {
-            self.err(
-                e.span(),
-                "the headers have to be written out at the call here, as `{ \"content-type\": \"text/html\" }`",
-            );
+        let Some(o) = Self::written_out(e) else {
+            self.headers_init_value(e, "the headers of a `Response` init");
             return;
         };
         for p in &o.properties {
-            let ObjectPropertyKind::ObjectProperty(p) = p else {
-                self.err(e.span(), "spreading into a header set is not supported");
-                continue;
-            };
-            if p.key.static_name().is_none() {
-                self.err(e.span(), "a computed header name is not supported");
-                continue;
-            }
+            let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
             let got = self.tc_expr(&p.value, Some(&Ty::Str));
             self.check(p.value.span(), &got, &Ty::Str);
+        }
+    }
+
+    /// A header set that is a value: a `Headers`, a record, an array of
+    /// pairs, or a layout of strings. An object written with a spread or a
+    /// computed name is a record, which is what holds names known late.
+    pub(super) fn headers_init_value(&mut self, e: &'a Expression<'a>, what: &str) {
+        let hint = match e.without_parentheses() {
+            Expression::ObjectExpression(_) => Some(Ty::Dict(Box::new(Ty::Str))),
+            Expression::ArrayExpression(_) => {
+                let pair = Ty::Tuple(crate::ty::TupleTy::required(vec![Ty::Str, Ty::Str]));
+                Some(Ty::Array(Box::new(pair)))
+            }
+            _ => self.platform_type("HeadersInit", e.span()),
+        };
+        let got = self.tc_expr(e, hint.as_ref());
+        if !self.a.fills_headers(&got) && got != Ty::Error {
+            self.err(
+                e.span(),
+                format!(
+                    "{what} are a `Headers`, a record of strings, an array of `[name, value]` pairs or an object of strings, and this is a {}",
+                    self.a.show(&got)
+                ),
+            );
         }
     }
 
@@ -3015,20 +3051,15 @@ impl<'a> Infer<'a> {
             return Ty::TextEncoder;
         }
         if cname == "Headers" {
-            // The init is read where it is written, so its names are checked
-            // at compile time and its values typed as strings. An array of
-            // pairs is node's other form and is refused by name: it would be a
-            // walk at run time over a shape this can already spell better.
+            // An init written out at the call is read where it is written,
+            // one `append` a name. Any other is a value the standard's three
+            // forms cover, a `Headers`, a record or an array of pairs, and is
+            // walked as the program runs.
             if let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) {
-                let got = self.tc_expr(e, None);
-                if !matches!(got.inner(), Ty::Shape(_) | Ty::Headers) {
-                    self.err(
-                        e.span(),
-                        format!(
-                            "`new Headers` takes an object written out at the call or another `Headers`, and this is a {}",
-                            self.a.show(&got)
-                        ),
-                    );
+                if Self::written_out(e).is_some() {
+                    self.tc_expr(e, None);
+                } else {
+                    self.headers_init_value(e, "the entries `new Headers` takes");
                 }
             }
             if n.arguments.len() > 1 {
@@ -3520,11 +3551,11 @@ impl<'a> Infer<'a> {
             match n.arguments.first().and_then(|a| a.as_expression()) {
                 Some(e) => {
                     let got = self.tc_expr(e, Some(&Ty::Str));
-                    if !matches!(got.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Url) {
+                    if !self.a.request_input(&got) && got != Ty::Error {
                         self.err(
                             e.span(),
                             format!(
-                                "`new Request` takes a URL or a string, and this is a {}",
+                                "`new Request` takes a string, a `URL` or another `Request`, and this is a {}",
                                 self.a.show(&got)
                             ),
                         );
@@ -3532,52 +3563,38 @@ impl<'a> Infer<'a> {
                 }
                 None => self.err(n.span, "`new Request` needs a URL"),
             }
-            // The init is read where it is written, exactly as `fetch`'s is,
-            // so its names are checked at compile time.
+            // An init written out at the call is read where it is written,
+            // exactly as `fetch`'s is; any other is a value whose members
+            // the lowering reads off its layout.
             if let Some(e) = n.arguments.get(1).and_then(|a| a.as_expression()) {
-                let got = self.tc_expr(e, None);
-                if !matches!(got.inner(), Ty::Shape(_)) {
-                    self.err(
-                        e.span(),
-                        format!(
-                            "`new Request` takes its options as an object written out at the call, and this is a {}",
-                            self.a.show(&got)
-                        ),
-                    );
+                if Self::written_out(e).is_some() {
+                    self.tc_expr(e, None);
+                } else {
+                    let hint = self.platform_type("RequestInit", e.span());
+                    let got = self.tc_expr(e, hint.as_ref());
+                    self.init_value(e.span(), &got, "new Request", "{ method, headers, body }");
                 }
             }
             return Ty::Request;
         }
         if cname == "Response" {
-            // A string body or a byte one, which are the two forms the
-            // standard's own body extraction produces and the two the runtime
-            // can write. The second argument is `{ status, headers }`, which
-            // is an object literal the runtime would have to be handed a
-            // layout for; `response.headers.set(...)` is how a header is added
-            // meanwhile, and it is what the specification's own mutable
-            // `Headers` is for.
+            // The body is whichever of the standard's kinds the type says,
+            // and a union of them is told apart by its tag where it is built.
             if let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) {
                 let got = self.tc_expr(e, None);
-                let ok = matches!(
-                    got.inner(),
-                    Ty::Str
-                        | Ty::StrLit(_)
-                        | Ty::StrSet(_)
-                        | Ty::TypedArray(_)
-                        | Ty::ReadableStream(_)
-                        | Ty::Blob
-                );
-                if !ok {
+                if let Some(member) = self.a.body_misfit(&got).filter(|m| *m != Ty::Error) {
+                    let whole = self.a.show(&got).to_string();
+                    let part = self.a.show(&member).to_string();
+                    let of = if whole == part { String::new() } else { format!(", which this `{whole}` may be") };
                     self.err(
                         e.span(),
-                        format!("`new Response` takes a string, a `Uint8Array`, a `Blob` or a `ReadableStream` body here; this is a {}", self.a.show(&got)),
+                        format!("`new Response` takes a string, bytes, an `ArrayBuffer`, a `Blob`, a `ReadableStream`, a `URLSearchParams`, a `FormData` or `null` as its body; a `{part}`{of} is not one it can hold"),
                     );
                 }
             }
-            // `{ status, headers }`, written out at the call. The names are
-            // read here rather than at run time, so a misspelling is an error
-            // naming it rather than a default nobody asked for; the values are
-            // ordinary expressions of the type each option takes.
+            // The init: written out at the call its names are read here, so
+            // a misspelling is an error naming it; held in a value its
+            // members are read as the program runs.
             if let Some(e) = n.arguments.get(1).and_then(|a| a.as_expression()) {
                 self.response_init(e);
             }
@@ -4157,8 +4174,31 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn api_query_type(&mut self, member: &'static crate::api::Member, span: Span) -> Ty {
+        self.api_query_type_declared(member, None, span)
+    }
+
+    /// The same, with what the platform's own declaration of the function
+    /// says where the table wrote `_`: `fetch`'s input is a union and its
+    /// init a layout, neither of which a line of the table can spell, and a
+    /// `typeof fetch` is the type a function written against it takes.
+    pub(super) fn api_query_type_declared(
+        &mut self,
+        member: &'static crate::api::Member,
+        named_at: Option<oxc_syntax::node::NodeId>,
+        span: Span,
+    ) -> Ty {
         let signature = self.api_signature(member, &Ty::Void, span);
         let mut params = signature.params;
+        if params.contains(&Ty::Void)
+            && let Some(node) = named_at
+            && let Some(Ty::Fn(declared)) = self.checked_query(node, span)
+        {
+            for (param, says) in params.iter_mut().zip(&declared.params) {
+                if *param == Ty::Void {
+                    *param = says.clone();
+                }
+            }
+        }
         let declared = signature.ret;
         let ret = if member.return_inferred && let Some(rule) = member.ret_from {
             // Type queries have no call expressions. Resolve the same return
@@ -5180,6 +5220,24 @@ impl<'a> Infer<'a> {
                     } else {
                         Ty::Url.opt_with(crate::ty::Nullish::NULL)
                     };
+                }
+                // `Response.json(value, init)`: the value is whatever the
+                // program serialises, and the init is the one `new Response`
+                // takes, so it is checked as that one is.
+                "Response" if prop == "json" => {
+                    match c.arguments.first().and_then(|a| a.as_expression()) {
+                        Some(e) => {
+                            self.tc_expr(e, None);
+                        }
+                        None => self.err(m.span, "`Response.json` needs a value"),
+                    }
+                    if let Some(e) = c.arguments.get(1).and_then(|a| a.as_expression()) {
+                        self.response_init(e);
+                    }
+                    if c.arguments.len() > 2 {
+                        self.err(m.span, "`Response.json` takes a value and an init, and nothing after them");
+                    }
+                    return Ty::Response;
                 }
                 // Every `Date` static off the table, so adding one is
                 // a line in `src/api/date.rs` and nothing here.

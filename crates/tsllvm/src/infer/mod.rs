@@ -808,6 +808,62 @@ impl Analysis {
         }
     }
 
+    /// Whether a value of this type can fill a header list, which is what the
+    /// standard's `HeadersInit` is: a `Headers`, a record of strings, an array
+    /// of pairs, a layout every property of which is a string, or a union of
+    /// those, with `undefined` beside any of them for an init that gave none.
+    pub fn fills_headers(&self, ty: &Ty) -> bool {
+        if ty.nullish().is_some_and(|n| n.null) {
+            return false;
+        }
+        match ty.inner() {
+            Ty::Undef | Ty::Void | Ty::Headers => true,
+            Ty::Dict(value) => value.is_str(),
+            Ty::Array(pair) => Self::header_pair(pair),
+            Ty::Shape(i) => self.shapes.get(*i as usize).is_some_and(|sh| sh.fields.iter().all(|f| !f.optional && f.ty.is_str())),
+            sum @ Ty::Sum(_) => self.tagged_members(sum).is_some_and(|members| members.iter().all(|m| self.fills_headers(m))),
+            _ => false,
+        }
+    }
+
+    pub fn header_pair(ty: &Ty) -> bool {
+        matches!(ty, Ty::Tuple(items) if items.required_count() == 2 && items.len() == 2 && items.iter().all(Ty::is_str))
+    }
+
+    /// Whether a value is what a request is made from: a string, a `URL`,
+    /// another `Request`, or a union of those.
+    pub fn request_input(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Url | Ty::Request => true,
+            sum @ Ty::Sum(_) => self.tagged_members(sum).is_some_and(|members| !members.is_empty() && members.iter().all(|m| self.request_input(m))),
+            _ => false,
+        }
+    }
+
+    /// The first member of a type the standard's body extraction has no arm
+    /// for here, or nothing where every member is one a message can hold: a
+    /// string, bytes under either of their objects, a `Blob`, a stream, a
+    /// `URLSearchParams`, a `FormData`, and `null` or `undefined` for none.
+    pub fn body_misfit(&self, ty: &Ty) -> Option<Ty> {
+        match ty.inner() {
+            Ty::Undef | Ty::Void | Ty::Null | Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::TypedArray(_)
+            | Ty::ReadableStream(_) | Ty::Blob | Ty::ArrayBuffer | Ty::SearchParams | Ty::FormData(_) => None,
+            Ty::Shape(i) | Ty::Iface(i) if self.is_buffer_view(*i) => None,
+            sum @ Ty::Sum(_) => self.tagged_members(sum).unwrap_or_default().iter().find_map(|m| self.body_misfit(m)),
+            other => Some(other.clone()),
+        }
+    }
+
+    /// Whether a layout is `ArrayBufferView` as the platform declares it: the
+    /// buffer, and where in it the view starts and how far it runs.
+    pub fn is_buffer_view(&self, shape: u32) -> bool {
+        self.shapes.get(shape as usize).is_some_and(|sh| {
+            sh.fields.len() == 3
+                && sh.field("buffer").is_some_and(|(_, f)| self.is_array_buffer_like(f.ty.inner()))
+                && ["byteLength", "byteOffset"].iter().all(|n| sh.field(n).is_some_and(|(_, f)| f.ty.is_num()))
+        })
+    }
+
     /// The slot and tag one member of a tagged type is held under.
     pub fn slot_of(&self, of: &Ty, member: &Ty) -> Option<(crate::ty::SumSlot, u8)> {
         self.tagged_slots(of)?.into_iter().find(|(t, _, _)| t == member).map(|(_, s, g)| (s, g))

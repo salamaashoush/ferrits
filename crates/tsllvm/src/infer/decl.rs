@@ -6689,7 +6689,7 @@ impl<'a> Infer<'a> {
                     && let Some(entry) = crate::api::find("", &name)
                     && !entry.is_property
                 {
-                    return self.api_query_type(entry, q.span);
+                    return self.api_query_type_declared(entry, Some(id.node_id()), q.span);
                 }
                 // `typeof Buffer`, a builtin's static side, which is the
                 // namespace reading the name as a value answers.

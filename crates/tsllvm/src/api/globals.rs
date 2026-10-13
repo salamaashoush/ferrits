@@ -6,35 +6,44 @@
 
 use super::*;
 
-/// What `fetch` answers, and the check on the object it takes.
+/// What `fetch` answers, and the check on what it takes.
 ///
 /// Both parameters are `_`, and the difference from a written type is
-/// load-bearing. The input is a string, a `URL` or a `Request`, which is a
-/// union the table cannot spell; the init is `_` rather than `Opts` because
-/// `Opts` is `unknown`, so every value in the object would be checked against
-/// `unknown`'s six shapes and `body: new Uint8Array(...)` is not one of them:
-/// the member would refuse a body node takes. `_` says the table has nothing
-/// true to say about either position, which is what this rule and the lowering
-/// are for. The keys themselves are the lowering's business, that being where
-/// the literal is.
+/// load-bearing. The input is a string, a `URL` or a `Request`, or a union of
+/// them, which the table cannot spell; the init is `_` rather than `Opts`
+/// because `Opts` is `unknown`, so every value in the object would be checked
+/// against `unknown`'s six shapes and `body: new Uint8Array(...)` is not one
+/// of them: the member would refuse a body node takes. `_` says the table has
+/// nothing true to say about either position, which is what this rule and the
+/// lowering are for. The init's members are the lowering's business: written
+/// out at the call that is where the literal is, and held in a value it is
+/// what reads them off the layout.
 fn fetch_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    fn input(r: &dyn Ret, t: &Ty) -> bool {
+        match t {
+            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Url | Ty::Request => true,
+            Ty::Sum(_) => r.tagged_members(t).is_some_and(|ms| !ms.is_empty() && ms.iter().all(|m| input(r, m))),
+            _ => false,
+        }
+    }
     match r.args().first().map(Ty::inner) {
-        // A `Request` the program built is the third thing node takes, and
-        // what it carries is read off it rather than out of an init.
-        Some(Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Url | Ty::Request) => {}
+        Some(t) if input(r, t) => {}
         Some(other) => {
             return Err(format!(
-                "`fetch` takes a URL, a string or a `Request`, and this is a `{other}`"
+                "`fetch` takes a URL, a string or a `Request`, and this is a `{}`",
+                r.show(other)
             ))
         }
         None => return Err("`fetch` needs something to fetch".into()),
     }
     if let Some(arg) = r.args().get(1)
-        && !matches!(arg.inner(), Ty::Shape(_))
+        && (!matches!(arg.inner(), Ty::Shape(_) | Ty::Iface(_) | Ty::Undef | Ty::Void)
+            || arg.nullish().is_some_and(|n| n.null))
     {
         return Err(format!(
-            "`fetch` takes its options as an object written out at the call, \
-             and this is a `{arg}`"
+            "`fetch` takes its init as an object, written out as `{{ method, headers, body }}` \
+             or held in a value of that shape, and this is a `{}`",
+            r.show(arg)
         ));
     }
     Ok(Ty::Promise(Box::new(Ty::Response)))

@@ -149,6 +149,35 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_headers_append", "void", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_headers_set_cookie", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_headers_delete", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // An init that is a value rather than written out at the call: each
+    // entry is normalised and validated as the standard's `append` does it,
+    // so a name or a value that is no header is a `TypeError` here.
+    rt("ts_headers_fill", "void", &["ptr", "ptr", "ptr"], Flag::LOOP),
+    rt("ts_headers_fill_record", "void", &["ptr", "ptr"], Flag::LOOP),
+    rt("ts_headers_fill_from", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // A `Response` init read off a value, in the standard's order: the status
+    // and the reason phrase, the headers, then the status against the body.
+    rt("ts_msg_set_status_text", "void", &["ptr", "ptr"], Flag::LOOP),
+    rt("ts_response_init", "void", &["ptr", "double", "ptr"], Flag::LOOP),
+    rt("ts_response_init_headers", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_response_init_done", "void", &["ptr"], Flag::LOOP),
+    // And a `Request`'s: made from its input, each member the init has
+    // applied, and the checks that need all of it made at the end.
+    rt("ts_request_from", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_request_init_method", "void", &["ptr", "ptr"], Flag::LOOP),
+    rt("ts_request_init_headers", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_request_init_body", "void", &["ptr", "ptr", "ptr", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_request_init_blob", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_request_init_stream", "void", &["ptr"], Flag::LOOP),
+    rt("ts_request_init_signal", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_request_init_redirect", "void", &["ptr", "ptr"], Flag::LOOP),
+    rt("ts_request_init_word", "void", &["ptr", "i32", "ptr"], Flag::LOOP),
+    rt("ts_request_init_keepalive", "void", &["ptr", "i32", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_request_init_referrer", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_request_init_integrity", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_request_init_dispatcher", "void", &["i32"], Flag::LOOP),
+    rt("ts_request_init_duplex", "void", &["ptr"], Flag::LOOP),
+    rt("ts_request_init_done", "void", &["ptr", "ptr"], Flag::LOOP),
 
     // `node:http`'s own server, which is the same one under listeners: the
     // request listener is handed a response to fill in, and the promise that

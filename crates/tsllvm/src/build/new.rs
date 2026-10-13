@@ -1490,24 +1490,35 @@ impl<'a> Builder<'a> {
         }
         if cname == "Response" {
             let mut which = "ts_response_new";
+            let mut extracted = None;
             let body = match n.arguments.first().and_then(|a| a.as_expression()) {
                 Some(e) => {
                     let (rv, ty, repr) = self.expr(e)?;
-                    which = match ty.inner() {
+                    let body = self.materialise(rv, ty.clone(), repr);
+                    which = match &ty {
                         Ty::TypedArray(_) => "ts_response_new_bytes",
                         // A body with no length to declare, so it goes out
                         // chunked and a chunk at a time. That is what makes a
                         // large answer not a large allocation.
                         Ty::ReadableStream(_) => "ts_response_new_stream",
                         Ty::Blob => "ts_response_new_blob",
-                        _ => "ts_response_new",
+                        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => "ts_response_new",
+                        // Any other body the standard extracts, and one whose
+                        // kind is known only as the program runs.
+                        _ => {
+                            extracted = Some(self.response_of_body(body.clone(), &ty, e.span())?.0);
+                            "ts_response_new"
+                        }
                     };
-                    self.materialise(rv, ty, repr)
+                    body
                 }
                 None => Operand::Const(Const::Undef),
             };
             let f = which;
-            let rv = self.rt_call(f, vec![body], Ty::Response, Repr::F64);
+            let rv = match extracted {
+                Some(rv) => rv,
+                None => self.rt_call(f, vec![body], Ty::Response, Repr::F64),
+            };
             let Some(init) = n.arguments.get(1).and_then(|a| a.as_expression()) else {
                 return Ok((rv, Ty::Response, Repr::F64));
             };

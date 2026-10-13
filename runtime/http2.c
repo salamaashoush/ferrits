@@ -235,7 +235,7 @@ static int on_stream_close(nghttp2_session *session, int32_t stream_id,
     s->res = NULL;
     // The status the `:status` pseudo-header carried, and the body as the
     // bytes that arrived. Both belong to the response now.
-    ts_msg_set_status(res, (double)(s->status ? s->status : 200));
+    tsi_msg_set_wire_status(res, s->status ? s->status : 200);
     tsi_msg_take_body(res, s->body, (int64_t)s->body_len);
     s->body = NULL;
     s->body_len = 0;

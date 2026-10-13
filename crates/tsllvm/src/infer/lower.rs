@@ -212,6 +212,23 @@ impl<'a> Infer<'a> {
         self.lower(span, t).ok()
     }
 
+    /// A type the platform declares under a global name, `ResponseInit`, as
+    /// the check stage reads it and lowered: what a position that takes one
+    /// hints its argument with.
+    pub(super) fn platform_type(&mut self, name: &str, span: Span) -> Option<Ty> {
+        let t = self.checked().checker.global_type_of(name, Vec::new())?;
+        self.lower(span, t).ok()
+    }
+
+    /// The type the check stage gives the value a `typeof` names, lowered.
+    pub(super) fn checked_query(&mut self, name: NodeId, span: Span) -> Option<Ty> {
+        let t = self.checked_type(name)?;
+        if self.checked_is_any(t) {
+            return None;
+        }
+        self.lower(span, t).ok()
+    }
+
     /// Whether the check stage types the value at `node` as an `Error`.
     pub(super) fn checked_is_error(&mut self, node: NodeId) -> bool {
         let Some(t) = self.checked_type(node) else { return false };

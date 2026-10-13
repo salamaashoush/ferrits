@@ -922,7 +922,7 @@ static TsMessage *response_from(HttpMsg *r) {
   if (n) memcpy(a->data, b, (size_t)n);
   TsMessage *out = ts_response_new_bytes(a);
   ts_array_drop(a);
-  ts_msg_set_status(out, (double)r->status);
+  tsi_msg_set_wire_status(out, (int32_t)r->status);
   TsHeaders *hs = ts_msg_headers(out);
   for (int i = 0; i < r->headers->n; i++) {
     const Field *f = &r->headers->rows[i];

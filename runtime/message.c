@@ -496,6 +496,120 @@ void ts_headers_delete(TsHeaders *h, TsString *name) {
   h->n = out;
 }
 
+// ------------------------------------------------- filling from an init
+//
+// The standard's "fill a header list" for an init that is a value: an array
+// of pairs, a record or another `Headers`, each entry going through `append`
+// as the standard words it. That is where a value is normalised and a name
+// or a value that is no header is a `TypeError`; an init written out at the
+// call goes through `ts_headers_append`, which cannot raise.
+
+static int header_name_ok(const char *n, size_t len) {
+  if (!len) return 0;
+  for (size_t i = 0; i < len; i++) {
+    unsigned char c = (unsigned char)n[i];
+    if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) continue;
+    if (c && strchr("!#$%&'*+-.^_`|~", c)) continue;
+    return 0;
+  }
+  return 1;
+}
+
+static int http_whitespace(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+
+// A value as the standard normalises it, without the white space round it.
+static void header_value_trim(const char **v, size_t *n) {
+  while (*n && http_whitespace((*v)[0])) (*v)++, (*n)--;
+  while (*n && http_whitespace((*v)[*n - 1])) (*n)--;
+}
+
+enum { FILL_OK = 0, FILL_BAD_NAME, FILL_BAD_VALUE };
+
+static int headers_fill_one(TsHeaders *h, TsString *name, TsString *value) {
+  const char *n = tsi_bytes(name);
+  size_t nn = (size_t)name->len;
+  const char *v = tsi_bytes(value);
+  size_t vn = (size_t)value->len;
+  header_value_trim(&v, &vn);
+  if (!header_name_ok(n, nn)) return FILL_BAD_NAME;
+  for (size_t i = 0; i < vn; i++) {
+    if (v[i] == '\0' || v[i] == '\n' || v[i] == '\r') return FILL_BAD_VALUE;
+  }
+  headers_append_slice(h, n, nn, v, vn);
+  return FILL_OK;
+}
+
+// The refusal, quoting what was given as it was read: a value may hold a
+// NUL, which is one of the three bytes that make it no value, so the message
+// is built as a string rather than as C text.
+[[noreturn]] static void headers_fill_refuse(int why, TsString *name, TsString *value) {
+  TsString *given = why == FILL_BAD_NAME ? name : value;
+  const char *quoted = tsi_bytes(given);
+  size_t gn = (size_t)given->len;
+  if (why == FILL_BAD_VALUE) header_value_trim(&quoted, &gn);
+  const char *head = "Headers.append: \"";
+  const char *tail = why == FILL_BAD_NAME ? "\" is an invalid header name."
+                                          : "\" is an invalid header value.";
+  size_t hn = strlen(head), tn = strlen(tail);
+  char *text = malloc(hn + gn + tn + 1);
+  if (!text) trap("out of memory refusing a header");
+  memcpy(text, head, hn);
+  memcpy(text + hn, quoted, gn);
+  memcpy(text + hn + gn, tail, tn);
+  TsString *message = tsi_msg_str_of(text, hn + gn + tn);
+  free(text);
+  if (!tsi_error_size) tsi_throw_message(tsi_cstr(message));
+  TsString *kind = ts_str_new_lit("TypeError");
+  void *error = tsi_error_strings("TypeError", kind, message);
+  ts_str_drop(kind);
+  ts_str_drop(message);
+  ts_throw(error, tsi_error_ops);
+}
+
+void ts_headers_fill(TsHeaders *h, TsString *name, TsString *value) {
+  int why = headers_fill_one(h, name, value);
+  if (why) headers_fill_refuse(why, name, value);
+}
+
+// A record's own enumerable properties, in the order the object lists them.
+void ts_headers_fill_record(TsHeaders *h, TsMap *record) {
+  if (!record) return;
+  TsArray *order = tsi_record_order(record);
+  int64_t n = order ? order->len : tsi_map_slots(record);
+  int why = FILL_OK;
+  TsString *name = NULL;
+  void *value = NULL;
+  for (int64_t i = 0; i < n && !why; i++) {
+    if (!tsi_map_at(record, tsi_record_position(order, i), &name, &value)) continue;
+    why = headers_fill_one(h, name, value);
+  }
+  ts_array_drop(order);
+  if (why) headers_fill_refuse(why, name, value);
+}
+
+// Another `Headers`, whose rows were each through `append` once already.
+void ts_headers_fill_from(TsHeaders *h, TsHeaders *from) {
+  if (!from || from == h) return;
+  for (int32_t i = 0; i < from->n; i++) {
+    const HeaderRow *r = &from->rows[i];
+    headers_append_slice(h, r->name, (size_t)r->name_len, r->value, (size_t)r->value_len);
+  }
+}
+
+static void headers_remove(TsHeaders *h, const char *n, size_t nn) {
+  headers_detach(h);
+  int32_t out = 0;
+  for (int32_t i = 0; i < h->n; i++) {
+    if (tsi_header_name_is(&h->rows[i], n, nn)) {
+      free((void *)(uintptr_t)h->rows[i].name);
+      free((void *)(uintptr_t)h->rows[i].value);
+      continue;
+    }
+    h->rows[out++] = h->rows[i];
+  }
+  h->n = out;
+}
+
 
 // A body still arriving belongs to the connection reading it, and these are
 // the two things a message needs from one. They are defined with the
@@ -921,10 +1035,23 @@ TsMessage *ts_response_error(void) {
 // The media type a string body carries is set here for the reason
 // `ts_response_new` sets one: `req.headers.get("content-type")` can see it, and
 // the standard puts extracting the body before anything reads the headers.
+//
+// The six methods the standard normalises are upper-cased whatever case they
+// were written in, and any other is kept as it was: `post` is `POST` and
+// `patch` stays `patch`, which is node's.
+static const char *request_method(const char *m) {
+  static const char *const normalised[] = {"DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"};
+  size_t n = strlen(m);
+  for (size_t i = 0; i < sizeof normalised / sizeof normalised[0]; i++) {
+    if (tsi_header_fold_eq(m, (int32_t)n, normalised[i], strlen(normalised[i]))) return normalised[i];
+  }
+  return m;
+}
+
 TsMessage *ts_request_new(TsString *url, TsString *method, TsHeaders *headers,
                           TsString *body_str, TsArray *body_bytes,
                           int32_t form) {
-  const char *m = method ? tsi_cstr(method) : "GET";
+  const char *m = method ? request_method(tsi_cstr(method)) : "GET";
   const char *u = url ? tsi_cstr(url) : "";
   TsMessage *r = tsi_msg_new_request(m, strlen(m), u, strlen(u));
   r->redirect_mode = 1;
@@ -941,7 +1068,7 @@ TsMessage *ts_request_new(TsString *url, TsString *method, TsHeaders *headers,
     if (tsi_headers_find(r->headers, "content-type", 12) < 0) {
       if (form) {
         headers_push(r->headers, "content-type", 12,
-                     "application/x-www-form-urlencoded;charset=UTF-8", 46);
+                     "application/x-www-form-urlencoded;charset=UTF-8", 47);
       } else {
         headers_push(r->headers, "content-type", 12,
                      "text/plain;charset=UTF-8", 24);
@@ -1047,6 +1174,232 @@ TsString *ts_request_integrity(TsMessage *m) {
   if (!m->integrity) return ts_str_new_lit("");
   ts_str_dup(m->integrity);
   return m->integrity;
+}
+
+// ------------------------------------------- a request from an init value
+//
+// `new Request(input, init)` where the init is a value rather than written
+// out at the call: the request is made from the input, each member the init
+// has is applied to it, and `ts_request_init_done` makes the checks the
+// standard makes once everything is known. A member that is `undefined` is
+// a null pointer here and changes nothing.
+
+// `new Request(request)`: the method, the target, the headers and the
+// settings of another, with the body left for `ts_request_init_done` to
+// move, since an init may bring its own.
+TsMessage *ts_request_from(TsMessage *src) {
+  TsMessage *r = tsi_msg_new_request(src->method ? src->method : "GET",
+                                     src->method ? (size_t)src->method_len : 3,
+                                     src->url ? src->url : "", (size_t)src->url_len);
+  if (src->headers) {
+    for (int32_t i = 0; i < src->headers->n; i++) {
+      const HeaderRow *row = &src->headers->rows[i];
+      headers_push(r->headers, row->name, (size_t)row->name_len, row->value,
+                   (size_t)row->value_len);
+    }
+  }
+  r->redirect_mode = src->redirect_mode;
+  r->cache = src->cache;
+  r->credentials = src->credentials;
+  r->mode = src->mode;
+  r->referrer_policy = src->referrer_policy;
+  r->priority = src->priority;
+  r->keepalive = src->keepalive;
+  if (src->signal) {
+    ts_signal_dup(src->signal);
+    r->signal = src->signal;
+  }
+  if (src->referrer) {
+    ts_str_dup(src->referrer);
+    r->referrer = src->referrer;
+  }
+  if (src->integrity) {
+    ts_str_dup(src->integrity);
+    r->integrity = src->integrity;
+  }
+  return r;
+}
+
+void ts_request_init_method(TsMessage *r, TsString *method) {
+  if (!method) return;
+  const char *m = tsi_cstr(method);
+  char msg[160];
+  if (!header_name_ok(m, strlen(m))) {
+    snprintf(msg, sizeof msg, "'%.100s' is not a valid HTTP method.", m);
+    tsi_throw_named("TypeError", msg);
+  }
+  static const char *const forbidden[] = {"CONNECT", "TRACE", "TRACK"};
+  for (size_t i = 0; i < sizeof forbidden / sizeof forbidden[0]; i++) {
+    if (tsi_header_fold_eq(m, (int32_t)strlen(m), forbidden[i], strlen(forbidden[i]))) {
+      snprintf(msg, sizeof msg, "'%.100s' HTTP method is unsupported.", m);
+      tsi_throw_named("TypeError", msg);
+    }
+  }
+  m = request_method(m);
+  char *kept = dup_slice(m, strlen(m));
+  if (!kept) return;
+  if (r->owned) free((void *)(uintptr_t)r->method);
+  r->method = kept;
+  r->method_len = (int32_t)strlen(kept);
+}
+
+// The init's headers in place of the input's, which is the standard's: an
+// init that names any replaces the list rather than adding to it.
+void ts_request_init_headers(TsMessage *r, TsHeaders *init) {
+  if (!init) return;
+  tsi_headers_clear(r->headers);
+  ts_headers_fill_from(r->headers, init);
+}
+
+static void request_body_type(TsMessage *r, const char *type, size_t n) {
+  if (n && tsi_headers_find(r->headers, "content-type", 12) < 0) {
+    headers_push(r->headers, "content-type", 12, type, n);
+  }
+}
+
+static void request_body_clear(TsMessage *r) {
+  if (r->body) ts_str_drop(r->body);
+  if (r->raw_owned) free((void *)(uintptr_t)r->raw);
+  r->body = NULL;
+  r->raw = NULL;
+  r->raw_len = 0;
+  r->raw_owned = 0;
+}
+
+// A body out of the init: a string, with the media type its source gives
+// it, or bytes, which carry none. An empty one is still a body.
+void ts_request_init_body(TsMessage *r, TsString *text, TsArray *bytes, int32_t form) {
+  if (!text && !bytes) return;
+  request_body_clear(r);
+  if (text) {
+    ts_str_dup(text);
+    r->body = text;
+    const char *type = form ? "application/x-www-form-urlencoded;charset=UTF-8"
+                            : "text/plain;charset=UTF-8";
+    request_body_type(r, type, strlen(type));
+    return;
+  }
+  r->raw = dup_slice(bytes->data, (size_t)bytes->len);
+  r->raw_len = r->raw ? bytes->len : 0;
+  r->raw_owned = r->raw != NULL;
+}
+
+void ts_request_init_blob(TsMessage *r, TsBlob *blob) {
+  if (!blob) return;
+  request_body_clear(r);
+  int64_t n = tsi_blob_size(blob);
+  char *bytes = malloc((size_t)n + 1);
+  if (!bytes) return;
+  int64_t at = 0;
+  for (int64_t i = 0; i < tsi_blob_parts(blob); i++) {
+    int64_t plen = 0;
+    const char *p = tsi_blob_part(blob, i, &plen);
+    memcpy(bytes + at, p, (size_t)plen);
+    at += plen;
+  }
+  bytes[at] = '\0';
+  r->raw = bytes;
+  r->raw_len = at;
+  r->raw_owned = 1;
+  TsString *type = tsi_blob_type(blob);
+  if (type) request_body_type(r, tsi_bytes(type), (size_t)type->len);
+}
+
+// What a `Request` cannot hold yet, said where the value turned out to be
+// one: a stream is read once, and a request keeps its body.
+void ts_request_init_stream(void *stream) {
+  if (!stream || stream == tsi_null) return;
+  tsi_throw_named("TypeError",
+                  "a Request built from an init value cannot hold a ReadableStream body: "
+                  "write the init out at the fetch call, with duplex: \"half\"");
+}
+
+// `signal`, where `null` is no signal and `undefined` keeps the input's.
+void ts_request_init_signal(TsMessage *r, void *signal) {
+  if (!signal) return;
+  ts_request_set_signal(r, signal == tsi_null ? NULL : signal);
+}
+
+void ts_request_init_redirect(TsMessage *r, TsString *word) {
+  if (!word) return;
+  const char *w = tsi_cstr(word);
+  if (strcmp(w, "follow") == 0) r->redirect_mode = 1;
+  else if (strcmp(w, "manual") == 0) r->redirect_mode = 0;
+  else if (strcmp(w, "error") == 0) r->redirect_mode = 2;
+  else {
+    char msg[200];
+    snprintf(msg, sizeof msg,
+             "Request constructor: %.80s is not an accepted type. Expected one of follow, error, manual.", w);
+    tsi_throw_named("TypeError", msg);
+  }
+}
+
+void ts_request_init_word(TsMessage *r, int32_t which, TsString *word) {
+  if (word) ts_request_set_word(r, which, word);
+}
+
+// `duplex`, whose one word is `half`: node asks for it beside a body that
+// is a stream and refuses any other.
+void ts_request_init_duplex(TsString *word) {
+  if (!word || strcmp(tsi_cstr(word), "half") == 0) return;
+  char msg[200];
+  snprintf(msg, sizeof msg,
+           "Request constructor: %.80s is not an accepted type. Expected one of half.",
+           tsi_cstr(word));
+  tsi_throw_named("TypeError", msg);
+}
+
+// `keepalive`, as whether the init had one and what it said.
+void ts_request_init_keepalive(TsMessage *r, int32_t absent, int32_t on) {
+  if (!absent) r->keepalive = on;
+}
+
+void ts_request_init_referrer(TsMessage *r, TsString *s) {
+  if (s) ts_request_set_referrer(r, s);
+}
+
+void ts_request_init_integrity(TsMessage *r, TsString *s) {
+  if (s) ts_request_set_integrity(r, s);
+}
+
+// `dispatcher` is undici's own member of an init, the agent a request goes
+// out through. Requests here go out through one client, so one that is set
+// stops the program rather than being sent some other way than asked.
+void ts_request_init_dispatcher(int32_t absent) {
+  if (absent) return;
+  tsi_throw_named("TypeError",
+                  "fetch: a `dispatcher` is set on this init, and a request here goes out "
+                  "through the runtime's own client: a dispatcher of the program's is not built");
+}
+
+// The end of `new Request(input, init)`: the input's body moves over where
+// the init brought none, which leaves the input used, and a `GET` or a
+// `HEAD` that ended up with a body is refused.
+void ts_request_init_done(TsMessage *r, TsMessage *src) {
+  if (src && !r->body && !r->raw && (src->body || src->raw || src->stream || src->filler)) {
+    if (body_disturbed(src) || (src->stream && ts_stream_locked(src->stream))) {
+      tsi_throw_named("TypeError", "Cannot construct a Request with a Request object that "
+                                   "has already been used.");
+    }
+    if (src->filler || src->stream) {
+      tsi_throw_named("TypeError", "a Request whose body is a stream or is still arriving "
+                                   "cannot be the input of another yet: read it first");
+    }
+    if (src->body) {
+      ts_str_dup(src->body);
+      r->body = src->body;
+    } else {
+      r->raw = dup_slice(src->raw, (size_t)src->raw_len);
+      r->raw_len = r->raw ? src->raw_len : 0;
+      r->raw_owned = r->raw != NULL;
+    }
+    src->body_used = 1;
+  }
+  if ((r->body || r->raw) &&
+      (tsi_header_fold_eq(r->method, r->method_len, "GET", 3) ||
+       tsi_header_fold_eq(r->method, r->method_len, "HEAD", 4))) {
+    tsi_throw_named("TypeError", "Request with GET/HEAD method cannot have body.");
+  }
 }
 
 // `req.body`, which is `null` for a message with none and the same stream
@@ -1320,18 +1673,102 @@ TsMessage *ts_response_new_stream(TsStream *body) {
   return m;
 }
 
+// A status as an init gives it: read as WebIDL reads an `unsigned short`,
+// truncated and wrapped at 2^16 with NaN and the infinities as zero, so
+// `200.7` is 200, and what is out of range is node's `RangeError`.
+static int32_t response_status(double status) {
+  double whole = isfinite(status) ? fmod(trunc(status), 65536.0) : 0.0;
+  if (whole < 0) whole += 65536.0;
+  int32_t code = (int32_t)whole;
+  if (code < 200 || code > 599) {
+    tsi_throw_named("RangeError",
+                    "init[\"status\"] must be in the range of 200 to 599, inclusive.");
+  }
+  return code;
+}
+
+// A status that says there is no body, on a response that has one.
+static void response_null_body(const TsMessage *m) {
+  if (m->status != 204 && m->status != 205 && m->status != 304) return;
+  if (!m->body && !m->raw && !m->stream) return;
+  char msg[64];
+  snprintf(msg, sizeof msg, "Response constructor: Invalid response status code %d", m->status);
+  tsi_throw_named("TypeError", msg);
+}
+
 // The status a `Response` init asked for. A separate call rather than an
 // argument to each of the three constructors, so a response built without an
 // init costs nothing it did not ask for, which is what the plaintext benchmark
 // measures.
 void ts_msg_set_status(TsMessage *m, double status) {
   if (!m) return;
-  int32_t code = (int32_t)status;
+  m->status = response_status(status);
+  response_null_body(m);
+}
+
+// The status a message read off a wire carries, which is the peer's and is
+// not held to what a constructor's init may say.
+void tsi_msg_set_wire_status(TsMessage *m, int32_t code) {
   if (code < 200 || code > 599) {
     tsi_throw_message("a Response status has to be between 200 and 599");
   }
   m->status = code;
 }
+
+// `statusText`, which WebIDL reads as a `ByteString` and the standard then
+// holds to the reason phrase's grammar: a tab, a space, the visible ASCII
+// and the bytes above it.
+void ts_msg_set_status_text(TsMessage *m, TsString *text) {
+  if (!text) return;
+  const unsigned char *p = (const unsigned char *)tsi_bytes(text);
+  size_t n = (size_t)text->len;
+  int grammar = 1;
+  int64_t unit = 0;
+  for (size_t i = 0; i < n;) {
+    uint32_t c = p[i];
+    size_t more = c < 0x80 ? 0 : c < 0xE0 ? 1 : c < 0xF0 ? 2 : 3;
+    if (more) c &= 0x3Fu >> more;
+    for (size_t k = 1; k <= more && i + k < n; k++) c = (c << 6) | (p[i + k] & 0x3Fu);
+    if (c > 255) {
+      char msg[160];
+      snprintf(msg, sizeof msg,
+               "Cannot convert argument to a ByteString because the character at index "
+               "%lld has a value of %u which is greater than 255.",
+               (long long)unit, c > 0xFFFF ? 0xD800 + ((c - 0x10000) >> 10) : c);
+      tsi_throw_named("TypeError", msg);
+    }
+    if (c != '\t' && (c < 0x20 || c == 0x7F)) grammar = 0;
+    i += more + 1;
+    unit++;
+  }
+  if (!grammar) tsi_throw_named("TypeError", "Invalid statusText");
+  tsi_msg_set_status_text(m, (const char *)p, n);
+}
+
+// A `Response` init that is a value, read in the standard's order: the
+// status and the reason phrase, then the headers, then whether a status
+// that has no body was given one.
+void ts_response_init(TsMessage *m, double status, TsString *status_text) {
+  uint64_t bits;
+  memcpy(&bits, &status, sizeof bits);
+  int32_t code = bits == TS_OPT_NUM_UNDEF ? m->status : response_status(status);
+  ts_msg_set_status_text(m, status_text);
+  m->status = code;
+}
+
+// The init's headers over the one a body brought: a `content-type` the init
+// names replaces the body's, which the standard reaches by filling first and
+// adding the body's only where none was given.
+void ts_response_init_headers(TsMessage *m, TsHeaders *init) {
+  if (!init) return;
+  if (!m->headers) m->headers = tsi_headers_new(1);
+  if (tsi_headers_find(init, "content-type", 12) >= 0) {
+    headers_remove(m->headers, "content-type", 12);
+  }
+  ts_headers_fill_from(m->headers, init);
+}
+
+void ts_response_init_done(TsMessage *m) { response_null_body(m); }
 
 TsHeaders *ts_headers_new(void) { return tsi_headers_new(1); }
 
