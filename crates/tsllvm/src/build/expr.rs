@@ -274,32 +274,6 @@ impl<'a> Builder<'a> {
                         self.start(good);
                         Ok((RValue::Use(v), w, r))
                     }
-                    // A class narrowed to one under it. TypeScript does not
-                    // look and node reads whatever is there; a wrong layout
-                    // here is a wrong load, so the assertion is the test
-                    // `instanceof` makes and a value that fails it stops.
-                    Some(w) if crate::infer::Infer::downcast_base(self.a, &got, &w).is_some() => {
-                        let base = crate::infer::Infer::downcast_base(self.a, &got, &w).unwrap_or_default();
-                        let Ty::Class(target) = w.inner().clone() else { unreachable!("a downcast names a class") };
-                        let v = self.materialise(rv, got.clone(), r);
-                        let good = self.fresh();
-                        let bad = self.fresh();
-                        if got.is_opt() {
-                            let nullish = self.is_nullish(v.clone(), &got);
-                            let probe = self.fresh();
-                            self.terminate(Term::If { cond: nullish, then: bad, else_: probe });
-                            self.start(probe);
-                        }
-                        let test = RValue::IsInstance { value: v.clone(), base, class: target };
-                        let ok = self.into_temp(test, Ty::Bool, Repr::Int);
-                        self.terminate(Term::If { cond: ok, then: good, else_: bad });
-                        self.start(bad);
-                        let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
-                        self.emit(StmtKind::Eval(refuse));
-                        self.terminate(Term::Unreachable);
-                        self.start(good);
-                        Ok((RValue::Use(v), w.inner().clone(), r))
-                    }
                     // `T | undefined as T`, which is `x!` written the other
                     // way round. A payload that is not a pointer is in a box,
                     // so this is the read back out of it rather than a
@@ -1435,25 +1409,46 @@ impl<'a> Builder<'a> {
         (RValue::Use(Operand::Copy(Place::Local(out))), want, repr)
     }
 
+    /// A function out of a described box, at the signature the position
+    /// names. The box says which signature went in: one with another entry
+    /// is adapted, one the position's type does not take stops the program,
+    /// and what is left has the entry asked for and is read as it is.
     fn unbox_function(&mut self, value: Operand, of: &Ty, target: &crate::ty::FnTy, repr: Repr) -> (RValue, Ty, Repr) {
         let want = Ty::Fn(Box::new(target.clone()));
-        let sources: Vec<Ty> = {
+        let (sources, foreign): (Vec<Ty>, Vec<Ty>) = {
             let boxed = std::cell::RefCell::default();
             let assuming = std::cell::RefCell::default();
             let widened = std::cell::RefCell::default();
             let viewed = std::cell::RefCell::default();
             let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false, type_level: false };
-            self.a.described.iter().filter(|source| {
-                matches!(source, Ty::Fn(signature) if !crate::ty::fn_abi_same(signature, target, self.a.target))
-                    && relation.compatible(source, &want)
-            }).cloned().collect()
+            let functions = || self.a.described.iter().filter(|source| matches!(source, Ty::Fn(_)) && **source != want);
+            let taken = |source: &Ty| relation.compatible(source, &want);
+            (
+                functions()
+                    .filter(|source| matches!(source, Ty::Fn(signature) if !crate::ty::fn_abi_same(signature, target, self.a.target)) && taken(source))
+                    .cloned()
+                    .collect(),
+                functions().filter(|source| !taken(source)).cloned().collect(),
+            )
         };
-        if sources.is_empty() {
+        if sources.is_empty() && foreign.is_empty() {
             let got = self.tagged_member_read(of, &want, value, repr);
             return (RValue::Use(got), want, repr);
         }
         let out = self.temp(want.clone(), repr);
         let join = self.fresh();
+        for source in foreign {
+            let tag = self.desc_tag(of);
+            let matches = self.into_temp(RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(source), tag }, Ty::Bool, Repr::Int);
+            let stop = self.fresh();
+            let next = self.fresh();
+            self.terminate(Term::If { cond: matches, then: stop, else_: next });
+            self.start(stop);
+            let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(refuse));
+            self.terminate(Term::Unreachable);
+            self.start(next);
+        }
         for source in sources {
             let Ty::Fn(signature) = &source else { continue };
             let tag = self.desc_tag(of);

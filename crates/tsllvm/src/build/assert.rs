@@ -19,6 +19,18 @@ impl<'a> Builder<'a> {
         relation.asserted(got, want)
     }
 
+    /// Whether some value is both types: one goes where the other is
+    /// wanted, in either direction, or an assertion between them has a
+    /// reading.
+    pub(in crate::build) fn comparable(&self, a: &Ty, b: &Ty) -> bool {
+        let boxed = std::cell::RefCell::default();
+        let assuming = std::cell::RefCell::default();
+        let widened = std::cell::RefCell::default();
+        let viewed = std::cell::RefCell::default();
+        let relation = TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false, type_level: false };
+        relation.compatible(a, b) || relation.compatible(b, a) || relation.asserted(a, b).is_some()
+    }
+
     /// `TypeRelation::taken_by_all`, asked again where the store is built.
     pub(in crate::build) fn taken_by_all(&self, types: &[Ty]) -> Option<Ty> {
         let boxed = std::cell::RefCell::default();
@@ -37,6 +49,17 @@ impl<'a> Builder<'a> {
             Asserted::Widened => self.convert(RValue::Use(value), got.clone(), repr, want, wr),
             Asserted::Renamed | Asserted::Settled => (RValue::Use(value), want.clone(), repr),
             Asserted::Tagged => self.checked_narrow(RValue::Use(value), got.clone(), repr, want)?,
+            Asserted::Instance(base) => {
+                let Ty::Class(class) = want.inner().clone() else { unreachable!("`Asserted::Instance` names a class") };
+                let test = RValue::IsInstance { value: value.clone(), base: base.clone(), class };
+                let held = self.into_temp(test, Ty::Bool, Repr::Int);
+                let (good, bad) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: held, then: good, else_: bad });
+                self.start(bad);
+                self.stop_asserting();
+                self.start(good);
+                (RValue::Use(value), want.clone(), repr)
+            }
             Asserted::Present(payload) => {
                 let absent = self.is_nullish(value.clone(), got);
                 self.stop_where(absent);
@@ -76,7 +99,7 @@ impl<'a> Builder<'a> {
         self.start(good);
     }
 
-    fn stop_asserting(&mut self) {
+    pub(in crate::build) fn stop_asserting(&mut self) {
         let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(refuse));
         self.terminate(Term::Unreachable);
@@ -220,7 +243,7 @@ impl<'a> Builder<'a> {
     /// container of such words is the same container under either type.
     fn held_alike(&self, plan: &Asserted, got: &Ty, want: &Ty) -> bool {
         match plan {
-            Asserted::Renamed | Asserted::Settled => true,
+            Asserted::Renamed | Asserted::Settled | Asserted::Instance(_) => true,
             Asserted::Widened => got == want || matches!((got, want), (Ty::Shape(_) | Ty::Class(_), Ty::Union(_))),
             Asserted::Tagged => false,
             Asserted::Present(payload) => {

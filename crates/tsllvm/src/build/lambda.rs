@@ -1453,6 +1453,28 @@ impl<'a> Builder<'a> {
         {
             return self.convert(rv, ty, r, to, wr);
         }
+        // What crosses is read as an assertion reads it, nothing having
+        // proved it: a method's parameter is checked both ways round by
+        // `tsc`, so a handler written for a subclass is handed its base, and
+        // the test `x as Sub` makes is the one that stops the wrong one.
+        let reading = self.asserted(&from, to);
+        if let Some(reading) = reading.as_ref().filter(|reading| reading.composite()) {
+            let held = self.materialise(rv.clone(), from.clone(), Repr::F64);
+            match self.read_asserted(reading, held, &from, Repr::F64, to, wr) {
+                Ok(read) => return (RValue::Use(read), to.clone(), wr),
+                Err(error) => self.record(error),
+            }
+        }
+        // Two types with no value in common, which an assertion through
+        // `unknown` puts either side of one signature: `(x: number) => R`
+        // read as `(x: string) => R`. Nothing converts one into the other,
+        // so a call that gets this far stops as the assertion would.
+        if reading.is_none() && !self.comparable(&from, to) {
+            self.stop_asserting();
+            let after = self.fresh();
+            self.start(after);
+            return (RValue::Use(zero_of(to, wr)), to.clone(), wr);
+        }
         self.convert(rv, from, Repr::F64, to, wr)
     }
 

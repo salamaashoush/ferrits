@@ -711,6 +711,12 @@ impl TypeRelation<'_> {
         if self.tag_names(got, want) {
             return Some(Asserted::Tagged);
         }
+        if !got.is_opt()
+            && !want.is_opt()
+            && let Some(base) = crate::infer::Infer::downcast_base(self.a, got, want)
+        {
+            return Some(Asserted::Instance(base));
+        }
         let each = |from: &Ty, to: &Ty| self.asserted(from, to).map(Box::new);
         match (got, want) {
             (Ty::Opt(g, has), Ty::Opt(w, keeps)) if (!has.null || keeps.null) && (!has.undef || keeps.undef) => {
@@ -1099,6 +1105,9 @@ pub(crate) enum Asserted {
     Renamed,
     /// The member a tagged value holds, which its tag is asked for.
     Tagged,
+    /// A class read as one under it, which `instanceof` is asked for. The
+    /// name is the class the test starts from.
+    Instance(String),
     /// An absence asserted away: the value is tested, then its payload read.
     Present(Box<Asserted>),
     /// An absence kept, and the payload read where there is one.
@@ -1119,7 +1128,7 @@ impl Asserted {
         match self {
             Asserted::Widened | Asserted::Renamed | Asserted::Tagged => false,
             Asserted::Present(payload) | Asserted::Optional(payload) => payload.composite(),
-            Asserted::Members(_) | Asserted::Each(_) | Asserted::Settled => true,
+            Asserted::Instance(_) | Asserted::Members(_) | Asserted::Each(_) | Asserted::Settled => true,
         }
     }
 }
