@@ -704,12 +704,29 @@ impl<'a> Infer<'a> {
         self.checked().opaque = false;
         let raised = if matches!(declared, Ty::Any) { None } else { self.raise(declared) };
         let whole = !self.checked().opaque;
+        // A member of an object a test narrowed: `entry.version` under
+        // `entry is Entry & { version: string }`. The member itself was never
+        // tested, so nothing narrows it as a reference; what it holds changed
+        // because what it is read off did, and the check stage's reading of
+        // the member is the one that knows.
+        let object_narrowed = match reference {
+            oxc_ast::ast::Expression::StaticMemberExpression(m) => {
+                let object = m.object.node_id();
+                self.checked_type(object).is_some_and(|held| {
+                    let c = &mut self.checked().checker;
+                    c.declared_type_at(file, object).is_some_and(|d| !c.same_type(d, held))
+                })
+            }
+            _ => false,
+        };
         let literals = match raised {
             Some(raised) if whole => {
                 let over = self.checked().checker.narrow_reference(file, node, raised);
                 let c = &mut self.checked().checker;
                 if !c.same_type(over, raised) {
                     n = over;
+                    true
+                } else if object_narrowed && !c.same_type(n, raised) {
                     true
                 } else if c.declared_type_at(file, node).is_some_and(|d| !c.same_type(d, n)) {
                     // A store the check stage reads in its own terms, a

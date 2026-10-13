@@ -1387,8 +1387,41 @@ impl<'a> Infer<'a> {
                 self.err(span, format!("expected `{w}`, found `{g}`: {why}"));
                 return;
             }
+            // Two object types print a few members each and stop, so the one
+            // that does not fit is named: it is what a reader can act on.
+            if let Some(why) = self.member_out_of_place(got, want) {
+                self.err(span, format!("expected `{w}`, found `{g}`: {why}"));
+                return;
+            }
             self.err(span, format!("expected `{w}`, found `{g}`"));
         }
+    }
+
+    /// The first member of an object type that keeps a value of another
+    /// from being one: held at a type the member does not take, or missing
+    /// where it is required. A member the target does not declare is no
+    /// reason, an object being free to have more than its type names.
+    fn member_out_of_place(&self, got: &Ty, want: &Ty) -> Option<String> {
+        let (Ty::Shape(gi) | Ty::Iface(gi), Ty::Shape(wi) | Ty::Iface(wi)) = (got.inner(), want.inner()) else {
+            return None;
+        };
+        let held = &self.a.shapes.get(*gi as usize)?.fields;
+        for member in &self.a.shapes.get(*wi as usize)?.fields {
+            match held.iter().find(|h| h.name == member.name) {
+                Some(h) if !self.compatible(&h.ty, &member.ty) => {
+                    let mut path = vec![format!("`{}`", member.name)];
+                    let why = self.why_not(&h.ty, &member.ty, &mut path, 1).unwrap_or_else(|| {
+                        format!("is a `{}` where a `{}` is wanted", self.a.show(&h.ty), self.a.show(&member.ty))
+                    });
+                    return Some(format!("{} {why}", path.join("")));
+                }
+                None if !member.may_be_absent() && !member.optional => {
+                    return Some(format!("`{}` is missing", member.name));
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     /// The field a member of one discriminated union holds at a type the
