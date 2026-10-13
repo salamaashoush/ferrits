@@ -225,6 +225,13 @@ pair is a value view and the test is made where it is awaited, without the
 box an `unknown` crossing costs. [The contract](contract.md) names what
 differs from node: the test is where the assertion is written.
 
+A class read as one under it is a reading of the same rule, the one
+`instanceof` tests, and the adapter a function value crosses a signature on
+asks the rule too. It used to convert each argument as an assignment
+would, which is unchecked in the one direction `tsc` allows and an
+assignment does not: a method's parameter is bivariant, so a handler for a
+subclass was handed its base and read a field past the end of it.
+
 Three lines of the ten were not assertions. A `DecompressionStream`
 asserted to the pair of its two halves is a value the runtime lays out
 where a layout is wanted, and nothing took one: `{ length: number }`

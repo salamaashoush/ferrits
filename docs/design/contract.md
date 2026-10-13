@@ -175,7 +175,24 @@ the answer.
   `ts_fn_missing_arg`, node passing `undefined`. Where the parameter has either
   it diverges from nothing. Both are the `x as T` rule one level out: reading a
   string as a double is a wrong load rather than a wrong answer.
-  `tests/conformance/fn_adapter.ts` is the half that agrees.
+  `tests/conformance/fn_adapter.ts` is the half that agrees. A class handed
+  to a parameter declared as one under it is the same reading: `tsc` checks a
+  method's parameter both ways round, so `{ handle: (d: Dog) => ... }` goes
+  where `handle(a: Animal)` is declared, and the `Animal` that arrives is
+  asked which class it is as `a as Dog` would ask.
+  `tests/divergent/method_parameter_downcast.ts`.
+- A method read off its object and called has no receiver, and a read or a
+  write through `this` throws node's `TypeError` naming the property, where
+  the read is. One thing differs: `JSON.stringify(this)` answers `undefined`
+  in node from a method declared to answer a string, and throws here.
+  `tests/conformance/method_called_off_its_object.ts` and
+  `tests/divergent/method_off_object_whole_receiver.ts`.
+- A function asserted to a signature it does not have is checked. One read
+  out of an `unknown` is asked which signature went in, and one no
+  conversion carries into the asserted type stops; one asserted where both
+  signatures are known stops at the first argument that has no reading
+  under the parameter it reaches. node calls the function with whatever was
+  passed. `tests/divergent/function_assertion_unrelated.ts`.
 - A call through an overload-set value reads its answer out of the widest of
   the set with the tag checked, so a value that is not the member the call
   matched stops. node has no set to match against and no tag to check: the
