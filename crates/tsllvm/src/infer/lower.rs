@@ -271,7 +271,7 @@ impl<'a> Infer<'a> {
             _ => return None,
         }
         let lowered = self.lower(span, t).ok()?;
-        matches!(lowered, Ty::StrLit(_) | Ty::StrSet(_) | Ty::NumSet(_) | Ty::BoolLit(_)).then_some(lowered)
+        matches!(lowered.inner(), Ty::StrLit(_) | Ty::StrSet(_) | Ty::NumSet(_) | Ty::BoolLit(_)).then_some(lowered)
     }
 
     /// What a `let x;` holds: every value assigned to it, each at the base

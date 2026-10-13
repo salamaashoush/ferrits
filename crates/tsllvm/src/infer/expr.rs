@@ -789,14 +789,18 @@ impl<'a> Infer<'a> {
                     }
                     // A position wanting a literal reads the literal a binding
                     // holds, `{ version: VERSION }` under `version: 1`, where
-                    // infer widened the binding's own type.
-                    if let Some(want) = hint
-                        && matches!(want.inner(), Ty::StrLit(_) | Ty::StrSet(_) | Ty::NumSet(_) | Ty::BoolLit(_))
+                    // infer widened the binding's own type. So does a read
+                    // under `as const`, which keeps what the binding is:
+                    // `{ group } as const` over `const group = dev ? "a" :
+                    // undefined` holds `"a" | undefined`.
+                    let literal = |t: &Ty| matches!(t.inner(), Ty::StrLit(_) | Ty::StrSet(_) | Ty::NumSet(_) | Ty::BoolLit(_));
+                    let wanted = hint.filter(|want| literal(want));
+                    if (wanted.is_some() || self.const_ctx)
                         && let Some(declared) = self.var_ty_of(s).cloned()
-                        && !matches!(declared.inner(), Ty::StrLit(_) | Ty::StrSet(_) | Ty::NumSet(_) | Ty::BoolLit(_))
+                        && !literal(&declared)
                         && let Some(t) = self.checked_literal(e.node_id(), id.span)
                         && t.widen_lits() == declared.widen_lits()
-                        && self.compatible(&t, want)
+                        && wanted.is_none_or(|want| self.compatible(&t, want))
                     {
                         return t;
                     }

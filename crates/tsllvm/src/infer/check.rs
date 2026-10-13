@@ -976,8 +976,23 @@ impl<'a> Infer<'a> {
             };
             let inside = own.unwrap_or_else(|| ty.clone().without_undef());
             if let Some(init) = &p.initializer {
-                let got = self.in_body_elsewhere(init, Some(&inside));
-                self.check_assign(init.span(), &got, &inside);
+                // Against what the parameter declares. A body compiled for
+                // the layout one call handed it holds that layout here, is
+                // only entered with the argument, and never runs its
+                // default: `options: Options = {}` handed a literal whose
+                // members are all required is not asking `{}` to have them.
+                let declared = match &p.type_annotation {
+                    Some(annotation) if *ty != Ty::Error => {
+                        let quiet = std::mem::replace(&mut self.quiet, true);
+                        let written = self.resolve(&annotation.type_annotation).without_undef();
+                        self.quiet = quiet;
+                        (!matches!(written, Ty::Error)).then_some(written)
+                    }
+                    _ => None,
+                };
+                let against = declared.unwrap_or_else(|| inside.clone());
+                let got = self.in_body_elsewhere(init, Some(&against));
+                self.check_assign(init.span(), &got, &against);
             }
             let bound = if p.initializer.is_some() { inside } else { ty.clone() };
             self.bind_pattern(&p.pattern, bound, true);
