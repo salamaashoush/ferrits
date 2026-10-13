@@ -1195,7 +1195,13 @@ impl<'a> Builder<'a> {
             // handler's answer is asked for this, the checker having made
             // such a handler answer the promise: `infer::adopting_handler`.
             if let (Ty::Sum(_), Ty::Promise(settled)) = (&g, want)
-                && self.a.tagged_members(&g).is_some_and(|members| members.iter().any(|m| matches!(m, Ty::Promise(_))))
+                && self.a.tagged_members(&g).is_some_and(|members| {
+                    members.iter().any(|m| matches!(m, Ty::Promise(_)))
+                        && members.iter().all(|m| {
+                            matches!(m, Ty::Promise(_))
+                                || self.asserted(m, settled) == Some(crate::relation::Asserted::Widened)
+                        })
+                })
             {
                 let value = self.materialise(rv, ty.clone(), repr);
                 let (promise, settled) = (want.clone(), (**settled).clone());
@@ -4390,8 +4396,18 @@ impl<'a> Builder<'a> {
                 (crate::ty::value_kind(&ty), crate::ty::value_kind(lt.inner())),
                 (Some(r), Some(l)) if r != l && r <= 5 && l <= 5
             );
+            // A `false` the result has no place for: `(full && m.get(k)) ||
+            // other` is typed by what `||` keeps of it, which is never the
+            // `false`, so the branch answers the absence the result does have
+            // and the `||` around it goes on to its right as it would have.
+            let dropped = l.operator == LogicalOperator::And
+                && lt.is_bool()
+                && !lt.is_opt()
+                && !matches!(ty.inner(), Ty::Bool | Ty::BoolLit(_) | Ty::Sum(_) | Ty::Unknown);
             let kept = if let Some(absent) = falsy {
                 self.convert(RValue::Use(lv), absent, lr, &ty, repr).0
+            } else if dropped {
+                RValue::Use(zero_of(&ty, repr))
             } else if !excluded && literal_can_be(&checked, l.operator != LogicalOperator::And) {
                 self.convert(RValue::Use(lv), lt, lr, &ty, repr).0
             } else {

@@ -197,6 +197,17 @@ impl<'a> Infer<'a> {
         // unique one the whole program shares, which is also what an import
         // resolves to.
         let key = self.fn_key(name)?.clone();
+        self.specialise_keyed(c, key, sig)
+    }
+
+    /// The same, for a callee already known by the name the program shares:
+    /// one reached through a module's namespace, `lib.names(project)`.
+    pub(super) fn specialise_keyed(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        key: String,
+        sig: &FnSig,
+    ) -> Option<String> {
         let (decl, decl_file) = *self.plain_fns.get(&key)?;
         let over = self.param_overrides(c, &sig.params);
         if over.is_empty() {

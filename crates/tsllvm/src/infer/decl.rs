@@ -1008,6 +1008,17 @@ impl<'a> Infer<'a> {
                     return Ty::Error;
                 };
                 let sig = self.a.fns[k].clone();
+                // A structural parameter handed a layout that merely contains
+                // it compiles the callee again against that layout, as a call
+                // by the function's own name does.
+                let sig = match self.specialise_keyed(c, k.clone(), &sig) {
+                    Some(key) if self.a.fns.contains_key(&key) => {
+                        let specialised = self.a.fns[&key].clone();
+                        self.a.call_target.insert((self.scope, c.node_id()), key);
+                        specialised
+                    }
+                    _ => sig,
+                };
                 let ret = if sig.is_async { Ty::Promise(Box::new(sig.ret)) } else { sig.ret };
                 (sig.params, ret, sig.min_args, false)
             }
@@ -3359,6 +3370,21 @@ impl<'a> Infer<'a> {
                 for t in members {
                     self.collect_member(t, u);
                 }
+            }
+            // A promise of one type beside a promise of another is a
+            // promise of either: nothing writes into one, so `Promise<A> |
+            // Promise<B>` is read as `Promise<A | B>` is, and a member of the
+            // one is a member of the other. Kept as two they would be two
+            // tags over one runtime object that `then`, `catch` and `await`
+            // each had to ask about.
+            Ty::Promise(settles) if u.members.iter().any(|m| matches!(m, Ty::Promise(_)) && *m != Ty::Promise(settles.clone())) => {
+                let at = u.members.iter().position(|m| matches!(m, Ty::Promise(_))).expect("a promise member was found");
+                let Ty::Promise(held) = u.members[at].clone() else { unreachable!("the member is a promise") };
+                let mut either = UnionParts::default();
+                self.collect_member(*held, &mut either);
+                self.collect_member(*settles, &mut either);
+                let joined = self.assemble_union(Span::default(), either);
+                u.members[at] = Ty::Promise(Box::new(joined));
             }
             r => {
                 if !u.members.contains(&r) {
