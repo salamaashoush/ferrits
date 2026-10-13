@@ -1017,6 +1017,19 @@ argument: it answers `{ value, done }`, a layout rather than a type the table
 can spell, so it is the one member the checker synthesises, against the same
 lowering an async generator's `next()` has.
 
+**A stream is an `AsyncIterable` where one is asked for.** `AsyncIterable<T>`
+is an async generator's type here, and a stream handed to it becomes one with
+no body of its own. `tsi_agen_over` makes an async generator whose step is the
+stream's read, the same promise and the same question about the end. The loop
+over it is then the loop over the stream. `ts_stream_values` is that for a web
+stream and `ts_readable_values` for node's. A union of a generator and a
+stream asserted to be an `AsyncIterable` is a widening made member by member.
+`Symbol.asyncIterator in x` is answered from the type of `x` and is true of a
+stream, as node's is: a program tests for it before reading a stream by hand
+(`tests/conformance/stream_as_async_iterable.ts`). An iteration
+left early leaves the stream as it stands, where node cancels it: the stream
+goes with its last reference.
+
 ### Backpressure is the poller's interest, not a queue
 
 A stream over a connection that does not push back is a buffer that grows until
