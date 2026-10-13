@@ -501,7 +501,11 @@ impl<'a> Builder<'a> {
             return Ok(self.convert(rv, t, r, &want, wr));
         }
         if let Some(c) = self.class_value(&m.object) {
-            if let Some(read) = self.static_read(&c, prop) {
+            let named = super::statics::Statics::Named(c.clone());
+            if let Some(read) = self.static_get(&named, prop, None, m.span)? {
+                return Ok(read);
+            }
+            if let Some(read) = self.class_constant(&c, prop) {
                 return Ok(read);
             }
             if let Some(member) = crate::api::find(&c, prop).filter(|m| m.value.is_some() || m.plain_call()) {
@@ -522,16 +526,22 @@ impl<'a> Builder<'a> {
         if self.global_name(&m.object).is_none() && let Some(ns) = self.namespace_of(&m.object) {
             return self.module_property(Dep::Builtin(ns), prop, m.span, m.node_id());
         }
-        // A class's constructor as a value: its static, the class's own
-        // variable, which the checker has made sure no class below redeclares.
-        // An optional member the class has none of reads `undefined`.
+        // A class's constructor as a value: its static, which is the
+        // class's own variable where no class below declares it again and
+        // otherwise whichever the value's class has. An optional member the
+        // class has none of reads `undefined`, and its name and length are
+        // the function's own, read off the value below.
         if let Some(Ty::Fn(sig)) = self.node_ty_opt(m.object.node_id()).map(|t| t.inner().clone())
             && let Some(class) = crate::infer::class_constructed(&sig)
+            && (self.a.static_member(&class, prop).is_some() || !matches!(prop, "name" | "length"))
         {
-            if let Some(read) = self.static_read(&class, prop) {
-                let (orv, ot, or_) = self.expr(&m.object)?;
-                let _ = self.materialise(orv, ot, or_);
-                return Ok(read);
+            if self.a.static_member(&class, prop).is_some()
+                && let Some(of) = self.statics_of(&m.object)?
+            {
+                let want = (self.node_ty(node), self.node_repr(node));
+                if let Some(read) = self.static_get(&of, prop, Some(want), m.span)? {
+                    return Ok(read);
+                }
             }
             let ty = self.node_ty(node);
             let repr = self.node_repr(node);
@@ -700,35 +710,18 @@ impl<'a> Builder<'a> {
         Ok(RValue::Use(Operand::Copy(Place::Local(out))))
     }
 
-    /// A class's static, read: a field's global, a getter's call or a method
-    /// as a value, whichever the nearest class declares.
-    fn static_read(&mut self, class: &str, prop: &str) -> Option<(RValue, Ty, Repr)> {
-        // A class's own name and its constructor's length, where it declares
-        // no static of either name, which are constants of the declaration.
-        if self.a.static_member(class, prop).is_none() {
-            let info = self.a.classes.get(class)?;
-            return match prop {
-                "name" => {
-                    let name = self.class_js_name(class);
-                    Some((RValue::Use(Operand::Const(Const::Str(self.intern(&name)))), Ty::Str, Repr::F64))
-                }
-                "length" => Some((RValue::Use(Operand::Const(Const::F64((info.ctor_length as f64).to_bits()))), Ty::Num, Repr::F64)),
-                _ => None,
-            };
-        }
-        match self.a.static_member(class, prop)? {
-            crate::infer::StaticMember::Field(owner, f) => {
-                let g = Analysis::static_global(&owner, prop);
-                Some((RValue::Load(Place::Global(g)), f.ty, f.repr))
+    /// A class's own name and its constructor's length, where the class is
+    /// written by name and declares no static of either name: constants of
+    /// the declaration.
+    fn class_constant(&mut self, class: &str, prop: &str) -> Option<(RValue, Ty, Repr)> {
+        let info = self.a.classes.get(class)?;
+        match prop {
+            "name" => {
+                let name = self.class_js_name(class);
+                Some((RValue::Use(Operand::Const(Const::Str(self.intern(&name)))), Ty::Str, Repr::F64))
             }
-            crate::infer::StaticMember::Getter(getter) => {
-                let rv = self.user_call(getter.ll_name.clone(), Vec::new(), getter.ret.clone(), getter.ret_repr);
-                Some((rv, getter.ret, getter.ret_repr))
-            }
-            crate::infer::StaticMember::Method(key) => {
-                let sig = self.a.fns.get(&key).cloned()?;
-                Some(self.fn_as_value(&key, &sig))
-            }
+            "length" => Some((RValue::Use(Operand::Const(Const::F64((info.ctor_length as f64).to_bits()))), Ty::Num, Repr::F64)),
+            _ => None,
         }
     }
 
@@ -898,6 +891,16 @@ impl<'a> Builder<'a> {
         // A class over a runtime value leaves what it does not declare to the
         // value, which is this same pointer.
         let base = crate::infer::Infer::member_receiver(self.a, base, prop);
+        if let Ty::Fn(signature) = &base
+            && !self.a.cast_reads.contains(&node)
+            && let Some(class) = crate::infer::class_constructed(signature)
+            && self.a.static_member(&class, prop).is_some()
+        {
+            let of = super::statics::Statics::Value(o.clone(), class);
+            if let Some(read) = self.static_get(&of, prop, Some((ty.clone(), repr)), span)? {
+                return Ok(read);
+            }
+        }
         if matches!(&base, Ty::Fn(signature) if prop == "prototype" || self.a.cast_reads.contains(&node) || signature.properties.is_some_and(|shape| self.a.shapes[shape as usize].field(prop).is_some())) {
             return Ok(self.function_property_get(o, prop, &ty, repr));
         }

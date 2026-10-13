@@ -314,6 +314,10 @@ pub struct Builder<'a> {
     reachable: HashSet<BlockId>,
     /// The receiver of the method being built, which is its first local.
     this_local: Option<LocalId>,
+    /// The class whose static body is about to be built, where the class
+    /// keeps its statics on its constructor value: the body reaches what
+    /// that evaluation captured through its receiver.
+    static_home: Option<String>,
     /// The body being built is a method's `.detached` variant, which runs
     /// only where it was called with no receiver: every read or write
     /// through `this` throws node's `TypeError` where it is.
@@ -549,6 +553,7 @@ mod lit;
 mod member;
 mod new;
 mod plumb;
+mod statics;
 mod stmt;
 mod witness;
 pub mod lower;

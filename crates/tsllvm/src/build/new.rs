@@ -49,9 +49,17 @@ impl<'a> Builder<'a> {
         let shape = self.capture_layout(&local.captures, None, false, true);
         self.file = saved_file;
         self.scope = saved_scope;
-        if let Some(base) = &self.a.classes[class].base {
+        let info = &self.a.classes[class];
+        if let Some(base) = &info.base {
             let ty = Ty::Fn(Box::new(self.a.classes[base].constructor_type()));
-            self.envs[shape as usize].push(crate::mir::EnvSlot { ll: "ptr", ty, cell: false });
+            self.envs[shape as usize].insert(CLASS_BASE_SLOT as usize, crate::mir::EnvSlot { ll: "ptr", ty, cell: false });
+        }
+        if self.a.statics_on_value(class) {
+            for f in &info.statics {
+                self.envs[shape as usize].push(crate::mir::EnvSlot {
+                    ll: f.ty.ll_repr(f.repr), ty: f.ty.clone(), cell: false,
+                });
+            }
         }
         self.class_envs.insert(class.to_string(), shape);
         Some(shape)
@@ -63,10 +71,9 @@ impl<'a> Builder<'a> {
         let mut current = class.to_string();
         while let Some(base) = self.a.classes[&current].base.clone() {
             let Some(base_local) = self.a.class_closures.get(&base).cloned() else { break };
-            let index = self.a.class_closures[&current].captures.len() + 1;
             let ty = Ty::Fn(Box::new(self.a.classes[&base].constructor_type()));
             let ctor = self.into_temp(RValue::Load(Place::Field {
-                base: env, index: index as u32, owner: FieldOwner::Env(shape),
+                base: env, index: CLASS_BASE_SLOT, owner: FieldOwner::Env(shape),
             }), ty, Repr::F64);
             let (field, _) = self.a.classes[class].field(&base_local.constructor_field).unwrap();
             self.emit(StmtKind::Assign(Place::Field {
@@ -95,7 +102,7 @@ impl<'a> Builder<'a> {
             base: ctor, index: 1, owner: FieldOwner::Closure,
         }), Ty::Undef, Repr::F64).local().unwrap();
         self.body.locals[env as usize].borrows = Some(ctor);
-        self.bind_environment(&local.captures, env, shape, 1);
+        self.bind_environment(&local.captures, env, shape, self.a.class_capture_slot(class));
         Ok(())
     }
 
@@ -143,10 +150,39 @@ impl<'a> Builder<'a> {
             Some(local) => self.capture_values(&local.captures, None, false, true, span)?,
             None => Vec::new(),
         };
-        if let Some(base) = base_value { env_values.push(base); }
+        if let Some(base) = base_value { env_values.insert(CLASS_BASE_SLOT as usize, base); }
+        // A static kept on the value starts as nothing and is written where
+        // the class is evaluated, in the order its initialisers are written.
+        if self.a.statics_on_value(class) {
+            env_values.extend(info.statics.iter().map(|f| zero_of(&f.ty, f.repr)));
+        }
+        self.constructor_entry(class, &info, &sig, env_shape);
+        let kind = if local.is_some() { ClosureKind::Class } else { ClosureKind::Static };
+        Ok((RValue::Closure { func, env: env_values, env_shape: env_shape.unwrap_or(0), kind, function_kind: crate::ty::FunctionKind::NonConstructor },
+            Ty::Fn(Box::new(sig)), Repr::F64))
+    }
+
+    /// The entry a class's constructor value carries, built once: it
+    /// allocates an instance and runs the constructor on it. Which class a
+    /// constructor value is, is which entry it carries.
+    pub(in crate::build) fn constructor_entry_of(&mut self, class: &str) -> String {
+        let func = format!("ts.{class}.construct");
+        if let Some(info) = self.a.classes.get(class).cloned() {
+            let sig = info.constructor_type();
+            let js_name = self.class_js_name(class);
+            let base_name = info.base.clone().map(|b| self.class_js_name(&b));
+            self.record_fn_meta(&func, &js_name, info.ctor_length as u32, super::FnKind::Class, base_name.as_deref());
+            let env_shape = self.class_environment(class);
+            self.constructor_entry(class, &info, &sig, env_shape);
+        }
+        func
+    }
+
+    fn constructor_entry(&mut self, class: &str, info: &crate::infer::ClassInfo, sig: &crate::ty::FnTy, env_shape: Option<u32>) {
+        let local = self.a.class_closures.get(class).cloned();
         if self.constructor_thunks.insert(class.to_string()) {
             let saved = self.swap_out();
-            self.body = Body::new(func.clone(), (sig.ret.clone(), Repr::F64));
+            self.body = Body::new(format!("ts.{class}.construct"), (sig.ret.clone(), Repr::F64));
             self.body.env_shape = env_shape;
             let env = self.body.new_local(Ty::Undef, Repr::F64, Some("env".into()));
             self.body.params.push(env);
@@ -161,7 +197,7 @@ impl<'a> Builder<'a> {
             self.body.argc = Some(count);
             let entry = self.fresh();
             self.start_entry(entry);
-            let input = super::lambda::AdapterInput { sig: &sig, taken: &params, count };
+            let input = super::lambda::AdapterInput { sig, taken: &params, count };
             let args: Vec<Operand> = info.ctor.iter().flatten().enumerate().map(|(i, ty)| {
                 let repr = info.ctor_repr.get(i).copied().unwrap_or(Repr::F64);
                 self.adapter_argument(&input, i, ty, i < info.ctor_min && !ty.is_opt(), repr)
@@ -195,9 +231,6 @@ impl<'a> Builder<'a> {
             self.swap_in(saved);
             self.extra.push(built);
         }
-        let kind = if local.is_some() { ClosureKind::Class } else { ClosureKind::Static };
-        Ok((RValue::Closure { func, env: env_values, env_shape: env_shape.unwrap_or(0), kind, function_kind: crate::ty::FunctionKind::NonConstructor },
-            Ty::Fn(Box::new(sig)), Repr::F64))
     }
     /// The `RegExp` object over a pattern the emitter compiled.
     ///

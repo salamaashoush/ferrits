@@ -457,7 +457,7 @@ impl<'a> Builder<'a> {
     /// The operands a call passes. Everything past the fixed parameters is
     /// packed into the rest array, which is the same array JavaScript builds
     /// for a rest parameter.
-    fn args_for(&mut self, c: &'a CallExpression<'a>, sig: &FnSig) -> R<Vec<Operand>> {
+    pub(in crate::build) fn args_for(&mut self, c: &'a CallExpression<'a>, sig: &FnSig) -> R<Vec<Operand>> {
         let frame = self.a.stack_rest.contains(&c.node_id());
         let packed = self.lower_arguments(&c.arguments, c.span, &sig.params, &sig.param_repr, sig.rest, frame)?;
         Ok(self.named_arguments(packed, sig))
@@ -1768,6 +1768,30 @@ impl<'a> Builder<'a> {
         Ok(self.convert(rv, got, got_repr, &ty, repr))
     }
 
+    /// A call to a static method, which is a free function taking the class
+    /// ahead of its arguments where its body reads `this`.
+    pub(in crate::build) fn call_static(
+        &mut self,
+        sig: &FnSig,
+        this: Option<Operand>,
+        c: &'a CallExpression<'a>,
+        ty: Ty,
+        repr: Repr,
+    ) -> R<(RValue, Ty, Repr)> {
+        let Some(this) = this else { return self.call_free(sig, c, ty, repr) };
+        let mut args = vec![this];
+        args.extend(self.args_for(c, sig)?);
+        let ret = sig.call_result();
+        let actual_repr = if sig.is_async || sig.is_generator { Repr::F64 } else { sig.ret_repr };
+        let func = Callee::Static(sig.ll_name.clone());
+        if let Some(rv) = self.call_into_frame(c, &func, &args)? {
+            return self.narrowed_call(c, rv, ret, actual_repr);
+        }
+        let rv = self.user_call(sig.ll_name.clone(), args, ret.clone(), actual_repr);
+        let (rv, got, got_repr) = self.narrowed_call(c, rv, ret, actual_repr)?;
+        Ok(self.convert(rv, got, got_repr, &ty, repr))
+    }
+
     /// A named function used as a value. A closure's ABI takes an environment
     /// pointer and passes every number as a double, which a function with
     /// integer parameters does not, so it is reached through a thunk rather
@@ -1856,9 +1880,10 @@ impl<'a> Builder<'a> {
         // A static under the same spelling, which is a free function under
         // a key only the class can reach and takes no receiver.
         if let Some(cls) = self.class_value(&m.object)
-            && let Some(sig) = self.a.static_method(&cls, name)
+            && self.a.static_method(&cls, name).is_some()
         {
-            return self.call_free(&sig, c, ty, repr).map(Some);
+            let named = super::statics::Statics::Named(cls);
+            return self.static_call(&named, name, c, ty, repr);
         }
         let (rv, rt, rr) = self.expr(&m.object)?;
         if crate::infer::Infer::iterates_itself(&rt, name) {
@@ -2163,17 +2188,40 @@ impl<'a> Builder<'a> {
             {
                 return self.call_free(&sig, c, ty, repr);
             }
-            let Some(sig) = self.a.static_method(&cls, &prop) else {
-                // The other half of the same fall-through `infer` takes: a
-                // synthesised class that is also a surface reaches its
-                // table members here rather than dead-ending on a static
-                // method it was never going to have.
-                if crate::api::find(&cls, &prop).is_some() {
-                    return self.static_table_call(c, &cls, &prop, ty, repr);
-                }
-                return err(self.file, m.span, format!("`{cls}` has no static `{prop}`"));
-            };
-            return self.call_free(&sig, c, ty, repr);
+            let named = super::statics::Statics::Named(cls.clone());
+            if let Some(called) = self.static_call(&named, &prop, c, ty.clone(), repr)? {
+                return Ok(called);
+            }
+            // The other half of the same fall-through `infer` takes: a
+            // synthesised class that is also a surface reaches its
+            // table members here rather than dead-ending on a static
+            // method it was never going to have.
+            if crate::api::find(&cls, &prop).is_some() {
+                return self.static_table_call(c, &cls, &prop, ty, repr);
+            }
+            return err(self.file, m.span, format!("`{cls}` has no static `{prop}`"));
+        }
+        // The same through the class as a value, `this.make()` in a static
+        // body or `c.create()` on a `typeof Base`: the method of whichever
+        // class the value is, called with the value as its receiver.
+        if let Some((cls, false)) = self.statics_class(&m.object) {
+            let generic = self.a.static_key(&cls, &prop).is_some_and(|key| !self.a.fns.contains_key(&key));
+            if generic
+                && let Some(key) = self.a.call_target.get(&(self.scope, c.node_id()))
+                && let Some(sig) = self.a.fns.get(key).cloned()
+            {
+                let (rv, t, r) = self.expr(&m.object)?;
+                let _ = self.materialise(rv, t, r);
+                return self.call_free(&sig, c, ty, repr);
+            }
+            let arms = self.a.static_arms(&cls, &prop, false, false);
+            if !arms.is_empty()
+                && arms.iter().all(|arm| matches!(arm.target, crate::infer::StaticTarget::Method(_)))
+                && let Some(of) = self.statics_of(&m.object)?
+                && let Some(called) = self.static_call(&of, &prop, c, ty.clone(), repr)?
+            {
+                return Ok(called);
+            }
         }
         if let Some(as_ns) = self.global_name(&m.object) {
             // A static the program added, before the table's own arms

@@ -3258,17 +3258,8 @@ impl<'a> Infer<'a> {
                     return t;
                 }
                 if let Some(c) = self.class_value(&m.object) {
-                    let prop = m.property.name.as_str();
-                    if self.a.static_field(&c, prop).is_none() {
-                        if let Some(setter) = self.a.static_accessor(&c, prop, true) {
-                            return setter.params.first().cloned().unwrap_or(Ty::Error);
-                        }
-                        if self.a.static_accessor(&c, prop, false).is_some() {
-                            self.err(m.span, format!("`{c}.{prop}` is read-only: it has no setter"));
-                            return Ty::Error;
-                        }
-                    }
-                    return self.static_member_ty(&c, prop, m.span);
+                    self.check_static_write(&c, m.property.name.as_str(), true, m.span);
+                    return self.tc_static_target(&c, m.property.name.as_str(), m.span);
                 }
                 // A property of a module rather than of a value:
                 // `process.exitCode = 2` and `process.title = "x"` have no
@@ -3294,6 +3285,13 @@ impl<'a> Infer<'a> {
                 }
                 let obj = self.tc_expr(&m.object, None);
                 let prop = m.property.name.as_str();
+                if let Ty::Fn(sig) = obj.inner()
+                    && let Some(c) = class_constructed(sig)
+                    && self.a.static_target(&c, prop, true).is_some()
+                {
+                    self.check_static_write(&c, prop, false, m.span);
+                    return self.tc_static_target(&c, prop, m.span);
+                }
                 if let Ty::Class(c) = obj.inner() {
                     if !self.a.class_member_visible(c, prop) {
                         self.err(m.span, format!("`{c}` has no property `{prop}`"));
@@ -3501,7 +3499,18 @@ impl<'a> Infer<'a> {
                 }
                 None => self.undefined(id.span, &id.name),
             },
-            SimpleAssignmentTarget::StaticMemberExpression(m) => self.tc_static_member(m),
+            SimpleAssignmentTarget::StaticMemberExpression(m) => {
+                let t = self.tc_static_member(m);
+                let prop = m.property.name.as_str();
+                if let Some(c) = self.class_value(&m.object) {
+                    self.check_static_write(&c, prop, true, m.span);
+                } else if let Some(Ty::Fn(sig)) = self.ty_at_opt(m.object.node_id()).map(|t| t.inner().clone())
+                    && let Some(c) = class_constructed(&sig)
+                {
+                    self.check_static_write(&c, prop, false, m.span);
+                }
+                t
+            }
             // `this.#n++` and `C.#s++`, which is the same place `this.#n = v`
             // and `this.#n += v` write. It was missing here and nowhere else,
             // so the two operators one apart disagreed about whether a private
@@ -3845,12 +3854,83 @@ impl<'a> Infer<'a> {
         crate::ty::builtin_named(id.name.as_str())
     }
 
+    /// A store into a static through a class that inherits it.
+    ///
+    /// JavaScript makes the static an own property of the class the store
+    /// went through and leaves the base's as it was, so `Sub.n = 5` and
+    /// `this.n += 1` with `Sub` as `this` each give `Sub` a variable the
+    /// base never sees. A class here has the slots it declares, so a store
+    /// that would land on one it inherits is refused rather than written
+    /// into the base's, which is the answer node does not give. A setter is
+    /// not that: it runs with the class as `this`, whichever class it is.
+    fn check_static_write(&mut self, class: &str, prop: &str, exact: bool, span: Span) {
+        let classes = if exact { vec![class.to_string()] } else { self.a.class_values(class) };
+        for k in classes {
+            let Some(target) = self.a.static_target(&k, prop, true) else { continue };
+            let (crate::infer::StaticTarget::Global { owner, .. }
+            | crate::infer::StaticTarget::Slot { owner, .. }) = target
+            else {
+                continue;
+            };
+            if owner == k {
+                continue;
+            }
+            let through = if exact {
+                format!("`{k}` inherits the static `{prop}` from `{owner}`")
+            } else {
+                format!("this may be `{k}`, which inherits the static `{prop}` from `{owner}`")
+            };
+            self.err(
+                span,
+                format!(
+                    "{through}, and a store through it makes `{prop}` a property of `{k}`'s own \
+                     in JavaScript, leaving `{owner}.{prop}` as it was: a static written through \
+                     a class that inherits it is not built, so write `{owner}.{prop}` or declare \
+                     `static {prop}` on `{k}`"
+                ),
+            );
+            return;
+        }
+    }
+
+    /// What a store into a class's static takes: the field's type, or what
+    /// its setter does where an accessor is all there is.
+    fn tc_static_target(&mut self, class: &str, prop: &str, span: Span) -> Ty {
+        if self.a.static_field(class, prop).is_none() {
+            if let Some(setter) = self.a.static_accessor(class, prop, true) {
+                return setter.params.first().cloned().unwrap_or(Ty::Error);
+            }
+            if self.a.static_accessor(class, prop, false).is_some() {
+                self.err(span, format!("`{class}.{prop}` is read-only: it has no setter"));
+                return Ty::Error;
+            }
+        }
+        self.static_member_ty(class, prop, span)
+    }
+
     pub(super) fn static_member_ty(&mut self, class: &str, prop: &str, span: Span) -> Ty {
         match self.a.static_member(class, prop) {
             Some(crate::infer::StaticMember::Field(_, f)) => return f.ty,
             Some(crate::infer::StaticMember::Getter(g)) => return g.ret,
             Some(crate::infer::StaticMember::Method(key)) => {
-                if let Some(sg) = self.a.fns.get(&key) {
+                if let Some(sg) = self.a.fns.get(&key).cloned() {
+                    // Read rather than called, the method is what JavaScript
+                    // hands back with no receiver: a body that reads `this`
+                    // then throws where it does, and the variant of a body
+                    // that throws there is built for instance methods only.
+                    // One that reaches what its class captured takes the
+                    // class the same way and has the same nothing to reach
+                    // it through.
+                    if sg.receiver.is_some() {
+                        self.err(
+                            span,
+                            format!(
+                                "`{class}.{prop}` takes its class as `this`, and read as a value it is \
+                                 called with none: a static method that reads its class is not built \
+                                 as a value yet, so call it where it is read or wrap the call in an arrow"
+                            ),
+                        );
+                    }
                     return Ty::Fn(Box::new(sg.as_value()));
                 }
             }
@@ -4571,17 +4651,24 @@ impl<'a> Infer<'a> {
             {
                 if prop == "name" { Ty::Str } else { Ty::Num }
             }
-            // A class's constructor as a value: its statics are the class's
-            // own variables, read as the class's, which is only the value's
-            // answer where no class below it declares the static again.
+            // A class's constructor as a value: its statics, typed as the
+            // class declares them. A class below may declare one again, and
+            // which class the value is decides whose is read, where the
+            // program runs.
             (Ty::Fn(sig), _) if class_constructed(sig).is_some() => {
                 let class = class_constructed(sig).unwrap();
-                if let Some(below) = self.a.static_redeclared_below(&class, prop) {
+                // A class below the one declaring a private static has
+                // none, and node throws where a body reads it with such a
+                // class as `this`.
+                if prop.starts_with('#')
+                    && self.a.static_member(&class, prop).is_some()
+                    && let Some(below) = self.a.class_values(&class).into_iter().find(|k| *k != class)
+                {
                     self.err(
                         m_span,
                         format!(
-                            "a `typeof {class}` may be `{below}`, which declares `{prop}` itself; \
-                             reading a static through a value whose class is not known is not built yet"
+                            "`{prop}` is private to `{class}`, and this value may be `{below}`, which has \
+                             none and throws in node where it is read: name the class, `{class}.{prop}`"
                         ),
                     );
                     return Ty::Error;

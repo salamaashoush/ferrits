@@ -23,7 +23,8 @@ impl<'a> Builder<'a> {
                 let Some(key) = self.a.local_class_nodes.get(&(self.scope, class.node_id())).cloned() else {
                     return err(self.file, class.span, "this class expression has no layout");
                 };
-                self.constructor_value(&key, class.span)
+                let made = self.constructor_value(&key, class.span)?;
+                self.class_expression(class, &key, made)
             }
             Expression::BigIntLiteral(n) => {
                 let text = n.raw.as_ref().map_or("0", |r| r.as_str());
@@ -362,12 +363,11 @@ impl<'a> Builder<'a> {
             Expression::LogicalExpression(l) => self.logical(l),
             Expression::PrivateFieldExpression(p) => {
                 let name = format!("#{}", p.field.name);
-                if let Some(cls) = self.class_value(&p.object) {
-                    let Some((owner, f)) = self.a.static_field(&cls, &name) else {
-                        return err(self.file, p.span, format!("`{cls}` has no static `{name}`"));
+                if let Some(of) = self.private_statics_of(&p.object, &name, p.span)? {
+                    return match self.static_get(&of, &name, None, p.span)? {
+                        Some(read) => Ok(read),
+                        None => err(self.file, p.span, format!("`{}` has no static `{name}`", of.class())),
                     };
-                    let g = crate::infer::Analysis::static_global(&owner, &name);
-                    return Ok((RValue::Load(Place::Global(g)), f.ty, f.repr));
                 }
                 let (orv, ot, or_) = self.expr(&p.object)?;
                 let o = self.materialise(orv, ot.clone(), or_);
@@ -4977,20 +4977,20 @@ impl<'a> Builder<'a> {
             self.emit(StmtKind::Eval(rv));
             return Ok(Some((if u.prefix { next } else { old }, wr)));
         }
-        if let Some(c) = self.class_value(&m.object)
-            && self.a.static_field(&c, prop).is_none()
-            && let Some(st) = self.a.static_accessor(&c, prop, true)
-            && let Some(g) = self.a.static_accessor(&c, prop, false)
+        // A static that is not one place: a setter, or a field a class
+        // below declares again.
+        if let Some((c, exact)) = self.statics_class(&m.object)
+            && !self.static_is_place(&c, prop, exact)
+            && let Some((want, pr)) = self.static_store_type(&c, prop, exact)
+            && self.a.static_target(&c, prop, false).is_some()
+            && let Some(of) = self.statics_of(&m.object)?
+            && let Some((rv, gt, gr)) = self.static_get(&of, prop, None, m.span)?
         {
-            let rv = self.user_call(g.ll_name.clone(), Vec::new(), g.ret.clone(), g.ret_repr);
-            let old = self.materialise(rv, g.ret.clone(), g.ret_repr);
-            let (old, next) = self.update_number(u, old, &g.ret, g.ret_repr, wr)?;
-            let want = st.params.first().cloned().unwrap_or(Ty::Num);
-            let pr = st.param_repr.first().copied().unwrap_or(Repr::F64);
+            let old = self.materialise(rv, gt.clone(), gr);
+            let (old, next) = self.update_number(u, old, &gt, gr, wr)?;
             let (srv, stt, sr) = self.convert(RValue::Use(next.clone()), Ty::Num, wr, &want, pr);
             let stored = self.materialise(srv, stt, sr);
-            let rv = self.user_call(st.ll_name, vec![stored], Ty::Void, Repr::Int);
-            self.emit(StmtKind::Eval(rv));
+            self.static_put(&of, prop, stored, (want, pr), m.span)?;
             return Ok(Some((if u.prefix { next } else { old }, wr)));
         }
         let Some(Ty::Class(cname)) = self.node_ty_opt(m.object.node_id()).map(|t| t.inner().clone()) else {

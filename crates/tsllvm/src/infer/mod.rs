@@ -59,7 +59,7 @@ mod lower;
 pub use call::compression_format;
 pub use ports::{crossable, crossable_pointer, port_property};
 pub(crate) use util::max_errors;
-pub use closure::LamBody;
+pub use closure::{LamBody, static_element_reads_this};
 pub use call::{written_name, written_object, written_prop};
 pub use sql::{Cell, SqlColumn};
 pub use decl::{ASYNC_ITERATOR, DISPOSE, ITERATOR, field_name, symbol_spelling, well_known_symbol, well_known_symbol_of, symbol_for_key, is_symbol_new, cast_to_any, define_property_call, is_integral, is_param_property, prop_name, symbolic};
@@ -422,8 +422,10 @@ pub struct ClassInfo {
     pub getters: HashMap<String, FnSig>,
     pub setters: HashMap<String, FnSig>,
     /// Static fields, in declaration order. A static is one variable the class
-    /// owns, so it is a module global rather than a slot in an instance, and a
-    /// subclass reaches the same one by walking up to whoever declared it.
+    /// owns rather than a slot in an instance: a module global where the
+    /// class is evaluated once, a slot of its constructor value where it is
+    /// evaluated each time its function runs (`Analysis::statics_on_value`).
+    /// A subclass reads the same one by walking up to whoever declared it.
     pub statics: Vec<Field>,
     /// What the program wrote onto the class's prototype after declaring
     /// it, `Object.assign(C.prototype, proto)` and `C.prototype.m = f`: a
@@ -517,6 +519,45 @@ impl ClassInfo {
 
     pub fn r#static(&self, name: &str) -> Option<&Field> {
         self.statics.iter().find(|f| f.name == name)
+    }
+}
+
+/// How a static resolves for some of the classes a class value may be.
+#[derive(Clone)]
+pub struct StaticArm {
+    /// The classes it resolves this way for, in declaration order.
+    pub classes: Vec<String>,
+    pub target: StaticTarget,
+}
+
+/// What a static names once the class is known.
+#[derive(Clone)]
+pub enum StaticTarget {
+    /// A field of a class evaluated once, which is a module global.
+    Global { owner: String, field: Field },
+    /// A field of a class evaluated where its function runs, held in that
+    /// evaluation's constructor: `hops` base constructors up from the
+    /// receiver, in environment slot `slot`.
+    Slot { owner: String, field: Field, hops: u32, slot: u32 },
+    Getter(FnSig),
+    Setter(FnSig),
+    /// The key its function is under in `fns`.
+    Method(String),
+}
+
+impl StaticTarget {
+    fn same(&self, other: &StaticTarget) -> bool {
+        match (self, other) {
+            (StaticTarget::Global { owner: a, .. }, StaticTarget::Global { owner: b, .. }) => a == b,
+            (
+                StaticTarget::Slot { owner: a, hops: x, .. },
+                StaticTarget::Slot { owner: b, hops: y, .. },
+            ) => a == b && x == y,
+            (StaticTarget::Getter(a), StaticTarget::Getter(b))
+            | (StaticTarget::Setter(a), StaticTarget::Setter(b)) => a.ll_name == b.ll_name,
+            (StaticTarget::Method(a), StaticTarget::Method(b)) => a == b,
+            _ => false,
+        }
     }
 }
 
@@ -658,7 +699,7 @@ impl Analysis {
     }
 
     /// The class that declared a static, walking up the chain, because a
-    /// subclass reads and writes the one variable its base owns.
+    /// subclass reads the one variable its base owns.
     /// A prototype slot of this class or of a base, and the class it is on.
     pub fn proto_slot(&self, class: &str, name: &str) -> Option<(String, Field)> {
         let mut cur = Some(class.to_string());
@@ -751,19 +792,128 @@ impl Analysis {
         None
     }
 
-    /// A class deriving from this one that declares a static of this name
-    /// itself, which is what a value typed as this class's constructor may
-    /// turn out to be and would answer differently.
-    pub fn static_redeclared_below(&self, class: &str, name: &str) -> Option<String> {
-        self.class_order.iter().find(|k| {
-            k.as_str() != class
-                && Infer::derives_from(self, k, class)
-                && self.classes.get(*k).is_some_and(|ci| {
-                    ci.r#static(name).is_some()
-                        || ci.static_getters.contains_key(name)
-                        || ci.static_methods.contains_key(name)
-                })
-        }).cloned()
+    /// Whether a field whose type its initialiser was left to say has one.
+    pub fn field_settled(&self, class: &str, field: &str, is_static: bool) -> bool {
+        self.classes
+            .get(class)
+            .and_then(|c| if is_static { c.r#static(field) } else { c.field(field).map(|(_, f)| f) })
+            .is_some_and(|f| !matches!(f.ty, Ty::Error))
+    }
+
+    /// Whether a class keeps its static fields in its constructor value.
+    ///
+    /// A class written in a function is evaluated each time the function
+    /// runs, and each evaluation is a class of its own with statics of its
+    /// own, so they live in that evaluation's constructor. A module's class
+    /// is evaluated once and keeps them in module globals.
+    pub fn statics_on_value(&self, class: &str) -> bool {
+        self.class_closures.get(class).is_some_and(|c| !c.global)
+    }
+
+    /// Where a class's constructor keeps what it captured: after the slot
+    /// naming itself and the one holding the constructor it extends, which
+    /// `ts_class_base` reads at a fixed place for a class it cannot name.
+    pub fn class_capture_slot(&self, class: &str) -> usize {
+        1 + usize::from(self.classes.get(class).is_some_and(|info| info.base.is_some()))
+    }
+
+    /// The environment slot a class's constructor keeps one of its own
+    /// static fields in, after its captures.
+    pub fn static_slot(&self, class: &str, name: &str) -> Option<u32> {
+        let closure = self.class_closures.get(class).filter(|c| !c.global)?;
+        let at = self.classes.get(class)?.statics.iter().position(|f| f.name == name)?;
+        Some((self.class_capture_slot(class) + closure.captures.len() + at) as u32)
+    }
+
+    /// How many base constructors lie between `class`'s and `owner`'s, each
+    /// of them a constructor value holding the next.
+    pub fn base_hops(&self, class: &str, owner: &str) -> Option<u32> {
+        let mut hops = 0;
+        let mut cur = class.to_string();
+        while cur != owner {
+            self.class_closures.get(&cur)?;
+            cur = self.classes.get(&cur)?.base.clone()?;
+            hops += 1;
+        }
+        Some(hops)
+    }
+
+    /// What a static names on one class, nearest declaration first, for a
+    /// read or for a write: at each level a field, then an accessor, then a
+    /// method, each being an own property of that level's constructor.
+    pub fn static_target(&self, class: &str, name: &str, write: bool) -> Option<StaticTarget> {
+        let mut cur = Some(class.to_string());
+        while let Some(k) = cur {
+            let ci = self.classes.get(&k)?;
+            if let Some(f) = ci.r#static(name) {
+                return Some(match self.static_slot(&k, name) {
+                    Some(slot) => StaticTarget::Slot {
+                        hops: self.base_hops(class, &k)?,
+                        owner: k,
+                        field: f.clone(),
+                        slot,
+                    },
+                    None => StaticTarget::Global { owner: k, field: f.clone() },
+                });
+            }
+            let accessor = if write { &ci.static_setters } else { &ci.static_getters };
+            if let Some(sig) = accessor.get(name).and_then(|key| self.fns.get(key)) {
+                return Some(if write {
+                    StaticTarget::Setter(sig.clone())
+                } else {
+                    StaticTarget::Getter(sig.clone())
+                });
+            }
+            if !write && let Some(key) = ci.static_methods.get(name) {
+                return Some(StaticTarget::Method(key.clone()));
+            }
+            cur = ci.base.clone();
+        }
+        None
+    }
+
+    /// Every class a value typed as `class`'s constructor may be: the class
+    /// and whatever derives from it, in declaration order.
+    pub fn class_values(&self, class: &str) -> Vec<String> {
+        self.class_order
+            .iter()
+            .filter(|k| k.as_str() == class || Infer::derives_from(self, k, class))
+            .cloned()
+            .collect()
+    }
+
+    /// How a static resolves over the classes a value may be, grouped by
+    /// what it resolves to. One arm is a static no class below declares
+    /// again, which is read as the class's own with nothing asked of the
+    /// value; more than one is a question about which class the value is.
+    ///
+    /// `exact` is a class written by name, which is that class and no other.
+    pub fn static_arms(&self, class: &str, name: &str, write: bool, exact: bool) -> Vec<StaticArm> {
+        let classes = if exact { vec![class.to_string()] } else { self.class_values(class) };
+        let mut arms: Vec<StaticArm> = Vec::new();
+        for k in classes {
+            let Some(target) = self.static_target(&k, name, write) else { continue };
+            match arms.iter_mut().find(|arm| arm.target.same(&target)) {
+                Some(arm) => arm.classes.push(k),
+                None => arms.push(StaticArm { classes: vec![k], target }),
+            }
+        }
+        arms
+    }
+
+    /// How far `owner`'s constructor is from each class a value typed as
+    /// `class`'s constructor may be, grouped the way `static_arms` groups a
+    /// field's.
+    pub fn home_arms(&self, class: &str, owner: &str) -> Vec<(Vec<String>, u32)> {
+        let mut arms: Vec<(Vec<String>, u32)> = Vec::new();
+        for k in self.class_values(class) {
+            let Some(hops) = self.base_hops(&k, owner) else { continue };
+            match arms.iter_mut().find(|(_, h)| *h == hops) {
+                Some((classes, _)) => classes.push(k),
+                None => arms.push((vec![k], hops)),
+            }
+        }
+        arms
     }
 
     /// A static accessor, the getter or the setter, on this class or a base.
@@ -909,10 +1059,18 @@ impl Analysis {
                 let shape = self.shapes.get(*s as usize)?;
                 shape.field(name).map(|(_, f)| f.ty.clone()).or_else(|| shape.accessed(name))
             }
-            Ty::Fn(sig) => sig
-                .properties
-                .and_then(|s| self.shapes.get(s as usize))
-                .and_then(|sh| sh.field(name).map(|(_, f)| f.ty.clone())),
+            // A class's constructor holds its statics ahead of anything
+            // assigned onto it, a method among them being a member to call
+            // rather than data.
+            Ty::Fn(sig) => match class_constructed(sig).and_then(|class| self.static_member(&class, name)) {
+                Some(StaticMember::Field(_, f)) => Some(f.ty),
+                Some(StaticMember::Getter(getter)) => Some(getter.ret),
+                Some(StaticMember::Method(_)) => None,
+                None => sig
+                    .properties
+                    .and_then(|s| self.shapes.get(s as usize))
+                    .and_then(|sh| sh.field(name).map(|(_, f)| f.ty.clone())),
+            },
             other if name == "length" && crate::ty::has_own_length(other) => Some(Ty::Num),
             _ => crate::api::property_on(got.inner(), name).map(|member| (member.ret)(got.inner())),
         }
@@ -993,6 +1151,16 @@ impl Analysis {
                 return Some(sig.as_value());
             }
             return None;
+        }
+        // A class's constructor carries its static methods the same way,
+        // and what calls one through a view hands it the class.
+        if let Ty::Fn(sig) = got.inner()
+            && let Some(class) = class_constructed(sig)
+            && let Some(method) = self.static_method(&class, name)
+        {
+            let mut value = method.as_value();
+            value.this_param = None;
+            return Some(value);
         }
         let m = crate::api::method(got.inner(), name)?;
         if !crate::api::thunkable(m) {
@@ -3804,8 +3972,9 @@ pub struct Infer<'a> {
     pending_getters: Vec<(String, String, FileId, Span)>,
     /// The fields whose type only their initialiser knows, waiting for a pass
     /// that may ask it. The layout is sorted by name and every slot is one
-    /// word, so a type settled later moves no offset.
-    pending_fields: Vec<(String, String, FileId, Span)>,
+    /// word, so a type settled later moves no offset. The flag says the
+    /// field is a static, a class holding the two under separate names.
+    pending_fields: Vec<(String, String, bool, FileId, Span)>,
     /// Whether the expression being typed is written outside every function
     /// and runs inside one.
     ///
@@ -4430,19 +4599,20 @@ fn typed<'a>(
     // recursive.
     // Member inference also runs when every function parameter is annotated.
     inf.each_file(|inf, _| inf.collect_expandos());
+    for key in inf.a.class_order.clone() {
+        inf.settle_static_receivers(&key);
+    }
     inf.infer_members();
     inf.infer_params();
+    // Once more, a constructor's unannotated parameters having settled.
+    for key in inf.a.class_order.clone() {
+        inf.settle_static_receivers(&key);
+    }
     // A getter whose body settled nothing still has none. Reported here rather
     // than where the class was declared, which is before any body is typed.
-    for (class, field, file, span) in std::mem::take(&mut inf.pending_fields) {
+    for (class, field, is_static, file, span) in std::mem::take(&mut inf.pending_fields) {
         inf.file = file;
-        let said = inf
-            .a
-            .classes
-            .get(&class)
-            .and_then(|c| c.field(&field).map(|(_, f)| f.ty.clone()))
-            .is_some_and(|t| !matches!(t, Ty::Error));
-        if !said {
+        if !inf.a.field_settled(&class, &field, is_static) {
             inf.err(
                 span,
                 "a field needs a type annotation, or an initialiser simple enough to \

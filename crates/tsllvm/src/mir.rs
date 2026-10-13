@@ -978,6 +978,12 @@ pub struct EnvSlot {
     pub cell: bool,
 }
 
+/// Where a class constructor's environment holds the constructor it extends.
+///
+/// After the slot naming itself and ahead of what it captured, so
+/// `ts_class_base` in `runtime/core.c` reads it off a class it cannot name.
+pub const CLASS_BASE_SLOT: u32 = 1;
+
 #[derive(Debug, Clone)]
 pub struct Block {
     pub stmts: Vec<Stmt>,

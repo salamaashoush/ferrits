@@ -1052,6 +1052,19 @@ void *ts_closure_identity(void *p) {
   return c->identity ? c->identity : p;
 }
 
+// Which class a constructor value is: every class has one entry, so the code
+// a value carries says which, through whatever adapter it arrived in.
+int32_t ts_class_is(void *value, void *entry) {
+  return ((TsClosureRef *)ts_closure_identity(value))->code == entry;
+}
+
+// The constructor a class extends, which its own keeps in the slot after the
+// one naming itself. Borrowed: the environment holds the reference.
+void *ts_class_base(void *value) {
+  TsClosureRef *c = ts_closure_identity(value);
+  return ((void **)c->env)[1];
+}
+
 // What JavaScript knows of a function's code: its name, its `length`, what
 // the printer calls it, and for a class the class it extends. The program
 // writes the table where it reads any of it, keyed by the code pointer a

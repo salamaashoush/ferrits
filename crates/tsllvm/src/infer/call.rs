@@ -4942,6 +4942,64 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// A call to a class's static method, the class written by name or
+    /// arriving as a value, or nothing where it has no method of the name.
+    fn tc_static_call(
+        &mut self,
+        cls: &str,
+        prop: &str,
+        c: &'a CallExpression<'a>,
+        hint: Option<&Ty>,
+    ) -> Option<Ty> {
+        // A generic static has no signature until this call says what
+        // its parameters are, which is the ordinary generic path.
+        let gkey = format!("{cls}.static.{prop}");
+        if let Some(g) = self.generic_statics.get(&gkey).cloned() {
+            // One body per set of type arguments, compiled as a function of
+            // its own: it has no receiver to reach an evaluation's captures
+            // and statics through, which a class written in a function
+            // keeps on the constructor that evaluation made.
+            if self.a.statics_on_value(cls) {
+                self.err(
+                    c.span,
+                    format!(
+                        "`{prop}` is a static method with type parameters of its own on a class \
+                         written in a function, which is not built: each evaluation of such a \
+                         class keeps its own statics and captures, and a generic static has no \
+                         receiver to reach them through"
+                    ),
+                );
+                return Some(Ty::Error);
+            }
+            return Some(self.tc_generic_call(c, &g, hint));
+        }
+        let sg = self.a.static_method(cls, prop)?;
+        let what = format!("`{cls}.{prop}`");
+        if c.arguments.len() < sg.min_args || c.arguments.len() > sg.params.len() {
+            self.err(
+                c.span,
+                format!("{what} takes {}..{} argument(s)", sg.min_args, sg.params.len()),
+            );
+        }
+        // `sig_result` rather than `sg.ret`: a generator's body
+        // returns nothing and what a call to one answers is the state
+        // machine, exactly as for a free `function*`.
+        let out = self.inferred_call_result(&sg);
+        let picked = self.matching_overload_set(c, prop, &format!("{cls}.static.{prop}"));
+        let answered = self.tc_call_args_min(c, &sg.params, sg.min_args, out.clone(), &what);
+        // The overload the call matched answers, as an instance
+        // method's does, and the builder reads the implementation's
+        // answer down to it.
+        if let Some(picked) = picked {
+            let narrow = overload_result(&sg, &picked);
+            if narrow != out {
+                self.record_narrow_result(c.node_id(), c.span, &out, &narrow);
+                return Some(narrow);
+            }
+        }
+        Some(answered)
+    }
+
     fn tc_member_call(
         &mut self,
         c: &'a CallExpression<'a>,
@@ -4997,50 +5055,19 @@ impl<'a> Infer<'a> {
             return self.tc_module_member_call(dep, &prop, c, m, hint);
         }
         if let Some(cls) = self.class_value(&m.object) {
-            // A generic static has no signature until this call says what
-            // its parameters are, which is the ordinary generic path.
-            let gkey = format!("{cls}.static.{prop}");
-            if let Some(g) = self.generic_statics.get(&gkey).cloned() {
-                return self.tc_generic_call(c, &g, hint);
+            if let Some(answered) = self.tc_static_call(&cls, &prop, c, hint) {
+                return answered;
             }
-            let Some(sg) = self.a.static_method(&cls, &prop) else {
-                // A class the compiler synthesised can also be a surface
-                // in the table: `Error` is both, so `Error.isError` has a
-                // line in `src/api/error.rs` and no static method here.
-                // Without this the table half was unreachable, and every
-                // member of it answered "declared but not implemented"
-                // whether or not it was built.
-                if crate::api::find(&cls, &prop).is_some() {
-                    return self.tc_surface_call(&cls, &prop, c, m.span);
-                }
-                return self.static_member_ty(&cls, &prop, m.span);
-            };
-            let what = format!("`{cls}.{prop}`");
-            if c.arguments.len() < sg.min_args || c.arguments.len() > sg.params.len() {
-                self.err(
-                    c.span,
-                    format!("{what} takes {}..{} argument(s)", sg.min_args, sg.params.len()),
-                );
+            // A class the compiler synthesised can also be a surface
+            // in the table: `Error` is both, so `Error.isError` has a
+            // line in `src/api/error.rs` and no static method here.
+            // Without this the table half was unreachable, and every
+            // member of it answered "declared but not implemented"
+            // whether or not it was built.
+            if crate::api::find(&cls, &prop).is_some() {
+                return self.tc_surface_call(&cls, &prop, c, m.span);
             }
-            // `sig_result` rather than `sg.ret`: a generator's body
-            // returns nothing and what a call to one answers is the state
-            // machine, exactly as for a free `function*`.
-            let out = self.inferred_call_result(&sg);
-            let picked =
-                self.matching_overload_set(c, &prop, &format!("{cls}.static.{prop}"));
-            let answered =
-                self.tc_call_args_min(c, &sg.params, sg.min_args, out.clone(), &what);
-            // The overload the call matched answers, as an instance
-            // method's does, and the builder reads the implementation's
-            // answer down to it.
-            if let Some(picked) = picked {
-                let narrow = overload_result(&sg, &picked);
-                if narrow != out {
-                    self.record_narrow_result(c.node_id(), c.span, &out, &narrow);
-                    return narrow;
-                }
-            }
-            return answered;
+            return self.static_member_ty(&cls, &prop, m.span);
         }
         if let Some(g) = self.global_name(&m.object) {
             // A static a program added, which is the instance case
@@ -5385,6 +5412,34 @@ impl<'a> Infer<'a> {
                 }
             }
             return recv;
+        }
+        // A static method through the class as a value: `this.make()` in a
+        // static body, `c.create()` on a `typeof Base`.
+        if let Ty::Fn(sig) = &recv
+            && let Some(cls) = crate::infer::class_constructed(sig)
+        {
+            // A generic static is picked while compiling, one body per set
+            // of type arguments, so a class below declaring the name again
+            // would be passed over where the value turns out to be it.
+            if self.generic_statics.contains_key(&format!("{cls}.static.{prop}"))
+                && let Some(below) = self.a.class_values(&cls).into_iter().find(|k| {
+                    *k != cls && self.a.classes.get(k).is_some_and(|ci| ci.static_methods.contains_key(&prop))
+                })
+            {
+                self.err(
+                    m.span,
+                    format!(
+                        "`{prop}` is a static method with type parameters of its own, and this value \
+                         may be `{below}`, which declares it again: which body runs is known only \
+                         where the program runs, and a generic static through a class value is not \
+                         built there"
+                    ),
+                );
+                return Ty::Error;
+            }
+            if let Some(answered) = self.tc_static_call(&cls, &prop, c, hint) {
+                return answered;
+            }
         }
         let in_table = crate::api::method(&recv, &prop).is_some();
         let recv = match recv {

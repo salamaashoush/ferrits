@@ -9,6 +9,54 @@ impl<'a> Infer<'a> {
         self.ty_at_opt(node).map(|ty| ty.inner().clone())
     }
 
+    /// The class whose statics a member of this object names, and whether
+    /// the object is that class and no other: written by name it is, and
+    /// arriving as a value it may be any class below.
+    fn statics_of(&self, object: &Expression<'a>) -> Option<(String, bool)> {
+        if let Some(class) = self.class_value(object) {
+            return Some((class, true));
+        }
+        match self.repr_receiver(object.node_id())? {
+            Ty::Fn(sig) => crate::infer::class_constructed(&sig).map(|class| (class, false)),
+            _ => None,
+        }
+    }
+
+    /// How a static field reads through this class: an integer only where
+    /// every class the value may be holds it as one.
+    fn static_repr(&self, class: &str, name: &str, exact: bool) -> Repr {
+        let arms = self.a.static_arms(class, name, false, exact);
+        let integral = !arms.is_empty()
+            && arms.iter().all(|arm| match &arm.target {
+                crate::infer::StaticTarget::Global { field, .. }
+                | crate::infer::StaticTarget::Slot { field, .. } => field.repr == Repr::Int,
+                _ => false,
+            });
+        if integral { Repr::Int } else { Repr::F64 }
+    }
+
+    /// A double stored into a static through this class, which every field
+    /// the store may reach has to be able to hold.
+    fn demote_static(&mut self, class: &str, name: &str, exact: bool) {
+        for arm in self.a.static_arms(class, name, true, exact) {
+            let (crate::infer::StaticTarget::Global { owner, .. }
+            | crate::infer::StaticTarget::Slot { owner, .. }) = arm.target
+            else {
+                continue;
+            };
+            if let Some(f) = self
+                .a
+                .classes
+                .get_mut(&owner)
+                .and_then(|ci| ci.statics.iter_mut().find(|f| f.name == name))
+                && f.repr != Repr::F64
+            {
+                f.repr = Repr::F64;
+                self.changed = true;
+            }
+        }
+    }
+
     /// How an element of `T[]` is held under the current assumptions.
     fn elem_r(&self, elem: &Ty) -> Repr {
         if self.force_f64 { Repr::F64 } else { self.a.elem_repr(elem) }
@@ -600,11 +648,15 @@ impl<'a> Infer<'a> {
                 // `rp_fn_instances` is what walks those.
                 let Some(sig) = self.a.fns.get(&key).cloned() else { continue };
                 let prev = self.cur_fn.replace(FnKey::Free(key));
+                self.this_sym.extend(sig.receiver.clone());
                 self.bind_param_reprs(&f.params, &sig.params, &sig.param_repr);
                 if let Some(b) = &f.body {
                     for st in &b.statements {
                         self.rp_stmt(st);
                     }
+                }
+                if sig.receiver.is_some() {
+                    self.this_sym.pop();
                 }
                 self.cur_fn = prev;
                 continue;
@@ -1758,16 +1810,18 @@ impl<'a> Infer<'a> {
             Expression::StaticMemberExpression(m) => {
                 let prop = m.property.name.as_str().to_string();
                 if let Some(c) = self.class_value(&m.object) {
-                    return self
-                        .a
-                        .static_field(&c, &prop)
-                        .map(|(_, f)| f.repr)
-                        .unwrap_or(Repr::F64);
+                    return self.static_repr(&c, &prop, true);
                 }
                 if let Some(g) = self.global_name(&m.object)
                     && g == "Math"
                 {
                     return Repr::F64;
+                }
+                if let Some((c, exact)) = self.statics_of(&m.object)
+                    && self.a.static_member(&c, &prop).is_some()
+                {
+                    self.rp_expr(&m.object);
+                    return self.static_repr(&c, &prop, exact);
                 }
                 let obj_ty = self.repr_receiver(m.object.node_id());
                 self.rp_expr(&m.object);
@@ -2431,6 +2485,36 @@ impl<'a> Infer<'a> {
                     return self.rp_named_call(&key, c);
                 }
             }
+            // The same through a class value, where the method called is
+            // whichever class the value is has: every one of them hears what
+            // the call passes, and the call answers an integer only where
+            // each does.
+            if let Some((cls, false)) = self.statics_of(&m.object) {
+                if let Some(key) = self.a.call_target.get(&(self.scope, c.node_id())).cloned()
+                    && self.a.fns.contains_key(&key)
+                    && self.a.static_key(&cls, &prop).is_some_and(|k| !self.a.fns.contains_key(&k))
+                {
+                    return self.rp_named_call(&key, c);
+                }
+                let keys: Vec<String> = self
+                    .a
+                    .static_arms(&cls, &prop, false, false)
+                    .into_iter()
+                    .filter_map(|arm| match arm.target {
+                        crate::infer::StaticTarget::Method(key) if self.a.fns.contains_key(&key) => Some(key),
+                        _ => None,
+                    })
+                    .collect();
+                if !keys.is_empty() {
+                    let mut answer = Repr::Int;
+                    for key in &keys {
+                        if self.rp_named_call(key, c) == Repr::F64 {
+                            answer = Repr::F64;
+                        }
+                    }
+                    return answer;
+                }
+            }
             let Some(Ty::Class(cname)) = obj_ty else { return self.rp_args(c) };
             let sig = self.a.classes.get(&cname).and_then(|ci| ci.methods.get(&prop)).cloned();
             let Some(sig) = sig else { return self.rp_args(c) };
@@ -2547,12 +2631,8 @@ impl<'a> Infer<'a> {
                 }
             }
             AssignmentTarget::StaticMemberExpression(m) => {
-                if let Some(c) = self.class_value(&m.object) {
-                    return self
-                        .a
-                        .static_field(&c, m.property.name.as_str())
-                        .map(|(_, f)| f.repr)
-                        .unwrap_or(Repr::F64);
+                if let Some((c, exact)) = self.statics_of(&m.object) {
+                    return self.static_repr(&c, m.property.name.as_str(), exact);
                 }
                 let obj_ty = self.repr_receiver(m.object.node_id());
                 match obj_ty {
@@ -2695,16 +2775,8 @@ impl<'a> Infer<'a> {
                 }
             }
             AssignmentTarget::StaticMemberExpression(m) => {
-                if let Some(c) = self.class_value(&m.object) {
-                    let name = m.property.name.as_str().to_string();
-                    if let Some((owner, _)) = self.a.static_field(&c, &name)
-                        && let Some(ci) = self.a.classes.get_mut(&owner)
-                        && let Some(f) = ci.statics.iter_mut().find(|f| f.name == name)
-                        && f.repr != Repr::F64
-                    {
-                        f.repr = Repr::F64;
-                        self.changed = true;
-                    }
+                if let Some((c, exact)) = self.statics_of(&m.object) {
+                    self.demote_static(&c, m.property.name.as_str(), exact);
                     return;
                 }
                 let obj_ty = self.repr_receiver(m.object.node_id());

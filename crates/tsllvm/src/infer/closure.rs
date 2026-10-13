@@ -123,6 +123,48 @@ pub(crate) fn reads_receiver(body: &FunctionBody<'_>) -> bool {
     v.found
 }
 
+struct ReadsReceiver {
+    found: bool,
+}
+
+impl<'b> Visit<'b> for ReadsReceiver {
+    fn visit_this_expression(&mut self, _: &ThisExpression) {
+        self.found = true;
+    }
+    fn visit_super(&mut self, _: &Super) {
+        self.found = true;
+    }
+    fn visit_function(&mut self, _: &Function<'b>, _: oxc_syntax::scope::ScopeFlags) {}
+    fn visit_class(&mut self, _: &Class<'b>) {}
+}
+
+/// The same question about a whole function, a parameter's default being
+/// evaluated with the receiver the body is.
+pub(crate) fn function_reads_receiver(f: &Function<'_>) -> bool {
+    let mut v = ReadsReceiver { found: false };
+    v.visit_formal_parameters(&f.params);
+    if let Some(body) = &f.body {
+        v.visit_function_body(body);
+    }
+    v.found
+}
+
+/// And about a static initialiser or a static block, whose `this` is the
+/// class being evaluated.
+pub fn static_element_reads_this(el: &ClassElement<'_>) -> bool {
+    let mut v = ReadsReceiver { found: false };
+    match el {
+        ClassElement::StaticBlock(block) => v.visit_static_block(block),
+        ClassElement::PropertyDefinition(p) => {
+            if let Some(value) = &p.value {
+                v.visit_expression(value);
+            }
+        }
+        _ => {}
+    }
+    v.found
+}
+
 impl<'a> Infer<'a> {
     pub(super) fn value_symbol(&self, expression: &Expression<'a>) -> Option<SymbolId> {
         let symbol = match expression.without_parentheses() {
@@ -332,7 +374,7 @@ impl<'a> Infer<'a> {
     /// Free variables of a lambda, in first-reference order so the env layout
     /// is deterministic. Top-level bindings are excluded: they are reachable as
     /// module globals and need no capture.
-    fn free_vars(&self, params: &'a FormalParameters<'a>, body: &LamBody<'a>) -> Vec<SymbolId> {
+    pub(super) fn free_vars(&self, params: &'a FormalParameters<'a>, body: &LamBody<'a>) -> Vec<SymbolId> {
         let mut fv = FreeVars {
             sem: self.sem(),
             base: self.graph.unit(self.file).sym_base,

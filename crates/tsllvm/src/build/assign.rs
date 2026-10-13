@@ -20,12 +20,29 @@ impl<'a> Builder<'a> {
             if let Some(g) = self.ext_global_slot(&m.object, &prop) {
                 return Ok((Place::Global(g.slot), g.ty, g.repr));
             }
-            if let Some(c) = self.class_value(&m.object) {
-                let Some((owner, f)) = self.a.static_field(&c, &prop) else {
-                    return err(self.file, m.span, format!("`{c}` has no static `{prop}`"));
-                };
-                let g = Analysis::static_global(&owner, &prop);
-                return Ok((Place::Global(g), f.ty, f.repr));
+            if let Some((class, exact)) = self.statics_class(&m.object)
+                && (exact || self.a.static_target(&class, &prop, true).is_some())
+            {
+                if !self.static_is_place(&class, &prop, exact) {
+                    return err(
+                        self.file,
+                        m.span,
+                        match self.a.static_target(&class, &prop, true) {
+                            Some(_) => format!(
+                                "the static `{prop}` is declared again by a class below `{class}`, so this \
+                                 target is not one place: this operator on it is not built through a class \
+                                 value yet"
+                            ),
+                            None => format!("`{class}` has no static `{prop}`"),
+                        },
+                    );
+                }
+                if let Some(of) = self.statics_of(&m.object)?
+                    && let Some(place) = self.static_place(&of, &prop, m.span)?
+                {
+                    return Ok(place);
+                }
+                return err(self.file, m.span, format!("`{class}` has no static `{prop}`"));
             }
             let (orv, ot, or_) = self.expr(&m.object)?;
             let o = self.materialise(orv, ot.clone(), or_);
@@ -283,12 +300,11 @@ impl<'a> Builder<'a> {
         p: &'a PrivateFieldExpression<'a>,
     ) -> R<(Place, Ty, Repr)> {
         let prop = format!("#{}", p.field.name);
-        if let Some(cls) = self.class_value(&p.object) {
-            let Some((owner, f)) = self.a.static_field(&cls, &prop) else {
-                return err(self.file, p.span, format!("`{cls}` has no static `{prop}`"));
+        if let Some(of) = self.private_statics_of(&p.object, &prop, p.span)? {
+            return match self.static_place(&of, &prop, p.span)? {
+                Some(place) => Ok(place),
+                None => err(self.file, p.span, format!("`{}` has no static `{prop}`", of.class())),
             };
-            let g = crate::infer::Analysis::static_global(&owner, &prop);
-            return Ok((Place::Global(g), f.ty, f.repr));
         }
         let (orv, ot, or_) = self.expr(&p.object)?;
         let o = self.materialise(orv, ot.clone(), or_);
@@ -818,29 +834,24 @@ impl<'a> Builder<'a> {
             {
                 return self.assign_array_length(a, m, discard);
             }
-            // A static setter, which takes the value and no receiver.
-            if let Some(c) = self.class_value(&m.object)
-                && self.a.static_field(&c, m.property.name.as_str()).is_none()
-                && let Some(st) = self.a.static_accessor(&c, m.property.name.as_str(), true)
+            // A static that is not one place to store into: a setter, which
+            // takes the value, or a field a class below declares again,
+            // where the class the value is decides whose is written.
+            if let Some((c, exact)) = self.statics_class(&m.object)
+                && !self.static_is_place(&c, m.property.name.as_str(), exact)
+                && let Some((want, wr)) = self.static_store_type(&c, m.property.name.as_str(), exact)
+                && let Some(of) = self.statics_of(&m.object)?
             {
-                let want = st.params.first().cloned().unwrap_or(Ty::Num);
-                let wr = st.param_repr.first().copied().unwrap_or(Repr::F64);
-                let getter = self.a.static_accessor(&c, m.property.name.as_str(), false);
+                let prop = m.property.name.as_str();
+                let stored = (want.clone(), wr);
                 return self.through_accessor(
                     a,
                     (want, wr),
-                    &mut |b| {
-                        let Some(g) = getter.clone() else {
-                            return err(b.file, a.span, format!("`{c}` has no static getter `{}` for this to read", m.property.name));
-                        };
-                        Ok(b.user_call(g.ll_name.clone(), Vec::new(), g.ret.clone(), g.ret_repr))
-                            .map(|rv| (rv, g.ret.clone(), g.ret_repr))
+                    &mut |b| match b.static_get(&of, prop, None, m.span)? {
+                        Some(read) => Ok(read),
+                        None => err(b.file, a.span, format!("`{c}` has no static getter `{prop}` for this to read")),
                     },
-                    &mut |b, v| {
-                        let rv = b.user_call(st.ll_name.clone(), vec![v], Ty::Void, Repr::Int);
-                        b.emit(StmtKind::Eval(rv));
-                        Ok(())
-                    },
+                    &mut |b, v| b.static_put(&of, prop, v, stored.clone(), m.span),
                 );
             }
             let obj_ty = self.node_ty_opt(m.object.node_id());

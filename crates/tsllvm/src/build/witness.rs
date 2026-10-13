@@ -676,6 +676,17 @@ impl<'a> Builder<'a> {
             );
             return Ok((rv, held.clone(), Repr::F64));
         }
+        // A class's static, read off whichever class the value is.
+        if let Ty::Fn(sig) = receiver.inner()
+            && let Some(class) = crate::infer::class_constructed(sig)
+            && self.a.static_member(&class, member).is_some()
+        {
+            let of = super::statics::Statics::Value(recv, class);
+            return match self.static_get(&of, member, Some((held.clone(), Repr::F64)), self.span)? {
+                Some((rv, ty, repr)) => Ok(self.convert(rv, ty, repr, held, Repr::F64)),
+                None => err(self.file, self.span, format!("a witness entry needs the static `{member}`")),
+            };
+        }
         if matches!(receiver.inner(), Ty::Fn(_)) {
             return Ok(self.function_property_get(recv, member, held, Repr::F64));
         }
@@ -724,6 +735,13 @@ impl<'a> Builder<'a> {
 
     /// One data member written into a value of a known layout.
     pub(in crate::build) fn member_store(&mut self, recv: Operand, receiver: &Ty, member: &str, held: &Ty, value: Operand) -> R<()> {
+        if let Ty::Fn(sig) = receiver.inner()
+            && let Some(class) = crate::infer::class_constructed(sig)
+            && self.a.static_target(&class, member, true).is_some()
+        {
+            let of = super::statics::Statics::Value(recv, class);
+            return self.static_put(&of, member, value, (held.clone(), Repr::F64), self.span);
+        }
         if matches!(receiver.inner(), Ty::Fn(_)) {
             self.function_property_set(recv, member, RValue::Use(value), held.clone(), Repr::F64);
             return Ok(());
@@ -898,6 +916,11 @@ impl<'a> Builder<'a> {
             && self.a.classes.get(class).is_some_and(|ci| ci.methods.contains_key(member))
         {
             self.adapter_method_call(&input, class, member, recv.clone(), recv)
+        } else if let Ty::Fn(sig) = receiver
+            && let Some(class) = crate::infer::class_constructed(sig)
+            && matches!(self.a.static_member(&class, member), Some(crate::infer::StaticMember::Method(_)))
+        {
+            self.adapter_static_call(&input, &class, member, recv)?
         } else if let Ty::Class(class) = receiver
             && let Some((owner, f)) = self.a.proto_slot(class, member)
         {

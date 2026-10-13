@@ -2576,6 +2576,12 @@ impl<'a> Infer<'a> {
     /// that hands it to the class; before the base resolves at all there is
     /// nothing to read, and whoever asked is told to ask again.
     pub(super) fn class_value_type(&mut self, key: &str) -> crate::ty::FnTy {
+        // A member naming its own class's constructor, `static of(): typeof
+        // C`, is read while the class's members still are: the constructor
+        // has no parameters yet, so the signature is read again once it has.
+        if self.defining_class.as_deref() == Some(key) {
+            self.sig_deferred = true;
+        }
         let info = &self.a.classes[key];
         let mut sig = info.constructor_type();
         if sig.properties.is_none() {
@@ -2593,6 +2599,54 @@ impl<'a> Infer<'a> {
             }
         }
         sig
+    }
+
+    /// The class as `this` reads it in a static member, a static initialiser
+    /// or a static block.
+    pub(super) fn class_this(&mut self, key: &str) -> Ty {
+        Ty::Fn(Box::new(self.class_value_type(key)))
+    }
+
+    /// What a static member takes as its receiver, where it takes one: the
+    /// class as a value. A body that reads `this` does, and so does a static
+    /// of a class evaluated where its function runs that names anything of
+    /// that evaluation, a capture or the class itself, which it reaches
+    /// through the receiver. Any other static stays the plain function it
+    /// was.
+    ///
+    /// The type is the class's own constructor, which is not settled while
+    /// its members are still being read, so this answers the constructor of
+    /// nothing and `settle_static_receivers` writes the real one.
+    fn static_receiver(&self, class: &Class<'a>, key: &str, f: &'a Function<'a>) -> Option<Ty> {
+        let local = self.a.local_class_nodes.contains_key(&(self.scope, class.node_id()));
+        let reaches = local
+            && f.body.as_deref().is_some_and(|body| !self.free_vars(&f.params, &LamBody::Block(body)).is_empty());
+        (reaches || super::closure::function_reads_receiver(f)).then(|| {
+            let mut sig = crate::ty::FnTy::with_rest(Vec::new(), Ty::Class(key.to_string()), 0, false);
+            sig.construct = true;
+            Ty::Fn(Box::new(sig))
+        })
+    }
+
+    pub(super) fn settle_static_receivers(&mut self, key: &str) {
+        let Some(info) = self.a.classes.get(key) else { return };
+        let keys: Vec<String> = info
+            .static_methods
+            .values()
+            .chain(info.static_getters.values())
+            .chain(info.static_setters.values())
+            .filter(|k| self.a.fns.get(*k).is_some_and(|sig| sig.receiver.is_some()))
+            .cloned()
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        let this = self.class_this(key);
+        for k in keys {
+            if let Some(sig) = self.a.fns.get_mut(&k) {
+                sig.receiver = Some(this.clone());
+            }
+        }
     }
 
     /// The one entry an overload set has, and the set recorded beside it.
@@ -8337,7 +8391,15 @@ impl<'a> Infer<'a> {
         }
         self.record_base(class, &key);
         let local = class.id.as_ref().map_or("", |id| id.name.as_str());
+        let deferred = self.deferred_sigs.len();
         self.define_class(class, local, &key);
+        // What a member read of its own class while that class had no
+        // constructor yet, read again now that it has: the pass that does so
+        // for a module's classes ran before this one existed.
+        let again = self.deferred_sigs.split_off(deferred.min(self.deferred_sigs.len()));
+        let held = std::mem::replace(&mut self.deferred_sigs, again);
+        self.resolve_deferred_sigs();
+        self.deferred_sigs = held;
         let captures = self.class_free_vars(class);
         for sym in &captures {
             if self.written(*sym) || self.initializing.contains(sym) {
@@ -8355,6 +8417,7 @@ impl<'a> Infer<'a> {
             field.ty = ty.clone();
         }
         if let Some(sym) = binding { self.set_var_ty(sym, ty.clone()); }
+        self.settle_static_receivers(&key);
         // A field whose initialiser has to be typed, `readonly cause =
         // this.reason`, is settled the way a top-level class's is, which
         // ran before this class existed: the same pass, once more, over
@@ -8363,15 +8426,12 @@ impl<'a> Infer<'a> {
         if self.initializers_ready {
             self.infer_members();
             let held = std::mem::take(&mut self.pending_fields);
-            for (class, field, file, span) in held {
+            for (class, field, is_static, file, span) in held {
                 if class != key {
-                    self.pending_fields.push((class, field, file, span));
+                    self.pending_fields.push((class, field, is_static, file, span));
                     continue;
                 }
-                let said = self.a.classes[&key]
-                    .field(&field)
-                    .is_some_and(|(_, f)| !matches!(f.ty, Ty::Error));
-                if !said {
+                if !self.a.field_settled(&key, &field, is_static) {
                     self.err(
                         span,
                         "a field needs a type annotation, or an initialiser simple enough to \
@@ -8964,6 +9024,7 @@ impl<'a> Infer<'a> {
                                         self.pending_fields.push((
                                             name.to_string(),
                                             fname.clone(),
+                                            p.r#static,
                                             self.file,
                                             p.span,
                                         ));
@@ -9030,6 +9091,7 @@ impl<'a> Infer<'a> {
                         } else {
                             static_setters.insert(pname.clone(), key.clone());
                         }
+                        let receiver = self.static_receiver(class, &name, f);
                         self.a.fns.insert(
                             key,
                             FnSig {
@@ -9045,7 +9107,7 @@ impl<'a> Infer<'a> {
                                 ret,
                                 param_repr: vec![Repr::Int; n],
                                 ret_repr: Repr::Int,
-                                receiver: None, properties: None, predicate: None,
+                                receiver, properties: None, predicate: None,
                             }.with_argument_tail(),
                         );
                     }
@@ -9130,6 +9192,7 @@ impl<'a> Infer<'a> {
                         // a computed key named goes through `symbolic` for the
                         // second and keeps its own spelling for the first.
                         let ll = format!("@ts.{name}.static.{}", symbolic(&mname));
+                        let receiver = self.static_receiver(class, &name, f);
                         self.a.fns.insert(
                             key.clone(),
                             FnSig {
@@ -9145,7 +9208,7 @@ impl<'a> Infer<'a> {
                                 ret,
                                 param_repr: vec![Repr::Int; n],
                                 ret_repr: Repr::Int,
-                    receiver: None, properties: None, predicate: None,
+                                receiver, properties: None, predicate: None,
                             }.with_argument_tail(),
                         );
                     }

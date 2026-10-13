@@ -56,7 +56,7 @@ impl<'a> Builder<'a> {
                 self.vars.insert(sym, local);
                 self.emit(StmtKind::StorageLive(local));
                 self.emit(StmtKind::Assign(Place::Local(local), rv));
-                Ok(())
+                self.static_inits(class, &key, Some(Operand::Copy(Place::Local(local))))
             }
             // A function declared inside a body: the closure the checker
             // typed, bound to its name here, the same three statements a

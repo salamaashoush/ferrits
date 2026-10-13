@@ -17,6 +17,9 @@ enum MemberBody<'a> {
     Field(&'a Expression<'a>),
     /// A static method or getter, whose signature is in `fns` under this key.
     Static(&'a MethodDefinition<'a>, String),
+    /// A static field's initialiser, which runs where the class is
+    /// evaluated with the class as `this`.
+    StaticField(&'a Expression<'a>),
 }
 
 
@@ -224,6 +227,8 @@ impl<'a> Infer<'a> {
                 self.file = file;
                 self.scope = scope;
                 if let Some(args) = self.class_args.get(&key) { self.type_params.push(args.clone()); }
+                // A static's receiver is its signature's, which
+                // `infer_body_yield` binds itself.
                 if !method.r#static { self.this_sym.push(Ty::Class(key.clone())); }
                 let found = self.infer_body_yield(GenericSyntax::Fn(f), &sig.ll_name, &sig);
                 if !method.r#static { self.this_sym.pop(); }
@@ -307,8 +312,7 @@ impl<'a> Infer<'a> {
                             let Some(fkey) = table.get(&name).cloned() else { continue };
                             (name, MemberBody::Static(method, fkey))
                         }
-                        ClassElement::PropertyDefinition(field)
-                            if !field.r#static && field.type_annotation.is_none() => {
+                        ClassElement::PropertyDefinition(field) if field.type_annotation.is_none() => {
                             let Some(init) = &field.value else { continue };
                             let generic = match init {
                                 Expression::ArrowFunctionExpression(a) => a.type_parameters.is_some(),
@@ -317,7 +321,11 @@ impl<'a> Infer<'a> {
                             };
                             if generic { continue; }
                             let Some(name) = self.key_name(&field.key) else { continue };
-                            (name, MemberBody::Field(init))
+                            if field.r#static {
+                                (name, MemberBody::StaticField(init))
+                            } else {
+                                (name, MemberBody::Field(init))
+                            }
                         }
                         _ => continue,
                     };
@@ -385,11 +393,25 @@ impl<'a> Infer<'a> {
                         if !matches!(sig.ret, Ty::Void | Ty::Error) { return false; }
                         Some(sig.clone())
                     }
+                    MemberBody::StaticField(_) => {
+                        let Some(field) = info.r#static(&member.name) else { return false };
+                        if field.ty != Ty::Error { return false; }
+                        None
+                    }
                 };
-                let receiver = !matches!(member.body, MemberBody::Static(..));
+                let receiver = match member.body {
+                    MemberBody::Static(..) => {
+                        signature.as_ref().is_some_and(|sig| sig.receiver.is_some())
+                    }
+                    _ => true,
+                };
+                let this = match member.body {
+                    MemberBody::Static(..) | MemberBody::StaticField(_) => self.class_this(&member.class),
+                    _ => Ty::Class(member.class.clone()),
+                };
                 let quiet = std::mem::replace(&mut self.quiet, true);
                 self.member_read_pending = false;
-                if receiver { self.this_sym.push(Ty::Class(member.class.clone())); }
+                if receiver { self.this_sym.push(this); }
                 let found = match member.body {
                     MemberBody::Method(method) | MemberBody::Static(method, _) => {
                         let sig = signature.as_ref().expect("method signature");
@@ -401,6 +423,7 @@ impl<'a> Infer<'a> {
                         found
                     }
                     MemberBody::Field(init) => Some(self.in_body_elsewhere(init, None)),
+                    MemberBody::StaticField(init) => Some(self.tc_expr(init, None)),
                 };
                 if receiver { self.this_sym.pop(); }
                 self.quiet = quiet;
@@ -414,7 +437,16 @@ impl<'a> Infer<'a> {
                 if matches!(ty, Ty::Error | Ty::Never) || ty == PENDING {
                     return true;
                 }
-                if let MemberBody::Static(_, fkey) = &member.body {
+                if let MemberBody::StaticField(_) = &member.body {
+                    if let Some(field) = self
+                        .a
+                        .classes
+                        .get_mut(&member.class)
+                        .and_then(|info| info.statics.iter_mut().find(|f| f.name == member.name))
+                    {
+                        field.ty = ty;
+                    }
+                } else if let MemberBody::Static(_, fkey) = &member.body {
                     if let Some(sig) = self.a.fns.get_mut(fkey) {
                         self.pending_member_returns.remove(&sig.ll_name);
                         sig.ret = ty;
@@ -788,12 +820,16 @@ impl<'a> Infer<'a> {
             {
                 let name = self.key_name(&p.key);
                 // A static initialiser runs with the class as `this`, not
-                // an instance, so nothing here binds one.
+                // an instance.
                 if p.r#static {
                     let want = name
                         .and_then(|n| self.a.static_field(&cname, &n))
-                        .map(|(_, f)| f.ty);
+                        .map(|(_, f)| f.ty)
+                        .filter(|t| *t != Ty::Error);
+                    let this = self.class_this(&cname);
+                    self.this_sym.push(this);
                     let got = self.tc_expr(v, want.as_ref());
+                    self.this_sym.pop();
                     if let Some(w) = want {
                         self.check(v.span(), &got, &w);
                     }
@@ -817,9 +853,12 @@ impl<'a> Infer<'a> {
         for el in &class.body.body {
             if let ClassElement::StaticBlock(b) = el {
                 // A static block sees the class's statics and nothing of an
-                // instance, which is what `this_sym` staying empty says.
+                // instance: its `this` is the class.
                 self.cur_class = Some(cname.clone());
+                let this = self.class_this(&cname);
+                self.this_sym.push(this);
                 self.tc_seq(&b.body);
+                self.this_sym.pop();
                 self.cur_class = None;
                 continue;
             }
@@ -840,6 +879,12 @@ impl<'a> Infer<'a> {
                 // queue like any other generic function.
                 let Some(sig) = self.a.fns.get(&key).cloned() else { return };
                 self.enter_arguments(sig.reads_arguments, &sig.params, sig.rest, f.span);
+                // Ahead of the parameters, a default being evaluated with
+                // the receiver the body has.
+                if sig.receiver.is_some() {
+                    let this = self.class_this(&cname);
+                    self.this_sym.push(this);
+                }
                 self.bind_params(&f.params, &sig.params);
                 let prev = self.cur_fn.replace(FnKey::Free(key));
                 let prev_yield = std::mem::replace(
@@ -856,6 +901,9 @@ impl<'a> Infer<'a> {
                     if !voidable_ret(&sig.ret) && !answered {
                         self.err(m.span, "not all code paths return a value");
                     }
+                }
+                if sig.receiver.is_some() {
+                    self.this_sym.pop();
                 }
                 self.yield_ty = prev_yield;
                 self.in_async = prev_async;

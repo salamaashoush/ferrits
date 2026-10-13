@@ -25,6 +25,7 @@ impl<'a> Builder<'a> {
             dead: false,
             reachable: HashSet::default(),
             this_local: None,
+            static_home: None,
             detached: false,
             absent_args: None,
             guarded: false,

@@ -48,35 +48,10 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// A static field's initialiser runs where the class declaration sits,
-    /// which is when JavaScript evaluates the class body.
-    fn static_inits(&mut self, class: &'a Class<'a>, name: &str) -> R<()> {
-        let Some(cname) = self.class_key(name).cloned() else { return Ok(()) };
-        for el in &class.body.body {
-            if let ClassElement::StaticBlock(b) = el {
-                for st in &b.body {
-                    self.stmt(st)?;
-                }
-                continue;
-            }
-            let ClassElement::PropertyDefinition(p) = el else { continue };
-            if !p.r#static {
-                continue;
-            }
-            let Some(name) = self.key_name(&p.key) else { continue };
-            let Some((owner, f)) = self.a.static_field(&cname, &name) else { continue };
-            let g = Analysis::static_global(&owner, &name);
-            let rv = match &p.value {
-                Some(e) => self.expr_as(e, &f.ty, f.repr)?.0,
-                None => RValue::Use(zero_of(&f.ty, f.repr)),
-            };
-            self.emit(StmtKind::Assign(Place::Global(g), rv));
-        }
-        Ok(())
-    }
-
-    /// Every static field, as a module global. A static is one variable the
-    /// class owns, so a subclass reading it reads the same one.
+    /// Every static field of a class evaluated once, as a module global. A
+    /// static is one variable the class owns, so a subclass reading it reads
+    /// the same one. A class evaluated where its function runs keeps its own
+    /// on each constructor it makes.
     pub fn declare_statics(&mut self) {
         // Which classes a worker's own files declared, so their statics are
         // per thread for the same reason their module bindings are: two
@@ -105,7 +80,8 @@ impl<'a> Builder<'a> {
                 }
                 self.static_globals.insert(global, "ptr");
             }
-            for f in &ci.statics {
+            let on_value = self.a.statics_on_value(name);
+            for f in ci.statics.iter().filter(|_| !on_value) {
                 let g = Analysis::static_global(name, &f.name);
                 if worker_classes.contains(name) {
                     self.worker_globals.insert(g.clone(), (f.ty.clone(), f.repr));
@@ -338,13 +314,12 @@ impl<'a> Builder<'a> {
                 // A class body is evaluated where it is written, and what that
                 // runs is its static initialisers.
                 if let Some((class, name)) = top.as_class() {
-                    if let Some(key) = self.class_key(name).cloned()
-                        && self.a.class_closures.get(&key).is_some_and(|local| local.global)
-                    {
+                    let Some(key) = self.class_key(name).cloned() else { continue };
+                    if self.a.class_closures.get(&key).is_some_and(|local| local.global) {
                         let (value, _, _) = self.constructor_definition(&key, class.span)?;
                         self.emit(StmtKind::Assign(Place::Global(Self::constructor_global(&key)), value));
                     }
-                    self.static_inits(class, name)?;
+                    self.static_inits(class, &key, None)?;
                     continue;
                 }
                 // Declarations are emitted as their own bodies elsewhere.
@@ -1019,13 +994,25 @@ impl<'a> Builder<'a> {
                     None => self.a.static_method(&cname, &mname),
                 };
                 let Some(sig) = sig else { continue };
-                // A static method has no receiver, so it is an ordinary
-                // function under a name only the class can reach.
+                // A static method is an ordinary function under a name only
+                // the class can reach, taking the class as its receiver
+                // where its body reads one.
+                let home = self.a.statics_on_value(&cname).then(|| cname.clone());
+                self.static_home = home.clone();
                 let built = self.build_one(&sig, &m.value.params, LamBody::Block(fbody), m.span);
                 out.extend(self.kept(built));
                 if self.a.out_bodies.contains(&sig.ll_name) {
+                    self.static_home = home.clone();
                     let built = self.build_one_out(&sig, &m.value.params, LamBody::Block(fbody), m.span);
                     out.extend(self.kept(built));
+                }
+                self.static_home = None;
+                // The spawner half of a coroutine, which `spawners_of` writes
+                // for a module's classes and never sees for one written in
+                // a function.
+                if home.is_some() && (sig.is_async || sig.is_generator) {
+                    let spawner = self.spawner_for(&sig, None, sig.receiver.clone());
+                    out.extend(self.kept(spawner).flatten());
                 }
             }
 
@@ -1467,6 +1454,9 @@ impl<'a> Builder<'a> {
         if let Some((t, (raw, view))) = pending_this {
             let l = self.receiver_view(&t, raw, view);
             self.this_local = Some(l);
+        }
+        if let (Some(home), Some(this)) = (self.static_home.take(), self.this_local) {
+            self.bind_static_environment(&home, this, span)?;
         }
         self.create_param_cells();
         self.flush_param_cells();

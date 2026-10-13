@@ -972,6 +972,9 @@ impl<'a> Builder<'a> {
             let this = self.body.new_local(ty, Repr::F64, Some("this".into()));
             self.emit(StmtKind::Assign(Place::Local(this), read));
             self.this_local = Some(this);
+            if let Some(home) = self.static_home.take() {
+                self.bind_static_environment(&home, this, span)?;
+            }
         }
         for (i, p) in params.items.iter().enumerate() {
             let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
@@ -1082,7 +1085,8 @@ impl<'a> Builder<'a> {
                     continue;
                 }
                 let recv = (!m.r#static).then(|| cname.clone());
-                let built = self.spawner_for(&sig, recv.as_deref(), None);
+                let class = if m.r#static { sig.receiver.clone() } else { None };
+                let built = self.spawner_for(&sig, recv.as_deref(), class);
                 out.extend(self.kept(built).flatten());
             }
         }

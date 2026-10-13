@@ -442,6 +442,11 @@ impl TypeRelation<'_> {
             // prefix, a class keeping its methods in a table and a witness
             // its value behind one, so a view is the one way in.
             (Ty::Class(_) | Ty::Iface(_), Ty::Shape(b)) => self.views(got, *b, false),
+            // A class itself where a layout of its statics is wanted: a
+            // constructor is a function and keeps them nowhere a layout
+            // reads, so it goes in as a view too, each member answered by
+            // the static of that name on whichever class the value is.
+            (Ty::Fn(f), Ty::Shape(b)) if crate::infer::class_constructed(f).is_some() => self.views(got, *b, false),
             // One generic class at two sets of arguments that lay out the
             // same: `Context<E, string, {}>` where a `Context<E, string, I>`
             // is declared. Each is a class of its own, and the object of one
@@ -881,8 +886,9 @@ impl TypeRelation<'_> {
                     || self.a.proto_slot(c, name).is_some()
             }),
             Ty::Shape(s) => self.a.shapes.get(*s as usize).is_some_and(|sh| sh.field(name).is_some()),
-            Ty::Fn(sig) => sig.properties.and_then(|s| self.a.shapes.get(s as usize))
-                .is_some_and(|sh| sh.field(name).is_some()),
+            Ty::Fn(sig) => static_named(self.a, sig, name)
+                || sig.properties.and_then(|s| self.a.shapes.get(s as usize))
+                    .is_some_and(|sh| sh.field(name).is_some()),
             other => crate::api::method(other, name).is_some(),
         }
     }

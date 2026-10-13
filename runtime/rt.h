@@ -931,6 +931,8 @@ typedef struct {
 } TsClosureRef;
 
 void *ts_closure_identity(void *p);
+int32_t ts_class_is(void *value, void *entry);
+void *ts_class_base(void *value);
 void tsi_function_properties_finish(void);
 void ts_check_initialized(void *value, TsString *message);
 extern const TsElemOps ts_elem_closure;
