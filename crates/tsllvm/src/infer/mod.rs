@@ -278,8 +278,12 @@ pub struct Field {
 }
 
 impl Field {
+    /// Whether a value of the layout may be without this property: one whose
+    /// type admits `undefined`, and one an asserted literal left out, which
+    /// is marked optional under a type that does not.
     pub fn may_be_absent(&self) -> bool {
-        matches!(self.ty, Ty::Unknown | Ty::Any)
+        self.optional
+            || matches!(self.ty, Ty::Unknown | Ty::Any)
             || self.ty.nullish().is_some_and(|n| n.undef)
     }
 }

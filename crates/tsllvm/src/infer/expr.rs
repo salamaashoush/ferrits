@@ -2538,13 +2538,32 @@ impl<'a> Infer<'a> {
                     // A property whose type names one value is there in a
                     // literal asserted at the layout, `{} as Builtin`: the
                     // assertion claims it and the type says what it holds.
+                    //
+                    // Any other property an asserted literal leaves out is
+                    // claimed and not there: `{} as Record<K, V>`, filled a
+                    // key at a time below. The layout then holds it as it
+                    // holds one that may be left out, a slot and a mark that
+                    // says whether it was written, so what lists the value's
+                    // properties lists the ones it has in the order they
+                    // were given. Reading one stays what the type says.
                     let mut ok = true;
+                    let asserted = self.asserted_literal == Some(o.node_id());
                     for f in &w.fields {
-                        let claimed = self.asserted_literal == Some(o.node_id()) && crate::ty::single_valued(&f.ty);
-                        if !fields.iter().any(|g| g.name == f.name) && !f.ty.is_opt() && !matches!(f.ty, Ty::Unknown | Ty::Any) && !claimed {
-                            self.err(o.span, format!("missing property `{}`", f.name));
-                            ok = false;
+                        let named = asserted && crate::ty::single_valued(&f.ty);
+                        let missing = !fields.iter().any(|g| g.name == f.name)
+                            && !f.may_be_absent()
+                            && !named;
+                        if !missing {
+                            continue;
                         }
+                        if let (true, Ty::Shape(idx)) = (asserted, i)
+                            && let Some(at) = self.a.shapes[*idx as usize].fields.iter().position(|g| g.name == f.name)
+                        {
+                            self.a.shapes[*idx as usize].fields[at].optional = true;
+                            continue;
+                        }
+                        self.err(o.span, format!("missing property `{}`", f.name));
+                        ok = false;
                     }
                     for g in &fields {
                         if w.field(&g.name).is_none() {
