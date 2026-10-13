@@ -213,6 +213,11 @@ impl<'a> Builder<'a> {
             // for its first `next()`, so its frame keeps the environment.
             let kept = lam.is_generator.then_some(env_shape);
             let mut slots = vec![FrameSlot { ll: "ptr", ty: Ty::Undef, cell: false, env: kept }];
+            // A method's receiver, between the environment and the
+            // parameters, which is where the call hands it over.
+            if let Some(t) = &lam.this_param {
+                slots.push(FrameSlot { ll: t.ll_repr(Repr::F64), ty: t.clone(), cell: false, env: None });
+            }
             for (i, t) in lam.params.iter().enumerate() {
                 let r = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
                 slots.push(FrameSlot { ll: t.ll_repr(r), ty: t.clone(), cell: false, env: None });
@@ -508,6 +513,17 @@ impl<'a> Builder<'a> {
         let env = self.body.new_local(Ty::Undef, Repr::F64, Some("env".into()));
         self.body.params.push(env);
         let mut args = vec![env];
+        // The receiver a method written in a literal is called with. Every
+        // caller passes it, so an entry declared without one read its first
+        // parameter out of the receiver's slot, and a WebAssembly call of it
+        // trapped on the signature.
+        let mut pending_this = None;
+        if let Some(t) = &lam.this_param {
+            let (l, pending) = self.receiver_param(t);
+            let slot = l.or(pending.map(|(raw, _)| raw)).expect("a receiver is a local or a raw one");
+            pending_this = pending.map(|p| (t.clone(), p, args.len()));
+            args.push(slot);
+        }
         for (i, t) in lam.params.iter().enumerate() {
             let r = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
             let l = self.body.new_local(t.clone(), r, None);
@@ -517,6 +533,9 @@ impl<'a> Builder<'a> {
         let entry = self.fresh();
         self.reachable.clear();
         self.start_entry(entry);
+        if let Some((t, (raw, view), at)) = pending_this {
+            args[at] = self.receiver_view(&t, raw, view);
+        }
 
         let fr = self.into_temp(
             RValue::Call {
@@ -575,6 +594,10 @@ impl<'a> Builder<'a> {
             // A coroutine takes its frame and reads everything out of it.
             Some(f) => {
                 let mut param_lls = vec!["ptr"];
+                if let Some(t) = &lam.this_param {
+                    param_lls.push(t.ll_repr(Repr::F64));
+                }
+                let shift = 1 + usize::from(lam.this_param.is_some());
                 for (i, t) in lam.params.iter().enumerate() {
                     param_lls.push(t.ll_repr(lam.param_repr.get(i).copied().unwrap_or(Repr::F64)));
                 }
@@ -594,12 +617,20 @@ impl<'a> Builder<'a> {
                     Place::Local(env),
                     RValue::Load(Place::Field { base: fr, index: 0, owner: FieldOwner::Frame(f) }),
                 ));
+                if let Some(t) = &lam.this_param {
+                    let this = self.body.new_local(t.clone(), Repr::F64, Some("this".into()));
+                    self.emit(StmtKind::Assign(
+                        Place::Local(this),
+                        RValue::Load(Place::Field { base: fr, index: 1, owner: FieldOwner::Frame(f) }),
+                    ));
+                    self.this_local = Some(this);
+                }
                 for (i, p) in params.items.iter().enumerate() {
                     let ty = lam.params.get(i).cloned().unwrap_or(Ty::Void);
                     let repr = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
                     let read = RValue::Load(Place::Field {
                         base: fr,
-                        index: (i + 1) as u32,
+                        index: (i + shift) as u32,
                         owner: FieldOwner::Frame(f),
                     });
                     let v = self.into_temp(read, ty.clone(), repr);
@@ -623,7 +654,7 @@ impl<'a> Builder<'a> {
                         let repr = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
                         let read = RValue::Load(Place::Field {
                             base: fr,
-                            index: (i + 1) as u32,
+                            index: (i + shift) as u32,
                             owner: FieldOwner::Frame(f),
                         });
                         taken.push((self.into_temp(read, ty.clone(), repr), ty, repr));
