@@ -171,6 +171,11 @@ the answer.
   and `tsc` types the read as what the setter takes, which no value here is
   when the type has no `undefined` in it, so the read stops with a
   `TypeError`. `tests/divergent/setter_only_read.ts`.
+- A class read through an interface answers each member from its statics.
+  A member its constructor's type declares and no static provides, which
+  takes an assertion to write, reads `undefined` in node; here the read stops
+  with a `TypeError` unless the member's type admits `undefined`.
+  `tests/divergent/class_view_phantom_member.ts`.
 - A call through a function value whose entry is a different shape is checked
   against the function behind it. The value is adapted into the entry the slot
   declares, and two things node does on its way into the body have no

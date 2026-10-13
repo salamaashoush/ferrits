@@ -1415,9 +1415,10 @@ is the five left in `Context.ts`, and `internal/core.ts`'s `YieldableError`
 is the same surgery over `globalThis.Error`, fifteen sites in one body and
 the `toString` `ConfigError`'s getter cannot find below it. `FormData` is a
 global this compiler has not built. `[NodeInspectSymbol]()` is a computed
-method name over a symbol. And a class standing for a schema, `Schema.Class`'s
-design, is a constructor whose statics are read through `Constraint` as a
-layout, which a closure with statics is not.
+method name over a symbol. A class standing for a schema, `Schema.Class`'s
+design, was the fifth: a constructor whose statics are read through
+`Constraint` as a layout. That one is built, a class going into a layout as a
+view of its statics, and [classes.md](classes.md) has how.
 
 What Perry, Porffor, scriptc and AssemblyScript do instead is the same thing
 four ways: each accepts more source by having a universal box to fall back to

@@ -255,6 +255,76 @@ Right(i)` types. A spread claims its source's fields in the order they
 enumerate rather than in layout order, so `{ ...p }` for an `{ x, y, tag }`
 writes `x, y, tag` and agrees with every literal of the same shape.
 
+## A class is a value, and its statics go with it
+
+A static is resolved while compiling wherever the class is known, and that
+is still the whole of the common case. A field of a module's class is a
+module global and a static method that never reads `this` is a free function
+taking no receiver. `tests/conformance/class_static_accessors.ts` and
+twenty-eight other fixtures over statics and class values emit the module
+they emitted before any of what follows.
+
+**A static that reads `this` takes the class as its receiver.** `this` in a
+static method, accessor, initialiser or block is the class it was reached
+through, which is how `static make() { return new this() }` on a base makes
+the subclass it was called on. The signature carries the receiver the way a
+`function f(this: T)` does, the call hands it over ahead of the arguments,
+and a body that does not read it is unchanged. The receiver is typed as the
+declaring class's constructor, so a class below with a constructor of its own
+arrives through the adapter a `typeof Base` already holds it in.
+
+**Which class a value is, is which entry it carries.** Every class has one
+`ts.<class>.construct`, and a constructor value keeps it under whatever
+adapter it crossed in, so `ts_class_is` is the compare `instanceof` makes
+against a vtable. `Analysis::static_arms` asks, for a value typed `typeof S`,
+what a name resolves to on `S` and on every class under it, and groups the
+answers. One group is a static nothing below declares again, read as `S`'s
+own with nothing asked of the value. More than one is a compare a class, the
+group naming the most classes being what is left when the others have said
+no. That replaced a refusal: a `typeof Base` that might be a subclass
+declaring the static again used to stop the build.
+
+**A class written in a function keeps its statics on its constructor.** Such
+a class is evaluated each time the function runs, and each evaluation is a
+class of its own in JavaScript, so one global a class key gave two calls of a
+factory one counter between them. The static initialisers of such a class had
+also never run: `static n = 5` read back zero, with no error. The fields are
+slots of the constructor's environment now, after what it captured, written
+where the class expression is evaluated and in the order they are written,
+with the new constructor as `this`. A static body reaches the captures of the
+evaluation it belongs to through its receiver.
+
+**Inheritance is the base constructor the environment already holds.** A
+class over `extends factory()` keeps the constructor that call made in a
+fixed slot, the one after the slot naming itself, so `ts_class_base` reads it
+off a class it cannot name. `Derived.x` where the factory's class declares
+`x` is that many bases up from `Derived`'s own constructor, a count known
+while compiling, and classes the same distance below share an arm.
+
+**A class goes where an interface of its statics is wanted, as a view.** The
+relation takes a constructor into a layout the way it takes a class instance,
+`data_member` and `bound_method` answering from the statics first and from
+what was assigned onto the function after. The witness entry reads through
+the same path a by-name read takes, with the value the view holds as the
+receiver, so `interface Described { label: string; describe(): string }`
+handed `Small` reads `Small.label` and calls `Small.describe` with `Small` as
+`this`. A member the constructor's type declares and nothing provides reads
+`undefined` where its type admits it and stops otherwise, which
+`contract.md` lists.
+
+Four things are refused by name instead of answered. A store through a
+class that inherits a static makes it that class's own property in
+JavaScript and leaves the base's alone, and a class here has the slots it
+declares, so `Sub.n = 5` and `this.n += 1` with a `Sub` that inherits `n` are
+compile errors. Storing into the base's is what this compiler used to do,
+silently. A static method that takes its class, read as a value and not
+called, would need the body that throws where node's does, which is built
+for instance methods only. A `#private` static read through a value that may
+be a class below its own, where node throws. And a static with type
+parameters of its own on a class written in a function, which is one body
+per set of type arguments with no receiver to reach that evaluation through.
+`super` in a static body stays refused as it was.
+
 ## What a member answers, where only its body says
 
 A method with no return annotation answered `void` and a getter was refused
