@@ -32,6 +32,29 @@ const ra = await a;
 const rb = await b;
 console.log("concurrent:", ra.length === rb.length, ra.length === gz.length);
 
+// The bound and the failures. `promisify` is what makes an option out of its
+// range a rejection here: the callback form throws it where the call is
+// written, inside the promise that wraps the call.
+async function outcome(run: () => Promise<Uint8Array>): Promise<string> {
+  try {
+    return `ok ${(await run()).length}`;
+  } catch (error) {
+    const e = error as { name?: string; code?: string; errno?: number; message?: string };
+    return `${e.name} ${e.code} ${e.errno} ${e.message}`;
+  }
+}
+const cut = gz.subarray(0, gz.length - 6);
+console.log("bounded:", await outcome(() => gunzip(gz, { maxOutputLength: bytes.length })));
+console.log("past the bound:", await outcome(() => gunzip(gz, { maxOutputLength: 100 })));
+console.log("deflater bounded:", await outcome(() => gzip(bytes, { maxOutputLength: 5 })));
+console.log("refused:", await outcome(() => gunzip(bytes)));
+console.log("cut short:", await outcome(() => gunzip(cut)));
+console.log("cut short and too long:", await outcome(() => gunzip(cut, { maxOutputLength: 20000 })));
+console.log("the same, synchronous:", await outcome(async () => zlib.gunzipSync(cut, { maxOutputLength: 20000 })));
+const unreadable = gunzip(gz, { maxOutputLength: 0 });
+console.log("out of range:", await outcome(() => unreadable));
+console.log("level out of range:", await outcome(() => gzip(bytes, { level: 10 })));
+
 function collect(parts: Uint8Array[]): Uint8Array {
   let n = 0;
   for (const p of parts) n += p.length;

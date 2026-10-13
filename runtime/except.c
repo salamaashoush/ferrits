@@ -351,10 +351,26 @@ void ts_set_named_error_layouts(const void *layouts, int64_t count) {
   named_error_count = count;
 }
 
+// Where an `Error` keeps each optional number a program gave it, `errno` and
+// `port` among them. A pointer's absence is the zero the allocator hands back
+// and a number's is not: it is one of the spare NaNs, so an error built here
+// with nothing written there answered 0 for a property it does not have.
+static const int64_t *error_absent_offs;
+static int64_t error_absent_count;
+
+void ts_set_error_absent(const int64_t *offsets, int64_t n) {
+  error_absent_offs = offsets;
+  error_absent_count = n;
+}
+
 static void *error_alloc(size_t size, void *vtable, int32_t kind) {
   void *e = ts_alloc((int64_t)size);
   if (kind) ts_header(e)->kind = kind;
   if (vtable) memcpy(e, &vtable, sizeof vtable);
+  uint64_t absent = TS_OPT_NUM_UNDEF;
+  for (int64_t i = 0; i < error_absent_count; i++) {
+    memcpy((char *)e + error_absent_offs[i], &absent, sizeof absent);
+  }
   return e;
 }
 

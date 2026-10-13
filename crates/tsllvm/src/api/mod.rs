@@ -213,6 +213,13 @@ pub fn param_at(params: &[Ty], given: usize, i: usize, tail_is_fn: bool) -> Opti
 /// growing into a second type checker beside the real one. `Infer` implements
 /// it; nothing else does.
 pub trait Ret {
+    /// The member the rule is answering for, as the table spells it.
+    ///
+    /// A refusal names what was refused, and one rule may serve several
+    /// members: `node:zlib`'s three answer for twenty-one names. Empty where
+    /// what is being resolved is a record or a listener rather than a
+    /// member's call.
+    fn member(&self) -> &str;
     /// The arguments actually written, typed, in order.
     fn args(&self) -> &[Ty];
     /// The types written at the call, as in `withResolvers<number>()`, for a

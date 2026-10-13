@@ -444,6 +444,7 @@ pub fn listener_ty(r: &mut dyn Ret, e: &Event) -> Ty {
 pub fn listener_ty_built(a: &crate::infer::Analysis, e: &Event, recv: &Ty) -> Ty {
     struct Built<'a>(&'a crate::infer::Analysis, &'a Ty);
     impl Ret for Built<'_> {
+        fn member(&self) -> &str { "" }
         fn args(&self) -> &[Ty] { &[] }
         fn type_args(&self) -> &[Ty] { &[] }
         fn written_name(&self, _: usize) -> Option<String> { None }

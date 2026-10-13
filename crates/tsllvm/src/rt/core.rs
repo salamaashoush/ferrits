@@ -124,6 +124,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_set_bigint_desc", "void", &["i64"], Flag::NOUNWIND),
     rt("ts_set_errno_fields", "void", &["ptr", "i64"], Flag::NOUNWIND),
     rt("ts_set_error_cause", "void", &["i64"], Flag::NOUNWIND),
+    rt("ts_set_error_absent", "void", &["ptr", "i64"], Flag::NOUNWIND),
     // The array or the record a tagged `unknown` holds. The tag says which of
     // the two shapes it is and nothing about what is inside, so the container
     // is asked; one that reached the `unknown` from a typed value throws,

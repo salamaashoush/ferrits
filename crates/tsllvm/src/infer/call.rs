@@ -13,6 +13,9 @@ use crate::ty::ArgumentTypes;
 /// is a shorter list than the checker.
 struct RetCtx<'x, 'a> {
     inf: &'x mut Infer<'a>,
+    /// The member a rule is answering for, which is what a refusal names.
+    /// Empty where no member is being called: a record or a listener.
+    member: &'static str,
     args: Vec<Ty>,
     type_args: Vec<Ty>,
     /// The names written at the call, one per argument. Read from the source
@@ -108,6 +111,7 @@ pub fn written_name(e: &Expression<'_>) -> Option<String> {
 }
 
 impl crate::api::Ret for RetCtx<'_, '_> {
+    fn member(&self) -> &str { self.member }
     fn require_dynamic_prototypes(&self) { self.inf.a.dynamic_prototypes.set(true); }
     fn uses_view(&self, shape: u32) -> bool {
         self.inf.a.viewed.contains(&shape) || self.inf.viewed.borrow().contains(&shape)
@@ -1716,6 +1720,7 @@ impl<'a> Infer<'a> {
             let mut cx =
                 RetCtx {
                     inf: self,
+                    member: "",
                     args: Vec::new(),
                     type_args: Vec::new(),
                     names: Vec::new(),
@@ -4122,7 +4127,7 @@ impl<'a> Infer<'a> {
             // Type queries have no call expressions. Resolve the same return
             // rule from the declared parameter types, never its `_` placeholder.
             let mut context = RetCtx {
-                inf: self, args: params.clone(), type_args: Vec::new(),
+                inf: self, member: member.name, args: params.clone(), type_args: Vec::new(),
                 names: Vec::new(), opts: Vec::new(), recv: Ty::Void,
                 proves: Vec::new(), at: None, intl: None,
                 query_reads: Some(std::cell::Cell::new(false)),
@@ -4317,7 +4322,7 @@ impl<'a> Infer<'a> {
         };
         let answer = {
             let mut cx =
-                RetCtx { inf: self, args, type_args, names, opts, recv: recv.clone(), proves, at, intl, query_reads: None };
+                RetCtx { inf: self, member: m.name, args, type_args, names, opts, recv: recv.clone(), proves, at, intl, query_reads: None };
             rule(&mut cx)
         };
         if let (Some(node), Ok(t @ Ty::Dict(v))) = (undecided, &answer)
@@ -4483,6 +4488,7 @@ impl<'a> Infer<'a> {
     pub(super) fn record_ty(&mut self, name: &str) -> Option<Ty> {
         let mut cx = RetCtx {
             inf: self,
+            member: "",
             args: Vec::new(),
             type_args: Vec::new(),
             names: Vec::new(),
@@ -4499,7 +4505,7 @@ impl<'a> Infer<'a> {
     pub(super) fn api_signature(&mut self, member: &crate::api::Member, recv: &Ty, span: Span) -> crate::api::Sig {
         let mut signature = member.sig(recv);
         let mut context = RetCtx {
-            inf: self, args: Vec::new(), type_args: Vec::new(), names: Vec::new(),
+            inf: self, member: member.name, args: Vec::new(), type_args: Vec::new(), names: Vec::new(),
             opts: Vec::new(), recv: recv.clone(), proves: Vec::new(), at: None,
             intl: None, query_reads: None,
         };
@@ -4528,6 +4534,7 @@ impl<'a> Infer<'a> {
         let answer = {
             let mut cx = RetCtx {
                 inf: self,
+                member: m.name,
                 args: Vec::new(),
                 type_args: Vec::new(),
                 names: Vec::new(),

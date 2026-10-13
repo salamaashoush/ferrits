@@ -12676,16 +12676,38 @@ impl ErrnoField {
 
 /// Whether a file reaches something whose failures node reports as system
 /// errors: the modules over the file system, sockets, name lookup and child
-/// processes, and `process.chdir` and `fetch` beside them.
+/// processes, and `process.chdir` and `fetch` beside them. `zlib` is among
+/// them because node reports the library's failures the same way, its status
+/// as `errno` and its name for it as `code`.
+///
+/// A module handed over by `process.getBuiltinModule` is reached as much as
+/// one imported, and is in no list of the file's dependencies: the call is
+/// read where it is written, and one whose specifier is not written out may
+/// be any of them.
 fn raises_system_errors(u: &crate::loader::Unit<'_>) -> bool {
-    const MODULES: [&str; 12] = [
+    const MODULES: [&str; 13] = [
         "fs", "fs/promises", "net", "child_process", "dns", "dns/promises", "dgram", "http", "https",
-        "http2", "tls", "readline",
+        "http2", "tls", "readline", "zlib",
     ];
-    u.deps.iter().any(|(_, d)| matches!(d, crate::loader::Dep::Builtin(m) if MODULES.contains(m)))
+    let raises = |m: &str| MODULES.contains(&m);
+    u.deps.iter().any(|(_, d)| matches!(d, crate::loader::Dep::Builtin(m) if raises(m)))
         || u.source.contains("chdir")
         || u.source.contains("fetch")
         || u.source.contains("kill")
+        || (u.source.contains("getBuiltinModule")
+            && u.semantic.nodes().iter().any(|node| {
+                let oxc_ast::AstKind::CallExpression(c) = node.kind() else { return false };
+                let Expression::StaticMemberExpression(m) = c.callee.without_parentheses() else { return false };
+                if m.property.name != "getBuiltinModule" {
+                    return false;
+                }
+                match c.arguments.first().and_then(|a| a.as_expression()) {
+                    Some(Expression::StringLiteral(spec)) => {
+                        crate::api::normalise_specifier(spec.value.as_str()).is_some_and(raises)
+                    }
+                    _ => true,
+                }
+            }))
 }
 
 /// The type arguments a builtin name is given: as written, or already

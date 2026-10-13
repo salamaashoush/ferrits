@@ -1418,6 +1418,27 @@ impl<'a> Emitter<'a> {
                 self.rt_used("ts_set_error_cause");
                 let _ = writeln!(entry, "  call void @ts_set_error_cause(i64 {})", offsets[bias + index]);
             }
+            // Where an `Error` keeps each optional number, for an error the
+            // runtime builds: the absence of one is a spare NaN rather than
+            // the zero an allocation starts as, so a field nothing wrote there
+            // read as 0. `errno` and `port` are two, and so is any number a
+            // program attaches to an error of its own.
+            if size != 0 && let Some(info) = self.a.classes.get("Error").cloned() {
+                let offsets = self.class_offsets(&info);
+                let bias = self.field_bias(&FieldOwner::Class("Error".into())) as usize;
+                let at: Vec<String> = info
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| f.ty.inner().is_num() && f.ty.nullish().is_some_and(|n| n.undef))
+                    .map(|(index, _)| format!("i64 {}", offsets[bias + index]))
+                    .collect();
+                if !at.is_empty() {
+                    self.pending_globals.push(format!("@ts.error.absent = private constant [{} x i64] [{}]\n", at.len(), at.join(", ")));
+                    self.rt_used("ts_set_error_absent");
+                    let _ = writeln!(entry, "  call void @ts_set_error_absent(ptr @ts.error.absent, i64 {})", at.len());
+                }
+            }
             // Where a system error keeps each of the fields the runtime fills
             // in, in `ERRNO_FIELDS`'s order: `Error`'s own, which every error
             // carries.

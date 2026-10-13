@@ -317,6 +317,23 @@ void *tsi_system_error(const char *message, int err, const TsSysCall *call) {
   ts_throw(tsi_system_error(message, err, call), tsi_error_ops);
 }
 
+void *tsi_coded_error(const char *type, const char *code, const char *message) {
+  void *e = tsi_error_named(type, message);
+  if (e && errno_ready) errno_text(e, 1, code);
+  return e;
+}
+
+[[noreturn]] void tsi_throw_coded(const char *type, const char *code, const char *message) {
+  if (!tsi_error_size) tsi_throw_message(message);
+  ts_throw(tsi_coded_error(type, code, message), tsi_error_ops);
+}
+
+void *tsi_status_error(const char *message, int status, const char *code) {
+  void *e = tsi_coded_error("Error", code, message);
+  if (e && errno_ready) errno_number(e, 0, 1, (double)status);
+  return e;
+}
+
 // ------------------------------------------------- the error list as a value
 //
 // `util.getSystemErrorName`, `getSystemErrorMessage` and `getSystemErrorMap`,

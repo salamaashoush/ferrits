@@ -38,6 +38,16 @@ typedef struct TsSysCall {
 void *tsi_system_error(const char *message, int err, const TsSysCall *call);
 [[noreturn]] void tsi_throw_system(const char *message, int err, const TsSysCall *call);
 
+// The errors that carry a `code` and name no call. One of node's own is the
+// class node throws it as with the `ERR_` name on it, an argument out of range
+// being a `RangeError` under `ERR_OUT_OF_RANGE`. A library's failure is a plain
+// `Error` with the library's status as its `errno` beside the name for it,
+// which is how node reports zlib's: -3 and `Z_DATA_ERROR`. Neither goes through
+// libuv's table, so a program that reaches only these does not link it.
+void *tsi_coded_error(const char *type, const char *code, const char *message);
+[[noreturn]] void tsi_throw_coded(const char *type, const char *code, const char *message);
+void *tsi_status_error(const char *message, int status, const char *code);
+
 // The descriptor a `FileHandle` is holding, handed over rather than lent: the
 // handle answers -1 afterwards, so every operation on it is node's own "file
 // closed" and its `close` resolves having nothing left to close.

@@ -136,45 +136,98 @@ members! {
     }
 }
 
-/// The options every one of these takes, which is `level` and nothing else
-/// yet. The rest of node's are the window, the memory level and the strategy,
-/// and each of those changes the bytes, so accepting one and ignoring it would
-/// be the divergence rather than the gap.
-fn check_options(r: &dyn Ret, at: usize, member: &str) -> Result<(), String> {
+/// One of node's options that this build reads.
+///
+/// The rest of node's are the window, the memory level, the strategy and the
+/// dictionary, and each of those changes the bytes, so accepting one and
+/// ignoring it would be the divergence rather than the gap.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ZlibOption {
+    /// How hard a deflater works. An inflater takes it too and holds it to
+    /// the same range, which is node's.
+    Level,
+    /// The most bytes a whole answer may be.
+    MaxOutputLength,
+}
+
+/// node's name for each. The one list: the type rule below asks it about
+/// every field of the object's layout and `build/lower/zlib.rs` about every
+/// property written there, so a name one half took and the other refused has
+/// nowhere to be written.
+const OPTIONS: &[(&str, ZlibOption)] =
+    &[("level", ZlibOption::Level), ("maxOutputLength", ZlibOption::MaxOutputLength)];
+
+impl ZlibOption {
+    /// A bound is on a whole answer, which a one-shot holds at once and this
+    /// build's streams never do: each hands its chunks back as they are made.
+    fn read_by(self, member: &str) -> bool {
+        match self {
+            ZlibOption::Level => true,
+            ZlibOption::MaxOutputLength => !member.starts_with("create"),
+        }
+    }
+}
+
+/// The option `member` reads under `name`, or the refusal naming both.
+pub fn option(member: &str, name: &str) -> Result<ZlibOption, String> {
+    let known = OPTIONS.iter().find(|(n, _)| *n == name).map(|(_, o)| *o);
+    if let Some(o) = known.filter(|o| o.read_by(member)) {
+        return Ok(o);
+    }
+    let reads: Vec<String> = OPTIONS
+        .iter()
+        .filter(|(_, o)| o.read_by(member))
+        .map(|(n, _)| format!("`{n}`"))
+        .collect();
+    let why = match known {
+        Some(_) => "it bounds a whole answer, which the one-shot calls hold and a stream \
+                    never does",
+        None => "the window, the memory level and the strategy each change the bytes, so \
+                 one that was accepted and ignored would be a wrong answer",
+    };
+    Err(format!("`{member}` here reads {}, and this object has a `{name}`: {why}", reads.join(" and ")))
+}
+
+/// The options object at argument `at`, each field held to the list above.
+///
+/// Every one of them is a number, and `undefined` beside it is node's own way
+/// of writing the default. `null` is not: node throws on one, so it is refused
+/// here where the type already says it can arrive.
+fn check_options(r: &dyn Ret, at: usize) -> Result<(), String> {
+    let member = r.member();
     let Some(arg) = r.args().get(at) else { return Ok(()) };
     let Ty::Shape(i) = arg.inner() else {
         return Err(format!(
             "`{member}` takes its options as an object written out at the call, \
-             as `{{ level: 9 }}`, and this is a `{arg}`"
+             as `{{ level: 9 }}`, and this is a `{}`",
+            r.show(arg)
         ));
     };
     for f in r.fields_of(*i) {
-        if f.name != "level" {
+        option(member, &f.name)?;
+        let number = f.ty.inner().is_num() || f.ty.inner() == &Ty::Undef;
+        if !number || f.ty.nullish().is_some_and(|n| n.null) {
             return Err(format!(
-                "`{member}` here reads `level`, and this object has a `{}`: the \
-                 window, the memory level and the strategy each change the bytes, \
-                 so one that was accepted and ignored would be a wrong answer",
-                f.name
+                "`{member}`'s `{}` is a number, and this is a `{}`",
+                f.name,
+                r.show(&f.ty)
             ));
-        }
-        if f.ty.inner() != &Ty::Num {
-            return Err(format!("`level` is a number, and this is a `{}`", f.ty));
         }
     }
     Ok(())
 }
 
 fn buffer_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    check_options(r, 1, "this")?;
+    check_options(r, 1)?;
     Ok(Ty::TypedArray(crate::ty::Prim::U8B))
 }
 
 fn promise_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    check_options(r, 1, "this")?;
+    check_options(r, 1)?;
     Ok(Ty::Promise(Box::new(Ty::TypedArray(crate::ty::Prim::U8B))))
 }
 
 fn stream_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    check_options(r, 0, "this")?;
+    check_options(r, 0)?;
     Ok(Ty::Zlib)
 }

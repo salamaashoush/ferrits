@@ -1,14 +1,14 @@
 //! `node:zlib`, whose eighteen names are three operations and two constants.
 //!
 //! Which framing the bytes carry and which direction the transform goes are
-//! both in the member's name, so the name is what this reads. `level` is the
-//! one option node has that changes the answer and this implements, and it is
+//! both in the member's name, so the name is what this reads. The options are
 //! read out of the object written at the call for the reason every options bag
 //! here is: a shape is interned per program and the table has no way to spell
 //! one.
 
 use super::super::*;
 use super::Cx;
+use crate::api::zlib::ZlibOption;
 
 /// Which framing, as `runtime/zlib.c` spells it.
 const ZLIB: i64 = 0;
@@ -38,14 +38,34 @@ fn shape(name: &str) -> Option<(i64, bool)> {
     })
 }
 
-/// `level` out of the options object, or the library's own default.
+/// What the object written at the call says, each option as the number the
+/// runtime takes it as.
 ///
-/// Node's default is `Z_DEFAULT_COMPRESSION`, which is -1 and means 6. Passing
-/// the -1 through rather than the 6 is what keeps the two the same value if
-/// zlib ever changes its mind.
-fn level<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, at: usize) -> R<Operand> {
+/// One that was not written is a NaN, and so is one written as `undefined`,
+/// an optional number's absence being one of the spare NaNs. The runtime reads
+/// either as node's default, so the defaults and the ranges are in one place
+/// there, which is how node's own `checkRangesOrGetDefault` keeps them.
+struct Options {
+    level: Operand,
+    max: Operand,
+    /// How the runtime writes a number into an error's message: the helper's
+    /// address where an option was written, and nothing where none was.
+    ///
+    /// Only a written option can hold a number that is not whole, and writing
+    /// one of those as JavaScript does is 16,380 bytes of tables. Handing the
+    /// helper over from the call that may need it, rather than naming it in
+    /// the runtime, keeps them out of a program that only ever inflates.
+    text: Operand,
+}
+
+/// Which names are options, and of which members, is `api::zlib::option`'s to
+/// say and not this function's: the type rule asked it the same question, and
+/// an arm here is what its answer is matched against.
+fn options<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, at: usize) -> R<Options> {
+    let absent = || Operand::Const(Const::F64(f64::NAN.to_bits()));
+    let mut out = Options { level: absent(), max: absent(), text: Operand::Const(Const::Undef) };
     let Some(e) = cx.call.arguments.get(at).and_then(|a| a.as_expression()) else {
-        return Ok(Operand::Const(Const::F64((-1f64).to_bits())));
+        return Ok(out);
     };
     let Expression::ObjectExpression(o) = e.without_parentheses() else {
         return err(
@@ -54,33 +74,28 @@ fn level<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, at: usize) -> R<Operand> {
             format!("`{}` takes its options written out at the call, as `{{ level: 9 }}`", cx.name()),
         );
     };
-    let mut found = None;
     for p in &o.properties {
         let ObjectPropertyKind::ObjectProperty(p) = p else {
-            return err(b.file, cx.span, "zlib options are named, not spread");
+            return err(b.file, cx.span, format!("`{}`'s options are named, not spread", cx.name()));
         };
         let Some(name) = p.key.static_name() else {
-            return err(b.file, cx.span, "a zlib option's name has to be written out");
-        };
-        if name.as_ref() != "level" {
             return err(
                 b.file,
                 cx.span,
-                format!(
-                    "`{}` here reads `level`, and this object has a `{name}`",
-                    cx.name()
-                ),
+                format!("a `{}` option's name has to be written out", cx.name()),
             );
-        }
-        found = Some(&p.value);
+        };
+        let slot = match crate::api::zlib::option(cx.name(), name.as_ref()) {
+            Ok(ZlibOption::Level) => &mut out.level,
+            Ok(ZlibOption::MaxOutputLength) => &mut out.max,
+            Err(why) => return err(b.file, cx.span, why),
+        };
+        let (rv, t, r) = b.expr_as(&p.value, &Ty::Num.opt(), Repr::F64)?;
+        *slot = b.materialise(rv, t, r);
+        b.used_rt.insert("ts_num_to_str");
+        out.text = Operand::Const(Const::Global("ts_num_to_str"));
     }
-    match found {
-        None => Ok(Operand::Const(Const::F64((-1f64).to_bits()))),
-        Some(e) => {
-            let (rv, t, r) = b.expr_as(e, &Ty::Num, Repr::F64)?;
-            Ok(b.materialise(rv, t, r))
-        }
-    }
+    Ok(out)
 }
 
 fn data<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<Operand> {
@@ -98,18 +113,21 @@ fn parts<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<(i64, bool)> {
     }
 }
 
-pub fn sync<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let (wrap, deflating) = parts(b, &cx)?;
-    let bytes = data(b, &cx)?;
-    let level = level(b, &cx, 1)?;
-    let out = Ty::TypedArray(crate::ty::Prim::U8B);
+/// A whole answer, on the calling thread or on the pool's: the two helpers
+/// take the same arguments and differ in what they hand back.
+fn one_shot<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, helper: &'static str, out: Ty) -> R<(RValue, Ty, Repr)> {
+    let (wrap, deflating) = parts(b, cx)?;
+    let bytes = data(b, cx)?;
+    let Options { level, max, text } = options(b, cx, 1)?;
     let rv = b.rt_call(
-        "ts_zlib_sync",
+        helper,
         vec![
             bytes,
             Operand::Const(Const::F64((wrap as f64).to_bits())),
             level,
+            max,
             Operand::Const(Const::Bool(deflating)),
+            text,
         ],
         out.clone(),
         Repr::F64,
@@ -117,34 +135,25 @@ pub fn sync<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     Ok((rv, out, Repr::F64))
 }
 
+pub fn sync<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    one_shot(b, &cx, "ts_zlib_sync", Ty::TypedArray(crate::ty::Prim::U8B))
+}
+
 pub fn asynchronous<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let (wrap, deflating) = parts(b, &cx)?;
-    let bytes = data(b, &cx)?;
-    let level = level(b, &cx, 1)?;
     let out = Ty::Promise(Box::new(Ty::TypedArray(crate::ty::Prim::U8B)));
-    let rv = b.rt_call(
-        "ts_zlib_async",
-        vec![
-            bytes,
-            Operand::Const(Const::F64((wrap as f64).to_bits())),
-            level,
-            Operand::Const(Const::Bool(deflating)),
-        ],
-        out.clone(),
-        Repr::F64,
-    );
-    Ok((rv, out, Repr::F64))
+    one_shot(b, &cx, "ts_zlib_async", out)
 }
 
 pub fn make<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let (wrap, deflating) = parts(b, &cx)?;
-    let level = level(b, &cx, 0)?;
+    let Options { level, text, .. } = options(b, &cx, 0)?;
     let rv = b.rt_call(
         "ts_zlib_new",
         vec![
             Operand::Const(Const::F64((wrap as f64).to_bits())),
             level,
             Operand::Const(Const::Bool(deflating)),
+            text,
         ],
         Ty::Zlib,
         Repr::F64,
