@@ -1384,14 +1384,30 @@ impl<'a> Builder<'a> {
         let message = str_of(self, message)?;
         let js_name = self.class_js_name(class);
         let constructor = Operand::Const(Const::Str(self.intern(&js_name)));
-        let header = self.rt_call("ts_error_inspect_header", vec![name, message, constructor], Ty::Str, Repr::F64);
-        let header = self.materialise(header, Ty::Str, Repr::F64);
         let own: Vec<crate::infer::Field> = info.fields.iter()
             .filter(|f| !f.name.starts_with('#') && !info.hidden.contains(&f.name) && f.name != "errors")
             .cloned()
             .collect();
         let errors = info.fields.iter().any(|f| f.name == "errors") && crate::infer::Infer::derives_from(self.a, class, "AggregateError");
         let cause = read(self, "cause")?;
+        // A stack the program wrote is what node prints of the error, and the
+        // frames it shares with its cause's are what node leaves out, so the
+        // header is handed both where a program writes stacks at all.
+        let (stack, repeats) = match read(self, "stack")? {
+            Some((stack, _, _)) => {
+                let cause = match &cause {
+                    Some((c, t, r)) => {
+                        let (rv, t, r) = self.convert(RValue::Use(c.clone()), t.clone(), *r, &Ty::Unknown, Repr::F64);
+                        self.materialise(rv, t, r)
+                    }
+                    None => Operand::Const(Const::Undef),
+                };
+                (stack, cause)
+            }
+            None => (Operand::Const(Const::Undef), Operand::Const(Const::Undef)),
+        };
+        let header = self.rt_call("ts_error_inspect_header", vec![name, message, constructor, stack, repeats], Ty::Str, Repr::F64);
+        let header = self.materialise(header, Ty::Str, Repr::F64);
         // With nothing after it, the header is all of it, at any depth.
         let absent = match &cause {
             Some((c, _, _)) => self.into_temp(RValue::Binary(BinOp::Eq, c.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int),
@@ -1415,12 +1431,9 @@ impl<'a> Builder<'a> {
             self.start(join);
             return Ok(());
         }
-        let space = Operand::Const(Const::Str(self.intern(" ")));
-        let brace = self.rt_call("ts_str_concat", vec![header, space], Ty::Str, Repr::F64);
-        let brace = self.materialise(brace, Ty::Str, Repr::F64);
-        let rv = self.rt_call("ts_ins_brace", vec![brace], Ty::Void, Repr::Int);
-        self.emit(StmtKind::Eval(rv));
         let rv = self.rt_call("ts_ins_begin", vec![Operand::Const(Const::Int(0))], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        let rv = self.rt_call("ts_ins_stack", vec![header], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(rv));
         // An error has only the properties something attached, where a
         // class's field is its own property however it was left.

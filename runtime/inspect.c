@@ -22,6 +22,7 @@
 // pushes the result as a single entry of its parent.
 #include "buf.h"
 #include "collections.h"
+#include "except.h"
 #include "rt.h"
 #include "text.h"
 
@@ -77,6 +78,9 @@ typedef struct {
   // the `a:` to the inner frame's first entry.
   size_t key_off, key_len;
   int has_key;
+  // An error, whose base is its stack: with no property after it the stack is
+  // all node writes, where any other empty object still writes its braces.
+  int bare;
 } Frame;
 
 static Frame stack[32];
@@ -397,6 +401,7 @@ void ts_ins_begin(int32_t kind) {
   f->base_len = 0;
   f->more = 0;
   f->depth = 0;
+  f->bare = 0;
   f->key_off = pending_off;
   f->key_len = pending_len;
   f->has_key = has_pending;
@@ -421,6 +426,15 @@ void ts_ins_base(TsString *name, double count) {
   *o++ = ')';
   f->base_len = (size_t)(o - buf);
   f->base_off = arena_put(buf, f->base_len);
+}
+
+// An error's stack, which node's `formatError` hands back as the base its
+// properties follow.
+void ts_ins_stack(TsString *text) {
+  Frame *f = &stack[top];
+  f->base_len = (size_t)text->len;
+  f->base_off = arena_put(ts_str_flatten(text), f->base_len);
+  f->bare = 1;
 }
 
 void ts_ins_more(int64_t n) { stack[top].more = n; }
@@ -613,6 +627,11 @@ static size_t render(Frame *f, size_t indent, char **out) {
   if (n == 0) {
     char *buf = scratch_for(f->pre_len + f->base_len + 4);
     char *o = buf;
+    if (f->bare) {
+      memcpy(o, arena.data + f->base_off, f->base_len);
+      *out = buf;
+      return f->base_len;
+    }
     if (f->base_len) {
       memcpy(o, arena.data + f->base_off, f->base_len);
       o += f->base_len;
@@ -650,7 +669,10 @@ static size_t render(Frame *f, size_t indent, char **out) {
   // reaches this at all and every frame takes the form below.
   if (!expand_mode && f->depth < INS_COMPACT && !grouped) {
     size_t start = n + indent + 1 + f->pre_len + f->base_len + 10;
-    if (below_break(first, n, start) && !has_newline(first, n)) {
+    // `isBelowBreakLength` refuses a base with a line break in it, which is
+    // an error whose stack runs over several lines.
+    int base_breaks = f->base_len && memchr(arena.data + f->base_off, '\n', f->base_len);
+    if (below_break(first, n, start) && !has_newline(first, n) && !base_breaks) {
       char *buf = scratch_for(widest + n * 2 + f->pre_len + f->base_len + 8);
       char *o = buf;
       if (f->base_len) {
@@ -715,6 +737,9 @@ void ts_ins_end(void) {
                      f->more == 1 ? "" : "s");
     ents_push(arena_put(b, (size_t)k), (size_t)k);
   }
+  // An error with nothing after its stack is a value rather than a level:
+  // node returns it before it counts the depth an object's entries reach.
+  int level = !(f->bare && ents_n == f->first);
   char *text = NULL;
   size_t len = render(f, indent_of(top), &text);
   // The rendered text is in scratch, so it is copied into the arena before the
@@ -726,7 +751,7 @@ void ts_ins_end(void) {
   pending_len = f->key_len;
   has_pending = f->has_key;
   top--;
-  if (top >= 0 && stack[top].depth < child_depth + 1) {
+  if (level && top >= 0 && stack[top].depth < child_depth + 1) {
     stack[top].depth = child_depth + 1;
   }
   if (top < 0) {
@@ -738,59 +763,206 @@ void ts_ins_end(void) {
   emit_entry(arena.data + off, len);
 }
 
-// node's `improveStack` over an error's `name: message`, which is all of its
-// stack here, and the brackets `formatError` puts round a stack with no
-// frames in it: `[TypeError: t]`, and `[E [Error]: m]` for a class whose
-// name is not the error's.
-TsString *ts_error_inspect_header(TsString *name, TsString *message, TsString *constructor) {
-  const char *n = ts_str_flatten(name), *m = ts_str_flatten(message), *c = ts_str_flatten(constructor);
-  const size_t nl = (size_t)name->len, ml = (size_t)message->len, cl = (size_t)constructor->len;
-  char *text = malloc(nl + ml + 3);
-  char *out = malloc(nl + ml + cl + nl + 10);
-  if (!text || !out) trap("out of memory writing an error");
-  size_t sl = 0;
-  if (nl == 0) {
-    memcpy(text, m, ml);
-    sl = ml;
-  } else {
-    memcpy(text, n, nl);
-    sl = nl;
-    if (ml) {
-      memcpy(text + sl, ": ", 2);
-      memcpy(text + sl + 2, m, ml);
-      sl += 2 + ml;
+// One line of a stack's frames.
+typedef struct {
+  const char *at;
+  size_t len;
+} Line;
+
+static const char FRAME[] = "\n    at";
+#define FRAME_LEN (sizeof FRAME - 1)
+
+static size_t find_from(const char *hay, size_t hl, const char *needle, size_t nl, size_t from) {
+  for (size_t i = from; i + nl <= hl; i++) {
+    if (memcmp(hay + i, needle, nl) == 0) return i;
+  }
+  return SIZE_MAX;
+}
+
+static size_t lines_of(const char *s, size_t n, Line **out) {
+  size_t count = 1;
+  for (size_t i = 0; i < n; i++) count += s[i] == '\n';
+  Line *lines = malloc(count * sizeof *lines);
+  if (!lines) trap("out of memory writing an error");
+  size_t k = 0, start = 0;
+  for (size_t i = 0; i <= n; i++) {
+    if (i == n || s[i] == '\n') {
+      lines[k].at = s + start;
+      lines[k].len = i - start;
+      k++;
+      start = i + 1;
     }
   }
-  size_t ol = 0;
-  out[ol++] = '[';
+  *out = lines;
+  return count;
+}
+
+static bool line_eq(Line a, Line b) { return a.len == b.len && memcmp(a.at, b.at, a.len) == 0; }
+
+// node's `identicalSequenceRange`: the first run of more than three lines of
+// `a` that `b` has in the same order, as its length and where in `a` it starts.
+static size_t identical_range(const Line *a, size_t an, const Line *b, size_t bn, size_t *offset) {
+  for (size_t i = 0; i + 3 < an; i++) {
+    size_t pos = 0;
+    while (pos < bn && !line_eq(a[i], b[pos])) pos++;
+    if (pos == bn || bn - pos <= 3) continue;
+    size_t len = 1, most = an - i < bn - pos ? an - i : bn - pos;
+    while (most > len && line_eq(a[i + len], b[pos + len])) len++;
+    if (len > 3) {
+      *offset = i;
+      return len;
+    }
+  }
+  return 0;
+}
+
+// `Error.prototype.toString` over a name and a message.
+static size_t error_text(char *out, const char *n, size_t nl, const char *m, size_t ml) {
+  if (nl == 0) {
+    memcpy(out, m, ml);
+    return ml;
+  }
+  memcpy(out, n, nl);
+  if (!ml) return nl;
+  memcpy(out + nl, ": ", 2);
+  memcpy(out + nl + 2, m, ml);
+  return nl + 2 + ml;
+}
+
+// node's `getStackString` for a cause: the stack it carries, or what its
+// `toString` answers where it carries none, in a buffer the caller frees.
+// NULL where the cause is not an error.
+static char *cause_stack(void *cause, size_t *len) {
+  void *err = tsi_error_of(cause, tsi_unknown_ops);
+  if (!err) return NULL;
+  TsString *trace = tsi_error_stack_of(err);
+  TsString *name = tsi_error_name_of(err), *message = tsi_error_message_of(err);
+  const size_t nl = name ? (size_t)name->len : 5, ml = message ? (size_t)message->len : 0;
+  const bool written = trace && trace->len;
+  char *text = malloc((written ? (size_t)trace->len : nl + ml + 2) + 1);
+  if (!text) trap("out of memory writing an error");
+  if (written) {
+    *len = (size_t)trace->len;
+    memcpy(text, ts_str_flatten(trace), *len);
+  } else {
+    *len = error_text(text, name ? ts_str_flatten(name) : "Error", nl, message ? ts_str_flatten(message) : "", ml);
+  }
+  return text;
+}
+
+// node's `formatError` over an error's stack, which is the one the program
+// wrote or, of an error nothing wrote one on, the `name: message` that is all
+// of it here. `improveStack` names the class in front where it is not the
+// error's name, `[E [Error]: m]`; a stack with no frames in it goes in
+// brackets, `[TypeError: t]`; one with frames is written as it is, less the
+// run of them its cause's stack repeats; and a line after the first is
+// indented to where the value sits.
+TsString *ts_error_inspect_header(TsString *name, TsString *message, TsString *constructor, TsString *trace,
+                                  void *cause) {
+  const char *n = ts_str_flatten(name), *m = ts_str_flatten(message), *c = ts_str_flatten(constructor);
+  const size_t nl = (size_t)name->len, ml = (size_t)message->len, cl = (size_t)constructor->len;
+  // An empty stack is no stack to `getStackString`, as one never written is.
+  const bool written = trace && trace->len;
+  const size_t room = written ? (size_t)trace->len : nl + ml + 2;
+  char *text = malloc(room + 1);
+  char *improved = malloc(cl + nl + 3 + room + 1);
+  if (!text || !improved) trap("out of memory writing an error");
+  size_t sl = room;
+  if (written) memcpy(text, ts_str_flatten(trace), sl);
+  else sl = error_text(text, n, nl, m, ml);
+
+  size_t il = 0;
   const bool regular = nl >= 5 && memcmp(n + nl - 5, "Error", 5) == 0 && sl >= nl && memcmp(text, n, nl) == 0 &&
                        (sl == nl || text[nl] == ':' || text[nl] == '\n');
   bool contains = false;
   for (size_t i = 0; nl && i + nl <= cl && !contains; i++) contains = memcmp(c + i, n, nl) == 0;
   if (regular && !(cl == nl && memcmp(c, n, nl) == 0)) {
-    memcpy(out + ol, c, cl);
-    ol += cl;
+    memcpy(improved, c, cl);
+    il = cl;
     if (!contains) {
-      memcpy(out + ol, " [", 2);
-      memcpy(out + ol + 2, n, nl);
-      out[ol + 2 + nl] = ']';
-      ol += nl + 3;
+      memcpy(improved + il, " [", 2);
+      memcpy(improved + il + 2, n, nl);
+      improved[il + 2 + nl] = ']';
+      il += nl + 3;
     }
-    memcpy(out + ol, text + nl, sl - nl);
-    ol += sl - nl;
+    memcpy(improved + il, text + nl, sl - nl);
+    il += sl - nl;
   } else {
-    memcpy(out + ol, text, sl);
-    ol += sl;
+    memcpy(improved, text, sl);
+    il = sl;
   }
-  out[ol++] = ']';
   free(text);
-  char *bytes = tsi_bump_k(ol + 1, TS_K_STR_DATA);
-  memcpy(bytes, out, ol);
-  bytes[ol] = 0;
+
+  // The frames are looked for past the message, so a message with a line of
+  // its own that reads like one is not taken for the first of them.
+  size_t from = 0;
+  if (ml) {
+    size_t at = find_from(improved, il, m, ml, 0);
+    if (at != SIZE_MAX && at != 0) from = at + ml;
+  }
+  const size_t frames_at = find_from(improved, il, FRAME, FRAME_LEN, from);
+
+  char *out = malloc(il + 96);
+  if (!out) trap("out of memory writing an error");
+  size_t ol = 0;
+  if (frames_at == SIZE_MAX) {
+    out[ol++] = '[';
+    memcpy(out + ol, improved, il);
+    ol += il;
+    out[ol++] = ']';
+  } else {
+    memcpy(out, improved, frames_at);
+    ol = frames_at;
+    Line *frames;
+    const size_t count = lines_of(improved + frames_at + 1, il - frames_at - 1, &frames);
+    size_t elided_at = count, elided = 0;
+    size_t cause_len = 0;
+    char *cause_text = cause ? cause_stack(cause, &cause_len) : NULL;
+    const size_t cause_at = cause_text ? find_from(cause_text, cause_len, FRAME, FRAME_LEN, 0) : SIZE_MAX;
+    if (cause_at != SIZE_MAX) {
+      Line *theirs;
+      const size_t their_count = lines_of(cause_text + cause_at + 1, cause_len - cause_at - 1, &theirs);
+      size_t offset = 0;
+      const size_t run = identical_range(frames, count, theirs, their_count, &offset);
+      if (run > 0) {
+        elided_at = offset + 1;
+        elided = run - 2;
+      }
+      free(theirs);
+    }
+    for (size_t i = 0; i < count; i++) {
+      if (i == elided_at) {
+        ol += (size_t)snprintf(out + ol, 80, "\n    ... %zu lines matching cause stack trace ...", elided);
+        i += elided - 1;
+        continue;
+      }
+      out[ol++] = '\n';
+      memcpy(out + ol, frames[i].at, frames[i].len);
+      ol += frames[i].len;
+    }
+    free(cause_text);
+    free(frames);
+  }
+  free(improved);
+
+  const size_t indent = indent_of(top + 1);
+  size_t breaks = 0;
+  for (size_t i = 0; indent && i < ol; i++) breaks += out[i] == '\n';
+  const size_t fl = ol + breaks * indent;
+  char *bytes = tsi_bump_k(fl + 1, TS_K_STR_DATA);
+  char *o = bytes;
+  for (size_t i = 0; i < ol; i++) {
+    *o++ = out[i];
+    if (out[i] == '\n' && indent) {
+      memset(o, ' ', indent);
+      o += indent;
+    }
+  }
+  bytes[fl] = 0;
   free(out);
-  int64_t u16 = tsi_utf8_measure(bytes, ol);
-  if (u16 < 0) u16 = (int64_t)ol;
-  return tsi_str_known(bytes, (int64_t)ol, u16);
+  int64_t u16 = tsi_utf8_measure(bytes, fl);
+  if (u16 < 0) u16 = (int64_t)fl;
+  return tsi_str_known(bytes, (int64_t)fl, u16);
 }
 
 // The number node gives the next object it marks `<ref *n>`, counted from

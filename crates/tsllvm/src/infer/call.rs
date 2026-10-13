@@ -5398,7 +5398,10 @@ impl<'a> Infer<'a> {
                 return self.promise_reaction_ty(c, m, &prop, &value);
             }
             if prop == "finally" {
-                let cb = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![], Ty::Void)));
+                // `Never` leaves what the callback answers to its body, which
+                // decides what the reaction does with it: a promise is waited
+                // on before the chain settles and anything else is let go.
+                let cb = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![], Ty::Never)));
                 let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
                     self.err(m.span, "`finally` takes a callback");
                     return Ty::Error;
@@ -5410,6 +5413,9 @@ impl<'a> Infer<'a> {
                 };
                 if !f.params.is_empty() {
                     self.err(e.span(), "`finally`'s callback takes no arguments");
+                }
+                if matches!(f.ret.inner(), Ty::Unknown | Ty::Any) {
+                    self.awaits_unknown();
                 }
                 return Ty::Promise(Box::new(value));
             }

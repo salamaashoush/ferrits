@@ -49,6 +49,10 @@ void *tsi_error_of(void *v, const TsElemOps *ops);
 // An `Error`'s two strings, borrowed, either of which may be absent.
 TsString *tsi_error_message_of(void *err);
 TsString *tsi_error_name_of(void *err);
+// The `stack` a program wrote on an error, borrowed, or NULL where it wrote
+// none; and the same slot filled, which takes over the reference it is handed.
+TsString *tsi_error_stack_of(void *err);
+void tsi_error_set_stack(void *err, TsString *stack);
 // What node prints for a thrown value that is not an `Error`, owned.
 TsString *tsi_thrown_text(void *v, const TsElemOps *ops);
 // The same for what the last `tsi_guarded` caught, taken out of the two

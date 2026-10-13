@@ -865,6 +865,21 @@ impl<'a> Builder<'a> {
         let receiver = Operand::Copy(Place::Local(recv));
         let entry = self.fresh();
         self.start_entry(entry);
+        // A stack the program wrote is what the getter answers, and the header
+        // is what it answers of an error nothing wrote one on.
+        if symbol == crate::infer::decl::ERROR_STACK_GETTER
+            && let Some((rv, ty, repr)) = self.named_field_value(&receiver, &receiver_type, "stack", self.span)?
+        {
+            let stored = self.materialise(rv, ty.clone(), repr);
+            let unwritten = self.is_nullish(stored.clone(), &ty);
+            let (header, written) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: unwritten, then: header, else_: written });
+            self.start(written);
+            let (rv, ty, repr) = self.convert(RValue::Use(stored), ty, repr, &Ty::Str, Repr::F64);
+            let text = self.materialise(rv, ty, repr);
+            self.terminate(Term::Return(Some(text)));
+            self.start(header);
+        }
         let result = if let Some(getter) = self.a.classes[class].getters.get("name").cloned() {
             let member = crate::infer::VSlot::Get("name".to_string());
             let callee = self.method_callee(class, &member, receiver.clone(), &getter.ll_name);

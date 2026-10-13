@@ -959,12 +959,7 @@ impl<'a> Infer<'a> {
                     .map(|h| Ty::Promise(Box::new(h.clone())));
                 let t = self.tc_expr(&a.argument, awaited.as_ref());
                 if matches!(t.inner(), Ty::Unknown) {
-                    let promise = Ty::Promise(Box::new(Ty::Unknown));
-                    for source in &self.a.described {
-                        if matches!(source, Ty::Promise(_)) {
-                            self.compatible(source, &promise);
-                        }
-                    }
+                    self.awaits_unknown();
                     return t;
                 }
                 // A union holding a promise awaits whichever member is there:
@@ -1525,6 +1520,24 @@ impl<'a> Infer<'a> {
                 match a.operator {
                     AssignmentOperator::Assign => {
                         let got = self.tc_expr(&a.right, Some(&target));
+                        // An error with no stack stored reads as its header,
+                        // so storing the absence would read back as a string
+                        // where node's reads `undefined`.
+                        if let AssignmentTarget::StaticMemberExpression(member) = &a.left
+                            && (got.is_opt() || matches!(got.inner(), Ty::Undef | Ty::Null | Ty::Void))
+                            && matches!(self.a.ty.get(&member.object.node_id()).map(Ty::inner),
+                                Some(Ty::Class(c)) if self.a.error_stack(c, member.property.name.as_str()))
+                        {
+                            self.err(
+                                a.right.span(),
+                                format!(
+                                    "an error's `stack` is always a string here, and this is `{}`: \
+                                     one stored as `undefined` would read back as the header rather than as `undefined`",
+                                    self.a.show(&got)
+                                ),
+                            );
+                            return target;
+                        }
                         self.check(a.right.span(), &got, &target);
                         if let AssignmentTarget::StaticMemberExpression(member) = &a.left
                             && matches!(self.a.ty.get(&member.object.node_id()).map(Ty::inner), Some(Ty::Fn(_)))
@@ -2929,6 +2942,7 @@ impl<'a> Infer<'a> {
                         // An error's attached properties are there only where
                         // something set them, so there the question has an answer.
                         if !self.a.attached_error_property(c, &name)
+                            && !self.a.error_stack(c, &name)
                             && self.a.classes.get(c).and_then(|ci| ci.field(&name))
                                 .is_some_and(|(_, f)| f.ty.is_opt())
                         {
@@ -3383,6 +3397,17 @@ impl<'a> Infer<'a> {
             other => {
                 self.err(other.span(), "unsupported assignment target");
                 Ty::Error
+            }
+        }
+    }
+
+    /// An `unknown` waited on may be any promise the program boxes, and the
+    /// wait reads what that one settled with as an `unknown`.
+    pub(super) fn awaits_unknown(&mut self) {
+        let promise = Ty::Promise(Box::new(Ty::Unknown));
+        for source in &self.a.described {
+            if matches!(source, Ty::Promise(_)) {
+                self.compatible(source, &promise);
             }
         }
     }
@@ -3917,6 +3942,12 @@ impl<'a> Infer<'a> {
     fn delete_static_target(&mut self, m: &'a StaticMemberExpression<'a>) -> DeleteTarget {
         let obj = self.tc_expr(&m.object, None);
         let name = m.property.name.as_str();
+        // An error's `stack` reads as the header wherever none is stored, so
+        // the slot has no state that reads as `undefined` the way node's
+        // does once it is deleted.
+        if matches!(obj.inner(), Ty::Class(class) if self.a.error_stack(class, name)) {
+            return DeleteTarget::Other;
+        }
         let fields = match obj.inner() {
             Ty::Shape(idx) => self.a.shapes.get(*idx as usize).map(|s| &s.fields),
             Ty::Class(class) => self.a.classes.get(class).map(|c| &c.fields),

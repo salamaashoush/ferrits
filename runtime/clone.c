@@ -542,7 +542,8 @@ static int native_error_name(TsString *n) {
 // the program's own, so a subclass arrives as a plain `Error` with its extra
 // fields gone. The difference from a refused class is that there is a shape
 // the copy can be: `message` and `name`, both of which this compiler's `Error`
-// carries as fields. `stack` and `cause` are node's and this has neither.
+// carries as fields, and a `stack` where the program wrote one. `cause` is
+// node's and this has none.
 //
 // The layout comes from `ts_set_error_layout`, which is what the runtime
 // already builds an `Error` through: extending `Error` puts a vtable in front
@@ -568,6 +569,10 @@ void *ts_clone_error(void *p, void *memo) {
     name = native_error_name(name) ? ts_clone_str(name, memo) : ts_str_new_lit("Error");
     memcpy((char *)d + tsi_error_name_off, &name, sizeof name);
   }
+  // A stack the program wrote goes with it, as node's clone carries the one
+  // it has.
+  TsString *stack = tsi_error_stack_of(p);
+  if (stack) tsi_error_set_stack(d, ts_clone_str(stack, memo));
   ts_clone_add(memo, p, d);
   return d;
 }

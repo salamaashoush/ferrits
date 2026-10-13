@@ -333,6 +333,25 @@ void tsi_error_set_cause(void *e, void *cause) {
   memcpy((char *)e + error_cause_off, &boxed, sizeof boxed);
 }
 
+// Where an `Error` keeps a `stack` the program wrote, in a program that writes
+// one. The slot is empty until something does: a stack nothing wrote is the
+// header, which is not stored.
+static size_t error_stack_off;
+
+void ts_set_error_stack(int64_t off) { error_stack_off = (size_t)off; }
+
+TsString *tsi_error_stack_of(void *err) {
+  if (!err || !error_stack_off) return NULL;
+  TsString *stack;
+  memcpy(&stack, (const char *)err + error_stack_off, sizeof stack);
+  return stack;
+}
+
+void tsi_error_set_stack(void *err, TsString *stack) {
+  if (!err || !error_stack_off) return;
+  memcpy((char *)err + error_stack_off, &stack, sizeof stack);
+}
+
 // The compiler supplies the built-in subclasses reachable in this program.
 // Their inherited fields use the base offsets, while size, vtable and tracing
 // identity belong to the actual class.
@@ -429,6 +448,15 @@ TsString *ts_error_to_str(void *exc) {
 }
 
 void tsi_print_error(const char *what, void *exc) {
+  // node reports an uncaught error by its `stack`, so one the program wrote is
+  // what is printed. `getStackString` falls back to the header for an empty
+  // one, as it does for one that is not there.
+  TsString *stack = tsi_error_stack_of(exc);
+  if (stack && stack->len) {
+    fwrite(ts_str_flatten(stack), 1, (size_t)stack->len, stderr);
+    fputc('\n', stderr);
+    return;
+  }
   TsString *msg = error_message(exc);
   TsString *own = error_name(exc);
   if (own && own->len) {

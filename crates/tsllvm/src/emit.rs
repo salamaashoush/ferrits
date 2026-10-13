@@ -1265,7 +1265,7 @@ impl<'a> Emitter<'a> {
         } else if b.env_shape.is_some() && b.ret.0.is_num() {
             "double"
         } else {
-            b.ret.0.ll_repr(b.ret.1)
+            b.ret.0.ll_ret_repr(b.ret.1)
         };
 
         // Allocas go in their own entry block so every one dominates every
@@ -1438,6 +1438,18 @@ impl<'a> Emitter<'a> {
                     self.rt_used("ts_set_error_absent");
                     let _ = writeln!(entry, "  call void @ts_set_error_absent(ptr @ts.error.absent, i64 {})", at.len());
                 }
+            }
+            // Where one keeps a `stack` the program wrote, which only a
+            // program that writes one has: what the runtime prints of an
+            // error and what a clone of one carries are that stack.
+            if size != 0 && self.a.builtin_error
+                && let Some(info) = self.a.classes.get("Error").cloned()
+                && let Some(index) = info.fields.iter().position(|f| f.name == "stack")
+            {
+                let offsets = self.class_offsets(&info);
+                let bias = self.field_bias(&FieldOwner::Class("Error".into())) as usize;
+                self.rt_used("ts_set_error_stack");
+                let _ = writeln!(entry, "  call void @ts_set_error_stack(i64 {})", offsets[bias + index]);
             }
             // Where a system error keeps each of the fields the runtime fills
             // in, in `ERRNO_FIELDS`'s order: `Error`'s own, which every error
@@ -7687,7 +7699,7 @@ impl<'a> Emitter<'a> {
     /// the place its statement stores it straight into.
     fn result_ll(&self, want: &Option<(Ty, Repr)>) -> String {
         match (want, &self.lands_in) {
-            (Some((ty, repr)), _) => ty.ll_repr(*repr).to_string(),
+            (Some((ty, repr)), _) => ty.ll_ret_repr(*repr).to_string(),
             (None, Some(place)) => place.clone(),
             (None, None) => "void".to_string(),
         }
@@ -8178,7 +8190,7 @@ impl<'a> Emitter<'a> {
                     } else {
                         self.line("ret i32 0");
                     }
-                } else if b.ret.0 == Ty::Void {
+                } else if matches!(b.ret.0, Ty::Void | Ty::Never) {
                     self.line("ret void");
                 } else {
                     self.line(format!("ret {} zeroinitializer", b.ret.0.ll_repr(b.ret.1)));

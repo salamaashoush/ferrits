@@ -974,6 +974,18 @@ impl Analysis {
             && self.classes.get("Error").and_then(|e| e.field(name)).is_some_and(|(_, f)| f.optional)
     }
 
+    /// Whether `name` on an instance of `class` is an error's `stack`, which
+    /// every error has as its own property whether or not anything wrote it:
+    /// read through the getter, and never absent.
+    pub fn error_stack(&self, class: &str, name: &str) -> bool {
+        name == "stack"
+            && self.builtin_error
+            && self.classes.get(class).is_some_and(|c| {
+                !c.setters.contains_key(name)
+                    && c.getters.get(name).is_some_and(|g| g.ll_name == decl::ERROR_STACK_GETTER)
+            })
+    }
+
     pub fn has_property_adapter(&self, ty: &Ty) -> bool {
         match ty.inner() {
             Ty::Shape(_) | Ty::Dict(_) | Ty::Iface(_) | Ty::Fn(_) => true,

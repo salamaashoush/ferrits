@@ -506,114 +506,7 @@ impl<'a> Builder<'a> {
                 let repr = self.node_repr(node);
                 let (rv, pt, pr) = self.expr(&aw.argument)?;
                 let p = self.materialise(rv, pt.clone(), pr);
-                if matches!(pt.inner(), Ty::Unknown) {
-                    let promise = Ty::Promise(Box::new(Ty::Unknown));
-                    let output = self.temp(promise.clone(), Repr::F64);
-                    let (test, tt, tr) = self.instance_value_test(p.clone(), &pt, &promise)?;
-                    let cond = self.materialise(test, tt, tr);
-                    let yes = self.fresh();
-                    let no = self.fresh();
-                    let join = self.fresh();
-                    self.terminate(Term::If { cond, then: yes, else_: no });
-                    self.start(yes);
-                    let (rv, _, _) = self.checked_narrow(RValue::Use(p.clone()), pt.clone(), pr, &promise)?;
-                    self.emit(StmtKind::Assign(Place::Local(output), rv));
-                    self.terminate(Term::Goto(join));
-                    self.start(no);
-                    let rv = self.resolved_promise(p, pt, pr, promise, Repr::F64);
-                    self.emit(StmtKind::Assign(Place::Local(output), rv));
-                    self.terminate(Term::Goto(join));
-                    self.start(join);
-                    let (rv, got, r) = self.await_value(Operand::Copy(Place::Local(output)), Ty::Unknown, Repr::F64)?;
-                    return Ok(self.convert(rv, got, r, &ty, repr));
-                }
-                // A union holding a promise: each member becomes a promise of
-                // what the union settles to, the promise by its value view and
-                // anything else as one already settled, and that is awaited.
-                if let Some(members) = self.a.tagged_members(pt.inner())
-                    && members.iter().any(|m| matches!(m, Ty::Promise(_)))
-                {
-                    let promise = Ty::Promise(Box::new(ty.clone()));
-                    let source = pt.inner().clone();
-                    let held = if pt.is_opt() {
-                        let out = self.temp(promise.clone(), Repr::F64);
-                        let absent = self.is_nullish(p.clone(), &pt);
-                        let (gone, here, join) = (self.fresh(), self.fresh(), self.fresh());
-                        self.terminate(Term::If { cond: absent, then: gone, else_: here });
-                        self.start(gone);
-                        let rv = self.resolved_promise(p.clone(), pt.clone(), pr, promise.clone(), Repr::F64);
-                        self.emit(StmtKind::Assign(Place::Local(out), rv));
-                        self.terminate(Term::Goto(join));
-                        self.start(here);
-                        let (crv, ct, cr) = self.convert(RValue::Use(p), pt.clone(), pr, &source, Repr::F64);
-                        let inner = self.materialise(crv, ct, cr);
-                        let (rv, _, _) = self.promise_of_members(inner, &source, &promise, aw.span)?;
-                        self.emit(StmtKind::Assign(Place::Local(out), rv));
-                        self.terminate(Term::Goto(join));
-                        self.start(join);
-                        Operand::Copy(Place::Local(out))
-                    } else {
-                        let (rv, _, _) = self.promise_of_members(p, &source, &promise, aw.span)?;
-                        self.materialise(rv, promise.clone(), Repr::F64)
-                    };
-                    let (rv, got, r) = self.await_value(held, ty.clone(), Repr::F64)?;
-                    return Ok(self.convert(rv, got, r, &ty, repr));
-                }
-                // `await undefined` is `undefined`. A promise that may not be
-                // there is the absence first: handing the null pointer to
-                // `ts_await` read a promise that was never allocated, which is
-                // what `await command.run(ctx)` is when the handler answered
-                // with nothing.
-                if pt.is_opt() && matches!(pt.inner(), Ty::Promise(_)) {
-                    // A promise of nothing has no slot to answer through, and
-                    // a local of `void` is not a local at all.
-                    let out = (!matches!(ty, Ty::Void | Ty::Never))
-                        .then(|| self.temp(ty.clone(), repr));
-                    let join = self.fresh();
-                    let absent = self.is_nullish(p.clone(), &pt);
-                    let gone = self.fresh();
-                    let here = self.fresh();
-                    self.terminate(Term::If { cond: absent, then: gone, else_: here });
-                    self.start(gone);
-                    if let Some(o) = out {
-                        self.emit(StmtKind::Assign(
-                            Place::Local(o),
-                            RValue::Use(Operand::Const(Const::Undef)),
-                        ));
-                    }
-                    self.terminate(Term::Goto(join));
-                    self.start(here);
-                    let inner = pt.inner().clone();
-                    let (crv, ct, cr) =
-                        self.convert(RValue::Use(p), pt, pr, &inner, Repr::F64);
-                    let held = self.materialise(crv, ct, cr);
-                    let got = self.await_one(held, &ty, repr, aw.span)?;
-                    if let Some(o) = out {
-                        self.emit(StmtKind::Assign(Place::Local(o), RValue::Use(got)));
-                    }
-                    self.terminate(Term::Goto(join));
-                    self.start(join);
-                    let answer = match out {
-                        Some(o) => Operand::Copy(Place::Local(o)),
-                        None => Operand::Const(Const::Undef),
-                    };
-                    return Ok((RValue::Use(answer), ty, repr));
-                }
-                // `await` of something that is not a promise still suspends.
-                // JavaScript wraps it in a resolved one, so a body that awaits
-                // a plain value comes back on the next turn rather than
-                // running straight through, and `console.log` between the two
-                // lands where node puts it. Handing the value to `ts_await`
-                // unwrapped produced IR that did not verify.
-                let p = if matches!(pt.inner(), Ty::Promise(_)) {
-                    p
-                } else {
-                    let held = Ty::Promise(Box::new(pt.clone()));
-                    let rv =
-                        self.resolved_promise(p, pt, pr, held.clone(), Repr::F64);
-                    self.materialise(rv, held, Repr::F64)
-                };
-                self.await_value(p, ty, repr)
+                self.await_operand(p, pt, pr, ty, repr, aw.span)
             }
 
             Expression::ArrowFunctionExpression(f) => {
@@ -2241,6 +2134,125 @@ impl<'a> Builder<'a> {
         self.await_settled(held, t, r)
     }
 
+    /// `await` of a value already in hand, which is every `await` once its
+    /// operand is evaluated and what a `finally` does with its callback's
+    /// answer. `ty` is what the wait settles with.
+    pub(in crate::build) fn await_operand(
+        &mut self, p: Operand, pt: Ty, pr: Repr, ty: Ty, repr: Repr, span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        if matches!(pt.inner(), Ty::Unknown) {
+            let promise = Ty::Promise(Box::new(Ty::Unknown));
+            let output = self.temp(promise.clone(), Repr::F64);
+            let (test, tt, tr) = self.instance_value_test(p.clone(), &pt, &promise)?;
+            let cond = self.materialise(test, tt, tr);
+            let yes = self.fresh();
+            let no = self.fresh();
+            let join = self.fresh();
+            self.terminate(Term::If { cond, then: yes, else_: no });
+            self.start(yes);
+            let (rv, _, _) = self.checked_narrow(RValue::Use(p.clone()), pt.clone(), pr, &promise)?;
+            self.emit(StmtKind::Assign(Place::Local(output), rv));
+            self.terminate(Term::Goto(join));
+            self.start(no);
+            let rv = self.resolved_promise(p, pt, pr, promise, Repr::F64);
+            self.emit(StmtKind::Assign(Place::Local(output), rv));
+            self.terminate(Term::Goto(join));
+            self.start(join);
+            let (rv, got, r) = self.await_value(Operand::Copy(Place::Local(output)), Ty::Unknown, Repr::F64)?;
+            return Ok(self.convert(rv, got, r, &ty, repr));
+        }
+        // A union holding a promise: each member becomes a promise of
+        // what the union settles to, the promise by its value view and
+        // anything else as one already settled, and that is awaited.
+        if let Some(members) = self.a.tagged_members(pt.inner())
+            && members.iter().any(|m| matches!(m, Ty::Promise(_)))
+        {
+            let promise = Ty::Promise(Box::new(ty.clone()));
+            let source = pt.inner().clone();
+            let held = if pt.is_opt() {
+                let out = self.temp(promise.clone(), Repr::F64);
+                let absent = self.is_nullish(p.clone(), &pt);
+                let (gone, here, join) = (self.fresh(), self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: absent, then: gone, else_: here });
+                self.start(gone);
+                let rv = self.resolved_promise(p.clone(), pt.clone(), pr, promise.clone(), Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                self.terminate(Term::Goto(join));
+                self.start(here);
+                let (crv, ct, cr) = self.convert(RValue::Use(p), pt.clone(), pr, &source, Repr::F64);
+                let inner = self.materialise(crv, ct, cr);
+                let (rv, _, _) = self.promise_of_members(inner, &source, &promise, span)?;
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                Operand::Copy(Place::Local(out))
+            } else {
+                let (rv, _, _) = self.promise_of_members(p, &source, &promise, span)?;
+                self.materialise(rv, promise.clone(), Repr::F64)
+            };
+            let (rv, got, r) = self.await_value(held, ty.clone(), Repr::F64)?;
+            return Ok(self.convert(rv, got, r, &ty, repr));
+        }
+        // `await undefined` is `undefined`. A promise that may not be
+        // there is the absence first: handing the null pointer to
+        // `ts_await` read a promise that was never allocated, which is
+        // what `await command.run(ctx)` is when the handler answered
+        // with nothing.
+        if pt.is_opt() && matches!(pt.inner(), Ty::Promise(_)) {
+            // A promise of nothing has no slot to answer through, and
+            // a local of `void` is not a local at all.
+            let out = (!matches!(ty, Ty::Void | Ty::Never))
+                .then(|| self.temp(ty.clone(), repr));
+            let join = self.fresh();
+            let absent = self.is_nullish(p.clone(), &pt);
+            let gone = self.fresh();
+            let here = self.fresh();
+            self.terminate(Term::If { cond: absent, then: gone, else_: here });
+            self.start(gone);
+            // The absence is awaited as any value that is not a promise is,
+            // so the body still comes back a turn later.
+            self.await_turn();
+            if let Some(o) = out {
+                self.emit(StmtKind::Assign(
+                    Place::Local(o),
+                    RValue::Use(Operand::Const(Const::Undef)),
+                ));
+            }
+            self.terminate(Term::Goto(join));
+            self.start(here);
+            let inner = pt.inner().clone();
+            let (crv, ct, cr) =
+                self.convert(RValue::Use(p), pt, pr, &inner, Repr::F64);
+            let held = self.materialise(crv, ct, cr);
+            let got = self.await_one(held, &ty, repr, span)?;
+            if let Some(o) = out {
+                self.emit(StmtKind::Assign(Place::Local(o), RValue::Use(got)));
+            }
+            self.terminate(Term::Goto(join));
+            self.start(join);
+            let answer = match out {
+                Some(o) => Operand::Copy(Place::Local(o)),
+                None => Operand::Const(Const::Undef),
+            };
+            return Ok((RValue::Use(answer), ty, repr));
+        }
+        // `await` of something that is not a promise still suspends.
+        // JavaScript wraps it in a resolved one, so a body that awaits
+        // a plain value comes back on the next turn rather than
+        // running straight through, and `console.log` between the two
+        // lands where node puts it. Handing the value to `ts_await`
+        // unwrapped produced IR that did not verify.
+        let p = if matches!(pt.inner(), Ty::Promise(_)) {
+            p
+        } else {
+            let held = Ty::Promise(Box::new(pt.clone()));
+            let rv =
+                self.resolved_promise(p, pt, pr, held.clone(), Repr::F64);
+            self.materialise(rv, held, Repr::F64)
+        };
+        self.await_value(p, ty, repr)
+    }
+
     /// Awaiting a promise, wherever the `await` came from.
     ///
     /// A terminator, because `coro.rs` splits the body here: the half after it
@@ -2869,6 +2881,7 @@ impl<'a> Builder<'a> {
                     .shapes
                     .get(*i as usize)
                     .is_some_and(|sh| sh.field(&name).is_some()),
+                Ty::Class(c) if self.a.error_stack(c, &name) => true,
                 // A class without the field may still hold an object of a
                 // class below it that has one, which its header says.
                 Ty::Class(c) if self.a.classes.get(c).is_some_and(|ci| ci.field(&name).is_none()) => {

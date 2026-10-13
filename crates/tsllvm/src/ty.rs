@@ -1654,6 +1654,17 @@ impl Ty {
         }
     }
 
+    /// `ll_ret` once representation selection has run: what a body declares
+    /// it answers and what a call to it by name or through its class reads.
+    /// The two have to be one type, because WebAssembly checks an indirect
+    /// call's against the function's and traps where they differ.
+    pub fn ll_ret_repr(&self, r: Repr) -> &'static str {
+        match self {
+            Ty::Never => "void",
+            other => other.ll_repr(r),
+        }
+    }
+
     /// LLVM type once representation selection has run.
     pub fn ll_repr(&self, r: Repr) -> &'static str {
         match self {

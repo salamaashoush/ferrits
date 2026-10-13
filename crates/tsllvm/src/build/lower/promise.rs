@@ -314,7 +314,7 @@ impl<'a> Builder<'a> {
             Reaction::Then if rejected.is_some() => crate::ty::FnTy::new(vec![value.clone()], handler_ret),
             Reaction::Then => crate::ty::FnTy::new(vec![value.clone()], result.clone()),
             Reaction::Catch => crate::ty::FnTy::new(vec![reason.clone()], handler_ret),
-            Reaction::Finally => crate::ty::FnTy::new(vec![], Ty::Void),
+            Reaction::Finally => crate::ty::FnTy::new(vec![], handler_ret),
             Reaction::Callback => self.callback_shape(value, &[], span)?,
             Reaction::CallbackFields(names) => self.callback_shape(value, names, span)?,
         }));
@@ -458,6 +458,127 @@ impl<'a> Builder<'a> {
         Ok((call, ty.clone(), repr))
     }
 
+    /// One turn of the microtask queue: an `await` of a promise already
+    /// settled, which comes back behind everything queued before it.
+    pub(in crate::build) fn await_turn(&mut self) {
+        let settled = Ty::Promise(Box::new(Ty::Void));
+        let turn = self.rt_call(
+            "ts_promise_resolved",
+            vec![Operand::Const(Const::Int(0)), Operand::Const(Const::Undef)],
+            settled.clone(),
+            Repr::F64,
+        );
+        self.used_rt.insert("ts_promise_resolved");
+        self.used_rt.insert("ts_await");
+        let turn = self.materialise(turn, settled, Repr::F64);
+        let spent = self.temp(Ty::Num, Repr::Int);
+        let after = self.fresh();
+        let unwind = self.unwind_target();
+        self.terminate(Term::Await {
+            promise: turn,
+            dest: Some(Place::Local(spent)),
+            ret: after,
+            unwind,
+        });
+        self.start(after);
+    }
+
+    /// Calls a `finally` callback and spends the turns node spends before the
+    /// outcome is handed on.
+    ///
+    /// The specification writes `finally(f)` as a `then` whose two functions
+    /// each answer `PromiseResolve(f()).then(...)`. What `f` answered is
+    /// waited on as an `await` waits, and the chained promise then adopts
+    /// that inner promise, which is a turn more: what follows the chain runs
+    /// four turns after the source settles, where what follows a `then` runs
+    /// two. A rejection of what `f` answered travels the same route and
+    /// replaces the outcome at the same distance; a throw from `f` itself
+    /// adopts nothing and rejects at once.
+    fn finally_callback(&mut self, cb: LocalId, cb_ty: &Ty) -> R<()> {
+        let answers = match cb_ty.inner() {
+            Ty::Fn(f) => f.ret.clone(),
+            _ => Ty::Void,
+        };
+        let answer = self.closure_call(
+            Callee::Closure(Operand::Copy(Place::Local(cb))),
+            Vec::new(),
+            0,
+            answers.clone(),
+            Repr::F64,
+        );
+        let replaced = self.fresh();
+        self.body.blocks[replaced as usize].catches = true;
+        self.unwind.push(replaced);
+        let waited = self.finally_wait(answer, &answers);
+        self.unwind.pop();
+        waited?;
+        let adopted = self.fresh();
+        self.terminate(Term::Goto(adopted));
+
+        self.start(replaced);
+        let reason = self.rt_call("ts_current_exc_unknown", vec![], Ty::Unknown, Repr::F64);
+        let reason = self.into_temp(reason, Ty::Unknown, Repr::F64);
+        self.await_turn();
+        let unwind = self.unwind_target();
+        self.terminate(Term::Throw { value: reason, unwind });
+
+        self.start(adopted);
+        self.await_turn();
+        Ok(())
+    }
+
+    /// The wait a `finally` makes on what its callback answered. A promise is
+    /// awaited and what it settled with let go; anything else is a value
+    /// already settled, which costs the one turn. Which of the two a union
+    /// holds is the value's to say, member by member.
+    fn finally_wait(&mut self, answer: RValue, ty: &Ty) -> R<()> {
+        let held = ty.inner().clone();
+        let members = self.a.tagged_members(&held).unwrap_or_default();
+        let dynamic = matches!(held, Ty::Unknown | Ty::Any);
+        let union = !dynamic && members.iter().any(|m| matches!(m, Ty::Promise(_)));
+        if !dynamic && !union && !matches!(held, Ty::Promise(_)) {
+            self.emit(StmtKind::Eval(answer));
+            self.await_turn();
+            return Ok(());
+        }
+        let value = self.materialise(answer, ty.clone(), Repr::F64);
+        if dynamic {
+            let (rv, t, r) = self.convert(RValue::Use(value), ty.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
+            let value = self.materialise(rv, t, r);
+            let span = self.span;
+            let (rv, t, r) = self.await_operand(value, Ty::Unknown, Repr::F64, Ty::Unknown, Repr::F64, span)?;
+            let settled = self.materialise(rv, t, r);
+            self.emit(StmtKind::Eval(RValue::Use(settled)));
+            return Ok(());
+        }
+        if ty.is_opt() {
+            let absent = self.is_nullish(value.clone(), ty);
+            let (gone, here, join) = (self.fresh(), self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: absent, then: gone, else_: here });
+            self.start(gone);
+            self.await_turn();
+            self.terminate(Term::Goto(join));
+            self.start(here);
+            let (rv, _, _) = self.convert(RValue::Use(value), ty.clone(), Repr::F64, &held, Repr::F64);
+            self.finally_wait(rv, &held)?;
+            self.terminate(Term::Goto(join));
+            self.start(join);
+            return Ok(());
+        }
+        if let Ty::Promise(settles) = &held {
+            let (rv, t, r) = self.await_value(value, (**settles).clone(), Repr::F64)?;
+            let settled = self.materialise(rv, t, r);
+            self.emit(StmtKind::Eval(RValue::Use(settled)));
+            return Ok(());
+        }
+        let span = self.span;
+        self.dispatch_members(value, &held, Ty::Void, Repr::Int, span, |b, member, of| {
+            b.finally_wait(RValue::Use(member), &of)?;
+            Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+        })?;
+        Ok(())
+    }
+
     /// What a callback that answered with a promise costs: the chained promise
     /// adopts it rather than settling with it.
     ///
@@ -468,24 +589,7 @@ impl<'a> Builder<'a> {
     /// unchained one, and awaiting the inner promise alone landed one early.
     /// `examples/conformance/promise_chains.ts` counts them.
     fn await_chained(&mut self, inner: Operand, result: &Ty) -> R<()> {
-        let tick = self.rt_call(
-            "ts_promise_resolved",
-            vec![Operand::Const(Const::Int(0)), Operand::Const(Const::Undef)],
-            Ty::Promise(Box::new(Ty::Void)),
-            Repr::F64,
-        );
-        self.used_rt.insert("ts_promise_resolved");
-        let tick = self.materialise(tick, Ty::Promise(Box::new(Ty::Void)), Repr::F64);
-        let spent = self.body.new_temp(Ty::Num, Repr::Int);
-        let after_tick = self.fresh();
-        let unwind = self.unwind_target();
-        self.terminate(Term::Await {
-            promise: tick,
-            dest: Some(Place::Local(spent)),
-            ret: after_tick,
-            unwind,
-        });
-        self.start(after_tick);
+        self.await_turn();
         let bits = self.body.new_temp(Ty::Num, Repr::Int);
         let joined = self.fresh();
         let unwind = self.unwind_target();
@@ -668,14 +772,7 @@ impl<'a> Builder<'a> {
                 self.terminate(Term::Return(answer));
             }
             Reaction::Finally => {
-                let call = self.closure_call(
-                    Callee::Closure(Operand::Copy(Place::Local(cb))),
-                    Vec::new(),
-                    0,
-                    Ty::Void,
-                    Repr::Int,
-                );
-                self.emit(StmtKind::Eval(call));
+                self.finally_callback(cb, cb_ty)?;
                 self.terminate(Term::Return(if answers { Some(raw) } else { None }));
             }
             // `null` in the first parameter, which is node's answer and not
@@ -801,14 +898,7 @@ impl<'a> Builder<'a> {
                     self.terminate(Term::Return(None));
                 }
                 _ => {
-                    let call = self.closure_call(
-                        Callee::Closure(Operand::Copy(Place::Local(cb))),
-                        Vec::new(),
-                        0,
-                        Ty::Void,
-                        Repr::Int,
-                    );
-                    self.emit(StmtKind::Eval(call));
+                    self.finally_callback(cb, cb_ty)?;
                     let unwind = self.unwind_target();
                     self.terminate(Term::Throw { value: e, unwind });
                 }

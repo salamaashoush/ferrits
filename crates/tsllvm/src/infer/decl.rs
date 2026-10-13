@@ -7748,13 +7748,13 @@ impl<'a> Infer<'a> {
             FnSig {
                 function_kind: crate::ty::FunctionKind::NonConstructor,
                 reads_arguments: false,
-                ll_name: "@ts.Error.get$stack".into(), min_args: 0, rest: false,
+                ll_name: ERROR_STACK_GETTER.into(), min_args: 0, rest: false,
                 is_async: false, is_generator: false, yields: Ty::Void,
                 params: Vec::new(), ret: Ty::Str, param_repr: Vec::new(),
                 ret_repr: Repr::F64, properties: None, predicate: None,
             },
         );
-        self.a.error_string_methods.insert("@ts.Error.get$stack".into(), "Error".into());
+        self.a.error_string_methods.insert(ERROR_STACK_GETTER.into(), "Error".into());
         let error = self.a.classes.get_mut("Error").expect("registered Error");
         let mut signature = error.constructor_type();
         signature.callable_constructor = true;
@@ -8086,7 +8086,18 @@ impl<'a> Infer<'a> {
         }
         let error = self.a.classes.get_mut("Error").expect("registered Error");
         for (name, ty) in found {
-            if matches!(name.as_str(), "message" | "name" | "cause" | "stack") {
+            if matches!(name.as_str(), "message" | "name" | "cause") {
+                continue;
+            }
+            // A `stack` a program writes is kept, and one nothing wrote is
+            // still the header: the slot holds only what was written, the
+            // getter answers either, and it never enumerates. No error
+            // carries the slot in a program that writes none.
+            if name == "stack" {
+                if error.field("stack").is_none() {
+                    error.fields.push(Field { optional: false, name, ty: Ty::Str.opt(), repr: Repr::F64 });
+                    error.hidden.insert("stack".into());
+                }
                 continue;
             }
             // Absent is the field's own state, so the type it holds is the
@@ -12637,6 +12648,10 @@ fn wasm_ts_name(v: crate::wasm::ValTy) -> &'static str {
         _ => "number",
     }
 }
+
+/// `Error`'s `stack` getter, which every error class shares: its body is the
+/// builder's, and the one that reads the slot a written stack is kept in.
+pub const ERROR_STACK_GETTER: &str = "@ts.Error.get$stack";
 
 /// The class a system error is.
 ///
