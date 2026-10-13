@@ -277,6 +277,16 @@ the answer.
   so a store through the wider one is seen through the other, and a table of
   numbers has no slot a string fits: that store is a `TypeError` where node
   stores the string. `tests/divergent/record_wider_name_store.ts`.
+- `x.constructor` is built for an object of a class nothing extends, where
+  it is the class. A record's and an array's are `Object` and `Array` in
+  node, which are not values here, and the class of an object whose type has
+  subclasses is the object's own to say: each of those is a `TypeError` where
+  it is read. `tests/divergent/constructor_of_record.ts`.
+- A record holds no property under a symbol. A store by one is refused while
+  compiling, so a read by one answers `undefined`, which is also what
+  `globalThis[Symbol.for("...")]` answers for a name another runtime keeps
+  its own state under: node's `fetch` leaves its dispatcher there and this
+  one has none.
 - `module.enableCompileCache` answers that the cache is off. A compiled
   program has no JavaScript to cache, and a program asks for the cache before
   it does anything else, so the call answers as node's does under
