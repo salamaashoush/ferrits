@@ -35,12 +35,12 @@
   ],
   "counts": {
     "all": {
-      "built": 5237,
-      "declared": 1112,
-      "undeclared": 1434,
+      "built": 5239,
+      "declared": 1110,
+      "undeclared": 1433,
       "no-type": 322,
       "no-module": 165,
-      "unclear": 740,
+      "unclear": 741,
       "total": 9010
     },
     "realms": {
@@ -63,12 +63,12 @@
         "total": 584
       },
       "node": {
-        "built": 848,
-        "declared": 99,
-        "undeclared": 1340,
+        "built": 850,
+        "declared": 97,
+        "undeclared": 1339,
         "no-type": 172,
         "no-module": 165,
-        "unclear": 511,
+        "unclear": 512,
         "total": 3135
       },
       "tsllvm": {
@@ -141,28 +141,28 @@
     },
     "targets": {
       "wasm32-wasip1": {
-        "built": 1625,
+        "built": 1627,
         "refused": 136,
         "failed": 0,
-        "probed": 1761
+        "probed": 1763
       },
       "wasm32-wasip2": {
-        "built": 1726,
+        "built": 1728,
         "refused": 35,
         "failed": 0,
-        "probed": 1761
+        "probed": 1763
       },
       "wasm32-wasip3": {
-        "built": 1726,
+        "built": 1728,
         "refused": 35,
         "failed": 0,
-        "probed": 1761
+        "probed": 1763
       },
       "wasm32-wasip1-threads": {
-        "built": 1645,
+        "built": 1647,
         "refused": 116,
         "failed": 0,
-        "probed": 1761
+        "probed": 1763
       }
     }
   },
@@ -29842,8 +29842,8 @@
       "surface": "node:fs",
       "name": "glob",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`fs.glob` is not supported",
+      "verdict": "unclear",
+      "reason": "`glob` needs its callback, which is its last argument",
       "engines": [
         "node"
       ],
@@ -32376,12 +32376,17 @@
       "surface": "node:fs/promises",
       "name": "glob",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`fs/promises.glob` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -44164,12 +44169,17 @@
       "surface": "node:perf_hooks",
       "name": "monitorEventLoopDelay",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`perf_hooks.monitorEventLoopDelay` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",

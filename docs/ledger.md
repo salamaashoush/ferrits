@@ -9,12 +9,12 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **5237** built
-- **1112** declared and refused by name
-- **1434** refused, and not in the API table at all
+- **5239** built
+- **1110** declared and refused by name
+- **1433** refused, and not in the API table at all
 - **322** on a type that does not exist here
 - **165** on a module this compiler does not implement
-- **740** known to the checker, no probe could call them
+- **741** known to the checker, no probe could call them
 - 9010 members in all
 
 Every bucket but the first is a compile error naming the member, so the
@@ -31,7 +31,7 @@ surface's name. The `tsllvm:` realm is the table's word and is not on this
 axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 `tsllvm:parallel` except the threaded one, and `tsllvm:sql` on preview 1.
 
-### `wasm32-wasip1`: 1625 of 1761 built members compile, 136 refused by name
+### `wasm32-wasip1`: 1627 of 1763 built members compile, 136 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
@@ -50,7 +50,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebSocket`, 8: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `globals`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip2`: 1726 of 1761 built members compile, 35 refused by name
+### `wasm32-wasip2`: 1728 of 1763 built members compile, 35 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 2: `node:ffi`: a WebAssembly module opens no shared library
@@ -60,7 +60,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 4: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip3`: 1726 of 1761 built members compile, 35 refused by name
+### `wasm32-wasip3`: 1728 of 1763 built members compile, 35 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 2: `node:ffi`: a WebAssembly module opens no shared library
@@ -70,7 +70,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 4: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip1-threads`: 1645 of 1761 built members compile, 116 refused by name
+### `wasm32-wasip1-threads`: 1647 of 1763 built members compile, 116 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
@@ -1640,7 +1640,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `fsync` undeclared: `fs.fsync` is not supported
 - `ftruncate` undeclared: `fs.ftruncate` is not supported
 - `futimes` undeclared: `fs.futimes` is not supported
-- `glob` undeclared: `fs.glob` is not supported
+- `glob` unclear: `glob` needs its callback, which is its last argument
 - `lchmod` undeclared: `fs.lchmod` is not supported
 - `lchmodSync` undeclared: `fs.lchmodSync` is not supported
 - `lchown` unclear: expected `string`, found `number`
@@ -1685,9 +1685,8 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:fs.constants.UV_FS_SYMLINK_DIR` undeclared: `fs.constants.UV_FS_SYMLINK_DIR` is not supported
 - `node:fs.constants.UV_FS_SYMLINK_JUNCTION` undeclared: `fs.constants.UV_FS_SYMLINK_JUNCTION` is not supported
 
-### `node:fs/promises`: 28 of 32 built
+### `node:fs/promises`: 29 of 32 built
 
-- `glob` declared: `fs/promises.glob` is declared and not built yet
 - `lchmod` declared: `fs/promises.lchmod` is declared and not built yet
 - `mkdtempDisposable` declared: `fs/promises.mkdtempDisposable` is declared and not built yet
 - `watch` declared: `fs/promises.watch` is declared and not built yet
@@ -2236,7 +2235,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:path.win32.sep` undeclared: `path.win32` is not supported
 - `node:path.win32.toNamespacedPath` undeclared: `path.win32` is not supported
 
-### `node:perf_hooks`: 1 of 40 built
+### `node:perf_hooks`: 2 of 40 built
 
 - `Performance` undeclared: `Performance` is not a class
 - `PerformanceEntry` undeclared: `PerformanceEntry` is not a class
@@ -2249,7 +2248,6 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `createSlidingWindowHistogram` declared: `perf_hooks.createSlidingWindowHistogram` is declared and not built yet
 - `eventLoopUtilization` undeclared: `perf_hooks.eventLoopUtilization` is not supported
 - `importHistogram` undeclared: `perf_hooks.importHistogram` is not supported
-- `monitorEventLoopDelay` declared: `perf_hooks.monitorEventLoopDelay` is declared and not built yet
 - `timerify` undeclared: `perf_hooks.timerify` is not supported
 - `node:perf_hooks.constants.NODE_PERFORMANCE_ENTRY_TYPE_DNS` undeclared: `perf_hooks.constants` is not supported
 - `node:perf_hooks.constants.NODE_PERFORMANCE_ENTRY_TYPE_GC` undeclared: `perf_hooks.constants` is not supported

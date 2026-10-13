@@ -29,13 +29,13 @@ compiler tsllvm 0.1.0, surface from node 26.10.0 and bun 1.4.2
                             built  declared  undeclared  no-type  no-module  unclear    all
 ECMAScript                    745        77          20       27          0       83    952
 Web APIs                      224        17          74      123          0      146    584
-node modules and globals      848        99        1340      172        165      511   3135
+node modules and globals      850        97        1339      172        165      512   3135
 tsllvm: modules              3420       919           0        0          0        0   4339
 
-wasm32-wasip1               1625 of 1761 built members compile, 136 refused by name, 0 failed
-wasm32-wasip2               1726 of 1761 built members compile, 35 refused by name, 0 failed
-wasm32-wasip3               1726 of 1761 built members compile, 35 refused by name, 0 failed
-wasm32-wasip1-threads       1645 of 1761 built members compile, 116 refused by name, 0 failed
+wasm32-wasip1               1627 of 1763 built members compile, 136 refused by name, 0 failed
+wasm32-wasip2               1728 of 1763 built members compile, 35 refused by name, 0 failed
+wasm32-wasip3               1728 of 1763 built members compile, 35 refused by name, 0 failed
+wasm32-wasip1-threads       1647 of 1763 built members compile, 116 refused by name, 0 failed
 
 ES2015                    23 of 25 built
 ES2016                     1 of 1 built
@@ -69,7 +69,7 @@ node:domain                    0 of 12 built
 node:events                    0 of 33 built
 node:ffi                       2 of 65 built
 node:fs                      125 of 187 built
-node:fs/promises              28 of 32 built
+node:fs/promises              29 of 32 built
 node:http                     31 of 150 built
 node:http2                     3 of 316 built
 node:https                     4 of 14 built
@@ -79,7 +79,7 @@ node:module                    2 of 33 built
 node:net                      29 of 55 built
 node:os                      145 of 146 built
 node:path                     13 of 28 built
-node:perf_hooks                1 of 40 built
+node:perf_hooks                2 of 40 built
 node:process                  76 of 244 built
 node:punycode                  0 of 7 built
 node:querystring               4 of 7 built
