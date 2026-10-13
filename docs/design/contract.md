@@ -221,8 +221,10 @@ the answer.
   written after the literal, put back after a `delete`, landed by a spread
   whose source may not have had it, or read out of a JSON document or a
   record, the layout keeps the order as a list of each value's own, a byte a
-  property. A layout of more than 255 properties that would need the list is
-  refused by name. `tests/conformance/defined_property_order.ts`,
+  property. A value holding properties its type does not declare keeps it as
+  the record those are in. A layout of more than 255 properties that would
+  need the list is refused by name.
+  `tests/conformance/defined_property_order.ts`,
   `tests/conformance/declared_property_order.ts`,
   `tests/conformance/property_order_per_value.ts`,
   `tests/conformance/console_table_orders.ts`.
@@ -269,13 +271,43 @@ the answer.
   at the far end. `tests/divergent/clone_class.ts`.
 - `JSON.parse` read at a type, `JSON.parse(text) as Config`, builds the
   layout: a valid document that is not the type is a `TypeError` where node
-  answers the mistyped value, a property the type does not declare is dropped,
-  and the names are listed in the type's order rather than the document's.
+  answers the mistyped value. A property the type does not declare is kept,
+  with its value, where the document had it, and is there for every walk, a
+  copy and a write back; `tests/conformance/document_keeps_undeclared.ts`.
+  One layout keeps none: a type that is the same bytes as a record the
+  runtime builds in C, which has no room for them.
+- `Object.values` and `Object.entries` of such an object answer the type
+  the layout's declared properties have, which is all there is to go by
+  while compiling. A value the document held under a name the type does not
+  declare is read as that type and stops with a `TypeError` where it is not
+  one, where node answers it as it is. `Object.keys`, `for...in`, a spread,
+  `JSON.stringify` and the printer have no such limit.
 - A value typed `any` spread into an object whose layout is declared,
-  `{ name, ...(meta as any) }`, is asked for each property the layout names.
-  A record holding a property the layout does not name is a `TypeError`
-  where node keeps the property, the layout having no slot for it, and so is
-  a value that is neither a record nor one of the values that spread nothing.
+  `{ name, ...(meta as any) }`, is asked for each property the layout names,
+  and so is a record or an `object` spread there. A property the layout
+  names is read as its type and is a `TypeError` where it is not one, and
+  what else the value holds goes with the copy as it does in node;
+  `tests/conformance/record_into_declared_layout.ts`. A value that is
+  neither a record, an object of a layout the program boxes nor one of the
+  values that spread nothing stops.
+- `doc as Manifest`, a layout asserted to one it does not go into, is the
+  same object read through the asserted type, so a write through either name
+  reaches the other. A member read at the asserted type that the object
+  holds as something else stops with a `TypeError` there, where node hands
+  the value on; read where an `unknown` is wanted it is whatever the object
+  holds. A copy of the object at the asserted type, `{ ...m, dist }`, stops
+  where a property that type requires is one the object has not got and
+  nothing in the literal writes. `tests/conformance/layout_asserted_to_layout.ts`.
+- `"k" in u` over a union or a sum of layouts asks which member the value
+  is and whether that member declares `k`. A member read out of a document
+  that holds `k` only past its type answers false, where node answers true:
+  the test is what narrows `u`, and the member it leaves is read at its own
+  offsets. Over one layout, or an `unknown`, the document's own keys answer.
+- `querystring.stringify`, a postgres `sql(o)` fragment and
+  `getPackedSettings` are written from the properties a layout declares, so
+  one whose values may hold more is refused by name where it is handed to
+  them. An object handed to an N-API function crosses with the properties
+  its type declares and no others.
 - `JSON.parse` throws the program's one `Error` with `name` set to
   `SyntaxError`, and a document nested deeper than ten thousand is refused as a
   `RangeError` where node reads a million: the reader is iterative and the
@@ -290,9 +322,14 @@ the answer.
   Standard refuses the port; a failure after the connection opened has no
   `cause`, where node's undici names one of its own.
 - An `unknown` read at an object type holding something else, a record or a
-  class instance, is a copy of the fields that type names, so a write through
-  it does not reach the object that went in, where node's assertion changes
-  nothing and the write lands. `u as object` on a primitive stops, as every
+  class instance, is a copy, so a write through it does not reach the object
+  that went in, where node's assertion changes nothing and the write lands.
+  The copy of a record has every property the record had; the copy of a
+  class instance or of an object of another layout has the ones the type
+  names. An object of a declared layout asserted to a plain record,
+  `m as Record<string, unknown>`, is a copy the same way, holding every
+  property the object has; asserted to a record with members named beside
+  it, it is the same object. `u as object` on a primitive stops, as every
   assertion to a type the value is not does.
 - A promise rejects with whatever it is handed, and a reason is read as an
   `Error` where `tsc`'s `any` is read for a member: a `catch` handler that
@@ -517,6 +554,17 @@ union's does. Nothing outside a widened pair pays for either.
 third layout and a field slot, under the `rc` group. The relation is still
 the only place the rule is written; a second reader of the field lists that
 does not record would reopen this.
+
+The same slot is why nothing kept after a layout's fields is read at the
+slot's own offsets. Which properties a value has, the order it has them in
+and the record of what its type does not declare all sit past the fields, so
+they are somewhere else in the wider layout, and a store of an optional
+property through the narrower type wrote its presence bit into one of the
+wider value's fields. `mark_present` in `emit.rs` now switches on the header
+as the release does, `delete`, `in` and the record's reads go through
+`each_widened` and `rest_of`, and
+`tests/conformance/optional_write_through_wider.ts` is the program that
+died. A new word after the fields needs the same treatment at every reader.
 
 **The MIR and reference counting.** `Const::Null` is the `null` value and not a
 null pointer; a helper taking an optional pointer wants `Const::Undef`. Build

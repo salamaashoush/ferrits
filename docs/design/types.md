@@ -228,6 +228,61 @@ that need it and a loop where the others have straight-line code.
 `tests/conformance/defined_property_order.ts` holds each of the four against
 node.
 
+An object read out of a document may hold properties its type does not
+declare, and node keeps them: a program that reads a file as an interface,
+changes a member and writes the file back writes back everything. A layout
+the program reads an `unknown`, a record or a document at is therefore `open`,
+with one pointer after its list, `shape_rest_slot`. It is null for a value a
+literal made, which then behaves as any `ordered` value does, and a layout
+nothing reads has no such slot at all, so a program of literals compiles to
+the bytes it did before. A value that came in with more than its type holds a
+record there: every name it has in the order it has them, an undeclared one
+with its value and a declared one with nothing, there to say where it stands.
+One record is both the other properties and the order, which is what lets a
+list of field indices stay a byte a property. `infer/keylog.rs` decides which
+layouts, from what the checker recorded reading (`order_reads`), from a value
+of no declared properties spread into a declared layout, and from an
+assertion of one layout to another, and a copy of an open layout is open, as
+a twin is and as a narrower layout a wider open one may sit in. A layout the
+runtime builds in C keeps none, having no room for the pointer.
+
+Everything that lists a value's properties goes through `each_key_order`,
+whose visit is an `Entry`: properties the layout declares, or one the value
+has past them with its name and its value as the `unknown` it is. A caller
+therefore cannot walk an open layout without saying what it does with the
+second kind, which is what stopped the properties being dropped by whichever
+walk forgot them: `JSON.stringify` and its replacer, `Object.keys`, `values`
+and `entries`, `for...in`, `console.log` and `console.table`, a copy into a
+record, `in` and `Object.hasOwn`, and a deep comparison. The record is a
+counted field in `emit.rs::layout_fields`, so release, the collector's trace,
+`structuredClone` and a port's copy reach it as they reach any field. A store
+that makes a declared property present appends its name to the record, and a
+`delete` takes it out, in `mark_present` and `forget_absent` beside the list.
+Those two, and every read of a value's presence words or its record, are at
+the offsets of the layout the value was made at and not of the slot it is
+read through, a wider layout keeping them elsewhere; `rest_of` and
+`each_widened` are how the builder asks and a switch on the header is how the
+emitter does. A copy, by a spread, a rest pattern or `Object.assign`, takes
+its fields as it always did and then, where anything it was made from kept a
+record, makes its own by walking what it was made from in order
+(`build/open.rs`). The three walks written from a layout's declared names
+alone, `querystring.stringify`, a postgres object fragment and
+`getPackedSettings`, refuse an open layout by name.
+
+`doc as Manifest`, a layout asserted to one it does not go into, is the same
+object read through a view of the asserted type, which is node's answer: a
+write through either name reaches the other. `tsc` takes the assertion where
+the asserted type goes into the value's, and the value's layout becomes open,
+a member only the asserted type names being one the object may hold past its
+own. Such a member read at its declared type is checked there, read where an
+`unknown` is wanted it is what the object holds, and written it goes into the
+record. `Record<string, unknown> & { pnpm?: ... }` is the other spelling a
+program uses to ask an object what else it holds, and is a layout with an
+index signature over it, which was already a view.
+`tests/conformance/document_keeps_undeclared.ts`,
+`record_into_declared_layout.ts` and `layout_asserted_to_layout.ts` hold the
+three halves against node, and `tests/leaks/document_rest.ts` the counting.
+
 ## Unions, sums and the tag in the pointer
 
 Five kinds of union exist: `T | null`, `T | undefined`, unions of string

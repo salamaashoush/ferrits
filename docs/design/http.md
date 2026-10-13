@@ -39,9 +39,16 @@ A document that is not valid JSON fails with node's message at node's
 position on this path too, the mismatch path reading the document again as any
 value first. A valid document that is not the type is where this and node
 part: node answers a value the annotation lied about and a layout has nowhere
-to put one, so it is a `TypeError`, as `x as T` on an `unknown` is. A layout
-also lists its own names in its own order and drops a name it does not
-declare, which is what serde does and not what node does.
+to put one, so it is a `TypeError`, as `x as T` on an `unknown` is.
+
+A name the type does not declare is kept, with its value, where the document
+had it. A program that reads `package.json` as an interface naming the three
+members it edits and writes the file back has to write back the other twenty.
+So a layout a document is read at is `open` ([types.md](types.md)), and its
+reader is `ts_json_read_open` in place of `ts_json_read_key`, which reads such
+a name and its value into a record the object keeps where the other passes
+over them. The record is made at the first such name, so a document that is
+exactly its type makes none and is the layout it always was.
 
 `JSON.parse(text, reviver)` is the generic read and then a walk emitted once a
 program, leaves first, as the standard's `InternalizeJSONProperty` is. The
