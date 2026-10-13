@@ -1185,17 +1185,21 @@ impl<'a> Builder<'a> {
         if cname == "ReadableStream" {
             let ty = self.node_ty(n.node_id()).inner().clone();
             let elem = crate::api::elem_of(&ty);
-            let mut parts =
+            let (mut parts, answers) =
                 self.callback_literal(n.arguments.first(), &["start", "pull", "cancel"])?;
             parts.push(self.literal_num(n.arguments.get(1), "highWaterMark")?);
             parts.push(Operand::Const(Const::ElemOps(elem)));
+            // `runtime/stream.c`'s `SOURCE_*`, in the order the names above
+            // are in: a `start` or a `pull` that answers a promise is called
+            // for one and waited on.
+            parts.push(Operand::Const(Const::Int(answers)));
             let rv = self.rt_call("ts_stream_new_from", parts, ty.clone(), Repr::F64);
             return Ok((rv, ty, Repr::F64));
         }
         if cname == "WritableStream" {
             let ty = self.node_ty(n.node_id()).inner().clone();
             let elem = crate::api::elem_of(&ty);
-            let mut parts = self
+            let (mut parts, _) = self
                 .callback_literal(n.arguments.first(), &["start", "write", "close", "abort"])?;
             parts.push(self.literal_num(n.arguments.get(1), "highWaterMark")?);
             parts.push(Operand::Const(Const::ElemOps(elem)));
@@ -1204,7 +1208,7 @@ impl<'a> Builder<'a> {
         }
         if cname == "TransformStream" {
             let ty = self.node_ty(n.node_id()).inner().clone();
-            let mut parts =
+            let (mut parts, _) =
                 self.callback_literal(n.arguments.first(), &["start", "transform", "flush"])?;
             // The readable half's mark, which is what the writable half's
             // backpressure is read off: the second strategy the standard takes

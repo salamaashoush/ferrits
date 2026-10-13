@@ -665,6 +665,13 @@ static int body_taken(TsMessage *m) {
 
 int32_t ts_msg_body_used(TsMessage *m) { return body_disturbed(m); }
 
+// A body read out of a stream reads it through a reader of its own, which
+// the standard never gives back: the stream is locked from the read on,
+// whether the bytes were all there or had to be waited for.
+static void body_stream_read(TsMessage *m) {
+  if (!ts_stream_locked(m->stream)) ts_stream_lock(m->stream);
+}
+
 // The body as it stands, for a message whose bytes are all here.
 //
 // NULL where a stream held them and has already been drained, which is the one
@@ -676,6 +683,7 @@ static TsString *msg_whole_text(TsMessage *m) {
     int64_t n = 0;
     char *all = tsi_stream_take_all(m->stream, &n);
     if (!all) return NULL;
+    body_stream_read(m);
     TsString *got = str_utf8(all, (size_t)n);
     free(all);
     return got;
@@ -693,6 +701,7 @@ static TsArray *msg_whole_bytes(TsMessage *m) {
     int64_t n = 0;
     char *all = tsi_stream_take_all(m->stream, &n);
     if (!all) return NULL;
+    body_stream_read(m);
     TsArray *a = ts_array_new(1, n, NULL);
     if (n) memcpy(a->data, all, (size_t)n);
     free(all);
@@ -716,15 +725,36 @@ static void reject_unreadable(TsPromise *p, const char *why) {
   }
 }
 
-static int msg_drains(TsMessage *m, TsPromise *p, int32_t as);
-
 static const char *msg_unreadable(TsMessage *m) {
+  // A stream somebody holds the lock of is theirs to read, which the standard
+  // files under the same sentence. Asked first, because being refused for it
+  // has read nothing and `bodyUsed` has to go on saying so.
+  if (m->stream && ts_stream_locked(m->stream)) {
+    return "Body is unusable: Body has already been read";
+  }
   if (body_taken(m)) return "Body is unusable: Body has already been read";
   // The bytes are going to a stream somebody else is holding, so there is
   // nothing left here to answer with. The standard would drain that stream
   // instead; refusing is the honest half of that until something does.
   if (m->stream && m->filler) return "Body is unusable: Body has already been read";
   return NULL;
+}
+
+static void body_drain(TsMessage *m, TsPromise *p, int32_t as);
+
+// A body that is not all here yet, parked for whoever is bringing it: the
+// connection still filling it, or a stream the message was built over that
+// has more to say or a failure to hand over. Answers whether it was.
+static int body_parked(TsMessage *m, TsPromise *p, int32_t as) {
+  if (m->filler) {
+    m->fill_ops->await_body(m->filler, m, p, as);
+    return 1;
+  }
+  if (!m->body && !m->raw && m->stream && !tsi_stream_whole(m->stream)) {
+    body_drain(m, p, as);
+    return 1;
+  }
+  return 0;
 }
 
 TsPromise *ts_msg_text(TsMessage *m) {
@@ -736,11 +766,7 @@ TsPromise *ts_msg_text(TsMessage *m) {
   }
   // Still arriving, so this settles when it has. That is what a promise is for
   // and it is why the handler was allowed to run before the body was here.
-  if (m->filler) {
-    m->fill_ops->await_body(m->filler, m, p, TS_BODY_AS_TEXT);
-    return p;
-  }
-  if (msg_drains(m, p, TS_BODY_AS_TEXT)) return p;
+  if (body_parked(m, p, TS_BODY_AS_TEXT)) return p;
   TsString *s = msg_whole_text(m);
   if (!s) {
     reject_unreadable(p, "Body is unusable: Body has already been read");
@@ -782,11 +808,7 @@ TsPromise *ts_msg_json(TsMessage *m) {
     reject_unreadable(p, no);
     return p;
   }
-  if (m->filler) {
-    m->fill_ops->await_body(m->filler, m, p, TS_BODY_AS_JSON);
-    return p;
-  }
-  if (msg_drains(m, p, TS_BODY_AS_JSON)) return p;
+  if (body_parked(m, p, TS_BODY_AS_JSON)) return p;
   TsString *text = msg_whole_text(m);
   if (!text) {
     reject_unreadable(p, "Body is unusable: Body has already been read");
@@ -805,11 +827,7 @@ TsPromise *ts_msg_array_buffer(TsMessage *m) {
     reject_unreadable(p, no);
     return p;
   }
-  if (m->filler) {
-    m->fill_ops->await_body(m->filler, m, p, TS_BODY_AS_BUFFER);
-    return p;
-  }
-  if (msg_drains(m, p, TS_BODY_AS_BUFFER)) return p;
+  if (body_parked(m, p, TS_BODY_AS_BUFFER)) return p;
   TsArray *a = msg_whole_bytes(m);
   if (!a) {
     reject_unreadable(p, "Body is unusable: Body has already been read");
@@ -1148,11 +1166,7 @@ TsPromise *ts_msg_blob(TsMessage *m) {
     reject_unreadable(p, no);
     return p;
   }
-  if (m->filler) {
-    m->fill_ops->await_body(m->filler, m, p, TS_BODY_AS_BLOB);
-    return p;
-  }
-  if (msg_drains(m, p, TS_BODY_AS_BLOB)) return p;
+  if (body_parked(m, p, TS_BODY_AS_BLOB)) return p;
   TsArray *a = msg_whole_bytes(m);
   if (!a) {
     reject_unreadable(p, "Body is unusable: Body has already been read");
@@ -1196,11 +1210,7 @@ TsPromise *ts_msg_form_data(TsMessage *m, const TsElemOps *values, int32_t strin
     reject_unreadable(p, no);
     return p;
   }
-  if (m->filler) {
-    m->fill_ops->await_body(m->filler, m, p, TS_BODY_AS_FORM);
-    return p;
-  }
-  if (msg_drains(m, p, TS_BODY_AS_FORM)) return p;
+  if (body_parked(m, p, TS_BODY_AS_FORM)) return p;
   TsArray *a = msg_whole_bytes(m);
   if (!a) {
     reject_unreadable(p, "Body is unusable: Body has already been read");
@@ -1218,11 +1228,7 @@ TsPromise *ts_msg_bytes(TsMessage *m) {
     reject_unreadable(p, no);
     return p;
   }
-  if (m->filler) {
-    m->fill_ops->await_body(m->filler, m, p, TS_BODY_AS_BYTES);
-    return p;
-  }
-  if (msg_drains(m, p, TS_BODY_AS_BYTES)) return p;
+  if (body_parked(m, p, TS_BODY_AS_BYTES)) return p;
   TsArray *a = msg_whole_bytes(m);
   if (!a) {
     reject_unreadable(p, "Body is unusable: Body has already been read");
@@ -1402,24 +1408,7 @@ void tsi_msg_body_rejected(TsMessage *m, void *err) {
   ts_promise_drop(p);
 }
 
-// Bytes of a body that is still arriving, from a filler with no buffer of its
-// own.
-//
-// They go to the stream where the program took one and into the message
-// otherwise, which is the same two places the server's accumulation ends up.
-// Answers whether the consumer wants more, so a filler that can stop reading
-// knows when to: a stream that has filled its queue says no, and that is the
-// whole of the backpressure from this side.
-static void msg_raw_append(TsMessage *m, const char *p, int64_t n);
-
-int32_t tsi_msg_body_push(TsMessage *m, const char *p, int64_t n) {
-  if (n <= 0) return 1;
-  if (m->stream) return tsi_stream_push(m->stream, p, n);
-  msg_raw_append(m, p, n);
-  return 1;
-}
-
-static void msg_raw_append(TsMessage *m, const char *p, int64_t n) {
+static void body_gather(TsMessage *m, const char *p, int64_t n) {
   if (m->raw_len + n > m->raw_cap) {
     int64_t want = m->raw_cap ? m->raw_cap : 4096;
     while (want < m->raw_len + n) want *= 2;
@@ -1433,60 +1422,96 @@ static void msg_raw_append(TsMessage *m, const char *p, int64_t n) {
   m->raw_len += n;
 }
 
-// A body that is a stream the program made and is still filling, read to its
-// end a chunk at a time into the message, which then settles whoever asked.
-// `new Response(source.pipeThrough(transform)).text()` is the shape: nothing
-// is in the stream when the read is asked for.
-typedef struct BodyDrain {
+// Bytes of a body that is still arriving, from a filler with no buffer of its
+// own.
+//
+// They go to the stream where the program took one and into the message
+// otherwise, which is the same two places the server's accumulation ends up.
+// Answers whether the consumer wants more, so a filler that can stop reading
+// knows when to: a stream that has filled its queue says no, and that is the
+// whole of the backpressure from this side.
+int32_t tsi_msg_body_push(TsMessage *m, const char *p, int64_t n) {
+  if (n <= 0) return 1;
+  if (m->stream) return tsi_stream_push(m->stream, p, n);
+  body_gather(m, p, n);
+  return 1;
+}
+
+// ------------------------------------------------ a body read off a stream
+//
+// `new Response(stream).text()` over a stream that is not finished: one whose
+// source is still producing, which is every stream with a `pull`, and one that
+// failed. The standard reads it to the end through a reader of its own, so
+// the stream is locked from the call, the chunks are gathered where a body
+// still arriving off a connection gathers them, and what was parked settles
+// the way it does there. A stream that fails rejects the read with what it
+// failed with, the value itself and not a sentence about it.
+
+typedef struct {
   TsMessage *m;
-  TsPromise *step;
+  TsPromise *read;
 } BodyDrain;
 
-static void body_drain_step(TsMessage *m);
+static void body_drain_step(void *ctx);
 
 static void body_drain_drop(void *ctx) {
   BodyDrain *d = ctx;
-  ts_promise_drop(d->step);
+  ts_promise_drop(d->read);
   ts_msg_drop(d->m);
   free(d);
 }
 
-static void body_drain_chunk(void *ctx) {
+static void body_drain_next(TsMessage *m) {
+  BodyDrain *d = calloc(1, sizeof *d);
+  if (!d) trap("out of memory reading a body");
+  d->m = m;
+  ts_msg_dup(m);
+  d->read = ts_stream_read(m->stream);
+  tsi_promise_continue(d->read, body_drain_step, d, body_drain_drop);
+}
+
+static void body_drain_step(void *ctx) {
   BodyDrain *d = ctx;
   TsMessage *m = d->m;
-  if (tsi_promise_state(d->step) == 2) {
-    tsi_msg_body_rejected(m, ts_promise_take_error(d->step));
+  if (!m->body_promise) return;
+  if (tsi_promise_state(d->read) == 2) {
+    const TsElemOps *ops = NULL;
+    void *why = tsi_promise_take_rejection(d->read, &ops);
+    TsPromise *p = m->body_promise;
+    m->body_promise = NULL;
+    tsi_promise_reject_with(p, why, ops);
+    ts_promise_drop(p);
     return;
   }
-  if (ts_stream_read_done(d->step)) {
+  if (ts_stream_read_done(d->read)) {
     tsi_msg_body_settled(m);
     return;
   }
-  uint64_t bits = ts_promise_take_value(d->step);
-  TsArray *chunk = NULL;
-  memcpy(&chunk, &bits, sizeof chunk);
-  if (chunk) {
-    if (chunk->len) msg_raw_append(m, (const char *)chunk->data, chunk->len);
-    ts_array_drop(chunk);
+  // A body is bytes, and a stream of anything else is refused at the chunk
+  // that shows it, in node's words: one that ends without a chunk is an empty
+  // body whatever it would have carried.
+  TsArray *a = NULL;
+  if (!tsi_stream_of_strings(m->stream)) {
+    uint64_t bits = ts_promise_take_value(d->read);
+    memcpy(&a, &bits, sizeof a);
   }
-  body_drain_step(m);
+  if (!a || a->elem_size != 1) {
+    if (a) ts_array_drop(a);
+    TsPromise *p = m->body_promise;
+    m->body_promise = NULL;
+    reject_unreadable(p, "Received non-Uint8Array chunk");
+    ts_promise_drop(p);
+    return;
+  }
+  if (a->len > 0) body_gather(m, a->data, a->len);
+  ts_array_drop(a);
+  body_drain_next(m);
 }
 
-static void body_drain_step(TsMessage *m) {
-  BodyDrain *d = calloc(1, sizeof *d);
-  if (!d) trap("out of memory reading a body");
-  ts_msg_dup(m);
-  d->m = m;
-  d->step = ts_stream_read(m->stream);
-  tsi_promise_continue(d->step, body_drain_chunk, d, body_drain_drop);
-}
-
-// Whether the read was parked on such a stream, to settle when it ends.
-static int msg_drains(TsMessage *m, TsPromise *p, int32_t as) {
-  if (m->body || m->raw || m->filler || !tsi_stream_filling(m->stream)) return 0;
+static void body_drain(TsMessage *m, TsPromise *p, int32_t as) {
   tsi_msg_park_body(m, p, as);
-  body_drain_step(m);
-  return 1;
+  body_stream_read(m);
+  body_drain_next(m);
 }
 
 // No more of it. A stream closes and a parked reader settles, which is the

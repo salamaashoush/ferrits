@@ -1,7 +1,7 @@
 //! The web streams: readable, writable, transform, and the readers, writers and
 //! controllers over them.
 
-use super::{Flag, Rt, f, rt};
+use super::{Flag, Rt, f, f3, rt};
 
 pub(super) static MEMBERS: &[Rt] = &[
     // A `ReadableStream`. `read` and `read_done` are the pair `for await`
@@ -20,14 +20,18 @@ pub(super) static MEMBERS: &[Rt] = &[
     // throws: a stream already locked is a `TypeError` rather than a value.
     rt("ts_stream_get_reader", "ptr", &["ptr"], Flag::LOOP),
     // A stream the program produces, and the controller it fills it through.
-    // `new_from` and `read` both call back into compiled code, so neither can
-    // claim not to unwind: a `pull` that throws passes through them.
-    rt("ts_stream_new_from", "ptr", &["ptr", "ptr", "ptr", "double", "ptr"], Flag::LOOP),
+    // `new_from` calls a `start` the program wrote, which throws out of the
+    // constructor. A `pull` that throws does not pass through `read`: it
+    // fails the stream, and the read rejects with what it threw. The last
+    // argument is which of the callbacks answer a promise.
+    rt("ts_stream_new_from", "ptr", &["ptr", "ptr", "ptr", "double", "ptr", "i32"], Flag::LOOP),
     // Enqueueing into a stream that is closed and closing one twice are both
     // `TypeError`s the standard names, so neither can claim not to unwind.
     rt("ts_controller_enqueue", "void", &["ptr", "ptr"], Flag::LOOP),
     rt("ts_controller_close", "void", &["ptr"], Flag::LOOP),
-    rt("ts_controller_error", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // The reason is an `unknown`, kept as one and handed back as one, so the
+    // runtime has to be told that encoding first.
+    rt("ts_controller_error", "void", &["ptr", "ptr"], f3(Flag::NOUNWIND, Flag::LOOP, Flag::UNKNOWN)),
     rt("ts_controller_desired", "double", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_reader_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_reader_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
@@ -58,7 +62,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_writable_close", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_writable_abort", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_writable_get_writer", "ptr", &["ptr"], Flag::LOOP),
-    rt("ts_wcontroller_error", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_wcontroller_error", "void", &["ptr", "ptr"], f3(Flag::NOUNWIND, Flag::LOOP, Flag::UNKNOWN)),
     // A write calls the sink, which is code the program wrote, so it unwinds.
     rt("ts_writer_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_writer_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),

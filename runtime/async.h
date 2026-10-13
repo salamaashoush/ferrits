@@ -112,6 +112,14 @@ void tsi_promise_settle_error(TsPromise *p, const char *message);
 // A rejection carrying an error the caller already holds, which is what
 // forwarding one promise's failure to another needs.
 void tsi_promise_reject_owned(TsPromise *p, void *err);
+// The same for a reason that need not be an `Error`, handed over with the
+// pair that counts it. A stream rejects its reads with whatever its source
+// errored it with, and a string has to arrive as that string.
+void tsi_promise_reject_with(TsPromise *p, void *reason, const TsElemOps *ops);
+// What a promise rejected with and the pair that counts it, the reference
+// already taken. `ts_promise_take_error` is this for a caller that knows the
+// reason is an `Error`, which a rejection a program wrote need not be.
+void *tsi_promise_take_rejection(TsPromise *p, const TsElemOps **ops);
 // Which way a promise settled: 0 pending, 1 fulfilled, 2 rejected.
 // `ts_promise_settled` answers whether rather than which.
 int32_t tsi_promise_state(const TsPromise *p);

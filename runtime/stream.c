@@ -54,13 +54,65 @@ enum {
 
 // Defined with the program-made streams below, and reached from the read above
 // them: a read is what asks a source of the program's own for more.
-static void maybe_pull(TsStream *s);
+static void pull_if_needed(TsStream *s);
 
 typedef struct StreamChunk {
   void *value;
   int64_t size;
   struct StreamChunk *next;
 } StreamChunk;
+
+// A read parked behind another one. A reader may ask again before its last
+// read is answered, and the standard answers them in the order they came.
+typedef struct ReadWait {
+  TsPromise *p;
+  struct ReadWait *next;
+} ReadWait;
+
+// What a stream failed with, which is the value its source handed `error` and
+// not a sentence about it: an `Error` keeps its identity and its class, a
+// string stays a string, and every read of the stream from then on rejects
+// with the same one. The pair is the one it is counted by, exactly as a
+// rejected promise carries its own. No pair at all is a program that declares
+// no `Error` for a failure of the runtime's own to be.
+typedef struct {
+  void *value;
+  const TsElemOps *ops;
+} StreamReason;
+
+static StreamReason reason_of(const char *message) {
+  StreamReason r = {tsi_error_new(message), tsi_error_ops};
+  return r;
+}
+
+static void reason_release(StreamReason *r) {
+  if (r->value && r->ops && r->ops->drop) r->ops->drop(r->value);
+  r->value = NULL;
+  r->ops = NULL;
+}
+
+// The reason stays the stream's, so each promise rejected with it takes a
+// reference of its own.
+static void reason_reject(TsPromise *p, const StreamReason *r) {
+  if (!r->ops) {
+    tsi_promise_settle_error(p, "the stream failed");
+    return;
+  }
+  if (r->value && r->ops->dup) r->ops->dup(r->value);
+  tsi_promise_reject_with(p, r->value, r->ops);
+}
+
+static StreamReason reason_share(const StreamReason *r) {
+  if (r->value && r->ops && r->ops->dup) r->ops->dup(r->value);
+  return *r;
+}
+
+// What a promise rejected with, as a reason somebody else is about to keep.
+static StreamReason reason_taken(TsPromise *p) {
+  StreamReason r = {NULL, NULL};
+  r.value = tsi_promise_take_rejection(p, &r.ops);
+  return r;
+}
 
 struct TsStream {
   int32_t rc;
@@ -74,9 +126,12 @@ struct TsStream {
   StreamChunk *tail;
   int64_t queued;
   int64_t mark;
-  // A read that arrived before a chunk did. One at a time: the lock is what
-  // makes that true, and a second one is refused rather than queued.
+  // The reads that arrived before a chunk did, oldest first. The first has a
+  // slot of its own because one is all a consumer that awaits each read ever
+  // has outstanding, so the common case allocates nothing for it.
   TsPromise *pending;
+  ReadWait *later_head;
+  ReadWait *later_tail;
   // Settles when the stream closes and rejects when it errors, which is what
   // `reader.closed` answers. Built on the first ask, so a stream nobody asks
   // pays nothing for it.
@@ -115,20 +170,39 @@ struct TsStream {
   // the release pass then frees it underneath.
   void *pull;
   void *on_cancel;
+  // The standard's three flags for a source of the program's own. `started`
+  // is its `start` having finished, before which nothing is pulled; `pulling`
+  // is a pull whose outcome has not been looked at yet, and `pull_again` is a
+  // second one asked for while it was, which is made when it has.
+  int32_t started;
   int32_t pulling;
-  // Owned. It used to be borrowed, on a rule the header stated and two
-  // callers broke: `ts_create_read_stream` fails a stream with a `char[4300]`
-  // on its own frame, so a `for await` over a file that is not there read a
-  // message out of a frame that had already gone. A copy per failure is a
-  // cost only a stream that failed pays.
-  char *failure;
+  int32_t pull_again;
+  // Which of the source's callbacks answer a promise, as `SOURCE_*` bits. The
+  // compiler says, because it is the side that knows: see `call1_promise`.
+  int32_t answers;
+  // A stream whose source only borrows it, and can take it going away inside
+  // any call it makes into it, may outlive its last holder for as long as a
+  // read is waiting: `lingers` is that it may and `lingering` is that it is.
+  // A `tee`'s branches are the ones. Without it a branch whose reader asked
+  // and was let go was freed with the read still parked, and the promise the
+  // program was awaiting never settled.
+  int32_t lingers;
+  int32_t lingering;
+  // The promise an `async start` or an `async pull` answered, kept until the
+  // continuation parked on it has read which way it settled.
+  TsPromise *start_wait;
+  TsPromise *pull_wait;
+  StreamReason reason;
 };
 
-// The three shapes a source, a sink or a transformer is called in. Every one
-// of them answers nothing, which is what `crates/tsllvm/src/api/stream.rs` declares and why:
-// `void` and `Promise<void>` do not agree about whether anything comes back, so
-// a callback written one way and called the other reads a return register
-// nobody wrote.
+// Which callbacks of a source answer a promise, in the order
+// `crates/tsllvm/src/build/new.rs` writes the bits.
+enum { SOURCE_START = 1, SOURCE_PULL = 2 };
+
+// The shapes a source, a sink or a transformer is called in. A callback
+// answers nothing unless the compiler said otherwise: `void` and
+// `Promise<void>` do not agree about whether anything comes back, so one
+// written one way and called the other reads a return register nobody wrote.
 static void call0(void *closure) {
   const TsClosureRef *f = closure;
   void (*call)(void *, int64_t) = (void (*)(void *, int64_t))f->code;
@@ -146,6 +220,17 @@ static void call2(void *closure, void *a, void *b) {
   void (*call)(void *, void *, void *, int64_t) =
       (void (*)(void *, void *, void *, int64_t))f->code;
   call(f->env, a, b, 2);
+}
+
+// A callback whose type answers a promise, called for it. Only the compiler
+// can say which this is: a closure carries no word about what it returns, so
+// the `SOURCE_*` bit it passed is the whole of the evidence, and it reads that
+// off the type of the function written in the literal.
+static TsPromise *call1_promise(void *closure, void *a) {
+  const TsClosureRef *f = closure;
+  TsPromise *(*call)(void *, void *, int64_t) =
+      (TsPromise *(*)(void *, void *, int64_t))f->code;
+  return call(f->env, a, 1);
 }
 
 void ts_stream_dup(void *p) {
@@ -172,13 +257,59 @@ static void chunks_free(TsStream *s) {
   s->queued = 0;
 }
 
-// The promise `reader.closed` answers, settled where the stream ends.
-static void settle_closed(TsStream *s, const char *why) {
+// A read with nothing to answer it yet, which holds a reference until
+// something does.
+static void read_park(TsStream *s, TsPromise *p) {
+  ts_promise_dup(p);
+  if (!s->pending) {
+    s->pending = p;
+    return;
+  }
+  ReadWait *w = calloc(1, sizeof *w);
+  if (!w) trap("out of memory reading a stream");
+  w->p = p;
+  if (s->later_tail) s->later_tail->next = w;
+  else s->later_head = w;
+  s->later_tail = w;
+}
+
+// The oldest parked read, its reference handed over, or NULL.
+static TsPromise *read_take(TsStream *s) {
+  TsPromise *p = s->pending;
+  ReadWait *w = s->later_head;
+  if (!p || !w) {
+    s->pending = NULL;
+    return p;
+  }
+  s->pending = w->p;
+  s->later_head = w->next;
+  if (!s->later_head) s->later_tail = NULL;
+  free(w);
+  return p;
+}
+
+// Every read still waiting is told there is nothing more.
+static void reads_end(TsStream *s) {
+  for (TsPromise *p; (p = read_take(s));) {
+    tsi_promise_end(p);
+    ts_promise_drop(p);
+  }
+}
+
+// The promise `reader.closed` answers, settled where the stream ends. A
+// stream that failed rejects it, and that rejection is nobody's to handle:
+// the standard marks it so, and a program that asked for `closed` and awaits
+// its reads instead has still been told.
+static void settle_closed(TsStream *s) {
   if (!s->closed) return;
   TsPromise *p = s->closed;
   s->closed = NULL;
-  if (why) tsi_promise_settle_error(p, why);
-  else tsi_promise_settle_void(p);
+  if (s->state == STREAM_ERRORED) {
+    tsi_promise_handled(p);
+    reason_reject(p, &s->reason);
+  } else {
+    tsi_promise_settle_void(p);
+  }
   ts_promise_drop(p);
 }
 
@@ -191,6 +322,15 @@ void ts_stream_drop(void *p) {
     rc_fail("drop of a stream with a corrupt kind, probably already freed", s);
 #endif
   if (--s->rc > 0) return;
+  // A read is still waiting and what fills this stream is still going to
+  // answer it: the program let go of the stream and kept the promise, which
+  // is all `await branch.getReader().read()` is. The stream stays, held by
+  // nothing but itself, until `linger_end` finds that read answered.
+  if (s->lingers && s->pending && s->state == STREAM_OPEN && s->source) {
+    s->rc = 1;
+    s->lingering = 1;
+    return;
+  }
   // A stream dropped with bytes still coming tells its source so, which is
   // what stops a connection reading a body nobody is going to look at.
   if (s->state == STREAM_OPEN && s->source && s->ops && s->ops->cancel) {
@@ -201,16 +341,27 @@ void ts_stream_drop(void *p) {
     if (waited) ts_promise_drop(waited);
   }
   chunks_free(s);
-  if (s->pending) ts_promise_drop(s->pending);
-  settle_closed(s, NULL);
+  for (TsPromise *waiting; (waiting = read_take(s));) ts_promise_drop(waiting);
+  settle_closed(s);
   if (s->pull) ts_closure_drop(s->pull);
   if (s->on_cancel) ts_closure_drop(s->on_cancel);
+  if (s->start_wait) ts_promise_drop(s->start_wait);
+  if (s->pull_wait) ts_promise_drop(s->pull_wait);
   if (s->holder_drop) s->holder_drop(s->holder);
-  free(s->failure);
+  reason_release(&s->reason);
   ts_free(s, (int64_t)sizeof(TsStream));
 }
 
 TS_ELEM_OPS(ts_elem_stream, void, ts_stream_dup, ts_stream_drop);
+
+// The read a stream outlived its last holder for has its answer, so the
+// stream goes now. Last in whatever answered it: nothing touches the stream
+// after this.
+static void linger_end(TsStream *s) {
+  if (!s->lingering || s->pending) return;
+  s->lingering = 0;
+  ts_stream_drop(s);
+}
 
 static TsStream *stream_make(void *source, const TsStreamSource *ops,
                              int64_t mark, const TsElemOps *chunk_ops,
@@ -264,6 +415,15 @@ void tsi_stream_hold(TsStream *s, void *holder, void (*drop)(void *holder)) {
 
 int tsi_stream_disturbed(TsStream *s) { return s && s->disturbed; }
 
+int tsi_stream_whole(const TsStream *s) {
+  if (!s || s->chunk_ops == &ts_elem_str || s->state == STREAM_ERRORED) return 0;
+  return s->state != STREAM_OPEN || s->closing;
+}
+
+int tsi_stream_of_strings(const TsStream *s) {
+  return s && s->chunk_ops == &ts_elem_str;
+}
+
 // Everything a stream is holding, in one buffer, for a reader that has to
 // answer now rather than a chunk at a time. Only a stream whose source has
 // finished can answer: one still being filled has nothing to say yet, and
@@ -296,17 +456,11 @@ char *tsi_stream_take_all(TsStream *s, int64_t *n) {
   s->queued = 0;
   if (s->closing) {
     s->state = STREAM_CLOSED;
-    settle_closed(s, NULL);
+    settle_closed(s);
   }
   out[at] = 0;
   *n = at;
   return out;
-}
-
-// Whether a stream's source may still hand it more: the one case in which
-// `tsi_stream_take_all` has nothing to say yet.
-int tsi_stream_filling(TsStream *s) {
-  return s && s->state == STREAM_OPEN && !s->closing;
 }
 
 int tsi_stream_wants(TsStream *s) {
@@ -337,15 +491,15 @@ int tsi_stream_push_value(TsStream *s, void *v, int64_t nbytes) {
   }
   // A read already waiting takes this chunk without it ever being queued,
   // which is every chunk of a stream a program is keeping up with.
-  if (s->pending) {
-    TsPromise *waiting = s->pending;
-    s->pending = NULL;
+  TsPromise *waiting = read_take(s);
+  if (waiting) {
     tsi_promise_settle_ptr(waiting, v);
     // Settling does not consume the promise: the reference taken when the read
     // was parked is this one, and letting it go is what stops a stream leaking
     // a promise per chunk.
     ts_promise_drop(waiting);
     tell_source(s);
+    linger_end(s);
     return 1;
   }
   StreamChunk *c = calloc(1, sizeof *c);
@@ -381,34 +535,36 @@ void tsi_stream_close(TsStream *s) {
   // throw the rest away rather than do nothing.
   if (!s->head) {
     s->state = STREAM_CLOSED;
-    if (s->pending) {
-      TsPromise *waiting = s->pending;
-      s->pending = NULL;
-      tsi_promise_end(waiting);
-      ts_promise_drop(waiting);
-    }
-    settle_closed(s, NULL);
+    reads_end(s);
+    settle_closed(s);
   }
+  linger_end(s);
+}
+
+// The stream is over with this as the reason, the reference handed over.
+// Whatever was queued goes, and every read still waiting is rejected with the
+// reason, as every later one is.
+static void stream_fail_with(TsStream *s, StreamReason reason) {
+  if (!s || s->state != STREAM_OPEN) {
+    reason_release(&reason);
+    return;
+  }
+  s->state = STREAM_ERRORED;
+  s->reason = reason;
+  s->source = NULL;
+  s->ops = NULL;
+  chunks_free(s);
+  for (TsPromise *waiting; (waiting = read_take(s));) {
+    reason_reject(waiting, &s->reason);
+    ts_promise_drop(waiting);
+  }
+  settle_closed(s);
+  linger_end(s);
 }
 
 void tsi_stream_fail(TsStream *s, const char *message) {
   if (!s || s->state != STREAM_OPEN) return;
-  s->state = STREAM_ERRORED;
-  // Copied before the old one goes, so failing a stream with its own message
-  // is not a read of what was just freed.
-  char *owned = message ? strdup(message) : NULL;
-  free(s->failure);
-  s->failure = owned;
-  s->source = NULL;
-  s->ops = NULL;
-  chunks_free(s);
-  if (s->pending) {
-    TsPromise *waiting = s->pending;
-    s->pending = NULL;
-    tsi_promise_settle_error(waiting, message);
-    ts_promise_drop(waiting);
-  }
-  settle_closed(s, message);
+  stream_fail_with(s, reason_of(message));
 }
 
 // ------------------------------------------------------------ the surface
@@ -428,7 +584,7 @@ TsPromise *ts_stream_read(TsStream *s) {
   }
   s->disturbed = 1;
   if (s->state == STREAM_ERRORED) {
-    tsi_promise_settle_error(p, s->failure ? s->failure : "the stream failed");
+    reason_reject(p, &s->reason);
     return p;
   }
   if (s->head) {
@@ -440,33 +596,26 @@ TsPromise *ts_stream_read(TsStream *s) {
     free(c);
     if (!s->head && s->closing) {
       s->state = STREAM_CLOSED;
-      settle_closed(s, NULL);
+      settle_closed(s);
     }
     tsi_promise_settle_ptr(p, v);
     tell_source(s);
-    maybe_pull(s);
+    pull_if_needed(s);
     return p;
   }
   if (s->closing || s->state != STREAM_OPEN) {
     if (s->state == STREAM_OPEN) {
       s->state = STREAM_CLOSED;
-      settle_closed(s, NULL);
+      settle_closed(s);
     }
     tsi_promise_end(p);
     return p;
   }
-  if (s->pending) {
-    // Two reads outstanding at once is what the lock exists to make
-    // impossible, so reaching here is a program that got past it.
-    tsi_promise_settle_error(p, "the stream already has a read outstanding");
-    return p;
-  }
-  s->pending = p;
-  ts_promise_dup(p);
+  read_park(s, p);
   tell_source(s);
   // A source of the program's own is asked here rather than told: it may
   // enqueue before it returns, and the read above is then already settled.
-  maybe_pull(s);
+  pull_if_needed(s);
   return p;
 }
 
@@ -487,13 +636,8 @@ TsPromise *ts_stream_cancel(TsStream *s) {
     s->source = NULL;
     s->ops = NULL;
     chunks_free(s);
-    if (s->pending) {
-      TsPromise *waiting = s->pending;
-      s->pending = NULL;
-      tsi_promise_end(waiting);
-      ts_promise_drop(waiting);
-    }
-    settle_closed(s, NULL);
+    reads_end(s);
+    settle_closed(s);
     // A source may have something to finish before the cancel is done. Only a
     // `tee` does today, and what it is waiting for is the other branch.
     if (src && ops && ops->cancel) deferred = ops->cancel(src);
@@ -526,8 +670,12 @@ void ts_stream_unlock(TsStream *s) {
 static TsPromise *stream_closed_promise(TsStream *s) {
   if (!s || s->state == STREAM_ERRORED) {
     TsPromise *p = tsi_promise_for_void();
-    if (s) tsi_promise_settle_error(p, s->failure ? s->failure : "the stream failed");
-    else tsi_promise_settle_void(p);
+    if (s) {
+      tsi_promise_handled(p);
+      reason_reject(p, &s->reason);
+    } else {
+      tsi_promise_settle_void(p);
+    }
     return p;
   }
   if (s->state != STREAM_OPEN) {
@@ -553,34 +701,121 @@ static TsPromise *stream_closed_promise(TsStream *s) {
 // them apart and what the split buys is that `controller.getReader()` does not
 // compile.
 
-// Ask the source for more, if it has somewhere to put it and is not already
-// being asked. A `pull` enqueues before it returns, in which case the read
-// that prompted it finds the chunk already there.
+// What a step that runs a turn later holds the stream by, given back when the
+// step is over whether or not it ran.
+static void stream_unhold(void *ctx) { ts_stream_drop(ctx); }
+
+// What `tsi_guarded` caught, taken out of the two thread-locals it was left
+// in, as the reason a stream is about to fail with or a throw to carry on.
+static StreamReason thrown_taken(void) {
+  StreamReason r = {tsi_exc, tsi_exc_ops};
+  tsi_exc = NULL;
+  tsi_exc_ops = NULL;
+  return r;
+}
+
+static void pull_call(void *ctx) {
+  TsStream *s = ctx;
+  if (s->answers & SOURCE_PULL) s->pull_wait = call1_promise(s->pull, s);
+  else call1(s->pull, s);
+}
+
+// A pull's outcome, read a turn after it had one.
 //
-// It is called as what it is, a function answering nothing, and that is why
-// `crates/tsllvm/src/api/stream.rs` declares it that way rather than as `Awaitable<Void>`.
-// The awaitable is what `serve`'s handler uses and it works there because both
-// its arms answer a pointer; `void` and `Promise<void>` do not agree about
-// even that, so a source written one way and called the other reads a return
-// register nobody wrote. An `async pull` is refused by name for the same
-// reason, in `infer.rs`, rather than being called and hoped about.
-//
-// The lock is what makes one at a time enough: a reader may not have two reads
-// outstanding, so a pull is never asked for while the last one's chunk is
-// still on its way.
-static void maybe_pull(TsStream *s) {
-  if (!s->pull || s->pulling || !tsi_stream_wants(s)) return;
-  s->pulling = 1;
-  ts_stream_dup(s);
-  call1(s->pull, s);
+// A pull that answered nothing has finished by the time it returns, and is
+// still looked at a turn later rather than there. That is node's ordering and
+// it can be seen: a source asked again from inside its own `enqueue` is asked
+// at the turn's end, once, however many chunks it put in.
+static void pull_settled(void *ctx) {
+  TsStream *s = ctx;
+  TsPromise *p = s->pull_wait;
+  s->pull_wait = NULL;
   s->pulling = 0;
-  ts_stream_drop(s);
+  if (p && tsi_promise_state(p) == 2) {
+    stream_fail_with(s, reason_taken(p));
+  } else if (s->pull_again) {
+    s->pull_again = 0;
+    pull_if_needed(s);
+  }
+  if (p) ts_promise_drop(p);
+}
+
+// Ask the source for more, where the standard says to: it has started, the
+// stream is still open, and either a read is waiting or the queue is below
+// its mark. The second half is what keeps a source one chunk ahead of a
+// consumer that is keeping up.
+//
+// One pull at a time, and that includes an `async` one for as long as its
+// promise is pending: whatever asks in the meantime is remembered as one more
+// pull to make when this one is over. A pull that throws, or whose promise
+// rejects, fails the stream with what it threw.
+static void pull_if_needed(TsStream *s) {
+  if (!s->pull || !s->started || s->state != STREAM_OPEN || s->closing) return;
+  if (!s->pending && s->queued >= s->mark) return;
+  if (s->pulling) {
+    s->pull_again = 1;
+    return;
+  }
+  s->pulling = 1;
+  // Held until the outcome has been read, which is a turn from now at the
+  // soonest and may be long after the program let go of the stream.
+  ts_stream_dup(s);
+  if (tsi_guarded(pull_call, s)) {
+    StreamReason thrown = thrown_taken();
+    s->pull_wait = tsi_promise_for_void();
+    tsi_promise_reject_with(s->pull_wait, thrown.value, thrown.ops);
+  }
+  if (s->pull_wait) tsi_promise_continue(s->pull_wait, pull_settled, s, stream_unhold);
+  else tsi_defer(pull_settled, s, stream_unhold);
+}
+
+static void stream_started(void *ctx) {
+  TsStream *s = ctx;
+  s->started = 1;
+  pull_if_needed(s);
+}
+
+// An `async start`, in the three turns node takes over one: a job that adopts
+// the promise `start` answered, that promise's own reaction, and the reaction
+// on the promise that adopted it. Only the last starts the stream, or fails it
+// with what `start` rejected with.
+static void start_finish(void *ctx) {
+  TsStream *s = ctx;
+  TsPromise *p = s->start_wait;
+  s->start_wait = NULL;
+  if (tsi_promise_state(p) == 2) stream_fail_with(s, reason_taken(p));
+  else stream_started(s);
+  ts_promise_drop(p);
+}
+
+static void start_settled(void *ctx) {
+  TsStream *s = ctx;
+  ts_stream_dup(s);
+  tsi_defer(start_finish, s, stream_unhold);
+}
+
+static void start_adopt(void *ctx) {
+  TsStream *s = ctx;
+  ts_stream_dup(s);
+  tsi_promise_continue(s->start_wait, start_settled, s, stream_unhold);
+}
+
+typedef struct {
+  TsStream *s;
+  void *start;
+} StartCall;
+
+static void start_call(void *ctx) {
+  StartCall *c = ctx;
+  if (c->s->answers & SOURCE_START) c->s->start_wait = call1_promise(c->start, c->s);
+  else call1(c->start, c->s);
 }
 
 TsStream *ts_stream_new_from(void *start, void *pull, void *cancel, double mark,
-                             const TsElemOps *chunk_ops) {
+                             const TsElemOps *chunk_ops, int32_t answers) {
   int64_t hwm = mark > 0 ? (int64_t)mark : 1;
   TsStream *s = stream_make(NULL, NULL, hwm, chunk_ops, 0);
+  s->answers = answers;
   if (pull) {
     ts_obj_dup(pull);
     s->pull = pull;
@@ -591,8 +826,26 @@ TsStream *ts_stream_new_from(void *start, void *pull, void *cancel, double mark,
   }
   if (start) {
     // Called before anything can read, which is what `start` is for: a source
-    // that knows everything already enqueues it here and closes.
-    call1(start, s);
+    // that knows everything already enqueues it here and closes. One that
+    // throws has thrown out of the constructor, and the stream nobody was
+    // handed goes with it.
+    StartCall c = {s, start};
+    if (tsi_guarded(start_call, &c)) {
+      StreamReason thrown = thrown_taken();
+      ts_stream_drop(s);
+      ts_throw(thrown.value, thrown.ops);
+    }
+  }
+  // Nothing is pulled until `start` is over, and that is a turn away even for
+  // one that answered nothing: a reader taken on the line after the
+  // constructor is in place before the first pull, which is the standard's
+  // order and node's.
+  if (s->start_wait) {
+    ts_stream_dup(s);
+    tsi_defer(start_adopt, s, stream_unhold);
+  } else if (s->pull) {
+    ts_stream_dup(s);
+    tsi_defer(stream_started, s, stream_unhold);
   }
   return s;
 }
@@ -612,17 +865,37 @@ void ts_controller_enqueue(TsStream *s, void *chunk) {
   // One, because a stream a program made counts chunks: `count_bytes` is what
   // decides, and only a body ever sets it.
   tsi_stream_push_value(s, chunk, 1);
+  // A chunk that went straight to a waiting read left the queue as it was, so
+  // the source may be wanted again already.
+  pull_if_needed(s);
 }
+
+// Defined with the transform, whose controller is this one under another
+// name: ending the readable half through it ends the writable half as well.
+static void transform_ended(void *source, const TsStreamSource *ops,
+                            const StreamReason *why);
 
 void ts_controller_close(TsStream *s) {
   if (s && (s->state != STREAM_OPEN || s->closing)) {
     tsi_throw_message("Invalid state: ReadableStream is already closed");
   }
+  if (!s) return;
+  void *source = s->source;
+  const TsStreamSource *ops = s->ops;
   tsi_stream_close(s);
+  transform_ended(source, ops, NULL);
 }
 
-void ts_controller_error(TsStream *s, TsString *why) {
-  tsi_stream_fail(s, why ? tsi_cstr(why) : "the stream was errored");
+// `controller.error(e)`, where `e` is whatever the source says went wrong and
+// arrives as the `unknown` it was written as. It is borrowed, so the stream
+// takes a reference of its own; `undefined` is a reason like any other.
+void ts_controller_error(TsStream *s, void *reason) {
+  if (!s || s->state != STREAM_OPEN) return;
+  void *source = s->source;
+  const TsStreamSource *ops = s->ops;
+  StreamReason given = {reason, tsi_unknown_ops};
+  stream_fail_with(s, reason_share(&given));
+  transform_ended(source, ops, &given);
 }
 
 double ts_controller_desired(TsStream *s) {
@@ -735,11 +1008,13 @@ TsPromise *ts_reader_closed(TsReader *r) {
 // A sink is asked for one chunk at a time and `desiredSize` is what says
 // whether it wants another, which is what `pipeTo` reads between two reads.
 //
-// A sink a program wrote answers nothing, exactly as a source's `pull` does and
-// for exactly the same reason. With a synchronous sink the queue never holds
-// anything: a write is the sink's call and the promise it answers has settled
-// before it is handed back, which is what the standard says a stream with an
-// empty queue does. An `async write` is a compile error naming it.
+// A sink a program wrote answers nothing. A source's `pull` may answer a
+// promise because the stream waits on one pull at a time and that is a flag;
+// waiting on a sink's `write` is a queue of writes in flight, which is not
+// built, so with a synchronous sink the queue never holds anything: a write is
+// the sink's call and the promise it answers has settled before it is handed
+// back, which is what the standard says a stream with an empty queue does. An
+// `async write` is a compile error naming it.
 
 enum { WRITABLE_OPEN = 0, WRITABLE_CLOSED = 1, WRITABLE_ERRORED = 2 };
 
@@ -788,11 +1063,13 @@ struct TsWritable {
   // full has nothing else to wake it: the source is not the thing that changed.
   void (*on_room)(void *ctx);
   void *room_ctx;
-  // Owned, for the reason the readable's is.
-  char *failure;
+  // What it failed with, which is the readable's rule from the other end:
+  // every write, `ready` and `closed` from then on rejects with this value.
+  StreamReason reason;
 };
 
 static void writable_flush(TsWritable *w);
+static void writable_fail_with(TsWritable *w, StreamReason reason, int abort);
 
 void ts_writable_dup(void *p) {
   TsWritable *w = p;
@@ -805,13 +1082,28 @@ void ts_writable_dup(void *p) {
   w->rc++;
 }
 
-static void writable_settle_closed(TsWritable *w, const char *why) {
+// `writer.closed`, settled where the stream ends. `why` is what it ended
+// with, or NULL where it closed, and a rejection here is marked as taken for
+// the reason the readable's is.
+static void writable_settle_closed(TsWritable *w, const StreamReason *why) {
   if (!w->closed) return;
   TsPromise *p = w->closed;
   w->closed = NULL;
-  if (why) tsi_promise_settle_error(p, why);
-  else tsi_promise_settle_void(p);
+  if (why) {
+    tsi_promise_handled(p);
+    reason_reject(p, why);
+  } else {
+    tsi_promise_settle_void(p);
+  }
   ts_promise_drop(p);
+}
+
+// What an operation on a writable that will not take it rejects with: the
+// reason the stream failed with where it failed, and a sentence of this
+// file's own where it only closed.
+static void writable_reject(TsPromise *p, const TsWritable *w, const char *otherwise) {
+  if (w && w->state == WRITABLE_ERRORED) reason_reject(p, &w->reason);
+  else tsi_promise_settle_error(p, otherwise);
 }
 
 void ts_writable_drop(void *p) {
@@ -842,7 +1134,7 @@ void ts_writable_drop(void *p) {
   if (w->on_close) ts_closure_drop(w->on_close);
   if (w->on_abort) ts_closure_drop(w->on_abort);
   if (w->sink_drop) w->sink_drop(w->sink);
-  free(w->failure);
+  reason_release(&w->reason);
   ts_free(w, (int64_t)sizeof(TsWritable));
 }
 
@@ -904,10 +1196,7 @@ static void writable_flush(TsWritable *w) {
     if (!w->wq_head) w->wq_tail = NULL;
     int ok = tsi_writable_write(w, r->chunk);
     if (ok) tsi_promise_settle_void(r->p);
-    else {
-      tsi_promise_settle_error(
-          r->p, w->failure ? w->failure : "the stream would not take the chunk");
-    }
+    else writable_reject(r->p, w, "the stream would not take the chunk");
     ts_promise_drop(r->p);
     free(r);
   }
@@ -919,8 +1208,7 @@ static void writable_flush(TsWritable *w) {
       WriteReq *r = w->wq_head;
       w->wq_head = r->next;
       if (r->chunk) w->chunk_ops->drop(r->chunk);
-      tsi_promise_settle_error(
-          r->p, w->failure ? w->failure : "the stream is closed");
+      writable_reject(r->p, w, "the stream is closed");
       ts_promise_drop(r->p);
       free(r);
     }
@@ -930,7 +1218,8 @@ static void writable_flush(TsWritable *w) {
     TsPromise *p = w->ready_p;
     w->ready_p = NULL;
     if (w->state == WRITABLE_ERRORED) {
-      tsi_promise_settle_error(p, w->failure ? w->failure : "the stream is errored");
+      tsi_promise_handled(p);
+      reason_reject(p, &w->reason);
     } else {
       tsi_promise_settle_void(p);
     }
@@ -959,10 +1248,12 @@ int tsi_writable_write(TsWritable *w, void *chunk) {
     return ok;
   }
   // The sink borrows the chunk and the controller, which is this writable
-  // under a second type.
+  // under a second type. A sink that errored its own stream while it had the
+  // chunk still took it: the standard fulfils that write and rejects the ones
+  // after it.
   if (w->on_write) call2(w->on_write, chunk, w);
   w->chunk_ops->drop(chunk);
-  return w->state == WRITABLE_OPEN;
+  return 1;
 }
 
 void tsi_writable_finish(TsWritable *w) {
@@ -977,27 +1268,57 @@ void tsi_writable_finish(TsWritable *w) {
   if (done) tsi_writable_closed(w, NULL);
 }
 
-void tsi_writable_closed(TsWritable *w, const char *why) {
-  if (!w) return;
+static void writable_closed_with(TsWritable *w, const StreamReason *why) {
   writable_settle_closed(w, why);
   if (!w->close_p) return;
   TsPromise *p = w->close_p;
   w->close_p = NULL;
-  if (why) tsi_promise_settle_error(p, why);
+  if (why) reason_reject(p, why);
   else tsi_promise_settle_void(p);
   ts_promise_drop(p);
 }
 
+void tsi_writable_closed(TsWritable *w, const char *why) {
+  if (!w) return;
+  if (!why) {
+    writable_closed_with(w, NULL);
+    return;
+  }
+  // A stream that failed has its reason already, and a close that failed
+  // behind it is the same failure. Only a sink whose close went wrong after
+  // the stream had closed has nothing but the sentence.
+  if (w->state == WRITABLE_ERRORED) {
+    writable_closed_with(w, &w->reason);
+    return;
+  }
+  StreamReason said = reason_of(why);
+  writable_closed_with(w, &said);
+  reason_release(&said);
+}
+
+// The writable is over with this as the reason, the reference handed over.
+//
+// `abort` is whether a sink the program wrote is told. Its `abort` is for a
+// stream somebody gave up on, a writer or a pipe whose source failed; a sink
+// that calls `controller.error` is the one saying so and the standard does not
+// say it back. A sink the runtime owns is told either way, because that is the
+// only way a transform's readable half hears of it.
+static void writable_fail_with(TsWritable *w, StreamReason reason, int abort) {
+  if (!w || w->state != WRITABLE_OPEN) {
+    reason_release(&reason);
+    return;
+  }
+  w->state = WRITABLE_ERRORED;
+  w->reason = reason;
+  if (w->sops && w->sops->abort) w->sops->abort(w->sink);
+  else if (abort && w->on_abort) call0(w->on_abort);
+  writable_closed_with(w, &w->reason);
+  writable_flush(w);
+}
+
 void tsi_writable_fail(TsWritable *w, const char *why) {
   if (!w || w->state != WRITABLE_OPEN) return;
-  w->state = WRITABLE_ERRORED;
-  char *owned = why ? strdup(why) : NULL;
-  free(w->failure);
-  w->failure = owned;
-  if (w->sops && w->sops->abort) w->sops->abort(w->sink, why);
-  else if (w->on_abort) call0(w->on_abort);
-  tsi_writable_closed(w, why);
-  writable_flush(w);
+  writable_fail_with(w, reason_of(why), 1);
 }
 
 // `new WritableStream({ start, write, close, abort }, { highWaterMark })`. The
@@ -1098,8 +1419,9 @@ TsPromise *ts_writable_abort(TsWritable *w) {
 // one member the standard gives it that this can answer; `signal` is an
 // `AbortSignal` the runtime would have to raise, and it is declared and not
 // built.
-void ts_wcontroller_error(TsWritable *w, TsString *why) {
-  tsi_writable_fail(w, why ? tsi_cstr(why) : "the stream was errored");
+void ts_wcontroller_error(TsWritable *w, void *reason) {
+  StreamReason given = {reason, tsi_unknown_ops};
+  writable_fail_with(w, reason_share(&given), 0);
 }
 
 // ------------------------------------------------------------- the writer
@@ -1165,8 +1487,7 @@ TsPromise *ts_writer_write(TsWriter *w, void *chunk) {
   TsPromise *p = tsi_promise_for_void();
   TsWritable *s = w->stream;
   if (!s || s->state == WRITABLE_ERRORED) {
-    tsi_promise_settle_error(
-        p, s && s->failure ? s->failure : "the stream is errored");
+    writable_reject(p, s, "the stream is errored");
     return p;
   }
   if (s->state != WRITABLE_OPEN || s->closing) {
@@ -1233,7 +1554,8 @@ TsPromise *ts_writer_ready(TsWriter *w) {
   TsWritable *s = w->stream;
   if (s && s->state == WRITABLE_ERRORED) {
     TsPromise *p = tsi_promise_for_void();
-    tsi_promise_settle_error(p, s->failure ? s->failure : "the stream is errored");
+    tsi_promise_handled(p);
+    reason_reject(p, &s->reason);
     return p;
   }
   if (!s || s->state != WRITABLE_OPEN || (!s->wq_head && tsi_writable_wants(s))) {
@@ -1259,7 +1581,8 @@ TsPromise *ts_writer_closed(TsWriter *w) {
   }
   if (s->state == WRITABLE_ERRORED) {
     TsPromise *p = tsi_promise_for_void();
-    tsi_promise_settle_error(p, s->failure ? s->failure : "the stream is errored");
+    tsi_promise_handled(p);
+    reason_reject(p, &s->reason);
     return p;
   }
   if (!s->closed) s->closed = tsi_promise_for_void();
@@ -1358,9 +1681,11 @@ static int transform_write(void *sink, void *chunk) {
     default:
       if (t->on_transform) call2(t->on_transform, chunk, t->out);
       // A transformer that terminated or errored its readable half has ended
-      // the writable one too, which is what the standard says and what makes
-      // the next write a rejected promise rather than a chunk into nothing.
-      return t->out->state == STREAM_OPEN && !t->out->closing;
+      // the writable one too, and `transform_ended` is where: it is the
+      // controller that says so, from inside this call or from anywhere else.
+      // Either way this write was taken, which is what the standard fulfils,
+      // and it is the ones after it that are refused.
+      return 1;
   }
 }
 
@@ -1389,9 +1714,12 @@ static int transform_close(void *sink) {
   return 1;
 }
 
-static void transform_abort(void *sink, const char *why) {
+// The writable half failed, so the readable half fails with what it failed
+// with: a source that errored reaches whoever is reading the far end of a
+// `pipeThrough` as the value it errored with.
+static void transform_abort(void *sink) {
   TransformSink *t = sink;
-  tsi_stream_fail(t->out, why ? why : "the transform was aborted");
+  stream_fail_with(t->out, reason_share(&t->owner->reason));
 }
 
 static int transform_wants(void *sink) {
@@ -1418,6 +1746,25 @@ static TsPromise *transform_readable_cancel(void *source) {
 
 static const TsStreamSource transform_readable_source = {
     transform_readable_want, transform_readable_cancel};
+
+// A transformer ended its readable half through the controller, which ends
+// the writable half with it: with the reason it gave `error`, or with the
+// standard's own `TypeError` where it terminated. Without this a transformer
+// that errored its stream from `start` left the writable half open over a
+// readable half that would take nothing, and a write into it waited for ever.
+static void transform_ended(void *source, const TsStreamSource *ops,
+                            const StreamReason *why) {
+  if (ops != &transform_readable_source) return;
+  TransformSink *t = source;
+  if (why) {
+    writable_fail_with(t->owner, reason_share(why), 0);
+    return;
+  }
+  StreamReason over = {
+      tsi_error_named("TypeError", "Invalid state: TransformStream has been terminated"),
+      tsi_error_ops};
+  writable_fail_with(t->owner, over, 0);
+}
 
 static void transform_sink_drop(void *sink) {
   TransformSink *t = sink;
@@ -1671,9 +2018,11 @@ static void tee_chunk(void *ctx) {
   // The state and not whether it settled, for the reason `pipe_chunk` gives:
   // a source that failed left both branches open with nothing coming.
   if (tsi_promise_state(w->promise) == 2) {
+    StreamReason why = reason_taken(w->promise);
     for (int i = 0; i < 2; i++) {
-      if (t->branch[i]) tsi_stream_fail(t->branch[i], "the stream failed");
+      if (t->branch[i]) stream_fail_with(t->branch[i], reason_share(&why));
     }
+    reason_release(&why);
     return;
   }
   if (ts_stream_read_done(w->promise)) {
@@ -1737,6 +2086,9 @@ TsArray *ts_stream_tee(TsStream *s) {
     t->side[i].which = i;
     TsStream *b = tsi_stream_new_of(&t->side[i], &tee_source, 1, s->chunk_ops);
     tsi_stream_hold(b, &t->side[i], tee_side_release);
+    // Borrowed by the tee, which reads `t->branch` afresh after every call
+    // into one and so takes it going away inside that call.
+    b->lingers = 1;
     t->branch[i] = b;
     ts_store_ptr(out->data + (size_t)i * (size_t)TS_PTR, b);
   }
@@ -1800,7 +2152,7 @@ static void pipe_room(void *ctx) { pipe_pump(ctx); }
 // Both ends are unlocked on the way out, whichever way out it was. A pipe that
 // finished leaves the source readable and the sink writable again, which is
 // what makes `pipeTo` something a program can do twice.
-static void pipe_finish(TsPipe *p, const char *why) {
+static void pipe_finish(TsPipe *p, const StreamReason *why) {
   if (p->finished) return;
   p->finished = 1;
   if (p->dst && p->dst->on_room == pipe_room && p->dst->room_ctx == p) {
@@ -1810,10 +2162,26 @@ static void pipe_finish(TsPipe *p, const char *why) {
   ts_stream_unlock(p->src);
   ts_writable_unlock(p->dst);
   if (p->done && !p->handed_over) {
-    if (why) tsi_promise_settle_error(p->done, why);
+    if (why) reason_reject(p->done, why);
     else tsi_promise_settle_void(p->done);
   }
   pipe_release(p);
+}
+
+// The destination will take no more, so the pipe ends with what it failed
+// with: a `createWriteStream` into a directory that is not there says which
+// path, and `pipeline`'s callback is what hands that over. One that had only
+// closed has nothing to say for itself and gets this file's sentence.
+static void pipe_refused(TsPipe *p, const char *otherwise) {
+  TsPromise *c = ts_stream_cancel(p->src);
+  ts_promise_drop(c);
+  if (p->dst->state == WRITABLE_ERRORED) {
+    pipe_finish(p, &p->dst->reason);
+    return;
+  }
+  StreamReason said = reason_of(otherwise);
+  pipe_finish(p, &said);
+  reason_release(&said);
 }
 
 static void pipe_chunk(void *ctx) {
@@ -1827,14 +2195,14 @@ static void pipe_chunk(void *ctx) {
   // where it had to reject, and `pipeThrough` left the readable half of the
   // transform open with nothing coming, which is a program that never exits.
   if (tsi_promise_state(st->promise) == 2) {
-    // The source's own message rather than a sentence about it: a file that is
-    // not there says which one, and that is what the destination's `error` and
-    // a `pipeline` callback both hand over. Copied, because failing the
-    // destination is what frees nothing here but could.
-    char *why = p->src->failure ? strdup(p->src->failure) : NULL;
-    tsi_writable_fail(p->dst, why ? why : "the source stream failed");
-    pipe_finish(p, why ? why : "the source stream failed");
-    free(why);
+    // The source's own reason rather than a sentence about it: a file that is
+    // not there says which one, a source a program errored hands over the
+    // value it was errored with, and that is what the destination is aborted
+    // with and what this pipe and a `pipeline` callback both reject with.
+    StreamReason why = reason_taken(st->promise);
+    writable_fail_with(p->dst, reason_share(&why), 1);
+    pipe_finish(p, &why);
+    reason_release(&why);
     return;
   }
   if (ts_stream_read_done(st->promise)) {
@@ -1860,10 +2228,7 @@ static void pipe_chunk(void *ctx) {
     return;
   }
   if (!tsi_writable_write(p->dst, v)) {
-    TsPromise *c = ts_stream_cancel(p->src);
-    ts_promise_drop(c);
-    pipe_finish(p, p->dst->failure ? p->dst->failure
-                                   : "the destination stream would not take the chunk");
+    pipe_refused(p, "the destination stream would not take the chunk");
     return;
   }
   pipe_pump(p);
@@ -1874,15 +2239,7 @@ static void pipe_pump(TsPipe *p) {
   if (!tsi_writable_wants(p->dst)) {
     // A destination that is closed or errored ends the pipe; one that is
     // merely full is waited for, and `writable_room` is what says it is ready.
-    if (p->dst->state != WRITABLE_OPEN) {
-      TsPromise *c = ts_stream_cancel(p->src);
-      ts_promise_drop(c);
-      // Its own message where it has one, for the reason the source's branch
-      // gives: a `createWriteStream` into a directory that is not there says
-      // which path, and `pipeline`'s callback is what hands that over.
-      pipe_finish(p, p->dst->failure ? p->dst->failure
-                                     : "the destination stream is closed");
-    }
+    if (p->dst->state != WRITABLE_OPEN) pipe_refused(p, "the destination stream is closed");
     return;
   }
   PipeStep *st = calloc(1, sizeof *st);

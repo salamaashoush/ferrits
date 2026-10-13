@@ -91,6 +91,10 @@ int tsi_stream_push(TsStream *s, const char *p, int64_t n);
 int tsi_stream_push_value(TsStream *s, void *v, int64_t size);
 
 void tsi_stream_close(TsStream *s);
+// The stream failed, with an `Error` made from this sentence as the reason:
+// every read still waiting and every later one rejects with that one object.
+// A stream a program made is failed with whatever value its source hands
+// `controller.error` instead.
 void tsi_stream_fail(TsStream *s, const char *message);
 
 // The source is going away and can be told nothing more.
@@ -104,7 +108,14 @@ int tsi_stream_disturbed(TsStream *s);
 // answer now. NULL for a stream whose source has not finished: that one has
 // nothing to say yet.
 char *tsi_stream_take_all(TsStream *s, int64_t *n);
-int tsi_stream_filling(TsStream *s);
+
+// Whether the call above has the whole answer: a stream of bytes whose source
+// finished without failing. One still being filled, one that failed and one
+// whose chunks are strings are read a chunk at a time instead, because the
+// first has more coming, the second has a reason to hand over, and the third
+// is refused at the chunk that shows it.
+int tsi_stream_whole(const TsStream *s);
+int tsi_stream_of_strings(const TsStream *s);
 
 // The consumer giving up, which is what tells whatever is filling the stream
 // to stop rather than leaving it feeding one nobody drains. Answers the
@@ -116,6 +127,12 @@ TsPromise *ts_stream_cancel(TsStream *s);
 // whose body is a stream is written by pulling it a chunk at a time.
 TsPromise *ts_stream_read(TsStream *s);
 int32_t ts_stream_read_done(TsPromise *p);
+
+// The lock a consumer holds for as long as it is the one reading. Taking one
+// that is held throws, so a caller that must not asks first.
+int32_t ts_stream_locked(TsStream *s);
+void ts_stream_lock(TsStream *s);
+void ts_stream_unlock(TsStream *s);
 
 // What is queued and not yet read, in whatever the mark counts: bytes for a
 // byte stream. `ServerSentEvents.bufferedAmount` is what asks, which is the
@@ -144,7 +161,10 @@ typedef struct {
   // file sink that answered before its bytes were on disk made an awaited
   // `close()` followed by a `readFileSync` read nothing.
   int (*close)(void *sink);
-  void (*abort)(void *sink, const char *why);
+  // The stream failed and the sink is told. What it failed with is the
+  // writable's to keep, a value and not a sentence, so nothing is handed over
+  // here.
+  void (*abort)(void *sink);
   // How much the sink has room for, which is what `desiredSize` and the pause
   // between two reads of a `pipeTo` both read.
   int (*wants)(void *sink);

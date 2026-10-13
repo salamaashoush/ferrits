@@ -3020,23 +3020,32 @@ impl<'a> Builder<'a> {
     /// carried, because the two halves of a member are meant to be able to
     /// disagree about nothing: what this walks is the same literal. A field
     /// this does not have was already an error there, so it is skipped here.
+    ///
+    /// The second answer is which of them answer a promise, a bit per name. A
+    /// closure carries no word about what it returns and the runtime has to
+    /// call each one as what it is, so the type of the function written here
+    /// is the whole of what it can be told.
     pub(in crate::build) fn callback_literal(
         &mut self,
         arg: Option<&'a Argument<'a>>,
         names: &[&str],
-    ) -> R<Vec<Operand>> {
+    ) -> R<(Vec<Operand>, i64)> {
         let mut parts = vec![Operand::Const(Const::Undef); names.len()];
+        let mut answers = 0i64;
         let Some(Expression::ObjectExpression(o)) = arg.and_then(|a| a.as_expression()) else {
-            return Ok(parts);
+            return Ok((parts, answers));
         };
         for p in &o.properties {
             let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
             let Some(name) = p.key.static_name() else { continue };
             let Some(at) = names.iter().position(|n| *n == name.as_ref()) else { continue };
             let (rv, fty, repr) = self.expr(&p.value)?;
+            if matches!(&fty, Ty::Fn(f) if matches!(f.ret, Ty::Promise(_))) {
+                answers |= 1 << at;
+            }
             parts[at] = self.materialise(rv, fty, repr);
         }
-        Ok(parts)
+        Ok((parts, answers))
     }
 
     /// One number off an options literal, or zero where it was not written.

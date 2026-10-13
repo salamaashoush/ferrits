@@ -816,6 +816,15 @@ void tsi_promise_reject_owned(TsPromise *p, void *err) {
   }
   settle(p, 2, 0, err, tsi_error_ops);
 }
+
+void tsi_promise_reject_with(TsPromise *p, void *reason, const TsElemOps *ops) {
+  if (p->state) {
+    if (ops && ops->drop && reason) ops->drop(reason);
+    return;
+  }
+  settle(p, 2, 0, reason, ops);
+}
+
 static void ts_promise_reject(TsPromise *p, void *err, const TsElemOps *ops) {
   settle(p, 2, 0, err, ops);
 }
@@ -1671,6 +1680,11 @@ uint64_t ts_promise_take_value(TsPromise *p) {
 void *ts_promise_take_error(TsPromise *p) {
   if (p->error_ops && p->error) p->error_ops->dup(p->error);
   return p->error;
+}
+
+void *tsi_promise_take_rejection(TsPromise *p, const TsElemOps **ops) {
+  *ops = p->error_ops;
+  return ts_promise_take_error(p);
 }
 
 // The same reason as an `unknown`, boxed by the counting pair it travelled

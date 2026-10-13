@@ -1000,9 +1000,8 @@ static int file_sink_close(void *sink) {
   return s->failed || !s->head;
 }
 
-static void file_sink_abort(void *sink, const char *why) {
+static void file_sink_abort(void *sink) {
   FileSink *s = sink;
-  (void)why;
   s->failed = 1;
   if (s->fd >= 0 && !s->writing) {
     close(s->fd);

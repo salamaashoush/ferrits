@@ -1049,12 +1049,18 @@ impl<'a> Infer<'a> {
     /// asked for. It is one function because a source, a sink and a
     /// transformer are the same shape with different names in them.
     ///
-    /// Each callback answers nothing rather than `Awaitable<Void>`, which is
-    /// the type `serve`'s handler uses and which works there because both its
-    /// arms answer a pointer. `void` and `Promise<void>` do not agree about
-    /// even that, so a callback written one way and called the other reads a
-    /// return register nobody wrote; an `async` one is refused below rather
-    /// than called and hoped about.
+    /// A callback answers nothing unless its field says `Awaitable`, which a
+    /// source's `start` and `pull` do. `void` and `Promise<void>` do not agree
+    /// about whether anything comes back, so a callback written one way and
+    /// called the other reads a return register nobody wrote; what makes the
+    /// two safe together is that the function is written here, so the builder
+    /// reads which it is off its type and tells the runtime. That is also why
+    /// one that is neither is refused: a type that answers a promise on some
+    /// paths and nothing on others has no one way to be called.
+    ///
+    /// The fields that still answer nothing are the ones whose promise
+    /// something would have to wait for and nothing does yet, and an `async`
+    /// one of those is refused by name rather than called and not waited for.
     fn callback_literal(
         &mut self,
         e: &'a Expression<'a>,
@@ -1090,19 +1096,34 @@ impl<'a> Infer<'a> {
                 );
                 continue;
             };
+            let awaited = matches!(want, Ty::Fn(f) if matches!(f.ret, Ty::Awaitable(_)));
             let is_async = match &p.value {
                 Expression::ArrowFunctionExpression(a) => a.r#async,
                 Expression::FunctionExpression(f) => f.r#async,
                 _ => false,
             };
-            if is_async {
+            if is_async && !awaited {
                 self.err(
                     p.value.span(),
-                    format!("an `async {name}` is not built yet: a callback that may or may not answer a promise has no one calling convention, so this one answers nothing"),
+                    format!("an `async {name}` is not built yet: nothing waits for the promise a {what}'s `{name}` answers, so it would be called and its outcome lost"),
                 );
                 continue;
             }
             let got = self.tc_expr(&p.value, Some(want));
+            if awaited
+                && let Ty::Fn(f) = &got
+                && !matches!(f.ret, Ty::Promise(_))
+                && matches!(f.ret.peel_opt(), Ty::Promise(_))
+            {
+                self.err(
+                    p.value.span(),
+                    format!(
+                        "this `{name}` answers `{}`: one that answers a promise on some paths and nothing on others has no one calling convention, so it has to answer `void` or a `Promise`",
+                        self.a.show(&f.ret)
+                    ),
+                );
+                continue;
+            }
             self.check(p.value.span(), &got, want);
         }
     }
@@ -1115,6 +1136,12 @@ impl<'a> Infer<'a> {
 
     fn takes(&self, params: Vec<Ty>) -> Ty {
         Ty::Fn(Box::new(crate::ty::FnTy::new(params, Ty::Void)))
+    }
+
+    /// The same for a callback the stream waits on, which may answer nothing
+    /// or a promise of nothing.
+    fn takes_awaited(&self, params: Vec<Ty>) -> Ty {
+        Ty::Fn(Box::new(crate::ty::FnTy::new(params, Ty::Awaitable(Box::new(Ty::Void)))))
     }
 
     /// What a stream carries, off the type argument where one is written.
@@ -1149,8 +1176,15 @@ impl<'a> Infer<'a> {
     /// nothing else: `type: "bytes"` is the BYOB reader, which waits on the
     /// aliasing decision, and it says so by name rather than being taken and
     /// ignored.
+    ///
+    /// `start` and `pull` may answer a promise, and the stream waits on it:
+    /// nothing is pulled until `start`'s has fulfilled, a second `pull` is not
+    /// made until the first one's has, and either rejecting fails the stream
+    /// with the reason. `cancel` still answers nothing, because its promise
+    /// would have to settle `cancel()` and reach a `for await` that breaks,
+    /// and neither waits for one.
     fn stream_source(&mut self, e: &'a Expression<'a>, ctl: &Ty) {
-        let takes_ctl = self.takes(vec![ctl.clone()]);
+        let takes_ctl = self.takes_awaited(vec![ctl.clone()]);
         let none = self.takes_nothing();
         self.callback_literal(
             e,

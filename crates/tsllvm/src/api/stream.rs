@@ -19,12 +19,20 @@
 //! unchanged, because from the loop's side the two are the same pair: a
 //! promise per step and a question about whether it was the last.
 //!
-//! A callback a program writes here answers nothing. `void` and
-//! `Promise<void>` do not agree about whether anything comes back, so calling
-//! one as the other reads a return register nobody wrote; that is what
-//! `Awaitable` gets away with for `serve`'s handler, where both arms answer a
-//! pointer, and what it cannot get away with for a `pull`, a `write` or a
-//! `transform`. Each of those refuses an `async` form by name.
+//! A callback a program writes here answers nothing or a promise of nothing,
+//! and the runtime has to be told which. `void` and `Promise<void>` do not
+//! agree about whether anything comes back, so calling one as the other reads
+//! a return register nobody wrote; `Awaitable` gets away with that for
+//! `serve`'s handler because both its arms answer a pointer, and cannot here.
+//! What can is the literal being written at the call: the builder reads each
+//! function's own type and hands the runtime a bit for it. A source's `start`
+//! and `pull` are waited on that way. Its `cancel`, a sink's callbacks and a
+//! transformer's still answer nothing, because nothing waits for their promise
+//! yet, and each refuses an `async` form by name.
+//!
+//! A stream that fails keeps what it failed with: `error` takes any value and
+//! every read from then on rejects with that value, not with a sentence about
+//! it.
 
 use super::*;
 
@@ -104,7 +112,12 @@ members! {
     "ReadableStreamDefaultController.prototype" {
         fn enqueue(Elem) -> Void = Lower::Rt("ts_controller_enqueue", &[Recv, At(0)]);
         fn close() -> Void = Lower::Rt("ts_controller_close", &[Recv]);
-        fn error(Str) -> Void = Lower::Rt("ts_controller_error", &[Recv, At(0)]);
+        // Any value, because the stream fails with the value itself: every
+        // read from then on rejects with it, an `Error` still the object it
+        // was and a string still a string. No argument is `undefined`, which
+        // is a reason like any other.
+        opt0 error(Unknown) -> Void =
+            Lower::Rt("ts_controller_error", &[Recv, AtOr(0, Lit::Undef)]);
         // How much the consumer has room for, which is what a source that can
         // produce any amount asks before it does.
         prop desiredSize() -> Num = Lower::Rt("ts_controller_desired", &[Recv]);
@@ -137,7 +150,8 @@ members! {
     // The writable under a second type, which is what a sink is handed. The
     // split is what stops a `write` writing into the stream it is the sink of.
     "WritableStreamDefaultController.prototype" {
-        fn error(Str) -> Void = Lower::Rt("ts_wcontroller_error", &[Recv, At(0)]);
+        opt0 error(Unknown) -> Void =
+            Lower::Rt("ts_wcontroller_error", &[Recv, AtOr(0, Lit::Undef)]);
         // An `AbortSignal` that fires when the stream is aborted. Raising one
         // from the runtime is what it needs and nothing does that yet.
         prop signal() -> Void = Lower::Todo;
@@ -154,7 +168,8 @@ members! {
     // `close`. There is no object here of its own.
     "TransformStreamDefaultController.prototype" {
         fn enqueue(Elem) -> Void = Lower::Rt("ts_controller_enqueue", &[Recv, At(0)]);
-        fn error(Str) -> Void = Lower::Rt("ts_controller_error", &[Recv, At(0)]);
+        opt0 error(Unknown) -> Void =
+            Lower::Rt("ts_controller_error", &[Recv, AtOr(0, Lit::Undef)]);
         fn terminate() -> Void = Lower::Rt("ts_controller_close", &[Recv]);
         prop desiredSize() -> Num = Lower::Rt("ts_controller_desired", &[Recv]);
     }

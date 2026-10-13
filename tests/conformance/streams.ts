@@ -179,12 +179,9 @@ const lazy = new ReadableStream({
 console.log("lazy:", await text(lazy));
 console.log("asked:", made);
 
-// An `async pull` is refused by name rather than called and hoped about. A
-// source that may or may not answer a promise has no one calling convention:
-// `void` and `Promise<void>` do not agree about whether anything comes back,
-// so calling one as the other reads a return register nobody wrote. That is
-// what `Awaitable` gets away with for `serve`'s handler, where both arms
-// answer a pointer, and what it cannot get away with here.
+// A `pull` that answers a promise is waited on, and
+// `tests/conformance/stream_async_pull.ts` is where that is held: one pull in
+// flight at a time, and a rejection failing the stream with its reason.
 
 // `closed` settles when the stream does, which is what a consumer holding a
 // reader waits on rather than reading until the end itself.
