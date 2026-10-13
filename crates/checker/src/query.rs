@@ -83,6 +83,14 @@ impl Checker<'_> {
         self.narrow_through_pattern(f, at, parent, node)
     }
 
+    /// What a property read by a binding pattern holds where the pattern
+    /// is: `declared`, the member's type as the host holds it, narrowed by
+    /// the tests and stores on the way to the pattern.
+    pub fn narrow_binding_property(&mut self, f: FileId, property: NodeId, declared: TypeId) -> TypeId {
+        self.check_source_file(f);
+        self.get_flow_type_of_destructuring(f, property, declared)
+    }
+
     /// An object type holding these properties, by name, type and whether
     /// each is optional, made as `new_object` and then filled so a type may
     /// hold itself.

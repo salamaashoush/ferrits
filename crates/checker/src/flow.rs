@@ -1565,6 +1565,17 @@ impl<'a> Checker<'a> {
                 let _ = write!(out, "{}#{}", node.index(), declared.0);
                 true
             }
+            AstKind::BindingProperty(_) => {
+                let (Some((object, _)), Some(name)) = (self.destructured_access(f, node), self.accessed_property_name(f, node)) else {
+                    return false;
+                };
+                if !self.write_flow_cache_key(f, out, object, declared, initial, container) {
+                    return false;
+                }
+                out.push('.');
+                out.push_str(&name);
+                true
+            }
             _ => false,
         }
     }
@@ -1798,6 +1809,40 @@ impl<'a> Checker<'a> {
     }
 
     /// `isMatchingReference`.
+    /// `getParentElementAccess`, with where its flow is read: a binding
+    /// property stands for `parent["name"]`, the parent being the
+    /// declaration's initializer or the property this pattern is the value
+    /// of. `tsc` builds a synthetic element access for it; here the property
+    /// node is the reference and this is its object.
+    fn destructured_access(&self, f: FileId, property: NodeId) -> Option<(NodeId, NodeId)> {
+        let AstKind::BindingProperty(_) = self.nkind(f, property) else { return None };
+        let pattern = self.nparent(f, property);
+        let owner = self.nparent(f, pattern);
+        match self.nkind(f, owner) {
+            AstKind::VariableDeclarator(v) => {
+                let initializer = expr_id(v.init.as_ref()?);
+                Some((initializer, initializer))
+            }
+            AstKind::BindingProperty(_) => {
+                let (_, location) = self.destructured_access(f, owner)?;
+                Some((owner, location))
+            }
+            _ => None,
+        }
+    }
+
+    /// `getFlowTypeOfDestructuring`: what a property read by a binding
+    /// pattern holds where the pattern is, `declared` narrowed by the tests
+    /// and stores on the way there.
+    pub(crate) fn get_flow_type_of_destructuring(&mut self, f: FileId, property: NodeId, declared: TypeId) -> TypeId {
+        match self.destructured_access(f, property) {
+            Some((_, location)) if self.accessed_property_name(f, property).is_some() => {
+                self.get_flow_type_of_reference_at(f, property, declared, None, None, location)
+            }
+            _ => declared,
+        }
+    }
+
     pub(crate) fn is_matching_reference(&mut self, f: FileId, source: NodeId, target: NodeId) -> bool {
         match self.nkind(f, target) {
             AstKind::ParenthesizedExpression(p) => return self.is_matching_reference(f, source, expr_id(&p.expression)),
@@ -1844,6 +1889,17 @@ impl<'a> Checker<'a> {
                 false
             }
             AstKind::SequenceExpression(s) => s.expressions.last().is_some_and(|l| self.is_matching_reference(f, expr_id(l), target)),
+            AstKind::BindingProperty(_) => {
+                if let Some(sn) = self.accessed_property_name(f, source)
+                    && self.is_access_expression(f, target)
+                    && let Some(tn) = self.accessed_property_name(f, target)
+                    && let Some((so, _)) = self.destructured_access(f, source)
+                {
+                    let to = self.access_object(f, target).expect("access");
+                    return tn == sn && self.is_matching_reference(f, so, to);
+                }
+                false
+            }
             _ => false,
         }
     }

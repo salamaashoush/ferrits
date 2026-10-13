@@ -727,6 +727,28 @@ impl<'a> Infer<'a> {
         Some(self.narrow_to(reference.span(), declared, n, literals))
     }
 
+    /// What a property read by a binding pattern holds where the pattern
+    /// is: the member's type, narrowed by what the check stage reads on the
+    /// way there. `cli.command ??= "install"` above `const { command } =
+    /// cli` leaves a `string`, as it does for a read of `cli.command`.
+    pub(super) fn flow_binding_ty(&mut self, property: NodeId, span: Span, declared: &Ty) -> Option<Ty> {
+        if declared.nullish().is_none() && !matches!(declared.inner(), Ty::Sum(_) | Ty::Union(_)) {
+            return None;
+        }
+        let unit = self.file;
+        let file = (*self.checked().file_of.get(unit as usize)?)?;
+        self.checked().opaque = false;
+        let raised = self.raise(declared)?;
+        if self.checked().opaque {
+            return None;
+        }
+        let narrowed = self.checked().checker.narrow_binding_property(file, property, raised);
+        if self.checked().checker.same_type(narrowed, raised) {
+            return None;
+        }
+        Some(self.narrow_to(span, declared, narrowed, true))
+    }
+
     /// An `unknown` is a cell holding one of a few shapes, `unknown_members`
     /// and the described box, and a test narrows it to the shapes that pass.
     /// The check stage narrows its own `unknown` to `object`, which cannot

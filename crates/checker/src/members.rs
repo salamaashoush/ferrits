@@ -1198,7 +1198,8 @@ impl<'a> Checker<'a> {
                 let AstKind::BindingProperty(prop) = nodes.kind(container) else { return self.any };
                 let index = self.binding_property_name_type(f, prop);
                 let name = prop.key.node_id();
-                self.get_indexed_access_type_or_undefined_ex(parent_type, index, flags, Some((f, name)), None).unwrap_or(self.error)
+                let declared = self.get_indexed_access_type_or_undefined_ex(parent_type, index, flags, Some((f, name)), None).unwrap_or(self.error);
+                self.get_flow_type_of_destructuring(f, container, declared)
             }
             AstKind::ArrayPattern(a) => {
                 let usage = crate::iteration::usage::DESTRUCTURING | if rest { 0 } else { crate::iteration::usage::POSSIBLY_OUT_OF_BOUNDS };

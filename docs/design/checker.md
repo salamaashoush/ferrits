@@ -371,6 +371,16 @@ oxc's syntax, and `getFlowTypeOfReference` over this checker's types, with the
 narrowing rules that already exist moved from writing the map to answering
 for one type at one condition.
 
+A property read by a binding pattern is a reference too.
+`cli.command ??= "install"` above `const { command } = cli` leaves a
+`string`, because `tsc` reads the binding as `cli["command"]` at the
+pattern (`getFlowTypeOfDestructuring`). It builds a synthetic element
+access for that. Here the binding property's own node is the reference and
+the declaration's initializer is its object, and infer asks for the
+member's type through it where it binds the name. On `tsc`'s baselines
+that is 4151 cases clean of 5869 and 314,878 types of 324,952, sixteen
+more types and none fewer. `tests/conformance/destructure_narrowed_property.ts`.
+
 ## The check stage
 
 The checker is a stage of the compiler, and its purpose is that the compiler

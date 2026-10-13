@@ -2167,6 +2167,7 @@ impl<'a> Infer<'a> {
                     }
                     let Some(name) = prop_name(&prop.key) else { continue };
                     let ft = self.tc_member_of(ty.clone(), &name, prop.span);
+                    let ft = self.flow_binding_ty(prop.node_id(), prop.span, &ft).unwrap_or(ft);
                     self.bind_pattern(&prop.value, ft, mutable);
                 }
             }
