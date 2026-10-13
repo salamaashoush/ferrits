@@ -364,6 +364,19 @@ copy and a read back at the array's own type all go through it
 runtime lays out, a `Date[]` or a `Uint8Array[]`, has the runtime's
 operations, which carry no id, and is still refused where it is widened.
 
+A record of one value type is a `Record<string, unknown>` where one is
+declared, as the same table: `Record<string, number>` handed to a function
+that logs whatever fields it is given. The table's operations say what its
+slots hold, so a read through the wider name asks the table
+(`ts_map_slot_unknown`), a listing of its values is read out as `unknown`s
+(`ts_record_values_unknown`), a spread into another record boxes each value
+(`ts_map_extend`), and a store hands the table a value it holds or stops
+(`ts_map_set_str_unknown`, named in [contract.md](contract.md)). Only in a
+program that holds a typed record under the wider name:
+`Analysis::records_widened` is what the relation sets when it takes one, and
+without it every one of those is the load, the listing and the store it was
+(`tests/conformance/record_under_wider_name.ts`).
+
 The seventh shape is the **described box**, `Ty::Described`: a pointer to a
 type id and a payload, with a table from the id to that type's counting pair,
 the word `typeof` answers and the class `instanceof` compares against. It is

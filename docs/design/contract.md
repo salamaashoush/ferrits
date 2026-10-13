@@ -272,6 +272,17 @@ the answer.
 - A class instance crossing a port or a `structuredClone` is copied into its
   class, where node's clone drops the prototype and `instanceof` answers false
   at the far end. `tests/divergent/clone_class.ts`.
+- A record of one value type held under `Record<string, unknown>` takes
+  through that name only what it holds. It is the same table under both names,
+  so a store through the wider one is seen through the other, and a table of
+  numbers has no slot a string fits: that store is a `TypeError` where node
+  stores the string. `tests/divergent/record_wider_name_store.ts`.
+- `module.enableCompileCache` answers that the cache is off. A compiled
+  program has no JavaScript to cache, and a program asks for the cache before
+  it does anything else, so the call answers as node's does under
+  `NODE_DISABLE_COMPILE_CACHE`: the `DISABLED` status, a message, no
+  directory, and nothing written. Node without the variable answers `ENABLED`
+  and the directory it made. `tests/divergent/compile_cache_off.ts`.
 - A worker's file is compiled into the binary, so one handed to `new Worker`
   as a value is found among the files the program names with
   `new URL("./w.ts", import.meta.url)`. A file the program names only by a
