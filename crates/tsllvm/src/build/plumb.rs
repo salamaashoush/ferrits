@@ -41,6 +41,7 @@ impl<'a> Builder<'a> {
             layout_readers: HashMap::default(),
             json_reviver: None,
             described_inspectors: HashMap::default(),
+            class_inspectors: HashMap::default(),
             json_described: None,
             refused: None,
             format_writers: HashMap::default(),

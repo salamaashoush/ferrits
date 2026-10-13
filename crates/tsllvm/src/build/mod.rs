@@ -439,6 +439,11 @@ pub struct Builder<'a> {
     /// an `unknown` or the document `JSON.parse` is given.
     layout_readers: HashMap<(u32, bool), String>,
     described_inspectors: HashMap<(Ty, Option<u32>, u32, bool), String>,
+    /// The function that prints an instance of each class, by whether the
+    /// class is the value's own or one it may derive from, the depth it is
+    /// printed at and the walk's own state: emitted once and called from
+    /// every place one is printed.
+    class_inspectors: HashMap<(String, bool, u32, u32, bool), String>,
     /// The writer `ts_json_unknown` hands a described box to, emitted once.
     json_described: Option<String>,
     /// Why a conversion, which answers no error of its own, cannot be made;

@@ -1061,7 +1061,7 @@ impl<'a> Builder<'a> {
                 self.ins_pairs(ea, None, &et, er, &et, er, depth, false)?;
                 call0(self, "ts_ins_end");
             }
-            Ty::Class(class) => self.ins_class(o, &class, depth)?,
+            Ty::Class(class) => self.ins_class_called(o, &class, depth)?,
             Ty::Fn(_) => self.ins_function(o, depth)?,
             // A view prints as the value it holds, which is the value's own
             // type and every property it has.
@@ -1274,7 +1274,7 @@ impl<'a> Builder<'a> {
             .collect();
         if candidates.len() <= 1 || !self.a.classes.get(class).is_some_and(|c| c.polymorphic) {
             let k = candidates.first().filter(|k| k.as_str() == class).cloned().unwrap_or_else(|| class.to_string());
-            return self.ins_instance(o, &k, depth);
+            return self.ins_instance_called(o, &k, depth);
         }
         let which = self.into_temp(RValue::UnionIndex(o.clone()), Ty::Num, Repr::Int);
         let join = self.fresh();
@@ -1290,11 +1290,11 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Switch { scrutinee: which, arms, default });
         for (block, k) in plan {
             self.start(block);
-            self.ins_instance(o.clone(), &k, depth)?;
+            self.ins_instance_called(o.clone(), &k, depth)?;
             self.terminate(Term::Goto(join));
         }
         self.start(default);
-        self.ins_instance(o, class, depth)?;
+        self.ins_instance_called(o, class, depth)?;
         self.terminate(Term::Goto(join));
         self.start(join);
         Ok(())
@@ -1484,6 +1484,44 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Eval(rv));
         self.terminate(Term::Goto(join));
         self.start(join);
+        Ok(())
+    }
+
+    /// An instance printed by a call to its class's own walk. Written out
+    /// where it is printed, the walk of an `Error`, with its stack, its
+    /// cause and the properties after them, was the whole of it again at
+    /// every `console.log`, and once more for each class under it where
+    /// the value may be any of them.
+    fn ins_class_called(&mut self, value: Operand, class: &str, depth: u32) -> R<()> {
+        self.ins_called(value, class, false, depth)
+    }
+
+    /// The same for the class a value is known to be.
+    fn ins_instance_called(&mut self, value: Operand, class: &str, depth: u32) -> R<()> {
+        self.ins_called(value, class, true, depth)
+    }
+
+    fn ins_called(&mut self, value: Operand, class: &str, own: bool, depth: u32) -> R<()> {
+        let key = (class.to_string(), own, depth, self.ins_depth, self.ins_hidden);
+        let name = if let Some(name) = self.class_inspectors.get(&key) { name.clone() } else {
+            let name = format!("ts.inspect.class.{}", self.class_inspectors.len());
+            self.class_inspectors.insert(key, name.clone());
+            let saved = self.swap_out();
+            self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
+            let input = self.body.new_local(Ty::Class(class.to_string()), Repr::F64, None);
+            self.body.params.push(input);
+            let entry = self.fresh();
+            self.start_entry(entry);
+            let value = Operand::Copy(Place::Local(input));
+            let built = if own { self.ins_instance(value, class, depth) } else { self.ins_class(value, class, depth) };
+            self.terminate(Term::Return(None));
+            let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+            self.swap_in(saved);
+            built?;
+            self.extra.push(body);
+            name
+        };
+        self.emit(StmtKind::Eval(RValue::Call { func: Callee::Static(name), args: vec![value] }));
         Ok(())
     }
 
