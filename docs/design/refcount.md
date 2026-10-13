@@ -732,6 +732,32 @@ because the buffer still names it and the next pass would read a block that had
 gone back to the allocator and been handed out again. Its children are released
 either way; only the block waits.
 
+**Functions declared in one body are a family, and a family is not a
+cycle.** A declaration is hoisted, so `grow` may call a `start` written below
+it, two may call each other, and one may call itself. Each of those used to be
+a closure capturing the other's binding, which for a name not yet bound is a
+cell: closure, cell, closure, a cycle through the one thing the walk cannot
+follow, and 184 bytes a turn for a recursive helper that escaped. Now the
+functions of a body that name one another share one environment, and a name
+read inside a member is that environment under the other's code rather than a
+capture (`Analysis::family_refs`). The environment holds what they captured
+and, ahead of it, one slot a member naming the closure that member is while
+one exists. The slot is not a reference: `ts_closure_drop` takes a member out
+of its slot before it goes, as does the collector's release of one, and a
+read that finds the slot empty makes the closure again. So one function is one
+object with one identity however it is reached, which is what lets one member
+register a listener another removes, and nothing in the family holds anything
+that holds it.
+
+A family is made at the earliest statement its captures allow: the top of the
+list where it captured nothing the list declares, and otherwise after the last
+`const` it did, which is the earliest a call into it could run in JavaScript
+without a `ReferenceError`. A generic function declared in a body, one a
+program assigns to and one it gave properties are not members and are bound
+where they are written. `tests/conformance/function_families.ts` holds the
+orders and the identity to node and `tests/leaks/function_families.ts` the
+count.
+
 `tests/leaks/closure_cycles.ts` is the shape that motivated the closure node:
 an array holds the closure, the closure holds the environment it captured, and
 the environment holds the object the array belongs to, and it was 192 bytes a
