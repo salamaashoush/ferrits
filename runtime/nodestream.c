@@ -485,14 +485,31 @@ void ts_readable_resume(TsReadable *r) {
 //
 // Node emits them once the descriptor has been closed, and closing one is a
 // trip to the pool: they arrive a turn of the loop after the one `destroy` was
-// called in, behind everything that turn queued, an immediate included. A
-// timer of nothing is that turn.
+// called in, behind everything that turn queued, an immediate included.
 typedef struct {
+  TsWork work;
   void *stream;
   void *err;
   TsPromise *turn;
+  int trips;
 } Destroyed;
 
+static void destroyed_trip(TsWork *w) { (void)w; }
+
+// Back from the pool: out again for the second trip, and after that the
+// events go, in a turn of their own.
+static void destroyed_back(TsWork *w) {
+  Destroyed *d = (Destroyed *)(void *)w;
+  if (--d->trips > 0 && tsi_loop_submit(&d->work)) return;
+  tsi_promise_settle_void(d->turn);
+}
+
+// Two trips to the pool and not a timer. Node's order here is not a matter of
+// time: the descriptor is opened and then closed there, so the events are two
+// polls away, with the check phase between them, and an immediate queued
+// beside the `destroy` runs first however long anything took. A timer of
+// nothing was that only while the timer had not come due, and a busy machine
+// put `close` ahead of the immediate.
 static void destroyed_later(void *stream, void *err, void (*emit)(void *),
                             void (*drop)(void *)) {
   Destroyed *d = calloc(1, sizeof *d);
@@ -500,8 +517,12 @@ static void destroyed_later(void *stream, void *err, void (*emit)(void *),
   d->stream = stream;
   if (err && tsi_error_ops) tsi_error_ops->dup(err);
   d->err = err;
-  d->turn = ts_timer(0);
+  d->turn = ts_promise_new_of(NULL);
   tsi_promise_continue(d->turn, emit, d, drop);
+  d->work.run = destroyed_trip;
+  d->work.done = destroyed_back;
+  d->trips = 2;
+  if (!tsi_loop_submit(&d->work)) tsi_promise_settle_void(d->turn);
 }
 
 static void readable_destroyed_drop(void *ctx) {
