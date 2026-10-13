@@ -7232,9 +7232,16 @@ impl<'a> Infer<'a> {
     /// a member may be a union itself: `Issue & { input }` where `Issue` is
     /// a union whose members include one.
     fn join_distributed(&mut self, parts: &[Ty], written: &[Span], span: Span) -> Ty {
+        // A record of anything beside a layout, `Record<string, unknown> & {
+        // pnpm?: P }`, is the same shape as a class beside a record: what
+        // the layout names is read as it declares, and any other name is
+        // one of the record's.
+        let opened = parts.iter().any(|part| matches!(part, Ty::Dict(value) if matches!(**value, Ty::Unknown | Ty::Any)))
+            && parts.iter().any(|part| matches!(part, Ty::Shape(_) | Ty::Iface(_)));
         if parts.iter().any(|part| matches!(part, Ty::Indexed { .. }))
             || (parts.iter().any(|part| matches!(part, Ty::Class(_)))
                 && parts.iter().any(|part| matches!(part, Ty::Dict(_))))
+            || opened
         {
             let mut objects = Vec::new();
             let mut object_syntax = Vec::new();

@@ -1322,7 +1322,14 @@ impl<'a> Builder<'a> {
         if discard {
             return Ok(discarded());
         }
-        Ok((RValue::Use(Operand::Copy(place)), ty, repr))
+        // What was stored, read back. A local is named as it is; anywhere
+        // else is a load, which is a value of its own to whoever takes it:
+        // `return (index.aliases = aliases)` named the field itself as what
+        // it returned, so the caller released a reference the object held.
+        match place {
+            Place::Local(_) => Ok((RValue::Use(Operand::Copy(place)), ty, repr)),
+            other => Ok((RValue::Load(other), ty, repr)),
+        }
     }
 }
 

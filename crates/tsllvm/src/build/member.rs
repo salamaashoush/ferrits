@@ -1024,6 +1024,16 @@ impl<'a> Builder<'a> {
             return Ok(self.convert(rv, t, Repr::F64, &ty, repr));
         }
 
+        if matches!(ot, Ty::Indexed { .. }) && self.a.indexed_reads.contains(&node) {
+            let key = Operand::Const(Const::Str(self.intern(prop)));
+            let rv = if let Ty::Iface(view) = ot.inner() {
+                self.view_index_get(o, *view, key)
+            } else {
+                let getter = self.property_getter(&ot)?;
+                RValue::Call { func: Callee::Static(getter), args: vec![o, key] }
+            };
+            return Ok(self.convert(rv, Ty::Unknown, Repr::F64, &ty, repr));
+        }
         if base == Ty::Unknown && self.a.any_reads.contains(&node) {
             let key = Operand::Const(Const::Str(self.intern(prop)));
             let rv = self.rt_call("ts_unknown_member", vec![o, key], Ty::Unknown, Repr::F64);

@@ -2246,6 +2246,11 @@ pub struct Analysis {
     /// `json.name` off a value `tsc` types `any` and this compiler holds as an
     /// `unknown`: the property the value has at run time, read by name.
     pub any_reads: HashSet<NodeId>,
+    /// A name read off a layout that also takes any other key, where the
+    /// layout does not declare it: `m.patchedDependencies` on a
+    /// `Record<string, unknown> & { pnpm?: P }`. It is one of the record's,
+    /// asked of the value as the program runs.
+    pub indexed_reads: HashSet<NodeId>,
     /// A `for...of` over a union of iterables.
     pub union_walks: HashSet<NodeId>,
     /// Calls through a method under `!` or `as`, `c.m!(x)` and `(c.m as F)(x)`,
@@ -4895,7 +4900,9 @@ fn analyze_once<'a>(
     // through eighty-odd places that ask whether a type is `Ty::Str`. Missing
     // one of those is a wrong answer, not a compile error, which is why this
     // is a single pass and not a wider match.
-    if inf.a.dynamic_prototypes.get() { inf.a.described = inf.boxed_types(); }
+    if inf.reads_described() {
+        inf.a.described = inf.boxed_types();
+    }
     erase_literal_types(&mut inf.a);
 
     // Tuples borrow the structural-layout machinery, so every tuple type that

@@ -572,7 +572,16 @@ fn from_entries_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     // an array of what its two elements join to, which is what `tsc` reads
     // `.map(([k, v]) => [k.toUpperCase(), v + 1])` as: the name is the first
     // element as a string and the value is the second at that joined type.
+    //
+    // Where the two halves are of different types that joined type holds
+    // the keys as well, and `tsc` reads the call as `any`: the pair is no
+    // tuple, so the overload that says what the values are does not match.
+    // The answer is then a record of anything, which goes wherever an `any`
+    // does and is asked what each value is where one is read.
     if let Ty::Array(both) = e.inner() {
+        if matches!(both.inner(), Ty::Sum(_)) {
+            return Ok(Ty::Dict(Box::new(Ty::Any)));
+        }
         return Ok(Ty::Dict(both.clone()));
     }
     let Ty::Tuple(pair) = e.inner() else {

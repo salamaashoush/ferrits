@@ -4503,6 +4503,17 @@ impl<'a> Infer<'a> {
         if let Ty::Module(dep) = obj.inner() {
             return self.module_member_ty(*dep, &prop, m.span, m.node_id());
         }
+        // A name the layout does not declare, on a type that takes any key
+        // beside what it declares, is that key's value where there is one.
+        if let Ty::Indexed { value, .. } = &obj
+            && self.a.data_member(obj.inner(), &prop).is_none()
+            && self.a.bound_method(obj.inner(), &prop).is_none()
+        {
+            self.compatible(value, &Ty::Unknown);
+            self.compatible(obj.inner(), &Ty::Unknown);
+            self.a.indexed_reads.insert(m.node_id());
+            return (**value).clone().opt();
+        }
         // What the member is where the chain reaches it, on the value that
         // is there; the chain's own `undefined` is added once, at its root.
         let mark = self.error_mark();

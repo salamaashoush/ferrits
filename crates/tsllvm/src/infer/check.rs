@@ -1704,16 +1704,44 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// Whether the program reads a property of a value under an `unknown` by
+    /// a name it only has as it runs.
+    pub(super) fn reads_described(&self) -> bool {
+        self.a.dynamic_prototypes.get() || !self.a.indexed_reads.is_empty() || !self.a.any_reads.is_empty()
+    }
+
+    /// Every type a value under an `unknown` may be, each with what its
+    /// properties may be in turn.
+    ///
+    /// A value under an `unknown` is asked for its properties as the program
+    /// runs, by a read of a name its type does not declare or by a walk over
+    /// what it has, and each of those answers an `unknown`: so a layout that
+    /// is described has properties that are, all the way down. Asked only
+    /// where the program makes such a read, because a described type is a
+    /// table and the code that reads it, and most programs name every
+    /// property they read.
     pub(super) fn boxed_types(&self) -> Vec<Ty> {
-        if self.a.dynamic_prototypes.get() {
+        if self.reads_described() {
             let mut visited = std::collections::BTreeSet::new();
             loop {
                 let pending: Vec<_> = self.boxed.borrow().difference(&visited).cloned().collect();
                 if pending.is_empty() { break; }
                 for ty in pending {
                     if let Ty::Shape(shape) = ty.inner() {
-                        for field in &self.a.shapes[*shape as usize].fields {
-                            self.compatible(&field.ty, &Ty::Unknown);
+                        // The layout, and each wider one a slot of it may
+                        // be holding, whose own properties are the ones a
+                        // read by name finds there.
+                        let wider: Vec<u32> = self
+                            .widened
+                            .borrow()
+                            .iter()
+                            .filter(|(_, narrow)| narrow == shape)
+                            .map(|(wide, _)| *wide)
+                            .collect();
+                        for layout in std::iter::once(*shape).chain(wider) {
+                            for field in &self.a.shapes[layout as usize].fields {
+                                self.compatible(&field.ty, &Ty::Unknown);
+                            }
                         }
                     }
                     visited.insert(ty);
@@ -2719,6 +2747,25 @@ impl<'a> Infer<'a> {
                     want
                 }
                 (Some(a), None) => self.resolve(&a.type_annotation),
+                // `let aliases = {}` that is only ever assigned records of
+                // one type is a record of that type which starts empty.
+                // `tsc` types the binding `{}`, which takes any of them and
+                // is given back as the record wherever one is wanted; a
+                // layout with no properties could hold none of them, so the
+                // binding is what it is assigned.
+                (None, Some(e))
+                    if decl.kind == VariableDeclarationKind::Let
+                        && matches!(e.without_parentheses(), Expression::ObjectExpression(o) if o.properties.is_empty())
+                        && let Some(want) = self
+                            .checked_assigned(id)
+                            .map(|assigned| assigned.inner().clone())
+                            .filter(|assigned| matches!(assigned, Ty::Dict(_))) =>
+                {
+                    self.pre_bind(id, &want, decl.kind);
+                    let got = self.init_scope(id, |me| me.tc_expr(e, Some(&want)));
+                    self.check(e.span(), &got, &want);
+                    want
+                }
                 (None, Some(e)) => {
                     // The same, for an initializer whose type can be known
                     // without reading it: a call to a member the table

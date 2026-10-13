@@ -263,7 +263,7 @@ impl<'a> Builder<'a> {
             return err(self.file, self.span, "this array is not supported yet in the MIR builder");
         };
         let er = self.elem_r(&elem);
-        let length = self.into_temp(RValue::Len(value.clone()), Ty::Num, Repr::Int);
+        let length = self.into_temp(RValue::Len(value), Ty::Num, Repr::Int);
         let required = items.required_count();
         let short = self.into_temp(
             RValue::Binary(BinOp::Lt, length.clone(), Operand::Const(Const::Int(required as i64))),
