@@ -262,6 +262,61 @@ words, each checked against its list where it is written, and
 its `entries()` do. `node:url`'s `fileURLToPath` and `pathToFileURL` are
 built, with node's three refusals.
 
+## An init that is a value
+
+An init written out at the call, with every name written too, is read while
+compiling: each property becomes a call, nothing is laid out, and a name the
+init does not have is an error naming it. That is still the path a literal
+takes, and the code it emits did not change when the second path arrived.
+
+Every other init is a value. `RequestInit`, `ResponseInit` and `HeadersInit`
+are the types the check stage reads out of the platform's declarations, a
+layout of optional members and a union of a `Headers`, a record and an array
+of pairs, so an init is held in a variable, taken as a parameter, chosen by a
+condition, spread from another or written under an assertion like any other
+object. Where it reaches a constructor or `fetch` the lowering reads the
+members the standard names off its layout, each `undefined` where the value
+left it out, and the runtime applies them in the standard's order
+(`build/lower/http.rs`, `build/lower/httpc.rs`, and the `init` half of
+`runtime/message.c`). A member the layout does not declare is not read, which
+is node's own rule for a dictionary.
+
+**A `Response`** reads `status` as WebIDL's `unsigned short`, so `200.7` is
+200, and holds it to 200 through 599 with node's `RangeError`; `statusText`
+to the reason phrase's grammar; fills the headers; and then refuses a status
+that has no body, 204, 205 or 304, on a response that was given one. The
+last two are `TypeError`s. The written-out path makes the same checks, since
+`ts_msg_set_status` could always raise.
+
+**A header list** is filled from whichever form the type says, and a union
+of the forms is told apart by its tag. Each entry goes through the standard's
+`append`: the value loses the white space round it, a name that is no token
+or a value holding a NUL, a CR or an LF is a `TypeError` quoting it, a name
+written in two cases is one row, and `set-cookie` stays apart. A record is
+walked in the order an object lists its own properties, integer-like names
+first. An object of strings held in a variable is a layout rather than a
+record, and is copied into one in the order it defined its properties.
+
+**A `Request`** is made from its input, a string, a `URL` or another
+`Request`, and the init is laid over it. The six methods the standard
+normalises are upper-cased and any other is kept as written; the init's
+headers replace the input's; a body brings the media type its kind has
+unless the headers named one; and where the init brings no body the input's
+moves over, which leaves the input used. `fetch(input, init)` with an init
+that is a value, or an input that is a union, makes that request and sends
+it, which is the standard's own first step. `typeof fetch` answers the
+platform's parameters, the union and the optional init, where the table
+writes `_` for both.
+
+**A body** whose kind is known only as the program runs is extracted by its
+tag: a string, bytes, an `ArrayBuffer`, an `ArrayBufferView` through the
+three properties it declares, a `Blob`, a `URLSearchParams`, a `FormData`,
+a stream, and `null` or `undefined` for none.
+
+`dispatcher` is undici's member of an init and is not the standard's. What is
+done with one, and the three checks the written-out path still does not make,
+are in [contract.md](contract.md).
+
 ## The six modules the frameworks stop on
 
 What Express, Fastify and Hono stop on was measured rather than predicted, at
