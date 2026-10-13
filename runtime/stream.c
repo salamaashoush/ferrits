@@ -288,6 +288,17 @@ static TsPromise *read_take(TsStream *s) {
   return p;
 }
 
+// The stream as an `AsyncIterable`, which is what `values()` answers and what
+// a stream is where a program asks for one: an async generator whose step is
+// this stream's own read. It holds the stream, and an iteration left early
+// leaves the stream as it stands, to be cancelled with its last reference.
+static TsPromise *stream_step(void *s) { return ts_stream_read(s); }
+
+void *ts_stream_values(TsStream *s) {
+  ts_stream_dup(s);
+  return tsi_agen_over(stream_step, s, ts_stream_drop, s ? s->chunk_ops : &ts_elem_array);
+}
+
 // Every read still waiting is told there is nothing more.
 static void reads_end(TsStream *s) {
   for (TsPromise *p; (p = read_take(s));) {

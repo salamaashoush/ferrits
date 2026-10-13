@@ -235,6 +235,9 @@ impl TypeRelation<'_> {
             (Ty::Gen(a), Ty::Gen(b)) | (Ty::AsyncGen(a), Ty::AsyncGen(b)) => {
                 self.compatible(a, b)
             }
+            // A stream is an `AsyncIterable` of its chunks, which is what
+            // `for await` over one already reads it as.
+            (Ty::ReadableStream(chunk) | Ty::Readable(chunk), Ty::AsyncGen(step)) => self.compatible(chunk, step),
             (Ty::Tuple(a), Ty::Tuple(b)) => {
                 a.required_count() >= b.required_count() && a.len() <= b.len()
                     && a.iter().zip(b.iter()).all(|(from, to)| self.compatible(from, to))
@@ -399,6 +402,11 @@ impl TypeRelation<'_> {
             // A sum of objects into one layout: every member goes, each on
             // its own terms, as a discriminated union's do.
             (Ty::Sum(_), Ty::Shape(_)) => self.a.tagged_members(got).is_some_and(|ms| {
+                !ms.is_empty() && ms.iter().all(|m| self.compatible(m, want))
+            }),
+            // And a sum of things that are walked, into an `AsyncIterable`:
+            // a generator as it is and a stream as the walk over it.
+            (Ty::Sum(_), Ty::AsyncGen(_)) => self.a.tagged_members(got).is_some_and(|ms| {
                 !ms.is_empty() && ms.iter().all(|m| self.compatible(m, want))
             }),
             (g, Ty::Sum(_) | Ty::Unknown) => match self.a.tagged_members(want) {

@@ -576,6 +576,14 @@ TsPromise *ts_readable_step(TsReadable *r) {
 }
 int32_t ts_readable_step_done(TsPromise *p) { return ts_stream_read_done(p); }
 
+// The same for node's: `stream.Readable` is an `AsyncIterable` too.
+static TsPromise *readable_step(void *r) { return ts_readable_step(r); }
+
+void *ts_readable_values(TsReadable *r) {
+  ts_readable_dup(r);
+  return tsi_agen_over(readable_step, r, ts_readable_drop, r->chunk_ops);
+}
+
 // A descriptor behind node's shape, reading from wherever it is. The two
 // constructors differ in nothing else: one opens the file and the other is
 // handed a descriptor a `FileHandle` was holding.

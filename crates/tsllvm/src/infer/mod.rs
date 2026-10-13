@@ -38,6 +38,7 @@ pub(crate) use call::{asserted_keyed, asserted_member, same_receiver};
 mod expr;
 mod element;
 pub use expr::class_constructed;
+pub use expr::well_known_iteration;
 mod repr;
 mod bce;
 mod escape;

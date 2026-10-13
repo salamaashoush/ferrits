@@ -174,6 +174,18 @@ impl<'a> Builder<'a> {
                     return Ok((RValue::Use(read), w.clone(), wr));
                 }
                 match want {
+                    // A sum every member of which is walked, asserted to be
+                    // an `AsyncIterable`: a widening, which `convert` makes
+                    // member by member, and not the test that one member is
+                    // in there.
+                    Some(w)
+                        if matches!(got, Ty::Sum(_))
+                            && matches!(w, Ty::AsyncGen(_))
+                            && self.asserted(&got, &w) == Some(crate::relation::Asserted::Widened) =>
+                    {
+                        let wr = self.node_repr(e.node_id());
+                        Ok(self.convert(rv, got, r, &w, wr))
+                    }
                     Some(w)
                         if matches!(got.inner(), Ty::Sum(_) | Ty::Unknown)
                             && !matches!(w.inner(), Ty::Sum(_) | Ty::Unknown) =>
@@ -1155,6 +1167,26 @@ impl<'a> Builder<'a> {
                 let value = self.materialise(rv, ty, repr);
                 return self.unbox_interface(value, &g, *shape, wr);
             }
+            // A sum of things that are walked, where an `AsyncIterable` is
+            // wanted: whichever member the value is goes in on its own
+            // terms, a generator as it is and a stream as the walk over it.
+            if let (Ty::Sum(_), Ty::AsyncGen(_)) = (&g, want)
+                && self.a.tagged_members(&g).is_some_and(|members| {
+                    members.iter().any(|m| matches!(m, Ty::ReadableStream(_) | Ty::Readable(_)))
+                        && members.iter().all(|m| matches!(m, Ty::AsyncGen(_) | Ty::ReadableStream(_) | Ty::Readable(_)))
+                })
+            {
+                let value = self.materialise(rv, ty.clone(), repr);
+                let walked = want.clone();
+                let span = self.span;
+                let read = self.dispatch_members(value, &g, walked.clone(), wr, span, |b, held, member| {
+                    Ok(b.convert(RValue::Use(held), member, Repr::F64, &walked, wr))
+                });
+                return read.unwrap_or_else(|e| {
+                    self.record(e);
+                    (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
+                });
+            }
             // An `object` where a layout is wanted is a record or a box of
             // some other layout, read as an `unknown` holding one is: a
             // property at a time, each asked what it is.
@@ -1254,6 +1286,15 @@ impl<'a> Builder<'a> {
             // A property the layout does not declare is copied with the
             // rest where the value has one, and one it does is read at its
             // own offset either way.
+            // A stream where an `AsyncIterable` is wanted: an async generator
+            // whose step is the stream's own read, so the loop over it is the
+            // loop over the stream.
+            (Ty::AsyncGen(_), Ty::ReadableStream(_) | Ty::Readable(_)) => {
+                let helper = if matches!(ty, Ty::Readable(_)) { "ts_readable_values" } else { "ts_stream_values" };
+                let stream = self.materialise(rv, ty.clone(), repr);
+                let walked = self.rt_call(helper, vec![stream], want.clone(), Repr::F64);
+                (walked, want.clone(), Repr::F64)
+            }
             (Ty::Dict(v), Ty::Shape(i)) => {
                 let vty = (**v).clone();
                 let src = self.materialise(rv, ty.clone(), repr);
@@ -2783,7 +2824,14 @@ impl<'a> Builder<'a> {
                 if m.property.name.as_str() == "prototype");
             let global = matches!(&b.right, Expression::Identifier(o)
                 if matches!(o.name.as_str(), "globalThis" | "global"));
-            if proto || global {
+            // Whether a value is walked is its type's to say, and the type
+            // said: the value is still evaluated, for whatever that does.
+            let walked = crate::infer::well_known_iteration(&b.left).is_some();
+            if walked {
+                let (rv, t, r) = self.expr(&b.right)?;
+                self.materialise(rv, t, r);
+            }
+            if proto || global || walked {
                 let v = *v;
                 return Ok((
                     RValue::Use(Operand::Const(Const::Bool(v))),

@@ -3156,6 +3156,24 @@ pub fn describable(elem: &Ty) -> bool {
     }
 }
 
+/// Whether `for await` walks a value of this type, or `for...of` does.
+///
+/// That is whether it has `Symbol.asyncIterator` or `Symbol.iterator`. `None`
+/// for a type that may declare either for itself, a class or a layout, and
+/// for one that has no properties to ask.
+pub fn walked(t: &Ty, asynchronous: bool) -> Option<bool> {
+    if t.is_opt() {
+        return None;
+    }
+    match t {
+        Ty::AsyncGen(_) | Ty::ReadableStream(_) | Ty::Readable(_) => Some(asynchronous),
+        Ty::Array(_) | Ty::Tuple(_) | Ty::Gen(_) | Ty::Iter(_) | Ty::Set(_) | Ty::Map(..) | Ty::TypedArray(_) => {
+            Some(!asynchronous)
+        }
+        _ => None,
+    }
+}
+
 /// Whether an array of this element says what it holds only once told.
 ///
 /// The runtime made the element and gave the array its own operations, which

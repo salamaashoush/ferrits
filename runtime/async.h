@@ -235,6 +235,8 @@ void ts_gen_drop(TsGen *g);
 TsPromise *ts_agen_step(TsAsyncGen *g);
 int32_t ts_agen_step_done(TsPromise *p);
 const TsElemOps *tsi_agen_value_ops(const TsAsyncGen *g);
+void *tsi_agen_over(TsPromise *(*step)(void *), void *source, void (*drop)(void *),
+                    const TsElemOps *value_ops);
 void ts_agen_dup(TsAsyncGen *g);
 void ts_agen_drop(TsAsyncGen *g);
 

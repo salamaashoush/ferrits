@@ -251,6 +251,12 @@ struct TsAsyncGen {
   int32_t running;             // the body is on the stack right now
   TsTask *task;
   AgenStep *qhead, *qtail;
+  // One over something that already answers a step: a stream, whose read is
+  // the same promise and the same question about the end. There is no body
+  // and no frame; a step is the source's own.
+  TsPromise *(*source_step)(void *);
+  void *source;
+  void (*source_drop)(void *);
 };
 
 // What `setTimeout` and `setInterval` answer and what `clearTimeout` takes.
@@ -4298,6 +4304,22 @@ static TsAsyncGen *cur_agen_of(TsTask *t) { return t ? t->agen : NULL; }
 void ts_agen_dup(TsAsyncGen *g);
 void ts_agen_drop(TsAsyncGen *g);
 
+// An async generator over a source that steps itself, which is what makes a
+// stream an `AsyncIterable` where a program asks for one. The source is the
+// generator's from here on: `drop` lets go of it with the generator.
+void *tsi_agen_over(TsPromise *(*step)(void *), void *source, void (*drop)(void *),
+                    const TsElemOps *value_ops) {
+  TsAsyncGen *g = tsi_bump_k(sizeof(TsAsyncGen), TS_K_MISC);
+  memset(g, 0, sizeof *g);
+  g->rc = 1;
+  g->kind = TS_OBJ_AGEN;
+  g->value_ops = value_ops;
+  g->source_step = step;
+  g->source = source;
+  g->source_drop = drop;
+  return g;
+}
+
 void *ts_agen_new(void (*resume)(void *), void *frame, void (*drop_frame)(void *),
                   const TsElemOps *value_ops) {
   TsAsyncGen *g = tsi_bump_k(sizeof(TsAsyncGen), TS_K_MISC);
@@ -4445,6 +4467,7 @@ static void agen_pump(TsAsyncGen *g) {
 // One step. The promise settles at the next `yield`, at the end of the body,
 // or with whatever the body threw.
 TsPromise *ts_agen_step(TsAsyncGen *g) {
+  if (g->source_step) return g->source_step(g->source);
   TsPromise *p = ts_promise_new_of(g->value_ops);
   if (g->done) {
     p->agen_done = 1;
@@ -4519,6 +4542,8 @@ void ts_agen_drop(TsAsyncGen *g) {
   agen_detach_task(g);
   if (g->frame && g->drop_frame) g->drop_frame(g->frame);
   g->frame = NULL;
+  if (g->source && g->source_drop) g->source_drop(g->source);
+  g->source = NULL;
   tsi_bump_free(g, sizeof(TsAsyncGen));
 }
 

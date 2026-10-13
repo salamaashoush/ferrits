@@ -17,6 +17,20 @@ use super::decl::{is_import_meta, string_literal};
 /// asks for the narrowest type the expression can have. Everything this
 /// compiler holds already has that type, so the assertion is the identity and
 /// the only thing it must not do is look `const` up and fail.
+/// `Symbol.asyncIterator` or `Symbol.iterator` as it is written, and which.
+pub fn well_known_iteration(e: &Expression<'_>) -> Option<bool> {
+    let Expression::StaticMemberExpression(m) = e.without_parentheses() else { return None };
+    let Expression::Identifier(object) = &m.object else { return None };
+    if object.name != "Symbol" {
+        return None;
+    }
+    match m.property.name.as_str() {
+        "asyncIterator" => Some(true),
+        "iterator" => Some(false),
+        _ => None,
+    }
+}
+
 pub(super) fn is_const_assertion(t: &TSType<'_>) -> bool {
     matches!(t, TSType::TSTypeReference(r)
         if matches!(&r.type_name, TSTypeName::IdentifierReference(i) if i.name == "const"))
@@ -3082,6 +3096,32 @@ impl<'a> Infer<'a> {
                 Ty::Bool
             }
             B::In => {
+                // `Symbol.asyncIterator in x` and `Symbol.iterator in x`: what
+                // walks a value is its type's to say, so the answer is known
+                // here wherever every member of the type gives the same one.
+                // A stream is async-iterable, as node's is.
+                if let Some(asynchronous) = well_known_iteration(&b.left)
+                    && matches!(&b.left, Expression::StaticMemberExpression(m)
+                        if matches!(&m.object, Expression::Identifier(id) if self.sym_of(id).is_none()))
+                {
+                    let members = self.a.tagged_members(r.inner()).unwrap_or_else(|| vec![r.inner().clone()]);
+                    let answers: Vec<Option<bool>> =
+                        members.iter().map(|m| crate::ty::walked(m, asynchronous)).collect();
+                    match answers.first().copied().flatten() {
+                        Some(first) if answers.iter().all(|a| *a == Some(first)) => return Ty::BoolLit(first),
+                        _ => {
+                            self.err(
+                                b.span,
+                                format!(
+                                    "whether a `{}` has this symbol is asked of the value as the program runs, \
+                                     and only a type whose every member answers alike is built",
+                                    self.a.show(&r)
+                                ),
+                            );
+                            return Ty::Bool;
+                        }
+                    }
+                }
                 match r.inner() {
                     // `in` asks whether an object has a property. A `Map` keeps
                     // its entries somewhere else entirely, so `"a" in m` is
