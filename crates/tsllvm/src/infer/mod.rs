@@ -4769,6 +4769,7 @@ fn analyze_once<'a>(
             // Every implementation of a virtual slot is reached through one
             // function pointer, so they must agree on how a `number` is
             // passed and returned.
+            inf.widen_viewed_methods();
             inf.unify_virtual_reprs();
             inf.unify_class_field_reprs();
             // Every instantiation past the first is a body the walk above

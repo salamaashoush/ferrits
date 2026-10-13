@@ -758,6 +758,121 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// A function whose entry something other than a call by name reaches
+    /// takes its numbers as doubles.
+    ///
+    /// An integer parameter is a claim about every caller, and the fixpoint
+    /// only sees the ones that name the function. A value of it, a view over
+    /// its class, `bind`, `call` and `map(f)` all go through an entry that is
+    /// handed whatever number the caller has, and narrowing that to the
+    /// integer the direct callers happened to pass turned `[1.5].map(twice)`
+    /// into `[2]`.
+    fn widen_entry(&mut self, key: &str) {
+        let Some(sig) = self.a.fns.get_mut(key) else { return };
+        for (ty, repr) in sig.params.iter().zip(sig.param_repr.iter_mut()) {
+            if ty.inner().is_num() && *repr != Repr::F64 {
+                *repr = Repr::F64;
+                self.changed = true;
+            }
+        }
+    }
+
+    fn widen_method_entry(&mut self, class: &str, method: &str) {
+        let Some(sig) = self.a.classes.get_mut(class).and_then(|info| info.methods.get_mut(method)) else { return };
+        for (ty, repr) in sig.params.iter().zip(sig.param_repr.iter_mut()) {
+            if ty.inner().is_num() && *repr != Repr::F64 {
+                *repr = Repr::F64;
+                self.changed = true;
+            }
+        }
+    }
+
+    /// A name read where a value is wanted, which for a function's is its
+    /// entry: the declaration's own, or the instantiation the position chose.
+    fn function_read_as_value(&mut self, id: &IdentifierReference<'a>) {
+        let key = self
+            .a
+            .fn_value
+            .get(&(self.scope, id.node_id()))
+            .cloned()
+            .or_else(|| self.fn_key(id.name.as_str()).cloned());
+        if let Some(key) = key {
+            self.widen_entry(&key);
+        }
+    }
+
+    /// `o.m` read rather than called: a method off an instance, a static off
+    /// its class, a function off a module.
+    fn member_read_as_value(&mut self, m: &'a StaticMemberExpression<'a>, prop: &str) {
+        if let Some(class) = self.class_value(&m.object) {
+            if let Some(key) = self.a.static_key(&class, prop) {
+                self.widen_entry(&key);
+            }
+            return;
+        }
+        match self.ty_at_opt(m.object.node_id()).as_ref().map(Ty::inner) {
+            Some(Ty::Class(class)) => {
+                let class = class.clone();
+                self.widen_method_entry(&class, prop);
+            }
+            Some(Ty::Fn(sig)) => {
+                if let Some(class) = crate::infer::class_constructed(sig)
+                    && let Some(key) = self.a.static_key(&class, prop)
+                {
+                    self.widen_entry(&key);
+                }
+            }
+            Some(Ty::Module(Dep::File(file))) => {
+                let key = self.exports[*file as usize].get(prop).and_then(|export| export.func.clone());
+                if let Some(key) = key {
+                    self.widen_entry(&key);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Every method a view can reach: a class with a viewed interface's
+    /// members is called through that interface's table, which hands each
+    /// number over as a double.
+    pub(super) fn widen_viewed_methods(&mut self) {
+        // A layout with a method is read through a table whoever holds it,
+        // and one the relation viewed is too; the analysis's own set is only
+        // filled once the checks are done.
+        let views: Vec<u32> = (0..self.a.shapes.len() as u32)
+            .filter(|i| self.a.is_method_shape(*i) || self.a.viewed.contains(i) || self.viewed.borrow().contains(i))
+            .collect();
+        if views.is_empty() {
+            return;
+        }
+        let classes = self.a.class_order.clone();
+        let mut reached: Vec<(String, String)> = Vec::new();
+        {
+            let relation = self.type_relation();
+            let scratch = std::cell::RefCell::default();
+            let relation = crate::relation::TypeRelation { viewed: &scratch, ..relation };
+            for view in views {
+                let methods: Vec<String> = self.a.shapes[view as usize]
+                    .fields
+                    .iter()
+                    .filter(|field| matches!(field.ty.inner(), Ty::Fn(_)))
+                    .map(|field| field.name.clone())
+                    .collect();
+                if methods.is_empty() {
+                    continue;
+                }
+                for class in &classes {
+                    if relation.satisfies_view(&Ty::Class(class.clone()), view) {
+                        reached.extend(methods.iter().map(|method| (class.clone(), method.clone())));
+                    }
+                }
+            }
+        }
+        for (class, method) in reached {
+            self.widen_method_entry(&class, &method);
+        }
+    }
+
     /// Joins the representation of each overridden method across a hierarchy.
     /// Demotion is monotone, so repeating this to a fixed point terminates.
     pub(super) fn unify_virtual_reprs(&mut self) {
@@ -1506,6 +1621,9 @@ impl<'a> Infer<'a> {
             Expression::Identifier(id) => match self.sym_of(id) {
                 Some(s) => {
                     self.read_binding(id, s, blind);
+                    if self.var_ty_of(s).is_none() {
+                        self.function_read_as_value(id);
+                    }
                     self.var_r(s)
                 }
                 None => Repr::F64,
@@ -1809,6 +1927,7 @@ impl<'a> Infer<'a> {
             }
             Expression::StaticMemberExpression(m) => {
                 let prop = m.property.name.as_str().to_string();
+                self.member_read_as_value(m, &prop);
                 if let Some(c) = self.class_value(&m.object) {
                     return self.static_repr(&c, &prop, true);
                 }

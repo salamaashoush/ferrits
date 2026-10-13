@@ -29,10 +29,13 @@ fn bounded_number_returns_publish_complete_ranges() {
         assert!(definition.starts_with(&format!("define range(i64 {lower}, {upper}) i64 ")),
             "incorrect return range: {definition}");
     }
-    for name in ["unknownReturn", "capturedReturn"] {
-        let definition = header(&ir, &format!("ts.{name}"));
-        assert!(definition.starts_with("define i64 "), "unproven return narrowed: {definition}");
-    }
+    let captured = header(&ir, "ts.capturedReturn");
+    assert!(captured.starts_with("define i64 "), "unproven return narrowed: {captured}");
+    // The fixture also reaches this one through an array of functions, so
+    // its number is whatever that caller has and what it answers is a
+    // double: unproven, and with no range to publish either way.
+    let unknown = header(&ir, "ts.unknownReturn");
+    assert!(unknown.starts_with("define double "), "unproven return narrowed: {unknown}");
     for name in ["fractionalReturn", "exceptionalReturn"] {
         let definition = header(&ir, &format!("ts.{name}"));
         assert!(definition.starts_with("define double "), "floating return changed ABI: {definition}");
