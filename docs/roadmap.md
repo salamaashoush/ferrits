@@ -340,7 +340,8 @@ Each is a compile error naming itself today.
    `Analysis::loop_guards` already splits a loop in two, so the shape exists.
 6. **The rest of the Streams Standard**: the BYOB reader in its three
    spellings, `ReadableStream.from`, the queuing strategies, `pipeTo`'s
-   options, the five `async` callbacks ([design/io.md](design/io.md)).
+   options, and the `async` callbacks nothing waits on yet: a source's
+   `cancel`, a sink's and a transformer's ([design/io.md](design/io.md)).
 7. **The rest of `node:worker_threads`** (`stdio`, `resourceLimits`, a
    worker's `error` event, `Atomics.waitAsync`), the message types read off
    senders as well as listeners, and which values are shared computed over the

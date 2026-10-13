@@ -932,10 +932,11 @@ of calls is enough. Unlocking is unconditional; cancelling does not have to be
 tested for, because a loop that ran to the end left the stream closed and
 cancelling one of those does nothing. A `return` out of the loop, or a throw,
 leaves it locked, which is a conservative failure on an object the request is
-about to drop. The lock is also what makes one pull at a time enough: a reader
-may not have two reads outstanding, so a pull is never asked for while the last
-one's chunk is still on its way, which is the invariant the specification gets
-from its own promise chain.
+about to drop. The lock is not what makes one pull at a time enough, though it
+used to be argued that way: a reader may ask again before its last read is
+answered, the reads wait in the order they came, and a second one used to be
+rejected as a program that had got past the lock. What keeps the pulls to one
+is the standard's own flag, below.
 
 The reader is an object of its own rather than the stream under a second type,
 which is what `Socket` and `Listener` are and what this could have been. The
@@ -981,19 +982,69 @@ takes a reference on each: a helper borrows its arguments and dups whatever it
 keeps, and copying a `TsClosureRef` out by value takes the environment without
 counting it and the release pass then frees it underneath.
 
-A source's `pull` answers nothing, and an `async pull` is a compile error
-naming itself, because `Awaitable<void>` has no calling convention. The type
-works for `serve`'s handler because both its arms answer a pointer, and `void`
-and `Promise<void>` do not agree about even that: a `pull` written `pull(c):
-void` returns nothing, and calling it as though it answered something reads a
-return register nobody wrote. What that looked like was not a crash at the call
-but a `SIGBUS` two streams later in `ts_promise_new`, on a misaligned block out
-of the allocator, because the garbage return was being read as a promise and
-dropped, which put a block back in the wrong size class. A sink's `write`,
-`close` and `abort` and a transformer's `transform` and `flush` are refused the
-same way, so five callbacks wait on one decision: a lambda whose declared
-return is `void` in a position asking for `Awaitable` would have to be lowered
-to answer null, which is worth doing and is not a stream's job.
+A source's `start` and `pull` answer nothing or a promise of nothing, and the
+runtime is told which. `Awaitable<void>` has no calling convention of its own:
+the type works for `serve`'s handler because both its arms answer a pointer,
+and `void` and `Promise<void>` do not agree about even that. A `pull` written
+`pull(c): void` returns nothing, and calling it as though it answered something
+reads a return register nobody wrote. What that looked like was not a crash at
+the call but a `SIGBUS` two streams later in `ts_promise_new`, on a misaligned
+block out of the allocator, because the garbage return was being read as a
+promise and dropped, which put a block back in the wrong size class. What
+settles it is that the source is a literal at the call: the builder reads the
+type of each function written there and passes `ts_stream_new_from` a bit for
+the ones that answer a promise, so `async pull`, and a `pull` that hands back
+somebody else's promise, are called for one and everything else is called for
+nothing. A function whose type is neither, a promise on some paths and nothing
+on others, is a compile error naming it.
+
+The pulling itself is the standard's algorithm and node's order, because both
+can be seen. Nothing is pulled until `start` is over, which is a turn after the
+constructor even for a `start` that answered nothing, and the three turns node
+takes for one that answered a promise. After that the source is asked whenever
+a read is waiting or the queue is below its mark, so it runs one chunk ahead of
+a consumer that is keeping up: three chunks read is four pulled. One pull is
+out at a time, an `async` one for as long as its promise is pending, and
+whatever asks in the meantime is one more pull, made when that one is over. A
+pull that answered nothing is still looked at a turn later rather than where it
+returned, which is what makes a source asked again from inside its own
+`enqueue` be asked once. A pull that throws, or whose promise rejects, fails
+the stream with what it threw, and so does a `start` whose promise rejects; a
+`start` that throws has thrown out of the constructor.
+`tests/conformance/stream_async_pull.ts` holds the counts.
+
+A stream that fails keeps what it failed with. `controller.error(e)` takes any
+value, and the stream holds it the way a rejected promise holds its reason, as
+the value and the pair that counts it, so every read still waiting and every
+later one, `closed`, a `for await`, a `pipeTo` and the sink it aborts, the far
+end of a `pipeThrough` and both branches of a `tee` are handed that value: an
+`Error` is still the object it was and a string is still a string. A failure
+the runtime reports is an `Error` made once from its sentence, so two reads of
+a body that failed now see one object where each used to be given a fresh one.
+The writable half keeps its reason the same way, and three things about it are
+the standard's rather than this runtime's choice: a sink that calls
+`controller.error` is not told so back through its own `abort`, the write it
+was holding at the time is fulfilled, and it is the writes after it that
+reject. A transformer that errors or terminates its readable half is the same
+on the write that carried the chunk. `tests/conformance/stream_error_value.ts`
+holds it.
+
+A body over a stream that is not finished is read to its end. `text()` and the
+five readers beside it used to answer only a stream whose source had already
+closed, and rejected one still being filled as a body already read, which is
+every stream with a `pull`; one that had failed answered the empty string. Now
+the message takes the stream's lock, reads a chunk a turn into the buffer a
+body arriving off a connection is gathered in, and settles what was parked the
+way a connection's does, or rejects it with what the stream failed with. A
+chunk that is not a `Uint8Array` is node's `TypeError` at the chunk that shows
+it.
+
+What still answers nothing is a source's `cancel`, a sink's `start`, `write`,
+`close` and `abort`, and a transformer's `start`, `transform` and `flush`: an
+`async` form of each is refused by name. Each needs something to wait for its
+promise that does not exist yet. A `cancel`'s would have to settle `cancel()`
+and reach a `for await` that breaks, and a sink's `write` would have to hold
+the next write back, which is a queue of writes in flight rather than a flag.
 
 ### A sink, a transform, and three ways to join two
 
@@ -1043,7 +1094,14 @@ something alive that its source cannot: `source` is borrowed and cleared the
 moment the source is finished with, which is right for a body and wrong for a
 tee, since the machinery reading behind two branches has to outlive both of
 their closings. `tsi_stream_hold` is that, released at the drop whatever state
-the stream reached.
+the stream reached. The tee only borrows its branches in return, which left a
+hole: `await branch.getReader().read()` lets go of the reader and the branch
+on the same line, the branch was freed with the read still parked, and the
+promise the program was awaiting never settled, so the program exited 13 where
+node prints a chunk. A branch now outlives its last holder for as long as a
+read is waiting on it, held by nothing but itself, and goes when that read has
+its answer; the tee reads its `branch` pointers afresh after every call into
+one, which is what lets a branch go inside that call.
 
 `CompressionStream` and `DecompressionStream` are built over the same
 transform, with the format read at the call; the deflate underneath is
