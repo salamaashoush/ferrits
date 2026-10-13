@@ -567,6 +567,28 @@ void tsi_stream_fail(TsStream *s, const char *message) {
   stream_fail_with(s, reason_of(message));
 }
 
+void tsi_stream_fail_with(TsStream *s, void *value, const TsElemOps *ops) {
+  StreamReason reason = {value, ops};
+  stream_fail_with(s, reason);
+}
+
+void tsi_stream_abort(TsStream *s, void *value, const TsElemOps *ops) {
+  StreamReason reason = {value, ops};
+  if (!s || s->state != STREAM_OPEN) {
+    reason_release(&reason);
+    return;
+  }
+  s->disturbed = 1;
+  // The source first, while the stream it borrows is still open: failing a
+  // stream lets go of its source, and one that was never told to stop goes on
+  // holding its descriptor and its place with the poller.
+  if (s->source && s->ops && s->ops->cancel) {
+    TsPromise *p = s->ops->cancel(s->source);
+    if (p) ts_promise_drop(p);
+  }
+  stream_fail_with(s, reason);
+}
+
 // ------------------------------------------------------------ the surface
 
 int32_t ts_stream_locked(TsStream *s) { return s ? s->locked : 0; }

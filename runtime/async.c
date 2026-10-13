@@ -4418,6 +4418,8 @@ TsPromise *ts_agen_step(TsAsyncGen *g) {
 // Whether the step this promise settled was the one that ended the body.
 int32_t ts_agen_step_done(TsPromise *p) { return p->agen_done; }
 
+const TsElemOps *tsi_agen_value_ops(const TsAsyncGen *g) { return g->value_ops; }
+
 void tsi_promise_end(TsPromise *p) {
   p->agen_done = 1;
   ts_promise_resolve(p, 0);

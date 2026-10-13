@@ -27,6 +27,9 @@ struct RetCtx<'x, 'a> {
     /// "pem"` answers a string and `format: "der"` answers a `Buffer`, and
     /// that is a question about what was written rather than about a type.
     opts: Vec<Vec<(String, String)>>,
+    /// The fields of the object literal each argument wrote, where it wrote
+    /// one under an assertion and `args` therefore holds what was asserted.
+    literals: Vec<Option<Vec<Field>>>,
     /// What the method was called on. `void` where nothing was: a static and a
     /// module function have no receiver, and a rule that needs one says so.
     recv: Ty,
@@ -98,6 +101,23 @@ pub(super) fn written_opts(e: &Expression<'_>) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The object literal an expression writes, under any parentheses, `as` and
+/// `satisfies` around it.
+///
+/// An assertion changes what the argument's type says and not what the call
+/// wrote, and a reader of options wants the second: `{ level: 9 } as object`
+/// is still `{ level: 9 }` written out, with every option where the lowering
+/// can read it.
+pub fn written_object<'b, 'a>(e: &'b Expression<'a>) -> Option<&'b ObjectExpression<'a>> {
+    match e {
+        Expression::ParenthesizedExpression(p) => written_object(&p.expression),
+        Expression::TSAsExpression(a) => written_object(&a.expression),
+        Expression::TSSatisfiesExpression(s) => written_object(&s.expression),
+        Expression::ObjectExpression(o) => Some(o),
+        _ => None,
+    }
+}
+
 /// The name an expression writes: itself where it is a string, or its `name`
 /// property where it is an object literal carrying one.
 ///
@@ -143,6 +163,15 @@ impl crate::api::Ret for RetCtx<'_, '_> {
         self.reads_call();
         let found = self.opts.get(n)?.iter().find(|(k, _)| k == key)?;
         Some(found.1.clone())
+    }
+    fn written_fields(&self, n: usize) -> Option<Vec<Field>> {
+        self.reads_call();
+        self.literals.get(n).cloned().flatten()
+    }
+    fn iterator_of(&self, class: &str) -> Option<Ty> {
+        let a = &self.inf.a;
+        let (sig, _) = a.iterator_method(class, true).or_else(|| a.iterator_method(class, false))?;
+        Some(sig.call_result())
     }
     fn fields_of(&self, shape: u32) -> Vec<Field> {
         self.inf.a.shapes[shape as usize].fields.clone()
@@ -1798,6 +1827,7 @@ impl<'a> Infer<'a> {
                     type_args: Vec::new(),
                     names: Vec::new(),
                     opts: Vec::new(),
+                    literals: Vec::new(),
                     // The emitter, which `data` reads: what a stream hands a
                     // listener is what that stream carries.
                     recv: recv.clone(),
@@ -4205,7 +4235,7 @@ impl<'a> Infer<'a> {
             // rule from the declared parameter types, never its `_` placeholder.
             let mut context = RetCtx {
                 inf: self, member: member.name, args: params.clone(), type_args: Vec::new(),
-                names: Vec::new(), opts: Vec::new(), recv: Ty::Void,
+                names: Vec::new(), opts: Vec::new(), literals: Vec::new(), recv: Ty::Void,
                 proves: Vec::new(), at: None, intl: None,
                 query_reads: Some(std::cell::Cell::new(false)),
             };
@@ -4261,6 +4291,31 @@ impl<'a> Infer<'a> {
         }
         let Expression::Identifier(id) = object.without_parentheses() else { return None };
         self.a.intl_of.get(&self.sym_of(id)?).copied()
+    }
+
+    /// The fields an object literal under an assertion wrote, each typed as
+    /// its own value was.
+    ///
+    /// The literal's type is no use for this: under `as object` it is laid
+    /// out as the record the assertion asked for, which names no field. What
+    /// each property's value turned out to be is still on its node.
+    fn asserted_fields(&self, e: &Expression<'a>) -> Option<Vec<Field>> {
+        if matches!(e.without_parentheses(), Expression::ObjectExpression(_)) {
+            return None;
+        }
+        written_object(e)?
+            .properties
+            .iter()
+            .map(|p| {
+                let ObjectPropertyKind::ObjectProperty(p) = p else { return None };
+                Some(Field {
+                    optional: false,
+                    name: p.key.static_name()?.to_string(),
+                    ty: self.ty_at_opt(p.value.node_id())?,
+                    repr: crate::ty::Repr::F64,
+                })
+            })
+            .collect()
     }
 
     pub(super) fn ret_rule_on(
@@ -4376,6 +4431,12 @@ impl<'a> Infer<'a> {
             .filter_map(|a| a.as_expression())
             .map(written_opts)
             .collect();
+        let literals: Vec<Option<Vec<Field>>> = c
+            .arguments
+            .iter()
+            .filter_map(|a| a.as_expression())
+            .map(|e| self.asserted_fields(e))
+            .collect();
         let proves: Vec<Option<Ty>> = c
             .arguments
             .iter()
@@ -4399,7 +4460,7 @@ impl<'a> Infer<'a> {
         };
         let answer = {
             let mut cx =
-                RetCtx { inf: self, member: m.name, args, type_args, names, opts, recv: recv.clone(), proves, at, intl, query_reads: None };
+                RetCtx { inf: self, member: m.name, args, type_args, names, opts, literals, recv: recv.clone(), proves, at, intl, query_reads: None };
             rule(&mut cx)
         };
         if let (Some(node), Ok(t @ Ty::Dict(v))) = (undecided, &answer)
@@ -4570,6 +4631,7 @@ impl<'a> Infer<'a> {
             type_args: Vec::new(),
             names: Vec::new(),
             opts: Vec::new(),
+            literals: Vec::new(),
             recv: Ty::Void,
             proves: Vec::new(),
             at: None,
@@ -4583,7 +4645,7 @@ impl<'a> Infer<'a> {
         let mut signature = member.sig(recv);
         let mut context = RetCtx {
             inf: self, member: member.name, args: Vec::new(), type_args: Vec::new(), names: Vec::new(),
-            opts: Vec::new(), recv: recv.clone(), proves: Vec::new(), at: None,
+            opts: Vec::new(), literals: Vec::new(), recv: recv.clone(), proves: Vec::new(), at: None,
             intl: None, query_reads: None,
         };
         for ty in signature.params.iter_mut().chain(std::iter::once(&mut signature.ret)) {
@@ -4602,7 +4664,7 @@ impl<'a> Infer<'a> {
         let declared = member.value_type()?;
         let mut context = RetCtx {
             inf: self, member: member.name, args: Vec::new(), type_args: Vec::new(), names: Vec::new(),
-            opts: Vec::new(), recv: Ty::Void, proves: Vec::new(), at: None,
+            opts: Vec::new(), literals: Vec::new(), recv: Ty::Void, proves: Vec::new(), at: None,
             intl: None, query_reads: None,
         };
         Some(match crate::api::record::resolve(&mut context, &declared) {
@@ -4635,6 +4697,7 @@ impl<'a> Infer<'a> {
                 type_args: Vec::new(),
                 names: Vec::new(),
                 opts: Vec::new(),
+                literals: Vec::new(),
                 recv: recv.clone(),
                 proves: Vec::new(),
                 at: None,

@@ -215,6 +215,29 @@ int32_t tsi_loop_running(void);
 void tsi_repeat_cancel(void *h);
 void tsi_repeat_ref(void *h, int32_t on);
 
+// A generator and an async generator, stepped from C rather than by a loop
+// the compiler wrote. `Readable.from` is what asks: node pulls an iterator
+// from inside `read`, so when a step runs is the stream's to decide.
+//
+// `ts_gen_next` throws what the body threw and answers whether it yielded,
+// `ts_gen_value` hands the yielded value over with a reference, and
+// `ts_gen_close` is `return()`: the body resumes at its `yield` and runs each
+// `finally` on the way out. An async generator answers a promise per step, and
+// `ts_agen_step_done` is whether that step was the one that ended the body.
+typedef struct TsGen TsGen;
+typedef struct TsAsyncGen TsAsyncGen;
+int32_t ts_gen_next(TsGen *g);
+uint64_t ts_gen_value(TsGen *g);
+const TsElemOps *ts_gen_value_ops(const TsGen *g);
+void ts_gen_close(void *g);
+void ts_gen_dup(TsGen *g);
+void ts_gen_drop(TsGen *g);
+TsPromise *ts_agen_step(TsAsyncGen *g);
+int32_t ts_agen_step_done(TsPromise *p);
+const TsElemOps *tsi_agen_value_ops(const TsAsyncGen *g);
+void ts_agen_dup(TsAsyncGen *g);
+void ts_agen_drop(TsAsyncGen *g);
+
 // Carrying on in C when a promise settles.
 //
 // `resume(ctx)` is entered by the scheduler once `p` has an outcome, in a turn

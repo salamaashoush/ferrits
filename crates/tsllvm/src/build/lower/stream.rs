@@ -85,15 +85,84 @@ pub fn node_pipe<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     Ok((RValue::Use(dest), cx.ty, Repr::F64))
 }
 
-/// `Readable.from(xs)`, whose chunk type the rule read off the array.
+/// `Readable.from(xs)`, whose chunk type the rule read off what is walked.
 ///
-/// The array carries its own element operations, so the runtime needs nothing
-/// from the call but the array itself: one helper serves a stream of buffers
-/// and one of strings alike.
+/// An array carries its own element operations and a generator its yielded
+/// type's, so the runtime needs nothing from the call but the value itself:
+/// one helper per kind serves a stream of buffers and one of strings alike. A
+/// class is read through the iterator its own member answers, called here.
 pub fn readable_from<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let items = one_arg(b, &cx, "`Readable.from` needs something to read")?;
-    let rv = b.rt_call("ts_readable_from", vec![items], cx.ty.clone(), Repr::F64);
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`Readable.from` needs something to read");
+    };
+    let (rv, ty, repr) = b.expr(e)?;
+    let source = b.materialise(rv, ty.clone(), repr);
+    let (source, walked) = match ty.inner() {
+        Ty::Class(class) => match b.iteration_method(&source, class, true)? {
+            Some((iterator, _, walked)) => (iterator, walked),
+            None => (source, ty.clone()),
+        },
+        _ => (source, ty.clone()),
+    };
+    let (helper, producer, elem) = match walked.inner() {
+        Ty::Array(_) => {
+            let rv = b.rt_call("ts_readable_from", vec![source], cx.ty.clone(), Repr::F64);
+            return Ok((rv, cx.ty, Repr::F64));
+        }
+        Ty::Gen(elem) => ("ts_readable_from_gen", crate::infer::ValueProducer::Generator, elem),
+        Ty::AsyncGen(elem) => ("ts_readable_from_agen", crate::infer::ValueProducer::Promise, elem),
+        other => {
+            return err(b.file, cx.span, format!("`Readable.from` cannot read a `{other}`"));
+        }
+    };
+    if let Some(held) = held_otherwise(b, producer, elem) {
+        return err(
+            b.file,
+            cx.span,
+            format!(
+                "`Readable.from` hands a chunk on as the pointer the generator yielded, and \
+                 one typed `{}` here may be holding a `{}`, which is read through a \
+                 conversion; annotate the generator with the type it is read as",
+                b.a.show(elem),
+                b.a.show(&held)
+            ),
+        );
+    }
+    let rv = b.rt_call(helper, vec![source], cx.ty.clone(), Repr::F64);
     Ok((rv, cx.ty, Repr::F64))
+}
+
+/// A type some generator read as yielding `elem` really yields, where reading
+/// one as the other is more than reading the same pointer.
+///
+/// A generator of `A` passed where one of `B` is wanted keeps yielding `A`,
+/// and a loop the compiler wrote converts each value as it arrives. The
+/// runtime hands the yielded pointer straight to a listener, which is right
+/// only where the conversion is the identity: bytes read as bytes, a subclass
+/// as its base, a literal string as a string.
+fn held_otherwise(b: &Builder<'_>, producer: crate::infer::ValueProducer, elem: &Ty) -> Option<Ty> {
+    let views = b.a.value_views.borrow();
+    let mut sources = std::collections::BTreeSet::from([elem.clone()]);
+    loop {
+        let before = sources.len();
+        for (kind, from, to) in views.iter() {
+            if *kind == producer && sources.contains(to) {
+                sources.insert(from.clone());
+            }
+        }
+        if sources.len() == before {
+            break;
+        }
+    }
+    sources.into_iter().find(|from| {
+        let same_pointer = matches!(
+            (from, elem),
+            (Ty::TypedArray(_), Ty::TypedArray(_))
+                | (Ty::Class(_), Ty::Class(_))
+                | (Ty::Str | Ty::StrLit(_) | Ty::StrSet(_), Ty::Str)
+        );
+        from != elem && *from != Ty::Never && !same_pointer
+    })
 }
 
 /// `Readable.toWeb(rs)` and `Writable.toWeb(ws)`, each of which hands over the

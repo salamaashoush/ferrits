@@ -102,6 +102,11 @@ pub(in crate::build) struct StepPair {
     lock: Option<&'static str>,
     unlock: Option<&'static str>,
     cancel: Option<&'static str>,
+    /// Told on every way out of the loop, a throw and a `return` included,
+    /// where the source has something to give back that a `break` would
+    /// otherwise strand: a generator behind a `Readable` is owed its
+    /// `return()`.
+    abandon: Option<&'static str>,
 }
 
 impl StepPair {
@@ -111,6 +116,7 @@ impl StepPair {
         lock: None,
         unlock: None,
         cancel: None,
+        abandon: None,
     };
     const STREAM: StepPair = StepPair {
         next: "ts_stream_read",
@@ -118,6 +124,7 @@ impl StepPair {
         lock: Some("ts_stream_lock"),
         unlock: Some("ts_stream_unlock"),
         cancel: Some("ts_stream_cancel"),
+        abandon: None,
     };
     /// A readline interface, which is the same pair again: a promise per line
     /// and a question about whether the input ended. There is no lock, one
@@ -128,6 +135,7 @@ impl StepPair {
         lock: None,
         unlock: None,
         cancel: None,
+        abandon: None,
     };
     /// A `Readable`, which steps the web stream underneath it: the loop and
     /// the listeners read the same queue, so a chunk arrives in one place or
@@ -138,6 +146,7 @@ impl StepPair {
         lock: None,
         unlock: None,
         cancel: None,
+        abandon: Some("ts_readable_abandon"),
     };
     /// A directory, which is the same pair again: a promise per entry and a
     /// question about whether the directory ended. There is no lock, one
@@ -148,6 +157,7 @@ impl StepPair {
         lock: None,
         unlock: None,
         cancel: None,
+        abandon: None,
     };
     /// A reader steps its stream through its own lock, so it takes none of its
     /// own: `read()` is one step rather than a loop, and the lock it needs is
@@ -158,6 +168,7 @@ impl StepPair {
         lock: None,
         unlock: None,
         cancel: None,
+        abandon: None,
     };
 }
 

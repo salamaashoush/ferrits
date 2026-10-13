@@ -37,8 +37,11 @@ members! {
         // The consumer giving up. The stream underneath is cancelled, so the
         // descriptor goes back now rather than when the last reference does,
         // and `close` fires where `end` does not: the stream was destroyed
-        // rather than read to the end.
-        fn destroy() -> Void = Lower::Rt("ts_readable_destroy", &[Recv]);
+        // rather than read to the end. With an error the stream has failed
+        // instead: `error` goes out ahead of `close`, and a `for await`
+        // waiting on it rejects with that error.
+        opt0 destroy(Error) -> Void =
+            Lower::Rt("ts_readable_destroy", &[Recv, AtOr(0, Lit::Undef)]);
 
         // `pipe` is `pipeTo` on the two web halves: the reads and the writes
         // are already paced against each other there, and the destination is
@@ -59,11 +62,13 @@ members! {
     // binds the name to this surface, or through `stream.Readable` after a
     // namespace import; both are the shape `crypto.subtle` already has.
     "stream.Readable" {
-        // An array already in memory behind node's shape. Node takes any
-        // iterable and pulls it one at a time, which for an array is the same
-        // chunks in the same order: the elements exist before the stream does
-        // either way, so there is nothing a consumer can tell apart.
-        fn from([_]) -> _ from from_ty =
+        // An array already in memory behind node's shape, or an iterator.
+        // Node pulls any iterable one value at a time, which for an array is
+        // the same chunks in the same order: the elements exist before the
+        // stream does either way, so there is nothing a consumer can tell
+        // apart. A generator's do not, and running its body is observable, so
+        // one of those is asked for a value where node asks it.
+        fn from(_) -> _ from from_ty =
             Lower::Custom(crate::build::lower::stream::readable_from);
         // The web stream that was underneath it all along. Node's chunks come
         // out as a `Uint8Array` here where the `data` listener saw a `Buffer`,
@@ -94,7 +99,8 @@ members! {
         // Nothing more is coming. `finish` fires once what was asked for has
         // gone, and `close` after it, which is node's order.
         fn end() -> Void = Lower::Rt("ts_node_writable_end", &[Recv]);
-        fn destroy() -> Void = Lower::Rt("ts_node_writable_destroy", &[Recv]);
+        opt0 destroy(Error) -> Void =
+            Lower::Rt("ts_node_writable_destroy", &[Recv, AtOr(0, Lit::Undef)]);
     }
 }
 
@@ -109,38 +115,71 @@ fn pipe_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     }
 }
 
-/// `Readable.from(xs)`, whose chunk type is the array's element type.
+/// `Readable.from(xs)`, whose chunk type is what walking `xs` hands over: an
+/// array's element, or what a generator or an async generator yields.
+///
+/// A class of the program's own is read through the iterator it declares, the
+/// async one where it has both, which is node's order. A builtin iterator, a
+/// `Set` and a `Map` are refused by name: nothing steps one of those from the
+/// runtime, and reading one out first would miss whatever was added to it
+/// while the stream was being read.
 ///
 /// Every chunk reaches a `data` listener through a pointer, so an element that
 /// is not one is refused by name rather than emitted as whatever the low bits
 /// of a double happen to be. `null` is refused for the other half of the same
-/// reason: a null chunk is how the read half says a stream ended.
+/// reason: a null chunk is how the read half says a stream ended. A promise is
+/// refused because node waits for one and hands on what it settled with, so
+/// the chunk would not be the type this answers.
 fn from_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    let Some(t) = r.args().first() else {
+    let Some(t) = r.args().first().cloned() else {
         return Err("`Readable.from` needs something to read".into());
     };
-    let Ty::Array(el) = t.inner().clone() else {
-        return Err(format!(
-            "`Readable.from` takes an array, got `{t}`; node also accepts a \
-             string, which it reads as one chunk, and `Readable.from([s])` is \
-             that written out"
-        ));
+    let walked = match t.inner() {
+        Ty::Class(c) => r.iterator_of(c).unwrap_or_else(|| t.clone()),
+        _ => t.clone(),
     };
+    let el = match walked.inner() {
+        Ty::Array(el) | Ty::Gen(el) | Ty::AsyncGen(el) => (**el).clone(),
+        Ty::Iter(_) | Ty::Set(_) | Ty::Map(..) => {
+            return Err(format!(
+                "`Readable.from` reads an array, a generator or an async generator, and \
+                 nothing steps a `{}` from inside a stream yet; `Readable.from([...xs])` \
+                 reads what it holds now",
+                r.show(&t)
+            ));
+        }
+        _ => {
+            return Err(format!(
+                "`Readable.from` takes an array, a generator or an async generator, got \
+                 `{}`; node also accepts a string, which it reads as one chunk, and \
+                 `Readable.from([s])` is that written out",
+                r.show(&t)
+            ));
+        }
+    };
+    let shown = r.show(&el);
     if el.is_opt() {
         return Err(format!(
-            "`Readable.from` cannot read an array of `{el}`: a chunk that is \
+            "`Readable.from` cannot read chunks of `{shown}`: a chunk that is \
              absent is how a stream says it ended, so one that is a value \
              would end it early"
         ));
     }
+    if matches!(el.inner(), Ty::Promise(_)) {
+        return Err(format!(
+            "`Readable.from` cannot read chunks of `{shown}`: node waits for each \
+             and hands on what it settled with, which is not built; await them in \
+             an async generator and read that"
+        ));
+    }
     if !el.is_ptr() {
         return Err(format!(
-            "`Readable.from` cannot read an array of `{el}`: a chunk reaches a \
+            "`Readable.from` cannot read chunks of `{shown}`: a chunk reaches a \
              `data` listener through a pointer, and node's own answer for one \
              of these is an object mode this compiler has no representation for"
         ));
     }
-    Ok(Ty::Readable(el))
+    Ok(Ty::Readable(Box::new(el)))
 }
 
 /// `Readable.toWeb(rs)`. The chunks are the same bytes and node hands them

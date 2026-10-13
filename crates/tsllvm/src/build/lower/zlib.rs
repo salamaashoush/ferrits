@@ -67,7 +67,7 @@ fn options<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, at: usize) -> R<Options> {
     let Some(e) = cx.call.arguments.get(at).and_then(|a| a.as_expression()) else {
         return Ok(out);
     };
-    let Expression::ObjectExpression(o) = e.without_parentheses() else {
+    let Some(o) = crate::infer::written_object(e) else {
         return err(
             b.file,
             cx.span,

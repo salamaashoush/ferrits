@@ -247,6 +247,18 @@ pub trait Ret {
     /// where the same call without it answers `Stats`. Which of the two it is
     /// was written at the call rather than carried by a type.
     fn written_opt(&self, n: usize, key: &str) -> Option<String>;
+    /// The fields of the object literal written at argument `n` under an
+    /// assertion, each with the type its value has.
+    ///
+    /// `args` answers what the argument is typed as, which under an assertion
+    /// is what was asserted: `{ level: 9 } as object` is an `object` there. A
+    /// rule that holds each option to a list is asking what was written, and
+    /// the literal is still written out for the lowering to read.
+    fn written_fields(&self, _n: usize) -> Option<Vec<crate::infer::Field>> { None }
+    /// The iterator a class of the program's own is walked by: what its
+    /// `[Symbol.asyncIterator]` answers where it declares one and its
+    /// `[Symbol.iterator]` otherwise, which is the order node asks in.
+    fn iterator_of(&self, _class: &str) -> Option<Ty> { None }
     /// The fields of a structural layout. `Object.entries` is why this exists.
     fn fields_of(&self, shape: u32) -> Vec<crate::infer::Field>;
     /// The members of a tagged value, which `Object.keys` over an `unknown`

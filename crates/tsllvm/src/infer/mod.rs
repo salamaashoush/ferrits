@@ -60,7 +60,7 @@ pub use call::compression_format;
 pub use ports::{crossable, crossable_pointer, port_property};
 pub(crate) use util::max_errors;
 pub use closure::LamBody;
-pub use call::{written_name, written_prop};
+pub use call::{written_name, written_object, written_prop};
 pub use sql::{Cell, SqlColumn};
 pub use decl::{ASYNC_ITERATOR, DISPOSE, ITERATOR, field_name, symbol_spelling, well_known_symbol, well_known_symbol_of, symbol_for_key, is_symbol_new, cast_to_any, define_property_call, is_integral, is_param_property, prop_name, symbolic};
 pub use call::shown_key;

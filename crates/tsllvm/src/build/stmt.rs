@@ -1593,7 +1593,19 @@ impl<'a> Builder<'a> {
         let raw = self.unpack_promise_value(p, bits, &elem, Repr::F64)?;
         let v = self.convert(RValue::Use(raw), elem.clone(), Repr::F64, &elem, er);
         let v = self.materialise(v.0, elem.clone(), er);
+        // The same two a sync loop keeps for its iterator: a pad for a throw
+        // out of the body and a cleanup for every other way out of it.
+        let cleanup_depth = self.cleanups.len();
+        let close_pad = step.abandon.map(|abandon| {
+            let pad = self.fresh();
+            self.body.blocks[pad as usize].catches = true;
+            self.unwind.push(pad);
+            (pad, abandon)
+        });
         self.bind_pattern(&d.id, v, &elem, er)?;
+        if let Some((_, abandon)) = close_pad {
+            self.cleanups.push(Cleanup::Iterator { value: subject.clone(), close: abandon });
+        }
 
         self.loops.push(LoopTargets {
             brk: end,
@@ -1603,8 +1615,15 @@ impl<'a> Builder<'a> {
         self.stmt(&s.body)?;
         self.loops.pop();
         self.terminate(Term::Goto(head));
+        if let Some((pad, abandon)) = close_pad {
+            self.unwind.pop();
+            self.start(pad);
+            self.close_iterator_on_throw(subject.clone(), abandon)?;
+        }
 
         self.start(end);
+        self.run_cleanups(cleanup_depth)?;
+        self.cleanups.truncate(cleanup_depth);
         // Both ways out of the loop land here, which is what makes one pair of
         // calls enough. Unlocking is unconditional; cancelling is not, and it
         // does not have to be tested for: a loop that ran to the end left the

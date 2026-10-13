@@ -157,6 +157,12 @@ pub enum ZlibOption {
 const OPTIONS: &[(&str, ZlibOption)] =
     &[("level", ZlibOption::Level), ("maxOutputLength", ZlibOption::MaxOutputLength)];
 
+/// node's names for what sizes its `Transform`: the chunk a zlib stream hands
+/// on and the marks it buffers to on either side. None changes a byte of the
+/// answer, so the refusal says what they are rather than what the others are.
+const BUFFERING: &[&str] =
+    &["chunkSize", "highWaterMark", "readableHighWaterMark", "writableHighWaterMark"];
+
 impl ZlibOption {
     /// A bound is on a whole answer, which a one-shot holds at once and this
     /// build's streams never do: each hands its chunks back as they are made.
@@ -182,6 +188,11 @@ pub fn option(member: &str, name: &str) -> Result<ZlibOption, String> {
     let why = match known {
         Some(_) => "it bounds a whole answer, which the one-shot calls hold and a stream \
                     never does",
+        None if BUFFERING.contains(&name) => {
+            "it sizes the chunks node's `Transform` hands on and the buffers either side \
+             of it, and this build's zlib has neither: a one-shot answers whole and a \
+             stream answers what each `write` produced"
+        }
         None => "the window, the memory level and the strategy each change the bytes, so \
                  one that was accepted and ignored would be a wrong answer",
     };
@@ -196,14 +207,18 @@ pub fn option(member: &str, name: &str) -> Result<ZlibOption, String> {
 fn check_options(r: &dyn Ret, at: usize) -> Result<(), String> {
     let member = r.member();
     let Some(arg) = r.args().get(at) else { return Ok(()) };
-    let Ty::Shape(i) = arg.inner() else {
-        return Err(format!(
-            "`{member}` takes its options as an object written out at the call, \
-             as `{{ level: 9 }}`, and this is a `{}`",
-            r.show(arg)
-        ));
+    let fields = match (r.written_fields(at), arg.inner()) {
+        (Some(written), _) => written,
+        (None, Ty::Shape(i)) => r.fields_of(*i),
+        (None, _) => {
+            return Err(format!(
+                "`{member}` takes its options as an object written out at the call, \
+                 as `{{ level: 9 }}`, and this is a `{}`",
+                r.show(arg)
+            ));
+        }
     };
-    for f in r.fields_of(*i) {
+    for f in fields {
         option(member, &f.name)?;
         let number = f.ty.inner().is_num() || f.ty.inner() == &Ty::Undef;
         if !number || f.ty.nullish().is_some_and(|n| n.null) {

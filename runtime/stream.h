@@ -96,6 +96,15 @@ void tsi_stream_close(TsStream *s);
 // A stream a program made is failed with whatever value its source hands
 // `controller.error` instead.
 void tsi_stream_fail(TsStream *s, const char *message);
+// The same with the reason itself, the reference handed over with the pair
+// that counts it. A stream over a generator fails with what the generator
+// threw, which is a value a program wrote and need not be an `Error`.
+void tsi_stream_fail_with(TsStream *s, void *value, const TsElemOps *ops);
+// The consumer giving up with a reason, which is `destroy(error)` on node's
+// shape: the source is told to stop as a cancel tells it, and every read
+// waiting and every later one rejects with the reason where a cancel would
+// have ended them. The reference is handed over.
+void tsi_stream_abort(TsStream *s, void *value, const TsElemOps *ops);
 
 // The source is going away and can be told nothing more.
 void tsi_stream_detach(TsStream *s);

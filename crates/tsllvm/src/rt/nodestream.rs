@@ -19,7 +19,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_readable_on_close", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
     rt("ts_readable_pause", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_readable_resume", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_readable_destroy", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_readable_destroy", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // What `for await` steps, which is the stream's own pair.
     rt("ts_readable_step", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_readable_step_done", "i32", &["ptr"], Flag::NOUNWIND),
@@ -33,7 +33,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_writable_on_close", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
     rt("ts_node_writable_write", "i32", &["ptr", "ptr"], Flag::LOOP),
     rt("ts_node_writable_end", "void", &["ptr"], Flag::LOOP),
-    rt("ts_node_writable_destroy", "void", &["ptr"], Flag::LOOP),
+    rt("ts_node_writable_destroy", "void", &["ptr", "ptr"], Flag::LOOP),
     rt("ts_create_write_stream", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // `pipe`, which is `pipeTo` on the two web halves.
     rt("ts_readable_pipe", "void", &["ptr", "ptr"], Flag::LOOP),
@@ -54,6 +54,15 @@ pub(super) static MEMBERS: &[Rt] = &[
     // An array already in memory behind the same shape. Nothing is read and
     // nothing waits, so this one reaches neither the loop nor an exception.
     rt("ts_readable_from", "ptr", &["ptr"], Flag::NOUNWIND),
+    // The same over a generator and over an async generator. Neither is run
+    // here: node asks an iterator for its first value from inside the first
+    // read, so making the stream starts nothing.
+    rt("ts_readable_from_gen", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_readable_from_agen", "ptr", &["ptr"], Flag::NOUNWIND),
+    // A `for await` left before the stream ran out. It runs a generator's
+    // `finally` blocks, and whatever one of those throws becomes the stream's
+    // error rather than an exception here.
+    rt("ts_readable_abandon", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // The stream that was underneath either half all along, handed over with a
     // reference of its own.
     rt("ts_readable_to_web", "ptr", &["ptr"], Flag::NOUNWIND),

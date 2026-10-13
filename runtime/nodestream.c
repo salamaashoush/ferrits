@@ -203,7 +203,18 @@ typedef struct TsReadable {
   TsPromise *done;
   int32_t done_how;
   void *done_error;
+  // A stream over an iterator, which has no web stream under it unless
+  // something asks for one: see `FromSource`.
+  struct FromSource *from;
 } TsReadable;
+
+static void from_free(TsReadable *r);
+static void from_listened(TsReadable *r);
+static void from_pause(TsReadable *r);
+static void from_resume(TsReadable *r);
+static void from_destroy(TsReadable *r, void *err, const TsElemOps *ops);
+static TsPromise *from_step(TsReadable *r);
+static TsStream *from_web(TsReadable *r, int hears);
 
 // How a stream ended, for a `finished` that asks afterwards.
 enum { TS_DONE_RUNNING = 0, TS_DONE_ENDED = 1, TS_DONE_FAILED = 2 };
@@ -302,6 +313,7 @@ void ts_readable_drop(void *p) {
   // The lists are normally released there rather than here, for the reason
   // `readable_release` gives.
   readable_release(r);
+  if (r->from) from_free(r);
   if (r->inner) ts_stream_drop(r->inner);
   // A stream let go before it reached one of those is still an end as far as
   // whoever was waiting for one is concerned, and the descriptor has gone back
@@ -438,7 +450,9 @@ static void readable_pump(TsReadable *r) {
   void fn(TsReadable *r, void *cb, double mode, const TsElemOps *ops) {        \
     (void)ops;                                                                 \
     tsi_listen(&r->slot, cb, (int32_t)mode);                                   \
-    if (flows && r->slot) {                                                    \
+    if (flows && r->from) {                                                    \
+      if ((int32_t)mode != TS_LISTEN_OFF) from_listened(r);                    \
+    } else if (flows && r->slot) {                                             \
       r->flowing = 1;                                                          \
       readable_pump(r);                                                        \
     }                                                                          \
@@ -449,26 +463,98 @@ TS_READABLE_ON(ts_readable_on_end, on_end, 0)
 TS_READABLE_ON(ts_readable_on_error, on_error, 0)
 TS_READABLE_ON(ts_readable_on_close, on_close, 0)
 
-void ts_readable_pause(TsReadable *r) { r->flowing = 0; }
+void ts_readable_pause(TsReadable *r) {
+  if (r->from) {
+    from_pause(r);
+    return;
+  }
+  r->flowing = 0;
+}
 
 void ts_readable_resume(TsReadable *r) {
+  if (r->from) {
+    from_resume(r);
+    return;
+  }
   r->flowing = 1;
   readable_pump(r);
+}
+
+// A stream destroyed with an error, and the error, each held until the two
+// events have gone out.
+//
+// Node emits them once the descriptor has been closed, and closing one is a
+// trip to the pool: they arrive a turn of the loop after the one `destroy` was
+// called in, behind everything that turn queued, an immediate included. A
+// timer of nothing is that turn.
+typedef struct {
+  void *stream;
+  void *err;
+  TsPromise *turn;
+} Destroyed;
+
+static void destroyed_later(void *stream, void *err, void (*emit)(void *),
+                            void (*drop)(void *)) {
+  Destroyed *d = calloc(1, sizeof *d);
+  if (!d) trap("out of memory destroying a stream");
+  d->stream = stream;
+  if (err && tsi_error_ops) tsi_error_ops->dup(err);
+  d->err = err;
+  d->turn = ts_timer(0);
+  tsi_promise_continue(d->turn, emit, d, drop);
+}
+
+static void readable_destroyed_drop(void *ctx) {
+  Destroyed *d = ctx;
+  if (d->err && tsi_error_ops) tsi_error_ops->drop(d->err);
+  ts_promise_drop(d->turn);
+  ts_readable_drop(d->stream);
+  free(d);
+}
+
+static void readable_destroyed(void *ctx) {
+  Destroyed *d = ctx;
+  TsReadable *r = d->stream;
+  tsi_emit1(&r->on_error, d->err);
+  tsi_emit0(&r->on_close);
+  readable_release(r);
+  readable_ended(r);
 }
 
 // The consumer giving up, which cancels the stream underneath and so gives the
 // descriptor back. `close` fires and `end` does not, which is node's shape for
 // a stream that was destroyed rather than read to the end.
-void ts_readable_destroy(TsReadable *r) {
+//
+// `err` is `destroy(error)`'s, borrowed, and absent for a plain `destroy()`.
+// With one the stream has failed rather than been abandoned: a read that is
+// waiting rejects with it where a cancel would have ended it, `finished`
+// answers it, and `error` goes out ahead of `close`, both a turn of the loop
+// later: see `Destroyed`.
+void ts_readable_destroy(TsReadable *r, void *err) {
+  if (r->from) {
+    if (err && tsi_error_ops) tsi_error_ops->dup(err);
+    from_destroy(r, err, err ? tsi_error_ops : NULL);
+    return;
+  }
   if (r->finished) return;
   r->finished = 1;
   r->flowing = 0;
+  if (err) {
+    stream_done(&r->done, &r->done_how, &r->done_error, TS_DONE_FAILED, err);
+    if (r->inner) {
+      if (tsi_error_ops) tsi_error_ops->dup(err);
+      tsi_stream_abort(r->inner, err, tsi_error_ops);
+    }
+    ts_readable_dup(r);
+    destroyed_later(r, err, readable_destroyed, readable_destroyed_drop);
+    return;
+  }
   // A stream destroyed before it ran out rejects a `finished` rather than
   // resolving it, with the message both engines write.
   {
-    void *err = tsi_error_new("Premature close");
-    stream_done(&r->done, &r->done_how, &r->done_error, TS_DONE_FAILED, err);
-    if (err && tsi_error_ops) tsi_error_ops->drop(err);
+    void *early = tsi_error_new("Premature close");
+    stream_done(&r->done, &r->done_how, &r->done_error, TS_DONE_FAILED, early);
+    if (early && tsi_error_ops) tsi_error_ops->drop(early);
   }
   // The cancel answers a promise, which nothing here awaits: a file source
   // has nothing to wait for and says so, and the reference still has to go
@@ -485,7 +571,9 @@ void ts_readable_destroy(TsReadable *r) {
 // What `for await` steps, which is the stream's own pair: the loop and the
 // listeners read the same queue, so a chunk arrives in one place or the other
 // and never both.
-TsPromise *ts_readable_step(TsReadable *r) { return ts_stream_read(r->inner); }
+TsPromise *ts_readable_step(TsReadable *r) {
+  return r->from ? from_step(r) : ts_stream_read(r->inner);
+}
 int32_t ts_readable_step_done(TsPromise *p) { return ts_stream_read_done(p); }
 
 // A descriptor behind node's shape, reading from wherever it is. The two
@@ -594,6 +682,727 @@ TsReadable *ts_readable_from(TsArray *items) {
   return r;
 }
 
+// ------------------------------------------------- a stream over an iterator
+//
+// `Readable.from(gen())`, where what is read is a generator or an async
+// generator rather than an array. The array above is pushed whole because its
+// elements exist before the stream does. A generator's do not, and running its
+// body is something a program can see, so *when* each step runs is the
+// observable part: node asks an iterator for a value from inside `read`, which
+// puts an async generator a step ahead of a `for await` and a sync one level
+// with it, and under a `data` listener the other way round.
+//
+// The web stream's appetite cannot say that, being one rule for every
+// consumer, so this is node's own state machine for the one stream it is
+// needed for: `lib/internal/streams/readable.js` cut down to what an
+// object-mode stream with a mark of one can reach, and `from.js` over it. The
+// names are node's so the two read side by side, and each tick here is a
+// `process.nextTick` there.
+//
+// A web stream is made only where something asks for one, `Readable.toWeb` or
+// a `pipe`, and is fed the way node's own adapter feeds one: by listening.
+typedef struct FromChunk {
+  void *value;
+  struct FromChunk *next;
+} FromChunk;
+
+// node's `flowing`, which is three answers and not two: nothing has said,
+// flowing, and paused. A `data` listener starts the flow only from the first.
+enum { FROM_FLOW_UNSET = 0, FROM_FLOWING = 1, FROM_PAUSED = 2 };
+
+// How the stream ended as `for await` is told it, which is `finished`'s rule:
+// the first of `end`, `error` and `close` decides.
+enum { FROM_ITER_OPEN = 0, FROM_ITER_ENDED = 1, FROM_ITER_FAILED = 2 };
+
+typedef struct FromSource {
+  // A `TsGen` or a `TsAsyncGen`, held.
+  void *iter;
+  int32_t is_async;
+  // `from.js`'s own `reading`: one pull loop at a time.
+  int32_t pulling;
+  // The generator's body is on the stack, so it cannot be resumed to close it.
+  int32_t in_body;
+  // An async generator's step has not settled yet, and whether a `destroy` is
+  // waiting for it: node's `return()` queues behind a `next()` in flight, so
+  // nothing of the close is seen until the generator reaches its next `yield`.
+  int32_t stepping;
+  int32_t destroy_waits;
+  FromChunk *head, *tail;
+  int32_t length;
+  int32_t ended, end_emitted;
+  int32_t reading, sync;
+  int32_t need_readable, emitted_readable;
+  int32_t reading_more, resume_scheduled;
+  int32_t flow;
+  int32_t destroyed, close_emitted, error_emitted;
+  // What it failed with, held, which is whatever the generator threw.
+  void *error;
+  const TsElemOps *error_ops;
+  // The `for await` consumer: whether one has started, the step it is parked
+  // on, and how the stream ended as it will be told.
+  int32_t iterating;
+  int32_t waking;
+  TsPromise *waiting;
+  int32_t iter_state;
+  void *iter_error;
+  const TsElemOps *iter_error_ops;
+  // The web stream fed by listening, borrowed: it holds this readable for as
+  // long as it exists and clears the pointer as it goes. `web_hears` is that
+  // whoever asked for it listens for `error` too, which `Readable.toWeb` and a
+  // `pipeline` do and a bare `pipe` does not.
+  TsStream *web;
+  int32_t web_hears;
+} FromSource;
+
+static void *from_read(TsReadable *r, int take);
+static void from_flow(TsReadable *r);
+static void from_wake(TsReadable *r);
+
+static void from_tick(TsReadable *r, void (*run)(void *)) {
+  ts_readable_dup(r);
+  tsi_defer_tick(run, r, readable_failed_drop);
+}
+
+static void from_chunk_drop(const TsReadable *r, void *chunk) {
+  if (chunk && r->chunk_ops->drop) r->chunk_ops->drop(chunk);
+}
+
+static void from_reason_drop(void **value, const TsElemOps **ops) {
+  if (*value && *ops && (*ops)->drop) (*ops)->drop(*value);
+  *value = NULL;
+  *ops = NULL;
+}
+
+// What a guarded call left behind, taken out of the two thread-locals.
+static void *from_thrown(const TsElemOps **ops) {
+  void *thrown = tsi_exc;
+  *ops = tsi_exc_ops;
+  tsi_exc = NULL;
+  tsi_exc_ops = NULL;
+  return thrown;
+}
+
+static void from_chunks_free(TsReadable *r) {
+  FromSource *s = r->from;
+  while (s->head) {
+    FromChunk *c = s->head;
+    s->head = c->next;
+    from_chunk_drop(r, c->value);
+    free(c);
+  }
+  s->tail = NULL;
+  s->length = 0;
+}
+
+static void from_free(TsReadable *r) {
+  FromSource *s = r->from;
+  from_chunks_free(r);
+  if (s->is_async) ts_agen_drop(s->iter);
+  else ts_gen_drop(s->iter);
+  if (s->waiting) ts_promise_drop(s->waiting);
+  from_reason_drop(&s->error, &s->error_ops);
+  from_reason_drop(&s->iter_error, &s->iter_error_ops);
+  free(s);
+  r->from = NULL;
+}
+
+static int from_data_listening(const TsReadable *r) {
+  return tsi_listening(r->on_data) || r->from->web;
+}
+
+// One chunk to whoever is listening, borrowed.
+static void from_emit_data(TsReadable *r, void *chunk) {
+  tsi_emit1(&r->on_data, chunk);
+  TsStream *web = r->from->web;
+  if (web) {
+    if (r->chunk_ops->dup) r->chunk_ops->dup(chunk);
+    tsi_stream_push_value(web, chunk, 1);
+  }
+}
+
+// `finished`'s callback as the async iterator wraps it: the first outcome is
+// the one a `for await` ends on. `err` is borrowed.
+static void from_settled(TsReadable *r, int32_t how, void *err, const TsElemOps *ops) {
+  FromSource *s = r->from;
+  if (s->iter_state != FROM_ITER_OPEN) return;
+  s->iter_state = how;
+  if (how == FROM_ITER_FAILED) {
+    if (err && ops && ops->dup) ops->dup(err);
+    s->iter_error = err;
+    s->iter_error_ops = ops;
+  }
+  from_wake(r);
+}
+
+static void from_readable_tick(void *ctx) {
+  TsReadable *r = ctx;
+  FromSource *s = r->from;
+  if (!s->destroyed && !s->error && (s->length || s->ended)) {
+    from_wake(r);
+    s->emitted_readable = 0;
+  }
+  s->need_readable = s->flow != FROM_FLOWING && !s->ended && s->length <= 1;
+  from_flow(r);
+}
+
+static void from_emit_readable(TsReadable *r) {
+  FromSource *s = r->from;
+  s->need_readable = 0;
+  if (s->emitted_readable) return;
+  s->emitted_readable = 1;
+  from_tick(r, from_readable_tick);
+}
+
+static void from_read_more_tick(void *ctx) {
+  TsReadable *r = ctx;
+  FromSource *s = r->from;
+  while (!s->reading && !s->ended
+         && (s->length < 1 || (s->flow == FROM_FLOWING && s->length == 0))) {
+    int32_t before = s->length;
+    from_read(r, 0);
+    if (before == s->length) break;
+  }
+  s->reading_more = 0;
+}
+
+static void from_maybe_read_more(TsReadable *r) {
+  FromSource *s = r->from;
+  if (s->reading_more) return;
+  s->reading_more = 1;
+  from_tick(r, from_read_more_tick);
+}
+
+static void from_close_tick(void *ctx) {
+  TsReadable *r = ctx;
+  FromSource *s = r->from;
+  if (s->close_emitted) return;
+  if (s->error && !s->error_emitted) {
+    s->error_emitted = 1;
+    void *err = tsi_error_of(s->error, s->error_ops);
+    stream_done(&r->done, &r->done_how, &r->done_error, TS_DONE_FAILED, err);
+    // An `error` nothing is listening for is thrown, which is the rule every
+    // emitter of node's follows. A `for await` and a web stream both listen.
+    int heard = tsi_listening(r->on_error) || s->iterating || s->web_hears;
+    if (tsi_listening(r->on_error)) {
+      if (!err)
+        trap("a stream failed with a value that is not an Error, which a listener cannot be handed");
+      tsi_emit1(&r->on_error, err);
+    }
+    if (s->web) {
+      if (s->error_ops && s->error_ops->dup) s->error_ops->dup(s->error);
+      tsi_stream_fail_with(s->web, s->error, s->error_ops);
+    }
+    from_settled(r, FROM_ITER_FAILED, s->error, s->error_ops);
+    if (!heard) {
+      if (s->error_ops && s->error_ops->dup) s->error_ops->dup(s->error);
+      tsi_uncaught(s->error, s->error_ops, 0);
+    }
+  }
+  s->close_emitted = 1;
+  if (!s->end_emitted && !s->error) {
+    void *early = tsi_error_new("Premature close");
+    stream_done(&r->done, &r->done_how, &r->done_error, TS_DONE_FAILED, early);
+    if (s->web) tsi_stream_fail(s->web, "Premature close");
+    from_settled(r, FROM_ITER_FAILED, early, tsi_error_ops);
+    if (early && tsi_error_ops) tsi_error_ops->drop(early);
+  }
+  r->finished = 1;
+  tsi_emit0(&r->on_close);
+  readable_release(r);
+  readable_ended(r);
+}
+
+// `destroy`'s callback, a tick after the iterator was closed, and the close a
+// tick after that.
+static void from_destroyed_tick(void *ctx) { from_tick(ctx, from_close_tick); }
+static void from_destroyed(void *ctx) { from_tick(ctx, from_destroyed_tick); }
+
+static void from_gen_close(void *ctx) { ts_gen_close(ctx); }
+
+// The stream is over, whatever it was doing. `err` is handed over.
+//
+// The iterator is told, which for a generator stopped at a `yield` is
+// `return()`: the body resumes there and runs each `finally` on its way out.
+// An async generator has no such entry here, so one is let go when the stream
+// is, exactly as a `break` out of a `for await` over one leaves it.
+//
+// What is queued stays readable until `close`, which is node's order: a `data`
+// listener that destroys the stream is still handed the chunk read ahead of it.
+static void from_destroy(TsReadable *r, void *err, const TsElemOps *ops) {
+  FromSource *s = r->from;
+  if (s->destroyed) {
+    from_reason_drop(&err, &ops);
+    return;
+  }
+  if (err && !s->error) {
+    s->error = err;
+    s->error_ops = ops;
+  } else {
+    from_reason_drop(&err, &ops);
+  }
+  s->destroyed = 1;
+  ts_readable_dup(r);
+  if (s->in_body) {
+    // Node's own answer for a generator closed from inside itself, which
+    // becomes the stream's error where it had none.
+    if (!s->error) {
+      s->error = tsi_error_named("TypeError", "Generator is already running");
+      s->error_ops = tsi_error_ops;
+    }
+  } else if (!s->is_async && tsi_guarded(from_gen_close, s->iter)) {
+    const TsElemOps *thrown_ops = NULL;
+    void *thrown = from_thrown(&thrown_ops);
+    if (s->error) {
+      from_reason_drop(&thrown, &thrown_ops);
+    } else {
+      s->error = thrown;
+      s->error_ops = thrown_ops;
+    }
+  }
+  if (s->stepping) {
+    s->destroy_waits = 1;
+    ts_readable_drop(r);
+    return;
+  }
+  tsi_defer(from_destroyed, r, readable_failed_drop);
+}
+
+static void from_end_tick(void *ctx) {
+  TsReadable *r = ctx;
+  FromSource *s = r->from;
+  if (s->error || s->close_emitted || s->end_emitted || s->length) return;
+  s->end_emitted = 1;
+  stream_done(&r->done, &r->done_how, &r->done_error, TS_DONE_ENDED, NULL);
+  tsi_emit0(&r->on_end);
+  if (s->web) tsi_stream_close(s->web);
+  from_settled(r, FROM_ITER_ENDED, NULL, NULL);
+  from_destroy(r, NULL, NULL);
+}
+
+static void from_end_readable(TsReadable *r) {
+  FromSource *s = r->from;
+  if (s->end_emitted) return;
+  s->ended = 1;
+  from_tick(r, from_end_tick);
+}
+
+// What `push(chunk)` answers: whether the iterator may be asked again at once.
+// The chunk is handed over.
+static int from_push(TsReadable *r, void *chunk) {
+  FromSource *s = r->from;
+  if (s->ended || s->destroyed || s->error) {
+    from_chunk_drop(r, chunk);
+    return 0;
+  }
+  s->reading = 0;
+  if (s->flow == FROM_FLOWING && !s->sync && s->length == 0 && from_data_listening(r)) {
+    from_emit_data(r, chunk);
+    from_chunk_drop(r, chunk);
+  } else {
+    FromChunk *c = calloc(1, sizeof *c);
+    if (!c) trap("out of memory reading an iterator into a stream");
+    c->value = chunk;
+    if (s->tail) s->tail->next = c;
+    else s->head = c;
+    s->tail = c;
+    s->length++;
+    if (s->need_readable) from_emit_readable(r);
+  }
+  from_maybe_read_more(r);
+  return !s->ended && s->length == 0;
+}
+
+// `push(null)`: the iterator ran out.
+static void from_push_end(TsReadable *r) {
+  FromSource *s = r->from;
+  s->reading = 0;
+  if (s->ended) return;
+  s->ended = 1;
+  if (s->sync) {
+    from_emit_readable(r);
+    return;
+  }
+  s->need_readable = 0;
+  s->emitted_readable = 1;
+  from_readable_tick(r);
+}
+
+typedef struct {
+  TsGen *g;
+  int32_t yielded;
+} FromNext;
+
+static void from_gen_next(void *ctx) {
+  FromNext *n = ctx;
+  n->yielded = ts_gen_next(n->g);
+}
+
+// A generator is asked until the stream has one chunk it has not handed on,
+// which with a mark of one is once per `read`.
+static void from_pull_sync(TsReadable *r) {
+  FromSource *s = r->from;
+  for (;;) {
+    FromNext n = {s->iter, 0};
+    s->in_body = 1;
+    int threw = tsi_guarded(from_gen_next, &n);
+    s->in_body = 0;
+    if (threw) {
+      const TsElemOps *ops = NULL;
+      void *thrown = from_thrown(&ops);
+      from_destroy(r, thrown, ops);
+      return;
+    }
+    if (!n.yielded) {
+      from_push_end(r);
+      return;
+    }
+    uint64_t bits = ts_gen_value(s->iter);
+    void *chunk = NULL;
+    memcpy(&chunk, &bits, sizeof chunk);
+    if (!chunk || from_push(r, chunk)) continue;
+    s->pulling = 0;
+    return;
+  }
+}
+
+typedef struct {
+  TsReadable *r;
+  TsPromise *p;
+} FromStep;
+
+static void from_step_drop(void *ctx) {
+  FromStep *w = ctx;
+  ts_promise_drop(w->p);
+  ts_readable_drop(w->r);
+  free(w);
+}
+
+static void from_stepped(void *ctx);
+
+typedef struct {
+  TsAsyncGen *g;
+  TsPromise *p;
+} FromAsk;
+
+static void from_agen_step(void *ctx) {
+  FromAsk *a = ctx;
+  a->p = ts_agen_step(a->g);
+}
+
+// An async generator is asked for one step, which runs its body as far as the
+// first thing it waits for before this returns: node's `iterator.next()` does
+// the same from inside `read`, and that is what puts the generator a step
+// ahead of the loop reading it.
+static void from_pull_async(TsReadable *r) {
+  FromSource *s = r->from;
+  FromAsk ask = {s->iter, NULL};
+  if (tsi_guarded(from_agen_step, &ask)) {
+    const TsElemOps *ops = NULL;
+    void *thrown = from_thrown(&ops);
+    from_destroy(r, thrown, ops);
+    return;
+  }
+  FromStep *w = calloc(1, sizeof *w);
+  if (!w) trap("out of memory reading an iterator into a stream");
+  w->r = r;
+  ts_readable_dup(r);
+  w->p = ask.p;
+  s->stepping = 1;
+  tsi_promise_continue(w->p, from_stepped, w, from_step_drop);
+}
+
+static void from_stepped(void *ctx) {
+  FromStep *w = ctx;
+  TsReadable *r = w->r;
+  FromSource *s = r->from;
+  s->stepping = 0;
+  if (s->destroy_waits) {
+    // Whatever the step produced has nowhere to go, and the close that was
+    // waiting for it carries on.
+    s->destroy_waits = 0;
+    s->pulling = 0;
+    ts_readable_dup(r);
+    tsi_defer(from_destroyed, r, readable_failed_drop);
+    return;
+  }
+  if (tsi_promise_state(w->p) == 2) {
+    const TsElemOps *ops = NULL;
+    void *thrown = tsi_promise_take_rejection(w->p, &ops);
+    from_destroy(r, thrown, ops);
+    return;
+  }
+  if (ts_agen_step_done(w->p)) {
+    from_push_end(r);
+    return;
+  }
+  uint64_t bits = ts_promise_take_value(w->p);
+  void *chunk = NULL;
+  memcpy(&chunk, &bits, sizeof chunk);
+  if (!chunk || from_push(r, chunk)) from_pull_async(r);
+  else s->pulling = 0;
+}
+
+// `from.js`'s `_read`.
+static void from_pull(TsReadable *r) {
+  FromSource *s = r->from;
+  if (s->pulling) return;
+  s->pulling = 1;
+  if (s->is_async) from_pull_async(r);
+  else from_pull_sync(r);
+}
+
+static int from_how_much(const FromSource *s, int take) {
+  return take && !(s->length == 0 && s->ended);
+}
+
+// `read()` where `take` is set and `read(0)` where it is not. The chunk is
+// handed over.
+static void *from_read(TsReadable *r, int take) {
+  FromSource *s = r->from;
+  if (take) s->emitted_readable = 0;
+  if (!take && s->need_readable && (s->length >= 1 || s->ended)) {
+    if (s->length == 0 && s->ended) from_end_readable(r);
+    else from_emit_readable(r);
+    return NULL;
+  }
+  int n = from_how_much(s, take);
+  if (n == 0 && s->ended) {
+    if (s->length == 0) from_end_readable(r);
+    return NULL;
+  }
+  int wanted = s->need_readable || s->length == 0 || s->length - n < 1;
+  if (wanted && !s->ended && !s->reading && !s->destroyed && !s->error) {
+    s->reading = 1;
+    s->sync = 1;
+    if (s->length == 0) s->need_readable = 1;
+    from_pull(r);
+    s->sync = 0;
+    if (!s->reading) n = from_how_much(s, take);
+  }
+  void *chunk = NULL;
+  if (n > 0 && s->head) {
+    FromChunk *c = s->head;
+    s->head = c->next;
+    if (!s->head) s->tail = NULL;
+    s->length--;
+    chunk = c->value;
+    free(c);
+  }
+  if (!chunk && s->length <= 1) s->need_readable = 1;
+  if (s->length == 0) {
+    if (!s->ended) s->need_readable = 1;
+    else if (take) from_end_readable(r);
+  }
+  if (chunk && !s->error_emitted && !s->close_emitted) from_emit_data(r, chunk);
+  return chunk;
+}
+
+static void from_flow(TsReadable *r) {
+  FromSource *s = r->from;
+  while (s->flow == FROM_FLOWING) {
+    void *chunk = from_read(r, 1);
+    if (!chunk) return;
+    from_chunk_drop(r, chunk);
+  }
+}
+
+static void from_resume_tick(void *ctx) {
+  TsReadable *r = ctx;
+  FromSource *s = r->from;
+  if (!s->reading) from_read(r, 0);
+  s->resume_scheduled = 0;
+  from_flow(r);
+  if (s->flow == FROM_FLOWING && !s->reading) from_read(r, 0);
+}
+
+static void from_resume(TsReadable *r) {
+  FromSource *s = r->from;
+  if (s->flow == FROM_FLOWING || s->destroyed) return;
+  // A stream something is iterating does not flow, and is still read once.
+  s->flow = s->iterating ? FROM_PAUSED : FROM_FLOWING;
+  if (s->resume_scheduled) return;
+  s->resume_scheduled = 1;
+  from_tick(r, from_resume_tick);
+}
+
+static void from_pause(TsReadable *r) { r->from->flow = FROM_PAUSED; }
+
+// A `data` listener starts the flow unless the stream was paused by name.
+static void from_listened(TsReadable *r) {
+  if (r->from->flow != FROM_PAUSED) from_resume(r);
+}
+
+typedef struct {
+  TsReadable *r;
+  void *chunk;
+} FromTake;
+
+static void from_take(void *ctx) {
+  FromTake *t = ctx;
+  t->chunk = from_read(t->r, 1);
+}
+
+// One turn of the loop node's async iterator runs: a chunk where there is one,
+// the outcome where the stream is over, and otherwise the step stays parked
+// for the next `readable`.
+static void from_step_try(TsReadable *r) {
+  FromSource *s = r->from;
+  if (!s->waiting) return;
+  FromTake take = {r, NULL};
+  // A read hands the chunk to any `data` listener as well, and one that throws
+  // ends the loop with what it threw, the stream destroyed on the way out.
+  if (!s->destroyed && tsi_guarded(from_take, &take)) {
+    const TsElemOps *ops = NULL;
+    void *thrown = from_thrown(&ops);
+    TsPromise *failed = s->waiting;
+    s->waiting = NULL;
+    from_destroy(r, NULL, NULL);
+    if (failed) {
+      tsi_promise_reject_with(failed, thrown, ops);
+      ts_promise_drop(failed);
+    } else {
+      from_reason_drop(&thrown, &ops);
+    }
+    return;
+  }
+  void *chunk = take.chunk;
+  TsPromise *p = s->waiting;
+  if (!p) {
+    from_chunk_drop(r, chunk);
+    return;
+  }
+  if (chunk) {
+    tsi_promise_settle_ptr(p, chunk);
+  } else if (s->iter_state == FROM_ITER_FAILED) {
+    if (s->iter_error && s->iter_error_ops && s->iter_error_ops->dup)
+      s->iter_error_ops->dup(s->iter_error);
+    tsi_promise_reject_with(p, s->iter_error, s->iter_error_ops);
+  } else if (s->iter_state == FROM_ITER_ENDED) {
+    tsi_promise_end(p);
+  } else {
+    return;
+  }
+  s->waiting = NULL;
+  ts_promise_drop(p);
+}
+
+static void from_woken(void *ctx) {
+  TsReadable *r = ctx;
+  r->from->waking = 0;
+  from_step_try(r);
+}
+
+// The parked step is retried a turn later, which is the promise node's
+// iterator awaits being resolved by its `readable` listener.
+static void from_wake(TsReadable *r) {
+  FromSource *s = r->from;
+  if (!s->waiting || s->waking) return;
+  s->waking = 1;
+  ts_readable_dup(r);
+  tsi_defer(from_woken, r, readable_failed_drop);
+}
+
+static void from_read0_tick(void *ctx) { from_read(ctx, 0); }
+
+static TsPromise *from_step(TsReadable *r) {
+  FromSource *s = r->from;
+  TsPromise *p = tsi_promise_for(r->chunk_ops);
+  // One consumer steps a stream at a time, which is all a `for await` is.
+  if (s->waiting) {
+    tsi_promise_end(p);
+    return p;
+  }
+  ts_readable_dup(r);
+  if (!s->iterating) {
+    s->iterating = 1;
+    if (!s->end_emitted) {
+      s->need_readable = 1;
+      s->flow = FROM_PAUSED;
+      s->emitted_readable = 0;
+      if (s->length) from_emit_readable(r);
+      else if (!s->reading) from_tick(r, from_read0_tick);
+    }
+  }
+  ts_promise_dup(p);
+  s->waiting = p;
+  from_step_try(r);
+  ts_readable_drop(r);
+  return p;
+}
+
+// A `for await` left before the stream ran out, by a `break` or by a throw,
+// which destroys it: that is what gives a generator its `return()`. One that
+// ran to the end has been destroyed already and this finds nothing to do.
+void ts_readable_abandon(TsReadable *r) {
+  if (r && r->from) from_destroy(r, NULL, NULL);
+}
+
+static void from_web_want(void *source, int on) {
+  if (on) from_resume(source);
+  else from_pause(source);
+}
+
+static TsPromise *from_web_cancel(void *source) {
+  from_destroy(source, NULL, NULL);
+  return NULL;
+}
+
+static const TsStreamSource from_web_ops = {from_web_want, from_web_cancel};
+
+static void from_web_release(void *holder) {
+  TsReadable *r = holder;
+  if (r->from) r->from->web = NULL;
+  ts_readable_drop(r);
+}
+
+// The web stream over this one, with a reference of its own. Node's adapter
+// pauses the stream and listens for `data`, resuming when the web side asks
+// for more and pausing again when it is full, and this is that.
+static TsStream *from_web(TsReadable *r, int hears) {
+  FromSource *s = r->from;
+  if (hears) s->web_hears = 1;
+  if (s->web) {
+    ts_stream_dup(s->web);
+    return s->web;
+  }
+  TsStream *web = tsi_stream_new_of(r, &from_web_ops, 1, r->chunk_ops);
+  ts_readable_dup(r);
+  tsi_stream_hold(web, r, from_web_release);
+  s->web = web;
+  if (s->error_emitted) {
+    if (s->error_ops && s->error_ops->dup) s->error_ops->dup(s->error);
+    tsi_stream_fail_with(web, s->error, s->error_ops);
+  } else if (s->end_emitted) {
+    tsi_stream_close(web);
+  } else if (s->close_emitted) {
+    tsi_stream_fail(web, "Premature close");
+  } else {
+    s->flow = FROM_PAUSED;
+  }
+  return web;
+}
+
+static TsReadable *readable_over_iterator(void *iter, int is_async,
+                                          const TsElemOps *chunk_ops) {
+  TsReadable *r = readable_new(chunk_ops ? chunk_ops : &ts_elem_array);
+  FromSource *s = calloc(1, sizeof *s);
+  if (!s) trap("out of memory reading an iterator into a stream");
+  s->iter = iter;
+  s->is_async = is_async;
+  r->from = s;
+  return r;
+}
+
+TsReadable *ts_readable_from_gen(TsGen *g) {
+  ts_gen_dup(g);
+  return readable_over_iterator(g, 0, ts_gen_value_ops(g));
+}
+
+TsReadable *ts_readable_from_agen(TsAsyncGen *g) {
+  ts_agen_dup(g);
+  return readable_over_iterator(g, 1, tsi_agen_value_ops(g));
+}
+
 // `Readable.toWeb(rs)`, which is the stream that was underneath all along.
 //
 // Not a second object wrapping the first: the queue, the appetite reaching the
@@ -602,6 +1411,7 @@ TsReadable *ts_readable_from(TsArray *items) {
 // would have, which is the rule `for await` over a `Readable` already follows:
 // a chunk arrives in one place or the other and never both.
 TsStream *ts_readable_to_web(TsReadable *r) {
+  if (r->from) return from_web(r, 1);
   ts_stream_dup(r->inner);
   return r->inner;
 }
@@ -1144,14 +1954,41 @@ void ts_node_writable_end(TsNodeWritable *w) {
   tsi_writable_finish(w->inner);
 }
 
-void ts_node_writable_destroy(TsNodeWritable *w) {
+static void writable_destroyed_drop(void *ctx) {
+  Destroyed *d = ctx;
+  if (d->err && tsi_error_ops) tsi_error_ops->drop(d->err);
+  ts_promise_drop(d->turn);
+  ts_node_writable_drop(d->stream);
+  free(d);
+}
+
+static void writable_destroyed(void *ctx) {
+  Destroyed *d = ctx;
+  TsNodeWritable *w = d->stream;
+  tsi_emit1(&w->on_error, d->err);
+  tsi_emit0(&w->on_close);
+  node_writable_release(w);
+  // The sink's own reference, and `d` is still holding one until its drop.
+  if (w->sink) sink_let_go(w->sink);
+}
+
+// `err` is `destroy(error)`'s, borrowed, and absent for a plain `destroy()`:
+// with one, `finished` answers it and `error` goes out ahead of `close`, both
+// a turn of the loop later, as the read half's do and for the same reason.
+void ts_node_writable_destroy(TsNodeWritable *w, void *err) {
   if (w->finished) return;
   if (w->inner) tsi_writable_fail(w->inner, "the stream was destroyed");
   w->finished = 1;
-  {
-    void *err = tsi_error_new("Premature close");
+  if (err) {
     stream_done(&w->done, &w->done_how, &w->done_error, TS_DONE_FAILED, err);
-    if (err && tsi_error_ops) tsi_error_ops->drop(err);
+    ts_node_writable_dup(w);
+    destroyed_later(w, err, writable_destroyed, writable_destroyed_drop);
+    return;
+  }
+  {
+    void *early = tsi_error_new("Premature close");
+    stream_done(&w->done, &w->done_how, &w->done_error, TS_DONE_FAILED, early);
+    if (early && tsi_error_ops) tsi_error_ops->drop(early);
   }
   tsi_emit0(&w->on_close);
   node_writable_release(w);
@@ -1279,7 +2116,15 @@ static void pipe_settled(void *ctx) {
     if (w->out) tsi_promise_settle_void(w->out);
     return;
   }
-  void *err = ts_promise_take_error(w->p);
+  // The reason is released through the pair it was rejected with. A stream
+  // over a generator fails with whatever the generator threw, which need not
+  // be an `Error`, and one of those cannot be handed to a listener or to a
+  // callback, each of which was compiled to take one.
+  const TsElemOps *ops = NULL;
+  void *reason = tsi_promise_take_rejection(w->p, &ops);
+  void *err = tsi_error_of(reason, ops);
+  if (reason && !err && (w->cb || (w->out && tsi_listening(w->dst->on_error))))
+    trap("a stream failed with a value that is not an Error, which a listener cannot be handed");
   // Only a `pipeline` takes the destination down with the source. Node's
   // `pipe` forwards no error at all, which its own documentation warns about
   // and is the whole reason `pipeline` exists: a destination there stays open
@@ -1296,15 +2141,19 @@ static void pipe_settled(void *ctx) {
   if (w->cb) call_cb(w->cb, err);
   if (w->out) {
     // Hands the reference over rather than lending it, which is what
-    // `ts_promise_take_error` produced.
-    tsi_promise_reject_owned(w->out, err);
+    // `tsi_promise_take_rejection` produced.
+    tsi_promise_reject_with(w->out, reason, ops);
     return;
   }
-  if (err && tsi_error_ops) tsi_error_ops->drop(err);
+  if (reason && ops && ops->drop) ops->drop(reason);
 }
 
 static void pipe_watch(TsReadable *r, TsNodeWritable *dst, void *cb, TsPromise *out) {
-  if (!r->inner || !dst->inner) {
+  // A stream over an iterator is piped as node pipes one, by listening to it:
+  // the web stream is made here and the pipe below holds it.
+  TsStream *made = r->from && dst->inner ? from_web(r, cb || out) : NULL;
+  TsStream *src = made ? made : r->inner;
+  if (!src || !dst->inner) {
     // Nothing to pipe, so the promise form settles now rather than never:
     // a stream already finished has run to its end as far as a caller
     // awaiting one can tell.
@@ -1312,7 +2161,10 @@ static void pipe_watch(TsReadable *r, TsNodeWritable *dst, void *cb, TsPromise *
     return;
   }
   PipeWatch *w = calloc(1, sizeof *w);
-  if (!w) return;
+  if (!w) {
+    if (made) ts_stream_drop(made);
+    return;
+  }
   w->dst = dst;
   ts_node_writable_dup(dst);
   if (cb) {
@@ -1323,7 +2175,8 @@ static void pipe_watch(TsReadable *r, TsNodeWritable *dst, void *cb, TsPromise *
     ts_promise_dup(out);
     w->out = out;
   }
-  w->p = ts_stream_pipe_to(r->inner, dst->inner);
+  w->p = ts_stream_pipe_to(src, dst->inner);
+  if (made) ts_stream_drop(made);
   tsi_promise_continue(w->p, pipe_settled, w, pipe_watch_drop);
 }
 
