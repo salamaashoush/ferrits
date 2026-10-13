@@ -654,7 +654,16 @@ impl<'a> Infer<'a> {
                         self.set_ty(a.expression.node_id(), t.clone());
                         return t;
                     }
-                    return self.tc_expr(&a.expression, hint);
+                    // Anything else is read as a `const` type parameter's
+                    // argument is, each part keeping the literal it has: an
+                    // object with a property that is not written as a
+                    // literal, `{ group, exact: cli.exact } as const`, was
+                    // read as though the assertion were not there, and
+                    // `group` widened to `string`.
+                    let saved = std::mem::replace(&mut self.const_ctx, true);
+                    let t = self.tc_expr(&a.expression, hint);
+                    self.const_ctx = saved;
+                    return t;
                 }
                 let want = self.resolve(&a.type_annotation);
                 // `never` is the bottom type, so nothing is one and the
