@@ -1363,9 +1363,25 @@ pub enum ModuleExport {
 /// `util.types` is written under its dotted path, and `fs.promises` is the
 /// module `fs/promises`, which node hangs on the parent under that name for
 /// each of the four that have one.
+///
+/// A name with nothing at it and a surface under it is one too:
+/// `module.constants` holds `compileCacheStatus` and no member of its own, and
+/// is spelled out of the name of what it holds.
 pub fn nested_surface(base: &str, name: &str) -> Option<&'static str> {
-    surface_name(&format!("{base}.{name}"))
+    let dotted = format!("{base}.{name}");
+    surface_name(&dotted)
         .or_else(|| (name == "promises").then(|| surface_name(&format!("{base}/promises"))).flatten())
+        .or_else(|| {
+            // Not a class, whose `prototype` is a surface under its name and
+            // which is a value in its own right.
+            if surface_name(&format!("{dotted}.prototype")).is_some() {
+                return None;
+            }
+            surfaces()
+                .iter()
+                .find(|held| held.len() > dotted.len() && held.starts_with(&dotted) && held.as_bytes()[dotted.len()] == b'.')
+                .map(|held| &held[..dotted.len()])
+        })
 }
 
 /// Resolve named builtin exports once for import binding and dependency discovery.
