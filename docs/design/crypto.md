@@ -617,9 +617,51 @@ closed twice does everywhere else here. `crc32` takes the caller's seed so a
 sum over several chunks is the same call again, and `adler32` beside it is the
 other checksum zlib computes, which node does not export: the surface may
 exceed node's, and a program that writes it does not run there. The options
-object reads `level` and nothing else, because the window, the memory level and
-the strategy each change the bytes, so one accepted and ignored would be a
-wrong answer rather than a gap.
+object reads `level` and, on the one-shot shapes, `maxOutputLength`, and
+nothing else, because the window, the memory level and the strategy each
+change the bytes, so one accepted and ignored would be a wrong answer rather
+than a gap. Which names are options, and of which members, is one list in
+`crates/tsllvm/src/api/zlib.rs` that the type rule and the lowering both ask;
+the defaults and the ranges are the runtime's, read the way node's
+`checkRangesOrGetDefault` reads them, so a NaN is the default and anything
+else out of range is node's `ERR_OUT_OF_RANGE` in node's words. Those words
+carry the number, and writing a double as JavaScript does is 16,380 bytes of
+tables measured in a program that prints none, so `runtime/zlib.c` does not
+name `ts_num_to_str`: a call that wrote options hands the helper its address
+and a call that wrote none hands it nothing, every number it can then meet
+being a default and whole.
+
+**A failed one-shot is told apart the way node tells it.** A program that
+inflates what it was sent bounds the answer and reads the error's `code`:
+`ERR_BUFFER_TOO_LARGE` on a `RangeError` for an answer past `maxOutputLength`,
+and for a stream the library refused a plain `Error` carrying zlib's status as
+`errno` and its name as `code`, -3 and `Z_DATA_ERROR`, with zlib's own message
+or node's `unexpected end of file` for input that stopped short. Both are
+built in `runtime/fs.c` beside the system errors, on the same fields, and
+neither goes through libuv's table.
+
+A stream can be too long and broken at once, and which of the two node reports
+is decided by how its one-shot is written: sixteen kilobytes of room a step,
+the library's refusal asked about first and the bound second. Reading that way
+always would cost every program the copy into zlib's window a short step
+forces, so the transform runs in as few calls as its buffer allows, holds at
+most one byte past the bound, and only a call that is about to fail reads the
+stream a second time, into room that is thrown away, to learn the order. The
+callback form goes through node's `Transform`, which writes the data without
+finishing and finishes with a second write of nothing, so for input that ends
+early it counts the last step's bytes before it learns the input is short; the
+promise-returning names here follow that and the `Sync` names follow the
+other. `tests/conformance/zlib_max_output_length.ts` holds the synchronous
+half to node at every bound either side of a step and `tests/extensions/zlib.ts`
+the other.
+
+A gzip stream is every member it holds: after one ends, a byte that is not a
+zero starts another and zeroes are padding, which is node's binding's rule and
+is why two members joined end to end inflate to both and a member followed by
+anything else is `incorrect header check`. The length a gzip trailer carries
+sizes the first allocation, and it is held to what deflate can expand to, 1032
+to 1, because it is whatever the sender wrote: twenty bytes claiming four
+gigabytes are read as twenty bytes.
 
 Two neighbours use the same library through the same rule that keeps `tls.c`
 out of `net.c`. `CompressionStream` and `DecompressionStream` are built over
@@ -710,7 +752,8 @@ reason is beside the line in `crates/tsllvm/src/api/`.
   argument arrives as `boolean` whichever way it was written, so it is refused
   whole and `getPeerCertificate()` is the flat object.
 - A `jwk` key format, a computed algorithm name, an algorithm option the named
-  algorithm has no use for, a `zlib` option other than `level`, a second
+  algorithm has no use for, a `zlib` option other than `level` and
+  `maxOutputLength`, a second
   encoding argument to `update`, and a string key or iv to `createCipheriv`,
   each for the reason given in its section.
 
