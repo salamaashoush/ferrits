@@ -262,6 +262,28 @@ as a continuation of the assignment's test and one of its paths went round
 the store; typescript-go's `IsLogicalExpression` is `||`, `&&` and `??`
 and nothing else. `tests/conformance/nullish_assign_narrows.ts`.
 
+Hono stopped on seven declarations, and six of them were types that hold
+themselves. An alias that is itself the container, `type Tree = { [k:
+string]: string | Tree }`, reserves a sum for what it holds as a union
+alias already reserved one for itself (`recursive_container_alias`). That
+let the library's `JSONParsed<T>` be read, a conditional type applied to
+such a type. It comes to a record of itself applied to what the record
+holds. A generic alias met again under the same arguments, inside
+something its answer holds, is the tagged type that answer will be,
+reserved and filled when the reading that began it ends
+(`instances_held`). `tsc` reports TS2589 for the same application where it
+is forced. A conditional type's test is a question about types. There an
+array of numbers is a `readonly unknown[]`, `object` is one member and not
+the shapes that hold one, and a `bigint` is no `object`. An object type as
+a pattern is matched a member at a time, which is what
+`T extends { toJSON(): infer J }` asks.
+What is left of the seven is a function declared with a `this` parameter
+and held in a class field. Recursive sums other than the JSON document
+still have no `JSON.stringify` writer and no checked read out of an
+`unknown`, both refused by name, and the check stage has no deferred type
+references yet, so a `for...of` over `type Nest = (number | Nest)[]` binds
+an `any` and nothing narrows it.
+
 A store through a key that names several properties, `entry[field] = map`
 with `field` one of two names, took one type across the set. It takes the
 one of their types every other accepts now, `tsc`'s intersection among
