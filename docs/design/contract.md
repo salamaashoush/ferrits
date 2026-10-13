@@ -150,7 +150,13 @@ the answer.
   wrong offsets. Calling a method the value lacks throws in node too, one step
   later; reading a field it lacks answers `undefined` there and throws here.
   `tests/conformance/class_downcast.ts` and
-  `tests/divergent/class_downcast_wrong.ts`.
+  `tests/divergent/class_downcast_wrong.ts`. An interface asserted to a
+  class that has its members is the same test, made on the object behind
+  it, and `(x as any).m()` is that assertion to the class that has `m`: a
+  value of another class stops at the assertion, where node throws
+  `x.m is not a function` at the call.
+  `tests/conformance/any_member_call.ts` and
+  `tests/divergent/interface_downcast_wrong.ts`.
 - An assertion through a container is checked where it is written too.
   `xs as string[]` over a `(string | undefined)[]` asks each slot, and
   `p as Promise<T>` over a `Promise<T | undefined>` asks where the promise

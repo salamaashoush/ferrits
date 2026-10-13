@@ -284,10 +284,28 @@ array of numbers is a `readonly unknown[]`, `object` is one member and not
 the shapes that hold one, and a `bigint` is no `object`. An object type as
 a pattern is matched a member at a time, which is what
 `T extends { toJSON(): infer J }` asks.
-What is left of the seven is a function declared with a `this` parameter
-and held in a class field. Recursive sums other than the JSON document
-still have no `JSON.stringify` writer and no checked read out of an
-`unknown`, both refused by name.
+Recursive sums other than the JSON document still have no
+`JSON.stringify` writer and no checked read out of an `unknown`, both
+refused by name.
+
+The seventh was a function declared with a `this` parameter and held in a
+class field, the reg-exp router's `match`. Four rules stood behind the one
+refusal. A function declaration with a `this` parameter is a function
+whose entry takes a receiver (`FnSig::receiver`), as a function expression
+written with one already was, and a function type that declares one is a
+slot that passes it. `typeof f<A, B>` is the declaration read under the
+arguments written, off the declaration itself so that a member written
+above the function can name it. A generic function named as a value is
+the instantiation its position declares: `tsc` infers from the position's
+parameters and result to the declaration's, and `generic_as_value` does
+the same where it answered the widest instantiation before. And
+`(this as any).buildAllMatchers()` reaches a member the receiver's type
+does not declare. The program is closed, so the classes a value of that
+type can be are all in hand: the one that has the member is found while
+compiling, and the assertion is the downcast to it, checked as every
+downcast is. A view read as the class behind it is that downcast too,
+`router as RegExpRouter<T>` over a `Router<T>`. Two classes with the
+member, or one instantiated after the call was read, is refused by name.
 
 The check stage still read such an alias wrongly where an array held it.
 `type Nest = (number | Nest)[]` was resolved while `Nest` itself was
