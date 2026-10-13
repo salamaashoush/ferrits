@@ -1374,6 +1374,19 @@ impl<'a> Infer<'a> {
                 );
                 return;
             }
+            // One of node's modules where a structural type is wanted, and a
+            // member it does not answer the way the type asks: the member and
+            // the reason are what a reader can act on.
+            if let (Ty::Module(crate::loader::Dep::Builtin(module)), Ty::Iface(i) | Ty::Shape(i)) =
+                (got.inner(), want.inner())
+                && let Some(why) = self.a.shapes[*i as usize]
+                    .fields
+                    .iter()
+                    .find_map(|f| self.type_relation().module_lacks(module, *i, f))
+            {
+                self.err(span, format!("expected `{w}`, found `{g}`: {why}"));
+                return;
+            }
             self.err(span, format!("expected `{w}`, found `{g}`"));
         }
     }

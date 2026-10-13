@@ -2592,7 +2592,7 @@ impl<'a> Builder<'a> {
             if let Some((module, member)) = self.a.imports.get(&sym).cloned()
                 && (crate::api::property(&module, &member).is_some()
                     || crate::api::find(&module, &member)
-                        .is_some_and(|m| m.value.is_some() || m.plain_call()))
+                        .is_some_and(|m| m.has_value()))
             {
                 let m = crate::api::resolved(&module).unwrap_or("");
                 return self.module_property(Dep::Builtin(m), &member, id.span, id.node_id());

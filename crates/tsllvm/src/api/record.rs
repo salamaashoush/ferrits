@@ -436,6 +436,15 @@ options! {
     // other kind answers `isTTY` with nothing, which is a `styleText` that
     // colours on `FORCE_COLOR` alone.
     StyleTextOptions { validateStream: Bool, stream: Stdio }
+
+    // What four of `node:fs`'s members take where one is held as a value:
+    // the options its lowering reads, at the types it reads them at. An
+    // option that decides a result type is not among them, a function having
+    // one result, so `readdir` held as a value lists names.
+    MkdirOptions { recursive: Bool, mode: Num }
+    RmOptions { recursive: Bool, force: Bool }
+    ReaddirOptions { recursive: Bool }
+    CpOptions { recursive: Bool, force: Bool, errorOnExist: Bool }
 }
 
 /// Every record, checked against the C struct of the same name.

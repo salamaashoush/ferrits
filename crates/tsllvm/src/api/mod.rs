@@ -110,6 +110,14 @@ pub enum Lower {
     /// behind it, or a lowering surviving the member it was written for: both
     /// are `rustc` errors now rather than something a program finds.
     Custom(crate::build::lower::Lowering),
+    /// Control flow as `Custom` is, written against the member's arguments
+    /// rather than against the call that wrote them.
+    ///
+    /// An argument reaches one of these as an expression or as a value, and
+    /// its options are read through `build/options.rs` either way, so the same
+    /// function lowers the call, the member held as a value, and the entry a
+    /// module standing behind an interface answers a method with.
+    Args(crate::build::lower::ArgsLowering),
     /// An LLVM intrinsic over doubles, named without its `llvm.` and `.f64`.
     /// These fold at compile time for a constant argument and become one
     /// instruction otherwise, which is why they are not runtime calls.
@@ -286,6 +294,20 @@ pub trait Ret {
     /// the alphabetical one and conflict with every literal that wrote the
     /// same layout out.
     fn keys_of(&self, shape: u32) -> Vec<String>;
+    /// What the argument at `n` says of the option `key`, wherever the
+    /// options are: written at the call, held in a value, or standing alone
+    /// where the bag goes, as `readFile(p, "utf8")` writes its encoding.
+    ///
+    /// `written_opt` is this question asked of a literal alone. A rule that
+    /// decides a result by an option asks here instead, because the type of a
+    /// value says as much as the literal did wherever it is a literal type,
+    /// which is also what `tsc`'s overloads key on.
+    fn option(&self, n: usize, key: &str) -> Said {
+        match self.written_opt(n, key) {
+            Some(written) => Said::Known(written),
+            None => said_by_type(self.args().get(n), key, &|shape| self.fields_of(shape)),
+        }
+    }
     /// Whether the program declares a class, for a member that rejects with
     /// one: `Promise.any` needs an `AggregateError` to exist.
     fn has_class(&self, name: &str) -> bool;
@@ -356,6 +378,35 @@ pub trait Ret {
     fn wanted(&self) -> Option<Ty> { None }
 }
 
+/// What a rule is told of one option.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Said {
+    /// Nothing: no such argument, or one whose type has no member of the name.
+    Absent,
+    /// A constant while compiling, spelled the way `written_opt` spells one.
+    Known(String),
+    /// Whatever the value holds as the program runs, which is of this type.
+    Runs(Ty),
+    /// The same, where the option or the bag holding it may also be missing.
+    Maybe(Ty),
+}
+
+/// `Ret::option` answered from the argument's type: a member whose type is a
+/// literal is a constant wherever the object is held.
+pub fn said_by_type(arg: Option<&Ty>, key: &str, fields_of: &dyn Fn(u32) -> Vec<crate::infer::Field>) -> Said {
+    let Some(arg) = arg else { return Said::Absent };
+    let (Ty::Shape(shape) | Ty::Iface(shape)) = arg.inner() else { return Said::Absent };
+    let Some(field) = fields_of(*shape).into_iter().find(|f| f.name == key) else { return Said::Absent };
+    let missing = arg.is_opt() || field.optional || field.ty.is_opt();
+    match (missing, field.ty.inner()) {
+        (_, Ty::Undef | Ty::Null | Ty::Void) => Said::Absent,
+        (false, Ty::BoolLit(b)) => Said::Known(b.to_string()),
+        (false, Ty::StrLit(s)) => Said::Known(s.clone()),
+        (false, held) => Said::Runs(held.clone()),
+        (true, held) => Said::Maybe(held.clone()),
+    }
+}
+
 /// The result as a function of what was written at the call.
 ///
 /// `Err` carries the message, so a refusal still names the member and says
@@ -424,6 +475,14 @@ pub struct Member {
     /// cannot say it. See [`ParamsFrom`]. Most members have nothing here.
     pub params_from: Option<ParamsFrom>,
     pub tuple_args: &'static [usize],
+    /// The layout the member's last parameter is where the member is held as
+    /// a value, named in `record::OPTIONS`.
+    ///
+    /// At a call that parameter is `Opts`, and what was passed is read as
+    /// whatever it is. A function has to say what it takes, so the value's
+    /// signature names the options the member reads with the types it reads
+    /// them at, every one of them optional.
+    pub bag: Option<&'static str>,
     pub lower: Lower,
     pub value: Option<crate::build::lower::ValueLowering>,
 }
@@ -451,8 +510,16 @@ impl Member {
         i >= self.min && spec.iter().any(|a| matches!(a, Arg::AtOr(j, _) | Arg::AtOrLen(j) | Arg::Have(j) if *j == i))
     }
 
+    /// Whether the member read as a value is a function: one runtime call,
+    /// a lowering written for the value, or one written against arguments
+    /// wherever they come from.
+    pub fn has_value(&self) -> bool {
+        !self.is_property
+            && (self.value.is_some() || self.plain_call() || matches!(self.lower, Lower::Args(_)))
+    }
+
     pub fn value_type(&self) -> Option<Ty> {
-        if self.value.is_none() && !self.plain_call() {
+        if !self.has_value() {
             return None;
         }
         let mut params: Vec<Ty> = (self.params)(&Ty::Void).into_iter()
@@ -461,9 +528,18 @@ impl Member {
         // function value has no call to read: it is the member with what it
         // requires. `fs.fstatSync` held as a value takes a descriptor and
         // answers a `Stats`, there being nowhere for `bigint: true` to have
-        // been written.
-        if self.ret_from.is_some() && !self.is_variadic {
-            params.truncate(self.min);
+        // been written. A member naming its options keeps them, as the
+        // layout a function can say it takes.
+        match self.bag {
+            Some(bag) => {
+                if let Some(last) = params.last_mut() {
+                    *last = Ty::Class(format!("@rec {bag}")).opt();
+                }
+            }
+            None if (self.ret_from.is_some() || matches!(self.lower, Lower::Args(_))) && !self.is_variadic => {
+                params.truncate(self.min);
+            }
+            None => {}
         }
         Some(Ty::Fn(Box::new(crate::ty::FnTy::with_rest(
             params, (self.ret)(&Ty::Void), self.min, false,
@@ -822,13 +898,14 @@ macro_rules! t {
     // The same cell where node's own declarations say `any`, so a member read
     // off it is checked where it is read rather than refused.
     ($r:expr, Any) => { Ty::Any };
-    // An options bag read at the call rather than lowered as a value.
+    // An options bag read by the lowering rather than checked against a type.
     //
-    // It is `unknown` because the checker has no type for "an object literal
-    // whose keys this member names", shapes being interned per program and so
+    // It is `unknown` because the checker has no type for "an object whose
+    // keys this member names", shapes being interned per program and so
     // unspellable in a `'static` table. What checks the keys is the lowering,
-    // which has the literal in front of it and refuses a name it does not
-    // know; what this arm buys is that the declaration says so.
+    // which reads them off the literal or off the type of the value holding
+    // them (`build/options.rs`) and refuses a name it does not know; what
+    // this arm buys is that the declaration says so.
     ($r:expr, Opts) => { Ty::Unknown };
     // A field holding another record, named rather than spelled: a shape's id
     // is interning order, so there is no type to write until a program is
@@ -887,12 +964,16 @@ macro_rules! members {
     (@hint $p:ident) => { Some($p) };
     (@value) => { None };
     (@value $p:path) => { Some($p) };
+    // And `bag`, the options a member held as a value takes, by the name
+    // `record::OPTIONS` declares them under.
+    (@bag) => { None };
+    (@bag $p:ident) => { Some(stringify!($p)) };
     ($(
         $module:literal {
             $(
                 $(#[$meta:meta])*
                 $kind:ident $name:ident ( $($ptype:tt),* ) -> $ret:tt
-                    $(tuples [$($tuple:literal),*])? $(hint $hint:ident)? $(from $from:ident)? $(value $value:path)? = $lower:expr ;
+                    $(tuples [$($tuple:literal),*])? $(hint $hint:ident)? $(from $from:ident)? $(bag $bag:ident)? $(value $value:path)? = $lower:expr ;
             )*
         }
     )*) => {
@@ -913,6 +994,7 @@ macro_rules! members {
                     ret_from: members!(@from $($from)?),
                     params_from: members!(@hint $($hint)?),
                     tuple_args: &[$($($tuple),*)?],
+                    bag: members!(@bag $($bag)?),
                     lower: $lower,
                     value: members!(@value $($value)?),
                 },

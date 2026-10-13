@@ -1,14 +1,20 @@
 //! The `fs` members whose arguments decide which behaviour they are.
 //!
-//! Two kinds. `mkdirSync` and `rmSync` read a flag out of an options object,
-//! because it picks between behaviours the runtime already has. The read and
+//! Two kinds. `mkdirSync` and `rmSync` read flags out of an options object,
+//! each picking between behaviours the runtime already has. The read and
 //! write pair are the other kind: node answers a `Buffer` where no encoding
 //! was asked for and a string where one was, and takes a string or any typed
 //! array to write, so one member is three helpers and which one is a question
-//! about what was written rather than about a value.
+//! about the types of what it was handed.
+//!
+//! Most of these are written against `Args` and read their options through
+//! `build/options.rs`, so the object may be written at the call or held in a
+//! value, and the member may be called where a program writes the call, held
+//! as a function, or reached through an interface a module stands behind.
 
+use super::super::options::{Options, Text};
 use super::super::*;
-use super::Cx;
+use super::{Args, Cx, Passed};
 
 /// One argument, or nothing where the call did not write one.
 ///
@@ -32,44 +38,120 @@ fn path_of<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, what: &str) -> R<Operand> {
     Ok(b.materialise(rv, t, r))
 }
 
+/// The same, for a lowering written against its arguments.
+fn path<'a>(b: &mut Builder<'a>, cx: &Args<'a>) -> R<Operand> {
+    let Some(p) = cx.at(0) else {
+        return err(b.file, cx.span, format!("`{}` needs a path", cx.name()));
+    };
+    b.passed_as(p, &Ty::Str, Repr::F64)
+}
+
 /// Whether an expression is a string rather than bytes, which is the whole of
 /// what decides between the two helpers behind a write.
 fn is_string(b: &Builder<'_>, e: &Expression<'_>) -> bool {
     matches!(b.node_ty(e.node_id()).inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
 }
 
-/// The encoding written at the call, as node spells it: the string itself, or
-/// the `encoding` of an options object. `None` means bytes.
+/// What a write was handed, as far as its type says: a string, or bytes.
 ///
-/// It has to be **written out**, and that is not a limitation this could lift:
-/// the encoding decides whether the call answers a string or a `Buffer`, so a
-/// variable there is a result type that is not known until the program runs.
-/// TypeScript's own declarations say the same thing with an overload per
-/// literal. `crate::api::fs::read_file_ty` refuses the same thing with the
-/// same words, so the two halves agree.
-fn encoding_at<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, i: usize) -> R<Option<String>> {
-    let Some(e) = arg_at(cx, i) else { return Ok(None) };
-    match e.without_parentheses() {
-        Expression::StringLiteral(s) => Ok(Some(s.value.to_string())),
-        Expression::ObjectExpression(_) => b.literal_str(Some(e), "encoding", cx.span),
-        Expression::NullLiteral(_) => Ok(None),
-        _ => err(
+/// A member held as a value takes its data as `unknown`, the table having no
+/// spelling for a string or any typed array, and which helper writes it is
+/// decided here rather than as the program runs. That one is refused by name.
+fn writes_text<'a>(b: &Builder<'a>, cx: &Args<'a>, data: &Passed<'a>) -> R<bool> {
+    match b.passed_ty(data).inner() {
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => Ok(true),
+        Ty::TypedArray(_) | Ty::ArrayBuffer => Ok(false),
+        other => err(
             b.file,
             cx.span,
             format!(
-                "`{}` needs its encoding written out at the call, as `\"utf8\"` or \
-                 `{{ encoding: \"utf8\" }}`: it decides whether this answers a string \
-                 or a Buffer, which is not a question a value can answer",
-                cx.name()
+                "`{}` writes a string or a typed array, and which of the two decides the call it makes; \
+                 this is a `{}`, so call it where the data's type says which",
+                cx.name(),
+                b.a.show(other)
             ),
         ),
     }
+}
+
+/// How a read or a write spells its text: `None` is bytes on the way in and
+/// UTF-8 on the way out, which is node's default for each.
+enum Encoding {
+    None,
+    /// Written out, or the one string its type allows: known while compiling.
+    Known(String),
+    /// One of node's names, held in a value.
+    Runs { name: Operand, always: bool },
+}
+
+/// The encoding the options name, as node spells it: the string itself, or
+/// the `encoding` of an options object.
+fn encoding<'a>(b: &mut Builder<'a>, opts: &Options<'a>) -> R<Encoding> {
+    Ok(match b.text(opts, "encoding")? {
+        Text::Absent => Encoding::None,
+        Text::Known(name) => Encoding::Known(name),
+        Text::Runs { value, always } => Encoding::Runs { name: value, always },
+    })
 }
 
 /// Whether an encoding is UTF-8, which is the one a `TsString` already holds
 /// and so the one with a helper that needs no conversion at either end.
 fn is_utf8(enc: &str) -> bool {
     matches!(enc, "utf8" | "utf-8" | "UTF8" | "UTF-8")
+}
+
+/// The options a read takes besides its encoding, each refused by name: a
+/// file is opened for reading the one way here, and nothing cancels a read.
+fn read_options<'a>(b: &mut Builder<'a>, cx: &Args<'a>, opts: &Options<'a>) -> R<()> {
+    match b.text(opts, "flag")? {
+        Text::Absent => {}
+        Text::Known(flag) if flag == "r" => {}
+        _ => {
+            return err(
+                b.file,
+                cx.span,
+                format!("`{}`'s `flag` is not built: a file is opened `\"r\"` to be read here", cx.name()),
+            )
+        }
+    }
+    if b.option_named(opts, "signal")? {
+        return err(
+            b.file,
+            cx.span,
+            format!("`{}`'s `signal` is not built: nothing here cancels a read that has started", cx.name()),
+        );
+    }
+    Ok(())
+}
+
+/// Which helper reads a file, and the encoding it is handed where it takes
+/// one: the bytes, the string they are as UTF-8, or as another encoding.
+enum Reads {
+    Bytes,
+    Utf8,
+    Encoded(Operand),
+}
+
+/// What a read answers is the rule's to say, and the encoding is what the
+/// rule read it off: a string wherever one is named, known or not.
+fn reads<'a>(b: &mut Builder<'a>, cx: &Args<'a>, at: usize) -> R<Reads> {
+    let opts = b.open_or(cx, at, "encoding")?;
+    read_options(b, cx, &opts)?;
+    match encoding(b, &opts)? {
+        Encoding::None => Ok(Reads::Bytes),
+        Encoding::Known(e) if is_utf8(&e) => Ok(Reads::Utf8),
+        Encoding::Known(e) => Ok(Reads::Encoded(Operand::Const(Const::Str(b.intern(&e))))),
+        Encoding::Runs { name, always: true } => Ok(Reads::Encoded(name)),
+        Encoding::Runs { always: false, .. } => err(
+            b.file,
+            cx.span,
+            format!(
+                "`{}` answers a string or a Buffer by whether it has an encoding, and here that is \
+                 decided as the program runs; give the encoding a type that is always one",
+                cx.name()
+            ),
+        ),
+    }
 }
 
 /// `readFileSync(path)`, `readFileSync(path, "utf8")` and the options-object
@@ -79,180 +161,221 @@ fn is_utf8(enc: &str) -> bool {
 /// here rather than in the runtime is what keeps the common two free of any
 /// conversion: bytes are read into the array's own payload, and UTF-8 is
 /// measured and validated by the pass that reads it.
-pub fn read_file<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let path = path_of(b, &cx, cx.name())?;
-    let enc = encoding_at(b, &cx, 1)?;
-    match enc {
-        None => {
+pub fn read_file<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
+    let path = path(b, &cx)?;
+    match reads(b, &cx, 1)? {
+        Reads::Bytes => {
             let out = Ty::TypedArray(crate::ty::Prim::U8B);
             let rv = b.rt_call("ts_read_file_bytes", vec![path], out.clone(), Repr::F64);
             Ok((rv, out, Repr::F64))
         }
-        Some(e) if is_utf8(&e) => {
+        Reads::Utf8 => {
             let rv = b.rt_call("ts_read_file", vec![path], Ty::Str, Repr::F64);
             Ok((rv, Ty::Str, Repr::F64))
         }
-        Some(e) => {
-            let name = Operand::Const(Const::Str(b.intern(&e)));
+        Reads::Encoded(name) => {
             let rv = b.rt_call("ts_read_file_enc", vec![path, name], Ty::Str, Repr::F64);
             Ok((rv, Ty::Str, Repr::F64))
         }
     }
 }
 
+/// How a write opens its file where the options say: node's own flag
+/// spelling, or the null pointer for the member's default, and the mode a
+/// file it creates is given.
+struct Opens {
+    flag: Operand,
+    mode: Operand,
+}
+
+/// A write's options besides its encoding. `None` where neither `flag` nor
+/// `mode` is among them, which is the write that has always been lowered.
+fn opens<'a>(b: &mut Builder<'a>, cx: &Args<'a>, opts: &Options<'a>) -> R<Option<Opens>> {
+    for (name, why) in [
+        ("flush", "the data is handed to the kernel and nothing here waits for the disk"),
+        ("signal", "nothing here cancels a write that has started"),
+    ] {
+        if b.option_named(opts, name)? {
+            return err(b.file, cx.span, format!("`{}`'s `{name}` is not built: {why}", cx.name()));
+        }
+    }
+    if !b.option_named(opts, "flag")? && !b.option_named(opts, "mode")? {
+        return Ok(None);
+    }
+    let flag = match b.text(opts, "flag")? {
+        Text::Absent => Operand::Const(Const::Undef),
+        Text::Known(flag) => Operand::Const(Const::Str(b.intern(&flag))),
+        Text::Runs { value, .. } => value,
+    };
+    // `0o666` where nothing said, which is node's default and goes through
+    // the umask as every mode does.
+    let mode = b.option_or(opts, "mode", &Ty::Num, Repr::F64, Operand::Const(Const::F64(438f64.to_bits())))?;
+    Ok(Some(Opens { flag, mode }))
+}
+
 /// `writeFileSync` and `appendFileSync`, which differ by one flag.
-pub fn write_file<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+pub fn write_file<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
     write_or_append(b, cx, false)
 }
 
-pub fn append_file<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+pub fn append_file<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
     write_or_append(b, cx, true)
+}
+
+/// A string as the bytes a named encoding spells it in.
+fn encoded<'a>(b: &mut Builder<'a>, text: Operand, name: Operand) -> Operand {
+    let bytes = Ty::TypedArray(crate::ty::Prim::U8B);
+    let rv = b.rt_call("ts_buf_from_str", vec![text, name], bytes.clone(), Repr::F64);
+    b.materialise(rv, bytes, Repr::F64)
 }
 
 fn write_or_append<'a>(
     b: &mut Builder<'a>,
-    cx: Cx<'a>,
+    cx: Args<'a>,
     append: bool,
 ) -> R<(RValue, Ty, Repr)> {
-    let path = path_of(b, &cx, cx.name())?;
-    let Some(data) = arg_at(&cx, 1) else {
+    let path = path(b, &cx)?;
+    let Some(data) = cx.at(1) else {
         return err(b.file, cx.span, format!("`{}` needs something to write", cx.name()));
     };
     let flag = Operand::Const(Const::Bool(append));
-    if !is_string(b, data) {
+    let done = |rv| Ok((rv, Ty::Void, Repr::Int));
+    if !writes_text(b, &cx, data)? {
         // Bytes, whatever the encoding argument says: node ignores it for a
         // typed array, because there is nothing to encode.
-        let (rv, t, r) = b.expr_as(data, &Ty::TypedArray(crate::ty::Prim::U8), Repr::F64)?;
-        let bytes = b.materialise(rv, t, r);
-        let rv =
-            b.rt_call("ts_write_file_bytes", vec![path, bytes, flag], Ty::Void, Repr::Int);
-        return Ok((rv, Ty::Void, Repr::Int));
-    }
-    let (rv, t, r) = b.expr_as(data, &Ty::Str, Repr::F64)?;
-    let text = b.materialise(rv, t, r);
-    match encoding_at(b, &cx, 2)? {
-        None => {
-            let rv = b.rt_call("ts_write_file", vec![path, text, flag], Ty::Void, Repr::Int);
-            Ok((rv, Ty::Void, Repr::Int))
-        }
-        Some(e) if is_utf8(&e) => {
-            let rv = b.rt_call("ts_write_file", vec![path, text, flag], Ty::Void, Repr::Int);
-            Ok((rv, Ty::Void, Repr::Int))
-        }
-        Some(e) => {
-            let name = Operand::Const(Const::Str(b.intern(&e)));
-            let rv = b.rt_call(
-                "ts_write_file_enc",
-                vec![path, text, name, flag],
+        let bytes = b.passed_as(data, &Ty::TypedArray(crate::ty::Prim::U8), Repr::F64)?;
+        let opts = b.open_or(&cx, 2, "encoding")?;
+        return match opens(b, &cx, &opts)? {
+            None => done(b.rt_call("ts_write_file_bytes", vec![path, bytes, flag], Ty::Void, Repr::Int)),
+            Some(Opens { flag: how, mode }) => done(b.rt_call(
+                "ts_write_file_bytes_as",
+                vec![path, bytes, how, mode, flag],
                 Ty::Void,
                 Repr::Int,
-            );
-            Ok((rv, Ty::Void, Repr::Int))
+            )),
+        };
+    }
+    let text = b.passed_as(data, &Ty::Str, Repr::F64)?;
+    let opts = b.open_or(&cx, 2, "encoding")?;
+    let name = match encoding(b, &opts)? {
+        Encoding::None => None,
+        Encoding::Known(e) if is_utf8(&e) => None,
+        Encoding::Known(e) => Some(Operand::Const(Const::Str(b.intern(&e)))),
+        Encoding::Runs { name, .. } => Some(name),
+    };
+    match (opens(b, &cx, &opts)?, name) {
+        (None, None) => done(b.rt_call("ts_write_file", vec![path, text, flag], Ty::Void, Repr::Int)),
+        (None, Some(name)) => {
+            done(b.rt_call("ts_write_file_enc", vec![path, text, name, flag], Ty::Void, Repr::Int))
+        }
+        (Some(Opens { flag: how, mode }), None) => {
+            done(b.rt_call("ts_write_file_as", vec![path, text, how, mode, flag], Ty::Void, Repr::Int))
+        }
+        (Some(Opens { flag: how, mode }), Some(name)) => {
+            let bytes = encoded(b, text, name);
+            done(b.rt_call("ts_write_file_bytes_as", vec![path, bytes, how, mode, flag], Ty::Void, Repr::Int))
         }
     }
 }
 
-/// `mkdirSync(path, { recursive })`.
-///
-/// The flag is read at the call rather than passed as a value, because it
-/// picks between two behaviours the runtime has: without it node reports
-/// `EEXIST` for a path that is already there, and with it every missing parent
-/// is made. This used to pass `true` unconditionally, so the first behaviour
-/// was unreachable.
-pub fn mkdir<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let Some(pe) = arg_at(&cx, 0) else {
-        return err(b.file, cx.span, "`mkdirSync` needs a path");
+/// Whether a `mkdir` answers the first directory it made, which is what the
+/// rule beside the member decided from `recursive`: node answers a path
+/// where the option is on and nothing where it is not.
+fn answers_made(ty: &Ty) -> bool {
+    let held = match ty.inner() {
+        Ty::Promise(inner) => inner.inner(),
+        other => other,
     };
-    let (rv, t, r) = b.expr_as(pe, &Ty::Str, Repr::F64)?;
-    let path = b.materialise(rv, t, r);
-    let opts = arg_at(&cx, 1);
-    let recursive = b.literal_flag(opts, "recursive", cx.span)?;
+    matches!(held, Ty::Str)
+}
+
+/// `mkdirSync(path, { recursive, mode })`.
+///
+/// `recursive` picks between two behaviours the runtime has: without it node
+/// reports `EEXIST` for a path that is already there, and with it every
+/// missing parent is made. This used to pass `true` unconditionally, so the
+/// first behaviour was unreachable.
+pub fn mkdir<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
+    let path = path(b, &cx)?;
+    let opts = b.open_or(&cx, 1, "mode")?;
+    let recursive = b.flag_or(&opts, "recursive", false)?;
     // `0o777` where nothing said, which is node's own default and is a default
     // rather than the mode: `mkdir` puts it through the umask either way, so it
     // is `0o755` on a usual login.
-    let mode = b
-        .option_num(opts, "mode", cx.span)?
-        .unwrap_or(Operand::Const(Const::F64(511f64.to_bits())));
-    let rv = b.rt_call(
-        "ts_mkdir",
-        vec![path, Operand::Const(Const::Bool(recursive)), mode],
-        Ty::Void,
-        Repr::Int,
-    );
+    let mode = b.option_or(&opts, "mode", &Ty::Num, Repr::F64, Operand::Const(Const::F64(511f64.to_bits())))?;
+    if answers_made(&cx.ty) {
+        let out = cx.ty.clone();
+        let rv = b.rt_call("ts_mkdir_made", vec![path, recursive, mode], out.clone(), Repr::F64);
+        return Ok((rv, out, Repr::F64));
+    }
+    let rv = b.rt_call("ts_mkdir", vec![path, recursive, mode], Ty::Void, Repr::Int);
     Ok((rv, Ty::Void, Repr::Int))
 }
 
-/// `readdirSync(path, { recursive })`.
+/// `readdirSync(path, { recursive, withFileTypes })`.
 ///
-/// The flag is read at the call for the same reason `mkdirSync`'s is: it picks
-/// between two walks the runtime has, one reading a directory and one reading
-/// a tree, rather than being an argument either of them takes.
-pub fn readdir<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let path = path_of(b, &cx, cx.name())?;
-    let opts = arg_at(&cx, 1);
-    let recursive = b.literal_flag(opts, "recursive", cx.span)?;
-    let typed = b.literal_flag(opts, "withFileTypes", cx.span)?;
+/// `recursive` picks between two walks the runtime has, one reading a
+/// directory and one reading a tree. `withFileTypes` decides what the walk
+/// answers, which is a result type, so it is known while compiling.
+pub fn readdir<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
+    let path = path(b, &cx)?;
+    let opts = b.open(&cx, 1)?;
+    let recursive = b.flag_or(&opts, "recursive", false)?;
+    let typed = b.flag_known(&opts, "withFileTypes")?.unwrap_or(false);
     let out = cx.ty.clone();
     let rv = b.rt_call(
         if typed { "ts_readdir_types" } else { "ts_readdir" },
-        vec![path, Operand::Const(Const::Bool(recursive))],
+        vec![path, recursive],
         out.clone(),
         Repr::F64,
     );
     Ok((rv, out, Repr::F64))
 }
 
-/// The options a `stat` was written with, at argument `i`, held to what the
-/// rule beside the member read them as.
+/// The options a `stat` was handed, at argument `i`, held to what the rule
+/// beside the member read them as.
 ///
 /// `bigint` never reaches the runtime: a `Stats` and a `BigIntStats` are one
 /// object, and which of them the call answers is `cx.ty` already. What is
-/// left to do here is refuse the spellings the rule could not see through, a
-/// spread or a computed key that may carry the flag and a `bigint` that is
-/// not a literal, since each of those is a `Stats` here and whatever the value
-/// says in node.
+/// left to do here is refuse what the rule could not see through, a name the
+/// member does not take and a `bigint` that is not known while compiling,
+/// since each of those is a `Stats` here and whatever the value says in node.
 fn stat_options<'a>(
     b: &mut Builder<'a>,
-    cx: &Cx<'a>,
+    cx: &Args<'a>,
     i: usize,
     known: &[&str],
-) -> R<Option<&'a Expression<'a>>> {
-    let Some(opts) = arg_at(cx, i) else { return Ok(None) };
-    b.reject_unknown_options(opts, known, cx.name(), cx.span)?;
-    b.literal_flag(Some(opts), "bigint", cx.span)?;
-    Ok(Some(opts))
+) -> R<Options<'a>> {
+    let opts = b.open(cx, i)?;
+    b.options_only(&opts, known, cx.name())?;
+    b.flag_known(&opts, "bigint")?;
+    Ok(opts)
 }
 
 /// `statSync(path, { bigint, throwIfNoEntry })` and its `lstat` twin.
-pub fn stat<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+pub fn stat<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
     stat_or_lstat(b, cx, false)
 }
 
-pub fn lstat<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+pub fn lstat<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
     stat_or_lstat(b, cx, true)
 }
 
 fn stat_or_lstat<'a>(
     b: &mut Builder<'a>,
-    cx: Cx<'a>,
+    cx: Args<'a>,
     nofollow: bool,
 ) -> R<(RValue, Ty, Repr)> {
-    let path = path_of(b, &cx, cx.name())?;
+    let path = path(b, &cx)?;
     let opts = stat_options(b, &cx, 1, &["bigint", "throwIfNoEntry"])?;
     // `true` unless the call said otherwise, which is node's default: a path
     // that is not there is an error unless something asked for a question
     // instead of an answer.
-    let throws = b
-        .literal_flag_opt(opts, "throwIfNoEntry", cx.span)?
-        .unwrap_or(true);
+    let throws = b.flag_or(&opts, "throwIfNoEntry", true)?;
     let out = cx.ty.clone();
     let rv = b.rt_call(
         "ts_stat",
-        vec![
-            path,
-            Operand::Const(Const::Bool(nofollow)),
-            Operand::Const(Const::Bool(throws)),
-        ],
+        vec![path, Operand::Const(Const::Bool(nofollow)), throws],
         out.clone(),
         Repr::F64,
     );
@@ -260,12 +383,11 @@ fn stat_or_lstat<'a>(
 }
 
 /// `fstatSync(fd, { bigint })`.
-pub fn fstat<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let Some(e) = arg_at(&cx, 0) else {
+pub fn fstat<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(p) = cx.at(0) else {
         return err(b.file, cx.span, "`fstatSync` needs a descriptor");
     };
-    let (rv, t, r) = b.expr_as(e, &Ty::Num, Repr::F64)?;
-    let fd = b.materialise(rv, t, r);
+    let fd = b.passed_as(p, &Ty::Num, Repr::F64)?;
     stat_options(b, &cx, 1, &["bigint"])?;
     let out = cx.ty.clone();
     let rv = b.rt_call("ts_fstat_sync", vec![fd], out.clone(), Repr::F64);
@@ -273,20 +395,20 @@ pub fn fstat<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
 }
 
 /// `stat(path, { bigint })` and `lstat`, promised.
-pub fn stat_async<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+pub fn stat_async<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
     stat_or_lstat_async(b, cx, false)
 }
 
-pub fn lstat_async<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+pub fn lstat_async<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
     stat_or_lstat_async(b, cx, true)
 }
 
 fn stat_or_lstat_async<'a>(
     b: &mut Builder<'a>,
-    cx: Cx<'a>,
+    cx: Args<'a>,
     nofollow: bool,
 ) -> R<(RValue, Ty, Repr)> {
-    let path = path_of(b, &cx, cx.name())?;
+    let path = path(b, &cx)?;
     stat_options(b, &cx, 1, &["bigint"])?;
     let out = cx.ty.clone();
     let rv = b.rt_call(
@@ -299,57 +421,12 @@ fn stat_or_lstat_async<'a>(
 }
 
 /// `fh.stat({ bigint })`.
-pub fn fh_stat<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+pub fn fh_stat<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
     let h = cx.receiver(b)?;
     stat_options(b, &cx, 0, &["bigint"])?;
     let out = cx.ty.clone();
     let rv = b.rt_call("ts_fh_stat", vec![h], out.clone(), Repr::F64);
     Ok((rv, out, Repr::F64))
-}
-
-/// `fstatSync` held as a value, which is the call that wrote no options.
-///
-/// The same for the two below it. `values` is the member's required
-/// parameters and nothing else, so there is no `bigint` for one of these to
-/// have been handed.
-pub fn fstat_value<'a>(
-    b: &mut Builder<'a>,
-    values: &[(Operand, Ty, Repr)],
-    _: Span,
-) -> R<(RValue, Ty, Repr)> {
-    let rv = b.rt_call("ts_fstat_sync", vec![values[0].0.clone()], Ty::Stats, Repr::F64);
-    Ok((rv, Ty::Stats, Repr::F64))
-}
-
-pub fn stat_value<'a>(
-    b: &mut Builder<'a>,
-    values: &[(Operand, Ty, Repr)],
-    _: Span,
-) -> R<(RValue, Ty, Repr)> {
-    Ok(stat_or_lstat_value(b, values, false))
-}
-
-pub fn lstat_value<'a>(
-    b: &mut Builder<'a>,
-    values: &[(Operand, Ty, Repr)],
-    _: Span,
-) -> R<(RValue, Ty, Repr)> {
-    Ok(stat_or_lstat_value(b, values, true))
-}
-
-fn stat_or_lstat_value(
-    b: &mut Builder<'_>,
-    values: &[(Operand, Ty, Repr)],
-    nofollow: bool,
-) -> (RValue, Ty, Repr) {
-    let out = Ty::Promise(Box::new(Ty::Stats));
-    let rv = b.rt_call(
-        "ts_stat_async",
-        vec![values[0].0.clone(), Operand::Const(Const::Bool(nofollow))],
-        out.clone(),
-        Repr::F64,
-    );
-    (rv, out, Repr::F64)
 }
 
 // The word of flags the three `glob` helpers read, which `runtime/glob.c`
@@ -594,60 +671,37 @@ pub fn glob_callback<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr
 /// `preserveTimestamps` and `dereference` are behaviours this does not have.
 const CP_OPTIONS: &[&str] = &["recursive", "force", "errorOnExist"];
 
-/// `cpSync(from, to, { recursive, force, errorOnExist })`.
-pub fn cp<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let from = path_of(b, &cx, cx.name())?;
-    let Some(te) = arg_at(&cx, 1) else {
-        return err(b.file, cx.span, "`cpSync` needs somewhere to copy to");
+/// What a copy was handed: where from, where to, and its three flags.
+fn cp_args<'a>(b: &mut Builder<'a>, cx: &Args<'a>) -> R<[Operand; 5]> {
+    let from = path(b, cx)?;
+    let Some(to) = cx.at(1) else {
+        return err(b.file, cx.span, format!("`{}` needs somewhere to copy to", cx.name()));
     };
-    let (rv, t, r) = b.expr_as(te, &Ty::Str, Repr::F64)?;
-    let to = b.materialise(rv, t, r);
-    let opts = arg_at(&cx, 2);
-    only_options(b, opts, CP_OPTIONS, cx.span)?;
-    let recursive = b.literal_flag(opts, "recursive", cx.span)?;
+    let to = b.passed_as(to, &Ty::Str, Repr::F64)?;
+    let opts = b.open(cx, 2)?;
+    only_options(b, &opts, CP_OPTIONS)?;
+    let recursive = b.flag_or(&opts, "recursive", false)?;
     // Node overwrites unless told not to, so this one defaults to on.
-    let force = b.literal_flag_opt(opts, "force", cx.span)?.unwrap_or(true);
-    let exists = b.literal_flag(opts, "errorOnExist", cx.span)?;
-    let rv = b.rt_call(
-        "ts_cp",
-        vec![
-            from,
-            to,
-            Operand::Const(Const::Bool(recursive)),
-            Operand::Const(Const::Bool(force)),
-            Operand::Const(Const::Bool(exists)),
-        ],
-        Ty::Void,
-        Repr::Int,
-    );
+    let force = b.flag_or(&opts, "force", true)?;
+    let exists = b.flag_or(&opts, "errorOnExist", false)?;
+    Ok([from, to, recursive, force, exists])
+}
+
+/// `cpSync(from, to, { recursive, force, errorOnExist })`.
+pub fn cp<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
+    let args = cp_args(b, &cx)?;
+    let rv = b.rt_call("ts_cp", args.to_vec(), Ty::Void, Repr::Int);
     Ok((rv, Ty::Void, Repr::Int))
 }
 
 /// The same, promised. `2` is `CP_DIR` in `src/api/fs_promises.rs`: which of
 /// node's own errors a directory raises, the syscall having none to give.
-pub fn cp_async<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let from = path_of(b, &cx, cx.name())?;
-    let Some(te) = arg_at(&cx, 1) else {
-        return err(b.file, cx.span, "`cp` needs somewhere to copy to");
-    };
-    let (rv, t, r) = b.expr_as(te, &Ty::Str, Repr::F64)?;
-    let to = b.materialise(rv, t, r);
-    let opts = arg_at(&cx, 2);
-    only_options(b, opts, CP_OPTIONS, cx.span)?;
-    let recursive = b.literal_flag(opts, "recursive", cx.span)?;
-    let force = b.literal_flag_opt(opts, "force", cx.span)?.unwrap_or(true);
-    let exists = b.literal_flag(opts, "errorOnExist", cx.span)?;
+pub fn cp_async<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
+    let [from, to, recursive, force, exists] = cp_args(b, &cx)?;
     let out = Ty::Promise(Box::new(Ty::Void));
     let rv = b.rt_call(
         "ts_cp_async",
-        vec![
-            from,
-            to,
-            Operand::Const(Const::Int(2)),
-            Operand::Const(Const::Bool(recursive)),
-            Operand::Const(Const::Bool(force)),
-            Operand::Const(Const::Bool(exists)),
-        ],
+        vec![from, to, Operand::Const(Const::Int(2)), recursive, force, exists],
         out.clone(),
         Repr::F64,
     );
@@ -660,66 +714,55 @@ pub fn cp_async<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
 /// above this notices a key that is written and never looked at. Node acts on
 /// every one of its own, so accepting and dropping one is a divergence that
 /// looks like the program working.
-fn only_options<'a>(
-    b: &mut Builder<'a>,
-    opts: Option<&'a Expression<'a>>,
-    known: &[&str],
-    span: Span,
-) -> R<()> {
-    let Some(Expression::ObjectExpression(o)) = opts.map(|e| e.without_parentheses())
-    else {
-        return Ok(());
-    };
-    for p in &o.properties {
-        let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
-        let Some(name) = p.key.static_name() else { continue };
-        if !known.contains(&name.as_ref()) {
-            return err(
-                b.file,
-                span,
-                format!("`{name}` is not an option this reads; it takes {}", known.join(", ")),
-            );
-        }
+fn only_options<'a>(b: &mut Builder<'a>, opts: &Options<'a>, known: &[&str]) -> R<()> {
+    match b.option_keys(opts).into_iter().find(|name| !known.contains(&name.as_str())) {
+        Some(name) => err(
+            b.file,
+            opts.span(),
+            format!("`{name}` is not an option this reads; it takes {}", known.join(", ")),
+        ),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// `mkdir(path, { recursive, mode })` and `rm(path, { recursive, force })`,
-/// promised. The flags are read at the call for the reason the sync half's
-/// are: each picks between behaviours the runtime has.
-pub fn mkdir_async<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let path = path_of(b, &cx, cx.name())?;
-    let opts = arg_at(&cx, 1);
-    let recursive = b.literal_flag(opts, "recursive", cx.span)?;
-    let mode = b
-        .option_num(opts, "mode", cx.span)?
-        .unwrap_or(Operand::Const(Const::F64(511f64.to_bits())));
+/// promised, each flag picking between behaviours the runtime has as the
+/// sync half's does.
+pub fn mkdir_async<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
+    let path = path(b, &cx)?;
+    let opts = b.open_or(&cx, 1, "mode")?;
+    let recursive = b.flag_or(&opts, "recursive", false)?;
+    let mode = b.option_or(&opts, "mode", &Ty::Num, Repr::F64, Operand::Const(Const::F64(511f64.to_bits())))?;
+    if answers_made(&cx.ty) {
+        let out = cx.ty.clone();
+        // What the promise settles with is a string or nothing, which is a
+        // type of this program's own: a promise says what it holds by the
+        // operations it was made with, and a reader of it as another type
+        // asks which those are.
+        let settles = match out.inner() {
+            Ty::Promise(inner) => (**inner).clone(),
+            other => other.clone(),
+        };
+        let ops = Operand::Const(Const::ValueOps(settles));
+        let rv = b.rt_call("ts_mkdir_made_async", vec![path, recursive, mode, ops], out.clone(), Repr::F64);
+        return Ok((rv, out, Repr::F64));
+    }
     let out = Ty::Promise(Box::new(Ty::Void));
-    let rv = b.rt_call(
-        "ts_mkdir_async",
-        vec![path, Operand::Const(Const::Bool(recursive)), mode],
-        out.clone(),
-        Repr::F64,
-    );
+    let rv = b.rt_call("ts_mkdir_async", vec![path, recursive, mode], out.clone(), Repr::F64);
     Ok((rv, out, Repr::F64))
 }
 
-pub fn rm_async<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let path = path_of(b, &cx, cx.name())?;
-    let opts = arg_at(&cx, 1);
-    let recursive = b.literal_flag(opts, "recursive", cx.span)?;
-    let force = b.literal_flag(opts, "force", cx.span)?;
+pub fn rm_async<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
+    let path = path(b, &cx)?;
+    let opts = b.open(&cx, 1)?;
+    let recursive = b.flag_or(&opts, "recursive", false)?;
+    let force = b.flag_or(&opts, "force", false)?;
     let out = Ty::Promise(Box::new(Ty::Void));
     // The `1` is `RM_DIR` in `src/api/fs_promises.rs`: which of node's own
     // errors a directory raises, the syscall having none to give.
     let rv = b.rt_call(
         "ts_rm_async",
-        vec![
-            path,
-            Operand::Const(Const::Int(1)),
-            Operand::Const(Const::Bool(recursive)),
-            Operand::Const(Const::Bool(force)),
-        ],
+        vec![path, Operand::Const(Const::Int(1)), recursive, force],
         out.clone(),
         Repr::F64,
     );
@@ -727,125 +770,123 @@ pub fn rm_async<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
 }
 
 /// `readdir(path, { recursive, withFileTypes })`, promised.
-pub fn readdir_async<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let path = path_of(b, &cx, cx.name())?;
-    let opts = arg_at(&cx, 1);
-    let recursive = b.literal_flag(opts, "recursive", cx.span)?;
-    let typed = b.literal_flag(opts, "withFileTypes", cx.span)?;
+pub fn readdir_async<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
+    let path = path(b, &cx)?;
+    let opts = b.open(&cx, 1)?;
+    let recursive = b.flag_or(&opts, "recursive", false)?;
+    let typed = b.flag_known(&opts, "withFileTypes")?.unwrap_or(false);
     let out = cx.ty.clone();
     let rv = b.rt_call(
         "ts_readdir_async",
-        vec![
-            path,
-            Operand::Const(Const::Bool(recursive)),
-            Operand::Const(Const::Bool(typed)),
-        ],
+        vec![path, recursive, Operand::Const(Const::Bool(typed))],
         out.clone(),
         Repr::F64,
     );
     Ok((rv, out, Repr::F64))
 }
 
-/// `rmSync(path, { recursive, force })`, whose two flags are read at the call
-/// for the same reason: each picks between behaviours rather than being
-/// carried into one.
-pub fn rm<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let Some(pe) = arg_at(&cx, 0) else {
-        return err(b.file, cx.span, "`rmSync` needs a path");
-    };
-    let (rv, t, r) = b.expr_as(pe, &Ty::Str, Repr::F64)?;
-    let path = b.materialise(rv, t, r);
-    let opts = arg_at(&cx, 1);
-    let recursive = b.literal_flag(opts, "recursive", cx.span)?;
-    let force = b.literal_flag(opts, "force", cx.span)?;
-    let rv = b.rt_call(
-        "ts_rm",
-        vec![
-            path,
-            Operand::Const(Const::Bool(recursive)),
-            Operand::Const(Const::Bool(force)),
-        ],
-        Ty::Void,
-        Repr::Int,
-    );
+/// `rmSync(path, { recursive, force })`.
+///
+/// Each flag picks between behaviours: without the first a directory is
+/// node's own `EISDIR` error, and without the second a missing path is
+/// `ENOENT` rather than nothing.
+pub fn rm<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
+    let path = path(b, &cx)?;
+    let opts = b.open(&cx, 1)?;
+    let recursive = b.flag_or(&opts, "recursive", false)?;
+    let force = b.flag_or(&opts, "force", false)?;
+    let rv = b.rt_call("ts_rm", vec![path, recursive, force], Ty::Void, Repr::Int);
     Ok((rv, Ty::Void, Repr::Int))
 }
 
 // ------------------------------------------------------- the promised half
 //
-// The same three answers as above, from the same reading of the call, with the
-// async helpers behind them. Written out rather than parameterised on the
-// helper names: four `&'static str`s threaded through two functions read worse
-// than the two functions.
+// The same three answers as above, from the same reading of the arguments,
+// with the async helpers behind them.
 
 /// `readFile(path)`, `readFile(path, "utf8")` and the options-object spelling.
-pub fn read_file_async<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let path = path_of(b, &cx, cx.name())?;
-    let (helper, args, inner) = match encoding_at(b, &cx, 1)? {
-        None => (
-            "ts_read_file_bytes_async",
-            vec![path],
-            Ty::TypedArray(crate::ty::Prim::U8B),
-        ),
-        Some(e) if is_utf8(&e) => ("ts_read_file_async", vec![path], Ty::Str),
-        Some(e) => {
-            let name = Operand::Const(Const::Str(b.intern(&e)));
-            ("ts_read_file_enc_async", vec![path, name], Ty::Str)
-        }
+pub fn read_file_async<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
+    let path = path(b, &cx)?;
+    let (helper, args, inner) = match reads(b, &cx, 1)? {
+        Reads::Bytes => ("ts_read_file_bytes_async", vec![path], Ty::TypedArray(crate::ty::Prim::U8B)),
+        Reads::Utf8 => ("ts_read_file_async", vec![path], Ty::Str),
+        Reads::Encoded(name) => ("ts_read_file_enc_async", vec![path, name], Ty::Str),
     };
     let out = Ty::Promise(Box::new(inner));
     let rv = b.rt_call(helper, args, out.clone(), Repr::F64);
     Ok((rv, out, Repr::F64))
 }
 
-pub fn write_file_async<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+pub fn write_file_async<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
     write_or_append_async(b, cx, false)
 }
 
-pub fn append_file_async<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+pub fn append_file_async<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
     write_or_append_async(b, cx, true)
+}
+
+/// A promised write of bytes, opened the way the options say where they do.
+fn write_bytes_async<'a>(
+    b: &mut Builder<'a>,
+    path: Operand,
+    bytes: Operand,
+    opens: Option<Opens>,
+    append: Operand,
+) -> (RValue, Ty, Repr) {
+    let out = Ty::Promise(Box::new(Ty::Void));
+    let rv = match opens {
+        None => b.rt_call("ts_write_file_bytes_async", vec![path, bytes, append], out.clone(), Repr::F64),
+        Some(Opens { flag, mode }) => b.rt_call(
+            "ts_write_file_bytes_async_as",
+            vec![path, bytes, flag, mode, append],
+            out.clone(),
+            Repr::F64,
+        ),
+    };
+    (rv, out, Repr::F64)
 }
 
 fn write_or_append_async<'a>(
     b: &mut Builder<'a>,
-    cx: Cx<'a>,
+    cx: Args<'a>,
     append: bool,
 ) -> R<(RValue, Ty, Repr)> {
-    let path = path_of(b, &cx, cx.name())?;
-    let Some(data) = arg_at(&cx, 1) else {
+    let path = path(b, &cx)?;
+    let Some(data) = cx.at(1) else {
         return err(b.file, cx.span, format!("`{}` needs something to write", cx.name()));
     };
     let flag = Operand::Const(Const::Bool(append));
     let out = Ty::Promise(Box::new(Ty::Void));
-    if !is_string(b, data) {
-        let (rv, t, r) = b.expr_as(data, &Ty::TypedArray(crate::ty::Prim::U8), Repr::F64)?;
-        let bytes = b.materialise(rv, t, r);
-        let rv =
-            b.rt_call("ts_write_file_bytes_async", vec![path, bytes, flag], out.clone(), Repr::F64);
-        return Ok((rv, out, Repr::F64));
+    if !writes_text(b, &cx, data)? {
+        let bytes = b.passed_as(data, &Ty::TypedArray(crate::ty::Prim::U8), Repr::F64)?;
+        let opts = b.open_or(&cx, 2, "encoding")?;
+        let opens = opens(b, &cx, &opts)?;
+        return Ok(write_bytes_async(b, path, bytes, opens, flag));
     }
-    let (rv, t, r) = b.expr_as(data, &Ty::Str, Repr::F64)?;
-    let text = b.materialise(rv, t, r);
+    let text = b.passed_as(data, &Ty::Str, Repr::F64)?;
+    let opts = b.open_or(&cx, 2, "encoding")?;
     // A string in an encoding that is not UTF-8 is that encoding's bytes, and
     // turning it into them is not a syscall, so it happens here and the
     // promise is over the write alone.
-    match encoding_at(b, &cx, 2)? {
-        Some(e) if !is_utf8(&e) => {
-            let name = Operand::Const(Const::Str(b.intern(&e)));
-            let bytes =
-                b.rt_call("ts_buf_from_str", vec![text, name], Ty::TypedArray(crate::ty::Prim::U8B), Repr::F64);
-            let bytes = b.materialise(bytes, Ty::TypedArray(crate::ty::Prim::U8B), Repr::F64);
-            let rv = b.rt_call(
-                "ts_write_file_bytes_async",
-                vec![path, bytes, flag],
-                out.clone(),
-                Repr::F64,
-            );
+    let name = match encoding(b, &opts)? {
+        Encoding::None => None,
+        Encoding::Known(e) if is_utf8(&e) => None,
+        Encoding::Known(e) => Some(Operand::Const(Const::Str(b.intern(&e)))),
+        Encoding::Runs { name, .. } => Some(name),
+    };
+    let opens = opens(b, &cx, &opts)?;
+    match (name, opens) {
+        (Some(name), opens) => {
+            let bytes = encoded(b, text, name);
+            Ok(write_bytes_async(b, path, bytes, opens, flag))
+        }
+        (None, None) => {
+            let rv = b.rt_call("ts_write_file_async", vec![path, text, flag], out.clone(), Repr::F64);
             Ok((rv, out, Repr::F64))
         }
-        _ => {
+        (None, Some(Opens { flag: how, mode })) => {
             let rv =
-                b.rt_call("ts_write_file_async", vec![path, text, flag], out.clone(), Repr::F64);
+                b.rt_call("ts_write_file_async_as", vec![path, text, how, mode, flag], out.clone(), Repr::F64);
             Ok((rv, out, Repr::F64))
         }
     }
@@ -854,76 +895,61 @@ fn write_or_append_async<'a>(
 // ------------------------------------------------------- from a descriptor
 //
 // The same three answers again, with the receiver where the path was. A
-// `FileHandle` is the path, so every argument index is one to the left.
+// `FileHandle` is the path, so every argument index is one to the left, and
+// a descriptor is already open, so there is no flag or mode to read.
 
-pub fn fh_read_file<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+pub fn fh_read_file<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
     let recv = cx.receiver(b)?;
-    let (helper, args, inner) = match encoding_at(b, &cx, 0)? {
-        None => ("ts_fh_read_file_bytes", vec![recv], Ty::TypedArray(crate::ty::Prim::U8B)),
-        Some(e) if is_utf8(&e) => ("ts_fh_read_file", vec![recv], Ty::Str),
-        Some(e) => {
-            let name = Operand::Const(Const::Str(b.intern(&e)));
-            ("ts_fh_read_file_enc", vec![recv, name], Ty::Str)
-        }
+    let (helper, args, inner) = match reads(b, &cx, 0)? {
+        Reads::Bytes => ("ts_fh_read_file_bytes", vec![recv], Ty::TypedArray(crate::ty::Prim::U8B)),
+        Reads::Utf8 => ("ts_fh_read_file", vec![recv], Ty::Str),
+        Reads::Encoded(name) => ("ts_fh_read_file_enc", vec![recv, name], Ty::Str),
     };
     let out = Ty::Promise(Box::new(inner));
     let rv = b.rt_call(helper, args, out.clone(), Repr::F64);
     Ok((rv, out, Repr::F64))
 }
 
-pub fn fh_write_file<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+pub fn fh_write_file<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
     fh_write_or_append(b, cx, false)
 }
 
-pub fn fh_append_file<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+pub fn fh_append_file<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
     fh_write_or_append(b, cx, true)
 }
 
 fn fh_write_or_append<'a>(
     b: &mut Builder<'a>,
-    cx: Cx<'a>,
+    cx: Args<'a>,
     append: bool,
 ) -> R<(RValue, Ty, Repr)> {
     let recv = cx.receiver(b)?;
-    let Some(data) = arg_at(&cx, 0) else {
+    let Some(data) = cx.at(0) else {
         return err(b.file, cx.span, format!("`{}` needs something to write", cx.name()));
     };
     let flag = Operand::Const(Const::Bool(append));
     let out = Ty::Promise(Box::new(Ty::Void));
-    if !is_string(b, data) {
-        let (rv, t, r) = b.expr_as(data, &Ty::TypedArray(crate::ty::Prim::U8), Repr::F64)?;
-        let bytes = b.materialise(rv, t, r);
-        let rv = b.rt_call(
-            "ts_fh_write_file_bytes",
-            vec![recv, bytes, flag],
-            out.clone(),
-            Repr::F64,
-        );
+    if !writes_text(b, &cx, data)? {
+        let bytes = b.passed_as(data, &Ty::TypedArray(crate::ty::Prim::U8), Repr::F64)?;
+        let rv = b.rt_call("ts_fh_write_file_bytes", vec![recv, bytes, flag], out.clone(), Repr::F64);
         return Ok((rv, out, Repr::F64));
     }
-    let (rv, t, r) = b.expr_as(data, &Ty::Str, Repr::F64)?;
-    let text = b.materialise(rv, t, r);
-    match encoding_at(b, &cx, 1)? {
-        Some(e) if !is_utf8(&e) => {
-            let name = Operand::Const(Const::Str(b.intern(&e)));
-            let bytes = b.rt_call(
-                "ts_buf_from_str",
-                vec![text, name],
-                Ty::TypedArray(crate::ty::Prim::U8B),
-                Repr::F64,
-            );
-            let bytes = b.materialise(bytes, Ty::TypedArray(crate::ty::Prim::U8B), Repr::F64);
-            let rv = b.rt_call(
-                "ts_fh_write_file_bytes",
-                vec![recv, bytes, flag],
-                out.clone(),
-                Repr::F64,
-            );
+    let text = b.passed_as(data, &Ty::Str, Repr::F64)?;
+    let opts = b.open_or(&cx, 1, "encoding")?;
+    let name = match encoding(b, &opts)? {
+        Encoding::None => None,
+        Encoding::Known(e) if is_utf8(&e) => None,
+        Encoding::Known(e) => Some(Operand::Const(Const::Str(b.intern(&e)))),
+        Encoding::Runs { name, .. } => Some(name),
+    };
+    match name {
+        Some(name) => {
+            let bytes = encoded(b, text, name);
+            let rv = b.rt_call("ts_fh_write_file_bytes", vec![recv, bytes, flag], out.clone(), Repr::F64);
             Ok((rv, out, Repr::F64))
         }
-        _ => {
-            let rv =
-                b.rt_call("ts_fh_write_file", vec![recv, text, flag], out.clone(), Repr::F64);
+        None => {
+            let rv = b.rt_call("ts_fh_write_file", vec![recv, text, flag], out.clone(), Repr::F64);
             Ok((rv, out, Repr::F64))
         }
     }
@@ -1035,17 +1061,17 @@ fn position_at<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, i: usize) -> R<Operand> {
 /// entries node reads ahead of the caller, and this one reads exactly one.
 /// `encoding` decides whether a name comes back as a string or a `Buffer`,
 /// which is a result type rather than an option.
-pub fn opendir<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let path = path_of(b, &cx, "opendirSync")?;
-    no_dir_options(b, &cx, "opendirSync")?;
+pub fn opendir<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
+    let path = path(b, &cx)?;
+    no_dir_options(b, &cx)?;
     let rv = b.rt_call("ts_opendir", vec![path], Ty::Dir, Repr::F64);
     Ok((rv, Ty::Dir, Repr::F64))
 }
 
 /// The same, on a pool thread.
-pub fn opendir_async<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let path = path_of(b, &cx, "opendir")?;
-    no_dir_options(b, &cx, "opendir")?;
+pub fn opendir_async<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
+    let path = path(b, &cx)?;
+    no_dir_options(b, &cx)?;
     let out = Ty::Promise(Box::new(Ty::Dir));
     let rv = b.rt_call("ts_opendir_async", vec![path], out.clone(), Repr::F64);
     Ok((rv, out, Repr::F64))
@@ -1053,49 +1079,33 @@ pub fn opendir_async<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr
 
 /// The three node takes, each refused by name and with its own reason.
 ///
-/// Not `reject_unknown_options` with an empty list, which would say "it takes"
-/// and then nothing: three options refused for three different reasons is
-/// three sentences, and a program author reading one wants the reason rather
-/// than the list it is missing from.
-fn no_dir_options<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, what: &str) -> R<()> {
-    let Some(e) = arg_at(cx, 1) else { return Ok(()) };
-    let Expression::ObjectExpression(o) = e.without_parentheses() else {
-        return err(b.file, cx.span, format!("`{what}` takes a path and its options"));
-    };
+/// Not `options_only` with an empty list, which would say "it takes" and then
+/// nothing: three options refused for three different reasons is three
+/// sentences, and a program author reading one wants the reason rather than
+/// the list it is missing from.
+fn no_dir_options<'a>(b: &mut Builder<'a>, cx: &Args<'a>) -> R<()> {
+    let what = cx.name();
+    let opts = b.open(cx, 1)?;
     // The first is enough: every one of them is refused, so there is nothing
     // the rest could add but a second sentence about the same call.
-    if let Some(p) = o.properties.first() {
-        let ObjectPropertyKind::ObjectProperty(prop) = p else {
-            return err(b.file, cx.span, format!("`{what}`'s options have to be written out here"));
-        };
-        let Some(name) = crate::infer::prop_name(&prop.key) else {
-            return err(b.file, cx.span, format!("`{what}`'s options have to be written out here"));
-        };
-        let why = match name.as_str() {
-            "recursive" => {
-                "a walk rather than a flag: node's answers the whole tree one \
-                 entry at a time and each entry carries the directory it was \
-                 found in, which is a second traversal behind the same handle"
-            }
-            "bufferSize" => {
-                "how many entries node reads ahead of the caller, and this one \
-                 reads exactly the one it was asked for"
-            }
-            "encoding" => {
-                "whether a name comes back as a string or a `Buffer`, which is \
-                 a result type rather than an option"
-            }
-            other => {
-                return err(
-                    b.file,
-                    cx.span,
-                    format!("`{what}` has no `{other}` option"),
-                )
-            }
-        };
-        return err(b.file, cx.span, format!("`{what}`'s `{name}` is {why}, and is not built"));
-    }
-    Ok(())
+    let Some(name) = b.option_keys(&opts).into_iter().next() else { return Ok(()) };
+    let why = match name.as_str() {
+        "recursive" => {
+            "a walk rather than a flag: node's answers the whole tree one \
+             entry at a time and each entry carries the directory it was \
+             found in, which is a second traversal behind the same handle"
+        }
+        "bufferSize" => {
+            "how many entries node reads ahead of the caller, and this one \
+             reads exactly the one it was asked for"
+        }
+        "encoding" => {
+            "whether a name comes back as a string or a `Buffer`, which is \
+             a result type rather than an option"
+        }
+        other => return err(b.file, cx.span, format!("`{what}` has no `{other}` option")),
+    };
+    err(b.file, cx.span, format!("`{what}`'s `{name}` is {why}, and is not built"))
 }
 
 /// `createReadStream(path, options)`, whose options are each refused by name.
@@ -1250,6 +1260,19 @@ pub fn callback<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
             let (rv, t, r) = lower(b, inner)?;
             b.materialise(rv, t, r)
         }
+        crate::api::Lower::Args(lower) => {
+            let inner = Args {
+                member: m,
+                passed: Builder::written_args(cx.call, Some(visible)),
+                recv: None,
+                recv_ty: Ty::Void,
+                ty: out.clone(),
+                repr: Repr::F64,
+                span: cx.span,
+            };
+            let (rv, t, r) = lower(b, inner)?;
+            b.materialise(rv, t, r)
+        }
         crate::api::Lower::Rt(helper, spec) => {
             let Some(rt) = crate::rt::find(helper) else {
                 return err(b.file, cx.span, format!("the runtime has no `{helper}`"));
@@ -1323,9 +1346,10 @@ fn stats_listener() -> Ty {
 /// `fs.watchFile(path[, options], listener)`.
 ///
 /// The options sit between the path and the listener, which is node's shape
-/// and the one `crate::api::param_at` exists for. Written out at the call, so
-/// the interval reaches the runtime as a number and the two flags as what they
-/// are rather than as an object to walk.
+/// and the one `crate::api::param_at` exists for. Written out at the call or
+/// held in a name, each is read off it here, so the interval reaches the
+/// runtime as a number and the flag as what it is rather than as an object to
+/// walk.
 pub fn watch_file<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let path = path_of(b, &cx, "watchFile")?;
     let Some(cbe) = cx.call.arguments.last().and_then(|a| a.as_expression()) else {
@@ -1391,42 +1415,51 @@ pub fn watcher<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     Ok((RValue::Use(recv), Ty::StatWatcher, cx.repr))
 }
 
-/// A time argument as the seconds node reads it: a number as it is, and a
-/// `Date` as its milliseconds over a thousand.
-fn seconds_at<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, i: usize) -> R<Operand> {
-    let Some(e) = cx.call.arguments.get(i).and_then(|a| a.as_expression()) else {
+/// A time argument as the seconds node reads it: a number as it is, a
+/// numeric string as the number it spells, and a `Date` as its milliseconds
+/// over a thousand. Which of the three is the argument's type to say.
+fn seconds_at<'a>(b: &mut Builder<'a>, cx: &Args<'a>, i: usize) -> R<Operand> {
+    let Some(p) = cx.at(i) else {
         return err(b.file, cx.span, "a time is missing here");
     };
-    if matches!(b.node_ty(e.node_id()).inner(), Ty::Date) {
-        let (rv, t, r) = b.expr(e)?;
-        let date = b.materialise(rv, t, r);
-        let ms = b.rt_call("ts_date_time", vec![date], Ty::Num, Repr::F64);
-        let ms = b.materialise(ms, Ty::Num, Repr::F64);
-        let s = RValue::Binary(BinOp::Div, ms, Operand::Const(Const::F64(1000f64.to_bits())));
-        return Ok(b.materialise(s, Ty::Num, Repr::F64));
+    match b.passed_ty(p).inner() {
+        Ty::Date => {
+            let (date, _, _) = b.passed(p)?;
+            let ms = b.rt_call("ts_date_time", vec![date], Ty::Num, Repr::F64);
+            let ms = b.materialise(ms, Ty::Num, Repr::F64);
+            let s = RValue::Binary(BinOp::Div, ms, Operand::Const(Const::F64(1000f64.to_bits())));
+            Ok(b.materialise(s, Ty::Num, Repr::F64))
+        }
+        Ty::Str | Ty::StrLit(_) => {
+            let (text, t, r) = b.passed(p)?;
+            let (rv, t, r) = b.to_number_op(text, &t, r, Repr::F64, cx.span)?;
+            Ok(b.materialise(rv, t, r))
+        }
+        held if held.is_num() => b.passed_as(p, &Ty::Num, Repr::F64),
+        other => err(
+            b.file,
+            cx.span,
+            format!(
+                "a time here is seconds since the epoch or a `Date`, and which of them decides how it is \
+                 read; this is a `{}`, so call `{}` where the time's type says which",
+                b.a.show(other),
+                cx.name()
+            ),
+        ),
     }
-    if matches!(b.node_ty(e.node_id()).inner(), Ty::Str | Ty::StrLit(_)) {
-        let (rv, t, r) = b.expr(e)?;
-        let text = b.materialise(rv, t.clone(), r);
-        let (rv, t, r) = b.to_number_op(text, &t, r, Repr::F64, e.span())?;
-        return Ok(b.materialise(rv, t, r));
-    }
-    let (rv, t, r) = b.expr_as(e, &Ty::Num, Repr::F64)?;
-    Ok(b.materialise(rv, t, r))
 }
 
-fn utimes_args<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, first: &Ty) -> R<Vec<Operand>> {
-    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+fn utimes_args<'a>(b: &mut Builder<'a>, cx: &Args<'a>, first: &Ty) -> R<Vec<Operand>> {
+    let Some(p) = cx.at(0) else {
         return err(b.file, cx.span, "a path or a descriptor is missing here");
     };
-    let (rv, t, r) = b.expr_as(e, first, Repr::F64)?;
-    let target = b.materialise(rv, t, r);
+    let target = b.passed_as(p, first, Repr::F64)?;
     let atime = seconds_at(b, cx, 1)?;
     let mtime = seconds_at(b, cx, 2)?;
     Ok(vec![target, atime, mtime])
 }
 
-fn utimes_on<'a>(b: &mut Builder<'a>, cx: Cx<'a>, follow_not: bool) -> R<(RValue, Ty, Repr)> {
+fn utimes_on<'a>(b: &mut Builder<'a>, cx: Args<'a>, follow_not: bool) -> R<(RValue, Ty, Repr)> {
     let mut args = utimes_args(b, &cx, &Ty::Str)?;
     args.push(Operand::Const(Const::Bool(follow_not)));
     let call = b.rt_call("ts_utimes", args, Ty::Void, Repr::Int);
@@ -1434,22 +1467,22 @@ fn utimes_on<'a>(b: &mut Builder<'a>, cx: Cx<'a>, follow_not: bool) -> R<(RValue
     Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
 }
 
-pub fn utimes_sync<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+pub fn utimes_sync<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
     utimes_on(b, cx, false)
 }
 
-pub fn lutimes_sync<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+pub fn lutimes_sync<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
     utimes_on(b, cx, true)
 }
 
-pub fn futimes_sync<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+pub fn futimes_sync<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
     let args = utimes_args(b, &cx, &Ty::Num)?;
     let call = b.rt_call("ts_futimes_sync", args, Ty::Void, Repr::Int);
     b.emit(StmtKind::Eval(call));
     Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
 }
 
-fn utimes_promise<'a>(b: &mut Builder<'a>, cx: Cx<'a>, follow_not: bool) -> R<(RValue, Ty, Repr)> {
+fn utimes_promise<'a>(b: &mut Builder<'a>, cx: Args<'a>, follow_not: bool) -> R<(RValue, Ty, Repr)> {
     let mut args = utimes_args(b, &cx, &Ty::Str)?;
     args.push(Operand::Const(Const::Bool(follow_not)));
     let out = Ty::Promise(Box::new(Ty::Void));
@@ -1457,10 +1490,10 @@ fn utimes_promise<'a>(b: &mut Builder<'a>, cx: Cx<'a>, follow_not: bool) -> R<(R
     Ok((rv, out, Repr::F64))
 }
 
-pub fn utimes_async<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+pub fn utimes_async<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
     utimes_promise(b, cx, false)
 }
 
-pub fn lutimes_async<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+pub fn lutimes_async<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
     utimes_promise(b, cx, true)
 }

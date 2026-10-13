@@ -1363,6 +1363,18 @@ impl<'a> Infer<'a> {
             .then_some(&**o)
     }
 
+    /// Whether argument `i` of a member is its options written as a value:
+    /// an object with a spread or a computed name in the position of a
+    /// member that reads its options off whatever it is handed. Such an
+    /// object is laid out as what it holds, where the `unknown` the table
+    /// declares there would make a record of it that names no member.
+    pub(super) fn options_as_value(member: &crate::api::Member, i: usize, e: &'a Expression<'a>) -> bool {
+        member.bag.is_some()
+            && i + 1 == (member.params)(&Ty::Void).len()
+            && matches!(e.without_parentheses(), Expression::ObjectExpression(_))
+            && Self::written_out(e).is_none()
+    }
+
     /// An init that is a value: a layout, or nothing where the position is
     /// optional. What each member may be is the lowering's to read, since it
     /// is what reads them.
@@ -4168,7 +4180,7 @@ impl<'a> Infer<'a> {
                     Expression::StringLiteral(l) => Ty::StrLit(l.value.to_string()),
                     _ => t,
                 };
-                let Some(want) = want.filter(|w| *w != Ty::Void) else {
+                let Some(want) = want.filter(|w| *w != Ty::Void && !Self::options_as_value(member, i, e)) else {
                     let t = self.tc_expr(e, None);
                     before.push(written(t));
                     continue;
@@ -4662,20 +4674,34 @@ impl<'a> Infer<'a> {
     /// A table member read as a value, which is a function over its
     /// parameters: the layouts its signature names are interned here as a
     /// call to it interns them, so the value and the call agree on one.
-    pub(super) fn api_value_type(&mut self, member: &crate::api::Member, span: Span) -> Option<Ty> {
+    pub(super) fn api_value_type(&mut self, member: &'static crate::api::Member, span: Span) -> Option<Ty> {
         let declared = member.value_type()?;
         let mut context = RetCtx {
             inf: self, member: member.name, args: Vec::new(), type_args: Vec::new(), names: Vec::new(),
             opts: Vec::new(), literals: Vec::new(), recv: Ty::Void, proves: Vec::new(), at: None,
             intl: None, query_reads: None,
         };
-        Some(match crate::api::record::resolve(&mut context, &declared) {
+        let resolved = match crate::api::record::resolve(&mut context, &declared) {
             Ok(resolved) => context.inf.a.viewed_ty(&resolved),
             Err(message) => {
                 context.inf.err(span, message);
-                Ty::Error
+                return Some(Ty::Error);
             }
-        })
+        };
+        // A lowering written against arguments answers what its rule says of
+        // the parameters the value has, which `api::typed` reads back for
+        // the builder.
+        let (Ty::Fn(mut signature), crate::api::Lower::Args(_)) = (resolved.clone(), member.lower) else {
+            return Some(resolved);
+        };
+        match crate::api::typed::answer(&self.a, member, &signature.params) {
+            Ok(ret) => signature.ret = ret,
+            Err(message) => {
+                self.err(span, message);
+                return Some(Ty::Error);
+            }
+        }
+        Some(Ty::Fn(signature))
     }
 
     pub(super) fn api_callable(&mut self, surface: &str, name: &str, span: Span) -> Option<crate::api::Sig> {
@@ -6777,6 +6803,9 @@ impl<'a> Infer<'a> {
                         // `import { writeFile } from "node:fs"` refused
                         // the data it was handed.
                         Some(want) if *want == Ty::Void => {
+                            self.tc_expr(e, None);
+                        }
+                        Some(_) if crate::api::find(&module, &member).is_some_and(|m| Self::options_as_value(m, i, e)) => {
                             self.tc_expr(e, None);
                         }
                         Some(want) => {

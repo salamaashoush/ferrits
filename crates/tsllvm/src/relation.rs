@@ -441,7 +441,7 @@ impl TypeRelation<'_> {
             // A class or a witness into a layout of data members: never a
             // prefix, a class keeping its methods in a table and a witness
             // its value behind one, so a view is the one way in.
-            (Ty::Class(_) | Ty::Iface(_), Ty::Shape(b)) => self.views(got, *b, false),
+            (Ty::Class(_) | Ty::Iface(_) | Ty::Module(_), Ty::Shape(b)) => self.views(got, *b, false),
             // A class itself where a layout of its statics is wanted: a
             // constructor is a function and keeps them nowhere a layout
             // reads, so it goes in as a view too, each member answered by
@@ -815,6 +815,13 @@ impl TypeRelation<'_> {
         let Some(sh) = self.a.shapes.get(i as usize) else {
             return false;
         };
+        // One of node's modules where the type is wanted: a namespace holds
+        // no state, so what it has to have is each method, as a function of
+        // that name the method's own parameters can be handed to and whose
+        // answer is the method's. The witness's entry is that call.
+        if let Ty::Module(crate::loader::Dep::Builtin(module)) = got.inner() {
+            return !narrowing && sh.fields.iter().all(|f| self.module_lacks(module, i, f).is_none());
+        }
         // A type whose members are all optional is `tsc`'s weak type, and a
         // primitive sharing none of its names is not one of it: TS2559. Taken
         // as one, `number | DOMPointInit` held its number as a witness of the
@@ -872,6 +879,38 @@ impl TypeRelation<'_> {
                     || (f.ty.is_opt() && !self.declares(got, &f.name)),
             }
         })
+    }
+
+    /// Why one of node's modules does not answer a member of a structural
+    /// type, or `None` where it does: the member is a method, the module has
+    /// a function of that name the method's parameters can be handed to, and
+    /// what that answers is what the method answers. A method the type made
+    /// optional may be one the module has none of.
+    ///
+    /// What the function answers is kept for the builder, which writes the
+    /// call once the literal types the rule read are gone.
+    pub(crate) fn module_lacks(&self, module: &str, view: u32, f: &Field) -> Option<String> {
+        let Ty::Fn(method) = f.ty.inner() else {
+            return Some(format!("`{}` is not a method, and a module stands in for the functions it has", f.name));
+        };
+        let Some(member) = crate::api::find(module, &f.name) else {
+            return (!f.ty.is_opt()).then(|| format!("`{module}` has no `{}`", f.name));
+        };
+        match crate::api::typed::called_as(self.a, member, method) {
+            Err(why) => Some(why),
+            Ok(answer) if method.ret != Ty::Void && !self.compatible(&answer, &method.ret) => Some(format!(
+                "`{module}.{}` answers a `{}` called that way, and the method a `{}`",
+                f.name,
+                self.a.show(&answer),
+                self.a.show(&method.ret)
+            )),
+            Ok(answer) => {
+                if !self.type_level {
+                    self.a.module_methods.borrow_mut().insert((module.to_string(), view, f.name.clone()), answer);
+                }
+                None
+            }
+        }
     }
 
     /// Whether a value declares anything at all under this name, in whatever

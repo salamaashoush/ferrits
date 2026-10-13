@@ -68,6 +68,64 @@ impl<'a> Cx<'a> {
 /// one `'a` and cannot be named by a `'static` table.
 pub type Lowering = for<'a> fn(&mut Builder<'a>, Cx<'a>) -> R<(RValue, Ty, Repr)>;
 
+/// One argument a member was handed: the expression a call wrote, which is
+/// evaluated where the lowering asks for it, or a value that already is one.
+#[derive(Clone)]
+pub enum Passed<'a> {
+    Written(&'a Expression<'a>),
+    Held(Operand, Ty, Repr),
+}
+
+/// What an `Args` lowering is handed, which is `Cx` without the call.
+///
+/// A member is called where a program writes the call, and also where it was
+/// read as a value and called later, and where a module stands behind an
+/// interface and one of its functions is the method. Only the first has a
+/// call expression, so a lowering that is to serve all three reads its
+/// arguments here and through `build/options.rs`.
+#[derive(Clone)]
+pub struct Args<'a> {
+    pub member: &'static crate::api::Member,
+    pub passed: Vec<Passed<'a>>,
+    pub recv: Option<Operand>,
+    pub recv_ty: Ty,
+    pub ty: Ty,
+    pub repr: Repr,
+    pub span: Span,
+}
+
+impl<'a> Args<'a> {
+    /// The member's arguments as values, for a body with no call behind it.
+    pub fn held(member: &'static crate::api::Member, values: &[(Operand, Ty, Repr)], ty: Ty, span: Span) -> Self {
+        Args {
+            member,
+            passed: values.iter().map(|(value, ty, repr)| Passed::Held(value.clone(), ty.clone(), *repr)).collect(),
+            recv: None,
+            recv_ty: Ty::Void,
+            ty,
+            repr: Repr::F64,
+            span,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        self.member.name
+    }
+
+    pub fn at(&self, i: usize) -> Option<&Passed<'a>> {
+        self.passed.get(i)
+    }
+
+    pub fn receiver(&self, b: &Builder<'a>) -> R<Operand> {
+        match &self.recv {
+            Some(o) => Ok(o.clone()),
+            None => err(b.file, self.span, format!("`{}` needs a receiver", self.member.name)),
+        }
+    }
+}
+
+pub type ArgsLowering = for<'a> fn(&mut Builder<'a>, Args<'a>) -> R<(RValue, Ty, Repr)>;
+
 pub type ValueLowering = for<'a> fn(
     &mut Builder<'a>, &[(Operand, Ty, Repr)], Span,
 ) -> R<(RValue, Ty, Repr)>;

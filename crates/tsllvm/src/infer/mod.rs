@@ -1512,6 +1512,9 @@ impl Analysis {
             .collect();
         *a.value_views.get_mut() = a.value_views.get_mut().iter()
             .map(|(producer, from, to)| (*producer, map(from), map(to))).collect();
+        for answer in a.module_methods.get_mut().values_mut() {
+            *answer = map(answer);
+        }
         *self = a;
     }
 
@@ -2169,6 +2172,16 @@ pub struct Analysis {
     pub json_described: Vec<Ty>,
     pub dynamic_prototypes: std::cell::Cell<bool>,
     pub value_views: std::cell::RefCell<std::collections::BTreeSet<(ValueProducer, Ty, Ty)>>,
+    /// What a function of one of node's modules answers called as a method
+    /// of a structural type the module was taken as, keyed by the module,
+    /// the type's layout and the method's name.
+    ///
+    /// Written by the relation as it decides the module fits, and read back
+    /// by the builder where it writes the witness's entry. The builder cannot
+    /// ask the rule again: a string literal type is erased once checking is
+    /// over, and `readFile(p, encoding: "utf8")` is by then a read whose
+    /// encoding is any text, which the rule refuses.
+    pub module_methods: std::cell::RefCell<std::collections::BTreeMap<(String, u32, String), Ty>>,
     /// Indices with interchangeable physical layouts, including each index itself.
     pub layout_twins: Vec<Vec<u32>>,
     /// Unions with no layout in common, indexed by `Ty::Sum`.
@@ -4963,6 +4976,7 @@ fn erase_literal_types(a: &mut Analysis) {
             erase_ty(&mut to);
             (producer, from, to)
         }).collect();
+    a.module_methods.get_mut().values_mut().for_each(erase_ty);
     for t in a.ty.values_mut() {
         erase_ty(t);
     }

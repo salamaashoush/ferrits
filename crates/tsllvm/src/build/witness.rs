@@ -72,6 +72,9 @@ impl<'a> Builder<'a> {
         if receiver == Ty::Undef {
             return self.ensure_absent_entry(symbol, entry, operation, slot, &field);
         }
+        if let Ty::Module(Dep::Builtin(module)) = receiver {
+            return self.ensure_module_entry(symbol, (view, entry), operation, slot, module, &field);
+        }
         let held = self.a.data_member(&receiver, &field.name)
             .or_else(|| matches!(receiver.inner(), Ty::Fn(_)).then_some(Ty::Unknown));
         let source = if operation == 0 || (operation == 1 && held.is_none()) {
@@ -119,6 +122,55 @@ impl<'a> Builder<'a> {
             Some(Ok(body)) => self.extra.push(body),
             Some(Err(error)) => self.record(error),
             None => self.witnesses.get_mut(symbol).expect("registered witness").entries[entry as usize] = None,
+        }
+    }
+
+    /// One entry of the table one of node's modules stands behind an
+    /// interface with. A namespace holds nothing, so the entry is the
+    /// module's function of that name called with the method's own
+    /// parameters, the options among them read off the types the interface
+    /// gives them; read rather than called, it is that function as a value.
+    /// A method the module has none of is one the interface made optional,
+    /// and its slot stays empty.
+    ///
+    /// What the function answers is what the checker recorded as it took the
+    /// module for the interface, `Analysis::module_methods`.
+    fn ensure_module_entry(
+        &mut self, symbol: &str, (view, entry): (u32, u32), operation: usize, slot: usize,
+        module: &'static str, field: &crate::infer::Field,
+    ) {
+        let (Ty::Fn(target), Some(member)) = (field.ty.inner(), crate::api::find(module, &field.name)) else { return };
+        let name = match operation {
+            0 => format!("{symbol}.{slot}"),
+            1 => format!("{symbol}.get.{slot}"),
+            _ => return,
+        };
+        let table = self.witnesses.get_mut(symbol).expect("registered witness");
+        if table.entries[entry as usize].is_some() { return; }
+        table.entries[entry as usize] = Some(name.clone());
+        let answer = self.a.module_methods.borrow().get(&(module.to_string(), view, field.name.clone())).cloned();
+        let Some(ret) = answer else {
+            return self.refuse(format!(
+                "`{module}.{}` behind `{}` was not checked as that method, so there is no call to write for it",
+                field.name,
+                self.a.show(&Ty::Iface(view)),
+            ));
+        };
+        let receiver = Ty::Module(Dep::Builtin(module));
+        let saved = self.swap_out();
+        let built = if operation == 0 {
+            self.api_method_body(&name, member, target, &ret, Some(receiver))
+        } else {
+            let getter = crate::ty::FnTy::new(Vec::new(), field.ty.clone());
+            self.start_adapter_body(&name, &getter, receiver, None);
+            self.api_method_value(member, target, &ret).map(|closure| {
+                self.finish_adapter_body(closure, Ty::Fn(target.clone()), Repr::F64, &field.ty)
+            })
+        };
+        self.swap_in(saved);
+        match built {
+            Ok(body) => self.extra.push(body),
+            Err(error) => self.record(error),
         }
     }
 

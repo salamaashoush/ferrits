@@ -19,43 +19,47 @@ members! {
         // The read and write pair, whose shape is node's: a `Buffer` where no
         // encoding was asked for and a string where one was, and a string or
         // any typed array to write. One declared parameter cannot say either,
-        // so the rule beside each is what checks what was written and the
-        // lowering is what picks the helper.
+        // so the rule beside each is what checks what it was handed and the
+        // lowering is what picks the helper. A write's `mode` and `flag` are
+        // how its file is opened, and are values like any other.
         opt1 readFileSync(Str, _) -> _ from read_file_ty =
-            Lower::Custom(crate::build::lower::fs::read_file);
+            Lower::Args(crate::build::lower::fs::read_file);
         opt2 writeFileSync(Str, _, _) -> _ from write_file_ty =
-            Lower::Custom(crate::build::lower::fs::write_file);
+            Lower::Args(crate::build::lower::fs::write_file);
         opt2 appendFileSync(Str, _, _) -> _ from write_file_ty =
-            Lower::Custom(crate::build::lower::fs::append_file);
+            Lower::Args(crate::build::lower::fs::append_file);
         fn existsSync(Str) -> Bool = Lower::Rt("ts_exists", &[At(0)]);
-        // Both options are read at the call. `recursive` decides which of two
-        // walks this is, and `withFileTypes` decides what the walk answers, so
-        // neither can be carried into one helper as a value.
-        opt1 readdirSync(Str, Opts) -> _ from readdir_ty =
-            Lower::Custom(crate::build::lower::fs::readdir);
+        // `recursive` decides which of two walks this is, and may be whatever
+        // the run says. `withFileTypes` decides what the walk answers, which
+        // is a result type, so it is known while compiling: written out, or a
+        // literal type in the options'. Held as a value this lists names, a
+        // function having one result, and `bag` names the options that leaves.
+        opt1 readdirSync(Str, Opts) -> _ from readdir_ty bag ReaddirOptions =
+            Lower::Args(crate::build::lower::fs::readdir);
 
-        // `{ recursive: true }` is read at the call, because it decides which
-        // of two behaviours this is rather than being carried into one: node
-        // without it reports EEXIST, and this used to pass `true` always and
-        // so never did.
-        opt1 mkdirSync(Str, Opts) -> Void =
-            Lower::Custom(crate::build::lower::fs::mkdir);
+        // `recursive` decides which of two behaviours this is: node without
+        // it reports EEXIST, and this used to pass `true` always and so never
+        // did. Under it node answers the first directory it had to make, which
+        // is why the result is a rule.
+        opt1 mkdirSync(Str, Opts) -> _ from mkdir_ty bag MkdirOptions =
+            Lower::Args(crate::build::lower::fs::mkdir);
         fn unlinkSync(Str) -> Void = Lower::Rt("ts_unlink", &[At(0)]);
         fn rmdirSync(Str) -> Void = Lower::Rt("ts_rmdir", &[At(0)]);
-        // `recursive` and `force`, both read at the call and for the same
-        // reason: without the first a directory is node's own `EISDIR` error,
-        // and without the second a missing path is `ENOENT` rather than
-        // nothing at all.
-        opt1 rmSync(Str, Opts) -> Void = Lower::Custom(crate::build::lower::fs::rm);
+        // `recursive` and `force`: without the first a directory is node's
+        // own `EISDIR` error, and without the second a missing path is
+        // `ENOENT` rather than nothing at all.
+        opt1 rmSync(Str, Opts) -> Void bag RmOptions =
+            Lower::Args(crate::build::lower::fs::rm);
 
         // `{ throwIfNoEntry: false }` answers `undefined` for a path that is
         // not there rather than throwing, and `{ bigint: true }` answers a
-        // `BigIntStats`. Each changes the result type and so has to be read
-        // at the call.
+        // `BigIntStats`. Each changes the result type: the second has to be
+        // known while compiling, and the first, where the run decides it, is
+        // the union of the two answers.
         opt1 statSync(Str, Opts) -> _ from stat_ty =
-            Lower::Custom(crate::build::lower::fs::stat);
+            Lower::Args(crate::build::lower::fs::stat);
         opt1 lstatSync(Str, Opts) -> _ from lstat_ty =
-            Lower::Custom(crate::build::lower::fs::lstat);
+            Lower::Args(crate::build::lower::fs::lstat);
         // The mode defaults to `F_OK`, which asks only whether the path is
         // there.
         opt1 accessSync(Str, Num) -> Void =
@@ -66,11 +70,11 @@ members! {
         opt2 copyFileSync(Str, Str, Num) -> Void =
             Lower::Rt("ts_copy_file", &[At(0), At(1), AtOr(2, F(0.0))]);
         // `recursive` is what makes this more than `copyFileSync`: without it a
-        // directory is node's own error, and with it the tree is walked. The
-        // flags are read at the call, and an option this does not read is
-        // refused by name rather than accepted and dropped.
-        opt2 cpSync(Str, Str, Opts) -> Void =
-            Lower::Custom(crate::build::lower::fs::cp);
+        // directory is node's own error, and with it the tree is walked. An
+        // option this does not read is refused by name rather than accepted
+        // and dropped.
+        opt2 cpSync(Str, Str, Opts) -> Void bag CpOptions =
+            Lower::Args(crate::build::lower::fs::cp);
         fn chmodSync(Str, Num) -> Void = Lower::Rt("ts_chmod", &[At(0), At(1)]);
         fn chownSync(Str, Num, Num) -> Void =
             Lower::Rt("ts_chown", &[At(0), At(1), At(2), Const(B(false))]);
@@ -88,9 +92,9 @@ members! {
         // Seconds since the epoch, or a `Date`, which node reads as its
         // milliseconds over a thousand.
         fn utimesSync(Str, _, _) -> Void from utimes_ty =
-            Lower::Custom(crate::build::lower::fs::utimes_sync);
+            Lower::Args(crate::build::lower::fs::utimes_sync);
         fn lutimesSync(Str, _, _) -> Void from utimes_ty =
-            Lower::Custom(crate::build::lower::fs::lutimes_sync);
+            Lower::Args(crate::build::lower::fs::lutimes_sync);
         fn mkdtempSync(Str) -> Str = Lower::Rt("ts_mkdtemp", &[At(0)]);
 
         // Every path under `cwd` a pattern names, in the order node's walk
@@ -121,11 +125,10 @@ members! {
             Lower::Rt("ts_open_sync", &[At(0), AtOr(1, S("r")), AtOr(2, F(438.0))]);
         fn closeSync(Num) -> Void = Lower::Rt("ts_close_sync", &[At(0)]);
         // `{ bigint: true }` here as well. The declared result is the one a
-        // call with no options answers, which is what the member is read as a
-        // value: a function value has no call to read the option off.
-        opt1 fstatSync(Num, Opts) -> Stats from fstat_ty
-            value crate::build::lower::fs::fstat_value =
-            Lower::Custom(crate::build::lower::fs::fstat);
+        // call with no options answers, which is what the member held as a
+        // value answers too.
+        opt1 fstatSync(Num, Opts) -> Stats from fstat_ty =
+            Lower::Args(crate::build::lower::fs::fstat);
         opt1 ftruncateSync(Num, Num) -> Void =
             Lower::Rt("ts_ftruncate_sync", &[At(0), AtOr(1, F(0.0))]);
         // The three node has for a descriptor and had here only for a path.
@@ -134,7 +137,7 @@ members! {
         fn fchownSync(Num, Num, Num) -> Void =
             Lower::Rt("ts_fchown_sync", &[At(0), At(1), At(2)]);
         fn futimesSync(Num, _, _) -> Void from utimes_ty =
-            Lower::Custom(crate::build::lower::fs::futimes_sync);
+            Lower::Args(crate::build::lower::fs::futimes_sync);
         fn fsyncSync(Num) -> Void =
             Lower::Rt("ts_fsync_sync", &[At(0), Const(B(false))]);
         fn fdatasyncSync(Num) -> Void =
@@ -161,7 +164,7 @@ members! {
         // rather than a flag and `bufferSize` describes an ahead-read this one
         // does not do.
         opt1 opendirSync(Str, Opts) -> Dir =
-            Lower::Custom(crate::build::lower::fs::opendir);
+            Lower::Args(crate::build::lower::fs::opendir);
 
         // Declared and not built: it watches a path and delivers an event per
         // change, which needs the platform's own notification interface,
@@ -380,45 +383,67 @@ pub(super) const ENCODINGS: &[&str] = &[
     "utf-16le", "utf-8", "utf16le", "utf8",
 ];
 
-/// Which encoding argument `n` names, if any, as node lets it be written: the
+/// Whether argument `n` names an encoding, as node lets one be given: the
 /// string itself, or the `encoding` of an options object.
 ///
-/// `Ok(None)` is "no encoding", which is what node answers a `Buffer` for. An
+/// `false` is "no encoding", which is what node answers a `Buffer` for. An
 /// options object with no `encoding` in it is that too, and so is `null`.
-pub(super) fn encoding_arg(
-    r: &dyn Ret,
-    n: usize,
-    what: &str,
-) -> Result<Option<String>, String> {
-    let Some(arg) = r.args().get(n) else { return Ok(None) };
+/// Which encoding it is need not be known while compiling: one of node's
+/// names held in a value is as good as one written out, and `@types/node`
+/// types exactly that as a string result. Whether there is one is another
+/// matter where it `decides` the result type, as it does for a read: a name
+/// that may also be absent is the union of the two answers there, which
+/// nothing here reads, and is refused.
+pub(super) fn encoding_arg(r: &dyn Ret, n: usize, what: &str, decides: bool) -> Result<bool, String> {
+    let Some(arg) = r.args().get(n) else { return Ok(false) };
+    let known = |e: &str| {
+        if ENCODINGS.contains(&e.to_ascii_lowercase().as_str()) {
+            return Ok(true);
+        }
+        Err(format!("`{what}` does not know the encoding `{e}`; node's are {}", ENCODINGS.join(", ")))
+    };
     // `{ encoding: "utf8" }` and `"utf8"` are the two node accepts, and both
     // are read from what was written: a literal is typed `string` unless
     // something asked for the narrower type.
     if let Some(e) = r.written_opt(n, "encoding").or_else(|| r.written_name(n)) {
-        let lower = e.to_ascii_lowercase();
-        if !ENCODINGS.contains(&lower.as_str()) {
+        return known(&e);
+    }
+    let (held, maybe) = match arg.inner() {
+        // `null` and `undefined` are node's own spelling of no encoding.
+        Ty::Null | Ty::Undef | Ty::Unknown => return Ok(false),
+        held @ (Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) => (held.clone(), arg.is_opt()),
+        Ty::Shape(_) | Ty::Iface(_) => match r.option(n, "encoding") {
+            Said::Absent => return Ok(false),
+            Said::Known(e) => return known(&e),
+            Said::Runs(held) => (held, false),
+            Said::Maybe(held) => (held, true),
+        },
+        other => {
             return Err(format!(
-                "`{what}` does not know the encoding `{e}`; node's are {}",
-                ENCODINGS.join(", ")
-            ));
+                "`{what}` takes an encoding or an options object here, and this is a `{}`",
+                r.show(other)
+            ))
         }
-        return Ok(Some(lower));
+    };
+    match &held {
+        Ty::StrLit(e) => known(e)?,
+        Ty::StrSet(names) => names.iter().try_for_each(|e| known(e).map(|_| ())).map(|()| true)?,
+        other => {
+            return Err(format!(
+                "`{what}` takes one of node's encodings, and a `{}` may be any text; write it out, \
+                 as `\"utf8\"` or `{{ encoding: \"utf8\" }}`, or hold it in a value typed as one",
+                r.show(other)
+            ))
+        }
+    };
+    if maybe && decides {
+        return Err(format!(
+            "`{what}` answers a string where it has an encoding and a Buffer where it has none, \
+             and an encoding that may be missing as the program runs decides neither; write it \
+             out, or hold it in a value typed as always there"
+        ));
     }
-    match arg.inner() {
-        // An options object that named no encoding, which node reads as bytes.
-        Ty::Shape(_) | Ty::Unknown => Ok(None),
-        // `null` and `undefined` are node's own spelling of the same thing.
-        Ty::Null | Ty::Undef => Ok(None),
-        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => Err(format!(
-            "`{what}` needs its encoding written out at the call, as `\"utf8\"` or \
-             `{{ encoding: \"utf8\" }}`: it decides whether this answers a string or \
-             a Buffer, which is not a question a value can answer"
-        )),
-        other => Err(format!(
-            "`{what}` takes an encoding or an options object here, and this is a \
-             `{other}`"
-        )),
-    }
+    Ok(true)
 }
 
 /// What `readFileSync` answers, which is node's rule: the bytes as a `Buffer`
@@ -427,10 +452,10 @@ fn read_file_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     if r.args().is_empty() {
         return Err("`readFileSync` needs a path".into());
     }
-    match encoding_arg(r, 1, "readFileSync")? {
-        None => Ok(Ty::TypedArray(crate::ty::Prim::U8B)),
-        Some(_) => Ok(Ty::Str),
+    if encoding_arg(r, 1, "readFileSync", true)? {
+        return Ok(Ty::Str);
     }
+    Ok(Ty::TypedArray(crate::ty::Prim::U8B))
 }
 
 /// What a write was handed: one declared parameter cannot say "a string or any
@@ -450,7 +475,7 @@ pub(super) fn write_data_at(r: &dyn Ret, n: usize, what: &str) -> Result<(), Str
         Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
             // The encoding is the string's own spelling, so it is read only
             // here; for bytes node ignores it and so does this.
-            encoding_arg(r, n + 1, what)?;
+            encoding_arg(r, n + 1, what, false)?;
         }
         Ty::TypedArray(_) | Ty::ArrayBuffer => {}
         other => {
@@ -470,31 +495,24 @@ fn write_file_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 }
 
 /// Which of node's two classes a `stat` answers, read off the options at
-/// argument `n`: `BigIntStats` where they wrote `bigint: true` and `Stats`
-/// where they wrote `false` or nothing.
+/// argument `n`: `BigIntStats` where they say `bigint: true` and `Stats`
+/// where they say `false` or nothing.
 ///
-/// Written out, because it is a result type: `size` is a `number` on one and a
-/// `bigint` on the other, so a flag that arrives as a value leaves every read
-/// of the answer without a type. That is refused by name here, where the
-/// options are an object whose `bigint` is not a literal, and the lowering
-/// refuses the rest of what it cannot read. Shared with `fs/promises` and
-/// `FileHandle`, so every `stat` there is decides it the same way.
+/// Known while compiling, because it is a result type: `size` is a `number`
+/// on one and a `bigint` on the other, so a flag the run decides leaves every
+/// read of the answer without a type. That is refused by name here. Shared
+/// with `fs/promises` and `FileHandle`, so every `stat` there is decides it
+/// the same way.
 pub(super) fn stats_class(r: &dyn Ret, n: usize, what: &str) -> Result<Ty, String> {
-    match r.written_opt(n, "bigint").as_deref() {
-        Some("true") => return Ok(Ty::BigIntStats),
-        Some(_) => return Ok(Ty::Stats),
-        None => {}
+    match r.option(n, "bigint") {
+        Said::Known(flag) if flag == "true" => Ok(Ty::BigIntStats),
+        Said::Known(_) | Said::Absent => Ok(Ty::Stats),
+        Said::Runs(_) | Said::Maybe(_) => Err(format!(
+            "`{what}` needs `bigint` as `true` or `false` where this is compiled, written out \
+             as `{{ bigint: true }}` or in the type of the options: it decides whether this \
+             answers a `Stats` or a `BigIntStats`, which is not a question a value can answer"
+        )),
     }
-    if let Some(Ty::Shape(shape)) = r.args().get(n).map(Ty::inner)
-        && r.fields_of(*shape).iter().any(|f| f.name == "bigint")
-    {
-        return Err(format!(
-            "`{what}` needs `bigint` written out at the call, as `{{ bigint: true }}`: \
-             it decides whether this answers a `Stats` or a `BigIntStats`, which is \
-             not a question a value can answer"
-        ));
-    }
-    Ok(Ty::Stats)
 }
 
 /// What `statSync` and `lstatSync` answer: `Stats` or `BigIntStats`, and
@@ -505,9 +523,12 @@ fn stat_sync_ty(r: &dyn Ret, what: &str) -> Result<Ty, String> {
         return Err(format!("`{what}` needs a path"));
     }
     let stats = stats_class(r, 1, what)?;
-    Ok(match r.written_opt(1, "throwIfNoEntry").as_deref() {
-        Some("false") => stats.opt(),
-        _ => stats,
+    // Whatever is not known to throw may answer nothing, which is the union
+    // `@types/node` gives a flag the run decides.
+    Ok(match r.option(1, "throwIfNoEntry") {
+        Said::Absent => stats,
+        Said::Known(flag) if flag == "true" => stats,
+        _ => stats.opt(),
     })
 }
 
@@ -523,17 +544,43 @@ fn fstat_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     stats_class(r, 1, "fstatSync")
 }
 
-/// What `readdirSync` answers: the names, or a `Dirent` each where the call
-/// asked for the types.
-fn readdir_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+/// What a `readdir` lists: the names, or a `Dirent` each where the options
+/// say `withFileTypes: true`. Known while compiling, being a result type, and
+/// `@types/node` has no overload for a flag the run decides either.
+pub(super) fn listed(r: &dyn Ret, what: &str) -> Result<Ty, String> {
     if r.args().is_empty() {
-        return Err("`readdirSync` needs a path".into());
+        return Err(format!("`{what}` needs a path"));
     }
-    let elem = match r.written_opt(1, "withFileTypes").as_deref() {
-        Some("true") => Ty::Dirent,
-        _ => Ty::Str,
-    };
-    Ok(Ty::Array(Box::new(elem)))
+    match r.option(1, "withFileTypes") {
+        Said::Known(flag) if flag == "true" => Ok(Ty::Dirent),
+        Said::Known(_) | Said::Absent => Ok(Ty::Str),
+        Said::Runs(_) | Said::Maybe(_) => Err(format!(
+            "`{what}` needs `withFileTypes` as `true` or `false` where this is compiled, written \
+             out or in the type of the options: it decides whether this answers names or `Dirent`s"
+        )),
+    }
+}
+
+fn readdir_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    Ok(Ty::Array(Box::new(listed(r, "readdirSync")?)))
+}
+
+/// What a `mkdir` answers: nothing, or under `recursive` the first directory
+/// it had to make, which is `undefined` where every one was already there.
+/// A flag the run decides may be either, so it is the second.
+pub(super) fn made(r: &dyn Ret, what: &str) -> Result<Ty, String> {
+    if r.args().is_empty() {
+        return Err(format!("`{what}` needs a path"));
+    }
+    Ok(match r.option(1, "recursive") {
+        Said::Absent => Ty::Void,
+        Said::Known(flag) if flag == "false" => Ty::Void,
+        _ => Ty::Str.opt(),
+    })
+}
+
+fn mkdir_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    made(r, "mkdirSync")
 }
 
 /// What `statfsSync` answers: eight numbers about the filesystem.

@@ -943,6 +943,54 @@ enum { TS_ON_DIR_RM = 1, TS_ON_DIR_CP = 2 };
 typedef struct TsDir TsDir;
 void ts_dir_drop(TsDir *d);
 
+static int open_flags(const char *flag, int *out);
+
+// What node's `parseFileMode` refuses of a mode that is a number: one that is
+// not an integer, and one outside what thirty-two bits hold. Answers whether
+// it was refused, with `ERR_OUT_OF_RANGE`'s message in `msg`.
+static int mode_refused(double mode, char *msg, size_t cap) {
+  const char *range = NULL;
+  if (!(isfinite(mode) && mode == trunc(mode))) range = "an integer";
+  else if (mode < 0 || mode > 4294967295.0) range = ">= 0 && <= 4294967295";
+  if (!range) return 0;
+  char got[64];
+  if (isfinite(mode)) out_of_range_received(mode, got, sizeof got);
+  else snprintf(got, sizeof got, "%s", isnan(mode) ? "NaN" : mode > 0 ? "Infinity" : "-Infinity");
+  snprintf(msg, cap, "The value of \"mode\" is out of range. It must be %s. Received %s", range, got);
+  return 1;
+}
+
+static void mode_checked(double mode) {
+  char msg[256];
+  if (mode_refused(mode, msg, sizeof msg)) tsi_throw_coded("RangeError", "ERR_OUT_OF_RANGE", msg);
+}
+
+// How a write opens its file where its options say: node's own spelling of
+// the flag, or none of it for the member's default, `"w"` for a write and
+// `"a"` for an append. Answers whether the flag was one of node's, with its
+// `ERR_INVALID_ARG_VALUE` in `msg` where it was not.
+static int write_opens(TsString *flag, int32_t append, int *flags, char *msg, size_t cap) {
+  const char *spelling = flag ? tsi_cstr(flag) : append ? "a" : "w";
+  if (open_flags(spelling ? spelling : "", flags)) return 1;
+  snprintf(msg, cap, "The argument 'flags' is invalid. Received '%s'", spelling ? spelling : "");
+  return 0;
+}
+
+// Every byte, through however many writes the kernel takes them in. Answers
+// zero, or the `errno` of the write that failed.
+static int write_all(int fd, const char *bytes, size_t n) {
+  size_t off = 0;
+  while (off < n) {
+    ssize_t k = write(fd, bytes + off, n - off);
+    if (k < 0) {
+      if (errno == EINTR) continue;
+      return errno;
+    }
+    off += (size_t)k;
+  }
+  return 0;
+}
+
 typedef struct {
   TsWork w;
   TsPromise *promise;
@@ -1022,7 +1070,7 @@ typedef struct {
 // a second of each on the pool thread.
 static int copy_bytes(int in, int out, off_t size);
 static void rm_tree(const char *p);
-static int mkdir_p(const char *p, mode_t mode);
+static int mkdir_walk(const char *path, mode_t mode, size_t *first);
 static int cp_one(const char *from, const char *to, const struct stat *st,
                   int force, int eexist, char *bad, size_t bad_n, char *bad2,
                   size_t bad2_n, enum FsForm *form);
@@ -1416,17 +1464,12 @@ static void write_run(TsWork *w) {
     struct stat st;
     if (fstat(fd, &st) == 0) before = st.st_size;
   }
-  const char *bytes = fs_payload(f);
-  size_t off = 0;
-  while (off < (size_t)f->len) {
-    ssize_t n = write(fd, bytes + off, (size_t)f->len - off);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      fs_fail(f, "write", FS_BARE);
-      close(fd);
-      return;
-    }
-    off += (size_t)n;
+  int failed = write_all(fd, fs_payload(f), (size_t)f->len);
+  if (failed) {
+    errno = failed;
+    fs_fail(f, "write", FS_BARE);
+    close(fd);
+    return;
   }
   if (before > (off_t)f->len && ftruncate(fd, (off_t)f->len) != 0) {
     fs_fail(f, "ftruncate", FS_ONE_PATH);
@@ -1456,6 +1499,73 @@ TsPromise *ts_write_file_bytes_async(TsString *path, TsArray *data, int32_t appe
     f->bytes = data;
   }
   return fs_start(f, write_run, void_done);
+}
+
+// The same write opened the way its options say. The flag is node's own, so
+// `"wx"` refuses a file that is already there in the one syscall that would
+// have made it, and the mode is what a file this creates is given. Both are
+// checked here, before anything is queued, which is where node checks them:
+// a spelling that is no flag and a mode that is no mode reject without the
+// file having been touched.
+static void write_as_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  int fd = open(f->path, (int)f->b | O_CLOEXEC, (mode_t)f->a);
+  if (fd < 0) {
+    fs_fail(f, "open", FS_ONE_PATH);
+    return;
+  }
+  int err = write_all(fd, fs_payload(f), (size_t)f->len);
+  if (err) {
+    errno = err;
+    fs_fail(f, "write", FS_BARE);
+  }
+  close(fd);
+}
+
+static TsPromise *write_as_start(FsWork *f, TsString *flag, double mode, int32_t append) {
+  char msg[256];
+  int flags = 0;
+  void *refused = NULL;
+  if (!write_opens(flag, append, &flags, msg, sizeof msg)) {
+    refused = tsi_coded_error("TypeError", "ERR_INVALID_ARG_VALUE", msg);
+  } else if (mode_refused(mode, msg, sizeof msg)) {
+    refused = tsi_coded_error("RangeError", "ERR_OUT_OF_RANGE", msg);
+  }
+  if (refused) {
+    TsPromise *p = f->promise;
+    tsi_promise_reject_owned(p, refused);
+    ts_promise_drop(p);
+    fs_free(f);
+    return p;
+  }
+  f->a = mode;
+  f->b = (double)flags;
+  return fs_start(f, write_as_run, void_done);
+}
+
+TsPromise *ts_write_file_bytes_async_as(TsString *path, TsArray *data, TsString *flag, double mode,
+                                        int32_t append) {
+  FsWork *f = fs_new(tsi_promise_for_void());
+  f->path = fs_dup(path);
+  f->len = data ? data->len * data->elem_size : 0;
+  if (data) {
+    ts_array_dup(data);
+    f->bytes = data;
+  }
+  return write_as_start(f, flag, mode, append);
+}
+
+TsPromise *ts_write_file_async_as(TsString *path, TsString *data, TsString *flag, double mode,
+                                  int32_t append) {
+  FsWork *f = fs_new(tsi_promise_for_void());
+  f->path = fs_dup(path);
+  f->len = data ? data->len : 0;
+  if (data) {
+    tsi_utf8(data);
+    ts_str_dup(data);
+    f->payload = data;
+  }
+  return write_as_start(f, flag, mode, append);
 }
 
 TsPromise *ts_write_file_async(TsString *path, TsString *data, int32_t append) {
@@ -1543,18 +1653,60 @@ static void mkdir_run(TsWork *w) {
   FsWork *f = (FsWork *)w;
   mode_t m = (mode_t)f->a;
   if (f->append) {
-    if (mkdir_p(f->path, m) != 0) fs_fail(f, "mkdir", FS_ONE_PATH);
+    size_t first = 0;
+    if (mkdir_walk(f->path, m, &first) != 0) fs_fail(f, "mkdir", FS_ONE_PATH);
+    f->len = (int64_t)first;
     return;
   }
   if (mkdir(f->path, m) != 0) fs_fail(f, "mkdir", FS_ONE_PATH);
 }
 
+// A mode that is no mode rejects before anything is queued, which is where
+// node checks it.
+static TsPromise *mkdir_start(FsWork *f, int32_t recursive, double mode, void (*done)(TsWork *)) {
+  char msg[256];
+  if (mode_refused(mode, msg, sizeof msg)) {
+    TsPromise *p = f->promise;
+    tsi_promise_reject_owned(p, tsi_coded_error("RangeError", "ERR_OUT_OF_RANGE", msg));
+    ts_promise_drop(p);
+    fs_free(f);
+    return p;
+  }
+  f->append = recursive;
+  f->a = mode;
+  return fs_start(f, mkdir_run, done);
+}
+
 TsPromise *ts_mkdir_async(TsString *path, int32_t recursive, double mode) {
   FsWork *f = fs_new(tsi_promise_for_void());
   f->path = fs_dup(path);
-  f->append = recursive;
-  f->a = mode;
-  return fs_start(f, mkdir_run, void_done);
+  return mkdir_start(f, recursive, mode, void_done);
+}
+
+// What node's `mkdir` answers under `recursive`: the first directory it had
+// to make, spelled as the path spelled it, and `undefined` where every one
+// was already there. `len` is how much of the path that first one is.
+static void made_done(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (!fs_rejected(f)) {
+    TsString *made = NULL;
+    if (f->len > 0) {
+      f->path[f->len] = 0;
+      made = ts_str_new_lit(f->path);
+    }
+    tsi_promise_settle_str(f->promise, made);
+  }
+  f->len = 0;
+  ts_promise_drop(f->promise);
+  fs_free(f);
+}
+
+// `ops` is what the compiler emitted for a string that may be absent, which
+// is what this promise settles with and a type no table here has a row for.
+TsPromise *ts_mkdir_made_async(TsString *path, int32_t recursive, double mode, const TsElemOps *ops) {
+  FsWork *f = fs_new(tsi_promise_for(ops));
+  f->path = fs_dup(path);
+  return mkdir_start(f, recursive, mode, made_done);
 }
 
 static void access_run(TsWork *w) {
@@ -2709,17 +2861,11 @@ static void write_bytes(const char *p, const char *bytes, size_t n,
     struct stat st;
     if (fstat(fd, &st) == 0) before = st.st_size;
   }
-  size_t off = 0;
-  while (off < n) {
-    ssize_t k = write(fd, bytes + off, n - off);
-    if (k < 0) {
-      if (errno == EINTR) continue;
-      int e = errno;
-      close(fd);
-      if (release) ts_array_drop(release);
-      fs_throw(e, "write", FS_ONE_PATH, p, NULL);
-    }
-    off += (size_t)k;
+  int failed = write_all(fd, bytes, n);
+  if (failed) {
+    close(fd);
+    if (release) ts_array_drop(release);
+    fs_throw(failed, "write", FS_ONE_PATH, p, NULL);
   }
   if (before > (off_t)n && ftruncate(fd, (off_t)n) != 0) {
     int e = errno;
@@ -2759,6 +2905,33 @@ void ts_write_file_enc(TsString *path, TsString *data, TsString *enc,
 void ts_write_file(TsString *path, TsString *data, int32_t append) {
   const char *p = tsi_cstr(path);
   write_bytes(p, tsi_utf8(data), (size_t)data->len, append, NULL);
+}
+
+// The same writes opened the way their options say, which is the promise
+// half's `write_as_run` on the thread that asked: the flag is node's own
+// spelling and the mode what a file this creates is given.
+static void write_bytes_as(const char *p, const char *bytes, size_t n, TsString *flag, double mode,
+                           int32_t append) {
+  char msg[256];
+  int flags = 0;
+  if (!write_opens(flag, append, &flags, msg, sizeof msg)) {
+    tsi_throw_coded("TypeError", "ERR_INVALID_ARG_VALUE", msg);
+  }
+  mode_checked(mode);
+  int fd = open(p, flags | O_CLOEXEC, (mode_t)mode);
+  if (fd < 0) FS_FAIL("open", p);
+  int failed = write_all(fd, bytes, n);
+  close(fd);
+  if (failed) fs_throw(failed, "write", FS_ONE_PATH, p, NULL);
+}
+
+void ts_write_file_bytes_as(TsString *path, TsArray *data, TsString *flag, double mode, int32_t append) {
+  write_bytes_as(tsi_cstr(path), data ? data->data : "", data ? (size_t)(data->len * data->elem_size) : 0,
+                 flag, mode, append);
+}
+
+void ts_write_file_as(TsString *path, TsString *data, TsString *flag, double mode, int32_t append) {
+  write_bytes_as(tsi_cstr(path), tsi_utf8(data), (size_t)data->len, flag, mode, append);
 }
 
 int32_t ts_exists(TsString *path) { return access(tsi_cstr(path), F_OK) == 0; }
@@ -3360,26 +3533,75 @@ TsArray *ts_readdir(TsString *path, int32_t recursive) {
 
 // `mkdirSync(path, { recursive })`. Without the flag node reports EEXIST
 // rather than swallowing it, which is what this used to do unconditionally.
-// Every missing parent, then the path itself. Shared with the promise half,
-// which used to make only the leaf and so could not take `recursive` at all.
-static int mkdir_p(const char *p, mode_t mode) {
+//
+// With it this is node's own walk, `MKDirpSync`, rather than one that makes
+// each prefix in turn. The path is tried whole; where a parent is missing the
+// path and its parent are both put back to be tried, parent first, so the
+// first `mkdir` to succeed is the shallowest directory that was not there,
+// and that prefix, spelled as the path spelled it, is what node answers.
+// Every path waiting is a prefix of the one given, so the stack holds
+// lengths. `*first` is the length of that prefix, or zero where nothing had
+// to be made. Shared with the promise half.
+static int mkdir_walk(const char *path, mode_t mode, size_t *first) {
   char buf[4096];
-  if (snprintf(buf, sizeof buf, "%s", p) >= (int)sizeof buf) {
+  uint16_t waiting[4096];
+  size_t n = strlen(path);
+  *first = 0;
+  if (n >= sizeof buf) {
     errno = ENAMETOOLONG;
     return -1;
   }
-  for (char *c = buf + 1; *c; c++) {
-    if (*c != '/') continue;
-    *c = 0;
-    if (mkdir(buf, mode) != 0 && errno != EEXIST) return -1;
-    *c = '/';
+  memcpy(buf, path, n + 1);
+  int depth = 0;
+  waiting[depth++] = (uint16_t)n;
+  while (depth > 0) {
+    size_t len = waiting[--depth];
+    char kept = buf[len];
+    buf[len] = 0;
+    int err = mkdir(buf, mode) == 0 ? 0 : errno;
+    for (;;) {
+      if (err == 0) {
+        if (!*first) *first = len;
+        break;
+      }
+      if (err == EACCES || err == ENOSPC || err == ENOTDIR || err == EPERM) {
+        errno = err;
+        return -1;
+      }
+      if (err == ENOENT) {
+        const char *slash = strrchr(buf, '/');
+        size_t parent = slash ? (size_t)(slash - buf) : len;
+        if (parent != len) {
+          // A parent that keeps going missing is something else unmaking
+          // what this makes, and the walk gives up before the stack does.
+          if (depth + 2 > (int)(sizeof waiting / sizeof waiting[0])) {
+            errno = ENOENT;
+            return -1;
+          }
+          waiting[depth++] = (uint16_t)len;
+          waiting[depth++] = (uint16_t)parent;
+        } else if (depth == 0) {
+          err = EEXIST;
+          continue;
+        }
+        break;
+      }
+      struct stat st;
+      if (stat(buf, &st) != 0) return -1;
+      if (!S_ISDIR(st.st_mode)) {
+        errno = err == EEXIST && depth > 0 ? ENOTDIR : EEXIST;
+        return -1;
+      }
+      break;
+    }
+    buf[len] = kept;
   }
-  if (mkdir(buf, mode) != 0 && errno != EEXIST) return -1;
   return 0;
 }
 
 void ts_mkdir(TsString *path, int32_t recursive, double mode) {
   const char *p = tsi_cstr(path);
+  mode_checked(mode);
   // Node's own default, and it is a default rather than the mode: `mkdir`
   // takes it through the umask either way, so `0o777` here is `0o755` on a
   // usual login.
@@ -3388,7 +3610,27 @@ void ts_mkdir(TsString *path, int32_t recursive, double mode) {
     if (mkdir(p, m) != 0) FS_FAIL("mkdir", p);
     return;
   }
-  if (mkdir_p(p, m) != 0) FS_FAIL("mkdir", p);
+  size_t first = 0;
+  if (mkdir_walk(p, m, &first) != 0) FS_FAIL("mkdir", p);
+}
+
+// The same, answering what node answers under `recursive`: the first
+// directory it had to make, or nothing where every one was already there.
+TsString *ts_mkdir_made(TsString *path, int32_t recursive, double mode) {
+  const char *p = tsi_cstr(path);
+  mode_checked(mode);
+  mode_t m = (mode_t)mode;
+  if (!recursive) {
+    if (mkdir(p, m) != 0) FS_FAIL("mkdir", p);
+    return NULL;
+  }
+  size_t first = 0;
+  if (mkdir_walk(p, m, &first) != 0) FS_FAIL("mkdir", p);
+  if (!first) return NULL;
+  char made[4096];
+  memcpy(made, p, first);
+  made[first] = 0;
+  return ts_str_new_lit(made);
 }
 
 void ts_unlink(TsString *path) {

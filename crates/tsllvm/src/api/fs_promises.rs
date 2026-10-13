@@ -28,24 +28,23 @@ members! {
         // so the two halves of `fs` cannot come to disagree about what node
         // does.
         opt1 readFile(Str, _) -> _ from read_file_ty =
-            Lower::Custom(crate::build::lower::fs::read_file_async);
+            Lower::Args(crate::build::lower::fs::read_file_async);
         opt2 writeFile(Str, _, _) -> _ from write_file_ty =
-            Lower::Custom(crate::build::lower::fs::write_file_async);
+            Lower::Args(crate::build::lower::fs::write_file_async);
         opt2 appendFile(Str, _, _) -> _ from write_file_ty =
-            Lower::Custom(crate::build::lower::fs::append_file_async);
+            Lower::Args(crate::build::lower::fs::append_file_async);
 
         fn unlink(Str) -> (Promise<Void>) = Lower::Rt("ts_unlink_async", &[At(0)]);
         // Not `unlink` under another name: node stats first, so a missing path
         // is reported against `lstat`, and a directory is refused with an
-        // error of node's own rather than the syscall's. The two flags are read
-        // at the call for the reason the sync half's are: each picks between
-        // behaviours rather than being carried into one.
-        opt1 rm(Str, Opts) -> (Promise<Void>) =
-            Lower::Custom(crate::build::lower::fs::rm_async);
+        // error of node's own rather than the syscall's. The two flags are
+        // the sync half's.
+        opt1 rm(Str, Opts) -> (Promise<Void>) bag RmOptions =
+            Lower::Args(crate::build::lower::fs::rm_async);
         fn rmdir(Str) -> (Promise<Void>) = Lower::Rt("ts_rmdir_async", &[At(0)]);
         // Without `recursive` node reports EEXIST rather than swallowing it.
-        opt1 mkdir(Str, Opts) -> (Promise<Void>) =
-            Lower::Custom(crate::build::lower::fs::mkdir_async);
+        opt1 mkdir(Str, Opts) -> _ from mkdir_ty bag MkdirOptions =
+            Lower::Args(crate::build::lower::fs::mkdir_async);
         fn access(Str) -> (Promise<Void>) = Lower::Rt("ts_access_async", &[At(0)]);
         fn rename(Str, Str) -> (Promise<Void>) =
             Lower::Rt("ts_rename_async", &[At(0), At(1)]);
@@ -53,26 +52,24 @@ members! {
             Lower::Rt("ts_copy_file_async", &[At(0), At(1)]);
         // `cp` is `copyFile` that stats first, so a directory is refused the
         // way node refuses it rather than however `open` happens to fail.
-        opt2 cp(Str, Str, Opts) -> (Promise<Void>) =
-            Lower::Custom(crate::build::lower::fs::cp_async);
+        opt2 cp(Str, Str, Opts) -> (Promise<Void>) bag CpOptions =
+            Lower::Args(crate::build::lower::fs::cp_async);
         // Node's order, which is `scandir`'s: the names are sorted with
         // `strcmp` rather than handed back in the order the directory kept
         // them, and the error names `scandir` for the same reason.
         // The same two options as the sync half, and the same walk under them.
-        opt1 readdir(Str, Opts) -> _ from readdir_ty =
-            Lower::Custom(crate::build::lower::fs::readdir_async);
+        opt1 readdir(Str, Opts) -> _ from readdir_ty bag ReaddirOptions =
+            Lower::Args(crate::build::lower::fs::readdir_async);
 
         // The metadata half. `lstat` is the same call with the link followed
         // or not, which is one flag. `{ bigint: true }` answers a
-        // `BigIntStats` and is read at the call for the reason the sync
+        // `BigIntStats` and is known while compiling for the reason the sync
         // half's is; the declared result is the one a call with no options
-        // answers, which is what each is read as a value.
-        opt1 stat(Str, Opts) -> (Promise<Stats>) from stat_ty
-            value crate::build::lower::fs::stat_value =
-            Lower::Custom(crate::build::lower::fs::stat_async);
-        opt1 lstat(Str, Opts) -> (Promise<Stats>) from lstat_ty
-            value crate::build::lower::fs::lstat_value =
-            Lower::Custom(crate::build::lower::fs::lstat_async);
+        // answers, which is what each held as a value answers too.
+        opt1 stat(Str, Opts) -> (Promise<Stats>) from stat_ty =
+            Lower::Args(crate::build::lower::fs::stat_async);
+        opt1 lstat(Str, Opts) -> (Promise<Stats>) from lstat_ty =
+            Lower::Args(crate::build::lower::fs::lstat_async);
         // What filesystem a path is on, promised. Same eight numbers.
         fn statfs(Str) -> _ from statfs_ty =
             Lower::Rt("ts_statfs_async", &[At(0), Ops]);
@@ -103,9 +100,9 @@ members! {
         // Seconds since the epoch, or a `Date`, which node reads as its
         // milliseconds over a thousand.
         fn utimes(Str, _, _) -> (Promise<Void>) from utimes_promise_ty =
-            Lower::Custom(crate::build::lower::fs::utimes_async);
+            Lower::Args(crate::build::lower::fs::utimes_async);
         fn lutimes(Str, _, _) -> (Promise<Void>) from utimes_promise_ty =
-            Lower::Custom(crate::build::lower::fs::lutimes_async);
+            Lower::Args(crate::build::lower::fs::lutimes_async);
         // Six `X`s are appended to the prefix and the directory that was made
         // is what comes back.
         fn mkdtemp(Str) -> (Promise<Str>) = Lower::Rt("ts_mkdtemp_async", &[At(0)]);
@@ -127,7 +124,7 @@ members! {
         // options are refused by name for the reasons the synchronous half
         // gives.
         opt1 opendir(Str, Opts) -> (Promise<Dir>) =
-            Lower::Custom(crate::build::lower::fs::opendir_async);
+            Lower::Args(crate::build::lower::fs::opendir_async);
         // An async generator over the walk `globSync` makes, each read of
         // the tree on a pool thread. Nothing happens until the first step,
         // which is node's: its generator builds its matchers in its body, so
@@ -144,10 +141,8 @@ members! {
 /// The rule that decides it is `fs`'s, so the two halves agree by
 /// construction rather than by review.
 fn read_file_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    let inner = match super::fs::encoding_arg(r, 1, "readFile")? {
-        None => Ty::TypedArray(crate::ty::Prim::U8B),
-        Some(_) => Ty::Str,
-    };
+    let named = super::fs::encoding_arg(r, 1, "readFile", true)?;
+    let inner = if named { Ty::Str } else { Ty::TypedArray(crate::ty::Prim::U8B) };
     Ok(Ty::Promise(Box::new(inner)))
 }
 
@@ -165,14 +160,12 @@ fn glob_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 
 /// What `readdir` answers, which is `readdirSync`'s answer in a promise.
 fn readdir_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    if r.args().is_empty() {
-        return Err("`readdir` needs a path".into());
-    }
-    let elem = match r.written_opt(1, "withFileTypes").as_deref() {
-        Some("true") => Ty::Dirent,
-        _ => Ty::Str,
-    };
-    Ok(Ty::Promise(Box::new(Ty::Array(Box::new(elem)))))
+    Ok(Ty::Promise(Box::new(Ty::Array(Box::new(super::fs::listed(r, "readdir")?)))))
+}
+
+/// What `mkdir` answers, which is `mkdirSync`'s answer in a promise.
+fn mkdir_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    Ok(Ty::Promise(Box::new(super::fs::made(r, "mkdir")?)))
 }
 
 /// What `stat` and `lstat` answer, which is the sync half's class in a

@@ -27,16 +27,16 @@ members! {
         // to write. The arguments are one to the left of `fs`'s, the path
         // being the receiver.
         opt0 readFile(_) -> _ from read_file_ty =
-            Lower::Custom(crate::build::lower::fs::fh_read_file);
+            Lower::Args(crate::build::lower::fs::fh_read_file);
         opt1 writeFile(_, _) -> _ from write_file_ty =
-            Lower::Custom(crate::build::lower::fs::fh_write_file);
+            Lower::Args(crate::build::lower::fs::fh_write_file);
         opt1 appendFile(_, _) -> _ from write_file_ty =
-            Lower::Custom(crate::build::lower::fs::fh_append_file);
+            Lower::Args(crate::build::lower::fs::fh_append_file);
 
-        // `{ bigint: true }` answers a `BigIntStats`, read at the call as
+        // `{ bigint: true }` answers a `BigIntStats`, known while compiling as
         // `fs`'s own is.
         opt0 stat(Opts) -> _ from stat_ty =
-            Lower::Custom(crate::build::lower::fs::fh_stat);
+            Lower::Args(crate::build::lower::fs::fh_stat);
         fn truncate(Num) -> (Promise<Void>) =
             Lower::Rt("ts_fh_truncate", &[Recv, At(0)]);
         fn chmod(Num) -> (Promise<Void>) = Lower::Rt("ts_fh_chmod", &[Recv, At(0)]);
@@ -92,10 +92,8 @@ members! {
 /// `FileHandle` is the path, so `readFile()` takes only the encoding and
 /// `writeFile(data)` only the data.
 fn read_file_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    let inner = match super::fs::encoding_arg(r, 0, "readFile")? {
-        None => Ty::TypedArray(crate::ty::Prim::U8B),
-        Some(_) => Ty::Str,
-    };
+    let named = super::fs::encoding_arg(r, 0, "readFile", true)?;
+    let inner = if named { Ty::Str } else { Ty::TypedArray(crate::ty::Prim::U8B) };
     Ok(Ty::Promise(Box::new(inner)))
 }
 

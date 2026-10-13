@@ -384,6 +384,10 @@ pub struct Builder<'a> {
     /// shape, keyed by the pair they bridge, so two values crossing the same
     /// boundary share one.
     fn_adapters: HashMap<(crate::ty::FnTy, crate::ty::FnTy, usize, usize), (String, u32)>,
+    /// The functions written for a module's member read off an interface the
+    /// module stands behind, keyed by the member and the signature the
+    /// interface gives it, so two reads of one are one function.
+    api_methods: HashMap<(&'static str, &'static str, crate::ty::FnTy), String>,
     dynamic_calls: HashMap<crate::ty::FnTy, String>,
     /// The local holding `arguments` in the body being built, where its own
     /// source names it. There is no symbol to look one up by, `arguments`
@@ -571,6 +575,7 @@ mod lit;
 mod member;
 mod new;
 mod open;
+mod options;
 mod plumb;
 mod statics;
 mod stmt;

@@ -84,6 +84,11 @@ void tsi_pool_hold(TsQueue *q, int64_t delta);
 // The loop thread, at the top of a turn. Answers NULL when there is nothing,
 // and the caller runs `done` and frees the work itself.
 TsWork *tsi_pool_take(TsQueue *q);
+// Every completion posted so far, as one list, and still counted as
+// outstanding: `tsi_pool_delivered` is what takes each off the count, so work
+// the loop holds and has not run is work in flight to whoever asks.
+TsWork *tsi_pool_take_all(TsQueue *q);
+void tsi_pool_delivered(TsQueue *q);
 
 // The loop thread taking back work it submitted, for when it has nothing else
 // it could be doing.

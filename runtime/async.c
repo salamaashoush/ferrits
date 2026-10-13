@@ -450,6 +450,10 @@ typedef struct TsLoop {
   // The pool's completions were delivered and the check phase that follows a
   // poll has not opened since. See `pump_once`.
   int polled;
+  // The completions of the batch being delivered that have not run yet.
+  // Here rather than in a local so one that throws leaves the rest to the
+  // next pump.
+  TsWork *batch;
   // Close callbacks, run after the check phase. See `tsi_loop_closing`.
   struct TsClosing *closing_head, *closing_tail;
   // How many across both halves keep the loop up, which is every one that has
@@ -1553,6 +1557,16 @@ const TsElemOps *ts_promise_value_ops(const TsPromise *p) {
   return p->value_ops;
 }
 
+// A promise this runtime made, told the type the program holds its value at.
+//
+// `made` is what the runtime gave it, the one table every array has here, and
+// `held` is the program's for the type, which counts the value the same way
+// and is what a read of the promise through another type looks for. A promise
+// that was made with anything else was handed its table and keeps it.
+void ts_promise_holds(TsPromise *p, const TsElemOps *made, const TsElemOps *held) {
+  if (p && p->value_ops == made) p->value_ops = held;
+}
+
 // `await` with no task to park, which is a module's top level, and the
 // runtime's own waiting. Driving the loop is re-entrant: this task is running
 // rather than ready, so nothing here can re-enter it.
@@ -2205,17 +2219,27 @@ double tsi_loop_elapsed_ms(void) {
   return now_ms_f() - lp->loop_start_ms;
 }
 
-// Every completion the pool has posted, and whether there was one. Whoever
-// drives the loop takes them through here, because having delivered any is
-// what makes the check phase due before the next lot.
+// Every completion the pool had posted when this was called, and whether
+// there was one. Whoever drives the loop takes them through here, because
+// having delivered any is what makes the check phase due before the next lot.
+//
+// The list is taken whole before any of it runs, which is libuv's
+// `uv__work_done`. A completion that hands the pool more work, a stream's
+// open finding it was destroyed and closing, would otherwise meet that work
+// already finished in the same pass wherever the pool runs it at once, and
+// its callback ran ahead of an immediate queued before either.
 static int deliver_completions(TsLoop *lp) {
-  int ran = 0;
-  for (TsWork *w = tsi_pool_take(&lp->pool); w; w = tsi_pool_take(&lp->pool)) {
+  if (!lp->batch) lp->batch = tsi_pool_take_all(&lp->pool);
+  if (!lp->batch) return 0;
+  while (lp->batch) {
+    TsWork *w = lp->batch;
+    lp->batch = w->next;
+    w->next = NULL;
+    tsi_pool_delivered(&lp->pool);
     w->done(w);
-    ran = 1;
   }
-  if (ran) lp->polled = 1;
-  return ran;
+  lp->polled = 1;
+  return 1;
 }
 
 static void pump_once(int block) {
@@ -2554,6 +2578,13 @@ static void run_done(void *arg) {
 void tsi_loop_retire(void) {
   TsLoop *lp = cur_loop();
   tsi_pool_quiesce(&lp->pool);
+  while (lp->batch) {
+    TsWork *w = lp->batch;
+    lp->batch = w->next;
+    w->next = NULL;
+    tsi_pool_delivered(&lp->pool);
+    if (tsi_guarded(run_done, w)) ts_discard_exc();
+  }
   for (TsWork *w = tsi_pool_take(&lp->pool); w; w = tsi_pool_take(&lp->pool)) {
     if (tsi_guarded(run_done, w)) ts_discard_exc();
   }

@@ -55,6 +55,9 @@ static int enc_id(const char *d, int64_t n) {
 }
 
 static int enc_of(TsString *name) {
+  // No name at all is node's default, which an encoding held in a value that
+  // turned out to be missing is.
+  if (!name) return ENC_UTF8;
   int id = enc_id(ts_str_flatten(name), name->len);
   if (id < 0) tsi_throw_named("TypeError", "Unknown encoding");
   return id;

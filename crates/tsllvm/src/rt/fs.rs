@@ -18,9 +18,15 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_write_file", "void", &["ptr", "ptr", "i32"], Flag::NONE),
     rt("ts_write_file_bytes", "void", &["ptr", "ptr", "i32"], Flag::NONE),
     rt("ts_write_file_enc", "void", &["ptr", "ptr", "ptr", "i32"], Flag::NONE),
+    // The same two writes opened the way their options say: node's own flag
+    // spelling, or the null pointer for the member's default, and the mode.
+    rt("ts_write_file_as", "void", &["ptr", "ptr", "ptr", "double", "i32"], Flag::NONE),
+    rt("ts_write_file_bytes_as", "void", &["ptr", "ptr", "ptr", "double", "i32"], Flag::NONE),
     rt("ts_exists", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_readdir", "ptr", &["ptr", "i32"], Flag::NONE),
     rt("ts_mkdir", "void", &["ptr", "i32", "double"], Flag::NONE),
+    // The same, answering the first directory `recursive` had to make.
+    rt("ts_mkdir_made", "ptr", &["ptr", "i32", "double"], Flag::NONE),
     rt("ts_unlink", "void", &["ptr"], Flag::NONE),
     rt("ts_rmdir", "void", &["ptr"], Flag::NONE),
     rt("ts_rm", "void", &["ptr", "i32", "i32"], Flag::NONE),
@@ -95,9 +101,12 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_read_file_enc_async", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_write_file_async", "ptr", &["ptr", "ptr", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_write_file_bytes_async", "ptr", &["ptr", "ptr", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_write_file_async_as", "ptr", &["ptr", "ptr", "ptr", "double", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_write_file_bytes_async_as", "ptr", &["ptr", "ptr", "ptr", "double", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_unlink_async", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_rmdir_async", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_mkdir_async", "ptr", &["ptr", "i32", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_mkdir_made_async", "ptr", &["ptr", "i32", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_access_async", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_rename_async", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_copy_file_async", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),

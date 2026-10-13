@@ -205,6 +205,21 @@ TsWork *tsi_pool_take(TsQueue *q) {
   return w;
 }
 
+TsWork *tsi_pool_take_all(TsQueue *q) {
+  if (!q->ready) return NULL;
+  pthread_mutex_lock(&q->lock);
+  TsWork *all = q->head;
+  q->head = q->tail = NULL;
+  pthread_mutex_unlock(&q->lock);
+  return all;
+}
+
+void tsi_pool_delivered(TsQueue *q) {
+  pthread_mutex_lock(&q->lock);
+  q->outstanding--;
+  pthread_mutex_unlock(&q->lock);
+}
+
 int64_t tsi_pool_outstanding(TsQueue *q) {
   if (!q->ready) return 0;
   pthread_mutex_lock(&q->lock);

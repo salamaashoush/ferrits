@@ -36,6 +36,20 @@ use crate::ty::{Repr, Ty};
 #[cfg(test)]
 mod borrow_tests;
 
+/// Whether a promise of this value carries operations the runtime names.
+///
+/// A string's or a builtin's, rather than a table of the program's own.
+/// Where they are the program's, a promise the runtime made does not carry
+/// them until it is told.
+pub fn runtime_value_ops(value: &Ty) -> bool {
+    !value.is_opt()
+        && (value.is_num()
+            || value.is_bool()
+            || *value == Ty::Str
+            || crate::ty::builtin(value).is_some()
+            || runtime_counts(value) && counting_ops(value).is_none())
+}
+
 /// Whether the runtime knows how to count a value of this type today.
 ///
 /// The analysis below does not consult this: it reasons about every counted

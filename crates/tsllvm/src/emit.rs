@@ -2364,9 +2364,7 @@ impl<'a> Emitter<'a> {
     fn value_ops_symbol(&mut self, value: &Ty) -> String {
         if value.is_num() && !value.is_opt() { return self.rt_eops("@ts_elem_f64"); }
         if value.is_bool() && !value.is_opt() { return self.rt_eops("@ts_elem_bool"); }
-        if !value.is_opt() && (value == &Ty::Str || crate::ty::builtin(value).is_some()
-            || crate::rc::runtime_counts(value) && crate::rc::counting_ops(value).is_none())
-        {
+        if crate::rc::runtime_value_ops(value) {
             return self.elem_ops_symbol(value);
         }
         if let Some(symbol) = self.value_ops.get(value) { return format!("@{symbol}"); }

@@ -257,7 +257,37 @@ impl<'a> Builder<'a> {
     /// A call to a runtime helper. The table says whether it can throw, which
     /// decides whether it stays inside the block or ends it with an unwind
     /// edge, so a release placed on that edge actually runs.
+    ///
+    /// A promise the helper made itself says what it holds in the runtime's
+    /// own terms, an array of any element being one thing to it. What reads a
+    /// promise through another type's, `Promise<unknown>` over a
+    /// `Promise<Buffer>`, asks the promise which type it holds by the table
+    /// it carries, so the promise is told its type's here, where the type is
+    /// known. A helper handed the table made it with that already.
     pub(in crate::build) fn rt_call(&mut self, name: &'static str, args: Vec<Operand>, ty: Ty, repr: Repr) -> RValue {
+        let held = match &ty {
+            Ty::Promise(held)
+                if !crate::rc::runtime_value_ops(held)
+                    && crate::rc::runtime_counts(held)
+                    && !args.iter().any(|a| matches!(a, Operand::Const(Const::ValueOps(_)))) =>
+            {
+                Some((**held).clone())
+            }
+            _ => None,
+        };
+        let made = self.rt_call_made(name, args, ty.clone(), repr);
+        let Some(held) = held else { return made };
+        let promise = self.into_temp(made, ty, repr);
+        self.used_rt.insert("ts_promise_holds");
+        let told = RValue::Call {
+            func: Callee::Runtime("ts_promise_holds"),
+            args: vec![promise.clone(), Operand::Const(Const::ElemOps(held.clone())), Operand::Const(Const::ValueOps(held))],
+        };
+        self.emit(StmtKind::Eval(told));
+        RValue::Use(promise)
+    }
+
+    fn rt_call_made(&mut self, name: &'static str, args: Vec<Operand>, ty: Ty, repr: Repr) -> RValue {
         self.used_rt.insert(name);
         let unwinds = crate::rt::find(name).is_some_and(|r| r.unwinds());
         if !unwinds {
@@ -2527,14 +2557,19 @@ impl<'a> Builder<'a> {
         (value, ty, Repr::F64)
     }
 
-    fn static_closure(&mut self, func: String, function_kind: crate::ty::FunctionKind) -> RValue {
-        let env_shape = match self.envs.iter().position(|s| s.is_empty()) {
+    /// The environment of a closure that captures nothing.
+    fn empty_environment(&mut self) -> u32 {
+        match self.envs.iter().position(|s| s.is_empty()) {
             Some(i) => i as u32,
             None => {
                 self.envs.push(Vec::new());
                 (self.envs.len() - 1) as u32
             }
-        };
+        }
+    }
+
+    fn static_closure(&mut self, func: String, function_kind: crate::ty::FunctionKind) -> RValue {
+        let env_shape = self.empty_environment();
         RValue::Closure { func, env: Vec::new(), env_shape, kind: ClosureKind::Static, function_kind }
     }
 
@@ -2542,10 +2577,7 @@ impl<'a> Builder<'a> {
         &mut self, member: &'static crate::api::Member, span: Span,
     ) -> R<(RValue, Ty, Repr)> {
         // With the layouts the signature names as the analysis interned them.
-        let resolved = member.value_type()
-            .and_then(|ty| crate::api::record::resolve_interned(&self.a.shapes, &ty))
-            .map(|ty| self.a.viewed_ty(&ty));
-        let Some(Ty::Fn(signature)) = resolved else {
+        let Some(signature) = crate::api::typed::value(self.a, member).map(Box::new) else {
             return err(self.file, span, format!("{}.{} is not available as a function value", member.surface, member.name));
         };
         let symbol = format!("ts.api.{}.{}.value", sanitise(member.surface), sanitise(member.name));
@@ -2553,6 +2585,12 @@ impl<'a> Builder<'a> {
             let saved = self.swap_out();
             self.unwind_entry.clear();
             self.body = Body::new(symbol.clone(), (signature.ret.clone(), Repr::F64));
+            // A closure's entry, so it is declared as one: the count every
+            // caller of a function value passes comes last whether or not
+            // this member reads it. Declared without, a member with no
+            // optional parameter was a signature a WebAssembly call trapped
+            // on.
+            self.body.env_shape = Some(self.empty_environment());
             let env = self.body.new_local(Ty::Undef, Repr::F64, None);
             self.body.params.push(env);
             let mut values = Vec::new();
@@ -2567,10 +2605,7 @@ impl<'a> Builder<'a> {
             self.reserve_argc(signature.min_args < signature.params.len());
             let entry = self.fresh();
             self.start_entry(entry);
-            let result = match member.value {
-                Some(lower) => lower(self, &values, span),
-                None => self.plain_call_value(member, &signature, &values, span),
-            };
+            let result = self.api_call_held(member, &values, &signature.ret, span);
             if let Ok((rv, ty, repr)) = &result {
                 let (rv, ty, repr) = self.convert(rv.clone(), ty.clone(), *repr, &signature.ret, Repr::F64);
                 let value = self.into_temp(rv, ty, repr);
@@ -2583,6 +2618,97 @@ impl<'a> Builder<'a> {
         }
         let value = self.static_closure(symbol, crate::ty::FunctionKind::NonConstructor);
         Ok((value, Ty::Fn(signature), Repr::F64))
+    }
+
+    /// A table member called with values rather than where a program wrote
+    /// the call: the body of the member held as a value, and of the entry a
+    /// module behind an interface answers a method with. `ret` is what the
+    /// call answers, which a lowering written against arguments is told as a
+    /// call's is.
+    pub(in crate::build) fn api_call_held(
+        &mut self,
+        member: &'static crate::api::Member,
+        values: &[(Operand, Ty, Repr)],
+        ret: &Ty,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        if let (None, crate::api::Lower::Args(lower)) = (member.value, member.lower) {
+            return lower(self, crate::build::lower::Args::held(member, values, ret.clone(), span));
+        }
+        let Some(signature) = crate::api::typed::value(self.a, member) else {
+            return err(self.file, span, format!("{}.{} is not available as a function value", member.surface, member.name));
+        };
+        match member.value {
+            // Written for the member's own parameters, so each value goes in
+            // as the type that signature gives it.
+            Some(lower) => {
+                let mut taken = Vec::with_capacity(values.len());
+                for ((value, ty, repr), want) in values.iter().zip(&signature.params) {
+                    let (rv, ty, repr) = self.convert(RValue::Use(value.clone()), ty.clone(), *repr, want, Repr::F64);
+                    taken.push((self.materialise(rv, ty.clone(), repr), ty, repr));
+                }
+                lower(self, &taken, span)
+            }
+            None => self.plain_call_value(member, &signature, values, span),
+        }
+    }
+
+    /// A module's member as the method an interface declares: a function of
+    /// that method's own signature, whose body is the member called with its
+    /// parameters. `receiver` is the module's word, which a witness's entry
+    /// is handed first; a function value has none, and takes the `this` slot
+    /// a signature declared as a method is called with instead. `ret` is what
+    /// the member answers called this way, as the checker decided it.
+    pub(in crate::build) fn api_method_body(
+        &mut self,
+        symbol: &str,
+        member: &'static crate::api::Member,
+        target: &crate::ty::FnTy,
+        ret: &Ty,
+        receiver: Option<Ty>,
+    ) -> R<Body> {
+        let span = self.span;
+        let this = match receiver {
+            Some(_) => None,
+            None => target.this_param.as_ref().map(|_| Ty::Undef),
+        };
+        let (_, _, taken, count) =
+            self.start_adapter_body_with(symbol, target, receiver.unwrap_or(Ty::Undef), None, this);
+        let input = super::lambda::AdapterInput { sig: target, taken: &taken, count };
+        let given = self.adapter_arguments(&input, target, &[]);
+        let values: Vec<(Operand, Ty, Repr)> =
+            given.into_iter().zip(&target.params).map(|(value, ty)| (value, ty.clone(), Repr::F64)).collect();
+        let (rv, ty, repr) = self.api_call_held(member, &values, ret, span)?;
+        Ok(self.finish_adapter_body(rv, ty, repr, &target.ret))
+    }
+
+    /// The same as a value: a closure over nothing, one for each signature a
+    /// member is read at.
+    pub(in crate::build) fn api_method_value(
+        &mut self,
+        member: &'static crate::api::Member,
+        target: &crate::ty::FnTy,
+        ret: &Ty,
+    ) -> R<RValue> {
+        let key = (member.surface, member.name, target.clone());
+        let symbol = match self.api_methods.get(&key) {
+            Some(symbol) => symbol.clone(),
+            None => {
+                let symbol = format!(
+                    "ts.api.{}.{}.as.{}",
+                    sanitise(member.surface),
+                    sanitise(member.name),
+                    self.api_methods.len()
+                );
+                self.api_methods.insert(key, symbol.clone());
+                let saved = self.swap_out();
+                let built = self.api_method_body(&symbol, member, target, ret, None);
+                self.swap_in(saved);
+                self.extra.push(built?);
+                symbol
+            }
+        };
+        Ok(self.static_closure(symbol, crate::ty::FunctionKind::NonConstructor))
     }
 
     /// The body of a table member read as a value whose lowering is one
@@ -2729,7 +2855,7 @@ impl<'a> Builder<'a> {
         // method half of this already said so and this half did not, which
         // meant a module member with a `Custom` lowering lifted every lambda
         // in its arguments twice and emitted two definitions of it.
-        let (supplied, rest) = if matches!(m.lower, crate::api::Lower::Custom(_)) {
+        let (supplied, rest) = if matches!(m.lower, crate::api::Lower::Custom(_) | crate::api::Lower::Args(_)) {
             (Vec::new(), None)
         } else {
             self.table_supplied(m, c, &sig.params, &argr)?
@@ -2770,6 +2896,18 @@ impl<'a> Builder<'a> {
                     repr: ret_repr,
                     span: c.span,
                     visible: None,
+                },
+            ),
+            crate::api::Lower::Args(f) => f(
+                self,
+                crate::build::lower::Args {
+                    member: m,
+                    passed: Self::written_args(c, None),
+                    recv: None,
+                    recv_ty: Ty::Void,
+                    ty: ret,
+                    repr: ret_repr,
+                    span: c.span,
                 },
             ),
             crate::api::Lower::Intrinsic(name) => {
@@ -3122,13 +3260,12 @@ impl<'a> Builder<'a> {
     }
 
 
-    /// A numeric option, out of an object written out at the call.
+    /// A numeric option of an options argument.
     ///
     /// The value is an ordinary expression rather than a literal, which is
     /// where this differs from `literal_flag`: a boolean there decides which
     /// helper is called and so has to be known, and a length here is only an
-    /// argument. What still has to be at the call site is the object, so that
-    /// the set of fields is known without a shape to read at run time.
+    /// argument.
     pub(in crate::build) fn option_num(
         &mut self,
         arg: Option<&'a Expression<'a>>,
@@ -3138,13 +3275,17 @@ impl<'a> Builder<'a> {
         self.option_as(arg, key, &Ty::Num, Repr::F64, span)
     }
 
-    /// One option, out of an object written out at the call, as whatever type
-    /// the member wants it at.
+    /// One option of an options argument, as whatever type the member wants
+    /// it at.
     ///
     /// The value is an expression rather than a literal, which is the
     /// difference from `literal_flag` and `literal_str`: those pick between
     /// behaviours the compiler emits and so have to be known here, and this is
     /// carried into the call as it stands.
+    ///
+    /// This and the five beside it are `build/options.rs` asked through the
+    /// call expression, for a lowering written against one: the options are
+    /// written out, or held in a name.
     pub(in crate::build) fn option_as(
         &mut self,
         arg: Option<&'a Expression<'a>>,
@@ -3153,91 +3294,35 @@ impl<'a> Builder<'a> {
         repr: Repr,
         span: Span,
     ) -> R<Option<Operand>> {
-        let Some(e) = arg else { return Ok(None) };
-        let Expression::ObjectExpression(o) = e.without_parentheses() else {
-            return err(
-                self.file,
-                span,
-                format!("the options have to be written out at the call here, as `{{ {key}: … }}`"),
-            );
-        };
-        for p in &o.properties {
-            let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
-            let Some(name) = p.key.static_name() else { continue };
-            if name != key {
-                continue;
-            }
-            let (rv, t, r) = self.expr_as(&p.value, want, repr)?;
-            return Ok(Some(self.materialise(rv, t, r)));
-        }
-        Ok(None)
+        let o = self.options_of(arg, || format!(", as `{{ {key}: … }}`"), span)?;
+        self.option_value(&o, key, Some((want, repr)))
     }
 
-    /// A string option, out of an object written out at the call.
-    ///
-    /// The literal is required for the same reason `literal_flag` requires
-    /// one: the value selects behaviour rather than being carried into it, so
-    /// an alphabet computed at run time would be a second implementation of
-    /// every codec it names rather than an argument to one.
+    /// A string option that selects behaviour rather than being carried into
+    /// it, so it is known while compiling: an alphabet computed at run time
+    /// would be a second implementation of every codec it names rather than
+    /// an argument to one.
     pub(in crate::build) fn literal_str(
         &mut self,
         arg: Option<&'a Expression<'a>>,
         key: &str,
         span: Span,
     ) -> R<Option<String>> {
-        let Some(e) = arg else { return Ok(None) };
-        let Expression::ObjectExpression(o) = e else {
-            return err(
-                self.file,
-                span,
-                format!("the options have to be written out at the call here, as `{{ {key}: \"...\" }}`"),
-            );
-        };
-        for p in &o.properties {
-            let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
-            let Some(name) = p.key.static_name() else { continue };
-            if name != key {
-                continue;
-            }
-            return match &p.value {
-                Expression::StringLiteral(s) => Ok(Some(s.value.to_string())),
-                _ => err(
-                    self.file,
-                    span,
-                    format!("`{key}` has to be written out as a string here"),
-                ),
-            };
-        }
-        Ok(None)
+        let o = self.options_of(arg, || format!(", as `{{ {key}: \"...\" }}`"), span)?;
+        self.text_known(&o, key)
     }
 
-    /// A string option written out at the call, or the null pointer where it
-    /// was not written. The value may be any expression: what has to be
-    /// literal is the *name*, because a shape is interned per program and the
-    /// runtime has never seen one.
+    /// A string option, or the null pointer where it is not there. The value
+    /// may be any expression: what has to be known is the *name*, because a
+    /// shape is interned per program and the runtime has never seen one.
     pub(in crate::build) fn literal_string(
         &mut self,
         arg: Option<&'a Expression<'a>>,
         key: &str,
         span: Span,
     ) -> R<Operand> {
-        let Some(e) = arg else { return Ok(Operand::Const(Const::Undef)) };
-        let Expression::ObjectExpression(o) = e.without_parentheses() else {
-            return err(
-                self.file,
-                span,
-                format!("the options have to be written out at the call here, as `{{ {key}: \"x\" }}`"),
-            );
-        };
-        for p in &o.properties {
-            let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
-            if p.key.static_name().is_none_or(|n| n != key) {
-                continue;
-            }
-            let (rv, ty, repr) = self.expr(&p.value)?;
-            return Ok(self.materialise(rv, ty, repr));
-        }
-        Ok(Operand::Const(Const::Undef))
+        let o = self.options_of(arg, || format!(", as `{{ {key}: \"x\" }}`"), span)?;
+        Ok(self.option_value(&o, key, None)?.unwrap_or(Operand::Const(Const::Undef)))
     }
 
     /// Every key an options object carries that this member does not take.
@@ -3253,38 +3338,22 @@ impl<'a> Builder<'a> {
         what: &str,
         span: Span,
     ) -> R<()> {
-        let Expression::ObjectExpression(o) = e.without_parentheses() else {
-            // The example is only written where there is one to write. A
-            // member every one of whose options is refused has an empty list,
-            // and indexing it here was a compiler panic rather than a message.
-            let shown = allowed
-                .first()
-                .map_or(String::new(), |a| format!(", as `{{ {a}: true }}`"));
-            return err(
-                self.file,
-                span,
-                format!("the options have to be written out at the call here{shown}"),
-            );
-        };
-        for p in &o.properties {
-            let ObjectPropertyKind::ObjectProperty(p) = p else {
-                return err(self.file, span, format!("`{what}` options take no spread"));
-            };
-            let Some(name) = p.key.static_name() else {
-                return err(self.file, span, format!("`{what}` options take a plain name"));
-            };
-            if !allowed.contains(&name.as_ref()) {
-                return err(
-                    self.file,
-                    span,
-                    format!(
-                        "`{what}` has no `{name}` option; it takes {}",
-                        allowed.join(" and ")
-                    ),
-                );
+        // The example is only written where there is one to write. A member
+        // every one of whose options is refused has an empty list, and
+        // indexing it here was a compiler panic rather than a message.
+        let shown = || allowed.first().map_or(String::new(), |a| format!(", as `{{ {a}: true }}`"));
+        let o = self.options_of(Some(e), shown, span)?;
+        if let Some(written) = self.options_written(&o) {
+            for p in &written.properties {
+                let ObjectPropertyKind::ObjectProperty(p) = p else {
+                    return err(self.file, span, format!("`{what}` options take no spread"));
+                };
+                if p.key.static_name().is_none() {
+                    return err(self.file, span, format!("`{what}` options take a plain name"));
+                }
             }
         }
-        Ok(())
+        self.options_only(&o, allowed, what)
     }
 
     /// An options key whose value is whatever the program put there, boxed
@@ -3299,15 +3368,12 @@ impl<'a> Builder<'a> {
         key: &str,
         span: Span,
     ) -> R<Operand> {
-        let Some(e) = arg else { return Ok(Operand::Const(Const::Undef)) };
-        let Expression::ObjectExpression(o) = e.without_parentheses() else {
-            return err(
-                self.file,
-                span,
-                format!("the options have to be written out at the call here, as `{{ {key}: x }}`"),
-            );
+        let o = self.options_of(arg, || format!(", as `{{ {key}: x }}`"), span)?;
+        let Some(written) = self.options_written(&o) else {
+            let read = self.option_value(&o, key, Some((&Ty::Unknown, Repr::F64)))?;
+            return Ok(read.unwrap_or(Operand::Const(Const::Undef)));
         };
-        for p in &o.properties {
+        for p in &written.properties {
             let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
             if p.key.static_name().is_none_or(|n| n != key) {
                 continue;
@@ -3337,32 +3403,8 @@ impl<'a> Builder<'a> {
         key: &str,
         span: Span,
     ) -> R<Option<bool>> {
-        let Some(e) = arg else { return Ok(None) };
-        let Expression::ObjectExpression(o) = e.without_parentheses() else {
-            return err(
-                self.file,
-                span,
-                format!(
-                    "the options have to be written out at the call here, as `{{ {key}: true }}`"
-                ),
-            );
-        };
-        for p in &o.properties {
-            let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
-            let Some(name) = p.key.static_name() else { continue };
-            if name != key {
-                continue;
-            }
-            return match &p.value {
-                Expression::BooleanLiteral(b) => Ok(Some(b.value)),
-                _ => err(
-                    self.file,
-                    span,
-                    format!("`{key}` has to be written as `true` or `false` here"),
-                ),
-            };
-        }
-        Ok(None)
+        let o = self.options_of(arg, || format!(", as `{{ {key}: true }}`"), span)?;
+        self.flag_known(&o, key)
     }
 
     pub(in crate::build) fn lit(&mut self, l: crate::api::Lit) -> Const {
@@ -3453,7 +3495,7 @@ impl<'a> Builder<'a> {
             }
             return err(self.file, span, format!("`{module}.{name}` is not supported yet in the MIR builder"));
         };
-        if m.value.is_some() || m.plain_call() { return self.api_as_value(m, span); }
+        if m.has_value() { return self.api_as_value(m, span); }
         // The one property whose type is the asking file's rather than the
         // table's, through the same helper the checker asks.
         let ret = crate::infer::port_property(self.a, self.file, module, name)
@@ -3493,7 +3535,7 @@ impl<'a> Builder<'a> {
             l @ (crate::api::Lower::Todo | crate::api::Lower::Refused(_)) => {
                 err(self.file, span, l.unbuilt(module, name).unwrap())
             }
-            crate::api::Lower::Custom(_) | crate::api::Lower::Intrinsic(_) => {
+            crate::api::Lower::Custom(_) | crate::api::Lower::Args(_) | crate::api::Lower::Intrinsic(_) => {
                 err(self.file, span, format!("`{module}.{name}` is not supported yet in the MIR builder"))
             }
         }
@@ -3695,6 +3737,20 @@ impl<'a> Builder<'a> {
                 },
             );
         }
+        if let crate::api::Lower::Args(f) = m.lower {
+            return f(
+                self,
+                crate::build::lower::Args {
+                    member: m,
+                    passed: Self::written_args(c, None),
+                    recv: None,
+                    recv_ty: Ty::Void,
+                    ty,
+                    repr,
+                    span: c.span,
+                },
+            );
+        }
 
         let reprs = vec![Repr::F64; params.len()];
         let (args, rest) = self.table_supplied(m, c, &params, &reprs)?;
@@ -3730,6 +3786,7 @@ impl<'a> Builder<'a> {
                 Ok(self.convert(rv, ret, Repr::F64, &ty, repr))
             }
             crate::api::Lower::Custom(_)
+            | crate::api::Lower::Args(_)
             | crate::api::Lower::Value(_)
             | crate::api::Lower::Config(_)
             | crate::api::Lower::Const(_)
@@ -3877,6 +3934,18 @@ impl<'a> Builder<'a> {
                         repr,
                         span: m_span,
                         visible: None,
+                    },
+                ),
+                crate::api::Lower::Args(f) => f(
+                    self,
+                    crate::build::lower::Args {
+                        member: m,
+                        passed: Self::written_args(c, None),
+                        recv: Some(recv),
+                        recv_ty: base,
+                        ty,
+                        repr,
+                        span: m_span,
                     },
                 ),
                 _ => self.table_method(m, recv, &base, c, ty, repr, m_span),

@@ -1037,6 +1037,9 @@ impl<'a> Infer<'a> {
                 Some(want) if *want == Ty::Void => {
                     self.tc_expr(e, None);
                 }
+                Some(_) if matches!(dep, Dep::Builtin(m) if crate::api::find(m, prop).is_some_and(|m| Self::options_as_value(m, i, e))) => {
+                    self.tc_expr(e, None);
+                }
                 Some(want) => {
                     let got = self.tc_expr(e, Some(want));
                     let defaults = matches!(dep, Dep::Builtin(m) if crate::api::find(m, prop).is_some_and(|m| m.defaults_at(i)));

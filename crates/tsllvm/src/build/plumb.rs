@@ -64,6 +64,7 @@ impl<'a> Builder<'a> {
             detached_wanted: Vec::new(),
             detached_asked: std::collections::BTreeSet::new(),
             fn_adapters: HashMap::default(),
+            api_methods: HashMap::default(),
             dynamic_calls: HashMap::default(),
             arguments_local: None,
             witnesses: std::collections::BTreeMap::new(),
