@@ -35,12 +35,12 @@
   ],
   "counts": {
     "all": {
-      "built": 5239,
+      "built": 5248,
       "declared": 1110,
       "undeclared": 1433,
       "no-type": 322,
       "no-module": 165,
-      "unclear": 741,
+      "unclear": 732,
       "total": 9010
     },
     "realms": {
@@ -63,12 +63,12 @@
         "total": 584
       },
       "node": {
-        "built": 850,
+        "built": 859,
         "declared": 97,
         "undeclared": 1339,
         "no-type": 172,
         "no-module": 165,
-        "unclear": 512,
+        "unclear": 503,
         "total": 3135
       },
       "tsllvm": {
@@ -141,28 +141,28 @@
     },
     "targets": {
       "wasm32-wasip1": {
-        "built": 1627,
-        "refused": 136,
+        "built": 1633,
+        "refused": 139,
         "failed": 0,
-        "probed": 1763
+        "probed": 1772
       },
       "wasm32-wasip2": {
-        "built": 1728,
-        "refused": 35,
+        "built": 1734,
+        "refused": 38,
         "failed": 0,
-        "probed": 1763
+        "probed": 1772
       },
       "wasm32-wasip3": {
-        "built": 1728,
-        "refused": 35,
+        "built": 1734,
+        "refused": 38,
         "failed": 0,
-        "probed": 1763
+        "probed": 1772
       },
       "wasm32-wasip1-threads": {
-        "built": 1647,
-        "refused": 116,
+        "built": 1655,
+        "refused": 117,
         "failed": 0,
-        "probed": 1763
+        "probed": 1772
       }
     }
   },
@@ -28357,12 +28357,17 @@
       "surface": "node:ffi",
       "name": "DynamicLibrary",
       "kind": "class",
-      "verdict": "unclear",
-      "reason": "`new DynamicLibrary` needs a path to open",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:ffi`: a WebAssembly module opens no shared library",
+        "wasm32-wasip1-threads": "refused: `node:ffi`: a WebAssembly module opens no shared library",
+        "wasm32-wasip2": "refused: `node:ffi`: a WebAssembly module opens no shared library",
+        "wasm32-wasip3": "refused: `node:ffi`: a WebAssembly module opens no shared library"
+      }
     },
     {
       "realm": "node",
@@ -52799,12 +52804,17 @@
       "surface": "node:stream/web",
       "name": "TextDecoderStream",
       "kind": "class",
-      "verdict": "unclear",
-      "reason": "`TextDecoderStream` options have to be written out here, as `{ fatal: true }`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -52812,12 +52822,17 @@
       "surface": "node:stream/web",
       "name": "TextEncoderStream",
       "kind": "class",
-      "verdict": "unclear",
-      "reason": "`new TextEncoderStream` takes no arguments; it is always UTF-8",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -54322,12 +54337,17 @@
       "surface": "node:url",
       "name": "URL",
       "kind": "class",
-      "verdict": "unclear",
-      "reason": "`new URL` needs a URL to parse",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -54348,12 +54368,17 @@
       "surface": "node:url",
       "name": "URLSearchParams",
       "kind": "class",
-      "verdict": "unclear",
-      "reason": "`new URLSearchParams` takes 1 argument(s) here and was given 2",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -54605,12 +54630,17 @@
       "surface": "node:util",
       "name": "TextDecoder",
       "kind": "class",
-      "verdict": "unclear",
-      "reason": "`TextDecoder` options have to be written out here, as `{ fatal: true }`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -54618,12 +54648,17 @@
       "surface": "node:util",
       "name": "TextEncoder",
       "kind": "class",
-      "verdict": "unclear",
-      "reason": "`new TextEncoder` takes no arguments; it is always UTF-8",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -56986,12 +57021,17 @@
       "surface": "node:worker_threads",
       "name": "MessageChannel",
       "kind": "class",
-      "verdict": "unclear",
-      "reason": "`new MessageChannel` takes no arguments",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "refused: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does",
+        "wasm32-wasip3": "refused: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does"
+      }
     },
     {
       "realm": "node",
@@ -57025,12 +57065,17 @@
       "surface": "node:worker_threads",
       "name": "Worker",
       "kind": "class",
-      "verdict": "unclear",
-      "reason": "`./w.ts` is not a file",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "refused: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does",
+        "wasm32-wasip3": "refused: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does"
+      }
     },
     {
       "realm": "node",

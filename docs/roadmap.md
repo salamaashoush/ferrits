@@ -29,13 +29,13 @@ compiler tsllvm 0.1.0, surface from node 26.10.0 and bun 1.4.2
                             built  declared  undeclared  no-type  no-module  unclear    all
 ECMAScript                    745        77          20       27          0       83    952
 Web APIs                      224        17          74      123          0      146    584
-node modules and globals      850        97        1339      172        165      512   3135
+node modules and globals      859        97        1339      172        165      503   3135
 tsllvm: modules              3420       919           0        0          0        0   4339
 
-wasm32-wasip1               1627 of 1763 built members compile, 136 refused by name, 0 failed
-wasm32-wasip2               1728 of 1763 built members compile, 35 refused by name, 0 failed
-wasm32-wasip3               1728 of 1763 built members compile, 35 refused by name, 0 failed
-wasm32-wasip1-threads       1647 of 1763 built members compile, 116 refused by name, 0 failed
+wasm32-wasip1               1633 of 1772 built members compile, 139 refused by name, 0 failed
+wasm32-wasip2               1734 of 1772 built members compile, 38 refused by name, 0 failed
+wasm32-wasip3               1734 of 1772 built members compile, 38 refused by name, 0 failed
+wasm32-wasip1-threads       1655 of 1772 built members compile, 117 refused by name, 0 failed
 
 ES2015                    23 of 25 built
 ES2016                     1 of 1 built
@@ -67,7 +67,7 @@ node:dns                       4 of 65 built
 node:dns/promises             13 of 61 built
 node:domain                    0 of 12 built
 node:events                    0 of 33 built
-node:ffi                       2 of 65 built
+node:ffi                       3 of 65 built
 node:fs                      125 of 187 built
 node:fs/promises              29 of 32 built
 node:http                     31 of 150 built
@@ -90,7 +90,7 @@ node:sqlite                   75 of 83 built
 node:stream                    1 of 170 built
 node:stream/consumers          6 of 6 built
 node:stream/promises           0 of 2 built
-node:stream/web                0 of 18 built
+node:stream/web                2 of 18 built
 node:string_decoder            3 of 7 built
 node:test                     16 of 18 built
 node:test/reporters            0 of 5 built
@@ -99,12 +99,12 @@ node:timers/promises           3 of 4 built
 node:tls                       3 of 44 built
 node:trace_events              0 of 2 built
 node:tty                       1 of 12 built
-node:url                       2 of 19 built
-node:util                     52 of 93 built
+node:url                       4 of 19 built
+node:util                     54 of 93 built
 node:v8                        0 of 51 built
 node:vm                        0 of 14 built
 node:wasi                      3 of 5 built
-node:worker_threads           14 of 37 built
+node:worker_threads           16 of 37 built
 node:zlib                     29 of 358 built
 
 tsllvm:audio                  33 of 33 built

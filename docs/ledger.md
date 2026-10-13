@@ -9,12 +9,12 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **5239** built
+- **5248** built
 - **1110** declared and refused by name
 - **1433** refused, and not in the API table at all
 - **322** on a type that does not exist here
 - **165** on a module this compiler does not implement
-- **741** known to the checker, no probe could call them
+- **732** known to the checker, no probe could call them
 - 9010 members in all
 
 Every bucket but the first is a compile error naming the member, so the
@@ -31,52 +31,52 @@ surface's name. The `tsllvm:` realm is the table's word and is not on this
 axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 `tsllvm:parallel` except the threaded one, and `tsllvm:sql` on preview 1.
 
-### `wasm32-wasip1`: 1627 of 1763 built members compile, 136 refused by name
+### `wasm32-wasip1`: 1633 of 1772 built members compile, 139 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
 - `node:dns`, 3: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:dns/promises`, 13: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:ffi`, 2: `node:ffi`: a WebAssembly module opens no shared library
+- `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
 - `node:http`, 30: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it
 - `node:http2`, 2: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `node:https`, 4: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it
 - `node:net`, 26: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
 - `node:tls`, 3: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
-- `node:worker_threads`, 13: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `node:worker_threads`, 15: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `MessagePort`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `WebSocket`, 8: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `globals`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip2`: 1728 of 1763 built members compile, 35 refused by name
+### `wasm32-wasip2`: 1734 of 1772 built members compile, 38 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
-- `node:ffi`, 2: `node:ffi`: a WebAssembly module opens no shared library
+- `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
-- `node:worker_threads`, 13: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `node:worker_threads`, 15: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `MessagePort`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 4: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip3`: 1728 of 1763 built members compile, 35 refused by name
+### `wasm32-wasip3`: 1734 of 1772 built members compile, 38 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
-- `node:ffi`, 2: `node:ffi`: a WebAssembly module opens no shared library
+- `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
-- `node:worker_threads`, 13: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `node:worker_threads`, 15: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `MessagePort`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 4: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip1-threads`: 1647 of 1763 built members compile, 116 refused by name
+### `wasm32-wasip1-threads`: 1655 of 1772 built members compile, 117 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
 - `node:dns`, 3: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:dns/promises`, 13: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:ffi`, 2: `node:ffi`: a WebAssembly module opens no shared library
+- `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
 - `node:http`, 30: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it
 - `node:http2`, 2: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `node:https`, 4: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it
@@ -1554,9 +1554,8 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:events.EventEmitter.prototype.removeListener` no-type: `EventEmitter` is declared but not implemented yet
 - `node:events.EventEmitter.prototype.setMaxListeners` no-type: `EventEmitter` is declared but not implemented yet
 
-### `node:ffi`: 2 of 65 built
+### `node:ffi`: 3 of 65 built
 
-- `DynamicLibrary` unclear: `new DynamicLibrary` needs a path to open
 - `dlclose` unclear: expected `DynamicLibrary`, found `(number) => number`
 - `dlopen` unclear: `dlopen` takes 1..2 argument(s)
 - `dlsym` unclear: expected `DynamicLibrary`, found `null`
@@ -2675,7 +2674,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `finished` unclear: `finished` takes a `Readable` or a `Writable`, found `(number) => number`
 - `pipeline` unclear: unknown class `Readable`
 
-### `node:stream/web`: 0 of 18 built
+### `node:stream/web`: 2 of 18 built
 
 - `ByteLengthQueuingStrategy` unclear: `ByteLengthQueuingStrategy` is not built yet: a chunk counts as one here, and counting its bytes instead is the `size` a strategy would carry
 - `CompressionStream` unclear: `new CompressionStream` needs its format
@@ -2688,8 +2687,6 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `ReadableStreamDefaultController` declared: `ReadableStreamDefaultController` is declared but not implemented yet
 - `ReadableStreamDefaultReader` unclear: `new ReadableStreamDefaultReader` needs a `ReadableStream` to lock
 - `ReadableStreamTee` undeclared: `ReadableStreamTee` is not a class
-- `TextDecoderStream` unclear: `TextDecoderStream` options have to be written out here, as `{ fatal: true }`
-- `TextEncoderStream` unclear: `new TextEncoderStream` takes no arguments; it is always UTF-8
 - `TransformStream` unclear: `new TransformStream` needs a transformer here, as `{ transform(chunk, c) { ... } }`
 - `TransformStreamDefaultController` declared: `TransformStreamDefaultController` is declared but not implemented yet
 - `WritableStream` unclear: `new WritableStream` needs a sink here, as `{ write(chunk) { ... } }`
@@ -2785,11 +2782,9 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:tty.WriteStream.prototype.isTTY` unclear: no receiver could be written for this surface
 - `node:tty.WriteStream.prototype.moveCursor` unclear: no receiver could be written for this surface
 
-### `node:url`: 2 of 19 built
+### `node:url`: 4 of 19 built
 
-- `URL` unclear: `new URL` needs a URL to parse
 - `URLPattern` undeclared: `URLPattern` is not a class
-- `URLSearchParams` unclear: `new URLSearchParams` takes 1 argument(s) here and was given 2
 - `Url` undeclared: `Url` is not a class
 - `domainToASCII` undeclared: `url.domainToASCII` is not supported
 - `domainToUnicode` undeclared: `url.domainToUnicode` is not supported
@@ -2805,12 +2800,10 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:url.Url.prototype.resolve` unclear: no receiver could be written for this surface
 - `node:url.Url.prototype.resolveObject` unclear: no receiver could be written for this surface
 
-### `node:util`: 52 of 93 built
+### `node:util`: 54 of 93 built
 
 - `MIMEParams` undeclared: `MIMEParams` is not a class
 - `MIMEType` undeclared: `MIMEType` is not a class
-- `TextDecoder` unclear: `TextDecoder` options have to be written out here, as `{ fatal: true }`
-- `TextEncoder` unclear: `new TextEncoder` takes no arguments; it is always UTF-8
 - `aborted` declared: `util.aborted` is declared and not built yet
 - `callbackify` declared: `util.callbackify` is declared and not built yet
 - `convertProcessSignalToExitCode` undeclared: `util.convertProcessSignalToExitCode` is not supported
@@ -2862,13 +2855,11 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:wasi.WASI.prototype.finalizeBindings` undeclared: `WASI` has no method `finalizeBindings`
 - `node:wasi.WASI.prototype.getImportObject` declared: `WASI.prototype.getImportObject` is declared and not built yet
 
-### `node:worker_threads`: 14 of 37 built
+### `node:worker_threads`: 16 of 37 built
 
 - `BroadcastChannel` no-type: unknown class `BroadcastChannel`
-- `MessageChannel` unclear: `new MessageChannel` takes no arguments
 - `MessagePort` declared: `MessagePort` is declared but not implemented yet
 - `SHARE_ENV` unclear: cannot declare a variable of type void
-- `Worker` unclear: `./w.ts` is not a file
 - `isMarkedAsUntransferable` declared: `worker_threads.isMarkedAsUntransferable` is declared and not built yet
 - `locks` unclear: cannot declare a variable of type void
 - `markAsUncloneable` declared: `worker_threads.markAsUncloneable` is declared and not built yet
