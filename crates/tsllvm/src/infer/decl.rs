@@ -6484,6 +6484,11 @@ impl<'a> Infer<'a> {
                 // result was `(unknown[]) => unknown` and would go into none
                 // of the overload sets Effect annotates it with.
                 sig.any = all_any(&f.params, &f.return_type.type_annotation);
+                // `(this: T, ...) => R` is an entry taking a receiver, as
+                // the function written with one is. Without it the slot was
+                // a plain closure and the function stored there was called
+                // with no object at all.
+                sig.this_param = self.declared_receiver(f.this_param.as_deref()).map(Box::new);
                 Ty::Fn(Box::new(sig))
             }
             // Every union goes through one place. `T | null`, a set of

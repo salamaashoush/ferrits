@@ -2597,8 +2597,14 @@ impl<'a> Infer<'a> {
     /// the idiom a `function` written for `call` and `apply` uses, so they
     /// declare no receiver and the entry stays an ordinary closure.
     pub(super) fn declared_this(&mut self, f: &'a Function<'a>) -> Option<Ty> {
-        let tp = f.this_param.as_ref()?;
-        let ann = tp.type_annotation.as_ref()?;
+        self.declared_receiver(f.this_param.as_deref())
+    }
+
+    /// What a `this` parameter says the receiver is, on a function or on a
+    /// function type. `this: void` and one nothing can be read from say the
+    /// entry takes none.
+    pub(super) fn declared_receiver(&mut self, this: Option<&'a TSThisParameter<'a>>) -> Option<Ty> {
+        let ann = this?.type_annotation.as_ref()?;
         let t = self.resolve(&ann.type_annotation);
         if matches!(t, Ty::Unknown | Ty::Void | Ty::Undef | Ty::Error) {
             return None;
