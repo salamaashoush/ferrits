@@ -242,6 +242,19 @@ void ts_ins_str(TsString *s) {
   emit_entry(buf, k);
 }
 
+TsString *tsi_inspect_str(TsString *s) {
+  const char *d = ts_str_flatten(s);
+  size_t n = (size_t)s->len;
+  char *buf = scratch_for(n * 6 + 3);
+  size_t k = quote_into(buf, d, n);
+  // A string's bytes are freed as its length and a terminator, so the block
+  // is exactly that and the quoting is done somewhere else first.
+  char *bytes = tsi_bump_k(k + 1, TS_K_STR_DATA);
+  memcpy(bytes, buf, k);
+  bytes[k] = 0;
+  return tsi_str_alloc(bytes, (int64_t)k);
+}
+
 // A property name, which is bare when it is an identifier and quoted when it
 // is anything else, including a number.
 // Text that belongs to the entry that follows rather than being one of its

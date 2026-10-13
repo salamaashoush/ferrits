@@ -1354,9 +1354,14 @@ static TsPromise *spawn_reaction(void (*entry)(void *), void *frame,
   // and that `await` must not yield a second time.
   t->reaction_src = src;
   if (src->state) {
-    // Already settled, so there is no list to join: it runs next turn.
+    // Already settled, so there is no list to join: it runs next turn. A
+    // callback node did not have to wait for is one it defers with
+    // `process.nextTick`, `dns.lookup` of a host that is already an address
+    // being the one here, so it joins the tick queue in the order it was
+    // registered rather than the microtasks.
     src->handled = 1;
-    ready_push(t);
+    if (macro) tick_push(t);
+    else ready_push(t);
   } else {
     wait_on(src, t);
     t->parked = 1;

@@ -744,12 +744,17 @@ fn elem_ops_operand(elem: &Ty) -> Operand {
 /// wrong and `undefined` in the second where something did. Every callback
 /// form in `fs` is this and nothing else, which is why they are a `Reaction`
 /// rather than thirty lowerings.
+///
+/// `CallbackFields` is the same over a call that answers a record, where node
+/// hands the callback the record's fields rather than the record:
+/// `dns.lookup`'s `(err, address, family)` over `{ address, family }`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Reaction {
     Then,
     Catch,
     Finally,
     Callback,
+    CallbackFields(&'static [&'static str]),
 }
 
 impl Reaction {
@@ -758,7 +763,7 @@ impl Reaction {
             Reaction::Then => "then",
             Reaction::Catch => "catch",
             Reaction::Finally => "finally",
-            Reaction::Callback => "cb",
+            Reaction::Callback | Reaction::CallbackFields(_) => "cb",
         }
     }
 }

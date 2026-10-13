@@ -30,6 +30,13 @@ void tsi_ascii_init(void);
 // directly; see `ts_str_index`.
 extern TsString tsi_ascii_strs[128];
 TsString *ts_str_new_lit(const char *lit);
+// A string as `inspect` writes one inside a container, quoted and escaped,
+// which is how node's argument errors echo the value they refused. Owned by
+// the caller. `inspect.c` has it, beside the walk that quotes the same way.
+TsString *tsi_inspect_str(TsString *s);
+// Declared here as well as in the table because `dns.c` cuts that echo where
+// node does.
+TsString *ts_str_slice(TsString *s, double a, double b, int32_t has_b);
 TsString *ts_str_concat(TsString *a, TsString *b);
 // The same, for the k pieces of a template literal or an `a + b + c` chain,
 // which the compiler has in hand at once and folding pairwise turns into k-2

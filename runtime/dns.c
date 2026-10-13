@@ -31,6 +31,7 @@
 #include "addr.h"
 #include "async.h"
 #include "collections.h"
+#include "fs.h"
 #include "net.h"
 #include "pool.h"
 #include "rt.h"
@@ -39,6 +40,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <stdio.h>
@@ -67,21 +69,42 @@ typedef struct {
   TsString *service;
 } TsRecServiceName;
 
-static void *lookup_record(const char *text, int32_t family) {
+// The record owns its string, and the pair the compiler emitted for this
+// shape is what releases it. Takes the reference to `address`.
+static void *lookup_record(TsString *address, int32_t family) {
   TsRecLookupAddress *r = ts_alloc((int64_t)sizeof(TsRecLookupAddress));
-  // The record owns its string, and the pair the compiler emitted for this
-  // shape is what releases it.
-  r->address = ts_str_new_lit(text);
+  r->address = address;
   r->family = (double)family;
   return r;
 }
+
+// What the compiler says about a call beside its arguments, as one word.
+// `crates/tsllvm/src/build/lower/dns.rs` writes these and nothing checks the
+// two against each other, so they change together.
+enum {
+  // Node's `DNS_ORDER_*`: the resolver's own order, or one family's addresses
+  // ahead of the other's.
+  LOOKUP_ORDER = 3,
+  LOOKUP_IPV4_FIRST = 1,
+  LOOKUP_IPV6_FIRST = 2,
+  // Every address rather than the first.
+  LOOKUP_ALL = 4,
+  // `dns.lookup` rather than `dns/promises`' one, which differ in one thing
+  // here: an empty host name is thrown by the first and rejected by the
+  // second.
+  LOOKUP_CALLBACK = 8,
+  // The family was an option rather than an argument, which is the name
+  // node's error gives it.
+  LOOKUP_FAMILY_OPTION = 16,
+};
 
 typedef struct {
   TsWork w;
   TsPromise *promise;
   char *host;
   int32_t family;
-  int32_t all;
+  int32_t hints;
+  int32_t flags;
   const TsElemOps *ops;
   // What the lookup answered, flattened on the pool thread. Nothing counted
   // may be built there: the bump allocator is one global with no lock, so a
@@ -90,6 +113,8 @@ typedef struct {
   int32_t *families;
   int32_t count;
   int gai;
+  // `errno` beside an `EAI_SYSTEM`, which is the failure in that case.
+  int sys;
 } LookupWork;
 
 static void lookup_free(LookupWork *l) {
@@ -97,6 +122,24 @@ static void lookup_free(LookupWork *l) {
   free(l->texts);
   free(l->families);
   free(l);
+}
+
+// One pass over what the resolver answered, keeping the families asked for
+// in the order they came. Node makes one pass or two, which is all `order`
+// is: the resolver's order is never changed within a family.
+static int32_t lookup_keep(LookupWork *l, const struct addrinfo *res, int32_t i,
+                           int v4, int v6) {
+  for (const struct addrinfo *a = res; a; a = a->ai_next) {
+    if (!(v4 && a->ai_family == AF_INET) && !(v6 && a->ai_family == AF_INET6)) continue;
+    TsSockAddr ss;
+    memset(&ss, 0, sizeof ss);
+    memcpy(&ss, a->ai_addr, a->ai_addrlen < sizeof ss ? a->ai_addrlen : sizeof ss);
+    int32_t port = 0;
+    tsi_addr_text(&ss, l->texts[i], sizeof l->texts[i], &port);
+    l->families[i] = a->ai_family == AF_INET6 ? 6 : 4;
+    i++;
+  }
+  return i;
 }
 
 static void lookup_run(TsWork *ww) {
@@ -107,19 +150,17 @@ static void lookup_run(TsWork *ww) {
   // Node asks for a socket type so that a host with both a stream and a
   // datagram service does not come back twice for every address.
   hints.ai_socktype = SOCK_STREAM;
+  hints.ai_flags = l->hints;
   struct addrinfo *res = NULL;
   l->gai = getaddrinfo(l->host, NULL, &hints, &res);
   if (l->gai != 0) {
+    l->sys = errno;
     if (res) freeaddrinfo(res);
     return;
   }
   int32_t n = 0;
   for (struct addrinfo *a = res; a; a = a->ai_next) {
     if (a->ai_family == AF_INET || a->ai_family == AF_INET6) n++;
-    // Node answers the first address alone unless every one was asked for,
-    // and in the resolver's own order: `verbatim` has been the default since
-    // node 17, so there is no reordering to reproduce here.
-    if (!l->all && n) break;
   }
   if (n == 0) {
     l->gai = EAI_NONAME;
@@ -133,62 +174,172 @@ static void lookup_run(TsWork *ww) {
     if (res) freeaddrinfo(res);
     return;
   }
-  int32_t i = 0;
-  for (struct addrinfo *a = res; a && i < n; a = a->ai_next) {
-    if (a->ai_family != AF_INET && a->ai_family != AF_INET6) continue;
-    TsSockAddr ss;
-    memset(&ss, 0, sizeof ss);
-    memcpy(&ss, a->ai_addr, a->ai_addrlen < sizeof ss ? a->ai_addrlen : sizeof ss);
-    int32_t port = 0;
-    tsi_addr_text(&ss, l->texts[i], sizeof l->texts[i], &port);
-    l->families[i] = a->ai_family == AF_INET6 ? 6 : 4;
-    i++;
+  // Every address is kept even where one is answered: which one is first is
+  // decided by the order, and the order is applied to the whole list.
+  switch (l->flags & LOOKUP_ORDER) {
+    case LOOKUP_IPV4_FIRST:
+      l->count = lookup_keep(l, res, lookup_keep(l, res, 0, 1, 0), 0, 1);
+      break;
+    case LOOKUP_IPV6_FIRST:
+      l->count = lookup_keep(l, res, lookup_keep(l, res, 0, 0, 1), 1, 0);
+      break;
+    default:
+      l->count = lookup_keep(l, res, 0, 1, 1);
+      break;
   }
-  l->count = i;
   freeaddrinfo(res);
+}
+
+static void lookup_failed(TsPromise *p, const LookupWork *l) {
+#ifdef EAI_SYSTEM
+  // The one failure that is not the resolver's: node reports the `errno`
+  // under its own name, `getaddrinfo EMFILE example.com`.
+  if (l->gai == EAI_SYSTEM) {
+    const char *code;
+    const char *text;
+    tsi_uv_error(l->sys, &code, &text);
+    char msg[320];
+    snprintf(msg, sizeof msg, "getaddrinfo %s %s", code, l->host);
+    const TsSysCall sys = {.syscall = "getaddrinfo", .hostname = l->host};
+    void *e = tsi_system_error(msg, l->sys, &sys);
+    if (e) tsi_promise_reject_owned(p, e);
+    else tsi_promise_settle_error(p, msg);
+    return;
+  }
+#endif
+  tsi_reject_lookup(p, "getaddrinfo", l->gai, l->host);
 }
 
 static void lookup_done(TsWork *ww) {
   LookupWork *l = (LookupWork *)ww;
   TsPromise *p = l->promise;
   if (l->gai) {
-    tsi_reject_lookup(p, "getaddrinfo", l->gai, l->host);
-  } else if (l->all) {
+    lookup_failed(p, l);
+  } else if (l->flags & LOOKUP_ALL) {
     TsArray *out = ts_array_new(tsi_elem_width(l->ops), 0, l->ops);
     for (int32_t i = 0; i < l->count; i++) {
-      ts_store_ptr(ts_array_push_slot(out), lookup_record(l->texts[i], l->families[i]));
+      ts_store_ptr(ts_array_push_slot(out),
+                   lookup_record(ts_str_new_lit(l->texts[i]), l->families[i]));
     }
     tsi_promise_settle_array(p, out);
   } else {
-    tsi_promise_settle_ptr(p, lookup_record(l->texts[0], l->families[0]));
+    tsi_promise_settle_ptr(p, lookup_record(ts_str_new_lit(l->texts[0]), l->families[0]));
   }
   ts_promise_drop(p);
   lookup_free(l);
+}
+
+// Node's `ERR_INVALID_ARG_VALUE`, in its words: a name with a dot in it is a
+// property and one without is an argument, and the value is echoed as
+// `inspect` writes it. The `code` it carries is not on what this throws.
+[[noreturn]] static void lookup_invalid(const char *name, const char *reason,
+                                        const char *received) {
+  char msg[640];
+  snprintf(msg, sizeof msg, "The %s '%s' %s. Received %s",
+           strchr(name, '.') ? "property" : "argument", name, reason, received);
+  tsi_throw_named("TypeError", msg);
+}
+
+// A host name with a zero byte in it, which `getaddrinfo` would read as the
+// name in front of the byte and answer for.
+[[noreturn]] static void lookup_null_byte(TsString *host) {
+  TsString *shown = tsi_inspect_str(host);
+  // Node echoes the first 128 characters of a value and says there were more.
+  int cut = shown->u16len > 128;
+  if (cut) {
+    TsString *head = ts_str_slice(shown, 0, 128, 1);
+    ts_str_drop(shown);
+    shown = head;
+  }
+  // Copied out before the throw, which does not come back to release it.
+  char received[400];
+  snprintf(received, sizeof received, "%s%s", tsi_cstr(shown), cut ? "..." : "");
+  ts_str_drop(shown);
+  lookup_invalid("hostname", "must be a string without null bytes", received);
+}
+
+// `getaddrinfo`'s flags as this platform numbers them, which is what node's
+// `dns.ADDRCONFIG` and its two neighbours are. Answered from the headers the
+// call below is compiled against, so the number a program passes back as
+// `hints` is the number `getaddrinfo` reads.
+double ts_dns_addrconfig(void) { return (double)AI_ADDRCONFIG; }
+double ts_dns_v4mapped(void) { return (double)AI_V4MAPPED; }
+double ts_dns_all(void) { return (double)AI_ALL; }
+
+// `hints >>> 0`, which is what node validates and then asks with.
+static uint32_t lookup_hints(double hints) {
+  if (!isfinite(hints)) return 0;
+  double m = fmod(trunc(hints), 4294967296.0);
+  if (m < 0) m += 4294967296.0;
+  return (uint32_t)m;
 }
 
 // `ops` is the `dup`/`drop` pair the compiler emitted for the record shape,
 // handed over at the call because this side cannot name a shape. It is the
 // promise's value operations for the single answer and the array's element
 // operations for all of them.
-static TsPromise *lookup_start(TsString *host, double family, int32_t all,
-                               const TsElemOps *ops) {
+//
+// The checks are node's, in node's order, and thrown as node throws them:
+// both forms validate before they return, so a bad family is an exception at
+// the call rather than a rejection.
+TsPromise *ts_dns_lookup(TsString *host, double family, double hints,
+                         int64_t flags, const TsElemOps *ops) {
+  int64_t len = host ? host->len : 0;
+  if (len && memchr(tsi_bytes(host), 0, (size_t)len)) lookup_null_byte(host);
+  uint32_t h = lookup_hints(hints);
+  if (h & ~(uint32_t)(AI_ADDRCONFIG | AI_ALL | AI_V4MAPPED)) {
+    char received[16];
+    snprintf(received, sizeof received, "%u", h);
+    lookup_invalid("hints", "is invalid", received);
+  }
+  if (family != 0 && family != 4 && family != 6) {
+    char received[TS_NUM_BUF];
+    received[tsi_num_to_buf(family, received)] = '\0';
+    lookup_invalid(flags & LOOKUP_FAMILY_OPTION ? "options.family" : "family",
+                   "must be one of: 0, 4, 6", received);
+  }
+  int32_t all = (flags & LOOKUP_ALL) != 0;
+  if (!len && (flags & LOOKUP_CALLBACK)) {
+    lookup_invalid("hostname", "must be a non-empty string", "''");
+  }
   TsPromise *p = all ? tsi_promise_for_array() : tsi_promise_for(ops);
-  int32_t f = (int32_t)family;
-  if (f != 0 && f != 4 && f != 6) {
-    tsi_promise_settle_error(p, "a family is 0, 4 or 6");
+  if (!len) {
+    const char *msg = "The argument 'hostname' must be a non-empty string. Received ''";
+    void *e = tsi_error_named("TypeError", msg);
+    if (e) tsi_promise_reject_owned(p, e);
+    else tsi_promise_settle_error(p, msg);
     return p;
   }
+
+  // A host that is already an address is answered as it was written, with no
+  // resolver asked and no family applied: `lookup("::0001", 4)` is
+  // `{ address: "::0001", family: 6 }`. Settled here rather than on the pool,
+  // which is what makes the callback form's answer a `process.nextTick`.
+  int32_t numeric = tsi_ip_kind(host);
+  if (numeric) {
+    ts_str_dup(host);
+    void *r = lookup_record(host, numeric);
+    if (all) {
+      TsArray *out = ts_array_new(tsi_elem_width(ops), 0, ops);
+      ts_store_ptr(ts_array_push_slot(out), r);
+      tsi_promise_settle_array(p, out);
+    } else {
+      tsi_promise_settle_ptr(p, r);
+    }
+    return p;
+  }
+
   LookupWork *l = calloc(1, sizeof *l);
-  const char *h = host ? tsi_cstr(host) : "";
-  if (!l || !(l->host = strdup(h ? h : ""))) {
+  if (!l || !(l->host = strdup(tsi_cstr(host)))) {
     free(l);
     tsi_promise_settle_error(p, "out of memory resolving a name");
     return p;
   }
   l->promise = p;
   ts_promise_dup(p);
-  l->family = f;
-  l->all = all;
+  l->family = (int32_t)family;
+  l->hints = (int32_t)h;
+  l->flags = (int32_t)flags;
   l->ops = ops;
   l->w.run = lookup_run;
   l->w.done = lookup_done;
@@ -301,15 +452,6 @@ TsPromise *ts_dns_lookup_service(TsString *address, double port,
     service_free(s);
   }
   return p;
-}
-
-TsPromise *ts_dns_lookup(TsString *host, double family, const TsElemOps *ops) {
-  return lookup_start(host, family, 0, ops);
-}
-
-TsPromise *ts_dns_lookup_all(TsString *host, double family,
-                             const TsElemOps *ops) {
-  return lookup_start(host, family, 1, ops);
 }
 
 // ------------------------------------------------------------- the wire

@@ -193,6 +193,68 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// The same over a callback already evaluated, handed `fields` of the
+    /// record the call answers where it names any: `(err, address, family)`.
+    ///
+    /// Evaluated by the caller because the callback is an argument, and an
+    /// argument is evaluated before the call it is passed to: a member that
+    /// validates and throws has to do so after the callback expression ran.
+    pub(in crate::build) fn callback_reaction_over(
+        &mut self,
+        promise: Operand,
+        value: &Ty,
+        fields: &'static [&'static str],
+        callback: (RValue, Ty, Repr),
+        span: Span,
+    ) -> R<()> {
+        let ty = Ty::Promise(Box::new(Ty::Void));
+        let kind = if fields.is_empty() { Reaction::Callback } else { Reaction::CallbackFields(fields) };
+        let (rv, t, r) = self.reaction_over(promise, value, callback, None, &ty, span, kind)?;
+        self.into_temp(rv, t, r);
+        Ok(())
+    }
+
+    /// What node's callback shape is over a call answering `value`.
+    ///
+    /// The failure first and the value second, and the value parameter is not
+    /// there at all where the call answers nothing: `fs.unlink(p, (err) =>
+    /// ...)` is that one. Where `fields` names any, they stand in the value's
+    /// place, each as the record holds it.
+    pub(in crate::build) fn callback_shape(
+        &self,
+        value: &Ty,
+        fields: &[&str],
+        span: Span,
+    ) -> R<crate::ty::FnTy> {
+        let mut params = vec![Ty::Class("Error".into()).opt_with(crate::ty::Nullish::NULL)];
+        if !fields.is_empty() {
+            params.extend(self.callback_fields(value, fields, span)?.into_iter().map(|(_, _, f)| f.ty));
+        } else if *value != Ty::Void {
+            params.push(value.clone());
+        }
+        Ok(crate::ty::FnTy::new(params, Ty::Void))
+    }
+
+    /// The fields a `CallbackFields` reaction hands over, in the order it
+    /// names them, each with its slot in the record's layout.
+    fn callback_fields(
+        &self,
+        value: &Ty,
+        names: &[&str],
+        span: Span,
+    ) -> R<Vec<(u32, FieldOwner, crate::infer::Field)>> {
+        let Ty::Shape(shape) = value.inner() else {
+            return err(self.file, span, "a callback handed a record's fields needs the record");
+        };
+        names
+            .iter()
+            .map(|name| match self.a.shapes[*shape as usize].field(name) {
+                Some((index, field)) => Ok((index as u32, FieldOwner::Shape(*shape), field.clone())),
+                None => err(self.file, span, format!("the record a callback is handed has no `{name}`")),
+            })
+            .collect()
+    }
+
     /// `p.then(f)`, as a task that awaits `p` and calls `f`.
     ///
     /// This is deliberately not a second suspension mechanism. The reaction is
@@ -216,12 +278,25 @@ impl<'a> Builder<'a> {
         span: Span,
         kind: Reaction,
     ) -> R<(RValue, Ty, Repr)> {
+        let callback = self.expr(cb)?;
+        self.reaction_over(recv, value, callback, rejected, ty, span, kind)
+    }
+
+    fn reaction_over(
+        &mut self,
+        recv: Operand,
+        value: &Ty,
+        (crv, ct, cr): (RValue, Ty, Repr),
+        rejected: Option<&'a Expression<'a>>,
+        ty: &Ty,
+        span: Span,
+        kind: Reaction,
+    ) -> R<(RValue, Ty, Repr)> {
         let repr = Repr::F64;
         let Ty::Promise(result) = ty.inner().clone() else {
             return err(self.file, span, "`then` answers with a promise");
         };
         let result = *result;
-        let (crv, ct, cr) = self.expr(cb)?;
         // A handler's own answer, which is half of `catch`'s result where the
         // two differ: the reaction converts it into the union rather than
         // reading it as the union.
@@ -240,16 +315,8 @@ impl<'a> Builder<'a> {
             Reaction::Then => crate::ty::FnTy::new(vec![value.clone()], result.clone()),
             Reaction::Catch => crate::ty::FnTy::new(vec![reason.clone()], handler_ret),
             Reaction::Finally => crate::ty::FnTy::new(vec![], Ty::Void),
-            // Node's shape: the failure first and the value second, and the
-            // value parameter is not there at all where the call answers
-            // nothing. `fs.unlink(p, (err) => ...)` is the second.
-            Reaction::Callback => {
-                let mut params = vec![Ty::Class("Error".into()).opt_with(crate::ty::Nullish::NULL)];
-                if *value != Ty::Void {
-                    params.push(value.clone());
-                }
-                crate::ty::FnTy::new(params, Ty::Void)
-            }
+            Reaction::Callback => self.callback_shape(value, &[], span)?,
+            Reaction::CallbackFields(names) => self.callback_shape(value, names, span)?,
         }));
         // What the callback actually answers, which for a `then` may be a
         // *promise* of the chained one's value: `p.then(step)` where `step`
@@ -363,7 +430,7 @@ impl<'a> Builder<'a> {
         // drains before the next microtask. One helper each, so the runtime is
         // told which rather than guessing from the shape.
         let spawn = match kind {
-            Reaction::Callback => "ts_spawn_callback",
+            Reaction::Callback | Reaction::CallbackFields(_) => "ts_spawn_callback",
             _ => "ts_spawn_reaction",
         };
         self.used_rt.insert(spawn);
@@ -527,7 +594,11 @@ impl<'a> Builder<'a> {
         // they get a pad of their own that stops the exception.
         let handler = match kind {
             Reaction::Then if second_ty.is_none() => None,
-            Reaction::Then | Reaction::Catch | Reaction::Finally | Reaction::Callback => {
+            Reaction::Then
+            | Reaction::Catch
+            | Reaction::Finally
+            | Reaction::Callback
+            | Reaction::CallbackFields(_) => {
                 let b = self.body.new_block();
                 self.body.blocks[b as usize].catches = true;
                 Some(b)
@@ -625,6 +696,38 @@ impl<'a> Builder<'a> {
                 self.emit(StmtKind::Eval(call));
                 self.terminate(Term::Return(None));
             }
+            // The same with the record taken apart: each field it names is an
+            // argument of its own, read out of the answer here.
+            Reaction::CallbackFields(names) => {
+                let record = match raw.local() {
+                    Some(l) => l,
+                    None => {
+                        let held = self.into_temp(RValue::Use(raw), value.clone(), Repr::F64);
+                        let Some(l) = held.local() else {
+                            return err(self.file, Span::default(), "a record's fields are read from a local");
+                        };
+                        l
+                    }
+                };
+                let mut args = vec![Operand::Const(Const::Null)];
+                for (index, owner, field) in self.callback_fields(&value, names, Span::default())? {
+                    args.push(self.into_temp(
+                        RValue::Load(Place::Field { base: record, index, owner }),
+                        field.ty,
+                        field.repr,
+                    ));
+                }
+                let n = args.len();
+                let call = self.closure_call(
+                    Callee::Closure(Operand::Copy(Place::Local(cb))),
+                    args,
+                    n,
+                    Ty::Void,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Eval(call));
+                self.terminate(Term::Return(None));
+            }
         }
 
         // The rejected path, for the two that handle one. `catch` answers with
@@ -639,7 +742,7 @@ impl<'a> Builder<'a> {
             // which is the checked narrowing a reason of any other kind fails.
             // `finally` hands the reason on untouched, and a callback form's
             // reason is always the runtime's own `Error`.
-            let e = if matches!(kind, Reaction::Callback) {
+            let e = if matches!(kind, Reaction::Callback | Reaction::CallbackFields(_)) {
                 let err_ty = Ty::Class("Error".into());
                 let exc = self.rt_call("ts_current_exc", vec![], err_ty.clone(), Repr::F64);
                 self.into_temp(exc, err_ty, Repr::F64)
@@ -677,12 +780,15 @@ impl<'a> Builder<'a> {
                 }
                 // The reason in the first parameter and nothing in the
                 // second, which is node's: a failed call hands its callback
-                // one argument and the value parameter is `undefined`.
-                Reaction::Callback => {
+                // one argument and the value parameter is `undefined`, however
+                // many of them a record's fields made.
+                Reaction::Callback | Reaction::CallbackFields(_) => {
+                    let absent = match kind {
+                        Reaction::CallbackFields(names) => names.len(),
+                        _ => usize::from(!empty),
+                    };
                     let mut args = vec![e];
-                    if !empty {
-                        args.push(Operand::Const(Const::Undef));
-                    }
+                    args.extend(std::iter::repeat_n(Operand::Const(Const::Undef), absent));
                     let n = args.len();
                     let call = self.closure_call(
                         Callee::Closure(Operand::Copy(Place::Local(cb))),

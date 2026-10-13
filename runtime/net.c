@@ -393,22 +393,53 @@ void tsi_reject_addr(TsPromise *p, const char *call, int err,
 }
 
 // What `getaddrinfo` or `getnameinfo` failed with, under the name node gives
-// it. Node reports libuv's `UV_EAI_*` set, of which two ever reach a program:
-// a name that does not resolve and a resolver that would not answer.
+// it. Node reports libuv's `UV_EAI_*` set, of which two reach most programs,
+// a name that does not resolve and a resolver that would not answer, and
+// `dns.lookup` with a family or hints reaches the rest.
 void tsi_reject_lookup(TsPromise *p, const char *call, int gai, const char *host) {
-  // libuv's numbers for the three, which are what node's `errno` carries.
-  const char *code = "EAI_FAIL";
-  int uv = 3002;
-  if (gai == EAI_NONAME
-#ifdef EAI_NODATA
-      || gai == EAI_NODATA
+  // libuv's numbers, which are what node's `errno` carries, and its names.
+  // A name with no address is node's own `ENOTFOUND` whichever of the two
+  // ways the platform said so, and keeps the number it came with. Where a
+  // platform gives both one value the first row is the one libuv reads.
+  static const struct {
+    int gai;
+    int uv;
+    const char *code;
+  } known[] = {
+#ifdef EAI_ADDRFAMILY
+      {EAI_ADDRFAMILY, 3000, "EAI_ADDRFAMILY"},
 #endif
-  ) {
-    code = "ENOTFOUND";
-    uv = 3008;
-  } else if (gai == EAI_AGAIN) {
-    code = "EAI_AGAIN";
-    uv = 3001;
+      {EAI_AGAIN, 3001, "EAI_AGAIN"},
+      {EAI_BADFLAGS, 3002, "EAI_BADFLAGS"},
+#ifdef EAI_CANCELED
+      {EAI_CANCELED, 3003, "EAI_CANCELED"},
+#endif
+      {EAI_FAIL, 3004, "EAI_FAIL"},
+      {EAI_FAMILY, 3005, "EAI_FAMILY"},
+      {EAI_MEMORY, 3006, "EAI_MEMORY"},
+#ifdef EAI_NODATA
+      {EAI_NODATA, 3007, "ENOTFOUND"},
+#endif
+      {EAI_NONAME, 3008, "ENOTFOUND"},
+#ifdef EAI_OVERFLOW
+      {EAI_OVERFLOW, 3009, "EAI_OVERFLOW"},
+#endif
+      {EAI_SERVICE, 3010, "EAI_SERVICE"},
+      {EAI_SOCKTYPE, 3011, "EAI_SOCKTYPE"},
+#ifdef EAI_BADHINTS
+      {EAI_BADHINTS, 3013, "EAI_BADHINTS"},
+#endif
+#ifdef EAI_PROTOCOL
+      {EAI_PROTOCOL, 3014, "EAI_PROTOCOL"},
+#endif
+  };
+  const char *code = "EAI_FAIL";
+  int uv = 3004;
+  for (size_t i = 0; i < sizeof known / sizeof *known; i++) {
+    if (known[i].gai != gai) continue;
+    code = known[i].code;
+    uv = known[i].uv;
+    break;
   }
   // `lookupService` under `dns/promises` names no address in its message,
   // which is node's own inconsistency with the callback form and is kept.
