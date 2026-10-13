@@ -8,7 +8,6 @@
 
 use super::super::*;
 use super::Cx;
-use crate::api::zlib::ZlibOption;
 
 /// Which framing, as `runtime/zlib.c` spells it.
 const ZLIB: i64 = 0;
@@ -46,8 +45,10 @@ fn shape(name: &str) -> Option<(i64, bool)> {
 /// either as node's default, so the defaults and the ranges are in one place
 /// there, which is how node's own `checkRangesOrGetDefault` keeps them.
 struct Options {
-    level: Operand,
-    max: Operand,
+    /// The six, in the order the runtime takes them and node reads them:
+    /// `level`, `chunkSize`, `maxOutputLength`, `highWaterMark` and each
+    /// half's own.
+    asked: [Operand; 6],
     /// How the runtime writes a number into an error's message: the helper's
     /// address where an option was written, and nothing where none was.
     ///
@@ -63,7 +64,10 @@ struct Options {
 /// an arm here is what its answer is matched against.
 fn options<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, at: usize) -> R<Options> {
     let absent = || Operand::Const(Const::F64(f64::NAN.to_bits()));
-    let mut out = Options { level: absent(), max: absent(), text: Operand::Const(Const::Undef) };
+    let mut out = Options {
+        asked: std::array::from_fn(|_| absent()),
+        text: Operand::Const(Const::Undef),
+    };
     let Some(e) = cx.call.arguments.get(at).and_then(|a| a.as_expression()) else {
         return Ok(out);
     };
@@ -86,8 +90,7 @@ fn options<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, at: usize) -> R<Options> {
             );
         };
         let slot = match crate::api::zlib::option(cx.name(), name.as_ref()) {
-            Ok(ZlibOption::Level) => &mut out.level,
-            Ok(ZlibOption::MaxOutputLength) => &mut out.max,
+            Ok(o) => &mut out.asked[o as usize],
             Err(why) => return err(b.file, cx.span, why),
         };
         let (rv, t, r) = b.expr_as(&p.value, &Ty::Num.opt(), Repr::F64)?;
@@ -118,20 +121,11 @@ fn parts<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<(i64, bool)> {
 fn one_shot<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, helper: &'static str, out: Ty) -> R<(RValue, Ty, Repr)> {
     let (wrap, deflating) = parts(b, cx)?;
     let bytes = data(b, cx)?;
-    let Options { level, max, text } = options(b, cx, 1)?;
-    let rv = b.rt_call(
-        helper,
-        vec![
-            bytes,
-            Operand::Const(Const::F64((wrap as f64).to_bits())),
-            level,
-            max,
-            Operand::Const(Const::Bool(deflating)),
-            text,
-        ],
-        out.clone(),
-        Repr::F64,
-    );
+    let Options { asked, text } = options(b, cx, 1)?;
+    let mut args = vec![bytes, Operand::Const(Const::F64((wrap as f64).to_bits()))];
+    args.extend(asked);
+    args.extend([Operand::Const(Const::Bool(deflating)), text]);
+    let rv = b.rt_call(helper, args, out.clone(), Repr::F64);
     Ok((rv, out, Repr::F64))
 }
 
@@ -146,17 +140,10 @@ pub fn asynchronous<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)
 
 pub fn make<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let (wrap, deflating) = parts(b, &cx)?;
-    let Options { level, text, .. } = options(b, &cx, 0)?;
-    let rv = b.rt_call(
-        "ts_zlib_new",
-        vec![
-            Operand::Const(Const::F64((wrap as f64).to_bits())),
-            level,
-            Operand::Const(Const::Bool(deflating)),
-            text,
-        ],
-        Ty::Zlib,
-        Repr::F64,
-    );
+    let Options { asked, text } = options(b, &cx, 0)?;
+    let mut args = vec![Operand::Const(Const::F64((wrap as f64).to_bits()))];
+    args.extend(asked);
+    args.extend([Operand::Const(Const::Bool(deflating)), text]);
+    let rv = b.rt_call("ts_zlib_new", args, Ty::Zlib, Repr::F64);
     Ok((rv, Ty::Zlib, Repr::F64))
 }

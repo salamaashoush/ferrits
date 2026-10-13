@@ -23,6 +23,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_agen_step", "ptr", &["ptr"], Flag::LOOP),
     rt("ts_stream_values", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_readable_values", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_duplex_values", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_agen_step_done", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_agen_yield", "void", &["i64"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_agen_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),

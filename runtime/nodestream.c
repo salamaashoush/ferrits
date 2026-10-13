@@ -1632,9 +1632,10 @@ TsReadable *tsi_readable_over_pipe(int fd, void (*ended)(void *ctx), void *ctx) 
 //
 // The other direction, and the same argument from the other end: a sink is
 // asked for one chunk at a time and what it has room for is what `write`
-// answers with. Node's mark is 16384 for a write stream, which is what decides
-// whether `ws.write(...)` says the caller may keep going.
-#define TS_FS_WRITE_MARK 16384
+// answers with. Node's mark is 65536 for a write stream, as it is for every
+// stream since node 22, which is what decides whether `ws.write(...)` says
+// the caller may keep going.
+#define TS_FS_WRITE_MARK 65536
 
 typedef struct ChunkNode {
   struct ChunkNode *next;
@@ -1675,6 +1676,8 @@ typedef struct TsNodeWritable {
   TsListener *on_error;
   TsListener *on_close;
   int32_t finished;
+  // `end` has been called, after which a `write` is an error.
+  int32_t ending;
   // Whether a `write` was told to stop, which is the only case node emits
   // `drain` for: a caller that never asked is not told it may go on.
   int32_t told_full;
@@ -1926,11 +1929,12 @@ void ts_node_writable_drop(void *p) {
 TS_ELEM_OPS(ts_elem_node_writable, void, ts_node_writable_dup,
             ts_node_writable_drop);
 
-// The sink has room again. Node emits `drain` only where a `write` was told to
-// stop, which is what `told_full` records.
+// A write has gone. Node emits `drain` where nothing is left waiting, which
+// is later than the sink having room again, and only where a `write` was told
+// to stop, which is what `told_full` records.
 static void writable_room_again(TsNodeWritable *w) {
-  if (!w || w->finished) return;
-  if (!w->sink || w->sink->queued >= TS_FS_WRITE_MARK) return;
+  if (!w || w->finished || w->ending) return;
+  if (!w->sink || w->sink->queued > 0) return;
   if (!w->told_full) return;
   w->told_full = 0;
   tsi_emit0(&w->on_drain);
@@ -1969,8 +1973,21 @@ TS_WRITABLE_ON(ts_writable_on_close, on_close)
 
 // Whether the caller may keep writing without waiting for `drain`, which is
 // node's answer rather than whether the bytes have gone.
+// What node destroys a stream with where it is written to after `end`.
+static void *write_after_end(void) {
+  return tsi_coded_error("Error", "ERR_STREAM_WRITE_AFTER_END", "write after end");
+}
+
+void ts_node_writable_destroy(TsNodeWritable *w, void *err);
+
 int32_t ts_node_writable_write(TsNodeWritable *w, TsArray *chunk) {
   if (!w->inner || w->finished) return 0;
+  if (w->ending) {
+    void *err = write_after_end();
+    ts_node_writable_destroy(w, err);
+    if (err && tsi_error_ops) tsi_error_ops->drop(err);
+    return 0;
+  }
   if (chunk) ts_array_dup(chunk);
   tsi_writable_write(w->inner, chunk);
   int room = tsi_writable_wants(w->inner);
@@ -1978,8 +1995,11 @@ int32_t ts_node_writable_write(TsNodeWritable *w, TsArray *chunk) {
   return room;
 }
 
-void ts_node_writable_end(TsNodeWritable *w) {
-  if (!w->inner || w->finished) return;
+// `end(chunk)` is that chunk written and then the end, which is node's.
+void ts_node_writable_end(TsNodeWritable *w, TsArray *chunk) {
+  if (!w->inner || w->finished || w->ending) return;
+  if (chunk) ts_node_writable_write(w, chunk);
+  w->ending = 1;
   tsi_writable_finish(w->inner);
 }
 
@@ -2244,4 +2264,233 @@ TsPromise *ts_stream_pipeline_promise(TsReadable *r, TsNodeWritable *dst) {
   TsPromise *out = tsi_promise_for_void();
   pipe_watch(r, dst, NULL, out);
   return out;
+}
+
+// ------------------------------------------------------------------ a duplex
+//
+// node's `Duplex`: one of each half, back to back, which a program holds as
+// one object. A zlib stream is the first, and what it is made of is in
+// `zlib.c`; this is the shape, which is whose listeners hear what.
+//
+// `data` and `end` are the read half's and `finish` and `drain` the write
+// half's. `error` and `close` are said once for the pair, and they are kept on
+// the read half: every way a duplex ends reaches that half, one that ran out
+// by its last read and one that failed by `ts_duplex_destroy`, so there is one
+// list and no second place to forget.
+struct TsDuplex {
+  int32_t rc;
+  int32_t kind;
+  TsReadable *readable;
+  TsNodeWritable *writable;
+  // Whoever is behind the two halves. It holds a pointer back here for
+  // `finish` and `drain`, borrowed, so it is told when the last reference has
+  // gone; and it is what is doing the work, so it is told to stop.
+  void *maker;
+  const TsDuplexMaker *made;
+};
+
+void ts_duplex_dup(void *p) {
+  TsDuplex *d = p;
+  if (!d || d->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (d->rc < 0) rc_fail("dup of a duplex whose count is already negative", d);
+#endif
+  d->rc++;
+}
+
+void ts_duplex_drop(void *p) {
+  TsDuplex *d = p;
+  if (!d || d->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (d->rc < 0) rc_fail("drop of a duplex whose count is already negative", d);
+#endif
+  if (--d->rc > 0) return;
+  d->made->gone(d->maker);
+  ts_readable_drop(d->readable);
+  ts_node_writable_drop(d->writable);
+  ts_free(d, (int64_t)sizeof(TsDuplex));
+}
+
+TS_ELEM_OPS(ts_elem_duplex, void, ts_duplex_dup, ts_duplex_drop);
+
+TsDuplex *tsi_duplex_new(int32_t kind, TsStream *out, TsWritable *in,
+                         void *maker, const TsDuplexMaker *made) {
+  TsDuplex *d = ts_alloc((int64_t)sizeof(TsDuplex));
+  memset(d, 0, sizeof *d);
+  d->rc = 1;
+  d->kind = kind;
+  d->readable = readable_new(&ts_elem_array);
+  d->readable->inner = out;
+  TsNodeWritable *w = ts_alloc((int64_t)sizeof(TsNodeWritable));
+  memset(w, 0, sizeof *w);
+  w->rc = 1;
+  w->kind = TS_OBJ_NODE_WRITABLE;
+  w->inner = in;
+  d->writable = w;
+  d->maker = maker;
+  d->made = made;
+  return d;
+}
+
+void *tsi_duplex_maker(TsDuplex *d) { return d->maker; }
+
+// Each half, counted, for a call that takes one: `rs.pipe(duplex)` pipes into
+// the write half and `duplex.pipe(ws)` out of the read half, and both are the
+// pipe that is already there.
+TsReadable *ts_duplex_readable(TsDuplex *d) {
+  ts_readable_dup(d->readable);
+  return d->readable;
+}
+
+TsNodeWritable *ts_duplex_writable(TsDuplex *d) {
+  ts_node_writable_dup(d->writable);
+  return d->writable;
+}
+
+#define TS_DUPLEX_ON(fn, half, to)                                            \
+  void fn(TsDuplex *d, void *cb, double mode, const TsElemOps *ops) {          \
+    to(d->half, cb, mode, ops);                                                \
+  }
+
+TS_DUPLEX_ON(ts_duplex_on_data, readable, ts_readable_on_data)
+TS_DUPLEX_ON(ts_duplex_on_end, readable, ts_readable_on_end)
+TS_DUPLEX_ON(ts_duplex_on_error, readable, ts_readable_on_error)
+TS_DUPLEX_ON(ts_duplex_on_close, readable, ts_readable_on_close)
+TS_DUPLEX_ON(ts_duplex_on_finish, writable, ts_writable_on_finish)
+TS_DUPLEX_ON(ts_duplex_on_drain, writable, ts_writable_on_drain)
+
+void ts_duplex_pause(TsDuplex *d) { ts_readable_pause(d->readable); }
+void ts_duplex_resume(TsDuplex *d) { ts_readable_resume(d->readable); }
+
+void ts_duplex_destroy(TsDuplex *d, void *err);
+
+int32_t ts_duplex_write(TsDuplex *d, TsArray *chunk) {
+  TsNodeWritable *w = d->writable;
+  // After `end`, which destroys the pair rather than the half.
+  if (w->ending && !d->readable->finished) {
+    void *err = write_after_end();
+    ts_duplex_destroy(d, err);
+    if (err && tsi_error_ops) tsi_error_ops->drop(err);
+    return 0;
+  }
+  return ts_node_writable_write(w, chunk);
+}
+
+void ts_duplex_end(TsDuplex *d, TsArray *chunk) {
+  ts_node_writable_end(d->writable, chunk);
+}
+
+// node's `destroyed`, which a stream that ran to its end is too: it destroys
+// itself once both halves have finished.
+int32_t ts_duplex_destroyed(TsDuplex *d) { return d->readable->finished; }
+
+// The write half has taken everything and the maker has flushed it: `finish`.
+void tsi_duplex_finished(TsDuplex *d) {
+  TsNodeWritable *w = d->writable;
+  if (w->finished) return;
+  w->finished = 1;
+  stream_done(&w->done, &w->done_how, &w->done_error, TS_DONE_ENDED, NULL);
+  ts_node_writable_dup(w);
+  tsi_emit0(&w->on_finish);
+  node_writable_release(w);
+  ts_node_writable_drop(w);
+}
+
+// Nothing is waiting to be written any more. node says `drain` there, and
+// only to a caller a `write` told to stop.
+void tsi_duplex_drained(TsDuplex *d) {
+  TsNodeWritable *w = d->writable;
+  if (w->finished || !w->told_full) return;
+  w->told_full = 0;
+  tsi_emit0(&w->on_drain);
+}
+
+// `error` and `close`, a tick after the `destroy` that caused them, which is
+// where node's `emitErrorCloseNT` puts them, and only then the reads: a
+// `for await` over a destroyed stream learns of it from those two events in
+// node, so a listener hears `close` before the loop throws.
+typedef struct {
+  TsReadable *r;
+  // What the reads reject with, and what `error` is handed where the program
+  // gave one: a plain `destroy()` rejects them and says nothing.
+  void *why;
+  int said;
+} DuplexClosed;
+
+static void duplex_closed_drop(void *ctx) {
+  DuplexClosed *c = ctx;
+  if (c->why && tsi_error_ops) tsi_error_ops->drop(c->why);
+  ts_readable_drop(c->r);
+  free(c);
+}
+
+static void duplex_closed(void *ctx) {
+  DuplexClosed *c = ctx;
+  if (c->said) tsi_emit1(&c->r->on_error, c->why);
+  tsi_emit0(&c->r->on_close);
+  readable_release(c->r);
+  readable_ended(c->r);
+  void *why = c->why;
+  c->why = NULL;
+  tsi_stream_abort(c->r->inner, why, tsi_error_ops);
+}
+
+// `destroy(error)`, which is also how the maker says the stream failed: node's
+// zlib reports a stream it cannot read by destroying itself with the error.
+// `err` is borrowed, and absent for a plain `destroy()`.
+//
+// Both halves stop here. A write still queued is given up, and whatever the
+// read half was holding is let go unread, which is node's rule for a
+// destroyed stream; a read that is waiting rejects once the two events have
+// gone out, with the error or with node's premature close where there is
+// none.
+void ts_duplex_destroy(TsDuplex *d, void *err) {
+  TsReadable *r = d->readable;
+  TsNodeWritable *w = d->writable;
+  if (r->finished) return;
+  DuplexClosed *c = calloc(1, sizeof *c);
+  if (!c) trap("out of memory destroying a stream");
+  c->r = r;
+  ts_readable_dup(r);
+  c->said = err != NULL;
+  if (err) {
+    if (tsi_error_ops) tsi_error_ops->dup(err);
+    c->why = err;
+  } else {
+    c->why = tsi_coded_error("Error", "ERR_STREAM_PREMATURE_CLOSE", "Premature close");
+  }
+  if (!w->finished) {
+    w->finished = 1;
+    stream_done(&w->done, &w->done_how, &w->done_error, TS_DONE_FAILED, c->why);
+    node_writable_release(w);
+  }
+  r->finished = 1;
+  r->flowing = 0;
+  stream_done(&r->done, &r->done_how, &r->done_error, TS_DONE_FAILED, c->why);
+  tsi_stream_discard(r->inner);
+  tsi_defer_tick(duplex_closed, c, duplex_closed_drop);
+  // Last, because the maker may be holding the reference that was keeping
+  // `d` alive and lets go of it here.
+  d->made->stop(d->maker);
+}
+
+// What `for await` steps, and what it owes the stream on the way out: one
+// that was read to the end has ended, and one left early is destroyed, which
+// is what node's iterator does to its stream.
+TsPromise *ts_duplex_step(TsDuplex *d) { return ts_stream_read(d->readable->inner); }
+
+void ts_duplex_abandon(TsDuplex *d) {
+  if (!d || d->readable->finished) return;
+  if (tsi_stream_ended(d->readable->inner)) {
+    readable_finish(d->readable);
+    return;
+  }
+  ts_duplex_destroy(d, NULL);
+}
+
+static TsPromise *duplex_step(void *d) { return ts_duplex_step(d); }
+
+void *ts_duplex_values(TsDuplex *d) {
+  ts_duplex_dup(d);
+  return tsi_agen_over(duplex_step, d, ts_duplex_drop, d->readable->chunk_ops);
 }

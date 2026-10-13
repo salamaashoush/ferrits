@@ -26,6 +26,7 @@
 //! 2,537 MB/s inflating against 1,155, at the same ratio.
 
 use super::*;
+use super::nodestream::pipe_ty;
 
 /// What the two families would cost, said once because six lines say it.
 const BROTLI: &str = "brotli is a second library and a second format. Measured \
@@ -72,10 +73,9 @@ members! {
         opt1 deflateRaw(Bytes, Opts) -> _ from promise_ty = ASYNC;
         opt1 inflateRaw(Bytes, Opts) -> _ from promise_ty = ASYNC;
 
-        // The streaming half. Node's are `Transform` streams and these are
-        // objects fed a chunk at a time, which is the same difference
-        // `net/promises` draws against `net`: what comes back is the bytes
-        // rather than an event carrying them.
+        // The streaming half, which is node's: each of these is a
+        // `Transform`, written into and read out of, with the library called
+        // on the threadpool a step at a time.
         opt0 createGzip(Opts) -> _ from stream_ty = MAKE;
         opt0 createGunzip(Opts) -> _ from stream_ty = MAKE;
         opt0 createDeflate(Opts) -> _ from stream_ty = MAKE;
@@ -116,27 +116,59 @@ members! {
         opt1 zstdDecompressSync(Bytes, Opts) -> Buffer = Lower::Refused(ZSTD);
     }
 
+    // node's zlib stream, which is a `Transform`: a `Writable` that bytes go
+    // into and a `Readable` they come out of, under one name. Both halves are
+    // the ones `node:stream` already has, so this surface is their members
+    // again over an object that holds one of each.
     "Zlib.prototype" {
-        // What one chunk produced. Node's stream emits it; this hands it back,
-        // because a program that has the bytes is what a promise-shaped API
-        // gives instead of an event.
-        fn write(Bytes) -> Buffer = Lower::Rt("ts_zlib_write", &[Recv, At(0)]);
-        // Everything held back so far, without ending the stream. A compressor
-        // holds a partial block for the ratio, and this is how a caller that
-        // needs the bytes now says so.
-        fn flush() -> Buffer = Lower::Rt("ts_zlib_flush", &[Recv]);
-        // Everything held back, plus the trailer. A second call answers
-        // nothing rather than throwing, which is what a stream closed twice
-        // does everywhere else here.
-        fn end() -> Buffer = Lower::Rt("ts_zlib_end", &[Recv]);
-        prop ended() -> Bool = Lower::Rt("ts_zlib_ended", &[Recv]);
-        // Node's own two names for the same pair, on its streams.
+        fn on(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn once(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn off(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn addListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn removeListener(Str, Str) -> Self =
+            Lower::Custom(crate::build::lower::event::on);
+
+        // Whether the caller may keep writing without waiting for `drain`,
+        // which is decided by `writableHighWaterMark` and not by whether the
+        // bytes have been through the library.
+        fn write(Bytes) -> Bool = Lower::Rt("ts_duplex_write", &[Recv, At(0)]);
+        // Nothing more is coming: what the library held back is flushed, the
+        // trailer written, and `finish` and then `end` follow.
+        opt0 end(Bytes) -> Void = Lower::Rt("ts_duplex_end", &[Recv, AtOr(0, Lit::Undef)]);
+        // Both halves at once. With an error the stream has failed: `error`
+        // and then `close` a tick later, and a `for await` over it rejects.
+        opt0 destroy(Error) -> Void =
+            Lower::Rt("ts_duplex_destroy", &[Recv, AtOr(0, Lit::Undef)]);
+        // node's older name for a `destroy` with nothing to say.
+        fn close() -> Void = Lower::Rt("ts_duplex_destroy", &[Recv, Const(Lit::Undef)]);
+        fn pause() -> Void = Lower::Rt("ts_duplex_pause", &[Recv]);
+        fn resume() -> Void = Lower::Rt("ts_duplex_resume", &[Recv]);
+        fn pipe(_) -> _ from pipe_ty =
+            Lower::Custom(crate::build::lower::stream::node_pipe);
+        // Everything held back so far, without ending the stream: a write of
+        // nothing under `Z_FULL_FLUSH`, whose callback runs once it has gone
+        // through. node takes a flush kind first and this takes the default.
+        opt0 flush((Fn() -> Void)) -> Void =
+            Lower::Rt("ts_zlib_flush", &[Recv, AtOr(0, Lit::Undef)]);
+        // How many bytes the library has been handed, which trails what was
+        // written by whatever is still waiting its turn.
         prop bytesWritten() -> Num = Lower::Rt("ts_zlib_bytes_written", &[Recv]);
-        prop bytesRead() -> Num = Lower::Rt("ts_zlib_bytes_read", &[Recv]);
+        // node's deprecated name for the same number.
+        prop bytesRead() -> Num = Lower::Rt("ts_zlib_bytes_written", &[Recv]);
+        prop destroyed() -> Bool = Lower::Rt("ts_duplex_destroyed", &[Recv]);
+        // Both change a stream that is already running, and neither is built.
+        fn params(Num, Num, (Fn() -> Void)) -> Void = Lower::Todo;
+        fn reset() -> Void = Lower::Todo;
+        fn setEncoding(Str) -> Void = Lower::Refused(
+            "this changes what a chunk is, from a `Buffer` to a string, after \
+             the type of one has been decided; read the stream as bytes and \
+             decode them",
+        );
     }
 }
 
-/// One of node's options that this build reads.
+/// One of node's options that this build reads, in the order node reads them
+/// and the runtime takes them.
 ///
 /// The rest of node's are the window, the memory level, the strategy and the
 /// dictionary, and each of those changes the bytes, so accepting one and
@@ -146,57 +178,56 @@ pub enum ZlibOption {
     /// How hard a deflater works. An inflater takes it too and holds it to
     /// the same range, which is node's.
     Level,
-    /// The most bytes a whole answer may be.
+    /// How long the buffer a stream's library call answers into is, which is
+    /// what decides how long each chunk it hands on is.
+    ChunkSize,
+    /// The most bytes a whole answer may be. A stream holds it to its range
+    /// and is bounded by nothing, which is node's.
     MaxOutputLength,
+    /// The three marks a `Transform` buffers to: both halves', and each one's
+    /// own where the first was not written.
+    HighWaterMark,
+    ReadableHighWaterMark,
+    WritableHighWaterMark,
+}
+
+impl ZlibOption {
+    /// Whether node's own typings declare it on `ZlibOptions`.
+    fn declared(self) -> bool {
+        matches!(self, ZlibOption::Level | ZlibOption::ChunkSize | ZlibOption::MaxOutputLength)
+    }
 }
 
 /// node's name for each. The one list: the type rule below asks it about
 /// every field of the object's layout and `build/lower/zlib.rs` about every
 /// property written there, so a name one half took and the other refused has
 /// nowhere to be written.
-const OPTIONS: &[(&str, ZlibOption)] =
-    &[("level", ZlibOption::Level), ("maxOutputLength", ZlibOption::MaxOutputLength)];
-
-/// node's names for what sizes its `Transform`: the chunk a zlib stream hands
-/// on and the marks it buffers to on either side. None changes a byte of the
-/// answer, so the refusal says what they are rather than what the others are.
-const BUFFERING: &[&str] =
-    &["chunkSize", "highWaterMark", "readableHighWaterMark", "writableHighWaterMark"];
-
-impl ZlibOption {
-    /// A bound is on a whole answer, which a one-shot holds at once and this
-    /// build's streams never do: each hands its chunks back as they are made.
-    fn read_by(self, member: &str) -> bool {
-        match self {
-            ZlibOption::Level => true,
-            ZlibOption::MaxOutputLength => !member.starts_with("create"),
-        }
-    }
-}
+///
+/// Every name reads all six. A one-shot is node building the stream and
+/// running it to the end, so it holds the stream's own options to their
+/// ranges, and a program that sizes its chunks for both shapes writes one
+/// object.
+const OPTIONS: &[(&str, ZlibOption)] = &[
+    ("level", ZlibOption::Level),
+    ("chunkSize", ZlibOption::ChunkSize),
+    ("maxOutputLength", ZlibOption::MaxOutputLength),
+    ("highWaterMark", ZlibOption::HighWaterMark),
+    ("readableHighWaterMark", ZlibOption::ReadableHighWaterMark),
+    ("writableHighWaterMark", ZlibOption::WritableHighWaterMark),
+];
 
 /// The option `member` reads under `name`, or the refusal naming both.
 pub fn option(member: &str, name: &str) -> Result<ZlibOption, String> {
-    let known = OPTIONS.iter().find(|(n, _)| *n == name).map(|(_, o)| *o);
-    if let Some(o) = known.filter(|o| o.read_by(member)) {
-        return Ok(o);
+    if let Some((_, o)) = OPTIONS.iter().find(|(n, _)| *n == name) {
+        return Ok(*o);
     }
-    let reads: Vec<String> = OPTIONS
-        .iter()
-        .filter(|(_, o)| o.read_by(member))
-        .map(|(n, _)| format!("`{n}`"))
-        .collect();
-    let why = match known {
-        Some(_) => "it bounds a whole answer, which the one-shot calls hold and a stream \
-                    never does",
-        None if BUFFERING.contains(&name) => {
-            "it sizes the chunks node's `Transform` hands on and the buffers either side \
-             of it, and this build's zlib has neither: a one-shot answers whole and a \
-             stream answers what each `write` produced"
-        }
-        None => "the window, the memory level and the strategy each change the bytes, so \
-                 one that was accepted and ignored would be a wrong answer",
-    };
-    Err(format!("`{member}` here reads {}, and this object has a `{name}`: {why}", reads.join(" and ")))
+    let reads: Vec<String> = OPTIONS.iter().map(|(n, _)| format!("`{n}`")).collect();
+    Err(format!(
+        "`{member}` here reads {}, and this object has a `{name}`: the window, the memory \
+         level and the strategy each change the bytes, so one that was accepted and ignored \
+         would be a wrong answer",
+        reads.join(", ")
+    ))
 }
 
 /// The options object at argument `at`, each field held to the list above.
@@ -207,9 +238,9 @@ pub fn option(member: &str, name: &str) -> Result<ZlibOption, String> {
 fn check_options(r: &dyn Ret, at: usize) -> Result<(), String> {
     let member = r.member();
     let Some(arg) = r.args().get(at) else { return Ok(()) };
-    let fields = match (r.written_fields(at), arg.inner()) {
-        (Some(written), _) => written,
-        (None, Ty::Shape(i)) => r.fields_of(*i),
+    let (fields, asserted) = match (r.written_fields(at), arg.inner()) {
+        (Some(written), _) => (written, true),
+        (None, Ty::Shape(i)) => (r.fields_of(*i), false),
         (None, _) => {
             return Err(format!(
                 "`{member}` takes its options as an object written out at the call, \
@@ -219,7 +250,19 @@ fn check_options(r: &dyn Ret, at: usize) -> Result<(), String> {
         }
     };
     for f in fields {
-        option(member, &f.name)?;
+        let read = option(member, &f.name)?;
+        // An object literal handed over as it is gets `tsc`'s check for a
+        // property its parameter does not declare, and node's `ZlibOptions`
+        // declares none of the marks: they are its `Transform`'s. A program
+        // that sizes one writes the object under an assertion, which is what
+        // `tsc` asks of it too.
+        if !asserted && !read.declared() {
+            return Err(format!(
+                "Object literal may only specify known properties, and '{}' does not exist in \
+                 type 'ZlibOptions'",
+                f.name
+            ));
+        }
         let number = f.ty.inner().is_num() || f.ty.inner() == &Ty::Undef;
         if !number || f.ty.nullish().is_some_and(|n| n.null) {
             return Err(format!(

@@ -38,6 +38,34 @@ TsReadable *tsi_readable_over_pipe(int fd, void (*ended)(void *ctx), void *ctx);
 // standard input.
 TsNodeWritable *tsi_writable_over_fd(int fd);
 
+// node's `Duplex` over a readable stream and a writable one, both handed
+// over. `kind` is the maker's own, so the object says what it is.
+//
+// The maker is whatever moves bytes from one half to the other. `stop` is the
+// stream destroyed: nothing more may be pushed, and what was waiting to be
+// written is given up, a close that was waiting included. `gone` is the last
+// reference let go, for a maker holding a pointer back.
+typedef struct TsDuplex TsDuplex;
+typedef struct {
+  void (*stop)(void *maker);
+  void (*gone)(void *maker);
+} TsDuplexMaker;
+struct TsStream;
+struct TsWritable;
+TsDuplex *tsi_duplex_new(int32_t kind, struct TsStream *out, struct TsWritable *in,
+                         void *maker, const TsDuplexMaker *made);
+void *tsi_duplex_maker(TsDuplex *d);
+void ts_duplex_dup(void *p);
+void ts_duplex_drop(void *p);
+// A listener for the read half's `end`, which a maker with a callback to run
+// there registers as a program would.
+void ts_duplex_on_end(TsDuplex *d, void *cb, double mode, const TsElemOps *ops);
+// The write half finished, and has nothing left waiting.
+void tsi_duplex_finished(TsDuplex *d);
+void tsi_duplex_drained(TsDuplex *d);
+// The stream failed with `err`, borrowed, or was given up with none.
+void ts_duplex_destroy(TsDuplex *d, void *err);
+
 // What the loop needs from `child.c`: the reaper is a tag like any other, and
 // `deliver` routes to it by kind.
 void tsi_child_reap(void *tag, int32_t what);

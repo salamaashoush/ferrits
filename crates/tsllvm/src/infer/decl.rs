@@ -13207,7 +13207,11 @@ impl<'a> Infer<'a> {
                     }
                 });
             }
-            "Zlib" => return Some(Ty::Zlib),
+            // node's seven classes are one stream under seven names, the
+            // framing and the direction being what each was made with.
+            "Zlib" | "Gzip" | "Gunzip" | "Deflate" | "Inflate" | "DeflateRaw" | "InflateRaw" | "Unzip" => {
+                return Some(Ty::Zlib);
+            }
             "ClientHttp2Session" => return Some(Ty::Http2Session),
             "Http2SecureServer" => return Some(Ty::Http2Server),
             "TLSSocket" => return Some(Ty::TlsSocket),

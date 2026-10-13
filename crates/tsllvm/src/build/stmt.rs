@@ -1546,6 +1546,7 @@ impl<'a> Builder<'a> {
             Ty::ReadableStream(e) => Some((StepPair::STREAM, (**e).clone())),
             Ty::Readline => Some((StepPair::READLINE, Ty::Str)),
             Ty::Readable(e) => Some((StepPair::READABLE, (**e).clone())),
+            Ty::Zlib => Some((StepPair::DUPLEX, crate::api::elem_of(ty))),
             Ty::Dir => Some((StepPair::DIR, Ty::Dirent)),
             _ => None,
         }

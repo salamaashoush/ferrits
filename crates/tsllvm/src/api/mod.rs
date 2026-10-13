@@ -574,6 +574,9 @@ pub fn elem_of(t: &Ty) -> Ty {
         | Ty::WritableStream(e)
         | Ty::StreamWriter(e)
         | Ty::TransformController(e) => (**e).clone(),
+        // A zlib stream's chunks, either way round, which node hands over as
+        // `Buffer`s.
+        Ty::Zlib => Ty::TypedArray(crate::ty::Prim::U8B),
         // A typed array's element is a number whatever its width, which is
         // storage rather than type. The `BigInt64Array` pair is the exception
         // that makes this a question: its element is a `bigint`, and a table
@@ -1332,6 +1335,10 @@ pub static MODULE_TYPES: &[(&str, &[&str])] = &[
     // The records a module's calls answer, under the names node's typings
     // give them.
     ("net", &["AddressInfo"]),
+    // node's seven zlib classes, which a program names to annotate what a
+    // `createGzip` answered. Each is a class there; here the factory is the
+    // way to one, so these are the names and not constructors.
+    ("zlib", &["Gzip", "Gunzip", "Deflate", "Inflate", "DeflateRaw", "InflateRaw", "Unzip"]),
     ("dgram", &["RemoteInfo"]),
     ("dns", &["LookupAddress"]),
     ("dns/promises", &["LookupAddress"]),

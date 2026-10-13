@@ -158,6 +158,16 @@ impl StepPair {
         cancel: None,
         abandon: Some("ts_readable_abandon"),
     };
+    /// A duplex, whose read half is what is stepped. Leaving the loop early
+    /// destroys the stream, both halves of it, which is node's rule.
+    const DUPLEX: StepPair = StepPair {
+        next: "ts_duplex_step",
+        done: "ts_readable_step_done",
+        lock: None,
+        unlock: None,
+        cancel: None,
+        abandon: Some("ts_duplex_abandon"),
+    };
     /// A directory, which is the same pair again: a promise per entry and a
     /// question about whether the directory ended. There is no lock, one
     /// handle being the only reader of its own descriptor.

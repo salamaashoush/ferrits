@@ -1569,6 +1569,7 @@ impl<'a> Infer<'a> {
                 | Ty::AsyncGen(g),
                 Ty::AsyncGen(w),
             ) => self.satisfies_bound(g, w, d + 1),
+            (Ty::Zlib, Ty::AsyncGen(w)) => self.satisfies_bound(&crate::api::elem_of(got), w, d + 1),
             (_, Ty::Shape(wi) | Ty::Iface(wi)) => {
                 let Some(sh) = self.a.shapes.get(*wi as usize).cloned() else { return false };
                 sh.fields.iter().all(|f| match self.member_for_bound(got, &f.name) {
@@ -1924,6 +1925,16 @@ impl<'a> Infer<'a> {
                             );
                         }
                         (**e).clone()
+                    }
+                    // A zlib stream, which is walked by its read half.
+                    Ty::Zlib => {
+                        if !s.r#await {
+                            self.err(
+                                s.right.span(),
+                                format!("`for await...of` is what walks a `{arr}`; a plain `for...of` cannot"),
+                            );
+                        }
+                        crate::api::elem_of(&arr)
                     }
                     // A directory, whose steps are its entries. `opendir`
                     // exists to be read with this loop, and node's own

@@ -370,6 +370,17 @@ events! {
         error(Error) = "ts_child_on_error";
     }
 
+    // A zlib stream, which is both halves: the read half's four and the write
+    // half's two, `error` and `close` being said once for the pair.
+    args "Zlib.prototype" {
+        data(Buffer) = "ts_duplex_on_data";
+        end() = "ts_duplex_on_end";
+        error(Error) = "ts_duplex_on_error";
+        close() = "ts_duplex_on_close";
+        finish() = "ts_duplex_on_finish";
+        drain() = "ts_duplex_on_drain";
+    }
+
     // The writable half, and the same closed set. `drain` is the one the shape
     // exists for: a caller that was told to stop is told when it may go on.
     args "stream.Writable.prototype" {

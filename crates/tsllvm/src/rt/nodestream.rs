@@ -32,7 +32,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_writable_on_error", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
     rt("ts_writable_on_close", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
     rt("ts_node_writable_write", "i32", &["ptr", "ptr"], Flag::LOOP),
-    rt("ts_node_writable_end", "void", &["ptr"], Flag::LOOP),
+    rt("ts_node_writable_end", "void", &["ptr", "ptr"], Flag::LOOP),
     rt("ts_node_writable_destroy", "void", &["ptr", "ptr"], Flag::LOOP),
     rt("ts_create_write_stream", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // `pipe`, which is `pipeTo` on the two web halves.
@@ -63,6 +63,28 @@ pub(super) static MEMBERS: &[Rt] = &[
     // `finally` blocks, and whatever one of those throws becomes the stream's
     // error rather than an exception here.
     rt("ts_readable_abandon", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // A duplex, which is one of each half held as one object: a zlib stream
+    // is the first. Each helper is its half's own under the pair's name.
+    rt("ts_duplex_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_duplex_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_duplex_on_data", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
+    rt("ts_duplex_on_end", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
+    rt("ts_duplex_on_error", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
+    rt("ts_duplex_on_close", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
+    rt("ts_duplex_on_finish", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
+    rt("ts_duplex_on_drain", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
+    rt("ts_duplex_pause", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_duplex_resume", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_duplex_write", "i32", &["ptr", "ptr"], Flag::LOOP),
+    rt("ts_duplex_end", "void", &["ptr", "ptr"], Flag::LOOP),
+    rt("ts_duplex_destroy", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_duplex_destroyed", "i32", &["ptr"], Flag::NOUNWIND),
+    // Either half, counted, for a `pipe` that takes one.
+    rt("ts_duplex_readable", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_duplex_writable", "ptr", &["ptr"], Flag::NOUNWIND),
+    // What `for await` steps and what it owes the stream on the way out.
+    rt("ts_duplex_step", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_duplex_abandon", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // The stream that was underneath either half all along, handed over with a
     // reference of its own.
     rt("ts_readable_to_web", "ptr", &["ptr"], Flag::NOUNWIND),

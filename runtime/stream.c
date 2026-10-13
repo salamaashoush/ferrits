@@ -426,6 +426,12 @@ void tsi_stream_hold(TsStream *s, void *holder, void (*drop)(void *holder)) {
 
 int tsi_stream_disturbed(TsStream *s) { return s && s->disturbed; }
 
+int tsi_stream_ended(const TsStream *s) { return s && s->state == STREAM_CLOSED; }
+
+void tsi_stream_discard(TsStream *s) {
+  if (s && s->state == STREAM_OPEN) chunks_free(s);
+}
+
 int tsi_stream_whole(const TsStream *s) {
   if (!s || s->chunk_ops == &ts_elem_str || s->state == STREAM_ERRORED) return 0;
   return s->state != STREAM_OPEN || s->closing;

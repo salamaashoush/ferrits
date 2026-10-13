@@ -1172,8 +1172,10 @@ impl<'a> Builder<'a> {
             // terms, a generator as it is and a stream as the walk over it.
             if let (Ty::Sum(_), Ty::AsyncGen(_)) = (&g, want)
                 && self.a.tagged_members(&g).is_some_and(|members| {
-                    members.iter().any(|m| matches!(m, Ty::ReadableStream(_) | Ty::Readable(_)))
-                        && members.iter().all(|m| matches!(m, Ty::AsyncGen(_) | Ty::ReadableStream(_) | Ty::Readable(_)))
+                    members.iter().any(|m| matches!(m, Ty::ReadableStream(_) | Ty::Readable(_) | Ty::Zlib))
+                        && members
+                            .iter()
+                            .all(|m| matches!(m, Ty::AsyncGen(_) | Ty::ReadableStream(_) | Ty::Readable(_) | Ty::Zlib))
                 })
             {
                 let value = self.materialise(rv, ty.clone(), repr);
@@ -1289,8 +1291,12 @@ impl<'a> Builder<'a> {
             // A stream where an `AsyncIterable` is wanted: an async generator
             // whose step is the stream's own read, so the loop over it is the
             // loop over the stream.
-            (Ty::AsyncGen(_), Ty::ReadableStream(_) | Ty::Readable(_)) => {
-                let helper = if matches!(ty, Ty::Readable(_)) { "ts_readable_values" } else { "ts_stream_values" };
+            (Ty::AsyncGen(_), Ty::ReadableStream(_) | Ty::Readable(_) | Ty::Zlib) => {
+                let helper = match ty {
+                    Ty::Readable(_) => "ts_readable_values",
+                    Ty::Zlib => "ts_duplex_values",
+                    _ => "ts_stream_values",
+                };
                 let stream = self.materialise(rv, ty.clone(), repr);
                 let walked = self.rt_call(helper, vec![stream], want.clone(), Repr::F64);
                 (walked, want.clone(), Repr::F64)

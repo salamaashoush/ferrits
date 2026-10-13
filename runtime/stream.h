@@ -124,6 +124,11 @@ char *tsi_stream_take_all(TsStream *s, int64_t *n);
 // first has more coming, the second has a reason to hand over, and the third
 // is refused at the chunk that shows it.
 int tsi_stream_whole(const TsStream *s);
+// Whether it ran out: closed, and everything it held read.
+int tsi_stream_ended(const TsStream *s);
+// What it is holding, let go unread, the stream itself left as it was: a read
+// after this waits where one before it would have been handed a chunk.
+void tsi_stream_discard(TsStream *s);
 int tsi_stream_of_strings(const TsStream *s);
 
 // The consumer giving up, which is what tells whatever is filling the stream

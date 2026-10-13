@@ -116,6 +116,7 @@ fn from_async_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     };
     let stepped = match src.inner() {
         Ty::AsyncGen(t) | Ty::ReadableStream(t) | Ty::Readable(t) | Ty::Array(t) => settled(t),
+        Ty::Zlib => elem_of(src),
         Ty::Readline => Ty::Str,
         Ty::Dir => Ty::Dirent,
         other => {

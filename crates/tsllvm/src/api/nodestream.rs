@@ -47,7 +47,7 @@ members! {
         // are already paced against each other there, and the destination is
         // ended when the source runs out, which is node's default. It answers
         // the destination, which is what makes `a.pipe(b).pipe(c)` a chain.
-        fn pipe((Writable<Buffer>)) -> _ from pipe_ty =
+        fn pipe(_) -> _ from pipe_ty =
             Lower::Custom(crate::build::lower::stream::node_pipe);
 
         fn setEncoding(Str) -> Void = Lower::Refused(
@@ -92,13 +92,14 @@ members! {
 
         // Whether the caller may keep writing without waiting for `drain`,
         // which is node's answer and `net.Socket.write`'s rather than whether
-        // the bytes have gone. The mark is 16384 because node's is, and it is
+        // the bytes have gone. The mark is 65536 because node's is, and it is
         // what decides this.
         fn write(Buffer) -> Bool =
             Lower::Rt("ts_node_writable_write", &[Recv, At(0)]);
         // Nothing more is coming. `finish` fires once what was asked for has
         // gone, and `close` after it, which is node's order.
-        fn end() -> Void = Lower::Rt("ts_node_writable_end", &[Recv]);
+        opt0 end(Buffer) -> Void =
+            Lower::Rt("ts_node_writable_end", &[Recv, AtOr(0, Lit::Undef)]);
         opt0 destroy(Error) -> Void =
             Lower::Rt("ts_node_writable_destroy", &[Recv, AtOr(0, Lit::Undef)]);
     }
@@ -107,8 +108,14 @@ members! {
 /// `rs.pipe(ws)`, which answers the destination rather than the source: that
 /// is what makes `a.pipe(b).pipe(c)` a chain, and it is not a type the
 /// receiver can say.
-fn pipe_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+pub fn pipe_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     match r.args().first() {
+        // A zlib stream is written into through its own write half, and what
+        // it takes is bytes.
+        Some(t) if matches!(t.inner(), Ty::Zlib) => match elem_of(r.recv()) {
+            Ty::TypedArray(_) => Ok(t.clone()),
+            chunk => Err(format!("a zlib stream is written bytes, and this one's chunks are `{chunk}`")),
+        },
         Some(t) if matches!(t.inner(), Ty::Writable(_)) => Ok(t.clone()),
         Some(t) => Err(format!("`pipe` needs a writable stream, got `{t}`")),
         None => Err("`pipe` needs somewhere to write".into()),

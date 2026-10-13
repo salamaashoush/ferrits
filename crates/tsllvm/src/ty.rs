@@ -2782,7 +2782,8 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::TlsSocket, Some("TLSSocket.prototype"), ("ts_watch_dup", "ts_watch_drop"), "@ts_elem_watch"),
     b(Ty::TlsServer, Some("tls.Server.prototype"), ("ts_watch_dup", "ts_watch_drop"), "@ts_elem_watch"),
     b(Ty::SecureContext, Some("SecureContext.prototype"), ("ts_tlsctx_dup", "ts_tlsctx_drop"), "@ts_elem_tlsctx"),
-    b(Ty::Zlib, Some("Zlib.prototype"), ("ts_zlib_dup", "ts_zlib_drop"), "@ts_elem_zlib"),
+    // A zlib stream is the first `Duplex`, and the pair is the duplex's.
+    b(Ty::Zlib, Some("Zlib.prototype"), ("ts_duplex_dup", "ts_duplex_drop"), "@ts_elem_duplex"),
     b(Ty::Database, Some("DatabaseSync.prototype"), ("ts_sqlite_db_dup", "ts_sqlite_db_drop"), "@ts_elem_sqlite_db"),
     b(Ty::Sql, Some("SQL.prototype"), ("ts_pg_pool_dup", "ts_pg_pool_drop"), "@ts_elem_pg_pool"),
     b(Ty::SqlConn, Some("SQLConnection.prototype"), ("ts_pg_dup", "ts_pg_drop"), "@ts_elem_pg"),
@@ -3174,7 +3175,7 @@ pub fn walked(t: &Ty, asynchronous: bool) -> Option<bool> {
         return None;
     }
     match t {
-        Ty::AsyncGen(_) | Ty::ReadableStream(_) | Ty::Readable(_) => Some(asynchronous),
+        Ty::AsyncGen(_) | Ty::ReadableStream(_) | Ty::Readable(_) | Ty::Zlib => Some(asynchronous),
         Ty::Array(_) | Ty::Tuple(_) | Ty::Gen(_) | Ty::Iter(_) | Ty::Set(_) | Ty::Map(..) | Ty::TypedArray(_) => {
             Some(!asynchronous)
         }

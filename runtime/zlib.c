@@ -21,6 +21,7 @@
 #include "collections.h"
 #include "except.h"
 #include "fs.h"
+#include "nodestream.h"
 #include "pool.h"
 #include "stream.h"
 #include "text.h"
@@ -169,7 +170,13 @@ static int z_option(double v, const char *name, double lo, double hi, double def
     }
     ts_str_drop(s);
   }
-  if (isfinite(v)) {
+  if (isfinite(v) && !isfinite(hi)) {
+    // A range with no top, which node writes as its bottom alone.
+    snprintf(why, Z_WHY,
+             "The value of \"options.%s\" is out of range. It must be >= %.0f. "
+             "Received %s",
+             name, lo, got);
+  } else if (isfinite(v)) {
     snprintf(why, Z_WHY,
              "The value of \"options.%s\" is out of range. It must be >= %.0f "
              "and <= %.0f. Received %s",
@@ -183,33 +190,98 @@ static int z_option(double v, const char *name, double lo, double hi, double def
   return 0;
 }
 
-// `level`, which node hands zlib as an integer: a fraction inside the range is
-// accepted and loses its fraction. The default is `Z_DEFAULT_COMPRESSION`,
+// What a program wrote in its options, each a NaN where it wrote none, and
+// what node makes of them. Every one of the names takes all six: a one-shot
+// is node building the stream and running it to the end, so it holds the
+// stream's options to their ranges as well and reads nothing else from them.
+typedef struct ZAsked {
+  double level, chunk, max, mark, reads, writes;
+} ZAsked;
+
+typedef struct ZRead {
+  int level;
+  size_t chunk;
+  double max;
+  int64_t reads, writes;
+} ZRead;
+
+// Why an option was refused, as the error node throws for it.
+typedef struct ZBad {
+  const char *type;
+  const char *code;
+  char why[Z_WHY];
+} ZBad;
+
+// node's default for either mark, and its `Z_MIN_CHUNK`.
+#define Z_STREAM_MARK 65536
+#define Z_MIN_CHUNK 64.0
+
+// One of the marks, as node's `getHighWaterMark` reads it: `highWaterMark`
+// where it was written and the half's own name where it was not, a whole
+// number that is not negative, and a `TypeError` naming the half's otherwise.
+static int z_mark(double both, double own, const char *name, ZText text,
+                  int64_t *out, ZBad *bad) {
+  double v = isnan(both) ? own : both;
+  *out = Z_STREAM_MARK;
+  if (isnan(v)) return 1;
+  if (v >= 0 && isfinite(v) && v == trunc(v)) {
+    *out = (int64_t)v;
+    return 1;
+  }
+  TsString *s = text(v);
+  bad->type = "TypeError";
+  bad->code = "ERR_INVALID_ARG_VALUE";
+  snprintf(bad->why, Z_WHY, "The property 'options.%s' is invalid. Received %s",
+           name, tsi_cstr(s));
+  ts_str_drop(s);
+  return 0;
+}
+
+// The options in the order node reads them, which is the order a program
+// that wrote two bad ones hears about them in: `level`, `chunkSize`,
+// `maxOutputLength`, and then each half's mark.
+//
+// `level` is handed to zlib as an integer: a fraction inside the range is
+// accepted and loses its fraction. Its default is `Z_DEFAULT_COMPRESSION`,
 // passed through as the -1 it is so that what it means stays zlib's to say.
 //
 // No `text` is a call that wrote no options, and then there is nothing to
 // read: what arrived in their place is not looked at.
-static int z_level(double level, ZText text, int *out, char *why) {
-  double v = Z_DEFAULT_COMPRESSION;
-  if (text && !z_option(level, "level", -1, 9, v, text, &v, why)) return 0;
-  *out = (int)v;
-  return 1;
+static int z_read(const ZAsked *a, ZText text, ZRead *r, ZBad *bad) {
+  r->level = Z_DEFAULT_COMPRESSION;
+  r->chunk = Z_NODE_CHUNK;
+  r->max = Z_MAX_LENGTH;
+  r->reads = Z_STREAM_MARK;
+  r->writes = Z_STREAM_MARK;
+  if (!text) return 1;
+  bad->type = "RangeError";
+  bad->code = "ERR_OUT_OF_RANGE";
+  double level, chunk;
+  if (!z_option(a->level, "level", -1, 9, Z_DEFAULT_COMPRESSION, text, &level, bad->why)
+      || !z_option(a->chunk, "chunkSize", Z_MIN_CHUNK, HUGE_VAL, Z_NODE_CHUNK, text,
+                   &chunk, bad->why)
+      || !z_option(a->max, "maxOutputLength", 1, Z_MAX_LENGTH, Z_MAX_LENGTH, text,
+                   &r->max, bad->why)) {
+    return 0;
+  }
+  r->level = (int)level;
+  r->chunk = (size_t)chunk;
+  return z_mark(a->mark, a->reads, "readableHighWaterMark", text, &r->reads, bad)
+         && z_mark(a->mark, a->writes, "writableHighWaterMark", text, &r->writes, bad);
 }
 
-// `level` first, which is the order node reads the two in and so which of
-// two bad options a program is told about.
-static int z_job(ZJob *j, double wrap, double level, double max, int32_t deflating,
-                 ZText text, char *why) {
+static int z_job(ZJob *j, double wrap, const ZAsked *a, int32_t deflating,
+                 ZText text, ZBad *bad) {
   memset(j, 0, sizeof *j);
   j->deflating = deflating;
   j->wrap = (int)wrap;
   j->members = 1;
-  j->max = Z_MAX_LENGTH;
   j->text = text;
-  return z_level(level, text, &j->level, why)
-         && (!text
-             || z_option(max, "maxOutputLength", 1, Z_MAX_LENGTH, Z_MAX_LENGTH, text,
-                         &j->max, why));
+  ZRead r;
+  if (!z_read(a, text, &r, bad)) return 0;
+  j->level = r.level;
+  j->max = r.max;
+  return 1;
 }
 
 // The buffer a transform grows into where nothing can say how big it will be.
@@ -554,12 +626,14 @@ int32_t tsi_inflate(const void *in, size_t in_len, int32_t gzip, void **out,
 // The synchronous half, which is what node's `*Sync` names are. It is on the
 // calling thread because that is what synchronous means, and a program that
 // wants the pool writes the promise-returning name.
-TsArray *ts_zlib_sync(TsArray *data, double wrap, double level, double max,
+TsArray *ts_zlib_sync(TsArray *data, double wrap, double level, double chunk,
+                      double max, double mark, double reads, double writes,
                       int32_t deflating, ZText text) {
   ZJob j;
-  char why[Z_WHY];
-  if (!z_job(&j, wrap, level, max, deflating, text, why)) {
-    tsi_throw_coded("RangeError", "ERR_OUT_OF_RANGE", why);
+  ZBad bad;
+  ZAsked asked = {level, chunk, max, mark, reads, writes};
+  if (!z_job(&j, wrap, &asked, deflating, text, &bad)) {
+    tsi_throw_coded(bad.type, bad.code, bad.why);
   }
   uint8_t *out = NULL;
   size_t n = 0;
@@ -631,13 +705,15 @@ static void z_work_done(TsWork *w) {
 // form throws it where the call is written, and `util.promisify` over that
 // form, which is what this stands in for, turns the throw into the same
 // rejection.
-TsPromise *ts_zlib_async(TsArray *data, double wrap, double level, double max,
+TsPromise *ts_zlib_async(TsArray *data, double wrap, double level, double chunk,
+                         double max, double mark, double reads, double writes,
                          int32_t deflating, ZText text) {
   TsPromise *p = tsi_promise_for_array();
   ZJob j;
-  char why[Z_WHY];
-  if (!z_job(&j, wrap, level, max, deflating, text, why)) {
-    z_reject(p, tsi_coded_error("RangeError", "ERR_OUT_OF_RANGE", why), why);
+  ZBad bad;
+  ZAsked asked = {level, chunk, max, mark, reads, writes};
+  if (!z_job(&j, wrap, &asked, deflating, text, &bad)) {
+    z_reject(p, tsi_coded_error(bad.type, bad.code, bad.why), bad.why);
     return p;
   }
   ZWork *z = calloc(1, sizeof *z);
@@ -664,151 +740,524 @@ TsPromise *ts_zlib_async(TsArray *data, double wrap, double level, double max,
 
 // ------------------------------------------------------------- the streaming
 
-// A stream fed a chunk at a time, which is what an HTTP body wants: the
-// answer is produced as the input arrives rather than after all of it has.
-typedef struct TsZlib {
-  int32_t rc;
-  int32_t kind;
-  int32_t deflating;
-  int32_t ended;
+// node's zlib stream, which is a `Transform`: bytes written into one half
+// come out of the other, a call into the library at a time on a pool thread.
+//
+// This is node's own machine and not a paraphrase of it, because every part
+// of it shows. One call per trip to the pool is what puts a `setImmediate`
+// between two chunks; the output buffer of `chunkSize` bytes, sliced where a
+// call stopped and replaced where one filled it, is what decides how long
+// each chunk is; and a step whose output the reader has not made room for
+// waits for the reader, which is what bounds how far an inflate runs ahead of
+// whoever is parsing it.
+typedef struct ZWrite {
+  struct ZWrite *next;
+  // Null for the two that carry no bytes: `flush()` and the last step of all.
+  TsArray *bytes;
+  // What this one runs under where it is not the default, which is those two.
+  int flush;
+  // `flush(callback)`'s, called where the write has gone through.
+  void *done;
+} ZWrite;
+
+typedef struct ZSink {
+  TsWork work;
   zng_stream s;
-  // What `write` produced and `read` has not taken yet.
-  uint8_t *out;
-  size_t out_len;
-  size_t out_cap;
-} TsZlib;
+  int deflating;
+  // The framing still to be decided, for `createUnzip`: how many of a gzip
+  // member's two leading bytes have been seen.
+  int sniffing;
+  int magic;
+  // Whether a member's end with input left over is followed by another.
+  int members;
+  size_t chunk;
+  int64_t mark;
 
-void ts_zlib_dup(void *p) {
-  TsZlib *z = p;
-  if (!z || z->rc == TS_RC_PERSISTENT) return;
-#ifdef TS_RC_CHECK
-  if (z->rc < 0) rc_fail("dup of a stream whose count is already negative", z);
-  if (z->kind != TS_OBJ_ZLIB)
-    rc_fail("dup of a stream with a corrupt kind, probably already freed", z);
-#endif
-  z->rc++;
+  ZWrite *head, *tail;
+  // The bytes written and not yet gone through, the one in hand included,
+  // which is node's `writableLength` and what `write` answers by.
+  int64_t queued;
+
+  // The step in hand. The pool thread reads and writes these between the
+  // submit and the completion, and the loop thread at no other time.
+  size_t in_off;
+  size_t gave_in, gave_out;
+  int flush;
+  int rc;
+  int said;
+  char msg[64];
+  TsArray *out;
+  size_t out_off;
+  // Whether this write has handed the reader anything.
+  int pushed;
+
+  int working;
+  // A step, or the end of a write, held until the reader has room.
+  int parked;
+  int parked_done;
+  // A write that has gone through and has not said so yet: see
+  // `zsink_wrote_soon`.
+  int settling;
+  int closing;
+  int flushed;
+  int dead;
+  // The read half has been ended ahead of the write half, by a stream that
+  // finished with bytes left over. Nothing waits for its reader after that.
+  int ended;
+  double taken;
+
+  TsStream *stream;
+  // Borrowed, both: the writable owns this sink and the duplex owns the
+  // writable. `owner` is cleared when the duplex goes.
+  TsWritable *inner;
+  TsDuplex *owner;
+  // Whether this is holding its owner up, as a file sink does and for the
+  // same reason: nothing else keeps a stream alive while its bytes are on a
+  // pool thread, and `finish` has to have something to be said on.
+  int holding;
+} ZSink;
+
+static void zsink_hold(ZSink *z) {
+  if (z->holding || !z->owner) return;
+  ts_duplex_dup(z->owner);
+  z->holding = 1;
 }
 
-void ts_zlib_drop(void *p) {
-  TsZlib *z = p;
-  if (!z || z->rc == TS_RC_PERSISTENT) return;
-#ifdef TS_RC_CHECK
-  if (z->rc < 0) rc_fail("drop of a stream whose count is already negative", z);
-  if (z->kind != TS_OBJ_ZLIB)
-    rc_fail("drop of a stream with a corrupt kind, probably already freed", z);
-#endif
-  if (--z->rc > 0) return;
+static void zsink_let_go(ZSink *z) {
+  if (!z->holding) return;
+  z->holding = 0;
+  if (z->owner) ts_duplex_drop(z->owner);
+}
+
+static void zsink_gone(void *maker) {
+  ZSink *z = maker;
+  z->owner = NULL;
+}
+
+static void zsink_call(void *closure) {
+  const TsClosureRef *f = closure;
+  void (*call)(void *, int64_t) = (void (*)(void *, int64_t))f->code;
+  call(f->env, 0);
+}
+
+// Every write still waiting, let go. The one a pool thread is reading stays
+// until that step is back: `zsink_done` is where it goes.
+static void zsink_forget(ZSink *z) {
+  ZWrite *keep = z->working ? z->head : NULL;
+  ZWrite *w = keep ? keep->next : z->head;
+  while (w) {
+    ZWrite *next = w->next;
+    if (w->bytes) ts_array_drop(w->bytes);
+    if (w->done) ts_closure_drop(w->done);
+    free(w);
+    w = next;
+  }
+  if (keep) keep->next = NULL;
+  z->head = keep;
+  z->tail = keep;
+  z->queued = 0;
+}
+
+// One call into the library, as node's binding makes one.
+static void zsink_run(TsWork *k) {
+  ZSink *z = (ZSink *)(void *)k;
+  ZWrite *w = z->head;
+  static const uint8_t none[1] = {0};
+  const uint8_t *in = w->bytes ? (const uint8_t *)w->bytes->data : none;
+  size_t left = (w->bytes ? (size_t)w->bytes->len : 0) - z->in_off;
+  z->gave_in = left < Z_OFFER ? left : Z_OFFER;
+  z->gave_out = z->chunk - z->out_off;
+  z->s.next_in = in + z->in_off;
+  z->s.avail_in = (uint32_t)z->gave_in;
+  z->s.next_out = (uint8_t *)z->out->data + z->out_off;
+  z->s.avail_out = (uint32_t)z->gave_out;
+  // Told to finish with more of a long write still to offer, the library
+  // would report the stream as cut short.
+  int flush = z->gave_in == left ? z->flush : Z_NO_FLUSH;
   if (z->deflating) {
-    zng_deflateEnd(&z->s);
-  } else {
-    zng_inflateEnd(&z->s);
+    z->rc = zng_deflate(&z->s, flush);
+    return;
   }
-  free(z->out);
-  ts_free(z, (int64_t)sizeof(TsZlib));
+  // `unzip` reads a gzip member's two leading bytes as they arrive, and what
+  // they are decides whether one member may follow another.
+  const uint8_t *next = z->s.avail_in ? z->s.next_in : NULL;
+  if (z->sniffing && next) {
+    if (z->magic == 0) {
+      if (next[0] == 0x1f) {
+        z->magic = 1;
+        next = z->s.avail_in > 1 ? next + 1 : NULL;
+      } else {
+        z->sniffing = 0;
+      }
+    }
+    if (z->sniffing && z->magic == 1 && next) {
+      z->members = next[0] == 0x8b;
+      z->sniffing = 0;
+    }
+  }
+  z->rc = zng_inflate(&z->s, flush);
+  while (z->s.avail_in > 0 && z->members && z->rc == Z_STREAM_END
+         && z->s.next_in[0] != 0) {
+    if (zng_inflateReset(&z->s) != Z_OK) {
+      z->rc = Z_STREAM_ERROR;
+      break;
+    }
+    z->rc = zng_inflate(&z->s, flush);
+  }
 }
 
-TS_ELEM_OPS(ts_elem_zlib, void, ts_zlib_dup, ts_zlib_drop);
+static void zsink_step(ZSink *z);
+static void zsink_next(ZSink *z);
 
-void *ts_zlib_new(double wrap, double level, int32_t deflating, ZText text) {
-  // Before there is anything to give back: an inflater holds `level` to the
-  // range as well, as node's does, and throws from here.
-  int effort;
-  char why[Z_WHY];
-  if (!z_level(level, text, &effort, why)) {
-    tsi_throw_coded("RangeError", "ERR_OUT_OF_RANGE", why);
+static void zsink_stop(ZSink *z);
+
+// The stream cannot go on: the library refused, or the pool did. node's zlib
+// says so by destroying itself with the error, and the destroy is what stops
+// this sink; one whose owner has gone has nobody to tell and stops itself.
+static void zsink_fail(ZSink *z, void *err) {
+  TsDuplex *d = z->owner;
+  if (d) {
+    ts_duplex_dup(d);
+    ts_duplex_destroy(d, err);
   }
-  TsZlib *z = ts_alloc((int64_t)sizeof(TsZlib));
-  memset(z, 0, sizeof *z);
-  z->rc = 1;
-  z->kind = TS_OBJ_ZLIB;
+  zsink_stop(z);
+  if (err && tsi_error_ops) tsi_error_ops->drop(err);
+  if (d) ts_duplex_drop(d);
+}
+
+// What node's `GetErrorInfo` reads a step's status as. Room left over under
+// `Z_FINISH` is the input having stopped short of the stream.
+static void *zsink_refused(ZSink *z) {
+  const char *words = NULL;
+  switch (z->rc) {
+    case Z_OK:
+    case Z_BUF_ERROR:
+      if (z->s.avail_out != 0 && z->flush == Z_FINISH) words = "unexpected end of file";
+      break;
+    case Z_STREAM_END: break;
+    case Z_NEED_DICT: words = "Missing dictionary"; break;
+    default: words = "Zlib error"; break;
+  }
+  if (!words) return NULL;
+  if (z->s.msg) words = z->s.msg;
+  return tsi_status_error(words, z->rc, z_code(z->rc));
+}
+
+// The write in hand has gone through: its callback, the next one, and `drain`
+// where nothing is left.
+static void zsink_wrote(ZSink *z) {
+  if (z->dead || !z->head) return;
+  ZWrite *w = z->head;
+  z->head = w->next;
+  if (!z->head) z->tail = NULL;
+  int last = !w->bytes && w->flush == Z_FINISH;
+  if (w->bytes) {
+    z->queued -= w->bytes->len;
+    ts_array_drop(w->bytes);
+  }
+  void *done = w->done;
+  free(w);
+  if (done) {
+    zsink_call(done);
+    ts_closure_drop(done);
+    if (z->dead) return;
+  }
+  if (last && !z->head) {
+    // Everything has been written and flushed: `finish`, and then the read
+    // half ends, which is node's order.
+    z->flushed = 1;
+    tsi_writable_closed(z->inner, NULL);
+    if (z->owner) tsi_duplex_finished(z->owner);
+    tsi_stream_close(z->stream);
+    zsink_let_go(z);
+    return;
+  }
+  tsi_writable_room(z->inner);
+  if (z->dead) return;
+  if (!z->head && !z->closing && z->owner) tsi_duplex_drained(z->owner);
+  if (z->dead) return;
+  zsink_next(z);
+}
+
+// The same, once the reader has heard what this write produced. node hands a
+// `data` listener its chunk from inside the push, so the write's callback,
+// `drain` and `finish` all come after it; here the listener is handed it by
+// the read that was waiting, a continuation later, and this goes behind that
+// one so the order a program sees is node's.
+static void zsink_wrote_run(void *ctx) {
+  ZSink *z = ctx;
+  z->settling = 0;
+  zsink_wrote(z);
+}
+
+static void zsink_wrote_drop(void *ctx) {
+  ZSink *z = ctx;
+  z->settling = 0;
+  ts_writable_drop(z->inner);
+}
+
+static void zsink_wrote_soon(ZSink *z) {
+  TsPromise *turn = tsi_promise_for_void();
+  tsi_promise_settle_void(turn);
+  z->settling = 1;
+  ts_writable_dup(z->inner);
+  tsi_promise_continue(turn, zsink_wrote_run, z, zsink_wrote_drop);
+  ts_promise_drop(turn);
+}
+
+static void zsink_done(TsWork *k) {
+  ZSink *z = (ZSink *)(void *)k;
+  z->working = 0;
+  // The reference the trip was holding, given back on every way out.
+  TsWritable *held = z->inner;
+  if (z->dead) {
+    zsink_forget(z);
+    ts_writable_drop(held);
+    return;
+  }
+  void *err = zsink_refused(z);
+  if (err) {
+    zsink_fail(z, err);
+    ts_writable_drop(held);
+    return;
+  }
+  size_t took = z->gave_in - z->s.avail_in;
+  size_t have = z->gave_out - z->s.avail_out;
+  int more = z->s.avail_out == 0;
+  ZWrite *w = z->head;
+  size_t len = w->bytes ? (size_t)w->bytes->len : 0;
+  z->taken += (double)took;
+  z->in_off += took;
+  if (have > 0) {
+    TsArray *a;
+    if (z->out_off == 0 && have == z->chunk) {
+      // A whole buffer, which is handed over as it is rather than copied.
+      a = z->out;
+      z->out = NULL;
+    } else {
+      a = ts_array_new(1, (int64_t)have, NULL);
+      memcpy(a->data, (uint8_t *)z->out->data + z->out_off, have);
+    }
+    z->out_off += have;
+    z->pushed = 1;
+    tsi_stream_push_value(z->stream, a, (int64_t)have);
+  }
+  if (more || z->out_off >= z->chunk) z->out_off = 0;
+  int full = !z->ended && !tsi_stream_wants(z->stream);
+  if (!z->dead) {
+    // A long write the library could not be offered whole has more to give
+    // even where this step left room.
+    if (more || (z->gave_in < len - (z->in_off - took) && z->rc != Z_STREAM_END)) {
+      if (full && have > 0) z->parked = 1;
+      else zsink_step(z);
+    } else {
+      // Input left over with room to spare is the library saying the stream
+      // ended before the bytes did, which ends the read half: what follows a
+      // deflate stream is not read.
+      if (z->s.avail_in > 0 && !z->ended) {
+        z->ended = 1;
+        full = 0;
+        tsi_stream_close(z->stream);
+      }
+      // node holds the write's own callback until the reader has room, unless
+      // this write gave it nothing or nothing more is coming.
+      if (!z->closing && z->pushed && full) z->parked_done = 1;
+      else zsink_wrote_soon(z);
+    }
+  }
+  ts_writable_drop(held);
+}
+
+static void zsink_step(ZSink *z) {
+  if (!z->out) z->out = ts_array_new(1, (int64_t)z->chunk, NULL);
+  z->work.run = zsink_run;
+  z->work.done = zsink_done;
+  z->working = 1;
+  ts_writable_dup(z->inner);
+  if (!tsi_loop_submit(&z->work)) {
+    z->working = 0;
+    TsWritable *held = z->inner;
+    zsink_fail(z, tsi_error_new("could not start a compression"));
+    ts_writable_drop(held);
+  }
+}
+
+// The next write, where none is in hand. The last one written before `end`
+// is told to finish as well, which is node's rule and is why a stream ended
+// in the same turn it was written in flushes on that write.
+static void zsink_next(ZSink *z) {
+  if (z->dead || z->working || z->parked || z->parked_done || z->settling || !z->head) {
+    return;
+  }
+  ZWrite *w = z->head;
+  z->in_off = 0;
+  z->pushed = 0;
+  z->flush = w->bytes ? Z_NO_FLUSH : w->flush;
+  if (w->bytes && z->closing && z->queued == w->bytes->len) z->flush = Z_FINISH;
+  zsink_hold(z);
+  zsink_step(z);
+}
+
+static int zsink_queue(ZSink *z, TsArray *bytes, int flush, void *done) {
+  ZWrite *w = calloc(1, sizeof *w);
+  if (!w) return 0;
+  if (bytes) {
+    ts_array_dup(bytes);
+    z->queued += bytes->len;
+  }
+  w->bytes = bytes;
+  w->flush = flush;
+  w->done = done;
+  if (z->tail) z->tail->next = w;
+  else z->head = w;
+  z->tail = w;
+  zsink_next(z);
+  return 1;
+}
+
+// The chunk is borrowed, as every sink's is.
+static int zsink_write(void *sink, void *chunk) {
+  ZSink *z = sink;
+  if (z->dead || !chunk) return 0;
+  return zsink_queue(z, chunk, Z_NO_FLUSH, NULL);
+}
+
+// `end()`. The last step of all is one more call with nothing to read, told
+// to finish, which is where an inflate learns its input stopped short.
+static int zsink_close(void *sink) {
+  ZSink *z = sink;
+  if (z->dead || z->closing) return 1;
+  z->closing = 1;
+  zsink_queue(z, NULL, Z_FINISH, NULL);
+  return z->flushed;
+}
+
+// Nothing more is pushed and nothing more is written. Both of the writable's
+// two ends are told, because either may be what is waiting: a write parked on
+// the stream, or the close a pipe is waiting on once `end` has been called,
+// which failing the stream alone leaves pending.
+static void zsink_stop(ZSink *z) {
+  if (z->dead) return;
+  z->dead = 1;
+  zsink_forget(z);
+  TsWritable *held = z->inner;
+  ts_writable_dup(held);
+  tsi_writable_fail(held, "the stream was destroyed");
+  if (z->closing && !z->flushed) tsi_writable_closed(held, "the stream was destroyed");
+  zsink_let_go(z);
+  ts_writable_drop(held);
+}
+
+static void zsink_stopped(void *maker) { zsink_stop(maker); }
+
+static const TsDuplexMaker zsink_made = {zsink_stopped, zsink_gone};
+
+static void zsink_abort(void *sink) { zsink_stop(sink); }
+
+static int zsink_wants(void *sink) {
+  ZSink *z = sink;
+  return !z->dead && z->queued < z->mark;
+}
+
+static const TsWritableSink zsink_ops = {zsink_write, zsink_close, zsink_abort,
+                                         zsink_wants};
+
+// The reader has room again, which is what a parked step was waiting for.
+static void zsink_want(void *source, int on) {
+  ZSink *z = source;
+  if (!on || z->dead || z->working) return;
+  if (z->parked) {
+    z->parked = 0;
+    zsink_step(z);
+  } else if (z->parked_done) {
+    z->parked_done = 0;
+    zsink_wrote(z);
+  }
+}
+
+static TsPromise *zsink_cancel(void *source) {
+  zsink_stop(source);
+  return NULL;
+}
+
+static const TsStreamSource zsink_source = {zsink_want, zsink_cancel};
+
+static void zsink_drop(void *sink) {
+  ZSink *z = sink;
+  zsink_forget(z);
+  if (z->stream) {
+    tsi_stream_detach(z->stream);
+    ts_stream_drop(z->stream);
+  }
+  if (z->out) ts_array_drop(z->out);
+  if (z->deflating) zng_deflateEnd(&z->s);
+  else zng_inflateEnd(&z->s);
+  free(z);
+}
+
+// `createGzip` and the six beside it, each option a NaN where the program
+// wrote none. `maxOutputLength` is held to its range and bounds nothing here,
+// which is node's: a stream never holds a whole answer for it to bound.
+void *ts_zlib_new(double wrap, double level, double chunk, double max,
+                  double mark, double reads, double writes, int32_t deflating,
+                  ZText text) {
+  ZRead r;
+  ZBad bad;
+  ZAsked asked = {level, chunk, max, mark, reads, writes};
+  if (!z_read(&asked, text, &r, &bad)) tsi_throw_coded(bad.type, bad.code, bad.why);
+  ZSink *z = calloc(1, sizeof *z);
+  if (!z) trap("out of memory building a zlib stream");
   z->deflating = deflating;
+  z->sniffing = !deflating && (int)wrap == WRAP_ANY;
+  z->members = !deflating && (int)wrap == WRAP_GZIP;
+  z->chunk = r.chunk;
+  z->mark = r.writes;
   int rc = deflating
-      ? zng_deflateInit2(&z->s, effort, Z_DEFLATED, window_of((int)wrap), 8,
+      ? zng_deflateInit2(&z->s, r.level, Z_DEFLATED, window_of((int)wrap), 8,
                          Z_DEFAULT_STRATEGY)
       : zng_inflateInit2(&z->s, window_of((int)wrap));
   if (rc != Z_OK) {
     const char *msg = zerror(rc, z->s.msg);
-    // The counting pair would call `deflateEnd` on a stream that was never
-    // initialised, so the object goes back by hand.
-    ts_free(z, (int64_t)sizeof(TsZlib));
+    free(z);
     tsi_throw_named("Error", msg);
   }
-  return z;
+  z->stream = tsi_stream_new_idle(z, &zsink_source, r.reads);
+  z->inner = tsi_writable_new(z, &zsink_ops, &ts_elem_array);
+  tsi_writable_hold(z->inner, zsink_drop);
+  ts_stream_dup(z->stream);
+  z->owner = tsi_duplex_new(TS_OBJ_ZLIB, z->stream, z->inner, z, &zsink_made);
+  return z->owner;
 }
 
-// One step of the transform, appending whatever came out to what is held.
-static int zlib_step(TsZlib *z, int flush, char *err, size_t err_cap) {
-  for (;;) {
-    if (!z_grow(&z->out, &z->out_cap, z->out_len + Z_CHUNK)) {
-      snprintf(err, err_cap, "out of memory");
-      return 0;
-    }
-    z->s.next_out = z->out + z->out_len;
-    z->s.avail_out = (uint32_t)(z->out_cap - z->out_len);
-    int rc = z->deflating ? zng_deflate(&z->s, flush) : zng_inflate(&z->s, flush);
-    z->out_len = z->out_cap - z->s.avail_out;
-    if (rc == Z_STREAM_END) {
-      z->ended = 1;
-      return 1;
-    }
-    if (rc == Z_BUF_ERROR && z->s.avail_out > 0) return 1;
-    if (rc != Z_OK) {
-      snprintf(err, err_cap, "%s", zerror(rc, z->s.msg));
-      return 0;
-    }
-    // Room left means the step took everything it could.
-    if (z->s.avail_out > 0 && z->s.avail_in == 0) return 1;
+// The sink behind a duplex this file made.
+static ZSink *zsink_of(TsDuplex *d) { return tsi_duplex_maker(d); }
+
+// `flush(callback)`, which is a write of nothing under `Z_FULL_FLUSH`: what
+// the compressor was holding back comes out, and the callback is told once it
+// has. After `end` there is nothing to flush, and node's callback waits for
+// the stream to end, or for a tick where it already has.
+static void zsink_called_drop(void *closure) { ts_closure_drop(closure); }
+
+void ts_zlib_flush(TsDuplex *d, void *done) {
+  ZSink *z = zsink_of(d);
+  if (z->dead) return;
+  if (z->flushed) {
+    if (!done) return;
+    ts_obj_dup(done);
+    tsi_defer_tick(zsink_call, done, zsink_called_drop);
+    return;
   }
+  if (z->closing) {
+    if (done) ts_duplex_on_end(d, done, 1, NULL);
+    return;
+  }
+  if (done) ts_obj_dup(done);
+  if (!zsink_queue(z, NULL, Z_FULL_FLUSH, done) && done) ts_closure_drop(done);
 }
 
-// `write(chunk)`, which answers what came out of it. Node's stream emits the
-// bytes; this hands them back, because a program that has them is what a
-// promise-shaped API gives instead of an event.
-TsArray *ts_zlib_write(TsZlib *z, TsArray *chunk) {
-  if (z->ended) tsi_throw_named("Error", "write after end");
-  char err[160];
-  z->out_len = 0;
-  z->s.next_in = (const uint8_t *)chunk->data;
-  z->s.avail_in = (uint32_t)chunk->len;
-  // `Z_NO_FLUSH` lets the compressor hold a partial block, which is what makes
-  // the ratio the same as a one-shot. A caller that needs the bytes now writes
-  // `flush()`.
-  if (!zlib_step(z, Z_NO_FLUSH, err, sizeof err)) tsi_throw_named("Error", err);
-  TsArray *a = ts_array_new(1, (int64_t)z->out_len, NULL);
-  if (z->out_len) memcpy(a->data, z->out, z->out_len);
-  return a;
-}
-
-// `flush()` and `end()`: everything held back, and everything held back plus
-// the trailer. They are one step with a different argument, which is what
-// zlib's own `flush` parameter is.
-static TsArray *zlib_finish(TsZlib *z, int flush) {
-  char err[160];
-  z->out_len = 0;
-  z->s.next_in = NULL;
-  z->s.avail_in = 0;
-  if (!zlib_step(z, flush, err, sizeof err)) tsi_throw_named("Error", err);
-  TsArray *a = ts_array_new(1, (int64_t)z->out_len, NULL);
-  if (z->out_len) memcpy(a->data, z->out, z->out_len);
-  return a;
-}
-
-TsArray *ts_zlib_flush(TsZlib *z) {
-  if (z->ended) return ts_array_new(1, 0, NULL);
-  return zlib_finish(z, Z_SYNC_FLUSH);
-}
-
-TsArray *ts_zlib_end(TsZlib *z) {
-  if (z->ended) return ts_array_new(1, 0, NULL);
-  return zlib_finish(z, Z_FINISH);
-}
-
-int32_t ts_zlib_ended(TsZlib *z) { return z->ended; }
-
-// How many bytes have gone in and come out, which is what a program measuring
-// a ratio asks for. Node keeps the same two on its stream.
-double ts_zlib_bytes_written(TsZlib *z) { return (double)z->s.total_in; }
-double ts_zlib_bytes_read(TsZlib *z) { return (double)z->s.total_out; }
+// How many bytes the library has been handed, which is node's `bytesWritten`:
+// what was written and is still waiting its turn is not in it.
+double ts_zlib_bytes_written(TsDuplex *d) { return zsink_of(d)->taken; }
 
 // --------------------------------------------------- the raw streams for ws
 //

@@ -1,4 +1,4 @@
-// tsllvm-refuses: `inflateRawSync` here reads `level` and `maxOutputLength`, and this object has a `windowBits`
+// tsllvm-refuses: `inflateRawSync` here reads `level`, `chunkSize`, `maxOutputLength`, `highWaterMark`, `readableHighWaterMark`, `writableHighWaterMark`, and this object has a `windowBits`
 //
 // An option this build does not read is refused rather than taken and
 // ignored, and the refusal names the member the program wrote. Twenty-one

@@ -238,6 +238,7 @@ impl TypeRelation<'_> {
             // A stream is an `AsyncIterable` of its chunks, which is what
             // `for await` over one already reads it as.
             (Ty::ReadableStream(chunk) | Ty::Readable(chunk), Ty::AsyncGen(step)) => self.compatible(chunk, step),
+            (Ty::Zlib, Ty::AsyncGen(step)) => self.compatible(&crate::api::elem_of(&Ty::Zlib), step),
             (Ty::Tuple(a), Ty::Tuple(b)) => {
                 a.required_count() >= b.required_count() && a.len() <= b.len()
                     && a.iter().zip(b.iter()).all(|(from, to)| self.compatible(from, to))

@@ -74,13 +74,27 @@ pub fn pipe_through<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)
 /// node's answer: `a.pipe(b).pipe(c)` is a chain, and the value it chains on
 /// is the one that was written into.
 pub fn node_pipe<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let source = cx.receiver(b)?;
+    let bytes = || Box::new(Ty::TypedArray(crate::ty::Prim::U8B));
+    let mut source = cx.receiver(b)?;
+    // A duplex is piped out of by its read half and into by its write half,
+    // each of which is the stream this pipe already takes.
+    if matches!(cx.recv_ty.inner(), Ty::Zlib) {
+        let half = b.rt_call("ts_duplex_readable", vec![source], Ty::Readable(bytes()), Repr::F64);
+        source = b.materialise(half, Ty::Readable(bytes()), Repr::F64);
+    }
     let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
         return err(b.file, cx.span, "`pipe` needs somewhere to write");
     };
     let (rv, t, r) = b.expr(e)?;
+    let whole = matches!(t.inner(), Ty::Zlib);
     let dest = b.materialise(rv, t, r);
-    let call = b.rt_call("ts_readable_pipe", vec![source, dest.clone()], Ty::Void, Repr::Int);
+    let into = if whole {
+        let half = b.rt_call("ts_duplex_writable", vec![dest.clone()], Ty::Writable(bytes()), Repr::F64);
+        b.materialise(half, Ty::Writable(bytes()), Repr::F64)
+    } else {
+        dest.clone()
+    };
+    let call = b.rt_call("ts_readable_pipe", vec![source, into], Ty::Void, Repr::Int);
     b.emit(StmtKind::Eval(call));
     Ok((RValue::Use(dest), cx.ty, Repr::F64))
 }
