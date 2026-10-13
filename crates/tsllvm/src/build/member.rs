@@ -600,7 +600,14 @@ impl<'a> Builder<'a> {
         // computed, and nothing else about the lookup differs.
         {
             let obj_ty = self.node_ty_opt(m.object.node_id()).map(|t| t.inner().clone());
-            if let Some(Ty::Dict(v)) = obj_ty {
+            // Not the record's `constructor`, which is no key of its own: it
+            // is read with every other object's, in `member_on`.
+            let made_by = prop == "constructor"
+                && matches!(self.node_ty(node).inner(), Ty::Fn(_))
+                && !matches!(&obj_ty, Some(Ty::Dict(v)) if matches!(v.inner(), Ty::Fn(_)));
+            if let Some(Ty::Dict(v)) = obj_ty
+                && !made_by
+            {
                 let (orv, ot, or_) = self.expr(&m.object)?;
                 let d = self.materialise(orv, ot, or_);
                 let i = self.intern(prop);
@@ -785,6 +792,30 @@ impl<'a> Builder<'a> {
         self.convert(value, Ty::Unknown, Repr::F64, ty, repr)
     }
 
+    /// `x.constructor`: the class an object was made by, as a value.
+    ///
+    /// Known while compiling for an object of a class nothing extends, and
+    /// that is the one built. The class of an object whose type has
+    /// subclasses is the object's to say, and a record's and an array's are
+    /// `Object` and `Array`, which are not values here: each of those stops
+    /// the program by name where it is reached, as a walk over a value it
+    /// has no arm for does.
+    fn constructor_of(&mut self, of: &Ty, ty: &Ty, repr: Repr, span: Span) -> R<(RValue, Ty, Repr)> {
+        if let Ty::Class(class) = of
+            && !self.a.classes.values().any(|other| other.base.as_deref() == Some(class.as_str()))
+            && self.a.classes.contains_key(class)
+        {
+            let (rv, made, r) = self.constructor_value(class, span)?;
+            return Ok(self.convert(rv, made, r, ty, repr));
+        }
+        let stop = self.rt_call("ts_constructor_unbuilt", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(stop));
+        self.terminate(Term::Unreachable);
+        let dead = self.fresh();
+        self.start(dead);
+        Ok((RValue::Use(Operand::Const(Const::Undef)), ty.clone(), repr))
+    }
+
     /// A property of a function as a program reads it: the entry of that
     /// name, or what a getter defined under it answers.
     ///
@@ -950,6 +981,15 @@ impl<'a> Builder<'a> {
         }
         let ty = self.node_ty(node);
         let repr = self.node_repr(node);
+        // Read as the `Function` it is typed, whatever the object keeps under
+        // the name: a record answers any key, and this is not one of its own.
+        if prop == "constructor"
+            && crate::ty::made_by_constructor(ot.inner())
+            && matches!(ty.inner(), Ty::Fn(_))
+            && !self.a.data_member(&ot, prop).is_some_and(|declared| matches!(declared.inner(), Ty::Fn(_)))
+        {
+            return self.constructor_of(ot.inner(), &ty, repr, span);
+        }
         // A literal type is its primitive at run time, so every surface below
         // is the primitive's. Narrowing a sum by `typeof` answers the member,
         // and a member that is a string literal reached here as `"x"` with no
@@ -1542,6 +1582,15 @@ impl<'a> Builder<'a> {
         // than through the integer path every other indexable type takes.
         if let Ty::Dict(v) = ot.inner() {
             let v = (**v).clone();
+            // By a symbol, which no record here has a property under: the
+            // key is evaluated for what it does and the answer is that
+            // nothing is there.
+            if matches!(self.node_ty(index.node_id()).inner(), Ty::Symbol | Ty::UniqueSym(_)) {
+                let (krv, kt, kr) = self.expr(index)?;
+                self.materialise(krv, kt, kr);
+                let absent = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &ty, repr);
+                return Ok(absent);
+            }
             let key = self.record_key(index)?;
             return Ok((self.dict_get(o, key, &v, ty.clone(), repr), ty, repr));
         }

@@ -3086,10 +3086,17 @@ impl<'a> Infer<'a> {
                 // it is a set of. Asking about the outer types instead refused
                 // `stored === mimeType` for a value the line above had read.
                 let (li, ri) = (l.inner().clone(), r.inner().clone());
+                // A `Function` is any function, so it compares with one of any
+                // signature: `x.constructor === Pet`.
+                let any_function = |a: &Ty, b: &Ty| {
+                    matches!((a, b), (Ty::Fn(f), Ty::Fn(_)) if **f == crate::ty::FnTy::any_fn())
+                };
                 let overlaps = self.compatible(&l, &r)
                     || self.compatible(&r, &l)
                     || self.compatible(&li, &ri)
-                    || self.compatible(&ri, &li);
+                    || self.compatible(&ri, &li)
+                    || any_function(&li, &ri)
+                    || any_function(&ri, &li);
                 if !null_cmp && !overlaps {
                     self.err(b.span, format!("cannot compare `{}` with `{}`", self.a.show(&l), self.a.show(&r)));
                 }
@@ -4598,6 +4605,14 @@ impl<'a> Infer<'a> {
         if let Ty::Dict(v) = obj.inner() {
             let v = (**v).clone();
             let k = self.tc_expr(&m.expression, Some(&Ty::Str));
+            // A record here holds no property under a symbol: a store by one
+            // is refused, so nothing can have put one there, and a read by
+            // one answers `undefined` as a read of any key that is not there
+            // does. `globalThis[Symbol.for("...")]` is the shape, asking for
+            // something another runtime keeps on its global.
+            if matches!(k.inner(), Ty::Symbol | Ty::UniqueSym(_)) {
+                return v.opt();
+            }
             if !crate::ty::record_key(&k) {
                 self.err(
                     m.expression.span(),
@@ -4787,6 +4802,14 @@ impl<'a> Infer<'a> {
 
     pub(super) fn tc_member_of(&mut self, obj: Ty, prop: &str, span: Span) -> Ty {
         let m_span = span;
+        // `x.constructor`, which every object has and none declares: the
+        // function that made it, at the type `tsc` gives it, `Function`.
+        if prop == "constructor"
+            && crate::ty::made_by_constructor(obj.inner())
+            && self.a.data_member(&obj, prop).is_none()
+        {
+            return Ty::Fn(Box::new(crate::ty::FnTy::any_fn()));
+        }
         // `"one".length` is `string`'s `length`.
         let obj = obj.widen_lits();
         // A class over a runtime value leaves what it does not declare to the

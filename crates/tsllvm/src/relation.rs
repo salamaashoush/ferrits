@@ -771,6 +771,15 @@ impl TypeRelation<'_> {
             (Ty::Opt(g, _), w) if !w.is_opt() => each(g, w).map(Asserted::Present),
             (g, Ty::Opt(w, _)) if !g.is_opt() => self.asserted(g, w),
             (Ty::Array(g), Ty::Array(w)) | (Ty::Dict(g), Ty::Dict(w)) => each(g, w).map(Asserted::Each),
+            // A `Function`, which says nothing of what it takes, asserted to
+            // be a function of one signature: it is asked as an `unknown`
+            // holding a function is, and stops unless it is one of that type.
+            (Ty::Fn(held), Ty::Fn(_)) if **held == crate::ty::FnTy::any_fn() => {
+                if !self.compatible(got, &Ty::Unknown) {
+                    return None;
+                }
+                self.asserted(&Ty::Unknown, want).map(|read| Asserted::Erased(Box::new(read)))
+            }
             // A view read as a class that has its members: the object the
             // view is of is asked which class it is.
             (Ty::Iface(view) | Ty::Shape(view), Ty::Class(_)) if self.satisfies_view(want, *view) => {

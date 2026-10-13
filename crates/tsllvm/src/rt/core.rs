@@ -141,6 +141,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // switch over the box's id is what removes this; until then a program
     // stops by name rather than reading the value as a shape it is not.
     rt("ts_unknown_opaque", "void", &[], Flag::NONE),
+    rt("ts_constructor_unbuilt", "void", &[], Flag::NONE),
     // An `x as T` on a tagged value whose tag says it is not a `T`.
     rt("ts_unknown_cast", "void", &[], Flag::NONE),
     // A method read `this` through a view its object has no table for, or

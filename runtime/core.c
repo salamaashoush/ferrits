@@ -754,6 +754,17 @@ _Noreturn void ts_unknown_opaque(void) {
                   "write; narrow it with `instanceof` first");
 }
 
+// `x.constructor` on an object whose class is not known while compiling: one
+// of a class that has subclasses, a record or an array. The first is the
+// object's own to say and the other two are `Object` and `Array`, which are
+// not values here, so the read stops by name rather than answer the wrong
+// function.
+_Noreturn void ts_constructor_unbuilt(void) {
+  tsi_throw_named("TypeError",
+                  "the constructor of this object is not known while compiling: it is of "
+                  "a class with subclasses, or a record or an array, and reading it is not built");
+}
+
 // An `x as T` whose value turned out not to be a `T`.
 //
 // TypeScript's assertion is unchecked and there is nothing under it at run

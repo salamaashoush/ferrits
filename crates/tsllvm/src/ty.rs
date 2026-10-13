@@ -3156,6 +3156,14 @@ pub fn describable(elem: &Ty) -> bool {
     }
 }
 
+/// Whether a value of this type is an object, which has a `constructor`.
+pub fn made_by_constructor(t: &Ty) -> bool {
+    matches!(
+        t,
+        Ty::Sum(_) | Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) | Ty::Dict(_) | Ty::Array(_) | Ty::Described
+    )
+}
+
 /// Whether `for await` walks a value of this type, or `for...of` does.
 ///
 /// That is whether it has `Symbol.asyncIterator` or `Symbol.iterator`. `None`
