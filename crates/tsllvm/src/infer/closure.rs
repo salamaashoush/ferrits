@@ -895,7 +895,8 @@ impl<'a> Infer<'a> {
             LamBody::Block(b) => self.tc_seq(&b.statements),
             LamBody::Expr(e) => {
                 let got = self.tc_expr(e, Some(&inner_ret));
-                if inner_ret != Ty::Void && !self.ret_hinted {
+                let adopted = is_async && !is_generator && self.adopted_return(&got, &inner_ret);
+                if inner_ret != Ty::Void && !self.ret_hinted && !adopted {
                     self.check(e.span(), &got, &inner_ret);
                 }
             }

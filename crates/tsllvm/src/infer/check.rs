@@ -637,6 +637,12 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// Whether an `async` body answering `got` where it declares `want`
+    /// hands its promise a promise to adopt: one of what it declares.
+    pub(super) fn adopted_return(&mut self, got: &Ty, want: &Ty) -> bool {
+        matches!(got, Ty::Promise(settles) if **settles == *want || self.compatible(settles, want))
+    }
+
     fn tc_function(&mut self, f: &'a Function<'a>) {
         let Some(id) = &f.id else { return };
         // A generic one has no signature and no body of its own: each set of
@@ -700,7 +706,9 @@ impl<'a> Infer<'a> {
                     self.tc_expr(e, None);
                 } else {
                     let got = self.tc_expr(e, Some(&want));
-                    self.check_assign(e.span(), &got, &want);
+                    if !(sig.is_async && !sig.is_generator && self.adopted_return(&got, &want)) {
+                        self.check_assign(e.span(), &got, &want);
+                    }
                 }
             }
             None => self.err(f.span(), "function needs a body"),
@@ -1575,6 +1583,9 @@ impl<'a> Infer<'a> {
                         // statement and an exit, which `tsc` takes: the value
                         // is `undefined` either way.
                         if self.yield_ty.is_none() && matches!(got.inner(), Ty::Void | Ty::Undef) {
+                        } else if self.yield_ty.is_none() && self.in_async && matches!(&got, Ty::Promise(settles) if matches!(settles.inner(), Ty::Void | Ty::Undef)) {
+                            // `return work()` out of an `async` body that
+                            // answers nothing: its promise adopts `work`'s.
                         } else if self.yield_ty.is_some() {
                             self.err(
                                 r.span,
@@ -1586,17 +1597,11 @@ impl<'a> Infer<'a> {
                     }
                     (Some(e), t) => {
                         let got = self.tc_expr(e, Some(&t));
-                        // `return somePromise` inside an `async` function is
-                        // an implicit await everywhere else. Here the body
-                        // returns the value and the caller is handed the
-                        // promise, so the two do not meet and the fix is to
-                        // say so rather than to leave the reader with a type
-                        // mismatch that reads like a mistake.
-                        if self.in_async && matches!(got.inner(), Ty::Promise(inner) if **inner == t) {
-                            self.err(
-                                r.span,
-                                format!("an `async` function here returns a `{}` rather than a promise of one; write `return await ...`", self.a.show(&t)),
-                            );
+                        // `return somePromise` inside an `async` function:
+                        // the promise the caller holds adopts it once the
+                        // body has left, which `Builder::return_adopting`
+                        // builds.
+                        if self.in_async && self.yield_ty.is_none() && self.adopted_return(&got, &t) {
                         } else if !(self.ret_hinted && t == Ty::Bool) {
                             self.check(e.span(), &got, &t);
                         }

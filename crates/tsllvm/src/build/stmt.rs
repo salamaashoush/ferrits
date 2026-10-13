@@ -2388,6 +2388,7 @@ impl<'a> Builder<'a> {
                 Some(self.owned(rv, t, r))
             }
             None => None,
+            Some(e) if self.adopts_return(e) => return self.return_adopting(e),
             // `return log(x)` out of a void body: the call runs and the body
             // answers nothing, which is what the checker let through.
             Some(e) if self.body.ret.0 == Ty::Void && self.ret_slot.is_none() => {
@@ -2406,6 +2407,59 @@ impl<'a> Builder<'a> {
         };
         self.run_cleanups(0)?;
         self.terminate(Term::Return(val));
+        self.stop();
+        Ok(())
+    }
+
+    /// Whether an `async` body returns a promise here, which the promise its
+    /// caller holds adopts.
+    pub(in crate::build) fn adopts_return(&self, e: &'a Expression<'a>) -> bool {
+        self.body.is_async
+            && !self.body.is_generator
+            && !matches!(self.body.ret.0.inner(), Ty::Promise(_))
+            && matches!(self.node_ty_opt(e.node_id()), Some(Ty::Promise(_)))
+    }
+
+    /// `return promise` out of an `async` body.
+    ///
+    /// The body is left first, its `finally` blocks run, and only then is
+    /// the promise waited on: nothing in the body catches its rejection, and
+    /// a `finally` runs before it settles, as in node. Resolving a promise
+    /// with a promise costs node a job that calls `then` on it and the
+    /// reaction that job registers, so the caller's promise settles a turn
+    /// later than a `return await` would settle it.
+    pub(in crate::build) fn return_adopting(&mut self, e: &'a Expression<'a>) -> R<()> {
+        let (ty, repr) = self.body.ret.clone();
+        let (rv, held, r) = self.expr(e)?;
+        let Ty::Promise(settles) = held.clone() else {
+            return err(self.file, e.span(), "this `return` adopts a promise, and its value is not one");
+        };
+        let promise = self.owned(rv, held, r);
+        self.run_cleanups(0)?;
+        let handlers = std::mem::take(&mut self.unwind);
+        self.await_turn();
+        let bits = self.body.new_temp(Ty::Num, Repr::Int);
+        let joined = self.fresh();
+        let unwind = self.unwind_target();
+        self.terminate(Term::Await { promise: promise.clone(), dest: Some(Place::Local(bits)), ret: joined, unwind });
+        self.start(joined);
+        let answer = if ty == Ty::Void {
+            None
+        } else {
+            let settled = self.unpack_promise_value(promise, Operand::Copy(Place::Local(bits)), &settles, Repr::F64);
+            match settled {
+                Ok(value) => {
+                    let (rv, t, r) = self.convert(RValue::Use(value), (*settles).clone(), Repr::F64, &ty, repr);
+                    Some(self.materialise(rv, t, r))
+                }
+                Err(error) => {
+                    self.unwind = handlers;
+                    return Err(error);
+                }
+            }
+        };
+        self.unwind = handlers;
+        self.terminate(Term::Return(answer));
         self.stop();
         Ok(())
     }

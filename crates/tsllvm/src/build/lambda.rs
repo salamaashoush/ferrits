@@ -811,6 +811,7 @@ impl<'a> Builder<'a> {
             // `ExpressionStatement` in `src/build/stmt.rs` records for the same
             // shape and which the block-bodied arm above avoids by returning
             // nothing.
+            LamBody::Expr(e) if self.adopts_return(e) => self.return_adopting(e)?,
             LamBody::Expr(e) => {
                 if lam.ret == Ty::Void {
                     let (rv, ty, repr) = self.expr(e)?;

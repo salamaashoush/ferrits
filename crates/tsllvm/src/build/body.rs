@@ -1480,7 +1480,9 @@ impl<'a> Builder<'a> {
         // A concise arrow answers with its expression, so what would be the
         // fall-off-the-end question below is a `return` here.
         if let LamBody::Expr(e) = fbody {
-            if sig.ret == Ty::Void {
+            if self.adopts_return(e) {
+                self.return_adopting(e)?;
+            } else if sig.ret == Ty::Void {
                 let (rv, ty, repr) = self.expr(e)?;
                 if crate::mir::rc_managed(&ty) {
                     let o = self.into_temp(rv, ty, repr);
