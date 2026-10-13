@@ -186,7 +186,9 @@ line of `runtime/async.c` pinned by a fixture under `tests/conformance/`.
   node's `clearTimeout` leaves an immediate running. Ticks and microtasks are
   drained after every immediate rather than after the batch, an immediate
   queued from inside one waits for the next turn, and a queued one holds the
-  loop up until cleared or `unref`'d (`tests/conformance/immediates.ts`).
+  loop up until cleared or `unref`'d (`tests/conformance/immediates.ts`). A
+  completion from the pool is the poll's, so the immediates queued by then run
+  before the pool is asked again ([io.md](io.md)).
 - **Close callbacks run after the check phase**, one at a time with the
   drain after each, which is where node disentangles a closed `MessagePort`:
   until then it still receives (`tests/conformance/message_port_close_drain.ts`).

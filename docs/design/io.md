@@ -40,7 +40,8 @@ is the rest of that half, including the timer heap and the ordering rules.
 its caller can look before it waits again. In order: the `process.nextTick`
 queue to exhaustion, since node drains it before anything else and a tick
 queued from a tick joins the same drain; then one microtask, which is what puts
-the microtask drain between two timer callbacks the way node does. Then every
+the microtask drain between two timer callbacks the way node does. Then the
+check phase a poll owes, which is below, and then every
 completion the threadpool has posted, on this thread. Each of those settles a
 promise and puts its waiters on the ready queue without resuming any of them.
 Having run a completion is progress and the turn ends there, because what it
@@ -50,8 +51,16 @@ on that descriptor with the answer already in hand: `await serve(...)` at a
 module's top level hung on precisely that, and only sometimes, since a loop
 that stole the work instead ran its completion inline.
 
-Then the check phase, one `setImmediate` callback at a time for the same
-reason; then the deadlock check, which asks whether anything is ready, watched,
+The check phase is one `setImmediate` callback at a time for the same reason,
+and it comes ahead of the completions wherever a poll has delivered since it
+last opened. Completions are the poll phase's, and node runs every immediate
+queued by then before it polls again. Taking completions first whenever one
+was there made the order a race: a callback that queued an immediate and then
+more work for the pool saw that work's callback first if the work finished
+before the loop came back round, which is `stat 2 | immediate 1` for node's
+`immediate 1 | stat 2` on a busy machine
+(`tests/conformance/immediate_before_next_poll.ts`). Then the deadlock check,
+which asks whether anything is ready, watched,
 pending on a timer, or in flight on the pool, and returns if nothing is, which
 is what `ts_await` turns into exit status 13 for an unsettled top-level
 `await`. Then the wait, on the earlier of the next timer and a descriptor,
