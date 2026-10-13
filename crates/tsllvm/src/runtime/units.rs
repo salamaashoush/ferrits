@@ -1023,7 +1023,7 @@ pub(super) fn source_prefix_map(root: &Path) -> String {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-pub const RUNTIME_UNITS: [&str; 127] = [
+pub const RUNTIME_UNITS: [&str; 128] = [
     "webgpu.c", "webgpu_surface.c", "webgpu_web.c", "canvas.c",
     // Web Audio. `audio.c` is the engine and owns the loop; the samples, the
     // timeline, the processors and the periodic waves are units of their own
@@ -1056,6 +1056,11 @@ pub const RUNTIME_UNITS: [&str; 127] = [
     "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "event.c", "diagnostics.c", "net.c", "dgram.c", "dns.c", "stream.c", "message.c", "http.c", "httpc.c", "fetch_web.c", "dom.c", "dom_api.c", "ws.c", "ws_web.c", "sse.c", "eventsource.c",
     "url.c", "querystring.c", "json.c", "order.c", "async.c", "frame.c", "math.c", "date.c", "inspect.c", "buf.c", "table.c", "fds.c",
     "regex.c", "regexp.c", "readline.c", "wasm.c", "wasi.c", "wasi1.c", "wasi2.c", "wasi3.c", "wasi3_http.c", "wasi3_send.c", "tui.c", "pty.c", "assert.c",
+    // `fs.glob`, its two siblings and `path.matchesGlob`: minimatch and node's
+    // walk over it. Its own unit because a segment that is not a plain string
+    // is a regular expression, so this names the `RegExp` engine, and `fs.c`
+    // naming it would link that into every program that opens a file.
+    "glob.c",
     // The structured clone's runtime half: the memo, and the three array
     // shapes. Its own unit because `structuredClone` is a global a program
     // with no threads in it calls, so it cannot live beside `postMessage`,

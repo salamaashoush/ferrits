@@ -61,8 +61,18 @@ pub(super) static MEMBERS: &[Rt] = &[
     // negative integer, which is what node does.
     rt("ts_uv_error_text", "ptr", &["double", "i32"], Flag::NONE),
     rt("ts_uv_error_map", "ptr", &[], Flag::NOUNWIND),
-    rt("ts_glob", "ptr", &["ptr", "ptr", "i32", "ptr"], Flag::NONE),
-    rt("ts_path_matches_glob", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
+    // `runtime/glob.c`. Each of the three takes the pattern or the array of
+    // them, `cwd`, the `exclude` patterns, the `exclude` function, and a word
+    // saying which of those shapes were written. Two of them can throw: a
+    // pattern minimatch turns into a regular expression the engine refuses is
+    // a `SyntaxError`, a `cwd` may be a URL that is not a file's, and
+    // `exclude` is the program's own code. The generator builds nothing until
+    // it is stepped, so making one cannot. It and the promise read the tree
+    // on the pool, so they need the loop.
+    rt("ts_glob", "ptr", &["ptr", "ptr", "ptr", "ptr", "i64"], Flag::NONE),
+    rt("ts_glob_iter", "ptr", &["ptr", "ptr", "ptr", "ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_glob_all", "ptr", &["ptr", "ptr", "ptr", "ptr", "i64"], Flag::LOOP),
+    rt("ts_path_matches_glob", "i32", &["ptr", "ptr"], Flag::NONE),
     rt("ts_readv_sync", "double", &["double", "ptr", "double"], Flag::NONE),
     rt("ts_writev_sync", "double", &["double", "ptr", "double"], Flag::NONE),
     // The descriptor half, which answers and takes a number.

@@ -12,6 +12,7 @@
 // multi-byte UTF-8 sequence contains no ASCII byte. Slicing at an index found
 // by scanning for one of the two therefore lands on a character boundary.
 #include "collections.h"
+#include "path.h"
 #include "rt.h"
 #include "text.h"
 
@@ -31,8 +32,7 @@
 //
 // So everything below works on `(bytes, length)` pairs in a fixed buffer and
 // the only allocation is the answer. A path longer than this is a path no
-// filesystem here will take.
-#define TS_PATH_MAX 4096
+// filesystem here will take. `path.h` is where the size is written down.
 
 typedef struct {
   char *p;
@@ -195,6 +195,35 @@ static TsString *normalize_bytes(const char *s, size_t len) {
   return out_str(&full);
 }
 
+// The same answer as bytes in a buffer the caller owns, which holds
+// `TS_PATH_MAX`. A walk joins a path for every name it reads and keeps almost
+// none of them, so a string each would be the allocation this file was
+// rewritten to stop making.
+static size_t normalize_to(char *out, const char *s, size_t len) {
+  if (len == 0) {
+    memcpy(out, ".", 2);
+    return 1;
+  }
+  int absolute = s[0] == '/';
+  int trailing = s[len - 1] == '/';
+  Out o;
+  out_start(&o, out + 1, TS_PATH_MAX - 1);
+  normalize_into(&o, s, len, !absolute);
+  if (o.n == 0) {
+    const char *whole = absolute ? "/" : trailing ? "./" : ".";
+    size_t n = strlen(whole);
+    memcpy(out, whole, n + 1);
+    return n;
+  }
+  if (trailing) out_ch(&o, '/');
+  if (absolute) {
+    out[0] = '/';
+    return o.n + 1;
+  }
+  memmove(out, out + 1, o.n + 1);
+  return o.n;
+}
+
 TsString *ts_path_normalize(TsString *p) {
   return normalize_bytes(ts_str_flatten(p), (size_t)p->len);
 }
@@ -247,7 +276,11 @@ static TsString *join_segs(const Segs *g) {
 // `resolve(...)`: right to left until something absolute is reached, and the
 // working directory behind the last of them. What makes this not `join` is
 // that a later absolute segment discards everything before it.
-static TsString *resolve_segs(const Segs *g) {
+//
+// Answers the length, and through `off` where in `norm` the path starts;
+// `norm` holds `TS_PATH_MAX`. Zero is a relative path with nothing left of
+// it, which is `.`.
+static size_t resolve_raw(char *norm, const Segs *g, size_t *off) {
   char storage[TS_PATH_MAX];
   Out o;
   out_start(&o, storage, sizeof storage);
@@ -276,14 +309,65 @@ static TsString *resolve_segs(const Segs *g) {
     o.p[o.n] = 0;
     absolute = seg[0] == '/';
   }
-  char norm[TS_PATH_MAX];
   Out out;
-  out_start(&out, norm + 1, sizeof norm - 1);
+  out_start(&out, norm + 1, TS_PATH_MAX - 1);
   normalize_into(&out, o.p, o.n, !absolute);
-  if (!absolute) return out.n > 0 ? out_str(&out) : str_dot();
+  if (!absolute) {
+    *off = 1;
+    return out.n;
+  }
   norm[0] = '/';
-  Out full = { norm, out.n + 1, sizeof norm };
-  return out_str(&full);
+  *off = 0;
+  return out.n + 1;
+}
+
+static TsString *resolve_segs(const Segs *g) {
+  char norm[TS_PATH_MAX];
+  size_t off;
+  size_t n = resolve_raw(norm, g, &off);
+  if (!n) return str_dot();
+  Out whole = { norm + off, n, sizeof norm - off };
+  return out_str(&whole);
+}
+
+// `join(a, b)` and `resolve(a, b)` as bytes in the caller's buffer, for the
+// runtime's own walks. An empty segment is skipped, as it is for a program.
+size_t tsi_path_join2(char *out, const char *a, size_t an, const char *b, size_t bn) {
+  char storage[TS_PATH_MAX];
+  Out o;
+  out_start(&o, storage, sizeof storage);
+  if (an) out_add(&o, a, an);
+  if (bn) {
+    if (o.n) out_ch(&o, '/');
+    out_add(&o, b, bn);
+  }
+  if (!o.n) {
+    memcpy(out, ".", 2);
+    return 1;
+  }
+  return normalize_to(out, o.p, o.n);
+}
+
+size_t tsi_path_resolve2(char *out, const char *a, size_t an, const char *b, size_t bn) {
+  Segs g = {{0}, {0}, 0};
+  if (an) {
+    g.at[g.n] = a;
+    g.len[g.n++] = an;
+  }
+  if (bn) {
+    g.at[g.n] = b;
+    g.len[g.n++] = bn;
+  }
+  char norm[TS_PATH_MAX];
+  size_t off;
+  size_t n = resolve_raw(norm, &g, &off);
+  if (!n) {
+    memcpy(out, ".", 2);
+    return 1;
+  }
+  memcpy(out, norm + off, n);
+  out[n] = 0;
+  return n;
 }
 
 // The four entry points the compiler picks between. A call whose arity it knew
@@ -329,6 +413,26 @@ TsString *ts_path_resolve(TsArray *parts) {
   return resolve_segs(&g);
 }
 
+// Where the last component is, trailing separators left out. Answers zero for
+// a path that has none.
+static int base_span(const char *s, int64_t len, int64_t *start, int64_t *end) {
+  int matched_slash = 1;
+  *start = 0;
+  *end = -1;
+  for (int64_t i = len - 1; i >= 0; i--) {
+    if (s[i] == '/') {
+      if (!matched_slash) {
+        *start = i + 1;
+        break;
+      }
+    } else if (*end == -1) {
+      matched_slash = 0;
+      *end = i + 1;
+    }
+  }
+  return *end != -1;
+}
+
 TsString *ts_path_basename(TsString *p, TsString *suffix) {
   const char *s = ts_str_flatten(p);
   int64_t len = p->len;
@@ -367,25 +471,26 @@ TsString *ts_path_basename(TsString *p, TsString *suffix) {
     return tsi_str_sub(p, start, end);
   }
 
-  for (int64_t i = len - 1; i >= 0; i--) {
-    if (s[i] == '/') {
-      if (!matched_slash) {
-        start = i + 1;
-        break;
-      }
-    } else if (end == -1) {
-      matched_slash = 0;
-      end = i + 1;
-    }
-  }
-  if (end == -1) return str_empty();
+  if (!base_span(s, len, &start, &end)) return str_empty();
   return tsi_str_sub(p, start, end);
 }
 
-TsString *ts_path_dirname(TsString *p) {
-  const char *s = ts_str_flatten(p);
-  int64_t len = p->len;
-  if (len == 0) return str_dot();
+const char *tsi_path_basename(const char *s, size_t len, size_t *n) {
+  int64_t start = 0, end = -1;
+  if (!base_span(s, (int64_t)len, &start, &end)) {
+    *n = 0;
+    return "";
+  }
+  *n = (size_t)(end - start);
+  return s + start;
+}
+
+// How much of the path its directory is, or one of the three answers that
+// are not a prefix of it.
+enum { DIR_DOT = -1, DIR_ROOT = -2, DIR_ROOT2 = -3 };
+
+static int64_t dir_span(const char *s, int64_t len) {
+  if (len == 0) return DIR_DOT;
   int has_root = s[0] == '/';
   int64_t end = -1;
   int matched_slash = 1;
@@ -399,9 +504,28 @@ TsString *ts_path_dirname(TsString *p) {
       matched_slash = 0;
     }
   }
-  if (end == -1) return has_root ? str_slash() : str_dot();
-  if (has_root && end == 1) return str_slash2();
+  if (end == -1) return has_root ? DIR_ROOT : DIR_DOT;
+  if (has_root && end == 1) return DIR_ROOT2;
+  return end;
+}
+
+TsString *ts_path_dirname(TsString *p) {
+  int64_t end = dir_span(ts_str_flatten(p), p->len);
+  if (end == DIR_DOT) return str_dot();
+  if (end == DIR_ROOT) return str_slash();
+  if (end == DIR_ROOT2) return str_slash2();
   return tsi_str_sub(p, 0, end);
+}
+
+const char *tsi_path_dirname(const char *s, size_t len, size_t *n) {
+  int64_t end = dir_span(s, (int64_t)len);
+  const char *whole = end == DIR_DOT ? "." : end == DIR_ROOT ? "/" : end == DIR_ROOT2 ? "//" : NULL;
+  if (whole) {
+    *n = strlen(whole);
+    return whole;
+  }
+  *n = (size_t)end;
+  return s;
 }
 
 // Where the extension starts and where the name ends, which `extname` and

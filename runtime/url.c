@@ -14,6 +14,7 @@
 
 #include "collections.h"
 #include "except.h"
+#include "fs.h"
 #include "rt.h"
 #include "text.h"
 
@@ -158,13 +159,13 @@ TsString *ts_file_url_to_path(TsString *input) {
   ada_string proto = ada_get_protocol(raw);
   if (proto.length != 5 || memcmp(proto.data, "file:", 5) != 0) {
     ada_free(raw);
-    tsi_throw_named("TypeError", "The URL must be of scheme file");
+    tsi_throw_coded("TypeError", "ERR_INVALID_URL_SCHEME", "The URL must be of scheme file");
   }
   ada_string host = ada_get_hostname(raw);
   if (host.length != 0
       && !(host.length == 9 && memcmp(host.data, "localhost", 9) == 0)) {
     ada_free(raw);
-    tsi_throw_named("TypeError",
+    tsi_throw_coded("TypeError", "ERR_INVALID_FILE_URL_HOST",
                     "File URL host must be \"localhost\" or empty on linux");
   }
   ada_string path = ada_get_pathname(raw);
@@ -179,8 +180,8 @@ TsString *ts_file_url_to_path(TsString *input) {
         int b = hi << 4 | lo;
         if (b == '/') {
           ada_free(raw);
-          tsi_throw_named(
-              "TypeError",
+          tsi_throw_coded(
+              "TypeError", "ERR_INVALID_FILE_URL_PATH",
               "File URL path must not include encoded / characters");
         }
         need++;

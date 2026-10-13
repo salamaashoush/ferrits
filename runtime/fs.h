@@ -11,6 +11,8 @@
 
 #include "rt.h"
 
+#include <stddef.h>
+
 // `code` becomes the short name, "ECONNREFUSED", and `text` the words after
 // it. An errno the table does not have answers "UNKNOWN" and "unknown error",
 // which is what node does with one too.
@@ -64,5 +66,38 @@ void *tsi_status_error(const char *message, int status, const char *code);
 // each of those. Answers -1 for a handle that was already closed.
 typedef struct TsFileHandle TsFileHandle;
 int tsi_fh_take(TsFileHandle *h);
+
+// One entry of a directory: the name, and the kind `readdir` reported with it.
+//
+// The kind is carried because `withFileTypes` wants it and it arrives free:
+// asking `lstat` per entry afterwards is a syscall per name for something the
+// directory already said. `DT_UNKNOWN` is what a filesystem that does not fill
+// it in answers, and that is the one case that pays for a `lstat`.
+typedef struct {
+  char *name;
+  // The block every name of this directory is in, kept on the first entry so
+  // that freeing is one call rather than one per name.
+  char *owner;
+  // Measured while the name was being copied, so nothing measures it again.
+  int len;
+  unsigned char type;
+} TsDirEntry;
+
+// One directory's entries in node's order, which is `strcmp`'s and not the
+// directory's, or NULL having set `*err`. Nothing in it is counted, so a pool
+// thread may read one. `glob.c` walks with these.
+TsDirEntry *tsi_dir_entries(const char *p, size_t *out_n, int *err);
+void tsi_entries_free(TsDirEntry *e, size_t n);
+// The `S_IFMT` bits of one entry, from the kind it was read with where the
+// filesystem filled that in and from an `lstat` where it did not.
+int tsi_entry_mode(const char *dir, const char *name, int d_type);
+
+// A `Dirent`, built and renamed from outside the file that lays one out.
+typedef struct TsDirent TsDirent;
+extern const TsElemOps ts_elem_dirent;
+TsDirent *tsi_dirent_new(const char *name, const char *parent, int mode);
+void tsi_dirent_rename(TsDirent *d, const char *name);
+void ts_dirent_dup(TsDirent *d);
+void ts_dirent_drop(TsDirent *d);
 
 #endif

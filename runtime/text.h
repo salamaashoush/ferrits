@@ -30,6 +30,11 @@ void tsi_ascii_init(void);
 // directly; see `ts_str_index`.
 extern TsString tsi_ascii_strs[128];
 TsString *ts_str_new_lit(const char *lit);
+// `toUpperCase` and `toLowerCase`, for a caller inside the runtime. `glob.c`
+// folds case where node does, and has to fold it the way a program's own
+// strings are folded.
+TsString *ts_str_upper(TsString *s);
+TsString *ts_str_lower(TsString *s);
 // A string as `inspect` writes one inside a container, quoted and escaped,
 // which is how node's argument errors echo the value they refused. Owned by
 // the caller. `inspect.c` has it, beside the walk that quotes the same way.

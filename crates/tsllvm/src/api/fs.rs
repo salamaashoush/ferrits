@@ -93,14 +93,25 @@ members! {
             Lower::Custom(crate::build::lower::fs::lutimes_sync);
         fn mkdtempSync(Str) -> Str = Lower::Rt("ts_mkdtemp", &[At(0)]);
 
+        // Every path under `cwd` a pattern names, in the order node's walk
+        // finds them: depth first, and the last sibling before the first. The
+        // pattern is a string or an array of them and `exclude` an array or a
+        // function, neither of which a parameter can say, so the rule checks
+        // the first and the check stage types the second off node's own
+        // declarations. `withFileTypes` is a result type and is read at the
+        // call, as `readdirSync`'s is.
+        opt1 globSync(_, _) -> _ from glob_ty =
+            Lower::Custom(crate::build::lower::fs::glob);
+        // `glob(pattern[, options], callback)`: the same walk with its reads
+        // on the pool and the callback as its reaction. What the callback is
+        // handed follows `withFileTypes`, so after an options object it is
+        // typed by the check stage and the rule holds the two together.
+        opt2 glob(_, _, _) -> _ hint glob_params from glob_callback_ty =
+            Lower::Custom(crate::build::lower::fs::glob_callback);
+
         // What filesystem a path is on. `bigint: true` answers the same eight
         // numbers as `BigInt`, which is a second record rather than a flag on
         // this one, and is refused by name.
-        // Every path under `cwd` matching the pattern, in the order a walk
-        // finds them: the whole of one level sorted, then the next.
-        opt1 globSync(Str, Opts) -> _ from glob_ty =
-            Lower::Custom(crate::build::lower::fs::glob);
-
         opt1 statfsSync(Str, Opts) -> _ from statfs_ty =
             Lower::Rt("ts_statfs", &[At(0), Ops]);
 
@@ -537,22 +548,102 @@ fn statfs_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     record::ty(r, "StatFs")
 }
 
+/// What a `glob` is asked to find: a pattern, an array of them, or a value
+/// that is one or the other as the program runs, which is node's own
+/// parameter and what a function passing its argument through declares.
+pub(super) fn glob_pattern(r: &dyn Ret, what: &str) -> Result<(), String> {
+    let strings = Ty::Array(Box::new(Ty::Str));
+    let one = |t: &Ty| {
+        matches!(t.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
+            || (!t.is_opt() && r.compatible(t, &strings))
+    };
+    match r.args().first() {
+        None => Err(format!("`{what}` needs a pattern")),
+        Some(t) if one(t) => Ok(()),
+        Some(t)
+            if !t.is_opt()
+                && r.tagged_members(t.inner())
+                    .is_some_and(|members| !members.is_empty() && members.iter().all(one)) =>
+        {
+            Ok(())
+        }
+        Some(other) => Err(format!(
+            "`{what}` takes a pattern or an array of them, and this is a `{}`",
+            r.show(other)
+        )),
+    }
+}
+
+/// What a `glob` answers one of: a path, or a `Dirent` where the options at
+/// argument `n` wrote `withFileTypes: true`.
+///
+/// Written out, for the reason `stats_class` gives: it is a result type. Node's
+/// own declarations answer `Dirent[] | string[]` for a flag that arrives as a
+/// value, which is a list nothing can be read out of without asking each
+/// element what it is, so that spelling is refused by name here.
+pub(super) fn glob_elem(r: &dyn Ret, n: usize, what: &str) -> Result<Ty, String> {
+    match r.written_opt(n, "withFileTypes").as_deref() {
+        Some("true") => return Ok(Ty::Dirent),
+        Some(_) => return Ok(Ty::Str),
+        None => {}
+    }
+    if let Some(Ty::Shape(shape)) = r.args().get(n).map(Ty::inner)
+        && r.fields_of(*shape).iter().any(|f| f.name == "withFileTypes")
+    {
+        return Err(format!(
+            "`{what}` needs `withFileTypes` written out at the call, as \
+             `{{ withFileTypes: true }}`: it decides whether this answers paths or \
+             `Dirent`s, which is not a question a value can answer"
+        ));
+    }
+    Ok(Ty::Str)
+}
+
 /// What `globSync` answers: the paths, or a `Dirent` each where the call asked
 /// for the types.
-///
-/// `exclude` is refused by name. Node takes a function there and calls it per
-/// path, which would be the runtime re-entering TypeScript from inside a walk;
-/// filtering the answer is the same thing written where the program can see
-/// it.
 fn glob_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    if r.args().is_empty() {
-        return Err("`globSync` needs a pattern".into());
-    }
-    let elem = match r.written_opt(1, "withFileTypes").as_deref() {
-        Some("true") => Ty::Dirent,
-        _ => Ty::Str,
+    glob_pattern(r, "globSync")?;
+    Ok(Ty::Array(Box::new(glob_elem(r, 1, "globSync")?)))
+}
+
+/// What `fs.glob`'s callback is typed against after the pattern alone:
+/// `(err, matches)` over paths. After an options object it is the check
+/// stage's to say, from the overload `tsc` picks, for the reason
+/// `dns::lookup_params` gives.
+fn glob_params(_: &[Ty], _: &[Ty]) -> Vec<Ty> {
+    let callback = Ty::Fn(Box::new(crate::ty::FnTy::new(
+        vec![
+            Ty::Class("Error".into()).opt_with(crate::ty::Nullish::NULL),
+            Ty::Array(Box::new(Ty::Str)),
+        ],
+        Ty::Never,
+    )));
+    vec![Ty::Void, callback, Ty::Void]
+}
+
+/// `fs.glob`, which answers nothing and hands its callback `(err, matches)`.
+fn glob_callback_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let n = r.args().len();
+    let Some(Ty::Fn(callback)) = r.args().last().map(|t| t.inner().clone()) else {
+        return Err("`glob` needs its callback, which is its last argument".into());
     };
-    Ok(Ty::Array(Box::new(elem)))
+    glob_pattern(r, "glob")?;
+    let elem = if n > 2 { glob_elem(r, 1, "glob")? } else { Ty::Str };
+    let handed =
+        [Ty::Class("Error".into()).opt_with(crate::ty::Nullish::NULL), Ty::Array(Box::new(elem))];
+    if callback.rest || callback.params.len() > handed.len() {
+        return Err("`glob` hands its callback `(err, matches)`, and this one takes more".into());
+    }
+    for (got, want) in handed.iter().zip(&callback.params) {
+        if !r.compatible(got, want) {
+            return Err(format!(
+                "`glob` hands its callback a `{}` here, and this parameter is a `{}`",
+                r.show(got),
+                r.show(want)
+            ));
+        }
+    }
+    Ok(Ty::Void)
 }
 
 /// The times `utimes` and its siblings take: seconds since the epoch, as a

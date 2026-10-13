@@ -238,4 +238,22 @@ uint64_t ts_promise_take_value(TsPromise *p);
 void *ts_promise_take_error(TsPromise *p);
 void *ts_promise_take_reason(TsPromise *p);
 
+// A body written in C where the compiler would have split one at its `await`s.
+//
+// `glob.c` is why: node's `glob` is an async generator over a walk, and the
+// walk is this runtime's, so what the emitter writes for an `async function*`
+// is written there by hand. These are the calls an emitted body makes, under
+// the names the helper table gives them: a task or a generator over a resume
+// function, the park an `await` is, whether one may be skipped, and the three
+// ways a body hands its outcome over.
+void *ts_agen_new(void (*resume)(void *), void *frame, void (*drop_frame)(void *),
+                  const TsElemOps *value_ops);
+void ts_agen_yield(uint64_t bits);
+TsPromise *ts_spawn(void (*entry)(void *), void *frame, void (*drop_frame)(void *),
+                    const TsElemOps *value_ops);
+void ts_task_park(TsPromise *p);
+int32_t ts_await_ready(TsPromise *p);
+void ts_task_resolve(uint64_t v);
+void ts_task_reject_current(void);
+
 #endif

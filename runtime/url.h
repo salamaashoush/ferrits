@@ -73,4 +73,8 @@ int32_t tsi_url_parts(TsString *input, TsString *base, TsUrlParts *out,
 TsString *tsi_url_parts_href(TsUrl *keep);
 void tsi_url_parts_free(TsUrl *keep);
 
+// `fileURLToPath` over a URL's text, throwing node's own error for one that
+// is not a file's. `glob.c` reads a `cwd` that was written as a `URL` this way.
+TsString *ts_file_url_to_path(TsString *input);
+
 #endif

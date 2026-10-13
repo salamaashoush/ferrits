@@ -236,8 +236,9 @@ console.log(fs.readSync(fd, buf, 0, 5, 0), new TextDecoder().decode(buf));
 console.log(fs.fstatSync(fd).size);
 fs.closeSync(fd);
 
-// `globSync`, which is the walk above with a matcher over it. The order is the
-// walk's: the whole of one level sorted, then the next.
+// `globSync`, which is node's own walk and minimatch under it. The order is
+// that walk's, and `tests/conformance/fs_glob.ts` is where a tree with more
+// than one directory at a level holds it.
 fs.mkdirSync(join(base, "g/a/b"), { recursive: true });
 fs.writeFileSync(join(base, "g/one.txt"), "");
 fs.writeFileSync(join(base, "g/two.md"), "");

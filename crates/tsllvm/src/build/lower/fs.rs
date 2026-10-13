@@ -352,47 +352,240 @@ fn stat_or_lstat_value(
     (rv, out, Repr::F64)
 }
 
-/// The keys `globSync` reads. `exclude` is node's own and is a function, which
-/// the runtime would have to re-enter TypeScript for from inside a walk.
-const GLOB_OPTIONS: &[&str] = &["cwd", "withFileTypes"];
+// The word of flags the three `glob` helpers read, which `runtime/glob.c`
+// names the same way. Nothing checks the two against each other, so they
+// change together.
+const GLOB_MANY: i64 = 1;
+const GLOB_TYPES: i64 = 2;
+const GLOB_CWD_URL: i64 = 4;
 
-/// `globSync(pattern, { cwd, withFileTypes })`.
+/// One option as the type it is wanted at, or as that type or `undefined`
+/// where the value may be absent: an option that is not there and one written
+/// `undefined` are the same thing to node, and the runtime reads both as the
+/// null it is handed.
+fn glob_option<'a>(b: &mut Builder<'a>, value: &'a Expression<'a>, want: Ty) -> R<Operand> {
+    let want = if b.node_ty(value.node_id()).is_opt() { want.opt() } else { want };
+    let (rv, t, r) = b.expr_as(value, &want, Repr::F64)?;
+    Ok(b.materialise(rv, t, r))
+}
+
+/// Whether a pattern is one string rather than an array of them.
+fn one_pattern(t: &Ty) -> bool {
+    matches!(t.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
+}
+
+/// A `glob`'s options, as the three operands its helper takes: `cwd`, the
+/// `exclude` patterns and the `exclude` function.
+///
+/// Read in the order they were written, because each value is an expression
+/// and node evaluates the literal top to bottom. `elem` is what a result is,
+/// which is what an `exclude` function is asked about: the path, or the
+/// `Dirent` under `withFileTypes`.
+fn glob_options<'a>(
+    b: &mut Builder<'a>,
+    cx: &Cx<'a>,
+    elem: &Ty,
+    flags: &mut i64,
+) -> R<[Operand; 3]> {
+    let what = cx.name();
+    let undef = Operand::Const(Const::Undef);
+    let (mut cwd, mut patterns, mut function) = (undef.clone(), undef.clone(), undef);
+    let properties = match arg_at(cx, 1).map(|e| e.without_parentheses()) {
+        None => None,
+        Some(Expression::ObjectExpression(o)) => Some(&o.properties),
+        Some(_) => {
+            return err(
+                b.file,
+                cx.span,
+                format!("`{what}`'s options have to be written out at the call, as `{{ cwd: dir }}`"),
+            )
+        }
+    };
+    for p in properties.into_iter().flatten() {
+        let ObjectPropertyKind::ObjectProperty(p) = p else {
+            return err(b.file, cx.span, format!("`{what}`'s options take no spread"));
+        };
+        let Some(name) = p.key.static_name() else {
+            return err(b.file, cx.span, format!("`{what}`'s options take a plain name"));
+        };
+        match name.as_ref() {
+            // A `URL` is handed over as its text and turned into a path where
+            // the walk is built, which is where node reads it too.
+            "cwd" if matches!(b.node_ty(p.value.node_id()).inner(), Ty::Url) => {
+                let (rv, t, r) = b.expr(&p.value)?;
+                let url = b.materialise(rv, t, r);
+                let rv = b.rt_call("ts_url_href", vec![url], Ty::Str, Repr::F64);
+                cwd = b.into_temp(rv, Ty::Str, Repr::F64);
+                *flags |= GLOB_CWD_URL;
+            }
+            "cwd" => cwd = glob_option(b, &p.value, Ty::Str)?,
+            "exclude" if matches!(b.node_ty(p.value.node_id()).inner(), Ty::Fn(_)) => {
+                let asked = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![elem.clone()], Ty::Bool)));
+                function = glob_option(b, &p.value, asked)?;
+            }
+            "exclude" => patterns = glob_option(b, &p.value, Ty::Array(Box::new(Ty::Str)))?,
+            // Read by the rule beside the member, which is what `elem` is.
+            "withFileTypes" => {
+                if !matches!(p.value.without_parentheses(), Expression::BooleanLiteral(_)) {
+                    return err(
+                        b.file,
+                        cx.span,
+                        "`withFileTypes` has to be written as `true` or `false` here",
+                    );
+                }
+            }
+            // Each is a branch of node's walk that was not transcribed with
+            // the rest, and taking the option without it would answer a
+            // different tree and look as if it had worked.
+            "followSymlinks" => {
+                return err(
+                    b.file,
+                    cx.span,
+                    format!(
+                        "`{what}`'s `followSymlinks` is not built: the walk here leaves \
+                         a link alone under `**`, which is node's without the option"
+                    ),
+                )
+            }
+            "maxDepth" => {
+                return err(
+                    b.file,
+                    cx.span,
+                    format!(
+                        "`{what}`'s `maxDepth` is not built: the walk here has no depth \
+                         to stop at, which is node's without the option"
+                    ),
+                )
+            }
+            other => {
+                return err(
+                    b.file,
+                    cx.span,
+                    format!(
+                        "`{what}` has no `{other}` option; it takes cwd and exclude and \
+                         withFileTypes"
+                    ),
+                )
+            }
+        }
+    }
+    Ok([cwd, patterns, function])
+}
+
+/// What a `glob` call wrote, evaluated: the pattern as it is held, and the
+/// options as the operands the helper takes.
+struct GlobArgs {
+    pattern: Operand,
+    held: Ty,
+    /// The pattern is typed `string | string[]`, so which of the two it is
+    /// is known only as the program runs.
+    either: bool,
+    options: [Operand; 3],
+    flags: i64,
+}
+
+/// The pattern and then the options, each where it was written.
+fn glob_args<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, elem: &Ty) -> R<GlobArgs> {
+    let Some(pe) = arg_at(cx, 0) else {
+        return err(b.file, cx.span, format!("`{}` needs a pattern", cx.name()));
+    };
+    let held = b.node_ty(pe.node_id());
+    let either = !one_pattern(&held) && b.a.tagged_members(held.inner()).is_some();
+    let (rv, held, r) = if either {
+        b.expr(pe)?
+    } else {
+        let want = if one_pattern(&held) { Ty::Str } else { Ty::Array(Box::new(Ty::Str)) };
+        b.expr_as(pe, &want, Repr::F64)?
+    };
+    let pattern = b.materialise(rv, held.clone(), r);
+    let mut flags = if matches!(elem, Ty::Dirent) { GLOB_TYPES } else { 0 };
+    let options = glob_options(b, cx, elem, &mut flags)?;
+    Ok(GlobArgs { pattern, held, either, options, flags })
+}
+
+/// The call itself. A pattern that is either shape is one call per member
+/// with the flag each needs; everything was evaluated before the branch, so
+/// the arguments are still read once and in the order they were written.
+fn glob_call<'a>(
+    b: &mut Builder<'a>,
+    args: GlobArgs,
+    helper: &'static str,
+    out: Ty,
+    span: Span,
+) -> R<(RValue, Ty, Repr)> {
+    let GlobArgs { pattern, held, either, options: [cwd, patterns, function], flags } = args;
+    let call = |b: &mut Builder<'a>, pattern: Operand, many: bool| {
+        let flags = if many { flags | GLOB_MANY } else { flags };
+        b.rt_call(
+            helper,
+            vec![
+                pattern,
+                cwd.clone(),
+                patterns.clone(),
+                function.clone(),
+                Operand::Const(Const::Int(flags)),
+            ],
+            out.clone(),
+            Repr::F64,
+        )
+    };
+    if !either {
+        return Ok((call(b, pattern, !one_pattern(&held)), out.clone(), Repr::F64));
+    }
+    b.dispatch_members(pattern, held.inner(), out.clone(), Repr::F64, span, |b, value, member| {
+        let many = !one_pattern(&member);
+        let want = if many { Ty::Array(Box::new(Ty::Str)) } else { Ty::Str };
+        let (rv, t, r) = b.convert(RValue::Use(value), member, Repr::F64, &want, Repr::F64);
+        let pattern = b.materialise(rv, t, r);
+        Ok((call(b, pattern, many), out.clone(), Repr::F64))
+    })
+}
+
+/// `globSync(pattern, { cwd, exclude, withFileTypes })`.
 pub fn glob<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let Some(pe) = arg_at(&cx, 0) else {
-        return err(b.file, cx.span, "`globSync` needs a pattern");
-    };
-    let (rv, t, r) = b.expr_as(pe, &Ty::Str, Repr::F64)?;
-    let pattern = b.materialise(rv, t, r);
-    let opts = arg_at(&cx, 1);
-    only_options(b, opts, GLOB_OPTIONS, cx.span)?;
-    // The empty string is "where the process is", which the runtime reads as
-    // `.` rather than being handed a null.
-    let cwd = b.literal_string(opts, "cwd", cx.span)?;
-    let cwd = match cwd {
-        Operand::Const(Const::Undef) => Operand::Const(Const::Str(b.intern("."))),
-        other => other,
-    };
-    let typed = b.literal_flag(opts, "withFileTypes", cx.span)?;
     let out = cx.ty.clone();
-    // The array's element operations, which the runtime is handed rather than
-    // knowing: what it builds is a list of strings or a list of `Dirent`s and
-    // the counting differs.
     let elem = match out.inner() {
         Ty::Array(inner) => (**inner).clone(),
         other => other.clone(),
     };
-    let rv = b.rt_call(
-        "ts_glob",
-        vec![
-            pattern,
-            cwd,
-            Operand::Const(Const::Bool(typed)),
-            Operand::Const(Const::ElemOps(elem)),
-        ],
-        out.clone(),
-        Repr::F64,
-    );
-    Ok((rv, out, Repr::F64))
+    let args = glob_args(b, &cx, &elem)?;
+    glob_call(b, args, "ts_glob", out, cx.span)
+}
+
+/// `fsPromises.glob`, which answers the generator and has read nothing yet.
+pub fn glob_iter<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let out = cx.ty.clone();
+    let elem = match out.inner() {
+        Ty::AsyncGen(inner) => (**inner).clone(),
+        other => other.clone(),
+    };
+    let args = glob_args(b, &cx, &elem)?;
+    glob_call(b, args, "ts_glob_iter", out, cx.span)
+}
+
+/// `fs.glob(pattern[, options], callback)`.
+///
+/// The callback is evaluated before the walk is started, an argument being
+/// evaluated before the call it is passed to, and what it is handed is read
+/// off the options the rule beside the member has already held it to.
+pub fn glob_callback<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let last = cx.call.arguments.len().saturating_sub(1);
+    let Some(cb) = cx.call.arguments.last().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`glob` needs a callback");
+    };
+    let before = cx.upto(last);
+    let typed = b.literal_flag(arg_at(&before, 1), "withFileTypes", cx.span)?;
+    let elem = if typed { Ty::Dirent } else { Ty::Str };
+    let value = Ty::Array(Box::new(elem.clone()));
+    let args = glob_args(b, &before, &elem)?;
+    let slot = Ty::Fn(Box::new(b.callback_shape(&value, &[], cx.span)?));
+    let (rv, t, r) = b.expr_as(cb, &slot, Repr::F64)?;
+    let callback = b.materialise(rv, t.clone(), r);
+    let ty = Ty::Promise(Box::new(value.clone()));
+    let (rv, ty, pr) = glob_call(b, args, "ts_glob_all", ty, cx.span)?;
+    let promise = b.materialise(rv, ty, pr);
+    b.callback_reaction_over(promise, &value, &[], (RValue::Use(callback), t, r), cx.span)?;
+    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
 }
 
 /// The keys `cpSync` reads. An options object naming anything else is refused,

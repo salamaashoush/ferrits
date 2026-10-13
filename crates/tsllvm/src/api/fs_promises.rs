@@ -117,17 +117,6 @@ members! {
         // `watch` needs the platform's own notification interface, `inotify`
         // here and `kqueue` on Darwin, behind a surface nothing here has.
         //
-        // `glob` answers an async iterator over strings, and the shape is no
-        // longer what stops it: `opendir` used to be refused beside it for the
-        // same reason and is built, so a counted handle a `for await` steps is
-        // a thing the runtime hands back now. What stops it is the walk.
-        // `ts_glob` keeps its queue, its compiled patterns and the buffer
-        // those patterns point into as locals of one call, and stepping it
-        // means lifting every one of them onto the heap and through the pool.
-        // That is the function `ROADMAP.md` records a use-after-free in when
-        // its queue reallocated, and `globSync` is 4 ms against node's 45, so
-        // the async form is worth having and is not worth having by accident.
-        //
         // `lchmod` exists on macOS alone and node itself refuses it elsewhere.
         // `constants` is a namespace of numbers rather than a function.
         // Node 26's addition. It answers `{ path, remove }` with an
@@ -139,7 +128,12 @@ members! {
         // gives.
         opt1 opendir(Str, Opts) -> (Promise<Dir>) =
             Lower::Custom(crate::build::lower::fs::opendir_async);
-        fn glob(Str) -> (Promise<Void>) = Lower::Todo;
+        // An async generator over the walk `globSync` makes, each read of
+        // the tree on a pool thread. Nothing happens until the first step,
+        // which is node's: its generator builds its matchers in its body, so
+        // a pattern that will not compile rejects that step and not the call.
+        opt1 glob(_, _) -> _ from glob_ty =
+            Lower::Custom(crate::build::lower::fs::glob_iter);
         fn watch(Str) -> (Promise<Void>) = Lower::Todo;
         fn lchmod(Str, Num) -> (Promise<Void>) = Lower::Todo;
         prop constants() -> Num = Lower::Todo;
@@ -160,6 +154,13 @@ fn read_file_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 fn write_file_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     super::fs::write_data(r, "writeFile")?;
     Ok(Ty::Promise(Box::new(Ty::Void)))
+}
+
+/// What `glob` answers: an async iterator over the paths, or over a `Dirent`
+/// each where the call asked for the types.
+fn glob_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    super::fs::glob_pattern(r, "glob")?;
+    Ok(Ty::AsyncGen(Box::new(super::fs::glob_elem(r, 1, "glob")?)))
 }
 
 /// What `readdir` answers, which is `readdirSync`'s answer in a promise.

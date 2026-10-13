@@ -806,7 +806,7 @@ typedef struct TsDirent {
   TsString *parent;
 } TsDirent;
 
-static TsDirent *dirent_new(const char *name, const char *parent, int mode) {
+TsDirent *tsi_dirent_new(const char *name, const char *parent, int mode) {
   TsDirent *d = ts_alloc((int64_t)sizeof(TsDirent));
   d->rc = 1;
   d->kind = TS_OBJ_DIRENT;
@@ -815,6 +815,13 @@ static TsDirent *dirent_new(const char *name, const char *parent, int mode) {
   d->name = ts_str_new_lit(name);
   d->parent = ts_str_new_lit(parent);
   return d;
+}
+
+// `dirent.name = name`, which is a thing node's own `glob` does to an entry it
+// has already handed out: the object a program is holding is the one renamed.
+void tsi_dirent_rename(TsDirent *d, const char *name) {
+  ts_str_drop(d->name);
+  d->name = ts_str_new_lit(name);
 }
 
 void ts_dirent_dup(TsDirent *d) {
@@ -2756,25 +2763,9 @@ void ts_write_file(TsString *path, TsString *data, int32_t append) {
 
 int32_t ts_exists(TsString *path) { return access(tsi_cstr(path), F_OK) == 0; }
 
-// One entry: the name, and the kind `readdir` reported with it.
-//
-// The kind is carried because `withFileTypes` wants it and it arrives free:
-// asking `lstat` per entry afterwards is a syscall per name for something the
-// directory already said. `DT_UNKNOWN` is what a filesystem that does not fill
-// it in answers, and that is the one case that pays for a `lstat`.
-typedef struct {
-  char *name;
-  // The block every name of this directory is in, kept on the first entry so
-  // that freeing is one call rather than one per name.
-  char *owner;
-  // Measured while the name was being copied, so nothing measures it again.
-  int len;
-  unsigned char type;
-} DirEntry;
-
 static int entry_cmp(const void *a, const void *b) {
-  const DirEntry *x = a;
-  const DirEntry *y = b;
+  const TsDirEntry *x = a;
+  const TsDirEntry *y = b;
   return strcmp(x->name, y->name);
 }
 
@@ -2785,20 +2776,17 @@ static int entry_cmp(const void *a, const void *b) {
 //
 // The pointers are taken after the block has stopped growing, for the reason
 // that block moves when it does.
-static void entries_free(DirEntry *e, size_t n) {
+void tsi_entries_free(TsDirEntry *e, size_t n) {
   (void)n;
   if (e) free(e[0].owner);
   free(e);
 }
 
-// The kind of one entry, defined with the `Dirent` walk below and used by both.
-static int entry_mode(const char *dir, const char *name, int d_type);
-
 // One directory's entries, sorted. A failure answers NULL having set `*err`.
 //
 // Split out because both walks below read a directory per level and need the
 // same sort and the same error each time.
-static DirEntry *dir_entries(const char *p, size_t *out_n, int *err) {
+TsDirEntry *tsi_dir_entries(const char *p, size_t *out_n, int *err) {
   *err = 0;
   DIR *d = opendir(p);
   if (!d) {
@@ -2857,7 +2845,7 @@ static DirEntry *dir_entries(const char *p, size_t *out_n, int *err) {
   }
   *err = errno;
   closedir(d);
-  DirEntry *out = *err ? NULL : malloc((n ? n : 1) * sizeof *out);
+  TsDirEntry *out = *err ? NULL : malloc((n ? n : 1) * sizeof *out);
   if (!out) {
     free(off);
     free(kind);
@@ -2887,7 +2875,7 @@ static DirEntry *dir_entries(const char *p, size_t *out_n, int *err) {
 // from `lstat` where it did not. `DT_UNKNOWN` is not rare enough to ignore:
 // some filesystems answer it for everything, and one `lstat` for that entry is
 // what fills the gap.
-static int entry_mode(const char *dir, const char *name, int d_type) {
+int tsi_entry_mode(const char *dir, const char *name, int d_type) {
   switch (d_type) {
 #ifdef DT_UNKNOWN
     case DT_DIR: return S_IFDIR;
@@ -2984,8 +2972,8 @@ static TsDirent *dir_next(TsDir *d) {
       return NULL;
     }
     if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-    return dirent_new(e->d_name, parent,
-                      entry_mode(parent, e->d_name,
+    return tsi_dirent_new(e->d_name, parent,
+                      tsi_entry_mode(parent, e->d_name,
 #ifdef DT_UNKNOWN
                                  e->d_type
 #else
@@ -3061,7 +3049,7 @@ static void dir_read_run(TsWork *w) {
     }
     if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
     f->dest = strdup(e->d_name);
-    f->ent_mode = entry_mode(f->path, e->d_name,
+    f->ent_mode = tsi_entry_mode(f->path, e->d_name,
 #ifdef DT_UNKNOWN
                              e->d_type
 #else
@@ -3086,7 +3074,7 @@ static void dir_read_done(TsWork *w) {
       tsi_promise_settle_ptr(f->promise, tsi_null);
     } else {
       tsi_promise_settle_ptr(f->promise,
-                             dirent_new(f->dest, f->path, f->ent_mode));
+                             tsi_dirent_new(f->dest, f->path, f->ent_mode));
     }
   }
   dir_release(f);
@@ -3105,7 +3093,7 @@ static void dir_step_done(TsWork *w) {
       tsi_promise_end(f->promise);
     } else {
       tsi_promise_settle_ptr(f->promise,
-                             dirent_new(f->dest, f->path, f->ent_mode));
+                             tsi_dirent_new(f->dest, f->path, f->ent_mode));
     }
   }
   dir_release(f);
@@ -3291,13 +3279,13 @@ static void walk_level(DirList *out, const char *root, const char *prefix,
   if (prefix[0]) snprintf(here, sizeof here, "%s/%s", root, prefix);
   else snprintf(here, sizeof here, "%s", root);
   size_t n = 0;
-  DirEntry *names = dir_entries(here, &n, err);
+  TsDirEntry *names = tsi_dir_entries(here, &n, err);
   if (!names) return;
   for (size_t i = 0; i < n; i++) {
     char rel[4096];
     if (prefix[0]) snprintf(rel, sizeof rel, "%s/%s", prefix, names[i].name);
     else snprintf(rel, sizeof rel, "%s", names[i].name);
-    int mode = entry_mode(here, names[i].name, names[i].type);
+    int mode = tsi_entry_mode(here, names[i].name, names[i].type);
     if (!dirlist_push(out, names[i].name, here, rel, mode)) {
       *err = ENOMEM;
       break;
@@ -3310,7 +3298,7 @@ static void walk_level(DirList *out, const char *root, const char *prefix,
       break;
     }
   }
-  entries_free(names, n);
+  tsi_entries_free(names, n);
 }
 
 static int walk_dir(const char *root, int recursive, DirList *out) {
@@ -3338,558 +3326,8 @@ static TsArray *dirlist_names(const DirList *l) {
 static TsArray *dirlist_dirents(const DirList *l) {
   TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_dirent);
   for (size_t i = 0; i < l->n; i++) {
-    TsDirent *d = dirent_new(l->at[i].name, l->at[i].parent, l->at[i].mode);
+    TsDirent *d = tsi_dirent_new(l->at[i].name, l->at[i].parent, l->at[i].mode);
     ts_store_ptr(ts_array_push_slot(out), d);
-  }
-  return out;
-}
-
-// ---------------------------------------------------------------- glob
-//
-// The matcher node's `glob` is written against: `*` and `?` inside one
-// segment, `**` across any number of them, `[...]` a class, `{a,b}` an
-// alternation, and everything else a literal.
-//
-// **A wildcard never matches a leading dot.** `*` answers `plain` and not
-// `.hidden`, and `.*` answers the second, because the dot there is written
-// rather than matched. That is the rule every glob has and it is why `**`
-// does not descend into a dotted directory.
-
-// One `[...]`, answering the character after it or NULL where the class does
-// not close. `[!...]` and `[^...]` are both the negation, and a `]` first is a
-// literal.
-static const char *class_match(const char *p, char c, int *hit) {
-  int negate = 0;
-  p++;
-  if (*p == '!' || *p == '^') {
-    negate = 1;
-    p++;
-  }
-  int found = 0;
-  int first = 1;
-  for (; *p && (*p != ']' || first); p++, first = 0) {
-    if (p[1] == '-' && p[2] && p[2] != ']') {
-      if (c >= p[0] && c <= p[2]) found = 1;
-      p += 2;
-      continue;
-    }
-    if (*p == c) found = 1;
-  }
-  if (*p != ']') return NULL;
-  *hit = negate ? !found : found;
-  return p + 1;
-}
-
-// Whether every segment left is one a wildcard may enter, which is every
-// segment that does not begin with a dot.
-static int open_segments(const char *s) {
-  for (int start = 1; *s; s++) {
-    if (start && *s == '.') return 0;
-    start = *s == '/';
-  }
-  return 1;
-}
-
-// `start` says whether the string is at the beginning of a segment, which is
-// where the leading-dot rule applies.
-static int glob_here(const char *p, const char *s, int start) {
-  while (*p) {
-    // `/**` at the end of the pattern also matches the path that stops before
-    // it: `a/**` answers `a` as well as everything under it, which is what
-    // makes `**` alone answer the directory the walk started in.
-    // The trailing `/` a directories-only pattern carries, which the path it
-    // is matched against does not.
-    if (p[0] == '/' && !p[1] && !*s) return 1;
-    if (p[0] == '/' && p[1] == '*' && p[2] == '*' && !*s) {
-      const char *tail = p + 3;
-      while (*tail == '/') tail++;
-      if (!*tail) return 1;
-    }
-    if (p[0] == '*' && p[1] == '*') {
-      const char *rest = p + 2;
-      while (*rest == '/') rest++;
-      // A trailing `**` takes whatever is left, so long as a wildcard may
-      // enter every segment of it.
-      if (!*rest) return open_segments(s);
-      for (const char *q = s;; q++) {
-        // Only at a segment boundary: `**` spans segments and not their parts.
-        if (q == s || q[-1] == '/') {
-          if (*q != '.' && glob_here(rest, q, 1)) return 1;
-        }
-        if (!*q) return 0;
-      }
-    }
-    if (start && *s == '.' && *p != '.') return 0;
-    switch (*p) {
-      case '?':
-        if (!*s || *s == '/') return 0;
-        s++;
-        p++;
-        start = 0;
-        break;
-      case '*': {
-        p++;
-        for (const char *q = s;; q++) {
-          if (glob_here(p, q, 0)) return 1;
-          if (!*q || *q == '/') return 0;
-        }
-      }
-      case '[': {
-        if (!*s || *s == '/') return 0;
-        int hit = 0;
-        const char *next = class_match(p, *s, &hit);
-        // An unclosed class is a literal bracket, which is what a shell does.
-        if (!next) {
-          if (*s != '[') return 0;
-          s++;
-          p++;
-          start = 0;
-          break;
-        }
-        if (!hit) return 0;
-        p = next;
-        s++;
-        start = 0;
-        break;
-      }
-      default:
-        if (*s != *p) return 0;
-        start = *p == '/';
-        s++;
-        p++;
-        break;
-    }
-  }
-  return !*s;
-}
-
-// `{a,b}` as the patterns it stands for. One level at a time and recursive, so
-// `{a,b}{c,d}` is four. Answers how many were written, and stops at `max`.
-static int glob_expand(const char *p, char **out, int n, int max) {
-  const char *open = NULL;
-  int depth = 0;
-  for (const char *c = p; *c; c++) {
-    if (*c == '{') {
-      if (!depth) open = c;
-      depth++;
-    } else if (*c == '}') {
-      depth--;
-      if (depth == 0) {
-        // One alternation, split on the commas at this depth.
-        size_t head = (size_t)(open - p);
-        const char *tail = c + 1;
-        const char *from = open + 1;
-        int inner = 0;
-        for (const char *q = from;; q++) {
-          if (*q == '{') inner++;
-          if (*q == '}' && inner) inner--;
-          else if ((*q == ',' && !inner) || q == c) {
-            char buf[4096];
-            size_t mid = (size_t)(q - from);
-            if (head + mid + strlen(tail) + 1 < sizeof buf) {
-              memcpy(buf, p, head);
-              memcpy(buf + head, from, mid);
-              snprintf(buf + head + mid, sizeof buf - head - mid, "%s", tail);
-              n = glob_expand(buf, out, n, max);
-            }
-            if (q == c) break;
-            from = q + 1;
-          }
-        }
-        return n;
-      }
-    }
-  }
-  if (n < max) {
-    out[n] = strdup(p);
-    if (out[n]) n++;
-  }
-  return n;
-}
-
-// Where a walk starts: the longest leading run of the pattern with no magic in
-// it. `/tmp/x/*.txt` is walked from `/tmp/x`, and a relative pattern from the
-// directory the call named.
-static void glob_base(const char *pattern, const char *cwd, char *base,
-                      size_t base_n, const char **rest) {
-  const char *last = NULL;
-  for (const char *c = pattern; *c; c++) {
-    if (*c == '*' || *c == '?' || *c == '[' || *c == '{') break;
-    if (*c == '/') last = c;
-  }
-  if (pattern[0] == '/') {
-    if (last) {
-      size_t n = (size_t)(last - pattern);
-      snprintf(base, base_n, "%.*s", (int)(n ? n : 1), pattern);
-      *rest = last + 1;
-    } else {
-      snprintf(base, base_n, "/");
-      *rest = pattern + 1;
-    }
-    return;
-  }
-  snprintf(base, base_n, "%s", cwd);
-  *rest = pattern;
-}
-
-// ------------------------------------------------- the pattern as a machine
-//
-// **The pattern prunes the walk.** Matching whole paths against a tree that
-// was walked in full is the obvious way to write this and it is the wrong one:
-// `src/*.ts` in a project with a `node_modules` beside it reads every
-// dependency to answer about forty files. Measured on a tree of 20,000 files
-// with a tenth of them under `src`, twenty runs: 121 ms that way against 1 ms
-// for node, which does prune.
-//
-// So the pattern is a machine over path segments and the walk carries its
-// state. A directory is opened only where some pattern could still reach
-// through it, so the pattern above never reads `node_modules` at all.
-//
-// The state is a bitset of segment indices, one word per pattern, and `**` is
-// what makes it a set rather than a counter: it may consume any number of
-// segments, so `a/**/b` is at two positions at once inside `a`.
-#define GLOB_MAX_PATTERNS 16
-#define GLOB_MAX_SEGMENTS 63
-
-// What one segment is, decided once. The general matcher is a recursive scan
-// and most segments never need it: `src` is a comparison and `*.ts` is a
-// suffix, and between them they are nearly every pattern anyone writes.
-enum SegKind { SEG_STAR, SEG_LITERAL, SEG_SUFFIX, SEG_ANY, SEG_GENERAL };
-
-typedef struct {
-  char *seg[GLOB_MAX_SEGMENTS];
-  unsigned char kind[GLOB_MAX_SEGMENTS];
-  // The length of the literal part, for the two kinds that have one.
-  int len[GLOB_MAX_SEGMENTS];
-  // Whether each segment is `**`, decided once rather than by `strcmp` per
-  // set bit per entry: the inner loop runs once for every name in the tree.
-  unsigned char star[GLOB_MAX_SEGMENTS];
-  int nseg;
-  // A pattern ending in `/` wants directories alone, which is what the slash
-  // means in every glob: `**/` answers the tree's directories.
-  int dirs_only;
-} GlobPat;
-
-// Which of the five a segment is, and how long its literal part is.
-static void seg_classify(GlobPat *p, int k) {
-  const char *g = p->seg[k];
-  size_t n = strlen(g);
-  p->len[k] = (int)n;
-  p->star[k] = g[0] == '*' && g[1] == '*' && !g[2];
-  if (p->star[k]) {
-    p->kind[k] = SEG_STAR;
-    return;
-  }
-  if (n == 1 && g[0] == '*') {
-    p->kind[k] = SEG_ANY;
-    return;
-  }
-  int magic = 0;
-  for (size_t i = 0; i < n; i++) {
-    if (g[i] == '*' || g[i] == '?' || g[i] == '[') magic = 1;
-  }
-  if (!magic) {
-    p->kind[k] = SEG_LITERAL;
-    return;
-  }
-  // `*` and then no more magic at all, which is `*.ts` and every pattern like
-  // it: a name matches where it ends with the rest and is not a dotted one.
-  if (g[0] == '*') {
-    int rest_magic = 0;
-    for (size_t i = 1; i < n; i++) {
-      if (g[i] == '*' || g[i] == '?' || g[i] == '[') rest_magic = 1;
-    }
-    if (!rest_magic) {
-      p->kind[k] = SEG_SUFFIX;
-      p->len[k] = (int)n - 1;
-      return;
-    }
-  }
-  p->kind[k] = SEG_GENERAL;
-}
-
-// One name against one segment.
-static int seg_match(const GlobPat *p, int k, const char *name, size_t len) {
-  switch (p->kind[k]) {
-    case SEG_LITERAL:
-      return (int)len == p->len[k] && !memcmp(name, p->seg[k], len);
-    // A wildcard never matches a leading dot, which is the whole of what these
-    // two have to remember beyond their shape.
-    case SEG_ANY:
-      return name[0] != '.';
-    case SEG_SUFFIX:
-      return name[0] != '.' && (int)len >= p->len[k] &&
-             !memcmp(name + len - p->len[k], p->seg[k] + 1, (size_t)p->len[k]);
-    default:
-      return glob_here(p->seg[k], name, 1);
-  }
-}
-
-// `**` may consume nothing, so a state holding one also holds what follows it.
-static uint64_t glob_closure(const GlobPat *p, uint64_t st) {
-  for (;;) {
-    uint64_t add = 0;
-    for (int k = 0; k < p->nseg; k++) {
-      if (!(st & (1ull << k))) continue;
-      if (p->star[k]) add |= 1ull << (k + 1);
-    }
-    if ((st | add) == st) return st;
-    st |= add;
-  }
-}
-
-// Where one entry takes the machine. `**` eats the segment and stays; anything
-// else has to match it and moves on.
-static uint64_t glob_step(const GlobPat *p, uint64_t st, const char *name,
-                          size_t len, int *named) {
-  uint64_t next = 0;
-  int dotted = name[0] == '.';
-  for (int k = 0; k < p->nseg; k++) {
-    if (!(st & (1ull << k))) continue;
-    if (p->star[k]) {
-      // A wildcard never enters a dotted segment, and `**` is a wildcard.
-      if (!dotted) next |= 1ull << k;
-      continue;
-    }
-    if (!seg_match(p, k, name, len)) continue;
-    next |= 1ull << (k + 1);
-    // Whether the pattern *named* this entry rather than matching it with a
-    // wildcard, which is what decides whether a link is walked through.
-    if (p->kind[k] == SEG_LITERAL) *named = 1;
-  }
-  return glob_closure(p, next);
-}
-
-// One directory still to read, and where each pattern stands in it.
-//
-// There is no cycle guard here and none is needed. A link is walked through
-// only where the pattern **named** it, and a pattern has finitely many named
-// segments, so a named walk is finite however the links point; `**`, which is
-// the part that could go on for ever, does not traverse a link at all. A guard
-// on resolved paths was written first and refused `a/b/loop/**` outright,
-// where node follows the name once and then stops for the same reason this
-// does.
-typedef struct {
-  char *path;
-  char *rel;
-  uint64_t st[GLOB_MAX_PATTERNS];
-} GlobDir;
-
-static int glob_split(char *pattern, GlobPat *out) {
-  out->nseg = 0;
-  out->dirs_only = 0;
-  size_t n = strlen(pattern);
-  while (n && pattern[n - 1] == '/') {
-    pattern[--n] = 0;
-    out->dirs_only = 1;
-  }
-  char *from = pattern;
-  for (;;) {
-    char *slash = strchr(from, '/');
-    if (out->nseg == GLOB_MAX_SEGMENTS) return 0;
-    if (!slash) {
-      out->seg[out->nseg] = from;
-      seg_classify(out, out->nseg++);
-      return 1;
-    }
-    *slash = 0;
-    // `a//b` and `a/./b` are `a/b`, which is what every path layer answers.
-    if (*from && strcmp(from, ".")) {
-      out->seg[out->nseg] = from;
-      seg_classify(out, out->nseg++);
-    }
-    from = slash + 1;
-  }
-}
-
-// `path.matchesGlob`: the same matcher `ts_glob` walks a tree with, asked
-// about one path. Each `{a,b}` alternative is tried in turn, and a trailing
-// `/` on the path is the directory it names.
-int32_t ts_path_matches_glob(TsString *path, TsString *pattern) {
-  const char *pat = ts_str_flatten(pattern);
-  char *raw[GLOB_MAX_PATTERNS];
-  int np = glob_expand(pat, raw, 0, GLOB_MAX_PATTERNS);
-  const char *s = ts_str_flatten(path);
-  size_t n = strlen(s);
-  char *trimmed = NULL;
-  if (n > 1 && s[n - 1] == '/') {
-    trimmed = strndup(s, n - 1);
-    s = trimmed;
-  }
-  int hit = 0;
-  for (int i = 0; i < np; i++) {
-    if (!hit && glob_here(raw[i], s, 1)) hit = 1;
-    free(raw[i]);
-  }
-  free(trimmed);
-  return hit;
-}
-
-TsArray *ts_glob(TsString *pattern, TsString *cwd, int32_t types,
-                 const TsElemOps *ops) {
-  (void)ops;
-  const char *pat = tsi_cstr(pattern);
-  char here[4096];
-  const char *dir = cwd && cwd->len ? tsi_cstr(cwd) : ".";
-  const char *rest = pat;
-  glob_base(pat, dir, here, sizeof here, &rest);
-
-  char *raw[GLOB_MAX_PATTERNS];
-  int np = glob_expand(rest, raw, 0, GLOB_MAX_PATTERNS);
-  GlobPat pats[GLOB_MAX_PATTERNS];
-  int kept = 0;
-  for (int i = 0; i < np; i++) {
-    if (glob_split(raw[i], &pats[kept])) kept++;
-  }
-  int absolute = pat[0] == '/';
-
-  TsArray *out = types ? ts_array_new(TS_PTR, 0, &ts_elem_dirent)
-                       : ts_array_new(TS_PTR, 0, &ts_elem_str);
-
-  GlobDir *queue = calloc(1, sizeof *queue);
-  size_t qn = 0, qcap = 1, at = 0;
-  int err = 0;
-  if (queue) {
-    queue[0].path = strdup(here);
-    queue[0].rel = strdup("");
-    for (int i = 0; i < kept; i++) queue[0].st[i] = glob_closure(&pats[i], 1);
-    qn = 1;
-    // The directory the walk starts in, which `**` names because `**` may
-    // consume nothing. It is a path no entry answers to, so it is asked here
-    // rather than in the loop.
-    for (int i = 0; i < kept && !types; i++) {
-      if (queue[0].st[i] & (1ull << pats[i].nseg)) {
-        TsString *str = ts_str_new_lit(absolute ? here : ".");
-        ts_store_ptr(ts_array_push_slot(out), str);
-        break;
-      }
-    }
-  }
-
-  while (!err && at < qn) {
-    GlobDir *d = &queue[at];
-    size_t n = 0;
-    // The prefix every name in this directory carries, measured once rather
-    // than once per name.
-    size_t head0 = strlen(d->rel);
-    DirEntry *names = dir_entries(d->path, &n, &err);
-    // A directory that cannot be read is skipped rather than fatal, unless it
-    // is the one the walk started in: node answers what it could reach.
-    if (!names) {
-      if (at == 0) break;
-      err = 0;
-      at++;
-      continue;
-    }
-    for (size_t e = 0; e < n; e++) {
-      uint64_t next[GLOB_MAX_PATTERNS];
-      int hit = 0, reach = 0, named = 0;
-      size_t tail = (size_t)names[e].len;
-      for (int i = 0; i < kept; i++) {
-        next[i] = d->st[i]
-                      ? glob_step(&pats[i], d->st[i], names[e].name, tail, &named)
-                      : 0;
-        if (next[i] & (1ull << pats[i].nseg)) hit = 1;
-        // Any position short of the end is a reason to go deeper.
-        if (next[i] & ~(1ull << pats[i].nseg)) reach = 1;
-      }
-      if (!hit && !reach) continue;
-      int mode = entry_mode(d->path, names[e].name, names[e].type);
-      // A link to a directory is walked through where the pattern **named**
-      // it, and not where a wildcard reached it. `link/*` lists what the link
-      // points at and `*/*` does not, which is node's answer for both.
-      //
-      // Node's own `**/*` is the one case this does not reproduce: it lists a
-      // link's children there while `*/*` and `**/*.ts` do not, over the same
-      // paths. That is node contradicting itself rather than a rule, so what
-      // is followed here is the reading that holds for every other pattern.
-      // What a link stays is a link, so `withFileTypes` still answers one and
-      // a pattern ending in `/` still passes it over.
-      int through = S_ISDIR(mode);
-      if (S_ISLNK(mode) && named) {
-        char linked[4096];
-        snprintf(linked, sizeof linked, "%s/%s", d->path, names[e].name);
-        struct stat ls;
-        through = stat(linked, &ls) == 0 && S_ISDIR(ls.st_mode);
-      }
-      // The path is built only where it is used: a match needs it and a
-      // directory to descend into needs it, and under `**` everything else
-      // reaches without being either. That is seventeen of every twenty names
-      // on a tree like this one.
-      char rel[4096];
-      int is_dir = S_ISDIR(mode);
-      if (!hit && !through) continue;
-      // Joined rather than printed: `snprintf` parses its format for every
-      // name in the tree, and this is two copies and a separator.
-      size_t head = head0;
-      if (head + tail + 2 > sizeof rel) continue;
-      if (head) {
-        memcpy(rel, d->rel, head);
-        rel[head++] = '/';
-      }
-      memcpy(rel + head, names[e].name, tail + 1);
-      if (hit) {
-        int only_dirs = 1;
-        for (int i = 0; i < kept; i++) {
-          if ((next[i] & (1ull << pats[i].nseg)) && !pats[i].dirs_only) only_dirs = 0;
-        }
-        if (!only_dirs || is_dir) {
-          if (types) {
-            TsDirent *de = dirent_new(names[e].name, d->path, mode);
-            ts_store_ptr(ts_array_push_slot(out), de);
-          } else if (absolute) {
-            char full[4096];
-            snprintf(full, sizeof full, "%s/%s", here, rel);
-            TsString *str = ts_str_new_lit(full);
-            ts_store_ptr(ts_array_push_slot(out), str);
-          } else {
-            // The relative path is already the answer, so it is not copied
-            // into a second buffer first.
-            TsString *str = ts_str_new_lit(rel);
-            ts_store_ptr(ts_array_push_slot(out), str);
-          }
-        }
-      }
-      if (!reach || !through) continue;
-      // Built **before** the queue may grow: `realloc` moves the block and
-      // `d` points into it, so reading `d->path` afterwards is a read of freed
-      // memory. It answered an empty walk rather than crashing, which is the
-      // kind of bug that looks like a wrong pattern.
-      char deeper[4096];
-      snprintf(deeper, sizeof deeper, "%s/%s", d->path, names[e].name);
-      if (qn == qcap) {
-        size_t bigger = qcap * 2;
-        GlobDir *grown = realloc(queue, bigger * sizeof *grown);
-        if (!grown) {
-          err = ENOMEM;
-          break;
-        }
-        queue = grown;
-        qcap = bigger;
-        d = &queue[at];
-      }
-      queue[qn].path = strdup(deeper);
-      queue[qn].rel = strdup(rel);
-      memcpy(queue[qn].st, next, sizeof next);
-      if (!queue[qn].path || !queue[qn].rel) {
-        err = ENOMEM;
-        break;
-      }
-      qn++;
-    }
-    entries_free(names, n);
-    at++;
-  }
-
-  for (size_t i = 0; i < qn; i++) {
-    free(queue[i].path);
-    free(queue[i].rel);
-  }
-  free(queue);
-  for (int i = 0; i < np; i++) free(raw[i]);
-  if (err) {
-    ts_array_drop(out);
-    fs_throw(err, "scandir", FS_ONE_PATH, here, NULL);
   }
   return out;
 }
@@ -4390,7 +3828,7 @@ static int cp_tree(const char *root_from, const char *root_to, int force,
       break;
     }
     size_t count = 0;
-    DirEntry *names = dir_entries(from, &count, &err);
+    TsDirEntry *names = tsi_dir_entries(from, &count, &err);
     if (!names) {
       snprintf(bad, bad_n, "%s", from);
       break;
@@ -4428,7 +3866,7 @@ static int cp_tree(const char *root_from, const char *root_to, int force,
       }
       err = cp_one(a, b, &es, force, eexist, bad, bad_n, bad2, bad2_n, form);
     }
-    entries_free(names, count);
+    tsi_entries_free(names, count);
     at++;
   }
   for (size_t i = 0; i < n; i++) {
