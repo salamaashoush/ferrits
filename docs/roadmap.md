@@ -357,7 +357,7 @@ Each is a compile error naming itself today.
     ([design/modules.md](design/modules.md)).
 11. **The smaller gaps each document names**: `node:crypto`'s `EVP_PKEY`
     shapes outside `subtle`, `node:tls`'s `session` and `requestCert`,
-    `fs.watch` and `glob` on the promise half, a `net.Socket`'s `setNoDelay`
+    `fs.watch` on the promise half, a `net.Socket`'s `setNoDelay`
     family, `dns.resolveCaa` and `resolveNaptr`, the 49 Node-API functions
     that refuse by name, `SQLConnection.begin`, postgres arrays as arrays,
     colour quantisation and bracketed paste in the terminal, the compute

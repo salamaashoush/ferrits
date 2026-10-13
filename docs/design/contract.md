@@ -346,8 +346,10 @@ the answer.
 - `getPackedSettings` writes node's bytes and does not print the warning node
   prints where `maxHeaderSize` overwrites `maxHeaderListSize`, a process
   warning channel this compiler does not have.
-- `globSync("**/*")` does not list a symbolic link's children; node agrees on
-  every other pattern and disagrees with itself on that one.
+- `globSync` under `withFileTypes` leaves out an entry that went away while
+  the tree was being walked, where node's array holds `null` in its place. A
+  pattern whose regular expression will not compile is a `SyntaxError` carrying
+  this engine's reason rather than V8's.
 - `process.versions` carries `node` beside `tsllvm`, because bun and deno do
   the same and the field is asked whether the node API surface is present.
   Nothing else is invented; a key appears the day its library is linked.

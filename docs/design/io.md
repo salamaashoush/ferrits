@@ -259,7 +259,7 @@ The surface is every export node has, each either built or declared and named.
 `readFile`, `writeFile`, `appendFile`, `unlink`, `rm`, `rmdir`, `mkdir`,
 `access`, `rename`, `copyFile`, `cp`, `readdir`, `stat`, `lstat`, `statfs`,
 `open`, `chmod`, `chown`, `lchown`, `link`, `symlink`, `readlink`, `realpath`,
-`truncate`, `utimes`, `lutimes`, `mkdtemp` and `opendir` are built. `Stats` and
+`truncate`, `utimes`, `lutimes`, `mkdtemp`, `opendir` and `glob` are built. `Stats` and
 `FileHandle` are counted types built by the completion on the loop thread,
 declared in `crates/tsllvm/src/api/stats.rs` and
 `crates/tsllvm/src/api/filehandle.rs`, and neither needed a helper per member:
@@ -291,6 +291,57 @@ and every later operation is node's own "file closed". The `Temporal.Instant`
 getters on `Stats` are declared in TypeScript beside `Temporal` itself rather
 than in the table ([temporal.md](temporal.md)), and `atimeNs` and its siblings
 are the numbers under them.
+
+### `glob` is node's walk, transcribed
+
+`fs.globSync`, `fs.glob`, `fsPromises.glob` and `path.matchesGlob` are
+`runtime/glob.c`, and both halves of it are node's own rather than a glob
+written from the description of one. The matcher is minimatch with the options
+node's `createMatcher` gives it: braces expanded first, each segment parsed
+into the tree its extglobs make, and a segment that is not a plain string
+turned into the regular expression minimatch writes for it, which this
+runtime's `RegExp` compiles. The walk is `lib/internal/fs/glob.js`: a stack of
+directories, each with the positions of each pattern that have reached it.
+
+What it replaced was a bitset over segments that pruned as well and agreed
+with node on every pattern it had been tried on. Held against node on a tree
+with more than one directory at a level it answered a different order for
+most patterns, level by level where node stacks a directory's children and
+walks the last one first, and a different set for `..`, a trailing `.`, an
+extglob, a backslash and `.*/**`. A program prints what it is handed, so the
+order is behaviour, and a second algorithm that reproduces a stack's order in
+every case is harder to believe than the first one copied. That includes its
+caches, which is where the stranger answers come from: an entry node has made
+once is the object it hands out every time after, and it renames one in place
+where a pattern reaches a directory as `..`.
+
+Two runs against node 26 hold it besides the fixtures. `path.matchesGlob` over
+fifteen thousand generated patterns, nested extglobs and POSIX classes among
+them, and twenty-eight hundred walks of a tree with links in it, a third of
+them through the generator, under `exclude` and `withFileTypes`: every answer
+and every order identical.
+
+minimatch answers `*`, `*.ext`, `??`, `*.*` and `.*` without its regular
+expression and so does this, so the common pattern never reaches the engine.
+The dependency is still why `glob.c` is a unit of its own: `fs.c` naming the
+engine would link it into every program that opens a file.
+
+The asynchronous forms are the same walk as a body that stops. C has no
+generator, so node's two are one function that returns at each read of the
+tree, at each result and at each turn an `await` of nothing costs, and is
+entered again where it left. Reads go to the pool and everything else stays on
+the loop thread, the program's `exclude` function included, which is node's
+own split. The turns are counted rather than skipped because a program
+awaiting beside the loop sees them: between two results out of one directory
+there is no read, and what runs in between is exactly what node lets run.
+`tests/conformance/fs_promises_glob.ts` starts such a program inside the loop
+and holds the interleaving.
+
+`followSymlinks` and `maxDepth` are refused by name, and so is a
+`withFileTypes` that is not written out: it is a result type, and node's own
+declarations answer `Dirent[] | string[]` for the rest. An argument of the
+wrong type is a compile error here, so node's `ERR_INVALID_ARG_TYPE` for one
+has no way to be reached.
 
 ### Bytes and strings, decided by the encoding
 
@@ -1394,15 +1445,14 @@ signal.
 
 ## What is left
 
-Files. `fs/promises` declares and names `glob`, `watch`, `lchmod`,
+Files. `fs/promises` declares and names `watch`, `lchmod`,
 `constants` and `mkdtempDisposable`, and `FileHandle` names `readLines` and
 `readableWebStream`. `watch` needs the platform's own notification interface,
-`inotify` and `kqueue`, behind a surface nothing here has. `glob` is no longer
-stopped by its shape, since `opendir` answers a counted handle a `for await`
-steps; what stops it is the walk, whose queue, compiled patterns and the buffer
-they point into are locals of one call, and stepping it means lifting every
-one onto the heap and through the pool. `lchmod` exists on macOS alone and node
-refuses it elsewhere. `constants` is a namespace of numbers rather than a
+`inotify` and `kqueue`, behind a surface nothing here has. `glob` has two of
+node's options left, `followSymlinks` and `maxDepth`, each a branch of the
+walk that was not transcribed, and its matching without regard to case on
+macOS is written and has not been run there. `lchmod` exists on macOS alone
+and node refuses it elsewhere. `constants` is a namespace of numbers rather than a
 function; `fs.constants` on the synchronous module is built.
 `mkdtempDisposable` answers `{ path, remove }` with an `asyncDispose`, which
 needs a layout the compiler would have to build and a `using` to be worth
