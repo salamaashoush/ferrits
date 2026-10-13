@@ -324,6 +324,19 @@ the answer.
 - `process.versions` carries `node` beside `tsllvm`, because bun and deno do
   the same and the field is asked whether the node API surface is present.
   Nothing else is invented; a key appears the day its library is linked.
+- `process.report.getReport()` answers seventeen keys of the header, the ones
+  that are facts about the machine and the process, in node's order, and none
+  of the ten sections after it. A member it leaves out is a compile error
+  naming it, read directly or named by the type the report is asserted to;
+  the whole value still prints, enumerates and stringifies as the part it is.
+  `glibcVersionCompiler` is the glibc this runtime was compiled against, as
+  node's is the one node was. `tests/conformance/process_report.ts`.
+- `process.getActiveResourcesInfo()` names timers and immediates, counted as
+  node counts them, and not node's requests and handles: a file operation in
+  flight, a socket, a server, a child process, and the standard streams, which
+  node lists as `PipeWrap` or `TTYWrap` once one has been written to. Nothing
+  here records those in the order they were made, which is the order node
+  answers them in. `tests/conformance/active_resources.ts`.
 - Web Audio is held to Chrome, node having none (`docs/design/audio.md`).
   Where Chrome and the standard disagree the program sees Chrome's answer: an
   `AudioBuffer`'s samples are shared with a node playing them, so an array
