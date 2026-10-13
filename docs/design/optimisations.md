@@ -541,6 +541,17 @@ double arriving is integral before the lambda's prologue narrows it on entry.
 A callback the fixpoint cannot see, one named rather than written at the call,
 gets no such proof and demotes the payload.
 
+The same holds on the other side of that boundary, and it was not held. A
+named function's integer parameter is a claim about every caller, and the
+fixpoint counted only the calls that name it. Its thunk, a witness entry
+over its class, `bind`, `call` and `map(f)` all hand it whatever double the
+caller has, and narrowing that on the way in turned `[1.5, 2.5].map(twice)`
+into `[2, 4]` with no refusal. A function read where a value is wanted, a
+method read off an instance or a class, and every method a view can reach
+take their numbers as doubles now (`widen_entry`, `widen_viewed_methods`).
+A function only ever called by name keeps its integers, and the IR of such
+a program is unchanged. `tests/conformance/fraction_through_function_value.ts`.
+
 **It ends with the count the caller wrote**, one `i64` after the parameters and
 the one thing on it that is not a double. A closure is reached through a
 pointer, so the call site is the only side that knows what the program actually
