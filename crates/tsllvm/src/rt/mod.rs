@@ -249,7 +249,7 @@ pub fn check_abi(ir: &str) -> Vec<String> {
 /// rest are blocking syscalls that return before they answer, which is a
 /// different thing from work the loop has to come back to.
 const LOOP_UNITS: &[&str] =
-    &["async.c", "audio.c", "audio_worklet.c", "dgram.c", "dns.c", "fs.c", "http.c", "httpc.c", "napi_async.c", "net.c", "stream.c", "subtle.c", "tls.c", "worker.c", "window_api.c", "zlib.c", "http2.c"];
+    &["async.c", "audio.c", "audio_worklet.c", "dgram.c", "dns.c", "fs.c", "histogram.c", "http.c", "httpc.c", "napi_async.c", "net.c", "stream.c", "subtle.c", "tls.c", "worker.c", "window_api.c", "zlib.c", "http2.c"];
 
 /// Whether every helper's `LOOP` flag agrees with the unit that defines it.
 ///

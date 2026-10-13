@@ -1742,6 +1742,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Dirent
         | Ty::ChildProcess
         | Ty::PerfEntry
+        | Ty::IntervalHistogram
         | Ty::Dir
         | Ty::Date
         | Ty::Stdio

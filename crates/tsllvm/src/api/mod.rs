@@ -628,6 +628,7 @@ macro_rules! t {
     ($r:expr, StatWatcher) => { Ty::StatWatcher };
     ($r:expr, Dirent) => { Ty::Dirent };
     ($r:expr, PerfEntry) => { Ty::PerfEntry };
+    ($r:expr, IntervalHistogram) => { Ty::IntervalHistogram };
     ($r:expr, ChildProcess) => { Ty::ChildProcess };
     ($r:expr, Dir) => { Ty::Dir };
     ($r:expr, Stdio) => { Ty::Stdio };
@@ -1228,6 +1229,9 @@ pub static MODULE_TYPES: &[(&str, &[&str])] = &[
     // A class in node and not one it exports: `fs.BigIntStats` is
     // `undefined` there, so the name is a type and never a value.
     ("fs", &["BigIntStats"]),
+    // The same: node has the class and its typings name it, and the module
+    // exports neither a constructor nor the name.
+    ("perf_hooks", &["IntervalHistogram"]),
     // The records a module's calls answer, under the names node's typings
     // give them.
     ("net", &["AddressInfo"]),

@@ -48,6 +48,12 @@ void *tsi_coded_error(const char *type, const char *code, const char *message);
 [[noreturn]] void tsi_throw_coded(const char *type, const char *code, const char *message);
 void *tsi_status_error(const char *message, int status, const char *code);
 
+// Node's `ERR_OUT_OF_RANGE` for a number, thrown: `name` is the argument as
+// node spells it, `options.resolution` for a key of an options object, and
+// `range` is what follows "It must be". The number is written the way node
+// writes one it refused, which is not always the way JavaScript writes it.
+[[noreturn]] void tsi_throw_out_of_range(const char *name, const char *range, double received);
+
 // The descriptor a `FileHandle` is holding, handed over rather than lent: the
 // handle answers -1 afterwards, so every operation on it is node's own "file
 // closed" and its `close` resolves having nothing left to close.

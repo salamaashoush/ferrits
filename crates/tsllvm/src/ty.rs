@@ -568,6 +568,12 @@ pub enum Ty {
     /// that shows it. A builtin type is refused by `console.log` instead,
     /// which is what `Dirent` already does.
     PerfEntry,
+    /// What `perf_hooks.monitorEventLoopDelay` answers: a timer on the loop
+    /// and a histogram of the gaps between its ticks.
+    ///
+    /// The name is the one node's types give it. A type rather than a record
+    /// for `PerfEntry`'s reason, node printing it as `Histogram { ... }`.
+    IntervalHistogram,
     /// What `opendir` answers: a directory read one entry at a time rather
     /// than all at once. `readdir` builds the whole list, which is what a
     /// program that wants the names should ask for; this is what a program
@@ -1933,6 +1939,7 @@ impl Ty {
             | Ty::Dirent
             | Ty::ChildProcess
             | Ty::PerfEntry
+            | Ty::IntervalHistogram
             | Ty::Dir
             | Ty::FileHandle
             | Ty::Socket
@@ -2169,6 +2176,7 @@ impl std::fmt::Display for Ty {
             Ty::StatWatcher => f.write_str("StatWatcher"),
             Ty::Dirent => f.write_str("Dirent"),
             Ty::PerfEntry => f.write_str("PerformanceEntry"),
+            Ty::IntervalHistogram => f.write_str("IntervalHistogram"),
             Ty::ChildProcess => f.write_str("ChildProcess"),
             Ty::Dir => f.write_str("Dir"),
             Ty::Date => f.write_str("Date"),
@@ -2649,6 +2657,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::StatWatcher, Some("StatWatcher.prototype"), ("ts_statwatcher_dup", "ts_statwatcher_drop"), "@ts_elem_statwatcher"),
     b(Ty::Dirent, Some("Dirent.prototype"), ("ts_dirent_dup", "ts_dirent_drop"), "@ts_elem_dirent"),
     b(Ty::PerfEntry, Some("PerformanceEntry.prototype"), ("ts_perf_entry_dup", "ts_perf_entry_drop"), "@ts_elem_perf_entry"),
+    b(Ty::IntervalHistogram, Some("IntervalHistogram.prototype"), ("ts_histogram_dup", "ts_histogram_drop"), "@ts_elem_histogram"),
     b(Ty::ChildProcess, Some("ChildProcess.prototype"), ("ts_child_dup", "ts_child_drop"), "@ts_elem_child"),
     b(Ty::Dir, Some("Dir.prototype"), ("ts_dir_dup", "ts_dir_drop"), "@ts_elem_dir"),
     b(Ty::FileHandle, Some("FileHandle.prototype"), ("ts_fh_dup", "ts_fh_drop"), "@ts_elem_fh"),

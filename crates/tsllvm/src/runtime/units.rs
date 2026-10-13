@@ -1023,7 +1023,7 @@ pub(super) fn source_prefix_map(root: &Path) -> String {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-pub const RUNTIME_UNITS: [&str; 126] = [
+pub const RUNTIME_UNITS: [&str; 127] = [
     "webgpu.c", "webgpu_surface.c", "webgpu_web.c", "canvas.c",
     // Web Audio. `audio.c` is the engine and owns the loop; the samples, the
     // timeline, the processors and the periodic waves are units of their own
@@ -1113,6 +1113,11 @@ pub const RUNTIME_UNITS: [&str; 126] = [
     // `waitpid` and a poll over three descriptors belong nowhere near the
     // file layer that would otherwise have carried them.
     "child.c",
+    // `perf_hooks.monitorEventLoopDelay`'s histogram: HdrHistogram's buckets
+    // and the timer that fills them. Its own unit because it leaves that timer
+    // on the loop, and `LOOP` is a property of the unit: beside the clocks in
+    // `sys.c` it would have every program that reads one drain a loop.
+    "histogram.c",
     // `tsllvm:raylib`. One unit per capability, all six generated from `raylib.h`
     // by `runtime/vendor/raylib/genshim.py`, with the hand-written half in
     // front of them: 568 wrappers nobody should read and 23 that had to be

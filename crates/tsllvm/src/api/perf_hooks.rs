@@ -23,6 +23,10 @@
 //! tells a mark from a measure and is the only thing a program can ask, so
 //! there is one type here and all three names resolve to it.
 //!
+//! `monitorEventLoopDelay` is the member that is not a reading of a clock: it
+//! answers a histogram a timer on the loop feeds, and `histogram.rs` is that
+//! histogram's surface.
+//!
 //! What is left is `Todo` and says why on its line.
 
 use super::*;
@@ -121,10 +125,14 @@ members! {
     }
 
     "perf_hooks" {
-        // Declared and not built, and each needs a type rather than a body: an
-        // event loop delay monitor and a histogram are objects with a surface
-        // of their own, and `PerformanceObserver` is a class.
-        fn monitorEventLoopDelay(Opts) -> _ = Lower::Todo;
+        // A timer every `resolution` milliseconds, ten where none is written,
+        // and a histogram of the gaps between its ticks.
+        opt0 monitorEventLoopDelay(Opts) -> IntervalHistogram =
+            Lower::Custom(crate::build::lower::histogram::monitor);
+        // Declared and not built. A recordable histogram is the same counts
+        // under a second surface, `record` and `add` in place of `enable` and
+        // `disable`, with a layout the program chooses; a sliding window is a
+        // ring of them.
         fn createHistogram(Opts) -> _ = Lower::Todo;
         fn createSlidingWindowHistogram(Opts) -> _ = Lower::Todo;
     }

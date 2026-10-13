@@ -12724,6 +12724,10 @@ impl ErrnoField {
 /// as `errno` and its name for it as `code`. `util` is for the `code` alone:
 /// `styleText` refuses a format under `ERR_INVALID_ARG_VALUE`, and an error
 /// has to have the property for a program to read it there.
+/// `monitorEventLoopDelay` is for the `code` too, its histogram refusing a
+/// period or a percentile under `ERR_OUT_OF_RANGE`. It is asked for by name
+/// because nothing else in `node:perf_hooks` raises one, and most programs
+/// importing that module want a clock.
 ///
 /// A module handed over by `process.getBuiltinModule` is reached as much as
 /// one imported, and is in no list of the file's dependencies: the call is
@@ -12739,6 +12743,7 @@ fn raises_system_errors(u: &crate::loader::Unit<'_>) -> bool {
         || u.source.contains("chdir")
         || u.source.contains("fetch")
         || u.source.contains("kill")
+        || u.source.contains("monitorEventLoopDelay")
         || (u.source.contains("getBuiltinModule")
             && u.semantic.nodes().iter().any(|node| {
                 let oxc_ast::AstKind::CallExpression(c) = node.kind() else { return false };
@@ -12904,6 +12909,9 @@ impl<'a> Infer<'a> {
             "PerformanceEntry" | "PerformanceMark" | "PerformanceMeasure" => {
                 return Some(Ty::PerfEntry)
             }
+            // What `monitorEventLoopDelay` answers, so naming it in an
+            // annotation is all a program can do with the name.
+            "IntervalHistogram" => return Some(Ty::IntervalHistogram),
             // What `spawn` answers, so naming it in an annotation is all a
             // program can do with the name.
             "ChildProcess" => return Some(Ty::ChildProcess),

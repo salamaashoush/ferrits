@@ -244,6 +244,7 @@ enum {
   TS_OBJ_AUDIO = 0xA1,
   TS_OBJ_MEDIA = 0xA2,
   TS_OBJ_PROC_SIGNAL = 0xA3,
+  TS_OBJ_HISTOGRAM = 0xA4,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*

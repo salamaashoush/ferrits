@@ -334,6 +334,44 @@ void *tsi_status_error(const char *message, int status, const char *code) {
   return e;
 }
 
+// The number node's `ERR_OUT_OF_RANGE` ends with. A zero keeps its sign, which
+// a number as JavaScript writes it does not, and an integer past 2^32 is
+// grouped by node's `addNumericalSeparator`: an underscore before every three
+// characters counted from the right, a leading sign left out of the count.
+// That walks the text rather than the digits, so `1e+21` comes out `1e_+21`,
+// and node prints exactly that.
+static void out_of_range_received(double v, char *out, size_t cap) {
+  if (v == 0) {
+    snprintf(out, cap, "%s", signbit(v) ? "-0" : "0");
+    return;
+  }
+  char text[40];
+  size_t n = (size_t)tsi_num_to_buf(v, text);
+  text[n] = 0;
+  if (!(isfinite(v) && v == trunc(v) && fabs(v) > 4294967296.0)) {
+    snprintf(out, cap, "%s", text);
+    return;
+  }
+  size_t start = text[0] == '-' ? 1 : 0;
+  size_t head = n;
+  while (head >= start + 4) head -= 3;
+  size_t at = 0;
+  for (size_t i = 0; i < n && at + 2 < cap; i++) {
+    if (i >= head && (i - head) % 3 == 0) out[at++] = '_';
+    out[at++] = text[i];
+  }
+  out[at] = 0;
+}
+
+[[noreturn]] void tsi_throw_out_of_range(const char *name, const char *range, double received) {
+  char got[64];
+  out_of_range_received(received, got, sizeof got);
+  char msg[256];
+  snprintf(msg, sizeof msg, "The value of \"%s\" is out of range. It must be %s. Received %s", name,
+           range, got);
+  tsi_throw_coded("RangeError", "ERR_OUT_OF_RANGE", msg);
+}
+
 // ------------------------------------------------- the error list as a value
 //
 // `util.getSystemErrorName`, `getSystemErrorMessage` and `getSystemErrorMap`,

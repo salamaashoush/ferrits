@@ -316,6 +316,16 @@ which is the arrangement wasm-bindgen's own `web-sys` has with the same
 files. Adding an interface is copying its file in and naming it in the
 generator's list; the pin above is the commit to diff against.
 
+`runtime/histogram.c` is not under this directory and carries part of a
+library that would be: HdrHistogram_c 0.11.10, as node 26.10.0 has it under
+`deps/histogram`, by Gil Tene, Michael Barker and Matt Warren, public domain
+under CC0 1.0 or the two-clause BSD licence at the reader's choice. What is
+ported is what `perf_hooks.monitorEventLoopDelay` reaches: the bucket layout,
+recording a value, and the readings over the counts. Ported rather than
+reinvented because every number node answers is rounded by those buckets, and
+rather than vendored because that is two hundred lines of a library that is
+mostly iterators and a log format nothing here writes.
+
 sqlite/ is SQLite 3.53.4, public domain; the licence text is beside the
 sources. It is `node:sqlite`, and it is the version node 26.9.0 bundles, which
 is what makes a program's answers node's by construction rather than by chasing
