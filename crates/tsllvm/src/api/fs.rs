@@ -49,11 +49,12 @@ members! {
         opt1 rmSync(Str, Opts) -> Void = Lower::Custom(crate::build::lower::fs::rm);
 
         // `{ throwIfNoEntry: false }` answers `undefined` for a path that is
-        // not there rather than throwing, which changes the result type and so
-        // has to be read at the call.
+        // not there rather than throwing, and `{ bigint: true }` answers a
+        // `BigIntStats`. Each changes the result type and so has to be read
+        // at the call.
         opt1 statSync(Str, Opts) -> _ from stat_ty =
             Lower::Custom(crate::build::lower::fs::stat);
-        opt1 lstatSync(Str, Opts) -> _ from stat_ty =
+        opt1 lstatSync(Str, Opts) -> _ from lstat_ty =
             Lower::Custom(crate::build::lower::fs::lstat);
         // The mode defaults to `F_OK`, which asks only whether the path is
         // there.
@@ -108,7 +109,12 @@ members! {
         opt1 openSync(Str, Str, Num) -> Num =
             Lower::Rt("ts_open_sync", &[At(0), AtOr(1, S("r")), AtOr(2, F(438.0))]);
         fn closeSync(Num) -> Void = Lower::Rt("ts_close_sync", &[At(0)]);
-        fn fstatSync(Num) -> Stats = Lower::Rt("ts_fstat_sync", &[At(0)]);
+        // `{ bigint: true }` here as well. The declared result is the one a
+        // call with no options answers, which is what the member is read as a
+        // value: a function value has no call to read the option off.
+        opt1 fstatSync(Num, Opts) -> Stats from fstat_ty
+            value crate::build::lower::fs::fstat_value =
+            Lower::Custom(crate::build::lower::fs::fstat);
         opt1 ftruncateSync(Num, Num) -> Void =
             Lower::Rt("ts_ftruncate_sync", &[At(0), AtOr(1, F(0.0))]);
         // The three node has for a descriptor and had here only for a path.
@@ -452,29 +458,58 @@ fn write_file_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     Ok(Ty::Void)
 }
 
-/// What `statSync` and `lstatSync` answer: `Stats`, or `Stats | undefined`
-/// where the call said not to throw for a path that is not there.
+/// Which of node's two classes a `stat` answers, read off the options at
+/// argument `n`: `BigIntStats` where they wrote `bigint: true` and `Stats`
+/// where they wrote `false` or nothing.
 ///
-/// `bigint: true` is refused by name. Node answers a second `Stats` whose every
-/// field is a `BigInt`, which is a different type rather than a flag on this
-/// one, and answering the `number` version for it would be a program reading
-/// the wrong thing with nothing to say so.
-fn stat_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+/// Written out, because it is a result type: `size` is a `number` on one and a
+/// `bigint` on the other, so a flag that arrives as a value leaves every read
+/// of the answer without a type. That is refused by name here, where the
+/// options are an object whose `bigint` is not a literal, and the lowering
+/// refuses the rest of what it cannot read. Shared with `fs/promises` and
+/// `FileHandle`, so every `stat` there is decides it the same way.
+pub(super) fn stats_class(r: &dyn Ret, n: usize, what: &str) -> Result<Ty, String> {
+    match r.written_opt(n, "bigint").as_deref() {
+        Some("true") => return Ok(Ty::BigIntStats),
+        Some(_) => return Ok(Ty::Stats),
+        None => {}
+    }
+    if let Some(Ty::Shape(shape)) = r.args().get(n).map(Ty::inner)
+        && r.fields_of(*shape).iter().any(|f| f.name == "bigint")
+    {
+        return Err(format!(
+            "`{what}` needs `bigint` written out at the call, as `{{ bigint: true }}`: \
+             it decides whether this answers a `Stats` or a `BigIntStats`, which is \
+             not a question a value can answer"
+        ));
+    }
+    Ok(Ty::Stats)
+}
+
+/// What `statSync` and `lstatSync` answer: `Stats` or `BigIntStats`, and
+/// either of them `| undefined` where the call said not to throw for a path
+/// that is not there.
+fn stat_sync_ty(r: &dyn Ret, what: &str) -> Result<Ty, String> {
     if r.args().is_empty() {
-        return Err("`statSync` needs a path".into());
+        return Err(format!("`{what}` needs a path"));
     }
-    if r.written_opt(1, "bigint").as_deref() == Some("true") {
-        return Err(
-            "`bigint: true` answers a `Stats` whose fields are `BigInt`, which is a \
-             second type rather than a flag on this one, and is not built here"
-                .into(),
-        );
-    }
-    let stats = Ty::Stats;
+    let stats = stats_class(r, 1, what)?;
     Ok(match r.written_opt(1, "throwIfNoEntry").as_deref() {
         Some("false") => stats.opt(),
         _ => stats,
     })
+}
+
+fn stat_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    stat_sync_ty(r, "statSync")
+}
+
+fn lstat_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    stat_sync_ty(r, "lstatSync")
+}
+
+fn fstat_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    stats_class(r, 1, "fstatSync")
 }
 
 /// What `readdirSync` answers: the names, or a `Dirent` each where the call

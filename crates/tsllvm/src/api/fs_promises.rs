@@ -63,11 +63,16 @@ members! {
             Lower::Custom(crate::build::lower::fs::readdir_async);
 
         // The metadata half. `lstat` is the same call with the link followed
-        // or not, which is one flag.
-        fn stat(Str) -> (Promise<Stats>) =
-            Lower::Rt("ts_stat_async", &[At(0), Const(B(false))]);
-        fn lstat(Str) -> (Promise<Stats>) =
-            Lower::Rt("ts_stat_async", &[At(0), Const(B(true))]);
+        // or not, which is one flag. `{ bigint: true }` answers a
+        // `BigIntStats` and is read at the call for the reason the sync
+        // half's is; the declared result is the one a call with no options
+        // answers, which is what each is read as a value.
+        opt1 stat(Str, Opts) -> (Promise<Stats>) from stat_ty
+            value crate::build::lower::fs::stat_value =
+            Lower::Custom(crate::build::lower::fs::stat_async);
+        opt1 lstat(Str, Opts) -> (Promise<Stats>) from lstat_ty
+            value crate::build::lower::fs::lstat_value =
+            Lower::Custom(crate::build::lower::fs::lstat_async);
         // What filesystem a path is on, promised. Same eight numbers.
         fn statfs(Str) -> _ from statfs_ty =
             Lower::Rt("ts_statfs_async", &[At(0), Ops]);
@@ -167,6 +172,23 @@ fn readdir_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         _ => Ty::Str,
     };
     Ok(Ty::Promise(Box::new(Ty::Array(Box::new(elem)))))
+}
+
+/// What `stat` and `lstat` answer, which is the sync half's class in a
+/// promise.
+fn stat_promise_ty(r: &dyn Ret, what: &str) -> Result<Ty, String> {
+    if r.args().is_empty() {
+        return Err(format!("`{what}` needs a path"));
+    }
+    Ok(Ty::Promise(Box::new(super::fs::stats_class(r, 1, what)?)))
+}
+
+fn stat_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    stat_promise_ty(r, "stat")
+}
+
+fn lstat_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    stat_promise_ty(r, "lstat")
 }
 
 /// What `statfs` answers, which is `statfsSync`'s answer in a promise.

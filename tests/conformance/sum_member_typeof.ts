@@ -31,3 +31,21 @@ for (const item of mixed) {
   else if (typeof item.v === "string") text += item.v;
 }
 console.log(total, text);
+
+// The same read where the member is a getter rather than a field: the arm
+// `typeof` ruled out is still there, and what it would have answered is not a
+// value the narrowed read can hold.
+class Counted {
+  get size(): number {
+    return 3;
+  }
+}
+class Weighed {
+  get size(): bigint {
+    return 4n;
+  }
+}
+function measure(x: Counted | Weighed): string {
+  return typeof x.size === "bigint" ? "big " + x.size * 2n : "num " + (x.size + 1);
+}
+console.log(measure(new Counted()), measure(new Weighed()));

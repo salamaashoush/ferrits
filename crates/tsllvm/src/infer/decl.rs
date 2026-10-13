@@ -12821,10 +12821,12 @@ impl<'a> Infer<'a> {
             | "AsyncIterator" => return Some(Ty::AsyncGen(Box::new(self.type_arg(span, &n, args, 0)))),
             "AbortController" => return Some(Ty::Controller),
             "AbortSignal" => return Some(Ty::Signal),
-            // Both come out of `fs/promises` rather than a
-            // constructor, so naming one in an annotation is all a
-            // program can do with the name.
-            "Stats" | "BigIntStats" => return Some(Ty::Stats),
+            // Both come out of `stat` rather than a constructor, so
+            // naming one in an annotation is all a program can do with
+            // the name. Which of the two a call answers is whether it
+            // wrote `bigint: true`.
+            "Stats" => return Some(Ty::Stats),
+            "BigIntStats" => return Some(Ty::BigIntStats),
             // The same: `readdir` under `withFileTypes` is where one
             // comes from, so naming it in an annotation is all a
             // program can do with the name.

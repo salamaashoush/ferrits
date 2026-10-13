@@ -202,7 +202,28 @@ pub fn readdir<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     Ok((rv, out, Repr::F64))
 }
 
-/// `statSync(path, { throwIfNoEntry })` and its `lstat` twin.
+/// The options a `stat` was written with, at argument `i`, held to what the
+/// rule beside the member read them as.
+///
+/// `bigint` never reaches the runtime: a `Stats` and a `BigIntStats` are one
+/// object, and which of them the call answers is `cx.ty` already. What is
+/// left to do here is refuse the spellings the rule could not see through, a
+/// spread or a computed key that may carry the flag and a `bigint` that is
+/// not a literal, since each of those is a `Stats` here and whatever the value
+/// says in node.
+fn stat_options<'a>(
+    b: &mut Builder<'a>,
+    cx: &Cx<'a>,
+    i: usize,
+    known: &[&str],
+) -> R<Option<&'a Expression<'a>>> {
+    let Some(opts) = arg_at(cx, i) else { return Ok(None) };
+    b.reject_unknown_options(opts, known, cx.name(), cx.span)?;
+    b.literal_flag(Some(opts), "bigint", cx.span)?;
+    Ok(Some(opts))
+}
+
+/// `statSync(path, { bigint, throwIfNoEntry })` and its `lstat` twin.
 pub fn stat<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     stat_or_lstat(b, cx, false)
 }
@@ -217,11 +238,12 @@ fn stat_or_lstat<'a>(
     nofollow: bool,
 ) -> R<(RValue, Ty, Repr)> {
     let path = path_of(b, &cx, cx.name())?;
+    let opts = stat_options(b, &cx, 1, &["bigint", "throwIfNoEntry"])?;
     // `true` unless the call said otherwise, which is node's default: a path
     // that is not there is an error unless something asked for a question
     // instead of an answer.
     let throws = b
-        .literal_flag_opt(arg_at(&cx, 1), "throwIfNoEntry", cx.span)?
+        .literal_flag_opt(opts, "throwIfNoEntry", cx.span)?
         .unwrap_or(true);
     let out = cx.ty.clone();
     let rv = b.rt_call(
@@ -235,6 +257,99 @@ fn stat_or_lstat<'a>(
         Repr::F64,
     );
     Ok((rv, out, cx.repr))
+}
+
+/// `fstatSync(fd, { bigint })`.
+pub fn fstat<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(e) = arg_at(&cx, 0) else {
+        return err(b.file, cx.span, "`fstatSync` needs a descriptor");
+    };
+    let (rv, t, r) = b.expr_as(e, &Ty::Num, Repr::F64)?;
+    let fd = b.materialise(rv, t, r);
+    stat_options(b, &cx, 1, &["bigint"])?;
+    let out = cx.ty.clone();
+    let rv = b.rt_call("ts_fstat_sync", vec![fd], out.clone(), Repr::F64);
+    Ok((rv, out, cx.repr))
+}
+
+/// `stat(path, { bigint })` and `lstat`, promised.
+pub fn stat_async<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    stat_or_lstat_async(b, cx, false)
+}
+
+pub fn lstat_async<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    stat_or_lstat_async(b, cx, true)
+}
+
+fn stat_or_lstat_async<'a>(
+    b: &mut Builder<'a>,
+    cx: Cx<'a>,
+    nofollow: bool,
+) -> R<(RValue, Ty, Repr)> {
+    let path = path_of(b, &cx, cx.name())?;
+    stat_options(b, &cx, 1, &["bigint"])?;
+    let out = cx.ty.clone();
+    let rv = b.rt_call(
+        "ts_stat_async",
+        vec![path, Operand::Const(Const::Bool(nofollow))],
+        out.clone(),
+        Repr::F64,
+    );
+    Ok((rv, out, Repr::F64))
+}
+
+/// `fh.stat({ bigint })`.
+pub fn fh_stat<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let h = cx.receiver(b)?;
+    stat_options(b, &cx, 0, &["bigint"])?;
+    let out = cx.ty.clone();
+    let rv = b.rt_call("ts_fh_stat", vec![h], out.clone(), Repr::F64);
+    Ok((rv, out, Repr::F64))
+}
+
+/// `fstatSync` held as a value, which is the call that wrote no options.
+///
+/// The same for the two below it. `values` is the member's required
+/// parameters and nothing else, so there is no `bigint` for one of these to
+/// have been handed.
+pub fn fstat_value<'a>(
+    b: &mut Builder<'a>,
+    values: &[(Operand, Ty, Repr)],
+    _: Span,
+) -> R<(RValue, Ty, Repr)> {
+    let rv = b.rt_call("ts_fstat_sync", vec![values[0].0.clone()], Ty::Stats, Repr::F64);
+    Ok((rv, Ty::Stats, Repr::F64))
+}
+
+pub fn stat_value<'a>(
+    b: &mut Builder<'a>,
+    values: &[(Operand, Ty, Repr)],
+    _: Span,
+) -> R<(RValue, Ty, Repr)> {
+    Ok(stat_or_lstat_value(b, values, false))
+}
+
+pub fn lstat_value<'a>(
+    b: &mut Builder<'a>,
+    values: &[(Operand, Ty, Repr)],
+    _: Span,
+) -> R<(RValue, Ty, Repr)> {
+    Ok(stat_or_lstat_value(b, values, true))
+}
+
+fn stat_or_lstat_value(
+    b: &mut Builder<'_>,
+    values: &[(Operand, Ty, Repr)],
+    nofollow: bool,
+) -> (RValue, Ty, Repr) {
+    let out = Ty::Promise(Box::new(Ty::Stats));
+    let rv = b.rt_call(
+        "ts_stat_async",
+        vec![values[0].0.clone(), Operand::Const(Const::Bool(nofollow))],
+        out.clone(),
+        Repr::F64,
+    );
+    (rv, out, Repr::F64)
 }
 
 /// The keys `globSync` reads. `exclude` is node's own and is a function, which
@@ -977,10 +1092,10 @@ pub fn callback<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
 
 /// `bigint: true`, refused by name rather than left out of the allowed list.
 ///
-/// Node has it and this does not, and the reason is not that nobody wrote it:
-/// a `Stats` here carries the doubles node exposes, and node's bigint form is
-/// a second set of fields with `Ns` suffixes rather than the same ones read
-/// another way.
+/// Node has it and `watchFile` here does not. It decides what the listener is
+/// handed, a `BigIntStats` pair in place of a `Stats` one, and a listener's
+/// parameters are the ones the member declares: nothing reads them off an
+/// option written beside it.
 fn no_bigint_stats<'a>(
     b: &Builder<'a>,
     e: &'a Expression<'a>,
@@ -996,9 +1111,10 @@ fn no_bigint_stats<'a>(
                 b.file,
                 span,
                 format!(
-                    "`{what}` has no `bigint` option: a `Stats` here carries the \
-                     numbers node exposes, and node's bigint form is a second \
-                     set of fields rather than the same ones read another way"
+                    "`{what}` has no `bigint` option: it decides whether the \
+                     listener is handed a `Stats` pair or a `BigIntStats` one, \
+                     and a listener's parameters are declared here rather than \
+                     read off an option"
                 ),
             );
         }

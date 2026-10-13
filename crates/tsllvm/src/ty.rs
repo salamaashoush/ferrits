@@ -530,6 +530,13 @@ pub enum Ty {
     /// completion on the loop thread like any other value a pool thread's work
     /// produces.
     Stats,
+    /// What `stat` answers where the call wrote `bigint: true`: the same
+    /// object read as `bigint`s, with the bits a `number` drops.
+    ///
+    /// A type of its own because node's is: `size` is a `number` on one and a
+    /// `bigint` on the other, so what a read of it means has to be known where
+    /// the read is written. The runtime object and its counting are `Stats`'s.
+    BigIntStats,
     /// What `fs.watchFile` answers: a path, the stat its last poll saw, and
     /// the repeating timer that takes the next one.
     ///
@@ -1910,6 +1917,7 @@ impl Ty {
             | Ty::Stdio
             | Ty::Date
             | Ty::Stats
+            | Ty::BigIntStats
             | Ty::StatWatcher
             | Ty::Dirent
             | Ty::ChildProcess
@@ -2146,6 +2154,7 @@ impl std::fmt::Display for Ty {
             Ty::Controller => f.write_str("AbortController"),
             Ty::Signal => f.write_str("AbortSignal"),
             Ty::Stats => f.write_str("Stats"),
+            Ty::BigIntStats => f.write_str("BigIntStats"),
             Ty::StatWatcher => f.write_str("StatWatcher"),
             Ty::Dirent => f.write_str("Dirent"),
             Ty::PerfEntry => f.write_str("PerformanceEntry"),
@@ -2623,6 +2632,9 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::Stdio, Some("WriteStream.prototype"), ("ts_stdio_dup", "ts_stdio_drop"), "@ts_elem_stdio"),
     b(Ty::Date, Some("Date.prototype"), ("ts_date_dup", "ts_date_drop"), "@ts_elem_date"),
     b(Ty::Stats, Some("Stats.prototype"), ("ts_stats_dup", "ts_stats_drop"), "@ts_elem_stats"),
+    // The same object and the same pair: what `bigint: true` changes is how
+    // the fields are read, which is the surface.
+    b(Ty::BigIntStats, Some("BigIntStats.prototype"), ("ts_stats_dup", "ts_stats_drop"), "@ts_elem_stats"),
     b(Ty::StatWatcher, Some("StatWatcher.prototype"), ("ts_statwatcher_dup", "ts_statwatcher_drop"), "@ts_elem_statwatcher"),
     b(Ty::Dirent, Some("Dirent.prototype"), ("ts_dirent_dup", "ts_dirent_drop"), "@ts_elem_dirent"),
     b(Ty::PerfEntry, Some("PerformanceEntry.prototype"), ("ts_perf_entry_dup", "ts_perf_entry_drop"), "@ts_elem_perf_entry"),

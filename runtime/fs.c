@@ -431,27 +431,36 @@ enum {
   TS_STAT_NS_N
 };
 
+// A `*Ms` index less the first of them is the time it names, which is what
+// lets one accessor answer both lists out of one store.
+static_assert(TS_STAT_N - TS_STAT_ATIME_MS == TS_STAT_NS_N &&
+                  TS_STAT_BIRTHTIME_MS - TS_STAT_ATIME_MS == TS_STAT_NS_BIRTHTIME,
+              "the `*Ms` fields and the `*Ns` fields are the same four times");
+
+// One object behind both of node's classes. `Stats` reads these as the
+// `number`s node exposes and `BigIntStats` reads them as `bigint`s, and which
+// of the two a value is was decided where `bigint: true` was written, so
+// nothing here records it.
+//
+// What is kept is what the kernel answered rather than either reading of it:
+// an inode number is 64 bits and a double holds 53, and a nanosecond count
+// for a current date needs 61, so a store of doubles could answer the first
+// class and not the second.
 typedef struct TsStats {
   int32_t rc;
   int32_t kind;
-  // Numbers, because that is what node exposes: `size` is a `number` there and
-  // not a `bigint` unless `bigint: true` was asked for.
-  double f[TS_STAT_N];
-  // A double cannot hold a nanosecond count: a current date needs 61 bits of
-  // it and a double rounds to about 400 nanoseconds there, so `atimeMs` is
-  // short of the digits `atimeInstant` prints. node keeps the pair for the
-  // same reason.
-  int64_t ns[TS_STAT_NS_N];
+  uint64_t i[TS_STAT_ATIME_MS];
+  // Seconds and nanoseconds apart, as a `timespec` holds them. Their sum in
+  // nanoseconds leaves 64 bits in the year 2262, which a file's time may be
+  // past, and node's own `*Ns` is a `bigint` with no such edge.
+  int64_t sec[TS_STAT_NS_N];
+  int64_t nsec[TS_STAT_NS_N];
 } TsStats;
 
 // Milliseconds since the epoch with the fractional part the timespec carries,
 // which is what node's `*Ms` fields hold.
-static double ts_ms(time_t sec, long nsec) {
+static double ts_ms(int64_t sec, int64_t nsec) {
   return (double)sec * 1000.0 + (double)nsec / 1e6;
-}
-
-static int64_t ts_ns(time_t sec, long nsec) {
-  return (int64_t)sec * 1000000000LL + (int64_t)nsec;
 }
 
 // One `stat` and the birth time beside it, which on Linux comes from a
@@ -572,16 +581,16 @@ static TsStats *stats_new(const FsStat *fs) {
   TsStats *s = ts_alloc((int64_t)sizeof(TsStats));
   s->rc = 1;
   s->kind = TS_OBJ_STATS;
-  s->f[TS_STAT_DEV] = (double)st->st_dev;
-  s->f[TS_STAT_INO] = (double)st->st_ino;
-  s->f[TS_STAT_MODE] = (double)st->st_mode;
-  s->f[TS_STAT_NLINK] = (double)st->st_nlink;
-  s->f[TS_STAT_UID] = (double)st->st_uid;
-  s->f[TS_STAT_GID] = (double)st->st_gid;
-  s->f[TS_STAT_RDEV] = (double)st->st_rdev;
-  s->f[TS_STAT_SIZE] = (double)st->st_size;
-  s->f[TS_STAT_BLKSIZE] = (double)st->st_blksize;
-  s->f[TS_STAT_BLOCKS] = (double)st->st_blocks;
+  s->i[TS_STAT_DEV] = (uint64_t)st->st_dev;
+  s->i[TS_STAT_INO] = (uint64_t)st->st_ino;
+  s->i[TS_STAT_MODE] = (uint64_t)st->st_mode;
+  s->i[TS_STAT_NLINK] = (uint64_t)st->st_nlink;
+  s->i[TS_STAT_UID] = (uint64_t)st->st_uid;
+  s->i[TS_STAT_GID] = (uint64_t)st->st_gid;
+  s->i[TS_STAT_RDEV] = (uint64_t)st->st_rdev;
+  s->i[TS_STAT_SIZE] = (uint64_t)st->st_size;
+  s->i[TS_STAT_BLKSIZE] = (uint64_t)st->st_blksize;
+  s->i[TS_STAT_BLOCKS] = (uint64_t)st->st_blocks;
 #if defined(__APPLE__)
   struct timespec at = st->st_atimespec, mt = st->st_mtimespec;
   struct timespec ct = st->st_ctimespec, bt = st->st_birthtimespec;
@@ -589,36 +598,63 @@ static TsStats *stats_new(const FsStat *fs) {
   struct timespec at = st->st_atim, mt = st->st_mtim;
   struct timespec ct = st->st_ctim, bt = fs->has_btime ? fs->btime : st->st_ctim;
 #endif
-  s->f[TS_STAT_ATIME_MS] = ts_ms(at.tv_sec, at.tv_nsec);
-  s->f[TS_STAT_MTIME_MS] = ts_ms(mt.tv_sec, mt.tv_nsec);
-  s->f[TS_STAT_CTIME_MS] = ts_ms(ct.tv_sec, ct.tv_nsec);
-  s->f[TS_STAT_BIRTHTIME_MS] = ts_ms(bt.tv_sec, bt.tv_nsec);
-  s->ns[TS_STAT_NS_ATIME] = ts_ns(at.tv_sec, at.tv_nsec);
-  s->ns[TS_STAT_NS_MTIME] = ts_ns(mt.tv_sec, mt.tv_nsec);
-  s->ns[TS_STAT_NS_CTIME] = ts_ns(ct.tv_sec, ct.tv_nsec);
-  s->ns[TS_STAT_NS_BIRTHTIME] = ts_ns(bt.tv_sec, bt.tv_nsec);
+  const struct timespec spec[TS_STAT_NS_N] = {
+      [TS_STAT_NS_ATIME] = at,
+      [TS_STAT_NS_MTIME] = mt,
+      [TS_STAT_NS_CTIME] = ct,
+      [TS_STAT_NS_BIRTHTIME] = bt,
+  };
+  for (int t = 0; t < TS_STAT_NS_N; t++) {
+    s->sec[t] = spec[t].tv_sec;
+    s->nsec[t] = spec[t].tv_nsec;
+  }
   return s;
 }
 
+// A field as the `number` node's `Stats` holds it. libuv's own structure is
+// unsigned throughout and node converts each field to a double from that.
 double ts_stats_field(TsStats *s, int64_t index) {
   if (index < 0 || index >= TS_STAT_N) trap("stat field out of range");
-  return s->f[index];
+  if (index < TS_STAT_ATIME_MS) return (double)s->i[index];
+  int64_t t = index - TS_STAT_ATIME_MS;
+  return ts_ms(s->sec[t], s->nsec[t]);
+}
+
+// One of the ten integers as the `bigint` node's `BigIntStats` holds it. Node
+// fills a `BigInt64Array` there, so the 64 bits are read signed.
+TsBigInt *ts_stats_big(TsStats *s, int64_t index) {
+  if (index < 0 || index >= TS_STAT_ATIME_MS) trap("stat field out of range");
+  return ts_bigint_from_i64((int64_t)s->i[index]);
+}
+
+static TsBigInt *stats_big_of(__int128 v) {
+  return ts_bigint_from_i128_words((int64_t)v, (int64_t)(v >> 64));
 }
 
 // The same four times a `*Ms` field holds, as a `bigint` of whole nanoseconds.
 //
-// node has these under `bigint: true` and this compiler has one `Stats` rather
-// than two shapes of it, so they are always here. `atimeInstant` and its three
-// siblings are built on them: `Temporal.Instant` holds nanoseconds, and a
-// `*Ms` double is short of about 400 of them for any date since 1970.
+// node has these under `bigint: true` alone and they are on both classes here.
+// `atimeInstant` and its three siblings are built on them: `Temporal.Instant`
+// holds nanoseconds, and a `*Ms` double is short of about 400 of them for any
+// date since 1970.
 TsBigInt *ts_stats_ns(TsStats *s, int64_t index) {
   if (index < 0 || index >= TS_STAT_NS_N) trap("stat field out of range");
-  return ts_bigint_from_i64(s->ns[index]);
+  return stats_big_of((__int128)s->sec[index] * 1000000000 + s->nsec[index]);
+}
+
+// A `*Ms` field of `BigIntStats`, which node computes as the nanoseconds over
+// a million and a `bigint` division truncates toward zero. A time before 1970
+// is negative seconds and a positive remainder, so toward zero is up there.
+TsBigInt *ts_stats_big_ms(TsStats *s, int64_t index) {
+  if (index < 0 || index >= TS_STAT_NS_N) trap("stat field out of range");
+  int64_t sec = s->sec[index], nsec = s->nsec[index];
+  int64_t part = sec < 0 ? (nsec + 999999) / 1000000 : nsec / 1000000;
+  return stats_big_of((__int128)sec * 1000 + part);
 }
 
 // `(mode & S_IFMT) == kind`, with the kind a constant the table passes.
 int32_t ts_stats_mode_is(TsStats *s, int64_t kind) {
-  unsigned mode = (unsigned)s->f[TS_STAT_MODE];
+  unsigned mode = (unsigned)s->i[TS_STAT_MODE];
   return (mode & (unsigned)S_IFMT) == (unsigned)kind;
 }
 
@@ -4654,12 +4690,17 @@ TS_ELEM_OPS(ts_elem_statwatcher, void, ts_statwatcher_dup, ts_statwatcher_drop);
 // `blksize` follow the size they are derived from and are out with it.
 // Comparing all fourteen made every read of a watched file an event.
 static int sw_same(const TsStats *a, const TsStats *b) {
-  static const int fields[] = {
-      TS_STAT_DEV,      TS_STAT_INO,      TS_STAT_MODE,        TS_STAT_NLINK,
-      TS_STAT_UID,      TS_STAT_GID,      TS_STAT_RDEV,        TS_STAT_SIZE,
-      TS_STAT_MTIME_MS, TS_STAT_CTIME_MS, TS_STAT_BIRTHTIME_MS};
+  static const int fields[] = {TS_STAT_DEV, TS_STAT_INO, TS_STAT_MODE,
+                               TS_STAT_NLINK, TS_STAT_UID, TS_STAT_GID,
+                               TS_STAT_RDEV, TS_STAT_SIZE};
   for (size_t i = 0; i < sizeof fields / sizeof *fields; i++) {
-    if (a->f[fields[i]] != b->f[fields[i]]) return 0;
+    if (a->i[fields[i]] != b->i[fields[i]]) return 0;
+  }
+  static const int when[] = {TS_STAT_NS_MTIME, TS_STAT_NS_CTIME,
+                             TS_STAT_NS_BIRTHTIME};
+  for (size_t i = 0; i < sizeof when / sizeof *when; i++) {
+    if (a->sec[when[i]] != b->sec[when[i]]) return 0;
+    if (a->nsec[when[i]] != b->nsec[when[i]]) return 0;
   }
   return 1;
 }

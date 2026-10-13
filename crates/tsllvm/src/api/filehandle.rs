@@ -33,7 +33,10 @@ members! {
         opt1 appendFile(_, _) -> _ from write_file_ty =
             Lower::Custom(crate::build::lower::fs::fh_append_file);
 
-        fn stat() -> (Promise<Stats>) = Lower::Rt("ts_fh_stat", &[Recv]);
+        // `{ bigint: true }` answers a `BigIntStats`, read at the call as
+        // `fs`'s own is.
+        opt0 stat(Opts) -> _ from stat_ty =
+            Lower::Custom(crate::build::lower::fs::fh_stat);
         fn truncate(Num) -> (Promise<Void>) =
             Lower::Rt("ts_fh_truncate", &[Recv, At(0)]);
         fn chmod(Num) -> (Promise<Void>) = Lower::Rt("ts_fh_chmod", &[Recv, At(0)]);
@@ -99,6 +102,10 @@ fn read_file_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 fn write_file_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     super::fs::write_data_at(r, 0, "writeFile")?;
     Ok(Ty::Promise(Box::new(Ty::Void)))
+}
+
+fn stat_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    Ok(Ty::Promise(Box::new(super::fs::stats_class(r, 0, "stat")?)))
 }
 
 /// `{ bytesRead, buffer }` and its three siblings, in a promise.

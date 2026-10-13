@@ -9,6 +9,11 @@
 //! `atime`, `mtime`, `ctime` and `birthtime` are the same instants as the
 //! `*Ms` fields wrapped in a `Date`, which is the one pair of calls here that
 //! is not a single helper.
+//!
+//! Two surfaces over one object. `BigIntStats` is what the same calls answer
+//! where `bigint: true` was written, and it reads the fields `Stats` reads as
+//! `bigint`s: `ts_stats_big` for the ten integers and `ts_stats_big_ms` for
+//! the four times in whole milliseconds.
 
 use super::*;
 
@@ -35,11 +40,12 @@ pub const BIRTHTIME_MS: i64 = 13;
 
 // The nanosecond half is its own list and its own index, because it is four
 // fields rather than fourteen. `runtime/fs.c` names the same four in the same
-// order.
-const ATIME_NS: i64 = 0;
-const MTIME_NS: i64 = 1;
-const CTIME_NS: i64 = 2;
-const BIRTHTIME_NS: i64 = 3;
+// order. Public for the reason the four above are: the `Date` half of a
+// `BigIntStats` is built from these.
+pub const ATIME_NS: i64 = 0;
+pub const MTIME_NS: i64 = 1;
+pub const CTIME_NS: i64 = 2;
+pub const BIRTHTIME_NS: i64 = 3;
 
 // POSIX's `S_IFMT` kinds. They are the same numbers on every platform this
 // builds for, which is why they can be constants in a table rather than
@@ -94,9 +100,9 @@ members! {
             Lower::CustomProp(crate::build::lower::stats::ctime);
         prop birthtime() -> Date =
             Lower::CustomProp(crate::build::lower::stats::birthtime);
-        // The same four times as whole nanoseconds. node has these under
-        // `bigint: true` and this compiler has one `Stats` rather than two
-        // shapes of it, so they are always here.
+        // The same four times as whole nanoseconds. node has these on
+        // `BigIntStats` alone, and they are here as well because node's
+        // `Stats` has the four instants and an instant needs them.
         //
         // They are what `atimeInstant` and its three siblings are built on,
         // and those are in `lib/global/temporal/extend.ts` rather than here: a
@@ -109,5 +115,58 @@ members! {
         prop ctimeNs() -> BigInt = Lower::Rt("ts_stats_ns", &[Recv, Const(I(CTIME_NS))]);
         prop birthtimeNs() -> BigInt =
             Lower::Rt("ts_stats_ns", &[Recv, Const(I(BIRTHTIME_NS))]);
+    }
+
+    // What `stat` answers under `bigint: true`. The same object, so the same
+    // indices, read with every bit the kernel answered: an inode number is 64
+    // bits and `Stats.prototype.ino` above is the 53 of them a double keeps.
+    "BigIntStats.prototype" {
+        prop dev() -> BigInt = Lower::Rt("ts_stats_big", &[Recv, Const(I(DEV))]);
+        prop ino() -> BigInt = Lower::Rt("ts_stats_big", &[Recv, Const(I(INO))]);
+        prop mode() -> BigInt = Lower::Rt("ts_stats_big", &[Recv, Const(I(MODE))]);
+        prop nlink() -> BigInt = Lower::Rt("ts_stats_big", &[Recv, Const(I(NLINK))]);
+        prop uid() -> BigInt = Lower::Rt("ts_stats_big", &[Recv, Const(I(UID))]);
+        prop gid() -> BigInt = Lower::Rt("ts_stats_big", &[Recv, Const(I(GID))]);
+        prop rdev() -> BigInt = Lower::Rt("ts_stats_big", &[Recv, Const(I(RDEV))]);
+        prop size() -> BigInt = Lower::Rt("ts_stats_big", &[Recv, Const(I(SIZE))]);
+        prop blksize() -> BigInt = Lower::Rt("ts_stats_big", &[Recv, Const(I(BLKSIZE))]);
+        prop blocks() -> BigInt = Lower::Rt("ts_stats_big", &[Recv, Const(I(BLOCKS))]);
+        // Whole milliseconds here, where `Stats` carries the fraction: node
+        // divides the nanoseconds by a million and a `bigint` has no fraction
+        // to keep.
+        prop atimeMs() -> BigInt = Lower::Rt("ts_stats_big_ms", &[Recv, Const(I(ATIME_NS))]);
+        prop mtimeMs() -> BigInt = Lower::Rt("ts_stats_big_ms", &[Recv, Const(I(MTIME_NS))]);
+        prop ctimeMs() -> BigInt = Lower::Rt("ts_stats_big_ms", &[Recv, Const(I(CTIME_NS))]);
+        prop birthtimeMs() -> BigInt =
+            Lower::Rt("ts_stats_big_ms", &[Recv, Const(I(BIRTHTIME_NS))]);
+        prop atimeNs() -> BigInt = Lower::Rt("ts_stats_ns", &[Recv, Const(I(ATIME_NS))]);
+        prop mtimeNs() -> BigInt = Lower::Rt("ts_stats_ns", &[Recv, Const(I(MTIME_NS))]);
+        prop ctimeNs() -> BigInt = Lower::Rt("ts_stats_ns", &[Recv, Const(I(CTIME_NS))]);
+        prop birthtimeNs() -> BigInt =
+            Lower::Rt("ts_stats_ns", &[Recv, Const(I(BIRTHTIME_NS))]);
+
+        fn isFile() -> Bool = Lower::Rt("ts_stats_mode_is", &[Recv, Const(I(IFREG))]);
+        fn isDirectory() -> Bool =
+            Lower::Rt("ts_stats_mode_is", &[Recv, Const(I(IFDIR))]);
+        fn isSymbolicLink() -> Bool =
+            Lower::Rt("ts_stats_mode_is", &[Recv, Const(I(IFLNK))]);
+        fn isFIFO() -> Bool = Lower::Rt("ts_stats_mode_is", &[Recv, Const(I(IFIFO))]);
+        fn isSocket() -> Bool = Lower::Rt("ts_stats_mode_is", &[Recv, Const(I(IFSOCK))]);
+        fn isCharacterDevice() -> Bool =
+            Lower::Rt("ts_stats_mode_is", &[Recv, Const(I(IFCHR))]);
+        fn isBlockDevice() -> Bool =
+            Lower::Rt("ts_stats_mode_is", &[Recv, Const(I(IFBLK))]);
+
+        // The whole milliseconds above in a `Date`, which is not always the
+        // `Date` a `Stats` of the same file answers: that one rounds the
+        // fraction and this one never had it.
+        prop atime() -> Date =
+            Lower::CustomProp(crate::build::lower::stats::big_atime);
+        prop mtime() -> Date =
+            Lower::CustomProp(crate::build::lower::stats::big_mtime);
+        prop ctime() -> Date =
+            Lower::CustomProp(crate::build::lower::stats::big_ctime);
+        prop birthtime() -> Date =
+            Lower::CustomProp(crate::build::lower::stats::big_birthtime);
     }
 }

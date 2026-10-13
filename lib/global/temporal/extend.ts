@@ -32,6 +32,12 @@ declare global {
     ctimeInstant: Instant;
     birthtimeInstant: Instant;
   }
+  interface BigIntStats {
+    atimeInstant: Instant;
+    mtimeInstant: Instant;
+    ctimeInstant: Instant;
+    birthtimeInstant: Instant;
+  }
 }
 
 // The count straight rather than `Instant.fromEpochMilliseconds`, which is
@@ -61,6 +67,32 @@ Object.defineProperty(Stats.prototype, "ctimeInstant", {
 });
 
 Object.defineProperty(Stats.prototype, "birthtimeInstant", {
+  get() {
+    return new Instant(this.birthtimeNs);
+  },
+});
+
+// The same four on what `stat` answers under `bigint: true`, which is a
+// second class in node and so a second surface here.
+Object.defineProperty(BigIntStats.prototype, "atimeInstant", {
+  get() {
+    return new Instant(this.atimeNs);
+  },
+});
+
+Object.defineProperty(BigIntStats.prototype, "mtimeInstant", {
+  get() {
+    return new Instant(this.mtimeNs);
+  },
+});
+
+Object.defineProperty(BigIntStats.prototype, "ctimeInstant", {
+  get() {
+    return new Instant(this.ctimeNs);
+  },
+});
+
+Object.defineProperty(BigIntStats.prototype, "birthtimeInstant", {
   get() {
     return new Instant(this.birthtimeNs);
   },

@@ -68,3 +68,62 @@ pub fn birthtime<'a>(
 ) -> R<(RValue, Ty, Repr)> {
     wrap(b, recv, span, crate::api::stats::BIRTHTIME_MS, "birthtime")
 }
+
+/// The same four on a `BigIntStats`, which is node's
+/// `new Date(Number(this.atimeMs))`: the `*Ms` field there is a `bigint` of
+/// whole milliseconds, so there is no fraction to round and the instant is the
+/// millisecond a truncation answers.
+fn wrap_whole<'a>(
+    b: &mut Builder<'a>,
+    recv: Option<(Operand, Ty)>,
+    span: Span,
+    field: i64,
+    what: &str,
+) -> R<(RValue, Ty, Repr)> {
+    let Some((s, _)) = recv else {
+        return err(b.file, span, format!("`{what}` needs a receiver"));
+    };
+    let ms = b.rt_call(
+        "ts_stats_big_ms",
+        vec![s, Operand::Const(Const::Int(field))],
+        Ty::BigInt,
+        Repr::F64,
+    );
+    let ms = b.into_temp(ms, Ty::BigInt, Repr::F64);
+    let whole = b.rt_call("ts_bigint_to_f64", vec![ms], Ty::Num, Repr::F64);
+    let whole = b.into_temp(whole, Ty::Num, Repr::F64);
+    let rv = b.rt_call("ts_date_new", vec![whole], Ty::Date, Repr::F64);
+    Ok((rv, Ty::Date, Repr::F64))
+}
+
+pub fn big_atime<'a>(
+    b: &mut Builder<'a>,
+    recv: Option<(Operand, Ty)>,
+    span: Span,
+) -> R<(RValue, Ty, Repr)> {
+    wrap_whole(b, recv, span, crate::api::stats::ATIME_NS, "atime")
+}
+
+pub fn big_mtime<'a>(
+    b: &mut Builder<'a>,
+    recv: Option<(Operand, Ty)>,
+    span: Span,
+) -> R<(RValue, Ty, Repr)> {
+    wrap_whole(b, recv, span, crate::api::stats::MTIME_NS, "mtime")
+}
+
+pub fn big_ctime<'a>(
+    b: &mut Builder<'a>,
+    recv: Option<(Operand, Ty)>,
+    span: Span,
+) -> R<(RValue, Ty, Repr)> {
+    wrap_whole(b, recv, span, crate::api::stats::CTIME_NS, "ctime")
+}
+
+pub fn big_birthtime<'a>(
+    b: &mut Builder<'a>,
+    recv: Option<(Operand, Ty)>,
+    span: Span,
+) -> R<(RValue, Ty, Repr)> {
+    wrap_whole(b, recv, span, crate::api::stats::BIRTHTIME_NS, "birthtime")
+}

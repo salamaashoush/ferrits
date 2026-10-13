@@ -142,11 +142,17 @@ impl<'a> Builder<'a> {
         Ok(self.materialise(rv, ty, repr))
     }
 
+    /// What a member of a sum answers for a read of `name`, where that is
+    /// written down: a field, a getter, or a property the table declares at a
+    /// type of its own. `size` is a `number` on a `Stats` and a `bigint` on a
+    /// `BigIntStats`, exactly as it may be on two classes. A table property
+    /// whose type a rule works out says nothing here.
     fn field_ty(&self, base: &Ty, name: &str) -> Option<Ty> {
         match base.inner() {
-            Ty::Shape(shape) => self.a.shapes[*shape as usize].field(name).map(|(_, field)| field.ty.clone()),
-            Ty::Class(class) => self.a.classes.get(class)?.field(name).map(|(_, field)| field.ty.clone()),
-            _ => None,
+            Ty::Shape(_) | Ty::Class(_) => self.a.data_member(base, name),
+            builtin => crate::api::property_on(builtin, name)
+                .filter(|m| !m.return_inferred && m.ret_from.is_none())
+                .map(|m| (m.ret)(builtin)),
         }
     }
 

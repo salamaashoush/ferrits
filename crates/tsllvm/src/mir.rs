@@ -1731,6 +1731,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Controller
         | Ty::Signal
         | Ty::Stats
+        | Ty::BigIntStats
         | Ty::StatWatcher
         | Ty::Dirent
         | Ty::ChildProcess

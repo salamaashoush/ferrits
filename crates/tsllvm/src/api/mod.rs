@@ -431,8 +431,16 @@ impl Member {
         if self.value.is_none() && !self.plain_call() {
             return None;
         }
-        let params = (self.params)(&Ty::Void).into_iter()
+        let mut params: Vec<Ty> = (self.params)(&Ty::Void).into_iter()
             .map(|ty| if ty == Ty::Void { Ty::Unknown } else { ty }).collect();
+        // A rule reads what a call wrote in its optional arguments, and a
+        // function value has no call to read: it is the member with what it
+        // requires. `fs.fstatSync` held as a value takes a descriptor and
+        // answers a `Stats`, there being nowhere for `bigint: true` to have
+        // been written.
+        if self.ret_from.is_some() && !self.is_variadic {
+            params.truncate(self.min);
+        }
         Some(Ty::Fn(Box::new(crate::ty::FnTy::with_rest(
             params, (self.ret)(&Ty::Void), self.min, false,
         ))))
@@ -604,6 +612,7 @@ macro_rules! t {
     ($r:expr, Void) => { Ty::Void };
     ($r:expr, Never) => { Ty::Never };
     ($r:expr, Stats) => { Ty::Stats };
+    ($r:expr, BigIntStats) => { Ty::BigIntStats };
     ($r:expr, StatWatcher) => { Ty::StatWatcher };
     ($r:expr, Dirent) => { Ty::Dirent };
     ($r:expr, PerfEntry) => { Ty::PerfEntry };
@@ -1204,6 +1213,9 @@ pub fn constructible(module: &str, name: &str) -> bool {
 /// else.
 pub static MODULE_TYPES: &[(&str, &[&str])] = &[
     ("stream/web", &["ReadableStreamReadDoneResult", "ReadableStreamReadResult", "ReadableStreamReadValueResult"]),
+    // A class in node and not one it exports: `fs.BigIntStats` is
+    // `undefined` there, so the name is a type and never a value.
+    ("fs", &["BigIntStats"]),
     // The records a module's calls answer, under the names node's typings
     // give them.
     ("net", &["AddressInfo"]),

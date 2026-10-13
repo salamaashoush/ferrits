@@ -113,6 +113,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     // 400 of them for any date since 1970, which is the difference between
     // `atimeMs` and what `atimeInstant` has to print.
     rt("ts_stats_ns", "ptr", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // The same store read as `BigIntStats` reads it: one of the ten integers
+    // with every bit the kernel answered, and a `*Ms` field as the nanoseconds
+    // over a million.
+    rt("ts_stats_big", "ptr", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_stats_big_ms", "ptr", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_stats_mode_is", "i32", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_stats_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_stats_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
