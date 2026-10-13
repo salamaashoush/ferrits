@@ -1722,8 +1722,11 @@ TS_ELEM_OPS_CHILD(ts_elem_map, TsMap, ts_map_dup, ts_map_drop,
 // holds `unknown`s. `TsMap` is opaque everywhere else and stays so.
 const TsElemOps *tsi_map_vops(const TsMap *m) { return m->vops; }
 
+// The first one handed over stays. It is the reader for the type the table
+// was made at, and a table that then travels under a wider type is handed
+// that type's, which reads its slots as what they are not.
 void ts_map_set_property_get(TsMap *m, TsPropertyGet get) {
-  if (m) m->property_get = get;
+  if (m && !m->property_get) m->property_get = get;
 }
 
 void ts_map_set_query(TsMap *m, void *(*query)(void *, void *, int64_t)) {
@@ -2906,12 +2909,102 @@ int32_t ts_set_is_disjoint_from(TsMap *a, TsMap *b) {
 
 void ts_map_extend(TsMap *into, TsMap *from) {
   if (!into || !from) return;
+  // A table of one value type read under a name that says `unknown`s, copied
+  // into one that holds them: each value goes over as the `unknown` it is
+  // read as, where copying the slot would put a bare number among tagged
+  // words.
+  const int boxes = into != from && into->vops && into->vops->any == TSI_ANY_UNKNOWN && from->vops
+                    && from->vops->any != TSI_ANY_UNKNOWN && ts_map_values_boxable(from);
   for (int64_t i = 0; i < from->used; i++) {
     if (!from->entries[i].live) continue;
     MapEntry *e = &from->entries[i];
+    if (boxes) {
+      uint64_t word = ts_map_slot_unknown(from, &e->val);
+      ts_map_set_value(into, e->kn, e->ks, word);
+      tsi_unknown_ops->drop((void *)(uintptr_t)word);
+      continue;
+    }
     // Snapshot before mutation: into and from may be the same table, and
     // replacing an entry releases and clears its previous value.
     uint64_t value = e->val;
     ts_map_set_value(into, e->kn, e->ks, value);
   }
+}
+
+// A record's values as `unknown`s, for a reader that knows the table only as
+// a record of them. One that holds them answers what `ts_record_values`
+// does; one of another value type, held under the wider name, has each value
+// read out as the `unknown` it is.
+TsArray *ts_record_values_unknown(TsMap *m) {
+  TsArray *held = ts_record_values(m);
+  if (!m->vops || m->vops->any == TSI_ANY_UNKNOWN) return held;
+  // By the table's own operations and not the listing's: a table holds every
+  // number as a double whatever its listing says of its slots.
+  TsArray *out = ts_array_new(TS_PTR, 0, tsi_unknown_ops);
+  for (int64_t i = 0; i < held->len; i++) {
+    uint64_t slot = 0;
+    memcpy(&slot, held->data + i * held->elem_size, (size_t)held->elem_size);
+    uint64_t word = ts_map_slot_unknown(m, &slot);
+    ts_store_ptr(ts_array_push_slot(out), (void *)(uintptr_t)word);
+  }
+  ts_array_drop(held);
+  return out;
+}
+
+// `record[key] = value` through a name that says the record holds `unknown`s.
+//
+// The table may be one of another value type, and what goes into its slot
+// has to be that: a number where it holds numbers. TypeScript lets the
+// wider name store anything and node stores it; here a value the table
+// cannot hold stops the program, the alternative being a slot the table's
+// own readers would misread.
+void ts_map_set_str_unknown(TsMap *m, TsString *key, void *value) {
+  const TsElemOps *ops = m->vops;
+  const int32_t any = ops ? ops->any : TSI_ANY_NONE;
+  if (any == TSI_ANY_UNKNOWN) {
+    ts_map_set_str(m, key, (uint64_t)(uintptr_t)value);
+    return;
+  }
+  const uintptr_t bits = (uintptr_t)value;
+  void *bare = (void *)(bits & ~(uintptr_t)7);
+  const int slot = value && value != tsi_null ? tsi_unknown_slot[bits & 7] : TSI_UNK_NULL;
+  uint64_t stored = 0;
+  int fits = 0;
+  switch (any) {
+    case TSI_ANY_OPT_NUM:
+      if (slot == TSI_UNK_NULL) {
+        stored = value ? TS_OPT_NUM_NULL : TS_OPT_NUM_UNDEF;
+        fits = 1;
+        break;
+      }
+      [[fallthrough]];
+    // A table holds every number as a double, whichever of the two its
+    // operations say.
+    case TSI_ANY_F64:
+    case TSI_ANY_INT:
+      if (slot == TSI_UNK_NUM) {
+        memcpy(&stored, bare, sizeof stored);
+        fits = 1;
+      }
+      break;
+    case TSI_ANY_BOOL:
+      if (slot == TSI_UNK_BOOL) {
+        stored = value == tsi_unknown_true;
+        fits = 1;
+      }
+      break;
+    case TSI_ANY_STR:
+      if (slot == TSI_UNK_STR) {
+        stored = (uint64_t)(uintptr_t)bare;
+        fits = 1;
+      }
+      break;
+    default: break;
+  }
+  if (!fits) {
+    tsi_throw_named("TypeError",
+                    "this record holds values of one type under a name that takes any, and "
+                    "the value stored through that name is not of that type");
+  }
+  ts_map_set_str(m, key, stored);
 }

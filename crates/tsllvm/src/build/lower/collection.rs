@@ -757,6 +757,17 @@ impl<'a> Builder<'a> {
         self.map_read_slot(recv, call, vty, ty, repr)
     }
 
+    /// Whether a table read at this value type may hold another: a record
+    /// of `unknown`s in a program that holds a typed record under that name.
+    pub(in crate::build) fn reads_widened(&self, vty: &Ty) -> bool {
+        matches!(vty, Ty::Unknown | Ty::Any) && self.a.records_widened.get()
+    }
+
+    /// The helper that lists a record's values at this type.
+    pub(in crate::build) fn record_values(&self, vty: &Ty) -> &'static str {
+        if self.reads_widened(vty) { "ts_record_values_unknown" } else { "ts_record_values" }
+    }
+
     fn map_read_slot(
         &mut self, recv: Operand, call: RValue, vty: &Ty, ty: Ty, repr: Repr,
     ) -> RValue {
@@ -780,7 +791,14 @@ impl<'a> Builder<'a> {
         let join = self.fresh();
         self.terminate(Term::If { cond: found, then: hit, else_: miss });
         self.start(hit);
-        let v = if held {
+        let v = if self.reads_widened(vty) {
+            // The table may be one of another value type under this name:
+            // it answers the slot as an `unknown` whatever it holds.
+            let word = self.rt_call("ts_map_slot_unknown",
+                vec![recv.clone(), Operand::Copy(Place::Local(slot))], Ty::Num, Repr::Int);
+            let bits = self.into_temp(word, Ty::Num, Repr::Int);
+            self.into_temp(RValue::FromBits(bits, Ty::Unknown), vty.clone(), Repr::F64)
+        } else if held {
             self.into_temp(RValue::Load(Place::Cell(slot)), vty.clone(), Repr::F64)
         } else {
             let bits = self.into_temp(RValue::Load(Place::Cell(slot)), Ty::Num, Repr::Int);

@@ -1040,7 +1040,7 @@ impl<'a> Builder<'a> {
                 if a.operator == AssignmentOperator::Assign {
                     let (vrv, vt, vr) = self.expr_as(&a.right, &v, Repr::F64)?;
                     let val = self.materialise(vrv, vt, vr);
-                    self.dict_set(d, k, val.clone());
+                    self.dict_set_at(d, k, val.clone(), &v);
                     return Ok((RValue::Use(val), (*v).clone(), Repr::F64));
                 }
                 // `(groups[k] ??= []).push(x)`: the entry is read once as
@@ -1367,7 +1367,7 @@ impl<'a> Builder<'a> {
         self.start(store);
         let (rv, vt, vr) = self.expr_as(&a.right, v, Repr::F64)?;
         let value = self.materialise(rv, vt.clone(), vr);
-        self.dict_set(d, k, value.clone());
+        self.dict_set_at(d, k, value.clone(), v);
         if let Some(out) = out {
             let (rv, _, _) = self.convert(RValue::Use(value), vt, vr, &want, wr);
             self.emit(StmtKind::Assign(Place::Local(out), rv));
@@ -1407,7 +1407,7 @@ impl<'a> Builder<'a> {
         let (val, ty, repr) = self.compound_value(a, old, &opt, Repr::F64, &vty, Repr::F64)?;
         let (stored, st, sr) = self.convert(RValue::Use(val.clone()), ty.clone(), repr, v, Repr::F64);
         let stored = self.materialise(stored, st, sr);
-        self.dict_set(d, k, stored);
+        self.dict_set_at(d, k, stored, v);
         Ok((val, ty, repr))
     }
 

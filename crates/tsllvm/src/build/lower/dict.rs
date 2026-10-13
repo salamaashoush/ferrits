@@ -36,6 +36,17 @@ impl<'a> Builder<'a> {
         self.map_read(recv, MapKey::Str(key), vty, ty, repr)
     }
 
+    /// `d[k] = v` through a name declared a record of `unknown`s, where the
+    /// table may be one of another value type: the table takes the value as
+    /// what it holds, and stops the program on one it cannot hold.
+    pub(in crate::build) fn dict_set_at(&mut self, recv: Operand, key: Operand, value: Operand, vty: &Ty) {
+        if !self.reads_widened(vty) {
+            return self.dict_set(recv, key, value);
+        }
+        let call = self.rt_call("ts_map_set_str_unknown", vec![recv, key, value], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(call));
+    }
+
     /// `d[k] = v`.
     pub(in crate::build) fn dict_set(
         &mut self,

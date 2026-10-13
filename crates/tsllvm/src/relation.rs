@@ -217,6 +217,20 @@ impl TypeRelation<'_> {
             // view; the hole this leaves is `tsc`'s own, a write through the
             // wider view storing something the narrower one would not have
             // taken, and it is a wrong string rather than a wrong layout.
+            // A record of values an `unknown` has a shape for, where a record
+            // of `unknown`s is declared: the same table under the wider
+            // name. Its slots are still what it was made with, which is what
+            // every reader through the wider name asks it from then on.
+            (Ty::Dict(a), Ty::Dict(b))
+                if matches!(**b, Ty::Unknown)
+                    && !matches!(**a, Ty::Unknown | Ty::Any)
+                    && !self.type_level
+                    && crate::ty::describable(a)
+                    && crate::rt::any_kind(a.inner(), false) != 9 =>
+            {
+                self.a.records_widened.set(true);
+                true
+            }
             (Ty::Dict(a), Ty::Dict(b)) => self.compatible(a, b) && self.same_slot(a, b),
             (Ty::Gen(a), Ty::Gen(b)) | (Ty::AsyncGen(a), Ty::AsyncGen(b)) => {
                 self.compatible(a, b)

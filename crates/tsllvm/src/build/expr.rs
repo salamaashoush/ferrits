@@ -682,7 +682,9 @@ impl<'a> Builder<'a> {
             }
             _ => rv,
         };
-        let rv = if matches!(ty.inner(), Ty::Dict(_)) && *want == Ty::Unknown {
+        let widened_record = matches!((ty.inner(), want.inner()),
+            (Ty::Dict(held), Ty::Dict(read)) if **read == Ty::Unknown && !matches!(**held, Ty::Unknown | Ty::Any));
+        let rv = if matches!(ty.inner(), Ty::Dict(_)) && (*want == Ty::Unknown || widened_record) {
             let value = self.materialise(rv, ty.clone(), repr);
             match self.property_getter(ty.inner()) {
                 Ok(getter) => {

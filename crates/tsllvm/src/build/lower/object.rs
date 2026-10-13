@@ -296,10 +296,13 @@ impl<'a> Builder<'a> {
                         _ => Ty::Void,
                     };
                     self.runtime_array(&e, prop, c.span)?;
-                    let helper = if own_names { "ts_record_own_names" } else if prop == "keys" { "ts_record_keys" } else { "ts_record_values" };
+                    let helper = if own_names { "ts_record_own_names" } else if prop == "keys" { "ts_record_keys" } else { self.record_values(&e) };
                     self.rt_call(helper, vec![o], ty.clone(), repr)
                 }
-                "entries" => self.zip_entries(o, "ts_record_keys", "ts_record_values", &Ty::Str, &v, c.span)?,
+                "entries" => {
+                    let values = self.record_values(&v);
+                    self.zip_entries(o, "ts_record_keys", values, &Ty::Str, &v, c.span)?
+                }
                 other => {
                     return err(
                         self.file,

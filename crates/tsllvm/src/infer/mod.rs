@@ -2172,6 +2172,11 @@ pub struct Analysis {
     pub json_described: Vec<Ty>,
     pub dynamic_prototypes: std::cell::Cell<bool>,
     pub value_views: std::cell::RefCell<std::collections::BTreeSet<(ValueProducer, Ty, Ty)>>,
+    /// Whether some record of a declared value type is held where a
+    /// `Record<string, unknown>` is declared. A table then may not hold what
+    /// that type says, so a read, a listing and a store through it ask the
+    /// table; in a program that never does this they are what they were.
+    pub records_widened: std::cell::Cell<bool>,
     /// What a function of one of node's modules answers called as a method
     /// of a structural type the module was taken as, keyed by the module,
     /// the type's layout and the method's name.
