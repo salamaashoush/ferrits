@@ -727,7 +727,12 @@ impl<'a> Infer<'a> {
                 // which the builder tests the way `instanceof` does and stops
                 // on where the value is something else.
                 let downcast = Self::downcast_base(&self.a, &got, &want).is_some();
-                if !downcast
+                // A record that is a part of node's object, asserted to a type
+                // naming a member it leaves out: the relation refuses it, and
+                // this is the sentence that says which member.
+                if let Some(why) = crate::api::record::left_out(&self.a.shapes, &got, &want) {
+                    self.err(a.span, why);
+                } else if !downcast
                     && !unwrapping
                     && !indexed
                     && !crate::ty::reads_unknown_slots(&got, &want)

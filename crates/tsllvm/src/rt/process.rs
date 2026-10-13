@@ -81,4 +81,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_memory_usage", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_cpu_usage", "ptr", &["double", "double", "ptr"], Flag::NOUNWIND),
     rt("ts_resource_usage", "ptr", &["ptr"], Flag::NOUNWIND),
+    // `runtime/os.c`, being mostly what the machine is: the report and the
+    // header inside it, each with its own counting operations.
+    rt("ts_process_report", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    // `runtime/async.c`, which owns the timers and the check queue it counts.
+    rt("ts_active_resources", "ptr", &[], f(Flag::NOUNWIND, Flag::LOOP)),
 ];

@@ -6,6 +6,7 @@
 // from `/proc/stat` and `/proc/cpuinfo`, because the numbers a different
 // source answers are different numbers.
 #include "collections.h"
+#include "date.h"
 #include "except.h"
 #include "rt.h"
 #include "text.h"
@@ -19,7 +20,12 @@
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/utsname.h>
+#include <time.h>
 #include <unistd.h>
+
+#if defined(__GLIBC__)
+#include <gnu/libc-version.h>
+#endif
 
 #ifdef __wasi__
 // WASI has no scheduler and no load to report: a process is at the
@@ -475,9 +481,106 @@ TsRecUserInfo *ts_os_user_info(const TsElemOps *ops) {
   r->gid = (double)got->pw_gid;
   r->username = ts_str_new_lit(got->pw_name ? got->pw_name : "");
   r->homedir = ts_str_new_lit(got->pw_dir ? got->pw_dir : "");
-  // `null` where the platform has no shell, which is the pointer being absent:
-  // `string | null` is one slot and the release leaves a null alone.
-  r->shell = got->pw_shell ? ts_str_new_lit(got->pw_shell) : NULL;
+  // `null` where the platform has no shell, which is the singleton and not a
+  // null pointer: a null pointer is `undefined`, and this field, being a
+  // `string | null`, reads one as a string.
+  r->shell = got->pw_shell ? ts_str_new_lit(got->pw_shell) : tsi_null;
   return r;
 #endif
+}
+
+// ---------------------------------------------------------------- the report
+
+// `process.report.getReport().header`, in layout order. The word after the
+// fields says which keys are there, one bit a field in that order: node
+// leaves `cwd` and the two glibc keys out rather than answering `undefined`.
+typedef struct {
+  TsString *arch;
+  TsString *cwd;
+  TsString *dumpEventTime;
+  TsString *dumpEventTimeStamp;
+  TsString *event;
+  TsString *filename;
+  TsString *glibcVersionCompiler;
+  TsString *glibcVersionRuntime;
+  TsString *host;
+  TsString *osMachine;
+  TsString *osName;
+  TsString *osRelease;
+  TsString *osVersion;
+  TsString *platform;
+  double processId;
+  TsString *trigger;
+  double wordSize;
+  int32_t present;
+} TsRecReportHeader;
+
+#define TSI_REPORT_FIELDS 17
+#define TSI_REPORT_HAS_CWD (1 << 1)
+#define TSI_REPORT_HAS_GLIBC_COMPILER (1 << 6)
+#define TSI_REPORT_HAS_GLIBC_RUNTIME (1 << 7)
+
+typedef struct {
+  TsRecReportHeader *header;
+} TsRecReport;
+
+// `sys.c`'s, so the two cannot answer differently from `process.platform` and
+// `process.pid`.
+TsString *ts_platform(void);
+double ts_pid(void);
+
+TsRecReport *ts_process_report(const TsElemOps *ops, const TsElemOps *header_ops) {
+  (void)ops;
+  (void)header_ops;
+  TsRecReportHeader *h = ts_alloc((int64_t)sizeof *h);
+  h->present = (1 << TSI_REPORT_FIELDS) - 1;
+  h->event = ts_str_new_lit("JavaScript API");
+  h->trigger = ts_str_new_lit("GetReport");
+  // The file a written report went to, and this one was not written. The
+  // singleton, a null pointer being `undefined`.
+  h->filename = tsi_null;
+  // One reading for both, so the two cannot straddle a second. The first is
+  // local time under a `Z`, which is what node writes: it formats
+  // `localtime_r` and appends the letter whatever the zone is. The zone is
+  // `Date`'s, WASI's `localtime_r` having none.
+  struct timespec now;
+  clock_gettime(CLOCK_REALTIME, &now);
+  time_t wall = now.tv_sec + (time_t)tsi_date_zone_offset((int64_t)now.tv_sec);
+  struct tm local;
+  gmtime_r(&wall, &local);
+  char text[64];
+  snprintf(text, sizeof text, "%4d-%02d-%02dT%02d:%02d:%02dZ", local.tm_year + 1900,
+           local.tm_mon + 1, local.tm_mday, local.tm_hour, local.tm_min, local.tm_sec);
+  h->dumpEventTime = ts_str_new_lit(text);
+  snprintf(text, sizeof text, "%lld",
+           (long long)now.tv_sec * 1000 + (long long)(now.tv_nsec / 1000000));
+  h->dumpEventTimeStamp = ts_str_new_lit(text);
+  h->processId = ts_pid();
+  char dir[4096];
+  if (getcwd(dir, sizeof dir)) {
+    h->cwd = ts_str_new_lit(dir);
+  } else {
+    h->cwd = NULL;
+    h->present &= ~TSI_REPORT_HAS_CWD;
+  }
+#if defined(__GLIBC__)
+  h->glibcVersionRuntime = ts_str_new_lit(gnu_get_libc_version());
+  snprintf(text, sizeof text, "%d.%d", __GLIBC__, __GLIBC_MINOR__);
+  h->glibcVersionCompiler = ts_str_new_lit(text);
+#else
+  h->glibcVersionRuntime = NULL;
+  h->glibcVersionCompiler = NULL;
+  h->present &= ~(TSI_REPORT_HAS_GLIBC_RUNTIME | TSI_REPORT_HAS_GLIBC_COMPILER);
+#endif
+  h->wordSize = (double)(sizeof(void *) * 8);
+  h->arch = ts_os_arch();
+  h->platform = ts_platform();
+  h->osName = ts_os_type();
+  h->osRelease = ts_os_release();
+  h->osVersion = ts_os_version();
+  h->osMachine = ts_os_machine();
+  h->host = ts_os_hostname();
+  TsRecReport *r = ts_alloc((int64_t)sizeof *r);
+  r->header = h;
+  return r;
 }

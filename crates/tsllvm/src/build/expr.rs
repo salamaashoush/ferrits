@@ -2500,6 +2500,14 @@ impl<'a> Builder<'a> {
                     ),
                 );
             }
+            // A binding holding a module, read from a body that has no slot
+            // for it: `const proc = globalThis.process` at the top of a file
+            // and `proc.cwd?.()` inside a function, where the chain reads the
+            // name to test it. The word carries nothing, so the read is the
+            // type's, as `module_value` already answers a call through it.
+            if let Ty::Module(dep) = self.var_ty(sym) {
+                return Ok(self.module_word(dep));
+            }
             return err(self.file, 
                 id.span,
                 format!("`{}` is not supported yet in the MIR builder", id.name),

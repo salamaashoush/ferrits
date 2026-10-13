@@ -3385,6 +3385,11 @@ impl<'a> Builder<'a> {
             }
         };
         let Some(m) = crate::api::find(module, name) else {
+            // A namespace inside the module, as `infer::decl::module_member_ty`
+            // read it: a module of its own, held as a value.
+            if let Some(ns) = crate::api::nested_surface(module, name) {
+                return Ok(self.module_word(Dep::Builtin(ns)));
+            }
             return err(self.file, span, format!("`{module}.{name}` is not supported yet in the MIR builder"));
         };
         if m.value.is_some() || m.plain_call() { return self.api_as_value(m, span); }
@@ -3652,10 +3657,14 @@ impl<'a> Builder<'a> {
                     return err(self.file, c.span, format!("the runtime has no `{name}`"));
                 };
                 let what = (surface, prop);
+                // The `from` rule's answer, as `module_call` reads it: the
+                // line declares `_`, and a namespace imported by name reaches
+                // its members here, `import { posix } from "node:path"` and
+                // then `posix.parse(p)`, which built the record as a `void`.
+                let ret = if m.ret_from.is_some() { ty.clone() } else { sig.ret };
                 let mut args =
-                    self.table_args(spec, &args, given, None, None, c.span, what, &sig.ret)?;
+                    self.table_args(spec, &args, given, None, None, c.span, what, &ret)?;
                 with_rest(spec, &mut args, rest);
-                let ret = sig.ret;
                 let rv = self.rt_call(rt.name, args, ret.clone(), Repr::F64);
                 Ok(self.convert(rv, ret, Repr::F64, &ty, repr))
             }

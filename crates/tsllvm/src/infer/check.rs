@@ -1066,8 +1066,18 @@ impl<'a> Infer<'a> {
         if viewed.is_empty() {
             return viewed;
         }
-        let layouts: Vec<u32> =
-            (0..self.a.shapes.len() as u32).filter(|i| !self.a.shapes[*i as usize].iface).collect();
+        // Not a record: the runtime lays one out and hands it over as the
+        // fields themselves, so no value of one is ever a witness, which is
+        // why `TypeRelation::views` refuses to make one a view. A type
+        // literal spelling a record's fields with one of them optional is its
+        // twin under another key, and closing over that pair read the
+        // runtime's object as a witness and called through its first field.
+        let layouts: Vec<u32> = (0..self.a.shapes.len() as u32)
+            .filter(|i| {
+                let shape = &self.a.shapes[*i as usize];
+                !shape.iface && !shape.name.as_deref().is_some_and(|name| name.starts_with("@rec "))
+            })
+            .collect();
         loop {
             let mut grew = false;
             for (narrow, wides) in widened {

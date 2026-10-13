@@ -823,7 +823,12 @@ impl TypeRelation<'_> {
                 return match self.a.data_member(got, &f.name) {
                     Some(t) => self.compatible(&t, &f.ty)
                         || (narrowing && self.compatible(&f.ty, &t)),
-                    None => !narrowing && (f.ty.is_opt() || f.ty == Ty::Unknown),
+                    // Absent is `undefined`, which is node's answer for a
+                    // name node has not got either and not for one a record
+                    // leaves out of what node answers.
+                    None => !narrowing
+                        && (f.ty.is_opt() || f.ty == Ty::Unknown)
+                        && !crate::api::record::omits(&self.a.shapes, got, &f.name),
                 };
             };
             if let Some(held) = self.a.data_member(got, &f.name)

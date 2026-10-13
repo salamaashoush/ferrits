@@ -49,14 +49,23 @@ pub struct Record {
     /// In node's enumeration order, which is what `JSON.stringify` and
     /// `console.log` print. The layout is alphabetical whatever this says.
     pub fields: fn() -> Vec<Field>,
+    /// What node's object holds that this record leaves out, for a record
+    /// that is a part of node's rather than the whole of it.
+    ///
+    /// A member no record has reads `undefined` through a type that calls it
+    /// optional, which is node's answer for a name node has not got either.
+    /// For one of these it would be `undefined` where node has a value, so
+    /// the relation refuses the read and `left_out` names it.
+    pub omits: &'static [&'static str],
 }
 
 macro_rules! records {
-    ($($name:ident { $($f:ident : $t:tt),* $(,)? })*) => {
+    ($($(#[omits($($o:ident),* $(,)?)])? $name:ident { $($f:ident : $t:tt),* $(,)? })*) => {
         pub static RECORDS: &[Record] = &[
             $(
                 Record {
                     name: stringify!($name),
+                    omits: &[$($(stringify!($o)),*)?],
                     fields: || vec![$(Field {
                         optional: false,
                         name: stringify!($f).into(),
@@ -306,6 +315,33 @@ records! {
         voluntaryContextSwitches: Num, involuntaryContextSwitches: Num,
     }
 
+    // `process.report.getReport()`, as far as a compiled program can answer
+    // it. Node's report is eleven sections and its header twenty-five keys;
+    // what is here is the part of the header that is a fact about the machine
+    // or the process rather than about node, in node's order. `reportVersion`,
+    // `nodejsVersion`, `componentVersions`, `release` and `commandLine`
+    // describe the node binary and the format it writes, `threadId` is
+    // `worker.c`'s and a build without threads has not got that unit, and
+    // every other section is V8's or libuv's. Each is named in `omits`, so a
+    // program reaching for one is told rather than handed `undefined`.
+    //
+    // `cwd` and the two glibc keys are optional because node leaves each out
+    // rather than answering `undefined`: the first where the working
+    // directory cannot be read, the others on a C library that is not glibc,
+    // which is the test a program reading them is making.
+    // `glibcVersionCompiler` is the glibc this runtime was compiled against,
+    // as node's is the one node was.
+    #[omits(reportVersion, threadId, commandLine, nodejsVersion, componentVersions, release, cpus, networkInterfaces)]
+    ReportHeader {
+        event: Str, trigger: Str, filename: (Null<Str>), dumpEventTime: Str,
+        dumpEventTimeStamp: Str, processId: Num, cwd: (Opt<Str>),
+        glibcVersionRuntime: (Opt<Str>), glibcVersionCompiler: (Opt<Str>),
+        wordSize: Num, arch: Str, platform: Str, osName: Str, osRelease: Str,
+        osVersion: Str, osMachine: Str, host: Str,
+    }
+    #[omits(javascriptStack, javascriptHeap, nativeStack, resourceUsage, uvthreadResourceUsage, libuv, workers, environmentVariables, userLimits, sharedObjects)]
+    Report { header: (Rec<ReportHeader>) }
+
     // `os.userInfo()`. `shell` is `string | null` because that is what node
     // answers on a platform without one, and `@types/node` says so; on the
     // platforms this compiles for it is always a string.
@@ -533,6 +569,37 @@ pub fn find(name: &str) -> Option<&'static Record> {
     RECORDS.iter().find(|r| r.name == name)
 }
 
+/// The record a layout is, where the runtime laid it out, and its layout.
+fn of_layout<'s>(shapes: &'s [crate::infer::Shape], t: &Ty) -> Option<(&'static Record, &'s crate::infer::Shape)> {
+    let (Ty::Shape(i) | Ty::Iface(i)) = t.inner() else { return None };
+    let shape = shapes.get(*i as usize)?;
+    find(shape.name.as_deref()?.strip_prefix("@rec ")?).map(|record| (record, shape))
+}
+
+/// Whether a value of this type is a record that leaves `name` out of what
+/// node answers.
+pub fn omits(shapes: &[crate::infer::Shape], got: &Ty, name: &str) -> bool {
+    of_layout(shapes, got).is_some_and(|(record, _)| record.omits.contains(&name))
+}
+
+/// The member `want` names that a record in `got` leaves out, as the sentence
+/// a program is told, looking through the records the record holds.
+pub fn left_out(shapes: &[crate::infer::Shape], got: &Ty, want: &Ty) -> Option<String> {
+    let (record, have) = of_layout(shapes, got)?;
+    let (Ty::Shape(j) | Ty::Iface(j)) = want.inner() else { return None };
+    shapes.get(*j as usize)?.fields.iter().find_map(|f| {
+        if record.omits.contains(&f.name.as_str()) {
+            return Some(format!(
+                "`{}` is in node's answer and is not built: what is answered here is \
+                 the part of node's that is true of a compiled program, and this \
+                 member is not in it",
+                f.name
+            ));
+        }
+        have.field(&f.name).and_then(|(_, held)| left_out(shapes, &held.ty, &f.ty))
+    })
+}
+
 /// The fields in layout order, which is alphabetical by name and is not the
 /// order they are declared in.
 pub fn layout_fields(r: &Record) -> Vec<Field> {
@@ -686,6 +753,7 @@ mod tests {
     fn nullable_nested_record_has_pointer_layout() {
         let record = Record {
             name: "NullableNested",
+            omits: &[],
             fields: || vec![Field {
                 name: "times".into(), ty: marker("CpuTimes").opt_with(Nullish::NULL),
                 optional: false, repr: Repr::F64,

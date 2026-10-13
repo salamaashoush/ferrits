@@ -3,7 +3,8 @@
 //! Three members carry a namespace of their own -- `process.hrtime.bigint`
 //! and `process.memoryUsage.rss` -- and those are surfaces named for the whole
 //! path, exactly as `util.types` is. Nothing about the lookup knows they are
-//! nested.
+//! nested. `process.report` is the same with no member at the name: an object
+//! in node, and here a namespace that reads as one.
 
 use super::*;
 
@@ -130,6 +131,14 @@ members! {
         opt0 hrtime((Tuple<Num, Num>)) -> (Tuple<Num, Num>) =
             Lower::Custom(crate::build::lower::process::hrtime);
 
+        // Node's names for what it counts as keeping the loop up, of which
+        // this answers `Timeout` and `Immediate`, the two node counts. Its
+        // requests and handles, a file operation in flight and a socket and a
+        // standard stream among them, are in front of those in node's list
+        // and absent from this one: `runtime/async.c` says why beside the
+        // helper, and `docs/design/contract.md` names the divergence.
+        fn getActiveResourcesInfo() -> [Str] = Lower::Rt("ts_active_resources", &[]);
+
         fn availableMemory() -> Num = Lower::Rt("ts_os_freemem", &[]);
         // What the control group this process is in allows it, which is what
         // a program sizing a cache inside a container reads rather than the
@@ -216,6 +225,29 @@ members! {
     "process.memoryUsage" {
         fn rss() -> Num = Lower::Rt("ts_rss", &[]);
     }
+
+    // The diagnostic report. `getReport` answers the part of node's that is
+    // true of a compiled program, which `record.rs` lists beside
+    // `ReportHeader`; an error handed to it goes into a section this does not
+    // build, so it is taken and not read.
+    //
+    // The rest is where node writes the same report to a file and what
+    // decides when: declared, and not built while the report is a part of
+    // node's rather than the whole of it.
+    "process.report" {
+        opt0 getReport(Error) -> _ from report_ty =
+            Lower::Rt("ts_process_report", &[Ops, OpsOf("ReportHeader")]);
+        opt0 writeReport(Str, Error) -> Str = Lower::Todo;
+        prop compact() -> Bool = Lower::Todo;
+        prop directory() -> Str = Lower::Todo;
+        prop filename() -> Str = Lower::Todo;
+        prop signal() -> Str = Lower::Todo;
+        prop reportOnFatalError() -> Bool = Lower::Todo;
+        prop reportOnSignal() -> Bool = Lower::Todo;
+        prop reportOnUncaughtException() -> Bool = Lower::Todo;
+        prop excludeNetwork() -> Bool = Lower::Todo;
+        prop excludeEnv() -> Bool = Lower::Todo;
+    }
 }
 
 /// A listener takes the signal's name, or for `exit` the status.
@@ -260,6 +292,10 @@ fn memory_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 
 fn resource_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     record::ty(r, "ResourceUsage")
+}
+
+fn report_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    record::ty(r, "Report")
 }
 
 /// `cpuUsage()` and `cpuUsage(previous)`, whose argument is a reading this

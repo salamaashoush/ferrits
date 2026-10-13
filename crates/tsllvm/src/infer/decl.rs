@@ -875,6 +875,15 @@ impl<'a> Infer<'a> {
             Dep::Builtin(m) => match crate::infer::port_property(&self.a, self.file, m, prop)
                 .or_else(|| crate::api::property(m, prop))
                 .or_else(|| crate::api::find(m, prop).and_then(crate::api::Member::value_type))
+                // A namespace inside the module, held as a value the way the
+                // module itself is: `process.report` tested before it is
+                // called, or bound to a name. Only where the table has nothing
+                // at the name, `process.memoryUsage` being a function with a
+                // surface under it and not an object.
+                .or_else(|| {
+                    crate::api::find(m, prop).is_none().then(|| crate::api::nested_surface(m, prop)).flatten()
+                        .map(|ns| Ty::Module(Dep::Builtin(ns)))
+                })
             {
                 Some(t) => t,
                 None => {

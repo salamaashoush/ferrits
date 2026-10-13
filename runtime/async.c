@@ -478,6 +478,11 @@ typedef struct TsLoop {
   // live one is not what the loop is waiting for anyway.
   int64_t ncancelled;
   uint64_t timer_seq;
+  // The timer whose callback is running, innermost first. It is off the heap
+  // for the length of the call and node still counts it: a `Timeout` stops
+  // being one after its callback returns, which `getActiveResourcesInfo`
+  // read from inside that callback shows.
+  struct TimerRun *timer_run;
   // The first rejection that reached a count of zero with nothing having taken
   // it, held until the turn it happened in is over. See `ts_promise_drop`.
   void *unhandled_err;
@@ -1917,10 +1922,12 @@ void tsi_timer_unref(TsPromise *p) {
 // ready queue, which is a different program order and not node's.
 // What a timer's callback leaves to be done, which a cleanup does whether the
 // callback returned or threw.
-typedef struct {
+typedef struct TimerRun {
   TsLoop *lp;
   TsAlsFrame *was;
   Timer *t;
+  // The callback this one is running inside, where a callback pumps the loop.
+  struct TimerRun *outer;
 } TimerRun;
 
 static void timer_call(void *p) {
@@ -1940,6 +1947,7 @@ static void timer_ran(void *p) {
   TsLoop *lp = r->lp;
   Timer *t = r->t;
   lp->als_cur = r->was;
+  lp->timer_run = r->outer;
   // A repeating timer is armed again from here rather than on a fixed grid,
   // which is node's rule: a callback that takes longer than the period does
   // not queue its next call behind itself. A callback that cleared its own
@@ -1964,10 +1972,39 @@ static int fire_one_timer(void) {
   // Taken off the heap before the callback runs: a callback that makes another
   // timer must not have it fired by this same pass.
   Timer *t = timer_pop(lp);
-  TimerRun run = {lp, lp->als_cur, t};
+  TimerRun run = {lp, lp->als_cur, t, lp->timer_run};
   lp->als_cur = t->ctx;
+  lp->timer_run = &run;
   tsi_protected(timer_call, timer_ran, &run);
   return 1;
+}
+
+// `process.getActiveResourcesInfo()`: node's name for each thing it counts as
+// keeping the loop up, of which this answers the two kinds node itself counts
+// rather than walks. A `Timeout` is a `setTimeout` or a `setInterval` that is
+// referenced and not cleared, the one whose callback is running included; an
+// `Immediate` is one still queued and referenced. Timeouts first, as node
+// lists them.
+//
+// Node puts its requests and its handles in front of those, a file operation
+// in flight and a socket and a standard stream among them, and none is here:
+// what holds this loop open is a count and a poller, which name nothing, so
+// there is no creation order to answer them in. A timer of the runtime's own,
+// a socket's timeout or a watched file's poll, is not a `Timeout` in node
+// either and is not counted.
+static int is_timeout(const Timer *t) { return t->cb && t->refed && !t->cancelled; }
+
+TsArray *ts_active_resources(void) {
+  TsLoop *lp = cur_loop();
+  int64_t timeouts = 0;
+  for (int64_t i = 0; i < lp->ntimers; i++) timeouts += is_timeout(lp->timers[i]);
+  for (const TimerRun *r = lp->timer_run; r; r = r->outer) timeouts += is_timeout(r->t);
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
+  for (int64_t i = 0; i < timeouts; i++)
+    ts_store_ptr(ts_array_push_slot(out), ts_str_new_lit("Timeout"));
+  for (int64_t i = 0; i < lp->imm_refed; i++)
+    ts_store_ptr(ts_array_push_slot(out), ts_str_new_lit("Immediate"));
+  return out;
 }
 
 // The poller a foreign thread wakes this loop through, written once.
