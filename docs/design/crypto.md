@@ -610,20 +610,19 @@ upper bound large enough to be worse than growing for anything that compresses
 at all. The callback shapes answer a promise here, the split `fs` and
 `fs/promises` already draw, and go to the threadpool because a megabyte at
 level 6 is about twelve milliseconds of processor time. The streaming shape is
-an object fed a chunk at a time whose `write` hands back what the chunk
-produced, `flush` everything held back without ending, and `end` the rest plus
-the trailer; a second `end` answers nothing rather than throwing, as a stream
-closed twice does everywhere else here. `crc32` takes the caller's seed so a
+node's `Transform`, described under its own heading below. `crc32` takes the caller's seed so a
 sum over several chunks is the same call again, and `adler32` beside it is the
 other checksum zlib computes, which node does not export: the surface may
 exceed node's, and a program that writes it does not run there. The options
-object reads `level` and, on the one-shot shapes, `maxOutputLength`, and
-nothing else, because the window, the memory level and the strategy each
-change the bytes, so one accepted and ignored would be a wrong answer rather
-than a gap. `chunkSize` and the three `highWaterMark` names change none of
-them and are refused for a different reason, which the refusal says: they size
-node's `Transform`, the chunks it hands on and what it buffers either side, and
-a stream here answers what each `write` produced. The object is read where the
+object reads `level`, `chunkSize`, `maxOutputLength` and the three
+`highWaterMark` names, on every one of the names, and nothing else: the
+window, the memory level and the strategy each change the bytes, so one
+accepted and ignored would be a wrong answer rather than a gap. A one-shot
+reads all six because node's is the stream built and run to its end, so it
+holds the stream's options to their ranges and a program writes one object for
+both shapes. node's typings declare none of the marks on `ZlibOptions`, so an
+object literal that writes one is refused in `tsc`'s words unless it is under
+an assertion, which is what `tsc` asks as well. The object is read where the
 call wrote it, through any parentheses, `as` or `satisfies` around it.
 `{ level: 9 } as object` is typed `object`, which names no field, and is still
 `{ level: 9 }` on the page. So the type rule asks for the fields that were
@@ -663,6 +662,47 @@ promise-returning names here follow that and the `Sync` names follow the
 other. `tests/conformance/zlib_max_output_length.ts` holds the synchronous
 half to node at every bound either side of a step and `tests/extensions/zlib.ts`
 the other.
+
+**A zlib stream is node's `Transform`, and its machine is node's own.**
+`createGzip` and the six beside it answer one type, a duplex: a `Writable`
+that bytes go into and a `Readable` they come out of, held as one object.
+`data` and `end` are the read half's and `finish` and `drain` the write
+half's. `error` and `close` are said once for the pair. `TsDuplex` in
+`runtime/nodestream.c` is that shape over the two halves `node:stream` already
+has, and what moves bytes between them is its maker, which for zlib is
+`ZSink` in `runtime/zlib.c`.
+
+The sink is a port of node's `processCallback` rather than a paraphrase of
+it, because every part of that function shows. One call into the library is
+one trip to the pool, so an inflate runs beside the thread that parses its
+output. The output buffer is `chunkSize` bytes, sliced where a call stopped
+and replaced where one filled it, which is what decides how long each chunk
+is: `tests/conformance/zlib_stream_chunks.ts` prints the lengths for input
+compressed once and written down, and they are node's to the byte. A step
+whose output the reader has not made room for waits for the reader, and so
+does the callback of a write that handed it something, which is what
+`readableHighWaterMark` bounds. The last write before `end` runs under
+`Z_FINISH`, and one more call with nothing to read follows it, which is where
+an inflate learns its input stopped short. A whole buffer is handed on as the
+array it was filled in; only a partial one is copied.
+
+A stream the library refuses destroys itself with the error, which is node's
+`zlibOnError`: `error` and `close` a tick later and neither `finish` nor
+`end`, with `Z_DATA_ERROR` or `Z_BUF_ERROR` as the `code`. A read that is
+waiting rejects after those two events and not before, because node's
+iterator learns of a destroyed stream from them, so a `close` listener runs
+ahead of the `catch` around a `for await`. Leaving such a loop early destroys
+the stream, and a `write` after `end` does too, with
+`ERR_STREAM_WRITE_AFTER_END`. `tests/conformance/zlib_stream_events.ts` holds
+each of those orders to node and `tests/leaks/zlib_stream.ts` each way out to
+a flat count.
+
+A compressor's chunks are not compared: zlib-ng and zlib cut them
+differently, so what is checked of a deflater is the order of its events and
+that its bytes inflate to what went in. Nor is anything timed against the
+loop, a pool trip landing ahead of an immediate being a race in node as well.
+`params` and `reset` are declared and not built, and `flush` takes its
+callback and node's default kind.
 
 A gzip stream is every member it holds: after one ends, a byte that is not a
 zero starts another and zeroes are padding, which is node's binding's rule and

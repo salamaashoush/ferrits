@@ -974,14 +974,12 @@ with `return()` where node calls `throw(error)`, so a `catch` around the
 `yield` it stopped at is not entered. And a builtin iterator, a `Set` and a
 `Map` are refused by name, nothing stepping one of those from the runtime.
 
-A zlib stream is not one of node's either, and it is what stops
-`readable.pipe(createGunzip())`. `createGunzip()` answers an object fed a
-chunk at a time whose `write` hands back what the chunk produced
-([crypto.md](crypto.md)), where node's is a `Transform` whose `write` answers
-whether to go on and whose output is read from the other side. The two cannot
-be one member, so `chunkSize` and the three marks beside it, which size
-node's `Transform` and nothing here, are refused by name, and a `pipe` into
-one is a type error naming the `Writable` it wanted.
+A zlib stream is one of node's, a `Transform`, and is the first duplex here:
+`TsDuplex` holds one of each half and says whose listeners hear what, so
+`readable.pipe(createGunzip())` pipes into its write half and answers the
+stream, and `for await` steps its read half. [crypto.md](crypto.md) has the
+machine between the halves. `stream.Duplex`, `Transform` and `PassThrough` as
+classes a program constructs are not built over it yet.
 
 HTTP/3 is [http.md](http.md)'s, and the part of it that is this area's is the
 UDP path: `runtime/dgram.c` opens and polls `SOCK_DGRAM`, so the descriptor
