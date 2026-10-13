@@ -35,9 +35,9 @@
   ],
   "counts": {
     "all": {
-      "built": 5248,
-      "declared": 1110,
-      "undeclared": 1433,
+      "built": 5255,
+      "declared": 1107,
+      "undeclared": 1429,
       "no-type": 322,
       "no-module": 165,
       "unclear": 732,
@@ -63,9 +63,9 @@
         "total": 584
       },
       "node": {
-        "built": 859,
-        "declared": 97,
-        "undeclared": 1339,
+        "built": 866,
+        "declared": 94,
+        "undeclared": 1335,
         "no-type": 172,
         "no-module": 165,
         "unclear": 503,
@@ -141,28 +141,28 @@
     },
     "targets": {
       "wasm32-wasip1": {
-        "built": 1633,
+        "built": 1640,
         "refused": 139,
         "failed": 0,
-        "probed": 1772
+        "probed": 1779
       },
       "wasm32-wasip2": {
-        "built": 1734,
+        "built": 1741,
         "refused": 38,
         "failed": 0,
-        "probed": 1772
+        "probed": 1779
       },
       "wasm32-wasip3": {
-        "built": 1734,
+        "built": 1741,
         "refused": 38,
         "failed": 0,
-        "probed": 1772
+        "probed": 1779
       },
       "wasm32-wasip1-threads": {
-        "built": 1655,
+        "built": 1662,
         "refused": 117,
         "failed": 0,
-        "probed": 1772
+        "probed": 1779
       }
     }
   },
@@ -39750,12 +39750,17 @@
       "surface": "node:module",
       "name": "enableCompileCache",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`module.enableCompileCache` is declared and not built: a cache of compiled JavaScript, which a compiled program has no use for: what it would cache is already in the binary",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -39789,12 +39794,17 @@
       "surface": "node:module",
       "name": "flushCompileCache",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`module.flushCompileCache` is declared and not built: a cache of compiled JavaScript, which a compiled program has no use for: what it would cache is already in the binary",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -39802,12 +39812,17 @@
       "surface": "node:module",
       "name": "getCompileCacheDir",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`module.getCompileCacheDir` is declared and not built: a cache of compiled JavaScript, which a compiled program has no use for: what it would cache is already in the binary",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -40067,12 +40082,17 @@
       "surface": "node:module.constants.compileCacheStatus",
       "name": "ALREADY_ENABLED",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`module.constants` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -40080,12 +40100,17 @@
       "surface": "node:module.constants.compileCacheStatus",
       "name": "DISABLED",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`module.constants` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -40093,12 +40118,17 @@
       "surface": "node:module.constants.compileCacheStatus",
       "name": "ENABLED",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`module.constants` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -40106,12 +40136,17 @@
       "surface": "node:module.constants.compileCacheStatus",
       "name": "FAILED",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`module.constants` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",

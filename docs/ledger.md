@@ -9,9 +9,9 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **5248** built
-- **1110** declared and refused by name
-- **1433** refused, and not in the API table at all
+- **5255** built
+- **1107** declared and refused by name
+- **1429** refused, and not in the API table at all
 - **322** on a type that does not exist here
 - **165** on a module this compiler does not implement
 - **732** known to the checker, no probe could call them
@@ -31,7 +31,7 @@ surface's name. The `tsllvm:` realm is the table's word and is not on this
 axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 `tsllvm:parallel` except the threaded one, and `tsllvm:sql` on preview 1.
 
-### `wasm32-wasip1`: 1633 of 1772 built members compile, 139 refused by name
+### `wasm32-wasip1`: 1640 of 1779 built members compile, 139 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
@@ -50,7 +50,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebSocket`, 8: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `globals`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip2`: 1734 of 1772 built members compile, 38 refused by name
+### `wasm32-wasip2`: 1741 of 1779 built members compile, 38 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
@@ -60,7 +60,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 4: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip3`: 1734 of 1772 built members compile, 38 refused by name
+### `wasm32-wasip3`: 1741 of 1779 built members compile, 38 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
@@ -70,7 +70,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 4: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip1-threads`: 1655 of 1772 built members compile, 117 refused by name
+### `wasm32-wasip1-threads`: 1662 of 1779 built members compile, 117 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
@@ -2149,17 +2149,14 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 7 members, one reason: `node:inspector/promises` is not one of the node modules this compiler implements
 
-### `node:module`: 2 of 33 built
+### `node:module`: 9 of 33 built
 
 - `(the module itself, called)` unclear: `typeof import("node:module")` is not callable
 - `Module` undeclared: `Module` is not a class
 - `SourceMap` undeclared: `SourceMap` is not a class
 - `createRequire` declared: `module.createRequire` is declared and not built: this loads or resolves code by a name computed at run time, and every import here is resolved while compiling
-- `enableCompileCache` declared: `module.enableCompileCache` is declared and not built: a cache of compiled JavaScript, which a compiled program has no use for: what it would cache is already in the binary
 - `findPackageJSON` declared: `module.findPackageJSON` is declared and not built: this loads or resolves code by a name computed at run time, and every import here is resolved while compiling
 - `findSourceMap` undeclared: `module.findSourceMap` is not supported
-- `flushCompileCache` declared: `module.flushCompileCache` is declared and not built: a cache of compiled JavaScript, which a compiled program has no use for: what it would cache is already in the binary
-- `getCompileCacheDir` declared: `module.getCompileCacheDir` is declared and not built: a cache of compiled JavaScript, which a compiled program has no use for: what it would cache is already in the binary
 - `getSourceMapsSupport` declared: `module.getSourceMapsSupport` is declared and not built: a compiled program has no JavaScript frames for a source map to name
 - `globalPaths` undeclared: `module.globalPaths` is not supported
 - `register` declared: `module.register` is declared and not built: this loads or resolves code by a name computed at run time, and every import here is resolved while compiling
@@ -2178,10 +2175,6 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:module.SourceMap.prototype.findOrigin` unclear: no receiver could be written for this surface
 - `node:module.SourceMap.prototype.lineLengths` unclear: no receiver could be written for this surface
 - `node:module.SourceMap.prototype.payload` unclear: no receiver could be written for this surface
-- `node:module.constants.compileCacheStatus.ALREADY_ENABLED` undeclared: `module.constants` is not supported
-- `node:module.constants.compileCacheStatus.DISABLED` undeclared: `module.constants` is not supported
-- `node:module.constants.compileCacheStatus.ENABLED` undeclared: `module.constants` is not supported
-- `node:module.constants.compileCacheStatus.FAILED` undeclared: `module.constants` is not supported
 
 ### `node:net`: 29 of 55 built
 

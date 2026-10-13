@@ -29,13 +29,13 @@ compiler tsllvm 0.1.0, surface from node 26.10.0 and bun 1.4.2
                             built  declared  undeclared  no-type  no-module  unclear    all
 ECMAScript                    745        77          20       27          0       83    952
 Web APIs                      224        17          74      123          0      146    584
-node modules and globals      859        97        1339      172        165      503   3135
+node modules and globals      866        94        1335      172        165      503   3135
 tsllvm: modules              3420       919           0        0          0        0   4339
 
-wasm32-wasip1               1633 of 1772 built members compile, 139 refused by name, 0 failed
-wasm32-wasip2               1734 of 1772 built members compile, 38 refused by name, 0 failed
-wasm32-wasip3               1734 of 1772 built members compile, 38 refused by name, 0 failed
-wasm32-wasip1-threads       1655 of 1772 built members compile, 117 refused by name, 0 failed
+wasm32-wasip1               1640 of 1779 built members compile, 139 refused by name, 0 failed
+wasm32-wasip2               1741 of 1779 built members compile, 38 refused by name, 0 failed
+wasm32-wasip3               1741 of 1779 built members compile, 38 refused by name, 0 failed
+wasm32-wasip1-threads       1662 of 1779 built members compile, 117 refused by name, 0 failed
 
 ES2015                    23 of 25 built
 ES2016                     1 of 1 built
@@ -75,7 +75,7 @@ node:http2                     3 of 316 built
 node:https                     4 of 14 built
 node:inspector                 0 of 25 built
 node:inspector/promises        0 of 7 built
-node:module                    2 of 33 built
+node:module                    9 of 33 built
 node:net                      29 of 55 built
 node:os                      145 of 146 built
 node:path                     13 of 28 built
