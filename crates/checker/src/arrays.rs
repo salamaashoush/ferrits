@@ -1,7 +1,11 @@
 //! Array and tuple references: `isArrayType`, `isTupleType` and the rest of
 //! the predicates `checker.go` keeps beside `createTupleType`.
 
-use crate::checker::Checker;
+use oxc_ast::AstKind;
+use oxc_span::GetSpan;
+
+use crate::checker::{Checker, Resolving};
+use crate::symbol::Decl;
 use crate::types::*;
 
 /// A tuple target's shape (`TupleType`).
@@ -84,18 +88,80 @@ impl Checker<'_> {
     }
 
     /// `getElementTypes`.
-    pub(crate) fn element_types(&self, t: TypeId) -> Vec<TypeId> {
+    pub(crate) fn element_types(&mut self, t: TypeId) -> Vec<TypeId> {
         let args = self.type_arguments(t);
         let arity = self.type_reference_arity(t);
         if args.len() == arity { args } else { args[..arity.min(args.len())].to_vec() }
     }
 
-    /// `getTypeArguments`.
-    pub(crate) fn type_arguments(&self, t: TypeId) -> Vec<TypeId> {
+    /// The arguments a reference already has: all of them where it is not
+    /// deferred, and nothing for a deferred one nothing has asked yet.
+    pub(crate) fn resolved_type_arguments(&self, t: TypeId) -> Option<&[TypeId]> {
         match &self.ty(t).data {
-            TypeData::Object(ObjectKind::Reference { args, .. }) => args.clone(),
-            _ => Vec::new(),
+            TypeData::Object(ObjectKind::Reference { resolved_type_arguments, .. }) => resolved_type_arguments.as_deref(),
+            _ => None,
         }
+    }
+
+    /// `isNonDeferredTypeReference`.
+    pub(crate) fn is_non_deferred_type_reference(&self, t: TypeId) -> bool {
+        matches!(self.ty(t).data, TypeData::Object(ObjectKind::Reference { node: None, .. }))
+    }
+
+    /// The node a deferred reference reads its arguments from.
+    pub(crate) fn deferred_reference_node(&self, t: TypeId) -> Option<Decl> {
+        match self.ty(t).data {
+            TypeData::Object(ObjectKind::Reference { node, .. }) => node,
+            _ => None,
+        }
+    }
+
+    /// `getTypeArguments`: a deferred reference's are read from its node the
+    /// first time they are asked for and instantiated through its mapper. One
+    /// whose arguments need themselves has the error type for each.
+    pub(crate) fn type_arguments(&mut self, t: TypeId) -> Vec<TypeId> {
+        let (target, node, mapper) = match &self.ty(t).data {
+            TypeData::Object(ObjectKind::Reference { resolved_type_arguments: Some(args), .. }) => return args.clone(),
+            TypeData::Object(ObjectKind::Reference { target, node: Some(node), mapper, .. }) => (*target, *node, *mapper),
+            _ => return Vec::new(),
+        };
+        let arity = self.interface_type_parameters(target).len();
+        if !self.push_resolution(Resolving::TypeArguments(t)) {
+            return vec![self.error; arity];
+        }
+        let type_arguments = match self.kind(node) {
+            AstKind::TSTypeReference(r) => {
+                let (mut arguments, local) = match &self.ty(target).data {
+                    TypeData::Object(ObjectKind::Interface { outer_type_parameters, local_type_parameters, .. }) => {
+                        (outer_type_parameters.clone(), local_type_parameters.clone())
+                    }
+                    _ => (Vec::new(), Vec::new()),
+                };
+                arguments.extend(self.effective_type_arguments(node.file, r, &local));
+                arguments
+            }
+            AstKind::TSArrayType(a) => vec![self.get_type_from_type_node(node.file, &a.element_type)],
+            AstKind::TSTupleType(tuple) => tuple.element_types.iter().map(|e| self.type_from_tuple_element(node.file, e)).collect(),
+            _ => Vec::new(),
+        };
+        let resolved = self.pop_resolution();
+        // Reading the arguments may have asked for them again from under a
+        // resolution set aside, and that answer stands.
+        if self.resolved_type_arguments(t).is_none() {
+            let arguments =
+                if resolved { type_arguments.into_iter().map(|a| self.instantiate_type(a, mapper)).collect() } else { vec![self.error; arity] };
+            if let TypeData::Object(ObjectKind::Reference { resolved_type_arguments, .. }) = &mut self.types[t.0 as usize].data {
+                resolved_type_arguments.get_or_insert(arguments);
+            }
+        }
+        if !resolved {
+            let message = match self.ty(target).symbol {
+                Some(s) => format!("Type arguments for '{}' circularly reference themselves.", self.qualified_name(s)),
+                None => "Tuple type arguments circularly reference themselves.".to_string(),
+            };
+            self.error_at(node.file, self.kind(node).span(), message);
+        }
+        self.resolved_type_arguments(t).map(<[TypeId]>::to_vec).unwrap_or_default()
     }
 
     /// `getKnownKeysOfTupleType`.
@@ -156,7 +222,7 @@ impl Checker<'_> {
 
     /// `isEmptyArrayLiteralType`: `[]` under `strictNullChecks`, whose
     /// element is the implicit `never`.
-    pub(crate) fn is_empty_array_literal_type(&self, t: TypeId) -> bool {
+    pub(crate) fn is_empty_array_literal_type(&mut self, t: TypeId) -> bool {
         self.is_array_type(t) && self.type_arguments(t).first() == Some(&self.implicit_never)
     }
 }

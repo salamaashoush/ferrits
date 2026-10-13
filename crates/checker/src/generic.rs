@@ -310,8 +310,14 @@ impl Checker<'_> {
         const ROOT: u64 = 2;
         const TYPE: u64 = 3;
         const MAPPED: u64 = 4;
+        const NODE: u64 = 5;
         let tag = |kind: u64, id: u32| (u64::from(id) << 3) | kind;
         if ty.flags.intersects(TypeFlags::OBJECT) && !ty.object_flags.intersects(ObjectFlags::OBJECT_LITERAL | ObjectFlags::ARRAY_LITERAL) {
+            // A deferred reference is tracked by its node, which is finer
+            // than its target: each one written has a node of its own.
+            if let Some(node) = self.deferred_reference_node(t) {
+                return (((u64::from(node.file) << 32) | u64::from(node.node.index() as u32)) << 3) | NODE;
+            }
             let class_static = ty.object_flags.intersects(ObjectFlags::ANONYMOUS)
                 && ty.symbol.is_some_and(|s| self.symbols.get(s).flags.intersects(crate::symbol::SymbolFlags::CLASS));
             if let Some(s) = ty.symbol

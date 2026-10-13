@@ -416,10 +416,11 @@ impl Checker<'_> {
         (RelationKey::Simple(source, target, is), false)
     }
 
-    /// `isTypeReferenceWithGenericArguments`.
+    /// `isTypeReferenceWithGenericArguments`, which a deferred reference is
+    /// never: asking would read its arguments.
     fn is_type_reference_with_generic_arguments(&self, t: TypeId) -> bool {
         match &self.ty(t).data {
-            TypeData::Object(ObjectKind::Reference { args, .. }) => {
+            TypeData::Object(ObjectKind::Reference { node: None, resolved_type_arguments: Some(args), .. }) => {
                 args.iter().any(|a| self.flags(*a).intersects(TypeFlags::TYPE_PARAMETER) || self.is_type_reference_with_generic_arguments(*a))
             }
             _ => false,
@@ -427,7 +428,7 @@ impl Checker<'_> {
     }
 
     fn write_type_reference_key(&mut self, t: TypeId, depth: u32, ignore: bool, out: &mut Vec<u32>, params: &mut Vec<TypeId>, constrained: &mut bool) {
-        let TypeData::Object(ObjectKind::Reference { target, args }) = self.ty(t).data.clone() else { return };
+        let TypeData::Object(ObjectKind::Reference { target, resolved_type_arguments: Some(args), .. }) = self.ty(t).data.clone() else { return };
         out.push(target.0);
         for a in args {
             if self.flags(a).intersects(TypeFlags::TYPE_PARAMETER) {
@@ -556,8 +557,15 @@ impl Checker<'_> {
                 self.get_regular_type(t)
             } else if self.is_generic_tuple_type(t) {
                 self.get_normalized_tuple_type(t, writing)
-            } else if matches!(self.ty(t).data, TypeData::Object(ObjectKind::Reference { .. })) {
-                self.single_base_for_non_augmenting_subtype(t).unwrap_or(t)
+            } else if let Some(target) = self.reference_target(t) {
+                // A deferred reference compares as the reference to the
+                // arguments it comes to.
+                if self.is_non_deferred_type_reference(t) {
+                    self.single_base_for_non_augmenting_subtype(t).unwrap_or(t)
+                } else {
+                    let args = self.type_arguments(t);
+                    self.create_type_reference(target, args)
+                }
             } else if self.flags(t).intersects(TypeFlags::UNION_OR_INTERSECTION) {
                 self.get_normalized_union_or_intersection_type(t, writing)
             } else if let TypeData::Substitution { base, .. } = self.ty(t).data {
@@ -620,19 +628,19 @@ impl Checker<'_> {
     /// `getSingleBaseForNonAugmentingSubtype`: an interface or class that
     /// declares nothing of its own over its one base compares as that base.
     fn single_base_for_non_augmenting_subtype(&mut self, t: TypeId) -> Option<TypeId> {
-        let TypeData::Object(ObjectKind::Reference { target, args }) = self.ty(t).data.clone() else { return None };
+        let target = self.reference_target(t)?;
         if !self.object_flags(target).intersects(ObjectFlags::CLASS_OR_INTERFACE) {
             return None;
         }
         if let Some(b) = self.relation_caches.single_bases.get(&t) {
             return *b;
         }
-        let result = self.compute_single_base(target, &args);
+        let result = self.compute_single_base(t, target);
         self.relation_caches.single_bases.insert(t, result);
         result
     }
 
-    fn compute_single_base(&mut self, target: TypeId, args: &[TypeId]) -> Option<TypeId> {
+    fn compute_single_base(&mut self, t: TypeId, target: TypeId) -> Option<TypeId> {
         let sym = self.ty(target).symbol?;
         if self.object_flags(target).intersects(ObjectFlags::CLASS) {
             let simple = self.symbols.get(sym).declarations.iter().all(|d| match self.kind(*d) {
@@ -653,6 +661,7 @@ impl Checker<'_> {
             return None;
         }
         let params = self.interface_type_parameters(target);
+        let args = self.type_arguments(t);
         let mut base = bases[0];
         if !params.is_empty() {
             let m = self.mapper(Mapper::Array { sources: params.clone(), targets: args[..params.len().min(args.len())].to_vec() });
@@ -666,7 +675,8 @@ impl Checker<'_> {
 
     /// `getTypeWithThisArgument`.
     pub(crate) fn get_type_with_this_argument(&mut self, t: TypeId, this_argument: Option<TypeId>) -> TypeId {
-        if let TypeData::Object(ObjectKind::Reference { target, args }) = self.ty(t).data.clone() {
+        if let Some(target) = self.reference_target(t) {
+            let args = self.type_arguments(t);
             if self.interface_type_parameters(target).len() == args.len() {
                 let this = match this_argument {
                     Some(a) => a,

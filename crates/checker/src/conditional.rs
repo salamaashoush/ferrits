@@ -87,20 +87,75 @@ impl<'a> Checker<'a> {
         out
     }
 
-    /// `isTypeParameterPossiblyReferenced`: whether the syntax names the
-    /// type parameter anywhere.
-    fn is_type_parameter_possibly_referenced(&self, tp: TypeId, f: FileId, node: oxc_syntax::node::NodeId) -> bool {
+    /// `isTypeParameterPossiblyReferenced`: whether the syntax at `node` may
+    /// name the type parameter. It may wherever a block lies between the
+    /// two, whose declarations can name it out of sight, wherever an
+    /// enclosing conditional type's extends clause does, and wherever `node`
+    /// itself does.
+    pub(crate) fn is_type_parameter_possibly_referenced(&self, tp: TypeId, f: FileId, node: oxc_syntax::node::NodeId) -> bool {
         let Some(sym) = self.ty(tp).symbol else { return true };
-        let name = self.symbols.get(sym).name.clone();
+        let &[declaration] = self.symbols.get(sym).declarations.as_slice() else { return true };
+        if declaration.file != f {
+            return true;
+        }
         let nodes = self.sem(f).nodes();
-        let span = oxc_span::GetSpan::span(&nodes.kind(node));
+        // What declares a type parameter is one node further up here than
+        // in `tsc`, the list it is written in being a node of its own.
+        let mut container = nodes.parent_id(declaration.node);
+        if matches!(nodes.kind(container), AstKind::TSTypeParameterDeclaration(_)) {
+            container = nodes.parent_id(container);
+        }
+        let mut n = node;
+        while n != container {
+            let reaches = match nodes.kind(n) {
+                AstKind::BlockStatement(_) | AstKind::FunctionBody(_) | AstKind::StaticBlock(_) => true,
+                AstKind::TSConditionalType(c) => self.contains_type_parameter_reference(tp, declaration, container, oxc_span::GetSpan::span(&c.extends_type)),
+                _ => false,
+            };
+            let parent = nodes.parent_id(n);
+            if reaches || parent == n {
+                return true;
+            }
+            n = parent;
+        }
+        self.contains_type_parameter_reference(tp, declaration, container, oxc_span::GetSpan::span(&nodes.kind(node)))
+    }
+
+    /// `containsReference` over the syntax within `span`. A name is matched
+    /// by its text, which takes a shadowing one for the parameter and never
+    /// misses it.
+    fn contains_type_parameter_reference(&self, tp: TypeId, declaration: Decl, container: oxc_syntax::node::NodeId, span: oxc_span::Span) -> bool {
+        let Some(sym) = self.ty(tp).symbol else { return true };
+        let name = self.symbols.get(sym).name.as_str();
+        let f = declaration.file;
+        let nodes = self.sem(f).nodes();
+        let is_this = matches!(self.ty(tp).data, TypeData::TypeParameter { is_this: true, .. });
+        // `tpScope`: everywhere the parameter is in scope.
+        let scope = if is_this {
+            Some(declaration.node)
+        } else if matches!(nodes.kind(declaration.node), AstKind::TSTypeParameter(_)) {
+            Some(container)
+        } else {
+            None
+        };
         nodes.iter().any(|n| {
             let s = oxc_span::GetSpan::span(&n.kind());
             s.start >= span.start
                 && s.end <= span.end
                 && match n.kind() {
-                    AstKind::IdentifierReference(r) => r.name == name.as_str(),
-                    AstKind::TSThisType(_) => matches!(self.ty(tp).data, TypeData::TypeParameter { is_this: true, .. }),
+                    AstKind::IdentifierReference(r) => r.name == name,
+                    AstKind::TSThisType(_) => is_this,
+                    // A value declared where the parameter is in scope may
+                    // have a type that names it.
+                    AstKind::TSTypeQuery(q) => match (&q.expr_name, scope) {
+                        (TSTypeQueryExprName::TSImportType(_), _) => false,
+                        (read, Some(within)) => first_identifier(read).is_none_or(|id| {
+                            self.resolve_reference(f, id).is_some_and(|s| {
+                                self.symbols.get(s).declarations.iter().any(|d| d.file == f && (d.node == within || nodes.ancestor_ids(d.node).any(|a| a == within)))
+                            })
+                        }),
+                        (_, None) => true,
+                    },
                     _ => false,
                 }
         })
@@ -461,13 +516,34 @@ impl<'a> Checker<'a> {
     pub(crate) fn alias_for_type_node(&mut self, f: FileId, node: oxc_syntax::node::NodeId) -> Option<Alias> {
         let nodes = self.sem(f).nodes();
         let mut p = nodes.parent_id(node);
-        while let AstKind::TSParenthesizedType(_) = nodes.kind(p) {
+        while match nodes.kind(p) {
+            AstKind::TSParenthesizedType(_) => true,
+            AstKind::TSTypeOperator(op) => op.operator == TSTypeOperatorOperator::Readonly,
+            _ => false,
+        } {
             p = nodes.parent_id(p);
         }
         let AstKind::TSTypeAliasDeclaration(a) = nodes.kind(p) else { return None };
         let symbol = self.symbols.declared.get(&Self::decl(f, p)).copied()?;
         let args = self.type_parameters_of(f, a.type_parameters.as_deref());
         Some(Alias { symbol, args })
+    }
+}
+
+/// `getFirstIdentifier` of what a `typeof` reads, which is nothing where it
+/// starts at `this`.
+fn first_identifier<'b, 'a>(name: &'b TSTypeQueryExprName<'a>) -> Option<&'b IdentifierReference<'a>> {
+    let mut left = match name {
+        TSTypeQueryExprName::IdentifierReference(id) => return Some(id),
+        TSTypeQueryExprName::QualifiedName(q) => &q.left,
+        _ => return None,
+    };
+    loop {
+        match left {
+            TSTypeName::IdentifierReference(id) => return Some(id),
+            TSTypeName::QualifiedName(q) => left = &q.left,
+            TSTypeName::ThisExpression(_) => return None,
+        }
     }
 }
 

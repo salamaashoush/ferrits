@@ -521,15 +521,15 @@ impl<'a> Checker<'a> {
         let (_, node) = self.mapped_node(t);
         if node.name_type.is_none() {
             let has_array_constraint = sf.intersects(TypeFlags::ANY)
-                && self.constraint_of_type_parameter(v).is_some_and(|c| self.every_type(c, |c, x| c.array_element_type(x).is_some() || c.is_tuple_type(x)));
-            if self.array_element_type(s).is_some() || has_array_constraint {
+                && self.constraint_of_type_parameter(v).is_some_and(|c| self.every_type(c, |c, x| c.is_array_or_tuple_type(x)));
+            if self.is_array_type(s) || has_array_constraint {
                 let pm = self.prepend_type_mapping(v, s, Some(m));
                 return self.instantiate_mapped_array_type(s, t, pm);
             }
             if self.is_tuple_type(s) {
                 return self.instantiate_mapped_tuple_type(s, t, v, m);
             }
-            if sf.intersects(TypeFlags::INTERSECTION) && self.ty(s).types().iter().all(|x| self.array_element_type(*x).is_some() || self.is_tuple_type(*x)) {
+            if sf.intersects(TypeFlags::INTERSECTION) && self.ty(s).types().iter().all(|x| self.is_array_or_tuple_type(*x)) {
                 let members = self.ty(s).types().to_vec();
                 let parts: Vec<TypeId> = members.into_iter().map(|x| self.instantiate_mapped_constituent(t, v, x, m)).collect();
                 return self.get_intersection_type(&parts, None);
@@ -549,10 +549,11 @@ impl<'a> Checker<'a> {
     }
 
     fn instantiate_mapped_tuple_type(&mut self, tuple: TypeId, mapped: TypeId, v: TypeId, m: MapperId) -> TypeId {
-        let TypeData::Object(ObjectKind::Reference { target, args }) = self.ty(tuple).data.clone() else { return tuple };
+        let Some(target) = self.reference_target(tuple) else { return tuple };
         let TypeData::Object(ObjectKind::TupleTarget { element_flags, fixed_length, readonly, labels, .. }) = self.ty(target).data.clone() else {
             return tuple;
         };
+        let args = self.element_types(tuple);
         let fixed_mapper = if fixed_length != 0 { self.prepend_type_mapping(v, tuple, Some(m)) } else { m };
         let modifiers = self.mapped_type_modifiers(mapped);
         let mut new_flags = element_flags.clone();
@@ -757,7 +758,7 @@ impl<'a> Checker<'a> {
                 self.base_constraint_of_type(modifiers_type)
             };
             if let Some(b) = base
-                && self.every_type(b, |c, x| c.array_element_type(x).is_some() || c.is_tuple_type(x))
+                && self.every_type(b, |c, x| c.is_array_or_tuple_type(x))
             {
                 let pm = self.prepend_type_mapping(v, b, mapper);
                 result = self.instantiate_type(target, Some(pm));

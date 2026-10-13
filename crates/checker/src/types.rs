@@ -186,8 +186,17 @@ pub enum ObjectKind {
         type_parameters: Vec<TypeId>,
         labels: Vec<Option<String>>,
     },
-    /// `Array<string>`, `[number, string]`: a target and its arguments.
-    Reference { target: TypeId, args: Vec<TypeId> },
+    /// `Array<string>`, `[number, string]`: a target and its arguments
+    /// (`TypeReference`). A deferred one holds the node it was written at and
+    /// no arguments until `getTypeArguments` reads them from it, through the
+    /// mapper where it is an instantiation, which is what lets an alias name
+    /// itself in the array, tuple or generic type it is.
+    Reference {
+        target: TypeId,
+        node: Option<crate::symbol::Decl>,
+        mapper: Option<crate::mapper::MapperId>,
+        resolved_type_arguments: Option<Vec<TypeId>>,
+    },
     /// A type literal, a function type, an object literal, a class's static
     /// side: an object type named by the symbol whose members it has, under a
     /// mapper where it was instantiated. `decl` is the syntax it was made

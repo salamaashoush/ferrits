@@ -236,7 +236,8 @@ impl Checker<'_> {
         }
         let declaration = |c: &Self, s| c.symbols.get(s).declarations.first().copied();
         match self.ty(t).data.clone() {
-            TypeData::Object(ObjectKind::Reference { target, args }) => {
+            TypeData::Object(ObjectKind::Reference { target, .. }) => {
+                let args = self.type_arguments(t);
                 if let Some(s) = self.ty(target).symbol {
                     let sym = self.symbols.get(s);
                     let name = sym.name.clone();

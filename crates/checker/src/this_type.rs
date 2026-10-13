@@ -316,10 +316,12 @@ impl<'a> Checker<'a> {
     }
 
     /// `getThisTypeArgument`: `T` of a `ThisType<T>`.
-    fn this_type_argument(&self, t: TypeId) -> Option<TypeId> {
-        let TypeData::Object(ObjectKind::Reference { target, args }) = &self.ty(t).data else { return None };
-        let symbol = self.ty(*target).symbol?;
-        (self.global_symbol("ThisType") == Some(symbol)).then(|| args.first().copied()).flatten()
+    fn this_type_argument(&mut self, t: TypeId) -> Option<TypeId> {
+        let symbol = self.ty(self.reference_target(t)?).symbol?;
+        if self.global_symbol("ThisType") != Some(symbol) {
+            return None;
+        }
+        self.type_arguments(t).first().copied()
     }
 
     fn check_expression_cached_object(&mut self, f: FileId, o: &'a ObjectExpression<'a>) -> TypeId {

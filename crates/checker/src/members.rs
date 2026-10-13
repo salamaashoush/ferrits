@@ -19,6 +19,12 @@ impl<'a> Checker<'a> {
             return r.clone();
         }
         if self.resolving_members.contains(&t) {
+            // A deferred reference whose arguments are still being read
+            // needs its own members to read them. `tsc` meets that in
+            // `getTypeArguments`, so it is asked here for it to be reported.
+            if self.deferred_reference_node(t).is_some() {
+                self.type_arguments(t);
+            }
             return Resolved::default();
         }
         self.resolving_members.push(t);
@@ -45,9 +51,10 @@ impl<'a> Checker<'a> {
                 }
                 r
             }
-            TypeData::Object(ObjectKind::Reference { target, args }) => {
+            TypeData::Object(ObjectKind::Reference { target, .. }) => {
+                let args = self.type_arguments(t);
                 if let TypeData::Object(ObjectKind::TupleTarget { .. }) = &self.ty(*target).data {
-                    return self.tuple_members(*target, args.clone());
+                    return self.tuple_members(*target, args);
                 }
                 let params = self.interface_type_parameters(*target);
                 let declared = self.resolve_structured_type_members(*target);
@@ -56,7 +63,7 @@ impl<'a> Checker<'a> {
                     _ => None,
                 };
                 let mut sources = params;
-                let mut targets = args.clone();
+                let mut targets = args;
                 if let Some(this) = this {
                     sources.push(this);
                     targets.push(t);
@@ -117,9 +124,9 @@ impl<'a> Checker<'a> {
     /// A base type's members as a derived type sees them, its `this` being
     /// the derived one.
     fn members_of_type_as(&mut self, base: TypeId, this: TypeId) -> Resolved {
-        let (target, args) = match &self.ty(base).data {
-            TypeData::Object(ObjectKind::Reference { target, args }) => (*target, args.clone()),
-            _ => (base, Vec::new()),
+        let (target, args) = match self.reference_target(base) {
+            Some(target) => (target, self.type_arguments(base)),
+            None => (base, Vec::new()),
         };
         let declared = self.resolve_structured_type_members(target);
         let mut sources = self.interface_type_parameters(target);

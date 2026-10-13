@@ -29,12 +29,11 @@ impl Checker<'_> {
         if let Some(r) = self.awaited_caches.promised.get(&t) {
             return Some(*r);
         }
-        if let TypeData::Object(ObjectKind::Reference { target, args }) = &self.ty(t).data
-            && self.ty(*target).symbol.is_some()
-            && self.ty(*target).symbol == self.global_symbol("Promise")
-            && !args.is_empty()
+        if let Some(target) = self.reference_target(t)
+            && self.ty(target).symbol.is_some()
+            && self.ty(target).symbol == self.global_symbol("Promise")
+            && let Some(&r) = self.type_arguments(t).first()
         {
-            let r = args[0];
             self.awaited_caches.promised.insert(t, r);
             return Some(r);
         }

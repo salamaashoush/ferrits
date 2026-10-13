@@ -6,7 +6,7 @@ use oxc_ast::AstKind;
 use oxc_ast::ast::*;
 
 use crate::checker::{Checker, Resolving};
-use crate::mapper::Mapper;
+use crate::mapper::{Mapper, MapperId};
 use crate::symbol::{Decl, FileId, SymbolFlags, SymbolId};
 use crate::types::*;
 
@@ -342,20 +342,11 @@ impl<'a> Checker<'a> {
                 let types: Vec<TypeId> = i.types.iter().map(|t| self.get_type_from_type_node(f, t)).collect();
                 self.get_intersection_type(&types, None)
             }
-            TSType::TSArrayType(a) => {
-                let e = self.get_type_from_type_node(f, &a.element_type);
-                self.create_array_type(e, false)
-            }
-            TSType::TSTupleType(t) => self.type_from_tuple_node(f, t, false),
+            TSType::TSArrayType(_) | TSType::TSTupleType(_) => self.type_from_array_or_tuple_type_node(f, node),
             TSType::TSTypeOperatorType(op) => match op.operator {
-                TSTypeOperatorOperator::Readonly => match &op.type_annotation {
-                    TSType::TSArrayType(a) => {
-                        let e = self.get_type_from_type_node(f, &a.element_type);
-                        self.create_array_type(e, true)
-                    }
-                    TSType::TSTupleType(t) => self.type_from_tuple_node(f, t, true),
-                    other => self.get_type_from_type_node(f, other),
-                },
+                // The array or tuple under it reads the operator off its
+                // parent (`isReadonlyTypeOperator`).
+                TSTypeOperatorOperator::Readonly => self.get_type_from_type_node(f, &op.type_annotation),
                 TSTypeOperatorOperator::Keyof => {
                     let t = self.get_type_from_type_node(f, &op.type_annotation);
                     self.get_index_type(t)
@@ -523,27 +514,65 @@ impl<'a> Checker<'a> {
 
     pub(crate) fn type_from_type_reference(&mut self, f: FileId, r: &'a TSTypeReference<'a>) -> TypeId {
         let resolved = self.resolve_type_name(f, &r.type_name);
-        let args: Vec<TypeId> = match &r.type_arguments {
-            Some(a) => a.params.iter().map(|t| self.get_type_from_type_node(f, t)).collect(),
-            None => Vec::new(),
-        };
         let Some(sym) = resolved else {
             let Some(unresolved) = self.unresolved_symbol_for_entity_name(&r.type_name) else { return self.error };
+            let args = self.type_arguments_from_node(f, r);
             return self.unresolved_error_type(unresolved, args);
         };
-        if !self.is_intrinsic_alias(sym) && !self.type_arguments_fit(sym, args.len()) {
+        let count = r.type_arguments.as_ref().map_or(0, |a| a.params.len());
+        if !self.is_intrinsic_alias(sym) && !self.type_arguments_fit(sym, count) {
             return self.error;
         }
-        // `getTypeFromTypeAliasReference`: an instantiation that is the whole
-        // of another alias is named by it, unless that alias is local and the
-        // instantiated one is not.
-        let t = if self.symbols.get(sym).flags.intersects(SymbolFlags::TYPE_ALIAS) && !self.links(sym).type_parameters.is_empty() {
+        let t = if let Some(deferred) = self.deferred_class_or_interface_reference(f, r, sym, count) {
+            deferred
+        } else if self.symbols.get(sym).flags.intersects(SymbolFlags::TYPE_ALIAS) && !self.links(sym).type_parameters.is_empty() {
+            // `getTypeFromTypeAliasReference`: an instantiation that is the
+            // whole of another alias is named by it, unless that alias is
+            // local and the instantiated one is not.
             let new_alias = self.alias_for_type_node(f, r.node_id()).filter(|a| self.is_local_type_alias(sym) || !self.is_local_type_alias(a.symbol));
+            let args = self.type_arguments_from_node(f, r);
             self.type_reference_to_symbol_ex(sym, args, new_alias)
         } else {
+            let args = self.type_arguments_from_node(f, r);
             self.type_reference_to_symbol(sym, args)
         };
         self.conditional_flow_type_of_type(t, f, r.node_id())
+    }
+
+    /// `getTypeArgumentsFromNode`.
+    fn type_arguments_from_node(&mut self, f: FileId, r: &'a TSTypeReference<'a>) -> Vec<TypeId> {
+        match &r.type_arguments {
+            Some(a) => a.params.iter().map(|t| self.get_type_from_type_node(f, t)).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// `getEffectiveTypeArguments`.
+    pub(crate) fn effective_type_arguments(&mut self, f: FileId, r: &'a TSTypeReference<'a>, params: &[TypeId]) -> Vec<TypeId> {
+        let args = self.type_arguments_from_node(f, r);
+        self.fill_missing_type_arguments(params, args)
+    }
+
+    /// The deferred half of `getTypeFromClassOrInterfaceReference`: a
+    /// reference to a generic class or interface written where its arguments
+    /// may name the alias being resolved.
+    fn deferred_class_or_interface_reference(&mut self, f: FileId, r: &'a TSTypeReference<'a>, sym: SymbolId, count: usize) -> Option<TypeId> {
+        if !self.symbols.get(sym).flags.intersects(SymbolFlags::CLASS | SymbolFlags::INTERFACE) {
+            return None;
+        }
+        let node = Self::decl(f, r.node_id());
+        if let Some(t) = self.deferred_references.get(&node) {
+            return Some(*t);
+        }
+        let declared = self.get_declared_type_of_symbol(sym);
+        let local = match &self.ty(declared).data {
+            TypeData::Object(ObjectKind::Interface { local_type_parameters, .. }) => local_type_parameters.len(),
+            _ => 0,
+        };
+        if local == 0 || !self.is_deferred_type_reference_node(f, r.node_id(), count != local) {
+            return None;
+        }
+        Some(self.create_deferred_type_reference(declared, node, None, None))
     }
 
     /// `getConditionalFlowTypeOfType`: a type read in the true branch of a
@@ -753,7 +782,7 @@ impl<'a> Checker<'a> {
                 self.get_union_type_from_sorted_list(types, object_flags, Some(alias), origin)
             }
             TypeData::Intersection { types } => self.get_intersection_type(&types, Some(alias)),
-            TypeData::Object(ObjectKind::Anonymous { .. } | ObjectKind::Reference { .. }) => {
+            TypeData::Object(ObjectKind::Anonymous { .. }) => {
                 let mut copy = self.ty(t).clone();
                 copy.alias = Some(alias);
                 let id = self.add(copy);
@@ -825,15 +854,130 @@ impl<'a> Checker<'a> {
             return *t;
         }
         let symbol = self.ty(target).symbol;
-        let mut t = Type::new(TypeFlags::OBJECT, TypeData::Object(ObjectKind::Reference { target, args: args.clone() }));
-        t.object_flags = ObjectFlags::REFERENCE;
+        let mut object_flags = ObjectFlags::REFERENCE;
         for a in &args {
-            t.object_flags |= self.object_flags(*a) & ObjectFlags::PROPAGATING_FLAGS;
+            object_flags |= self.object_flags(*a) & ObjectFlags::PROPAGATING_FLAGS;
         }
+        let mut t = Type::new(TypeFlags::OBJECT, TypeData::Object(ObjectKind::Reference { target, node: None, mapper: None, resolved_type_arguments: Some(args) }));
+        t.object_flags = object_flags;
         t.symbol = symbol;
         let id = self.add(t);
         self.references.insert(key, id);
         id
+    }
+
+    /// `createDeferredTypeReference`: a reference whose arguments are read
+    /// from `node` when they are first asked for. It is named by the alias
+    /// its node is the whole of, instantiated where the reference is.
+    pub(crate) fn create_deferred_type_reference(&mut self, target: TypeId, node: Decl, mapper: Option<MapperId>, alias: Option<Alias>) -> TypeId {
+        let alias = match alias {
+            Some(alias) => Some(alias),
+            None => {
+                let mut alias = self.alias_for_type_node(node.file, node.node);
+                if let (Some(alias), Some(_)) = (&mut alias, mapper) {
+                    alias.args = alias.args.iter().map(|a| self.instantiate_type(*a, mapper)).collect();
+                }
+                alias
+            }
+        };
+        let mut t = Type::new(TypeFlags::OBJECT, TypeData::Object(ObjectKind::Reference { target, node: Some(node), mapper, resolved_type_arguments: None }));
+        t.object_flags = ObjectFlags::REFERENCE;
+        t.symbol = self.ty(target).symbol;
+        t.alias = alias;
+        let id = self.add(t);
+        if mapper.is_none() {
+            self.deferred_references.insert(node, id);
+        }
+        id
+    }
+
+    /// `isDeferredTypeReferenceNode`: whether an array, a tuple or a type
+    /// reference is written as the whole of an alias, or where resolving its
+    /// arguments now could come back to the alias being resolved.
+    fn is_deferred_type_reference_node(&mut self, f: FileId, node: oxc_syntax::node::NodeId, has_default_type_arguments: bool) -> bool {
+        if self.alias_for_type_node(f, node).is_some() {
+            return true;
+        }
+        if !self.is_resolved_by_type_alias(f, node) {
+            return false;
+        }
+        match self.sem(f).nodes().kind(node) {
+            AstKind::TSArrayType(a) => self.may_resolve_type_alias(f, &a.element_type),
+            AstKind::TSTupleType(t) => t.element_types.iter().any(|e| self.tuple_element_may_resolve_type_alias(f, e)),
+            AstKind::TSTypeReference(r) => {
+                has_default_type_arguments || r.type_arguments.as_ref().is_some_and(|a| a.params.iter().any(|t| self.may_resolve_type_alias(f, t)))
+            }
+            _ => false,
+        }
+    }
+
+    /// `isResolvedByTypeAlias`: whether every construct between a node and
+    /// an alias declaration resolves its constituents as it is resolved.
+    fn is_resolved_by_type_alias(&self, f: FileId, node: oxc_syntax::node::NodeId) -> bool {
+        let nodes = self.sem(f).nodes();
+        let mut child = node;
+        loop {
+            let parent = nodes.parent_id(child);
+            match nodes.kind(parent) {
+                AstKind::TSParenthesizedType(_)
+                | AstKind::TSNamedTupleMember(_)
+                | AstKind::TSTypeReference(_)
+                | AstKind::TSUnionType(_)
+                | AstKind::TSIntersectionType(_)
+                | AstKind::TSIndexedAccessType(_)
+                | AstKind::TSConditionalType(_)
+                | AstKind::TSTypeOperator(_)
+                | AstKind::TSArrayType(_)
+                | AstKind::TSTupleType(_) => {}
+                // Two nodes `tsc` does not have: the list a reference's
+                // arguments are in, and the rest a labelled rest member is
+                // under, which there is the member itself.
+                AstKind::TSTypeParameterInstantiation(_) if matches!(nodes.parent_kind(parent), AstKind::TSTypeReference(_)) => {}
+                AstKind::TSRestType(_) if matches!(nodes.kind(child), AstKind::TSNamedTupleMember(_)) => {}
+                AstKind::TSTypeAliasDeclaration(_) => return true,
+                _ => return false,
+            }
+            child = parent;
+        }
+    }
+
+    /// `mayResolveTypeAlias`: whether resolving a type node could resolve a
+    /// type alias.
+    fn may_resolve_type_alias(&mut self, f: FileId, node: &'a TSType<'a>) -> bool {
+        match node {
+            TSType::TSTypeReference(r) => match self.resolve_type_name(f, &r.type_name) {
+                Some(s) => self.symbols.get(s).flags.intersects(SymbolFlags::TYPE_ALIAS),
+                // A name that resolves to nothing stands for an alias.
+                None => !matches!(r.type_name, TSTypeName::ThisExpression(_)),
+            },
+            TSType::TSTypeQuery(_) => true,
+            TSType::TSTypeOperatorType(op) => op.operator != TSTypeOperatorOperator::Unique && self.may_resolve_type_alias(f, &op.type_annotation),
+            TSType::TSParenthesizedType(p) => self.may_resolve_type_alias(f, &p.type_annotation),
+            TSType::TSNamedTupleMember(m) => self.tuple_element_may_resolve_type_alias(f, &m.element_type),
+            TSType::TSUnionType(u) => u.types.iter().any(|t| self.may_resolve_type_alias(f, t)),
+            TSType::TSIntersectionType(i) => i.types.iter().any(|t| self.may_resolve_type_alias(f, t)),
+            TSType::TSIndexedAccessType(i) => self.may_resolve_type_alias(f, &i.object_type) || self.may_resolve_type_alias(f, &i.index_type),
+            TSType::TSConditionalType(c) => {
+                self.may_resolve_type_alias(f, &c.check_type)
+                    || self.may_resolve_type_alias(f, &c.extends_type)
+                    || self.may_resolve_type_alias(f, &c.true_type)
+                    || self.may_resolve_type_alias(f, &c.false_type)
+            }
+            _ => false,
+        }
+    }
+
+    /// `mayResolveTypeAlias` for the node kinds only a tuple holds.
+    fn tuple_element_may_resolve_type_alias(&mut self, f: FileId, element: &'a TSTupleElement<'a>) -> bool {
+        match element {
+            TSTupleElement::TSOptionalType(o) => self.may_resolve_type_alias(f, &o.type_annotation),
+            TSTupleElement::TSRestType(r) => match &r.type_annotation {
+                labelled @ TSType::TSNamedTupleMember(_) => self.may_resolve_type_alias(f, labelled),
+                TSType::TSArrayType(a) => self.may_resolve_type_alias(f, &a.element_type),
+                _ => true,
+            },
+            other => other.as_ts_type().is_some_and(|t| self.may_resolve_type_alias(f, t)),
+        }
     }
 
     pub fn global_symbol(&self, name: &str) -> Option<SymbolId> {
@@ -854,65 +998,75 @@ impl<'a> Checker<'a> {
 
     // -------------------------------------------------------------- tuples
 
-    fn type_from_tuple_node(&mut self, f: FileId, t: &'a TSTupleType<'a>, readonly: bool) -> TypeId {
-        let mut flags = Vec::new();
-        let mut types = Vec::new();
-        let mut labels: Vec<Option<String>> = Vec::new();
-        for el in &t.element_types {
-            let mut pending_label: Option<String> = None;
-            let (el, label, named_optional) = match el {
-                TSTupleElement::TSNamedTupleMember(m) => (&m.element_type, Some(m.label.name.to_string()), m.optional),
-                other => (other, None, false),
-            };
-            match el {
-                TSTupleElement::TSOptionalType(o) => {
-                    flags.push(ElementFlags::OPTIONAL);
-                    types.push(self.get_type_from_type_node(f, &o.type_annotation));
-                }
-                TSTupleElement::TSRestType(r) => {
-                    // `...rest: T[]` is a named member inside the rest.
-                    let annotation = match &r.type_annotation {
-                        TSType::TSNamedTupleMember(m) => {
-                            pending_label = Some(m.label.name.to_string());
-                            match m.element_type.as_ts_type() {
-                                Some(t) => t,
-                                None => &r.type_annotation,
-                            }
-                        }
-                        other => other,
-                    };
-                    let rest = self.get_type_from_type_node(f, annotation);
-                    match self.array_element_type(rest) {
-                        Some(e) => {
-                            flags.push(ElementFlags::REST);
-                            types.push(e);
-                        }
-                        None => {
-                            flags.push(ElementFlags::VARIADIC);
-                            types.push(rest);
-                        }
-                    }
-                }
-                other => {
-                    let ty = match other.as_ts_type() {
-                        Some(t) => self.get_type_from_type_node(f, t),
-                        None => self.error,
-                    };
-                    flags.push(if named_optional { ElementFlags::OPTIONAL } else { ElementFlags::REQUIRED });
-                    types.push(ty);
-                }
+    /// `getTypeFromArrayOrTupleTypeNode`. One written as the whole of an
+    /// alias, or where its elements may resolve the alias being resolved, is
+    /// a deferred reference; a tuple with a variadic element is normalized
+    /// instead, which reads its elements now.
+    fn type_from_array_or_tuple_type_node(&mut self, f: FileId, node: &'a TSType<'a>) -> TypeId {
+        let id = ts_type_node_id(node);
+        let Some(target) = self.array_or_tuple_target_type(f, node) else { return self.error };
+        let elements: &'a [TSTupleElement<'a>] = match node {
+            TSType::TSTupleType(t) => &t.element_types,
+            _ => &[],
+        };
+        if !elements.iter().any(is_variadic_tuple_element) && self.is_deferred_type_reference_node(f, id, false) {
+            if matches!(node, TSType::TSTupleType(_)) && elements.is_empty() {
+                return self.create_type_reference(target, Vec::new());
             }
-            labels.push(pending_label.or(label));
+            return self.create_deferred_type_reference(target, Self::decl(f, id), None, None);
         }
-        self.create_tuple_type(types, flags, readonly, labels)
+        let element_types = match node {
+            TSType::TSArrayType(a) => vec![self.get_type_from_type_node(f, &a.element_type)],
+            _ => elements.iter().map(|e| self.type_from_tuple_element(f, e)).collect(),
+        };
+        self.create_normalized_type_reference(target, element_types)
+    }
+
+    /// `getArrayOrTupleTargetType`: the global array type for an array and
+    /// for a tuple that is one rest element, and otherwise the tuple target
+    /// its elements' kinds name. Nothing where no lib declares `Array`.
+    fn array_or_tuple_target_type(&mut self, f: FileId, node: &'a TSType<'a>) -> Option<TypeId> {
+        let readonly = matches!(
+            self.sem(f).nodes().parent_kind(ts_type_node_id(node)),
+            AstKind::TSTypeOperator(op) if op.operator == TSTypeOperatorOperator::Readonly
+        );
+        if array_element_type_node(node).is_some() {
+            let s = self.global_symbol(if readonly { "ReadonlyArray" } else { "Array" })?;
+            return Some(self.get_declared_type_of_symbol(s));
+        }
+        let TSType::TSTupleType(t) = node else { return None };
+        let flags: Vec<ElementFlags> = t.element_types.iter().map(tuple_element_flags).collect();
+        let labels = t.element_types.iter().map(tuple_element_label).collect();
+        Some(self.tuple_target(&flags, readonly, labels))
+    }
+
+    /// `getTypeFromTypeNode` for a tuple's element: what an optional or a
+    /// labelled element holds, and what a rest element repeats.
+    pub(crate) fn type_from_tuple_element(&mut self, f: FileId, element: &'a TSTupleElement<'a>) -> TypeId {
+        let node = match element {
+            TSTupleElement::TSOptionalType(o) => &o.type_annotation,
+            // `getTypeFromRestTypeNode`.
+            TSTupleElement::TSRestType(r) => {
+                let annotation = match &r.type_annotation {
+                    TSType::TSNamedTupleMember(m) => m.element_type.as_ts_type().unwrap_or(&r.type_annotation),
+                    other => other,
+                };
+                array_element_type_node(annotation).unwrap_or(annotation)
+            }
+            other => match other.as_ts_type() {
+                Some(t) => t,
+                None => return self.error,
+            },
+        };
+        self.get_type_from_type_node(f, node)
     }
 
     /// The element type of an array type, where `t` is one.
-    pub fn array_element_type(&self, t: TypeId) -> Option<TypeId> {
-        let TypeData::Object(ObjectKind::Reference { target, args }) = &self.ty(t).data else { return None };
-        let s = self.ty(*target).symbol?;
-        let name = &self.symbols.get(s).name;
-        ((name == "Array" || name == "ReadonlyArray") && self.global_symbol(name) == Some(s)).then(|| args[0])
+    pub fn array_element_type(&mut self, t: TypeId) -> Option<TypeId> {
+        if !self.is_array_type(t) {
+            return None;
+        }
+        self.type_arguments(t).first().copied()
     }
 
     /// `createTupleTypeEx`.
@@ -1153,18 +1307,9 @@ impl<'a> Checker<'a> {
         let t = self.get_type_from_type_node(d.file, &decl.type_annotation);
         self.pop_resolution();
         // A union, an intersection or an anonymous type is named by the alias
-        // that declared it; anything else keeps its own name.
-        // An array or tuple written as the alias's whole type is a deferred
-        // reference in `tsc`, which carries the alias too.
-        // A tuple with a variadic element is normalized instead, and
-        // carries no alias.
-        let deferred_node = |t: &TSType<'_>| match t {
-            TSType::TSArrayType(_) => true,
-            TSType::TSTupleType(tuple) => !tuple.element_types.iter().any(is_variadic_tuple_element),
-            _ => false,
-        };
-        let deferred = deferred_node(&decl.type_annotation)
-            || matches!(&decl.type_annotation, TSType::TSTypeOperatorType(op) if deferred_node(&op.type_annotation));
+        // that declared it; anything else keeps its own name. An array, a
+        // tuple or a reference written as the alias's whole type is a
+        // deferred reference, which took the alias as it was made.
         // `getAliasSymbolForTypeNode`: only a type the written node itself
         // creates is named, so `type K = keyof any` is the union it was.
         let mut node = &decl.type_annotation;
@@ -1186,8 +1331,7 @@ impl<'a> Checker<'a> {
             // instantiation take the alias as they are made.
             _ => false,
         };
-        let named = deferred
-            || (creates && matches!(self.ty(t).data, TypeData::Union { .. } | TypeData::Intersection { .. } | TypeData::Object(ObjectKind::Anonymous { .. })));
+        let named = creates && matches!(self.ty(t).data, TypeData::Union { .. } | TypeData::Intersection { .. } | TypeData::Object(ObjectKind::Anonymous { .. }));
         if named && self.ty(t).alias.is_none() {
             return self.with_alias(t, Alias { symbol: sym, args: params });
         }
@@ -1674,12 +1818,46 @@ fn array_element_type_node<'b>(t: &'b TSType<'b>) -> Option<&'b TSType<'b>> {
     match t {
         TSType::TSParenthesizedType(p) => array_element_type_node(&p.type_annotation),
         TSType::TSTupleType(tuple) if tuple.element_types.len() == 1 => match &tuple.element_types[0] {
-            TSTupleElement::TSRestType(r) => array_element_type_node(&r.type_annotation),
+            // `...rest: T[]` is a labelled member inside the rest.
+            TSTupleElement::TSRestType(r) => match &r.type_annotation {
+                TSType::TSNamedTupleMember(m) => m.element_type.as_ts_type().and_then(array_element_type_node),
+                other => array_element_type_node(other),
+            },
             _ => None,
         },
         TSType::TSArrayType(a) => Some(&a.element_type),
         _ => None,
     }
+}
+
+/// `getTupleElementFlags`: an element's kind as it is written, a `...T`
+/// being a rest only where `T` is written as an array.
+fn tuple_element_flags(e: &TSTupleElement<'_>) -> ElementFlags {
+    match e {
+        TSTupleElement::TSOptionalType(_) => ElementFlags::OPTIONAL,
+        TSTupleElement::TSRestType(_) => {
+            if is_variadic_tuple_element(e) {
+                ElementFlags::VARIADIC
+            } else {
+                ElementFlags::REST
+            }
+        }
+        TSTupleElement::TSNamedTupleMember(m) if m.optional => ElementFlags::OPTIONAL,
+        _ => ElementFlags::REQUIRED,
+    }
+}
+
+/// The label a tuple element is written with.
+fn tuple_element_label(e: &TSTupleElement<'_>) -> Option<String> {
+    let member = match e {
+        TSTupleElement::TSNamedTupleMember(m) => m,
+        TSTupleElement::TSRestType(r) => match &r.type_annotation {
+            TSType::TSNamedTupleMember(m) => m,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(member.label.name.to_string())
 }
 
 /// The symbol an alias declaration declared, which a re-export chain must not

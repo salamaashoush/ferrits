@@ -285,7 +285,8 @@ impl Checker<'_> {
 
     fn print_object(&mut self, t: TypeId, ty: &Type, kind: &ObjectKind, ctx: Ctx, seen: &mut Vec<TypeId>) -> String {
         match kind {
-            ObjectKind::Reference { target, args } => {
+            ObjectKind::Reference { target, .. } => {
+                let args = self.type_arguments(t);
                 if let TypeData::Object(ObjectKind::TupleTarget { element_flags, readonly, labels, .. }) = self.ty(*target).data.clone() {
                     let mut parts = Vec::new();
                     for (i, (a, f)) in args.iter().zip(&element_flags).enumerate() {

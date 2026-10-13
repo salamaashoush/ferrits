@@ -448,11 +448,15 @@ impl Checker<'_> {
         }
         let (sf, tf) = (self.flags(source), self.flags(target));
         let (sd, td) = (self.ty(source).data.clone(), self.ty(target).data.clone());
-        if let (TypeData::Object(ObjectKind::Reference { target: st, args: sa }), TypeData::Object(ObjectKind::Reference { target: tt, args: ta })) = (&sd, &td)
+        // Not where both are deferred: those are inferred between as object
+        // types further down, under `invokeOnce`'s guard.
+        if let (Some(st), Some(tt)) = (self.reference_target(source), self.reference_target(target))
             && (st == tt || (self.is_array_type(source) && self.is_array_type(target)))
+            && (self.is_non_deferred_type_reference(source) || self.is_non_deferred_type_reference(target))
         {
-            let variances = self.get_variances(*st);
-            self.infer_from_type_arguments(n, sa, ta, &variances);
+            let (sa, ta) = (self.type_arguments(source), self.type_arguments(target));
+            let variances = self.get_variances(st);
+            self.infer_from_type_arguments(n, &sa, &ta, &variances);
         } else if let (TypeData::Index { target: s }, TypeData::Index { target: t }) = (&sd, &td) {
             self.infer_from_contravariant_types(n, *s, *t);
         } else if (crate::flow::is_literal_type(self, source) || sf.intersects(TypeFlags::STRING))
@@ -605,31 +609,36 @@ impl Checker<'_> {
     }
 
     /// `compareTypesAndDepth`: deeper generic instantiations first.
-    fn compare_types_and_depth(&self, a: TypeId, b: TypeId) -> std::cmp::Ordering {
+    fn compare_types_and_depth(&mut self, a: TypeId, b: TypeId) -> std::cmp::Ordering {
         let (da, db) = (self.type_depth(a, 3), self.type_depth(b, 3));
         db.cmp(&da).then_with(|| self.compare_types(a, b))
     }
 
     /// `getTypeDepth`.
-    fn type_depth(&self, t: TypeId, max_depth: u32) -> u32 {
+    fn type_depth(&mut self, t: TypeId, max_depth: u32) -> u32 {
         if max_depth == 0 {
             return 0;
         }
-        let ty = self.ty(t);
-        if let Some(a) = &ty.alias
+        if let Some(a) = &self.ty(t).alias
             && !a.args.is_empty()
         {
-            return a.args.iter().map(|x| self.type_depth(*x, max_depth - 1)).max().unwrap_or(0) + 1;
+            let args = a.args.clone();
+            return self.type_list_depth(&args, max_depth - 1) + 1;
         }
-        if let TypeData::Object(ObjectKind::Reference { args, .. }) = &ty.data
-            && !args.is_empty()
-        {
-            return args.iter().map(|x| self.type_depth(*x, max_depth - 1)).max().unwrap_or(0) + 1;
+        let args = self.type_arguments(t);
+        if !args.is_empty() {
+            return self.type_list_depth(&args, max_depth - 1) + 1;
         }
-        if ty.flags.intersects(TypeFlags::UNION_OR_INTERSECTION) {
-            return ty.types().iter().map(|x| self.type_depth(*x, max_depth)).max().unwrap_or(0);
+        if self.flags(t).intersects(TypeFlags::UNION_OR_INTERSECTION) {
+            let types = self.ty(t).types().to_vec();
+            return self.type_list_depth(&types, max_depth);
         }
         0
+    }
+
+    /// `getTypeListDepth`.
+    fn type_list_depth(&mut self, types: &[TypeId], max_depth: u32) -> u32 {
+        types.iter().map(|t| self.type_depth(*t, max_depth)).max().unwrap_or(0)
     }
 
     /// `inferToMultipleTypes`.

@@ -148,6 +148,12 @@ fn type_argument_inference() {
 /// The type of each bare `x;` statement, in source order: what flow
 /// analysis makes of `x` at that point.
 fn flow_types_of(src: &str) -> Vec<String> {
+    flow_types_and_errors_of(src).0
+}
+
+/// `flow_types_of`, and each error reported on the way as the text it is
+/// reported at and its message.
+fn flow_types_and_errors_of(src: &str) -> (Vec<String>, Vec<(String, String)>) {
     let alloc: &'static Allocator = Box::leak(Box::default());
     let mut files = Vec::new();
     for (name, text) in crate::libs::closure("es2024") {
@@ -172,7 +178,8 @@ fn flow_types_of(src: &str) -> Vec<String> {
             out.push(c.type_to_string(t));
         }
     }
-    out
+    let errors = c.diagnostics.iter().filter(|d| d.file == me).map(|d| (text[d.start as usize..d.end as usize].to_string(), d.message.clone())).collect();
+    (out, errors)
 }
 
 fn check_flow(src: &str, want: &[&str]) {
@@ -206,6 +213,101 @@ fn evolving_arrays_and_discriminants() {
     );
     check_flow("declare const e: Date | string; if (e instanceof Date) { e; } else { e; }", &["Date", "string"]);
     check_flow("function isS(v: unknown): v is string { return typeof v === \"string\"; } declare const g: string | number; if (isS(g)) { g; } else { g; }", &["string", "number"]);
+}
+
+#[test]
+fn an_array_alias_names_itself() {
+    check_flow(
+        "type Nest = (number | Nest)[]; declare const nest: Nest; nest; const first = nest[0]; first;\
+         for (const item of nest) { item; if (typeof item === \"number\") { item; } else { item; } }",
+        &["Nest", "number | Nest", "number | Nest", "number", "Nest"],
+    );
+    check_flow(
+        "type R = readonly (string | R)[]; declare const r: R; r; const r0 = r[0]; r0;\
+         type L<T> = T | L<T>[]; declare const l: L<number>; l; if (typeof l !== \"number\") { l; const e = l[0]; e; }",
+        &["R", "string | R", "L<number>", "L<number>[]", "L<number>"],
+    );
+}
+
+#[test]
+fn a_tuple_alias_names_itself() {
+    check_flow(
+        "type Pair = [string, Pair?]; declare const pair: Pair; pair; const rest = pair[1]; rest; const [head, tail] = pair; head; tail;\
+         type Named = [name: string, ...rest: Named[]]; declare const named: Named; named; const n1 = named[1]; n1;",
+        &["Pair", "Pair | undefined", "string", "Pair | undefined", "Named", "Named"],
+    );
+}
+
+#[test]
+fn aliases_name_each_other() {
+    check_flow(
+        "type A = (number | B)[]; type B = { [k: string]: A | B }; declare const ab: A | B; ab;\
+         if (Array.isArray(ab)) { ab; for (const item of ab) { item; } } else { ab; const v = ab[\"k\"]; v; }",
+        &["A | B", "A", "number | B", "B", "A | B"],
+    );
+}
+
+#[test]
+fn a_generic_reference_names_the_alias_it_is_in() {
+    check_flow("type M = Map<string, M>; declare const m: M; m; const inner = m.get(\"k\"); inner;", &["M", "M | undefined"]);
+    check_flow(
+        "function local<T>(x: T) { type Tree = (T | Tree)[]; const t: Tree = [x, [x, [x]]]; t; const t0 = t[0]; t0; return t; }\
+         const made = local(\"s\"); made; const m0 = made[0]; m0;",
+        &["Tree", "T | Tree", "Tree", "string | Tree"],
+    );
+    // `B` does not name `T`, and what it holds does.
+    check_flow(
+        "function local<T>(x: T) { type A = (T | A)[]; type B = A[]; const b: B = [[x]]; return b; }\
+         const made = local(\"s\"); made; const m0 = made[0]; m0; const m00 = m0[0]; m00;",
+        &["B", "A", "string | A"],
+    );
+}
+
+#[test]
+fn which_aliases_name_a_reference() {
+    check_flow(
+        "type Wrap<T> = T[]; type Twice<T> = Wrap<Wrap<T>>; declare const w: Twice<number>; w; const w0 = w[0]; w0;\
+         type Loose = []; declare const e: Loose; e;\
+         type Spread<T extends unknown[]> = [...T, number]; declare const sp: Spread<[string]>; sp;\
+         type Plain = Map<string, number>; declare const plain: Plain; plain;",
+        &["Twice<number>", "Wrap<number>", "[]", "[string, number]", "Plain"],
+    );
+}
+
+/// Types that hold nothing but themselves, related, spread, mapped and
+/// iterated: each walk over one has to end.
+#[test]
+fn references_that_hold_only_themselves() {
+    check_flow(
+        "type T0 = T0[]; type T1 = [T1]; type T2 = T2[] | string; type T3 = Array<T3>; type T4 = Promise<T4>;\
+         type T5 = [T5?]; type T6 = readonly T6[]; type T8 = Map<T8, T8>;\
+         declare let a0: T0; declare let a1: T1; declare let a2: T2; declare let a3: T3; declare let a5: T5; declare let a6: T6; declare let a8: T8;\
+         a0 = a3; a3 = a0;\
+         const b0 = a0[0]; b0; const b1 = a1[0]; b1; const c1 = [...a1]; c1; const b3 = a3.map(x => x); b3;\
+         const b5 = a5[0]; b5; const b6 = a6.concat(a6); b6; const b8 = a8.get(a8); b8; const s0 = [...a0, ...a3]; s0;\
+         for (const e of a0) { e; }\
+         if (typeof a2 !== \"string\") { a2; const [first] = a2; first; }\
+         async function f(p: T4) { const x = await p; x; }\
+         const eq = a0 === a3; eq; const lit: T0 = [[], [[]]]; lit; const pairs: T1[] = [a1, [a1]]; pairs;",
+        &["T0", "T1", "T1[]", "T3[]", "T5 | undefined", "T6[]", "T8 | undefined", "T0[]", "T0", "T2[]", "T2", "any", "boolean", "T0", "T1[]"],
+    );
+}
+
+#[test]
+fn type_arguments_that_need_themselves_are_reported() {
+    let (types, errors) = flow_types_and_errors_of(
+        "type Mxs = Mx<'list', Mxs['p1']>; interface Mx<T, K> { p1: T; p2: K; }\
+         type ArrElem = ['list', ArrElem[number][0]][]; type TupleElem = [['list', TupleElem[0][0]]];\
+         declare const m: Mxs; const p1 = m.p1; p1; declare const a: ArrElem; const a0 = a[0]; a0; declare const t: TupleElem; const t0 = t[0]; t0;",
+    );
+    assert_eq!(types, ["any", "[any, any]", "[any, any]"]);
+    let want = [
+        ("Mx<'list', Mxs['p1']>", "Type arguments for 'Mx' circularly reference themselves."),
+        ("['list', ArrElem[number][0]]", "Tuple type arguments circularly reference themselves."),
+        ("['list', TupleElem[0][0]]", "Tuple type arguments circularly reference themselves."),
+    ];
+    let got: Vec<(&str, &str)> = errors.iter().map(|(at, message)| (at.as_str(), message.as_str())).collect();
+    assert_eq!(got, want);
 }
 
 #[test]

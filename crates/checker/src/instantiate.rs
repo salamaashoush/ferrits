@@ -107,12 +107,24 @@ impl Checker<'_> {
     /// the type parameters the declaration can see, however the mapper that
     /// produced them was composed.
     fn object_type_instantiation(&mut self, t: TypeId, m: MapperId, alias_override: Option<Alias>) -> TypeId {
-        let (mapper, decl, target, mapped) = match self.ty(t).data.clone() {
-            TypeData::Object(ObjectKind::Anonymous { mapper, decl: Some(decl), target }) => (mapper, decl, target.unwrap_or(t), false),
-            TypeData::Object(ObjectKind::Mapped { mapper, decl, target }) => (mapper, decl, target.unwrap_or(t), true),
+        // A deferred reference is declared by its node, and instantiated
+        // from the reference that node resolved to.
+        let (mapper, decl, target, mapped, reference) = match self.ty(t).data.clone() {
+            TypeData::Object(ObjectKind::Anonymous { mapper, decl: Some(decl), target }) => (mapper, decl, target.unwrap_or(t), false, None),
+            TypeData::Object(ObjectKind::Mapped { mapper, decl, target }) => (mapper, decl, target.unwrap_or(t), true, None),
+            TypeData::Object(ObjectKind::Reference { target: generic, node: Some(node), mapper, .. }) => {
+                (mapper, node, self.deferred_references.get(&node).copied().unwrap_or(t), false, Some(generic))
+            }
             _ => return t,
         };
-        let params = self.outer_type_parameters(decl);
+        let known = self.outer_params.contains_key(&decl);
+        let mut params = self.outer_type_parameters(decl);
+        // One no alias names with arguments is instantiated over the type
+        // parameters its syntax can name and no others.
+        if reference.is_some() && !known && self.ty(target).alias.as_ref().is_none_or(|a| a.args.is_empty()) {
+            params.retain(|tp| self.is_type_parameter_possibly_referenced(*tp, decl.file, decl.node));
+            self.outer_params.insert(decl, params.clone());
+        }
         if params.is_empty() {
             return t;
         }
@@ -133,7 +145,9 @@ impl Checker<'_> {
             return *done;
         }
         let new_mapper = self.mapper(Mapper::Array { sources: params, targets: args });
-        let id = if mapped {
+        let id = if let Some(generic) = reference {
+            self.create_deferred_type_reference(generic, decl, Some(new_mapper), alias)
+        } else if mapped {
             self.instantiate_mapped_type(target, new_mapper, alias)
         } else {
             let mut copy = self.ty(target).clone();
@@ -262,19 +276,14 @@ impl Checker<'_> {
                 let alias = alias.or_else(|| self.instantiate_alias(t, m));
                 self.get_intersection_type(&mapped, alias)
             }
-            TypeData::Object(ObjectKind::Reference { target, args }) => {
+            TypeData::Object(ObjectKind::Reference { target, node: None, resolved_type_arguments: Some(args), .. }) => {
                 let mapped: Vec<TypeId> = args.iter().map(|x| self.instantiate_type(*x, Some(m))).collect();
-                let alias = alias.or_else(|| self.instantiate_alias(t, m));
-                if mapped == args && alias == self.ty(t).alias {
+                if mapped == args {
                     return t;
                 }
-                let r = self.create_normalized_type_reference(target, mapped);
-                match alias {
-                    Some(alias) => self.with_alias(r, alias),
-                    None => r,
-                }
+                self.create_normalized_type_reference(target, mapped)
             }
-            TypeData::Object(ObjectKind::Anonymous { .. }) => self.object_type_instantiation(t, m, alias),
+            TypeData::Object(ObjectKind::Anonymous { .. } | ObjectKind::Reference { .. }) => self.object_type_instantiation(t, m, alias),
             TypeData::Index { target } => {
                 let x = self.instantiate_type(target, Some(m));
                 self.get_index_type(x)
@@ -339,10 +348,13 @@ impl Checker<'_> {
                 TypeData::Union { types, .. } | TypeData::Intersection { types } => {
                     types.iter().any(|x| self.could_contain_type_variables(*x, seen))
                 }
-                TypeData::Object(ObjectKind::Reference { args, .. }) => args.iter().any(|x| self.could_contain_type_variables(*x, seen)),
+                TypeData::Object(ObjectKind::Reference { node: None, resolved_type_arguments: Some(args), .. }) => {
+                    args.iter().any(|x| self.could_contain_type_variables(*x, seen))
+                }
                 // An anonymous type may name its enclosing declaration's type
-                // parameters in any member; finding out means resolving them.
-                TypeData::Object(ObjectKind::Anonymous { .. } | ObjectKind::Mapped { .. }) => true,
+                // parameters in any member, and a deferred reference in any
+                // argument; finding out means resolving them.
+                TypeData::Object(ObjectKind::Anonymous { .. } | ObjectKind::Mapped { .. } | ObjectKind::Reference { .. }) => true,
                 TypeData::TemplateLiteral { types, .. } => types.iter().any(|x| self.could_contain_type_variables(*x, seen)),
                 _ => false,
             };

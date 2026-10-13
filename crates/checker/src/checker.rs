@@ -102,6 +102,7 @@ pub(crate) enum Resolving {
     Return(SignatureId),
     BaseTypes(TypeId),
     BaseConstructor(TypeId),
+    TypeArguments(TypeId),
 }
 
 pub struct Checker<'a> {
@@ -151,6 +152,10 @@ pub struct Checker<'a> {
     unions: FxHashMap<UnionKey, TypeId>,
     intersections: FxHashMap<(Vec<TypeId>, Option<Alias>), TypeId>,
     pub(crate) references: FxHashMap<(TypeId, Vec<TypeId>), TypeId>,
+    /// The deferred reference each array, tuple or reference node resolved
+    /// to (`typeNodeLinks.resolvedType`), which its instantiations are made
+    /// from and keyed by.
+    pub(crate) deferred_references: FxHashMap<Decl, TypeId>,
     pub(crate) tuple_targets: FxHashMap<TupleKey, TypeId>,
     mapper_ids: FxHashMap<Mapper, MapperId>,
     pub(crate) active_mappers: Vec<MapperId>,
@@ -316,6 +321,7 @@ impl<'a> Checker<'a> {
             unions: FxHashMap::default(),
             intersections: FxHashMap::default(),
             references: FxHashMap::default(),
+            deferred_references: FxHashMap::default(),
             tuple_targets: FxHashMap::default(),
             mapper_ids: FxHashMap::default(),
             active_mappers: Vec::new(),
@@ -559,6 +565,7 @@ impl<'a> Checker<'a> {
             Resolving::Return(s) => self.signature(s).resolved_return.is_some(),
             Resolving::BaseTypes(t) => self.base_types.contains_key(&t),
             Resolving::BaseConstructor(t) => self.base_constructor_types.contains_key(&t),
+            Resolving::TypeArguments(t) => self.resolved_type_arguments(t).is_some(),
         }
     }
 
@@ -1163,9 +1170,21 @@ impl<'a> Checker<'a> {
                     return c;
                 }
                 match (k1, k2) {
-                    (ObjectKind::Reference { target: x, args: xa }, ObjectKind::Reference { target: y, args: ya }) => {
+                    (
+                        ObjectKind::Reference { target: x, node: n1, mapper: m1, resolved_type_arguments: xa },
+                        ObjectKind::Reference { target: y, node: n2, mapper: m2, resolved_type_arguments: ya },
+                    ) => {
                         let c = self.compare_tuple_targets(*x, *y);
-                        if c != Ordering::Equal { c } else { self.compare_type_lists(xa, ya) }
+                        if c != Ordering::Equal {
+                            c
+                        } else if let (None, None, Some(xa), Some(ya)) = (n1, n2, xa, ya) {
+                            self.compare_type_lists(xa, ya)
+                        } else {
+                            // A deferred reference is ordered by where it is
+                            // written and then by what it was instantiated
+                            // with, never by arguments it may not have read.
+                            self.compare_nodes(*n1, *n2).then_with(|| self.compare_type_mappers(*m1, *m2))
+                        }
                     }
                     (ObjectKind::Reference { .. }, _) => Ordering::Less,
                     (_, ObjectKind::Reference { .. }) => Ordering::Greater,
@@ -1223,6 +1242,44 @@ impl<'a> Checker<'a> {
             }
             Ordering::Equal
         })
+    }
+
+    /// `compareNodes`: by file and then by position, one that is missing
+    /// last.
+    fn compare_nodes(&self, a: Option<Decl>, b: Option<Decl>) -> Ordering {
+        match (a, b) {
+            (a, b) if a == b => Ordering::Equal,
+            (None, _) => Ordering::Greater,
+            (_, None) => Ordering::Less,
+            (Some(a), Some(b)) => a.file.cmp(&b.file).then_with(|| self.node_start(a).cmp(&self.node_start(b))),
+        }
+    }
+
+    /// `compareTypeMappers`.
+    fn compare_type_mappers(&self, a: Option<MapperId>, b: Option<MapperId>) -> Ordering {
+        let kind = |m: &Mapper| match m {
+            Mapper::Array { sources, .. } if sources.len() == 1 => 1,
+            Mapper::Array { .. } => 2,
+            Mapper::Merged(..) => 3,
+            _ => 0,
+        };
+        match (a, b) {
+            (a, b) if a == b => Ordering::Equal,
+            (None, _) => Ordering::Greater,
+            (_, None) => Ordering::Less,
+            (Some(a), Some(b)) => {
+                let (m1, m2) = (&self.mappers[a.0 as usize], &self.mappers[b.0 as usize]);
+                kind(m1).cmp(&kind(m2)).then_with(|| match (m1, m2) {
+                    (Mapper::Array { sources: s1, targets: t1 }, Mapper::Array { sources: s2, targets: t2 }) => {
+                        self.compare_type_lists(s1, s2).then_with(|| self.compare_type_lists(t1, t2))
+                    }
+                    (Mapper::Merged(a1, a2), Mapper::Merged(b1, b2)) => {
+                        self.compare_type_mappers(Some(*a1), Some(*b1)).then_with(|| self.compare_type_mappers(Some(*a2), Some(*b2)))
+                    }
+                    _ => Ordering::Equal,
+                })
+            }
+        }
     }
 
     fn type_name_symbol(&self, t: &Type) -> Option<SymbolId> {
