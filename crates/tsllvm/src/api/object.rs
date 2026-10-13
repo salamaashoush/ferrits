@@ -576,11 +576,11 @@ fn from_entries_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     // Where the two halves are of different types that joined type holds
     // the keys as well, and `tsc` reads the call as `any`: the pair is no
     // tuple, so the overload that says what the values are does not match.
-    // The answer is then a record of anything, which goes wherever an `any`
-    // does and is asked what each value is where one is read.
+    // The answer is then an `any` holding the record, which goes wherever
+    // an `any` does and is asked what each value is where one is read.
     if let Ty::Array(both) = e.inner() {
         if matches!(both.inner(), Ty::Sum(_)) {
-            return Ok(Ty::Dict(Box::new(Ty::Any)));
+            return Ok(Ty::Any);
         }
         return Ok(Ty::Dict(both.clone()));
     }

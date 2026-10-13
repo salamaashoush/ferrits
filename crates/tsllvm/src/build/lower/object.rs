@@ -1575,7 +1575,18 @@ pub fn assign<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
 /// A walk rather than a helper. The pairs are tuples, which are a layout this
 /// compiler owns and the runtime has never seen, so reading one is two field
 /// loads here and would be an ABI there.
-pub fn from_entries<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+/// `Object.fromEntries`, which answers a record, or an `any` holding one
+/// where nothing says what the pairs are of: `api::object::from_entries_ty`.
+pub fn from_entries<'a>(b: &mut Builder<'a>, mut cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    if !matches!(cx.ty.inner(), Ty::Unknown) {
+        return from_entries_record(b, cx);
+    }
+    let answered = std::mem::replace(&mut cx.ty, Ty::Dict(Box::new(Ty::Unknown)));
+    let (rv, t, r) = from_entries_record(b, cx)?;
+    Ok(b.convert(rv, t, r, &answered, Repr::F64))
+}
+
+fn from_entries_record<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
         return err(b.file, cx.span, "`Object.fromEntries` needs an array of pairs");
     };

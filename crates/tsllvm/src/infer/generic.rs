@@ -520,6 +520,12 @@ impl<'a> Infer<'a> {
     }
 
     fn record_serves(&mut self, want: u32, held: &Ty) -> bool {
+        // A record of anything says nothing of what each property holds, so
+        // it is read into the layout where it is handed over, each property
+        // asked what it is, rather than the callee being compiled over it.
+        if matches!(held, Ty::Any | Ty::Unknown) {
+            return false;
+        }
         let fields = self.a.shapes[want as usize].fields.clone();
         !fields.is_empty()
             && !self.a.shapes[want as usize].iface
