@@ -35,7 +35,7 @@ impl<'a> Builder<'a> {
                 // Absent is false. An optional `number` is a double whose
                 // absence is one of its spare NaNs, so that is a test of the
                 // bits; any other is a cell, absent where the pointer is.
-                let missing = if *inner == Ty::Num {
+                let missing = if inner.is_num() {
                     let bits = self.into_temp(RValue::ToBits(v.clone()), Ty::Num, Repr::Int);
                     let mut any = Operand::Const(Const::Bool(false));
                     for (allowed, pattern) in [(nullish.undef, crate::ty::OPT_NUM_UNDEF), (nullish.null, crate::ty::OPT_NUM_NULL)] {
@@ -59,7 +59,7 @@ impl<'a> Builder<'a> {
                 self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(false)))));
                 self.terminate(Term::Goto(join));
                 self.start(here);
-                let x = if *inner == Ty::Num {
+                let x = if inner.is_num() {
                     v
                 } else {
                     self.into_temp(RValue::Unbox(v, Ty::Num), Ty::Num, Repr::F64)

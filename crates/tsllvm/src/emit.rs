@@ -7696,7 +7696,7 @@ impl<'a> Emitter<'a> {
                     .iter()
                     .enumerate()
                     .filter_map(|(idx, f)| match &f.ty {
-                        Ty::Opt(inner, n) if **inner == Ty::Num => {
+                        Ty::Opt(inner, n) if inner.is_num() => {
                             Some((idx as u32, crate::ty::opt_num_absent(*n)))
                         }
                         _ => None,

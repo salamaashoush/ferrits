@@ -602,7 +602,7 @@ fn zero_of(t: &Ty, r: Repr) -> Operand {
         Ty::Bool | Ty::BoolLit(_) => Const::Bool(false),
         // An optional number's absence is one of its spare NaNs rather than a
         // null pointer, because the value is a double and not a reference.
-        Ty::Opt(inner, n) if **inner == Ty::Num => {
+        Ty::Opt(inner, n) if inner.is_num() => {
             Const::F64(crate::ty::opt_num_absent(*n))
         }
         _ => Const::Undef,
@@ -612,7 +612,7 @@ fn zero_of(t: &Ty, r: Repr) -> Operand {
 /// Whether a value of this type is an optional number, which is a double whose
 /// absence is a NaN rather than a reference that may be null.
 fn is_opt_num(t: &Ty) -> bool {
-    matches!(t, Ty::Opt(inner, _) if **inner == Ty::Num)
+    matches!(t, Ty::Opt(inner, _) if inner.is_num())
 }
 
 // oxc exposes node ids through the AST nodes rather than the enum, so these

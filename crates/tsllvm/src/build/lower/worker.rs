@@ -29,7 +29,7 @@ fn helper(what: &Ty, port: bool) -> Option<&'static str> {
     match what {
         Ty::Num | Ty::NumSet(_) => pick("ts_worker_post", "ts_port_post"),
         Ty::Bool | Ty::BoolLit(_) => pick("ts_worker_post_bool", "ts_port_post_bool"),
-        Ty::Opt(inner, _) if **inner == Ty::Num => pick("ts_worker_post", "ts_port_post"),
+        Ty::Opt(inner, _) if inner.is_num() => pick("ts_worker_post", "ts_port_post"),
         Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => pick("ts_worker_post_str", "ts_port_post_str"),
         Ty::Opt(inner, _) if matches!(&**inner, Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) => {
             pick("ts_worker_post_str", "ts_port_post_str")

@@ -1645,7 +1645,7 @@ impl Ty {
             Ty::Never => "ptr",
             // An optional number is a double with two of its NaNs spoken for,
             // so it is held exactly as a number is. See `opt_boxed`.
-            Ty::Opt(inner, _) if **inner == Ty::Num => "double",
+            Ty::Opt(inner, _) if inner.is_num() => "double",
             _ => "ptr",
         }
     }
@@ -1698,7 +1698,7 @@ impl Ty {
             Ty::Num | Ty::NumSet(_) => match r {
                 Repr::Int | Repr::F64 => (8, 8),
             },
-            Ty::Opt(inner, _) if **inner == Ty::Num => (8, 8),
+            Ty::Opt(inner, _) if inner.is_num() => (8, 8),
             _ => (t.ptr_bytes, t.ptr_bytes),
         }
     }
@@ -3176,7 +3176,7 @@ pub const MAP_NOT_A_NUMBER: u64 = 0x7FF8_0000_0000_0013;
 /// A pointer has the null address and a number has its spare NaNs. Everything
 /// else, which is `boolean`, is boxed.
 pub fn opt_boxed(inner: &Ty) -> bool {
-    !inner.is_ptr() && *inner != Ty::Num
+    !inner.is_ptr() && !inner.is_num()
 }
 
 /// The bits that stand for an absent optional number.

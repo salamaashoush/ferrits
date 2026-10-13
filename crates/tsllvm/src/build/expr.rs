@@ -1248,7 +1248,7 @@ impl<'a> Builder<'a> {
                     // A number's absence is a NaN, so the value is the value:
                     // what has to happen is the representation change, because
                     // an optional number is always the double form.
-                    if **inner == Ty::Num {
+                    if inner.is_num() {
                         let o = self.materialise(rv, ty.clone(), repr);
                         let o = self.coerce(o, ty, repr, Repr::F64);
                         return (RValue::Use(o), want.clone(), wr);
@@ -1261,11 +1261,12 @@ impl<'a> Builder<'a> {
                 }
             }
             (w, Ty::Opt(inner, _)) if !w.is_opt() => {
-                if **inner == Ty::Num {
+                if inner.is_num() {
                     // The double is already there; only the representation the
                     // reader wants may differ.
+                    let held = (**inner).clone();
                     let o = self.materialise(rv, ty, repr);
-                    return self.convert(RValue::Use(o), Ty::Num, Repr::F64, w, wr);
+                    return self.convert(RValue::Use(o), held, Repr::F64, w, wr);
                 }
                 if inner.is_ptr() {
                     self.convert(rv, (**inner).clone(), repr, w, wr)
@@ -1280,6 +1281,13 @@ impl<'a> Builder<'a> {
                     );
                     self.convert(RValue::Use(unboxed), held, hr, w, wr)
                 }
+            }
+            // Two optionals whose absences are held differently: a
+            // `number | undefined` keeps its in a spare NaN and a
+            // `1 | 2 | undefined` is boxed, so the one read as the other is
+            // rebuilt around what it holds.
+            (Ty::Opt(to, _), Ty::Opt(from, _)) if crate::ty::opt_boxed(to) != crate::ty::opt_boxed(from) => {
+                self.convert_optional(rv, ty, repr, want, wr)
             }
             _ => {
                 if ty.is_num() && want.is_num() && repr != wr {

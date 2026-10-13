@@ -560,7 +560,7 @@ pub fn crossable(a: &Analysis, t: &Ty) -> Result<(), String> {
         // `number | null` is a double too: it is one of the two shapes an
         // optional takes that costs no allocation, the absent one being a
         // payload no arithmetic produces rather than a box.
-        Ty::Opt(inner, _) if **inner == Ty::Num => Ok(()),
+        Ty::Opt(inner, _) if inner.is_num() => Ok(()),
         _ if is_str(t) => Ok(()),
         // `string | null` goes over as the pointer it is: `undefined` is the
         // null pointer and `null` is a singleton, and sharing either is the

@@ -567,7 +567,7 @@ impl<'a> Infer<'a> {
             .a
             .var_ty
             .get(&s)
-            .is_some_and(|t| matches!(t, Ty::Opt(inner, _) if **inner == Ty::Num))
+            .is_some_and(|t| matches!(t, Ty::Opt(inner, _) if inner.is_num()))
         {
             return Repr::F64;
         }
