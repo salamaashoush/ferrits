@@ -3570,6 +3570,11 @@ pub struct Infer<'a> {
     /// The generic aliases whose bodies are being read, and for each the
     /// layout reserved for it by a use of itself met on the way, if one was.
     instances_open: HashMap<InstantiationKey, Option<u32>>,
+    /// For each of those, how deep in containers its reading began, and the
+    /// sum reserved for it where a use of itself was met inside something it
+    /// holds and its body is not a layout: a conditional type that comes to
+    /// a record of itself.
+    instances_held: HashMap<InstantiationKey, (usize, Option<u32>)>,
     /// The instantiations made since a caller asked to be told, so it can undo
     /// them.
     ///
@@ -4033,6 +4038,7 @@ fn typed<'a>(
         return_inference_depth: 0,
         instantiations: HashMap::default(),
         instances_open: HashMap::default(),
+        instances_held: HashMap::default(),
         fresh_instances: None,
         base_unfilled: false,
         key_unnamed: false,

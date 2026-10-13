@@ -1,4 +1,3 @@
-// tsllvm-refuses: `JsonArray` expands into itself
 type JsonPrimitive = string | number | boolean | null;
 type JsonArray = (JsonPrimitive | JsonArray)[];
 

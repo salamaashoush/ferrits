@@ -2878,6 +2878,55 @@ impl<'a> Infer<'a> {
         answer
     }
 
+    /// The same reservation where the alias is itself the container and what
+    /// it holds names it: `type Tree = { [k: string]: string | Tree }`. The
+    /// sum reserved is what the container holds, and every occurrence of the
+    /// alias is the container over it.
+    fn recursive_container_alias(
+        &mut self,
+        key: InstantiationKey,
+        body: &'a TSType<'a>,
+        span: Span,
+    ) -> Ty {
+        if let Some((ty, pending)) = self.alias_sums.get(&key).cloned() {
+            if pending.is_some_and(|depth| self.type_container_depth <= depth) {
+                self.err(span, format!("`{}` has an unguarded recursive alias", key.1));
+                return Ty::Error;
+            }
+            return ty;
+        }
+        let index = self.a.sums.len() as u32;
+        let held = Box::new(Ty::Sum(index));
+        self.a.sums.push(SumInfo { members: Vec::new() });
+        let container = match Self::cycle_shape(body) {
+            Ty::Array(_) => Ty::Array(held),
+            _ => Ty::Dict(held),
+        };
+        self.alias_sums.insert(key.clone(), (container.clone(), Some(self.type_container_depth)));
+        if let Some(log) = &mut self.fresh_instances {
+            log.push(key.clone());
+        }
+        let built = self.resolve(body);
+        let (Ty::Array(element) | Ty::Dict(element)) = &built else {
+            self.err(span, format!("`{}` names itself and does not come to an array or a record of what it holds", key.1));
+            return Ty::Error;
+        };
+        let mut members = self.a.tagged_members(element.inner())
+            .unwrap_or_else(|| vec![element.inner().clone()]);
+        if let Ty::Opt(_, nullish) = &**element {
+            if nullish.null { members.push(Ty::Null); }
+            if nullish.undef { members.push(Ty::Undef); }
+        }
+        members.sort();
+        members.dedup();
+        self.a.sums[index as usize].members = members;
+        // What it holds came to `unknown`, which already holds a record and
+        // an array of itself, so the alias is the container of that.
+        let answer = if **element == Ty::Unknown { built } else { container };
+        self.alias_sums.insert(key, (answer.clone(), None));
+        answer
+    }
+
     fn signature_index(&mut self, members: &'a [TSSignature<'a>]) -> Option<Ty> {
         let mut value = None;
         for member in members {
@@ -2993,7 +3042,26 @@ impl<'a> Infer<'a> {
         };
         match &inner {
             Ty::StrSet(lits) => out.extend(lits.iter().map(|l| Ty::StrLit(l.clone()))),
-            Ty::Sum(i) => out.extend(self.a.sums.get(*i as usize)?.members.clone()),
+            // `object` is one type to `tsc`, whatever shapes hold one here.
+            Ty::Sum(i) if self.a.sums.get(*i as usize).is_some_and(|sum| sum.members == crate::ty::object_members()) => {
+                if out.is_empty() {
+                    return None;
+                }
+                out.push(inner.clone());
+            }
+            // The same where `object` is one member of a wider union: the
+            // shapes it is held as were merged into that union's own, and
+            // are one member again for the test.
+            Ty::Sum(i) => {
+                let members = self.a.sums.get(*i as usize)?.members.clone();
+                let object = crate::ty::object_members();
+                if members.contains(&Ty::Described) && object.iter().all(|member| members.contains(member)) {
+                    out.extend(members.into_iter().filter(|member| !object.contains(member)));
+                    out.push(Ty::Sum(self.intern_sum(object)));
+                } else {
+                    out.extend(members);
+                }
+            }
             Ty::Union(u) => {
                 let ms = self.a.unions.get(*u as usize)?.members.clone();
                 out.extend(ms.iter().map(|(_, o)| self.a.member_ty(o)));
@@ -3839,6 +3907,42 @@ impl<'a> Infer<'a> {
                     self.infer_match(w, &g, out)
                 })
             }
+            // `{ toJSON(): infer J }`, a pattern over members: the type has
+            // to have each one the pattern names, a property matched against
+            // its type and a method against its signature. A member written
+            // optional may be missing, and then binds nothing.
+            TSType::TSTypeLiteral(literal) => {
+                for member in &literal.members {
+                    match member {
+                        TSSignature::TSPropertySignature(property) => {
+                            let Some(name) = prop_name(&property.key).filter(|_| !property.computed) else { return false };
+                            let Some(wanted) = property.type_annotation.as_ref() else { continue };
+                            match self.a.data_member(got, &name) {
+                                Some(held) => {
+                                    if !self.infer_match(&wanted.type_annotation, &held, out) { return false; }
+                                }
+                                None if property.optional => {}
+                                None => return false,
+                            }
+                        }
+                        TSSignature::TSMethodSignature(method) => {
+                            let Some(name) = prop_name(&method.key).filter(|_| !method.computed) else { return false };
+                            let Some(answers) = method.return_type.as_ref() else { return false };
+                            match self.a.bound_method(got, &name) {
+                                Some(sig) => {
+                                    if !self.infer_signature(&method.params, &answers.type_annotation, &sig, out) {
+                                        return false;
+                                    }
+                                }
+                                None if method.optional => {}
+                                None => return false,
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+                true
+            }
             // `A<infer X> | B`, which is how a pattern says "one of these
             // shapes". Members are tried in the order they were written and
             // the first that matches wins, its bindings being the ones the
@@ -3907,7 +4011,10 @@ impl<'a> Infer<'a> {
             self.err(m.span, "a mapped type needs a value type");
             return Ty::Error;
         };
-        let ty = self.resolve(body);
+        // What a mapped type holds is held by the array, record or layout
+        // it comes to, so a type that names itself there has a container
+        // between it and itself.
+        let ty = self.in_type_container(|this| this.resolve(body));
         match m.optional {
             Some(TSMappedTypeModifierOperator::True | TSMappedTypeModifierOperator::Plus) => ty.opt(),
             // Required properties, index signatures, and required tuple positions
@@ -4177,6 +4284,25 @@ impl<'a> Infer<'a> {
                 self.instances_open.insert(id, Some(idx));
                 return self.a.shape_ty(idx);
             }
+            // The same for a body that is not a layout, a conditional type
+            // applied to a type that holds itself: `Parsed<Tree>` comes to a
+            // record of `Parsed` of what a `Tree` holds, which names `Tree`
+            // again. Met inside something the answer holds, the use is the
+            // tagged type the answer will be, reserved here and filled when
+            // the reading that began it ends, as a union alias's is.
+            if let Some((ty, None)) = self.alias_sums.get(&id) {
+                return ty.clone();
+            }
+            if let Some((began, reserved)) = self.instances_held.get(&id).copied()
+                && self.type_container_depth > began
+            {
+                let index = reserved.unwrap_or_else(|| {
+                    self.a.sums.push(SumInfo { members: Vec::new() });
+                    self.a.sums.len() as u32 - 1
+                });
+                self.instances_held.insert(id, (began, Some(index)));
+                return Ty::Sum(index);
+            }
             if self.alias_depth + 1 >= ALIAS_DEPTH {
                 self.err(
                     span,
@@ -4191,6 +4317,7 @@ impl<'a> Infer<'a> {
             let outermost = !self.instances_open.contains_key(&id);
             if outermost {
                 self.instances_open.insert(id.clone(), None);
+                self.instances_held.insert(id.clone(), (self.type_container_depth, None));
             }
             let save = self.file;
             self.file = g.file;
@@ -4199,6 +4326,25 @@ impl<'a> Infer<'a> {
             self.type_params.pop();
             self.file = save;
             let reserved = if outermost { self.instances_open.remove(&id).flatten() } else { None };
+            let held = if outermost { self.instances_held.remove(&id).and_then(|(_, sum)| sum) } else { None };
+            if let Some(index) = held {
+                let mut members = self.a.tagged_members(t.inner()).unwrap_or_else(|| vec![t.inner().clone()]);
+                if let Ty::Opt(_, nullish) = &t {
+                    if nullish.null { members.push(Ty::Null); }
+                    if nullish.undef { members.push(Ty::Undef); }
+                }
+                members.sort();
+                members.dedup();
+                self.a.sums[index as usize].members = members;
+                // A sum is the reservation itself, so the two are one type;
+                // anything else is what the reservation holds one of.
+                let answer = if matches!(t.inner(), Ty::Sum(_)) && !t.is_opt() { Ty::Sum(index) } else { t };
+                if let Some(log) = &mut self.fresh_instances {
+                    log.push(id.clone());
+                }
+                self.alias_sums.insert(id, (answer.clone(), None));
+                return answer;
+            }
             let Some(idx) = reserved else { return t };
             return match t.inner() {
                 Ty::Shape(built) | Ty::Iface(built) if !t.is_opt() => {
@@ -5765,11 +5911,16 @@ impl<'a> Infer<'a> {
             // An alias written in another file names types in that file's
             // scope, so it is resolved there rather than here.
             if let Some((from, body)) = self.aliases[file].get(&n).copied() {
-                if recursive_container_body(body, &n) {
+                if recursive_container_body(body, &n) || recursive_container_itself(body, &n) {
                     let save = self.file;
                     self.file = from;
                     let outer = std::mem::replace(&mut self.ns_scope, ns_prefix(&n));
-                    let ty = self.recursive_container_union((from, n.clone(), Vec::new()), body, span);
+                    let key = (from, n.clone(), Vec::new());
+                    let ty = if recursive_container_body(body, &n) {
+                        self.recursive_container_union(key, body, span)
+                    } else {
+                        self.recursive_container_alias(key, body, span)
+                    };
                     self.ns_scope = outer;
                     self.file = save;
                     return ty;
@@ -10848,6 +10999,26 @@ fn recursive_container_body(body: &TSType<'_>, name: &str) -> bool {
 }
 
 
+/// An alias whose body is the container, an array or a record written any
+/// of the ways one is, and whose own name is somewhere in what it holds.
+fn recursive_container_itself(body: &TSType<'_>, name: &str) -> bool {
+    let container = match body {
+        TSType::TSParenthesizedType(p) => return recursive_container_itself(&p.type_annotation, name),
+        TSType::TSTypeOperatorType(o) if o.operator == TSTypeOperatorOperator::Readonly => {
+            return recursive_container_itself(&o.type_annotation, name);
+        }
+        TSType::TSArrayType(_) => true,
+        TSType::TSTypeReference(reference) => matches!(&reference.type_name,
+            TSTypeName::IdentifierReference(id)
+                if matches!(id.name.as_str(), "Array" | "ReadonlyArray" | "Record")),
+        TSType::TSTypeLiteral(literal) => {
+            matches!(literal.members.as_slice(), [TSSignature::TSIndexSignature(_)])
+        }
+        _ => false,
+    };
+    container && mentions_name(body, name)
+}
+
 /// Whether this type names `want` anywhere inside it.
 ///
 /// What it decides is whether an alias for an object type has to reserve its
@@ -11681,7 +11852,17 @@ fn unmatched_pattern(t: &TSType<'_>) -> Option<&'static str> {
         TSType::TSTypeOperatorType(o) if o.operator == TSTypeOperatorOperator::Readonly => {
             unmatched_pattern(&o.type_annotation)
         }
-        TSType::TSTypeLiteral(_) => Some("an object type"),
+        // Properties and methods under plain names are matched a member at
+        // a time; an index, call or construct signature holding an `infer`
+        // has nothing here to be matched against.
+        TSType::TSTypeLiteral(literal) => literal.members.iter().find_map(|member| match member {
+            TSSignature::TSPropertySignature(property) if !property.computed => {
+                property.type_annotation.as_ref().and_then(|a| unmatched_pattern(&a.type_annotation))
+            }
+            TSSignature::TSMethodSignature(method) if !method.computed => None,
+            other if signature_has_infer(other) => Some("an object type"),
+            _ => None,
+        }),
         TSType::TSConditionalType(_) => Some("a conditional type"),
         TSType::TSIndexedAccessType(_) => Some("an indexed access"),
         TSType::TSConstructorType(_) => None,

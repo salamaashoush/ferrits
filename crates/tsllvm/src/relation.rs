@@ -146,6 +146,19 @@ impl TypeRelation<'_> {
     }
 
     fn compatible_inner(&self, got: &Ty, want: &Ty) -> bool {
+        // A question about types reads a container by what it holds, as
+        // `tsc` does: `number[] extends readonly unknown[]`. A value crossing
+        // into a slot is held to the slot's own word instead, in the arms
+        // below, a container being one object under both names.
+        if self.type_level {
+            match (got, want) {
+                (Ty::Array(a), Ty::Array(b)) | (Ty::Dict(a), Ty::Dict(b)) | (Ty::Set(a), Ty::Set(b)) => {
+                    return self.compatible(a, b);
+                }
+                (Ty::Map(ak, av), Ty::Map(bk, bv)) => return self.compatible(ak, bk) && self.compatible(av, bv),
+                _ => {}
+            }
+        }
         match (got, want) {
             // `undefined` is assignable to `void` and not the other way round,
             // which is TypeScript's own rule. A `Promise<void>` settles with
@@ -365,6 +378,12 @@ impl TypeRelation<'_> {
                 // A sum carrying the described box, `object`, tags a record
                 // or an array by its shape as `unknown` does, whatever its
                 // slots hold: the container carries that word.
+                // A `bigint` and a `symbol` are primitives, and `object` is
+                // what is not one. `unknown` boxes either, and so does `{}`,
+                // which names every value there is.
+                Some(ms) if ms == crate::ty::object_members() && matches!(g, Ty::BigInt | Ty::Symbol | Ty::UniqueSym(_)) => {
+                    false
+                }
                 Some(ms) => {
                     ms.iter().any(|m| self.compatible(g, m))
                         || (crate::ty::shape_tagged(want, &ms)
