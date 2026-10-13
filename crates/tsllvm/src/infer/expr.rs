@@ -1721,6 +1721,45 @@ impl<'a> Infer<'a> {
                         .map(|element| self.tc_expr(element, None)).collect();
                     return Ty::tuple(fields);
                 }
+                // A tuple spread into a tuple, `[...stamp, integrity]`: each
+                // position of the one spread is a position written, so the
+                // literal is as long as they come to and each is held to the
+                // position it lands in.
+                if let Some(want) = self.hint_tuple(hint)
+                    && a.elements.iter().any(|el| matches!(el, ArrayExpressionElement::SpreadElement(_)))
+                {
+                    let mut at = 0;
+                    let mut fixed = true;
+                    for el in &a.elements {
+                        if let ArrayExpressionElement::SpreadElement(sp) = el {
+                            let from = self.tc_expr(&sp.argument, None);
+                            let Ty::Tuple(parts) = &from else {
+                                fixed = false;
+                                break;
+                            };
+                            for part in parts.iter() {
+                                if let Some(w) = want.get(at) {
+                                    self.check_assign(sp.span, part, w);
+                                }
+                                at += 1;
+                            }
+                        } else if let Some(x) = el.as_expression() {
+                            let w = want.get(at).cloned();
+                            let got = self.tc_expr(x, w.as_ref());
+                            if let Some(w) = &w {
+                                self.check_assign(x.span(), &got, w);
+                            }
+                            at += 1;
+                        }
+                    }
+                    if fixed {
+                        let least = want.required_count();
+                        if at < least || at > want.len() {
+                            self.err(a.span, format!("expected {least}..{} tuple element(s), got {at}", want.len()));
+                        }
+                        return Ty::Tuple(want);
+                    }
+                }
                 if let Some(want) = self.hint_tuple(hint) {
                     // `[number, number?]` accepts one element or two: a
                     // trailing optional position may be left off, exactly as a

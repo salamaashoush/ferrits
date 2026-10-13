@@ -90,6 +90,10 @@ impl<'a> Builder<'a> {
                 let read = self.read_each(element, value, got, want)?;
                 (RValue::Use(read), want.clone(), Repr::F64)
             }
+            Asserted::Positions(plans) => {
+                let read = self.read_positions(plans, value, got, want)?;
+                (RValue::Use(read), want.clone(), Repr::F64)
+            }
         };
         let (rv, ty, r) = self.convert(rv, ty, r, want, wr);
         Ok(self.materialise(rv, ty, r))
@@ -245,13 +249,73 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// An array as the tuple an assertion names: its length held to the
+    /// positions that have to be there, each of those read as its own type,
+    /// and a position the array stops short of left absent.
+    fn read_positions(&mut self, plans: &[Asserted], value: Operand, got: &Ty, want: &Ty) -> R<Operand> {
+        let (Ty::Array(elem), Ty::Tuple(items)) = (got.inner().clone(), want.inner().clone()) else {
+            unreachable!("`Asserted::Positions` is an array read as a tuple")
+        };
+        let Some(&shape) = self.a.tuple_shape.get(items.as_slice()) else {
+            return err(self.file, self.span, "unknown tuple layout");
+        };
+        let Some(base) = value.local() else {
+            return err(self.file, self.span, "this array is not supported yet in the MIR builder");
+        };
+        let er = self.elem_r(&elem);
+        let length = self.into_temp(RValue::Len(value.clone()), Ty::Num, Repr::Int);
+        let required = items.required_count();
+        let short = self.into_temp(
+            RValue::Binary(BinOp::Lt, length.clone(), Operand::Const(Const::Int(required as i64))),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.stop_where(short);
+        let mut fields = Vec::with_capacity(items.len());
+        for (index, (ty, plan)) in items.iter().zip(plans).enumerate() {
+            let slot = self.temp(ty.clone(), Repr::F64);
+            let (present, absent, join) = (self.fresh(), self.fresh(), self.fresh());
+            let has = self.into_temp(
+                RValue::Binary(BinOp::Gt, length.clone(), Operand::Const(Const::Int(index as i64))),
+                Ty::Bool,
+                Repr::Int,
+            );
+            self.terminate(Term::If { cond: has, then: present, else_: absent });
+            self.start(present);
+            let load = RValue::Load(Place::Index { base, index: Box::new(Operand::Const(Const::Int(index as i64))) });
+            let held = self.into_temp(load, (*elem).clone(), er);
+            let read = self.read_asserted(plan, held, &elem, er, ty, Repr::F64)?;
+            self.emit(StmtKind::Assign(Place::Local(slot), RValue::Use(read)));
+            self.terminate(Term::Goto(join));
+            self.start(absent);
+            self.emit(StmtKind::Assign(Place::Local(slot), RValue::Use(zero_of(ty, Repr::F64))));
+            self.terminate(Term::Goto(join));
+            self.start(join);
+            fields.push(Operand::Copy(Place::Local(slot)));
+        }
+        let most = Operand::Const(Const::Int(items.len() as i64));
+        let over = self.into_temp(RValue::Binary(BinOp::Gt, length.clone(), most.clone()), Ty::Bool, Repr::Int);
+        let count = self.temp(Ty::Num, Repr::Int);
+        let (capped, whole, counted) = (self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: over, then: capped, else_: whole });
+        self.start(capped);
+        self.emit(StmtKind::Assign(Place::Local(count), RValue::Use(most)));
+        self.terminate(Term::Goto(counted));
+        self.start(whole);
+        self.emit(StmtKind::Assign(Place::Local(count), RValue::Use(length)));
+        self.terminate(Term::Goto(counted));
+        self.start(counted);
+        let tuple = RValue::Tuple { shape, items: fields, length: Operand::Copy(Place::Local(count)) };
+        Ok(self.into_temp(tuple, want.clone(), Repr::F64))
+    }
+
     /// Whether a reading hands back the word it was given, so that a
     /// container of such words is the same container under either type.
     fn held_alike(&self, plan: &Asserted, got: &Ty, want: &Ty) -> bool {
         match plan {
             Asserted::Renamed | Asserted::Settled | Asserted::Instance(_) => true,
             Asserted::Widened => got == want || matches!((got, want), (Ty::Shape(_) | Ty::Class(_), Ty::Union(_))),
-            Asserted::Tagged | Asserted::Erased(_) => false,
+            Asserted::Tagged | Asserted::Erased(_) | Asserted::Positions(_) => false,
             Asserted::Present(payload) => {
                 !crate::ty::opt_boxed(got.inner()) && self.held_alike(payload, got.inner(), want)
             }

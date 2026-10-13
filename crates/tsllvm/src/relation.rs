@@ -772,6 +772,9 @@ impl TypeRelation<'_> {
             (Ty::Opt(g, _), w) if !w.is_opt() => each(g, w).map(Asserted::Present),
             (g, Ty::Opt(w, _)) if !g.is_opt() => self.asserted(g, w),
             (Ty::Array(g), Ty::Array(w)) | (Ty::Dict(g), Ty::Dict(w)) => each(g, w).map(Asserted::Each),
+            (Ty::Array(g), Ty::Tuple(parts)) => {
+                parts.iter().map(|part| self.asserted(g, part)).collect::<Option<Vec<_>>>().map(Asserted::Positions)
+            }
             // A `Function`, which says nothing of what it takes, asserted to
             // be a function of one signature: it is asked as an `unknown`
             // holding a function is, and stops unless it is one of that type.
@@ -1226,6 +1229,10 @@ pub(crate) enum Asserted {
     Members(Vec<(Ty, Asserted)>),
     /// Each element of an array and each value of a record.
     Each(Box<Asserted>),
+    /// An array read as a tuple: long enough for the positions that have to
+    /// be there, and each of those read as its own position's type. The
+    /// tuple is made of what was read, as one read out of an `unknown` is.
+    Positions(Vec<Asserted>),
     /// What a promise settles with, read where it is awaited.
     Settled,
 }
@@ -1237,7 +1244,12 @@ impl Asserted {
         match self {
             Asserted::Widened | Asserted::Renamed | Asserted::Tagged => false,
             Asserted::Present(payload) | Asserted::Optional(payload) => payload.composite(),
-            Asserted::Instance(_) | Asserted::Erased(_) | Asserted::Members(_) | Asserted::Each(_) | Asserted::Settled => true,
+            Asserted::Instance(_)
+            | Asserted::Erased(_)
+            | Asserted::Members(_)
+            | Asserted::Each(_)
+            | Asserted::Positions(_)
+            | Asserted::Settled => true,
         }
     }
 }

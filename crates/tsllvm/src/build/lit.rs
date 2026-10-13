@@ -2067,6 +2067,46 @@ impl<'a> Builder<'a> {
                 return err(self.file, a.span, "unknown tuple layout");
             };
             let mut fields = Vec::new();
+            // A tuple spread into the literal is its positions written out,
+            // each read from the one value and held to where it lands.
+            if a.elements.iter().any(|el| matches!(el, ArrayExpressionElement::SpreadElement(_))) {
+                for el in &a.elements {
+                    if let ArrayExpressionElement::SpreadElement(sp) = el {
+                        let (rv, t, r) = self.expr(&sp.argument)?;
+                        let Ty::Tuple(parts) = t.clone() else {
+                            return err(self.file, sp.span, "only a tuple is spread into a tuple here");
+                        };
+                        let Some(&source) = self.a.tuple_shape.get(parts.as_slice()) else {
+                            return err(self.file, sp.span, "unknown tuple layout");
+                        };
+                        let from = self.materialise(rv, t, r);
+                        let Some(base) = from.local() else {
+                            return err(self.file, sp.span, "this tuple is not supported yet in the MIR builder");
+                        };
+                        for (index, part) in parts.iter().enumerate() {
+                            let want = items.get(fields.len()).cloned().unwrap_or(Ty::Void);
+                            let read = RValue::Load(Place::Field {
+                                base,
+                                index: index as u32,
+                                owner: FieldOwner::Tuple(source),
+                            });
+                            let (rv, t, r) = self.convert(read, part.clone(), Repr::F64, &want, Repr::F64);
+                            fields.push(self.materialise(rv, t, r));
+                        }
+                    } else if let Some(e) = el.as_expression() {
+                        let want = items.get(fields.len()).cloned().unwrap_or(Ty::Void);
+                        let (rv, t, r) = self.expr_as(e, &want, Repr::F64)?;
+                        fields.push(self.materialise(rv, t, r));
+                    } else {
+                        return err(self.file, a.span, "a hole in a tuple is not supported yet in the MIR builder");
+                    }
+                }
+                let length = Operand::Const(Const::Int(fields.len() as i64));
+                for want in items.iter().skip(fields.len()) {
+                    fields.push(zero_of(want, Repr::F64));
+                }
+                return Ok((RValue::Tuple { shape, items: fields, length }, ty, Repr::F64));
+            }
             for (i, el) in a.elements.iter().enumerate() {
                 let Some(e) = el.as_expression() else {
                     return err(self.file, a.span, "a hole in a tuple is not supported yet in the MIR builder");
