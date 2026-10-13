@@ -304,6 +304,33 @@ an address and a port back to a host name and a service name, with the address
 parsed rather than resolved so that a name there is an argument error and not
 a second lookup, which is node's rule too.
 
+`lookup` is in both modules and is one member. Its second argument is node's
+`integer | Object`: a family, or the options `family`, `hints`, `all`, `order`
+and `verbatim` written out at the call. `all`, `order` and `verbatim` are read
+as the literals they are, the first because it decides whether one record is
+answered or a list and the other two because they pick an order the call is
+told; `family` and `hints` are values, and node's checks on them are made where
+node makes them, as a `TypeError` at the call in node's words, in both forms.
+`dns.lookup` is the `dns/promises` call with the callback as its reaction,
+handed `(err, address, family)`, the record's two fields rather than the
+record, or `(err, addresses)` where `all` was written `true`. A host that is
+already an address is answered as it was written, with no resolver asked and no
+family applied to it, and is settled before the call returns. Under the
+callback form that is node's `process.nextTick`, so a callback whose answer was
+already in hand when it was registered joins the tick queue in the order it was
+registered rather than the microtasks (`tests/conformance/dns_lookup.ts`).
+`dns.ADDRCONFIG`, `dns.V4MAPPED` and `dns.ALL` are read from the runtime, which
+answers the platform's own `AI_*` numbers out of the headers its `getaddrinfo`
+call is compiled against, so the platform is the one being compiled for.
+
+What the callback's parameters are typed as is the table's hint after the host
+alone or after a family, and the check stage's answer after an options object,
+from the overload `tsc` picks off `all`: a hint is handed types rather than
+what was written. What is left of that is one import form. The check stage has
+no type for `import dns from "node:dns"`, having no synthetic default for a
+declaration with no default export, so under that import an unannotated
+callback after an options object is refused and asks for its annotation.
+
 `resolve4`, `resolve6`, `resolveCname`, `resolveNs`, `resolvePtr`,
 `resolveTxt`, `resolveMx`, `resolveSrv`, `resolveSoa`, `reverse`,
 `getServers` and `setServers` go to the configured nameservers on the wire,

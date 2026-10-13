@@ -141,7 +141,10 @@ line of `runtime/async.c` pinned by a fixture under `tests/conformance/`.
   rather than a microtask, so `process.nextTick` inside one runs before a
   `then` queued beside it; one flag on the task and two spawners,
   `ts_spawn_reaction` and `ts_spawn_callback`, tell the runtime which
-  (`tests/conformance/fs_callback_order.ts`).
+  (`tests/conformance/fs_callback_order.ts`). One whose answer was already in
+  hand when it was registered is what node defers with `process.nextTick`, so
+  it joins the tick queue in registration order: `dns.lookup` of a host that is
+  already an address (`tests/conformance/dns_lookup.ts`).
 - **Timers fire one at a time, tasks first.** The list is sorted on `(due_ms,
   seq)`, so two timers with one deadline fire in the order they were armed, and
   the microtask queue is drained between two timer callbacks, so a `setTimeout`
