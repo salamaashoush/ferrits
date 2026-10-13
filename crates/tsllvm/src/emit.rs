@@ -232,6 +232,10 @@ pub struct Emitter<'a> {
     /// The renaming each spread of an `ordered` layout's value hands its
     /// list over through, by its bytes, each written once.
     order_maps: HashMap<Vec<u8>, String>,
+    /// The declared names of each `open` layout a store names a property
+    /// of, as the table the runtime reads one out of by its field, and the
+    /// table's length.
+    rest_names: HashMap<u32, (String, usize)>,
     /// Alias sets, one per distinct kind of location.
     tbaa: HashMap<String, u32>,
     /// Which `bigint` literals already have a slot, so one is declared once
@@ -423,6 +427,7 @@ impl<'a> Emitter<'a> {
             unknown_tags_written: false,
             pending_globals: Vec::new(),
             order_maps: HashMap::default(),
+            rest_names: HashMap::default(),
             tbaa: HashMap::default(),
             bigint_slots: std::collections::BTreeSet::new(),
             intl_slots: std::collections::BTreeSet::new(),
@@ -616,6 +621,9 @@ impl<'a> Emitter<'a> {
             }
             if let Some((_, words)) = crate::infer::shape_log(self.a, i as u32) {
                 fields.extend(std::iter::repeat_n("i32", words as usize));
+            }
+            if crate::infer::shape_rest_slot(self.a, i as u32).is_some() {
+                fields.push("ptr");
             }
             let _ = writeln!(m, "%S.{i} = type {{ {} }}", fields.join(", "));
         }
@@ -5415,7 +5423,15 @@ impl<'a> Emitter<'a> {
             },
             FieldOwner::Shape(i) => {
                 match self.a.shapes.get(*i as usize) {
-                    Some(sh) => (pick(&sh.fields), sh.size),
+                    Some(sh) => {
+                        let mut fields = pick(&sh.fields);
+                        // The record of what the type does not declare is the
+                        // value's own, counted as any field holding one is.
+                        if let Some(rest) = crate::infer::shape_rest_slot(self.a, *i) {
+                            fields.push((rest, crate::infer::rest_ty(), false));
+                        }
+                        (fields, sh.size)
+                    }
                     None => (Vec::new(), 8),
                 }
             }
@@ -6078,6 +6094,84 @@ impl<'a> Emitter<'a> {
     /// A no-op for a layout that records nothing, which is most of them, and
     /// for a field whose type cannot be `undefined`, which cannot be absent.
     fn mark_present(&mut self, obj: &str, index: u32, owner: &FieldOwner) {
+        // A slot of this layout may hold a value of a wider one, whose
+        // presence words, list and record are at its own offsets and not at
+        // these: the header says which it is, as it does for the release.
+        let wider: Vec<u32> = match owner {
+            FieldOwner::Shape(shape) if self.a.shapes.get(*shape as usize).is_some_and(|sh| (index as usize) < sh.fields.len()) => self
+                .a
+                .widened
+                .get(shape)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|w| w != shape && matches!(self.a.shape_ty(*w), Ty::Shape(_)))
+                .filter(|w| self.optional_field(&FieldOwner::Shape(*w), index) && self.presence_slot(&FieldOwner::Shape(*w)).is_some())
+                .collect(),
+            _ => Vec::new(),
+        };
+        if wider.is_empty() {
+            return self.mark_present_at(obj, index, owner);
+        }
+        let kp = self.t();
+        self.line(format!("{kp} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
+        let kind = self.t();
+        self.line(format!("{kind} = load i32, ptr {kp}"));
+        let shifted = self.t();
+        self.line(format!("{shifted} = lshr i32 {kind}, 8"));
+        let which = self.t();
+        self.line(format!("{which} = and i32 {shifted}, 1048575"));
+        let labels: Vec<String> = wider.iter().map(|_| self.cont_label()).collect();
+        let (own, done) = (self.cont_label(), self.cont_label());
+        let arms: Vec<String> = wider.iter().zip(&labels).map(|(w, label)| format!("i32 {w}, label %{label}")).collect();
+        self.line(format!("switch i32 {which}, label %{own} [ {} ]", arms.join(" ")));
+        for (w, label) in wider.iter().zip(&labels) {
+            let _ = writeln!(self.body, "{label}:");
+            self.mark_present_at(obj, index, &FieldOwner::Shape(*w));
+            self.line(format!("br label %{done}"));
+        }
+        let _ = writeln!(self.body, "{own}:");
+        self.mark_present_at(obj, index, owner);
+        self.line(format!("br label %{done}"));
+        let _ = writeln!(self.body, "{done}:");
+    }
+
+    /// The declared names of an `open` layout as a constant the runtime
+    /// reads one out of by its field: each name's length in two bytes of
+    /// seven bits and then the name, as `Builder::layout_names` writes the
+    /// table the readers take.
+    fn rest_names(&mut self, shape: u32) -> (String, usize) {
+        if let Some(known) = self.rest_names.get(&shape) {
+            return known.clone();
+        }
+        let mut table: Vec<u8> = Vec::new();
+        for field in &self.a.shapes[shape as usize].fields {
+            let name = crate::ty::wtf8(&field.name).0;
+            table.extend([(name.len() >> 7) as u8, (name.len() & 127) as u8]);
+            table.extend(name);
+        }
+        let symbol = format!("@ts.rest.names.{shape}");
+        self.pending_globals.push(format!(
+            "{symbol} = private unnamed_addr constant [{} x i8] c\"{}\"\n",
+            table.len(),
+            escape(&table)
+        ));
+        self.rest_names.insert(shape, (symbol.clone(), table.len()));
+        (symbol, table.len())
+    }
+
+    /// The record an `open` layout's value keeps, or null: loaded for the
+    /// runtime, which is what asks whether there is one.
+    fn rest_pointer(&mut self, obj: &str, shape: u32) -> Option<String> {
+        let rest = crate::infer::shape_rest_slot(self.a, shape)?;
+        let rp = self.t();
+        self.line(format!("{rp} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {rest}"));
+        let held = self.t();
+        self.line(format!("{held} = load ptr, ptr {rp}"));
+        Some(held)
+    }
+
+    fn mark_present_at(&mut self, obj: &str, index: u32, owner: &FieldOwner) {
         let Some(first) = self.presence_slot(owner) else { return };
         let slot = first + index / 32;
         if !self.optional_field(owner, index) {
@@ -6110,6 +6204,14 @@ impl<'a> Emitter<'a> {
             self.line(format!("{log} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {slot}"));
             self.rt_used("ts_order_add");
             self.line(format!("call void @ts_order_add(ptr {log}, i32 {}, i32 {})", words * 4, index + 1));
+            // And to the end of the record, where the value keeps one: its
+            // order is the record's then, the properties its type does not
+            // declare standing among the ones it does.
+            if let Some(rest) = self.rest_pointer(obj, *shape) {
+                let (names, size) = self.rest_names(*shape);
+                self.rt_used("ts_rest_note");
+                self.line(format!("call void @ts_rest_note(ptr {rest}, ptr {names}, i32 {size}, i32 {index})"));
+            }
             self.line(format!("br label %{done}"));
             let _ = writeln!(self.body, "{done}:");
         }
@@ -6251,6 +6353,11 @@ impl<'a> Emitter<'a> {
         self.line(format!("{log} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {slot}"));
         self.rt_used("ts_order_forget");
         self.line(format!("call void @ts_order_forget(ptr {log}, i32 {}, i32 {}, i32 {mask})", words * 4, 32 * word));
+        if let Some(rest) = self.rest_pointer(obj, *shape) {
+            let (names, size) = self.rest_names(*shape);
+            self.rt_used("ts_rest_forget");
+            self.line(format!("call void @ts_rest_forget(ptr {rest}, ptr {names}, i32 {size}, i32 {}, i32 {mask})", 32 * word));
+        }
     }
 
     /// Whether the field at this index can be absent, which is what having a
@@ -6888,6 +6995,13 @@ impl<'a> Emitter<'a> {
                     };
                     self.write_log(b, &obj, *shape, &steps, spread);
                 }
+                // A literal has nothing its type does not declare. The heap
+                // block is zeroed and says so already; the frame's is not.
+                if let Some(rest) = crate::infer::shape_rest_slot(self.a, *shape).filter(|_| *on_stack) {
+                    let pp = self.t();
+                    self.line(format!("{pp} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {rest}"));
+                    self.line(format!("store ptr null, ptr {pp}"));
+                }
                 (obj, "ptr".into())
             }
             RValue::NewCell(o) => {
@@ -7259,6 +7373,7 @@ impl<'a> Emitter<'a> {
                     // as an ordinary field so they need no machinery of their
                     // own. It sits past the declared fields, which is the only
                     // index that reaches here.
+                    None if crate::infer::shape_rest_slot(self.a, *i) == Some(index) => "ptr".into(),
                     None => "i32".into(),
                 },
                 None => "ptr".into(),

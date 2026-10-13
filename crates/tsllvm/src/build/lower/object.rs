@@ -202,7 +202,12 @@ impl<'a> Builder<'a> {
                         self.terminate(Term::Return(Some(result)));
                         self.start(next);
                     }
-                    self.terminate(Term::Return(Some(Operand::Const(Const::Undef))));
+                    let other = if self.may_hold_rest(*shape) {
+                        self.rest_value(&receiver, *shape, key.clone())?
+                    } else {
+                        Operand::Const(Const::Undef)
+                    };
+                    self.terminate(Term::Return(Some(other)));
                 }
                 _ => return err(self.file, self.span, "this prototype needs a dynamic property lookup adapter"),
             }
@@ -380,7 +385,10 @@ impl<'a> Builder<'a> {
         }
         if shape.key_orders.len() > 1 {
             let out = self.temp(ty.clone(), Repr::F64);
-            self.each_key_order(base, idx, |b, keys, _| {
+            self.each_key_order(base, idx, |b, entry| {
+                let Entry::Declared(keys, _) = entry else {
+                    return err(b.file, span, "a layout that keeps what its type does not declare keeps a list");
+                };
                 let (rv, _, _) = b.layout_enumeration(prop, o, idx, keys, ty.clone(), span)?;
                 b.emit(StmtKind::Assign(Place::Local(out), rv));
                 Ok(())
@@ -449,20 +457,40 @@ impl<'a> Builder<'a> {
             Repr::F64,
         );
         let owner = FieldOwner::Shape(idx);
-        self.each_logged_key(base, idx, |b, i| {
-            let f = &fields[i as usize];
-            let name = Operand::Const(Const::Str(b.intern(&f.name)));
-            let item = if prop == "keys" {
-                name
-            } else {
-                let want = pair.as_ref().map_or(&elem, |(_, v)| v).clone();
-                let load = RValue::Load(Place::Field { base, index: i, owner: owner.clone() });
-                let (conv, _, _) = b.convert(load, f.ty.clone(), f.repr, &want, Repr::F64);
-                let v = b.materialise(conv, want, Repr::F64);
-                match &pair {
-                    Some((tshape, _)) => b.into_temp(RValue::tuple(*tshape, vec![name, v]), elem.clone(), Repr::F64),
-                    None => v,
+        self.each_key_order(base, idx, |b, entry| {
+            let want = pair.as_ref().map_or(&elem, |(_, v)| v).clone();
+            let (name, value) = match entry {
+                Entry::Declared(keys, _) => {
+                    let [key] = keys else { return err(b.file, span, "a list names one property a turn") };
+                    let Some(i) = fields.iter().position(|f| &f.name == key) else { return Ok(()) };
+                    let f = &fields[i];
+                    let name = Operand::Const(Const::Str(b.intern(&f.name)));
+                    if prop == "keys" {
+                        (name, None)
+                    } else {
+                        let load = RValue::Load(Place::Field { base, index: i as u32, owner: owner.clone() });
+                        let (conv, _, _) = b.convert(load, f.ty.clone(), f.repr, &want, Repr::F64);
+                        (name, Some(b.materialise(conv, want, Repr::F64)))
+                    }
                 }
+                Entry::Other { key, .. } if prop == "keys" => (key, None),
+                // The answer's elements are the types the layout declares,
+                // which is all the checker had to go by, so a value past
+                // them is read as one of those the way an assertion reads
+                // it and stops where it is none of them.
+                Entry::Other { key, value } => {
+                    let held = if matches!(want, Ty::Unknown | Ty::Any) {
+                        value
+                    } else {
+                        b.narrowed_slot(RValue::Use(value), &want, Repr::F64)?
+                    };
+                    (key, Some(held))
+                }
+            };
+            let item = match (value, &pair) {
+                (None, _) => name,
+                (Some(v), Some((tshape, _))) => b.into_temp(RValue::tuple(*tshape, vec![name, v]), elem.clone(), Repr::F64),
+                (Some(v), None) => v,
             };
             b.push_onto(&arr, item, &elem);
             Ok(())
@@ -686,7 +714,7 @@ impl<'a> Builder<'a> {
                     Operand::Const(Const::Bool(false))
                 }
             }
-            Ty::Shape(idx) => {
+            Ty::Shape(idx) => 'layout: {
                 let shape = self.a.shapes[*idx as usize].clone();
                 if shape.fields.iter().any(|field| field.name.starts_with("@@")) {
                     return err(self.file, self.span, "property presence on symbol-keyed layouts needs separate string and symbol key metadata");
@@ -694,6 +722,45 @@ impl<'a> Builder<'a> {
                 let Some(base) = object.local() else {
                     return err(self.file, self.span, "property checks need an object local");
                 };
+                // A wider layout held in this slot has its own properties
+                // and keeps which of them it has at its own offsets, so
+                // the question is asked of the layout the value was made at.
+                if self.a.widened.get(idx).is_some_and(|wider| wider.iter().any(|w| w != idx)) {
+                    let own = self.temp(Ty::Bool, Repr::Int);
+                    self.emit(StmtKind::Assign(Place::Local(own), RValue::Use(Operand::Const(Const::Bool(false)))));
+                    self.each_widened(&object, *idx, |b, at, layout| {
+                        let Some(base) = at.local() else { return Ok(()) };
+                        let held = b.a.shapes[layout as usize].clone();
+                        let done = b.fresh();
+                        for (i, field) in held.fields.iter().enumerate() {
+                            let name = Operand::Const(Const::Str(b.intern(&field.name)));
+                            let rv = b.rt_call("ts_str_eq", vec![key.clone(), name], Ty::Bool, Repr::Int);
+                            let cond = b.into_temp(rv, Ty::Bool, Repr::Int);
+                            let (hit, next) = (b.fresh(), b.fresh());
+                            b.terminate(Term::If { cond, then: hit, else_: next });
+                            b.start(hit);
+                            let present = b.is_present(base, &FieldOwner::Shape(layout), i as u32)
+                                .unwrap_or(Operand::Const(Const::Bool(true)));
+                            b.emit(StmtKind::Assign(Place::Local(own), RValue::Use(present)));
+                            b.terminate(Term::Goto(done));
+                            b.start(next);
+                        }
+                        if crate::infer::shape_rest_slot(b.a, layout).is_some() {
+                            let kept = b.rest_entry(&at, layout, key.clone())?;
+                            b.emit(StmtKind::Assign(Place::Local(own), RValue::Use(kept)));
+                        }
+                        b.terminate(Term::Goto(done));
+                        b.start(done);
+                        Ok(())
+                    })?;
+                    let has = self.fresh();
+                    self.terminate(Term::If { cond: Operand::Copy(Place::Local(own)), then: has, else_: fallback });
+                    self.start(has);
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(true)))));
+                    self.terminate(Term::Goto(join));
+                    self.start(fallback);
+                    break 'layout Operand::Const(Const::Bool(inherited && !shape.null_proto));
+                }
                 for (i, field) in shape.fields.iter().enumerate() {
                     let name = Operand::Const(Const::Str(self.intern(&field.name)));
                     let rv = self.rt_call("ts_str_eq", vec![key.clone(), name], Ty::Bool, Repr::Int);
@@ -711,7 +778,18 @@ impl<'a> Builder<'a> {
                     self.terminate(Term::Goto(join));
                     self.start(next);
                 }
-                self.terminate(Term::Goto(fallback));
+                // A name the layout does not declare is one the value may
+                // still have, where it was read out of a document.
+                if self.may_hold_rest(*idx) {
+                    let held = self.rest_entry(&object, *idx, key.clone())?;
+                    let own = self.fresh();
+                    self.terminate(Term::If { cond: held, then: own, else_: fallback });
+                    self.start(own);
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(true)))));
+                    self.terminate(Term::Goto(join));
+                } else {
+                    self.terminate(Term::Goto(fallback));
+                }
                 self.start(fallback);
                 Operand::Const(Const::Bool(inherited && !shape.null_proto))
             }
@@ -1107,6 +1185,8 @@ impl<'a> Builder<'a> {
         let mut written = crate::mir::Presence::default();
         let mut spread: Vec<(Operand, Vec<(u32, u32)>)> = Vec::new();
         let mut steps: Vec<crate::mir::LogStep> = Vec::new();
+        let mut came: Vec<crate::build::open::Came> = Vec::new();
+        let keeps = crate::infer::shape_rest_slot(self.a, oi).is_some();
         for (src, sty, sowner) in &lowered {
             let FieldOwner::Shape(si) = sowner else {
                 return err(self.file, span, format!("`Object.assign` cannot merge a `{sty}` into a new object: only a structural layout is spread here"));
@@ -1133,6 +1213,21 @@ impl<'a> Builder<'a> {
                 values[at] = Some(self.spread_field(base, si, j as u32, f, &want, prev, span)?);
             }
             self.carried_presence(base, si, carried, &mut written, &mut spread);
+            // What a source holds past its own type goes with the rest, a
+            // property the new object declares into its field.
+            if keeps && self.may_hold_rest(si) {
+                for (at, want) in out.fields.iter().enumerate() {
+                    if sshape.field(&want.name).is_some() {
+                        continue;
+                    }
+                    let (held, has) = self.spread_undeclared(src, si, want, values[at].clone())?;
+                    values[at] = Some(held);
+                    if want.may_be_absent() {
+                        spread.push((has, vec![(0, at as u32)]));
+                    }
+                }
+            }
+            came.push(crate::build::open::Came::Layout { source: src.clone(), shape: si });
         }
         if out.ordered {
             written.log = Some(steps);
@@ -1142,7 +1237,13 @@ impl<'a> Builder<'a> {
             .enumerate()
             .map(|(i, v)| v.unwrap_or_else(|| zero_of(&out.fields[i].ty, out.fields[i].repr)))
             .collect();
-        Ok((RValue::Object { shape: oi, fields, present: written, spread, on_stack: false }, ty, Repr::F64))
+        let object = RValue::Object { shape: oi, fields, present: written, spread, on_stack: false };
+        if keeps && self.brings_rest(&came) {
+            let made = self.into_temp(object, ty.clone(), Repr::F64);
+            self.carry_rest(&made, oi, &came)?;
+            return Ok((RValue::Use(made), ty, Repr::F64));
+        }
+        Ok((object, ty, Repr::F64))
     }
 
     /// A layout's own properties set on a record, in the order the layout's
@@ -1163,7 +1264,19 @@ impl<'a> Builder<'a> {
         };
         let shape = self.a.shapes[si as usize].clone();
         let owner = FieldOwner::Shape(si);
-        self.each_key_order(base, si, |b, keys, _| {
+        self.each_key_order(base, si, |b, entry| {
+            let keys = match entry {
+                Entry::Declared(keys, _) => keys,
+                Entry::Other { key, value } => {
+                    let held = if matches!(value_ty, Ty::Unknown | Ty::Any) {
+                        value
+                    } else {
+                        b.narrowed_slot(RValue::Use(value), value_ty, Repr::F64)?
+                    };
+                    b.dict_set(target.clone(), key, held);
+                    return Ok(());
+                }
+            };
             for name in keys {
                 let Some((i, f)) = shape.field(name) else { continue };
                 let join = b.is_present(base, &owner, i as u32).map(|cond| {
@@ -1292,7 +1405,14 @@ impl<'a> Builder<'a> {
             }
         };
         if let FieldOwner::Shape(si) = sowner {
-            self.each_key_order(sbase, *si, |b, keys, _| {
+            self.each_key_order(sbase, *si, |b, entry| {
+                let keys = match entry {
+                    Entry::Declared(keys, _) => keys,
+                    // What the source has past its type is the target's
+                    // from here, under whichever of its properties the name
+                    // is or with the ones its own type does not declare.
+                    Entry::Other { key, value } => return b.store_named(target, towner, key, value, span),
+                };
                 for name in keys {
                     if let Some(j) = sfields.iter().position(|f| &f.name == name) {
                         one(b, j)?;

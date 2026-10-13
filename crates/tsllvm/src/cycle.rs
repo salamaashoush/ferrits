@@ -368,8 +368,16 @@ impl Graph<'_> {
             let out = self.reach_all(&tys);
             // A tuple is interned in the same table and released under its own
             // name, so it is its own node over the same fields.
-            self.node(FieldOwner::Shape(i), out.clone());
-            self.node(FieldOwner::Tuple(i), out);
+            self.node(FieldOwner::Tuple(i), out.clone());
+            // A layout that keeps what its type does not declare holds a
+            // record of `unknown`s beside its fields, which reaches whatever
+            // an `unknown` does.
+            let mut held = tys;
+            if crate::infer::shape_rest_slot(self.a, i).is_some() {
+                held.push(crate::infer::rest_ty());
+            }
+            let out = if held.len() == self.a.shapes[i as usize].fields.len() { out } else { self.reach_all(&held) };
+            self.node(FieldOwner::Shape(i), out);
         }
     }
 

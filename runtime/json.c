@@ -10,6 +10,7 @@
 // written, which is why every value call starts by paying whatever it owes.
 #include "date.h"
 #include "json.h"
+#include "order.h"
 
 #include "collections.h"
 #include "except.h"
@@ -1088,8 +1089,11 @@ static const char *json_at_u16(const JsonR *r, int64_t want) {
   return p;
 }
 
+static void json_open_release(void);
+
 [[noreturn]] static void json_fail(JsonR *r, const char *msg) {
   json_release(r);
+  json_open_release();
   if (r->bail) {
     snprintf(r->bail_msg, r->bail_cap, "%s", msg);
     longjmp(*r->bail, 1);
@@ -1102,6 +1106,7 @@ static const char *json_at_u16(const JsonR *r, int64_t want) {
 // in for.
 [[noreturn]] static void json_deep(JsonR *r, int limit) {
   json_release(r);
+  json_open_release();
   char msg[64];
   snprintf(msg, sizeof msg, "JSON.parse: nesting deeper than %d", limit);
   tsi_throw_named("RangeError", msg);
@@ -1973,11 +1978,56 @@ static void json_pass(JsonR *r) {
   json_pass(r);
   json_skip(r);
   if (r->p != r->end) json_at(r, r->p, "Unexpected non-whitespace character after JSON");
+  json_open_release();
   ts_unknown_cast();
+}
+
+// What an object being read at a layout that keeps the properties its type
+// does not declare has so far: the declared names it has had, in the order it
+// had them, and the record `order.c` describes once it has had one that is
+// not declared. One to an object the cursor is inside, since a property's
+// value may be another such object.
+typedef struct {
+  TsMap *rest;
+  // The undeclared name whose value is being read.
+  TsString *key;
+  int32_t seen_n;
+  uint8_t seen[64];
+} JsonOpen;
+
+static _Thread_local JsonOpen *tsi_json_open;
+static _Thread_local int64_t tsi_json_open_n;
+static _Thread_local int64_t tsi_json_open_cap;
+
+// A read that stops leaves records nothing was handed, which go back here,
+// and one that ends has no object left to keep the room for.
+static void json_open_release(void) {
+  for (int64_t i = 0; i < tsi_json_open_n; i++) {
+    ts_map_drop(tsi_json_open[i].rest);
+    if (tsi_json_open[i].key) ts_str_drop(tsi_json_open[i].key);
+  }
+  free(tsi_json_open);
+  tsi_json_open = NULL;
+  tsi_json_open_n = 0;
+  tsi_json_open_cap = 0;
+}
+
+static JsonOpen *json_open_push(void) {
+  if (tsi_json_open_n == tsi_json_open_cap) {
+    tsi_json_open_cap = tsi_json_open_cap ? tsi_json_open_cap * 2 : 8;
+    tsi_json_open = realloc(tsi_json_open, sizeof(JsonOpen) * (size_t)tsi_json_open_cap);
+    if (!tsi_json_open) trap("out of memory");
+  }
+  JsonOpen *f = &tsi_json_open[tsi_json_open_n++];
+  f->rest = NULL;
+  f->key = NULL;
+  f->seen_n = 0;
+  return f;
 }
 
 void *ts_json_read_begin(TsString *text) {
   JsonR *r = &tsi_json_cursor;
+  json_open_release();
   if (r->st && r->st != r->small) free(r->st);
   r->base = tsi_bytes(text);
   r->p = r->base;
@@ -2001,6 +2051,7 @@ void ts_json_read_end(void *h, [[maybe_unused]] TsString *text) {
   JsonR *r = h;
   json_skip(r);
   if (r->p != r->end) json_at(r, r->p, "Unexpected non-whitespace character after JSON");
+  json_open_release();
 }
 
 TsString *ts_json_read_str(void *h) {
@@ -2146,6 +2197,9 @@ int32_t ts_spread_source(void *value, TsString *names) {
                     "this value is spread into an object whose layout is declared, "
                     "and only a record's properties can be read into one");
   }
+  // No table is a layout that keeps what its type does not declare, which
+  // has a place for every key.
+  if (!names) return 1;
   TsArray *keys = ts_record_keys((TsMap *)((uintptr_t)value & ~(uintptr_t)7));
   for (int64_t i = 0; i < keys->len; i++) {
     TsString *key;
@@ -2163,55 +2217,113 @@ int32_t ts_spread_source(void *value, TsString *names) {
   return 1;
 }
 
+// The name the cursor is at, as its index in the table or -1, with the cursor
+// left after its closing quote. A name the table has not got is handed back as
+// a string where `other` asks for it.
+static int32_t json_key_index(JsonR *r, TsString *names, int32_t hint, TsString **other) {
+  const char *open = r->p;
+  const char *from = open + 1;
+  const char *q = from;
+  while (q < r->end && *q != '"' && *q != '\\' && (unsigned char)*q >= 0x20) q++;
+  const unsigned char *table = (const unsigned char *)tsi_bytes(names);
+  const unsigned char *stop = table + names->len;
+  if (q < r->end && *q == '"') {
+    int64_t n = q - from;
+    const unsigned char *at = table;
+    for (int32_t i = 0; at < stop; i++, at += 2 + json_name_len(at)) {
+      if (i == hint) {
+        if (json_name_len(at) == n && memcmp(at + 2, from, (size_t)n) == 0) {
+          r->p = q + 1;
+          return i;
+        }
+        break;
+      }
+    }
+    at = table;
+    for (int32_t i = 0; at < stop; i++, at += 2 + json_name_len(at)) {
+      if (json_name_len(at) == n && memcmp(at + 2, from, (size_t)n) == 0) {
+        r->p = q + 1;
+        return i;
+      }
+    }
+    if (other) {
+      r->p = open;
+      *other = json_string(r, 1);
+    } else {
+      r->p = q + 1;
+    }
+    return -1;
+  }
+  // An escape in a name, which no writer produces for a name a type
+  // declares: decoded the long way and compared as the string it is.
+  TsString *name = json_string(r, other != NULL);
+  int32_t found = ts_json_name_index(names, name);
+  if (found < 0 && other) *other = name;
+  else ts_str_drop(name);
+  return found;
+}
+
 int32_t ts_json_read_key(void *h, TsString *names, int32_t first, int32_t hint) {
   JsonR *r = h;
   for (;;) {
     if (!json_member_at(r, first)) return -2;
     first = 0;
-    const char *from = r->p + 1;
-    const char *q = from;
-    while (q < r->end && *q != '"' && *q != '\\' && (unsigned char)*q >= 0x20) q++;
-    int32_t found = -1;
-    if (q < r->end && *q == '"') {
-      int64_t n = q - from;
-      const unsigned char *table = (const unsigned char *)tsi_bytes(names);
-      const unsigned char *stop = table + names->len;
-      const unsigned char *at = table;
-      for (int32_t i = 0; at < stop; i++, at += 2 + json_name_len(at)) {
-        if (i == hint) {
-          if (json_name_len(at) == n && memcmp(at + 2, from, (size_t)n) == 0) found = i;
-          break;
-        }
-      }
-      if (found < 0) {
-        at = table;
-        for (int32_t i = 0; at < stop; i++, at += 2 + json_name_len(at)) {
-          if (json_name_len(at) == n && memcmp(at + 2, from, (size_t)n) == 0) {
-            found = i;
-            break;
-          }
-        }
-      }
-      r->p = q + 1;
-    } else {
-      // An escape in a name, which no writer produces for a name a type
-      // declares: decoded the long way and compared as the string it is.
-      TsString *name = json_string(r, 0);
-      const unsigned char *table = (const unsigned char *)tsi_bytes(names);
-      const unsigned char *stop = table + names->len;
-      const unsigned char *at = table;
-      for (int32_t i = 0; at < stop; i++, at += 2 + json_name_len(at)) {
-        if (json_name_len(at) == name->len && memcmp(at + 2, tsi_bytes(name), (size_t)name->len) == 0) {
-          found = i;
-          break;
-        }
-      }
-      ts_str_drop(name);
-    }
+    int32_t found = json_key_index(r, names, hint, NULL);
     json_colon(r);
     if (found >= 0) return found;
     json_pass(r);
   }
+}
+
+// The same step for a layout that keeps what its type does not declare: a
+// name the table does not have is read with its value into the object's
+// record instead of being passed over, and the answers are `ts_json_read_key`'s
+// otherwise. The record is made at the first such name, with the declared
+// ones the object has already had put in ahead of it, so an object that is
+// exactly its type makes none.
+int32_t ts_json_read_open(void *h, TsString *names, int32_t first, int32_t hint) {
+  JsonR *r = h;
+  if (!tsi_unknown_ready()) {
+    trap("the `unknown` encoding was never handed over: `ts_json_read_open` needs "
+         "`Flag::UNKNOWN` in `crates/tsllvm/src/rt/json.rs`");
+  }
+  if (first) json_open_push();
+  const uint8_t *table = (const uint8_t *)tsi_bytes(names);
+  for (;;) {
+    if (!json_member_at(r, first)) return -2;
+    first = 0;
+    TsString *name = NULL;
+    int32_t found = json_key_index(r, names, hint, &name);
+    JsonOpen *f = &tsi_json_open[tsi_json_open_n - 1];
+    if (found >= 0) {
+      json_colon(r);
+      int had = 0;
+      for (int32_t i = 0; i < f->seen_n; i++) had |= f->seen[i] == found;
+      if (!had && f->seen_n < (int32_t)sizeof f->seen) f->seen[f->seen_n++] = (uint8_t)found;
+      if (f->rest) tsi_rest_place(f->rest, table, names->len, found);
+      return found;
+    }
+    if (!f->rest) {
+      f->rest = ts_map_new(1, NULL, tsi_unknown_ops);
+      for (int32_t i = 0; i < f->seen_n; i++) tsi_rest_place(f->rest, table, names->len, f->seen[i]);
+    }
+    // The name is the frame's while its value is read, so a value that turns
+    // out not to be JSON strands neither.
+    f->key = name;
+    json_colon(r);
+    void *value = json_value(r);
+    uint64_t *slot = ts_map_insert(f->rest, 0, name);
+    memcpy(slot, &value, sizeof value);
+    f->key = NULL;
+    ts_str_drop(name);
+  }
+}
+
+// The record of the object that just closed, the caller's now, or NULL for
+// one that had nothing its type does not declare.
+void *ts_json_read_rest([[maybe_unused]] void *h) {
+  JsonOpen *f = &tsi_json_open[--tsi_json_open_n];
+  return f->rest;
 }
 
 // Which kind of value comes next, for a type that is more than one of them:

@@ -530,6 +530,11 @@ impl<'a> Builder<'a> {
         if let Some(read) = self.json_parse_as(e, want, wr)? {
             return Ok(read);
         }
+        if matches!(want, Ty::Unknown | Ty::Any)
+            && let Some(read) = self.asserted_member_whole(e)?
+        {
+            return Ok(read);
+        }
         // A replacer's answer, which is what this expression is where the flag
         // is up. The flag reaches the arms of a `?:` and what a literal holds,
         // which are answers too, and nothing else inside it: a cast or a call
@@ -551,6 +556,40 @@ impl<'a> Builder<'a> {
             return Ok(self.convert(RValue::Use(plain), Ty::Unknown, Repr::F64, want, wr));
         }
         Ok(self.convert(rv, ty, repr, want, wr))
+    }
+
+    /// A member of a view an assertion made, read where an `unknown` is
+    /// wanted: what the object holds under the name, whatever that is.
+    ///
+    /// `doc as Manifest` names what a program expects the object to hold and
+    /// proves nothing, which is why the code that follows one reads a
+    /// member into an `unknown` and asks what it got. Read at the member's
+    /// declared type first, a value that is not that type would stop before
+    /// the program could ask, where node hands it over. So this read is the
+    /// object's own, and the check the assertion owes is made by whatever
+    /// reads the member at its type.
+    fn asserted_member_whole(&mut self, e: &'a Expression<'a>) -> R<Option<(RValue, Ty, Repr)>> {
+        let asserted = |b: &Self, object: &Expression<'a>| match b.node_ty_opt(object.node_id()) {
+            Some(Ty::Iface(view)) if b.a.asserted_views.iter().any(|(_, made)| *made == view) => Some(view),
+            _ => None,
+        };
+        match e.without_parentheses() {
+            Expression::StaticMemberExpression(m) if !m.optional => {
+                let Some(view) = asserted(self, &m.object) else { return Ok(None) };
+                let (rv, ty, repr) = self.expr(&m.object)?;
+                let receiver = self.materialise(rv, ty, repr);
+                Ok(Some(self.view_property_get(receiver, view, m.property.name.as_str())))
+            }
+            Expression::ComputedMemberExpression(m) if !m.optional => {
+                let Some(view) = asserted(self, &m.object) else { return Ok(None) };
+                let (rv, ty, repr) = self.expr(&m.object)?;
+                let receiver = self.materialise(rv, ty, repr);
+                let (rv, ty, repr) = self.expr_as(&m.expression, &Ty::Str, Repr::F64)?;
+                let key = self.materialise(rv, ty, repr);
+                Ok(Some((self.view_index_get(receiver, view, key), Ty::Unknown, Repr::F64)))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// Whether two layouts that may both be a union's member say the same
@@ -1077,6 +1116,24 @@ impl<'a> Builder<'a> {
                 let value = self.materialise(rv, ty, repr);
                 return self.unbox_interface(value, &g, *shape, wr);
             }
+            // An `object` where a layout is wanted is a record or a box of
+            // some other layout, read as an `unknown` holding one is: a
+            // property at a time, each asked what it is.
+            if let (Ty::Sum(_), Ty::Shape(_)) = (&g, want.inner())
+                && !self.guarded
+                && !ty.is_opt()
+                && self.a.tagged_members(&g).is_some_and(|members| crate::api::object::open_object(&members))
+            {
+                let (urv, ut, ur) = self.convert(rv, ty, repr, &Ty::Unknown, Repr::F64);
+                let u = self.materialise(urv, ut, ur);
+                if let Some(adapted) = self.unknown_as(&u, want, wr) {
+                    return adapted.unwrap_or_else(|e| {
+                        self.record(e);
+                        (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
+                    });
+                }
+                return (RValue::Use(u), Ty::Unknown, Repr::F64);
+            }
             let rv = if g == Ty::Unknown && !self.guarded {
                 let v = self.materialise(rv, ty.clone(), repr);
                 if let Some(adapted) = self.unknown_as(&v, want, wr) {
@@ -1155,9 +1212,9 @@ impl<'a> Builder<'a> {
             //
             // A copy rather than a view, which is what "the layout is thrown
             // away" means and what the fixed set of offsets leaves possible.
-            // Nothing observes the difference: a property the layout does not
-            // declare cannot be read off the shape, and one it does is read at
-            // its own offset either way.
+            // A property the layout does not declare is copied with the
+            // rest where the value has one, and one it does is read at its
+            // own offset either way.
             (Ty::Dict(v), Ty::Shape(i)) => {
                 let vty = (**v).clone();
                 let src = self.materialise(rv, ty.clone(), repr);
@@ -1178,7 +1235,27 @@ impl<'a> Builder<'a> {
                     }
                     let shape = b.a.shapes[layout as usize].clone();
                     let owner = FieldOwner::Shape(layout);
-                    b.each_key_order(base, layout, |b, keys, _| {
+                    b.each_key_order(base, layout, |b, entry| {
+                        let keys = match entry {
+                            Entry::Declared(keys, _) => keys,
+                            // What the value has past its type goes with
+                            // it, read as the record's own value type the
+                            // way an assertion would read it.
+                            Entry::Other { key, value } => {
+                                let held = if matches!(vty, Ty::Unknown | Ty::Any) {
+                                    Ok(value)
+                                } else {
+                                    b.narrowed_slot(RValue::Use(value), &vty, Repr::F64)
+                                };
+                                match held {
+                                    Ok(held) => b.dict_set(d.clone(), key, held),
+                                    Err(refusal) => {
+                                        b.refused.get_or_insert((b.span, refusal.msg));
+                                    }
+                                }
+                                return Ok(());
+                            }
+                        };
                         for name in keys {
                             let Some(index) = shape.fields.iter().position(|f| &f.name == name) else { continue };
                             let f = &shape.fields[index];
@@ -1625,7 +1702,11 @@ impl<'a> Builder<'a> {
         want: &Ty,
     ) -> R<(RValue, Ty, Repr)> {
         let v = self.materialise(rv, got.clone(), r);
-        if matches!(want, Ty::Iface(_)) && self.a.tagged_members(got.inner()).is_some() {
+        // A view is of whatever object the cell holds, so there is no one
+        // member to test for; where the view may be absent the cell's own
+        // absence is what it is absent for.
+        let viewed = matches!(want, Ty::Iface(_)) || (want.is_opt() && matches!(want.inner(), Ty::Iface(_)));
+        if viewed && self.a.tagged_members(got.inner()).is_some() {
             return Ok(self.convert(RValue::Use(v), got, r, want, Repr::F64));
         }
         if *got.inner() == Ty::Unknown
@@ -1641,8 +1722,10 @@ impl<'a> Builder<'a> {
             && !self.guarded
             && matches!(want.inner(), Ty::Shape(_))
             && {
+                // The box is `unknown`'s member only in a program that
+                // boxes something, and an `object` names it either way.
                 let within = self.a.tagged_members(&Ty::Unknown).unwrap_or_default();
-                self.a.sums[*id as usize].members.iter().all(|m| within.contains(m))
+                self.a.sums[*id as usize].members.iter().all(|m| *m == Ty::Described || within.contains(m))
             }
         {
             let (urv, ut, ur) = self.convert(RValue::Use(v.clone()), got.clone(), r, &Ty::Unknown, Repr::F64);
@@ -4403,6 +4486,29 @@ impl<'a> Builder<'a> {
             self.terminate(Term::Goto(join));
             self.start(next);
         }
+        // And for a layout that does not declare `k` and keeps what its type
+        // does not declare, whose value may hold it all the same.
+        let keepers: Vec<u32> = self.a.described.iter()
+            .filter_map(|t| match t {
+                Ty::Shape(i) if !self.a.member_has_field(t, name) && crate::infer::shape_rest_slot(self.a, *i).is_some() => Some(*i),
+                _ => None,
+            })
+            .collect();
+        for shape in keepers {
+            let holder = Ty::Shape(shape);
+            let ask = crate::mir::DescAsk::Exact(holder.clone());
+            let is = self.into_temp(RValue::DescIs { value: subject.clone(), ask, tag }, Ty::Bool, Repr::Int);
+            let (yes, next) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: is, then: yes, else_: next });
+            self.start(yes);
+            let raw = RValue::SumGet { value: subject.clone(), ty: holder.clone(), slot: crate::ty::SumSlot::Desc };
+            let object = self.into_temp(raw, holder, Repr::F64);
+            let key = Operand::Const(Const::Str(self.intern(name)));
+            let found = self.rest_entry(&object, shape, key)?;
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(found)));
+            self.terminate(Term::Goto(join));
+            self.start(next);
+        }
         self.terminate(Term::Goto(join));
         self.start(join);
         Ok(())
@@ -4509,22 +4615,40 @@ impl<'a> Builder<'a> {
         let undef = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, fty, frepr);
         let cleared = place.clone();
         self.emit(StmtKind::Assign(place, undef.0));
-        if let Place::Field { base, index, owner } = &cleared
-            && let Some(first) = self.presence_of(owner)
-        {
+        let Place::Field { base, index, owner } = &cleared else { return };
+        let index = *index;
+        let clear = |b: &mut Self, base: LocalId, owner: &FieldOwner| {
+            let Some(first) = b.presence_of(owner) else { return };
             let at = first + index / 32;
-            let bits = self.into_temp(
-                RValue::Load(Place::Field { base: *base, index: at, owner: owner.clone() }),
+            let bits = b.into_temp(
+                RValue::Load(Place::Field { base, index: at, owner: owner.clone() }),
                 Ty::Num,
                 Repr::Int,
             );
             let mask = !(1i64 << (index % 32));
-            let gone = self.into_temp(
+            let gone = b.into_temp(
                 RValue::Binary(BinOp::BitAnd, bits, Operand::Const(Const::Int(mask))),
                 Ty::Num,
                 Repr::Int,
             );
-            self.emit(StmtKind::Assign(Place::Field { base: *base, index: at, owner: owner.clone() }, RValue::Use(gone)));
+            b.emit(StmtKind::Assign(Place::Field { base, index: at, owner: owner.clone() }, RValue::Use(gone)));
+        };
+        // The bit is where the layout the value was made at keeps it, which
+        // for a wider one held in this slot is not where this layout does.
+        match owner {
+            FieldOwner::Shape(shape) => {
+                let held = Operand::Copy(Place::Local(*base));
+                let walked = self.each_widened(&held, *shape, |b, at, layout| {
+                    if let Some(local) = at.local() {
+                        clear(b, local, &FieldOwner::Shape(layout));
+                    }
+                    Ok(())
+                });
+                if let Err(error) = walked {
+                    self.record(error);
+                }
+            }
+            other => clear(self, *base, other),
         }
     }
 

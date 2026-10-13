@@ -745,6 +745,7 @@ impl<'a> Infer<'a> {
                     // Everything else an assertion reads is one rule, which
                     // the builder asks again to make the reading.
                     && self.type_relation().asserted(&got, &want).is_none()
+                    && !self.asserted_layout(&got, &want)
                 {
                     let (g, w) = (self.a.show(&got), self.a.show(&want));
                     self.err(a.span, format!("cannot reinterpret `{g}` as `{w}`"));
@@ -1957,12 +1958,45 @@ impl<'a> Infer<'a> {
                 let spread_dict = match hint.map(|h| h.inner()) {
                     Some(Ty::Dict(_)) => None,
                     _ => {
+                        let mut sources: Vec<Ty> = Vec::new();
+                        // What the literal writes whatever a record among its
+                        // sources holds: a name written out, and a property
+                        // a layout it spreads declares without calling it
+                        // optional.
+                        let mut written: Vec<String> = Vec::new();
+                        for prop in &o.properties {
+                            match prop {
+                                ObjectPropertyKind::ObjectProperty(pr) => written.extend(self.key_name(&pr.key)),
+                                ObjectPropertyKind::SpreadProperty(sp) => {
+                                    let (t, conditional) = self.spread_source(&sp.argument);
+                                    if conditional {
+                                        continue;
+                                    }
+                                    if let Some(fields) = self.a.enumerable_fields(t.inner()) {
+                                        written.extend(fields.into_iter().filter(|f| !f.may_be_absent()).map(|f| f.name));
+                                    }
+                                    sources.push(t);
+                                }
+                            }
+                        }
+                        // Where the position names a layout and the literal
+                        // writes every property it requires, a record among
+                        // the sources is read as that layout names, which is
+                        // what `tsc` takes `{ ...defaults, ...given }` as.
+                        // A layout of no properties names nothing to read.
+                        let names_layout = match hint.map(|h| h.inner()) {
+                            Some(Ty::Shape(i)) => {
+                                let wanted = &self.a.shapes[*i as usize];
+                                !wanted.fields.is_empty()
+                                    && wanted.fields.iter().all(|f| f.may_be_absent() || written.contains(&f.name))
+                            }
+                            _ => false,
+                        };
                         let mut values = UnionParts::default();
                         let mut any = false;
-                        for prop in &o.properties {
-                            let ObjectPropertyKind::SpreadProperty(sp) = prop else { continue };
-                            if let (t, false) = self.spread_source(&sp.argument)
-                                && let Ty::Dict(v) = t.inner()
+                        for t in &sources {
+                            if let Ty::Dict(v) = t.inner()
+                                && !names_layout
                             {
                                 any = true;
                                 self.collect_member((**v).clone(), &mut values);
@@ -1994,6 +2028,10 @@ impl<'a> Infer<'a> {
                                         self.check(sp.span, &f.ty, &v);
                                     }
                                 }
+                                // An `object` and an `unknown` hand over
+                                // whatever they have, which a record of
+                                // `unknown`s has room for and no other has.
+                                _ if self.spreads_whatever(&from) && matches!(v.inner(), Ty::Unknown | Ty::Any) => {}
                                 other => self.err(
                                     sp.span,
                                     format!("spreading `{}` into a record needs a record", self.a.show(other)),
@@ -2110,7 +2148,7 @@ impl<'a> Infer<'a> {
                             Some(Ty::Iface(i)) => Some(self.a.shapes[*i as usize].clone()),
                             _ => None,
                         });
-                        if matches!(from.inner(), Ty::Any | Ty::Unknown)
+                        if self.spreads_whatever(&from)
                             && let Some(w) = named.as_ref()
                         {
                             self.a.dynamic_spreads.insert(sp.argument.node_id());
@@ -2483,6 +2521,21 @@ impl<'a> Infer<'a> {
             return (t.inner().clone(), true);
         }
         (t, false)
+    }
+
+    /// Whether a spread of this hands over properties nothing here knows
+    /// the names of: an `unknown`, a record, and an `object`, which is a
+    /// record, an array or a box of some layout. Where the position names a
+    /// layout each of its properties is asked of such a value as the
+    /// program runs, and what else the value has goes with them.
+    fn spreads_whatever(&self, from: &Ty) -> bool {
+        match from.inner() {
+            Ty::Any | Ty::Unknown | Ty::Dict(_) => true,
+            sum @ Ty::Sum(_) => {
+                self.a.tagged_members(sum).is_some_and(|members| crate::api::object::open_object(&members))
+            }
+            _ => false,
+        }
     }
 
     /// Two object literals as the arms of a conditional, each writing

@@ -1,0 +1,516 @@
+//! What a value has that its type does not declare: the writes that put a
+//! property there under a name only the run knows, and the copies that carry
+//! one value's into another.
+//!
+//! A layout the program reads out of a document is `open`, and a value of one
+//! keeps a record where the document had more than the type says. The record
+//! names every property the value has in the order it has them, the declared
+//! ones with nothing against them and the others with their values, so it is
+//! the value's order as well as its other properties. `plumb.rs` has the walk
+//! and the reads; this is the half that writes.
+
+use super::*;
+
+/// One thing a copy was made from, in the order the copy took them: what the
+/// walk that names its properties replays.
+pub(in crate::build) enum Came {
+    /// A property written out by name.
+    Key(String),
+    /// A value of a layout, copied in.
+    Layout { source: Operand, shape: u32 },
+    /// What a value of no declared properties gave: its record, or
+    /// `undefined` where it gave nothing.
+    Record(Operand),
+    /// The object behind a view an assertion made, copied in: the view, and
+    /// the names the object has in the order it has them.
+    View { source: Operand, view: u32, keys: Operand },
+}
+
+impl<'a> Builder<'a> {
+    /// Gives a copy the record of what its type does not declare, where
+    /// anything it was made from had one or was a record itself.
+    ///
+    /// The fields are already the copy's, each from the last thing that had
+    /// it. What is left is the order and the properties no field holds: the
+    /// record is every name the copy has in the order it came by them, a
+    /// name the copy's layout declares standing with nothing against it and
+    /// any other with the value the last source gave it. A copy made only
+    /// from values that keep no record makes none, and its list is its
+    /// order as it was.
+    pub(in crate::build) fn carry_rest(&mut self, made: &Operand, target: u32, came: &[Came]) -> R<()> {
+        if crate::infer::shape_rest_slot(self.a, target).is_none() {
+            return Ok(());
+        }
+        if !self.brings_rest(came) {
+            return Ok(());
+        }
+        let need = self.temp(Ty::Bool, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(need), RValue::Use(Operand::Const(Const::Bool(false)))));
+        for c in came {
+            let held = match c {
+                Came::Layout { source, shape } if self.may_hold_rest(*shape) => self.rest_of(source, *shape)?,
+                Came::Record(record) => record.clone(),
+                // The order a view's object has its properties in is that
+                // object's, which no list written here can be told.
+                Came::View { .. } => {
+                    self.emit(StmtKind::Assign(Place::Local(need), RValue::Use(Operand::Const(Const::Bool(true)))));
+                    continue;
+                }
+                _ => continue,
+            };
+            let has = self.into_temp(RValue::Binary(BinOp::Ne, held, Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+            let any = self.into_temp(RValue::Binary(BinOp::BitOr, Operand::Copy(Place::Local(need)), has), Ty::Bool, Repr::Int);
+            self.emit(StmtKind::Assign(Place::Local(need), RValue::Use(any)));
+        }
+        let (build, done) = (self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: Operand::Copy(Place::Local(need)), then: build, else_: done });
+        self.start(build);
+        let held = crate::infer::rest_ty();
+        let record_ty = held.inner().clone();
+        let rest = self.dict_new(&Ty::Unknown, record_ty.clone());
+        let rest = self.into_temp(rest, record_ty.clone(), Repr::F64);
+        let table = self.layout_names(target);
+        let declared: Vec<String> = self.a.shapes[target as usize].fields.iter().map(|f| f.name.clone()).collect();
+        for c in came {
+            match c {
+                Came::Key(name) => {
+                    if declared.contains(name) {
+                        let key = Operand::Const(Const::Str(self.intern(name)));
+                        self.rest_mark(&rest, key);
+                    }
+                }
+                Came::Layout { source, shape } => {
+                    self.each_widened(source, *shape, |b, at, layout| {
+                        let Some(base) = at.local() else { return Ok(()) };
+                        let owner = FieldOwner::Shape(layout);
+                        let from = b.a.shapes[layout as usize].clone();
+                        b.each_key_order(base, layout, |b, entry| {
+                            let (names, whole) = match entry {
+                                Entry::Declared(names, whole) => (names, whole),
+                                Entry::Other { key, value } => {
+                                    b.rest_take(&rest, &table, key, value);
+                                    return Ok(());
+                                }
+                            };
+                            for name in names {
+                                let Some((i, _)) = from.field(name) else { continue };
+                                if !declared.contains(name) {
+                                    continue;
+                                }
+                                // A walk in the layout's own order visits
+                                // every property it declares, and the copy
+                                // has only the ones the value had.
+                                let join = whole.then(|| b.is_present(base, &owner, i as u32)).flatten().map(|cond| {
+                                    let (there, join) = (b.fresh(), b.fresh());
+                                    b.terminate(Term::If { cond, then: there, else_: join });
+                                    b.start(there);
+                                    join
+                                });
+                                let key = Operand::Const(Const::Str(b.intern(name)));
+                                b.rest_mark(&rest, key);
+                                if let Some(join) = join {
+                                    b.terminate(Term::Goto(join));
+                                    b.start(join);
+                                }
+                            }
+                            Ok(())
+                        })
+                    })?;
+                }
+                Came::Record(record) => {
+                    let has = self.into_temp(RValue::Binary(BinOp::Ne, record.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+                    let (walk, next) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: has, then: walk, else_: next });
+                    self.start(walk);
+                    let (given, _, _) = self.convert(RValue::Use(record.clone()), held.clone(), Repr::F64, &record_ty, Repr::F64);
+                    let given = self.into_temp(given, record_ty.clone(), Repr::F64);
+                    let listed = Ty::Array(Box::new(Ty::Str));
+                    let keys = self.rt_call("ts_record_keys", vec![given.clone()], listed.clone(), Repr::F64);
+                    let keys = self.into_temp(keys, listed, Repr::F64);
+                    let base = keys.local().expect("`into_temp` answers a local");
+                    self.each_index(&keys, |b, index| {
+                        let key = b.into_temp(RValue::Load(Place::Index { base, index: Box::new(index) }), Ty::Str, Repr::F64);
+                        let value = b.record_value(given.clone(), key.clone());
+                        let value = b.into_temp(value, Ty::Unknown, Repr::F64);
+                        b.rest_take(&rest, &table, key, value);
+                        Ok(())
+                    })?;
+                    self.terminate(Term::Goto(next));
+                    self.start(next);
+                }
+                Came::View { source, view, keys } => {
+                    let base = keys.local().expect("the names are in a local");
+                    self.each_index(keys, |b, index| {
+                        let key = b.into_temp(RValue::Load(Place::Index { base, index: Box::new(index) }), Ty::Str, Repr::F64);
+                        let found = b.rt_call("ts_json_name_index", vec![table.clone(), key.clone()], Ty::Num, Repr::Int);
+                        let found = b.into_temp(found, Ty::Num, Repr::Int);
+                        let named = b.into_temp(RValue::Binary(BinOp::Ge, found, Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+                        let (mark, hold, next) = (b.fresh(), b.fresh(), b.fresh());
+                        b.terminate(Term::If { cond: named, then: mark, else_: hold });
+                        b.start(mark);
+                        b.rest_mark(&rest, key.clone());
+                        b.terminate(Term::Goto(next));
+                        b.start(hold);
+                        let value = b.view_index_get(source.clone(), *view, key.clone());
+                        let value = b.into_temp(value, Ty::Unknown, Repr::F64);
+                        b.dict_set(rest.clone(), key, value);
+                        b.terminate(Term::Goto(next));
+                        b.start(next);
+                        Ok(())
+                    })?;
+                }
+            }
+        }
+        let (rv, ty, repr) = self.convert(RValue::Use(rest), record_ty, Repr::F64, &held, Repr::F64);
+        let rest = self.materialise(rv, ty, repr);
+        self.set_rest(made, target, rest);
+        self.terminate(Term::Goto(done));
+        self.start(done);
+        Ok(())
+    }
+
+    /// Refuses a walk that is written from a layout's declared names where a
+    /// value of the layout may hold more: node's walk has those too, and
+    /// leaving them out is a different answer nobody would be told about.
+    pub(in crate::build) fn declared_only(&self, what: &str, shape: u32, span: Span) -> R<()> {
+        if !self.may_hold_rest(shape) {
+            return Ok(());
+        }
+        err(
+            self.file,
+            span,
+            format!(
+                "{what} is written from the properties `{}` declares, and a value of it read out of a \
+                 document may hold others, which node's has too; write the ones this needs into an \
+                 object of its own",
+                self.a.show(&Ty::Shape(shape))
+            ),
+        )
+    }
+
+    /// Whether any of what a copy was made from may have brought a property
+    /// its own type does not declare.
+    pub(in crate::build) fn brings_rest(&self, came: &[Came]) -> bool {
+        came.iter().any(|c| match c {
+            Came::Layout { shape, .. } => self.may_hold_rest(*shape),
+            Came::Record(_) | Came::View { .. } => true,
+            Came::Key(_) => false,
+        })
+    }
+
+    /// `...view` into a layout, where the view is one an assertion made:
+    /// each property the layout declares asked of the object behind the
+    /// view, read through the view where the object has it and left as it
+    /// was where it has not. A property the layout requires that the object
+    /// lacks and nothing later writes stops there, the slot having no value
+    /// of its type to hold.
+    pub(in crate::build) fn spread_view(
+        &mut self,
+        source: &Operand,
+        view: u32,
+        shape: &crate::infer::Shape,
+        later: &[bool],
+        values: &mut [Option<Operand>],
+        spread: &mut Vec<(Operand, Vec<(u32, u32)>)>,
+        span: Span,
+    ) -> R<Came> {
+        let viewed = Ty::Iface(view);
+        let members = self.a.shapes[view as usize].fields.clone();
+        for (at, want) in shape.fields.iter().enumerate() {
+            let Some(member) = members.iter().find(|m| m.name == want.name) else { continue };
+            let key = Operand::Const(Const::Str(self.intern(&want.name)));
+            let has = self.view_index_has(source.clone(), view, key, false);
+            let has = self.into_temp(has, Ty::Bool, Repr::Int);
+            let out = self.temp(want.ty.clone(), want.repr);
+            let before = values[at].clone();
+            let required = before.is_none() && !want.may_be_absent() && !later.get(at).copied().unwrap_or(false);
+            let keep = before.unwrap_or_else(|| zero_of(&want.ty, want.repr));
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(keep)));
+            let (take, gone, next) = (self.fresh(), self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: has.clone(), then: take, else_: gone });
+            self.start(take);
+            let (rv, t, r) = self.member_value(source.clone(), &viewed, &want.name, &member.ty)?;
+            let (rv, _, _) = self.convert(rv, t, r, &want.ty, want.repr);
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(next));
+            self.start(gone);
+            if required {
+                self.stop_asserting();
+            } else {
+                self.terminate(Term::Goto(next));
+            }
+            self.start(next);
+            values[at] = Some(Operand::Copy(Place::Local(out)));
+            if want.may_be_absent() {
+                spread.push((has, vec![(0, at as u32)]));
+            }
+        }
+        let keys = self.own_keys(source, &viewed, span)?;
+        Ok(Came::View { source: source.clone(), view, keys })
+    }
+
+    /// A name the copy's layout declares, put in the record where the copy
+    /// first has it.
+    pub(in crate::build) fn rest_mark(&mut self, rest: &Operand, key: Operand) {
+        let mark = self.rt_call("ts_rest_mark", vec![rest.clone(), key], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(mark));
+    }
+
+    /// One property a source had past its own type: a name the copy's
+    /// layout declares is in a field already and only takes its place, and
+    /// any other is the record's to hold.
+    fn rest_take(&mut self, rest: &Operand, table: &Operand, key: Operand, value: Operand) {
+        let found = self.rt_call("ts_json_name_index", vec![table.clone(), key.clone()], Ty::Num, Repr::Int);
+        let found = self.into_temp(found, Ty::Num, Repr::Int);
+        let named = self.into_temp(RValue::Binary(BinOp::Ge, found, Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+        let (mark, hold, next) = (self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: named, then: mark, else_: hold });
+        self.start(mark);
+        self.rest_mark(rest, key.clone());
+        self.terminate(Term::Goto(next));
+        self.start(hold);
+        self.dict_set(rest.clone(), key, value);
+        self.terminate(Term::Goto(next));
+        self.start(next);
+    }
+
+    /// Every entry of a record written into another whose values are held
+    /// differently, each converted on the way: a string is not the word an
+    /// `unknown` holding one is.
+    pub(in crate::build) fn record_into(&mut self, target: &Operand, value_ty: &Ty, source: &Operand, held: &Ty) -> R<()> {
+        let listed = Ty::Array(Box::new(Ty::Str));
+        let keys = self.rt_call("ts_record_keys", vec![source.clone()], listed.clone(), Repr::F64);
+        let keys = self.into_temp(keys, listed, Repr::F64);
+        let base = keys.local().expect("`into_temp` answers a local");
+        self.each_index(&keys, |b, index| {
+            let key = b.into_temp(RValue::Load(Place::Index { base, index: Box::new(index) }), Ty::Str, Repr::F64);
+            let read = held.clone().opt();
+            let value = b.dict_get(source.clone(), key.clone(), held, read.clone(), Repr::F64);
+            let (rv, t, r) = b.convert(value, read, Repr::F64, value_ty, Repr::F64);
+            let value = b.materialise(rv, t, r);
+            b.dict_set(target.clone(), key, value);
+            Ok(())
+        })
+    }
+
+    /// What a value of no declared properties has to spread, as a record of
+    /// `unknown`s in `out`, which is left as it was where the value spreads
+    /// nothing: a record as itself, and an object of a layout the program
+    /// boxes as the record of everything that object has. `null`,
+    /// `undefined`, a number and a boolean spread nothing, as JavaScript
+    /// has it, and any other value stops the program in `ts_spread_source`.
+    pub(in crate::build) fn spread_record(&mut self, value: &Operand, out: LocalId) {
+        let record = Ty::Dict(Box::new(Ty::Unknown));
+        let held = crate::infer::rest_ty();
+        let join = self.fresh();
+        let tag = self.desc_tag(&Ty::Unknown);
+        let boxed: Vec<Ty> = self.a.described.iter().filter(|t| matches!(t, Ty::Shape(_))).cloned().collect();
+        for ty in boxed {
+            let is = RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(ty.clone()), tag };
+            let is = self.into_temp(is, Ty::Bool, Repr::Int);
+            let (found, next) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: is, then: found, else_: next });
+            self.start(found);
+            let raw = RValue::SumGet { value: value.clone(), ty: ty.clone(), slot: crate::ty::SumSlot::Desc };
+            let (rv, t, r) = self.convert(raw, ty.clone(), Repr::F64, &record, Repr::F64);
+            let made = self.materialise(rv, t, r);
+            let (rv, _, _) = self.convert(RValue::Use(made), record.clone(), Repr::F64, &held, Repr::F64);
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(join));
+            self.start(next);
+        }
+        let gives = self.rt_call("ts_spread_source", vec![value.clone(), Operand::Const(Const::Undef)], Ty::Bool, Repr::Int);
+        let gives = self.materialise(gives, Ty::Bool, Repr::Int);
+        let there = self.fresh();
+        self.terminate(Term::If { cond: gives, then: there, else_: join });
+        self.start(there);
+        let given = self.sum_get(&Ty::Unknown, &record, value.clone());
+        let given = self.into_temp(given, record.clone(), Repr::F64);
+        let (rv, _, _) = self.convert(RValue::Use(given), record, Repr::F64, &held, Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+    }
+
+    /// What a spread of a layout's value brings to a property the copy's
+    /// layout declares and the source's does not: the value the source holds
+    /// under that name past its own type, read as the property's type the
+    /// way an assertion reads an `unknown`, and whatever was there before
+    /// where the source has none. The word answers whether it had one.
+    pub(in crate::build) fn spread_undeclared(
+        &mut self,
+        source: &Operand,
+        shape: u32,
+        want: &crate::infer::Field,
+        prev: Option<Operand>,
+    ) -> R<(Operand, Operand)> {
+        let key = Operand::Const(Const::Str(self.intern(&want.name)));
+        let has = self.rest_entry(source, shape, key.clone())?;
+        let out = self.temp(want.ty.clone(), want.repr);
+        let (there, gone, join) = (self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: has.clone(), then: there, else_: gone });
+        self.start(there);
+        let value = self.rest_value(source, shape, key)?;
+        let held = self.narrowed_slot(RValue::Use(value), &want.ty, want.repr)?;
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(held)));
+        self.terminate(Term::Goto(join));
+        self.start(gone);
+        let keep = prev.unwrap_or_else(|| zero_of(&want.ty, want.repr));
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(keep)));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok((Operand::Copy(Place::Local(out)), has))
+    }
+
+    /// The function that answers a value's record, making it where the value
+    /// had none: a record of the properties it has so far, in the order its
+    /// list gives them, which is what the record is from then on.
+    fn rest_opener(&mut self, shape: u32) -> R<String> {
+        if let Some(name) = self.rest_openers.get(&shape) {
+            return Ok(name.clone());
+        }
+        let name = format!("ts.layout.rest.{}", self.rest_openers.len());
+        self.rest_openers.insert(shape, name.clone());
+        let held = crate::infer::rest_ty();
+        let record = held.inner().clone();
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), (record.clone(), Repr::F64));
+        let object = self.body.new_local(Ty::Shape(shape), Repr::F64, None);
+        self.body.params.push(object);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let built = (|| -> R<()> {
+            let Some(slot) = crate::infer::shape_rest_slot(self.a, shape) else {
+                return err(self.file, self.span, "this layout keeps no record of what its type does not declare");
+            };
+            let place = Place::Field { base: object, index: slot, owner: FieldOwner::Shape(shape) };
+            let rest = self.into_temp(RValue::Load(place.clone()), held.clone(), Repr::F64);
+            let has = self.into_temp(RValue::Binary(BinOp::Ne, rest.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+            let (have, make) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: has, then: have, else_: make });
+            self.start(have);
+            let (rv, ty, repr) = self.convert(RValue::Use(rest), held.clone(), Repr::F64, &record, Repr::F64);
+            let kept = self.materialise(rv, ty, repr);
+            self.terminate(Term::Return(Some(kept)));
+            self.start(make);
+            let made = self.dict_new(&Ty::Unknown, record.clone());
+            let made = self.into_temp(made, record.clone(), Repr::F64);
+            let names: Vec<String> = self.a.shapes[shape as usize].fields.iter().map(|f| f.name.clone()).collect();
+            self.each_logged_key(object, shape, |b, i| {
+                let key = Operand::Const(Const::Str(b.intern(&names[i as usize])));
+                b.dict_set(made.clone(), key, Operand::Const(Const::Undef));
+                Ok(())
+            })?;
+            let (rv, _, _) = self.convert(RValue::Use(made.clone()), record.clone(), Repr::F64, &held, Repr::F64);
+            self.emit(StmtKind::Assign(place, rv));
+            self.terminate(Term::Return(Some(made)));
+            Ok(())
+        })();
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        built?;
+        self.extra.push(body);
+        Ok(name)
+    }
+
+    /// A value's record of what its type does not declare, there from here
+    /// on whether or not it was before.
+    pub(in crate::build) fn open_rest(&mut self, object: &Operand, shape: u32) -> R<Operand> {
+        let opener = self.rest_opener(shape)?;
+        let record = crate::infer::rest_ty().inner().clone();
+        let call = self.user_call(opener, vec![object.clone()], record.clone(), Repr::F64);
+        Ok(self.into_temp(call, record, Repr::F64))
+    }
+
+    /// The function that stores a property of a layout's value under a name
+    /// the run supplies: into the field the name is, read as that field's
+    /// type the way an assertion reads an `unknown`, and into the value's
+    /// record where the layout declares no such name.
+    fn layout_setter(&mut self, shape: u32) -> R<String> {
+        if let Some(name) = self.layout_setters.get(&shape) {
+            return Ok(name.clone());
+        }
+        let name = format!("ts.layout.set.{}", self.layout_setters.len());
+        self.layout_setters.insert(shape, name.clone());
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
+        let object = self.body.new_local(Ty::Shape(shape), Repr::F64, None);
+        let key = self.body.new_local(Ty::Str, Repr::F64, None);
+        let value = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        self.body.params.extend([object, key, value]);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let built = (|| -> R<()> {
+            let (key, value) = (Operand::Copy(Place::Local(key)), Operand::Copy(Place::Local(value)));
+            let owner = FieldOwner::Shape(shape);
+            for (index, field) in self.a.shapes[shape as usize].fields.clone().into_iter().enumerate() {
+                let name = Operand::Const(Const::Str(self.intern(&field.name)));
+                let same = self.rt_call("ts_str_eq", vec![key.clone(), name], Ty::Bool, Repr::Int);
+                let same = self.into_temp(same, Ty::Bool, Repr::Int);
+                let (found, next) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: same, then: found, else_: next });
+                self.start(found);
+                match self.narrowed_slot(RValue::Use(value.clone()), &field.ty, field.repr) {
+                    Ok(held) => {
+                        self.emit(StmtKind::Assign(
+                            Place::Field { base: object, index: index as u32, owner: owner.clone() },
+                            RValue::Use(held),
+                        ));
+                        self.terminate(Term::Return(None));
+                    }
+                    // A field no `unknown` is read as holds nothing a
+                    // document could have put there.
+                    Err(_) => {
+                        let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                        self.emit(StmtKind::Eval(refuse));
+                        self.terminate(Term::Unreachable);
+                    }
+                }
+                self.start(next);
+            }
+            let rest = self.open_rest(&Operand::Copy(Place::Local(object)), shape)?;
+            self.dict_set(rest, key, value);
+            self.terminate(Term::Return(None));
+            Ok(())
+        })();
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        built?;
+        self.extra.push(body);
+        Ok(name)
+    }
+
+    /// `o[k] = v` where `k` is whatever the run has and `v` an `unknown`,
+    /// for an object whose layout keeps what its type does not declare.
+    pub(in crate::build) fn store_named(
+        &mut self,
+        target: &Operand,
+        owner: &FieldOwner,
+        key: Operand,
+        value: Operand,
+        span: Span,
+    ) -> R<()> {
+        let shape = match owner {
+            FieldOwner::Shape(shape) if crate::infer::shape_rest_slot(self.a, *shape).is_some() => *shape,
+            _ => {
+                let held = match owner {
+                    FieldOwner::Shape(shape) => self.a.show(&Ty::Shape(*shape)).to_string(),
+                    FieldOwner::Class(class) => class.clone(),
+                    _ => "this object".to_string(),
+                };
+                return err(
+                    self.file,
+                    span,
+                    format!(
+                        "a value read out of a document may bring a property its type does not declare, \
+                         and `{held}` has nowhere to keep one"
+                    ),
+                );
+            }
+        };
+        let setter = self.layout_setter(shape)?;
+        let call = self.user_call(setter, vec![target.clone(), key, value], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(call));
+        Ok(())
+    }
+}

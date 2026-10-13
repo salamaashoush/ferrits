@@ -653,7 +653,17 @@ impl<'a> Builder<'a> {
             (Some(name), _) => name,
             (_, Some(key)) => match self.evaluated_index_key(key)? {
                 Some(name) => name,
-                None => return err(self.file, a.span, "this property operation needs a known key"),
+                None => {
+                    // A key that is one of a set of the view's members: a
+                    // branch a name, each the store `o.name = v` would be.
+                    if let (Ty::Iface(view), Some(crate::infer::IndexKey::Set(names))) =
+                        (&base, self.a.index_plan(self.scope, key.node_id()).cloned())
+                        && a.operator == AssignmentOperator::Assign
+                    {
+                        return self.assign_view_keyed(a, receiver, *view, key, &names).map(Some);
+                    }
+                    return err(self.file, a.span, "this property operation needs a known key");
+                }
             },
             _ => unreachable!("a member has a written or computed name"),
         };
@@ -698,6 +708,43 @@ impl<'a> Builder<'a> {
             self.member_store(receiver, &base, &name, &field.ty, stored)?;
         }
         Ok(Some((RValue::Use(value), ty, repr)))
+    }
+
+    /// `view[k] = v` where `k` is one of a set of the view's members: the
+    /// value is the one type the checker settled across them, stored
+    /// through whichever member's entry the key names.
+    fn assign_view_keyed(
+        &mut self,
+        a: &'a AssignmentExpression<'a>,
+        receiver: Operand,
+        view: u32,
+        key: &'a Expression<'a>,
+        names: &[String],
+    ) -> R<(RValue, Ty, Repr)> {
+        let base = Ty::Iface(view);
+        let mut fields = Vec::with_capacity(names.len());
+        for name in names {
+            let Some((_, field)) = self.a.shapes[view as usize].field(name) else {
+                return err(self.file, a.span, format!("this value has no property `{name}`"));
+            };
+            fields.push(field.clone());
+        }
+        let types: Vec<Ty> = fields.iter().map(|f| f.ty.clone()).collect();
+        let Some(want) = self.taken_by_all(&types) else {
+            return err(self.file, a.span, "a store through a key naming properties no one type goes into is not built");
+        };
+        let (krv, kt, kr) = self.expr(key)?;
+        let key = self.materialise(krv, kt, kr);
+        let (rv, ty, repr) = self.expr_as(&a.right, &want, Repr::F64)?;
+        let value = self.materialise(rv, ty.clone(), repr);
+        let stored = value.clone();
+        self.keyed_switch(&key, names, &mut |b, name| {
+            let Some(field) = fields.iter().find(|f| f.name == name) else { return Ok(()) };
+            let (rv, st, sr) = b.convert(RValue::Use(stored.clone()), ty.clone(), repr, &field.ty, field.repr);
+            let held = b.materialise(rv, st, sr);
+            b.member_store(receiver.clone(), &base, name, &field.ty, held)
+        })?;
+        Ok((RValue::Use(value), ty, repr))
     }
 
     /// `o[k] = v` where `k` is one of a set of names and `o` a layout with a

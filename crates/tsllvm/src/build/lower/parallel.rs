@@ -2609,8 +2609,10 @@ fn shareable_at(a: &crate::infer::Analysis, t: &Ty, seen: &mut Vec<u32>) -> bool
             }
             let Some(sh) = a.shapes.get(*i as usize) else { return false };
             // A set of methods is a witness rather than a layout, and there is
-            // nothing at a fixed offset in one to walk.
-            if sh.iface {
+            // nothing at a fixed offset in one to walk. And a layout that
+            // keeps what its type does not declare holds a table, whose
+            // count is the one refused below.
+            if sh.iface || sh.open {
                 return false;
             }
             seen.push(*i);

@@ -608,3 +608,44 @@ int32_t ts_assert_deep_unknown(void *a, void *b, int32_t strict) {
   }
   return deep(a, b, strict, 0);
 }
+
+// Whether a layout declares this name, by the table of its names the
+// readers take: each one's length in two bytes of seven bits, then the name.
+static int declared_name(TsString *names, TsString *key) {
+  const unsigned char *at = (const unsigned char *)tsi_bytes(names);
+  const unsigned char *stop = at + names->len;
+  while (at < stop) {
+    const int64_t n = (int64_t)at[0] << 7 | at[1];
+    if (n == key->len && memcmp(at + 2, tsi_bytes(key), (size_t)n) == 0) return 1;
+    at += 2 + n;
+  }
+  return 0;
+}
+
+// What two objects hold past the properties their layouts declare, which a
+// value read out of a document keeps in a record beside its fields: own
+// properties like the declared ones, so node compares them and this does.
+// The record names the declared properties too, to say where they stand, and
+// those are the fields' to compare. `mode` is 0 loosely, 1 strictly, and 2
+// where the expected side need only be found in the actual one.
+int32_t ts_assert_deep_rest(TsMap *actual, TsString *names, TsMap *expected, TsString *wanted, int32_t mode) {
+  int64_t matched = 0;
+  const int64_t slots = expected ? tsi_map_slots(expected) : 0;
+  for (int64_t i = 0; i < slots; i++) {
+    TsString *key = NULL;
+    void *value = NULL;
+    if (!tsi_map_at(expected, i, &key, &value) || declared_name(wanted, key)) continue;
+    uint64_t *slot = actual && !declared_name(names, key) ? ts_map_slot(actual, 0, key) : NULL;
+    if (!slot || !deep(tsi_word_ptr(*slot), value, mode != 0, 1)) return 0;
+    matched++;
+  }
+  if (mode == 2) return 1;
+  int64_t held = 0;
+  const int64_t own = actual ? tsi_map_slots(actual) : 0;
+  for (int64_t i = 0; i < own; i++) {
+    TsString *key = NULL;
+    void *value = NULL;
+    if (tsi_map_at(actual, i, &key, &value) && !declared_name(names, key)) held++;
+  }
+  return held == matched;
+}

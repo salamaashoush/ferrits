@@ -11,6 +11,11 @@
 //! order. Each is found here after checking, from the syntax and the types
 //! checking recorded, and a layout copied out of one that keeps a list keeps
 //! one too.
+//!
+//! The last of the four is also what makes a layout `Shape::open`: a value
+//! read out of a document may hold properties its type does not declare,
+//! which node keeps, so a layout one is read at has a slot for the record of
+//! them, and so does every layout a copy of such a value is made at.
 
 use super::*;
 use oxc_ast::AstKind;
@@ -25,21 +30,52 @@ impl<'a> Infer<'a> {
             types.entry(*node).or_default().push(t.clone());
         }
         let mut marks: Vec<u32> = Vec::new();
+        // The layouts a value may come into with more than its type
+        // declares, which are the ones that keep it: what a read builds,
+        // and what a value of no declared properties is spread into.
+        let mut opens: Vec<u32> = Vec::new();
         let mut edges = std::mem::take(&mut self.order_edges);
         for f in self.code.clone() {
             self.file = f;
             for node in self.sem().nodes().iter() {
-                self.key_log_node(node.kind(), &types, &mut marks, &mut edges);
+                self.key_log_node(node.kind(), &types, &mut marks, &mut edges, &mut opens);
             }
         }
         for t in std::mem::take(&mut *self.order_reads.borrow_mut()) {
-            self.read_layouts(&t, &mut marks, &mut Vec::new());
+            self.read_layouts(&t, &mut opens, &mut Vec::new());
+        }
+        // And a layout asserted to another, whose members past its own are
+        // read out of what it keeps.
+        opens.extend(self.asserted_views.borrow().iter().map(|(asserted, _)| *asserted));
+        self.a.asserted_views = self.asserted_views.borrow().clone();
+        self.a.asserted_views.sort_unstable();
+        self.a.asserted_views.dedup();
+        marks.extend(opens.iter().copied());
+        // A write through a slot of one layout lands on whichever wider
+        // layout the prefix rule let into it, so that one keeps a list too.
+        for i in marks.clone() {
+            marks.extend(self.a.widened.get(&i).into_iter().flatten().copied());
         }
         let tuples: HashSet<u32> = self.a.tuple_shape.values().copied().collect();
         let eligible = |a: &Analysis, i: u32| !tuples.contains(&i) && a.shapes.get(i as usize).is_some_and(|s| !s.iface);
+        // A layout the runtime builds is allocated in C at the size of its
+        // fields, so neither it nor a layout that is the same bytes under
+        // another index has anywhere to keep a record.
+        let fixed = |a: &Analysis, i: u32| {
+            let runtime = |t: u32| {
+                a.shapes.get(t as usize).is_some_and(|s| s.null_proto || s.name.as_deref().is_some_and(|n| n.starts_with("@rec ")))
+            };
+            runtime(i) || a.layout_twins.get(i as usize).is_some_and(|twins| twins.iter().any(|&t| runtime(t)))
+        };
+        let opens_to = |a: &Analysis, i: u32| eligible(a, i) && !fixed(a, i);
         for i in marks {
             if eligible(&self.a, i) {
                 self.a.shapes[i as usize].ordered = true;
+            }
+        }
+        for i in opens {
+            if opens_to(&self.a, i) {
+                self.a.shapes[i as usize].open = true;
             }
         }
         // A copy keeps a list where its source does, and a source whose
@@ -60,6 +96,29 @@ impl<'a> Infer<'a> {
                     self.a.shapes[source as usize].ordered = true;
                     changed = true;
                 }
+                // A copy has every property its source has, the ones the
+                // source's type does not declare with the rest.
+                if self.a.shapes[source as usize].open && !self.a.shapes[copy as usize].open && opens_to(&self.a, copy) {
+                    let to = &mut self.a.shapes[copy as usize];
+                    to.open = true;
+                    to.ordered = true;
+                    changed = true;
+                }
+            }
+            // A slot of a narrower layout may hold a value of a wider one by
+            // the prefix rule, and a copy made through the slot is a copy of
+            // that value, so the slot's own layout is where the copy's
+            // target learns it may be handed more than was declared.
+            for (narrow, wides) in self.a.widened.clone() {
+                if self.a.shapes[narrow as usize].open || !opens_to(&self.a, narrow) {
+                    continue;
+                }
+                if wides.iter().any(|&w| self.a.shapes[w as usize].open) {
+                    let to = &mut self.a.shapes[narrow as usize];
+                    to.open = true;
+                    to.ordered = true;
+                    changed = true;
+                }
             }
             // Twins are one layout in memory, a value of either moved into a
             // slot of the other with no conversion and released as the
@@ -68,9 +127,14 @@ impl<'a> Infer<'a> {
                 if !group.iter().any(|&i| eligible(&self.a, i) && self.a.shapes[i as usize].ordered) {
                     continue;
                 }
+                let open = group.iter().any(|&i| self.a.shapes[i as usize].open);
                 for i in group {
                     if eligible(&self.a, i) && !self.a.shapes[i as usize].ordered {
                         self.a.shapes[i as usize].ordered = true;
+                        changed = true;
+                    }
+                    if open && opens_to(&self.a, i) && !self.a.shapes[i as usize].open {
+                        self.a.shapes[i as usize].open = true;
                         changed = true;
                     }
                 }
@@ -101,6 +165,7 @@ impl<'a> Infer<'a> {
         types: &HashMap<NodeId, Vec<Ty>>,
         marks: &mut Vec<u32>,
         edges: &mut Vec<(u32, u32)>,
+        opens: &mut Vec<u32>,
     ) {
         let mut writes: Vec<(NodeId, Option<String>)> = Vec::new();
         match kind {
@@ -134,7 +199,7 @@ impl<'a> Infer<'a> {
                 _ => {}
             },
             AstKind::CallExpression(c) => self.key_log_call(c, types, marks, edges, &mut writes),
-            AstKind::ObjectExpression(o) => self.key_log_literal(o, types, marks, edges),
+            AstKind::ObjectExpression(o) => self.key_log_literal(o, types, marks, edges, opens),
             _ => {}
         }
         for (object, name) in writes {
@@ -221,6 +286,7 @@ impl<'a> Infer<'a> {
         types: &HashMap<NodeId, Vec<Ty>>,
         marks: &mut Vec<u32>,
         edges: &mut Vec<(u32, u32)>,
+        opens: &mut Vec<u32>,
     ) {
         if !o.properties.iter().any(|p| matches!(p, ObjectPropertyKind::SpreadProperty(_))) {
             return;
@@ -229,6 +295,14 @@ impl<'a> Infer<'a> {
             types.get(&o.node_id()).into_iter().flatten().flat_map(|t| self.layouts_of(t)).collect();
         if targets.is_empty() {
             return;
+        }
+        // A value whose properties only the run knows hands over every one
+        // it has, in its own order.
+        let dynamic = o.properties.iter().any(|p| {
+            matches!(p, ObjectPropertyKind::SpreadProperty(sp) if self.a.dynamic_spreads.contains(&sp.argument.node_id()))
+        });
+        if dynamic {
+            opens.extend(targets.iter().copied());
         }
         // What each entry writes: its sources' layouts, and the names.
         let entries: Vec<(Vec<u32>, Vec<String>)> = o
@@ -240,6 +314,11 @@ impl<'a> Infer<'a> {
                     let mut names = Vec::new();
                     for t in types.get(&sp.argument.node_id()).into_iter().flatten() {
                         layouts.extend(self.layouts_of(t));
+                        // A view an assertion made spreads the object it
+                        // is a view of.
+                        if let Ty::Shape(view) | Ty::Iface(view) = t.inner() {
+                            layouts.extend(self.asserted_views.borrow().iter().filter(|(_, v)| v == view).map(|(asserted, _)| *asserted));
+                        }
                         if let Some(fields) = self.a.enumerable_fields(t.inner()) {
                             names.extend(fields.into_iter().map(|f| f.name));
                         }

@@ -435,7 +435,16 @@ impl<'a> Builder<'a> {
             return err(self.file, Span::default(), "this object cannot be printed yet");
         };
         let owner = FieldOwner::Shape(sh);
-        self.each_key_order(base, sh, |b, order, _| b.inspect_fields(base, sh, &shape, &owner, order, depth))?;
+        self.each_key_order(base, sh, |b, entry| match entry {
+            Entry::Declared(order, _) => b.inspect_fields(base, sh, &shape, &owner, order, depth),
+            // Printed as a record's entry is, the name and its value both
+            // data.
+            Entry::Other { key, value } => {
+                let name = b.rt_call("ts_ins_key", vec![key], Ty::Void, Repr::Int);
+                b.emit(StmtKind::Eval(name));
+                b.ins_one(value, &Ty::Unknown, Repr::F64, depth + 1)
+            }
+        })?;
         let end = self.rt_call("ts_ins_end", vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(end));
         Ok(())
@@ -1942,7 +1951,18 @@ impl<'a> Builder<'a> {
                     return err(self.file, c.span, "this row cannot be tabulated yet");
                 };
                 let owner = FieldOwner::Shape(sh);
-                self.each_key_order(eb, sh, |b, keys, _| {
+                self.each_key_order(eb, sh, |b, entry| {
+                    let keys = match entry {
+                        Entry::Declared(keys, _) => keys,
+                        Entry::Other { key, value } => {
+                            b.ins_one(value, &Ty::Unknown, Repr::F64, 2)?;
+                            let built = b.rt_call("ts_ins_take", vec![], Ty::Str, Repr::F64);
+                            let cell = b.materialise(built, Ty::Str, Repr::F64);
+                            let rv = b.rt_call("ts_table_named", vec![key, cell], Ty::Void, Repr::Int);
+                            b.emit(StmtKind::Eval(rv));
+                            return Ok(());
+                        }
+                    };
                     for name in keys {
                         let Some((i, f)) = shape.field(name) else { continue };
                         let (fty, frepr) = (f.ty.clone(), f.repr);

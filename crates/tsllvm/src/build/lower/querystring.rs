@@ -58,6 +58,7 @@ pub fn stringify<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
             format!("`querystring.stringify` takes an object and this is a `{t}`"),
         );
     };
+    b.declared_only("`querystring.stringify`", *i, cx.span)?;
     let owner = FieldOwner::Shape(*i);
     let shape = b.a.shapes[*i as usize].clone();
     let Some(base) = obj.local() else {

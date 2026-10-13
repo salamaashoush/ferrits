@@ -243,6 +243,12 @@ impl<'a> Builder<'a> {
             (Doc::Obj(members), Ty::Dict(e)) => members.iter().all(|(_, v)| self.json_fits(v, e, budget)),
             (Doc::Obj(members), Ty::Shape(i)) if self.a.shapes[*i as usize].fields.len() <= 32 => {
                 let fields = &self.a.shapes[*i as usize].fields;
+                // A member the layout does not declare is the emitted
+                // reader's to keep, where the layout keeps them.
+                let kept = self.a.shapes[*i as usize].open;
+                if kept && members.iter().any(|(name, _)| !fields.iter().any(|f| f.name == *name)) {
+                    return false;
+                }
                 fields.iter().all(|f| {
                     match members.iter().rev().find(|(name, _)| *name == f.name) {
                         Some((_, value)) => self.json_fits(value, &f.ty, budget),
@@ -658,7 +664,12 @@ impl<'a> Builder<'a> {
         let seen = self.temp(Ty::Num, Repr::Int);
         self.emit(StmtKind::Assign(Place::Local(seen), RValue::Use(Operand::Const(Const::Int(0)))));
         let index = self.temp(Ty::Num, Repr::Int);
-        let first = self.rt_call("ts_json_read_key",
+        // A layout that keeps what its type does not declare reads a name it
+        // does not have into the object's record, where the other passes
+        // over it.
+        let open = crate::infer::shape_rest_slot(self.a, shape).is_some();
+        let step = if open { "ts_json_read_open" } else { "ts_json_read_key" };
+        let first = self.rt_call(step,
             vec![cursor.clone(), names.clone(), Operand::Const(Const::Int(1)), Operand::Const(Const::Int(0))], Ty::Num, Repr::Int);
         self.emit(StmtKind::Assign(Place::Local(index), first));
         let (head, done) = (self.fresh(), self.fresh());
@@ -684,7 +695,7 @@ impl<'a> Builder<'a> {
             let with = self.into_temp(RValue::Binary(BinOp::BitOr, Operand::Copy(Place::Local(seen)),
                 Operand::Const(Const::Int(1i64 << at))), Ty::Num, Repr::Int);
             self.emit(StmtKind::Assign(Place::Local(seen), RValue::Use(with)));
-            let next = self.rt_call("ts_json_read_key",
+            let next = self.rt_call(step,
                 vec![cursor.clone(), names.clone(), Operand::Const(Const::Int(0)), Operand::Const(Const::Int(at as i64 + 1))], Ty::Num, Repr::Int);
             self.emit(StmtKind::Assign(Place::Local(index), next));
             self.terminate(Term::Goto(head));
@@ -723,9 +734,16 @@ impl<'a> Builder<'a> {
         if let Some(log) = &log {
             present.log = Some(vec![self.gathered_log(shape, log, &mut spread)]);
         }
+        let rest = open.then(|| {
+            let taken = self.rt_call("ts_json_read_rest", vec![cursor.clone()], crate::infer::rest_ty(), Repr::F64);
+            self.into_temp(taken, crate::infer::rest_ty(), Repr::F64)
+        });
         let fields = slots.iter().map(|slot| Operand::Copy(Place::Local(*slot))).collect();
         let object = RValue::Object { shape, fields, present, spread, on_stack: false };
         let built = self.into_temp(object, self.a.shape_ty(shape), Repr::F64);
+        if let Some(rest) = rest {
+            self.set_rest(&built, shape, rest);
+        }
         self.terminate(Term::Return(Some(built)));
         Ok(())
     }

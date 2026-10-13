@@ -3,6 +3,7 @@
 #ifndef TS_ASSERT_H
 #define TS_ASSERT_H
 
+#include "collections.h"
 #include "rt.h"
 
 // Which assertion failed, in the order `crates/tsllvm/src/build/lower/assert.rs` numbers
@@ -75,5 +76,10 @@ int32_t ts_assert_bytes_eq(TsArray *a, TsArray *b);
 // cannot walk: two of an `unknown`'s six shapes are made of `unknown`, so the
 // emitted switch would have no end. Same argument as `ts_json_unknown`.
 int32_t ts_assert_deep_unknown(void *a, void *b, int32_t strict);
+
+// The properties two layouts hold past the ones they declare, each side given
+// as its record and the table of names its layout declares.
+int32_t ts_assert_deep_rest(TsMap *actual, TsString *names, TsMap *expected, TsString *wanted,
+                            int32_t mode);
 
 #endif

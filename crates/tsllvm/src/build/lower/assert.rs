@@ -630,14 +630,34 @@ impl<'a> Builder<'a> {
         if mode != Mode::Partial && sa.fields.len() != sb.fields.len() {
             return Ok(Operand::Const(Const::Bool(false)));
         }
-        self.deep_eq_fields(
+        let declared = self.deep_eq_fields(
             (l, FieldOwner::Shape(ia)),
             (r, FieldOwner::Shape(ib)),
             pairs,
             mode,
             seen,
             span,
-        )
+        )?;
+        if !self.may_hold_rest(ia) && !self.may_hold_rest(ib) {
+            return Ok(declared);
+        }
+        // What either holds past its type is its own property as much as a
+        // declared one is, and node compares those too.
+        let (actual, expected) = (self.rest_of(l, ia)?, self.rest_of(r, ib)?);
+        let (names, wanted) = (self.layout_names(ia), self.layout_names(ib));
+        let how = match mode {
+            Mode::Loose => 0,
+            Mode::Strict => 1,
+            Mode::Partial => 2,
+        };
+        let others = self.rt_call(
+            "ts_assert_deep_rest",
+            vec![actual, names, expected, wanted, Operand::Const(Const::Int(how))],
+            Ty::Bool,
+            Repr::Int,
+        );
+        let others = self.into_temp(others, Ty::Bool, Repr::Int);
+        Ok(self.into_temp(RValue::Binary(BinOp::BitAnd, declared, others), Ty::Bool, Repr::Int))
     }
 
     /// Two instances of one class, field by field.

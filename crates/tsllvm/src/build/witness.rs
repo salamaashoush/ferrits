@@ -104,7 +104,13 @@ impl<'a> Builder<'a> {
                     if self.a.classes.get(c).is_some_and(|ci| ci.field(&field.name).is_none() && !ci.setters.contains_key(&field.name))
                         && (self.a.proto_slot(c, &field.name).is_some()
                             || self.a.classes.get(c).is_some_and(|ci| ci.getters.contains_key(&field.name))));
-                held.filter(|_| !unwritable).map(|held| self.witness_setter(&name, &receiver, &field.name, &held, &field.ty))
+                match (held.filter(|_| !unwritable), self.rest_receiver(&receiver)) {
+                    (Some(held), _) => Some(self.witness_setter(&name, &receiver, &field.name, &held, &field.ty)),
+                    (None, Some(shape)) if !unwritable && !matches!(field.ty.inner(), Ty::Fn(_)) => {
+                        Some(self.witness_rest_setter(&name, &receiver, shape, &field.name, &field.ty))
+                    }
+                    _ => None,
+                }
             }
             _ => None,
         };
@@ -275,9 +281,10 @@ impl<'a> Builder<'a> {
             PropertyAccess::Present => unreachable!("presence is built above"),
             PropertyAccess::Layout(_) => unreachable!("a layout's entry is built above"),
             PropertyAccess::Read => self.witness_getter(&name, &receiver, &member, held.as_ref(), &Ty::Unknown),
-            PropertyAccess::Write => match held {
-                Some(held) => self.witness_setter(&name, &receiver, &member, &held, &Ty::Unknown),
-                None => err(self.file, self.span, format!("`{}` has no storage for dynamic property `{member}`", self.a.show(&receiver))),
+            PropertyAccess::Write => match (held, self.rest_receiver(&receiver)) {
+                (Some(held), _) => self.witness_setter(&name, &receiver, &member, &held, &Ty::Unknown),
+                (None, Some(shape)) => self.witness_rest_setter(&name, &receiver, shape, &member, &Ty::Unknown),
+                (None, None) => err(self.file, self.span, format!("`{}` has no storage for dynamic property `{member}`", self.a.show(&receiver))),
             },
         };
         self.swap_in(saved);
@@ -401,14 +408,27 @@ impl<'a> Builder<'a> {
         let target = crate::ty::FnTy::new(Vec::new(), Ty::Bool);
         let (data, _, _) = self.start_adapter_body(symbol, &target, receiver.clone(), None);
         let recv = Operand::Copy(Place::Local(data));
-        let rv = match self.a.data_member(receiver, member) {
-            Some(held) => {
+        let rv = match (self.a.data_member(receiver, member), receiver.inner()) {
+            (Some(held), _) => {
                 let (rv, ty, repr) = self.member_value(recv, receiver, member, &held)?;
                 let value = self.materialise(rv, ty.clone(), repr);
                 let absent = self.is_nullish(value, &ty);
                 RValue::Unary(UnOp::Not, absent)
             }
-            None => RValue::Use(Operand::Const(Const::Bool(self.a.bound_method(receiver, member).is_some()))),
+            (None, Ty::Shape(shape)) if self.may_hold_rest(*shape) && self.a.bound_method(receiver, member).is_none() => {
+                let key = Operand::Const(Const::Str(self.intern(member)));
+                let value = self.rest_value(&recv, *shape, key)?;
+                let absent = self.is_nullish(value, &Ty::Unknown);
+                RValue::Unary(UnOp::Not, absent)
+            }
+            (None, Ty::Dict(_)) if self.a.bound_method(receiver, member).is_none() => {
+                let key = Operand::Const(Const::Str(self.intern(member)));
+                let value = self.record_value(recv, key);
+                let value = self.into_temp(value, Ty::Unknown, Repr::F64);
+                let absent = self.is_nullish(value, &Ty::Unknown);
+                RValue::Unary(UnOp::Not, absent)
+            }
+            (None, _) => RValue::Use(Operand::Const(Const::Bool(self.a.bound_method(receiver, member).is_some()))),
         };
         Ok(self.finish_adapter_body(rv, Ty::Bool, Repr::Int, &Ty::Bool))
     }
@@ -466,11 +486,48 @@ impl<'a> Builder<'a> {
         let target = crate::ty::FnTy::new(Vec::new(), want.clone());
         let (data, _, _) = self.start_adapter_body(symbol, &target, receiver.clone(), None);
         let recv = Operand::Copy(Place::Local(data));
-        let (rv, ty, repr) = match held {
-            Some(held) => self.member_value(recv, receiver, member, held)?,
-            None => (RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64),
+        let (rv, ty, repr) = match (held, receiver.inner()) {
+            (Some(held), _) => self.member_value(recv, receiver, member, held)?,
+            // A member the value's layout does not declare is one the value
+            // may still have, where it was read out of a document.
+            (None, Ty::Shape(shape)) if self.may_hold_rest(*shape) => {
+                let key = Operand::Const(Const::Str(self.intern(member)));
+                let value = self.rest_value(&recv, *shape, key)?;
+                (RValue::Use(value), Ty::Unknown, Repr::F64)
+            }
+            // A record's members are its keys, the name a key like any
+            // other.
+            (None, Ty::Dict(_)) => {
+                let key = Operand::Const(Const::Str(self.intern(member)));
+                (self.record_value(recv, key), Ty::Unknown, Repr::F64)
+            }
+            (None, _) => (RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64),
         };
         Ok(self.finish_adapter_body(rv, ty, repr, want))
+    }
+
+    /// The entry that writes a member the value's layout does not declare,
+    /// which goes with the properties the value has past its type.
+    fn witness_rest_setter(&mut self, symbol: &str, receiver: &Ty, shape: u32, member: &str, want: &Ty) -> R<Body> {
+        let target = crate::ty::FnTy::new(vec![want.clone()], Ty::Void);
+        let (data, taken, _) = self.start_adapter_body(symbol, &target, receiver.clone(), None);
+        let recv = Operand::Copy(Place::Local(data));
+        let value = Operand::Copy(Place::Local(taken[0]));
+        let (rv, _, _) = self.adapt_one(RValue::Use(value), want.clone(), &Ty::Unknown, Repr::F64);
+        let value = self.materialise(rv, Ty::Unknown, Repr::F64);
+        let key = Operand::Const(Const::Str(self.intern(member)));
+        self.store_named(&recv, &FieldOwner::Shape(shape), key, value, self.span)?;
+        self.terminate(Term::Return(None));
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
+    /// The layout a view's value was made at, where that one keeps what its
+    /// type does not declare and so has a place for a member it lacks.
+    fn rest_receiver(&self, receiver: &Ty) -> Option<u32> {
+        match receiver.inner() {
+            Ty::Shape(shape) if crate::infer::shape_rest_slot(self.a, *shape).is_some() => Some(*shape),
+            _ => None,
+        }
     }
 
     /// The entry that reads a method off the value a witness carries as a

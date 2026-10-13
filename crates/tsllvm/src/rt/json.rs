@@ -73,6 +73,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_json_read_arr_next", "i32", &["ptr"], Flag::NONE),
     rt("ts_json_read_name", "ptr", &["ptr", "i32"], Flag::NONE),
     rt("ts_json_read_key", "i32", &["ptr", "ptr", "i32", "i32"], Flag::NONE),
+    rt("ts_json_read_open", "i32", &["ptr", "ptr", "i32", "i32"], Flag::UNKNOWN),
+    rt("ts_json_read_rest", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_json_name_index", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_spread_source", "i32", &["ptr", "ptr"], Flag::UNKNOWN),
     rt("ts_json_read_kind", "i32", &["ptr"], Flag::NONE),

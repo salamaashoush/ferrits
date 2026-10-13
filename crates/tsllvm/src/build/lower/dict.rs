@@ -80,7 +80,7 @@ impl<'a> Builder<'a> {
                     (false, None)
                 };
                 match st.inner() {
-                    Ty::Dict(_) => {
+                    Ty::Dict(held) if **held == *vty => {
                         let call = self.rt_call(
                             "ts_map_extend",
                             vec![d.clone(), src],
@@ -88,6 +88,13 @@ impl<'a> Builder<'a> {
                             Repr::Int,
                         );
                         self.emit(StmtKind::Eval(call));
+                    }
+                    // A record of another value type hands its values over
+                    // as this one holds them: a string is not the word an
+                    // `unknown` holding one is.
+                    Ty::Dict(held) => {
+                        let held = (**held).clone();
+                        self.record_into(&d, vty, &src, &held)?;
                     }
                     // A layout's value spreads the properties it has, at the
                     // layout it was made at, in the order it defined them.
@@ -114,6 +121,23 @@ impl<'a> Builder<'a> {
                             let i = self.intern(&f.name);
                             self.dict_set(d.clone(), Operand::Const(Const::Str(i)), v);
                         }
+                    }
+                    // A value of no declared properties spreads whatever it
+                    // turns out to have: a record's entries, and those of an
+                    // object of some layout the program boxes.
+                    Ty::Unknown | Ty::Sum(_) if matches!(vty, Ty::Unknown | Ty::Any) => {
+                        let (rv, t, r) = self.convert(RValue::Use(src), st.clone(), sr, &Ty::Unknown, Repr::F64);
+                        let value = self.materialise(rv, t, r);
+                        let given = self.temp(crate::infer::rest_ty(), Repr::F64);
+                        self.emit(StmtKind::Assign(Place::Local(given), RValue::Use(Operand::Const(Const::Undef))));
+                        self.spread_record(&value, given);
+                        let call = self.rt_call(
+                            "ts_map_extend",
+                            vec![d.clone(), Operand::Copy(Place::Local(given))],
+                            Ty::Void,
+                            Repr::Int,
+                        );
+                        self.emit(StmtKind::Eval(call));
                     }
                     _ => {
                         return err(

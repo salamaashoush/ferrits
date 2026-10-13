@@ -37,6 +37,29 @@ impl<'a> Builder<'a> {
             self.terminate(Term::Goto(join));
             self.start(next);
         }
+        // A layout that does not declare it may hold it past its type,
+        // where it keeps what a document had.
+        let keepers: Vec<u32> = self.a.described.iter()
+            .filter_map(|t| match t {
+                Ty::Shape(i) if !self.a.member_has_field(t, prop) && crate::infer::shape_rest_slot(self.a, *i).is_some() => Some(*i),
+                _ => None,
+            })
+            .collect();
+        for shape in keepers {
+            let holder = Ty::Shape(shape);
+            let ask = crate::mir::DescAsk::Exact(holder.clone());
+            let is = self.into_temp(RValue::DescIs { value: subject.clone(), ask, tag }, Ty::Bool, Repr::Int);
+            let (yes, next) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: is, then: yes, else_: next });
+            self.start(yes);
+            let raw = RValue::SumGet { value: subject.clone(), ty: holder.clone(), slot: crate::ty::SumSlot::Desc };
+            let object = self.into_temp(raw, holder, Repr::F64);
+            let key = Operand::Const(Const::Str(self.intern(prop)));
+            let held = self.rest_value(&object, shape, key)?;
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(held)));
+            self.terminate(Term::Goto(join));
+            self.start(next);
+        }
         let (rv, _, _) = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, want, repr);
         self.emit(StmtKind::Assign(Place::Local(out), rv));
         self.terminate(Term::Goto(join));

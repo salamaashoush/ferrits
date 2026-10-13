@@ -1904,7 +1904,10 @@ impl<'a> Infer<'a> {
                         _ => None,
                     }));
                 }
-                let joined = self.join_shapes(&j.parts, &j.written, j.span);
+                let joined = match &j.mapped {
+                    Some(name) => self.map_fields(j.span, name, j.parts[0].clone()),
+                    None => self.join_shapes(&j.parts, &j.written, j.span),
+                };
                 self.file = outer;
                 match joined.inner() {
                     Ty::Shape(k) | Ty::Iface(k) if *k != j.at => {
@@ -5113,6 +5116,23 @@ impl<'a> Infer<'a> {
             // `string` in TypeScript too.
             return t;
         };
+        // An interface declared further down has no members yet, and mapping
+        // none of them answered `{}` for good: the layout is reserved here
+        // and filled where an intersection of such an interface is, once
+        // the interface is whole.
+        if self.interface_pending(*i) {
+            let at = self.a.shapes.len() as u32;
+            self.a.shapes.push(Shape::default());
+            self.deferred_joins.push(crate::infer::DeferredJoin {
+                at,
+                parts: vec![t.clone()],
+                written: Vec::new(),
+                span,
+                file: self.file,
+                mapped: Some(name.to_string()),
+            });
+            return Ty::Shape(at);
+        }
         let sh = self.a.shapes[*i as usize].clone();
         let fields: Vec<Field> = self
             .ordered_fields(&sh)
@@ -5631,6 +5651,7 @@ impl<'a> Infer<'a> {
             null_proto,
             brands,
             ordered: false,
+            open: false,
         });
         self.shape_intern.insert(key, idx);
         if described {
@@ -7308,6 +7329,7 @@ impl<'a> Infer<'a> {
                 written: written.to_vec(),
                 span,
                 file: self.file,
+                mapped: None,
             });
             return Ty::Shape(at);
         }
@@ -7443,6 +7465,24 @@ impl<'a> Infer<'a> {
                 }
             }
             return Ty::Dict(Box::new(value));
+        }
+        // A record of anything beside named members is an object read both
+        // ways, by a name it declares and by whatever key the run has:
+        // `Record<string, unknown> & { pnpm?: ... }` is how a program asks
+        // an object it was handed what else it holds. Every member is a
+        // value the index signature already admits, so the two agree, and
+        // the join is the layout with that signature over it, which is a
+        // view of whatever object goes in.
+        if named > 0
+            && signatures.is_empty()
+            && brands.is_empty()
+            && !fields.is_empty()
+            && !indexed.is_empty()
+            && indexed.iter().all(|value| matches!(value.inner(), Ty::Unknown | Ty::Any))
+        {
+            let options = LayoutOptions { index_value: Some(Ty::Unknown), spelled: true, ..Default::default() };
+            let joined = self.intern_layout(fields, options);
+            return self.a.shape_ty(joined);
         }
         if !signatures.is_empty() {
             let construct = signatures[0].construct;
@@ -9930,6 +9970,13 @@ impl<'a> Infer<'a> {
             if words != 0 {
                 size = size.div_ceil(4) * 4 + 4 * words;
                 al = al.max(4);
+            }
+            // And the record of what the type does not declare, a pointer
+            // after the words.
+            if sh.open {
+                let (ps, pa) = crate::infer::rest_ty().layout(Repr::F64, a.target);
+                size = size.div_ceil(pa) * pa + ps;
+                al = al.max(pa);
             }
             sh.size = (size.div_ceil(al) * al).max(1);
         }

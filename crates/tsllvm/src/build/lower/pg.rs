@@ -330,6 +330,7 @@ fn bind_fields<'a>(
     let Some(shape) = b.a.shapes.get(idx as usize).cloned() else {
         return err(b.file, span, "an object fragment needs a layout");
     };
+    b.declared_only("an object fragment's column list", idx, span)?;
     let Some(base) = o.local() else {
         return err(b.file, span, "an object fragment needs a local");
     };

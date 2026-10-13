@@ -210,6 +210,7 @@ pub fn pack_settings<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr
             let Some(sh) = b.a.shapes.get(si as usize).cloned() else {
                 return err(b.file, cx.span, "unknown object layout");
             };
+            b.declared_only("`getPackedSettings`", si, cx.span)?;
             let Some(base) = src.local() else {
                 return err(b.file, cx.span, "the settings object has to be in a local");
             };

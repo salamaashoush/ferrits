@@ -40,6 +40,8 @@ impl<'a> Builder<'a> {
             fn_thunks: std::collections::BTreeSet::new(),
             property_getters: HashMap::default(),
             layout_readers: HashMap::default(),
+            layout_setters: HashMap::default(),
+            rest_openers: HashMap::default(),
             json_reviver: None,
             described_inspectors: HashMap::default(),
             class_inspectors: HashMap::default(),
@@ -694,23 +696,32 @@ impl<'a> Builder<'a> {
     /// An `ordered` layout's value is walked in the order its list gives,
     /// one property to a visit, and `whole` is false for each of those: the
     /// visit is then one step of a loop and not the object from its start.
+    ///
+    /// An `open` layout's value may have properties its type does not
+    /// declare, and each of those is a visit of its own where the value has
+    /// it, with its name and its value as the `unknown` it is.
     pub(in crate::build) fn each_key_order(
         &mut self,
         base: LocalId,
         shape: u32,
-        mut visit: impl FnMut(&mut Self, &[String], bool) -> R<()>,
+        mut visit: impl FnMut(&mut Self, Entry<'_>) -> R<()>,
     ) -> R<()> {
         let Some(sh) = self.a.shapes.get(shape as usize) else {
             return err(self.file, self.span, "unknown object layout");
         };
+        if sh.open {
+            return self.each_open_key(base, shape, visit);
+        }
         if sh.ordered {
             let names: Vec<String> = sh.fields.iter().map(|f| f.name.clone()).collect();
-            return self.each_logged_key(base, shape, |b, i| visit(b, std::slice::from_ref(&names[i as usize]), false));
+            return self.each_logged_key(base, shape, |b, i| {
+                visit(b, Entry::Declared(std::slice::from_ref(&names[i as usize]), false))
+            });
         }
         let slot = crate::infer::shape_order_slot(self.a, shape);
         let (Some(slot), orders) = (slot, sh.key_orders.clone()) else {
             let order = crate::build::json_key_order(sh);
-            return visit(self, &order, true);
+            return visit(self, Entry::Declared(&order, true));
         };
         let which = self.into_temp(
             RValue::Load(Place::Field { base, index: slot, owner: FieldOwner::Shape(shape) }),
@@ -723,11 +734,235 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Switch { scrutinee: which, arms, default: blocks[0] });
         for (order, block) in orders.iter().zip(blocks) {
             self.start(block);
-            visit(self, order, true)?;
+            visit(self, Entry::Declared(order, true))?;
             self.terminate(Term::Goto(join));
         }
         self.start(join);
         Ok(())
+    }
+
+    /// The walk of an `open` layout's value: its record's names in the order
+    /// the record has them where it has a record, and its list otherwise.
+    ///
+    /// One loop either way, so each property's code is written once. A turn
+    /// takes its entry from the record or from the list, and a name the
+    /// layout declares is the same switch arm from both.
+    fn each_open_key(
+        &mut self,
+        base: LocalId,
+        shape: u32,
+        mut visit: impl FnMut(&mut Self, Entry<'_>) -> R<()>,
+    ) -> R<()> {
+        let (Some((slot, words)), Some(rest_slot)) =
+            (crate::infer::shape_log(self.a, shape), crate::infer::shape_rest_slot(self.a, shape))
+        else {
+            return err(self.file, self.span, "this layout keeps no record of what its type does not declare");
+        };
+        let names: Vec<String> = self.a.shapes[shape as usize].fields.iter().map(|f| f.name.clone()).collect();
+        let table = self.layout_names(shape);
+        let owner = FieldOwner::Shape(shape);
+        let regs: Vec<LocalId> = (0..words)
+            .map(|w| {
+                let r = self.temp(Ty::Num, Repr::Int);
+                self.emit(StmtKind::Assign(
+                    Place::Local(r),
+                    RValue::Load(Place::Field { base, index: slot + w, owner: owner.clone() }),
+                ));
+                r
+            })
+            .collect();
+        let held = crate::infer::rest_ty();
+        let record_ty = held.inner().clone();
+        let rest = self.borrow_temp(
+            RValue::Load(Place::Field { base, index: rest_slot, owner }),
+            held.clone(),
+            Repr::F64,
+            base,
+        );
+        let listed = Ty::Array(Box::new(Ty::Str));
+        let keys = self.temp(listed.clone().opt(), Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(keys), RValue::Use(Operand::Const(Const::Undef))));
+        let at = self.temp(Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(at), RValue::Use(Operand::Const(Const::Int(0)))));
+        let entry = self.temp(Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(entry), RValue::Use(Operand::Const(Const::Int(0)))));
+        let has = self.into_temp(RValue::Binary(BinOp::Ne, rest.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+        let (init, head, done) = (self.fresh(), self.fresh(), self.fresh());
+        let (from_record, named, other) = (self.fresh(), self.fresh(), self.fresh());
+        let (from_list, listed_entry, dispatch) = (self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: has.clone(), then: init, else_: head });
+
+        self.start(init);
+        let (record, _, _) = self.convert(RValue::Use(rest.clone()), held.clone(), Repr::F64, &record_ty, Repr::F64);
+        let record = self.borrow_temp(record, record_ty.clone(), Repr::F64, base);
+        let snapshot = self.rt_call("ts_record_keys", vec![record], listed.clone(), Repr::F64);
+        let snapshot = self.into_temp(snapshot, listed.clone(), Repr::F64);
+        let (snapshot, _, _) = self.convert(RValue::Use(snapshot), listed.clone(), Repr::F64, &listed.clone().opt(), Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(keys), snapshot));
+        self.terminate(Term::Goto(head));
+
+        self.start(head);
+        self.terminate(Term::If { cond: has, then: from_record, else_: from_list });
+
+        self.start(from_record);
+        let (walked, _, _) =
+            self.convert(RValue::Use(Operand::Copy(Place::Local(keys))), listed.clone().opt(), Repr::F64, &listed, Repr::F64);
+        let walked = self.borrow_temp(walked, listed, Repr::F64, keys);
+        let walked_base = walked.local().expect("`borrow_temp` answers a local");
+        let length = self.into_temp(RValue::Len(walked), Ty::Num, Repr::Int);
+        let more = self.into_temp(RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(at)), length), Ty::Bool, Repr::Int);
+        self.terminate(Term::If { cond: more, then: named, else_: done });
+        self.start(named);
+        let key = self.into_temp(
+            RValue::Load(Place::Index { base: walked_base, index: Box::new(Operand::Copy(Place::Local(at))) }),
+            Ty::Str,
+            Repr::F64,
+        );
+        let next = self.into_temp(RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(at)), Operand::Const(Const::Int(1))), Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(at), RValue::Use(next)));
+        let found = self.rt_call("ts_json_name_index", vec![table, key.clone()], Ty::Num, Repr::Int);
+        let found = self.into_temp(found, Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(entry), RValue::Binary(BinOp::Add, found, Operand::Const(Const::Int(1)))));
+        let undeclared = self.into_temp(
+            RValue::Binary(BinOp::Eq, Operand::Copy(Place::Local(entry)), Operand::Const(Const::Int(0))),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.terminate(Term::If { cond: undeclared, then: other, else_: dispatch });
+        self.start(other);
+        let (record, _, _) = self.convert(RValue::Use(rest), held, Repr::F64, &record_ty, Repr::F64);
+        let record = self.borrow_temp(record, record_ty, Repr::F64, base);
+        let value = self.dict_get(record, key.clone(), &Ty::Unknown, Ty::Unknown, Repr::F64);
+        let value = self.into_temp(value, Ty::Unknown, Repr::F64);
+        visit(self, Entry::Other { key, value })?;
+        self.terminate(Term::Goto(head));
+
+        self.start(from_list);
+        let low = self.into_temp(
+            RValue::Binary(BinOp::BitAnd, Operand::Copy(Place::Local(regs[0])), Operand::Const(Const::Int(255))),
+            Ty::Num,
+            Repr::Int,
+        );
+        let more = self.into_temp(RValue::Binary(BinOp::Ne, low.clone(), Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+        self.terminate(Term::If { cond: more, then: listed_entry, else_: done });
+        self.start(listed_entry);
+        self.emit(StmtKind::Assign(Place::Local(entry), RValue::Use(low)));
+        self.shift_log(&regs);
+        self.terminate(Term::Goto(dispatch));
+
+        self.start(dispatch);
+        let arms: Vec<(Const, BlockId)> = (0..names.len()).map(|i| (Const::Int(i as i64 + 1), self.fresh())).collect();
+        self.terminate(Term::Switch { scrutinee: Operand::Copy(Place::Local(entry)), arms: arms.clone(), default: head });
+        for (i, (_, block)) in arms.iter().enumerate() {
+            self.start(*block);
+            visit(self, Entry::Declared(std::slice::from_ref(&names[i]), false))?;
+            self.terminate(Term::Goto(head));
+        }
+        self.start(done);
+        Ok(())
+    }
+
+    /// A list held in locals moved down one entry, the low byte of each word
+    /// coming from the word after it.
+    fn shift_log(&mut self, regs: &[LocalId]) {
+        for w in 0..regs.len() {
+            let down = self.into_temp(
+                RValue::Binary(BinOp::UShr, Operand::Copy(Place::Local(regs[w])), Operand::Const(Const::Int(8))),
+                Ty::Num,
+                Repr::Int,
+            );
+            let kept = self.into_temp(RValue::Binary(BinOp::BitAnd, down, Operand::Const(Const::Int(0xFF_FFFF))), Ty::Num, Repr::Int);
+            let value = match regs.get(w + 1) {
+                Some(up) => {
+                    let low = self.into_temp(
+                        RValue::Binary(BinOp::BitAnd, Operand::Copy(Place::Local(*up)), Operand::Const(Const::Int(255))),
+                        Ty::Num,
+                        Repr::Int,
+                    );
+                    let top = self.into_temp(RValue::Binary(BinOp::Shl, low, Operand::Const(Const::Int(24))), Ty::Num, Repr::Int);
+                    RValue::Binary(BinOp::BitOr, kept, top)
+                }
+                None => RValue::Use(kept),
+            };
+            self.emit(StmtKind::Assign(Place::Local(regs[w]), value));
+        }
+    }
+
+    /// The record a value keeps of what its type does not declare, or
+    /// `undefined`, read off the layout the value was made at: a slot of a
+    /// narrower layout may hold a wider one, whose record is elsewhere in it.
+    pub(in crate::build) fn rest_of(&mut self, value: &Operand, shape: u32) -> R<Operand> {
+        let held = crate::infer::rest_ty();
+        let out = self.temp(held, Repr::F64);
+        self.each_widened(value, shape, |b, at, layout| {
+            let rv = match (at.local(), crate::infer::shape_rest_slot(b.a, layout)) {
+                (Some(base), Some(index)) => RValue::Load(Place::Field { base, index, owner: FieldOwner::Shape(layout) }),
+                _ => RValue::Use(Operand::Const(Const::Undef)),
+            };
+            b.emit(StmtKind::Assign(Place::Local(out), rv));
+            Ok(())
+        })?;
+        Ok(Operand::Copy(Place::Local(out)))
+    }
+
+    /// Whether a slot of this layout may hold a value that keeps such a
+    /// record: one of its own, or of a wider layout the prefix rule lets in.
+    pub(in crate::build) fn may_hold_rest(&self, shape: u32) -> bool {
+        let keeps = |i: u32| crate::infer::shape_rest_slot(self.a, i).is_some();
+        keeps(shape) || self.a.widened.get(&shape).is_some_and(|wider| wider.iter().any(|w| keeps(*w)))
+    }
+
+    /// The record a value keeps, in a local of its own where it has one,
+    /// and the block to go on from where it has none. The caller is left in
+    /// the block that has it.
+    fn rest_record(&mut self, object: &Operand, shape: u32, none: BlockId) -> R<Operand> {
+        let held = crate::infer::rest_ty();
+        let rest = self.rest_of(object, shape)?;
+        let has = self.into_temp(RValue::Binary(BinOp::Ne, rest.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+        let look = self.fresh();
+        self.terminate(Term::If { cond: has, then: look, else_: none });
+        self.start(look);
+        let record_ty = held.inner().clone();
+        let (record, _, _) = self.convert(RValue::Use(rest), held, Repr::F64, &record_ty, Repr::F64);
+        Ok(self.into_temp(record, record_ty, Repr::F64))
+    }
+
+    /// Whether the value has a property under this name that its type does
+    /// not declare. Asked only of a name the layout does not declare: the
+    /// record names the declared ones too, to say where they stand.
+    pub(in crate::build) fn rest_entry(&mut self, object: &Operand, shape: u32, key: Operand) -> R<Operand> {
+        let out = self.temp(Ty::Bool, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(false)))));
+        let join = self.fresh();
+        let record = self.rest_record(object, shape, join)?;
+        let slot = self.rt_call_args("ts_map_slot_str", vec![record, key]);
+        self.used_rt.insert("ts_map_slot_str");
+        let slot = self.into_temp(slot, Ty::Undef, Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Binary(BinOp::Ne, slot, Operand::Const(Const::Undef))));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok(Operand::Copy(Place::Local(out)))
+    }
+
+    /// That property's value as the `unknown` it is, and `undefined` where
+    /// the value has none. Asked on the same terms as `rest_entry`.
+    pub(in crate::build) fn rest_value(&mut self, object: &Operand, shape: u32, key: Operand) -> R<Operand> {
+        let out = self.temp(Ty::Unknown, Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))));
+        let join = self.fresh();
+        let record = self.rest_record(object, shape, join)?;
+        let value = self.dict_get(record, key, &Ty::Unknown, Ty::Unknown, Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(out), value));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok(Operand::Copy(Place::Local(out)))
+    }
+
+    /// Hands a value the record of what its type does not declare, which is
+    /// the value's from here.
+    pub(in crate::build) fn set_rest(&mut self, object: &Operand, shape: u32, rest: Operand) {
+        let (Some(base), Some(index)) = (object.local(), crate::infer::shape_rest_slot(self.a, shape)) else { return };
+        self.emit(StmtKind::Assign(Place::Field { base, index, owner: FieldOwner::Shape(shape) }, RValue::Use(rest)));
     }
 
     /// Runs `visit` with a layout's value at the layout it was made at.
@@ -867,27 +1102,7 @@ impl<'a> Builder<'a> {
             self.terminate(Term::Goto(next));
         }
         self.start(next);
-        for w in 0..regs.len() {
-            let down = self.into_temp(
-                RValue::Binary(BinOp::UShr, Operand::Copy(Place::Local(regs[w])), Operand::Const(Const::Int(8))),
-                Ty::Num,
-                Repr::Int,
-            );
-            let kept = self.into_temp(RValue::Binary(BinOp::BitAnd, down, Operand::Const(Const::Int(0xFF_FFFF))), Ty::Num, Repr::Int);
-            let value = match regs.get(w + 1) {
-                Some(up) => {
-                    let low = self.into_temp(
-                        RValue::Binary(BinOp::BitAnd, Operand::Copy(Place::Local(*up)), Operand::Const(Const::Int(255))),
-                        Ty::Num,
-                        Repr::Int,
-                    );
-                    let top = self.into_temp(RValue::Binary(BinOp::Shl, low, Operand::Const(Const::Int(24))), Ty::Num, Repr::Int);
-                    RValue::Binary(BinOp::BitOr, kept, top)
-                }
-                None => RValue::Use(kept),
-            };
-            self.emit(StmtKind::Assign(Place::Local(regs[w]), value));
-        }
+        self.shift_log(&regs);
         self.terminate(Term::Goto(head));
         self.start(done);
         Ok(())

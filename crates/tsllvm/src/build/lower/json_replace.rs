@@ -188,7 +188,23 @@ impl<'a> Builder<'a> {
                             let Some(base) = value.local() else { return Ok(()) };
                             let shape = b.a.shapes[layout as usize].clone();
                             let owner = FieldOwner::Shape(layout);
-                            b.each_key_order(base, layout, |b, keys, _| {
+                            b.each_key_order(base, layout, |b, entry| {
+                                let keys = match entry {
+                                    Entry::Declared(keys, _) => keys,
+                                    // Already the plain value a replacer is
+                                    // handed, and left out where it holds
+                                    // `undefined` as a field is.
+                                    Entry::Other { key, value } => {
+                                        let missing = b.is_undefined(value.clone(), &Ty::Unknown);
+                                        let (set, next) = (b.fresh(), b.fresh());
+                                        b.terminate(Term::If { cond: missing, then: next, else_: set });
+                                        b.start(set);
+                                        b.dict_set(record.clone(), key, value);
+                                        b.terminate(Term::Goto(next));
+                                        b.start(next);
+                                        return Ok(());
+                                    }
+                                };
                                 let ordered: Vec<_> = keys.iter()
                                     .filter_map(|name| shape.fields.iter().position(|f| &f.name == name))
                                     .map(|at| (at as u32, shape.fields[at].clone())).collect();
@@ -214,7 +230,14 @@ impl<'a> Builder<'a> {
                 })?;
                 rv
             }
-            _ => self.convert(RValue::Use(v), ty.clone(), repr, &Ty::Unknown, Repr::F64).0,
+            // A string goes into the tree as the string it is, under a tag,
+            // so the tree holds a reference to it as it does to a `Map`: read
+            // borrowed out of a field inside the walk an order's list makes,
+            // it was let go of once more than it was taken.
+            _ => {
+                let kept = self.into_temp(RValue::Use(v), ty.clone(), repr);
+                self.convert(RValue::Use(kept), ty.clone(), repr, &Ty::Unknown, Repr::F64).0
+            }
         };
         Ok(self.into_temp(plain, Ty::Unknown, Repr::F64))
     }

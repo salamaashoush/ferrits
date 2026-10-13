@@ -770,7 +770,17 @@ impl Slots {
             shape: a
                 .shapes
                 .iter()
-                .map(|sh| sh.fields.iter().map(|f| f.ty.clone()).collect())
+                .enumerate()
+                .map(|(i, sh)| {
+                    let mut slots: Vec<Ty> = sh.fields.iter().map(|f| f.ty.clone()).collect();
+                    // The record of what the type does not declare is a
+                    // counted slot like a field, past words that are not.
+                    if let Some(rest) = crate::infer::shape_rest_slot(a, i as u32) {
+                        slots.resize(rest as usize, Ty::Num);
+                        slots.push(crate::infer::rest_ty());
+                    }
+                    slots
+                })
                 .collect(),
             env: envs
                 .iter()
@@ -1116,6 +1126,11 @@ pub fn pin_handler_doubles(body: &mut Body, unwinds: &dyn Fn(&Callee) -> bool) {
             writes[l as usize] += 1;
         }
     }
+    // Two calls in one `try` have a pad each and one handler, so the slot is
+    // the handler's and not the pad's: read back from a slot a pad, the
+    // handler took whichever was read last, which for the first call
+    // throwing was the slot only the second had written.
+    let mut slots: HashMap<(BlockId, LocalId), LocalId> = HashMap::default();
     for pad in pads {
         let mut doubles: Vec<LocalId> = live_in
             .get(&pad)
@@ -1129,9 +1144,26 @@ pub fn pin_handler_doubles(body: &mut Body, unwinds: &dyn Fn(&Callee) -> bool) {
             })
             .collect();
         doubles.sort_unstable();
+        // Read back where the handler starts: a pad that catches is a run
+        // of releases ending in the block that does, and anything but a
+        // release ahead of that block would make it a cleanup, which lets
+        // the exception go on without freeing it.
+        let at = if crate::mir::pad_catches(body, pad) { catching_block(body, pad) } else { pad };
         for l in doubles {
-            let shadow = body.new_local(body.locals[l as usize].ty.clone(), Repr::F64, None);
-            body.locals[shadow as usize].pinned = true;
+            let shadow = match slots.get(&(at, l)) {
+                Some(shadow) => *shadow,
+                None => {
+                    let shadow = body.new_local(body.locals[l as usize].ty.clone(), Repr::F64, None);
+                    body.locals[shadow as usize].pinned = true;
+                    let span = body.blocks[at as usize].span;
+                    body.blocks[at as usize].stmts.insert(
+                        0,
+                        Stmt::new(StmtKind::Assign(Place::Local(l), RValue::Use(Operand::Copy(Place::Local(shadow)))), span),
+                    );
+                    slots.insert((at, l), shadow);
+                    shadow
+                }
+            };
             for &from in preds.get(&pad).into_iter().flatten() {
                 let span = body.blocks[from as usize].span;
                 body.blocks[from as usize].stmts.push(Stmt::new(
@@ -1139,16 +1171,6 @@ pub fn pin_handler_doubles(body: &mut Body, unwinds: &dyn Fn(&Callee) -> bool) {
                     span,
                 ));
             }
-            // Read back where the handler starts: a pad that catches is a run
-            // of releases ending in the block that does, and anything but a
-            // release ahead of that block would make it a cleanup, which lets
-            // the exception go on without freeing it.
-            let at = if crate::mir::pad_catches(body, pad) { catching_block(body, pad) } else { pad };
-            let span = body.blocks[at as usize].span;
-            body.blocks[at as usize].stmts.insert(
-                0,
-                Stmt::new(StmtKind::Assign(Place::Local(l), RValue::Use(Operand::Copy(Place::Local(shadow)))), span),
-            );
         }
     }
 }

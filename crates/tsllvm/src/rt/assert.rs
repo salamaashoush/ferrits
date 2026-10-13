@@ -28,4 +28,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // would write has no end. It can raise, a document deeper than the stack
     // being a `RangeError` rather than a crash.
     rt("ts_assert_deep_unknown", "i32", &["ptr", "ptr", "i32"], f(Flag::COLD, Flag::UNKNOWN)),
+    // The same over what two layouts' values hold past their declared
+    // properties, each an `unknown` in the record the value keeps.
+    rt("ts_assert_deep_rest", "i32", &["ptr", "ptr", "ptr", "ptr", "i32"], f(Flag::COLD, Flag::UNKNOWN)),
 ];

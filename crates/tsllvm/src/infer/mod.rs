@@ -337,6 +337,20 @@ pub fn log_words(fields: usize) -> u32 {
     fields.div_ceil(4) as u32
 }
 
+/// Where an `open` layout's value keeps the properties its type does not
+/// declare: one pointer after the list, to a record or to nothing.
+pub fn shape_rest_slot(a: &Analysis, i: u32) -> Option<u32> {
+    let sh = a.shapes.get(i as usize).filter(|sh| sh.open)?;
+    let (log, words) = shape_log(a, i)?;
+    debug_assert!(sh.ordered);
+    Some(log + words)
+}
+
+/// What the slot `shape_rest_slot` names holds.
+pub fn rest_ty() -> Ty {
+    Ty::Dict(Box::new(Ty::Unknown)).opt()
+}
+
 /// The same for a layout this analysis holds, with `shape_tracks_presence`'s
 /// exception for a tuple.
 pub fn shape_presence_words(a: &Analysis, i: u32) -> u32 {
@@ -2535,6 +2549,10 @@ pub struct Analysis {
     /// a value whose properties are not known until the program runs. The
     /// builder asks it for each property the layout declares.
     pub dynamic_spreads: HashSet<NodeId>,
+    /// The views an assertion made, `doc as Manifest`, each with the layout
+    /// that was asserted: a spread of such a view copies the object behind
+    /// it, which may hold more than either type declares.
+    pub asserted_views: Vec<(u32, u32)>,
     /// What each `Intl` construction resolved its options to, and which one a
     /// `resolvedOptions()` belongs to.
     ///
@@ -3109,6 +3127,9 @@ pub(crate) struct DeferredJoin {
     written: Vec<Span>,
     span: Span,
     file: FileId,
+    /// The utility type that maps the one part's fields, `Partial` or
+    /// `Required`, where this is that and not an intersection.
+    mapped: Option<String>,
 }
 
 /// A structural object type.
@@ -3184,6 +3205,14 @@ pub struct Shape {
     /// the list lives and `settle_key_logs` is what decides which layouts
     /// carry one; the walks that enumerate read it in place of `keys`.
     pub ordered: bool,
+    /// Values of this layout may hold properties its type does not declare,
+    /// because the program reads one out of a document or a record and node
+    /// keeps what it finds there. `shape_rest_slot` is where a value keeps
+    /// them, as a record of every name it has in the order it has them: the
+    /// undeclared ones with their values, the declared ones as placeholders
+    /// that say where each stands. Nothing for a value made by a literal,
+    /// whose list is its order as it is for any `ordered` layout.
+    pub open: bool,
 }
 
 impl Shape {
@@ -3605,6 +3634,11 @@ pub struct Infer<'a> {
     /// Types an `unknown` is read at, every layout in which is built from a
     /// record or a document whose order it keeps. `settle_key_logs` reads it.
     order_reads: std::cell::RefCell<HashSet<Ty>>,
+    /// A layout asserted to another it is not assignable to, as `(asserted,
+    /// view)`: the object is read through a view of the asserted type, and a
+    /// member the view names and its own layout does not is one it keeps
+    /// with the properties its type does not declare.
+    asserted_views: std::cell::RefCell<Vec<(u32, u32)>>,
     /// A layout whose values are made from another's, as `(source, copy)`:
     /// the copy keeps an order where the source does.
     order_edges: Vec<(u32, u32)>,
@@ -4374,6 +4408,7 @@ fn typed<'a>(
         widened: std::cell::RefCell::new(HashSet::default()),
         viewed: std::cell::RefCell::new(HashSet::default()),
         order_reads: std::cell::RefCell::new(HashSet::default()),
+        asserted_views: std::cell::RefCell::new(Vec::new()),
         order_edges: Vec::new(),
         deleted: HashMap::default(),
         const_ctx: false,

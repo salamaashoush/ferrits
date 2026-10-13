@@ -1088,6 +1088,23 @@ impl<'a> Infer<'a> {
     /// an `unknown` is not a field holding a `string`, and only a value
     /// crossing into a slot can be tested on the way.
     pub fn narrows_from_any(&self, got: &Ty, want: &Ty) -> bool {
+        // An `object` goes where every member a type names may be absent,
+        // which is `tsc`'s rule for a type with no required member: what the
+        // object has is asked of it a member at a time, as an `unknown`'s is.
+        let absent = match (got.nullish(), want.nullish()) {
+            (None, _) => true,
+            (Some(has), Some(keeps)) => keeps.covers(has),
+            (Some(_), None) => false,
+        };
+        if let (Ty::Sum(_), Ty::Shape(shape)) = (got.inner(), want.inner())
+            && absent
+            && self.a.tagged_members(got.inner()).is_some_and(|members| crate::api::object::open_object(&members))
+            && self.a.shapes.get(*shape as usize).is_some_and(|sh| !sh.iface && sh.fields.iter().all(Field::may_be_absent))
+            && self.a.reads_from_unknown(want.inner())
+        {
+            self.order_reads.borrow_mut().insert(want.inner().clone());
+            return true;
+        }
         if *got != Ty::Unknown {
             return false;
         }
@@ -1107,6 +1124,71 @@ impl<'a> Infer<'a> {
             self.order_reads.borrow_mut().insert(want.clone());
         }
         reads
+    }
+
+    /// `doc as Manifest`, a layout asserted to one it does not go into.
+    ///
+    /// `tsc` takes the assertion where the asserted type goes into the
+    /// value's, which is a narrowing: every member the value's type declares
+    /// the asserted one declares too, or the value's type calls optional.
+    /// node's assertion changes nothing, so the answer is the same object
+    /// read through a view of the asserted type, which is what lets a write
+    /// through either name reach the other. A member both declare is read
+    /// where it is, as the asserted type's; one only the asserted type
+    /// declares is one the object holds past its own type, so the value's
+    /// layout becomes one that keeps those, and a member it turns out not to
+    /// have stops the read that asks for it and no sooner.
+    pub(super) fn asserted_layout(&self, got: &Ty, want: &Ty) -> bool {
+        let (Ty::Shape(from), Ty::Shape(to)) = (got.inner(), want.inner()) else { return false };
+        let keeps_absence = match (got.nullish(), want.nullish()) {
+            (None, _) => true,
+            (Some(has), Some(keeps)) => keeps.covers(has),
+            (Some(_), None) => false,
+        };
+        if from == to || !keeps_absence {
+            return false;
+        }
+        let (Some(source), Some(target)) = (self.a.shapes.get(*from as usize), self.a.shapes.get(*to as usize)) else {
+            return false;
+        };
+        // Data members under names of their own, on both sides: a method is
+        // a table's entry and an accessor a function behind a name, and
+        // neither is a property a document holds.
+        let plain = |sh: &Shape| {
+            !sh.iface
+                && !sh.null_proto
+                && sh.brands.is_empty()
+                && sh.index_value.is_none()
+                && !sh.name.as_deref().is_some_and(|name| name.starts_with("@rec "))
+                && sh.fields.iter().all(|f| !matches!(f.ty.inner(), Ty::Fn(_)) && crate::infer::accessor_half(&f.name).is_none())
+        };
+        if !plain(source) || !plain(target) || target.fields.is_empty() {
+            return false;
+        }
+        let tuple = |i: &u32| self.a.tuple_shape.values().any(|t| t == i);
+        let owner = crate::mir::FieldOwner::Shape(*to);
+        if tuple(from) || tuple(to) || self.a.unions.iter().any(|u| u.members.iter().any(|(_, m)| *m == owner)) {
+            return false;
+        }
+        let related = |a: &Ty, b: &Ty| a == b || self.compatible_strict(a, b) || self.compatible_strict(b, a);
+        let narrows = source.fields.iter().all(|f| match target.field(&f.name) {
+            Some((_, g)) => related(&f.ty, &g.ty),
+            None => f.may_be_absent(),
+        });
+        if !narrows {
+            return false;
+        }
+        // A spread of the view copies the object behind it a property at a
+        // time, each as the `unknown` it is until the copy's layout says
+        // what it holds, so every member either layout declares is one the
+        // program boxes.
+        let members: Vec<Ty> = source.fields.iter().chain(&target.fields).map(|f| f.ty.clone()).collect();
+        for member in &members {
+            self.compatible(member, &Ty::Unknown);
+        }
+        self.viewed.borrow_mut().insert(*to);
+        self.asserted_views.borrow_mut().push((*from, *to));
+        true
     }
 
     /// `compatible` without making a view: whether a value goes into the

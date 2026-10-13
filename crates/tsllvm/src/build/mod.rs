@@ -88,6 +88,16 @@ enum Cleanup<'x> {
     Dispose { local: LocalId, ty: Ty, unwind_depth: usize },
 }
 
+/// One step of the walk `each_key_order` makes over a layout's value.
+pub(in crate::build) enum Entry<'k> {
+    /// Properties the layout declares, by name, and whether this visit is
+    /// the object from its start rather than one step of a loop.
+    Declared(&'k [String], bool),
+    /// A property the value has and its type does not declare, read out of
+    /// a document: its name, and its value as the `unknown` it is.
+    Other { key: Operand, value: Operand },
+}
+
 /// The runtime helpers one stepping loop is written against.
 ///
 /// `for await` is one lowering over two surfaces: an async generator and a
@@ -453,6 +463,11 @@ pub struct Builder<'a> {
     /// The function that builds each object layout, keyed by whether it reads
     /// an `unknown` or the document `JSON.parse` is given.
     layout_readers: HashMap<(u32, bool), String>,
+    /// For a layout that keeps what its type does not declare, the function
+    /// that stores a property under a name only the run knows, and the one
+    /// that answers a value's record of them, made where it had none.
+    layout_setters: HashMap<u32, String>,
+    rest_openers: HashMap<u32, String>,
     described_inspectors: HashMap<(Ty, Option<u32>, u32, bool), String>,
     /// The function that prints an instance of each class, by whether the
     /// class is the value's own or one it may derive from, the depth it is
@@ -552,6 +567,7 @@ mod lambda;
 mod lit;
 mod member;
 mod new;
+mod open;
 mod plumb;
 mod statics;
 mod stmt;

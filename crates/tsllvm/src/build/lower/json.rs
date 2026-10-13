@@ -929,7 +929,11 @@ impl<'a> Builder<'a> {
         // every property before it is certain to have been written. The first
         // optional one ends that, because whether the next is the first in the
         // object then depends on the run.
-        self.each_key_order(base, idx, |b, keys, whole| {
+        self.each_key_order(base, idx, |b, entry| {
+            let (keys, whole) = match entry {
+                Entry::Declared(keys, whole) => (keys, whole),
+                Entry::Other { key, value } => return b.json_other(w, key, value, span),
+            };
             let mut lead = (whole && b.json_compact).then_some("");
             for name in keys {
                 let Some(i) = sh.fields.iter().position(|f| &f.name == name) else { continue };
@@ -962,6 +966,25 @@ impl<'a> Builder<'a> {
         })?;
         let close = self.rt_call("ts_json_obj_close", vec![w.clone()], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(close));
+        Ok(())
+    }
+
+    /// A property a value has that its type does not declare, written as a
+    /// record's entry is: the name is data, and one holding `undefined` is
+    /// left out as a field holding it is.
+    fn json_other(&mut self, w: &Operand, key: Operand, value: Operand, span: Span) -> R<()> {
+        let missing = self.is_undefined(value.clone(), &Ty::Unknown);
+        let (write, skip) = (self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: missing, then: skip, else_: write });
+        self.start(write);
+        let name = self.rt_call("ts_json_key_str", vec![w.clone(), key.clone()], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(name));
+        let outer = std::mem::replace(&mut self.json_key, JsonKey::Held(key));
+        let written = self.json_write(w, value, &Ty::Unknown, Repr::F64, span);
+        self.json_key = outer;
+        written?;
+        self.terminate(Term::Goto(skip));
+        self.start(skip);
         Ok(())
     }
 
