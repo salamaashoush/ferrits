@@ -116,6 +116,15 @@ the outcome; a throw from the callback adopts nothing and rejects at once.
 Which of the two a union or an `unknown` holds is asked of the value.
 `tests/conformance/promise_finally_awaits.ts` counts the turns of each.
 
+`return promise` out of an `async` body is the same adoption. It used to
+be refused, asking for `return await`, and the two are not the same
+program: a rejection of the returned promise is not caught by a `try`
+around the `return`, a `finally` runs before the promise settles, and the
+caller's promise settles a turn later than a `return await` settles it.
+The body is left first, its cleanups run, and then the task spends the
+turn and waits on the promise with nothing of the body's left to catch it
+(`Builder::return_adopting`). `tests/conformance/async_returns_promise.ts`.
+
 The combinators are registrations rather than stack frames, and that was a
 divergence before it was a design. Each used to drive a nested `pump_once`
 from the call, so `await Promise.all([later(30), later(10)])` in one function
