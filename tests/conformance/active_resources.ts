@@ -1,3 +1,4 @@
+// engine-lacks: browser an end of its own, a page staying up when its loop empties, so the `exit` listener this prints from never runs
 // `process.getActiveResourcesInfo()`: node's name for each timer and each
 // immediate that is keeping the loop up, timers first.
 //
