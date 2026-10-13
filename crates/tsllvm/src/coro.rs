@@ -70,7 +70,7 @@ pub fn split(body: &mut Body, frames: &mut [Vec<FrameSlot>]) {
     // The first slot this pass appends is the resume index. Everything after
     // it is one local's spill slot, shared by every `await` that spills it.
     let state_slot = frames[frame as usize].len() as u32;
-    frames[frame as usize].push(FrameSlot { ll: "i64", ty: Ty::Num, cell: false });
+    frames[frame as usize].push(FrameSlot { ll: "i64", ty: Ty::Num, cell: false, env: None });
     if let Some(c) = &mut body.coroutine {
         c.state_slot = Some(state_slot);
     }
@@ -89,7 +89,7 @@ pub fn split(body: &mut Body, frames: &mut [Vec<FrameSlot>]) {
             let d = &body.locals[*l as usize];
             let ll = if d.boxed { "ptr" } else { d.ty.ll_repr(d.repr) };
             let slot = frames[frame as usize].len() as u32;
-            frames[frame as usize].push(FrameSlot { ll, ty: d.ty.clone(), cell: d.boxed });
+            frames[frame as usize].push(FrameSlot { ll, ty: d.ty.clone(), cell: d.boxed, env: None });
             slot_of.insert(*l, slot);
         }
         let at_ctx = Ctx { frame, frame_local, state_slot };

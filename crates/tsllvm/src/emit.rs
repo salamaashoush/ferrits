@@ -4225,6 +4225,25 @@ impl<'a> Emitter<'a> {
                 self.emit_release(&v, &ty);
             }
         }
+        // A closure's environment a frame keeps, which no type names.
+        let kept: Vec<(u32, u32)> = match owner {
+            FieldOwner::Frame(frame) => self
+                .frames
+                .get(*frame as usize)
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter_map(|(slot, held)| Some((slot as u32, held.env?)))
+                .collect(),
+            _ => Vec::new(),
+        };
+        for (slot, shape) in kept {
+            let release = self.layout_drop(&FieldOwner::Env(shape));
+            let fp = self.field_ptr("%p", slot, owner);
+            let v = self.t();
+            self.line(format!("{v} = load ptr, ptr {fp}"));
+            self.line(format!("call void @{release}(ptr {v})"));
+        }
         if keep == "keep" {
             // The block only goes back where the collector is not holding it.
             let h = self.t();

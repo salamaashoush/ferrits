@@ -396,7 +396,7 @@ impl<'a> Builder<'a> {
         self.used_rt.insert(step.next);
 
         let frame_idx = self.frames.len() as u32;
-        self.frames.push(vec![FrameSlot { ll: "ptr", ty: step_ty.clone(), cell: false }]);
+        self.frames.push(vec![FrameSlot { ll: "ptr", ty: step_ty.clone(), cell: false, env: None }]);
         let name = format!("ts.agen.step.{frame_idx}");
 
         let saved = self.swap_out();

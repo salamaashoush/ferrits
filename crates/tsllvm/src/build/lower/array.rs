@@ -1462,9 +1462,10 @@ impl<'a> Builder<'a> {
             ll: src_ty.ll_repr(src_repr),
             ty: src_ty.clone(),
             cell: false,
+            env: None,
         }];
         if let Some((_, mty, mrr)) = &mapper {
-            slots.push(FrameSlot { ll: mty.ll_repr(*mrr), ty: mty.clone(), cell: false });
+            slots.push(FrameSlot { ll: mty.ll_repr(*mrr), ty: mty.clone(), cell: false, env: None });
         }
         self.frames.push(slots);
         let name = format!("ts.fromasync.{frame}");

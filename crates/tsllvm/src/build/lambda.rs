@@ -208,10 +208,14 @@ impl<'a> Builder<'a> {
         // it, so the body reads all of them the same way.
         let frame = (fresh && (lam.is_async || lam.is_generator)).then(|| {
             let f = self.frames.len() as u32;
-            let mut slots = vec![FrameSlot { ll: "ptr", ty: Ty::Undef, cell: false }];
+            // An `async` body runs to its first `await` inside the call
+            // and takes what it captured there. A generator's body waits
+            // for its first `next()`, so its frame keeps the environment.
+            let kept = lam.is_generator.then_some(env_shape);
+            let mut slots = vec![FrameSlot { ll: "ptr", ty: Ty::Undef, cell: false, env: kept }];
             for (i, t) in lam.params.iter().enumerate() {
                 let r = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
-                slots.push(FrameSlot { ll: t.ll_repr(r), ty: t.clone(), cell: false });
+                slots.push(FrameSlot { ll: t.ll_repr(r), ty: t.clone(), cell: false, env: None });
             }
             self.frames.push(slots);
             f
@@ -531,6 +535,11 @@ impl<'a> Builder<'a> {
                 Place::Field { base: frl, index: i as u32, owner: FieldOwner::Frame(frame) },
                 RValue::Use(Operand::Copy(Place::Local(a))),
             ));
+        }
+        // The reference the frame's release gives back.
+        if lam.is_generator {
+            let kept = self.rt_call("ts_obj_dup", vec![Operand::Copy(Place::Local(env))], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(kept));
         }
         self.used_rt.insert(helper);
         let call = self.rt_call(
@@ -927,7 +936,7 @@ impl<'a> Builder<'a> {
         let param_lls: Vec<&'static str> = all.iter().map(|(t, r)| t.ll_repr(*r)).collect();
         let slots: Vec<FrameSlot> = all
             .iter()
-            .map(|(t, r)| FrameSlot { ll: t.ll_repr(*r), ty: t.clone(), cell: false })
+            .map(|(t, r)| FrameSlot { ll: t.ll_repr(*r), ty: t.clone(), cell: false, env: None })
             .collect();
         self.frames.push(slots);
         self.frame_of.insert(name.to_string(), frame);

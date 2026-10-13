@@ -897,6 +897,10 @@ pub struct FrameSlot {
     /// The slot holds a cell rather than the value, because the local it
     /// spills is a captured variable.
     pub cell: bool,
+    /// The slot holds a closure's environment of this layout and keeps it:
+    /// a generator's body first runs at its first `next()`, after the
+    /// closure that made it may have been let go.
+    pub env: Option<u32>,
 }
 
 /// The spawner and body pair an async function becomes.

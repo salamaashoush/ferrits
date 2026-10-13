@@ -31,7 +31,7 @@ impl<'a> Builder<'a> {
         let callback = self.materialise(crv, ct, cr);
 
         let frame_idx = self.frames.len() as u32;
-        self.frames.push(vec![FrameSlot { ll: "ptr", ty: cb_ty.clone(), cell: false }]);
+        self.frames.push(vec![FrameSlot { ll: "ptr", ty: cb_ty.clone(), cell: false, env: None }]);
         let name = format!("ts.taskgroup.{frame_idx}");
 
         let saved = self.swap_out();

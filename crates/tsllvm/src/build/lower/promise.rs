@@ -383,11 +383,11 @@ impl<'a> Builder<'a> {
         let frame_idx = self.frames.len() as u32;
         let src_ty = Ty::Promise(Box::new(value.clone()));
         let mut slots = vec![
-            FrameSlot { ll: "ptr", ty: src_ty.clone(), cell: false },
-            FrameSlot { ll: "ptr", ty: cb_ty.clone(), cell: false },
+            FrameSlot { ll: "ptr", ty: src_ty.clone(), cell: false, env: None },
+            FrameSlot { ll: "ptr", ty: cb_ty.clone(), cell: false, env: None },
         ];
         if let Some((_, second_ty)) = &second {
-            slots.push(FrameSlot { ll: "ptr", ty: second_ty.clone(), cell: false });
+            slots.push(FrameSlot { ll: "ptr", ty: second_ty.clone(), cell: false, env: None });
         }
         self.frames.push(slots);
         let name = format!("ts.{}.{frame_idx}", kind.tag());
@@ -938,8 +938,8 @@ impl<'a> Builder<'a> {
 
         let frame_idx = self.frames.len() as u32;
         self.frames.push(vec![
-            FrameSlot { ll: "ptr", ty: gp_ty.clone(), cell: false },
-            FrameSlot { ll: "ptr", ty: ps_ty.clone(), cell: false },
+            FrameSlot { ll: "ptr", ty: gp_ty.clone(), cell: false, env: None },
+            FrameSlot { ll: "ptr", ty: ps_ty.clone(), cell: false, env: None },
         ]);
         let name = format!("ts.any.{frame_idx}");
         let saved = self.swap_out();
@@ -1266,8 +1266,8 @@ impl<'a> Builder<'a> {
         // is `then`'s shape with the loop in place of a callback.
         let frame_idx = self.frames.len() as u32;
         self.frames.push(vec![
-            FrameSlot { ll: "ptr", ty: gp_ty.clone(), cell: false },
-            FrameSlot { ll: "ptr", ty: ps_ty.clone(), cell: false },
+            FrameSlot { ll: "ptr", ty: gp_ty.clone(), cell: false, env: None },
+            FrameSlot { ll: "ptr", ty: ps_ty.clone(), cell: false, env: None },
         ]);
         let name = format!("ts.settled.{frame_idx}");
         let saved = self.swap_out();
