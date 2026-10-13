@@ -186,6 +186,7 @@ extern const TsElemOps ts_elem_f64;
 extern const TsElemOps ts_elem_int;
 extern const TsElemOps ts_elem_bool;
 extern const TsElemOps ts_elem_opt_num;
+extern const TsElemOps ts_elem_nothing;
 extern const TsElemOps ts_elem_array;
 extern const TsElemOps ts_elem_iter;
 

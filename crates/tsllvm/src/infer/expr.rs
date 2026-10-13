@@ -1994,7 +1994,7 @@ impl<'a> Infer<'a> {
                             match prop {
                                 ObjectPropertyKind::ObjectProperty(pr) => written.extend(self.key_name(&pr.key)),
                                 ObjectPropertyKind::SpreadProperty(sp) => {
-                                    let (t, conditional) = self.spread_source(&sp.argument);
+                                    let (t, conditional) = self.spread_source(&sp.argument, None);
                                     if conditional {
                                         continue;
                                     }
@@ -2160,7 +2160,7 @@ impl<'a> Infer<'a> {
                     // which is the order the standard gives.
                     let ObjectPropertyKind::ObjectProperty(pr) = prop else {
                         let ObjectPropertyKind::SpreadProperty(sp) = prop else { continue };
-                        let (from, conditional) = self.spread_source(&sp.argument);
+                        let (from, conditional) = self.spread_source(&sp.argument, want.as_ref());
                         if conditional {
                             self.a.conditional_spreads.insert(sp.argument.node_id());
                         }
@@ -2617,19 +2617,48 @@ impl<'a> Infer<'a> {
     /// falsy or nullish value spreads nothing, so `a && { x }` and a value
     /// that may be absent each hand over their layout's properties as ones
     /// the literal may not have.
-    fn spread_source(&mut self, arg: &'a Expression<'a>) -> (Ty, bool) {
+    fn spread_source(&mut self, arg: &'a Expression<'a>, want: Option<&crate::infer::Shape>) -> (Ty, bool) {
         if let Expression::LogicalExpression(l) = arg.without_parentheses()
             && l.operator == LogicalOperator::And
         {
             self.tc_expr(&l.left, None);
-            let b = self.tc_expr(&l.right, None);
+            let hint = self.spread_hint(&l.right, want);
+            let b = self.tc_expr(&l.right, hint.as_ref());
             return (b, true);
         }
-        let t = self.tc_expr(arg, None);
+        let hint = self.spread_hint(arg, want);
+        let t = self.tc_expr(arg, hint.as_ref());
         if t.is_opt() && self.a.enumerable_fields(t.inner()).is_some() {
             return (t.inner().clone(), true);
         }
         (t, false)
+    }
+
+    /// What a literal spread into another is typed against: the part of the
+    /// outer literal's position that it writes.
+    ///
+    /// `tsc` types a spread's operand by the position the whole literal is
+    /// in, so `...(off && { offRegistry: true })` into a layout declaring
+    /// `offRegistry?: true` writes `true` and not a `boolean`. The inner
+    /// literal names only some of the position's properties, so it is asked
+    /// for those and nothing else: held to the whole position it would be
+    /// missing every property it left to the literal around it.
+    fn spread_hint(&mut self, arg: &'a Expression<'a>, want: Option<&crate::infer::Shape>) -> Option<Ty> {
+        let want = want?;
+        let Expression::ObjectExpression(inner) = arg.without_parentheses() else { return None };
+        let mut fields: Vec<Field> = Vec::new();
+        for prop in &inner.properties {
+            let ObjectPropertyKind::ObjectProperty(pr) = prop else { return None };
+            let name = prop_name(&pr.key)?;
+            let declared = want.fields.iter().find(|f| f.name == name)?;
+            if !fields.iter().any(|f| f.name == name) {
+                fields.push(declared.clone());
+            }
+        }
+        if fields.is_empty() {
+            return None;
+        }
+        Some(Ty::Shape(self.intern_shape(fields)))
     }
 
     /// Whether a spread of this hands over properties nothing here knows

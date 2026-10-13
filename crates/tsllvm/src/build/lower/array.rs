@@ -553,7 +553,10 @@ impl<'a> Builder<'a> {
             "slice" => {
                 let zero = Operand::Const(Const::F64(0f64.to_bits()));
                 let got = c.arguments.len();
-                let params = vec![Ty::Num; got];
+                // Each as a number that may be absent, which is a double
+                // either way: the runtime reads the absence as the end left
+                // off, where a `NaN` a program computed is zero.
+                let params = vec![Ty::Num.opt(); got];
                 let args = self.args_as(c, &params, &vec![Repr::F64; got])?;
                 let from = args.first().cloned().unwrap_or(zero.clone());
                 let to = args.get(1).cloned().unwrap_or(zero);
@@ -568,9 +571,29 @@ impl<'a> Builder<'a> {
             "indexOf" | "lastIndexOf" | "includes" => {
                 // A linear scan, inlined: the comparison depends on the element
                 // type, which a generic runtime helper would have to branch on.
-                let args = self.elem_args(c, elem, elem_repr)?;
-                let Some(needle) = args.first().cloned() else {
+                let Some(sought) = c.arguments.first().and_then(|a| a.as_expression()) else {
                     return err(self.file, span, format!("`{prop}` needs a value"));
+                };
+                let (rv, t, r) = self.elem_as(sought, elem, elem_repr)?;
+                let needle = self.materialise(rv, t, r);
+                // Where to start, which for `lastIndexOf` is where to stop:
+                // one past the last index it looks at.
+                let from = match c.arguments.get(1).and_then(|a| a.as_expression()) {
+                    Some(e) => {
+                        let (rv, t, r) = self.expr_as(e, &Ty::Num, Repr::F64)?;
+                        let at = self.materialise(rv, t, r);
+                        let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
+                        let helper =
+                            if prop == "lastIndexOf" { "ts_array_search_until" } else { "ts_array_search_from" };
+                        let rv = self.rt_call(helper, vec![at, len], Ty::Num, Repr::Int);
+                        Some(self.into_temp(rv, Ty::Num, Repr::Int))
+                    }
+                    None => None,
+                };
+                let (first, until) = match (&from, prop) {
+                    (Some(at), "lastIndexOf") => (Operand::Const(Const::Int(0)), Some(at.clone())),
+                    (Some(at), _) => (at.clone(), None),
+                    (None, _) => (Operand::Const(Const::Int(0)), None),
                 };
                 let want_index = prop != "includes";
                 // The scan accumulates at the type the answer has, not at the
@@ -589,10 +612,7 @@ impl<'a> Builder<'a> {
                 self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(seed)));
 
                 let idx = self.body.new_temp(Ty::Num, Repr::Int);
-                self.emit(StmtKind::Assign(
-                    Place::Local(idx),
-                    RValue::Use(Operand::Const(Const::Int(0))),
-                ));
+                self.emit(StmtKind::Assign(Place::Local(idx), RValue::Use(first)));
                 let head = self.fresh();
                 let body_b = self.fresh();
                 let step_b = self.fresh();
@@ -600,7 +620,10 @@ impl<'a> Builder<'a> {
                 self.terminate(Term::Goto(head));
 
                 self.start(head);
-                let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
+                let len = match until {
+                    Some(until) => until,
+                    None => self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int),
+                };
                 let more = self.into_temp(
                     RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
                     Ty::Bool,
@@ -625,6 +648,7 @@ impl<'a> Builder<'a> {
                 // per widening in two of its five slots, so `unknown[]` scanned
                 // by the word compared where each element was put rather than
                 // what was put there.
+                let (held, wanted) = (item.clone(), needle.clone());
                 let same = if elem.is_str() {
                     self.rt_call(
                         "ts_str_eq",
@@ -648,7 +672,26 @@ impl<'a> Builder<'a> {
                 let hit_c = self.materialise(same, Ty::Bool, Repr::Int);
                 let hit = self.fresh();
                 let after = self.fresh();
-                self.terminate(Term::If { cond: hit_c, then: hit, else_: after });
+                // `includes` finds a `NaN`, which equals nothing: where the
+                // value sought is not itself, an element that is not itself
+                // is the one. Only a double can be either.
+                if !want_index && elem.is_num() && elem_repr == Repr::F64 {
+                    let other = self.fresh();
+                    let unequal = self.fresh();
+                    self.terminate(Term::If { cond: hit_c, then: hit, else_: other });
+                    self.start(other);
+                    let sought = self.into_temp(
+                        RValue::Binary(BinOp::Ne, wanted.clone(), wanted),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    self.terminate(Term::If { cond: sought, then: unequal, else_: after });
+                    self.start(unequal);
+                    let odd = self.into_temp(RValue::Binary(BinOp::Ne, held.clone(), held), Ty::Bool, Repr::Int);
+                    self.terminate(Term::If { cond: odd, then: hit, else_: after });
+                } else {
+                    self.terminate(Term::If { cond: hit_c, then: hit, else_: after });
+                }
 
                 self.start(hit);
                 let found = if want_index {

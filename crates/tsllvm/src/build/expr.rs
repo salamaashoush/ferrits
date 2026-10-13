@@ -1189,6 +1189,32 @@ impl<'a> Builder<'a> {
                     (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
                 });
             }
+            // A value that is what a promise settles with on one path and a
+            // promise of it on another, where the promise is wanted: the
+            // promise as it is, and the value settled into one. Only a
+            // handler's answer is asked for this, the checker having made
+            // such a handler answer the promise: `infer::adopting_handler`.
+            if let (Ty::Sum(_), Ty::Promise(settled)) = (&g, want)
+                && self.a.tagged_members(&g).is_some_and(|members| members.iter().any(|m| matches!(m, Ty::Promise(_))))
+            {
+                let value = self.materialise(rv, ty.clone(), repr);
+                let (promise, settled) = (want.clone(), (**settled).clone());
+                let span = self.span;
+                let read = self.dispatch_members(value, &g, promise.clone(), wr, span, |b, held, member| {
+                    if matches!(member, Ty::Promise(_)) {
+                        return Ok(b.convert(RValue::Use(held), member, Repr::F64, &promise, wr));
+                    }
+                    let repr = Repr::F64;
+                    let (rv, t, r) = b.convert(RValue::Use(held), member, Repr::F64, &settled, repr);
+                    let v = b.materialise(rv, t.clone(), r);
+                    let made = b.resolved_promise(v, t, r, promise.clone(), wr);
+                    Ok((made, promise.clone(), wr))
+                });
+                return read.unwrap_or_else(|e| {
+                    self.record(e);
+                    (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
+                });
+            }
             // An `object` where a layout is wanted is a record or a box of
             // some other layout, read as an `unknown` holding one is: a
             // property at a time, each asked what it is.

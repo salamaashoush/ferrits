@@ -117,6 +117,10 @@ pub fn any_kind(t: &crate::ty::Ty, int_repr: bool) -> i32 {
         // NaN instead, which no tag can be read out of.
         Ty::Opt(inner, _) if inner.is_ptr() => any_kind(inner, int_repr),
         Ty::Unknown | Ty::Any => 1,
+        // A slot of nothing is the word an `unknown` holding `undefined` is,
+        // so an array of them is read as it stands: what `Promise.all` over
+        // promises of nothing answers.
+        Ty::Undef | Ty::Void => 1,
         Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => 2,
         Ty::Num | Ty::NumSet(_) => {
             if int_repr {

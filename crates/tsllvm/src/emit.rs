@@ -2360,6 +2360,7 @@ impl<'a> Emitter<'a> {
             4 => self.rt_eops("@ts_elem_int"),
             5 => self.rt_eops("@ts_elem_bool"),
             8 => self.rt_eops("@ts_elem_opt_num"),
+            1 => self.rt_eops("@ts_elem_nothing"),
             _ => "null".into(),
         }
     }

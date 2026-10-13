@@ -434,9 +434,32 @@ TsString *ts_array_join(TsArray *a, TsString *sep, int32_t kind) {
   return s;
 }
 
+// Whether a double is the absence an optional number holds rather than a
+// number, which is `undefined` written where an index goes.
+static int index_absent(double v) {
+  uint64_t bits;
+  memcpy(&bits, &v, sizeof bits);
+  return bits == TS_OPT_NUM_UNDEF;
+}
+
+// Where `indexOf` and `includes` start for a `fromIndex`, and one past the
+// last index `lastIndexOf` looks at for its own, which counts from the end
+// where it is negative and may leave nothing to look at.
+int64_t ts_array_search_from(double from, int64_t len) {
+  return tsi_clamp_index(from, len);
+}
+
+int64_t ts_array_search_until(double from, int64_t len) {
+  double t = isnan(from) ? 0 : trunc(from);
+  if (t < 0) t += (double)len;
+  if (t < 0) return 0;
+  if (t >= (double)len) return len;
+  return (int64_t)t + 1;
+}
+
 TsArray *ts_array_slice(TsArray *a, double from, double to, int32_t has_to) {
   int64_t f = tsi_clamp_index(from, a->len);
-  int64_t t = has_to ? tsi_clamp_index(to, a->len) : a->len;
+  int64_t t = has_to && !index_absent(to) ? tsi_clamp_index(to, a->len) : a->len;
   if (t < f) t = f;
   TsArray *r = ts_array_new(a->elem_size, t - f, a->eops);
   memcpy(r->data, a->data + f * a->elem_size, (size_t)((t - f) * a->elem_size));
@@ -1774,6 +1797,9 @@ const TsElemOps ts_elem_f64 = { NULL, NULL, TSI_ANY_F64, TS_CHILD_NONE, 0, -1 };
 const TsElemOps ts_elem_int = { NULL, NULL, TSI_ANY_INT, TS_CHILD_NONE, 0, -1 };
 const TsElemOps ts_elem_bool = { NULL, NULL, TSI_ANY_BOOL, TS_CHILD_NONE, 0, -1 };
 const TsElemOps ts_elem_opt_num = { NULL, NULL, TSI_ANY_OPT_NUM, TS_CHILD_NONE, 0, -1 };
+// A slot of nothing, `undefined[]` and `void[]`: the word in it is the one an
+// `unknown` holding `undefined` is, so it is read as one.
+const TsElemOps ts_elem_nothing = { NULL, NULL, TSI_ANY_UNKNOWN, TS_CHILD_NONE, 0, -1 };
 
 /// Dense snapshot of the live entries, so iteration is a plain array walk.
 ///

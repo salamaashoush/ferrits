@@ -45,12 +45,16 @@ members! {
         // are checked rather than left to the payload.
         fn at(Num) -> (Opt<Elem>) = Lower::Custom(crate::build::lower::array::method);
 
-        fn indexOf(Elem) -> Num = Lower::Custom(crate::build::lower::array::method);
-        fn lastIndexOf(Elem) -> Num = Lower::Custom(crate::build::lower::array::method);
-        fn includes(Elem) -> Bool = Lower::Custom(crate::build::lower::array::method);
+        // Each takes where to start as well: counted from the end where it is
+        // negative, and for `lastIndexOf` the last index looked at.
+        opt1 indexOf(Elem, Num) -> Num = Lower::Custom(crate::build::lower::array::method);
+        opt1 lastIndexOf(Elem, Num) -> Num = Lower::Custom(crate::build::lower::array::method);
+        opt1 includes(Elem, Num) -> Bool = Lower::Custom(crate::build::lower::array::method);
 
         opt0 join(Str) -> Str = Lower::Custom(crate::build::lower::array::method);
-        opt0 slice(Num, Num) -> Self = Lower::Custom(crate::build::lower::array::method);
+        // Either end may be written as `undefined`, which is the end left
+        // off: `xs.slice(at, end < 0 ? undefined : end)`.
+        opt0 slice((Opt<Num>), (Opt<Num>)) -> Self = Lower::Custom(crate::build::lower::array::method);
         fn concat(Self) -> Self = Lower::Custom(crate::build::lower::array::method);
         fn reverse() -> Self = Lower::Custom(crate::build::lower::array::method);
         fn fill(Elem) -> Self = Lower::Custom(crate::build::lower::array::method);

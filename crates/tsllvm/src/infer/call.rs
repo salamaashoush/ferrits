@@ -4513,7 +4513,7 @@ impl<'a> Infer<'a> {
             None => Err("the check stage has no type for it".to_string()),
         };
         let context = settled.clone().map_or(Ty::Never, |v| Ty::Awaitable(Box::new(v)));
-        let mut answers: Vec<(Span, Ty)> = Vec::new();
+        let mut answers: Vec<(Span, Ty, Option<&'a Expression<'a>>)> = Vec::new();
         let (fulfilled, rejected) = match prop {
             "then" => (c.arguments.first().and_then(|a| a.as_expression()), c.arguments.get(1).and_then(|a| a.as_expression())),
             _ => (None, c.arguments.first().and_then(|a| a.as_expression())),
@@ -4546,9 +4546,9 @@ impl<'a> Infer<'a> {
             {
                 self.err(e.span(), format!("`then`'s callback takes `{}`, but the promise settles with `{value}`", self.a.show(want)));
             }
-            answers.push((e.span(), f.ret.clone()));
+            answers.push((e.span(), f.ret.clone(), Some(e)));
         } else {
-            answers.push((m.span, value.clone()));
+            answers.push((m.span, value.clone(), None));
         }
         if let Some(e) = rejected {
             let reason = self.catch_reason(e);
@@ -4564,7 +4564,7 @@ impl<'a> Infer<'a> {
             if f.params.len() > 1 {
                 self.err(e.span(), format!("`{prop}`'s handler takes one argument"));
             }
-            answers.push((e.span(), f.ret.clone()));
+            answers.push((e.span(), f.ret.clone(), Some(e)));
         } else if prop == "catch" {
             self.err(m.span, "`catch` takes a handler");
             return Ty::Error;
@@ -4578,10 +4578,19 @@ impl<'a> Infer<'a> {
         };
         let answers: Vec<(Span, Ty)> = answers
             .into_iter()
-            .map(|(span, answer)| {
+            .map(|(span, answer, handler)| {
                 let answer = match answer {
                     Ty::Promise(r) => *r,
                     t if t.inner() == &Ty::Void && settled != Ty::Void => Ty::Undef,
+                    // A handler answering a value on one path and a promise
+                    // of one on another, `(v) => (ok ? v : again())`: the
+                    // chained promise settles with the one or adopts the
+                    // other, so the handler written here answers a promise
+                    // either way and its body makes one of the value.
+                    sum @ Ty::Sum(_) => match self.adopting_handler(handler, &sum, &settled) {
+                        Some(()) => settled.clone(),
+                        None => sum,
+                    },
                     other => other,
                 };
                 (span, answer)
@@ -4603,6 +4612,34 @@ impl<'a> Infer<'a> {
             }
         }
         Ty::Promise(Box::new(settled))
+    }
+
+    /// A handler written at a `then` whose paths answer `settled` or a
+    /// promise of it, made to answer the promise on every path.
+    fn adopting_handler(&mut self, handler: Option<&'a Expression<'a>>, answer: &Ty, settled: &Ty) -> Option<()> {
+        let members = self.a.tagged_members(answer)?;
+        if !members.iter().any(|m| matches!(m, Ty::Promise(_))) {
+            return None;
+        }
+        let fits = members.iter().all(|m| match m {
+            Ty::Promise(held) => self.compatible(held, settled),
+            other => self.compatible(other, settled),
+        });
+        if !fits {
+            return None;
+        }
+        let node = match handler?.without_parentheses() {
+            Expression::ArrowFunctionExpression(a) => a.node_id(),
+            Expression::FunctionExpression(f) => f.node_id(),
+            _ => return None,
+        };
+        let lam = self.lam_mut(node)?;
+        if lam.is_async || lam.is_generator {
+            return None;
+        }
+        lam.ret = Ty::Promise(Box::new(settled.clone()));
+        lam.ret_repr = Repr::F64;
+        Some(())
     }
 
     /// A record as a type a program can write the name of.
