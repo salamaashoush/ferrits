@@ -222,7 +222,11 @@ the answer.
   before them and nothing after it, and an error prints as node prints one
   whose stack has no frames: `[TypeError: t]`, the class in front where it is
   not the error's name, and the fields its class adds, a `cause` and an
-  aggregate's `errors` after it. `tests/divergent/error_frames.ts`.
+  aggregate's `errors` after it. `tests/divergent/error_frames.ts`. A `stack`
+  the program writes is kept, read back and printed as node prints an error
+  carrying it, frames included. Storing `undefined` in one, or deleting it, is
+  refused by name, the header being what an error with nothing stored reads
+  as. `tests/conformance/error_stack_written.ts`.
 - A value in an `unknown`'s described box prints as the type it went in as,
   so `catch (e) { console.log(e) }` prints the class that was thrown; one of a
   type the printer has no walk for stops naming `e instanceof Error` as the

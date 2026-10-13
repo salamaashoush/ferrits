@@ -104,6 +104,18 @@ answers a promise is still handed back unflattened, which
 [types.md](types.md) lists among what is left. `Promise.reject`,
 `withResolvers`, and the four combinators are built.
 
+`finally` is the reaction with more than the one `await`. The specification
+writes it as a `then` whose two functions each answer
+`PromiseResolve(f()).then(...)`, so what the callback answers is waited on
+exactly as an `await` waits, a promise by settling and anything else by the one
+turn, and the chained promise then adopts that inner promise, which is a turn
+more: what follows the chain runs four turns after the source settles where
+what follows a `then` runs two, and three after whatever the callback answered
+settles. A rejection of what it answered travels the same route and replaces
+the outcome; a throw from the callback adopts nothing and rejects at once.
+Which of the two a union or an `unknown` holds is asked of the value.
+`tests/conformance/promise_finally_awaits.ts` counts the turns of each.
+
 The combinators are registrations rather than stack frames, and that was a
 divergence before it was a design. Each used to drive a nested `pump_once`
 from the call, so `await Promise.all([later(30), later(10)])` in one function
