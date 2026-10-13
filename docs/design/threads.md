@@ -70,24 +70,59 @@ own that `runtime/worker.c` calls after the loop has drained, releasing what
 `main` never releases; releasing them at the end of the top level freed a
 binding under the first callback that read it.
 
-**Shared-nothing, computed rather than annotated.** A file nothing but
-`new Worker` reaches is worker-only: `code_files` still compiles its functions,
-`main_files` leaves its top level out of `main`, and its module bindings are
-emitted `thread_local(localexec)`, so two workers on one file get two of
-everything it binds. A file an `import` also reaches ran its top level at
-start-up on the main thread, and a module binding in it is one set of globals
-two threads would then write, which is refused by the binding's name: it is the
-data race `--rc-check` cannot find and a runtime trap would be too late. A
-shared file with no module binding is not refused, its functions being code.
-`tests/modules/threadlocal` is the claim the shape rests on: two workers
-reading `1,3,6` twice rather than `1,3,6,10,15,21` once, which node and bun
-answer too.
+**Shared-nothing, computed rather than annotated: a thread has its own
+instance of every module it imports.** That is node's rule, a worker being an
+isolate there, and it is kept by two sets the loader computes from the graph.
+`Graph::evaluation_order(root)` is the files a thread whose first statement is
+`root`'s evaluates, in the order it evaluates them: what `root` reaches for a
+value over edges that are not a worker's, each after what it imports, in the
+order the imports are written. `main` is that walk from the entry and
+`worker.N` the same walk from a worker's file, so a module both import has its
+top level in both bodies and runs once on each thread, and two threads that
+import two modules the other way round evaluate them the other way round.
+`Graph::per_thread` is every file some worker's walk reaches, and a module
+binding, a static or a constructor in one of those is emitted
+`thread_local(localexec)`, whether or not start-up evaluates the file as well:
+the main thread's copy is one more. A global a program declares with
+`declare global` is the global object's, so it is per thread too wherever the
+program has a worker. An edge the source reaches only for a type is not
+walked, `import type` being erased before the program runs, so a file nothing
+else imports has no top level on any thread; before this a type-only import
+ran the module, and put it ahead of the ones imported for a value. A worker's
+edge carries `loader::ENTRY_EDGE` in front of its specifier, so a file may
+`import` what it also starts as a worker and the two are two edges. The rule
+this replaced refused a worker that reached a module binding start-up had
+made, which is every worker in a program that keeps its node modules in one
+file. It costs a program with no worker nothing: both sets are empty, and
+`tests/modules/basic`, `reexport` and `typecycle` build to the same bytes as
+before. `tsllvm:parallel`'s pool threads are not threads that evaluate
+anything, so a parallel body reading a per-thread binding would read one
+nothing wrote, and `Builder::check_parallel` refuses it by the binding's name.
+`tests/modules/threadlocal` is two workers on one file reading `1,3,6` twice,
+and `tests/modules/worker_module_copies` is a module the main thread and a
+worker both import, each seeing its own state and evaluating in its own order.
 
 A worker's file is resolved node's way twice over: `new Worker("./w.ts")` is
 relative to the working directory, applied where the compiler is standing so
 `tsllvm a/main.ts` and `node a/main.ts` from one shell resolve one file, and
 `new Worker(new URL("./w.ts", import.meta.url))` is relative to the file. One
-function, `loader::worker_arg_of`, reads both. `isMainThread` and `threadId`
+function, `loader::worker_arg_of`, reads both. **A file handed over as a value
+is found among the ones the program names.** `new Worker(entry, ...)` where
+`entry` is a variable, a parameter or what a helper returned has no literal to
+resolve, and the loader has no types to follow the value with. What it has is
+the spelling: where some `new Worker` is handed a value, every
+`new URL("./w.ts", import.meta.url)` in the program that names a source file is
+compiled as an entry point, and the emitter writes one row a file,
+`{ path, entry, end }`, as it does for worklet modules. `new Worker` then turns
+its value into a path, `fileURLToPath` for a `URL` and node's own rule for a
+string, and `ts_worker_new_at` finds the row. The class is known to the loader
+by how it is written, a name imported from `node:worker_threads` or a member
+called `Worker`, so the module may be held as a value,
+`new builtin.workers.Worker(entry)`. A path no row answers starts a worker
+that fails as node's does for a file that is not there, `online`, then `error`
+with `Cannot find module`, then `exit` 1; for a file that is on disk and that
+the program named only by a string it computed, that is where this parts from
+node (`tests/divergent/worker_file_computed.ts`). `isMainThread` and `threadId`
 are not constants, being the two members a worker answers differently from the
 thread that started it. `new Worker(f, { name })` names the thread through the
 same `prctl` the pool's threads use, and both ends read it back. `w.unref()`
@@ -168,9 +203,40 @@ resolved from the static type, so a copy of the fields is a whole instance.
 `tests/divergent/clone_class.ts` pins it. A hierarchy dispatches on the vtable
 first (`ts.clone.C.X` dispatches, `ts.cloneat.C.X` copies), the way the release
 does. Refused: an `Error` subclass (a `MyErr` answered as `Error` would be a
-type `tsc` did not give), a `CryptoKey`, a `File`, and a `MessagePort`, whose
-pair is in the type and would need two files that never read each other to
-agree about a third.
+type `tsc` did not give) and a `MessagePort`, whose pair is in the type and
+would need two files that never read each other to agree about a third.
+
+**A union of layouts is copied as whichever member the value is**, node's
+clone having no limit on which object it is handed. A union told apart by a
+discriminant is a pointer to a member's layout with that layout's number in
+its header, so `ts.clone.U` is a switch on the number and each arm is the
+member's own walk, the mirror of the release beside it. A union with no layout
+in common is a word with the member's tag in its low bits, and its walk
+switches on the tag, copies the member by its type and puts the tag back; a
+`number` keeps a cell there and its copy is a second one. A
+`boolean | undefined` property is a cell of its own too, which
+`ts_clone_box` copies. As a whole message a union of the second kind is
+widened into the `unknown` it would arrive as, member by member, and so is a
+value the runtime lays out, a `SharedArrayBuffer` or a `Map`, whose counting
+operations are the runtime's and carry no id to be read by. The far end reads
+a union out of the cell by asking it for each member in turn: the one it holds
+exactly, and failing that the first member a layout that went in under
+another type has the properties of, read field by field, since two files each
+declaring one interface are two layouts. A union told apart by a discriminant
+is read by that discriminant. The union and each member go over as they
+arrived, and an object of any other type is built into the member its
+discriminant names. It is never handed over as it is: which member a value is,
+is the number in its header, and an object laid out like a member still
+carries its own. So a question sent as a value its declaration narrowed to one
+member, or as a literal with no type written on it, is read at the union the
+far end names (`tests/modules/worker_member_message`). A cell holding none of
+them is the `TypeError` any assertion that lied is. A literal that opens by
+spreading a
+union, `{ ...question, id }`, is one layout for each member, switched on where
+it is built as the rest of a union is (`tests/modules/worker_union_messages`,
+`tests/conformance/clone_unions.ts`). A view over a buffer on the transfer
+list arrives over the moved bytes at the length it had, which the transfer
+files before the buffer moves and its views on the sending side read empty.
 
 What a copy costs, `benchmarks/micro/clone.ts`, nanoseconds per clone at
 `--release`, minimum of four interleaved runs, against a Rust deep clone as the
@@ -215,7 +281,12 @@ not a port in this sense, node re-emitting its port's messages from a listener
 of its own, so it hears only what arrives while it listens; `parentPort` is one
 (`tests/conformance/message_port_start.ts`, `tests/modules/port_start/`). What
 an end holds holds the conversation, so it goes with the last port naming
-that end, or with its close.
+that end, or with its close. A `once` listener handed its message is a
+listener lost, so a worker whose whole body is `parentPort.once("message",
+...)` exits after the one, and a worker's handle holds its parent's loop until
+the thread has gone whatever its port does, which is what leaves the parent
+there to hear `exit` from a worker that closed `parentPort`
+(`tests/modules/worker_start_failures`).
 
 A port has node's two spellings. `on("message", (m: T) => ...)` is handed the
 value; `onmessage` and `addEventListener("message", ...)`, which every worklet
@@ -242,10 +313,23 @@ A `SharedArrayBuffer` is the same `TsBuffer` an `ArrayBuffer` is, with one flag
 that decides three things: the count is atomic, both threads holding a
 reference; the views are not registered, because the bytes never move and the
 list would be two threads appending to one array; and `resize`, `transfer` and
-`grow` refuse. It crosses as `workerData`, typed `SharedArrayBuffer | null`
-rather than `any`, and `ts_worker_start` takes its own reference, because the
-parent's binding is released at what turns out to be its last use, which for a
-program that never names the buffer again is `new Worker(...)` itself.
+`grow` refuse. It crosses as `workerData` or in a message, and either way it
+is the buffer itself that arrives, its copy being a reference.
+
+**`workerData` is a message a worker is handed at birth.** Whatever may cross
+a port may be it, and it crosses the same way. `new Worker` is three steps:
+the worker with no thread under it yet (`ts_worker_new`), the value copied to
+it by the helper its type picks, and the thread (`ts_worker_run`). The copy is made on the thread that
+starts the worker and is the worker's from then on, so a copy that throws
+`DataCloneError` leaves a worker that never ran. What the worker reads is
+node's `any`, the `unknown` cell a message of that value would have been, made
+once so every read is the same object, `null` on the main thread and
+`undefined` in a worker handed nothing; `workerData as Config` is the checked
+read a listener's annotation makes. Where every `new Worker` naming a file
+writes one type the read is narrowed to it in that file, which is what keeps
+`new Int32Array(workerData!)` over a `SharedArrayBuffer` a program `tsc`
+accepts and this does too (`tests/modules/worker_file_by_value`,
+`tests/leaks/worker_data.ts`).
 
 `Atomics` dispatches while compiling: every member is `Custom`, the first
 argument's type says the width and the signedness, so the helper is told a
@@ -392,7 +476,12 @@ boundary, `resourceLimits`, `performance` and `cpuUsage` are a worker's own
 accounting, `moveMessagePortToContext` is a `vm` context, and
 `markAsUntransferable` and its neighbours are a bit only `postMessage` reads.
 `messageerror` wants a decision, nothing here being serialised. The message types are read off listeners and not off senders.
-Which values are shared is a rule about files rather than an analysis over the
-field graph, which is exact and coarse. A `MessagePort` crossing a port, and
-`Atomics.waitAsync`, are refused by name. Which of two ports on one loop is
-drained first is node's own scheduling and is not matched.
+A worker's file the program names only by a string it computes is not in the
+binary, and a `data:` URL is refused where the worker is made. A message whose type is
+declared once in each of two files is two layouts, read into each other
+field by field, which stops at a property holding an array of such layouts.
+A union that is a whole message may not have an array among its members,
+there being one tag for every array in the cell it crosses as. A
+`MessagePort` crossing a port, and `Atomics.waitAsync`, are refused by name.
+Which of two ports on one loop is drained first is node's own scheduling and
+is not matched.

@@ -269,6 +269,14 @@ the answer.
 - A class instance crossing a port or a `structuredClone` is copied into its
   class, where node's clone drops the prototype and `instanceof` answers false
   at the far end. `tests/divergent/clone_class.ts`.
+- A worker's file is compiled into the binary, so one handed to `new Worker`
+  as a value is found among the files the program names with
+  `new URL("./w.ts", import.meta.url)`. A file the program names only by a
+  string it computes is not among them: the worker then fails as node's does
+  for a file that is not there, `error` with `Cannot find module` and `exit`
+  1, where node runs the file it found on disk. That error has no `code` and
+  no `requireStack`. A `data:` URL is refused where the worker is made, as a
+  URL that is not a file's is. `tests/divergent/worker_file_computed.ts`.
 - `JSON.parse` read at a type, `JSON.parse(text) as Config`, builds the
   layout: a valid document that is not the type is a `TypeError` where node
   answers the mistyped value. A property the type does not declare is kept,

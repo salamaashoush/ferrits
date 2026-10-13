@@ -645,8 +645,16 @@ imports have no standard behind them and no caller here.
 Module bodies run dependency-first, depth first, in the order the specifiers
 are written, which is the order a JavaScript engine uses and is observable
 through a side effect at the top level of a module. `Graph::order` is that
-order, `tests/modules/reexport` pins it, and the sort itself is 0.2 ms over
-1,025 files and 3,058 edges.
+walk over every edge, which is the order declarations are collected in,
+`tests/modules/reexport` pins it, and the sort itself is 0.2 ms over 1,025
+files and 3,058 edges. What a thread runs is `Graph::evaluation_order`, the
+same walk from the file its first statement is in over the edges a module is
+evaluated for. An edge the source reaches only for a type is not one: `import
+type` is erased before the program runs, so the file behind it has no top
+level on that account, where it used to be run and to go ahead of the files
+imported for a value. A worker's edge is not one either, being another
+thread's first statement, and a worker's own order is the walk from its file
+([threads.md](threads.md)).
 
 Node allows a cycle, with a partially initialised namespace: a module in one
 sees its importer's bindings as uninitialised until they are assigned, and a

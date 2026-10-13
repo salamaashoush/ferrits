@@ -513,7 +513,12 @@ off it and the ones it lacks are absent, which is what a probe for a member a
 value may not have expects. `null as unknown as T` is a null of `T`, and an
 optional pointer asserted to its own payload is the payload, the way `!` reads it. An `unknown` a program only ever boxed a class into, read at
 an object type no class was ever assigned to, still stops through
-`ts_unknown_cast`.
+`ts_unknown_cast`. An `unknown` read at a union told apart by a discriminant
+has one reader a union, `ts.unknown.union.N`, a function for the reason a
+layout's reader is one: a union may hold itself. The union, a narrower one and
+each member are the value that went in. A record or an object of another type
+names its member by the discriminant it carries and is built into that member
+field by field (`tests/conformance/unknown_as_discriminated_union.ts`).
 
 An object literal under `as` may write properties the asserted type has not
 got, which is `tsc`'s comparability rather than its excess property check:

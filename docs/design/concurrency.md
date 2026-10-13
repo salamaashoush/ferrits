@@ -44,7 +44,12 @@ construction, growth and combinators. `void_array_storage.ts` covers copying
 between those producers and observing undefined values.
 
 An `async` lambda is a coroutine with a frame carrying the environment in slot
-zero and a spawner under the name the caller reaches. An exception that
+zero and a spawner under the name the caller reaches. A method written in an
+object literal carries its receiver in the slot after, which the spawner takes
+between the environment and the parameters as every caller passes it; one
+declared without it read its first parameter out of the receiver's place, and
+a WebAssembly call of it trapped on the signature
+(`tests/conformance/async_literal_method_receiver.ts`). An exception that
 leaves a coroutine's body is caught by the guard `coro::guard` writes around
 it, under the name the scheduler holds, and becomes the task's rejection,
 because a coroutine resumed by the scheduler has no frame of its own above it
