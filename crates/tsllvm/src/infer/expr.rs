@@ -2359,7 +2359,7 @@ impl<'a> Infer<'a> {
                     let mut ok = true;
                     for f in &w.fields {
                         let claimed = self.asserted_literal == Some(o.node_id()) && crate::ty::single_valued(&f.ty);
-                        if !fields.iter().any(|g| g.name == f.name) && !f.ty.is_opt() && f.ty != Ty::Unknown && !claimed {
+                        if !fields.iter().any(|g| g.name == f.name) && !f.ty.is_opt() && !matches!(f.ty, Ty::Unknown | Ty::Any) && !claimed {
                             self.err(o.span, format!("missing property `{}`", f.name));
                             ok = false;
                         }

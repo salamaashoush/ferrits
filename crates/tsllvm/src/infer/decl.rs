@@ -3474,7 +3474,9 @@ impl<'a> Infer<'a> {
                 Ty::Class(class) => match me.class_projection_member(obj, name) {
                     Some(member) => member.type_and_repr().0,
                     None if let Ty::Indexed { value, .. } = obj => (**value).clone(),
-                    None if !me.type_params.is_empty() => Ty::Undef,
+                    // `tsc` answers `unknown` for a member the argument
+                    // does not have, the constraint having promised none.
+                    None if !me.type_params.is_empty() => Ty::Unknown,
                     // A class whose base is an expression the pass after the
                     // walk resolves has not got the base's members yet:
                     // `Transaction["Service"]` in a signature read while the
@@ -3509,7 +3511,7 @@ impl<'a> Infer<'a> {
                         if me.a.shapes[t.named_shape().unwrap() as usize].fields.is_empty() {
                             me.base_unfilled = true;
                         }
-                        Ty::Undef
+                        Ty::Unknown
                     }
                     None => {
                         me.err(span, format!("`{}` has no property `{name}`", me.a.show(obj)));

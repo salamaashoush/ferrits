@@ -442,6 +442,11 @@ impl TypeRelation<'_> {
             // prefix, a class keeping its methods in a table and a witness
             // its value behind one, so a view is the one way in.
             (Ty::Class(_) | Ty::Iface(_), Ty::Shape(b)) => self.views(got, *b, false),
+            // One generic class at two sets of arguments that lay out the
+            // same: `Context<E, string, {}>` where a `Context<E, string, I>`
+            // is declared. Each is a class of its own, and the object of one
+            // is read as the other where every field is the same word.
+            (Ty::Class(a), Ty::Class(b)) => self.class_twins(a, b, &mut Vec::new()),
             // A value the runtime lays out where a layout is wanted, a string
             // or an array into a `{ length: number }`: it has the members the
             // table declares for it and no offsets, so a view is the way in
@@ -894,7 +899,9 @@ impl TypeRelation<'_> {
             // A derived class in a base's slot is released through the vtable,
             // which is what that indirection is for.
             (Ty::Class(a), Ty::Class(b)) => {
-                Infer::derives_from(self.a, a, b) || Infer::derives_from(self.a, b, a)
+                Infer::derives_from(self.a, a, b)
+                    || Infer::derives_from(self.a, b, a)
+                    || self.class_twins(a, b, &mut Vec::new())
             }
             // A layout the compiler wrote is released field by field, so what
             // one slot may hold is what walks the same fields. Two indices are
@@ -932,6 +939,92 @@ impl TypeRelation<'_> {
             // `{ kind: "x" }` read under `<const T>` shared no slot with the
             // `{ kind: string }` it is one of.
             _ => crate::rc::counting_ops(&g.widen_lits()) == crate::rc::counting_ops(&w.widen_lits()),
+        }
+    }
+
+    /// Whether two classes are one generic class at two sets of type
+    /// arguments, laid out the same: the same fields in the same order, each
+    /// held as the same word, over bases that are the same or twins
+    /// themselves. An object of one is then an object of the other, read,
+    /// called and released through either name.
+    ///
+    /// The arguments have to relate one way or the other, as a method's
+    /// parameters do, which is what keeps two unrelated instantiations that
+    /// happen to lay out the same apart. Coinductive like `same_layout`,
+    /// since a class may hold one of itself at other arguments.
+    fn class_twins(&self, a: &str, b: &str, seen: &mut Vec<(String, String)>) -> bool {
+        if a == b {
+            return true;
+        }
+        let pair = if a < b { (a.to_string(), b.to_string()) } else { (b.to_string(), a.to_string()) };
+        if seen.contains(&pair) {
+            return true;
+        }
+        let (Some((generic, xs)), Some((other, ys))) = (self.a.class_origin.get(a), self.a.class_origin.get(b)) else {
+            return false;
+        };
+        let (Some(ca), Some(cb)) = (self.a.classes.get(a), self.a.classes.get(b)) else { return false };
+        if generic != other
+            || xs.len() != ys.len()
+            || ca.fields.len() != cb.fields.len()
+            || ca.presence_words != cb.presence_words
+            || ca.polymorphic != cb.polymorphic
+            || ca.vslots != cb.vslots
+        {
+            return false;
+        }
+        seen.push(pair);
+        // The arguments are types and nothing of theirs crosses here, so
+        // the question about them is the one a conditional type asks.
+        let types = TypeRelation { no_views: true, type_level: true, ..*self };
+        let related = xs.iter().zip(ys).all(|(x, y)| {
+            x == y || self.held_alike(x, y, seen) || types.compatible(x, y) || types.compatible(y, x)
+        });
+        let bases = match (&ca.base, &cb.base) {
+            (None, None) => true,
+            (Some(x), Some(y)) => self.class_twins(x, y, seen),
+            _ => false,
+        };
+        let same = related
+            && bases
+            && ca.fields.iter().zip(&cb.fields).all(|(f, g)| {
+                f.name == g.name && f.optional == g.optional && f.repr == g.repr && self.held_alike(&f.ty, &g.ty, seen)
+            });
+        seen.pop();
+        same
+    }
+
+    /// Whether two types are held as the same word with the same meaning, so
+    /// a slot written as one is read as the other: stricter than
+    /// `same_slot`, which asks only how a slot is released.
+    fn held_alike(&self, x: &Ty, y: &Ty, seen: &mut Vec<(String, String)>) -> bool {
+        if x == y {
+            return true;
+        }
+        if x.nullish() != y.nullish() {
+            return false;
+        }
+        match (x.inner(), y.inner()) {
+            (a, b) if a == b => true,
+            (Ty::Class(a), Ty::Class(b)) => self.class_twins(a, b, seen),
+            (Ty::Shape(a) | Ty::Iface(a), Ty::Shape(b) | Ty::Iface(b)) => {
+                matches!(x.inner(), Ty::Iface(_)) == matches!(y.inner(), Ty::Iface(_))
+                    && self.same_layout(*a, *b, &mut Vec::new())
+            }
+            (Ty::Array(a), Ty::Array(b))
+            | (Ty::Dict(a), Ty::Dict(b))
+            | (Ty::Set(a), Ty::Set(b))
+            | (Ty::Promise(a), Ty::Promise(b)) => self.held_alike(a, b, seen),
+            (Ty::Map(ak, av), Ty::Map(bk, bv)) => self.held_alike(ak, bk, seen) && self.held_alike(av, bv, seen),
+            (Ty::Fn(f), Ty::Fn(g)) => {
+                f.params.len() == g.params.len()
+                    && crate::ty::fn_abi_same(f, g, self.a.target)
+                    && crate::ty::fn_abi_same(g, f, self.a.target)
+                    && f.params.iter().zip(&g.params).all(|(p, q)| self.held_alike(p, q, seen))
+                    && self.held_alike(&f.ret, &g.ret, seen)
+            }
+            // A literal is held as its primitive is.
+            (a, b) => a.widen_lits() == b.widen_lits(),
         }
     }
 
