@@ -447,6 +447,9 @@ typedef struct TsLoop {
   // rule and was read off it rather than out of the documentation.
   TsImmediate *imm_head, *imm_tail;
   TsImmediate *imm_next_head, *imm_next_tail;
+  // The pool's completions were delivered and the check phase that follows a
+  // poll has not opened since. See `pump_once`.
+  int polled;
   // Close callbacks, run after the check phase. See `tsi_loop_closing`.
   struct TsClosing *closing_head, *closing_tail;
   // How many across both halves keep the loop up, which is every one that has
@@ -2202,6 +2205,19 @@ double tsi_loop_elapsed_ms(void) {
   return now_ms_f() - lp->loop_start_ms;
 }
 
+// Every completion the pool has posted, and whether there was one. Whoever
+// drives the loop takes them through here, because having delivered any is
+// what makes the check phase due before the next lot.
+static int deliver_completions(TsLoop *lp) {
+  int ran = 0;
+  for (TsWork *w = tsi_pool_take(&lp->pool); w; w = tsi_pool_take(&lp->pool)) {
+    w->done(w);
+    ran = 1;
+  }
+  if (ran) lp->polled = 1;
+  return ran;
+}
+
 static void pump_once(int block) {
   TsLoop *lp = cur_loop();
   loop_started(lp);
@@ -2256,14 +2272,22 @@ static void pump_once(int block) {
     }
     break;
   }
+  // The check phase a poll owes, ahead of the pool's next completions. A
+  // completion is the poll phase's, and node runs every immediate queued by
+  // then before it polls again. Taking completions first whenever one was
+  // there made that a race the pool usually lost and sometimes won: a
+  // callback that queued an immediate and then more work for the pool saw the
+  // work's callback first if the work finished before this thread came back
+  // round, which a busy machine makes likely and a busy callback certain.
+  if (lp->polled) {
+    lp->polled = 0;
+    open_check_phase(lp);
+  }
+  if (lp->imm_head && run_one_immediate(lp)) return;
   // Completions, on this thread. A `done` settles a promise, which puts its
   // waiters on the ready queue; like an event, it never resumes a task from
   // here, which is what keeps one task per pump.
-  int ran = 0;
-  for (TsWork *w = tsi_pool_take(&lp->pool); w; w = tsi_pool_take(&lp->pool)) {
-    w->done(w);
-    ran = 1;
-  }
+  int ran = deliver_completions(lp);
   // Having run one is progress, and what it settled may be exactly what the
   // caller is waiting on, so the caller gets to look before this waits again.
   //
@@ -2276,10 +2300,6 @@ static void pump_once(int block) {
   // `done` and returned before it could reach the wait, and it could not
   // happen at all while the only thing a completion did was settle.
   if (ran) return;
-  // The check phase, one at a time so that the ticks and the microtasks each
-  // callback queues are drained before the next one runs, which is node's
-  // order and is what returning to the top of the pump gives.
-  if (lp->imm_head && run_one_immediate(lp)) return;
   if (run_one_closing(lp)) return;
   if (finish_source_turn(lp)) return;
   if (!lp->tick_head && !immediates_live(lp) && !timers_live(lp) && !watched_live(lp)
@@ -2336,6 +2356,7 @@ static void pump_once(int block) {
       if (mine) {
         mine->run(mine);
         mine->done(mine);
+        lp->polled = 1;
         return;
       }
     }
@@ -2407,9 +2428,7 @@ static void loop_pump(void *arg) {
          i++) {
       pump_once(0);
     }
-    for (TsWork *w = tsi_pool_take(&lp->pool); w; w = tsi_pool_take(&lp->pool)) {
-      w->done(w);
-    }
+    deliver_completions(lp);
     if (lp->source_phase != SOURCE_IDLE) {
       if (lp->tick_head || lp->ready_head) continue;
       if (finish_source_turn(lp)) continue;
