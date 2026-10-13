@@ -297,6 +297,7 @@ impl<'a> Infer<'a> {
     ) {
         let from = match dep {
             Dep::Builtin(module) => {
+                let reader = module == "tty" && name == "ReadStream";
                 let resolved = crate::api::module_export(module, name);
                 let (name, kind) = resolved.map_or((name, None), |(name, kind)| (name, Some(kind)));
                 let is_class = matches!(kind, Some(crate::api::ModuleExport::Class));
@@ -367,6 +368,9 @@ impl<'a> Infer<'a> {
                     // sends the lookup to the surface the bare global reaches.
                     if let Some(sym) = self.binding_sym(binding) {
                         self.a.ns_imports.insert(sym, name.to_string());
+                        if reader {
+                            self.a.tty_readers.insert(sym);
+                        }
                         if crate::api::builtin_type(module, name).is_some() {
                             self.a.class_imports.insert(sym, (module.to_string(), name.to_string()));
                         }
@@ -874,7 +878,7 @@ impl<'a> Infer<'a> {
             }
             Dep::Builtin(m) => match crate::infer::port_property(&self.a, self.file, m, prop)
                 .or_else(|| crate::api::property(m, prop))
-                .or_else(|| crate::api::find(m, prop).and_then(crate::api::Member::value_type))
+                .or_else(|| crate::api::find(m, prop).and_then(|member| self.api_value_type(member, span)))
                 // A namespace inside the module, held as a value the way the
                 // module itself is: `process.report` tested before it is
                 // called, or bound to a name. Only where the table has nothing
@@ -12693,16 +12697,18 @@ impl ErrnoField {
 /// errors: the modules over the file system, sockets, name lookup and child
 /// processes, and `process.chdir` and `fetch` beside them. `zlib` is among
 /// them because node reports the library's failures the same way, its status
-/// as `errno` and its name for it as `code`.
+/// as `errno` and its name for it as `code`. `util` is for the `code` alone:
+/// `styleText` refuses a format under `ERR_INVALID_ARG_VALUE`, and an error
+/// has to have the property for a program to read it there.
 ///
 /// A module handed over by `process.getBuiltinModule` is reached as much as
 /// one imported, and is in no list of the file's dependencies: the call is
 /// read where it is written, and one whose specifier is not written out may
 /// be any of them.
 fn raises_system_errors(u: &crate::loader::Unit<'_>) -> bool {
-    const MODULES: [&str; 13] = [
+    const MODULES: [&str; 14] = [
         "fs", "fs/promises", "net", "child_process", "dns", "dns/promises", "dgram", "http", "https",
-        "http2", "tls", "readline", "zlib",
+        "http2", "tls", "readline", "zlib", "util",
     ];
     let raises = |m: &str| MODULES.contains(&m);
     u.deps.iter().any(|(_, d)| matches!(d, crate::loader::Dep::Builtin(m) if raises(m)))

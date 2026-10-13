@@ -1664,14 +1664,23 @@ impl<'a> Builder<'a> {
         // Both `tty` constructibles are the one stream over a descriptor the
         // program opened. `ts_tty_open` refuses one that is not a terminal,
         // which is what node does rather than answering a stream that reports
-        // `undefined` for everything it has.
+        // `undefined` for everything it has. Which of the two it was opened
+        // as goes with it, an import of `ReadStream` being bound under the
+        // other's name: a `ReadStream` has no `getColorDepth`, and
+        // `styleText` reads that.
         if cname == "WriteStream" || cname == "ReadStream" {
             let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) else {
                 return err(self.file, n.span, format!("`new tty.{cname}` needs a descriptor"));
             };
+            let imported_as_reader = matches!(
+                n.callee.without_parentheses(),
+                Expression::Identifier(id)
+                    if self.sym_of_ref(id).is_some_and(|sym| self.a.tty_readers.contains(&sym))
+            );
+            let reader = Const::Int(i64::from(cname == "ReadStream" || imported_as_reader));
             let (rv, t, r) = self.expr_as(e, &Ty::Num, Repr::F64)?;
             let fd = self.materialise(rv, t, r);
-            let rv = self.rt_call("ts_tty_open", vec![fd], Ty::Stdio, Repr::F64);
+            let rv = self.rt_call("ts_tty_open", vec![fd, Operand::Const(reader)], Ty::Stdio, Repr::F64);
             return Ok((rv, Ty::Stdio, Repr::F64));
         }
         if cname == "Promise" {

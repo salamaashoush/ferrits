@@ -249,7 +249,7 @@ impl<'a> Builder<'a> {
             let Some(resolved) = crate::api::record::resolve_interned(&self.a.shapes, ty) else {
                 return err(self.file, span, format!("`{}.{}` has an unresolved runtime record", member.surface, member.name));
             };
-            *ty = resolved;
+            *ty = self.a.viewed_ty(&resolved);
         }
         Ok(signature)
     }
@@ -2493,7 +2493,11 @@ impl<'a> Builder<'a> {
     pub(in crate::build) fn api_as_value(
         &mut self, member: &'static crate::api::Member, span: Span,
     ) -> R<(RValue, Ty, Repr)> {
-        let Some(Ty::Fn(signature)) = member.value_type() else {
+        // With the layouts the signature names as the analysis interned them.
+        let resolved = member.value_type()
+            .and_then(|ty| crate::api::record::resolve_interned(&self.a.shapes, &ty))
+            .map(|ty| self.a.viewed_ty(&ty));
+        let Some(Ty::Fn(signature)) = resolved else {
             return err(self.file, span, format!("{}.{} is not available as a function value", member.surface, member.name));
         };
         let symbol = format!("ts.api.{}.{}.value", sanitise(member.surface), sanitise(member.name));
@@ -3277,7 +3281,7 @@ impl<'a> Builder<'a> {
     }
 
     /// The same, telling a key that was written `false` from one that was not
-    /// written at all. `validateStream` defaults to true, so the two answers
+    /// written at all. `cpSync`'s `force` defaults to true, so the two answers
     /// are not the same there.
     pub(in crate::build) fn literal_flag_opt(
         &mut self,

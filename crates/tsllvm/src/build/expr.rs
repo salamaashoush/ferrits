@@ -2485,9 +2485,13 @@ impl<'a> Builder<'a> {
             // "node:module"` binds no value, so the read is the same one
             // `module.builtinModules` would be. The checker already answers it
             // this way, and this half did not, so such an import compiled only
-            // where it was called.
+            // where it was called. A function imported by name and read
+            // rather than called is the same read, of a member that is a
+            // value: `const paint = styleText`.
             if let Some((module, member)) = self.a.imports.get(&sym).cloned()
-                && crate::api::property(&module, &member).is_some()
+                && (crate::api::property(&module, &member).is_some()
+                    || crate::api::find(&module, &member)
+                        .is_some_and(|m| m.value.is_some() || m.plain_call()))
             {
                 let m = crate::api::resolved(&module).unwrap_or("");
                 return self.module_property(Dep::Builtin(m), &member, id.span, id.node_id());

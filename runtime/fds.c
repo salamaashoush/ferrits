@@ -58,6 +58,7 @@ static void streams_init(void) {
     streams[i].kind = TS_OBJ_STDIO;
     streams[i].fd = i;
     streams[i].tty = -1;
+    streams[i].reader = i == 0;
     pthread_mutex_init(&streams[i].lock, NULL);
   }
 }
@@ -101,7 +102,7 @@ TsStdio *ts_stdio(double fd) {
 // Node refuses a descriptor that is not a terminal here rather than answering a
 // stream that reports `undefined` for everything, and so does this: the whole
 // point of asking for one is that it is a terminal.
-TsStdio *ts_tty_open(double fd) {
+TsStdio *ts_tty_open(double fd, int32_t reader) {
   int i = (int)fd;
   // Node's rule and not `isatty`, which is not the same test and answers
   // differently for the two descriptors a program actually redirects to.
@@ -116,12 +117,13 @@ TsStdio *ts_tty_open(double fd) {
     tsi_throw_named("Error", "the descriptor cannot be a terminal stream");
   }
   TsStdio *s = ts_alloc((int64_t)sizeof(TsStdio));
-  pthread_mutex_init(&s->lock, NULL);
   memset(s, 0, sizeof *s);
+  pthread_mutex_init(&s->lock, NULL);
   s->rc = 1;
   s->kind = TS_OBJ_STDIO;
   s->fd = i;
   s->tty = 1;
+  s->reader = reader;
   return s;
 }
 
@@ -318,27 +320,185 @@ static double size_of(TsStdio *s, int want_rows) {
 double ts_stdio_columns(TsStdio *s) { return size_of(s, 0); }
 double ts_stdio_rows(TsStdio *s) { return size_of(s, 1); }
 
-// `getColorDepth`, which node answers from the environment before it answers
-// from the terminal: `NO_COLOR` and `FORCE_COLOR` win over what the terminal
-// says it can do.
-double ts_stdio_color_depth(TsStdio *s) {
-  const char *force = getenv("FORCE_COLOR");
-  if (force && *force) {
-    if (strcmp(force, "0") == 0 || strcmp(force, "false") == 0) return 1;
-    if (strcmp(force, "1") == 0 || strcmp(force, "true") == 0) return 4;
-    if (strcmp(force, "2") == 0) return 8;
-    if (strcmp(force, "3") == 0) return 24;
-    return 4;
+// ------------------------------------------------------------------ colour
+//
+// `getColorDepth` in node's `lib/internal/tty.js`, its tables with it, and
+// `shouldColorize` in `lib/internal/util/colors.js` over that. Both are the
+// environment's answer: neither asks a terminal what it can do, so nothing
+// here does either.
+//
+// The environment is `process.env` as the program has it now, which is what
+// `tsi_env_text` in `sys.c` reads and why.
+const char *tsi_env_text(const char *name);
+void ts_emit_warning(TsString *text, TsString *type);
+
+// Node tests most of these names for a value that is there and not empty, and
+// the rest for being there at all, which is `tsi_env_text` alone.
+static int env_set(const char *name) {
+  const char *value = tsi_env_text(name);
+  return value && *value;
+}
+
+enum { COLORS_2 = 1, COLORS_16 = 4, COLORS_256 = 8, COLORS_16M = 24 };
+
+typedef struct {
+  const char *name;
+  int depth;
+} ColorEnv;
+
+// Read in this order, the first one set deciding.
+static const ColorEnv CI_ENVS[] = {
+    {"APPVEYOR", COLORS_256},      {"BUILDKITE", COLORS_256},
+    {"CIRCLECI", COLORS_16M},      {"DRONE", COLORS_256},
+    {"GITEA_ACTIONS", COLORS_16M}, {"GITHUB_ACTIONS", COLORS_16M},
+    {"GITLAB_CI", COLORS_256},     {"TRAVIS", COLORS_256},
+};
+
+static const ColorEnv TERM_ENVS[] = {
+    {"eterm", COLORS_16},       {"cons25", COLORS_16},   {"console", COLORS_16},
+    {"cygwin", COLORS_16},      {"dtterm", COLORS_16},   {"gnome", COLORS_16},
+    {"hurd", COLORS_16},        {"jfbterm", COLORS_16},  {"konsole", COLORS_16},
+    {"kterm", COLORS_16},       {"mlterm", COLORS_16},   {"mosh", COLORS_16M},
+    {"putty", COLORS_16},       {"st", COLORS_16},       {"rxvt-unicode-24bit", COLORS_16M},
+    {"terminator", COLORS_16M}, {"xterm-kitty", COLORS_16M},
+};
+
+// Node lowers `TERM` before it reads the table and the patterns under it, so
+// these compare that way rather than copy a name of any length to lower it.
+static int lower_starts(const char *s, const char *prefix) {
+  for (; *prefix; s++, prefix++) {
+    const int c = *s >= 'A' && *s <= 'Z' ? *s + 32 : *s;
+    if (c != *prefix) return 0;
   }
-  const char *no = getenv("NO_COLOR");
-  if (no && *no) return 1;
-  if (!is_tty(s)) return 1;
-  const char *term = getenv("TERM");
-  if (!term || strcmp(term, "dumb") == 0) return 1;
-  const char *ct = getenv("COLORTERM");
-  if (ct && (strstr(ct, "truecolor") || strstr(ct, "24bit"))) return 24;
-  if (strstr(term, "256")) return 8;
-  return 4;
+  return 1;
+}
+
+static int lower_is(const char *s, const char *word) {
+  return lower_starts(s, word) && s[strlen(word)] == 0;
+}
+
+static int lower_has(const char *s, const char *word) {
+  for (; *s; s++) {
+    if (lower_starts(s, word)) return 1;
+  }
+  return 0;
+}
+
+// `TERM_ENVS_REG_EXP`: four words anywhere in the name, five it may start
+// with, and `/^con[0-9]*x[0-9]/`.
+static int term_is_coloured(const char *term) {
+  static const char *const ANYWHERE[] = {"ansi", "color", "linux", "direct"};
+  static const char *const AT_START[] = {"rxvt", "screen", "xterm", "vt100", "vt220"};
+  for (size_t i = 0; i < sizeof ANYWHERE / sizeof ANYWHERE[0]; i++) {
+    if (lower_has(term, ANYWHERE[i])) return 1;
+  }
+  for (size_t i = 0; i < sizeof AT_START / sizeof AT_START[0]; i++) {
+    if (lower_starts(term, AT_START[i])) return 1;
+  }
+  if (!lower_starts(term, "con")) return 0;
+  const char *p = term + 3 + strspn(term + 3, "0123456789");
+  return (*p == 'x' || *p == 'X') && p[1] >= '0' && p[1] <= '9';
+}
+
+// `/^(9\.(0*[1-9]\d*)\.|\d{2,}\.)/`, which is TeamCity 9.1 and later.
+static int teamcity_is_coloured(const char *version) {
+  const size_t major = strspn(version, "0123456789");
+  if (major >= 2 && version[major] == '.') return 1;
+  if (version[0] != '9' || version[1] != '.') return 0;
+  const char *minor = version + 2;
+  const size_t digits = strspn(minor, "0123456789");
+  return minor[digits] == '.' && strspn(minor, "0") < digits;
+}
+
+// Node's `warnOnDeactivatedColors`, said once for the process as its `warned`
+// makes it.
+static void warn_ignored(void) {
+  static int warned;
+  if (warned) return;
+  const int off = env_set("NODE_DISABLE_COLORS");
+  const int no = env_set("NO_COLOR");
+  if (!off && !no) return;
+  warned = 1;
+  char text[128];
+  snprintf(text, sizeof text,
+           "The '%s%s%s' env is ignored due to the 'FORCE_COLOR' env being set.",
+           off ? "NODE_DISABLE_COLORS" : "", off && no ? "' and '" : "",
+           no ? "NO_COLOR" : "");
+  TsString *message = ts_str_new_lit(text);
+  ts_emit_warning(message, NULL);
+  ts_str_drop(message);
+}
+
+static int forced_depth(const char *force) {
+  int depth = COLORS_2;
+  if (!*force || strcmp(force, "1") == 0 || strcmp(force, "true") == 0) depth = COLORS_16;
+  else if (strcmp(force, "2") == 0) depth = COLORS_256;
+  else if (strcmp(force, "3") == 0) depth = COLORS_16M;
+  if (depth != COLORS_2) warn_ignored();
+  return depth;
+}
+
+static int unforced_depth(void) {
+  const char *term = tsi_env_text("TERM");
+  if (env_set("NODE_DISABLE_COLORS") || env_set("NO_COLOR")
+      || (term && strcmp(term, "dumb") == 0)) {
+    return COLORS_2;
+  }
+  if (env_set("TMUX")) return COLORS_16M;
+  if (tsi_env_text("TF_BUILD") && tsi_env_text("AGENT_NAME")) return COLORS_16;
+  if (tsi_env_text("CI")) {
+    for (size_t i = 0; i < sizeof CI_ENVS / sizeof CI_ENVS[0]; i++) {
+      if (tsi_env_text(CI_ENVS[i].name)) return CI_ENVS[i].depth;
+    }
+    const char *name = tsi_env_text("CI_NAME");
+    return name && strcmp(name, "codeship") == 0 ? COLORS_256 : COLORS_2;
+  }
+  const char *teamcity = tsi_env_text("TEAMCITY_VERSION");
+  if (teamcity) return teamcity_is_coloured(teamcity) ? COLORS_16 : COLORS_2;
+  const char *program = tsi_env_text("TERM_PROGRAM");
+  if (program && strcmp(program, "iTerm.app") == 0) {
+    const char *version = tsi_env_text("TERM_PROGRAM_VERSION");
+    const int before3 = !version || !*version
+                        || (version[0] >= '0' && version[0] <= '2' && version[1] == '.');
+    return before3 ? COLORS_256 : COLORS_16M;
+  }
+  if (program && (strcmp(program, "HyperTerm") == 0 || strcmp(program, "MacTerm") == 0)) {
+    return COLORS_16M;
+  }
+  if (program && strcmp(program, "Apple_Terminal") == 0) return COLORS_256;
+  const char *colorterm = tsi_env_text("COLORTERM");
+  if (colorterm && (strcmp(colorterm, "truecolor") == 0 || strcmp(colorterm, "24bit") == 0)) {
+    return COLORS_16M;
+  }
+  if (term && *term) {
+    if (strstr(term, "truecolor")) return COLORS_16M;
+    if (strncmp(term, "xterm-256", 9) == 0) return COLORS_256;
+    for (size_t i = 0; i < sizeof TERM_ENVS / sizeof TERM_ENVS[0]; i++) {
+      if (lower_is(term, TERM_ENVS[i].name)) return TERM_ENVS[i].depth;
+    }
+    if (term_is_coloured(term)) return COLORS_16;
+  }
+  return colorterm && *colorterm ? COLORS_16 : COLORS_2;
+}
+
+// `getColorDepth`. Node has it on `tty.WriteStream` alone, so a descriptor
+// that is no terminal has no answer of node's to match: it is the two colours
+// of no colour at all here, unless `FORCE_COLOR` says otherwise as it does for
+// everything else that asks.
+double ts_stdio_color_depth(TsStdio *s) {
+  const char *force = tsi_env_text("FORCE_COLOR");
+  if (force) return forced_depth(force);
+  return is_tty(s) ? unforced_depth() : COLORS_2;
+}
+
+// A `ReadStream` is a terminal with no `getColorDepth` to ask, and node takes
+// that as a yes.
+int tsi_stdio_colorize(TsStdio *s) {
+  const char *force = tsi_env_text("FORCE_COLOR");
+  if (force) return forced_depth(force) > 2;
+  if (!s) s = ts_stdio(1);
+  if (!is_tty(s)) return 0;
+  return s->reader || unforced_depth() > 2;
 }
 
 int32_t ts_stdio_has_colors(TsStdio *s, double count) {

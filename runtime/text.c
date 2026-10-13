@@ -3,9 +3,9 @@
 #include "rt.h"
 #include "collections.h"
 #include "except.h"
+#include "fds.h"
+#include "fs.h"
 #include "text.h"
-
-#include <unistd.h>
 
 #include <ctype.h>
 #include <locale.h>
@@ -2662,94 +2662,111 @@ TsString *ts_strip_vt(TsString *s) {
 // The format is one style name or a list of them applied in order, which is
 // node's rule and not a shorthand: the codes go on in the order they were
 // written and come off in the reverse, so `["red", "bold"]` is red outside
-// bold. Node writes them only where the destination is a terminal, which is
+// bold. Node writes them only where the destination takes colour, which is
 // its `validateStream` default and what a colour code in a pipe would be
-// noise for.
+// noise for; `tsi_stdio_colorize` is that question.
 //
 // The format arrives as an `unknown`, there being no spelling for
-// `string | string[]` in a `'static` api table; `is_style_format` in
-// `crates/tsllvm/src/build/lower/console.rs` is what refuses everything else, before the
-// program runs rather than at the call the way node does.
+// `string | string[]` in a `'static` api table, so what is not a name is found
+// here and refused in node's words, as node finds it: at the call.
+//
+// The rows are in the order `Object.getOwnPropertyNames(util.inspect.colors)`
+// answers them, the aliases after the names they stand for, because that is
+// the order node's refusal lists them in.
 static const struct {
   const char *name;
   const char *on;
   const char *off;
 } TSI_STYLES[] = {
-      {"reset", "\x1b[0m", "\x1b[0m"},
-      {"bold", "\x1b[1m", "\x1b[22m"},
-      {"dim", "\x1b[2m", "\x1b[22m"},
-      {"faint", "\x1b[2m", "\x1b[22m"},
-      {"italic", "\x1b[3m", "\x1b[23m"},
-      {"underline", "\x1b[4m", "\x1b[24m"},
-      {"blink", "\x1b[5m", "\x1b[25m"},
-      {"inverse", "\x1b[7m", "\x1b[27m"},
-      {"swapColors", "\x1b[7m", "\x1b[27m"},
-      {"swapcolors", "\x1b[7m", "\x1b[27m"},
-      {"hidden", "\x1b[8m", "\x1b[28m"},
-      {"conceal", "\x1b[8m", "\x1b[28m"},
-      {"strikethrough", "\x1b[9m", "\x1b[29m"},
-      {"strikeThrough", "\x1b[9m", "\x1b[29m"},
-      {"crossedout", "\x1b[9m", "\x1b[29m"},
-      {"crossedOut", "\x1b[9m", "\x1b[29m"},
-      {"doubleunderline", "\x1b[21m", "\x1b[24m"},
-      {"doubleUnderline", "\x1b[21m", "\x1b[24m"},
-      {"black", "\x1b[30m", "\x1b[39m"},
-      {"red", "\x1b[31m", "\x1b[39m"},
-      {"green", "\x1b[32m", "\x1b[39m"},
-      {"yellow", "\x1b[33m", "\x1b[39m"},
-      {"blue", "\x1b[34m", "\x1b[39m"},
-      {"magenta", "\x1b[35m", "\x1b[39m"},
-      {"cyan", "\x1b[36m", "\x1b[39m"},
-      {"white", "\x1b[37m", "\x1b[39m"},
-      {"bgBlack", "\x1b[40m", "\x1b[49m"},
-      {"bgRed", "\x1b[41m", "\x1b[49m"},
-      {"bgGreen", "\x1b[42m", "\x1b[49m"},
-      {"bgYellow", "\x1b[43m", "\x1b[49m"},
-      {"bgBlue", "\x1b[44m", "\x1b[49m"},
-      {"bgMagenta", "\x1b[45m", "\x1b[49m"},
-      {"bgCyan", "\x1b[46m", "\x1b[49m"},
-      {"bgWhite", "\x1b[47m", "\x1b[49m"},
-      {"framed", "\x1b[51m", "\x1b[54m"},
-      {"overlined", "\x1b[53m", "\x1b[55m"},
-      {"gray", "\x1b[90m", "\x1b[39m"},
-      {"grey", "\x1b[90m", "\x1b[39m"},
-      {"blackBright", "\x1b[90m", "\x1b[39m"},
-      {"redBright", "\x1b[91m", "\x1b[39m"},
-      {"greenBright", "\x1b[92m", "\x1b[39m"},
-      {"yellowBright", "\x1b[93m", "\x1b[39m"},
-      {"blueBright", "\x1b[94m", "\x1b[39m"},
-      {"magentaBright", "\x1b[95m", "\x1b[39m"},
-      {"cyanBright", "\x1b[96m", "\x1b[39m"},
-      {"whiteBright", "\x1b[97m", "\x1b[39m"},
-      {"bgGray", "\x1b[100m", "\x1b[49m"},
-      {"bgGrey", "\x1b[100m", "\x1b[49m"},
-      {"bgBlackBright", "\x1b[100m", "\x1b[49m"},
-      {"bgRedBright", "\x1b[101m", "\x1b[49m"},
-      {"bgGreenBright", "\x1b[102m", "\x1b[49m"},
-      {"bgYellowBright", "\x1b[103m", "\x1b[49m"},
-      {"bgBlueBright", "\x1b[104m", "\x1b[49m"},
-      {"bgMagentaBright", "\x1b[105m", "\x1b[49m"},
-      {"bgCyanBright", "\x1b[106m", "\x1b[49m"},
-      {"bgWhiteBright", "\x1b[107m", "\x1b[49m"},
+    {"reset", "\x1b[0m", "\x1b[0m"},
+    {"bold", "\x1b[1m", "\x1b[22m"},
+    {"dim", "\x1b[2m", "\x1b[22m"},
+    {"italic", "\x1b[3m", "\x1b[23m"},
+    {"underline", "\x1b[4m", "\x1b[24m"},
+    {"blink", "\x1b[5m", "\x1b[25m"},
+    {"inverse", "\x1b[7m", "\x1b[27m"},
+    {"hidden", "\x1b[8m", "\x1b[28m"},
+    {"strikethrough", "\x1b[9m", "\x1b[29m"},
+    {"doubleunderline", "\x1b[21m", "\x1b[24m"},
+    {"black", "\x1b[30m", "\x1b[39m"},
+    {"red", "\x1b[31m", "\x1b[39m"},
+    {"green", "\x1b[32m", "\x1b[39m"},
+    {"yellow", "\x1b[33m", "\x1b[39m"},
+    {"blue", "\x1b[34m", "\x1b[39m"},
+    {"magenta", "\x1b[35m", "\x1b[39m"},
+    {"cyan", "\x1b[36m", "\x1b[39m"},
+    {"white", "\x1b[37m", "\x1b[39m"},
+    {"bgBlack", "\x1b[40m", "\x1b[49m"},
+    {"bgRed", "\x1b[41m", "\x1b[49m"},
+    {"bgGreen", "\x1b[42m", "\x1b[49m"},
+    {"bgYellow", "\x1b[43m", "\x1b[49m"},
+    {"bgBlue", "\x1b[44m", "\x1b[49m"},
+    {"bgMagenta", "\x1b[45m", "\x1b[49m"},
+    {"bgCyan", "\x1b[46m", "\x1b[49m"},
+    {"bgWhite", "\x1b[47m", "\x1b[49m"},
+    {"framed", "\x1b[51m", "\x1b[54m"},
+    {"overlined", "\x1b[53m", "\x1b[55m"},
+    {"gray", "\x1b[90m", "\x1b[39m"},
+    {"redBright", "\x1b[91m", "\x1b[39m"},
+    {"greenBright", "\x1b[92m", "\x1b[39m"},
+    {"yellowBright", "\x1b[93m", "\x1b[39m"},
+    {"blueBright", "\x1b[94m", "\x1b[39m"},
+    {"magentaBright", "\x1b[95m", "\x1b[39m"},
+    {"cyanBright", "\x1b[96m", "\x1b[39m"},
+    {"whiteBright", "\x1b[97m", "\x1b[39m"},
+    {"bgGray", "\x1b[100m", "\x1b[49m"},
+    {"bgRedBright", "\x1b[101m", "\x1b[49m"},
+    {"bgGreenBright", "\x1b[102m", "\x1b[49m"},
+    {"bgYellowBright", "\x1b[103m", "\x1b[49m"},
+    {"bgBlueBright", "\x1b[104m", "\x1b[49m"},
+    {"bgMagentaBright", "\x1b[105m", "\x1b[49m"},
+    {"bgCyanBright", "\x1b[106m", "\x1b[49m"},
+    {"bgWhiteBright", "\x1b[107m", "\x1b[49m"},
+    {"grey", "\x1b[90m", "\x1b[39m"},
+    {"blackBright", "\x1b[90m", "\x1b[39m"},
+    {"bgGrey", "\x1b[100m", "\x1b[49m"},
+    {"bgBlackBright", "\x1b[100m", "\x1b[49m"},
+    {"faint", "\x1b[2m", "\x1b[22m"},
+    {"crossedout", "\x1b[9m", "\x1b[29m"},
+    {"strikeThrough", "\x1b[9m", "\x1b[29m"},
+    {"crossedOut", "\x1b[9m", "\x1b[29m"},
+    {"conceal", "\x1b[8m", "\x1b[28m"},
+    {"swapColors", "\x1b[7m", "\x1b[27m"},
+    {"swapcolors", "\x1b[7m", "\x1b[27m"},
+    {"doubleUnderline", "\x1b[21m", "\x1b[24m"},
 };
 
-static int tsi_style_index(TsString *name) {
-  if (!name) return -1;
-  const char *n = tsi_cstr(name);
-  for (size_t i = 0; i < sizeof TSI_STYLES / sizeof TSI_STYLES[0]; i++) {
-    if (strcmp(n, TSI_STYLES[i].name) == 0) return (int)i;
-  }
-  return -1;
+enum { TSI_STYLE_COUNT = sizeof TSI_STYLES / sizeof TSI_STYLES[0] };
+
+// One style of a format. `index` is its row, or -1 for a hex colour, whose
+// opening code is written into `hex` and which ends as every foreground does.
+typedef struct {
+  int index;
+  char hex[24];
+} TsiStyle;
+
+static const char *style_on(const TsiStyle *s) {
+  return s->index < 0 ? s->hex : TSI_STYLES[s->index].on;
 }
 
-// `#rgb` and `#rrggbb`, which node writes as a 24-bit foreground and turns off
-// with the same code a named colour uses. The three-digit form doubles each
-// digit, so `#f80` is `#ff8800` and not `#0f0800`.
-static int tsi_style_hex(TsString *name, char *out, size_t cap) {
-  if (!name) return 0;
-  const char *n = tsi_cstr(name);
-  size_t len = strlen(n);
-  if (n[0] != '#' || (len != 4 && len != 7)) return 0;
+static const char *style_off(const TsiStyle *s) {
+  return s->index < 0 ? "\x1b[39m" : TSI_STYLES[s->index].off;
+}
+
+// Node's `keepClose`, which is the codes 1 and 2. Bold and dim end with the
+// one code, 22, so an ending found inside the text may be the other one's: it
+// stays where it is and this style is opened again after it.
+static int style_keep(const TsiStyle *s) {
+  if (s->index < 0) return 0;
+  const char *on = TSI_STYLES[s->index].on;
+  return (on[2] == '1' || on[2] == '2') && on[3] == 'm';
+}
+
+// `#rgb` and `#rrggbb`, which node writes as a 24-bit foreground. The
+// three-digit form doubles each digit, so `#f80` is `#ff8800` and not
+// `#0f0800`. Answers 0 for anything else that starts with the `#`.
+static int style_hex(const char *n, size_t len, char *out, size_t cap) {
+  if (len != 4 && len != 7) return 0;
   int v[6];
   for (size_t i = 1; i < len; i++) {
     char c = n[i];
@@ -2768,94 +2785,212 @@ static int tsi_style_hex(TsString *name, char *out, size_t cap) {
     g = v[2] * 16 + v[3];
     b = v[4] * 16 + v[5];
   }
-  return snprintf(out, cap, "\x1b[38;2;%d;%d;%dm", r, g, b) > 0;
+  snprintf(out, cap, "\x1b[38;2;%d;%d;%dm", r, g, b);
+  return 1;
 }
 
-[[noreturn]] static void tsi_style_invalid(void) {
-  tsi_throw_message("The value of \"format\" is invalid for argument 'format'");
+enum { STYLE_NONE, STYLE_ONE, STYLE_NOT_A_NAME, STYLE_NOT_A_HEX };
+
+// What one name of a format asks for, in the order node asks it: `none` is no
+// style at all, a name starting `#` is a hex colour or nothing, and anything
+// else is a row of the table or nothing.
+static int style_resolve(TsString *name, TsiStyle *out) {
+  const char *n = ts_str_flatten(name);
+  const size_t len = (size_t)name->len;
+  if (len == 4 && memcmp(n, "none", 4) == 0) return STYLE_NONE;
+  if (len && n[0] == '#') {
+    out->index = -1;
+    return style_hex(n, len, out->hex, sizeof out->hex) ? STYLE_ONE : STYLE_NOT_A_HEX;
+  }
+  for (int i = 0; i < TSI_STYLE_COUNT; i++) {
+    const char *row = TSI_STYLES[i].name;
+    if (strlen(row) == len && memcmp(row, n, len) == 0) {
+      out->index = i;
+      return STYLE_ONE;
+    }
+  }
+  return STYLE_NOT_A_NAME;
 }
 
-TsString *ts_style_text(void *fmt, TsString *text, int32_t validate) {
+// The string an `unknown` holds, or NULL where it holds anything else.
+static TsString *style_name(void *value) {
+  const uintptr_t bits = (uintptr_t)value;
+  void *bare = (void *)(bits & ~(uintptr_t)7);
+  return bare && tsi_unknown_slot[bits & 7] == TSI_UNK_STR ? bare : NULL;
+}
+
+// What `util.inspect` writes for a value, which only the program's own printer
+// can say of anything but a string: the walk is emitted, so the compiler hands
+// it over wherever a format's type leaves room for something that is not a
+// name.
+typedef TsString *(*TsStyleReceived)(void *value);
+
+// Node's `ERR_INVALID_ARG_VALUE`, which ends with the refused value as
+// `util.inspect` writes it, its first 128 code units where there are more.
+// Takes `shown`.
+[[noreturn]] static void style_refuse(TsString *shown, int how) {
+  const int cut = shown->u16len > 128;
+  if (cut) {
+    TsString *head = ts_str_slice(shown, 0, 128, 1);
+    ts_str_drop(shown);
+    shown = head;
+  }
+  // The longest this gets is the 56 names, under 800 bytes with their quotes
+  // and commas, and 128 code units of the value at three bytes each.
+  char msg[1536];
+  size_t at = (size_t)snprintf(msg, sizeof msg, "The argument 'format' must be ");
+  if (how == STYLE_NOT_A_HEX) {
+    at += (size_t)snprintf(msg + at, sizeof msg - at, "a valid hex color (#RGB or #RRGGBB)");
+  } else {
+    at += (size_t)snprintf(msg + at, sizeof msg - at, "one of: ");
+    for (int i = 0; i < TSI_STYLE_COUNT; i++) {
+      at += (size_t)snprintf(msg + at, sizeof msg - at, "%s'%s'", i ? ", " : "",
+                             TSI_STYLES[i].name);
+    }
+  }
+  snprintf(msg + at, sizeof msg - at, ". Received %s%s", tsi_cstr(shown), cut ? "..." : "");
+  ts_str_drop(shown);
+  tsi_throw_coded("TypeError", "ERR_INVALID_ARG_VALUE", msg);
+}
+
+// Node's `replaceCloseCode`. Text that already ends this style part of the way
+// through would leave everything after that point unstyled, so each ending
+// that is not the text's last bytes has the opening code written after it, or
+// in place of it where the two do not share an ending. Answers NULL where
+// there is none to rewrite, which is nearly always, and a `malloc` block of
+// `*out_n` bytes otherwise.
+static char *style_reopen(const char *s, int64_t n, const TsiStyle *style, int64_t *out_n) {
+  const char *off = style_off(style);
+  const char *on = style_on(style);
+  const int64_t off_n = (int64_t)strlen(off);
+  const int64_t on_n = (int64_t)strlen(on);
+  const int keep = style_keep(style);
+  int64_t count = 0;
+  for (int64_t i = tsi_find_sub(s, n, off, off_n, 0); i >= 0 && i + off_n < n;
+       i = tsi_find_sub(s, n, off, off_n, i + off_n)) {
+    count++;
+  }
+  if (!count) return NULL;
+
+  *out_n = n + count * (keep ? on_n : on_n - off_n);
+  char *out = malloc((size_t)*out_n);
+  if (!out) trap("out of memory styling text");
+  char *o = out;
+  int64_t last = 0;
+  for (int64_t i = tsi_find_sub(s, n, off, off_n, 0); i >= 0 && i + off_n < n;
+       i = tsi_find_sub(s, n, off, off_n, last)) {
+    const int64_t kept = i - last + (keep ? off_n : 0);
+    memcpy(o, s + last, (size_t)kept);
+    o += kept;
+    memcpy(o, on, (size_t)on_n);
+    o += on_n;
+    last = i + off_n;
+  }
+  memcpy(o, s + last, (size_t)(n - last));
+  return out;
+}
+
+int64_t ts_array_unknown_next(void *value, int64_t position, uint64_t *out);
+
+TsString *ts_style_text(void *fmt, TsString *text, int32_t validate, TsStdio *stream,
+                        TsStyleReceived received) {
+  const int plain = validate && !tsi_stdio_colorize(stream);
+
+  // Every name is read before anything is built, because node refuses a name
+  // it has no style for even where it is about to write no colour at all.
+  TsiStyle few[8];
+  TsiStyle *styles = few;
+  int64_t n = 0;
+  const uintptr_t bits = (uintptr_t)fmt;
+  TsArray *list = (void *)(bits & ~(uintptr_t)7);
+  if (!list || tsi_unknown_slot[bits & 7] != TSI_UNK_ARR) list = NULL;
+  if (list && list->len > (int64_t)(sizeof few / sizeof few[0])) {
+    styles = malloc((size_t)list->len * sizeof *styles);
+    if (!styles) trap("out of memory styling text");
+  }
+  // The list may be a `string[]` that crossed into the `unknown` or an array
+  // of `unknown`s; the descriptor says which, and under any other a slot is
+  // not a name whatever it holds.
+  const int32_t held = list && list->eops ? list->eops->any : TSI_ANY_NONE;
+  for (int64_t i = 0; i < (list ? list->len : 1); i++) {
+    TsString *name = list ? NULL : style_name(fmt);
+    if (held == TSI_ANY_STR || held == TSI_ANY_UNKNOWN) {
+      void *slot;
+      memcpy(&slot, list->data + i * list->elem_size, sizeof slot);
+      name = held == TSI_ANY_UNKNOWN ? style_name(slot) : slot == tsi_null ? NULL : slot;
+    }
+    const int how = name ? style_resolve(name, &styles[n]) : STYLE_NOT_A_NAME;
+    if (how == STYLE_ONE) n++;
+    if (how == STYLE_ONE || how == STYLE_NONE) continue;
+    if (styles != few) free(styles);
+    if (name) style_refuse(tsi_inspect_str(name), how);
+    // The refused slot as an `unknown`, whatever the list holds its slots as,
+    // which is a reference of its own where it came out of the list.
+    uint64_t word = bits;
+    if (list) ts_array_unknown_next(list, i, &word);
+    void *value = tsi_word_ptr(word);
+    // A list typed as names comes with no printer, and the one thing it can
+    // hold that is not a name is a slot nothing was written to.
+    if (!received && value && value != tsi_null) {
+      trap("styleText was handed a format its type ruled out");
+    }
+    TsString *shown =
+        received ? received(value) : ts_str_new_lit(value ? "null" : "undefined");
+    if (list && tsi_unknown_ops->drop) tsi_unknown_ops->drop(value);
+    style_refuse(shown, how);
+  }
+
   // The convention is that a helper borrows its arguments and the value it
   // hands back belongs to the caller, so the paths that answer with the text
   // unchanged take a reference to it. Without that the caller released a
   // string it had never been given, and the block went back to the allocator
   // while the array that held it still pointed at it: a help heading came out
   // as whatever was written there next.
-  if (validate && !isatty(1)) {
+  if (plain || n == 0) {
+    if (styles != few) free(styles);
     ts_str_dup(text);
     return text;
   }
 
-  // At most one style per name, and the names are read out of whichever shape
-  // the tag says the format is. A hex colour has no entry in the table, so its
-  // prefix is built here and the suffix is the one every foreground uses.
-  int idx[64];
-  char hex[64][24];
-  int n = 0;
-  uintptr_t bits = (uintptr_t)fmt;
-  void *bare = (void *)(bits & ~(uintptr_t)7);
-  int slot = bare ? tsi_unknown_slot[bits & 7] : TSI_UNK_NULL;
-  if (slot == TSI_UNK_STR) {
-    hex[0][0] = 0;
-    idx[0] = tsi_style_index(bare);
-    if (idx[0] < 0 && !tsi_style_hex(bare, hex[0], sizeof hex[0])) tsi_style_invalid();
-    n = 1;
-  } else if (slot == TSI_UNK_ARR) {
-    const TsArray *a = bare;
-    // The list may be a `string[]` that crossed into the `unknown` or an
-    // array of `unknown`s the reader built; the descriptor says which, and a
-    // container that can say neither is not a format at all.
-    int tagged = a->eops && a->eops->any == TSI_ANY_UNKNOWN;
-    if (!tagged && !(a->eops && a->eops->any == TSI_ANY_STR)) tsi_style_invalid();
-    for (int64_t i = 0; i < a->len; i++) {
-      if (n == (int)(sizeof idx / sizeof idx[0])) tsi_style_invalid();
-      void *e;
-      memcpy(&e, a->data + i * a->elem_size, sizeof e);
-      TsString *name = tagged ? (TsString *)((uintptr_t)e & ~(uintptr_t)7) : e;
-      if (tagged && e && tsi_unknown_slot[(uintptr_t)e & 7] != TSI_UNK_STR) {
-        tsi_style_invalid();
-      }
-      hex[n][0] = 0;
-      idx[n] = tsi_style_index(name);
-      if (idx[n] < 0 && !tsi_style_hex(name, hex[n], sizeof hex[n])) tsi_style_invalid();
-      n++;
-    }
-  } else {
-    tsi_style_invalid();
-  }
-  if (n == 0) {
-    ts_str_dup(text);
-    return text;
-  }
-
-  // A hex colour turns off with the same code a named foreground does.
-  static const char *HEX_OFF = "\x1b[39m";
+  const char *body = ts_str_flatten(text);
+  int64_t body_n = text->len;
+  char *rewritten = NULL;
   int64_t on = 0, off = 0;
-  for (int i = 0; i < n; i++) {
-    on += (int64_t)strlen(idx[i] < 0 ? hex[i] : TSI_STYLES[idx[i]].on);
-    off += (int64_t)strlen(idx[i] < 0 ? HEX_OFF : TSI_STYLES[idx[i]].off);
+  for (int64_t i = 0; i < n; i++) {
+    on += (int64_t)strlen(style_on(&styles[i]));
+    off += (int64_t)strlen(style_off(&styles[i]));
+    int64_t next_n;
+    char *next = style_reopen(body, body_n, &styles[i], &next_n);
+    if (!next) continue;
+    free(rewritten);
+    rewritten = next;
+    body = next;
+    body_n = next_n;
   }
-  int64_t len = on + text->len + off;
+
+  const int64_t len = on + body_n + off;
   char *out = tsi_bump_k((size_t)len + 1, TS_K_STR_DATA);
   char *o = out;
-  for (int i = 0; i < n; i++) {
-    const char *code = idx[i] < 0 ? hex[i] : TSI_STYLES[idx[i]].on;
-    size_t k = strlen(code);
+  for (int64_t i = 0; i < n; i++) {
+    const char *code = style_on(&styles[i]);
+    const size_t k = strlen(code);
     memcpy(o, code, k);
     o += k;
   }
-  memcpy(o, ts_str_flatten(text), (size_t)text->len);
-  o += text->len;
+  memcpy(o, body, (size_t)body_n);
+  o += body_n;
   // Off in the reverse order, so the innermost style is the first to end.
-  for (int i = n - 1; i >= 0; i--) {
-    const char *code = idx[i] < 0 ? HEX_OFF : TSI_STYLES[idx[i]].off;
-    size_t k = strlen(code);
+  for (int64_t i = n - 1; i >= 0; i--) {
+    const char *code = style_off(&styles[i]);
+    const size_t k = strlen(code);
     memcpy(o, code, k);
     o += k;
   }
   *o = 0;
-  return tsi_str_known(out, len, text->u16len + on + off);
+  free(rewritten);
+  if (styles != few) free(styles);
+  // Every byte added is an escape sequence's, so the two lengths grow alike.
+  return tsi_str_known(out, len, text->u16len + (len - text->len));
 }
 
 static const char B64A[] =

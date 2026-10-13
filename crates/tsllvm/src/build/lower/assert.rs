@@ -76,7 +76,7 @@ impl<'a> Builder<'a> {
     /// One value as `util.inspect` writes it, which is what node's assertion
     /// messages are made of. The walk is `console`'s, so a value reads the
     /// same in a failure as it does in a `console.log` of it.
-    fn assert_inspect(&mut self, o: Operand, ty: &Ty, repr: Repr) -> R<Operand> {
+    pub(in crate::build) fn assert_inspect(&mut self, o: Operand, ty: &Ty, repr: Repr) -> R<Operand> {
         self.ins_one(o, ty, repr, 0)?;
         let s = self.rt_call("ts_ins_take", vec![], Ty::Str, Repr::F64);
         Ok(self.into_temp(s, Ty::Str, Repr::F64))

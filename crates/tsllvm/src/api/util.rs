@@ -29,15 +29,20 @@ members! {
             Lower::Rt("ts_strip_vt", &[At(0)]);
         // `styleText(format, text[, options])`. The format is one style name
         // or a list of them applied in order, and the codes are written only
-        // where the destination is a terminal unless `validateStream: false`
-        // says otherwise; both are node's own rules.
+        // where the stream the options name takes colour unless
+        // `validateStream: false` says otherwise; both are node's own rules.
         //
         // The first parameter is `unknown` because this table has no spelling
         // for `string | string[]`: a union with no layout in common is
-        // interned per program and this list is `'static`. The lowering is
-        // what refuses anything else, by name and before the program runs,
-        // where node throws at the call.
-        opt2 styleText(Unknown, Str, Opts) -> Str =
+        // interned per program and this list is `'static`. What is not a name
+        // is refused where node refuses it, at the call and in node's words.
+        //
+        // The options are a layout and not an `Opts` read off a literal,
+        // because a program keeps this member as a value and calls it later:
+        // the function it holds needs a type for the bag it is handed, and
+        // `{ stream }` written at that call is built as one.
+        opt2 styleText(Unknown, Str, (Opt<(Rec<StyleTextOptions>)>)) -> Str
+            value crate::build::lower::console::style_text_value =
             Lower::Custom(crate::build::lower::console::style_text);
         // A string here cannot hold a lone surrogate at all, which
         // `tests/divergent/surrogates.ts` records, so this is the identity

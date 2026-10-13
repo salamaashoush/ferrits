@@ -2563,21 +2563,137 @@ pub fn util_text<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     b.util_text(cx.name(), cx.call)
 }
 
-/// Whether a value of this type is a format `styleText` accepts: one style
-/// name, or a list of them.
-fn is_style_format(t: &Ty, sums: &[crate::infer::SumInfo]) -> bool {
-    match t {
-        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => true,
-        // A list written at the call takes its element type from the
-        // position, which declares an `unknown`; the runtime reads the
-        // descriptor either way and refuses an element that is not a name.
-        Ty::Array(e) => {
-            matches!(**e, Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Unknown)
+/// Whether a format can only be names: by its type, or by being a list written
+/// at the call whose every member is a string.
+///
+/// The runtime refuses what is not a name in node's words, which end with the
+/// value as `util.inspect` writes it, and for an object that is a walk only
+/// emitted code can make. A format that can only be names never needs one, so
+/// a program that styles with names does not carry the printer.
+fn only_names<'a>(b: &Builder<'a>, fmt: &'a Expression<'a>) -> bool {
+    fn by_type(t: &Ty, sums: &[crate::infer::SumInfo]) -> bool {
+        match t {
+            Ty::Array(e) => e.is_str(),
+            Ty::Sum(i) => sums
+                .get(*i as usize)
+                .is_some_and(|s| s.members.iter().all(|m| by_type(m, sums))),
+            _ => t.is_str(),
         }
-        Ty::Sum(i) => sums
-            .get(*i as usize)
-            .is_some_and(|s| s.members.iter().all(|m| is_style_format(m, sums))),
-        _ => false,
+    }
+    if by_type(&b.node_ty(fmt.node_id()), &b.a.sums) {
+        return true;
+    }
+    // A list written at the call takes its element type from the position,
+    // which declares an `unknown`, so its members are asked one at a time.
+    let Expression::ArrayExpression(list) = fmt.without_parentheses() else { return false };
+    list.elements
+        .iter()
+        .all(|e| e.as_expression().is_some_and(|e| b.node_ty(e.node_id()).is_str()))
+}
+
+impl<'a> Builder<'a> {
+    /// The function the runtime calls for the text of a format that is neither
+    /// a name nor a primitive: `util.inspect` of it. One for the program.
+    fn style_received(&mut self) -> R<Operand> {
+        let name = "ts.style.received";
+        if !self.extra.iter().any(|body| body.name == name) {
+            let saved = self.swap_out();
+            self.body = Body::new(name.to_string(), (Ty::Str, Repr::F64));
+            let value = self.body.new_local(Ty::Unknown, Repr::F64, None);
+            self.body.params.push(value);
+            let entry = self.fresh();
+            self.start_entry(entry);
+            let shown = self.assert_inspect(Operand::Copy(Place::Local(value)), &Ty::Unknown, Repr::F64);
+            if let Ok(shown) = &shown {
+                self.terminate(Term::Return(Some(shown.clone())));
+            }
+            let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+            self.swap_in(saved);
+            shown?;
+            self.extra.push(body);
+        }
+        Ok(Operand::Const(Const::FnRef(name.to_string())))
+    }
+
+    /// `validateStream` as the flag the runtime takes, which is on unless the
+    /// member is there and false.
+    fn style_validates(&mut self, flag: Operand, ty: &Ty, repr: Repr) -> Operand {
+        let out = self.temp(Ty::Bool, Repr::Int);
+        let unset = self.is_undefined(flag.clone(), ty);
+        let (absent, given, done) = (self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: unset, then: absent, else_: given });
+        self.start(absent);
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(true)))));
+        self.terminate(Term::Goto(done));
+        self.start(given);
+        let (rv, _, _) = self.convert(RValue::Use(flag), ty.clone(), repr, &Ty::Bool, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(done));
+        self.start(done);
+        Operand::Copy(Place::Local(out))
+    }
+
+    /// What a `StyleTextOptions` that may not have been passed asks for:
+    /// whether the stream is asked at all, and the stream, absent where
+    /// `process.stdout` is the one to ask.
+    fn style_options(&mut self, opts: Operand, ty: &Ty) -> R<(Operand, Operand)> {
+        let held = ty.inner().clone();
+        let (flag_ty, stream_ty) = (Ty::Bool.opt(), Ty::Stdio.opt());
+        let validate = self.temp(Ty::Bool, Repr::Int);
+        let stream = self.temp(stream_ty.clone(), Repr::F64);
+        let missing = self.is_undefined(opts.clone(), ty);
+        let (absent, given, done) = (self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: missing, then: absent, else_: given });
+        self.start(absent);
+        self.emit(StmtKind::Assign(Place::Local(validate), RValue::Use(Operand::Const(Const::Bool(true)))));
+        self.emit(StmtKind::Assign(Place::Local(stream), RValue::Use(Operand::Const(Const::Undef))));
+        self.terminate(Term::Goto(done));
+        self.start(given);
+        // Through `member_value`, because the layout is a view wherever a
+        // program passes a value of another one that has these members.
+        let (flag, got, repr) = self.member_value(opts.clone(), &held, "validateStream", &flag_ty)?;
+        let flag = self.into_temp(flag, got.clone(), repr);
+        let on = self.style_validates(flag, &got, repr);
+        self.emit(StmtKind::Assign(Place::Local(validate), RValue::Use(on)));
+        let (to, got, repr) = self.member_value(opts, &held, "stream", &stream_ty)?;
+        let (to, _, _) = self.convert(to, got, repr, &stream_ty, Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(stream), to));
+        self.terminate(Term::Goto(done));
+        self.start(done);
+        Ok((Operand::Copy(Place::Local(validate)), Operand::Copy(Place::Local(stream))))
+    }
+
+    /// The same two out of options written at the call, each member read
+    /// where it stands, so the call makes no object to carry them. `None` is
+    /// a literal this cannot read member by member, a spread in it or a
+    /// computed key, which is built as the layout and read as any other.
+    fn style_options_written(&mut self, written: &'a ObjectExpression<'a>) -> R<Option<(Operand, Operand)>> {
+        let mut members = Vec::with_capacity(written.properties.len());
+        for p in &written.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else { return Ok(None) };
+            let name = p.key.static_name();
+            let known = matches!(name.as_deref(), Some("validateStream" | "stream"));
+            if !known || p.computed || p.method || p.kind != PropertyKind::Init {
+                return Ok(None);
+            }
+            members.push((name.as_deref() == Some("stream"), &p.value));
+        }
+        let mut validate = Operand::Const(Const::Bool(true));
+        let mut stream = Operand::Const(Const::Undef);
+        for (is_stream, value) in members {
+            if is_stream {
+                let (rv, t, r) = self.expr_as(value, &Ty::Stdio.opt(), Repr::F64)?;
+                stream = self.materialise(rv, t, r);
+            } else if let Expression::BooleanLiteral(flag) = value.without_parentheses() {
+                validate = Operand::Const(Const::Bool(flag.value));
+            } else {
+                let want = Ty::Bool.opt();
+                let (rv, t, r) = self.expr_as(value, &want, Repr::F64)?;
+                let flag = self.materialise(rv, t.clone(), r);
+                validate = self.style_validates(flag, &t, r);
+            }
+        }
+        Ok(Some((validate, stream)))
     }
 }
 
@@ -2585,9 +2701,9 @@ fn is_style_format(t: &Ty, sums: &[crate::infer::SumInfo]) -> bool {
 ///
 /// The format is one style name or a list of them, which the api table cannot
 /// spell: a union with no layout in common is interned per program and that
-/// table is `'static`. So the parameter is declared `unknown` and the check is
-/// here, where the argument's own type is in front of us; the runtime reads
-/// the tag to tell the one case from the other.
+/// table is `'static`. So the parameter is declared `unknown`, the runtime
+/// reads the tag to tell the one case from the other, and a value that is
+/// neither is refused there, at the call, as node refuses it.
 pub fn style_text<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let (Some(fmt), Some(text)) = (
         cx.call.arguments.first().and_then(|a| a.as_expression()),
@@ -2595,22 +2711,43 @@ pub fn style_text<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> 
     ) else {
         return err(b.file, cx.span, "`styleText` takes a format and the text to style");
     };
-    let ft = b.node_ty(fmt.node_id());
-    if !is_style_format(ft.inner(), &b.a.sums) {
-        return err(
-            b.file,
-            cx.span,
-            format!("`styleText` takes a style name or a list of them, not a `{ft}`"),
-        );
-    }
+    let received =
+        if only_names(b, fmt) { Operand::Const(Const::Undef) } else { b.style_received()? };
     let (rv, t, r) = b.expr_as(fmt, &Ty::Unknown, Repr::F64)?;
     let f = b.materialise(rv, t, r);
     let (rv, t, r) = b.expr_as(text, &Ty::Str, Repr::F64)?;
     let s = b.materialise(rv, t, r);
     let opts = cx.call.arguments.get(2).and_then(|a| a.as_expression());
-    let validate = b.literal_flag_opt(opts, "validateStream", cx.span)?.unwrap_or(true);
-    let v = Operand::Const(Const::Int(i64::from(validate)));
-    Ok((b.rt_call("ts_style_text", vec![f, s, v], Ty::Str, Repr::F64), Ty::Str, Repr::F64))
+    let written = match opts.map(Expression::without_parentheses) {
+        Some(Expression::ObjectExpression(o)) => b.style_options_written(o)?,
+        _ => None,
+    };
+    let (validate, stream) = match (written, opts) {
+        (Some(read), _) => read,
+        (None, None) => (Operand::Const(Const::Bool(true)), Operand::Const(Const::Undef)),
+        (None, Some(opts)) => {
+            let want = b.api_signature(cx.member, &Ty::Void, cx.span)?.params[2].clone().opt();
+            let (rv, t, r) = b.expr_as(opts, &want, Repr::F64)?;
+            let o = b.into_temp(rv, t.clone(), r);
+            b.style_options(o, &t)?
+        }
+    };
+    let args = vec![f, s, validate, stream, received];
+    Ok((b.rt_call("ts_style_text", args, Ty::Str, Repr::F64), Ty::Str, Repr::F64))
+}
+
+/// The same member read as a value: a function over its three parameters,
+/// the options arriving as the layout the signature names.
+pub fn style_text_value<'a>(
+    b: &mut Builder<'a>, values: &[(Operand, Ty, Repr)], span: Span,
+) -> R<(RValue, Ty, Repr)> {
+    let [(format, _, _), (text, _, _), (opts, opts_ty, _)] = values else {
+        return err(b.file, span, "`styleText` as a value takes a format, the text and its options");
+    };
+    let (validate, stream) = b.style_options(opts.clone(), opts_ty)?;
+    let received = b.style_received()?;
+    let args = vec![format.clone(), text.clone(), validate, stream, received];
+    Ok((b.rt_call("ts_style_text", args, Ty::Str, Repr::F64), Ty::Str, Repr::F64))
 }
 
 /// A method on a `Console`, which is the global's run against that object's

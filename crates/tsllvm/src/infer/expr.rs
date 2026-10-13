@@ -809,6 +809,14 @@ impl<'a> Infer<'a> {
                         if let Some(t) = crate::api::property(&module, &member) {
                             return t;
                         }
+                        // A member imported by name and read rather than
+                        // called, which is the function `util.styleText`
+                        // read off the namespace is.
+                        if let Some(t) = crate::api::find(&module, &member)
+                            .and_then(|entry| self.api_value_type(entry, id.span))
+                        {
+                            return t;
+                        }
                     }
                     if let Some(dep @ (Dep::File(_) | Dep::Builtin(_))) = self.a.namespaces.get(&s).copied() {
                         return Ty::Module(dep);
@@ -3839,7 +3847,7 @@ impl<'a> Infer<'a> {
             None => {}
         }
         if let Some(entry) = crate::api::find(class, prop) {
-            if let Some(ty) = entry.value_type() { return ty; }
+            if let Some(ty) = self.api_value_type(entry, span) { return ty; }
             // Only where the table says so. This used to fire for every member
             // it found, so a class that is also a surface reported its built
             // members as unimplemented: `Error.isError` is a line in
@@ -4111,7 +4119,7 @@ impl<'a> Infer<'a> {
             return self.static_member_ty(&c, &prop, m.span);
         }
         if let Some(g) = self.global_name(&m.object) {
-            if let Some(ty) = crate::api::find(&g, &prop).and_then(crate::api::Member::value_type) {
+            if let Some(ty) = crate::api::find(&g, &prop).and_then(|member| self.api_value_type(member, m.span)) {
                 return ty;
             }
             if g == "Math" || g == "Number" {

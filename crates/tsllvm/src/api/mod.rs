@@ -282,6 +282,11 @@ pub trait Ret {
     fn intern_record(&mut self, _name: &str, fields: Vec<crate::infer::Field>) -> u32 {
         self.intern_shape(fields)
     }
+    /// The same layout as a declaration names it, which makes no object: the
+    /// order the fields arrive in is not one any value was written in.
+    fn intern_spelled(&mut self, fields: Vec<crate::infer::Field>) -> u32 {
+        self.intern_shape(fields)
+    }
     /// The same, for a layout standing for an object made without a
     /// prototype: a `SELECT`'s row is one and `console.log` prints
     /// `[Object: null prototype]` in front of it. Interned apart from the

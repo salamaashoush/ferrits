@@ -397,6 +397,47 @@ records! {
     }
 }
 
+/// The option bags a program fills and a lowering reads.
+///
+/// Not a record in the sense above. The runtime never sees one, so there is
+/// no C struct for `abi-check` to hold it against, and its members are read
+/// by emitted loads rather than by C at an offset. What it shares with a
+/// record is why it needs a name: a member read as a value is a function, a
+/// function's parameters are types, and the type of `styleText`'s third is a
+/// layout, which is interned per program and cannot be written in a `'static`
+/// table. `Rec<StyleTextOptions>` is how the line spells it, and `find`
+/// answers either table.
+///
+/// Every member is optional, which is what makes one an options bag: `{}`,
+/// `{ stream }` and `{ validateStream: false }` are all the one layout, and
+/// the members are written here as the types they hold when they are there.
+macro_rules! options {
+    ($($name:ident { $($f:ident : $t:tt),* $(,)? })*) => {
+        pub static OPTIONS: &[Record] = &[
+            $(
+                Record {
+                    name: stringify!($name),
+                    omits: &[],
+                    fields: || vec![$(Field {
+                        optional: true,
+                        name: stringify!($f).into(),
+                        ty: t!(&Ty::Void, $t).opt(),
+                        repr: Repr::F64,
+                    }),*],
+                },
+            )*
+        ];
+    };
+}
+
+options! {
+    // `@types/node`'s own name for it. `stream` is the one stream this
+    // compiler has a terminal behind: node takes any stream there, and every
+    // other kind answers `isTTY` with nothing, which is a `styleText` that
+    // colours on `FORCE_COLOR` alone.
+    StyleTextOptions { validateStream: Bool, stream: Stdio }
+}
+
 /// Every record, checked against the C struct of the same name.
 ///
 /// The two halves describe the same bytes and neither reads the other, which
@@ -523,10 +564,23 @@ fn interned_layout(r: &mut dyn Ret, name: &str, null_proto: bool, active: &mut V
         for field in &mut fields {
             field.ty = map_records(&field.ty, &mut |inner| interned_layout(r, inner, false, active))?;
         }
-        Ok(Ty::Shape(if null_proto { r.intern_row(fields) } else { r.intern_record(name, fields) }))
+        Ok(Ty::Shape(if null_proto {
+            r.intern_row(fields)
+        } else if is_options(name) {
+            // The layout a type literal with these members is, and no other:
+            // a value of another layout that has what it reads is passed
+            // through a view of it, which a record's fixed offsets rule out.
+            r.intern_spelled(fields)
+        } else {
+            r.intern_record(name, fields)
+        }))
     })();
     active.pop();
     result
+}
+
+fn is_options(name: &str) -> bool {
+    OPTIONS.iter().any(|o| o.name == name)
 }
 
 /// The record's type in a program that has already been checked.
@@ -559,6 +613,19 @@ fn interned_active(shapes: &[crate::infer::Shape], name: &str, active: &mut Vec<
         sh.fields.len() == want.len()
             && sh.fields.iter().zip(&want).all(|(a, b)| a.name == b.name && a.ty == b.ty)
     };
+    // An options bag has no name to be found by, so it is found by the whole
+    // of what interning keyed it on, which no second layout shares.
+    if is_options(name) {
+        return shapes.iter().position(|sh| {
+            matches(sh)
+                && sh.fields.iter().zip(&want).all(|(a, b)| a.optional == b.optional)
+                && !sh.iface
+                && !sh.null_proto
+                && sh.brands.is_empty()
+                && sh.index_value.is_none()
+                && !sh.name.as_deref().is_some_and(|n| n.starts_with("@rec "))
+        }).map(|i| Ty::Shape(i as u32));
+    }
     let canonical = format!("@rec {name}");
     shapes.iter().position(|sh| sh.name.as_deref() == Some(canonical.as_str()) && matches(sh))
     .or_else(|| shapes.iter().position(matches))
@@ -566,7 +633,7 @@ fn interned_active(shapes: &[crate::infer::Shape], name: &str, active: &mut Vec<
 }
 
 pub fn find(name: &str) -> Option<&'static Record> {
-    RECORDS.iter().find(|r| r.name == name)
+    RECORDS.iter().chain(OPTIONS).find(|r| r.name == name)
 }
 
 /// The record a layout is, where the runtime laid it out, and its layout.
@@ -747,6 +814,26 @@ mod tests {
         let mut active = vec!["CpuInfo".into()];
         assert_eq!(interned_active(&[], "CpuInfo", &mut active), None);
         assert_eq!(active, ["CpuInfo"]);
+    }
+
+    #[test]
+    fn options_are_found_by_their_whole_key() {
+        let fields = layout_fields(find("StyleTextOptions").unwrap());
+        assert!(fields.iter().all(|field| field.optional && field.ty.is_opt()));
+        let required = fields.iter().cloned().map(|mut field| {
+            field.optional = false;
+            field
+        }).collect();
+        let shapes = vec![
+            Shape { fields: required, ..Default::default() },
+            Shape { fields: fields.clone(), null_proto: true, ..Default::default() },
+            Shape { fields: fields.clone(), iface: true, ..Default::default() },
+            Shape { name: Some("@rec StyleTextOptions".into()), fields: fields.clone(), ..Default::default() },
+            Shape { fields, ..Default::default() },
+        ];
+        assert_eq!(interned(&shapes, "StyleTextOptions"), Some(Ty::Shape(4)));
+        assert_eq!(interned(&shapes[..4], "StyleTextOptions"), None);
+        assert!(RECORDS.iter().all(|record| record.name != "StyleTextOptions"));
     }
 
     #[test]

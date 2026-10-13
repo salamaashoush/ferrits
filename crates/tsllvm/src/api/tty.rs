@@ -19,6 +19,12 @@
 //! and node has not, which the contract allows; it means the same thing on
 //! either descriptor, both of them being the tty.
 //!
+//! One thing a program can see does differ, and `util.styleText` is where:
+//! node's `ReadStream` has no `getColorDepth`, so a `stream` that is one takes
+//! colour for being a terminal and for nothing else, `NO_COLOR` included. So
+//! the stream remembers which of the two it was opened as, `process.stdin`
+//! being the one nobody opened, and that is the whole of what the name costs.
+//!
 //! Constructing one is still not a member. `new tty.WriteStream(fd)` is an arm
 //! in `tc_new` and one in `new_expr`, written by hand in two halves that can
 //! disagree, which is why the arity is checked in both.

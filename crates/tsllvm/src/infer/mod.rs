@@ -2019,6 +2019,12 @@ pub struct Analysis {
     /// The module and the exported name, so a type position can ask
     /// `api::builtin_type` the qualified question.
     pub class_imports: HashMap<SymbolId, (String, String)>,
+    /// `import { ReadStream } from "node:tty"` binds the one stream surface
+    /// under `WriteStream`'s name, the two classes being one type here. Which
+    /// of them the program named is kept for the one place it shows: a
+    /// `new ReadStream(fd)` is a stream `util.styleText` asks no colour depth
+    /// of, node's having none to ask.
+    pub tty_readers: HashSet<SymbolId>,
     /// `import * as fs from "node:fs"` and `import * as m from "./m"` bind a
     /// symbol to a whole module.
     pub namespaces: HashMap<SymbolId, Dep>,

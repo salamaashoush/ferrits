@@ -38,6 +38,11 @@ typedef struct TsStdio {
   // that turned it on has to put it back: a program that exits without doing so
   // leaves a shell that echoes nothing.
   int32_t raw;
+  // Whether this is node's `tty.ReadStream`, which is `process.stdin` and a
+  // stream a program opened as one. The two classes are one type here and
+  // differ in one thing a program can see: a `ReadStream` has no
+  // `getColorDepth`, and `styleText` colours for one on being a terminal alone.
+  int32_t reader;
 #ifndef __wasi__
   struct termios saved;
 #endif
@@ -70,6 +75,10 @@ void tsi_stdio_big(TsStdio *s, const char *p, size_t n);
 // sequences, and neither is worth reaching into the struct for.
 int tsi_stdio_fd_of(TsStdio *s);
 int tsi_stdio_is_tty_of(TsStdio *s);
+// Whether text bound for this stream is written with colour, which is node's
+// `shouldColorize`. NULL is `process.stdout`, the stream node asks when it is
+// given none.
+int tsi_stdio_colorize(TsStdio *s);
 // Raw mode, and putting back what was there. `ts_stdio_drop` calls this so a
 // stream that goes out of scope cannot leave the terminal in it.
 void tsi_stdio_raw(TsStdio *s, int on);

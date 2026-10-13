@@ -810,6 +810,25 @@ TsMap *ts_env(void) {
   return env_cache;
 }
 
+// One name out of `process.env` as the program has it now, borrowed, or NULL
+// where it is not there.
+//
+// The table and not `getenv`, for a runtime rule node writes over
+// `process.env`: an assignment there goes into the table and never reaches
+// the C environment, so a program that sets `NO_COLOR` for itself has to be
+// read from where it wrote. A program that never asked for the table cannot
+// have written to it, and is answered without one being built.
+const char *tsi_env_text(const char *name) {
+  if (!env_cache) return getenv(name);
+  const int64_t n = (int64_t)strlen(name);
+  TsString key = {
+      .rc = TS_RC_PERSISTENT, .kind = TS_STR_FLAT, .len = n, .data = name, .u16len = n};
+  const uint64_t *slot = ts_map_slot_str(env_cache, &key);
+  if (!slot) return NULL;
+  TsString *value = tsi_word_ptr(*slot);
+  return value ? tsi_cstr(value) : NULL;
+}
+
 TsString *ts_cwd(void) {
   char buf[4096];
   if (!getcwd(buf, sizeof buf)) return ts_str_new_lit("");

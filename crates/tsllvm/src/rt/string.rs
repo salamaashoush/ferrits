@@ -41,7 +41,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_parse_env", "ptr", &["ptr"], Flag::NOUNWIND),
     // The format arrives as an `unknown`, one style name or a list of them,
     // there being no spelling for `string | string[]` in a `'static` table.
-    rt("ts_style_text", "ptr", &["ptr", "ptr", "i32"], Flag::UNKNOWN),
+    // After the text come `validateStream`, the stream it asks or null for
+    // `process.stdout`, and the program's own printer for a value that is not
+    // a name, null where the format's type admits nothing else.
+    rt("ts_style_text", "ptr", &["ptr", "ptr", "i32", "ptr", "ptr"], Flag::UNKNOWN),
     rt("ts_str_slice", "ptr", &["ptr", "double", "double", "i32"], Flag::NOUNWIND),
     rt("ts_str_substring", "ptr", &["ptr", "double", "double", "i32"], Flag::NOUNWIND),
     rt("ts_str_substr", "ptr", &["ptr", "double", "double", "i32"], Flag::NOUNWIND),

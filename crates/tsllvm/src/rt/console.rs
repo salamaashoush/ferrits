@@ -72,8 +72,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_stdio_fd", "double", &["ptr"], Flag::NOUNWIND),
     rt("ts_stdio_is_tty", "ptr", &["ptr"], Flag::NOUNWIND),
     // A stream over a descriptor the program opened. It refuses one that is
-    // not a terminal, which is what node does and why this can throw.
-    rt("ts_tty_open", "ptr", &["double"], Flag::NONE),
+    // not a terminal, which is what node does and why this can throw. The
+    // flag says it was opened as a `ReadStream`.
+    rt("ts_tty_open", "ptr", &["double", "i32"], Flag::NONE),
     rt("ts_stdio_set_raw", "void", &["ptr", "i32"], Flag::NOUNWIND),
     rt("ts_stdio_is_raw", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_stdio_columns", "double", &["ptr"], Flag::NOUNWIND),

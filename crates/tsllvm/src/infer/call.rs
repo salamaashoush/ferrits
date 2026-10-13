@@ -164,6 +164,9 @@ impl crate::api::Ret for RetCtx<'_, '_> {
     fn intern_record(&mut self, name: &str, fields: Vec<Field>) -> u32 {
         self.inf.intern_runtime_record(name, fields)
     }
+    fn intern_spelled(&mut self, fields: Vec<Field>) -> u32 {
+        self.inf.intern_spelled(fields)
+    }
     fn intern_row(&mut self, fields: Vec<Field>) -> u32 {
         self.inf.intern_row(fields)
     }
@@ -4545,11 +4548,30 @@ impl<'a> Infer<'a> {
         };
         for ty in signature.params.iter_mut().chain(std::iter::once(&mut signature.ret)) {
             match crate::api::record::resolve(&mut context, ty) {
-                Ok(resolved) => *ty = resolved,
+                Ok(resolved) => *ty = context.inf.a.viewed_ty(&resolved),
                 Err(message) => { context.inf.err(span, message); *ty = Ty::Error; }
             }
         }
         signature
+    }
+
+    /// A table member read as a value, which is a function over its
+    /// parameters: the layouts its signature names are interned here as a
+    /// call to it interns them, so the value and the call agree on one.
+    pub(super) fn api_value_type(&mut self, member: &crate::api::Member, span: Span) -> Option<Ty> {
+        let declared = member.value_type()?;
+        let mut context = RetCtx {
+            inf: self, member: member.name, args: Vec::new(), type_args: Vec::new(), names: Vec::new(),
+            opts: Vec::new(), recv: Ty::Void, proves: Vec::new(), at: None,
+            intl: None, query_reads: None,
+        };
+        Some(match crate::api::record::resolve(&mut context, &declared) {
+            Ok(resolved) => context.inf.a.viewed_ty(&resolved),
+            Err(message) => {
+                context.inf.err(span, message);
+                Ty::Error
+            }
+        })
     }
 
     pub(super) fn api_callable(&mut self, surface: &str, name: &str, span: Span) -> Option<crate::api::Sig> {
