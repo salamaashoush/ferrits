@@ -280,9 +280,35 @@ a pattern is matched a member at a time, which is what
 What is left of the seven is a function declared with a `this` parameter
 and held in a class field. Recursive sums other than the JSON document
 still have no `JSON.stringify` writer and no checked read out of an
-`unknown`, both refused by name, and the check stage has no deferred type
-references yet, so a `for...of` over `type Nest = (number | Nest)[]` binds
-an `any` and nothing narrows it.
+`unknown`, both refused by name.
+
+The check stage still read such an alias wrongly where an array held it.
+`type Nest = (number | Nest)[]` was resolved while `Nest` itself was
+resolving, so the name inside it came to the error type and a `for...of`
+over one bound an `any` nothing narrowed: `sum(item)` was refused for
+passing `number | Nest` where a `Nest` was wanted. `tsc` does not read the
+element then. An array, a tuple or a reference to a generic class or
+interface written as the whole of an alias, or anywhere in one where its
+arguments may resolve an alias, is a deferred reference. It keeps its
+node, and its arguments are read from the node the first time something
+asks, through the mapper where the reference is an instantiation
+(`createDeferredTypeReference`, `getTypeArguments`). `ObjectKind::Reference`
+holds the node and the mapper, and its arguments are absent until
+`type_arguments` reads them, so every reader either goes through it or
+says what it does with a reference nothing has read yet. Arguments that
+need themselves are the error type, and are reported as TS4109 and TS4110
+where something asks for them.
+`isTypeParameterPossiblyReferenced` had to become the whole rule for it:
+an alias in a generic function's body is instantiated over the function's
+type parameters whether or not it names one, since what it names may.
+
+`tests/conformance/recursive_array_alias.ts`. On `tsc`'s own baselines the
+cases that agree throughout went from 4132 to 4150 of 5869 and the types
+from 314,668 to 314,862 of 324,952; thirty-three cases lost lines that
+disagreed and none gained one. Two shapes the check stage types now are
+still refused by infer, which has no layout for them: a tuple alias that
+names itself, and two aliases that name each other where one does not also
+name itself.
 
 A store through a key that names several properties, `entry[field] = map`
 with `field` one of two names, took one type across the set. It takes the
