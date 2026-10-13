@@ -2433,6 +2433,16 @@ int64_t ts_array_unknown_next(void *value, int64_t position, uint64_t *out) {
     case TSI_ANY_STR: slot = TSI_UNK_STR; break;
     case TSI_ANY_ARR: slot = TSI_UNK_ARR; break;
     case TSI_ANY_REC: slot = TSI_UNK_REC; break;
+    // The object itself goes in the box, as it does where one is widened on
+    // its own, so what is read out twice is one object.
+    case TSI_ANY_DESC:
+      if (!value || value == tsi_null) {
+        *out = bits;
+        return 1;
+      }
+      if (ops->dup) ops->dup(value);
+      *out = (uint64_t)(uintptr_t)tsi_unknown_desc(value, ops->desc);
+      return 1;
     default: tsi_throw_named("TypeError", "this array has no element conversion to unknown");
   }
   if (ops && ops->dup && ops->any != TSI_ANY_BOOL) ops->dup(value);

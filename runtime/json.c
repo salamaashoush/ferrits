@@ -2449,6 +2449,9 @@ void ts_json_unknown(void *w, void *v, void (*described)(void *w, void *v)) {
   // slot word `word` read out of a typed container, as `any` says.
   int32_t any = TSI_ANY_UNKNOWN;
   uint64_t word = 0;
+  // The box built around an object read out of an array of them, which is
+  // this walk's own to let go of once the object is written.
+  void *held = NULL;
 
   for (;;) {
     int slot;
@@ -2495,6 +2498,7 @@ void ts_json_unknown(void *w, void *v, void (*described)(void *w, void *v)) {
     } else if (slot == TSI_UNK_DESC && described) {
       described(w, v);
     } else if (slot == TSI_UNK_DESC) {
+      if (held) tsi_unknown_ops->drop(held);
       if (st != small) free(st);
       ts_unknown_opaque();
     } else {
@@ -2519,6 +2523,10 @@ void ts_json_unknown(void *w, void *v, void (*described)(void *w, void *v)) {
       // of integers keeps them as integers.
       if (is_obj && st[n].any == TSI_ANY_INT) st[n].any = TSI_ANY_F64;
       n++;
+    }
+    if (held) {
+      tsi_unknown_ops->drop(held);
+      held = NULL;
     }
 
     // Whatever comes next: the following element of the container on top, or
@@ -2584,6 +2592,15 @@ void ts_json_unknown(void *w, void *v, void (*described)(void *w, void *v)) {
         word = (uint64_t)(uintptr_t)ts_load_ptr(at);
       }
       v = (void *)(uintptr_t)word;
+      // An object the compiler laid out is written by the writer a described
+      // box of its type has, so it is put in one for as long as that takes.
+      if (any == TSI_ANY_DESC) {
+        if (v && v != tsi_null) {
+          if (a->eops->dup) a->eops->dup(v);
+          v = held = tsi_unknown_desc(v, a->eops->desc);
+        }
+        any = TSI_ANY_UNKNOWN;
+      }
       f->i++;
       break;
     }

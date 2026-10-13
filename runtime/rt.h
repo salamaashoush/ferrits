@@ -626,6 +626,9 @@ enum {
   TSI_ANY_ARR,
   TSI_ANY_REC,
   TSI_ANY_OPT_NUM,
+  // The slots are pointers to objects of one type the compiler laid out, and
+  // `desc` beside this word is the id a described box of that type carries.
+  TSI_ANY_DESC,
 };
 
 typedef struct TsElemOps {

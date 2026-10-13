@@ -55,6 +55,16 @@ impl TypeRelation<'_> {
         compatible
     }
 
+    /// Whether every slot of a container of this element can be read as an
+    /// `unknown`, describing the object types among them on the way.
+    fn describes_slots(&self, elem: &Ty) -> bool {
+        match elem.inner() {
+            Ty::Array(inner) => self.describes_slots(inner),
+            object @ (Ty::Shape(_) | Ty::Class(_) | Ty::Union(_)) => self.compatible(object, &Ty::Unknown),
+            _ => true,
+        }
+    }
+
     fn value_view(&self, got: &Ty, want: &Ty) {
         let (producer, from, to) = match (got.inner(), want.inner()) {
             (Ty::Promise(from), Ty::Promise(to)) | (Ty::AsyncGen(from), Ty::AsyncGen(to)) => (ValueProducer::Promise, from, to),
@@ -287,7 +297,10 @@ impl TypeRelation<'_> {
             // A container whose elements have no such word is refused here.
             // Reading one back would have to guess, and the alternative to a
             // divergence is stopping.
-            (Ty::Array(e), Ty::Unknown) => crate::ty::describable(e),
+            // An object the compiler laid out is told by the id a described
+            // box carries, so its type is described here as it is where one
+            // object goes in: the array's operations then carry the id.
+            (Ty::Array(e), Ty::Unknown) => crate::ty::describable(e) && self.describes_slots(e),
             (Ty::Dict(e), Ty::Unknown) => self.compatible(e, &Ty::Unknown),
             // Everything else the allocator hands out crosses as a described
             // box: sixteen bytes holding the type's compile-time id and the

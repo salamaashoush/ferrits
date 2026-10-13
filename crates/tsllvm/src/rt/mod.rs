@@ -128,6 +128,11 @@ pub fn any_kind(t: &crate::ty::Ty, int_repr: bool) -> i32 {
         Ty::Bool => 5,
         Ty::Array(_) => 6,
         Ty::Dict(_) => 7,
+        // An object the compiler laid out: the slot is its pointer, and what
+        // says which type is the described id its operations carry beside
+        // this word. One the runtime lays out has the runtime's operations,
+        // which carry neither.
+        Ty::Shape(_) | Ty::Class(_) | Ty::Union(_) => 9,
         _ => 0,
     }
 }

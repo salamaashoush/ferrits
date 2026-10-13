@@ -654,6 +654,13 @@ static TsCloneFn slot_clone(const TsElemOps *ops, void *memo) {
     case TSI_ANY_OPT_NUM: return NULL;
     case TSI_ANY_ARR: return clone_contained_array;
     case TSI_ANY_REC: return clone_contained_record;
+    // An object's own walk, found by the id a box of its type carries.
+    case TSI_ANY_DESC:
+      if (tsi_desc_clone && &tsi_desc_clone_count && ops->desc >= 0 && ops->desc < tsi_desc_clone_count
+          && tsi_desc_clone[ops->desc])
+        return tsi_desc_clone[ops->desc];
+      ((TsCloneMemo *)memo)->refused = "a value of this type could not be cloned";
+      return NULL;
     default:
       ((TsCloneMemo *)memo)->refused = "a container that reached an `unknown` without saying what it holds could not be cloned";
       return NULL;

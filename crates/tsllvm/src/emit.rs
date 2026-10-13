@@ -978,6 +978,9 @@ impl<'a> Emitter<'a> {
             // place a tag is built from the operations rather than from the
             // type: a caught exception, which travels without one.
             let desc = self.desc_id(&ty);
+            // The slot kind that reads by that id means nothing without one,
+            // and a type no program put in an `unknown` has none.
+            let any = if any == 9 && desc < 0 { 0 } else { any };
             let _ = writeln!(
                 m,
                 "@{sym} = internal constant %TsElemOps \

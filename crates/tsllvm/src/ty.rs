@@ -3145,8 +3145,22 @@ pub fn describable(elem: &Ty) -> bool {
         return false;
     }
     match elem.inner() {
-        Ty::Array(e) | Ty::Dict(e) => describable(e),
+        Ty::Array(e) => describable(e),
+        // A record reads its values as `unknown`s through the function it is
+        // handed where it is widened itself, and one held in an array's slot
+        // never is. Its values have to be ones the word alone reads.
+        Ty::Dict(e) => describable(e) && !holds_objects(e),
         _ => true,
+    }
+}
+
+/// Whether a container of this element holds, at any depth, objects the
+/// compiler laid out, which are read by a described id rather than a word.
+fn holds_objects(elem: &Ty) -> bool {
+    match elem.inner() {
+        Ty::Shape(_) | Ty::Class(_) | Ty::Union(_) => true,
+        Ty::Array(e) | Ty::Dict(e) => holds_objects(e),
+        _ => false,
     }
 }
 
