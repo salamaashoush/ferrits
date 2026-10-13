@@ -468,6 +468,15 @@ impl<'a> Infer<'a> {
         let present = match (w, g) {
             _ if w == g => return None,
             (Ty::Shape(_), _) if self.contains_layout(g, w) => g.clone(),
+            // A record where every member the parameter declares is optional
+            // and takes what the record holds: the body reads each by its
+            // name off the record, where a layout would have wanted them
+            // copied out.
+            (Ty::Shape(wi), Ty::Dict(held)) if self.record_serves(*wi, held) => g.clone(),
+            // A union told apart by the same member, each of whose members
+            // is the declared one of that name with more in it: a question
+            // carrying its number handed to what answers the question.
+            (Ty::Union(wu), Ty::Union(gu)) if self.contains_union(*gu, *wu) => g.clone(),
             (Ty::Unknown, _) if depth > 0 && !g.is_opt() => g.clone(),
             (Ty::Array(we), Ty::Array(ge)) => Ty::Array(Box::new(self.element_override(we, ge, depth)?)),
             (Ty::Set(we), Ty::Set(ge)) => Ty::Set(Box::new(self.element_override(we, ge, depth)?)),
@@ -510,6 +519,25 @@ impl<'a> Infer<'a> {
         self.compatible(got, want).then(|| got.clone())
     }
 
+    fn record_serves(&mut self, want: u32, held: &Ty) -> bool {
+        let fields = self.a.shapes[want as usize].fields.clone();
+        !fields.is_empty()
+            && !self.a.shapes[want as usize].iface
+            && fields.iter().all(|f| (f.optional || f.ty.is_opt()) && self.compatible(held, f.ty.inner()))
+    }
+
+    fn contains_union(&mut self, got: u32, want: u32) -> bool {
+        let (from, to) = (self.a.unions[got as usize].clone(), self.a.unions[want as usize].clone());
+        from.tag == to.tag
+            && from.numeric == to.numeric
+            && !from.members.is_empty()
+            && from.members.iter().all(|(literal, member)| {
+                let Some(target) = to.member_of(literal) else { return false };
+                let (held, declared) = (self.a.member_ty(member), self.a.member_ty(&target));
+                held == declared || self.contains_layout(&held, &declared)
+            })
+    }
+
     fn contains_layout(&mut self, got: &Ty, want: &Ty) -> bool {
         let Ty::Shape(w) = want.inner() else { return false };
         let wf = match self.a.shapes.get(*w as usize) {
@@ -539,7 +567,12 @@ impl<'a> Infer<'a> {
         // where the parameter is declared `CommandDef<any>` and the argument
         // is one instantiation of it. What the body then makes of the layout
         // is checked when the body is checked, and reported there.
-        !wf.is_empty() && wf.iter().all(|f| gf.iter().any(|h| h.name == f.name))
+        //
+        // A member the parameter declares optional need not be there: `Bin`
+        // handed to a `Part` that also declares `name?`. The body is then the
+        // one that has to do without it, and says so if it reads it.
+        let held = |f: &Field| gf.iter().any(|h| h.name == f.name);
+        wf.iter().any(held) && wf.iter().all(|f| held(f) || f.optional || f.ty.is_opt())
     }
 
     /// What each type parameter is at this call site.
@@ -1967,7 +2000,7 @@ impl<'a> Infer<'a> {
 /// different one, or is an iterable a call may hand any of.
 fn holds_layout(t: &Ty) -> bool {
     match t.inner() {
-        Ty::Shape(_) | Ty::Gen(_) | Ty::Unknown => true,
+        Ty::Shape(_) | Ty::Union(_) | Ty::Gen(_) | Ty::Unknown => true,
         Ty::Array(e) | Ty::Set(e) => holds_layout(e),
         Ty::Map(_, v) => holds_layout(v),
         Ty::Tuple(items) => items.iter().any(holds_layout),
