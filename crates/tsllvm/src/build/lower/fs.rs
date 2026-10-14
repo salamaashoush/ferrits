@@ -1111,9 +1111,28 @@ fn no_dir_options<'a>(b: &mut Builder<'a>, cx: &Args<'a>) -> R<()> {
 /// `createReadStream(path, options)`, whose options are each refused by name.
 pub fn create_read_stream<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let path = path_of(b, &cx, "createReadStream")?;
-    no_stream_options(b, arg_at(&cx, 1), &cx, "createReadStream")?;
+    // `highWaterMark` is the one option built: how much each read asks for,
+    // which is how long each chunk is. Alone, since every other option is
+    // refused and the first one written is the one that says why.
+    let mut mark = Operand::Const(Const::F64(f64::NAN.to_bits()));
+    let sized = match arg_at(&cx, 1).map(|e| e.without_parentheses()) {
+        Some(Expression::ObjectExpression(o)) => match o.properties.as_slice() {
+            [ObjectPropertyKind::ObjectProperty(p)] if crate::infer::prop_name(&p.key).as_deref() == Some("highWaterMark") => {
+                Some(&p.value)
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    match sized {
+        Some(value) => {
+            let (rv, t, r) = b.expr_as(value, &Ty::Num, Repr::F64)?;
+            mark = b.materialise(rv, t, r);
+        }
+        None => no_stream_options(b, arg_at(&cx, 1), &cx, "createReadStream")?,
+    }
     let out = read_stream_ty();
-    let rv = b.rt_call("ts_create_read_stream", vec![path], out.clone(), Repr::F64);
+    let rv = b.rt_call("ts_create_read_stream", vec![path, mark], out.clone(), Repr::F64);
     Ok((rv, out, Repr::F64))
 }
 

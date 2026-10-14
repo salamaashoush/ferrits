@@ -126,6 +126,9 @@ char *tsi_stream_take_all(TsStream *s, int64_t *n);
 int tsi_stream_whole(const TsStream *s);
 // Whether it ran out: closed, and everything it held read.
 int tsi_stream_ended(const TsStream *s);
+// How much it holds before it stops asking its source for more, for a stream
+// whose maker learns the mark after making it.
+void tsi_stream_set_mark(TsStream *s, int64_t mark);
 // What it is holding, let go unread, the stream itself left as it was: a read
 // after this waits where one before it would have been handed a chunk.
 void tsi_stream_discard(TsStream *s);

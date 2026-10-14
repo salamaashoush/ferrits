@@ -428,6 +428,10 @@ int tsi_stream_disturbed(TsStream *s) { return s && s->disturbed; }
 
 int tsi_stream_ended(const TsStream *s) { return s && s->state == STREAM_CLOSED; }
 
+void tsi_stream_set_mark(TsStream *s, int64_t mark) {
+  if (s) s->mark = mark > 0 ? mark : 1;
+}
+
 void tsi_stream_discard(TsStream *s) {
   if (s && s->state == STREAM_OPEN) chunks_free(s);
 }

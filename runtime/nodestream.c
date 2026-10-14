@@ -26,6 +26,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -40,9 +41,10 @@
 typedef struct {
   TsWork w;
   struct FileSource *src;
-  char buf[TS_FS_CHUNK];
   int64_t got;
   int err;
+  // As long as the stream's mark, which is what one read asks for.
+  char buf[];
 } FileRead;
 
 typedef struct FileSource {
@@ -54,6 +56,9 @@ typedef struct FileSource {
   int reading;
   int done;
   int64_t pos;
+  // How much one read asks for, which is node's `highWaterMark` and what
+  // the chunk a `data` listener is handed is as long as.
+  int64_t chunk;
   char *path;
 } FileSource;
 
@@ -63,7 +68,7 @@ static void file_read_run(TsWork *w) {
   FileRead *r = (FileRead *)w;
   FileSource *s = r->src;
   for (;;) {
-    ssize_t n = pread(s->fd, r->buf, TS_FS_CHUNK, (off_t)s->pos);
+    ssize_t n = pread(s->fd, r->buf, (size_t)s->chunk, (off_t)s->pos);
     if (n >= 0) {
       r->got = n;
       return;
@@ -104,7 +109,7 @@ static void file_read_done(TsWork *w) {
 
 static void file_pump(FileSource *s) {
   if (s->done || s->reading || !s->want || s->fd < 0) return;
-  FileRead *r = calloc(1, sizeof *r);
+  FileRead *r = calloc(1, sizeof *r + (size_t)s->chunk);
   if (!r) {
     s->done = 1;
     tsi_stream_fail(s->stream, "out of memory reading a file");
@@ -633,6 +638,7 @@ static TsReadable *readable_over(int fd, int64_t at, const char *path,
   if (!s) trap("out of memory opening a read stream");
   s->fd = fd;
   s->pos = at;
+  s->chunk = TS_FS_CHUNK;
   s->path = path ? strdup(path) : NULL;
   r->inner = tsi_stream_new_idle(s, &file_source_ops, TS_FS_CHUNK);
   s->stream = r->inner;
@@ -645,12 +651,25 @@ static TsReadable *readable_over(int fd, int64_t at, const char *path,
 // shape. The open is synchronous because node's own is: `createReadStream`
 // answers a stream and reports a missing file through it rather than throwing,
 // but the descriptor is taken before the first turn either way.
-TsReadable *ts_create_read_stream(TsString *path) {
+// `mark` is `highWaterMark`, a NaN where the program wrote none: how much one
+// read asks for and how much the stream holds before it stops asking. It is
+// held to what node's `getHighWaterMark` takes, a whole number that is not
+// negative, and refused in node's words otherwise.
+TsReadable *ts_create_read_stream(TsString *path, double mark) {
+  if (!isnan(mark) && !(mark >= 0 && isfinite(mark) && mark == trunc(mark))) {
+    char why[128];
+    snprintf(why, sizeof why, "The property 'options.highWaterMark' is invalid. Received %g", mark);
+    tsi_throw_coded("TypeError", "ERR_INVALID_ARG_VALUE", why);
+  }
   const char *name = tsi_cstr(path);
   int fd = open(name, O_RDONLY | O_CLOEXEC);
   int why = errno;
   FileSource *s = NULL;
   TsReadable *r = readable_over(fd, 0, name, &s);
+  if (!isnan(mark)) {
+    s->chunk = mark >= 1 ? (int64_t)mark : 1;
+    tsi_stream_set_mark(r->inner, s->chunk);
+  }
   if (fd < 0) {
     const char *code;
     const char *text;

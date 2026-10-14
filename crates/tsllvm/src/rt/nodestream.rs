@@ -50,7 +50,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     // A file, read a chunk at a time, behind that shape. The open is
     // synchronous because node's own is, and a missing file is reported
     // through the stream rather than thrown.
-    rt("ts_create_read_stream", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // The second argument is `highWaterMark`, a NaN where none was written;
+    // one that is not a whole number is node's `TypeError`.
+    rt("ts_create_read_stream", "ptr", &["ptr", "double"], Flag::LOOP),
     // An array already in memory behind the same shape. Nothing is read and
     // nothing waits, so this one reaches neither the loop nor an exception.
     rt("ts_readable_from", "ptr", &["ptr"], Flag::NOUNWIND),
