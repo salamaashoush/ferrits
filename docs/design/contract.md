@@ -181,6 +181,14 @@ the answer.
   What differs is a read ahead of the write, `undefined` in node: a number
   has no value to spare for an absence its type does not admit, so the read
   answers `0`. `tests/divergent/claimed_property_read_early.ts`.
+- A property deleted through a wider type, read through the type that
+  requires it, is what it last held. A `{ count: number }` handed to a
+  function taking `{ count?: number }` may have `count` deleted there, and
+  the value then lists, prints and serialises without it, and reads
+  `undefined` through the type that made it optional, as node's does. A read
+  through the first type is `undefined` in node and the old number here, for
+  the same reason as the entry above.
+  `tests/divergent/deleted_through_view_read.ts`.
 - A class read through an interface answers each member from its statics.
   A member its constructor's type declares and no static provides, which
   takes an assertion to write, reads `undefined` in node; here the read stops
