@@ -5876,6 +5876,11 @@ impl<'a> Infer<'a> {
         for n in nodes {
             collect(&self.a.ty[&n].clone(), &mut seen);
         }
+        let mut scoped: Vec<_> = self.a.scoped_ty.keys().copied().collect();
+        scoped.sort_unstable();
+        for at in scoped {
+            collect(&self.a.scoped_ty[&at].clone(), &mut seen);
+        }
         let mut syms: Vec<_> = self.a.var_ty.keys().copied().collect();
         syms.sort_unstable();
         for s in syms {

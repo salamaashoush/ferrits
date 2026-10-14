@@ -73,6 +73,9 @@ impl TypeRelation<'_> {
         };
         if from != to && **from != Ty::Never {
             self.a.value_views.borrow_mut().insert((producer, (**from).clone(), (**to).clone()));
+            if matches!(got.inner(), Ty::AsyncGen(_)) {
+                self.a.generator_views.borrow_mut().insert(((**from).clone(), (**to).clone()));
+            }
             self.compatible(from, &Ty::Unknown);
         }
     }

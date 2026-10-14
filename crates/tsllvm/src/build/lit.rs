@@ -2083,7 +2083,7 @@ impl<'a> Builder<'a> {
         let ty = self.node_ty(node);
         if let Ty::Tuple(items) = ty.inner().clone() {
             let Some(&shape) = self.a.tuple_shape.get(items.as_slice()) else {
-                return err(self.file, a.span, "unknown tuple layout");
+                return err(self.file, a.span, format!("`{}` has no tuple layout", self.a.show(&ty)));
             };
             let mut fields = Vec::new();
             // A tuple spread into the literal is its positions written out,

@@ -2198,6 +2198,10 @@ pub struct Analysis {
     pub json_described: Vec<Ty>,
     pub dynamic_prototypes: std::cell::Cell<bool>,
     pub value_views: std::cell::RefCell<std::collections::BTreeSet<(ValueProducer, Ty, Ty)>>,
+    /// The pairs of `value_views` that are an async generator read as one of
+    /// another element: a promise's are not, though both settle through the
+    /// same value slot, and only these say what a generator may be yielding.
+    pub generator_views: std::cell::RefCell<std::collections::BTreeSet<(Ty, Ty)>>,
     /// Each layout a value was made at and the layout it went into as a
     /// view: what a write through the view may land on.
     pub view_sources: std::cell::RefCell<std::collections::BTreeSet<(u32, u32)>>,
@@ -5053,8 +5057,19 @@ fn erase_literal_types(a: &mut Analysis) {
             erase_ty(&mut to);
             (producer, from, to)
         }).collect();
+    *a.generator_views.get_mut() = std::mem::take(a.generator_views.get_mut()).into_iter()
+        .map(|(mut from, mut to)| {
+            erase_ty(&mut from);
+            erase_ty(&mut to);
+            (from, to)
+        }).collect();
     a.module_methods.get_mut().values_mut().for_each(erase_ty);
     for t in a.ty.values_mut() {
+        erase_ty(t);
+    }
+    // The same types recorded under a scope, a closure's or an instance's,
+    // which the builder reads first where it is in one.
+    for t in a.scoped_ty.values_mut().chain(a.scoped_var_ty.values_mut()).chain(a.narrow_call.values_mut()) {
         erase_ty(t);
     }
     for t in a.var_ty.values_mut() {

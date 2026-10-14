@@ -155,12 +155,21 @@ pub fn readable_from<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr
 /// only where the conversion is the identity: bytes read as bytes, a subclass
 /// as its base, a literal string as a string.
 fn held_otherwise(b: &Builder<'_>, producer: crate::infer::ValueProducer, elem: &Ty) -> Option<Ty> {
-    let views = b.a.value_views.borrow();
+    // An async generator's values go through the slot a promise's do, so
+    // the views of both are recorded together; what one may be yielding is
+    // what another async generator read as it was yielding.
+    let views: Vec<(Ty, Ty)> = match producer {
+        crate::infer::ValueProducer::Promise => b.a.generator_views.borrow().iter().cloned().collect(),
+        crate::infer::ValueProducer::Generator => b.a.value_views.borrow().iter()
+            .filter(|(kind, _, _)| *kind == producer)
+            .map(|(_, from, to)| (from.clone(), to.clone()))
+            .collect(),
+    };
     let mut sources = std::collections::BTreeSet::from([elem.clone()]);
     loop {
         let before = sources.len();
-        for (kind, from, to) in views.iter() {
-            if *kind == producer && sources.contains(to) {
+        for (from, to) in views.iter() {
+            if sources.contains(to) {
                 sources.insert(from.clone());
             }
         }
