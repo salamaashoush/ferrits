@@ -588,6 +588,23 @@ impl<'a> Builder<'a> {
                     }
                 }
             }
+            // And no later than the first statement that names one of them
+            // from outside: the name is good from the top of the list, and
+            // what a member captured that the list declares below that
+            // statement is in a cell the declaration fills.
+            let spans: Vec<Span> = members.iter().map(|f| f.span).collect();
+            for f in &members {
+                let Some(local) = f.id.as_ref().and_then(|id| id.symbol_id.get()) else { continue };
+                for reference in scoping.get_resolved_references(local) {
+                    let named = unit.semantic.nodes().kind(reference.node_id()).span();
+                    if spans.iter().any(|body| body.start <= named.start && named.end <= body.end) {
+                        continue;
+                    }
+                    if let Some(i) = stmts.iter().position(|st| st.span().start <= named.start && named.end <= st.span().end) {
+                        at = at.min(i);
+                    }
+                }
+            }
             out.push((at, members));
         }
         Ok(out)

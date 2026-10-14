@@ -2340,6 +2340,11 @@ impl<'a> Infer<'a> {
         let local = oxc_semantic::SymbolId::from_usize(local);
         let Some(closure) = self.graph.unit(self.file).local_node_id(closure) else { return false };
         let written = sem.nodes().kind(closure).span();
+        // A member of a family is bound no later than the first statement
+        // that names one of them, so no closure takes one before it exists.
+        if self.family_of(sym).is_some() {
+            return false;
+        }
         if scoping.symbol_span(local).start < written.end {
             return false;
         }
@@ -2361,9 +2366,71 @@ impl<'a> Infer<'a> {
         function_of(scoping.symbol_scope_id(local)) == function_of(around)
     }
 
+    /// Where the first statement that names a member of a family from
+    /// outside the family starts, which is the latest the family can be made:
+    /// a declaration is hoisted, so the name is good there whatever the
+    /// members captured. What they captured that is declared further down has
+    /// no value yet at that point and is held by its cell.
+    pub(super) fn family_first_use(&self, members: &[SymbolId]) -> Option<u32> {
+        use oxc_span::GetSpan;
+        let base = self.graph.unit(self.file).sym_base;
+        let sem = self.sem();
+        let scoping = sem.scoping();
+        let bodies: Vec<Span> = members.iter().filter_map(|m| self.local_fn_decl(*m)).map(|f| f.span).collect();
+        // The list the family is declared in, by the node that holds it: a
+        // statement of that list is a node whose parent is this one.
+        let list = members.iter().find_map(|m| {
+            let local = m.index().checked_sub(base).filter(|at| *at < scoping.symbols_len())?;
+            let declared = scoping.symbol_declaration(oxc_semantic::SymbolId::from_usize(local));
+            Some(sem.nodes().parent_id(declared))
+        })?;
+        let mut first: Option<u32> = None;
+        for member in members {
+            let Some(local) = member.index().checked_sub(base).filter(|at| *at < scoping.symbols_len()) else { continue };
+            for reference in scoping.get_resolved_references(oxc_semantic::SymbolId::from_usize(local)) {
+                let at = sem.nodes().kind(reference.node_id()).span();
+                if bodies.iter().any(|body| body.start <= at.start && at.end <= body.end) {
+                    continue;
+                }
+                // The whole statement, since the family is made ahead of it:
+                // what that statement declares has no value yet either.
+                let mut node = reference.node_id();
+                let statement = loop {
+                    let parent = sem.nodes().parent_id(node);
+                    if parent == list {
+                        break Some(sem.nodes().kind(node).span().start);
+                    }
+                    if parent == node {
+                        break None;
+                    }
+                    node = parent;
+                };
+                let Some(start) = statement else { continue };
+                first = Some(first.map_or(start, |seen| seen.min(start)));
+            }
+        }
+        first
+    }
+
+    /// Whether a member of a family captures this binding before it has a
+    /// value: one its own statement list declares below the first statement
+    /// that names the family.
+    pub(super) fn family_captures_early(&self, members: &[SymbolId], member: SymbolId, captured: SymbolId) -> bool {
+        let base = self.graph.unit(self.file).sym_base;
+        let scoping = self.sem().scoping();
+        let local = |s: SymbolId| {
+            s.index().checked_sub(base).filter(|at| *at < scoping.symbols_len()).map(oxc_semantic::SymbolId::from_usize)
+        };
+        let (Some(of), Some(at)) = (local(member), local(captured)) else { return false };
+        if scoping.symbol_scope_id(of) != scoping.symbol_scope_id(at) {
+            return false;
+        }
+        self.family_first_use(members).is_some_and(|first| scoping.symbol_span(at).start >= first)
+    }
+
     /// The declaration a name is bound by, where that is a function declared
     /// in a body of this file.
-    fn local_fn_decl(&self, sym: SymbolId) -> Option<&'a Function<'a>> {
+    pub(super) fn local_fn_decl(&self, sym: SymbolId) -> Option<&'a Function<'a>> {
         let base = self.graph.unit(self.file).sym_base;
         let local = oxc_semantic::SymbolId::from_usize(sym.index().checked_sub(base)?);
         let scoping = self.sem().scoping();

@@ -149,5 +149,24 @@ function perTurn(): string {
 }
 console.log("per block:", perTurn());
 
+// A member taken as a value above what it captured: the name is good from
+// the top of the body, and the table it reads is there by the time it runs.
+function handedEarly(): string {
+  const api = { read: readIt, twice: (n: number) => readIt(n) + readIt(n) };
+  const table = ["a", "b", "c"];
+  function readIt(n: number): string {
+    return table[n] ?? "?";
+  }
+  const memo = (n: number) => cached.get(n) ?? fill(n);
+  const cached = new Map<number, string>();
+  function fill(n: number): string {
+    const made = readIt(n) + "!";
+    cached.set(n, made);
+    return made;
+  }
+  return api.read(1) + api.twice(2) + memo(0) + memo(0) + cached.size;
+}
+console.log("handed early:", handedEarly());
+
 console.log("async:", await fetched());
 console.log("retried:", await retried(3));

@@ -990,9 +990,16 @@ impl<'a> Infer<'a> {
         // both, which is the same case a third way: the closure is made
         // before the declaration runs. A member of a family is made after
         // everything it captures, so it captures none of them this way.
-        let member = self.member_decl.as_ref().is_some_and(|(decl, _)| *decl == node);
+        let member = self.member_decl.clone().filter(|(decl, _)| *decl == node).map(|(_, family)| family);
+        let own = member.as_ref().and_then(|family| {
+            family.iter().copied().find(|m| self.local_fn_decl(*m).is_some_and(|f| f.node_id() == node))
+        });
         for c in &caps {
-            let late = !member && self.declared_below(*c, node);
+            let late = match (&member, own) {
+                (Some(family), Some(own)) => self.family_captures_early(family, own, *c),
+                (Some(_), None) => false,
+                (None, _) => self.declared_below(*c, node),
+            };
             if late {
                 self.a.late_bound.insert(*c);
             }
