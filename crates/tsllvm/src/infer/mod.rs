@@ -2224,6 +2224,12 @@ pub struct Analysis {
     /// Captured variables that are also assigned, so they live in a heap cell
     /// shared between the closure and the frame that declared them.
     pub boxed: HashSet<SymbolId>,
+    /// The bindings a closure captures above their own declaration, in the
+    /// function that declares both: `const ask = () => clearTimeout(hedge)`
+    /// written ahead of `const hedge = ...`. JavaScript captures the binding,
+    /// so the closure holds a cell made where it is made and the declaration
+    /// below stores into that cell rather than making its own.
+    pub late_bound: HashSet<SymbolId>,
     /// The functions of its own family each function declared in a body
     /// names, itself included, by the scope it was typed in and its node.
     ///

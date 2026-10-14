@@ -42,6 +42,7 @@ impl<'a> Builder<'a> {
             layout_readers: HashMap::default(),
             union_readers: HashMap::default(),
             family: None,
+            early_cells: HashMap::default(),
             layout_setters: HashMap::default(),
             rest_openers: HashMap::default(),
             json_reviver: None,

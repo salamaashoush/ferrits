@@ -985,8 +985,18 @@ impl<'a> Infer<'a> {
         // copying the value would copy one that is not there yet. That is what
         // `const server = createServer(() => server.address())` is, which is
         // the shape node's own documentation is written in.
+        //
+        // And one declared below the closure in the function that writes
+        // both, which is the same case a third way: the closure is made
+        // before the declaration runs. A member of a family is made after
+        // everything it captures, so it captures none of them this way.
+        let member = self.member_decl.as_ref().is_some_and(|(decl, _)| *decl == node);
         for c in &caps {
-            if self.written(*c) || self.initializing.contains(c) {
+            let late = !member && self.declared_below(*c, node);
+            if late {
+                self.a.late_bound.insert(*c);
+            }
+            if late || self.written(*c) || self.initializing.contains(c) {
                 self.a.boxed.insert(*c);
             }
         }

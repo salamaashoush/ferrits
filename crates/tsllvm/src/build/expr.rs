@@ -2752,6 +2752,25 @@ impl<'a> Builder<'a> {
         let place =
             if self.body.locals[l as usize].boxed { Place::Cell(l) } else { Place::Local(l) };
         let rv = RValue::Use(Operand::Copy(place));
+        // A binding a closure took before its declaration ran is read out of
+        // a cell that may still be empty, which is JavaScript's temporal dead
+        // zone and its `ReferenceError`. Only a value with an empty form of
+        // its own can say so, a pointer that is null: a number in that state
+        // reads as its zero.
+        let rv = if self.a.late_bound.contains(&sym) && ty.ll() == "ptr" && !ty.is_opt() && ty != Ty::Unknown {
+            let held = self.materialise(rv, ty.clone(), repr);
+            let message = self.intern(&format!("Cannot access '{}' before initialization", id.name));
+            let check = self.rt_call(
+                "ts_check_initialized",
+                vec![held.clone(), Operand::Const(Const::Str(message))],
+                Ty::Void,
+                Repr::Int,
+            );
+            self.emit(StmtKind::Eval(check));
+            RValue::Use(held)
+        } else {
+            rv
+        };
 
         // A control flow narrowing gives this use a tighter type than the
         // declaration has. Reading `number | undefined` as `number` after the

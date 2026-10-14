@@ -519,6 +519,10 @@ pub struct Builder<'a> {
     union_readers: HashMap<u32, String>,
     /// The family the next lambda built is a member of: see `Family`.
     family: Option<std::rc::Rc<Family>>,
+    /// The cells made for bindings a closure captured above their
+    /// declaration, each until that declaration takes it:
+    /// `Analysis::late_bound`.
+    early_cells: HashMap<SymbolId, LocalId>,
     /// For a layout that keeps what its type does not declare, the function
     /// that stores a property under a name only the run knows, and the one
     /// that answers a value's record of them, made where it had none.

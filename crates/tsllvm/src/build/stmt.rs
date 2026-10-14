@@ -237,13 +237,12 @@ impl<'a> Builder<'a> {
             }
             let ty = self.var_ty(sym);
             let repr = self.var_repr(sym);
-            let l = self.body.new_local(ty.clone(), repr, Some(id.name.to_string()));
-            let boxed = self.a.boxed.contains(&sym);
-            self.body.locals[l as usize].boxed = boxed;
-            self.body.locals[l as usize].cell = boxed;
-            self.vars.insert(sym, l);
-            self.emit(StmtKind::StorageLive(l));
-            if boxed {
+            let (l, early) = self.declared_local(sym, id.name.as_str());
+            let boxed = self.body.locals[l as usize].boxed;
+            if !early {
+                self.emit(StmtKind::StorageLive(l));
+            }
+            if boxed && !early {
                 // The cell before the initialiser, not after.
                 //
                 // A closure written inside the initialiser captures this
@@ -552,14 +551,14 @@ impl<'a> Builder<'a> {
                 let Some(sym) = self.sym_of(id) else { return Ok(()) };
                 let ty = self.var_ty(sym);
                 let repr = self.var_repr(sym);
-                let l = self.body.new_local(ty.clone(), repr, Some(id.name.to_string()));
-                let boxed = self.a.boxed.contains(&sym);
-                self.body.locals[l as usize].boxed = boxed;
-                self.body.locals[l as usize].cell = boxed;
-            self.body.locals[l as usize].cell = boxed;
-                self.vars.insert(sym, l);
+                let (l, early) = self.declared_local(sym, id.name.as_str());
+                let boxed = self.body.locals[l as usize].boxed;
                 let (conv, _, _) =
                     self.convert(RValue::Use(src), src_ty.clone(), src_repr, &ty, repr);
+                if early {
+                    self.emit(StmtKind::Assign(Place::Cell(l), conv));
+                    return Ok(());
+                }
                 let rv = if boxed {
                     let v = self.materialise(conv, ty.clone(), repr);
                     RValue::NewCell(v)

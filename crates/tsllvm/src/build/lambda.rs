@@ -395,6 +395,11 @@ impl<'a> Builder<'a> {
                 env_values.push(widened);
                 continue;
             }
+            // A binding declared below this closure has no local yet. It gets
+            // its cell here, empty, and the declaration stores into it.
+            if !self.vars.contains_key(sym) && self.a.late_bound.contains(sym) {
+                self.early_cell(*sym);
+            }
             let Some(&l) = self.vars.get(sym) else {
                 // A named function expression referring to itself is a capture
                 // of a binding nothing wrote: the name lives in the function's
@@ -493,18 +498,25 @@ impl<'a> Builder<'a> {
             };
             let ty = self.var_ty(*sym);
             let repr = self.var_repr(*sym);
-            let l = self.body.new_local(ty, repr, Some(self.graph.symbol_name(*sym).to_string()));
-            self.emit(StmtKind::Assign(
-                Place::Local(l),
-                RValue::Member {
-                    of: Operand::Copy(Place::Local(env)),
-                    through: false,
-                    slot: family.member_slot(*sym).unwrap_or(0),
-                    env_shape: family.env_shape,
-                    func: member.func.clone(),
-                    function_kind: member.kind,
-                },
-            ));
+            let read = RValue::Member {
+                of: Operand::Copy(Place::Local(env)),
+                through: false,
+                slot: family.member_slot(*sym).unwrap_or(0),
+                env_shape: family.env_shape,
+                func: member.func.clone(),
+                function_kind: member.kind,
+            };
+            let l = self.body.new_local(ty.clone(), repr, Some(self.graph.symbol_name(*sym).to_string()));
+            // A member some closure holds by its cell is a cell to every
+            // closure written in this body too, so it is one here.
+            if self.a.boxed.contains(sym) {
+                let held = self.into_temp(read, ty, repr);
+                self.body.locals[l as usize].boxed = true;
+                self.body.locals[l as usize].cell = true;
+                self.emit(StmtKind::Assign(Place::Local(l), RValue::NewCell(held)));
+            } else {
+                self.emit(StmtKind::Assign(Place::Local(l), read));
+            }
             self.vars.insert(*sym, l);
         }
         Ok(())
@@ -644,9 +656,17 @@ impl<'a> Builder<'a> {
         for (i, (f, body, sym, lam)) in laid.iter().enumerate() {
             let ty = self.var_ty(*sym);
             let repr = self.var_repr(*sym);
-            let name = f.id.as_ref().map(|id| id.name.to_string());
-            let local = self.body.new_local(ty.clone(), repr, name);
-            self.emit(StmtKind::StorageLive(local));
+            let name = f.id.as_ref().map_or(String::new(), |id| id.name.to_string());
+            // A member a closure above the family names is held in a cell,
+            // the one that closure already took where it was made first.
+            let (local, early) = self.declared_local(*sym, &name);
+            let shared = self.body.locals[local as usize].boxed;
+            if !early {
+                self.emit(StmtKind::StorageLive(local));
+                if shared {
+                    self.emit(StmtKind::Assign(Place::Local(local), RValue::NewCell(zero_of(&ty, repr))));
+                }
+            }
             self.family = Some(std::rc::Rc::clone(&family));
             let (_, t, r) = self.lambda(f.node_id(), &f.params, LamBody::Block(body), f.span)?;
             // Each body this one was compiled again as, for a call that
@@ -696,10 +716,42 @@ impl<'a> Builder<'a> {
             let made = self.into_temp(rv, t.clone(), r);
             founder.get_or_insert_with(|| made.clone());
             let (rv, _, _) = self.convert(RValue::Use(made), t, r, &ty, repr);
-            self.emit(StmtKind::Assign(Place::Local(local), rv));
-            self.vars.insert(*sym, local);
+            let dest = if shared { Place::Cell(local) } else { Place::Local(local) };
+            self.emit(StmtKind::Assign(dest, rv));
         }
         Ok(())
+    }
+
+    /// The cell of a binding captured above its declaration, made where the
+    /// first closure to capture it is.
+    fn early_cell(&mut self, sym: SymbolId) -> LocalId {
+        let ty = self.var_ty(sym);
+        let repr = self.var_repr(sym);
+        let l = self.body.new_local(ty.clone(), repr, Some(self.graph.symbol_name(sym).to_string()));
+        self.body.locals[l as usize].boxed = true;
+        self.body.locals[l as usize].cell = true;
+        self.emit(StmtKind::StorageLive(l));
+        self.emit(StmtKind::Assign(Place::Local(l), RValue::NewCell(zero_of(&ty, repr))));
+        self.vars.insert(sym, l);
+        self.early_cells.insert(sym, l);
+        l
+    }
+
+    /// The local a declaration binds: the cell a closure above it already
+    /// captured, where one did, and otherwise a new one, with its cell made
+    /// where the binding is one a closure shares.
+    pub(in crate::build) fn declared_local(&mut self, sym: SymbolId, name: &str) -> (LocalId, bool) {
+        if let Some(l) = self.early_cells.remove(&sym) {
+            return (l, true);
+        }
+        let ty = self.var_ty(sym);
+        let repr = self.var_repr(sym);
+        let l = self.body.new_local(ty, repr, Some(name.to_string()));
+        let boxed = self.a.boxed.contains(&sym);
+        self.body.locals[l as usize].boxed = boxed;
+        self.body.locals[l as usize].cell = boxed;
+        self.vars.insert(sym, l);
+        (l, false)
     }
 
     /// Captures read out of an environment at the slots given.

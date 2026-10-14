@@ -2325,6 +2325,42 @@ impl<'a> Infer<'a> {
         self.a.var_ty.insert(sym, t);
     }
 
+    /// Whether a binding is declared after a closure in the function both are
+    /// written in, so that the closure is made while the binding has no
+    /// value yet.
+    pub(super) fn declared_below(&self, sym: SymbolId, closure: NodeId) -> bool {
+        use oxc_span::GetSpan;
+        let base = self.graph.unit(self.file).sym_base;
+        let Some(local) = sym.index().checked_sub(base) else { return false };
+        let sem = self.sem();
+        let scoping = sem.scoping();
+        if local >= scoping.symbols_len() || self.a.is_global.contains(&sym) {
+            return false;
+        }
+        let local = oxc_semantic::SymbolId::from_usize(local);
+        let Some(closure) = self.graph.unit(self.file).local_node_id(closure) else { return false };
+        let written = sem.nodes().kind(closure).span();
+        if scoping.symbol_span(local).start < written.end {
+            return false;
+        }
+        // The function each is in: the nearest scope that is one, above the
+        // scope the binding was declared in and above where the closure sits.
+        let function_of = |mut scope: oxc_semantic::ScopeId| loop {
+            if scoping.scope_flags(scope).is_function() || scoping.scope_flags(scope).is_top() {
+                return scope;
+            }
+            match scoping.scope_parent_id(scope) {
+                Some(parent) => scope = parent,
+                None => return scope,
+            }
+        };
+        // Where the closure is written: the scope above its own, where the
+        // node is filed under the scope it opens.
+        let own = function_of(sem.nodes().get_node(closure).scope_id());
+        let around = if scoping.get_node_id(own) == closure { scoping.scope_parent_id(own).unwrap_or(own) } else { own };
+        function_of(scoping.symbol_scope_id(local)) == function_of(around)
+    }
+
     /// The declaration a name is bound by, where that is a function declared
     /// in a body of this file.
     fn local_fn_decl(&self, sym: SymbolId) -> Option<&'a Function<'a>> {
