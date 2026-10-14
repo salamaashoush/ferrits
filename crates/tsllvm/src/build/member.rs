@@ -1030,7 +1030,7 @@ impl<'a> Builder<'a> {
                 self.view_index_get(o, *view, key)
             } else {
                 let getter = self.property_getter(&ot)?;
-                RValue::Call { func: Callee::Static(getter), args: vec![o, key] }
+                RValue::Call { func: Callee::Static(getter), args: vec![o, key, Operand::Const(Const::Int(1))] }
             };
             return Ok(self.convert(rv, Ty::Unknown, Repr::F64, &ty, repr));
         }
@@ -1487,7 +1487,7 @@ impl<'a> Builder<'a> {
                     self.view_index_get(o, *view, key)
                 } else {
                     let getter = self.property_getter(&ot)?;
-                    RValue::Call { func: Callee::Static(getter), args: vec![o, key] }
+                    RValue::Call { func: Callee::Static(getter), args: vec![o, key, Operand::Const(Const::Int(1))] }
                 };
                 return Ok(self.convert(rv, Ty::Unknown, Repr::F64, &ty, repr));
             }

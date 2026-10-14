@@ -170,6 +170,48 @@ impl<'a> Builder<'a> {
         Ok(name)
     }
 
+    /// Each class a value typed `class` may be an instance of, in the block
+    /// that has settled which: the class alone where nothing instantiated
+    /// extends it, and an arm a class off the number in the value's header
+    /// otherwise. `visit` is left in the block a name it did not answer
+    /// falls to.
+    fn each_class_layout(&mut self, object: &Operand, class: &str, mut visit: impl FnMut(&mut Self, &str) -> R<()>) -> R<()> {
+        let candidates: Vec<String> = self.a.class_order.iter()
+            .filter(|c| self.a.instantiated.contains(*c) && crate::infer::Infer::derives_from(self.a, c, class))
+            .cloned()
+            .collect();
+        let members = |b: &Self, c: &str| -> Vec<String> {
+            let info = &b.a.classes[c];
+            info.fields.iter().map(|f| f.name.clone()).chain(info.getters.keys().cloned()).collect()
+        };
+        let own = members(self, class);
+        if candidates.iter().all(|c| members(self, c) == own) {
+            return visit(self, class);
+        }
+        let mut plan = Vec::new();
+        for candidate in candidates {
+            let Some(id) = self.a.layout_id(&FieldOwner::Class(candidate.clone())) else {
+                return err(self.file, self.span, format!(
+                    "a property of a `{class}` under a name known as the program runs: `{candidate}` extends it \
+                     with members of its own and its values carry no number to tell them by"));
+            };
+            plan.push((self.fresh(), id, candidate));
+        }
+        let (join, default) = (self.fresh(), self.fresh());
+        let arms = plan.iter().map(|(block, id, _)| (Const::Int(i64::from(*id)), *block)).collect();
+        let tag = self.into_temp(RValue::UnionIndex(object.clone()), Ty::Num, Repr::Int);
+        self.terminate(Term::Switch { scrutinee: tag, arms, default });
+        for (block, _, candidate) in plan {
+            self.start(block);
+            visit(self, &candidate)?;
+            self.terminate(Term::Goto(join));
+        }
+        self.start(default);
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok(())
+    }
+
     pub(in crate::build) fn property_getter(&mut self, prototype: &Ty) -> R<String> {
         self.property_adapter(prototype, None)
     }
@@ -247,7 +289,111 @@ impl<'a> Builder<'a> {
                     };
                     self.terminate(Term::Return(Some(other)));
                 }
-                _ => return err(self.file, self.span, "this prototype needs a dynamic property lookup adapter"),
+                Ty::Fn(_) => {
+                    let rv = self.rt_call(
+                        "ts_function_property_get",
+                        vec![receiver, key, Operand::Const(Const::Int(1))],
+                        Ty::Unknown,
+                        Repr::F64,
+                    );
+                    let result = self.materialise(rv, Ty::Unknown, Repr::F64);
+                    self.terminate(Term::Return(Some(result)));
+                }
+                // A class answers with a field or a getter of that name,
+                // of whichever class the value is.
+                Ty::Class(class) => {
+                    let class = class.clone();
+                    self.each_class_layout(&receiver, &class, |b, held| {
+                        let of = Ty::Class(held.to_string());
+                        let info = &b.a.classes[held];
+                        let names: Vec<String> = info.fields.iter().map(|f| f.name.clone())
+                            .chain(info.getters.keys().cloned())
+                            .filter(|name| !name.starts_with('#') && !name.starts_with("@@"))
+                            .collect();
+                        for name in names {
+                            let Some(member) = b.a.data_member(&of, &name) else { continue };
+                            let text = Operand::Const(Const::Str(b.intern(&name)));
+                            let test = b.rt_call("ts_str_eq", vec![key.clone(), text], Ty::Bool, Repr::Int);
+                            let cond = b.into_temp(test, Ty::Bool, Repr::Int);
+                            let (found, next) = (b.fresh(), b.fresh());
+                            b.terminate(Term::If { cond, then: found, else_: next });
+                            b.start(found);
+                            let (rv, ty, repr) = b.member_value(receiver.clone(), &of, &name, &member)?;
+                            let (rv, ty, repr) = b.convert(rv, ty, repr, &Ty::Unknown, Repr::F64);
+                            let result = b.materialise(rv, ty, repr);
+                            b.terminate(Term::Return(Some(result)));
+                            b.start(next);
+                        }
+                        Ok(())
+                    })?;
+                    self.terminate(Term::Return(Some(Operand::Const(Const::Undef))));
+                }
+                // An array answers with an element under an index and its
+                // length under that name.
+                Ty::Array(elem) => {
+                    let elem = (**elem).clone();
+                    let base = receiver.local().expect("an adapter's receiver is a local");
+                    let length = self.into_temp(RValue::Len(receiver.clone()), Ty::Num, Repr::Int);
+                    let index = self.rt_call("ts_index_key", vec![key.clone()], Ty::Num, Repr::Int);
+                    let index = self.into_temp(index, Ty::Num, Repr::Int);
+                    let low = self.into_temp(RValue::Binary(BinOp::Ge, index.clone(), Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+                    let high = self.into_temp(RValue::Binary(BinOp::Lt, index.clone(), length.clone()), Ty::Bool, Repr::Int);
+                    let inside = self.into_temp(RValue::Binary(BinOp::BitAnd, low, high), Ty::Bool, Repr::Int);
+                    let (at, named) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: inside, then: at, else_: named });
+                    self.start(at);
+                    let load = RValue::Load(Place::Index { base, index: Box::new(index) });
+                    let held = self.into_temp(load, elem.clone(), Repr::F64);
+                    let (rv, ty, repr) = self.convert(RValue::Use(held), elem, Repr::F64, &Ty::Unknown, Repr::F64);
+                    let result = self.materialise(rv, ty, repr);
+                    self.terminate(Term::Return(Some(result)));
+                    self.start(named);
+                    let name = Operand::Const(Const::Str(self.intern("length")));
+                    let test = self.rt_call("ts_str_eq", vec![key, name], Ty::Bool, Repr::Int);
+                    let cond = self.into_temp(test, Ty::Bool, Repr::Int);
+                    let (is, other) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond, then: is, else_: other });
+                    self.start(is);
+                    let (rv, ty, repr) = self.convert(RValue::Use(length), Ty::Num, Repr::Int, &Ty::Unknown, Repr::F64);
+                    let result = self.materialise(rv, ty, repr);
+                    self.terminate(Term::Return(Some(result)));
+                    self.start(other);
+                    self.terminate(Term::Return(Some(Operand::Const(Const::Undef))));
+                }
+                // A value that is one of several is asked which, and answers
+                // as that one does.
+                Ty::Sum(_) | Ty::Union(_) => {
+                    let span = self.span;
+                    let (rv, ty, repr) = self.dispatch_members(receiver, prototype.inner(), Ty::Unknown, Repr::F64, span, |b, held, member| {
+                        let getter = b.property_getter(&member)?;
+                        let call = RValue::Call {
+                            func: Callee::Static(getter),
+                            args: vec![held, key.clone(), Operand::Const(Const::Int(1))],
+                        };
+                        Ok((call, Ty::Unknown, Repr::F64))
+                    })?;
+                    let result = self.materialise(rv, ty, repr);
+                    self.terminate(Term::Return(Some(result)));
+                }
+                // Node's `TypeError`, in node's words.
+                Ty::Null | Ty::Undef | Ty::Void => {
+                    let throws = self.rt_call("ts_null_read", vec![Operand::Const(Const::Int(0)), key], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(throws));
+                    self.terminate(Term::Unreachable);
+                }
+                // What the runtime lays out answers a name with a method or
+                // a property of its prototype, which is not a value this
+                // entry can hand over: a run that asks one stops by name.
+                other if crate::ty::builtin(other).is_some()
+                    || crate::ty::has_own_length(other)
+                    || matches!(other, Ty::Map(..) | Ty::Set(_) | Ty::Promise(_) | Ty::Date | Ty::Num | Ty::Bool | Ty::BigInt) =>
+                {
+                    let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(refuse));
+                    self.terminate(Term::Unreachable);
+                }
+                other => return err(self.file, self.span, format!(
+                    "a property of a `{}` read under a name known as the program runs is not built", self.a.show(other))),
             }
             Ok(())
         })();
@@ -739,7 +885,7 @@ impl<'a> Builder<'a> {
         if let Ty::Iface(view) = ty.inner() {
             return Ok(self.view_index_has(object, *view, key, inherited));
         }
-        if matches!(ty.inner(), Ty::Union(_) | Ty::Sum(_)) {
+        if matches!(ty.inner(), Ty::Union(_) | Ty::Sum(_) | Ty::Unknown) {
             return self.union_has_property(object, ty, key, inherited);
         }
         let out = self.temp(Ty::Bool, Repr::Int);
@@ -859,14 +1005,108 @@ impl<'a> Builder<'a> {
                 self.start(fallback);
                 Operand::Const(Const::Bool(inherited && !shape.null_proto))
             }
-            _ => return err(self.file, self.span, "this object needs a property presence adapter"),
+            // A class's own properties are its fields, each of which a value
+            // has or has not, and a class below it may declare more.
+            Ty::Class(class) => {
+                let class = class.clone();
+                let Some(base) = object.local() else {
+                    return err(self.file, self.span, "property checks need an object local");
+                };
+                self.each_class_layout(&object, &class, |b, held| {
+                    let owner = FieldOwner::Class(held.to_string());
+                    for (i, field) in b.a.classes[held].fields.clone().iter().enumerate() {
+                        if field.name.starts_with('#') || field.name.starts_with("@@") {
+                            continue;
+                        }
+                        let name = Operand::Const(Const::Str(b.intern(&field.name)));
+                        let rv = b.rt_call("ts_str_eq", vec![key.clone(), name], Ty::Bool, Repr::Int);
+                        let cond = b.into_temp(rv, Ty::Bool, Repr::Int);
+                        let (found, next, own) = (b.fresh(), b.fresh(), b.fresh());
+                        b.terminate(Term::If { cond, then: found, else_: next });
+                        b.start(found);
+                        let present = b.is_present(base, &owner, i as u32).unwrap_or(Operand::Const(Const::Bool(true)));
+                        b.terminate(Term::If { cond: present, then: own, else_: fallback });
+                        b.start(own);
+                        b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(true)))));
+                        b.terminate(Term::Goto(join));
+                        b.start(next);
+                    }
+                    Ok(())
+                })?;
+                self.terminate(Term::Goto(fallback));
+                self.start(fallback);
+                Operand::Const(Const::Bool(true))
+            }
+            // `in` on a string is node's `TypeError`, a primitive having no
+            // properties to search, which nothing here has the words of, so
+            // it stops by name.
+            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) if inherited => {
+                let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(refuse));
+                self.terminate(Term::Goto(fallback));
+                self.start(fallback);
+                Operand::Const(Const::Bool(false))
+            }
+            // What is indexed has its indices and its length, and nothing
+            // else of its own.
+            other if crate::ty::has_own_length(other) => {
+                let length = self.own_length(object.clone(), other).expect("a type with a length of its own");
+                let length = self.into_temp(length, Ty::Num, Repr::Int);
+                let index = self.rt_call("ts_index_key", vec![key.clone()], Ty::Num, Repr::Int);
+                let index = self.into_temp(index, Ty::Num, Repr::Int);
+                let low = self.into_temp(RValue::Binary(BinOp::Ge, index.clone(), Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+                let high = self.into_temp(RValue::Binary(BinOp::Lt, index, length), Ty::Bool, Repr::Int);
+                let inside = self.into_temp(RValue::Binary(BinOp::BitAnd, low, high), Ty::Bool, Repr::Int);
+                let name = Operand::Const(Const::Str(self.intern("length")));
+                let rv = self.rt_call("ts_str_eq", vec![key.clone(), name], Ty::Bool, Repr::Int);
+                let named = self.into_temp(rv, Ty::Bool, Repr::Int);
+                let cond = self.into_temp(RValue::Binary(BinOp::BitOr, inside, named), Ty::Bool, Repr::Int);
+                let found = self.fresh();
+                self.terminate(Term::If { cond, then: found, else_: fallback });
+                self.start(found);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(true)))));
+                self.terminate(Term::Goto(join));
+                self.start(fallback);
+                Operand::Const(Const::Bool(true))
+            }
+            // Node's `TypeError`, in node's words.
+            Ty::Null | Ty::Undef | Ty::Void => {
+                let throws = self.rt_call("ts_keys_of_nothing", vec![], Ty::Array(Box::new(Ty::Str)), Repr::F64);
+                self.emit(StmtKind::Eval(throws));
+                self.terminate(Term::Goto(fallback));
+                self.start(fallback);
+                Operand::Const(Const::Bool(false))
+            }
+            // What the runtime lays out keeps what it holds behind its
+            // methods and has no property of its own, and a number or a
+            // boolean has none either. `in` on a primitive is node's
+            // `TypeError`, which nothing here has the words of, so that one
+            // stops by name.
+            other if crate::ty::builtin(other).is_some()
+                || matches!(other, Ty::Map(..) | Ty::Set(_) | Ty::Promise(_) | Ty::Date | Ty::Num | Ty::Bool | Ty::BigInt) =>
+            {
+                if inherited && matches!(other, Ty::Num | Ty::Bool | Ty::BigInt) {
+                    let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(refuse));
+                }
+                self.terminate(Term::Goto(fallback));
+                self.start(fallback);
+                Operand::Const(Const::Bool(true))
+            }
+            other => return err(self.file, self.span, format!(
+                "whether a `{}` has a property under a name known as the program runs is not built", self.a.show(other))),
         };
         let mut present = Operand::Const(Const::Bool(false));
         if inherited {
             let function = matches!(ty.inner(), Ty::Fn(_));
             let extras: &[&str] = if function { &["name", "length", "caller", "arguments"] } else { &[] };
-            for name in std::iter::once("constructor").chain(extras.iter().copied()).chain(crate::api::all()
-                .filter(|m| m.surface == "Object.prototype" || (function && m.surface == "Function.prototype")).map(|m| m.name))
+            // What the type's own prototypes declare is inherited as well:
+            // `"map" in list` and `"get" in headers`.
+            let surfaces = if function { Vec::new() } else { crate::api::surfaces_for(ty.inner()) };
+            let untabled: &[&str] = if surfaces.contains(&"Array.prototype") { crate::api::array::UNTABLED } else { &[] };
+            for name in std::iter::once("constructor").chain(extras.iter().copied()).chain(untabled.iter().copied()).chain(crate::api::all()
+                .filter(|m| m.surface == "Object.prototype" || (function && m.surface == "Function.prototype")
+                    || surfaces.contains(&m.surface)).map(|m| m.name))
             {
                 let name = Operand::Const(Const::Str(self.intern(name)));
                 let rv = self.rt_call("ts_str_eq", vec![key.clone(), name], Ty::Bool, Repr::Int);
@@ -876,6 +1116,41 @@ impl<'a> Builder<'a> {
             present = self.into_temp(RValue::Binary(BinOp::BitAnd, prototype, present), Ty::Bool, Repr::Int);
         }
         self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(present)));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok(RValue::Use(Operand::Copy(Place::Local(out))))
+    }
+
+    /// The same question of a described box, which answers as the type it
+    /// holds does. One of a kind nothing here asks stops the program by
+    /// name if a run ever holds it, rather than the build for an arm no run
+    /// may take.
+    fn described_has_property(&mut self, subject: &Operand, of: &Ty, key: Operand, inherited: bool) -> R<RValue> {
+        let out = self.temp(Ty::Bool, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(false)))));
+        let join = self.fresh();
+        let tag = self.desc_tag(of);
+        for holder in self.a.described.clone() {
+            let ask = match &holder {
+                Ty::Class(c) => crate::mir::DescAsk::Class(c.clone()),
+                other => crate::mir::DescAsk::Exact(other.clone()),
+            };
+            let is = self.into_temp(RValue::DescIs { value: subject.clone(), ask, tag }, Ty::Bool, Repr::Int);
+            let (yes, next) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: is, then: yes, else_: next });
+            self.start(yes);
+            if self.a.answers_presence(&holder) {
+                let raw = RValue::SumGet { value: subject.clone(), ty: holder.clone(), slot: crate::ty::SumSlot::Desc };
+                let object = self.into_temp(raw, holder.clone(), Repr::F64);
+                let rv = self.object_has_property(object, &holder, key.clone(), inherited)?;
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+            } else {
+                let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(refuse));
+            }
+            self.terminate(Term::Goto(join));
+            self.start(next);
+        }
         self.terminate(Term::Goto(join));
         self.start(join);
         Ok(RValue::Use(Operand::Copy(Place::Local(out))))
@@ -894,7 +1169,7 @@ impl<'a> Builder<'a> {
                 }).collect();
                 (RValue::UnionIndex(object.clone()), members)
             }
-            Ty::Sum(_) => {
+            Ty::Sum(_) | Ty::Unknown => {
                 let members = self.a.tagged_slots(ty.inner()).expect("tagged union slots").into_iter()
                     .map(|(member, _, tag)| (i64::from(tag), member)).collect();
                 (RValue::SumTag(object.clone()), members)
@@ -910,12 +1185,16 @@ impl<'a> Builder<'a> {
             let next = self.fresh();
             self.terminate(Term::If { cond, then: found, else_: next });
             self.start(found);
-            let receiver = if matches!(ty.inner(), Ty::Sum(_)) {
-                self.tagged_member_read(ty.inner(), &member, object.clone(), Repr::F64)
+            let rv = if member == Ty::Described {
+                self.described_has_property(&object, ty.inner(), key.clone(), inherited)?
             } else {
-                self.into_temp(RValue::Use(object.clone()), member.clone(), Repr::F64)
+                let receiver = if matches!(ty.inner(), Ty::Sum(_) | Ty::Unknown) {
+                    self.tagged_member_read(ty.inner(), &member, object.clone(), Repr::F64)
+                } else {
+                    self.into_temp(RValue::Use(object.clone()), member.clone(), Repr::F64)
+                };
+                self.object_has_property(receiver, &member, key.clone(), inherited)?
             };
-            let rv = self.object_has_property(receiver, &member, key.clone(), inherited)?;
             self.emit(StmtKind::Assign(Place::Local(out), rv));
             self.terminate(Term::Goto(join));
             self.start(next);

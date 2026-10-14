@@ -494,6 +494,22 @@ TsArray *ts_index_keys(int64_t len) {
   return keys;
 }
 
+// The index a property key names, or -1 where it names none: `"0"` and
+// `"17"` are indices, and `"01"`, `"-1"`, `"1.5"` and `""` are names like any
+// other. Past what a double counts exactly nothing is an index either.
+int64_t ts_index_key(TsString *key) {
+  int64_t len = key ? key->len : 0;
+  if (len <= 0 || len > 15) return -1;
+  const char *text = tsi_cstr(key);
+  if (text[0] == '0' && len > 1) return -1;
+  int64_t index = 0;
+  for (int64_t i = 0; i < len; i++) {
+    if (text[i] < '0' || text[i] > '9') return -1;
+    index = index * 10 + (text[i] - '0');
+  }
+  return index;
+}
+
 // Where `indexOf` and `includes` start for a `fromIndex`, and one past the
 // last index `lastIndexOf` looks at for its own, which counts from the end
 // where it is negative and may leave nothing to look at.

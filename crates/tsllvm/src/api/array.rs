@@ -16,6 +16,12 @@
 
 use super::*;
 
+/// The members of `Array.prototype` the table leaves out, for the reasons
+/// above. They are still names an array has, and `name in list` asks about
+/// the object rather than about what this compiler lowers.
+pub const UNTABLED: &[&str] =
+    &["find", "findLast", "flat", "flatMap", "map", "reduce", "reduceRight", "splice", "toSpliced"];
+
 members! {
     // The one static declared here. `from`, `of` and `isArray` are not: each
     // accepts every type there is or answers one the receiver cannot describe,

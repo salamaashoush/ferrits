@@ -1116,6 +1116,11 @@ impl<'a> Infer<'a> {
         if self.a.cell_sum.is_some_and(|cell| *w == Ty::Sum(cell)) {
             return true;
         }
+        // And a type of several members is the read `x as T` makes of each:
+        // `object`, which is the cell with its primitives left out.
+        if matches!(w, Ty::Sum(_)) && self.type_relation().asserted(got, w).is_some() {
+            return true;
+        }
         let reads = !matches!(w, Ty::Sum(_) | Ty::Unknown | Ty::Never | Ty::Void | Ty::Described)
             && crate::ty::unknown_member_for(w).is_some();
         // Every layout the read builds keeps the order the value it is read

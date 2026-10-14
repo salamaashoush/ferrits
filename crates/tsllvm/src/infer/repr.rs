@@ -195,7 +195,37 @@ impl<'a> Infer<'a> {
                     self.demote_for_written(&f.ty, seen);
                 }
             }
+            // A value whose type only the run knows, an `unknown` or what a
+            // view stands in front of, is written as whichever layout it
+            // turns out to be, so a snapshot any layout or class in the
+            // program reaches is one this write may take.
+            Ty::Unknown | Ty::Any | Ty::Iface(_) | Ty::Indexed { .. } | Ty::Described => self.demote_for_any_layout(),
+            Ty::Sum(_) if self.a.tagged_members(t.inner()).is_some_and(|members| members.contains(&Ty::Described)) => {
+                self.demote_for_any_layout()
+            }
             _ => {}
+        }
+    }
+
+    fn demote_for_any_layout(&mut self) {
+        fn snapshots_numbers(t: &Ty) -> bool {
+            match t.inner() {
+                Ty::Set(e) | Ty::Iter(e) | Ty::AsyncGen(e) => e.is_num() || snapshots_numbers(e),
+                Ty::Map(k, v) => k.is_num() || v.is_num() || snapshots_numbers(v),
+                Ty::Dict(v) => v.is_num() || snapshots_numbers(v),
+                Ty::Array(e) | Ty::Promise(e) => snapshots_numbers(e),
+                Ty::Tuple(parts) => parts.iter().any(snapshots_numbers),
+                _ => false,
+            }
+        }
+        if self.a.num_elem == Repr::F64 {
+            return;
+        }
+        let held = self.a.shapes.iter().flat_map(|sh| sh.fields.iter())
+            .chain(self.a.classes.values().flat_map(|class| class.fields.iter()))
+            .any(|f| snapshots_numbers(&f.ty));
+        if held {
+            self.demote_elem();
         }
     }
 

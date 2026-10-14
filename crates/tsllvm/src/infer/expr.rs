@@ -3257,7 +3257,7 @@ impl<'a> Infer<'a> {
                     // member is in the cell decides whether the property is
                     // there, and that is the narrowing `narrow_in` reads.
                     Ty::Union(_) | Ty::Sum(_) => {
-                        if string_literal(&b.left).is_none() {
+                        if string_literal(&b.left).is_none() && !self.a.answers_presence(r.inner()) {
                             self.err(
                                 b.span,
                                 "`in` over an object needs a literal property name",

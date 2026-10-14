@@ -421,7 +421,14 @@ impl TypeRelation<'_> {
                     false
                 }
                 Some(ms) => {
-                    ms.iter().any(|m| self.compatible(g, m))
+                    // The described box is where a value the compiler laid
+                    // out goes, whatever else among the members would take
+                    // it, and going in is what records its type as one the
+                    // program boxes: the tag the builder writes is that
+                    // member's, and an `unknown` has the member only where
+                    // something was recorded.
+                    (ms.contains(&Ty::Described) && self.compatible(g, &Ty::Described))
+                        || ms.iter().any(|m| self.compatible(g, m))
                         || (crate::ty::shape_tagged(want, &ms)
                             && crate::ty::unknown_member_for(g).is_some_and(|u| ms.contains(&u))
                             && self.compatible(g, &Ty::Unknown))
@@ -804,6 +811,16 @@ impl TypeRelation<'_> {
                 }
                 Some(Asserted::Settled)
             }
+            // An `object`, whose described box may hold what the asserted
+            // type reads: it is asked as the `unknown` it is a part of,
+            // which knows what each boxed type answers.
+            (Ty::Sum(_), _)
+                if self.members_of(got).contains(&Ty::Described)
+                    && self.compatible(got, &Ty::Unknown)
+                    && self.asserted(&Ty::Unknown, want).is_some() =>
+            {
+                self.asserted(&Ty::Unknown, want).map(|read| Asserted::Erased(Box::new(read)))
+            }
             (Ty::Sum(_) | Ty::Union(_), _) => {
                 let members: Vec<(Ty, Asserted)> = self.members_of(got).into_iter()
                     .filter(|member| !matches!(member, Ty::Described | Ty::Null | Ty::Undef))
@@ -847,11 +864,13 @@ impl TypeRelation<'_> {
                 && !matches!(want.inner(), Ty::Dict(_))
                 && self.a.reads_from_unknown(want))
             // `u as object`, and any sum of members `unknown` has: the tag
-            // says which one is in there.
+            // says which one is in there. The described box is one of them
+            // whether or not the program boxes anything, a member no value
+            // takes where it does not.
             || (*held == Ty::Unknown
                 && self.a.tagged_members(want.inner()).is_some_and(|members| {
                     let within = self.a.tagged_members(&Ty::Unknown).unwrap_or_default();
-                    members.iter().all(|member| within.contains(member))
+                    members.iter().all(|member| *member == Ty::Described || within.contains(member))
                 }))
     }
 

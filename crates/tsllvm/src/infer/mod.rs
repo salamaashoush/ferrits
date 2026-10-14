@@ -1245,6 +1245,27 @@ impl Analysis {
         }
     }
 
+    /// Whether a value of this type can be asked for a property under a
+    /// name known as the program runs: what has a table to ask, and a type
+    /// of several members each of which is asked as itself, a class, an
+    /// array, the described box and what the runtime lays out among them.
+    pub fn answers_presence(&self, ty: &Ty) -> bool {
+        let alone = |member: &Ty| {
+            matches!(
+                member,
+                Ty::Class(_) | Ty::Described | Ty::Null | Ty::Undef | Ty::Map(..) | Ty::Set(_) | Ty::Promise(_)
+                    | Ty::Date | Ty::Num | Ty::Bool | Ty::BigInt
+            ) || crate::ty::has_own_length(member)
+                || crate::ty::builtin(member).is_some()
+        };
+        match ty.inner() {
+            Ty::Sum(_) | Ty::Unknown => self.tagged_members(ty.inner()).is_some_and(|members| {
+                members.iter().all(|member| self.has_property_adapter(member) || alone(member))
+            }),
+            other => self.has_property_adapter(other) || alone(other),
+        }
+    }
+
     pub fn property_branch_possible(&self, ty: &Ty, name: &str, present: bool) -> bool {
         let field = match ty.inner() {
             Ty::Shape(id) | Ty::Iface(id) => self.shapes[*id as usize].field(name).map(|(_, field)| field),

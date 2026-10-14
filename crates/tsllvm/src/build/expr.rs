@@ -1837,9 +1837,34 @@ impl<'a> Builder<'a> {
         // A view is of whatever object the cell holds, so there is no one
         // member to test for; where the view may be absent the cell's own
         // absence is what it is absent for.
-        let viewed = matches!(want, Ty::Iface(_)) || (want.is_opt() && matches!(want.inner(), Ty::Iface(_)));
+        // One with an index signature is the same view under a type that
+        // says what its other members hold.
+        let view = |t: &Ty| matches!(t, Ty::Iface(_)) || matches!(t, Ty::Indexed { object, .. } if matches!(**object, Ty::Iface(_)));
+        let viewed = view(want) || (want.is_opt() && view(want.inner()));
         if viewed && self.a.tagged_members(got.inner()).is_some() {
-            return Ok(self.convert(RValue::Use(v), got, r, want, Repr::F64));
+            // The value is the view's own, whatever the type says of its
+            // other members, so it is made as the view and held as asked.
+            let plain = match want {
+                Ty::Indexed { object, .. } => (**object).clone(),
+                Ty::Opt(inner, absent) => match &**inner {
+                    Ty::Indexed { object, .. } => Ty::Opt(object.clone(), *absent),
+                    _ => want.clone(),
+                },
+                _ => want.clone(),
+            };
+            // An `object` is the cell an `unknown` is with its primitives
+            // left out, and it is as that cell that every boxed type has a
+            // table to stand behind the view with.
+            let within = self.a.tagged_members(&Ty::Unknown).unwrap_or_default();
+            let (v, got, r) = match got.inner() {
+                Ty::Sum(id) if self.a.sums[*id as usize].members.iter().all(|m| *m == Ty::Described || within.contains(m)) => {
+                    let (rv, ty, repr) = self.convert(RValue::Use(v), got.clone(), r, &Ty::Unknown, Repr::F64);
+                    (self.materialise(rv, ty.clone(), repr), ty, repr)
+                }
+                _ => (v, got, r),
+            };
+            let (rv, _, repr) = self.convert(RValue::Use(v), got, r, &plain, Repr::F64);
+            return Ok((rv, want.clone(), repr));
         }
         if *got.inner() == Ty::Unknown
             && !self.guarded
@@ -3113,7 +3138,12 @@ impl<'a> Builder<'a> {
             let key = self.snapshot(key, &kt, kr, impure);
             let (orv, ot, or_) = self.expr(&b.right)?;
             let subject = self.materialise(orv, ot.clone(), or_);
-            if self.a.has_property_adapter(&ot) {
+            // A name written out is answered from the type where the type
+            // knows, which a layout's does; a value that may be an array, a
+            // string or a box is asked as it is, whatever the name.
+            let named = matches!(b.left.without_parentheses(), Expression::StringLiteral(_));
+            let asked = !named || matches!(ot.inner(), Ty::Sum(_) | Ty::Unknown);
+            if self.a.has_property_adapter(&ot) || (asked && self.a.answers_presence(&ot)) {
                 self.require_property_receiver(subject.clone());
                 let key = self.to_string_op(key, &kt, kr, b.left.span())?;
                 let rv = self.object_has_property(subject, &ot, key, true)?;

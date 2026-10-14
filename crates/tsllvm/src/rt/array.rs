@@ -11,6 +11,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_array_join", "ptr", &["ptr", "ptr", "i32"], Flag::NOUNWIND),
     rt("ts_array_slice", "ptr", &["ptr", "double", "double", "i32"], Flag::NOUNWIND),
     rt("ts_index_keys", "ptr", &["i64"], Flag::NOUNWIND),
+    rt("ts_index_key", "i64", &["ptr"], Flag::NOUNWIND),
     rt("ts_array_sort_keyed", "void", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_array_search_from", "i64", &["double", "i64"], Flag::NOUNWIND),
     rt("ts_array_search_until", "i64", &["double", "i64"], Flag::NOUNWIND),
