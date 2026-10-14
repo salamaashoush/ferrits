@@ -1012,8 +1012,20 @@ pub fn insert(body: &mut Body, slots: &Slots) -> Report {
     // that threw was released on the way back and not on the way out: every
     // `await` of a rejecting promise stranded whatever the body was holding.
     insert_edge_drops(body, &live_out, &live_in, &mut report);
+    // How many edges arrive at each block, counted once: placing releases
+    // neither adds nor removes an arrival at a block that was there, an
+    // interposed block taking the place of the call it follows, and asking
+    // the body again per call was quadratic in a long one.
+    let mut arrivals = vec![0u32; body.blocks.len()];
+    for block in &body.blocks {
+        for s in block.term.successors() {
+            if let Some(count) = arrivals.get_mut(s as usize) {
+                *count += 1;
+            }
+        }
+    }
     for (b, post) in pending {
-        place_after_call(body, b, post, &mut report);
+        place_after_call(body, b, post, &arrivals, &mut report);
     }
     seed_locals(body, &mut report);
     cancel_pairs(body, &mut report);
@@ -1376,8 +1388,9 @@ fn mark_slot_borrows(body: &mut Body) {
     // container and no local borrows one of them, so marking a group changes
     // what is live through it and not whether it is live.
     let live_out = live_out_sets(body);
+    let mut index = SlotIndex::of(body, &live_out);
     for (b, at, x, container) in seeds {
-        if let Some(group) = slot_borrow_group(body, b, at, x, container, &live_out) {
+        if let Some(group) = slot_borrow_group(body, b, at, x, container, &live_out, &mut index) {
             for l in group {
                 body.locals[l as usize].borrowed = true;
                 body.locals[l as usize].borrows = Some(container);
@@ -1394,6 +1407,65 @@ fn load_container(body: &Body, rv: &RValue) -> Option<LocalId> {
     }
 }
 
+/// What the slot borrows of a body ask of it, gathered once: which locals
+/// each is copied into, and which blocks mention or carry each. A walk of the
+/// whole body per lookup was quadratic in a long one; a group's own blocks
+/// are the only ones its questions are about.
+struct SlotIndex {
+    copies: HashMap<LocalId, Vec<LocalId>>,
+    mentioned: HashMap<LocalId, Vec<BlockId>>,
+    carried: HashMap<LocalId, Vec<BlockId>>,
+    null_only: HashMap<LocalId, bool>,
+}
+
+impl SlotIndex {
+    fn of(body: &Body, live_out: &HashMap<BlockId, HashSet<LocalId>>) -> Self {
+        let mut copies: HashMap<LocalId, Vec<LocalId>> = HashMap::default();
+        let mut mentioned: HashMap<LocalId, Vec<BlockId>> = HashMap::default();
+        for (bi, blk) in body.blocks.iter().enumerate() {
+            let bi = bi as BlockId;
+            for st in &blk.stmts {
+                if let StmtKind::Assign(Place::Local(y), RValue::Use(o)) = &st.kind
+                    && let Some(from) = o.local()
+                {
+                    copies.entry(from).or_default().push(*y);
+                }
+                let (reads, write) = statement_effects(&st.kind);
+                for l in reads.into_iter().chain(write) {
+                    mentioned.entry(l).or_default().push(bi);
+                }
+            }
+            let dest = match &blk.term {
+                Term::Call { dest: Some(Place::Local(l)), .. } | Term::Await { dest: Some(Place::Local(l)), .. } => Some(*l),
+                _ => None,
+            };
+            for l in terminator_reads(&blk.term).into_iter().chain(dest) {
+                mentioned.entry(l).or_default().push(bi);
+            }
+        }
+        let mut carried: HashMap<LocalId, Vec<BlockId>> = HashMap::default();
+        for (b, out) in live_out {
+            for l in out {
+                carried.entry(*l).or_default().push(*b);
+            }
+        }
+        SlotIndex { copies, mentioned, carried, null_only: HashMap::default() }
+    }
+
+    /// The blocks a group is mentioned in, and with `live` the ones it is
+    /// carried out of as well, in block order.
+    fn blocks(&self, group: &[LocalId], live: bool) -> Vec<BlockId> {
+        let mut out: Vec<BlockId> = group.iter()
+            .flat_map(|l| self.mentioned.get(l).into_iter().flatten()
+                .chain(self.carried.get(l).into_iter().flatten().filter(|_| live)))
+            .copied()
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
 fn slot_borrow_group(
     body: &Body,
     b: BlockId,
@@ -1401,30 +1473,29 @@ fn slot_borrow_group(
     x: LocalId,
     container: LocalId,
     live_out: &HashMap<BlockId, HashSet<LocalId>>,
+    index: &mut SlotIndex,
 ) -> Option<Vec<LocalId>> {
     // The group: the seed and every local it moves into, closed over copies.
     let mut group = vec![x];
-    let mut grew = true;
-    while grew {
-        grew = false;
-        for blk in &body.blocks {
-            for st in &blk.stmts {
-                let StmtKind::Assign(Place::Local(y), RValue::Use(o)) = &st.kind else { continue };
-                let Some(from) = o.local() else { continue };
-                if group.contains(&from) && !group.contains(y) {
-                    if !counted(body, *y) || body.locals[*y as usize].boxed || *y == container {
-                        return None;
-                    }
-                    group.push(*y);
-                    grew = true;
-                }
+    let mut next = 0;
+    while next < group.len() {
+        let from = group[next];
+        next += 1;
+        for &y in index.copies.get(&from).into_iter().flatten() {
+            if group.contains(&y) {
+                continue;
             }
+            if !counted(body, y) || body.locals[y as usize].boxed || y == container {
+                return None;
+            }
+            group.push(y);
         }
     }
 
     // Every write into the group is the seed, a move within it or a null, and
     // every read of it keeps nothing.
-    for (bi, blk) in body.blocks.iter().enumerate() {
+    for bi in index.blocks(&group, false) {
+        let blk = &body.blocks[bi as usize];
         for (i, st) in blk.stmts.iter().enumerate() {
             let (reads, write) = statement_effects(&st.kind);
             let writes_group = write.is_some_and(|w| group.contains(&w));
@@ -1433,12 +1504,13 @@ fn slot_borrow_group(
                 continue;
             }
             if writes_group {
-                let seed = bi as BlockId == b && i == at
+                let seed = bi == b && i == at
                     || matches!(&st.kind, StmtKind::Assign(Place::Local(_), rv)
                         if load_container(body, rv) == Some(container));
                 let ok = seed || matches!(&st.kind,
                     StmtKind::Assign(Place::Local(_), RValue::Use(o))
-                        if o.local().is_some_and(|l| group.contains(&l) || null_only(body, l))
+                        if o.local().is_some_and(|l| group.contains(&l)
+                            || *index.null_only.entry(l).or_insert_with(|| null_only(body, l)))
                             || matches!(o, Operand::Const(Const::Undef | Const::Null)));
                 if !ok {
                     return None;
@@ -1465,8 +1537,9 @@ fn slot_borrow_group(
     // it, walking each block backwards from what leaves it. A loop makes the
     // container's own reload reachable from the seed, so reachability alone
     // would refuse every lookup in a loop over a module binding.
-    for (bi, blk) in body.blocks.iter().enumerate() {
-        let mut live: HashSet<_> = live_out.get(&(bi as BlockId)).into_iter()
+    for bi in index.blocks(&group, true) {
+        let blk = &body.blocks[bi as usize];
+        let mut live: HashSet<_> = live_out.get(&bi).into_iter()
             .flatten().copied().filter(|l| group.contains(l)).collect();
         // An unwind successor may still read the element after a callback
         // mutates its container, even when the normal successor is unreachable.
@@ -1695,9 +1768,10 @@ fn reaches(body: &Body, from: LocalId, of: LocalId) -> bool {
 fn mark_element_borrows(body: &mut Body) {
     let live_out = live_out_sets(body);
     let preds = predecessor_counts(body);
+    let confinement = Confinement::of(body);
     for b in 0..body.blocks.len() as BlockId {
         for seed in element_borrow_seeds(body, b) {
-            let Some(group) = borrow_group(body, b, seed, &live_out, &preds) else { continue };
+            let Some(group) = borrow_group(body, b, seed, &live_out, &preds, &confinement) else { continue };
             for l in group {
                 body.locals[l as usize].borrowed = true;
                 body.locals[l as usize].borrows = Some(seed.1);
@@ -1730,6 +1804,7 @@ fn borrow_group(
     seed: (usize, LocalId),
     live_out: &HashMap<BlockId, HashSet<LocalId>>,
     preds: &[u32],
+    confinement: &Confinement,
 ) -> Option<Vec<LocalId>> {
     let (at, container) = seed;
     let StmtKind::Assign(Place::Local(root), _) = &body.blocks[b as usize].stmts[at].kind else {
@@ -1744,7 +1819,7 @@ fn borrow_group(
     // both, which is the shape this is for: `xs[i].m()` was paying an
     // increment and a decrement a turn for a reference the array held
     // throughout.
-    let across_calls = confined(body, container);
+    let across_calls = confinement.confined(container);
 
     // The blocks the borrow is live over, as (block, its last read). One
     // block unless the region crosses a call, and a call ends a block here,
@@ -1838,7 +1913,6 @@ fn predecessor_counts(body: &Body) -> Vec<u32> {
     n
 }
 
-
 /// Whether anything outside this body could name the container.
 ///
 /// To pop, splice or reassign an array, something has to hold it. So a call
@@ -1854,76 +1928,100 @@ fn predecessor_counts(body: &Body) -> Vec<u32> {
 ///
 /// `--rc-check` poisons a freed block, so a borrow this let through wrongly
 /// traps at the read rather than reading rubbish.
-fn confined(body: &Body, container: LocalId) -> bool {
-    // Every local that may name the same array. The builder brings one into
-    // being through a temporary and a move, so asking only about the name the
-    // program wrote would miss where it came from.
-    let mut alias = vec![container];
-    let mut grew = true;
-    while grew {
-        grew = false;
+///
+/// The locals that may name one array are a class: the builder brings one
+/// into being through a temporary and a move, so asking only about the name
+/// the program wrote would miss where it came from. Every class is judged in
+/// one walk of the body; judging each container in a walk of its own was
+/// quadratic in a long body.
+struct Confinement {
+    class: Vec<usize>,
+    holds: HashMap<usize, bool>,
+}
+
+impl Confinement {
+    fn of(body: &Body) -> Self {
+        let n = body.locals.len();
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn root(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
         for blk in &body.blocks {
             for st in &blk.stmts {
-                let StmtKind::Assign(Place::Local(d), RValue::Use(o)) = &st.kind else {
-                    continue;
-                };
+                let StmtKind::Assign(Place::Local(d), RValue::Use(o)) = &st.kind else { continue };
                 let Some(src) = o.local() else { continue };
-                for (x, y) in [(*d, src), (src, *d)] {
-                    if alias.contains(&x) && !alias.contains(&y) {
-                        alias.push(y);
-                        grew = true;
+                if (*d as usize) < n && (src as usize) < n {
+                    let (a, b) = (root(&mut parent, *d as usize), root(&mut parent, src as usize));
+                    parent[a] = b;
+                }
+            }
+        }
+        let class: Vec<usize> = (0..n).map(|l| root(&mut parent, l)).collect();
+        let mut members: HashMap<usize, Vec<LocalId>> = HashMap::default();
+        for (l, c) in class.iter().enumerate() {
+            members.entry(*c).or_default().push(l as LocalId);
+        }
+        // Alive until something disqualifies it; and something must make the
+        // container, a parameter's array being someone else's.
+        let mut alive: HashMap<usize, bool> = HashMap::default();
+        let mut made: HashSet<usize> = HashSet::default();
+        for p in &body.params {
+            if let Some(c) = class.get(*p as usize) {
+                alive.insert(*c, false);
+            }
+        }
+        let class_of = |l: LocalId| class.get(l as usize).copied();
+        for blk in &body.blocks {
+            for st in &blk.stmts {
+                let (reads, write) = statement_effects(&st.kind);
+                let mut mentioned: Vec<usize> = reads.iter().filter_map(|l| class_of(*l)).collect();
+                mentioned.extend(write.and_then(class_of));
+                mentioned.sort_unstable();
+                mentioned.dedup();
+                for c in mentioned {
+                    if !*alive.entry(c).or_insert(true) {
+                        continue;
+                    }
+                    let alias = &members[&c];
+                    let names = |l: &LocalId| class_of(*l) == Some(c);
+                    let ok = if write.is_some_and(|w| names(&w)) {
+                        match &st.kind {
+                            StmtKind::Assign(_, RValue::Use(o)) => {
+                                matches!(o, Operand::Const(Const::Undef)) || o.local().is_some_and(|l| names(&l))
+                            }
+                            StmtKind::Assign(_, RValue::Array { .. } | RValue::Call { func: Callee::Runtime(_), .. }) => {
+                                made.insert(c);
+                                !reads.iter().any(names)
+                            }
+                            _ => false,
+                        }
+                    } else {
+                        mention_is_confining(&st.kind, alias)
+                    };
+                    if !ok {
+                        alive.insert(c, false);
+                    }
+                }
+            }
+            if !matches!(&blk.term, Term::Call { func: Callee::Runtime(_), .. }) {
+                for l in terminator_reads(&blk.term) {
+                    if let Some(c) = class_of(l) {
+                        alive.insert(c, false);
                     }
                 }
             }
         }
-    }
-    if alias.iter().any(|l| body.params.contains(l)) {
-        return false;
+        let holds = made.into_iter().map(|c| (c, alive.get(&c).copied().unwrap_or(true))).collect();
+        Confinement { class, holds }
     }
 
-    let mut made = false;
-    for blk in &body.blocks {
-        for st in &blk.stmts {
-            let (reads, write) = statement_effects(&st.kind);
-            let names = |l: &LocalId| alias.contains(l);
-            if !reads.iter().any(names) && !write.is_some_and(|w| names(&w)) {
-                continue;
-            }
-            if write.is_some_and(|w| names(&w)) {
-                let StmtKind::Assign(_, rv) = &st.kind else { return false };
-                match rv {
-                    // The null every counted local starts as, and a move from
-                    // somewhere else that names the same array.
-                    RValue::Use(o) => {
-                        if !(matches!(o, Operand::Const(Const::Undef))
-                            || o.local().is_some_and(|l| names(&l)))
-                        {
-                            return false;
-                        }
-                    }
-                    // Something that makes a container rather than naming one
-                    // that already exists.
-                    RValue::Array { .. } | RValue::Call { func: Callee::Runtime(_), .. } => {
-                        made = true;
-                        if reads.iter().any(names) {
-                            return false;
-                        }
-                    }
-                    _ => return false,
-                }
-                continue;
-            }
-            if !mention_is_confining(&st.kind, &alias) {
-                return false;
-            }
-        }
-        if terminator_reads(&blk.term).iter().any(|l| alias.contains(l))
-            && !matches!(&blk.term, Term::Call { func: Callee::Runtime(_), .. })
-        {
-            return false;
-        }
+    fn confined(&self, container: LocalId) -> bool {
+        self.class.get(container as usize).and_then(|c| self.holds.get(c)).copied().unwrap_or(false)
     }
-    made
 }
 
 /// The uses that leave a container unreachable from anywhere else: an index
@@ -2820,7 +2918,7 @@ fn rewrite_block(
 }
 
 /// Put releases on the path a call returns to, rather than before it.
-fn place_after_call(body: &mut Body, b: BlockId, post: Post, report: &mut Report) {
+fn place_after_call(body: &mut Body, b: BlockId, post: Post, arrivals: &[u32], report: &mut Report) {
     let (ret, unwind) = match &body.blocks[b as usize].term {
         Term::Call { ret, unwind, .. } | Term::Await { ret, unwind, .. } => (*ret, *unwind),
         // Nothing else both borrows and continues, so there is nowhere else to
@@ -2838,7 +2936,7 @@ fn place_after_call(body: &mut Body, b: BlockId, post: Post, report: &mut Report
         if edge == ret {
             here.extend(produced.iter().copied());
         }
-        place_on_edge(body, b, edge, &here, report);
+        place_on_edge(body, b, edge, &here, arrivals, report);
     }
 }
 
@@ -2854,6 +2952,7 @@ fn place_on_edge(
     b: BlockId,
     edge: BlockId,
     dying: &[LocalId],
+    arrivals: &[u32],
     report: &mut Report,
 ) {
     let span = body.blocks[b as usize].span;
@@ -2868,8 +2967,7 @@ fn place_on_edge(
 
     // Where more than one call returns to the same block, each needs its own
     // landing spot or one call's releases run for another's arguments.
-    let preds = body.predecessors();
-    if preds.get(&edge).map(|p| p.len() == 1).unwrap_or(false) {
+    if arrivals.get(edge as usize) == Some(&1) {
         let mut head = drops;
         head.extend(std::mem::take(&mut body.blocks[edge as usize].stmts));
         body.blocks[edge as usize].stmts = head;
@@ -2962,9 +3060,7 @@ fn insert_edge_drops(
     live_in: &HashMap<BlockId, HashSet<LocalId>>,
     report: &mut Report,
 ) {
-    let counted_locals: Vec<LocalId> = (0..body.locals.len() as LocalId)
-        .filter(|l| counted(body, *l))
-        .collect();
+    let counted_locals: Vec<bool> = (0..body.locals.len() as LocalId).map(|l| counted(body, l)).collect();
 
     let mut edges: Vec<(BlockId, BlockId, Vec<LocalId>)> = Vec::new();
     for b in 0..body.blocks.len() as BlockId {
@@ -2992,13 +3088,19 @@ fn insert_edge_drops(
             Term::Call { unwind, .. } | Term::Await { unwind, .. } => *unwind,
             _ => None,
         };
+        // What is live out of the block, in local order so the releases are
+        // placed alike from one run to the next; asking every counted local
+        // of a long body about every edge was quadratic.
+        let mut leaving: Vec<LocalId> =
+            out.iter().copied().filter(|l| counted_locals.get(*l as usize).copied().unwrap_or(false)).collect();
+        leaving.sort_unstable();
         for s in body.successors(b) {
             let Some(in_s) = live_in.get(&s) else { continue };
             let never_written = if unwind_to == Some(s) { produced } else { None };
-            let dying: Vec<LocalId> = counted_locals
+            let dying: Vec<LocalId> = leaving
                 .iter()
                 .copied()
-                .filter(|l| out.contains(l) && !in_s.contains(l))
+                .filter(|l| !in_s.contains(l))
                 .filter(|l| never_written != Some(*l))
                 .collect();
             if !dying.is_empty() {
