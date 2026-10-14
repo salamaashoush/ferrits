@@ -1158,14 +1158,7 @@ impl<'a> Builder<'a> {
                     continue;
                 }
                 if self.a.conditional_spreads.contains(&sp.argument.node_id()) {
-                    if shape.ordered || order_from.is_some() {
-                        return err(
-                            self.file,
-                            sp.span,
-                            "a spread that may not happen, into a layout that keeps its order per value, is not built",
-                        );
-                    }
-                    self.conditional_spread(sp, &shape, &mut values, &mut spread)?;
+                    self.conditional_spread(sp, &shape, &mut values, &mut spread, &mut steps)?;
                     continue;
                 }
                 let (src, sty) = match &given {
@@ -1657,6 +1650,7 @@ impl<'a> Builder<'a> {
         shape: &crate::infer::Shape,
         values: &mut [Option<Operand>],
         spread: &mut Vec<(Operand, Vec<(u32, u32)>)>,
+        steps: &mut Vec<crate::mir::LogStep>,
     ) -> R<()> {
         let arg = sp.argument.without_parentheses();
         let source_ty = match arg {
@@ -1664,6 +1658,13 @@ impl<'a> Builder<'a> {
             other => self.node_ty(other.node_id()).inner().clone(),
         };
         if let Ty::Iface(view) = source_ty.inner() {
+            if shape.ordered {
+                return err(
+                    self.file,
+                    sp.span,
+                    "a spread of a view that may not happen, into a layout that keeps its order per value, is not built",
+                );
+            }
             return self.conditional_view_spread(sp, *view, shape, values, spread);
         }
         let Ty::Shape(si) = source_ty.inner().clone() else {
@@ -1752,12 +1753,24 @@ impl<'a> Builder<'a> {
         for ((_, at), t) in carried.iter().zip(&held) {
             values[*at as usize] = Some(Operand::Copy(Place::Local(*t)));
         }
+        // Where each word went, for the order a layout that keeps one logs:
+        // a property the spread handed over stands where the spread is
+        // written, and only in a value the spread happened for, which is what
+        // the word says a bit a property.
+        let mut placed: HashMap<usize, u32> = HashMap::default();
         for (w, word) in words.iter().enumerate() {
             let pairs: Vec<(u32, u32)> =
                 carried.iter().filter(|(j, _)| *j as usize / 32 == w).map(|(j, at)| (j % 32, *at)).collect();
             if !pairs.is_empty() {
                 spread.push((Operand::Copy(Place::Local(*word)), pairs));
+                placed.insert(w, spread.len() as u32 - 1);
             }
+        }
+        for name in crate::build::json_key_order(&sshape) {
+            let Some(j) = sshape.fields.iter().position(|f| f.name == name) else { continue };
+            let Some((_, at)) = carried.iter().find(|(from, _)| *from as usize == j) else { continue };
+            let Some(word) = placed.get(&(j / 32)) else { continue };
+            steps.push(crate::mir::LogStep::Carried { word: *word, bit: j as u32 % 32, field: *at });
         }
         Ok(())
     }
