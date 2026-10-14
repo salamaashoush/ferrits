@@ -12,13 +12,28 @@ impl<'a> Builder<'a> {
     /// twice is how the two would come to disagree about which properties
     /// exist.
     pub(in crate::build) fn member_place(&mut self, m: &'a StaticMemberExpression<'a>) -> R<(Place, Ty, Repr)> {
+        if let Some(place) = self.named_member_place(m)? {
+            return Ok(place);
+        }
+        let (orv, ot, or_) = self.expr(&m.object)?;
+        let o = self.materialise(orv, ot.clone(), or_);
+        let Some(base_local) = o.local() else {
+            return err(self.file, m.span, "this assignment target is not supported yet in the MIR builder");
+        };
+        self.field_place(base_local, &ot, m.property.name.as_str(), m.span)
+    }
+
+    /// The place a member is at where its object is a name rather than a
+    /// value: a declared global's slot or a class's static. Nothing is
+    /// evaluated for either.
+    pub(in crate::build) fn named_member_place(&mut self, m: &'a StaticMemberExpression<'a>) -> R<Option<(Place, Ty, Repr)>> {
             let prop = m.property.name.as_str().to_string();
             // `globalThis.x` is the slot the declaration reserved, and the
             // same slot the bare name reads: a store through either goes
             // through the ordinary machinery, releases what was there and
             // counts what replaces it.
             if let Some(g) = self.ext_global_slot(&m.object, &prop) {
-                return Ok((Place::Global(g.slot), g.ty, g.repr));
+                return Ok(Some((Place::Global(g.slot), g.ty, g.repr)));
             }
             if let Some((class, exact)) = self.statics_class(&m.object)
                 && (exact || self.a.static_target(&class, &prop, true).is_some())
@@ -40,16 +55,11 @@ impl<'a> Builder<'a> {
                 if let Some(of) = self.statics_of(&m.object)?
                     && let Some(place) = self.static_place(&of, &prop, m.span)?
                 {
-                    return Ok(place);
+                    return Ok(Some(place));
                 }
                 return err(self.file, m.span, format!("`{class}` has no static `{prop}`"));
             }
-            let (orv, ot, or_) = self.expr(&m.object)?;
-            let o = self.materialise(orv, ot.clone(), or_);
-            let Some(base_local) = o.local() else {
-                return err(self.file, m.span, "this assignment target is not supported yet in the MIR builder");
-            };
-            self.field_place(base_local, &ot, &prop, m.span)
+            Ok(None)
     }
 
     /// The place a named field of a layout is at: `o.k = v` and `o[k] = v`

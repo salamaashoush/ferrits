@@ -4265,10 +4265,11 @@ impl<'a> Infer<'a> {
         let Expression::Identifier(id) = obj else { return None };
         let sym = self.sym_of(id)?;
         let t = self.var_ty_of(sym).cloned()?;
-        t.named_shape()?;
+        let shape = t.named_shape()?;
         // A name the layout has not got is one `any` let the program name
         // anyway: nothing to take off, and nothing to say about it.
         let name = m.property.name.as_str().to_string();
+        self.deleted_members.insert((shape, name.clone()));
         Some((sym, name))
     }
 
@@ -4302,7 +4303,7 @@ impl<'a> Infer<'a> {
         // A key naming one of a few properties, `delete manifest[group]`,
         // deletes whichever it names, so every one of them has to admit
         // `undefined`, as a single named one does.
-        if let Ty::Shape(idx) = obj.inner()
+        if let Ty::Shape(idx) | Ty::Iface(idx) = obj.inner()
             && let Some(names) = self.literal_key_names(&m.expression)
         {
             let shape = self.a.shapes[*idx as usize].clone();
@@ -4313,10 +4314,45 @@ impl<'a> Infer<'a> {
                     None => return DeleteTarget::Other,
                 }
             }
+            self.deleted_members.extend(names.iter().map(|name| (*idx, name.clone())));
             self.record_index_key(m.expression.node_id(), IndexKey::Set(names));
             return DeleteTarget::Optional;
         }
         DeleteTarget::Other
+    }
+
+    /// A member deleted through a layout is deleted from whatever value is
+    /// behind it, and a value of another layout may be: one that declares
+    /// the member as always there, read through a view that makes it
+    /// optional. Such a layout keeps a presence bit for the member, so that
+    /// its keys, its JSON and a read through the view all find it gone.
+    ///
+    /// Every layout that could stand behind the one deleted through is
+    /// marked, which is every one holding the members it requires. That is
+    /// more than the relation recorded, and a bit in a layout that never
+    /// reaches the view costs a word and decides nothing.
+    pub(super) fn admit_deletions(&mut self) {
+        let mut deleted: Vec<(u32, String)> = self.deleted_members.iter().cloned().collect();
+        deleted.sort_unstable();
+        for (through, name) in deleted {
+            let Some(required) = self.a.shapes.get(through as usize).map(|sh| {
+                sh.fields.iter().filter(|f| !f.may_be_absent()).map(|f| f.name.clone()).collect::<Vec<_>>()
+            }) else {
+                continue;
+            };
+            let tuples: HashSet<u32> = self.a.tuple_shape.values().copied().collect();
+            for (index, layout) in self.a.shapes.iter_mut().enumerate() {
+                if tuples.contains(&(index as u32)) || !required.iter().all(|r| layout.field(r).is_some()) {
+                    continue;
+                }
+                if let Some(field) = layout.fields.iter_mut().find(|f| f.name == name)
+                    && !field.may_be_absent()
+                {
+                    field.optional = true;
+                    self.removable.push(index as u32);
+                }
+            }
+        }
     }
 
     fn delete_static_target(&mut self, m: &'a StaticMemberExpression<'a>) -> DeleteTarget {
@@ -4328,8 +4364,12 @@ impl<'a> Infer<'a> {
         if matches!(obj.inner(), Ty::Class(class) if self.a.error_stack(class, name)) {
             return DeleteTarget::Other;
         }
+        // `delete record.name` is `delete record["name"]`.
+        if matches!(obj.inner(), Ty::Dict(_)) {
+            return DeleteTarget::DictEntry;
+        }
         let fields = match obj.inner() {
-            Ty::Shape(idx) => self.a.shapes.get(*idx as usize).map(|s| &s.fields),
+            Ty::Shape(idx) | Ty::Iface(idx) => self.a.shapes.get(*idx as usize).map(|s| &s.fields),
             Ty::Class(class) => self.a.classes.get(class).map(|c| &c.fields),
             _ => None,
         };
@@ -4337,6 +4377,9 @@ impl<'a> Infer<'a> {
             return DeleteTarget::Other;
         };
         if f.ty.nullish().is_some_and(|n| n.undef) {
+            if let Ty::Shape(idx) | Ty::Iface(idx) = obj.inner() {
+                self.deleted_members.insert((*idx, name.to_string()));
+            }
             DeleteTarget::Optional
         } else {
             DeleteTarget::Fixed(name.to_string(), f.ty.clone())

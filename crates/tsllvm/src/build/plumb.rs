@@ -960,6 +960,17 @@ impl<'a> Builder<'a> {
         Ok(Operand::Copy(Place::Local(out)))
     }
 
+    /// That property removed, where the value has it.
+    pub(in crate::build) fn rest_delete(&mut self, object: &Operand, shape: u32, key: Operand) -> R<()> {
+        let join = self.fresh();
+        let record = self.rest_record(object, shape, join)?;
+        let rv = self.rt_call("ts_map_delete", vec![record, Operand::Const(Const::F64(0)), key], Ty::Bool, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok(())
+    }
+
     /// That property's value as the `unknown` it is, and `undefined` where
     /// the value has none. Asked on the same terms as `rest_entry`.
     pub(in crate::build) fn rest_value(&mut self, object: &Operand, shape: u32, key: Operand) -> R<Operand> {

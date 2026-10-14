@@ -3690,6 +3690,12 @@ pub struct Infer<'a> {
     assuming: std::cell::RefCell<HashSet<(Ty, Ty)>>,
     /// `Analysis::widened`, gathered as the relation answers.
     widened: std::cell::RefCell<HashSet<(u32, u32)>>,
+    /// A layout and a member `delete` names on it. `admit_deletions` reads it.
+    deleted_members: HashSet<(u32, String)>,
+    /// The layouts `admit_deletions` gave a member a presence bit in, each
+    /// of which lists its keys in the order a run leaves them: a member
+    /// removed and written again is the last of them.
+    removable: Vec<u32>,
     /// The layouts the relation made views of this pass: `TypeRelation::viewed`.
     viewed: std::cell::RefCell<HashSet<u32>>,
     /// Types an `unknown` is read at, every layout in which is built from a
@@ -4475,6 +4481,8 @@ fn typed<'a>(
         deferred_errs: HashMap::default(),
         assuming: std::cell::RefCell::new(HashSet::default()),
         widened: std::cell::RefCell::new(HashSet::default()),
+        deleted_members: HashSet::default(),
+        removable: Vec::new(),
         viewed: std::cell::RefCell::new(HashSet::default()),
         order_reads: std::cell::RefCell::new(HashSet::default()),
         asserted_views: std::cell::RefCell::new(Vec::new()),
@@ -4921,9 +4929,6 @@ fn analyze_once<'a>(
     // made with an erased type misses the layout interned with a literal one.
     inf.intern_all_tuples();
 
-    // Pass D: escape analysis.
-    inf.escape_all();
-
     // The layout numbers for the classes a discriminated union holds, once
     // nothing else adds a shape: the numbers are taken past the last shape, so
     // one handed out earlier would collide with a shape interned after it.
@@ -4932,6 +4937,7 @@ fn analyze_once<'a>(
     *boxed_out = inf.boxed_types();
     inf.a.layout_twins = inf.type_relation().layout_twins();
     inf.a.widened = inf.widened_closed();
+    inf.admit_deletions();
     // The layouts the relation made views of, and then every type the
     // analysis recorded read with them as views: a decision made at one
     // assignment holds for the whole program, and the builder reads the
@@ -4965,6 +4971,11 @@ fn analyze_once<'a>(
     }
     inf.a.viewed = viewed;
     inf.a.apply_views();
+    // Escape analysis, over the types the builder will read: a body answering
+    // with a layout that became a view hands back a witness, which a caller's
+    // frame has no storage for, so the views are settled before any answer is
+    // put in a frame.
+    inf.escape_all();
     Ok(inf.a)
 }
 

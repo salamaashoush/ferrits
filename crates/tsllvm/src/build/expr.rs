@@ -3805,11 +3805,7 @@ impl<'a> Builder<'a> {
                         }
                         ChainElement::StaticMemberExpression(m) => {
                             let (o, ot, _) = self.chain_base(&m.object, m.optional, bail)?;
-                            let Some(local) = o.local() else {
-                                return err(self.file, m.span, "this `delete` target is not supported yet in the MIR builder");
-                            };
-                            let (place, fty, frepr) = self.field_place(local, &ot, m.property.name.as_str(), m.span)?;
-                            self.clear_property(place, &fty, frepr);
+                            self.delete_named(o, &ot, m.property.name.as_str(), m.span)?;
                             Operand::Const(Const::Bool(true))
                         }
                         _ => return err(self.file, u.span, "`delete` is only defined on a declared property here"),
@@ -3831,8 +3827,13 @@ impl<'a> Builder<'a> {
                 let Expression::StaticMemberExpression(m) = &u.argument else {
                     return err(self.file, u.span, "`delete` is only defined on a declared property here");
                 };
-                let (place, fty, frepr) = self.member_place(m)?;
-                self.clear_property(place, &fty, frepr);
+                if let Some((place, fty, frepr)) = self.named_member_place(m)? {
+                    self.clear_property(place, &fty, frepr);
+                } else {
+                    let (orv, ot, or_) = self.expr(&m.object)?;
+                    let o = self.materialise(orv, ot.clone(), or_);
+                    self.delete_named(o, &ot, m.property.name.as_str(), m.span)?;
+                }
                 return Ok(self.convert(
                     RValue::Use(Operand::Const(Const::Bool(true))),
                     Ty::Bool,
@@ -4766,23 +4767,40 @@ impl<'a> Builder<'a> {
             let key = self.materialise(krv, kt, kr);
             let span = m.span;
             self.keyed_switch(&key, &names, &mut |b, name| {
-                let (place, fty, frepr) = b.field_place(base, &ot, name, span)?;
-                b.clear_property(place, &fty, frepr);
-                Ok(())
+                b.delete_named(Operand::Copy(Place::Local(base)), &ot, name, span)
             })?;
             return Ok(Operand::Const(Const::Bool(true)));
         }
         err(self.file, m.span, "`delete` is only defined on a declared property here")
     }
 
+    /// `delete o.name` on a value: through its table where it is a view or
+    /// a record, and the field itself where the layout is the value's own.
+    fn delete_named(&mut self, o: Operand, ot: &Ty, name: &str, span: Span) -> R<()> {
+        if matches!(ot.inner(), Ty::Iface(_) | Ty::Dict(_)) {
+            return self.member_delete(o, ot, name);
+        }
+        let Some(local) = o.local() else {
+            return err(self.file, span, "this `delete` target is not supported yet in the MIR builder");
+        };
+        let (place, fty, frepr) = self.field_place(local, ot, name, span)?;
+        self.clear_property(place, &fty, frepr);
+        Ok(())
+    }
+
     /// A declared property deleted: `undefined` stored, which is what reading
     /// it answers afterwards, and its presence bit cleared, which is what
     /// makes `Object.keys` and the printer agree with node that it is gone
     /// rather than empty.
-    fn clear_property(&mut self, place: Place, fty: &Ty, frepr: Repr) {
-        let undef = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, fty, frepr);
+    pub(in crate::build) fn clear_property(&mut self, place: Place, fty: &Ty, frepr: Repr) {
         let cleared = place.clone();
-        self.emit(StmtKind::Assign(place, undef.0));
+        // A member its own layout says is always there has no `undefined`
+        // to hold: the bit is what says it is gone, and what it held stays
+        // until the value is released or the member is written again.
+        if matches!(fty, Ty::Unknown | Ty::Any | Ty::Undef) || fty.nullish().is_some_and(|n| n.undef) {
+            let undef = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, fty, frepr);
+            self.emit(StmtKind::Assign(place, undef.0));
+        }
         let Place::Field { base, index, owner } = &cleared else { return };
         let index = *index;
         let clear = |b: &mut Self, base: LocalId, owner: &FieldOwner| {

@@ -23,6 +23,10 @@ pub(super) enum PropertyAccess {
     /// The value as this layout of data members, for code compiled against
     /// the layout and handed the view.
     Layout(u32),
+    /// The member removed from the value: whether a layout keeps it in a
+    /// field with a presence bit, among the properties past its type, or
+    /// not at all is the table's to know.
+    Delete,
 }
 
 impl<'a> Builder<'a> {
@@ -320,6 +324,16 @@ impl<'a> Builder<'a> {
             }
             return;
         }
+        if access == PropertyAccess::Delete {
+            let saved = self.swap_out();
+            let built = self.witness_delete(&name, &receiver, &member);
+            self.swap_in(saved);
+            match built {
+                Ok(body) => self.extra.push(body),
+                Err(error) => self.record(error),
+            }
+            return;
+        }
         let held = self.a.data_member(&receiver, &member)
             .or_else(|| matches!(receiver.inner(), Ty::Fn(_) | Ty::Iface(_)).then_some(Ty::Unknown));
         if held.is_none() && access == PropertyAccess::Read && self.a.bound_method(&receiver, &member).is_some() {
@@ -332,6 +346,7 @@ impl<'a> Builder<'a> {
             PropertyAccess::Json | PropertyAccess::Inspect(_) | PropertyAccess::Keys => unreachable!("walks are built above"),
             PropertyAccess::Present => unreachable!("presence is built above"),
             PropertyAccess::Layout(_) => unreachable!("a layout's entry is built above"),
+            PropertyAccess::Delete => unreachable!("a removal is built above"),
             PropertyAccess::Read => self.witness_getter(&name, &receiver, &member, held.as_ref(), &Ty::Unknown),
             PropertyAccess::Write => match (held, self.rest_receiver(&receiver)) {
                 (Some(held), _) => self.witness_setter(&name, &receiver, &member, &held, &Ty::Unknown),
@@ -485,6 +500,59 @@ impl<'a> Builder<'a> {
         Ok(self.finish_adapter_body(rv, Ty::Bool, Repr::Int, &Ty::Bool))
     }
 
+    fn witness_delete(&mut self, symbol: &str, receiver: &Ty, member: &str) -> R<Body> {
+        let target = crate::ty::FnTy::new(Vec::new(), Ty::Void);
+        let (data, _, _) = self.start_adapter_body(symbol, &target, receiver.clone(), None);
+        self.member_delete(Operand::Copy(Place::Local(data)), receiver, member)?;
+        self.terminate(Term::Return(None));
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
+    /// `delete o.member` on a value of a known type. A view asks the table
+    /// of whatever it holds; a layout or a class clears the field and its
+    /// presence bit; a property the type does not declare goes out of the
+    /// record the value keeps of those. A value with no such property of
+    /// its own has nothing to remove, which is what node finds as well.
+    pub(in crate::build) fn member_delete(&mut self, recv: Operand, receiver: &Ty, member: &str) -> R<()> {
+        match receiver.inner() {
+            Ty::Iface(view) => {
+                let slot = self.view_property_slot(*view, member, PropertyAccess::Delete);
+                self.require_property_receiver(recv.clone());
+                let rv = self.closure_call(Callee::Bound { witness: recv, slot }, Vec::new(), 0, Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+            }
+            Ty::Shape(_) | Ty::Class(_) if self.a.data_member(receiver, member).is_some() => {
+                let Some(base) = recv.local() else {
+                    return err(self.file, self.span, "this `delete` target is not supported yet in the MIR builder");
+                };
+                let (place, held, repr) = self.field_place(base, receiver, member, self.span)?;
+                let Place::Field { index, owner, .. } = &place else { unreachable!("a field's place") };
+                let tracked = self.presence_of(owner).is_some() && match owner {
+                    FieldOwner::Shape(shape) => self.a.shapes[*shape as usize].fields[*index as usize].may_be_absent(),
+                    FieldOwner::Class(class) => self.a.classes[class].fields[*index as usize].may_be_absent(),
+                    _ => false,
+                };
+                if !tracked {
+                    return err(self.file, self.span, format!(
+                        "`{member}` is deleted through a view of `{}`, which declares it as always there",
+                        self.a.show(receiver)));
+                }
+                self.clear_property(place, &held, repr);
+            }
+            Ty::Shape(shape) if self.may_hold_rest(*shape) => {
+                let key = Operand::Const(Const::Str(self.intern(member)));
+                self.rest_delete(&recv, *shape, key)?;
+            }
+            Ty::Dict(_) => {
+                let key = Operand::Const(Const::Str(self.intern(member)));
+                let rv = self.rt_call("ts_map_delete", vec![recv, Operand::Const(Const::F64(0)), key], Ty::Bool, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// A view read into a layout of data members, through the entry each of
     /// the view's tables carries for that layout.
     pub(in crate::build) fn view_layout(&mut self, recv: Operand, view: u32, target: u32) -> (RValue, Ty, Repr) {
@@ -539,6 +607,29 @@ impl<'a> Builder<'a> {
         let (data, _, _) = self.start_adapter_body(symbol, &target, receiver.clone(), None);
         let recv = Operand::Copy(Place::Local(data));
         let (rv, ty, repr) = match (held, receiver.inner()) {
+            // A member the layout declares as always there and a `delete`
+            // through a view may have removed: the layout's bit says which,
+            // and the view's type has `undefined` to answer with.
+            (Some(held), Ty::Shape(shape)) if self.removable(*shape, member) && Self::admits_undefined(want) => {
+                let Some(base) = recv.local() else { unreachable!("an adapter's receiver is a local") };
+                let owner = FieldOwner::Shape(*shape);
+                let (index, _) = self.a.shapes[*shape as usize].field(member).expect("a removable member");
+                let out = self.temp(want.clone(), Repr::F64);
+                let (there, gone, join) = (self.fresh(), self.fresh(), self.fresh());
+                let present = self.is_present(base, &owner, index as u32).expect("a removable member has a bit");
+                self.terminate(Term::If { cond: present, then: there, else_: gone });
+                self.start(there);
+                let (rv, ty, repr) = self.member_value(recv, receiver, member, held)?;
+                let (rv, _, _) = self.convert(rv, ty, repr, want, Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                self.terminate(Term::Goto(join));
+                self.start(gone);
+                let (rv, _, _) = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, want, Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                (RValue::Use(Operand::Copy(Place::Local(out))), want.clone(), Repr::F64)
+            }
             (Some(held), _) => self.member_value(recv, receiver, member, held)?,
             // A member the value's layout does not declare is one the value
             // may still have, where it was read out of a document.
@@ -556,6 +647,19 @@ impl<'a> Builder<'a> {
             (None, _) => (RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64),
         };
         Ok(self.finish_adapter_body(rv, ty, repr, want))
+    }
+
+    /// Whether a layout keeps a presence bit for a member its type says is
+    /// always there: `Infer::admit_deletions` marked it.
+    fn removable(&self, shape: u32, member: &str) -> bool {
+        crate::infer::shape_tracks_presence(self.a, shape)
+            && self.a.shapes[shape as usize].field(member).is_some_and(|(_, f)| {
+                f.optional && !Self::admits_undefined(&f.ty)
+            })
+    }
+
+    fn admits_undefined(ty: &Ty) -> bool {
+        matches!(ty, Ty::Unknown | Ty::Any | Ty::Undef) || ty.nullish().is_some_and(|n| n.undef)
     }
 
     /// The entry that writes a member the value's layout does not declare,

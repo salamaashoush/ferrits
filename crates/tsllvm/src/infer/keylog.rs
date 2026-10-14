@@ -29,7 +29,7 @@ impl<'a> Infer<'a> {
         for ((_, node), t) in &self.a.scoped_ty {
             types.entry(*node).or_default().push(t.clone());
         }
-        let mut marks: Vec<u32> = Vec::new();
+        let mut marks: Vec<u32> = std::mem::take(&mut self.removable);
         // The layouts a value may come into with more than its type
         // declares, which are the ones that keep it: what a read builds,
         // and what a value of no declared properties is spread into.
