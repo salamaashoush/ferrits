@@ -730,6 +730,17 @@ fixture passes, and the fix is the once-guard described under what is left.
 of them is known when the file is compiled; `Unit::meta` answers them. Any
 other property is refused by name, `import.meta.env is not supported`.
 
+The entry file is the exception, and it answers the executable as the program
+runs: its real path, that path's directory and its `file:` URL. That is what
+node's single executable applications answer for `__filename`, and it is what
+makes `realpathSync(process.argv[1]) === import.meta.filename` hold of the
+program that was run, `argv[1]` being the executable here. Nothing the loader
+resolved changes with it: an import, an `import()` and a worker's
+`new URL("./w.ts", import.meta.url)` were settled against the source while
+compiling. What does change is a data file found beside the entry's source
+at run time, which a binary has to be told the path of, as
+`tests/modules/config` is with its `args` line.
+
 ## A worker's file is a second entry point
 
 `new Worker("./w.ts")` names a file the way an import does, and the file is
