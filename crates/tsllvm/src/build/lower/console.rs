@@ -930,7 +930,7 @@ impl<'a> Builder<'a> {
                     word(self, "[Object]");
                     return Ok(());
                 }
-                self.each_widened(&o, sh, |b, value, layout| b.ins_layout(&value, layout, depth))?;
+                self.ins_layout_called(o, sh, depth)?;
             }
             // A discriminated union prints as whichever member the layout
             // number in its header says it is.
@@ -1509,6 +1509,32 @@ impl<'a> Builder<'a> {
     /// The same for the class a value is known to be.
     fn ins_instance_called(&mut self, value: Operand, class: &str, depth: u32) -> R<()> {
         self.ins_called(value, class, true, depth)
+    }
+
+    /// A layout's value printed by the one function that prints it at this
+    /// depth, whichever wider layout it was made at.
+    fn ins_layout_called(&mut self, value: Operand, shape: u32, depth: u32) -> R<()> {
+        let key = (shape, depth, self.ins_depth, self.ins_hidden);
+        let name = if let Some(name) = self.layout_inspectors.get(&key) { name.clone() } else {
+            let name = format!("ts.inspect.layout.{}", self.layout_inspectors.len());
+            self.layout_inspectors.insert(key, name.clone());
+            let saved = self.swap_out();
+            self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
+            let input = self.body.new_local(Ty::Shape(shape), Repr::F64, None);
+            self.body.params.push(input);
+            let entry = self.fresh();
+            self.start_entry(entry);
+            let value = Operand::Copy(Place::Local(input));
+            let built = self.each_widened(&value, shape, |b, value, layout| b.ins_layout(&value, layout, depth));
+            self.terminate(Term::Return(None));
+            let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+            self.swap_in(saved);
+            built?;
+            self.extra.push(body);
+            name
+        };
+        self.emit(StmtKind::Eval(RValue::Call { func: Callee::Static(name), args: vec![value] }));
+        Ok(())
     }
 
     fn ins_called(&mut self, value: Operand, class: &str, own: bool, depth: u32) -> R<()> {

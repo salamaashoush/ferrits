@@ -534,6 +534,10 @@ pub struct Builder<'a> {
     /// printed at and the walk's own state: emitted once and called from
     /// every place one is printed.
     class_inspectors: HashMap<(String, bool, u32, u32, bool), String>,
+    /// The same for a layout's value: a layout inside a layout printed in
+    /// place repeated the inner one's whole walk at every place it is held,
+    /// and a box that may hold any of them was every walk at every depth.
+    layout_inspectors: HashMap<(u32, u32, u32, bool), String>,
     /// The writer `ts_json_unknown` hands a described box to, emitted once.
     json_described: Option<String>,
     /// Why a conversion, which answers no error of its own, cannot be made;
