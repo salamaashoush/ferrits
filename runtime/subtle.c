@@ -398,6 +398,10 @@ typedef struct SubtleWork {
   // The failure, as the message the promise rejects with. Node's own wording
   // where it is short enough to be worth matching, and this file's otherwise.
   char err[192];
+  // The `DOMException` a failure is where the standard names one, and null
+  // where it is a plain `Error`: an algorithm name nothing here has is a
+  // `NotSupportedError`.
+  const char *dom;
 } SubtleWork;
 
 static void fail(SubtleWork *s, const char *msg) {
@@ -456,7 +460,9 @@ static void set_usages(SubtleWork *s, TsString *usages) {
 // everything the work held.
 static void bytes_done(TsWork *w) {
   SubtleWork *s = (SubtleWork *)w;
-  if (s->err[0]) {
+  if (s->err[0] && s->dom) {
+    tsi_promise_reject_owned(s->promise, tsi_dom_exception(s->dom, s->err));
+  } else if (s->err[0]) {
     tsi_promise_settle_error(s->promise, s->err);
   } else {
     tsi_promise_settle_ptr(s->promise, tsi_buffer_of(s->out, (int64_t)s->out_len));
@@ -599,6 +605,7 @@ static TsPromise *start_bytes(SubtleWork *s, void (*run)(TsWork *)) {
 static void run_digest(SubtleWork *s) {
   unsigned char d[EVP_MAX_MD_SIZE];
   unsigned int n = 0;
+  if (!s->md) return;
   if (!EVP_Digest(s->data, s->data_len, d, &n, s->md, NULL)) {
     fail(s, "digest failed");
     return;
@@ -1504,7 +1511,10 @@ TsPromise *ts_subtle_digest(TsString *alg, TsArray *data) {
   SubtleWork *s = work_new(OP_DIGEST);
   s->md = md_of(alg);
   s->data = copy_bytes(data, &s->data_len);
-  if (!s->md) fail(s, "Unrecognized algorithm name");
+  if (!s->md) {
+    s->dom = "NotSupportedError";
+    fail(s, "Unrecognized algorithm name");
+  }
   return start_bytes(s, run_digest_w);
 }
 

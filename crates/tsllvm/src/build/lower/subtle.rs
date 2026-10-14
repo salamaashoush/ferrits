@@ -163,6 +163,15 @@ fn arg_as<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, at: usize, want: &Ty) -> R<Opera
 /// would be half the bytes the program meant.
 fn byte_source<'a>(b: &mut Builder<'a>, e: &'a Expression<'a>, what: &str) -> R<Operand> {
     let t = b.node_ty(e.node_id());
+    // `data as BufferSource` names the union the standard takes and changes
+    // nothing of what `data` is, so the bytes are read off the value written
+    // under the assertion.
+    if let (Ty::Sum(_), Expression::TSAsExpression(asserted)) = (t.inner(), e.without_parentheses()) {
+        let under = b.node_ty(asserted.expression.node_id());
+        if matches!(under.inner(), Ty::ArrayBuffer) || matches!(under.inner(), Ty::TypedArray(p) if p.size() == 1) {
+            return byte_source(b, &asserted.expression, what);
+        }
+    }
     match t.inner() {
         Ty::ArrayBuffer => {
             let (rv, t, r) = b.expr_as(e, &Ty::ArrayBuffer, Repr::F64)?;
@@ -261,9 +270,26 @@ fn buffer() -> Ty {
 }
 
 pub fn digest<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let alg = read_alg(b, &cx, 0)?;
-    only(b, &cx, &alg, &[])?;
-    let name = str_const(b, &alg.name);
+    // A digest needs nothing beside its name, so the name may be one the
+    // program arrives at as it runs, `NAMES[algorithm]`: the runtime is asked
+    // for the digest of that name and rejects one it has not got, in the
+    // standard's words. Every other member's algorithm decides what else it
+    // reads, which is why those are written out.
+    let computed = cx.call.arguments.first().and_then(|a| a.as_expression()).filter(|e| {
+        !matches!(e.without_parentheses(), Expression::StringLiteral(_) | Expression::ObjectExpression(_))
+            && b.node_ty(e.node_id()).is_str()
+    });
+    let name = match computed {
+        Some(e) => {
+            let (rv, t, r) = b.expr_as(e, &Ty::Str, Repr::F64)?;
+            b.materialise(rv, t, r)
+        }
+        None => {
+            let alg = read_alg(b, &cx, 0)?;
+            only(b, &cx, &alg, &[])?;
+            str_const(b, &alg.name)
+        }
+    };
     let data = bytes(b, &cx, 1)?;
     let out = buffer();
     let rv = b.rt_call("ts_subtle_digest", vec![name, data], out.clone(), Repr::F64);
