@@ -749,14 +749,20 @@ object with one identity however it is reached, which is what lets one member
 register a listener another removes, and nothing in the family holds anything
 that holds it.
 
-A family is made at the earliest statement its captures allow: the top of the
-list where it captured nothing the list declares, and otherwise after the last
-`const` it did, which is the earliest a call into it could run in JavaScript
-without a `ReferenceError`. A generic function declared in a body, one a
-program assigns to and one it gave properties are not members and are bound
-where they are written. `tests/conformance/function_families.ts` holds the
-orders and the identity to node and `tests/leaks/function_families.ts` the
-count.
+A family is made after the last `const` of its list that a member captured,
+and no later than the first statement that names a member from outside it,
+since a declaration's name is good from the top of the list. Where the second
+comes first, what a member captured that is declared from that statement on
+has no value yet and is held by a cell the declaration fills
+(`Analysis::late_bound`), which is also how any closure holds a binding
+declared below it: `const ask = () => clearTimeout(hedge)` above
+`const hedge = ...`. A read of such a cell while it is empty is the temporal
+dead zone, and throws its `ReferenceError` where the value is a pointer; a
+number in that state reads as zero. A generic function declared in a body,
+one a program assigns to and one it gave properties are not members and are
+bound where they are written. `tests/conformance/function_families.ts` and
+`closure_above_declaration.ts` hold the orders and the identity to node and
+`tests/leaks/function_families.ts` the count.
 
 `tests/leaks/closure_cycles.ts` is the shape that motivated the closure node:
 an array holds the closure, the closure holds the environment it captured, and
