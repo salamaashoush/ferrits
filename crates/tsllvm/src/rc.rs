@@ -3409,13 +3409,20 @@ fn leaves_contents_alone(k: &StmtKind, named: &impl Fn(LocalId) -> bool) -> bool
 /// graph: a search from every block was quadratic, and a function printing a
 /// layout of seventy optional properties is thousands of blocks.
 pub(crate) fn blocks_on_a_cycle(body: &Body) -> HashSet<BlockId> {
+    cycles(body).into_iter().flatten().collect()
+}
+
+/// Each set of blocks every one of which reaches every other, where it is a
+/// cycle: more than one block, or one that branches to itself. The blocks a
+/// header reaches that also reach it back are its own set's.
+pub(crate) fn cycles(body: &Body) -> Vec<Vec<BlockId>> {
     let n = body.blocks.len();
     let succ: Vec<Vec<BlockId>> = body.blocks.iter().map(|b| b.term.successors()).collect();
     let mut index = vec![u32::MAX; n];
     let mut low = vec![0u32; n];
     let mut on_stack = vec![false; n];
     let mut stack: Vec<BlockId> = Vec::new();
-    let mut out = HashSet::default();
+    let mut out = Vec::new();
     let mut next = 0u32;
     for root in 0..n {
         if index[root] != u32::MAX {
@@ -3464,7 +3471,7 @@ pub(crate) fn blocks_on_a_cycle(body: &Body) -> HashSet<BlockId> {
                 }
             }
             if members.len() > 1 || succ[v].contains(&(v as BlockId)) {
-                out.extend(members);
+                out.push(members);
             }
         }
     }

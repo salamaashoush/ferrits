@@ -13,26 +13,32 @@ fn primitive(body: &Body, local: LocalId, ty: &Ty) -> bool {
     decl.ty == *ty && !decl.boxed && !decl.cell && decl.borrows.is_none()
 }
 
-fn region(body: &Body, header: BlockId) -> Option<Vec<BlockId>> {
-    let predecessors = body.predecessors();
-    let mut backward = HashSet::default();
-    let mut work = vec![header];
-    while let Some(block) = work.pop() {
-        if backward.insert(block)
-            && let Some(previous) = predecessors.get(&block)
-        { work.extend(previous); }
+/// The graph a body's loops are read from, made once and again only after a
+/// loop is copied: asking a long body for its predecessors and its ancestors
+/// once per header was quadratic in its blocks, and a program's top level is
+/// one body.
+struct Loops {
+    predecessors: HashMap<BlockId, Vec<BlockId>>,
+    cycles: Vec<Vec<BlockId>>,
+    cycle_of: HashMap<BlockId, usize>,
+}
+
+impl Loops {
+    fn of(body: &Body) -> Self {
+        let cycles = crate::rc::cycles(body);
+        let cycle_of = cycles.iter().enumerate().flat_map(|(at, members)| members.iter().map(move |b| (*b, at))).collect();
+        Loops { predecessors: body.predecessors(), cycles, cycle_of }
     }
-    let mut forward = HashSet::default();
-    let mut work = vec![header];
-    while let Some(block) = work.pop() {
-        if backward.contains(&block) && forward.insert(block) {
-            if forward.len() > 32 { return None; }
-            work.extend(body.successors(block));
-        }
-    }
-    if forward.contains(&ENTRY)
-        || (forward.len() == 1 && !body.successors(header).contains(&header))
-    { return None; }
+}
+
+/// The blocks of the loop `header` heads: those it reaches that reach it
+/// back, which are its cycle's.
+fn region(body: &Body, loops: &Loops, header: BlockId) -> Option<Vec<BlockId>> {
+    let predecessors = &loops.predecessors;
+    let members = &loops.cycles[*loops.cycle_of.get(&header)?];
+    if members.len() > 32 { return None; }
+    let forward: HashSet<BlockId> = members.iter().copied().collect();
+    if forward.contains(&ENTRY) { return None; }
     let mut external = false;
     let mut statements = 0;
     for &id in &forward {
@@ -128,13 +134,13 @@ pub(super) fn run(body: &mut Body) {
     }
     // A header off every cycle has no region, and asking `region` of each
     // branch in a long straight function was a walk of every block per branch.
-    let cycles = crate::rc::blocks_on_a_cycle(body);
+    let mut loops = Loops::of(body);
     let mut processed = HashSet::default();
     for header in 0..count as BlockId {
-        if !reachable.contains(&header) || processed.contains(&header) || !cycles.contains(&header)
+        if !reachable.contains(&header) || processed.contains(&header) || !loops.cycle_of.contains_key(&header)
             || !matches!(body.blocks[header as usize].term, Term::If { .. })
         { continue; }
-        let Some(blocks) = region(body, header) else { continue; };
+        let Some(blocks) = region(body, &loops, header) else { continue; };
         if blocks.iter().any(|id| *id as usize >= count || processed.contains(id)) { continue; }
         let Some(candidate) = candidate(body, header, &blocks, &writes, &uninitialised) else { continue; };
         let base = body.blocks.len() as BlockId;
@@ -162,6 +168,7 @@ pub(super) fn run(body: &mut Body) {
             unlikely: false,
         };
         processed.extend(blocks);
+        loops = Loops::of(body);
     }
 }
 
@@ -176,15 +183,16 @@ pub(super) fn masked(body: &mut Body) {
     if body.blocks.is_empty() || body.is_async || body.is_generator || body.coroutine.is_some() { return; }
     let count = body.blocks.len();
     let reachable: HashSet<_> = body.rpo().into_iter().collect();
-    let cycles = crate::rc::blocks_on_a_cycle(body);
+    let mut loops = Loops::of(body);
     let mut processed = HashSet::default();
     for header in 0..count as BlockId {
-        if !reachable.contains(&header) || processed.contains(&header) || !cycles.contains(&header) { continue; }
-        let Some(blocks) = region(body, header) else { continue; };
+        if !reachable.contains(&header) || processed.contains(&header) || !loops.cycle_of.contains_key(&header) { continue; }
+        let Some(blocks) = region(body, &loops, header) else { continue; };
         if blocks.iter().any(|id| *id as usize >= count || processed.contains(id)) { continue; }
         let Some(found) = masked_checks(body, header, &blocks) else { continue; };
         version(body, header, &blocks, found);
         processed.extend(blocks);
+        loops = Loops::of(body);
     }
 }
 
