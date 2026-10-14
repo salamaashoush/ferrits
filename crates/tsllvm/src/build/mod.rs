@@ -538,6 +538,12 @@ pub struct Builder<'a> {
     /// place repeated the inner one's whole walk at every place it is held,
     /// and a box that may hold any of them was every walk at every depth.
     layout_inspectors: HashMap<(u32, u32, u32, bool), String>,
+    /// And for every other value made of others, an array, a map, a sum: the
+    /// printer is emitted once a type and a depth and called from each place.
+    /// `value_inspecting` is the type the body being emitted prints, which
+    /// that body's own walk prints in place.
+    value_inspectors: HashMap<(Ty, u32, u32, bool), String>,
+    value_inspecting: Option<Ty>,
     /// The writer `ts_json_unknown` hands a described box to, emitted once.
     json_described: Option<String>,
     /// Why a conversion, which answers no error of its own, cannot be made;

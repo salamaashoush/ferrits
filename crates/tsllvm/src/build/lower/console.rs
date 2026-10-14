@@ -524,6 +524,18 @@ impl<'a> Builder<'a> {
 
     pub(in crate::build) fn ins_one(&mut self, o: Operand, ty: &Ty, repr: Repr, depth: u32) -> R<()> {
         if *ty == Ty::Any { return self.ins_one(o, &Ty::Unknown, repr, depth); }
+        let composite = matches!(
+            ty,
+            Ty::Array(_) | Ty::ArrayMin(..) | Ty::Tuple(_) | Ty::Map(..) | Ty::Set(_) | Ty::Dict(_)
+                | Ty::Union(_) | Ty::Sum(_) | Ty::Indexed { .. } | Ty::Iface(_)
+        );
+        if composite && repr == Repr::F64 {
+            if self.value_inspecting.as_ref() == Some(ty) {
+                self.value_inspecting = None;
+            } else {
+                return self.ins_value_called(o, ty, depth);
+            }
+        }
         let call0 = |b: &mut Self, name: &'static str| {
             let rv = b.rt_call(name, vec![], Ty::Void, Repr::Int);
             b.emit(StmtKind::Eval(rv));
@@ -1509,6 +1521,33 @@ impl<'a> Builder<'a> {
     /// The same for the class a value is known to be.
     fn ins_instance_called(&mut self, value: Operand, class: &str, depth: u32) -> R<()> {
         self.ins_called(value, class, true, depth)
+    }
+
+    /// A value made of others printed by the one function that prints its
+    /// type at this depth.
+    fn ins_value_called(&mut self, value: Operand, ty: &Ty, depth: u32) -> R<()> {
+        let key = (ty.clone(), depth, self.ins_depth, self.ins_hidden);
+        let name = if let Some(name) = self.value_inspectors.get(&key) { name.clone() } else {
+            let name = format!("ts.inspect.value.{}", self.value_inspectors.len());
+            self.value_inspectors.insert(key, name.clone());
+            let saved = self.swap_out();
+            self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
+            let input = self.body.new_local(ty.clone(), Repr::F64, None);
+            self.body.params.push(input);
+            let entry = self.fresh();
+            self.start_entry(entry);
+            let outer = self.value_inspecting.replace(ty.clone());
+            let built = self.ins_one(Operand::Copy(Place::Local(input)), ty, Repr::F64, depth);
+            self.value_inspecting = outer;
+            self.terminate(Term::Return(None));
+            let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+            self.swap_in(saved);
+            built?;
+            self.extra.push(body);
+            name
+        };
+        self.emit(StmtKind::Eval(RValue::Call { func: Callee::Static(name), args: vec![value] }));
+        Ok(())
     }
 
     /// A layout's value printed by the one function that prints it at this
