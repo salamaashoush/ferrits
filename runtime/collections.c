@@ -442,6 +442,45 @@ static int index_absent(double v) {
   return bits == TS_OPT_NUM_UNDEF;
 }
 
+// An array ordered by the string each element converts to, where only the
+// compiler can write that string: a tuple's. `keys` holds one an element, in
+// the array's order, and both are left in the order the strings sort into.
+// A stable merge over the positions, so two elements with one string keep
+// the order they came in, which is the standard's sort.
+void ts_array_sort_keyed(TsArray *a, TsArray *keys) {
+  int64_t n = a->len;
+  if (n < 2 || keys->len != n) return;
+  int64_t *order = malloc((size_t)n * 2 * sizeof *order);
+  if (!order) trap("out of memory sorting an array");
+  int64_t *spare = order + n;
+  for (int64_t i = 0; i < n; i++) order[i] = i;
+  for (int64_t width = 1; width < n; width *= 2) {
+    for (int64_t lo = 0; lo < n; lo += 2 * width) {
+      int64_t mid = lo + width < n ? lo + width : n;
+      int64_t hi = lo + 2 * width < n ? lo + 2 * width : n;
+      int64_t i = lo, j = mid, k = lo;
+      while (i < mid && j < hi) {
+        TsString *x, *y;
+        memcpy(&x, keys->data + order[i] * (int64_t)sizeof x, sizeof x);
+        memcpy(&y, keys->data + order[j] * (int64_t)sizeof y, sizeof y);
+        spare[k++] = ts_str_cmp(x, y) <= 0 ? order[i++] : order[j++];
+      }
+      while (i < mid) spare[k++] = order[i++];
+      while (j < hi) spare[k++] = order[j++];
+    }
+    memcpy(order, spare, (size_t)n * sizeof *order);
+  }
+  size_t width = (size_t)a->elem_size;
+  char *moved = malloc((size_t)n * width);
+  if (!moved) trap("out of memory sorting an array");
+  for (int64_t i = 0; i < n; i++) {
+    memcpy(moved + (size_t)i * width, a->data + (size_t)order[i] * width, width);
+  }
+  memcpy(a->data, moved, (size_t)n * width);
+  free(moved);
+  free(order);
+}
+
 // The own properties of something indexed, which are its indices as strings:
 // `Object.keys(["a", "b"])` is `["0", "1"]`, and an array's, a typed array's
 // and a string's are all this over their lengths.

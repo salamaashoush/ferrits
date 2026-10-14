@@ -255,6 +255,54 @@ impl<'a> Builder<'a> {
                 };
                 let out_elem = ty.inner().clone().into_elem().unwrap_or(Ty::Num);
                 let out_repr = self.elem_r(&out_elem);
+                // An array of tuples flattened one level is each tuple's
+                // positions in turn. A tuple is a layout of its own and not
+                // an array, so the walk is written here over its positions
+                // rather than left to the helper, which reads nested arrays.
+                if let Ty::Tuple(items) = elem.inner().clone()
+                    && depth >= 1.0
+                {
+                    let Some(&shape) = self.a.tuple_shape.get(items.as_slice()) else {
+                        return err(self.file, span, "unknown tuple layout");
+                    };
+                    let Some(base) = recv.local() else {
+                        return err(self.file, span, "`flat` on this expression is not supported yet");
+                    };
+                    let out = self.growing_array(&ty, &out_elem, out_repr);
+                    let tuple = elem.clone();
+                    self.each_index(&recv, |b, index| {
+                        let held = b.into_temp(
+                            RValue::Load(Place::Index { base, index: Box::new(index) }),
+                            tuple.clone(),
+                            Repr::F64,
+                        );
+                        let Some(at) = held.local() else { return Ok(()) };
+                        let owner = FieldOwner::Tuple(shape);
+                        let length = b.into_temp(
+                            RValue::Load(Place::Field { base: at, index: items.len() as u32, owner: owner.clone() }),
+                            Ty::Num,
+                            Repr::Int,
+                        );
+                        for (position, item) in items.iter().enumerate() {
+                            let (there, next) = (b.fresh(), b.fresh());
+                            let has = b.into_temp(
+                                RValue::Binary(BinOp::Gt, length.clone(), Operand::Const(Const::Int(position as i64))),
+                                Ty::Bool,
+                                Repr::Int,
+                            );
+                            b.terminate(Term::If { cond: has, then: there, else_: next });
+                            b.start(there);
+                            let read = RValue::Load(Place::Field { base: at, index: position as u32, owner: owner.clone() });
+                            let (rv, t, r) = b.convert(read, item.clone(), Repr::F64, &out_elem, out_repr);
+                            let value = b.materialise(rv, t, r);
+                            b.push_onto(&Operand::Copy(Place::Local(out)), value, &out_elem);
+                            b.terminate(Term::Goto(next));
+                            b.start(next);
+                        }
+                        Ok(())
+                    })?;
+                    return Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr));
+                }
                 let (size, _) = out_elem.layout(out_repr, self.a.target);
                 let rv = self.rt_call(
                     "ts_array_flat",
@@ -771,6 +819,36 @@ impl<'a> Builder<'a> {
                 // is uniform bytes. -1 for everything else, where every
                 // element converts to the same `[object ...]` and comparing
                 // them really does answer equal.
+                // A tuple is ordered by the string it converts to as well,
+                // which only its own type can write: the strings are made
+                // here, one an element, and the helper orders the array by
+                // them.
+                if let (Ty::Tuple(_), true) = (elem.inner(), c.arguments.is_empty()) {
+                    let keys_ty = Ty::Array(Box::new(Ty::Str));
+                    let keys = self.growing_array(&keys_ty, &Ty::Str, Repr::F64);
+                    let Some(base) = recv.local() else {
+                        return err(self.file, span, "`sort` on this expression is not supported yet");
+                    };
+                    let tuple = elem.clone();
+                    self.each_index(&recv, |b, index| {
+                        let held = b.into_temp(
+                            RValue::Load(Place::Index { base, index: Box::new(index) }),
+                            tuple.clone(),
+                            Repr::F64,
+                        );
+                        let text = b.to_string_op(held, &tuple, Repr::F64, span)?;
+                        b.push_onto(&Operand::Copy(Place::Local(keys)), text, &Ty::Str);
+                        Ok(())
+                    })?;
+                    let rv = self.rt_call(
+                        "ts_array_sort_keyed",
+                        vec![recv.clone(), Operand::Copy(Place::Local(keys))],
+                        Ty::Void,
+                        Repr::Int,
+                    );
+                    self.emit(StmtKind::Eval(rv));
+                    return Ok((RValue::Use(recv), ty, repr));
+                }
                 let inner = match elem.inner() {
                     Ty::Array(e) => {
                         let r = self.a.elem_repr(e);

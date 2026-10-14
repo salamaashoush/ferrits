@@ -5648,6 +5648,18 @@ impl<'a> Infer<'a> {
                     for _ in 0..depth {
                         match out.inner().clone().into_elem() {
                             Some(inner @ Ty::Array(_)) => out = inner,
+                            // An array of tuples flattens to what the
+                            // positions hold between them, one level and no
+                            // further: `Object.entries(o).flat()` is a list
+                            // of each name and each value.
+                            Some(Ty::Tuple(items)) if !items.is_empty() => {
+                                let mut held = UnionParts::default();
+                                for item in items.iter() {
+                                    self.collect_member(item.clone(), &mut held);
+                                }
+                                out = Ty::Array(Box::new(self.assemble_union(c.span, held)));
+                                break;
+                            }
                             Some(_) | None => break,
                         }
                     }

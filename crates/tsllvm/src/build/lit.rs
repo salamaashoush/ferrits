@@ -2931,6 +2931,73 @@ impl<'a> Builder<'a> {
                 let rv = self.date_zone_string(o, "ts_intl_zone_date_string");
                 return Ok(self.into_temp(rv, Ty::Str, Repr::F64));
             }
+            // A tuple is an array to `toString`: each position's own string
+            // form with a comma between, an absent one as nothing, and a
+            // position past the tuple's length not there at all.
+            (Ty::Tuple(items), _) => {
+                let items = items.clone();
+                let Some(&shape) = self.a.tuple_shape.get(items.as_slice()) else {
+                    return err(self.file, span, "unknown tuple layout");
+                };
+                let Some(base) = o.local() else {
+                    return err(self.file, span, "this tuple is not supported yet in the MIR builder");
+                };
+                let owner = FieldOwner::Tuple(shape);
+                let length = self.into_temp(
+                    RValue::Load(Place::Field { base, index: items.len() as u32, owner: owner.clone() }),
+                    Ty::Num,
+                    Repr::Int,
+                );
+                let out = self.temp(Ty::Str, Repr::F64);
+                let empty = Operand::Const(Const::Str(self.intern("")));
+                let comma = Operand::Const(Const::Str(self.intern(",")));
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(empty.clone())));
+                for (index, item) in items.iter().enumerate() {
+                    let (there, next) = (self.fresh(), self.fresh());
+                    let has = self.into_temp(
+                        RValue::Binary(BinOp::Gt, length.clone(), Operand::Const(Const::Int(index as i64))),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    self.terminate(Term::If { cond: has, then: there, else_: next });
+                    self.start(there);
+                    let held = self.into_temp(
+                        RValue::Load(Place::Field { base, index: index as u32, owner: owner.clone() }),
+                        item.clone(),
+                        Repr::F64,
+                    );
+                    let text = if item.is_opt() {
+                        let shown = self.temp(Ty::Str, Repr::F64);
+                        let (absent, present, joined) = (self.fresh(), self.fresh(), self.fresh());
+                        let gone = self.is_nullish(held.clone(), item);
+                        self.terminate(Term::If { cond: gone, then: absent, else_: present });
+                        self.start(absent);
+                        self.emit(StmtKind::Assign(Place::Local(shown), RValue::Use(empty.clone())));
+                        self.terminate(Term::Goto(joined));
+                        self.start(present);
+                        let inner = item.inner().clone();
+                        let (rv, t, r) = self.convert(RValue::Use(held), item.clone(), Repr::F64, &inner, Repr::F64);
+                        let value = self.materialise(rv, t, r);
+                        let text = self.to_string_op(value, &inner, Repr::F64, span)?;
+                        self.emit(StmtKind::Assign(Place::Local(shown), RValue::Use(text)));
+                        self.terminate(Term::Goto(joined));
+                        self.start(joined);
+                        Operand::Copy(Place::Local(shown))
+                    } else {
+                        self.to_string_op(held, item, Repr::F64, span)?
+                    };
+                    let mut parts = vec![Operand::Copy(Place::Local(out))];
+                    if index > 0 {
+                        parts.push(comma.clone());
+                    }
+                    parts.push(text);
+                    let joined = self.into_temp(RValue::ConcatN(parts), Ty::Str, Repr::F64);
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(joined)));
+                    self.terminate(Term::Goto(next));
+                    self.start(next);
+                }
+                return Ok(Operand::Copy(Place::Local(out)));
+            }
             _ => {
                 return err(
                     self.file,
