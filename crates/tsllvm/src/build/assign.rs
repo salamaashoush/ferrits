@@ -655,6 +655,15 @@ impl<'a> Builder<'a> {
             Ty::Iface(shape) => Some(*shape),
             _ => return Ok(None),
         };
+        // A compound or logical operator through a key naming several of a
+        // view's members reads and writes each through the table, which is
+        // the keyed assignment below.
+        if matches!(base, Ty::Iface(_))
+            && a.operator != AssignmentOperator::Assign
+            && key.is_some_and(|key| matches!(self.a.index_plan(self.scope, key.node_id()), Some(crate::infer::IndexKey::Set(_))))
+        {
+            return Ok(None);
+        }
         let (rv, ty, repr) = self.expr(object)?;
         let receiver = self.materialise(rv, ty.clone(), repr);
         let impure = self.rest_impure(std::iter::once(Some(&a.right)).chain(key.map(Some)));
@@ -767,7 +776,7 @@ impl<'a> Builder<'a> {
         else {
             return Ok(None);
         };
-        if !matches!(self.node_ty_opt(m.object.node_id()).map(|t| t.inner().clone()), Some(Ty::Shape(_) | Ty::Class(_))) {
+        if !matches!(self.node_ty_opt(m.object.node_id()).map(|t| t.inner().clone()), Some(Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_))) {
             return Ok(None);
         }
         let (orv, ot, or_) = self.expr(&m.object)?;
@@ -777,11 +786,26 @@ impl<'a> Builder<'a> {
         };
         let (krv, kt, kr) = self.expr(&m.expression)?;
         let key = self.materialise(krv, kt, kr);
+        // A view's members are its table's to read and write, each at the
+        // type the view declares it.
+        let view = match ot.inner() {
+            Ty::Iface(view) => Some(*view),
+            _ => None,
+        };
         // What the checker settled on: the one property type all the others
         // take, each branch converting from it to the property it stores.
         let mut held = Vec::with_capacity(names.len());
         for name in &names {
-            let (_, ty, repr) = self.field_place(base, &ot, name, m.span)?;
+            let (ty, repr) = match view {
+                Some(view) => match self.a.shapes[view as usize].field(name) {
+                    Some((_, field)) => (field.ty.clone(), Repr::F64),
+                    None => return err(self.file, m.span, format!("this value has no property `{name}`")),
+                },
+                None => {
+                    let (_, ty, repr) = self.field_place(base, &ot, name, m.span)?;
+                    (ty, repr)
+                }
+            };
             held.push((ty, repr));
         }
         let types: Vec<Ty> = held.iter().map(|(ty, _)| ty.clone()).collect();
@@ -807,6 +831,12 @@ impl<'a> Builder<'a> {
         let stored = want.clone();
         let write = &mut |b: &mut Self, v: Operand| -> R<()> {
             b.keyed_switch(&key, &names, &mut |b, name| {
+                if let Some(view) = view {
+                    let ty = b.a.shapes[view as usize].field(name).map(|(_, f)| f.ty.clone()).unwrap_or(Ty::Unknown);
+                    let (rv, t, r) = b.convert(RValue::Use(v.clone()), stored.clone(), wr, &ty, Repr::F64);
+                    let value = b.materialise(rv, t, r);
+                    return b.member_store(recv.clone(), &ot, name, &ty, value);
+                }
                 let (place, ty, repr) = b.field_place(base, &ot, name, span)?;
                 let (rv, _, _) = b.convert(RValue::Use(v.clone()), stored.clone(), wr, &ty, repr);
                 b.store_into(&place, rv, &ty, repr);

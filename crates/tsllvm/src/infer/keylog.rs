@@ -213,6 +213,19 @@ impl<'a> Infer<'a> {
                     if optional {
                         marks.push(s);
                     }
+                    // A write through a view lands on whichever value is
+                    // behind it, and one made at a layout without the member
+                    // keeps it with what it has past its type.
+                    let named: Vec<&str> = match &name {
+                        Some(name) => vec![name.as_str()],
+                        None => fields.iter().map(|f| f.name.as_str()).collect(),
+                    };
+                    for from in self.behind(s) {
+                        let layout = &self.a.shapes[from as usize];
+                        if named.iter().any(|n| layout.field(n).is_none() && layout.accessed(n).is_none()) {
+                            opens.push(from);
+                        }
+                    }
                 }
             }
         }
@@ -289,18 +302,30 @@ impl<'a> Infer<'a> {
                     });
                     if brought {
                         for &t in &targets {
-                            let required: Vec<&str> = self.a.shapes[t as usize].fields.iter()
-                                .filter(|f| !f.may_be_absent()).map(|f| f.name.as_str()).collect();
-                            opens.extend((0..self.a.shapes.len() as u32).filter(|&x| {
-                                let layout = &self.a.shapes[x as usize];
-                                required.iter().all(|name| layout.field(name).is_some() || layout.accessed(name).is_some())
-                            }));
+                            opens.push(t);
+                            opens.extend(self.behind(t));
                         }
                     }
                 }
             }
             _ => {}
         }
+    }
+
+    /// The layouts a value read through `view` may have been made at: each
+    /// one the relation put behind it, and each that has every member it
+    /// names, which is what a value needs to be read through it at all.
+    fn behind(&self, view: u32) -> Vec<u32> {
+        let names: Vec<&str> = self.a.shapes[view as usize].fields.iter().map(|f| f.name.as_str()).collect();
+        let recorded = self.asserted_views.borrow().iter().copied().chain(self.a.view_sources.borrow().iter().copied())
+            .filter(|(_, to)| *to == view)
+            .map(|(from, _)| from)
+            .collect::<Vec<_>>();
+        let fitting = (0..self.a.shapes.len() as u32).filter(|&x| {
+            let layout = &self.a.shapes[x as usize];
+            x != view && !names.is_empty() && names.iter().all(|name| layout.field(name).is_some() || layout.accessed(name).is_some())
+        });
+        recorded.into_iter().chain(fitting).collect()
     }
 
     /// A literal with a spread. The copy's order is the source's with the

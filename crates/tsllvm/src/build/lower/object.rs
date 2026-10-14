@@ -743,10 +743,30 @@ impl<'a> Builder<'a> {
                     let [key] = keys else { return err(b.file, span, "a list names one property a turn") };
                     let Some(i) = fields.iter().position(|f| &f.name == key) else { return Ok(()) };
                     let f = &fields[i];
-                    let name = Operand::Const(Const::Str(b.intern(&f.name)));
-                    if prop == "keys" {
+                    // A property behind an accessor is listed once, under its
+                    // own name, and its value is what the getter answers.
+                    if let Some((getter, property)) = crate::infer::accessor_half(&f.name) {
+                        let sh = &b.a.shapes[idx as usize];
+                        if !getter && sh.accessor(true, property).is_some() {
+                            return Ok(());
+                        }
+                        let answer = sh.accessor(true, property).map(|(_, sig)| sig.ret.clone());
+                        let name = Operand::Const(Const::Str(b.intern(property)));
+                        let value = match (prop, answer) {
+                            ("keys", _) => None,
+                            (_, Some(answer)) => {
+                                let (rv, t, r) = b.member_value(Operand::Copy(Place::Local(base)), &Ty::Shape(idx), property, &answer)?;
+                                let (rv, _, _) = b.convert(rv, t, r, &want, Repr::F64);
+                                Some(b.materialise(rv, want.clone(), Repr::F64))
+                            }
+                            (_, None) => Some(Operand::Const(Const::Undef)),
+                        };
+                        (name, value)
+                    } else if prop == "keys" {
+                        let name = Operand::Const(Const::Str(b.intern(&f.name)));
                         (name, None)
                     } else {
+                        let name = Operand::Const(Const::Str(b.intern(&f.name)));
                         let load = RValue::Load(Place::Field { base, index: i as u32, owner: owner.clone() });
                         let (conv, _, _) = b.convert(load, f.ty.clone(), f.repr, &want, Repr::F64);
                         (name, Some(b.materialise(conv, want, Repr::F64)))
@@ -1737,7 +1757,7 @@ impl<'a> Builder<'a> {
         }
         let (target, tty) = values[0].clone();
         self.require_property_receiver(target.clone());
-        for (source, sty) in values.into_iter().skip(1) {
+        for ((source, sty), expression) in values.into_iter().zip(args).skip(1) {
             let Some(owner) = self.layout_owner(&sty) else {
                 return err(self.file, span, format!("`Object.assign` onto a view from a `{}` is not built", self.a.show(&sty)));
             };
@@ -1747,28 +1767,52 @@ impl<'a> Builder<'a> {
             let Some(base) = source.local() else {
                 return err(self.file, span, "an `Object.assign` argument has to be in a local");
             };
-            for (index, field) in fields.iter().enumerate() {
-                let present = field.may_be_absent().then(|| self.is_present(base, &owner, index as u32)).flatten();
+            let literal = matches!(expression.without_parentheses(), Expression::ObjectExpression(_));
+            let one = |b: &mut Self, index: usize| -> R<()> {
+                let field = &fields[index];
+                let present = field.may_be_absent().then(|| b.is_present(base, &owner, index as u32)).flatten();
                 let join = present.map(|cond| {
-                    let (there, join) = (self.fresh(), self.fresh());
-                    self.terminate(Term::If { cond, then: there, else_: join });
-                    self.start(there);
+                    let (there, join) = (b.fresh(), b.fresh());
+                    b.terminate(Term::If { cond, then: there, else_: join });
+                    b.start(there);
                     join
                 });
                 let load = RValue::Load(Place::Field { base, index: index as u32, owner: owner.clone() });
-                let value = self.materialise(load, field.ty.clone(), field.repr);
+                let value = b.materialise(load, field.ty.clone(), field.repr);
                 let held = match tty.inner() {
-                    Ty::Iface(view) => self.a.shapes[*view as usize].field(&field.name).map(|(_, f)| f.ty.clone()),
+                    Ty::Iface(view) => b.a.shapes[*view as usize].field(&field.name).map(|(_, f)| f.ty.clone()),
                     _ => None,
                 };
                 let held = held.unwrap_or(Ty::Unknown);
-                let (rv, t, r) = self.convert(RValue::Use(value), field.ty.clone(), field.repr, &held, Repr::F64);
-                let value = self.materialise(rv, t, r);
-                self.member_store(target.clone(), &tty, &field.name, &held, value)?;
+                let (rv, t, r) = b.convert(RValue::Use(value), field.ty.clone(), field.repr, &held, Repr::F64);
+                let value = b.materialise(rv, t, r);
+                b.member_store(target.clone(), &tty, &field.name, &held, value)?;
                 if let Some(join) = join {
-                    self.terminate(Term::Goto(join));
-                    self.start(join);
+                    b.terminate(Term::Goto(join));
+                    b.start(join);
                 }
+                Ok(())
+            };
+            // In the order the source defined its properties, which is the
+            // order a property new to the target is added in.
+            match &owner {
+                FieldOwner::Shape(si) => self.each_key_order(base, *si, |b, entry| match entry {
+                    Entry::Declared(keys, _) => {
+                        for name in keys {
+                            if let Some(index) = fields.iter().position(|f| &f.name == name) {
+                                one(b, index)?;
+                            }
+                        }
+                        Ok(())
+                    }
+                    Entry::Other { .. } if literal => Ok(()),
+                    Entry::Other { .. } => err(
+                        b.file,
+                        span,
+                        "`Object.assign` onto a view from a value holding properties its type does not declare is not built",
+                    ),
+                })?,
+                _ => (0..fields.len()).try_for_each(|index| one(self, index))?,
             }
         }
         Ok(self.convert(RValue::Use(target), tty, Repr::F64, &ty, Repr::F64))

@@ -2198,6 +2198,9 @@ pub struct Analysis {
     pub json_described: Vec<Ty>,
     pub dynamic_prototypes: std::cell::Cell<bool>,
     pub value_views: std::cell::RefCell<std::collections::BTreeSet<(ValueProducer, Ty, Ty)>>,
+    /// Each layout a value was made at and the layout it went into as a
+    /// view: what a write through the view may land on.
+    pub view_sources: std::cell::RefCell<std::collections::BTreeSet<(u32, u32)>>,
     /// Whether some record of a declared value type is held where a
     /// `Record<string, unknown>` is declared. A table then may not hold what
     /// that type says, so a read, a listing and a store through it ask the
