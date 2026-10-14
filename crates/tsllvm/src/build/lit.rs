@@ -2183,23 +2183,45 @@ impl<'a> Builder<'a> {
                     };
                     let (rv, t, r) = self.elem_as(e, &elem, elem_repr)?;
                     let v = self.materialise(rv, t, r);
-                    let slot = self.slot_temp(
-                        (*elem).clone(),
-                        elem_repr,
-                        &Operand::Copy(Place::Local(out)),
-                    );
-                    let call = self.rt_call(
-                        "ts_array_push_slot",
-                        vec![Operand::Copy(Place::Local(out))],
-                        (*elem).clone(),
-                        elem_repr,
-                    );
-                    self.emit(StmtKind::Assign(Place::Local(slot), call));
-                    self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(v)));
+                    self.push_slot(out, v, &elem, elem_repr);
                 }
             }
         }
         Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, Repr::F64))
+    }
+
+    /// One more element at the end of an array being gathered, held as the
+    /// array holds its elements.
+    fn push_slot(&mut self, out: LocalId, v: Operand, elem: &Ty, elem_repr: Repr) {
+        let slot = self.slot_temp(elem.clone(), elem_repr, &Operand::Copy(Place::Local(out)));
+        let call = self.rt_call("ts_array_push_slot", vec![Operand::Copy(Place::Local(out))], elem.clone(), elem_repr);
+        self.emit(StmtKind::Assign(Place::Local(slot), call));
+        self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(v)));
+    }
+
+    /// The arguments of a call that takes any number of one type, gathered
+    /// into an array where one of them is a spread: `join(dir, ...parts,
+    /// name)` is as many segments as `parts` turns out to hold.
+    pub(in crate::build) fn gathered_arguments(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        elem: &Ty,
+        elem_repr: Repr,
+    ) -> R<Operand> {
+        let ty = Ty::Array(Box::new(elem.clone()));
+        let out = self.growing_array(&ty, elem, elem_repr);
+        for arg in &c.arguments {
+            match arg {
+                Argument::SpreadElement(sp) => self.spread_into(out, sp, elem, elem_repr)?,
+                other => {
+                    let Some(e) = other.as_expression() else { continue };
+                    let (rv, t, r) = self.elem_as(e, elem, elem_repr)?;
+                    let v = self.materialise(rv, t, r);
+                    self.push_slot(out, v, elem, elem_repr);
+                }
+            }
+        }
+        Ok(Operand::Copy(Place::Local(out)))
     }
 
     /// An empty array of `elem` to push into, for a literal or a gathering

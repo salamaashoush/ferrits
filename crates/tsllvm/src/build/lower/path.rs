@@ -11,6 +11,14 @@ use super::Cx;
 /// name and arity are what pick the helper.
 pub fn segments<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let join = cx.name() == "join";
+    // A spread among the segments is as many as it holds, so they are
+    // gathered as the program runs and handed over as the list they are.
+    if cx.call.arguments.iter().any(|a| matches!(a, Argument::SpreadElement(_))) {
+        let list = b.gathered_arguments(cx.call, &Ty::Str, Repr::F64)?;
+        let helper = if join { "ts_path_join" } else { "ts_path_resolve" };
+        let rv = b.rt_call(helper, vec![list], Ty::Str, cx.repr);
+        return Ok((rv, Ty::Str, cx.repr));
+    }
     let n = cx.call.arguments.len();
     let params = vec![Ty::Str; n];
     let reprs = vec![Repr::F64; n];

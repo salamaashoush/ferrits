@@ -201,7 +201,7 @@ impl<'a> Builder<'a> {
                 self.start(dead);
                 return Ok(());
             }
-            Ty::Map(..) | Ty::Set(_) | Ty::Promise(_) | Ty::Regex
+            Ty::Map(..) | Ty::Set(_) | Ty::Promise(_) | Ty::Regex | Ty::RegExp | Ty::Headers
             | Ty::ArrayBuffer | Ty::SharedArrayBuffer | Ty::DataView | Ty::Blob | Ty::File => {
                 let open = self.rt_call("ts_json_obj_open", vec![w.clone()], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(open));
@@ -540,6 +540,10 @@ impl<'a> Builder<'a> {
                 self.view_walk(v, view, crate::build::witness::PropertyAccess::Json);
                 return Ok(());
             }
+            // What a match answers is an array of what each group took, and
+            // is written as one: its `index`, `input` and `groups` are
+            // properties of an array, which JSON leaves out.
+            Ty::MatchResult => return self.json_list(w, v, &Ty::Str.opt(), false, span),
             other => {
                 return err(
                     self.file,

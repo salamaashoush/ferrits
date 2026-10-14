@@ -74,6 +74,21 @@ impl<'a> Builder<'a> {
                 let _ = self.materialise(rv, t.clone(), r);
                 Ok((RValue::Use(Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int))
             }
+            // A value that may or may not be a number is asked which it is,
+            // and answers the test where it is one and `false` where it is
+            // anything else, which is what these four say of a string.
+            ref other @ (Ty::Unknown | Ty::Sum(_)) => {
+                let v = self.materialise(rv, t.clone(), r);
+                let span = c.span;
+                self.dispatch_members(v, other, Ty::Bool, Repr::Int, span, |b, held, member| {
+                    if !matches!(member, Ty::Num | Ty::NumSet(_)) {
+                        return Ok((RValue::Use(Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int));
+                    }
+                    let (rv, t, r) = b.convert(RValue::Use(held), member, Repr::F64, &Ty::Num, Repr::F64);
+                    let x = b.materialise(rv, t, r);
+                    b.number_test(prop, x, span)
+                })
+            }
             other => err(
                 self.file,
                 arg.span(),
