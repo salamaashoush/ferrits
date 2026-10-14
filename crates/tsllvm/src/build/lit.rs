@@ -181,6 +181,37 @@ impl<'a> Builder<'a> {
     /// element the program named.
     fn unknown_array_as(&mut self, value: &Operand, elem: &Ty) -> R<Operand> {
         let slots = Ty::Array(Box::new(Ty::Unknown));
+        // A match is an array, boxed as the type it is: its groups are read
+        // out of it as an array's slots are.
+        if self.a.described.contains(&Ty::MatchResult) {
+            let wanted = Ty::Array(Box::new(elem.clone()));
+            let out = self.temp(wanted, Repr::F64);
+            let (is, other, join) = (self.fresh(), self.fresh(), self.fresh());
+            let test = RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(Ty::MatchResult), tag: self.desc_tag(&Ty::Unknown) };
+            let cond = self.into_temp(test, Ty::Bool, Repr::Int);
+            self.terminate(Term::If { cond, then: is, else_: other });
+            self.start(is);
+            let raw = RValue::SumGet { value: value.clone(), ty: Ty::MatchResult, slot: crate::ty::SumSlot::Desc };
+            let groups = self.into_temp(raw, Ty::MatchResult, Repr::F64);
+            let base = groups.local().expect("`into_temp` answers a local");
+            let read = self.array_read(&groups, elem, |b, index| {
+                let load = RValue::Load(Place::Index { base, index: Box::new(index) });
+                b.convert(load, Ty::Str.opt(), Repr::F64, &Ty::Unknown, Repr::F64).0
+            })?;
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(read)));
+            self.terminate(Term::Goto(join));
+            self.start(other);
+            self.narrow_guard(value, &Ty::Unknown, &slots);
+            let source = self.sum_get(&Ty::Unknown, &slots, value.clone());
+            let source = self.into_temp(source, slots, Repr::F64);
+            let read = self.array_read(&source, elem, |b, index| {
+                b.rt_call("ts_array_unknown_at", vec![source.clone(), index], Ty::Unknown, Repr::F64)
+            })?;
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(read)));
+            self.terminate(Term::Goto(join));
+            self.start(join);
+            return Ok(Operand::Copy(Place::Local(out)));
+        }
         self.narrow_guard(value, &Ty::Unknown, &slots);
         let source = self.sum_get(&Ty::Unknown, &slots, value.clone());
         let source = self.into_temp(source, slots, Repr::F64);

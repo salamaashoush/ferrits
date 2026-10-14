@@ -1753,6 +1753,29 @@ impl<'a> Infer<'a> {
                 }
             }
         }
+        // A view boxed is its witness erased, and that boxes the value
+        // behind it: every layout a value of was written into the view.
+        // A wider layout held in a narrower one's slot is behind it the same
+        // way, the prefix rule's pairs being (wider, narrower).
+        let sources: Vec<(u32, u32)> = self.a.view_sources.borrow().iter().copied()
+            .chain(self.asserted_views.borrow().iter().copied())
+            .chain(self.widened.borrow().iter().copied())
+            .collect();
+        loop {
+            let held: Vec<(u32, u32)> = {
+                let boxed = self.boxed.borrow();
+                sources.iter().copied()
+                    .filter(|(from, to)| {
+                        (boxed.contains(&Ty::Shape(*to)) || boxed.contains(&Ty::Iface(*to)))
+                            && !boxed.contains(&Ty::Shape(*from))
+                    })
+                    .collect()
+            };
+            if held.is_empty() { break; }
+            for (from, _) in held {
+                self.boxed.borrow_mut().insert(Ty::Shape(from));
+            }
+        }
         self.boxed.borrow().iter().cloned().collect()
     }
 

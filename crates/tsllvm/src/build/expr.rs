@@ -2594,8 +2594,31 @@ impl<'a> Builder<'a> {
                 let assuming = std::cell::RefCell::default();
                 let widened = std::cell::RefCell::default();
                 let viewed = std::cell::RefCell::default();
-                let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false };
-                *source.inner() != Ty::Unknown && relation.compatible(&source, ty)
+                // A view the source already satisfies is made of it directly,
+                // which is the one way to it that keeps every value: through
+                // an `unknown`, only a box of the view's own layout would do.
+                let view = match ty.inner() {
+                    Ty::Iface(_) => true,
+                    Ty::Shape(i) => self.a.viewed.contains(i),
+                    _ => false,
+                };
+                let views = view && matches!(source.inner(), Ty::Iface(_) | Ty::Shape(_) | Ty::Class(_));
+                let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: !views, type_level: false };
+                let whole = relation.compatible(&source, ty);
+                let present = !whole && views && source.is_opt() && !ty.is_opt() && relation.compatible(source.inner(), ty);
+                (*source.inner() != Ty::Unknown && (whole || present), present)
+            };
+            let (direct, present) = direct;
+            // What may be absent where the answer may not be is present or
+            // is not the type, and the view is made of what is there.
+            let (value, source) = if present {
+                let held = self.materialise(value, source.clone(), Repr::F64);
+                let absent = self.is_nullish(held.clone(), &source);
+                self.stop_where(absent);
+                let (payload, _) = self.payload_of(held, &source, Repr::F64);
+                (RValue::Use(payload), source.inner().clone())
+            } else {
+                (value, source)
             };
             // The operations table proves the source type. Preserve ordinary
             // structural widening rather than demand an exact unknown descriptor.

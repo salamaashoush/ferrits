@@ -101,7 +101,7 @@ impl<'a> Builder<'a> {
 
     /// The program stopped where `failed` holds, as every assertion to a type
     /// the value is not stops it.
-    fn stop_where(&mut self, failed: Operand) {
+    pub(in crate::build) fn stop_where(&mut self, failed: Operand) {
         let (bad, good) = (self.fresh(), self.fresh());
         self.terminate(Term::If { cond: failed, then: bad, else_: good });
         self.start(bad);
@@ -117,7 +117,7 @@ impl<'a> Builder<'a> {
 
     /// What an optional known to be present holds, out of its box where it
     /// has one.
-    fn payload_of(&mut self, value: Operand, got: &Ty, repr: Repr) -> (Operand, Repr) {
+    pub(in crate::build) fn payload_of(&mut self, value: Operand, got: &Ty, repr: Repr) -> (Operand, Repr) {
         let held = got.inner().clone();
         let hr = if held.is_num() { Repr::F64 } else if held.is_bool() { Repr::Int } else { repr };
         let (rv, ty, r) = self.convert(RValue::Use(value), got.clone(), repr, &held, hr);

@@ -2356,7 +2356,7 @@ impl<'a> Builder<'a> {
                     let o = self.materialise(rv, at.clone(), ar);
                     if self.a.tagged_members(at.inner()).is_some() {
                         let tag =
-                            self.into_temp(RValue::SumTag(o), Ty::Num, Repr::Int);
+                            self.into_temp(RValue::SumTag(o.clone()), Ty::Num, Repr::Int);
                         // A tagged type has at most one array
                         // member, because two would be two shapes a
                         // narrowing could not tell apart.
@@ -2378,6 +2378,13 @@ impl<'a> Builder<'a> {
                                 RValue::Use(Operand::Const(Const::Bool(false)))
                             }
                         };
+                        // A match is an array that went in as the type it is.
+                        if members.contains(&Ty::Described) && self.a.described.contains(&Ty::MatchResult) {
+                            let array = self.into_temp(rv, Ty::Bool, Repr::Int);
+                            let test = RValue::DescIs { value: o, ask: crate::mir::DescAsk::Exact(Ty::MatchResult), tag: self.desc_tag(&of) };
+                            let matched = self.into_temp(test, Ty::Bool, Repr::Int);
+                            return Ok((RValue::Binary(BinOp::BitOr, array, matched), Ty::Bool, Repr::Int));
+                        }
                         return Ok((rv, Ty::Bool, Repr::Int));
                     }
                     let yes = matches!(at.inner(), Ty::Array(_));
