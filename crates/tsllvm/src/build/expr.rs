@@ -2467,9 +2467,17 @@ impl<'a> Builder<'a> {
             let (crv, ct, cr) =
                 self.convert(RValue::Use(p), pt, pr, &inner, Repr::F64);
             let held = self.materialise(crv, ct, cr);
-            let got = self.await_one(held, &ty, repr, span)?;
+            // What the promise settles with, read as that and then held as
+            // the answer, which may also be the absence.
+            let settled = match &inner {
+                Ty::Promise(value) if ty.is_opt() && !value.is_opt() && !matches!(**value, Ty::Void | Ty::Undef) => (**value).clone(),
+                _ => ty.clone(),
+            };
+            let sr = if settled == ty { repr } else if settled.is_bool() { Repr::Int } else { Repr::F64 };
+            let got = self.await_one(held, &settled, sr, span)?;
+            let (got, _, _) = self.convert(RValue::Use(got), settled, sr, &ty, repr);
             if let Some(o) = out {
-                self.emit(StmtKind::Assign(Place::Local(o), RValue::Use(got)));
+                self.emit(StmtKind::Assign(Place::Local(o), got));
             }
             self.terminate(Term::Goto(join));
             self.start(join);

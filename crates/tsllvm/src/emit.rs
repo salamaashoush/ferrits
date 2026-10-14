@@ -616,7 +616,7 @@ impl<'a> Emitter<'a> {
         // vtable pointer in field zero, which is why every field index the MIR
         // names is shifted by one for those classes and not for the rest.
         for (i, sh) in self.a.shapes.iter().enumerate() {
-            let mut fields: Vec<&str> = sh.fields.iter().map(|f| f.ty.ll_repr(f.repr)).collect();
+            let mut fields: Vec<&str> = sh.fields.iter().map(|f| f.ty.ll_held(f.repr)).collect();
             // The presence word, after the fields so no index the MIR names
             // moves. `tracks_presence` says which layouts have one and why.
             let words = crate::infer::shape_presence_words(self.a, i as u32);
@@ -658,7 +658,7 @@ impl<'a> Emitter<'a> {
                 fields.push("ptr");
             }
             fields.extend(std::iter::repeat_n("i32", c.presence_words as usize));
-            fields.extend(c.fields.iter().map(|f| f.ty.ll_repr(f.repr)));
+            fields.extend(c.fields.iter().map(|f| f.ty.ll_held(f.repr)));
             let _ = writeln!(m, "%C.{} = type {{ {} }}", c.name, fields.join(", "));
         }
         for name in self.a.class_order.clone() {
@@ -7555,7 +7555,7 @@ impl<'a> Emitter<'a> {
         match owner {
             FieldOwner::Class(c) => match self.a.classes.get(c) {
                 Some(info) => match info.fields.get(index as usize) {
-                    Some(f) => f.ty.ll_repr(f.repr).to_string(),
+                    Some(f) => f.ty.ll_held(f.repr).to_string(),
                     None if index < info.fields.len() as u32 + info.presence_words => "i32".into(),
                     None => "ptr".into(),
                 },
@@ -7563,7 +7563,7 @@ impl<'a> Emitter<'a> {
             },
             FieldOwner::Shape(i) => match self.a.shapes.get(*i as usize) {
                 Some(sh) => match sh.fields.get(index as usize) {
-                    Some(f) => f.ty.ll_repr(f.repr).to_string(),
+                    Some(f) => f.ty.ll_held(f.repr).to_string(),
                     // The presence word, which the walks that enumerate read
                     // as an ordinary field so they need no machinery of their
                     // own. It sits past the declared fields, which is the only
@@ -7578,7 +7578,7 @@ impl<'a> Emitter<'a> {
             // loaded a double as a pointer and stored it back as one.
             FieldOwner::Tuple(i) => match self.a.shapes.get(*i as usize) {
                 Some(sh) => match sh.fields.get(index as usize) {
-                    Some(f) => f.ty.ll_repr(f.repr).to_string(),
+                    Some(f) => f.ty.ll_held(f.repr).to_string(),
                     None => "i64".into(),
                 },
                 None => "i64".into(),
@@ -8708,7 +8708,7 @@ fn tuple_layouts(a: &Analysis) -> Vec<(u32, Vec<&'static str>)> {
     let mut out: Vec<(u32, Vec<&'static str>)> = a
         .tuple_shape
         .iter()
-        .map(|(tys, i)| (*i, tys.iter().map(|t| t.ll_repr(Repr::F64)).chain(std::iter::once("i64")).collect()))
+        .map(|(tys, i)| (*i, tys.iter().map(|t| t.ll_held(Repr::F64)).chain(std::iter::once("i64")).collect()))
         .collect();
     out.sort_by_key(|(i, _)| *i);
     out

@@ -358,7 +358,7 @@ impl<'a> Builder<'a> {
                     } else if ty.is_num() {
                         crate::mir::EnvSlot { ll: "double", ty: Ty::Num, cell: false }
                     } else {
-                        crate::mir::EnvSlot { ll: ty.ll_repr(Repr::F64), ty, cell: false }
+                        crate::mir::EnvSlot { ll: ty.ll_held(Repr::F64), ty, cell: false }
                     }
                 })
                 .collect();
@@ -429,7 +429,17 @@ impl<'a> Builder<'a> {
                 Operand::Copy(Place::Local(l))
             } else {
                 let v = Operand::Copy(Place::Local(l));
-                self.coerce(v, ty, repr, Repr::F64)
+                // The slot holds the binding as its type says, which a local
+                // can be wider than: a parameter with a default is held as
+                // what the caller may pass and read as what the default
+                // leaves.
+                let slot = self.var_ty(*sym);
+                if slot != ty && !slot.is_num() {
+                    let (rv, t, r) = self.convert(RValue::Use(v), ty, repr, &slot, Repr::F64);
+                    self.materialise(rv, t, r)
+                } else {
+                    self.coerce(v, ty, repr, Repr::F64)
+                }
             };
             env_values.push(o);
         }

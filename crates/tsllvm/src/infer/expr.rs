@@ -1028,6 +1028,17 @@ impl<'a> Infer<'a> {
                     }
                     return settled;
                 }
+                // `await maybe?.()` over a promise that may not be there is
+                // what the promise settles with, or the absence it was.
+                if let Ty::Opt(held, absent) = &t
+                    && let Ty::Promise(inner) = &**held
+                {
+                    return match &**inner {
+                        Ty::Void | Ty::Undef => (**inner).clone(),
+                        Ty::Opt(value, more) => Ty::Opt(value.clone(), more.union(*absent)),
+                        other => Ty::Opt(Box::new(other.clone()), *absent),
+                    };
+                }
                 match t.inner() {
                     Ty::Promise(inner) => (**inner).clone(),
                     other => other.clone(),

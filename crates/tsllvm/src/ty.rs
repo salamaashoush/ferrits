@@ -1681,6 +1681,16 @@ impl Ty {
         }
     }
 
+    /// The LLVM type a field holds a value of this type as: `ll_repr`, but a
+    /// `void` member is the pointer an `undefined` is, as a `void` parameter
+    /// is, `void` being an LLVM type only in result position.
+    pub fn ll_held(&self, r: Repr) -> &'static str {
+        match self {
+            Ty::Void => "ptr",
+            other => other.ll_repr(r),
+        }
+    }
+
     /// The size and alignment of a value held in a field or an element.
     ///
     /// A number is eight bytes under either representation and an optional
