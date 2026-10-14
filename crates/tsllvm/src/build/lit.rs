@@ -268,7 +268,7 @@ impl<'a> Builder<'a> {
         // An object of another type that has the fields, a class instance
         // or a wider layout, read into this one field by field.
         let from: Vec<Ty> = self.a.described.iter()
-            .filter(|t| matches!(t, Ty::Class(_)) || matches!(t, Ty::Shape(i) if *i != shape))
+            .filter(|t| matches!(t, Ty::Class(_) | Ty::Fn(_)) || matches!(t, Ty::Shape(i) if *i != shape))
             .filter(|t| self.reads_into(t, shape))
             .cloned()
             .collect();
@@ -862,6 +862,12 @@ impl<'a> Builder<'a> {
         let has = |name: &str| match from {
             Ty::Class(c) => self.a.classes.get(c).is_some_and(|ci| ci.field(name).is_some()),
             Ty::Shape(i) => self.a.shapes.get(*i as usize).is_some_and(|sh| sh.field(name).is_some()),
+            // A function has its `name` and `length`, and whatever the
+            // program declared on it.
+            Ty::Fn(signature) => {
+                matches!(name, "name" | "length")
+                    || signature.properties.is_some_and(|i| self.a.shapes[i as usize].field(name).is_some())
+            }
             _ => false,
         };
         layout.fields.iter().all(|f| f.may_be_absent() || has(&f.name))
@@ -881,7 +887,7 @@ impl<'a> Builder<'a> {
 
     /// A layout's value read field by field. `order` is the list gathered for
     /// a layout that keeps one, where the source's order is the run's.
-    fn shape_from(
+    pub(in crate::build) fn shape_from(
         &mut self,
         shape: u32,
         order: Option<&[LocalId]>,

@@ -3200,6 +3200,17 @@ impl<'a> Builder<'a> {
                     return Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Bool, Repr::Int));
                 }
                 Ty::Class(c) if self.a.attached_error_property(c, &name) => {
+                    // Where the class keeps a bit for it, the bit is the
+                    // answer: `Object.assign(e, { status: undefined })` gave
+                    // the error the property, holding `undefined`.
+                    let owner = FieldOwner::Class(c.clone());
+                    if let Some(base) = subject.local()
+                        && let Some((index, _)) = self.a.classes[c].field(&name)
+                        && self.presence_of(&owner).is_some()
+                        && let Some(present) = self.is_present(base, &owner, index as u32)
+                    {
+                        return Ok((RValue::Use(present), Ty::Bool, Repr::Int));
+                    }
                     let Some((rv, t, r)) = self.named_field_value(&subject, &ot, &name, b.span)? else {
                         return err(self.file, b.span, "an error's attached property has no slot");
                     };

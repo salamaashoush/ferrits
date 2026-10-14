@@ -198,7 +198,7 @@ impl<'a> Infer<'a> {
                 }
                 _ => {}
             },
-            AstKind::CallExpression(c) => self.key_log_call(c, types, marks, edges, &mut writes),
+            AstKind::CallExpression(c) => self.key_log_call(c, types, marks, edges, opens, &mut writes),
             AstKind::ObjectExpression(o) => self.key_log_literal(o, types, marks, edges, opens),
             _ => {}
         }
@@ -227,6 +227,7 @@ impl<'a> Infer<'a> {
         types: &HashMap<NodeId, Vec<Ty>>,
         marks: &mut Vec<u32>,
         edges: &mut Vec<(u32, u32)>,
+        opens: &mut Vec<u32>,
         writes: &mut Vec<(NodeId, Option<String>)>,
     ) {
         let Expression::StaticMemberExpression(callee) = c.callee.without_parentheses() else { return };
@@ -270,6 +271,32 @@ impl<'a> Infer<'a> {
                         }
                     }
                     earlier.extend(sources);
+                }
+                // Into an object that is not new, a property its type does
+                // not declare is kept with the ones past its type, by every
+                // layout that may be the value the target's type stands for.
+                if let Some((target, rest)) = args.split_first()
+                    && !matches!(target.without_parentheses(), Expression::ObjectExpression(_))
+                {
+                    let targets: Vec<u32> =
+                        types.get(&target.node_id()).into_iter().flatten().flat_map(|t| self.layouts_of(t)).collect();
+                    let brought = rest.iter().any(|arg| {
+                        types.get(&arg.node_id()).into_iter().flatten().flat_map(|t| self.layouts_of(t)).any(|s| {
+                            self.a.shapes[s as usize].fields.iter().any(|f| {
+                                targets.iter().any(|&t| self.a.shapes[t as usize].field(&f.name).is_none())
+                            })
+                        })
+                    });
+                    if brought {
+                        for &t in &targets {
+                            let required: Vec<&str> = self.a.shapes[t as usize].fields.iter()
+                                .filter(|f| !f.may_be_absent()).map(|f| f.name.as_str()).collect();
+                            opens.extend((0..self.a.shapes.len() as u32).filter(|&x| {
+                                let layout = &self.a.shapes[x as usize];
+                                required.iter().all(|name| layout.field(name).is_some() || layout.accessed(name).is_some())
+                            }));
+                        }
+                    }
                 }
             }
             _ => {}

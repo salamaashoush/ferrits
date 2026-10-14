@@ -823,6 +823,21 @@ impl<'a> Builder<'a> {
     /// the function at hand has one is not in a type that declares the member
     /// plainly, so the table is asked, and only for a name some function in
     /// this program was given a getter under.
+    /// A function's own `name` or `length`, which the table the program
+    /// writes for its functions answers, where no static of a class stands
+    /// in for it.
+    pub(in crate::build) fn function_meta(&mut self, function: Operand, base: &Ty, prop: &str) -> Option<(RValue, Ty)> {
+        let Ty::Fn(signature) = base.inner() else { return None };
+        if !matches!(prop, "name" | "length")
+            || crate::infer::class_constructed(signature).is_some_and(|c| self.a.static_member(&c, prop).is_some())
+        {
+            return None;
+        }
+        self.fn_meta_used = true;
+        let (helper, t) = if prop == "name" { ("ts_fn_name", Ty::Str) } else { ("ts_fn_length", Ty::Num) };
+        Some((self.rt_call(helper, vec![function], t.clone(), Repr::F64), t))
+    }
+
     pub(in crate::build) fn function_property_read(&mut self, function: Operand, name: &str, ty: &Ty, repr: Repr) -> R<(RValue, Ty, Repr)> {
         let accessor = crate::infer::accessor_field(true, name);
         if !self.a.shapes.iter().any(|sh| sh.field(&accessor).is_some()) {
@@ -870,6 +885,9 @@ impl<'a> Builder<'a> {
             let Some((_, field)) = self.a.shapes[*shape as usize].field(name) else { return Ok(None) };
             let held = field.ty.clone();
             return self.member_value(recv.clone(), base, name, &held).map(Some);
+        }
+        if let Some((rv, t)) = self.function_meta(recv.clone(), base, name) {
+            return Ok(Some((rv, t, Repr::F64)));
         }
         if let Ty::Fn(signature) = base.inner() {
             let Some(shape) = signature.properties else { return Ok(None) };
@@ -1012,15 +1030,7 @@ impl<'a> Builder<'a> {
         if matches!(&base, Ty::Fn(signature) if prop == "prototype" || self.a.cast_reads.contains(&node) || signature.properties.is_some_and(|shape| self.a.shapes[shape as usize].field(prop).is_some())) {
             return self.function_property_read(o, prop, &ty, repr);
         }
-        // A function's own name and length, which the table the program
-        // writes for its functions answers.
-        if let Ty::Fn(signature) = &base
-            && matches!(prop, "name" | "length")
-            && !crate::infer::class_constructed(signature).is_some_and(|c| self.a.static_member(&c, prop).is_some())
-        {
-            self.fn_meta_used = true;
-            let (helper, t) = if prop == "name" { ("ts_fn_name", Ty::Str) } else { ("ts_fn_length", Ty::Num) };
-            let rv = self.rt_call(helper, vec![o], t.clone(), Repr::F64);
+        if let Some((rv, t)) = self.function_meta(o.clone(), &base, prop) {
             return Ok(self.convert(rv, t, Repr::F64, &ty, repr));
         }
 

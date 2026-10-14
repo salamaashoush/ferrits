@@ -594,6 +594,24 @@ impl<'a> Builder<'a> {
             let built = self.object_shape(&recv, receiver.inner(), target)?;
             return Ok(self.finish_adapter_body(RValue::Use(built), want.clone(), Repr::F64, &want));
         }
+        // A layout that keeps what its type does not declare, read at one
+        // naming more than it declares: `Object.assign` put the rest there.
+        // Each member is what the value has under that name, its own or
+        // kept past its type.
+        if let Ty::Shape(own) = receiver.inner().clone()
+            && self.may_hold_rest(own)
+        {
+            let built = self.shape_from(target, None, |b, field| {
+                if let Some(held) = b.a.data_member(receiver, &field.name) {
+                    let (rv, t, r) = b.member_value(recv.clone(), receiver, &field.name, &held)?;
+                    return Ok((b.materialise(rv, t.clone(), r), t, r));
+                }
+                let key = Operand::Const(Const::Str(b.intern(&field.name)));
+                let value = b.rest_value(&recv, own, key)?;
+                Ok((value, Ty::Unknown, Repr::F64))
+            })?;
+            return Ok(self.finish_adapter_body(RValue::Use(built), want.clone(), Repr::F64, &want));
+        }
         let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(refuse));
         self.terminate(Term::Unreachable);
@@ -899,6 +917,9 @@ impl<'a> Builder<'a> {
                 Some((rv, ty, repr)) => Ok(self.convert(rv, ty, repr, held, Repr::F64)),
                 None => err(self.file, self.span, format!("a witness entry needs the static `{member}`")),
             };
+        }
+        if let Some((rv, t)) = self.function_meta(recv.clone(), receiver, member) {
+            return Ok(self.convert(rv, t, Repr::F64, held, Repr::F64));
         }
         if matches!(receiver.inner(), Ty::Fn(_)) {
             return self.function_property_read(recv, member, held, Repr::F64);

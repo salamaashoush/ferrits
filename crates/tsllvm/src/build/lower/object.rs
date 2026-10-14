@@ -289,7 +289,23 @@ impl<'a> Builder<'a> {
                     };
                     self.terminate(Term::Return(Some(other)));
                 }
+                // A function's own `name` and `length` are its table's, and
+                // anything else is a property the program put on it.
                 Ty::Fn(_) => {
+                    for meta in ["name", "length"] {
+                        let Some((rv, t)) = self.function_meta(receiver.clone(), prototype, meta) else { continue };
+                        let text = Operand::Const(Const::Str(self.intern(meta)));
+                        let test = self.rt_call("ts_str_eq", vec![key.clone(), text], Ty::Bool, Repr::Int);
+                        let cond = self.into_temp(test, Ty::Bool, Repr::Int);
+                        let (found, next) = (self.fresh(), self.fresh());
+                        self.terminate(Term::If { cond, then: found, else_: next });
+                        self.start(found);
+                        let held = self.materialise(rv, t.clone(), Repr::F64);
+                        let (rv, ty, repr) = self.convert(RValue::Use(held), t, Repr::F64, &Ty::Unknown, Repr::F64);
+                        let result = self.materialise(rv, ty, repr);
+                        self.terminate(Term::Return(Some(result)));
+                        self.start(next);
+                    }
                     let rv = self.rt_call(
                         "ts_function_property_get",
                         vec![receiver, key, Operand::Const(Const::Int(1))],
@@ -521,6 +537,14 @@ impl<'a> Builder<'a> {
             let rv = self.view_keys(o, *view);
             return Ok((rv, ty, Repr::F64));
         }
+        // A view's values are what its table reads under each of the keys
+        // the value has, in the value's own order.
+        if let Ty::Iface(view) = at.inner()
+            && matches!(prop, "values" | "entries") && !own_names
+        {
+            let rv = self.view_enumeration(prop, o, *view, ty.clone(), c.span)?;
+            return Ok((rv, ty, Repr::F64));
+        }
         let Ty::Shape(idx) = at.inner().clone() else {
             return err(self.file, 
                 c.span,
@@ -641,6 +665,49 @@ impl<'a> Builder<'a> {
             Ok(())
         })?;
         Ok(Operand::Copy(Place::Local(out)))
+    }
+
+    fn view_enumeration(&mut self, prop: &str, o: Operand, view: u32, ty: Ty, span: Span) -> R<RValue> {
+        let Ty::Array(elem) = ty.inner() else {
+            return err(self.file, span, format!("`Object.{prop}` should produce an array"));
+        };
+        let elem = (**elem).clone();
+        let pair = match (prop, elem.inner()) {
+            ("entries", Ty::Tuple(parts)) => {
+                let Some(&tshape) = self.a.tuple_shape.get(parts.as_slice()) else {
+                    return err(self.file, span, "this tuple type has no layout");
+                };
+                Some((tshape, parts.get(1).cloned().unwrap_or(Ty::Unknown)))
+            }
+            ("entries", _) => return err(self.file, span, "`Object.entries` should produce pairs"),
+            _ => None,
+        };
+        let want = pair.as_ref().map_or(&elem, |(_, v)| v).clone();
+        let names = self.view_keys(o.clone(), view);
+        let names = self.into_temp(names, Ty::Array(Box::new(Ty::Str)), Repr::F64);
+        let base = names.local().expect("a temporary is a local");
+        let arr = self.into_temp(
+            RValue::Array { elem: elem.clone(), elem_repr: Repr::F64, items: vec![], on_stack: false },
+            ty.clone(),
+            Repr::F64,
+        );
+        self.each_index(&names, |b, index| {
+            let key = b.into_temp(RValue::Load(Place::Index { base, index: Box::new(index) }), Ty::Str, Repr::F64);
+            let value = b.view_index_get(o.clone(), view, key.clone());
+            let value = b.into_temp(value, Ty::Unknown, Repr::F64);
+            let held = if matches!(want, Ty::Unknown | Ty::Any) {
+                value
+            } else {
+                b.narrowed_slot(RValue::Use(value), &want, Repr::F64)?
+            };
+            let item = match &pair {
+                Some((tshape, _)) => b.into_temp(RValue::tuple(*tshape, vec![key, held]), elem.clone(), Repr::F64),
+                None => held,
+            };
+            b.push_onto(&arr, item, &elem);
+            Ok(())
+        })?;
+        Ok(RValue::Use(arr))
     }
 
     /// `Object.keys`, `values` or `entries` of an `ordered` layout's value,
@@ -1452,8 +1519,15 @@ impl<'a> Builder<'a> {
             }
             return Ok((RValue::Use(target), ty, Repr::F64));
         }
+        if matches!(self.node_ty(first.node_id()).inner(), Ty::Iface(_)) {
+            return self.assign_onto_view(&args, ty, span);
+        }
         let mut lowered: Vec<(Operand, Ty, FieldOwner)> = Vec::new();
         let mut viewed: Vec<(Operand, u32)> = Vec::new();
+        // A literal written at the call is a new object with the properties
+        // it names and no others, whatever a layout it shares with a
+        // document may hold past its type elsewhere.
+        let mut literal: Vec<bool> = Vec::new();
         for (n, e) in args.iter().enumerate() {
             let (rv, at, ar) = self.expr(e)?;
             // A source held as a view is read through it, a property at a
@@ -1474,11 +1548,12 @@ impl<'a> Builder<'a> {
                 return err(self.file, span, "an `Object.assign` argument has to be in a local");
             }
             lowered.push((o, at, owner));
+            literal.push(matches!(e.without_parentheses(), Expression::ObjectExpression(_)));
         }
         let (target, tty, towner) = lowered[0].clone();
         if ty.inner() == tty.inner() {
-            for (src, _, sowner) in &lowered[1..] {
-                self.assign_into(&target, &towner, src, sowner, span)?;
+            for ((src, _, sowner), fresh) in lowered[1..].iter().zip(&literal[1..]) {
+                self.assign_into(&target, &towner, src, sowner, *fresh, span)?;
             }
             for (src, idx) in viewed {
                 self.assign_viewed_into(&target, &towner, &src, idx, span)?;
@@ -1647,6 +1722,58 @@ impl<'a> Builder<'a> {
     /// A source held as a view of layout `idx`, written into the target a
     /// property at a time, each read through the view and stored only where
     /// the value it views has it.
+    /// `Object.assign` into an object held as a view: each property of each
+    /// source written through the view's table, which stores one the view
+    /// does not declare with the properties past the value's type, and the
+    /// object itself the answer, as node's is.
+    fn assign_onto_view(&mut self, args: &[&'a Expression<'a>], ty: Ty, span: Span) -> R<(RValue, Ty, Repr)> {
+        let mut values = Vec::new();
+        for (index, expression) in args.iter().enumerate() {
+            let (rv, at, ar) = self.expr(expression)?;
+            let value = self.materialise(rv, at.clone(), ar);
+            let impure = self.rest_impure(args[index + 1..].iter().map(|e| Some(*e)));
+            let value = self.snapshot(value, &at, ar, impure);
+            values.push((value, at));
+        }
+        let (target, tty) = values[0].clone();
+        self.require_property_receiver(target.clone());
+        for (source, sty) in values.into_iter().skip(1) {
+            let Some(owner) = self.layout_owner(&sty) else {
+                return err(self.file, span, format!("`Object.assign` onto a view from a `{}` is not built", self.a.show(&sty)));
+            };
+            let Some(fields) = self.layout_fields(&owner) else {
+                return err(self.file, span, "unknown object layout");
+            };
+            let Some(base) = source.local() else {
+                return err(self.file, span, "an `Object.assign` argument has to be in a local");
+            };
+            for (index, field) in fields.iter().enumerate() {
+                let present = field.may_be_absent().then(|| self.is_present(base, &owner, index as u32)).flatten();
+                let join = present.map(|cond| {
+                    let (there, join) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond, then: there, else_: join });
+                    self.start(there);
+                    join
+                });
+                let load = RValue::Load(Place::Field { base, index: index as u32, owner: owner.clone() });
+                let value = self.materialise(load, field.ty.clone(), field.repr);
+                let held = match tty.inner() {
+                    Ty::Iface(view) => self.a.shapes[*view as usize].field(&field.name).map(|(_, f)| f.ty.clone()),
+                    _ => None,
+                };
+                let held = held.unwrap_or(Ty::Unknown);
+                let (rv, t, r) = self.convert(RValue::Use(value), field.ty.clone(), field.repr, &held, Repr::F64);
+                let value = self.materialise(rv, t, r);
+                self.member_store(target.clone(), &tty, &field.name, &held, value)?;
+                if let Some(join) = join {
+                    self.terminate(Term::Goto(join));
+                    self.start(join);
+                }
+            }
+        }
+        Ok(self.convert(RValue::Use(target), tty, Repr::F64, &ty, Repr::F64))
+    }
+
     fn assign_viewed_into(&mut self, target: &Operand, towner: &FieldOwner, src: &Operand, idx: u32, span: Span) -> R<()> {
         let Some(tfields) = self.layout_fields(towner) else {
             return err(self.file, span, "unknown object layout");
@@ -1696,6 +1823,7 @@ impl<'a> Builder<'a> {
         towner: &FieldOwner,
         src: &Operand,
         sowner: &FieldOwner,
+        literal: bool,
         span: Span,
     ) -> R<()> {
         let (Some(tfields), Some(sfields)) = (self.layout_fields(towner), self.layout_fields(sowner))
@@ -1756,6 +1884,7 @@ impl<'a> Builder<'a> {
                     // What the source has past its type is the target's
                     // from here, under whichever of its properties the name
                     // is or with the ones its own type does not declare.
+                    Entry::Other { .. } if literal => return Ok(()),
                     Entry::Other { key, value } => return b.store_named(target, towner, key, value, span),
                 };
                 for name in keys {
