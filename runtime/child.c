@@ -849,17 +849,32 @@ TS_CHILD_ON(ts_child_on_exit, on_exit)
 TS_CHILD_ON(ts_child_on_close, on_close)
 TS_CHILD_ON(ts_child_on_error, on_error)
 
+// node answers `null` for a stream `stdio` sent elsewhere, which the type
+// this answers at has no room for, so asking for one stops by name.
+static void child_unpiped(const void *stream, const char *name) {
+  if (stream) return;
+  char message[160];
+  snprintf(message, sizeof message,
+           "this child's %s is not piped, its `stdio` option having sent it elsewhere, "
+           "and node's null for it is not built",
+           name);
+  tsi_throw_named("TypeError", message);
+}
+
 TsReadable *ts_child_stdout(TsChildProcess *c) {
+  child_unpiped(c->out, "stdout");
   ts_readable_dup(c->out);
   return c->out;
 }
 
 TsReadable *ts_child_stderr(TsChildProcess *c) {
+  child_unpiped(c->err, "stderr");
   ts_readable_dup(c->err);
   return c->err;
 }
 
 TsNodeWritable *ts_child_stdin(TsChildProcess *c) {
+  child_unpiped(c->in, "stdin");
   ts_node_writable_dup(c->in);
   return c->in;
 }
@@ -924,7 +939,33 @@ static void child_started(void *ctx) {
 
 static void child_deferred_drop(void *ctx) { ts_child_drop(ctx); }
 
-static TsChildProcess *child_spawn(const char *const *parts, int64_t n) {
+// Where `spawn`'s `stdio` sends one of the child's three descriptors: a pipe
+// this side reads or writes, this process's own descriptor, or nowhere.
+enum { CHILD_PIPE = 0, CHILD_INHERIT = 1, CHILD_IGNORE = 2 };
+
+// What a `spawn` call's options say about the child. A null `cwd` is this
+// process's directory and a null `envp` its environment.
+typedef struct {
+  const char *cwd;
+  char *const *envp;
+  int stdio[3];
+} ChildOptions;
+
+// One of the child's descriptors, as its option says: the child's end of a
+// pipe in its place, nothing where it is this process's own, and the null
+// device where it goes nowhere.
+static void child_route(posix_spawn_file_actions_t *fa, int fd, const int ends[2], int child_end, int how) {
+  if (how == CHILD_PIPE) {
+    posix_spawn_file_actions_adddup2(fa, ends[child_end], fd);
+    posix_spawn_file_actions_addclose(fa, ends[1 - child_end]);
+  } else if (how == CHILD_IGNORE) {
+    posix_spawn_file_actions_addopen(fa, fd, "/dev/null", fd == 0 ? O_RDONLY : O_WRONLY, 0);
+  }
+}
+
+static TsChildProcess *child_spawn(const char *const *parts, int64_t n, const ChildOptions *o) {
+  static const ChildOptions plain = {NULL, NULL, {CHILD_PIPE, CHILD_PIPE, CHILD_PIPE}};
+  if (!o) o = &plain;
   TsChildProcess *c = ts_alloc((int64_t)sizeof(TsChildProcess));
   memset(c, 0, sizeof *c);
   c->rc = 1;
@@ -939,24 +980,22 @@ static TsChildProcess *child_spawn(const char *const *parts, int64_t n) {
   int why = 0;
   if (!child_args_build(&args, parts, n) || !child_watch_ready()) {
     why = ENOMEM;
-  } else if (socketpair(AF_UNIX, SOCK_STREAM, 0, in) != 0) {
+  } else if (o->stdio[0] == CHILD_PIPE && socketpair(AF_UNIX, SOCK_STREAM, 0, in) != 0) {
     why = errno;
-  } else if (pipe(out) != 0) {
+  } else if (o->stdio[1] == CHILD_PIPE && pipe(out) != 0) {
     why = errno;
-  } else if (pipe(err) != 0) {
+  } else if (o->stdio[2] == CHILD_PIPE && pipe(err) != 0) {
     why = errno;
   } else {
     posix_spawn_file_actions_t fa;
     why = posix_spawn_file_actions_init(&fa);
     if (!why) {
-      posix_spawn_file_actions_adddup2(&fa, in[1], 0);
-      posix_spawn_file_actions_adddup2(&fa, out[1], 1);
-      posix_spawn_file_actions_adddup2(&fa, err[1], 2);
-      posix_spawn_file_actions_addclose(&fa, in[0]);
-      posix_spawn_file_actions_addclose(&fa, out[0]);
-      posix_spawn_file_actions_addclose(&fa, err[0]);
+      child_route(&fa, 0, in, 1, o->stdio[0]);
+      child_route(&fa, 1, out, 1, o->stdio[1]);
+      child_route(&fa, 2, err, 1, o->stdio[2]);
+      if (o->cwd) posix_spawn_file_actions_addchdir_np(&fa, o->cwd);
       pid_t pid = -1;
-      why = posix_spawnp(&pid, args.argv[0], &fa, NULL, args.argv, environ);
+      why = posix_spawnp(&pid, args.argv[0], &fa, NULL, args.argv, o->envp ? o->envp : environ);
       posix_spawn_file_actions_destroy(&fa);
       if (!why) c->pid = (int32_t)pid;
     }
@@ -991,10 +1030,11 @@ static TsChildProcess *child_spawn(const char *const *parts, int64_t n) {
     return c;
   }
 
-  c->pending = 2;
-  c->out = tsi_readable_over_pipe(out[0], child_stream_ended, c);
-  c->err = tsi_readable_over_pipe(err[0], child_stream_ended, c);
-  c->in = tsi_writable_over_fd(in[0]);
+  // `close` waits on the outputs this side reads, which are the piped ones.
+  c->pending = (out[0] >= 0) + (err[0] >= 0);
+  c->out = out[0] >= 0 ? tsi_readable_over_pipe(out[0], child_stream_ended, c) : NULL;
+  c->err = err[0] >= 0 ? tsi_readable_over_pipe(err[0], child_stream_ended, c) : NULL;
+  c->in = in[0] >= 0 ? tsi_writable_over_fd(in[0]) : NULL;
   // The list's own reference, which is what keeps a running child alive: node's
   // loop waits for one with no listener at all.
   ts_child_dup(c);
@@ -1019,7 +1059,64 @@ TsChildProcess *ts_spawn_child(TsString *file, TsArray *args) {
     memcpy(&s, args->data + i * args->elem_size, sizeof s);
     parts[i + 1] = tsi_cstr(s);
   }
-  TsChildProcess *c = child_spawn(parts, n + 1);
+  TsChildProcess *c = child_spawn(parts, n + 1, NULL);
+  free(parts);
+  return c;
+}
+
+// The environment a record gives a child: `key=value` for each entry, and
+// none for one holding `undefined`, as node leaves those out.
+static char **child_env(TsMap *env) {
+  TsArray *keys = ts_record_keys(env);
+  char **envp = calloc((size_t)keys->len + 1, sizeof *envp);
+  if (!envp) trap("out of memory starting a process");
+  int64_t at = 0;
+  for (int64_t i = 0; i < keys->len; i++) {
+    TsString *key = NULL;
+    memcpy(&key, keys->data + i * keys->elem_size, sizeof key);
+    uint64_t *slot = ts_map_slot_str(env, key);
+    TsString *value = NULL;
+    if (slot) memcpy(&value, slot, sizeof value);
+    if (!value || (void *)value == tsi_null) continue;
+    const char *k = tsi_cstr(key);
+    const char *v = tsi_cstr(value);
+    size_t length = strlen(k) + strlen(v) + 2;
+    envp[at] = malloc(length);
+    if (!envp[at]) trap("out of memory starting a process");
+    snprintf(envp[at], length, "%s=%s", k, v);
+    at++;
+  }
+  ts_array_drop(keys);
+  return envp;
+}
+
+// `spawn` with its options: a directory to start in, an environment to start
+// with, and where each of the three descriptors goes, two bits apiece in
+// `stdio`, the first descriptor lowest.
+TsChildProcess *ts_spawn_child_with(TsString *file, TsArray *args, TsString *cwd, TsMap *env, int32_t stdio) {
+  int64_t n = args ? args->len : 0;
+  if (n > CHILD_MAX_ARGS - 2) {
+    tsi_throw_message("spawn takes at most 4094 arguments");
+  }
+  const char **parts = calloc((size_t)n + 1, sizeof *parts);
+  if (!parts) trap("out of memory starting a process");
+  parts[0] = tsi_cstr(file);
+  for (int64_t i = 0; i < n; i++) {
+    TsString *s = NULL;
+    memcpy(&s, args->data + i * args->elem_size, sizeof s);
+    parts[i + 1] = tsi_cstr(s);
+  }
+  char **envp = env ? child_env(env) : NULL;
+  const ChildOptions o = {
+      .cwd = cwd ? tsi_cstr(cwd) : NULL,
+      .envp = envp,
+      .stdio = {stdio & 3, (stdio >> 2) & 3, (stdio >> 4) & 3},
+  };
+  TsChildProcess *c = child_spawn(parts, n + 1, &o);
+  if (envp) {
+    for (char **e = envp; *e; e++) free(*e);
+    free(envp);
+  }
   free(parts);
   return c;
 }

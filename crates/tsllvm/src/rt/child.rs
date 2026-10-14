@@ -21,6 +21,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // Starting one registers a descriptor and a handler, so it reaches the
     // loop, and it can still refuse an argument list nothing could hold.
     rt("ts_spawn_child", "ptr", &["ptr", "ptr"], Flag::LOOP),
+    rt("ts_spawn_child_with", "ptr", &["ptr", "ptr", "ptr", "ptr", "i32"], Flag::LOOP),
     rt("ts_child_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_child_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // Registering a listener neither throws nor reaches the loop; what it may

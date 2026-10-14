@@ -217,59 +217,116 @@ pub fn spawn<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let file = arg_as(b, &cx, 0, &Ty::Str, "`spawn` needs a file to run")?;
     let want = Ty::Array(Box::new(Ty::Str));
     let args = arg_as(b, &cx, 1, &want, "`spawn` needs its arguments")?;
-    // Nothing but the refusals: `spawn` opens all three descriptors as streams,
-    // so there is no option here this could still honour.
-    no_spawn_options(b, &cx)?;
-    let rv = b.rt_call("ts_spawn_child", vec![file, args], cx.ty.clone(), Repr::F64);
+    let Some(options) = spawn_options(b, &cx)? else {
+        let rv = b.rt_call("ts_spawn_child", vec![file, args], cx.ty.clone(), Repr::F64);
+        return Ok((rv, cx.ty, Repr::F64));
+    };
+    let SpawnOptions { cwd, env, stdio } = options;
+    let stdio = Operand::Const(Const::Int(stdio));
+    let rv = b.rt_call("ts_spawn_child_with", vec![file, args, cwd, env, stdio], cx.ty.clone(), Repr::F64);
     Ok((rv, cx.ty, Repr::F64))
 }
 
-/// Every option node's `spawn` takes, refused by name with its own reason.
-fn no_spawn_options<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<()> {
+/// What a `spawn` call's options say: a directory, an environment, and where
+/// each of the child's three descriptors goes, two bits apiece in the order
+/// the runtime reads them.
+struct SpawnOptions {
+    cwd: Operand,
+    env: Operand,
+    stdio: i64,
+}
+
+/// Where one of `stdio`'s strings sends a descriptor.
+fn stdio_route(name: &str) -> Option<i64> {
+    match name {
+        "pipe" | "overlapped" => Some(0),
+        "inherit" => Some(1),
+        "ignore" => Some(2),
+        _ => None,
+    }
+}
+
+/// `spawn`'s options, each it builds read and each it does not refused by
+/// name with its own reason. `None` where the call gave none.
+fn spawn_options<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<Option<SpawnOptions>> {
     let Some(e) = cx.call.arguments.get(2).and_then(|a| a.as_expression()) else {
-        return Ok(());
+        return Ok(None);
     };
     let Expression::ObjectExpression(o) = e.without_parentheses() else {
         return err(b.file, cx.span, "`spawn`'s options have to be written out here");
     };
-    let Some(p) = o.properties.first() else { return Ok(()) };
-    let ObjectPropertyKind::ObjectProperty(p) = p else {
-        return err(b.file, cx.span, "`spawn` options take no spread");
-    };
-    let Some(name) = crate::infer::prop_name(&p.key) else {
-        return err(b.file, cx.span, "`spawn`'s options have to be written out here");
-    };
-    let why = match name.as_str() {
-        "stdio" => {
-            "where the child's three descriptors go, and this answers all \
-             three as streams, so there is nothing left for it to select"
-        }
-        "shell" => {
-            "a command line rather than an argument list, which is `execSync`: \
-             the two are separate members here and not a flag"
-        }
-        "cwd" => {
-            "where the child runs, which the synchronous half takes and this \
-             one does not: `posix_spawn_file_actions_addchdir_np` is one line \
-             and the option is one line, and neither is written yet"
-        }
-        "env" => {
-            "the environment the child is given, which this hands over whole \
-             from the parent's rather than replacing"
-        }
-        "detached" | "uid" | "gid" => {
-            "a session and a set of credentials, which `posix_spawn` sets \
-             through an attribute this does not build"
-        }
-        "signal" | "timeout" | "killSignal" => {
-            "a deadline and what enforces it, which is a timer over a child \
-             and `kill` is what a program has instead"
-        }
-        "argv0" | "windowsHide" | "windowsVerbatimArguments" | "serialization" => {
-            "a name the child sees for itself, a Windows console and an IPC \
-             encoding, none of which this opens"
-        }
-        other => return err(b.file, cx.span, format!("`spawn` has no `{other}` option")),
-    };
-    err(b.file, cx.span, format!("`spawn`'s `{name}` is {why}, and is not built"))
+    let mut out = SpawnOptions { cwd: Operand::Const(Const::Undef), env: Operand::Const(Const::Undef), stdio: 0 };
+    for p in &o.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = p else {
+            return err(b.file, cx.span, "`spawn` options take no spread");
+        };
+        let Some(name) = crate::infer::prop_name(&p.key) else {
+            return err(b.file, cx.span, "`spawn`'s options have to be written out here");
+        };
+        let why = match name.as_str() {
+            "cwd" => {
+                let (rv, t, r) = b.expr_as(&p.value, &Ty::Str.opt(), Repr::F64)?;
+                out.cwd = b.materialise(rv, t, r);
+                continue;
+            }
+            // `undefined` is the parent's environment, as an absent option is.
+            "env" => {
+                let record = Ty::Dict(Box::new(Ty::Str.opt())).opt();
+                let (rv, t, r) = b.expr_as(&p.value, &record, Repr::F64)?;
+                out.env = b.materialise(rv, t, r);
+                continue;
+            }
+            // One string for all three, or a list of one a descriptor.
+            "stdio" => {
+                let routes: Option<Vec<i64>> = match p.value.without_parentheses() {
+                    Expression::StringLiteral(s) => stdio_route(&s.value).map(|r| vec![r; 3]),
+                    Expression::ArrayExpression(list) if list.elements.len() <= 3 => list
+                        .elements
+                        .iter()
+                        .map(|el| match el.as_expression().map(Expression::without_parentheses) {
+                            Some(Expression::StringLiteral(s)) => stdio_route(&s.value),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => None,
+                };
+                let Some(routes) = routes else {
+                    return err(
+                        b.file,
+                        cx.span,
+                        "`spawn`'s `stdio` is built as `\"pipe\"`, `\"inherit\"` or `\"ignore\"`, \
+                         written out for all three descriptors or a list of them: a stream, a \
+                         descriptor number and `\"ipc\"` are not built",
+                    );
+                };
+                out.stdio = routes.iter().enumerate().fold(0, |bits, (fd, route)| bits | (route << (2 * fd)));
+                continue;
+            }
+            // Two Windows options, which node reads on Windows alone.
+            "windowsVerbatimArguments" | "windowsHide" => {
+                let (rv, t, r) = b.expr(&p.value)?;
+                b.materialise(rv, t, r);
+                continue;
+            }
+            "shell" => {
+                "a command line rather than an argument list, which is `execSync`: \
+                 the two are separate members here and not a flag"
+            }
+            "detached" | "uid" | "gid" => {
+                "a session and a set of credentials, which `posix_spawn` sets \
+                 through an attribute this does not build"
+            }
+            "signal" | "timeout" | "killSignal" => {
+                "a deadline and what enforces it, which is a timer over a child \
+                 and `kill` is what a program has instead"
+            }
+            "argv0" | "serialization" => {
+                "a name the child sees for itself and an IPC encoding, neither \
+                 of which this opens"
+            }
+            other => return err(b.file, cx.span, format!("`spawn` has no `{other}` option")),
+        };
+        return err(b.file, cx.span, format!("`spawn`'s `{name}` is {why}, and is not built"));
+    }
+    Ok(Some(out))
 }
