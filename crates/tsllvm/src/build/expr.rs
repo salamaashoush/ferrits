@@ -1149,6 +1149,20 @@ impl<'a> Builder<'a> {
                 // some rule `tagged_member_for` does not have, and which rule
                 // that was is the bug; saying so names the two types rather
                 // than leaving a leak for `--sanitize` to find later.
+                //
+                // An `unknown` is the one sum a walk writes into without the
+                // checker having seen it: `Object.values` of whatever an
+                // `unknown` holds reads every described layout's properties
+                // out as `unknown`s, one arm a layout, and a property of a
+                // type nothing describes is an arm that cannot be written.
+                // The program stops there by name if it ever reaches that
+                // arm, the rest of the switch being fine, as a walk does for
+                // a type it has no form for.
+                if *want.inner() == Ty::Unknown {
+                    let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(refuse));
+                    return (RValue::Use(zero_of(want, wr)), want.clone(), wr);
+                }
                 let (g, w) = (self.a.show(&ty), self.a.show(want));
                 self.refuse(format!(
                     "a `{g}` has no member to go under in `{w}`, so this compiler \

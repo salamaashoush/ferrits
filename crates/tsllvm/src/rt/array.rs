@@ -10,6 +10,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_array_push_slot", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_array_join", "ptr", &["ptr", "ptr", "i32"], Flag::NOUNWIND),
     rt("ts_array_slice", "ptr", &["ptr", "double", "double", "i32"], Flag::NOUNWIND),
+    rt("ts_index_keys", "ptr", &["i64"], Flag::NOUNWIND),
     rt("ts_array_search_from", "i64", &["double", "i64"], Flag::NOUNWIND),
     rt("ts_array_search_until", "i64", &["double", "i64"], Flag::NOUNWIND),
     rt("ts_array_concat", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),

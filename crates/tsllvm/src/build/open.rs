@@ -245,7 +245,18 @@ impl<'a> Builder<'a> {
                 spread.push((has, vec![(0, at as u32)]));
             }
         }
-        let keys = self.own_keys(source, &viewed, span)?;
+        // A value of a kind whose own properties nothing here lists, a
+        // `Buffer` or a `Map` where a layout was asserted, is one arm of the
+        // many an `unknown` may be. The program stops there by name if it is
+        // ever that, rather than the build stopping for an arm no run takes.
+        let keys = match self.own_keys(source, &viewed, span) {
+            Ok(keys) => keys,
+            Err(_) => {
+                let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(refuse));
+                zero_of(&Ty::Array(Box::new(Ty::Str)), Repr::F64)
+            }
+        };
         Ok(Came::View { source: source.clone(), view, keys })
     }
 

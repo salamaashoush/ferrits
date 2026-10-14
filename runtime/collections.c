@@ -442,6 +442,19 @@ static int index_absent(double v) {
   return bits == TS_OPT_NUM_UNDEF;
 }
 
+// The own properties of something indexed, which are its indices as strings:
+// `Object.keys(["a", "b"])` is `["0", "1"]`, and an array's, a typed array's
+// and a string's are all this over their lengths.
+TsArray *ts_index_keys(int64_t len) {
+  if (len < 0) len = 0;
+  TsArray *keys = ts_array_new((int64_t)sizeof(void *), 0, &ts_elem_str);
+  for (int64_t i = 0; i < len; i++) {
+    TsString *name = ts_int_to_str(i);
+    memcpy(ts_array_push_slot(keys), &name, sizeof name);
+  }
+  return keys;
+}
+
 // Where `indexOf` and `includes` start for a `fromIndex`, and one past the
 // last index `lastIndexOf` looks at for its own, which counts from the end
 // where it is negative and may leave nothing to look at.

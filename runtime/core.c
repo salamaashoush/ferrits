@@ -1470,6 +1470,12 @@ void ts_function_property_set_prototype(void *value, void *parent,
   prototype->prototype_set = 1;
 }
 
+// `Object.keys(null)`, which is node's `TypeError` in node's words. It answers
+// a pointer so the call sits where the list of names would have.
+void *ts_keys_of_nothing(void) {
+  tsi_throw_named("TypeError", "Cannot convert undefined or null to object");
+}
+
 void ts_check_initialized(void *value, TsString *message) {
   if (!value) tsi_throw_named("ReferenceError", tsi_cstr(message));
 }

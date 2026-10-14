@@ -453,6 +453,31 @@ impl<'a> Builder<'a> {
             Ty::Iface(view) => self.view_keys(o.clone(), *view),
             Ty::Fn(_) => self.rt_call("ts_function_property_keys", vec![o.clone()], names.clone(), Repr::F64),
             Ty::Dict(_) => self.rt_call("ts_record_keys", vec![o.clone()], names.clone(), Repr::F64),
+            // An array's own properties are its indices, as strings, and so
+            // are a typed array's and a string's.
+            Ty::Array(_) | Ty::TypedArray(_) | Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
+                let length = self.into_temp(RValue::Len(o.clone()), Ty::Num, Repr::Int);
+                self.rt_call("ts_index_keys", vec![length], names.clone(), Repr::F64)
+            }
+            // A value that is one of several is asked which, and answers as
+            // that one does.
+            Ty::Sum(_) | Ty::Union(_) => {
+                let (rv, _, _) = self.dispatch_members(o.clone(), ty.inner(), names.clone(), Repr::F64, span, |b, member, mt| {
+                    let keys = b.own_keys(&member, &mt, span)?;
+                    Ok((RValue::Use(keys), Ty::Array(Box::new(Ty::Str)), Repr::F64))
+                })?;
+                rv
+            }
+            // `Object.keys(null)` is node's `TypeError`, in node's words.
+            Ty::Null | Ty::Undef | Ty::Void => self.rt_call("ts_keys_of_nothing", vec![], names.clone(), Repr::F64),
+            // What the runtime lays out, a `Map`, a `Headers`, a `Date`,
+            // keeps what it holds behind its methods and has no property of
+            // its own to list, which is what node answers for each.
+            other if crate::ty::builtin(other).is_some()
+                || matches!(other, Ty::Map(..) | Ty::Set(_) | Ty::Promise(_) | Ty::Date | Ty::Num | Ty::Bool | Ty::BigInt) =>
+            {
+                self.rt_call("ts_index_keys", vec![Operand::Const(Const::Int(0))], names.clone(), Repr::F64)
+            }
             other => return err(self.file, span, format!("the own properties of a `{}` are not built", self.a.show(other))),
         };
         Ok(self.into_temp(rv, names, Repr::F64))
