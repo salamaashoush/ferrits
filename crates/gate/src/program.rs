@@ -45,11 +45,15 @@ pub const DIRECTIVES: &[&str] = &[
     "stdin-lines",
     "load-body",
     "node-comparable",
+    "args",
 ];
 
 #[derive(Clone, Debug, Default)]
 pub struct Header {
     pub stdin: Option<Vec<u8>>,
+    /// What the program is run with, each a path relative to its own file,
+    /// handed to the program and to node alike as an absolute path.
+    pub args: Vec<String>,
     pub exits: Option<i32>,
     pub engines_only: Option<String>,
     pub not_in_conformance: Option<String>,
@@ -87,6 +91,7 @@ pub fn header(source: &str) -> Header {
         let value = value.trim();
         match name {
             "stdin" => h.stdin = Some(unescape(value)),
+            "args" => h.args = value.split_whitespace().map(str::to_string).collect(),
             "exits" => h.exits = value.split_whitespace().next().and_then(|v| v.parse().ok()),
             "engines-only" => h.engines_only = Some(value.to_string()),
             "not-in-conformance" => h.not_in_conformance = Some(value.to_string()),

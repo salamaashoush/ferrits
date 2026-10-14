@@ -1,8 +1,12 @@
 import { readFileSync } from "node:fs";
 
+// args: app.config.json
+//
 // A config this program has never seen, read and checked at run time. The path
-// is an argument where one is given, so the same binary reads any file; the
-// default is the one beside this file, so the gates can run it with none.
+// is an argument, so the same binary reads any file; the gate hands it the one
+// beside this file. A compiled program's `import.meta.dirname` is where the
+// executable is, as node's single executable applications have it, so a data
+// file beside the source is not something the binary can find on its own.
 //
 // This is the shape a command-line program wants and the one that works here.
 // A `.js` or `.ts` config cannot: it is code that does not exist when the
@@ -29,8 +33,7 @@ function load(path: string): Conf {
   return { name, port, debug };
 }
 
-const given = process.argv[2];
-const path = given ?? import.meta.dirname + "/app.config.json";
+const path = process.argv[2]!;
 const conf = load(path);
 console.log(conf.name, conf.port, conf.debug);
 
@@ -38,7 +41,7 @@ console.log(conf.name, conf.port, conf.debug);
 // check that names the field, rather than handing a number to something that
 // wanted a string.
 try {
-  load(import.meta.dirname + "/bad.config.json");
+  load(path.replace("app.config.json", "bad.config.json"));
 } catch (e) {
   console.log((e as Error).message);
 }

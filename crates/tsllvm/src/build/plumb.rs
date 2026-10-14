@@ -39,6 +39,7 @@ impl<'a> Builder<'a> {
             ins_hidden: false,
             fn_thunks: std::collections::BTreeSet::new(),
             property_getters: HashMap::default(),
+            global_resolvers: HashMap::default(),
             layout_readers: HashMap::default(),
             union_readers: HashMap::default(),
             family: None,

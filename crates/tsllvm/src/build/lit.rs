@@ -130,7 +130,11 @@ impl<'a> Builder<'a> {
     /// on with a value of the wrong type.
     pub(in crate::build) fn unknown_as(&mut self, value: &Operand, want: &Ty, wr: Repr) -> Option<R<(RValue, Ty, Repr)>> {
         let adapts = match want.inner() {
-            Ty::Array(e) | Ty::Dict(e) => **e != Ty::Unknown && **e != Ty::Any,
+            Ty::Array(e) => **e != Ty::Unknown && **e != Ty::Any,
+            // A record of `unknown`s is the record that went in, unless the
+            // global object may be what did.
+            Ty::Dict(e) => (**e != Ty::Unknown && **e != Ty::Any)
+                || self.a.described.contains(&Ty::Module(Dep::Builtin("globalThis"))),
             Ty::Shape(i) => !self.a.shapes[*i as usize].iface,
             Ty::Union(_) => true,
             _ => false,
@@ -189,10 +193,133 @@ impl<'a> Builder<'a> {
 
     fn unknown_record_as(&mut self, value: &Operand, elem: &Ty) -> R<Operand> {
         let slots = Ty::Dict(Box::new(Ty::Unknown));
+        // The global object, boxed where a program wrote `globalThis as
+        // unknown`, is read as the record of the names it has.
+        let global = Ty::Module(Dep::Builtin("globalThis"));
+        if self.a.described.contains(&global) {
+            let wanted = Ty::Dict(Box::new(elem.clone()));
+            let out = self.temp(wanted, Repr::F64);
+            let (is, other, join) = (self.fresh(), self.fresh(), self.fresh());
+            let test = RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(global), tag: self.desc_tag(&Ty::Unknown) };
+            let cond = self.into_temp(test, Ty::Bool, Repr::Int);
+            self.terminate(Term::If { cond, then: is, else_: other });
+            self.start(is);
+            let record = self.global_record(elem)?;
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(record)));
+            self.terminate(Term::Goto(join));
+            self.start(other);
+            self.narrow_guard(value, &Ty::Unknown, &slots);
+            let source = self.sum_get(&Ty::Unknown, &slots, value.clone());
+            let source = self.into_temp(source, slots, Repr::F64);
+            let copied = self.record_typed(&source, elem)?;
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(copied)));
+            self.terminate(Term::Goto(join));
+            self.start(join);
+            return Ok(Operand::Copy(Place::Local(out)));
+        }
         self.narrow_guard(value, &Ty::Unknown, &slots);
         let source = self.sum_get(&Ty::Unknown, &slots, value.clone());
         let source = self.into_temp(source, slots, Repr::F64);
         self.record_typed(&source, elem)
+    }
+
+    /// The global object as a record of `elem`: one table a thread, whose
+    /// names are made the first time each is asked for.
+    fn global_record(&mut self, elem: &Ty) -> R<Operand> {
+        if elem.ll_held(Repr::F64) != "ptr" {
+            return err(self.file, self.span, format!(
+                "the global object read as a record of `{}` is not built: its values are held as references",
+                self.a.show(elem)));
+        }
+        let resolver = self.global_resolver(elem)?;
+        let record = Ty::Dict(Box::new(elem.clone()));
+        let rv = self.rt_call(
+            "ts_global_record",
+            vec![Operand::Const(Const::FnRef(resolver)), Operand::Const(Const::ValueOps(elem.clone()))],
+            record.clone(),
+            Repr::F64,
+        );
+        Ok(self.into_temp(rv, record, Repr::F64))
+    }
+
+    /// The function that makes one name of the global object as an `elem`:
+    /// a namespace or a builtin's static side as the word it is, a global the
+    /// program declared as what it holds, nothing for a name the object has
+    /// not got, and a stop by name for one node has and this has no value of.
+    fn global_resolver(&mut self, elem: &Ty) -> R<String> {
+        if let Some(name) = self.global_resolvers.get(elem) { return Ok(name.clone()); }
+        let name = format!("ts.global.resolve.{}", self.global_resolvers.len());
+        self.global_resolvers.insert(elem.clone(), name.clone());
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), (elem.clone(), Repr::F64));
+        let receiver = self.body.new_local(Ty::Dict(Box::new(elem.clone())), Repr::F64, None);
+        let key = self.body.new_local(Ty::Str, Repr::F64, None);
+        let count = self.body.new_local(Ty::Num, Repr::Int, None);
+        self.body.params.extend([receiver, key, count]);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let key = Operand::Copy(Place::Local(key));
+        let built = (|| -> R<()> {
+            let mut names: Vec<&str> = crate::api::globalthis::NODE_GLOBALS.to_vec();
+            let declared: Vec<String> = self.a.ext_globals.keys().cloned().collect();
+            names.extend(declared.iter().map(String::as_str));
+            for global in names {
+                let text = Operand::Const(Const::Str(self.intern(global)));
+                let test = self.rt_call("ts_str_eq", vec![key.clone(), text], Ty::Bool, Repr::Int);
+                let cond = self.into_temp(test, Ty::Bool, Repr::Int);
+                let (found, next) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond, then: found, else_: next });
+                self.start(found);
+                let made = if let Some(g) = self.a.ext_globals.get(global).cloned() {
+                    Some((RValue::Load(Place::Global(g.slot)), g.ty, g.repr))
+                } else if matches!(global, "global" | "globalThis") {
+                    Some(self.module_word(Dep::Builtin("globalThis")))
+                } else if let Some(module) = crate::infer::global_module(global) {
+                    Some(self.module_word(Dep::Builtin(module)))
+                } else if let Some(surface) = crate::api::surface_name(global) {
+                    Some(self.module_word(Dep::Builtin(surface)))
+                } else if let Some(member) = ["", "globalThis"].iter()
+                    .filter_map(|surface| crate::api::find(surface, global))
+                    .find(|m| m.has_value() && crate::api::typed::value(self.a, m).is_some())
+                {
+                    // A global function, the closure its name reads as.
+                    Some(self.api_as_value(member, self.span)?)
+                } else if matches!(global, "NaN" | "Infinity") {
+                    let n = if global == "NaN" { f64::NAN } else { f64::INFINITY };
+                    Some((RValue::Use(Operand::Const(Const::F64(n.to_bits()))), Ty::Num, Repr::F64))
+                } else {
+                    None
+                };
+                match made {
+                    _ if global == "undefined" => {
+                        self.terminate(Term::Return(Some(Operand::Const(Const::Undef))));
+                    }
+                    Some((rv, ty, repr)) => {
+                        let (rv, ut, ur) = self.convert(rv, ty, repr, &Ty::Unknown, Repr::F64);
+                        let boxed = self.materialise(rv, ut, ur);
+                        let held = if matches!(elem.inner(), Ty::Unknown | Ty::Any) {
+                            boxed
+                        } else {
+                            self.narrowed_slot(RValue::Use(boxed), elem, Repr::F64)?
+                        };
+                        self.terminate(Term::Return(Some(held)));
+                    }
+                    None => {
+                        let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+                        self.emit(StmtKind::Eval(refuse));
+                        self.terminate(Term::Unreachable);
+                    }
+                }
+                self.start(next);
+            }
+            self.terminate(Term::Return(Some(Operand::Const(Const::Undef))));
+            Ok(())
+        })();
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        built?;
+        self.extra.push(body);
+        Ok(name)
     }
 
     /// One value of a record that came out of an `unknown`, as an `unknown`.

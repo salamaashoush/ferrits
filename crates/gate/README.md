@@ -137,6 +137,7 @@ and a hyphenated name that is not one of them fails the file, so a
 misspelling cannot become prose that holds the file to nothing.
 
     stdin: one\ntwo\n          what to feed a program that reads its input
+    args: data.json            what to run it with, paths beside the file
     exits: 3                   the status it exits with on purpose
     engines-only: <why>        this compiler declines it; node runs it
     not-in-conformance: <why>  no engine can be compared against

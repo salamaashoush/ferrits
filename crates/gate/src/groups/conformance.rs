@@ -102,13 +102,15 @@ fn against_node(ctx: &Ctx, p: &Program, flags: &[&str]) -> Outcome {
     }
     let ef = p.engine_file().to_path_buf();
     let input = p.header.stdin.as_deref();
+    let beside = p.path.parent().unwrap_or(&ctx.root);
+    let args: Vec<String> = p.header.args.iter().map(|a| beside.join(a).display().to_string()).collect();
     let native = p.header.engines_only.is_none();
     let mine = if native {
         let art = match build::build(ctx, p, flags) {
             Ok(a) => a,
             Err(e) => return Outcome::Fail(format!("compile: {}", build::head(&e, 3))),
         };
-        let out = build::run(ctx, p, &art, &RunSpec { stdin: input, timeout: ctx.timeout, ..RunSpec::default() });
+        let out = build::run(ctx, p, &art, &RunSpec { args: &args, stdin: input, timeout: ctx.timeout, ..RunSpec::default() });
         if out.timed_out {
             return Outcome::Fail(format!("timed out after {}s", ctx.timeout.as_secs()));
         }
@@ -119,7 +121,7 @@ fn against_node(ctx: &Ctx, p: &Program, flags: &[&str]) -> Outcome {
     if let Some(note) = node_note(ctx, p) {
         return Outcome::Pass(format!("not compared: {note}"));
     }
-    let theirs = oracle::node(ctx, p, &ef, input, &[]);
+    let theirs = oracle::node(ctx, p, &ef, input, &args);
     if theirs.timed_out {
         return Outcome::Fail(format!("node timed out after {}s on {}", ctx.timeout.as_secs(), ctx.rel(&ef)));
     }
@@ -128,7 +130,7 @@ fn against_node(ctx: &Ctx, p: &Program, flags: &[&str]) -> Outcome {
     };
     match compare(ctx, &mine, &theirs, &ef) {
         Outcome::Fail(_) => {
-            let again = oracle::node_again(ctx, p, &ef, input, &[]);
+            let again = oracle::node_again(ctx, p, &ef, input, &args);
             match compare(ctx, &mine, &again, &ef) {
                 Outcome::Pass(_) if again.stdout != theirs.stdout || again.shell_status() != theirs.shell_status() => {
                     Outcome::Pass("node's first answer differed from its second; matched the second".into())

@@ -1336,10 +1336,53 @@ uint64_t *ts_map_slot_f64(TsMap *m, double key) {
   return entry ? &entry->val : NULL;
 }
 
+// The global object read as a record. Its names are the program's surface,
+// each made the first time it is asked for by the function the compiler wrote
+// for this record's value type, and kept: a table of every global made up
+// front would build values no program reads. Per thread, as a worker's
+// globals are its own.
+static _Thread_local struct {
+  TsPropertyGet resolve;
+  TsMap *map;
+} global_records[8];
+static _Thread_local int global_record_count;
+
+TsMap *ts_global_record(TsPropertyGet resolve, const TsElemOps *vops) {
+  for (int i = 0; i < global_record_count; i++) {
+    if (global_records[i].resolve == resolve) return global_records[i].map;
+  }
+  if (global_record_count == (int)(sizeof global_records / sizeof global_records[0])) {
+    trap("too many types of record read off the global object");
+  }
+  TsMap *m = ts_map_new(TS_MAP_KEY_STR, &ts_elem_str, vops);
+  tsi_map_persist(m);
+  m->property_get = resolve;
+  global_records[global_record_count].resolve = resolve;
+  global_records[global_record_count].map = m;
+  global_record_count++;
+  return m;
+}
+
+// A name the global record has not made yet, made now where the surface has
+// one; a name it has not got stays absent.
+static uint64_t *global_record_resolve(TsMap *m, TsString *key) {
+  for (int i = 0; i < global_record_count; i++) {
+    if (global_records[i].map != m) continue;
+    void *value = m->property_get(m, key, 1);
+    if (!value) return NULL;
+    ts_map_set_str(m, key, (uint64_t)(uintptr_t)value);
+    if (m->vops && m->vops->drop) m->vops->drop(value);
+    MapEntry *entry = map_find_str(m, str_hash(key), key);
+    return entry ? &entry->val : NULL;
+  }
+  return NULL;
+}
+
 uint64_t *ts_map_slot_str(TsMap *m, TsString *key) {
   map_want_kind(m, TS_MAP_KEY_STR);
   if (!key) return NULL;
   MapEntry *entry = map_find_str(m, str_hash(key), key);
+  if (!entry && m->property_get && global_record_count) return global_record_resolve(m, key);
   return entry ? &entry->val : NULL;
 }
 

@@ -509,6 +509,9 @@ pub struct Builder<'a> {
     /// thunk emitted for it.
     pub fn_thunks: std::collections::BTreeSet<String>,
     property_getters: HashMap<(Ty, Option<bool>), String>,
+    /// The function that makes a name of the global object read as a record
+    /// of each value type, `ts_global_record`'s.
+    global_resolvers: HashMap<Ty, String>,
     /// The walk a `JSON.parse` reviver is called from, once there is one.
     json_reviver: Option<String>,
     /// The function that builds each object layout, keyed by whether it reads

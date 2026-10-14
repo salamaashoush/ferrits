@@ -4746,6 +4746,27 @@ impl<'a> Builder<'a> {
             if a.operator == oxc_syntax::operator::AssignmentOperator::Assign && a.left.span() == member)
     }
 
+    /// Whether `import.meta.url` at `node` is the base a file is named
+    /// against, `new URL("./w.ts", import.meta.url)`: a file the program
+    /// names that way is one it ships with, which the loader resolved against
+    /// the source, so the base is the source's even in the entry.
+    pub(in crate::build) fn resolves_beside(&self, node: NodeId) -> bool {
+        let base = self.graph.unit(self.file).node_base;
+        let local = |id: NodeId| NodeId::from_usize(id.index() - base);
+        let nodes = self.sem().nodes();
+        let mut child = node;
+        let mut parent = nodes.parent_node(local(node));
+        while let oxc_ast::AstKind::ParenthesizedExpression(p) = parent.kind() {
+            child = p.node_id();
+            parent = nodes.parent_node(local(child));
+        }
+        let oxc_ast::AstKind::NewExpression(n) = parent.kind() else { return false };
+        matches!(&n.callee, Expression::Identifier(id) if id.name == "URL")
+            && n.arguments.get(1).and_then(|a| a.as_expression()).is_some_and(|e| e.node_id() == child)
+            && n.arguments.first().and_then(|a| a.as_expression())
+                .is_some_and(|e| matches!(e.without_parentheses(), Expression::StringLiteral(_) | Expression::TemplateLiteral(_)))
+    }
+
     /// What reads through the `!` at `node`: `x!.p`, `x!["p"]`, `x![k]` or
     /// `x!.#p`, found from the tree above it, parentheses passed over.
     fn read_after(&self, node: NodeId) -> Option<ReadAfter<'a>> {

@@ -546,6 +546,25 @@ impl<'a> Builder<'a> {
             let Some(text) = self.graph.unit(self.file).meta(prop) else {
                 return err(self.file, m.span, format!("`import.meta.{prop}` is not supported"));
             };
+            // The entry file is the executable, as node's single executable
+            // application has it: `realpathSync(process.argv[1]) ===
+            // import.meta.filename` holds of the program that was run. What
+            // the loader resolved against the source, an import or a worker's
+            // URL, was settled while compiling and is not read here.
+            if self.file == self.graph.entry && !self.resolves_beside(m.node_id()) {
+                let path = self.rt_call("ts_exec_path", vec![], Ty::Str, Repr::F64);
+                let path = self.into_temp(path, Ty::Str, Repr::F64);
+                let rv = match prop {
+                    "filename" => RValue::Use(path),
+                    "dirname" => self.rt_call("ts_path_dirname", vec![path], Ty::Str, Repr::F64),
+                    _ => {
+                        let url = self.rt_call("ts_path_to_file_url", vec![path], Ty::Url, Repr::F64);
+                        let url = self.into_temp(url, Ty::Url, Repr::F64);
+                        self.rt_call("ts_url_href", vec![url], Ty::Str, Repr::F64)
+                    }
+                };
+                return Ok((rv, Ty::Str, Repr::F64));
+            }
             let i = self.intern(&text);
             return Ok((RValue::Use(Operand::Const(Const::Str(i))), Ty::Str, Repr::F64));
         }
