@@ -284,8 +284,9 @@ pub struct Graph<'a> {
     pub addons: Vec<Addon>,
     /// The file the program starts at, whose top level is `main`'s last.
     pub entry: FileId,
-    /// The edges cut to get `order`. A thread's own order steps over the same
-    /// ones.
+    /// The edges a thread's own order steps over: those cut to break a ring
+    /// among the edges a module is evaluated for, which `evaluation_cuts`
+    /// finds the way `order` finds its own.
     pub cuts: Cuts,
     /// The files some worker's entry reaches for a value, its own included:
     /// the modules a second thread evaluates.
@@ -1313,7 +1314,8 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::driver::Option
     // A module with an import bound to a source file is instantiated at the
     // head of the earliest file that imports it, so that every file its
     // imports name has run and no file that calls it has.
-    if let Ok((order, cuts)) = &sorted {
+    let sorted = sorted.map(|(order, cuts)| (order, !cuts.is_empty(), evaluation_cuts(&l.units)));
+    if let Ok((order, _, cuts)) = &sorted {
         // In the order start-up evaluates files, and past those in the order
         // a worker's are collected, for a module only a worker imports.
         let mut evaluated = evaluation_order(&l.units, cuts, entry);
@@ -1329,14 +1331,14 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::driver::Option
         }
     }
     match sorted {
-        Ok((order, cuts)) => (
+        Ok((order, cycle, cuts)) => (
             Graph {
                 entry,
                 per_thread: per_thread(&l.units, &cuts),
                 workers_by_value,
                 units: l.units,
                 order,
-                cycle: !cuts.is_empty(),
+                cycle,
                 cuts,
                 wasm: l.wasm,
                 addons: l.addons,
@@ -3288,7 +3290,7 @@ fn shortest(p: &Path) -> String {
 fn order(units: &[Unit<'_>]) -> Result<(Vec<FileId>, Cuts), Error> {
     let mut cut = Cuts::default();
     loop {
-        match walk_order(units, &cut)? {
+        match walk_order(units, &cut, deps_of)? {
             Walked::Order(out) => return Ok((out, cut)),
             Walked::Cut(from, to) => {
                 cut.insert((from, to));
@@ -3305,8 +3307,22 @@ enum Walked {
     Cut(FileId, FileId),
 }
 
-/// One pass of the walk.
-fn walk_order(units: &[Unit<'_>], cut: &Cuts) -> Result<Walked, Error> {
+/// The edges a thread's walk steps over, found the way `order` finds its
+/// own but over the edges a module is evaluated for. A ring `order` broke
+/// that runs through a type-only import or a declaration is no ring when the
+/// program runs, and cutting one of its value edges put the file behind it
+/// after its importer where node runs it first. A ring on which every edge is
+/// read as the body runs was already refused by `order`.
+fn evaluation_cuts(units: &[Unit<'_>]) -> Cuts {
+    let mut cut = Cuts::default();
+    while let Ok(Walked::Cut(from, to)) = walk_order(units, &cut, evaluated_edges) {
+        cut.insert((from, to));
+    }
+    cut
+}
+
+/// One pass of the walk, over the edges `edges` gives each file.
+fn walk_order(units: &[Unit<'_>], cut: &Cuts, edges: fn(&[Unit<'_>], FileId) -> Vec<FileId>) -> Result<Walked, Error> {
     #[derive(Clone, Copy, PartialEq)]
     enum Mark {
         None,
@@ -3314,7 +3330,7 @@ fn walk_order(units: &[Unit<'_>], cut: &Cuts) -> Result<Walked, Error> {
         Done,
     }
     let kids_of = |id: FileId| -> Vec<FileId> {
-        deps_of(units, id).into_iter().filter(|k| !cut.contains(&(id, *k))).collect()
+        edges(units, id).into_iter().filter(|k| !cut.contains(&(id, *k))).collect()
     };
     let mut mark = vec![Mark::None; units.len()];
     let mut out = Vec::new();
@@ -3432,33 +3448,51 @@ fn evaluated_edges(units: &[Unit<'_>], id: FileId) -> Vec<FileId> {
 }
 
 /// See `Graph::evaluation_order`. An edge `order` cut is stepped over here
-/// too, and the file behind it is evaluated once the walk it was met on is
-/// done, lowest first, which is where `order` puts one nothing else reaches.
+/// too, and the file behind it is evaluated straight after the file that
+/// imports it, before anything importing that one runs: the cut says only
+/// that the importer's body does not read it, and a function the importer
+/// exports may, called from the top level of a file further up. Deferring it
+/// to the end of the walk ran it after the entry point, so a constant it
+/// declares was still unset when the entry called through to it.
 fn evaluation_order(units: &[Unit<'_>], cuts: &Cuts, root: FileId) -> Vec<FileId> {
+    struct Frame {
+        id: FileId,
+        kids: Vec<FileId>,
+        at: usize,
+        deferred: Vec<FileId>,
+        done: bool,
+    }
+    let frame = |id: FileId| Frame { id, kids: evaluated_edges(units, id), at: 0, deferred: Vec::new(), done: false };
     let mut seen = vec![false; units.len()];
     let mut out: Vec<FileId> = Vec::new();
-    let mut later: std::collections::BTreeSet<FileId> = Default::default();
-    let mut next = Some(root);
-    while let Some(start) = next {
-        if !seen[start as usize] {
-            seen[start as usize] = true;
-            let mut stack: Vec<(FileId, Vec<FileId>, usize)> = vec![(start, evaluated_edges(units, start), 0)];
-            while let Some((id, kids, at)) = stack.last_mut() {
-                let Some(&kid) = kids.get(*at) else {
-                    out.push(*id);
-                    stack.pop();
-                    continue;
-                };
-                *at += 1;
-                if cuts.contains(&(*id, kid)) {
-                    later.insert(kid);
-                } else if !seen[kid as usize] {
-                    seen[kid as usize] = true;
-                    stack.push((kid, evaluated_edges(units, kid), 0));
-                }
+    seen[root as usize] = true;
+    let mut stack = vec![frame(root)];
+    while let Some(top) = stack.last_mut() {
+        if let Some(&kid) = top.kids.get(top.at) {
+            top.at += 1;
+            if cuts.contains(&(top.id, kid)) {
+                top.deferred.push(kid);
+            } else if !seen[kid as usize] {
+                seen[kid as usize] = true;
+                stack.push(frame(kid));
+            }
+            continue;
+        }
+        if !top.done {
+            top.done = true;
+            out.push(top.id);
+            top.deferred.reverse();
+        }
+        match top.deferred.pop() {
+            Some(kid) if !seen[kid as usize] => {
+                seen[kid as usize] = true;
+                stack.push(frame(kid));
+            }
+            Some(_) => {}
+            None => {
+                stack.pop();
             }
         }
-        next = later.pop_first();
     }
     out
 }
