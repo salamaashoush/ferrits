@@ -3133,6 +3133,19 @@ pub fn unknown_member_for(t: &Ty) -> Option<Ty> {
 /// Everything else the allocator hands out goes in. The payload is one word,
 /// so a type that is not a pointer has nothing to put there; the two that are
 /// not, `number` and `boolean`, are members in their own right already.
+/// Whether a union member is held differently from the value an `unknown`
+/// holds for it, so reading one out of an `unknown` is a conversion rather
+/// than a copy of the word: a boxed object, a tuple, which an `unknown` holds
+/// as an array, and an array or a record whose slots are typed where the
+/// `unknown`'s hold cells.
+pub fn read_from_unknown_by_conversion(t: &Ty) -> bool {
+    match t {
+        Ty::Tuple(_) => true,
+        Ty::Array(e) | Ty::Dict(e) => !matches!(**e, Ty::Unknown | Ty::Any),
+        other => boxable(other),
+    }
+}
+
 pub fn boxable(t: &Ty) -> bool {
     match t {
         // A tuple is an array to `Array.isArray` and to node, so it crosses

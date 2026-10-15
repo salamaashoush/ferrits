@@ -1921,7 +1921,7 @@ impl Analysis {
                 _ => false,
             }
         }
-        matches!(want.inner(), Ty::Array(_) | Ty::Dict(_) | Ty::Shape(_) | Ty::Tuple(_) | Ty::Union(_))
+        matches!(want.inner(), Ty::Array(_) | Ty::Dict(_) | Ty::Shape(_) | Ty::Tuple(_) | Ty::Union(_) | Ty::Sum(_))
             && go(self, want, &mut Vec::new())
     }
 

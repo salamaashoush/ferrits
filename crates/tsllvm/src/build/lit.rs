@@ -745,6 +745,12 @@ impl<'a> Builder<'a> {
             self.terminate(Term::If { cond: is, then: yes, else_: next });
             self.start(yes);
             let built = match member.inner() {
+                // Cells read as cells: the container itself, as `x as T`
+                // keeps it.
+                Ty::Array(elem) | Ty::Dict(elem) if matches!(**elem, Ty::Unknown | Ty::Any) => {
+                    let raw = self.sum_get(&Ty::Unknown, &shape, value.clone());
+                    self.into_temp(raw, shape.clone(), Repr::F64)
+                }
                 Ty::Array(elem) => self.unknown_array_as(value, elem)?,
                 Ty::Tuple(items) => {
                     let source = self.sum_get(&Ty::Unknown, &shape, value.clone());
