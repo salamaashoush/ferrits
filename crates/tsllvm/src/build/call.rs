@@ -2388,6 +2388,10 @@ impl<'a> Builder<'a> {
                         return Ok((rv, Ty::Bool, Repr::Int));
                     }
                     let yes = matches!(at.inner(), Ty::Array(_));
+                    if yes && at.nullish().is_some() {
+                        let absent = self.is_nullish(o, &at);
+                        return Ok((RValue::Unary(UnOp::Not, absent), Ty::Bool, Repr::Int));
+                    }
                     return Ok((
                         RValue::Use(Operand::Const(Const::Bool(yes))),
                         Ty::Bool,
