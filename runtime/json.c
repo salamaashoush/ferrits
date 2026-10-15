@@ -1367,6 +1367,15 @@ static int32_t json_hex4(const char *p, const char *end, int *bad) {
 // which are the C library's vector routines; a string with one escape in it
 // is otherwise two `memcpy`s. Walking it a code point at a time was a tenth
 // of every parse of a document that quotes anything, which is most of them.
+// A mistake in an escape, with the buffer the string was being built in given
+// back first: the error is thrown, and a `try` around the parse would keep the
+// program running with the buffer lost.
+[[noreturn]] static void json_escape_fail(JsonR *r, const char *at, const char *what, char *out,
+                                          size_t cap) {
+  tsi_bump_free(out, cap);
+  json_at(r, at, what);
+}
+
 static TsString *json_string_escaped(JsonR *r, const char *from, const char *quote) {
   // Every escape shrinks except `\uXXXX` for an astral pair, which is twelve
   // bytes in and four out, so the source length is an upper bound.
@@ -1388,7 +1397,7 @@ static TsString *json_string_escaped(JsonR *r, const char *from, const char *quo
     }
     {
       p++;
-      if (p >= quote) json_at(r, p, "Bad escaped character in JSON");
+      if (p >= quote) json_escape_fail(r, p, "Bad escaped character in JSON", out, cap);
       char e = *p++;
       char lit = 0;
       switch (e) {
@@ -1403,7 +1412,7 @@ static TsString *json_string_escaped(JsonR *r, const char *from, const char *quo
         case 'u': {
           int bad = 0;
           int32_t cp = json_hex4(p, quote, &bad);
-          if (cp < 0) json_at(r, p + bad, "Bad Unicode escape in JSON");
+          if (cp < 0) json_escape_fail(r, p + bad, "Bad Unicode escape in JSON", out, cap);
           p += 4;
           if (cp >= 0xD800 && cp <= 0xDBFF && quote - p >= 6 && p[0] == '\\' && p[1] == 'u') {
             int32_t lo = json_hex4(p + 2, quote, &bad);
@@ -1428,7 +1437,7 @@ static TsString *json_string_escaped(JsonR *r, const char *from, const char *quo
           continue;
         }
         default:
-          json_at(r, p - 1, "Bad escaped character in JSON");
+          json_escape_fail(r, p - 1, "Bad escaped character in JSON", out, cap);
       }
       *o++ = lit;
       u16++;
