@@ -3167,6 +3167,15 @@ pub fn describable(elem: &Ty) -> bool {
     }
 }
 
+/// Whether an array of this element crosses into an `unknown` as a copy.
+///
+/// A sum's slots hold its own tags, which no word the container carries can
+/// say, so the array is rebuilt of `unknown`s. A record or a class read at
+/// another type is the same kind of copy, named in `contract.md`.
+pub fn widens_by_copy(elem: &Ty) -> bool {
+    matches!(elem, Ty::Sum(_)) && !describable(elem)
+}
+
 /// Whether a value of this type is an object, which has a `constructor`.
 pub fn made_by_constructor(t: &Ty) -> bool {
     matches!(

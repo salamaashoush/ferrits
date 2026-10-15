@@ -3090,6 +3090,54 @@ TsArray *ts_record_values_unknown(TsMap *m) {
   return out;
 }
 
+// A table of `unknown`s read at a record of strings, numbers or booleans:
+// every value is checked to be one, and where each is, its slot is
+// rewritten in place and the table takes that type's operations. The names
+// that say `unknown` keep reading the same table by asking it what it holds,
+// so a key deleted through one is gone through every other. Zero, with
+// nothing changed, where a value is not one; the caller then copies, and the
+// copy stops on that value by name.
+int32_t ts_map_narrow_values(TsMap *m, const TsElemOps *to) {
+  if (m->vops == to) return 1;
+  if (!m->vops || m->vops->any != TSI_ANY_UNKNOWN || !to) return 0;
+  int want;
+  switch (to->any) {
+    case TSI_ANY_STR: want = TSI_UNK_STR; break;
+    case TSI_ANY_F64: want = TSI_UNK_NUM; break;
+    case TSI_ANY_BOOL: want = TSI_UNK_BOOL; break;
+    default: return 0;
+  }
+  for (int64_t i = 0; i < m->used; i++) {
+    const MapEntry *e = &m->entries[i];
+    if (!e->live) continue;
+    void *value = ts_load_ptr((const char *)&e->val);
+    const uintptr_t bits = (uintptr_t)value;
+    const int slot = value && value != tsi_null ? tsi_unknown_slot[bits & 7] : TSI_UNK_NULL;
+    if (slot != want) return 0;
+  }
+  for (int64_t i = 0; i < m->used; i++) {
+    MapEntry *e = &m->entries[i];
+    if (!e->live) continue;
+    void *value = ts_load_ptr((const char *)&e->val);
+    void *bare = (void *)((uintptr_t)value & ~(uintptr_t)7);
+    switch (to->any) {
+      // The reference the tagged word held is the string's own, and it
+      // stays with the bare pointer.
+      case TSI_ANY_STR: e->val = 0; ts_store_ptr((char *)&e->val, bare); break;
+      case TSI_ANY_F64: {
+        uint64_t number;
+        memcpy(&number, bare, sizeof number);
+        tsi_unknown_ops->drop(value);
+        e->val = number;
+        break;
+      }
+      default: e->val = bare == tsi_unknown_true; break;
+    }
+  }
+  m->vops = to;
+  return 1;
+}
+
 // `record[key] = value` through a name that says the record holds `unknown`s.
 //
 // The table may be one of another value type, and what goes into its slot
@@ -3128,7 +3176,7 @@ void ts_map_set_str_unknown(TsMap *m, TsString *key, void *value) {
       break;
     case TSI_ANY_BOOL:
       if (slot == TSI_UNK_BOOL) {
-        stored = value == tsi_unknown_true;
+        stored = bare == tsi_unknown_true;
         fits = 1;
       }
       break;

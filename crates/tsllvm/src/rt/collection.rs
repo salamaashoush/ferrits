@@ -23,6 +23,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_map_slot_holds_string", "i32", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_map_slot_read_string", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_map_values_boxable", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
+    rt("ts_map_narrow_values", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_map_slot_unknown", "i64", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
     rt("ts_record_values_unknown", "ptr", &["ptr"], Flag::UNKNOWN),
     rt("ts_map_set_str_unknown", "void", &["ptr", "ptr", "ptr"], Flag::UNKNOWN),

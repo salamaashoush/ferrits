@@ -874,6 +874,24 @@ impl<'a> Builder<'a> {
                 }
             };
         }
+        // An array of a sum into an `unknown` is an array of unknowns too:
+        // its slots hold the sum's own tags, which no word the container
+        // carries can say, so each element is widened into a new array.
+        if let Ty::Array(elem) = ty.inner()
+            && !ty.is_opt()
+            && *want == Ty::Unknown
+            && crate::ty::widens_by_copy(elem)
+        {
+            let from = (**elem).clone();
+            let value = self.materialise(rv, ty.clone(), repr);
+            return match self.array_widened(&value, &from) {
+                Ok(array) => self.convert(RValue::Use(array), Ty::Array(Box::new(Ty::Unknown)), Repr::F64, want, wr),
+                Err(e) => {
+                    self.record(e);
+                    (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
+                }
+            };
+        }
         // The way back, `u as [number, string]`: the array the `unknown`
         // holds, read position by position with each element narrowed to
         // what the tuple says is there, and the program stopped where the

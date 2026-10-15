@@ -801,7 +801,49 @@ impl<'a> Builder<'a> {
         Ok(out)
     }
 
+    /// A new array of `unknown`s, each the element of `array` widened.
+    pub(in crate::build) fn array_widened(&mut self, array: &Operand, elem: &Ty) -> R<Operand> {
+        let Some(base) = array.local() else {
+            return err(self.file, self.span, "this array is not supported yet in the MIR builder");
+        };
+        let repr = self.elem_r(elem);
+        let out = self.into_temp(RValue::Array { elem: Ty::Unknown, elem_repr: Repr::F64, items: Vec::new(), on_stack: false },
+            Ty::Array(Box::new(Ty::Unknown)), Repr::F64);
+        self.each_index(array, |b, index| {
+            let held = b.into_temp(RValue::Load(Place::Index { base, index: Box::new(index) }), elem.clone(), repr);
+            let (rv, t, r) = b.convert(RValue::Use(held), elem.clone(), repr, &Ty::Unknown, Repr::F64);
+            let value = b.materialise(rv, t, r);
+            b.push_array(&out, value, &Ty::Unknown, Repr::F64);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
     pub(in crate::build) fn record_typed(&mut self, record: &Operand, elem: &Ty) -> R<Operand> {
+        let want = Ty::Dict(Box::new(elem.clone()));
+        // Where every record of `unknown`s is read by asking the table what
+        // it holds, the table itself is narrowed rather than copied, so a
+        // write or a `delete` through the typed name reaches every other.
+        if self.a.records_widened.get() && matches!(elem, Ty::Str | Ty::Num | Ty::Bool) {
+            let ok = self.rt_call("ts_map_narrow_values", vec![record.clone(), elem_ops_operand(elem)], Ty::Bool, Repr::Int);
+            let ok = self.materialise(ok, Ty::Bool, Repr::Int);
+            let out = self.temp(want, Repr::F64);
+            let (same, copy, join) = (self.fresh(), self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: ok, then: same, else_: copy });
+            self.start(same);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(record.clone())));
+            self.terminate(Term::Goto(join));
+            self.start(copy);
+            let copied = self.record_copy(record, elem)?;
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(copied)));
+            self.terminate(Term::Goto(join));
+            self.start(join);
+            return Ok(Operand::Copy(Place::Local(out)));
+        }
+        self.record_copy(record, elem)
+    }
+
+    fn record_copy(&mut self, record: &Operand, elem: &Ty) -> R<Operand> {
         let want = Ty::Dict(Box::new(elem.clone()));
         let out = self.dict_new(elem, want.clone());
         let out = self.into_temp(out, want, Repr::F64);

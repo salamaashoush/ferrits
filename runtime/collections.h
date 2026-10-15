@@ -70,6 +70,7 @@ uint64_t ts_map_slot_read_number(TsMap *m, const uint64_t *slot);
 int32_t ts_map_slot_holds_string(TsMap *m, const uint64_t *slot);
 TsString *ts_map_slot_read_string(TsMap *m, const uint64_t *slot);
 int32_t ts_map_values_boxable(TsMap *m);
+int32_t ts_map_narrow_values(TsMap *m, const TsElemOps *to);
 // A walk over the entries in place: the next live position at or after
 // `pos`, or -1, and the three fields of the entry there. `open` and `close`
 // bracket the loop so a delete inside it leaves the positions alone.

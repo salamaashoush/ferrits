@@ -331,6 +331,9 @@ impl TypeRelation<'_> {
             // An object the compiler laid out is told by the id a described
             // box carries, so its type is described here as it is where one
             // object goes in: the array's operations then carry the id.
+            (Ty::Array(e), Ty::Unknown) if crate::ty::widens_by_copy(e) => {
+                self.a.tagged_members(e).is_some_and(|members| members.iter().all(|m| self.compatible(m, &Ty::Unknown)))
+            }
             (Ty::Array(e), Ty::Unknown) => crate::ty::describable(e) && self.describes_slots(e),
             (Ty::Dict(e), Ty::Unknown) => self.compatible(e, &Ty::Unknown),
             // Everything else the allocator hands out crosses as a described
