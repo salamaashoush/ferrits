@@ -2283,37 +2283,46 @@ TsPromise *ts_fh_read_file_enc(TsFileHandle *h, TsString *enc) {
 // `iovec` list.
 static int iov_of(TsArray *bufs, struct iovec *v, int max);
 
-// The offset and length a positioned read or write was given, in node's own
-// words: it checks the offset against the whole safe-integer range and the
-// length against what is left of the buffer, and says which of the two failed
-// and what it saw. The synchronous pair goes through this too, so the eight
-// calls cannot word the same failure differently.
-static void tsi_check_range(TsArray *buf, double offset, double length) {
-  int64_t cap = buf ? buf->len * buf->elem_size : 0;
-  char saw[40];
-  char msg[160];
-  // The number as JavaScript writes it, which is what node prints: `1e+21`
-  // rather than the twenty-two digits `%f` would give.
-  TsString *n = ts_num_to_str(!(offset >= 0) || offset > 9007199254740991.0
-                                  ? offset
-                                  : length);
-  snprintf(saw, sizeof saw, "%s", tsi_cstr(n));
-  ts_str_drop(n);
-  if (!(offset >= 0) || offset > 9007199254740991.0) {
-    snprintf(msg, sizeof msg,
-             "The value of \"offset\" is out of range. It must be >= 0 && <= "
-             "9007199254740991. Received %s",
-             saw);
-    tsi_throw_named("RangeError", msg);
+// The offset and length a positioned read or write was given, checked in
+// node's order and words, which are not the same for the two. A read takes
+// its length as an int32 and answers nothing for a zero one before the range
+// is asked; a write names the offset when it starts past the buffer's end.
+// The synchronous pair and the handle's go through this, so the calls cannot
+// word one failure differently. Answers the length to move.
+static double tsi_check_range(TsArray *buf, double offset, double length, int writing) {
+  double cap = buf ? (double)(buf->len * buf->elem_size) : 0;
+  if (!isfinite(offset) || offset != trunc(offset))
+    tsi_throw_out_of_range("offset", "an integer", offset);
+  if (offset < 0 || offset > 9007199254740991.0)
+    tsi_throw_out_of_range("offset", ">= 0 && <= 9007199254740991", offset);
+  char range[48];
+  if (writing) {
+    if (offset > cap) {
+      snprintf(range, sizeof range, "<= %.0f", cap);
+      tsi_throw_out_of_range("offset", range, offset);
+    }
+    if (length > cap - offset) {
+      snprintf(range, sizeof range, "<= %.0f", cap - offset);
+      tsi_throw_out_of_range("length", range, length);
+    }
+    if (length < 0) tsi_throw_out_of_range("length", ">= 0", length);
+    if (!isfinite(length) || length != trunc(length))
+      tsi_throw_out_of_range("length", "an integer", length);
+    if (length > 2147483647.0)
+      tsi_throw_out_of_range("length", ">= 0 && <= 2147483647", length);
+    return length;
   }
-  int64_t left = cap - (int64_t)offset;
-  if (!(length >= 0) || length > (double)left) {
-    snprintf(msg, sizeof msg,
-             "The value of \"length\" is out of range. It must be <= %lld. "
-             "Received %s",
-             (long long)left, saw);
-    tsi_throw_named("RangeError", msg);
+  // `length |= 0`.
+  double wrapped = isfinite(length) ? fmod(trunc(length), 4294967296.0) : 0;
+  if (wrapped < 0) wrapped += 4294967296.0;
+  if (wrapped >= 2147483648.0) wrapped -= 4294967296.0;
+  if (wrapped == 0) return 0;
+  if (wrapped < 0) tsi_throw_out_of_range("length", ">= 0", wrapped);
+  if (offset + wrapped > cap) {
+    snprintf(range, sizeof range, "<= %.0f", cap - offset);
+    tsi_throw_out_of_range("length", range, wrapped);
   }
+  return wrapped;
 }
 
 // The four positioned calls. Each is one syscall on a pool thread, and the
@@ -2415,9 +2424,9 @@ FH_MOVED_DONE(fh_write_text_done, TsRecFhWriteText, buffer, bytesWritten,
 
 static TsPromise *fh_moved(TsFileHandle *h, TsArray *buf, double offset,
                            double length, double position,
-                           const TsElemOps *ops, void (*run)(TsWork *),
-                           void (*done)(TsWork *)) {
-  tsi_check_range(buf, offset, length);
+                           const TsElemOps *ops, int writing,
+                           void (*run)(TsWork *), void (*done)(TsWork *)) {
+  length = tsi_check_range(buf, offset, length, writing);
   FsWork *f = fh_work(h, tsi_promise_for(ops));
   int64_t off = (int64_t)offset;
   int64_t want = (int64_t)length;
@@ -2431,13 +2440,13 @@ static TsPromise *fh_moved(TsFileHandle *h, TsArray *buf, double offset,
 
 TsPromise *ts_fh_read(TsFileHandle *h, TsArray *buf, double offset,
                       double length, double position, const TsElemOps *ops) {
-  return fh_moved(h, buf, offset, length, position, ops, fh_pread_run,
+  return fh_moved(h, buf, offset, length, position, ops, 0, fh_pread_run,
                   fh_read_done);
 }
 
 TsPromise *ts_fh_write(TsFileHandle *h, TsArray *buf, double offset,
                        double length, double position, const TsElemOps *ops) {
-  return fh_moved(h, buf, offset, length, position, ops, fh_pwrite_run,
+  return fh_moved(h, buf, offset, length, position, ops, 1, fh_pwrite_run,
                   fh_write_done);
 }
 
@@ -4316,8 +4325,11 @@ void ts_fsync_sync(double fd, int32_t data_only) {
 // `readSync(fd, buffer, offset, length, position)`. A position below zero is
 // node's `null`: read from wherever the descriptor is.
 double ts_read_sync(double fd, TsArray *into, double offset, double length,
-                    double position) {
-  tsi_check_range(into, offset, length);
+                    double position, int32_t has_length) {
+  if (!has_length && into && offset >= 0)
+    length = (double)(into->len * into->elem_size) - offset;
+  length = tsi_check_range(into, offset, length, 0);
+  if (length == 0) return 0;
   int64_t off = (int64_t)offset;
   int64_t want = (int64_t)length;
   ssize_t n;
@@ -4333,8 +4345,10 @@ double ts_read_sync(double fd, TsArray *into, double offset, double length,
 }
 
 double ts_write_sync(double fd, TsArray *from, double offset, double length,
-                     double position) {
-  tsi_check_range(from, offset, length);
+                     double position, int32_t has_length) {
+  if (!has_length && from && offset >= 0)
+    length = (double)(from->len * from->elem_size) - offset;
+  length = tsi_check_range(from, offset, length, 1);
   int64_t off = (int64_t)offset;
   int64_t want = (int64_t)length;
   ssize_t n;

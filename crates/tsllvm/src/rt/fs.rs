@@ -90,8 +90,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_fchown_sync", "void", &["double", "double", "double"], Flag::NONE),
     rt("ts_fsync_sync", "void", &["double", "i32"], Flag::NONE),
     rt("ts_futimes_sync", "void", &["double", "double", "double"], Flag::NONE),
-    rt("ts_read_sync", "double", &["double", "ptr", "double", "double", "double"], Flag::NONE),
-    rt("ts_write_sync", "double", &["double", "ptr", "double", "double", "double"], Flag::NONE),
+    rt("ts_read_sync", "double", &["double", "ptr", "double", "double", "double", "i32"], Flag::NONE),
+    rt("ts_write_sync", "double", &["double", "ptr", "double", "double", "double", "i32"], Flag::NONE),
     // `node:fs/promises`. Each hands its syscall to the threadpool and answers
     // a pending promise, and each rejects rather than throwing, so nothing
     // unwinds out of one. The message a rejection carries is node's, which is

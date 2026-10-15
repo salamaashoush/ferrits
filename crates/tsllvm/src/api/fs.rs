@@ -143,10 +143,12 @@ members! {
         fn fdatasyncSync(Num) -> Void =
             Lower::Rt("ts_fsync_sync", &[At(0), Const(B(true))]);
         // `position` defaults to -1, which is node's `null`: read from
-        // wherever the descriptor is rather than from a fixed offset.
+        // wherever the descriptor is rather than from a fixed offset. A
+        // length left off is the rest of the buffer, which no constant can
+        // say, so whether one was written travels beside it.
         opt2 readSync(Num, Bytes, Num, Num, Num) -> Num =
             Lower::Rt("ts_read_sync",
-                      &[At(0), At(1), AtOr(2, F(0.0)), AtOr(3, F(0.0)), AtOr(4, F(-1.0))]);
+                      &[At(0), At(1), AtOr(2, F(0.0)), AtOr(3, F(0.0)), AtOr(4, F(-1.0)), Have(3)]);
         // One descriptor's bytes into or out of several buffers in one
         // syscall, which is what saves the syscall: a header, a body and a
         // terminator are one `writev` rather than three writes.
@@ -156,7 +158,7 @@ members! {
             Lower::Rt("ts_writev_sync", &[At(0), At(1), AtOr(2, F(-1.0))]);
         opt2 writeSync(Num, Bytes, Num, Num, Num) -> Num =
             Lower::Rt("ts_write_sync",
-                      &[At(0), At(1), AtOr(2, F(0.0)), AtOr(3, F(0.0)), AtOr(4, F(-1.0))]);
+                      &[At(0), At(1), AtOr(2, F(0.0)), AtOr(3, F(0.0)), AtOr(4, F(-1.0)), Have(3)]);
 
         // A directory read one entry at a time rather than all at once, which
         // is what a program walking a million of them wants. The options node
