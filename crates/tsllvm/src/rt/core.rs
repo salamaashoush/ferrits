@@ -111,6 +111,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_function_property_set", "void", &["ptr", "ptr", "ptr", "ptr"], Flag::NONE),
     rt("ts_require_property_receiver", "void", &["ptr"], Flag::NONE),
     rt("ts_function_property_get", "ptr", &["ptr", "ptr", "i64"], Flag::UNKNOWN),
+    rt("ts_function_props_record", "ptr", &["ptr", "ptr"], Flag::UNKNOWN),
     rt("ts_function_property_has", "i32", &["ptr", "ptr"], Flag::UNKNOWN),
     rt("ts_function_property_query", "i32", &["ptr", "ptr"], Flag::UNKNOWN),
     rt("ts_function_property_keys", "ptr", &["ptr"], Flag::NONE),

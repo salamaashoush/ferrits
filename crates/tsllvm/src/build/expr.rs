@@ -661,6 +661,24 @@ impl<'a> Builder<'a> {
         if matches!(want, Ty::Void | Ty::Never) || (ty == *want && repr == wr) {
             return (rv, ty, repr);
         }
+        // Out of a tagged value into one made of others: one function a pair,
+        // because what it writes is an arm for every member the source may
+        // hold, which for an `unknown` is every type the program boxes.
+        if matches!(ty.inner(), Ty::Unknown | Ty::Sum(_))
+            && matches!(
+                want.inner(),
+                Ty::Sum(_) | Ty::Union(_) | Ty::Shape(_) | Ty::Iface(_) | Ty::Array(_) | Ty::Dict(_) | Ty::Tuple(_)
+                    | Ty::Class(_) | Ty::Fn(_) | Ty::Map(..) | Ty::Set(_)
+            )
+            && !(ty == Ty::Unknown && self.a.cell_sum.is_some_and(|cell| *want == Ty::Sum(cell)))
+        {
+            let pair = (ty.clone(), repr, want.clone(), wr, self.guarded);
+            if self.converting.as_ref() != Some(&pair) {
+                let o = self.materialise(rv, ty, repr);
+                let f = self.tagged_converter(pair);
+                return (self.user_call(f, vec![o], want.clone(), wr), want.clone(), wr);
+            }
+        }
         // An `unknown` read as a JSON document, which is the same cell under
         // the same tags with one member fewer: the word as it stands, stopped
         // where it holds the described box a document has no place for.
@@ -1392,6 +1410,46 @@ impl<'a> Builder<'a> {
                 let walked = self.rt_call(helper, vec![stream], want.clone(), Repr::F64);
                 (walked, want.clone(), Repr::F64)
             }
+            // An instance as the record of its own enumerable fields, which
+            // is what node's `Object.entries` and a spread of one see: a fresh
+            // table, base class first, and an error's attached property only
+            // where something set it. Without this arm the instance's pointer
+            // went over as the table's and the first walk over it read rubbish.
+            (Ty::Dict(v), Ty::Class(class)) if crate::infer::Infer::native_of(self.a, class).is_none() => {
+                let (vty, class) = ((**v).clone(), class.clone());
+                let src = self.materialise(rv, ty.clone(), repr);
+                let made = self.dict_new(&vty, want.clone());
+                let d = self.into_temp(made, want.clone(), Repr::F64);
+                let base = Ty::Class(class.clone());
+                for field in self.a.enumerable_fields(&base).unwrap_or_default() {
+                    let read = match self.named_field_value(&src, &base, &field.name, self.span) {
+                        Ok(Some(read)) => read,
+                        Ok(None) => continue,
+                        Err(e) => {
+                            self.record(e);
+                            continue;
+                        }
+                    };
+                    let (frv, ft, fr) = read;
+                    let (cv, ct, cr) = self.convert(frv, ft, fr, &vty, Repr::F64);
+                    let value = self.materialise(cv, ct, cr);
+                    let key = Operand::Const(Const::Str(self.intern(&field.name)));
+                    if self.a.attached_error_property(&class, &field.name) {
+                        let (bv, bt, br) = self.convert(RValue::Use(value.clone()), vty.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
+                        let boxed = self.materialise(bv, bt, br);
+                        let set = self.into_temp(RValue::Binary(BinOp::Ne, boxed, Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+                        let (store, skip) = (self.fresh(), self.fresh());
+                        self.terminate(Term::If { cond: set, then: store, else_: skip });
+                        self.start(store);
+                        self.dict_set(d.clone(), key, value);
+                        self.terminate(Term::Goto(skip));
+                        self.start(skip);
+                    } else {
+                        self.dict_set(d.clone(), key, value);
+                    }
+                }
+                (RValue::Use(d), want.clone(), Repr::F64)
+            }
             (Ty::Dict(v), Ty::Shape(i)) => {
                 let vty = (**v).clone();
                 let src = self.materialise(rv, ty.clone(), repr);
@@ -1768,6 +1826,35 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(join));
         self.start(join);
         (RValue::Use(Operand::Copy(Place::Local(out))), want, repr)
+    }
+
+    /// The function that moves a value of one tagged type under another,
+    /// once for the pair. Its body is the dispatch over every member the
+    /// source may hold, which for an `unknown` is every type the program
+    /// boxes: written out at each conversion, it was most of a witness entry
+    /// that reads a property into a union, and there were thousands of those.
+    fn tagged_converter(&mut self, pair: (Ty, Repr, Ty, Repr, bool)) -> String {
+        if let Some(name) = self.tagged_converters.get(&pair) { return name.clone(); }
+        let name = format!("ts.convert.{}", self.tagged_converters.len());
+        self.tagged_converters.insert(pair.clone(), name.clone());
+        let (from, fr, to, tr, guarded) = pair.clone();
+        let saved = self.swap_out();
+        let outer = self.converting.replace(pair);
+        let was_guarded = std::mem::replace(&mut self.guarded, guarded);
+        self.body = Body::new(name.clone(), (to.clone(), tr));
+        let input = self.body.new_local(from.clone(), fr, None);
+        self.body.params.push(input);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let (rv, t, r) = self.convert(RValue::Use(Operand::Copy(Place::Local(input))), from, fr, &to, tr);
+        let out = self.materialise(rv, t, r);
+        self.terminate(Term::Return(Some(out)));
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.converting = outer;
+        self.guarded = was_guarded;
+        self.swap_in(saved);
+        self.extra.push(body);
+        name
     }
 
     fn narrow_tagged_option(&mut self, rv: RValue, ty: Ty, repr: Repr, want: &Ty, wr: Repr) -> (RValue, Ty, Repr) {

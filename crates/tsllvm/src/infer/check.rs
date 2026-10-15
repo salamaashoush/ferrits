@@ -1726,7 +1726,11 @@ impl<'a> Infer<'a> {
     /// table and the code that reads it, and most programs name every
     /// property they read.
     pub(super) fn boxed_types(&self) -> Vec<Ty> {
-        if self.reads_described() {
+        // Always, and not only where a read by name of an `unknown` is in the
+        // program: a read of one into a layout goes through the record of a
+        // boxed layout's or instance's fields, and each field is then an
+        // `unknown` read back at the layout's type.
+        {
             let mut visited = std::collections::BTreeSet::new();
             loop {
                 let pending: Vec<_> = self.boxed.borrow().difference(&visited).cloned().collect();
@@ -1747,6 +1751,15 @@ impl<'a> Infer<'a> {
                             for field in &self.a.shapes[layout as usize].fields {
                                 self.compatible(&field.ty, &Ty::Unknown);
                             }
+                        }
+                    }
+                    // A class's instance is read by name the same way, its
+                    // own fields through the record of them, so what each
+                    // field holds is boxed with it.
+                    if let Ty::Class(_) = ty.inner() {
+                        let fields: Vec<Ty> = self.a.enumerable_fields(ty.inner()).unwrap_or_default().into_iter().map(|f| f.ty).collect();
+                        for field in fields {
+                            self.compatible(&field, &Ty::Unknown);
                         }
                     }
                     visited.insert(ty);

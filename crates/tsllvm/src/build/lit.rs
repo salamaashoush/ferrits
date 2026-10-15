@@ -327,17 +327,37 @@ impl<'a> Builder<'a> {
         self.record_typed(&source, elem)
     }
 
-    /// The record of a boxed layout's fields, or `undefined` for a value that
-    /// is not one: one function testing every layout the program boxes,
+    /// The record of a boxed layout's fields, or of a boxed instance's own
+    /// enumerable ones, or `undefined` for a value that is neither: one
+    /// function testing every layout and class the program boxes,
     /// where a read of an `unknown` as a record and a spread of one each wrote
     /// that test and the copy of each layout's fields out in place.
     pub(in crate::build) fn boxed_fields(&mut self, value: &Operand) -> Operand {
+        self.boxed_record(value, true)
+    }
+
+    /// The same of a boxed layout alone, for a read of an `unknown` into a
+    /// layout: a layout's fields are its own enumerable data, so its record
+    /// is every property a read by name finds, where an instance's is not,
+    /// an error's `name` and `message` being read but not enumerated.
+    fn boxed_layout_fields(&mut self, value: &Operand) -> Operand {
+        self.boxed_record(value, false)
+    }
+
+    /// The record of every property a read by name finds on a boxed
+    /// instance, non-enumerable ones included, or `undefined` for a value
+    /// that is none: what a read of an `unknown` into a layout takes an
+    /// instance through, one function for the program where a reader for each
+    /// pair of class and layout was most of a large program's readers. Only
+    /// fields: a getter runs when it is read, so a layout naming one is read
+    /// by name instead.
+    fn boxed_instance_props(&mut self, value: &Operand) -> Operand {
         let held = crate::infer::rest_ty();
-        let name = match &self.boxed_fields_reader {
+        let name = match &self.instance_props_reader {
             Some(name) => name.clone(),
             None => {
-                let name = "ts.unknown.fields".to_string();
-                self.boxed_fields_reader = Some(name.clone());
+                let name = "ts.unknown.instance_props".to_string();
+                self.instance_props_reader = Some(name.clone());
                 let saved = self.swap_out();
                 self.body = Body::new(name.clone(), (held.clone(), Repr::F64));
                 let input = self.body.new_local(Ty::Unknown, Repr::F64, None);
@@ -347,7 +367,81 @@ impl<'a> Builder<'a> {
                 let input = Operand::Copy(Place::Local(input));
                 let record = Ty::Dict(Box::new(Ty::Unknown));
                 let tag = self.desc_tag(&Ty::Unknown);
-                let boxed: Vec<Ty> = self.a.described.iter().filter(|t| matches!(t, Ty::Shape(_))).cloned().collect();
+                let classes: Vec<String> = self.a.described.iter()
+                    .filter_map(|t| match t {
+                        Ty::Class(c) if crate::infer::Infer::native_of(self.a, c).is_none() => Some(c.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                for class in classes {
+                    let ty = Ty::Class(class.clone());
+                    let test = RValue::DescIs { value: input.clone(), ask: crate::mir::DescAsk::Exact(ty.clone()), tag };
+                    let cond = self.into_temp(test, Ty::Bool, Repr::Int);
+                    let (found, next) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond, then: found, else_: next });
+                    self.start(found);
+                    let raw = RValue::SumGet { value: input.clone(), ty: ty.clone(), slot: crate::ty::SumSlot::Desc };
+                    let object = self.into_temp(raw, ty.clone(), Repr::F64);
+                    let made = self.dict_new(&Ty::Unknown, record.clone());
+                    let d = self.into_temp(made, record.clone(), Repr::F64);
+                    let names: Vec<String> = self.a.classes.get(&class)
+                        .map(|info| info.fields.iter().map(|f| f.name.clone()).filter(|n| !n.starts_with('#')).collect())
+                        .unwrap_or_default();
+                    for field in names {
+                        let Ok(Some((rv, t, r))) = self.named_field_value(&object, &ty, &field, self.span) else { continue };
+                        let (cv, ct, cr) = self.convert(rv, t, r, &Ty::Unknown, Repr::F64);
+                        let cell = self.materialise(cv, ct, cr);
+                        let key = Operand::Const(Const::Str(self.intern(&field)));
+                        self.dict_set(d.clone(), key, cell);
+                    }
+                    let (rv, t, r) = self.convert(RValue::Use(d), record.clone(), Repr::F64, &held, Repr::F64);
+                    let out = self.materialise(rv, t, r);
+                    self.terminate(Term::Return(Some(out)));
+                    self.start(next);
+                }
+                self.terminate(Term::Return(Some(Operand::Const(Const::Undef))));
+                let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+                self.swap_in(saved);
+                self.extra.push(body);
+                name
+            }
+        };
+        let call = self.user_call(name, vec![value.clone()], held.clone(), Repr::F64);
+        self.into_temp(call, held, Repr::F64)
+    }
+
+    /// Whether a layout can be read out of an instance through the record of
+    /// its fields: every name the layout has is a field there or absent, none
+    /// a method or a getter, which a read by name runs.
+    fn reads_by_record(&self, class: &str, shape: u32) -> bool {
+        let Some(info) = self.a.classes.get(class) else { return false };
+        self.a.shapes[shape as usize].fields.iter().all(|f| {
+            info.field(&f.name).is_some()
+                || (!info.methods.contains_key(&f.name) && !info.getters.contains_key(&f.name) && self.a.proto_slot(class, &f.name).is_none()
+                    && info.base.as_deref().is_none_or(|b| !self.a.classes.get(b).is_some_and(|bi| bi.methods.contains_key(&f.name) || bi.getters.contains_key(&f.name))))
+        })
+    }
+
+    fn boxed_record(&mut self, value: &Operand, instances: bool) -> Operand {
+        let held = crate::infer::rest_ty();
+        let name = match self.boxed_fields_readers.get(&instances) {
+            Some(name) => name.clone(),
+            None => {
+                let name = if instances { "ts.unknown.fields" } else { "ts.unknown.layout_fields" }.to_string();
+                self.boxed_fields_readers.insert(instances, name.clone());
+                let saved = self.swap_out();
+                self.body = Body::new(name.clone(), (held.clone(), Repr::F64));
+                let input = self.body.new_local(Ty::Unknown, Repr::F64, None);
+                self.body.params.push(input);
+                let entry = self.fresh();
+                self.start_entry(entry);
+                let input = Operand::Copy(Place::Local(input));
+                let record = Ty::Dict(Box::new(Ty::Unknown));
+                let tag = self.desc_tag(&Ty::Unknown);
+                let boxed: Vec<Ty> = self.a.described.iter()
+                    .filter(|t| matches!(t, Ty::Shape(_)) || (instances && matches!(t, Ty::Class(_))))
+                    .cloned()
+                    .collect();
                 for layout in boxed {
                     let test = RValue::DescIs { value: input.clone(), ask: crate::mir::DescAsk::Exact(layout.clone()), tag };
                     let cond = self.into_temp(test, Ty::Bool, Repr::Int);
@@ -527,7 +621,7 @@ impl<'a> Builder<'a> {
         self.terminate(Term::If { cond: is_record, then: record, else_: boxed });
         self.start(record);
         let source = self.sum_get(&Ty::Unknown, &slots, value.clone());
-        let source = self.into_temp(source, slots, Repr::F64);
+        let source = self.into_temp(source, slots.clone(), Repr::F64);
         let built = self.record_shape(&source, shape)?;
         self.terminate(Term::Return(Some(built)));
         self.start(boxed);
@@ -543,12 +637,54 @@ impl<'a> Builder<'a> {
             self.start(other);
         }
         // An object of another type that has the fields, a class instance
-        // or a wider layout, read into this one field by field.
+        // or a wider layout, read into this one through the record of its
+        // fields: the record reader above is this layout's one reader, where a
+        // reader for each pair of types was thousands of functions in a
+        // program that boxes a few hundred.
+        if self.a.described.iter().any(|t| matches!(t, Ty::Shape(i) if *i != shape)) {
+            let fields = self.boxed_layout_fields(value);
+            let given = self.into_temp(RValue::Binary(BinOp::Ne, fields.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+            let (found, next) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: given, then: found, else_: next });
+            self.start(found);
+            let (rv, _, _) = self.convert(RValue::Use(fields), crate::infer::rest_ty(), Repr::F64, &slots, Repr::F64);
+            let record = self.into_temp(rv, slots.clone(), Repr::F64);
+            let built = self.record_shape(&record, shape)?;
+            self.terminate(Term::Return(Some(built)));
+            self.start(next);
+        }
+        // A function, whatever its signature: every one is a closure whose
+        // properties the runtime reads by name, so the layout's names are read
+        // off it into the record its reader takes, where a reader for each
+        // boxed signature was sixty arms in each of upm's layout readers.
+        let functions = self.a.described.iter().any(|t| matches!(t, Ty::Fn(_)))
+            && self.a.described.iter().all(|t| crate::ty::type_of_name(t) != "function" || matches!(t, Ty::Fn(_)));
+        if functions {
+            let tag = self.desc_tag(&Ty::Unknown);
+            let is = self.into_temp(RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Word("function"), tag }, Ty::Bool, Repr::Int);
+            let (found, next) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: is, then: found, else_: next });
+            self.start(found);
+            let any = Ty::Fn(Box::new(crate::ty::FnTy::any_fn()));
+            let raw = RValue::SumGet { value: value.clone(), ty: any.clone(), slot: crate::ty::SumSlot::Desc };
+            let function = self.into_temp(raw, any, Repr::F64);
+            let names = self.layout_names(shape);
+            self.fn_meta_used = true;
+            let read = self.rt_call("ts_function_props_record", vec![function, names], slots.clone(), Repr::F64);
+            let record = self.into_temp(read, slots.clone(), Repr::F64);
+            let built = self.record_shape(&record, shape)?;
+            self.terminate(Term::Return(Some(built)));
+            self.start(next);
+        }
+        // A view, and an instance whose layout here names one of its methods
+        // or getters, each read by name.
+        let by_record = |b: &Self, t: &Ty| matches!(t, Ty::Class(c) if crate::infer::Infer::native_of(b.a, c).is_none() && b.reads_by_record(c, shape));
         let from: Vec<Ty> = self.a.described.iter()
-            .filter(|t| matches!(t, Ty::Class(_) | Ty::Fn(_) | Ty::Iface(_)) || matches!(t, Ty::Shape(i) if *i != shape))
+            .filter(|t| (matches!(t, Ty::Class(_) | Ty::Iface(_)) || (matches!(t, Ty::Fn(_)) && !functions)) && !by_record(self, t))
             .filter(|t| self.reads_into(t, shape))
             .cloned()
             .collect();
+        let records = self.a.described.iter().any(|t| by_record(self, t) && self.reads_into(t, shape));
         let tag = self.desc_tag(&Ty::Unknown);
         for candidate in from {
             let ask = match &candidate {
@@ -562,6 +698,20 @@ impl<'a> Builder<'a> {
             let raw = RValue::SumGet { value: value.clone(), ty: candidate.clone(), slot: crate::ty::SumSlot::Desc };
             let object = self.into_temp(raw, candidate.clone(), Repr::F64);
             let built = self.object_shape(&object, &candidate, shape)?;
+            self.terminate(Term::Return(Some(built)));
+            self.start(next);
+        }
+        // Every other instance, through the record of its fields. Asked after
+        // the ones read by name, which `instance_props` would also open.
+        if records {
+            let fields = self.boxed_instance_props(value);
+            let given = self.into_temp(RValue::Binary(BinOp::Ne, fields.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+            let (found, next) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: given, then: found, else_: next });
+            self.start(found);
+            let (rv, _, _) = self.convert(RValue::Use(fields), crate::infer::rest_ty(), Repr::F64, &slots, Repr::F64);
+            let record = self.into_temp(rv, slots.clone(), Repr::F64);
+            let built = self.record_shape(&record, shape)?;
             self.terminate(Term::Return(Some(built)));
             self.start(next);
         }

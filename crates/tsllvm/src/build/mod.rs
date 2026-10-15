@@ -529,8 +529,16 @@ pub struct Builder<'a> {
     view_unboxers: HashMap<(Ty, u32), String>,
     /// The function that reads an `unknown` as one array or record type.
     container_readers: HashMap<Ty, String>,
-    /// `ts.unknown.fields`, once something has asked for it.
-    boxed_fields_reader: Option<String>,
+    /// The function that moves a value of one tagged type under another, by
+    /// the pair, and the pair whose body is being written, which converts in
+    /// place rather than calling itself.
+    tagged_converters: HashMap<(Ty, Repr, Ty, Repr, bool), String>,
+    converting: Option<(Ty, Repr, Ty, Repr, bool)>,
+    /// `ts.unknown.fields` and its layouts-only twin, by whether instances
+    /// are among what they open, once something has asked for each.
+    boxed_fields_readers: HashMap<bool, String>,
+    /// `ts.unknown.instance_props`, once something has asked for it.
+    instance_props_reader: Option<String>,
     /// The family the next lambda built is a member of: see `Family`.
     family: Option<std::rc::Rc<Family>>,
     /// The cells made for bindings a closure captured above their

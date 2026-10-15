@@ -1452,6 +1452,49 @@ void *ts_function_property_get(void *value, TsString *name, int64_t argc) {
   }
 }
 
+int32_t ts_function_property_query(void *value, TsString *name);
+TsString *ts_fn_name(void *f);
+double ts_fn_length(void *f);
+
+// A function's properties under the names a layout declares, each read as
+// `f.k` reads it: `name` and `length` out of the table the program writes for
+// its functions, as `function_meta` reads them, and the rest by name, into the record of cells a read of an `unknown` into that
+// layout takes; a name the function has nothing under is left out. Only the
+// layout's names are read, so a getter runs where the program's read would
+// have run it and nowhere else. `names` is the table `ts_json_name_index`
+// reads: each name's length in two bytes of seven bits, then the name.
+TsMap *ts_function_props_record(void *value, TsString *names) {
+  TsMap *out = ts_map_new(1, NULL, tsi_unknown_ops);
+  const unsigned char *at = (const unsigned char *)ts_str_flatten(names);
+  const unsigned char *stop = at + names->len;
+  while (at < stop) {
+    int64_t n = (int64_t)at[0] << 7 | at[1];
+    char *b = tsi_bump_k((size_t)n + 1, TS_K_STR_DATA);
+    memcpy(b, at + 2, (size_t)n);
+    b[n] = 0;
+    TsString *name = tsi_str_alloc(b, n);
+    if (n == 4 && memcmp(b, "name", 4) == 0) {
+      TsString *text = ts_fn_name(value);
+      ts_map_set_str(out, name, (uint64_t)(uintptr_t)tsi_unknown(text, TSI_UNK_STR));
+      ts_str_drop(text);
+    } else if (n == 6 && memcmp(b, "length", 6) == 0) {
+      double length = ts_fn_length(value);
+      void *cell = ts_alloc_raw(8, TS_OBJ_PLAIN);
+      memcpy(cell, &length, sizeof length);
+      void *boxed = tsi_unknown(cell, TSI_UNK_NUM);
+      ts_map_set_str(out, name, (uint64_t)(uintptr_t)boxed);
+      tsi_unknown_ops->drop(boxed);
+    } else if (ts_function_property_query(value, name) == 1) {
+      void *cell = ts_function_property_get(value, name, 1);
+      ts_map_set_str(out, name, (uint64_t)(uintptr_t)cell);
+      if (cell && tsi_unknown_ops->drop) tsi_unknown_ops->drop(cell);
+    }
+    ts_str_drop(name);
+    at += 2 + n;
+  }
+  return out;
+}
+
 int32_t ts_function_property_has(void *value, TsString *name) {
   TsClosureRef *closure = function_property_receiver(value);
   const char *key = ts_str_flatten(name);
