@@ -24,6 +24,7 @@
 #include "emitter.h"
 #include "event.h"
 #include "except.h"
+#include "fds.h"
 #include "poll.h"
 #include "pool.h"
 #include "rt.h"
@@ -123,6 +124,12 @@ static void env_free(TsEnvEntry *list) {
 
 typedef struct TsWorker TsWorker;
 
+typedef struct {
+  int32_t fd;
+  size_t n;
+  char bytes[];
+} StdioChunk;
+
 enum {
   TS_MSG_VALUE = 0,
   TS_MSG_EXIT = 1,
@@ -141,6 +148,10 @@ enum {
   // What the worker threw and nothing caught, just ahead of its `exit`: an
   // `Error` where `value` is one, and otherwise the text node prints for it.
   TS_MSG_ERROR = 7,
+  // What the worker wrote to its standard output or error, which the parent's
+  // loop writes through its own stream: see `tsi_stdio_forward`. Through this
+  // queue, so a worker's last line cannot arrive after its `exit`.
+  TS_MSG_STDIO = 8,
 };
 
 // The two ends of a conversation.
@@ -653,6 +664,12 @@ static void deliver_to(void *p) {
     case TS_MSG_ERROR: worker_failed(w); break;
     // No value, so an empty emit: node's `online` listener takes none either.
     case TS_MSG_ONLINE: tsi_emit0(&w->on_online); break;
+    case TS_MSG_STDIO: {
+      StdioChunk *c = d->val;
+      tsi_stdio_forwarded(c->fd, c->bytes, c->n);
+      free(c);
+      break;
+    }
     // The far end has closed, so this one closes as well, in a close phase
     // of its own, which is the turn node gives it.
     case TS_MSG_CLOSE:
@@ -830,6 +847,27 @@ static TsMessage *message_new(TsWorker *w, double v, int32_t to) {
   return m;
 }
 
+static void chunk_keep(void *p) { (void)p; }
+static void chunk_free(void *p) { free(p); }
+static const TsElemOps stdio_chunk_ops = {chunk_keep, chunk_free, TSI_ANY_NONE, TS_CHILD_NONE, 0, -1};
+
+// A worker's write to a standard stream, copied and sent to the parent.
+static int forward_stdio(int fd, const char *p, size_t n) {
+  TsWorker *w = self;
+  if (!w) return 0;
+  StdioChunk *c = malloc(sizeof *c + n);
+  if (!c) return 0;
+  c->fd = fd;
+  c->n = n;
+  memcpy(c->bytes, p, n);
+  TsMessage *m = message_new(w, 0, TS_END_HOST);
+  m->kind = TS_MSG_STDIO;
+  m->val = c;
+  m->ops = &stdio_chunk_ops;
+  post_to(w, TS_END_HOST, m);
+  return 1;
+}
+
 // What a profile shows, set by the thread on itself.
 //
 // From inside rather than from `pthread_create`, for the reason
@@ -916,6 +954,7 @@ static void *worker_thread(void *arg) {
   self = w;
   this_thread_id = w->id;
   tsi_uncaught_hook = worker_uncaught;
+  tsi_stdio_forward = forward_stdio;
   // Adopted rather than shared: node's `environmentData` is a snapshot taken
   // at spawn, so what this thread does to it is its own from here.
   env_data = w->env;
@@ -1017,6 +1056,7 @@ static void *worker_thread(void *arg) {
   TsMessage *m = message_new(w, code, TS_END_HOST);
   m->kind = TS_MSG_EXIT;
   self = NULL;
+  tsi_stdio_forward = NULL;
   // The port this thread answered `parentPort` with, which holds a reference
   // to the worker. Let go of it here rather than at the last release, for the
   // reason the listener lists go in `worker_exited`: it is a cycle no count

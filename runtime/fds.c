@@ -204,27 +204,16 @@ void ts_stdio_on_error(void *p, void *cb, double mode, const TsElemOps *ops) {
   tsi_listen(&((TsStdio *)p)->on_error, cb, (int32_t)mode);
 }
 
-// Everything buffered, then written. A short write is retried, and an
-// interrupted one is not an error: `write` answering EINTR has written
-// nothing and is asked again.
-void tsi_stdio_flush(TsStdio *s) {
-  size_t off = 0;
-  while (off < s->buf.len) {
-    ssize_t k = write(s->fd, s->buf.data + off, s->buf.len - off);
-    if (k < 0) {
-      if (errno == EINTR) continue;
-      stdio_failed(s, errno);
-      break;
-    }
-    off += (size_t)k;
-  }
-  tsi_buf_reset(&s->buf);
-}
+_Thread_local TsStdioForward tsi_stdio_forward;
 
-// A write larger than the buffer goes straight out rather than growing it to
-// hold a megabyte nobody will reuse.
-void tsi_stdio_big(TsStdio *s, const char *p, size_t n) {
-  tsi_stdio_flush(s);
+// The bytes out of the descriptor, or to the parent where this thread is a
+// worker and the stream is one of the standard ones. A short write is
+// retried, and an interrupted one is not an error: `write` answering EINTR has
+// written nothing and is asked again.
+static void stdio_out(TsStdio *s, const char *p, size_t n) {
+  if (n == 0) return;
+  if (tsi_stdio_forward && s->rc == TS_RC_PERSISTENT && s->fd != 0 && tsi_stdio_forward(s->fd, p, n))
+    return;
   size_t off = 0;
   while (off < n) {
     ssize_t k = write(s->fd, p + off, n - off);
@@ -235,6 +224,27 @@ void tsi_stdio_big(TsStdio *s, const char *p, size_t n) {
     }
     off += (size_t)k;
   }
+}
+
+// Everything buffered, then written.
+void tsi_stdio_flush(TsStdio *s) {
+  stdio_out(s, s->buf.data, s->buf.len);
+  tsi_buf_reset(&s->buf);
+}
+
+// A write larger than the buffer goes straight out rather than growing it to
+// hold a megabyte nobody will reuse.
+void tsi_stdio_big(TsStdio *s, const char *p, size_t n) {
+  tsi_stdio_flush(s);
+  stdio_out(s, p, n);
+}
+
+void tsi_stdio_forwarded(int fd, const char *p, size_t n) {
+  TsStdio *s = ts_stdio(fd);
+  tsi_log_flush();
+  tsi_stdio_lock(s);
+  tsi_stdio_big(s, p, n);
+  tsi_stdio_unlock(s);
 }
 
 // `writable.write(chunk)`. The answer is whether the caller may keep going

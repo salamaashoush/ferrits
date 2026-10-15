@@ -86,6 +86,17 @@ void tsi_stdio_raw(TsStdio *s, int on);
 // Around a `tsi_stdio_put`/`tsi_stdio_flush` pair, or a `tsi_stdio_big`.
 // The three below take the stream as they find it and lock nothing, so one
 // write is one lock rather than one per piece.
+// Where a worker's standard output and error go. Node's worker has no
+// descriptors of its own: its `process.stdout` is a stream whose chunks the
+// parent writes from its loop, so a worker's line never lands ahead of what
+// the parent's current turn prints. The worker's thread sets this; it answers
+// whether it took the bytes.
+typedef int (*TsStdioForward)(int fd, const char *p, size_t n);
+extern _Thread_local TsStdioForward tsi_stdio_forward;
+// The parent's half: what a worker wrote, out through this thread's stream,
+// which forwards it again where this thread is a worker too.
+void tsi_stdio_forwarded(int fd, const char *p, size_t n);
+
 static inline void tsi_stdio_lock(TsStdio *s) { pthread_mutex_lock(&s->lock); }
 static inline void tsi_stdio_unlock(TsStdio *s) { pthread_mutex_unlock(&s->lock); }
 
