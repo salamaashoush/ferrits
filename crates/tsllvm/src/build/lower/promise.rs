@@ -630,7 +630,11 @@ impl<'a> Builder<'a> {
         };
         let ret = if chained { Ty::Promise(Box::new(result.clone())) } else { own.clone() };
         let out = self.closure_call(Callee::Closure(callback), args, n, ret.clone(), Repr::F64);
-        if chained {
+        // A handler that answers a promise that never fulfils, an `async`
+        // one that only throws, is adopted all the same: what it settles
+        // with is its rejection, and the promise itself is not the value.
+        let never = matches!(own.inner(), Ty::Promise(held) if **held == Ty::Never) && !matches!(result.inner(), Ty::Promise(_));
+        if chained || never {
             let inner = self.materialise(out, ret, Repr::F64);
             return self.await_chained(inner, result);
         }
