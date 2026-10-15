@@ -1761,6 +1761,20 @@ impl<'a> Infer<'a> {
             .chain(self.asserted_views.borrow().iter().copied())
             .chain(self.widened.borrow().iter().copied())
             .collect();
+        // A view a boxed layout holds in a field is boxed with it: the
+        // layout's copy for a message copies the value behind that view by
+        // the walk the box of its type has. Views are laid over the types
+        // after this, so one is a layout the relation made a view of.
+        let viewed: std::collections::BTreeSet<u32> = self.viewed.borrow().iter().copied().collect();
+        fn views_in(t: &Ty, viewed: &std::collections::BTreeSet<u32>, out: &mut Vec<u32>) {
+            match t.inner() {
+                Ty::Iface(v) => out.push(*v),
+                Ty::Shape(v) if viewed.contains(v) => out.push(*v),
+                Ty::Array(e) | Ty::Dict(e) => views_in(e, viewed, out),
+                Ty::Tuple(items) => items.iter().for_each(|i| views_in(i, viewed, out)),
+                _ => {}
+            }
+        }
         loop {
             let held: Vec<(u32, u32)> = {
                 let boxed = self.boxed.borrow();
@@ -1771,9 +1785,51 @@ impl<'a> Infer<'a> {
                     })
                     .collect()
             };
-            if held.is_empty() { break; }
+            let held_views: Vec<u32> = {
+                let boxed = self.boxed.borrow();
+                let mut found = Vec::new();
+                for t in boxed.iter() {
+                    if let Ty::Shape(i) | Ty::Iface(i) = t {
+                        for f in &self.a.shapes[*i as usize].fields {
+                            views_in(&f.ty, &viewed, &mut found);
+                        }
+                    }
+                }
+                // And every view a copied type reaches through its layouts.
+                let mut walked: Vec<u32> = Vec::new();
+                let mut queue: Vec<Ty> = self.cloned.borrow().clone();
+                while let Some(t) = queue.pop() {
+                    views_in(&t, &viewed, &mut found);
+                    let mut layouts = Vec::new();
+                    fn layouts_in(t: &Ty, out: &mut Vec<u32>) {
+                        match t.inner() {
+                            Ty::Shape(i) | Ty::Iface(i) => out.push(*i),
+                            Ty::Array(e) | Ty::Dict(e) => layouts_in(e, out),
+                            Ty::Tuple(items) => items.iter().for_each(|i| layouts_in(i, out)),
+                            _ => {}
+                        }
+                    }
+                    layouts_in(&t, &mut layouts);
+                    for i in layouts {
+                        if walked.contains(&i) { continue; }
+                        walked.push(i);
+                        queue.extend(self.a.shapes[i as usize].fields.iter().map(|f| f.ty.clone()));
+                    }
+                }
+                found.retain(|v| !boxed.contains(&Ty::Iface(*v)) && !boxed.contains(&Ty::Shape(*v)));
+                found
+            };
+            if held.is_empty() && held_views.is_empty() { break; }
             for (from, _) in held {
                 self.boxed.borrow_mut().insert(Ty::Shape(from));
+            }
+            // The view's own layout is behind it too, where a literal was
+            // written straight at the view's type.
+            for v in held_views {
+                self.boxed.borrow_mut().insert(Ty::Iface(v));
+                if !self.a.shapes[v as usize].iface {
+                    self.boxed.borrow_mut().insert(Ty::Shape(v));
+                }
             }
         }
         // And every class an instance of went into a boxed view.

@@ -283,6 +283,9 @@ pub trait Ret {
     /// A value sent as a message: one the emitter can copy, whose type is
     /// given the id a message carries so the other end can read it back.
     fn message(&self, t: &Ty) -> Result<(), String> { Err(format!("a `{t}` cannot be sent here")) }
+    /// A value copied by `structuredClone`, whose views copy the values
+    /// behind them and so need those values' walks.
+    fn cloned(&self, _t: &Ty) {}
     /// The order that layout enumerates its properties in, which is not the
     /// order `fields_of` answers: that one is the layout's, which is
     /// alphabetical so two literals written with their keys in different

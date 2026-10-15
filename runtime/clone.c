@@ -682,6 +682,52 @@ static void *clone_contained(void *p, void *memo, int32_t any) {
   return ts_clone_map(p, memo, ts_clone_str, f);
 }
 
+// A view: the value behind it copied by its own walk, which its table's
+// element operations say, under a new witness over the same table. A table
+// is constant data both threads read, so the copy keeps reading members the
+// way the original did. A value behind it with no walk of its own stops the
+// copy by name.
+void *ts_clone_iface(void *p, void *memo) {
+  if (!p || p == tsi_null) return p;
+  void *hit = ts_clone_find(memo, p);
+  if (hit) {
+    ts_obj_dup(hit);
+    return hit;
+  }
+  TsIface *w = p;
+  const TsElemOps *ops = w->vt[0];
+  void *data = NULL;
+  switch (ops ? ops->any : TSI_ANY_NONE) {
+    case TSI_ANY_UNKNOWN: data = ts_clone_unknown(w->data, memo); break;
+    case TSI_ANY_STR: data = ts_clone_str(w->data, memo); break;
+    case TSI_ANY_ARR:
+    case TSI_ANY_REC: data = clone_contained(w->data, memo, ops->any); break;
+    case TSI_ANY_DESC:
+      if (tsi_desc_clone && &tsi_desc_clone_count && ops->desc >= 0 && ops->desc < tsi_desc_clone_count
+          && tsi_desc_clone[ops->desc]) {
+        data = tsi_desc_clone[ops->desc](w->data, memo);
+        break;
+      }
+      [[fallthrough]];
+    default:
+      ((TsCloneMemo *)memo)->refused = "a value of this type could not be cloned";
+      return NULL;
+  }
+  if (((TsCloneMemo *)memo)->refused) return NULL;
+  TsIface *copy = ts_alloc(sizeof(TsIface));
+  copy->data = data;
+  copy->vt = w->vt;
+  // The header says which view, as the witness the copy stands for does,
+  // and nothing the collector has written about that one: a copy is no
+  // candidate of anybody's, and one marked buffered would never be freed.
+  uint32_t kind;
+  memcpy(&kind, (const char *)w - 4, 4);
+  kind &= ~(TS_BUFFERED | TS_COLOUR_MASK);
+  memcpy((char *)copy - 4, &kind, 4);
+  ts_clone_add(memo, p, copy);
+  return copy;
+}
+
 void *ts_clone_unknown(void *v, void *memo) {
   if (!v || v == tsi_null) return v;
   uintptr_t bits = (uintptr_t)v;

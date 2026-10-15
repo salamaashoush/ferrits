@@ -60,7 +60,7 @@ mod lower;
 pub use call::compression_format;
 pub use ports::{copyable, crossable, crossable_pointer, port_property};
 pub(crate) use util::max_errors;
-pub use closure::{LamBody, static_element_reads_this};
+pub use closure::{LamBody, lambda_reads_receiver, static_element_reads_this};
 pub use call::{written_name, written_object, written_prop};
 pub use sql::{Cell, SqlColumn};
 pub use decl::{ASYNC_ITERATOR, DISPOSE, ITERATOR, field_name, symbol_spelling, well_known_symbol, well_known_symbol_of, symbol_for_key, is_symbol_new, cast_to_any, define_property_call, is_integral, is_param_property, prop_name, symbolic};
@@ -3742,6 +3742,9 @@ pub struct Infer<'a> {
     /// Types an `unknown` is read at, every layout in which is built from a
     /// record or a document whose order it keeps. `settle_key_logs` reads it.
     order_reads: std::cell::RefCell<HashSet<Ty>>,
+    /// Every type a message or a `structuredClone` copies: the views it
+    /// reaches copy the values behind them, which are boxed for that.
+    cloned: std::cell::RefCell<Vec<Ty>>,
     /// A layout asserted to another it is not assignable to, as `(asserted,
     /// view)`: the object is read through a view of the asserted type, and a
     /// member the view names and its own layout does not is one it keeps
@@ -4526,6 +4529,7 @@ fn typed<'a>(
         removable: Vec::new(),
         viewed: std::cell::RefCell::new(HashSet::default()),
         order_reads: std::cell::RefCell::new(HashSet::default()),
+        cloned: std::cell::RefCell::new(Vec::new()),
         asserted_views: std::cell::RefCell::new(Vec::new()),
         order_edges: Vec::new(),
         deleted: HashMap::default(),

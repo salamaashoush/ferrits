@@ -56,8 +56,11 @@ fn fetch_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 /// the whole analysis rather than the arguments at one call. So the refusal is
 /// the lowering's, and it names the field that stopped it.
 fn clone_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    match r.args().first() {
-        Some(t) => Ok(t.clone()),
+    match r.args().first().cloned() {
+        Some(t) => {
+            r.cloned(&t);
+            Ok(t)
+        }
         None => Err("`structuredClone` needs a value to copy".into()),
     }
 }

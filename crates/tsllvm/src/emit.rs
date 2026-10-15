@@ -4389,6 +4389,12 @@ impl<'a> Emitter<'a> {
                 self.rt_used("ts_clone_unknown");
                 "@ts_clone_unknown".into()
             }
+            // The value behind a view goes through `@tsi_desc_clone` too,
+            // found by the id its table's element operations carry.
+            Ty::Iface(_) => {
+                self.rt_used("ts_clone_iface");
+                "@ts_clone_iface".into()
+            }
             other => {
                 let sym = clone_symbol_of(other);
                 self.clones.insert(sym.clone(), other.clone());
@@ -4634,7 +4640,9 @@ impl<'a> Emitter<'a> {
         let mut queue: Vec<Ty> = roots;
         while let Some(ty) = queue.pop() {
             let ty = ty.inner().clone();
-            if matches!(ty, Ty::Unknown) {
+            // A view's copy is the value behind it by the walk the box of
+            // that value's type has, which is the same table.
+            if matches!(ty, Ty::Unknown | Ty::Iface(_)) {
                 return true;
             }
             if !walked.insert(clone_symbol_of(&ty)) {
@@ -5425,12 +5433,25 @@ impl<'a> Emitter<'a> {
         // escape analysis left on the frame both carry, and neither is counted.
         let pers = self.t();
         self.line(format!("{pers} = icmp eq i32 {rc}, 0"));
-        self.line(format!("br i1 {pers}, label %done, label %bump"));
+        self.line(format!("br i1 {pers}, label %done, label %counted"));
+
+        // A count below zero is one two threads share, held as its negation
+        // and taken atomically, as `tsi_rc_dup_read` does: a string a
+        // message carried to a worker is one. Adding to it released it.
+        self.body.push_str("counted:\n");
+        let own = self.t();
+        self.line(format!("{own} = icmp sgt i32 {rc}, 0"));
+        self.line(format!("br i1 {own}, label %bump, label %shared"));
 
         self.body.push_str("bump:\n");
         let next = self.t();
         self.line(format!("{next} = add i32 {rc}, 1"));
         self.line(format!("store i32 {next}, ptr {rcp}"));
+        self.line("br label %done");
+
+        self.body.push_str("shared:\n");
+        let was = self.t();
+        self.line(format!("{was} = atomicrmw sub ptr {rcp}, i32 1 monotonic"));
         self.line("br label %done");
 
         self.body.push_str("done:\n");

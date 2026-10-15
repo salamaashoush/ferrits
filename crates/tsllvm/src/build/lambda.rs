@@ -1108,7 +1108,12 @@ impl<'a> Builder<'a> {
                 let entry = self.fresh();
                 self.reachable.clear();
                 self.start_entry(entry);
-                if let Some((t, (raw, view))) = pending_this {
+                // Read through its view only where the body reads it: a
+                // method handed over as a callback is called on whatever
+                // object holds it, which need not have that view.
+                if let Some((t, (raw, view))) = pending_this
+                    && crate::infer::lambda_reads_receiver(&body)
+                {
                     let l = self.receiver_view(&t, raw, view);
                     self.this_local = Some(l);
                 }

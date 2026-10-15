@@ -78,4 +78,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // drops the prototype, and `message` and `name` are the shape that
     // survives it.
     rt("ts_clone_error", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    // A view, as the value behind it copied by its own walk under a new
+    // witness over the same table.
+    rt("ts_clone_iface", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
 ];

@@ -85,7 +85,15 @@ impl LamBody<'_> {
 /// A nested arrow inside it counts, because that one takes `this` from here
 /// too; a nested `function` does not, having a receiver of its own, and one is
 /// a compile error here for other reasons anyway.
-pub(super) fn reads_this(body: &LamBody<'_>) -> bool {
+/// Whether a body reads its receiver at all, through `this` or `super`.
+pub fn lambda_reads_receiver(body: &LamBody<'_>) -> bool {
+    match body {
+        LamBody::Block(b) => reads_receiver(b),
+        LamBody::Expr(_) => reads_this(body),
+    }
+}
+
+pub fn reads_this(body: &LamBody<'_>) -> bool {
     struct Seen {
         found: bool,
     }

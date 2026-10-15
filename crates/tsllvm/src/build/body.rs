@@ -1461,7 +1461,9 @@ impl<'a> Builder<'a> {
         let entry = self.fresh();
         self.reachable.clear();
         self.start_entry(entry);
-        if let Some((t, (raw, view))) = pending_this {
+        if let Some((t, (raw, view))) = pending_this
+            && (self.static_home.is_some() || crate::infer::lambda_reads_receiver(&fbody))
+        {
             let l = self.receiver_view(&t, raw, view);
             self.this_local = Some(l);
         }

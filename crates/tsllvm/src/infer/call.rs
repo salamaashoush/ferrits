@@ -138,6 +138,7 @@ impl crate::api::Ret for RetCtx<'_, '_> {
     }
     fn compatible(&self, got: &Ty, want: &Ty) -> bool { self.inf.compatible(got, want) }
     fn message(&self, t: &Ty) -> Result<(), String> { self.inf.sendable(t) }
+    fn cloned(&self, t: &Ty) { self.inf.cloned.borrow_mut().push(t.clone()); }
     fn args(&self) -> &[Ty] {
         self.reads_call();
         &self.args
@@ -1967,6 +1968,7 @@ impl<'a> Infer<'a> {
     /// message or as `workerData`: its copy can be written, and it has the id
     /// the far end reads it by.
     pub(super) fn sendable(&self, t: &Ty) -> Result<(), String> {
+        self.cloned.borrow_mut().push(t.clone());
         crate::infer::crossable(&self.a, t)?;
         // Read as an `unknown` at the other end, which is what files its type
         // among those a box names and so gives it the id the message carries.

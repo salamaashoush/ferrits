@@ -726,6 +726,7 @@ pub fn crossable_pointer(t: &Ty) -> bool {
         Ty::Array(_)
             | Ty::Tuple(_)
             | Ty::Shape(_)
+            | Ty::Iface(_)
             | Ty::TypedArray(_)
             | Ty::DataView
             | Ty::ArrayBuffer
@@ -808,6 +809,10 @@ fn carriable(a: &Analysis, t: &Ty, seen: &mut Vec<String>) -> Result<(), String>
             }
             Ok(())
         }
+        // A view of data members crosses as the value behind it, copied by
+        // that value's own walk under a new witness over the same table:
+        // what it may hold is what its members say.
+        Ty::Iface(i) => carriable(a, &Ty::Shape(*i), seen),
         Ty::Shape(i) => {
             let key = format!("S{i}");
             if seen.contains(&key) {
