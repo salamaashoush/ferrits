@@ -1632,6 +1632,7 @@ impl<'a> Emitter<'a> {
             (false, true) => format!("noinline {group}"),
             (false, false) => group.to_string(),
         };
+        let attrs = if b.small { format!("optsize minsize {attrs}") } else { attrs };
         if self.has_pads {
             self.personality_used = true;
         }

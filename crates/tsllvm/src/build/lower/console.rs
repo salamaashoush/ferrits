@@ -1555,6 +1555,7 @@ impl<'a> Builder<'a> {
             self.value_inspectors.insert(key, name.clone());
             let saved = self.swap_out();
             self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
+            self.body.small = true;
             let input = self.body.new_local(ty.clone(), Repr::F64, None);
             self.body.params.push(input);
             let entry = self.fresh();
@@ -1582,6 +1583,7 @@ impl<'a> Builder<'a> {
             self.layout_inspectors.insert(key, name.clone());
             let saved = self.swap_out();
             self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
+            self.body.small = true;
             let input = self.body.new_local(Ty::Shape(shape), Repr::F64, None);
             self.body.params.push(input);
             let entry = self.fresh();
@@ -1606,6 +1608,7 @@ impl<'a> Builder<'a> {
             self.class_inspectors.insert(key, name.clone());
             let saved = self.swap_out();
             self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
+            self.body.small = true;
             let input = self.body.new_local(Ty::Class(class.to_string()), Repr::F64, None);
             self.body.params.push(input);
             let entry = self.fresh();
@@ -1630,6 +1633,7 @@ impl<'a> Builder<'a> {
             self.described_inspectors.insert(key, name.clone());
             let saved = self.swap_out();
             self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
+            self.body.small = true;
             let input = self.body.new_local(source.clone(), Repr::F64, None);
             self.body.params.push(input);
             let entry = self.fresh();

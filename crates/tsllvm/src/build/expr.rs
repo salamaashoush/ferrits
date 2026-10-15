@@ -1699,6 +1699,7 @@ impl<'a> Builder<'a> {
         self.view_unboxers.insert(key, name.clone());
         let saved = self.swap_out();
         self.body = Body::new(name.clone(), (Ty::Iface(shape), Repr::F64));
+        self.body.small = true;
         let input = self.body.new_local(of.clone(), Repr::F64, None);
         self.body.params.push(input);
         let entry = self.fresh();
@@ -1842,6 +1843,7 @@ impl<'a> Builder<'a> {
         let outer = self.converting.replace(pair);
         let was_guarded = std::mem::replace(&mut self.guarded, guarded);
         self.body = Body::new(name.clone(), (to.clone(), tr));
+        self.body.small = true;
         let input = self.body.new_local(from.clone(), fr, None);
         self.body.params.push(input);
         let entry = self.fresh();

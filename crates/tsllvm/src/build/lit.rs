@@ -193,6 +193,7 @@ impl<'a> Builder<'a> {
         self.container_readers.insert(container.clone(), name.clone());
         let saved = self.swap_out();
         self.body = Body::new(name.clone(), (container.clone(), Repr::F64));
+        self.body.small = true;
         let input = self.body.new_local(Ty::Unknown, Repr::F64, None);
         self.body.params.push(input);
         let entry = self.fresh();
@@ -360,6 +361,7 @@ impl<'a> Builder<'a> {
                 self.instance_props_reader = Some(name.clone());
                 let saved = self.swap_out();
                 self.body = Body::new(name.clone(), (held.clone(), Repr::F64));
+                self.body.small = true;
                 let input = self.body.new_local(Ty::Unknown, Repr::F64, None);
                 self.body.params.push(input);
                 let entry = self.fresh();
@@ -431,6 +433,7 @@ impl<'a> Builder<'a> {
                 self.boxed_fields_readers.insert(instances, name.clone());
                 let saved = self.swap_out();
                 self.body = Body::new(name.clone(), (held.clone(), Repr::F64));
+                self.body.small = true;
                 let input = self.body.new_local(Ty::Unknown, Repr::F64, None);
                 self.body.params.push(input);
                 let entry = self.fresh();
@@ -496,6 +499,7 @@ impl<'a> Builder<'a> {
         self.global_resolvers.insert(elem.clone(), name.clone());
         let saved = self.swap_out();
         self.body = Body::new(name.clone(), (elem.clone(), Repr::F64));
+        self.body.small = true;
         let receiver = self.body.new_local(Ty::Dict(Box::new(elem.clone())), Repr::F64, None);
         let key = self.body.new_local(Ty::Str, Repr::F64, None);
         let count = self.body.new_local(Ty::Num, Repr::Int, None);
@@ -599,6 +603,7 @@ impl<'a> Builder<'a> {
         let want = self.a.shape_ty(shape);
         let saved = self.swap_out();
         self.body = Body::new(name.clone(), (want.clone(), Repr::F64));
+        self.body.small = !document;
         let input = self.body.new_local(if document { Ty::Undef } else { Ty::Unknown }, Repr::F64, None);
         self.body.params.push(input);
         let entry = self.fresh();
@@ -738,6 +743,7 @@ impl<'a> Builder<'a> {
         self.union_readers.insert(union, name.clone());
         let saved = self.swap_out();
         self.body = Body::new(name.clone(), (Ty::Union(union), Repr::F64));
+        self.body.small = true;
         let input = self.body.new_local(Ty::Unknown, Repr::F64, None);
         self.body.params.push(input);
         let entry = self.fresh();
@@ -1425,6 +1431,7 @@ impl<'a> Builder<'a> {
         let want = self.a.shape_ty(shape);
         let saved = self.swap_out();
         self.body = Body::new(name.clone(), (want, Repr::F64));
+        self.body.small = true;
         let input = self.body.new_local(from.clone(), Repr::F64, None);
         self.body.params.push(input);
         let entry = self.fresh();

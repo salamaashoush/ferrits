@@ -168,6 +168,11 @@ pub struct Body {
     /// makes of a coroutine: inlined into the frame holding the catch-all,
     /// every call in it would become an `invoke` again.
     pub noinline: bool,
+    /// The body is a slow path the compiler wrote for a type, a converter, a
+    /// reader of an `unknown`, a printer, and is optimised for size: what it
+    /// does is dispatch and call, and inlining into it and unrolling it only
+    /// multiplies a program's thousands of them.
+    pub small: bool,
     /// Where a call that is not inside any `try` unwinds to: one block per
     /// body, holding nothing but a `Resume`, created the first time something
     /// needs it. Whether it earns a landing pad is not knowable until `rc.rs`
@@ -263,6 +268,7 @@ impl Body {
             env_borrowed: false,
             cold: false,
             noinline: false,
+            small: false,
             fallback_pad: None,
         }
     }
