@@ -153,9 +153,11 @@ impl<'a> Builder<'a> {
             }
             // A record of `unknown`s read at a layout, which is the
             // record as an `unknown` read at it: `"k" in u` narrowed
-            // the `unknown` to the record it holds.
+            // the `unknown` to the record it holds. One that may be
+            // absent, read at a layout that may be, is the same read with
+            // the absence passed through.
             Some(w) if matches!(got.inner(), Ty::Dict(v) if **v == Ty::Unknown)
-                && !got.is_opt()
+                && (!got.is_opt() || w.is_opt())
                 && !matches!(w.inner(), Ty::Dict(_))
                 && self.a.reads_from_unknown(&w) =>
             {
