@@ -22,6 +22,8 @@ if (node !== undefined) {
   const major = parts[0] ?? "";
   console.log("major is a number:", Number.isInteger(Number(major)));
   console.log("major at least 20:", Number(major) >= 20);
+  // The version an `engines` range is tested against is the same claim.
+  console.log("version is the node key:", process.version === `v${node}`);
 }
 
 // One key per library that is actually linked, which is what a program reads

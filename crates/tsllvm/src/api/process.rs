@@ -59,11 +59,13 @@ members! {
         prop title() -> Str = Lower::Rt("ts_title", &[]);
         set title(Str) -> Void = Lower::Rt("ts_set_title", &[At(0)]);
 
-        // `process.version` is this compiler's, and `process.versions` carries
-        // `node` beside `tsllvm`. The `node` key is a claim about the API
-        // surface rather than about which binary is running, which is how bun
-        // and deno both answer it, and it is the version `mise.toml` pins so
-        // that the claim and the gate cannot drift.
+        // `process.version` is node's, and `process.versions` carries `node`
+        // beside `tsllvm`. Both are a claim about the API surface rather than
+        // about which binary is running, which is how bun and deno answer
+        // them, and both are the version `mise.toml` pins so that the claim
+        // and the gate cannot drift. A package manager tests a package's
+        // `engines` range against `process.version`, and this compiler's own
+        // version failed every one.
         //
         // It used to be absent, on the reasoning that a program asking whether
         // it is under node deserves the truth. What that produced was worse:

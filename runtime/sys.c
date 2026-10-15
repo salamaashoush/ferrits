@@ -1900,7 +1900,9 @@ TsMap *ts_versions(void) {
   return cache;
 }
 
-TsString *ts_version(void) { return ts_str_new_lit("v" TSLLVM_VERSION); }
+// node's version, as bun and deno answer it: what a package's `engines`
+// range is tested against. This runtime's own is `process.versions.tsllvm`.
+TsString *ts_version(void) { return ts_str_new_lit("v" TSLLVM_NODE_VERSION); }
 
 // The same clock read as `process.hrtime`, whole. A `bigint` because 64 bits
 // of nanoseconds is past what a double holds exactly after about a hundred
