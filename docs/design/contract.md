@@ -169,7 +169,17 @@ the answer.
   its slots are held differently under the two types, a `(number |
   string)[]` read as a `string[]`, which is read into a new one.
   `tests/conformance/assert_through_containers.ts` and
-  `tests/divergent/assertion_in_container.ts`.
+  `tests/divergent/assertion_in_container.ts`. A record read out of a
+  document, by the typed `JSON.parse` reader or from an `unknown`, is checked
+  where each value is read instead. A property whose value is of a kind its
+  type does not hold is kept, poisoned. It is listed in its place, answers
+  `in`, is copied by a spread and is taken back by a store or a `delete`, as
+  node's is. It stops where it is read at the type, or where every value is
+  handed over at once (`Object.values`, a walk over the values,
+  `JSON.stringify`, `console.log`), where node hands the document's value on.
+  A value of the right kind with something wrong inside it is checked where
+  its own container is. `tests/conformance/json_slot_poisoned.ts` and
+  `tests/divergent/document_slot_wrong_type.ts`.
 - A property with a setter and no getter, read: node answers `undefined`
   and `tsc` types the read as what the setter takes, which no value here is
   when the type has no `undefined` in it, so the read stops with a
