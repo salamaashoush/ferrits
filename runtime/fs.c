@@ -252,6 +252,95 @@ void tsi_uv_error(int err, const char **code, const char **text) {
   *text = "unknown error";
 }
 
+// The number an error carries as node reports it, which is libuv's: the
+// negated `errno` on a POSIX host, and on WASI, whose numbering is its own,
+// the one node on Linux answers for the same code.
+#ifdef __wasi__
+static const struct {
+  const char *code;
+  int uv;
+} uv_numbers[] = {
+    {"EPERM", -1},
+    {"ENOENT", -2},
+    {"ESRCH", -3},
+    {"EINTR", -4},
+    {"EIO", -5},
+    {"ENXIO", -6},
+    {"E2BIG", -7},
+    {"ENOEXEC", -8},
+    {"EBADF", -9},
+    {"EAGAIN", -11},
+    {"ENOMEM", -12},
+    {"EACCES", -13},
+    {"EFAULT", -14},
+    {"EBUSY", -16},
+    {"EEXIST", -17},
+    {"EXDEV", -18},
+    {"ENODEV", -19},
+    {"ENOTDIR", -20},
+    {"EISDIR", -21},
+    {"EINVAL", -22},
+    {"ENFILE", -23},
+    {"EMFILE", -24},
+    {"ENOTTY", -25},
+    {"ETXTBSY", -26},
+    {"EFBIG", -27},
+    {"ENOSPC", -28},
+    {"ESPIPE", -29},
+    {"EROFS", -30},
+    {"EMLINK", -31},
+    {"EPIPE", -32},
+    {"ERANGE", -34},
+    {"ENAMETOOLONG", -36},
+    {"ENOSYS", -38},
+    {"ENOTEMPTY", -39},
+    {"ELOOP", -40},
+    {"EUNATCH", -49},
+    {"ENODATA", -61},
+    {"ENONET", -64},
+    {"EPROTO", -71},
+    {"EOVERFLOW", -75},
+    {"EILSEQ", -84},
+    {"ENOTSOCK", -88},
+    {"EDESTADDRREQ", -89},
+    {"EMSGSIZE", -90},
+    {"EPROTOTYPE", -91},
+    {"ENOPROTOOPT", -92},
+    {"EPROTONOSUPPORT", -93},
+    {"ESOCKTNOSUPPORT", -94},
+    {"ENOTSUP", -95},
+    {"EAFNOSUPPORT", -97},
+    {"EADDRINUSE", -98},
+    {"EADDRNOTAVAIL", -99},
+    {"ENETDOWN", -100},
+    {"ENETUNREACH", -101},
+    {"ECONNABORTED", -103},
+    {"ECONNRESET", -104},
+    {"ENOBUFS", -105},
+    {"EISCONN", -106},
+    {"ENOTCONN", -107},
+    {"ESHUTDOWN", -108},
+    {"ETIMEDOUT", -110},
+    {"ECONNREFUSED", -111},
+    {"EHOSTDOWN", -112},
+    {"EHOSTUNREACH", -113},
+    {"EALREADY", -114},
+    {"EREMOTEIO", -121},
+    {"ECANCELED", -125},
+};
+#endif
+
+static double uv_number(int err, const char *code) {
+#ifdef __wasi__
+  for (size_t i = 0; i < sizeof uv_numbers / sizeof *uv_numbers; i++) {
+    if (strcmp(uv_numbers[i].code, code) == 0) return uv_numbers[i].uv;
+  }
+#else
+  (void)code;
+#endif
+  return (double)-err;
+}
+
 // ------------------------------------------------------------ system errors
 //
 // What node throws when a call into the system fails: an `Error` whose
@@ -315,7 +404,7 @@ void *tsi_system_error(const char *message, int err, const TsSysCall *call) {
   const char *code;
   const char *text;
   tsi_uv_error(err, &code, &text);
-  errno_number(e, 0, 1, (double)-err);
+  errno_number(e, 0, 1, uv_number(err, code));
   errno_text(e, 1, call->code ? call->code : code);
   errno_text(e, 2, call->syscall);
   errno_text(e, 3, call->path);

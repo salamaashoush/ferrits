@@ -64,19 +64,25 @@ typedef struct FileSource {
 
 static void file_pump(FileSource *s);
 
+// Until the chunk is full or the file ends: a chunk is as long as the mark
+// says, and WASI's `pread` hands back at most 64 KiB a call where Linux's
+// fills the request.
 static void file_read_run(TsWork *w) {
   FileRead *r = (FileRead *)w;
   FileSource *s = r->src;
-  for (;;) {
-    ssize_t n = pread(s->fd, r->buf, (size_t)s->chunk, (off_t)s->pos);
-    if (n >= 0) {
-      r->got = n;
-      return;
+  int64_t got = 0;
+  while (got < s->chunk) {
+    ssize_t n = pread(s->fd, r->buf + got, (size_t)(s->chunk - got), (off_t)(s->pos + got));
+    if (n > 0) {
+      got += n;
+      continue;
     }
+    if (n == 0) break;
     if (errno == EINTR) continue;
-    r->err = errno;
-    return;
+    if (got == 0) r->err = errno;
+    break;
   }
+  r->got = got;
 }
 
 static void file_read_done(TsWork *w) {

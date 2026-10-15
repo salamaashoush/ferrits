@@ -1220,8 +1220,11 @@ static void drop_end(int kind, int32_t h) {
     s->r_dropped = 1;
     s->reader = NULL;
     if (s->host_side == HOST_WRITES) {
-      // A body dropped unread is over, and its trailers future says so.
-      if (s->producer == PR_MEM) stream_over(s, 0, 0);
+      // A stream dropped unread is over, and the future beside it says so: a
+      // body's trailers, or the result of a descriptor's read-via-stream,
+      // which wasi-libc waits on after a read of nothing and which waited
+      // forever when only the end of the file settled it.
+      stream_over(s, 0, 0);
       s->closed = 1;
       if (s->producer == PR_BYTES && s->stream.sock) tsi_wasi_sock_shutdown(s->stream.sock, 0);
     }
