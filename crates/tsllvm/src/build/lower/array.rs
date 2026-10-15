@@ -1175,11 +1175,24 @@ impl<'a> Builder<'a> {
         // it, because the entry a closure has is the arity its type says and
         // an argument for a parameter nobody wrote is one the loop pays for
         // every element.
-        let declared = match self.node_ty(arg.node_id()).inner() {
-            Ty::Fn(f) => f.params.len(),
-            _ => 0,
+        let params = match self.node_ty(arg.node_id()).inner() {
+            Ty::Fn(f) => f.params.clone(),
+            _ => Vec::new(),
         };
+        let declared = params.len();
         let fixed = if matches!(prop, "reduce" | "reduceRight") { 3 } else { 2 };
+        // A callback whose parameter holds the element another way, the
+        // `unknown` of `xs.every(isTop)`, takes it converted: the loop's
+        // element is the array's, and a view handed over as an `unknown`
+        // is not the word the body reads.
+        let at = usize::from(matches!(prop, "reduce" | "reduceRight"));
+        let arg_item = match params.get(at) {
+            Some(p) if !bare_truth && !crate::ty::abi_same(&elem_ty, p, self.a.target) => {
+                let (rv, t, r) = self.convert(RValue::Use(arg_item), elem_ty.clone(), Repr::F64, p, Repr::F64);
+                self.materialise(rv, t, r)
+            }
+            _ => arg_item,
+        };
         let takes_recv = !bare_truth && declared > fixed;
         let call_args = match prop {
             // The index is the third argument, and leaving it off is what made
@@ -1188,7 +1201,15 @@ impl<'a> Builder<'a> {
             // written. Every other method on this loop already passes one more
             // argument than a one-parameter callback declares.
             "reduce" | "reduceRight" => {
-                vec![Operand::Copy(Place::Local(out)), arg_item, index_arg]
+                let acc = Operand::Copy(Place::Local(out));
+                let acc = match params.first() {
+                    Some(p) if !crate::ty::abi_same(&ty, p, self.a.target) => {
+                        let (rv, t, r) = self.convert(RValue::Use(acc), ty.clone(), repr, p, Repr::F64);
+                        self.materialise(rv, t, r)
+                    }
+                    _ => acc,
+                };
+                vec![acc, arg_item, index_arg]
             }
             _ => vec![arg_item, index_arg],
         };
