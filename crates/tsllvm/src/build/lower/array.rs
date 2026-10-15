@@ -1175,9 +1175,9 @@ impl<'a> Builder<'a> {
         // it, because the entry a closure has is the arity its type says and
         // an argument for a parameter nobody wrote is one the loop pays for
         // every element.
-        let params = match self.node_ty(arg.node_id()).inner() {
-            Ty::Fn(f) => f.params.clone(),
-            _ => Vec::new(),
+        let (params, answers) = match self.node_ty(arg.node_id()).inner() {
+            Ty::Fn(f) => (f.params.clone(), f.ret.clone()),
+            _ => (Vec::new(), Ty::Void),
         };
         let declared = params.len();
         let fixed = if matches!(prop, "reduce" | "reduceRight") { 3 } else { 2 };
@@ -1228,6 +1228,10 @@ impl<'a> Builder<'a> {
             "map" if out_prim.is_some() => out_elem.clone(),
             "map" => ty.inner().clone().into_elem().unwrap_or(Ty::Num),
             "reduce" | "reduceRight" => ty.clone(),
+            // What the body answers, where that is a reference: an `async`
+            // callback's promise is the loop's to let go, and read as nothing
+            // it was never released.
+            "forEach" if crate::mir::rc_managed(&answers) => answers,
             "forEach" => Ty::Void,
             _ => Ty::Bool,
         };
@@ -1255,6 +1259,9 @@ impl<'a> Builder<'a> {
             }
             "reduce" | "reduceRight" => {
                 self.emit(StmtKind::Assign(Place::Local(out), rv));
+            }
+            "forEach" if cb_ret != Ty::Void => {
+                self.into_temp(rv, cb_ret, Repr::F64);
             }
             "forEach" => {
                 self.emit(StmtKind::Eval(rv));

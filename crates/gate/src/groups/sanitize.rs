@@ -39,7 +39,12 @@ fn clean(ctx: &Ctx, p: &Program) -> Outcome {
         Ok(a) => a,
         Err(e) => return Outcome::Fail(format!("compile: {}", build::head(&e, 3))),
     };
-    let out = build::run(ctx, p, &art, &RunSpec { stdin: p.header.stdin.as_deref(), timeout: ctx.timeout * 3, ..RunSpec::default() });
+    // The arguments the file's header names, beside the file, as conformance
+    // hands them: without them a program that reads one takes its error path,
+    // which is not the run the header promises exits as it says.
+    let beside = p.path.parent().unwrap_or(&ctx.root);
+    let args: Vec<String> = p.header.args.iter().map(|a| beside.join(a).display().to_string()).collect();
+    let out = build::run(ctx, p, &art, &RunSpec { args: &args, stdin: p.header.stdin.as_deref(), timeout: ctx.timeout * 3, ..RunSpec::default() });
     if out.timed_out {
         return Outcome::Fail(format!("timed out after {}s", (ctx.timeout * 3).as_secs()));
     }

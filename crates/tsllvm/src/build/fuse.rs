@@ -451,13 +451,18 @@ impl<'a> Builder<'a> {
                     Some(f) => {
                         let cur = self.coerce(cur, Ty::Num, Repr::Int, Repr::F64);
                         let arg = self.coerce(val, vty.clone(), vr, Repr::F64);
-                        self.closure_call(
-                            Callee::Closure(f),
-                            vec![arg, cur],
-                            2,
-                            Ty::Void,
-                            Repr::Int,
-                        )
+                        // A reference the body answers is the loop's to let go.
+                        let answers = match self.node_ty(cb.node_id()).inner() {
+                            Ty::Fn(sig) if crate::mir::rc_managed(&sig.ret) => sig.ret.clone(),
+                            _ => Ty::Void,
+                        };
+                        let rv = self.closure_call(Callee::Closure(f), vec![arg, cur], 2, answers.clone(), Repr::F64);
+                        if answers != Ty::Void {
+                            self.into_temp(rv, answers, Repr::F64);
+                            RValue::Use(Operand::Const(Const::Undef))
+                        } else {
+                            rv
+                        }
                     }
                 };
                 self.emit(StmtKind::Eval(rv));

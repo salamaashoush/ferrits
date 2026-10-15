@@ -2471,9 +2471,12 @@ pub fn fn_abi_same(a: &FnTy, b: &FnTy, t: crate::target::Target) -> bool {
         // A slot that reads nothing takes a body that answers something: the
         // value is left in the register and the caller never looks. That is
         // most callbacks written as an expression, `(c) => heard.push(c.size)`
-        // in a `(curr, prev) => void` position being one, and wrapping it
-        // would cost `unwatchFile` the identity it compares.
-        && ((matches!(b.ret, Ty::Void | Ty::Never) && !t.wasm) || abi_same(&a.ret, &b.ret, t))
+        // in a `(curr, prev) => void` position being one. Not where what it
+        // answers is counted: a promise from an `async` listener, or a string,
+        // is a reference nobody would release, so that body gets the adapter
+        // that lets it go, whose identity is still the body's.
+        && ((matches!(b.ret, Ty::Void | Ty::Never) && !t.wasm && !crate::mir::rc_managed(&a.ret))
+            || abi_same(&a.ret, &b.ret, t))
 }
 
 /// A builtin object type: a counted runtime pointer carrying no type of its
