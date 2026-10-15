@@ -8247,14 +8247,16 @@ impl<'a> Emitter<'a> {
                 // gives it an edge. An edge left set here would be picked up
                 // by whatever call came next, in whatever block that was.
                 assert!(self.invoke.is_none(), "an intrinsic was given an unwind edge");
+                // Each takes its operands in the type it answers: the float
+                // ones doubles, `smin` and `smax` integers.
                 let mut parts = Vec::new();
                 for a in args {
                     let (v, ll) = self.operand(b, a);
-                    let v = self.coerce(&v, &ll, "double");
-                    parts.push(format!("double {v}"));
+                    let v = self.coerce(&v, &ll, ret);
+                    parts.push(format!("{ret} {v}"));
                 }
                 self.intrinsics.insert(format!("declare {ret} @{name}({})",
-                    vec!["double"; parts.len()].join(", ")));
+                    vec![*ret; parts.len()].join(", ")));
                 let t = self.t();
                 self.line(format!("{t} = call {ret} @{name}({})", parts.join(", ")));
                 (t, (*ret).into())

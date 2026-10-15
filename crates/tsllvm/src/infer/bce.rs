@@ -4,6 +4,7 @@
 //! `T` or `T | undefined` depends on the answer.
 
 use super::*;
+use oxc_ast::AstKind;
 
 impl<'a> Infer<'a> {
     /// A call that cannot change an array's length, whoever it is called on.
@@ -250,12 +251,15 @@ impl<'a> Infer<'a> {
             bound_lens,
             nonneg: true,
             slice: None,
+            first_step: None,
+            moved: Vec::new(),
             at: None,
         })
     }
 
-    /// Recognises `for (let i = from; i < to; i++)`, where both ends are plain
-    /// names rather than anything this pass can bound.
+    /// Recognises `for (let i = from; i < to; i++)`, and `for (...; i < to;
+    /// i++)` over a counter declared before the loop, where both ends are
+    /// plain names rather than anything this pass can bound.
     ///
     /// Nothing about the range is provable here and one test outside the loop
     /// settles all of it: `from >= 0 && to <= a.length` makes every `a[i]`
@@ -266,27 +270,33 @@ impl<'a> Infer<'a> {
     /// names: an expression evaluated twice is a second effect, and the guard
     /// is not written in the program for anyone to see it happen.
     fn slice_fact(&self, s: &'a ForStatement<'a>) -> Option<LoopFact> {
-        let Some(ForStatementInit::VariableDeclaration(d)) = &s.init else { return None };
-        if d.declarations.len() != 1 {
-            return None;
-        }
-        let decl = &d.declarations[0];
-        let BindingPattern::BindingIdentifier(id) = &decl.id else { return None };
-        let iv = self.binding_sym(id)?;
-        let Some(Expression::Identifier(start)) = &decl.init else { return None };
-        let from = self.sym_of(start)?;
-
         let Some(Expression::BinaryExpression(test)) = &s.test else { return None };
         if test.operator != BinaryOperator::LessThan {
             return None;
         }
         let Expression::Identifier(lhs) = &test.left else { return None };
-        if self.sym_of(lhs) != Some(iv) {
-            return None;
-        }
+        let iv = self.sym_of(lhs)?;
         let Expression::Identifier(rhs) = &test.right else { return None };
         let to = self.sym_of(rhs)?;
-        if from == iv || to == iv {
+        // `let i = from` starts the counter at a name read before the loop; a
+        // counter declared outside it starts wherever the initialiser, if
+        // any, leaves it, which is read after that has run.
+        let (from, after_init) = match &s.init {
+            Some(ForStatementInit::VariableDeclaration(d)) => {
+                if d.declarations.len() != 1 {
+                    return None;
+                }
+                let decl = &d.declarations[0];
+                let BindingPattern::BindingIdentifier(id) = &decl.id else { return None };
+                if self.binding_sym(id)? != iv {
+                    return None;
+                }
+                let Some(Expression::Identifier(start)) = &decl.init else { return None };
+                (self.sym_of(start)?, false)
+            }
+            _ => (iv, true),
+        };
+        if (!after_init && from == iv) || to == iv {
             return None;
         }
 
@@ -299,15 +309,16 @@ impl<'a> Infer<'a> {
         {
             return None;
         }
+        let first_step = self.forward_steps(iv, &s.body)?;
 
         // Nothing the guard rests on may move under it: neither end of the
-        // range, the induction variable, nor any array's length. A call this
-        // pass cannot see into could do any of them.
+        // range, the induction variable other than forward, nor any array's
+        // length. A call this pass cannot see into could do any of them.
         let mut eff = Effects { views: self.len_facts.keys().copied().collect(), ..Effects::default() };
         self.collect_effects(&s.body, &mut eff);
         if eff.opaque_call
-            || eff.assigned.contains(&iv)
-            || eff.assigned.contains(&from)
+            || (first_step.is_none() && eff.assigned.contains(&iv))
+            || (!after_init && eff.assigned.contains(&from))
             || eff.assigned.contains(&to)
         {
             return None;
@@ -317,6 +328,9 @@ impl<'a> Infer<'a> {
                 return None;
             }
         }
+        let mut moved: Vec<SymbolId> = eff.assigned.iter().chain(&eff.resized).copied().collect();
+        moved.sort();
+        moved.dedup();
         Some(LoopFact {
             guarded: Vec::new(),
             iv,
@@ -324,8 +338,76 @@ impl<'a> Infer<'a> {
             bound_lens: Vec::new(),
             nonneg: false,
             slice: Some((from, to)),
+            first_step,
+            moved,
             at: Some(s.node_id()),
         })
+    }
+
+    /// Where a loop body first moves its counter, when every write to it is a
+    /// step forward by a whole number: `i++`, `++i` or `i += 2`. A counter
+    /// that only climbs and starts at zero or above never goes below it, so
+    /// one test before the loop covers every turn; anything else, or a step
+    /// inside a nested loop or function where the order in the text is not
+    /// the order it runs in, answers `None`. `Some(None)` is a body that never
+    /// writes it.
+    fn forward_steps(&self, iv: SymbolId, body: &'a Statement<'a>) -> Option<Option<u32>> {
+        use oxc_span::GetSpan;
+        let sem = self.sem();
+        let scoping = sem.scoping();
+        let local = iv.index().checked_sub(self.graph.unit(self.file).sym_base)?;
+        if local >= scoping.symbols_len() {
+            return None;
+        }
+        let nodes = sem.nodes();
+        let inside = body.span();
+        let mut first: Option<u32> = None;
+        for r in scoping.get_resolved_references(SymbolId::from_usize(local)) {
+            if !r.is_write() {
+                continue;
+            }
+            let at = nodes.kind(r.node_id()).span();
+            if at.start < inside.start || at.end > inside.end {
+                continue;
+            }
+            let forward = match nodes.parent_kind(r.node_id()) {
+                AstKind::UpdateExpression(u) => u.operator == oxc_syntax::operator::UpdateOperator::Increment,
+                AstKind::AssignmentExpression(a) => {
+                    a.operator == oxc_syntax::operator::AssignmentOperator::Addition
+                        && matches!(&a.right, Expression::NumericLiteral(n) if n.value >= 0.0 && n.value.fract() == 0.0)
+                }
+                _ => false,
+            };
+            if !forward {
+                return None;
+            }
+            let mut node = nodes.parent_id(r.node_id());
+            loop {
+                let kind = nodes.kind(node);
+                if kind.span() == inside {
+                    break;
+                }
+                if matches!(
+                    kind,
+                    AstKind::ForStatement(_)
+                        | AstKind::ForInStatement(_)
+                        | AstKind::ForOfStatement(_)
+                        | AstKind::WhileStatement(_)
+                        | AstKind::DoWhileStatement(_)
+                        | AstKind::Function(_)
+                        | AstKind::ArrowFunctionExpression(_)
+                ) {
+                    return None;
+                }
+                let up = nodes.parent_id(node);
+                if up == node {
+                    return None;
+                }
+                node = up;
+            }
+            first = Some(first.map_or(at.start, |f| f.min(at.start)));
+        }
+        Some(first)
     }
 
     fn collect_effects(&self, s: &'a Statement<'a>, eff: &mut Effects) {
@@ -534,6 +616,7 @@ impl<'a> Infer<'a> {
                             crate::infer::SliceGuard {
                                 from,
                                 to,
+                                after_init: from == fact.iv,
                                 arrays: Vec::new(),
                                 accesses: Vec::new(),
                             },
@@ -604,18 +687,23 @@ impl<'a> Infer<'a> {
     /// that test has to name.
     ///
     /// A typed array whose length is under a name, which is the same fact the
-    /// bound above rests on: a view's length cannot change without its
-    /// buffer's doing so first, and `len_facts_of` is where that is decided.
+    /// bound above rests on, or an array the body neither assigns nor
+    /// shrinks: with no call in the body nothing else can, so the length the
+    /// test reads before the loop is the length for all of it. The access has
+    /// to come before the body first steps the counter, or it may be at `to`.
     fn under_slice(&self, m: &'a ComputedMemberExpression<'a>) -> Option<(NodeId, SymbolId)> {
         let Expression::Identifier(arr) = &m.object else { return None };
         let Expression::Identifier(idx) = &m.expression else { return None };
         let (Some(a), Some(i)) = (self.sym_of(arr), self.sym_of(idx)) else { return None };
-        if !self.len_facts.contains_key(&a) {
-            return None;
-        }
         // The innermost loop that has this variable, which is the one whose
         // range the access is inside.
         let f = self.loop_facts.iter().rev().find(|f| f.iv == i && f.slice.is_some())?;
+        if f.first_step.is_some_and(|step| step <= m.span.start) {
+            return None;
+        }
+        if !self.len_facts.contains_key(&a) && f.moved.contains(&a) {
+            return None;
+        }
         Some((f.at?, a))
     }
 

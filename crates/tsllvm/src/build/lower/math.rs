@@ -191,13 +191,28 @@ pub fn custom<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     } else {
         sig.params
     };
-    let reprs = if cx.name() == "imul" {
-        cx.call.arguments.iter().map(|arg| {
-            arg.as_expression().map_or(Repr::F64, |e| b.node_repr(e.node_id()))
-        }).collect()
-    } else {
-        vec![Repr::F64; params.len()]
-    };
+    let held: Vec<Repr> = cx.call.arguments.iter().map(|arg| {
+        arg.as_expression().map_or(Repr::F64, |e| b.node_repr(e.node_id()))
+    }).collect();
+    // Over integers there is no NaN and no -0, so the IEEE ordering is the
+    // integer one, and an `smin` is what lets LLVM bound a loop by it:
+    // `Math.min(bytes.length, i + 256)` as a double min kept the bounds check
+    // on every byte of the scan it limits.
+    if matches!(cx.name(), "min" | "max") && !held.is_empty() && held.iter().all(|r| *r == Repr::Int) {
+        let args = b.args_as(cx.call, &params, &held)?;
+        let intr = if cx.name() == "min" { "llvm.smin.i64" } else { "llvm.smax.i64" };
+        let mut it = args.into_iter();
+        let mut acc = it.next().expect("an argument");
+        for next in it {
+            acc = b.into_temp(
+                RValue::Call { func: Callee::Intrinsic(intr.into(), "i64"), args: vec![acc, next] },
+                Ty::Num,
+                Repr::Int,
+            );
+        }
+        return Ok(b.convert(RValue::Use(acc), Ty::Num, Repr::Int, &cx.ty, cx.repr));
+    }
+    let reprs = if cx.name() == "imul" { held } else { vec![Repr::F64; params.len()] };
     let args = b.args_as(cx.call, &params, &reprs)?;
     b.math_custom(cx.call, cx.name(), args, cx.ty, cx.repr)
 }

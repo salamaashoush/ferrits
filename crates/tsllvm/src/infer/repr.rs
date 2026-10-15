@@ -318,6 +318,135 @@ impl<'a> Infer<'a> {
         self.lam(node).map(|l| l.nat_ret).unwrap_or(Repr::F64)
     }
 
+    /// Each parameter of function type whose every reference is the callee of
+    /// a call, which is the only shape `fed` can speak for. A generic
+    /// function is left out: its instantiations share the parameter's symbol
+    /// under different keys, and a call of one would not feed the others.
+    fn register_fed(&mut self, key: &str, params: &'a FormalParameters<'a>, tys: &[Ty]) {
+        for (i, (p, ty)) in params.items.iter().zip(tys).enumerate() {
+            if !matches!(ty, Ty::Fn(sig) if !sig.any) {
+                continue;
+            }
+            let BindingPattern::BindingIdentifier(id) = &p.pattern else { continue };
+            let Some(sym) = self.binding_sym(id) else { continue };
+            if self.fed.contains_key(&sym) {
+                continue;
+            }
+            let open = p.initializer.is_some() || !self.only_called(sym) || self.entry_widened.contains(key);
+            self.fed.insert(sym, Fed { args: Vec::new(), arity: None, ret: Repr::Int, open });
+            self.fed_of.entry(key.to_string()).or_default().push((i, sym));
+            self.changed = true;
+        }
+    }
+
+    fn open_fed(&mut self, sym: SymbolId) {
+        if let Some(fed) = self.fed.get_mut(&sym)
+            && !fed.open
+        {
+            fed.open = true;
+            self.changed = true;
+        }
+    }
+
+    /// Whether every reference to a binding is the callee of a call: never
+    /// written, never read as a value, never in parentheses.
+    fn only_called(&self, sym: SymbolId) -> bool {
+        use oxc_span::GetSpan;
+        let sem = self.sem();
+        let scoping = sem.scoping();
+        let Some(local) = sym.index().checked_sub(self.graph.unit(self.file).sym_base) else { return false };
+        if local >= scoping.symbols_len() {
+            return false;
+        }
+        let nodes = sem.nodes();
+        scoping.get_resolved_references(SymbolId::from_usize(local)).all(|r| {
+            let at = nodes.kind(r.node_id()).span();
+            !r.is_write()
+                && matches!(nodes.parent_kind(r.node_id()), AstKind::CallExpression(call) if call.callee.span() == at)
+        })
+    }
+
+    /// A call through a parameter `fed` speaks for: what it passes joins the
+    /// parameter's feed, and what it answers is what every lambda handed over
+    /// computes, while nothing has opened the parameter.
+    fn rp_fed_call(&mut self, sym: SymbolId, c: &'a CallExpression<'a>) -> Repr {
+        let mut passed = Vec::new();
+        let mut spread = false;
+        for arg in &c.arguments {
+            match arg.as_expression() {
+                Some(e) => passed.push(self.rp_expr(e)),
+                None => spread = true,
+            }
+        }
+        if spread {
+            self.open_fed(sym);
+        }
+        let returns_num = self
+            .ty_at_opt(c.callee.node_id())
+            .is_some_and(|t| matches!(t.inner(), Ty::Fn(sig) if sig.ret.is_num()));
+        let Some(fed) = self.fed.get_mut(&sym) else { return Repr::F64 };
+        let mut changed = false;
+        if fed.arity.is_none_or(|a| passed.len() < a) {
+            fed.arity = Some(passed.len());
+            changed = true;
+        }
+        for (k, r) in passed.iter().enumerate() {
+            if k >= fed.args.len() {
+                fed.args.resize(k + 1, Repr::Int);
+            }
+            if *r == Repr::F64 && fed.args[k] != Repr::F64 {
+                fed.args[k] = Repr::F64;
+                changed = true;
+            }
+        }
+        let answer = if fed.open || !returns_num { Repr::F64 } else { fed.ret };
+        self.changed |= changed;
+        answer
+    }
+
+    /// The lambdas a call of a function hands to the parameters `fed` speaks
+    /// for, each fed what the body's calls pass before it is walked, and each
+    /// one's result joined into what those calls answer. Anything else in
+    /// that position opens the parameter.
+    fn feed_named_call(&mut self, key: &str, c: &'a CallExpression<'a>) {
+        let Some(params) = self.fed_of.get(key).cloned() else { return };
+        let spread_at = c.arguments.iter().position(|a| a.as_expression().is_none());
+        for (i, sym) in params {
+            let Some(fed) = self.fed.get(&sym).cloned() else { continue };
+            let arg = c.arguments.get(i).filter(|_| spread_at.is_none_or(|s| s > i)).and_then(|a| a.as_expression());
+            let lambda = arg.filter(|e| {
+                matches!(e, Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_))
+                    && self.lam(e.node_id()).is_some()
+            });
+            let Some(lambda) = lambda else {
+                self.open_fed(sym);
+                continue;
+            };
+            let count = match lambda {
+                Expression::ArrowFunctionExpression(f) => f.params.items.len(),
+                Expression::FunctionExpression(f) => f.params.items.len(),
+                _ => 0,
+            };
+            let feeds: Vec<Repr> = (0..count)
+                .map(|k| {
+                    if fed.open || fed.arity.is_some_and(|a| k >= a) {
+                        Repr::F64
+                    } else {
+                        fed.args.get(k).copied().unwrap_or(Repr::Int)
+                    }
+                })
+                .collect();
+            self.feed_callback(Some(lambda), &feeds);
+            if self.callback_nat_ret(Some(lambda)) == Repr::F64
+                && let Some(fed) = self.fed.get_mut(&sym)
+                && fed.ret != Repr::F64
+            {
+                fed.ret = Repr::F64;
+                self.changed = true;
+            }
+        }
+    }
+
     pub(super) fn repr_pass(&mut self, program: &'a Program<'a>) {
         for top in crate::loader::top_level(&program.body) {
             match top {
@@ -348,6 +477,9 @@ impl<'a> Infer<'a> {
                         }
                     };
                     let Some(sig) = self.a.fns.get(&name).cloned() else { continue };
+                    if f.type_parameters.is_none() {
+                        self.register_fed(&name, &f.params, &sig.params);
+                    }
                     let prev = self.cur_fn.replace(FnKey::Free(name));
                     self.this_sym.extend(sig.receiver.clone());
                     self.bind_param_reprs(&f.params, &sig.params, &sig.param_repr);
@@ -798,6 +930,12 @@ impl<'a> Infer<'a> {
     /// integer the direct callers happened to pass turned `[1.5].map(twice)`
     /// into `[2]`.
     fn widen_entry(&mut self, key: &str) {
+        if self.entry_widened.insert(key.to_string()) {
+            self.changed = true;
+        }
+        for (_, sym) in self.fed_of.get(key).cloned().unwrap_or_default() {
+            self.open_fed(sym);
+        }
         let Some(sig) = self.a.fns.get_mut(key) else { return };
         for (ty, repr) in sig.params.iter().zip(sig.param_repr.iter_mut()) {
             if ty.inner().is_num() && *repr != Repr::F64 {
@@ -2732,6 +2870,11 @@ impl<'a> Infer<'a> {
             return self.rp_named_call(&key, c);
         }
         let Expression::Identifier(id) = &c.callee else { return self.rp_args(c) };
+        if let Some(sym) = self.sym_of(id)
+            && self.fed.contains_key(&sym)
+        {
+            return self.rp_fed_call(sym, c);
+        }
         let Some(name) = self.fn_key(id.name.as_str()).cloned() else { return self.rp_args(c) };
         self.rp_named_call(&name, c)
     }
@@ -2740,6 +2883,7 @@ impl<'a> Infer<'a> {
     /// become a double demotes the parameter, which is what carries the
     /// fixpoint across a call.
     fn rp_named_call(&mut self, name: &str, c: &'a CallExpression<'a>) -> Repr {
+        self.feed_named_call(name, c);
         let sig = self.a.fns[name].clone();
         let fixed = if sig.rest { sig.params.len() - 1 } else { sig.params.len() };
         for (i, arg) in c.arguments.iter().enumerate() {

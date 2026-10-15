@@ -2719,9 +2719,14 @@ pub struct SliceGuard {
     /// which is safe because both are plain names rather than expressions.
     pub from: SymbolId,
     pub to: SymbolId,
-    /// The arrays the range has to be inside. Each is a typed array whose
-    /// length is under a name, which is the same fact section 2a of
-    /// `OPTIMIZATIONS.md` already proves.
+    /// Whether `from` is the induction variable itself, a binding from before
+    /// the loop that the loop's own initialiser may move: the test is then
+    /// made after the initialiser runs, and each copy of the loop starts
+    /// without it.
+    pub after_init: bool,
+    /// The arrays the range has to be inside: a typed array whose length is
+    /// under a name, or any array the body neither assigns nor shrinks, and a
+    /// body with a call in it is not a slice at all.
     pub arrays: Vec<SymbolId>,
     /// The accesses the test makes safe. The fast copy reads them without a
     /// check and the slow copy reads them exactly as it did, which is what
@@ -4258,6 +4263,37 @@ pub struct Infer<'a> {
     /// so the body may hold the parameter as an integer and narrow once on
     /// entry. Any other lambda keeps the ABI's doubles throughout.
     elem_cb: HashSet<NodeId>,
+    /// A function's parameter of function type that its body only ever calls,
+    /// by the parameter's symbol: what every call through it passes, and what
+    /// every lambda written at a call of the function hands back.
+    fed: HashMap<SymbolId, Fed>,
+    /// Those parameters by the function's key and their position, which is
+    /// how a call of the function finds the lambdas it is handing over.
+    fed_of: HashMap<String, Vec<(usize, SymbolId)>>,
+    /// The functions `widen_entry` has seen reached other than by a call by
+    /// name, kept because the body that registers a parameter in `fed` may be
+    /// walked after the read that opens it.
+    entry_widened: HashSet<String>,
+}
+
+/// What flows through a parameter of function type that is only ever called.
+///
+/// The closure ABI passes every number as a double, but a lambda written at a
+/// call of a function whose parameter goes nowhere but into calls has exactly
+/// the callers that body writes, which is what `feed_callback` already relies
+/// on for the loops the compiler writes. `args` is the join of what those
+/// calls pass, so the lambda may hold a parameter as an integer and narrow
+/// once on entry, and `ret` is the join of what every lambda handed over
+/// computes, so the call may narrow the double it gets back. `open` is the
+/// parameter reached any other way: read as a value, handed something that is
+/// not a lambda written at the call, or its function reached as a value, any
+/// of which brings callers or callees this cannot see.
+#[derive(Clone)]
+struct Fed {
+    args: Vec<Repr>,
+    arity: Option<usize>,
+    ret: Repr,
+    open: bool,
 }
 
 /// A loop whose induction variable is known to stay inside an array's bounds.
@@ -4286,6 +4322,14 @@ struct LoopFact {
     /// accesses go in `slice_guards` rather than in `unchecked`, which is what
     /// keeps the slow copy the program as it was.
     slice: Option<(SymbolId, SymbolId)>,
+    /// Where the body first steps the induction variable forward, for a slice
+    /// whose body does. An access written after it may be at `to` and is left
+    /// checked; one written before it is inside the range the test proved.
+    first_step: Option<u32>,
+    /// The names the body assigns or resizes, none of which a slice's test
+    /// may rest on: an array read under it has to hold the length the test
+    /// saw for the whole loop.
+    moved: Vec<SymbolId>,
     /// Which loop the guard belongs to, for the entry the accesses are filed
     /// under.
     at: Option<NodeId>,
@@ -4514,6 +4558,9 @@ fn typed<'a>(
         loop_facts: Vec::new(),
         len_facts: Default::default(),
         elem_cb: HashSet::default(),
+        fed: HashMap::default(),
+        fed_of: HashMap::default(),
+        entry_widened: HashSet::default(),
         pending: Vec::new(),
         unsettled: HashSet::default(),
         probing: false,

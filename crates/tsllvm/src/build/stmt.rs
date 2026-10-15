@@ -1013,8 +1013,8 @@ impl<'a> Builder<'a> {
             return self.for_slice(s, &g);
         }
         let guard = self.a.loop_guards.get(&s.node_id()).cloned();
-        let Some(guard) = guard else { return self.for_loop(s, &[]) };
-        let Some(cond) = self.long_enough(&guard)? else { return self.for_loop(s, &[]) };
+        let Some(guard) = guard else { return self.for_loop(s, &[], true) };
+        let Some(cond) = self.long_enough(&guard)? else { return self.for_loop(s, &[], true) };
 
         let fast = self.fresh();
         let slow = self.fresh();
@@ -1022,11 +1022,11 @@ impl<'a> Builder<'a> {
         self.terminate(Term::If { cond, then: fast, else_: slow });
 
         self.start(fast);
-        self.for_loop(s, &guard.guarded)?;
+        self.for_loop(s, &guard.guarded, true)?;
         self.terminate(Term::Goto(join));
 
         self.start(slow);
-        self.for_loop(s, &[])?;
+        self.for_loop(s, &[], true)?;
         self.terminate(Term::Goto(join));
 
         self.start(join);
@@ -1041,7 +1041,11 @@ impl<'a> Builder<'a> {
     /// element. What the fast copy gets is the accesses named, so the *type*
     /// of `a[i]` stays what the checker decided once and only the check goes.
     fn for_slice(&mut self, s: &'a ForStatement<'a>, g: &crate::infer::SliceGuard) -> R<()> {
-        let Some(cond) = self.range_inside(g)? else { return self.for_loop(s, &[]) };
+        if g.after_init {
+            self.for_init(s)?;
+        }
+        let with_init = !g.after_init;
+        let Some(cond) = self.range_inside(g)? else { return self.for_loop(s, &[], with_init) };
 
         let fast = self.fresh();
         let slow = self.fresh();
@@ -1050,13 +1054,13 @@ impl<'a> Builder<'a> {
 
         self.start(fast);
         let saved = std::mem::replace(&mut self.no_check, g.accesses.iter().copied().collect());
-        let r = self.for_loop(s, &[]);
+        let r = self.for_loop(s, &[], with_init);
         self.no_check = saved;
         r?;
         self.terminate(Term::Goto(join));
 
         self.start(slow);
-        self.for_loop(s, &[])?;
+        self.for_loop(s, &[], with_init)?;
         self.terminate(Term::Goto(join));
 
         self.start(join);
@@ -1096,6 +1100,13 @@ impl<'a> Builder<'a> {
             cond = self.into_temp(RValue::Binary(BinOp::BitAnd, cond, whole), Ty::Bool, Repr::Int);
         }
         for a in &g.arrays {
+            let held = match self.globals.get(a) {
+                Some((_, ty, _)) => Some(ty.clone()),
+                None => self.vars.get(a).map(|l| self.body.locals[*l as usize].ty.clone()),
+            };
+            if !matches!(held.as_ref().map(Ty::inner), Some(Ty::Array(_) | Ty::TypedArray(_))) {
+                return Ok(None);
+            }
             let Some(arr) = self.array_by_symbol(*a) else { return Ok(None) };
             let len = self.into_temp(RValue::Len(arr), Ty::Num, Repr::Int);
             let len = self.coerce(len, Ty::Num, Repr::Int, tr);
@@ -1158,14 +1169,26 @@ impl<'a> Builder<'a> {
         Some(Operand::Copy(Place::Local(l)))
     }
 
-    fn for_loop(&mut self, s: &'a ForStatement<'a>, no_grow: &[SymbolId]) -> R<()> {
+    fn for_loop(&mut self, s: &'a ForStatement<'a>, no_grow: &[SymbolId], with_init: bool) -> R<()> {
         let saved = std::mem::replace(&mut self.no_grow, no_grow.iter().copied().collect());
-        let r = self.for_loop_inner(s);
+        let r = self.for_loop_inner(s, with_init);
         self.no_grow = saved;
         r
     }
 
-    fn for_loop_inner(&mut self, s: &'a ForStatement<'a>) -> R<()> {
+    /// The initialiser, where it is an expression run once before the loop
+    /// rather than a binding each turn gets a copy of.
+    fn for_init(&mut self, s: &'a ForStatement<'a>) -> R<()> {
+        if let Some(init) = &s.init
+            && let Some(ex) = init.as_expression()
+        {
+            let (rv, _, _) = self.expr(ex)?;
+            self.emit(StmtKind::Eval(rv));
+        }
+        Ok(())
+    }
+
+    fn for_loop_inner(&mut self, s: &'a ForStatement<'a>, with_init: bool) -> R<()> {
         let mut per_iter: Vec<LocalId> = Vec::new();
         match &s.init {
             Some(ForStatementInit::VariableDeclaration(d)) => {
@@ -1176,12 +1199,8 @@ impl<'a> Builder<'a> {
                     per_iter = boxed;
                 }
             }
-            Some(e) => {
-                let ex = e.as_expression().expect("for-init is an expression");
-                let (rv, _, _) = self.expr(ex)?;
-                self.emit(StmtKind::Eval(rv));
-            }
-            None => {}
+            Some(_) if with_init => self.for_init(s)?,
+            _ => {}
         }
         // The first iteration gets its own binding too, before the first test.
         self.fresh_iteration_cells(&per_iter);
