@@ -134,7 +134,8 @@ impl<'a> Builder<'a> {
             // A record of `unknown`s is the record that went in, unless the
             // global object may be what did.
             Ty::Dict(e) => (**e != Ty::Unknown && **e != Ty::Any)
-                || self.a.described.contains(&Ty::Module(Dep::Builtin("globalThis"))),
+                || self.a.described.contains(&Ty::Module(Dep::Builtin("globalThis")))
+                || self.a.described.iter().any(|t| matches!(t, Ty::Shape(_))),
             Ty::Shape(i) => !self.a.shapes[*i as usize].iface,
             Ty::Union(_) => true,
             _ => false,
@@ -245,6 +246,47 @@ impl<'a> Builder<'a> {
             let copied = self.record_typed(&source, elem)?;
             self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(copied)));
             self.terminate(Term::Goto(join));
+            self.start(join);
+            return Ok(Operand::Copy(Place::Local(out)));
+        }
+        // An object the program made, boxed as its layout, is the record of
+        // its fields, a copy as a layout read as a record is: `opts as
+        // Record<string, unknown>` after the options crossed an `unknown`.
+        // A record is itself where its slots are cells.
+        let cells = matches!(elem, Ty::Unknown | Ty::Any);
+        let boxed: Vec<Ty> = self.a.described.iter().filter(|t| matches!(t, Ty::Shape(_))).cloned().collect();
+        if !boxed.is_empty()
+            && let Some(is_record) = self.narrow_test(value, &Ty::Unknown, &slots)
+        {
+            let wanted = Ty::Dict(Box::new(elem.clone()));
+            let out = self.temp(wanted, Repr::F64);
+            let (record, other, join) = (self.fresh(), self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: is_record, then: record, else_: other });
+            self.start(record);
+            let source = self.sum_get(&Ty::Unknown, &slots, value.clone());
+            let source = self.into_temp(source, slots.clone(), Repr::F64);
+            let copied = if cells { source } else { self.record_typed(&source, elem)? };
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(copied)));
+            self.terminate(Term::Goto(join));
+            self.start(other);
+            let tag = self.desc_tag(&Ty::Unknown);
+            for layout in boxed {
+                let test = RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(layout.clone()), tag };
+                let cond = self.into_temp(test, Ty::Bool, Repr::Int);
+                let (found, next) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond, then: found, else_: next });
+                self.start(found);
+                let raw = RValue::SumGet { value: value.clone(), ty: layout.clone(), slot: crate::ty::SumSlot::Desc };
+                let (rv, _, _) = self.convert(raw, layout.clone(), Repr::F64, &slots, Repr::F64);
+                let fields = self.into_temp(rv, slots.clone(), Repr::F64);
+                let copied = if cells { fields } else { self.record_typed(&fields, elem)? };
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(copied)));
+                self.terminate(Term::Goto(join));
+                self.start(next);
+            }
+            let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(refuse));
+            self.terminate(Term::Unreachable);
             self.start(join);
             return Ok(Operand::Copy(Place::Local(out)));
         }
@@ -1154,6 +1196,26 @@ impl<'a> Builder<'a> {
                 {
                     Ok((b.materialise(rv, t.clone(), r), t, r))
                 }
+                // An object read into a record or a layout is read directly:
+                // through an `unknown` it would be boxed as a type nothing
+                // lists among the boxed ones, and no reader could open it.
+                Some((rv, t, r))
+                    if !t.is_opt() && matches!(t.inner(), Ty::Shape(_) | Ty::Class(_)) && b.reads_object_into(&t, &field.ty) =>
+                {
+                    let value = b.materialise(rv, t.clone(), r);
+                    let read = match field.ty.inner().clone() {
+                        Ty::Dict(elem) => {
+                            let cells = Ty::Dict(Box::new(Ty::Unknown));
+                            let (rv, ct, cr) = b.convert(RValue::Use(value), t, r, &cells, Repr::F64);
+                            let record = b.materialise(rv, ct, cr);
+                            b.record_typed(&record, &elem)?
+                        }
+                        Ty::Shape(j) => b.object_shape(&value, &t, j)?,
+                        _ => unreachable!("`reads_object_into` admits these two"),
+                    };
+                    let held = field.ty.inner().clone();
+                    Ok((read, held, Repr::F64))
+                }
                 Some((rv, t, r)) => {
                     let (rv, t, r) = b.convert(rv, t, r, &Ty::Unknown, Repr::F64);
                     Ok((b.materialise(rv, t, r), Ty::Unknown, Repr::F64))
@@ -1175,6 +1237,16 @@ impl<'a> Builder<'a> {
                 },
             }
         })
+    }
+
+    /// Whether an object's value is read straight into a field of this type:
+    /// a record of anything but cells, or a layout it has the fields of.
+    fn reads_object_into(&self, from: &Ty, field: &Ty) -> bool {
+        match field.inner() {
+            Ty::Dict(elem) => !matches!(**elem, Ty::Unknown | Ty::Any),
+            Ty::Shape(j) => !self.a.shapes[*j as usize].iface && self.reads_into(from, *j),
+            _ => false,
+        }
     }
 
     /// Whether an object of this type can be read into the layout: it has
