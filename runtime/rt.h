@@ -1102,6 +1102,7 @@ void tsi_unknown_record_check(const void *bare);
 // A described box reaching a walk with no arm for what is inside it, which
 // stops by name rather than reading the box as a shape it is not.
 _Noreturn void ts_unknown_opaque(void);
+void ts_array_require_unknown_slots(void *a);
 
 // A pointer under one of those tags. The block is sixteen-byte aligned and the
 // payload eight past one, so the bits are free.

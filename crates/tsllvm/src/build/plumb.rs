@@ -1182,7 +1182,31 @@ impl<'a> Builder<'a> {
     /// The three walks that enumerate a layout with an optional property build
     /// their answer rather than writing it out, because how many entries there
     /// are is not known until the object says.
+    /// Whether an element of the array this local holds is stored through
+    /// the array rather than into its slot: an `unknown[]` in a program
+    /// where one may be an array of another element type, which converts
+    /// what it is handed or stops (`mir::ask_widened_arrays` reads it).
+    pub(in crate::build) fn widened_array(&self, base: LocalId) -> bool {
+        self.a.arrays_widened.get()
+            && matches!(self.body.locals[base as usize].ty.inner(), Ty::Array(e) if **e == Ty::Unknown)
+    }
+
+    /// A write into the slots of an `unknown[]` that only a container of
+    /// `unknown`s takes, `unshift` or `fill`: one of another element type
+    /// stops by name rather than be handed words it would misread.
+    pub(in crate::build) fn require_unknown_slots(&mut self, array: &Operand) {
+        if array.local().is_some_and(|base| self.widened_array(base)) {
+            let check = self.rt_call("ts_array_require_unknown_slots", vec![array.clone()], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(check));
+        }
+    }
+
     pub(in crate::build) fn push_array(&mut self, array: &Operand, value: Operand, elem: &Ty, repr: Repr) {
+        if *elem == Ty::Unknown && array.local().is_some_and(|base| self.widened_array(base)) {
+            let push = self.rt_call("ts_array_push_unknown", vec![array.clone(), value], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(push));
+            return;
+        }
         let slot = self.slot_temp(elem.clone(), repr, array);
         let push = self.rt_call("ts_array_push_slot", vec![array.clone()], elem.clone(), repr);
         self.emit(StmtKind::Assign(Place::Local(slot), push));

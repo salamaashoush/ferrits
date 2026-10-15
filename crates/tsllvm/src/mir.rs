@@ -2131,3 +2131,31 @@ impl RValue {
         Self::Tuple { shape, items, length }
     }
 }
+
+/// Every read of an `unknown[]`'s element made through the array.
+///
+/// An array of strings or numbers put in an `unknown` keeps its own slots,
+/// and narrowed back to `unknown[]` it is the same array, so a slot of it
+/// is not a tagged word. In a program where such an array can reach an
+/// `unknown` (`Analysis::arrays_widened`), a load of an element of an
+/// `unknown[]` becomes a call that asks the array what its slots hold and
+/// answers the element as an `unknown`. The counting pass runs after this,
+/// so the call's answer is owned where the load's was borrowed. A store and
+/// a push can stop the program, so the builder makes those itself, where it
+/// knows the handler (`Builder::widened_array`).
+pub fn ask_widened_arrays(body: &mut Body) {
+    for b in 0..body.blocks.len() {
+        for stmt in &mut body.blocks[b].stmts {
+            let StmtKind::Assign(_, RValue::Load(Place::Index { base, index })) = &stmt.kind else { continue };
+            if !matches!(body.locals[*base as usize].ty.inner(), Ty::Array(e) if **e == Ty::Unknown) {
+                continue;
+            }
+            let call = RValue::Call {
+                func: Callee::Runtime("ts_array_unknown_at"),
+                args: vec![Operand::Copy(Place::Local(*base)), (**index).clone()],
+            };
+            let StmtKind::Assign(_, rv) = &mut stmt.kind else { unreachable!("matched above") };
+            *rv = call;
+        }
+    }
+}

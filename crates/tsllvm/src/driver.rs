@@ -231,6 +231,9 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
         rc::clear_unreachable(body);
         rc::split_shared_pads(body);
     }
+    if analysis.arrays_widened.get() {
+        all.iter_mut().for_each(crate::mir::ask_widened_arrays);
+    }
     let slots = rc::Slots::new(analysis, &b.envs, &frames, &b.global_types(), &all)
         .with_mutable_fields(mutable_fields);
     let unwinding = may_unwind(analysis, &all);
@@ -1149,6 +1152,9 @@ fn build_via_mir(
         eprintln!("  coro: {} ms", tc.elapsed().as_millis());
     }
     let tr = std::time::Instant::now();
+    if analysis.arrays_widened.get() {
+        bodies.iter_mut().for_each(crate::mir::ask_widened_arrays);
+    }
     let slots = rc::Slots::new(analysis, &b.envs, &frames, &b.global_types(), &bodies)
         .with_mutable_fields(mutable_fields);
     let unwinding = may_unwind(analysis, &bodies);

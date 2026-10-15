@@ -50,6 +50,16 @@ impl TypeRelation<'_> {
             {
                 self.a.records_widened.set(true);
             }
+            // An array the same way, into an `unknown` or into the `object`
+            // that is one with its primitives left out.
+            if let Ty::Array(held) = got.inner()
+                && !matches!(**held, Ty::Unknown | Ty::Any)
+                && (2..=8).contains(&crate::rt::any_kind(held.inner(), false))
+                && (*want == Ty::Unknown
+                    || self.a.tagged_members(want).is_some_and(|ms| ms.contains(&Ty::Array(Box::new(Ty::Unknown)))))
+            {
+                self.a.arrays_widened.set(true);
+            }
             if matches!(want.inner(), Ty::Iface(_)) && !matches!(got.inner(), Ty::Iface(_)) {
                 // Erasing a witness boxes its original receiver, not the interface.
                 self.compatible(got, &Ty::Unknown);

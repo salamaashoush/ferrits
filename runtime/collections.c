@@ -2543,6 +2543,86 @@ void ts_array_holds(TsArray *a, const TsElemOps *made, const TsElemOps *held) {
   if (a && (const void *)a != tsi_null && a->eops == made) a->eops = held;
 }
 
+// An `unknown` as the slot of a container whose operations say what its
+// slots hold: the word that goes in, with a reference of the container's
+// own taken on anything counted. Zero where the value is not one the slots
+// can hold.
+static int unknown_into_slot(const TsElemOps *ops, void *value, uint64_t *stored) {
+  const uintptr_t bits = (uintptr_t)value;
+  void *bare = (void *)(bits & ~(uintptr_t)7);
+  const int slot = value && value != tsi_null ? tsi_unknown_slot[bits & 7] : TSI_UNK_NULL;
+  switch (ops ? ops->any : TSI_ANY_NONE) {
+    case TSI_ANY_UNKNOWN:
+      if (ops->dup && value) ops->dup(value);
+      *stored = (uint64_t)bits;
+      return 1;
+    case TSI_ANY_OPT_NUM:
+      if (slot == TSI_UNK_NULL) {
+        *stored = value ? TS_OPT_NUM_NULL : TS_OPT_NUM_UNDEF;
+        return 1;
+      }
+      [[fallthrough]];
+    case TSI_ANY_F64:
+      if (slot != TSI_UNK_NUM) return 0;
+      memcpy(stored, bare, sizeof *stored);
+      return 1;
+    case TSI_ANY_INT: {
+      if (slot != TSI_UNK_NUM) return 0;
+      double number;
+      memcpy(&number, bare, sizeof number);
+      if (number != (double)(int64_t)number) return 0;
+      *stored = (uint64_t)(int64_t)number;
+      return 1;
+    }
+    case TSI_ANY_BOOL:
+      if (slot != TSI_UNK_BOOL) return 0;
+      *stored = bare == tsi_unknown_true;
+      return 1;
+    case TSI_ANY_STR:
+    case TSI_ANY_ARR:
+    case TSI_ANY_REC: {
+      const int want = ops->any == TSI_ANY_STR ? TSI_UNK_STR : ops->any == TSI_ANY_ARR ? TSI_UNK_ARR : TSI_UNK_REC;
+      if (slot != want) return 0;
+      if (ops->dup) ops->dup(bare);
+      *stored = (uint64_t)(uintptr_t)bare;
+      return 1;
+    }
+    default: return 0;
+  }
+}
+
+[[noreturn]] static void unknown_slot_refused(void) {
+  tsi_throw_named("TypeError",
+                  "this array holds values of one type under a name that takes any, and "
+                  "the value stored through that name is not of that type");
+}
+
+// `list[i] = value` through a name that says the array holds `unknown`s,
+// where the array may be one of another element type: the slot takes the
+// value as what it holds, and a value it cannot hold stops the program.
+void ts_array_store_unknown(TsArray *a, int64_t index, void *value) {
+  uint64_t stored = 0;
+  if (index < 0 || index > a->len) tsi_throw_named("RangeError", "an array written past its end through a name that takes any");
+  if (!unknown_into_slot(a->eops, value, &stored)) unknown_slot_refused();
+  if (index == a->len) {
+    memcpy(ts_array_push_slot(a), &stored, (size_t)a->elem_size);
+    return;
+  }
+  char *at = a->data + index * a->elem_size;
+  if (a->eops && a->eops->drop) {
+    void *old = ts_load_ptr(at);
+    if (old) a->eops->drop(old);
+  }
+  memcpy(at, &stored, (size_t)a->elem_size);
+}
+
+// `list.push(value)` the same way.
+void ts_array_push_unknown(TsArray *a, void *value) {
+  uint64_t stored = 0;
+  if (!unknown_into_slot(a->eops, value, &stored)) unknown_slot_refused();
+  memcpy(ts_array_push_slot(a), &stored, (size_t)a->elem_size);
+}
+
 int64_t ts_array_unknown_next(void *value, int64_t position, uint64_t *out) {
   TsArray *array = value;
   if (position >= array->len) return 0;

@@ -86,11 +86,7 @@ impl<'a> Builder<'a> {
                     };
                     let (rv, t, r) = self.elem_as(e, elem, elem_repr)?;
                     let v = self.materialise(rv, t, r);
-                    let slot = self.slot_temp(elem.clone(), elem_repr, &recv);
-                    let call =
-                        self.rt_call("ts_array_push_slot", vec![recv.clone()], elem.clone(), elem_repr);
-                    self.emit(StmtKind::Assign(Place::Local(slot), call));
-                    self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(v)));
+                    self.push_array(&recv, v, elem, elem_repr);
                     last = Some(());
                 }
                 let _ = last;
@@ -371,6 +367,9 @@ impl<'a> Builder<'a> {
             // the inserts are written once.
             "splice" | "toSpliced" => {
                 let copying = prop == "toSpliced";
+                if !copying && c.arguments.len() > 2 {
+                    self.require_unknown_slots(&recv);
+                }
                 let self_ty = self.body.locals[recv.local().unwrap_or(0) as usize].ty.clone();
                 let subject = if copying {
                     self.array_copy(&recv, &self_ty, repr)
@@ -871,6 +870,7 @@ impl<'a> Builder<'a> {
                 Ok((RValue::Use(recv), ty, repr))
             }
             "fill" => {
+                self.require_unknown_slots(&recv);
                 let args = self.elem_args(c, elem, elem_repr)?;
                 let Some(v) = args.first().cloned() else {
                     return err(self.file, span, "`fill` needs a value");
@@ -1404,6 +1404,7 @@ impl<'a> Builder<'a> {
     /// the counting is the one `rc.rs` already inserts for a store.
     /// `value` into the slot that opens at the front of `recv`.
     fn unshift_one(&mut self, recv: &Operand, value: Operand, elem: &Ty, elem_repr: Repr) {
+        self.require_unknown_slots(recv);
         let slot = self.slot_temp(elem.clone(), elem_repr, recv);
         let call = self.rt_call("ts_array_unshift_slot", vec![recv.clone()], elem.clone(), elem_repr);
         self.emit(StmtKind::Assign(Place::Local(slot), call));

@@ -724,6 +724,8 @@ void tsi_unknown_array_check(const void *bare) {
                   "elements cannot be read back as `unknown`");
 }
 
+void ts_array_require_unknown_slots(void *a) { tsi_unknown_array_check(a); }
+
 void tsi_unknown_record_check(const void *bare) {
   const TsMap *m = bare;
   if (m && tsi_map_vops(m) && tsi_map_vops(m)->any == TSI_ANY_UNKNOWN) return;
@@ -734,7 +736,10 @@ void tsi_unknown_record_check(const void *bare) {
 
 TsArray *ts_unknown_array(void *u) {
   TsArray *a = (TsArray *)((uintptr_t)u & ~(uintptr_t)7);
-  tsi_unknown_array_check(a);
+  // An array of another element type keeps its own slots, and once one can
+  // reach an `unknown` the compiler reads and writes every `unknown[]`
+  // through the array (`arrays_widened`).
+  if (!a || !a->eops || a->eops->any == TSI_ANY_NONE || a->eops->any == TSI_ANY_DESC) tsi_unknown_array_check(a);
   // The convention is that a helper handing a value back is handing back a
   // reference: the caller releases what it is given, and the `unknown` it was
   // read out of is very often released first.

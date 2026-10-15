@@ -449,6 +449,15 @@ impl<'a> Builder<'a> {
     /// read hands it to the field, so the pair cancels and the emitted code is
     /// the same store it always was.
     fn store_into(&mut self, place: &Place, rv: RValue, ty: &Ty, repr: Repr) {
+        if let Place::Index { base, index } = place
+            && self.widened_array(*base)
+        {
+            let value = self.materialise(rv, ty.clone(), repr);
+            let array = Operand::Copy(Place::Local(*base));
+            let store = self.rt_call("ts_array_store_unknown", vec![array, (**index).clone(), value], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(store));
+            return;
+        }
         let rv = match (place, &rv) {
             (Place::Local(_), _) => rv,
             (_, RValue::Load(Place::Local(_))) => rv,

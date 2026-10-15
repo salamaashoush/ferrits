@@ -2216,6 +2216,10 @@ pub struct Analysis {
     /// that type says, so a read, a listing and a store through it ask the
     /// table; in a program that never does this they are what they were.
     pub records_widened: std::cell::Cell<bool>,
+    /// The same for an array: one of strings, numbers or booleans has gone
+    /// into an `unknown`, so every `unknown[]` is read and written through
+    /// the array (`mir::ask_widened_arrays`).
+    pub arrays_widened: std::cell::Cell<bool>,
     /// What a function of one of node's modules answers called as a method
     /// of a structural type the module was taken as, keyed by the module,
     /// the type's layout and the method's name.
