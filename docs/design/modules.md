@@ -654,7 +654,11 @@ type` is erased before the program runs, so the file behind it has no top
 level on that account, where it used to be run and to go ahead of the files
 imported for a value. A worker's edge is not one either, being another
 thread's first statement, and a worker's own order is the walk from its file
-([threads.md](threads.md)).
+([threads.md](threads.md)). The edges that walk steps over are found the way
+`order` finds its own, below, but over the edges a module is evaluated for:
+a ring that closes only through an `import type` is no ring once the program
+runs, and a file behind a cut edge runs straight after the file importing
+it, never after the entry (`tests/modules/deferred_edge_before_importer`).
 
 Node allows a cycle, with a partially initialised namespace: a module in one
 sees its importer's bindings as uninitialised until they are assigned, and a

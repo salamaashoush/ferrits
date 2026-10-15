@@ -372,10 +372,12 @@ slots hold, so a read through the wider name asks the table
 (`ts_record_values_unknown`), a spread into another record boxes each value
 (`ts_map_extend`), and a store hands the table a value it holds or stops
 (`ts_map_set_str_unknown`, named in [contract.md](contract.md)). Only in a
-program that holds a typed record under the wider name:
-`Analysis::records_widened` is what the relation sets when it takes one, and
-without it every one of those is the load, the listing and the store it was
-(`tests/conformance/record_under_wider_name.ts`).
+program that holds a typed record under the wider name, or in an `unknown`
+that is narrowed back to a record: `Analysis::records_widened` is what the
+relation sets when it takes either, and without it every one of those is
+the load, the listing and the store it was
+(`tests/conformance/record_under_wider_name.ts`,
+`tests/conformance/typed_record_read_as_unknown.ts`).
 
 The seventh shape is the **described box**, `Ty::Described`: a pointer to a
 type id and a payload, with a table from the id to that type's counting pair,
