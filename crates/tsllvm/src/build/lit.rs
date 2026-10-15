@@ -726,6 +726,33 @@ impl<'a> Builder<'a> {
             self.terminate(Term::Goto(join));
             self.start(next);
         }
+        // A document's array or record, where the union has one member of
+        // that shape: read into it a slot at a time, each slot narrowed on
+        // the way and the program stopped on one that is not what the member
+        // says, as `x as T` reads one. `workspaces: string[] | { packages }`
+        // off a package.json is the shape.
+        let arrays: Vec<&Ty> = members.iter().filter(|m| matches!(m.inner(), Ty::Array(_))).collect();
+        let records: Vec<&Ty> = members
+            .iter()
+            .filter(|m| matches!(m.inner(), Ty::Dict(_)) || matches!(m.inner(), Ty::Shape(i) if !self.a.shapes[*i as usize].iface))
+            .collect();
+        for (shape, member) in [(Ty::Array(Box::new(Ty::Unknown)), arrays.as_slice()), (Ty::Dict(Box::new(Ty::Unknown)), records.as_slice())] {
+            let [member] = member else { continue };
+            let Some(is) = self.narrow_test(value, &Ty::Unknown, &shape) else { continue };
+            let (yes, next) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: is, then: yes, else_: next });
+            self.start(yes);
+            let built = match member.inner() {
+                Ty::Array(elem) => self.unknown_array_as(value, elem)?,
+                Ty::Dict(elem) => self.unknown_record_as(value, elem)?,
+                Ty::Shape(i) => self.unknown_shape_as(value, *i)?,
+                _ => unreachable!("filtered above"),
+            };
+            let (rv, _, _) = self.convert(RValue::Use(built), member.inner().clone(), Repr::F64, want, wr);
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(join));
+            self.start(next);
+        }
         let layouts: Vec<u32> = members
             .iter()
             .filter_map(|m| match m {
