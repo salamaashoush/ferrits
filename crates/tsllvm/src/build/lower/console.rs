@@ -1035,7 +1035,7 @@ impl<'a> Builder<'a> {
                 );
                 self.emit(StmtKind::Eval(begin));
                 let ka = self.ins_snapshot(o.clone(), "ts_record_keys", &Ty::Str)?;
-                let values = self.record_values(&vt);
+                let values = self.record_values(&o, &vt);
                 let va = self.ins_snapshot(o, values, &vt)?;
                 let vr = self.a.elem_repr(&vt);
                 self.ins_pairs(ka, va, &Ty::Str, Repr::F64, &vt, vr, depth, true)?;

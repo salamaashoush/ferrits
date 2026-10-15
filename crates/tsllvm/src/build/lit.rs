@@ -894,11 +894,74 @@ impl<'a> Builder<'a> {
         self.each_index(&keys, |b, index| {
             let key = b.into_temp(RValue::Load(Place::Index { base, index: Box::new(index) }), Ty::Str, Repr::F64);
             let load = b.record_value(record.clone(), key.clone());
-            let value = b.narrowed_slot(load, elem, Repr::F64)?;
+            // A value of a kind the type does not hold is kept as the
+            // document's own, poisoned, as the typed reader keeps one.
+            let cell = b.into_temp(load, Ty::Unknown, Repr::F64);
+            let stored = b.fresh();
+            if let Some(fits) = b.cell_fits(&cell, elem) {
+                let (yes, no) = (b.fresh(), b.fresh());
+                b.terminate(Term::If { cond: fits, then: yes, else_: no });
+                b.start(no);
+                let poison = b.rt_call("ts_map_poison_str", vec![out.clone(), key.clone(), cell.clone()], Ty::Void, Repr::Int);
+                b.emit(StmtKind::Eval(poison));
+                b.terminate(Term::Goto(stored));
+                b.start(yes);
+            }
+            let value = b.narrowed_slot(RValue::Use(cell), elem, Repr::F64)?;
             b.dict_set(out.clone(), key, value);
+            b.terminate(Term::Goto(stored));
+            b.start(stored);
             Ok(())
         })?;
         Ok(out)
+    }
+
+    /// Whether an `unknown` holds a value of a kind `want` holds, asked of its
+    /// tag alone, or `None` where the tag cannot say.
+    fn cell_fits(&mut self, cell: &Operand, want: &Ty) -> Option<Operand> {
+        let members = match want.inner() {
+            Ty::Unknown | Ty::Any => return None,
+            inner @ Ty::Sum(_) => self.a.tagged_members(inner)?,
+            inner => vec![inner.clone()],
+        };
+        // By kind, as the typed reader asks the document: a record cell is
+        // what a layout is read out of and an array cell what a tuple is,
+        // and what is inside each is asked where it is read.
+        let mut kinds: Vec<Ty> = Vec::new();
+        for member in &members {
+            let kind = match member {
+                Ty::Dict(_) | Ty::Shape(_) | Ty::Union(_) => Ty::Dict(Box::new(Ty::Unknown)),
+                Ty::Array(_) | Ty::Tuple(_) => Ty::Array(Box::new(Ty::Unknown)),
+                Ty::StrLit(_) | Ty::StrSet(_) => Ty::Str,
+                Ty::NumSet(_) => Ty::Num,
+                Ty::BoolLit(_) => Ty::Bool,
+                other => other.clone(),
+            };
+            if matches!(member, Ty::Shape(_)) && !kinds.contains(member) && self.a.described.contains(member) {
+                kinds.push(member.clone());
+            }
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
+        }
+        let mut fits: Option<Operand> = None;
+        for kind in &kinds {
+            let test = self.narrow_test(cell, &Ty::Unknown, kind)?;
+            fits = Some(match fits {
+                None => test,
+                Some(held) => self.into_temp(RValue::Binary(BinOp::BitOr, held, test), Ty::Bool, Repr::Int),
+            });
+        }
+        let mut fits = fits?;
+        if let Some(nullish) = want.nullish() {
+            for (allowed, absent) in [(nullish.null, Const::Null), (nullish.undef, Const::Undef)] {
+                if allowed {
+                    let missing = self.into_temp(RValue::Binary(BinOp::Eq, cell.clone(), Operand::Const(absent)), Ty::Bool, Repr::Int);
+                    fits = self.into_temp(RValue::Binary(BinOp::BitOr, fits, missing), Ty::Bool, Repr::Int);
+                }
+            }
+        }
+        Some(fits)
     }
 
     fn record_shape(&mut self, record: &Operand, shape: u32) -> R<Operand> {

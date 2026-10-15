@@ -142,6 +142,9 @@ impl<'a> Builder<'a> {
             Ty::Dict(v) => (Ty::Str, (**v).clone(), false),
             other => return err(self.file, span, format!("`{other}` is not a table to walk")),
         };
+        if matches!(cty.inner(), Ty::Dict(_)) && !matches!(walk, Walk::Keys) {
+            self.record_whole(&recv, &vty);
+        }
         self.walk_entries(recv, kty, vty, is_set, walk, span, body)
     }
 
@@ -754,7 +757,16 @@ impl<'a> Builder<'a> {
         repr: Repr,
     ) -> RValue {
         let call = self.map_slot_call(recv.clone(), key, Ty::Num, Repr::Int);
-        self.map_read_slot(recv, call, vty, ty, repr)
+        self.map_read_slot(recv, call, vty, ty, repr, None)
+    }
+
+    /// A record's read, whose miss asks whether the name was poisoned: a
+    /// record read out of a document keeps a value its type does not hold
+    /// out of the index, so a hit has proved the slot and a miss is where the
+    /// check is.
+    pub(in crate::build) fn record_read(&mut self, recv: Operand, key: Operand, vty: &Ty, ty: Ty, repr: Repr) -> RValue {
+        let call = self.map_slot_call(recv.clone(), MapKey::Str(key.clone()), Ty::Num, Repr::Int);
+        self.map_read_slot(recv, call, vty, ty, repr, Some(key))
     }
 
     /// Whether a table read at this value type may hold another: a record
@@ -764,12 +776,26 @@ impl<'a> Builder<'a> {
     }
 
     /// The helper that lists a record's values at this type.
-    pub(in crate::build) fn record_values(&self, vty: &Ty) -> &'static str {
-        if self.reads_widened(vty) { "ts_record_values_unknown" } else { "ts_record_values" }
+    pub(in crate::build) fn record_values(&mut self, record: &Operand, vty: &Ty) -> &'static str {
+        if self.reads_widened(vty) {
+            return "ts_record_values_unknown";
+        }
+        self.record_whole(record, vty);
+        "ts_record_values"
+    }
+
+    /// Before a record's values are handed over at its type all at once: one
+    /// a document gave a poisoned value stops, as reading that value would.
+    pub(in crate::build) fn record_whole(&mut self, record: &Operand, vty: &Ty) {
+        if matches!(vty.inner(), Ty::Unknown | Ty::Any) {
+            return;
+        }
+        let whole = self.rt_call("ts_map_whole", vec![record.clone()], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(whole));
     }
 
     fn map_read_slot(
-        &mut self, recv: Operand, call: RValue, vty: &Ty, ty: Ty, repr: Repr,
+        &mut self, recv: Operand, call: RValue, vty: &Ty, ty: Ty, repr: Repr, record_key: Option<Operand>,
     ) -> RValue {
         let held = crate::rc::runtime_counts(vty);
         let (slot_ty, slot_repr) =
@@ -808,6 +834,10 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Assign(Place::Local(out), conv));
         self.terminate(Term::Goto(join));
         self.start(miss);
+        if let Some(key) = record_key {
+            let missed = self.rt_call("ts_map_missed_str", vec![recv.clone(), key], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(missed));
+        }
         self.emit(StmtKind::Assign(
             Place::Local(out),
             RValue::Use(Operand::Const(Const::Undef)),
@@ -957,7 +987,7 @@ impl<'a> Builder<'a> {
                 let (rv, nt, nr) = self.convert(RValue::Use(key.clone()), kt.clone(), kr, &Ty::Num, Repr::F64);
                 let number = self.materialise(rv, nt, nr);
                 let call = self.rt_call("ts_map_slot_any_f64", vec![recv.clone(), number], Ty::Num, Repr::Int);
-                self.map_read_slot(recv.clone(), call, &vty, ty.clone(), repr)
+                self.map_read_slot(recv.clone(), call, &vty, ty.clone(), repr, None)
             } else {
                 let (rv, bt, br) = self.convert(RValue::Use(key.clone()), kt.clone(), kr, &Ty::Unknown, Repr::F64);
                 let boxed = self.materialise(rv, bt, br);
@@ -1128,7 +1158,7 @@ impl<'a> Builder<'a> {
         self.terminate(Term::If { cond: same, then: direct, else_: other });
         self.start(direct);
         let rv = self.map_read_slot(recv.clone(), RValue::Use(Operand::Copy(Place::Local(slot))),
-            vty, ty.clone(), repr);
+            vty, ty.clone(), repr, None);
         self.emit(StmtKind::Assign(Place::Local(out), rv));
         self.terminate(Term::Goto(join));
         // Values of a kind an `unknown` has a shape for are boxed here; a

@@ -871,9 +871,28 @@ typedef struct {
   TsString *ks;
   uint64_t val;
   uint32_t hash;
+  // `MAP_DEAD`, `MAP_LIVE` or `MAP_POISONED`.
   int8_t live;
   int8_t enumerable;
 } MapEntry;
+
+// What an entry is. A poisoned one is a property a document had at a value
+// its record's type does not hold: `bun.lock`'s `"name": "fl"` in a record of
+// records. Node keeps it and throws, or never does, where it is used, so the
+// entry keeps its place in the order and the document's value as an
+// `unknown` cell, and is left out of the index. A probe that finds a slot has
+// therefore proved the slot holds the declared type, and only a miss in a
+// table that has one of these asks whether the name was poisoned.
+enum { MAP_DEAD = 0, MAP_LIVE = 1, MAP_POISONED = 2 };
+
+// A poisoned value reached where the compiler hands values over at the
+// table's type, which it guards with `ts_map_whole` first: a walk that got
+// here is a guard missing, and reading the cell as the type would be a wrong
+// load.
+[[noreturn]] __attribute__((cold)) static void map_poisoned_value(void) {
+  fputs("tsllvm: a record's value was read past the check that it holds its type\n", stderr);
+  abort();
+}
 
 // A map keeps its keys and its values, so it holds a reference to each.
 //
@@ -918,6 +937,8 @@ typedef struct TsMap {
   TsPropertyGet property_get;
   void *(*query)(void *, void *, int64_t);
   int64_t iterators;
+  // How many entries are poisoned, which is what a miss asks first.
+  int64_t poisoned;
   MapEntry inline_entries[TS_MAP_INLINE];
   int64_t inline_index[TS_MAP_INDEX_INLINE];
 } TsMap;
@@ -927,10 +948,17 @@ static void map_forget_order(TsMap *m) {
   __atomic_store_n(&m->flags, flags & 1u, __ATOMIC_RELAXED);
 }
 
+// The operations an entry's value is held under: the table's, or a cell's
+// for a poisoned one.
+static inline const TsElemOps *entry_vops(const TsMap *m, const MapEntry *e) {
+  return e->live == MAP_POISONED ? tsi_unknown_ops : m->vops;
+}
+
 static void map_release_entry(TsMap *m, MapEntry *e) {
   if (m->key_kind == TS_MAP_KEY_STR) ts_str_drop(e->ks);
   else if (m->key_kind == TS_MAP_KEY_OBJ && m->kops && m->kops->drop) m->kops->drop(e->ks);
-  if (m->vops && m->vops->drop) m->vops->drop(ts_load_ptr((const char *)&e->val));
+  const TsElemOps *vops = entry_vops(m, e);
+  if (vops && vops->drop) vops->drop(ts_load_ptr((const char *)&e->val));
 }
 
 // The hash a table looks a string up by.
@@ -1217,6 +1245,7 @@ TsMap *ts_map_new(int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops
   m->vops = vops;
   m->property_get = NULL;
   m->query = NULL;
+  m->poisoned = 0;
   m->iterators = 0;
   m->cap = TS_MAP_INLINE;
   m->entries = m->inline_entries;
@@ -1240,7 +1269,7 @@ static void map_reindex(TsMap *m, int64_t new_cap) {
   m->index = tsi_xalloc_k(sizeof(int64_t) * (size_t)new_cap, TS_K_MAP);
 refill:;
   for (int64_t i = 0; i < m->used; i++) {
-    if (!m->entries[i].live) continue;
+    if (m->entries[i].live != MAP_LIVE) continue;
     uint64_t slot = m->entries[i].hash & (uint64_t)(new_cap - 1);
     while (m->index[slot]) slot = (slot + 1) & (uint64_t)(new_cap - 1);
     m->index[slot] = i + 1;
@@ -1271,6 +1300,19 @@ static MapEntry *map_find_hashed(TsMap *m, uint32_t h, double kn, TsString *ks) 
 
 static MapEntry *map_find_entry(TsMap *m, double kn, TsString *ks) {
   return map_find_hashed(m, map_hash(m, kn, ks), kn, ks);
+}
+
+_Noreturn void ts_unknown_cast(void);
+static uint64_t *map_append(TsMap *m, uint32_t h, double kn, TsString *ks);
+
+// The poisoned entry under a key, by a walk: only a miss in a table holding
+// one asks, and a document holds few.
+__attribute__((noinline, cold)) static MapEntry *map_find_poisoned(TsMap *m, double kn, TsString *ks) {
+  for (int64_t i = 0; i < m->used; i++) {
+    MapEntry *e = &m->entries[i];
+    if (e->live == MAP_POISONED && map_eq(m, e, kn, ks)) return e;
+  }
+  return NULL;
 }
 
 uint64_t *ts_map_slot(TsMap *m, double kn, TsString *ks) {
@@ -1381,6 +1423,53 @@ static uint64_t *global_record_resolve(TsMap *m, TsString *key) {
     return entry ? &entry->val : NULL;
   }
   return NULL;
+}
+
+// A property the document had at a value the record's type does not hold.
+// The cell is borrowed, as a store's value is; a key already there gives up
+// its value for it.
+void ts_map_poison_str(TsMap *m, TsString *key, void *cell) {
+  tsi_unknown_ops->dup(cell);
+  uint32_t h = str_hash(key);
+  MapEntry *e = map_find_str(m, h, key);
+  if (!e && m->poisoned) e = map_find_poisoned(m, 0, key);
+  if (e) {
+    const TsElemOps *vops = entry_vops(m, e);
+    if (vops && vops->drop) vops->drop(ts_load_ptr((const char *)&e->val));
+    if (e->live == MAP_LIVE) {
+      e->live = MAP_POISONED;
+      m->poisoned++;
+      map_reindex(m, m->index_cap);
+    }
+  } else {
+    map_append(m, h, 0, key);
+    e = &m->entries[m->used - 1];
+    e->live = MAP_POISONED;
+    m->poisoned++;
+    map_reindex(m, m->index_cap);
+  }
+  e->val = 0;
+  ts_store_ptr((char *)&e->val, cell);
+}
+
+// The miss of a read at the record's type: nothing, unless the name was
+// poisoned, which node would have answered with the document's value and this
+// table cannot hold as the type it is read at.
+void ts_map_missed_str(TsMap *m, TsString *key) {
+  if (__builtin_expect(m->poisoned == 0, 1) || !key) return;
+  if (map_find_poisoned(m, 0, key)) ts_unknown_cast();
+}
+
+// Before the values are handed over at the table's type, all of them at once.
+void ts_map_whole(TsMap *m) {
+  if (m && m->poisoned) ts_unknown_cast();
+}
+
+// `key in record`, which a poisoned name answers as node does.
+int32_t ts_map_has_str(TsMap *m, TsString *key) {
+  if (!key) return 0;
+  if (map_find_str(m, str_hash(key), key)) return 1;
+  return m->poisoned && map_find_poisoned(m, 0, key);
 }
 
 uint64_t *ts_map_slot_str(TsMap *m, TsString *key) {
@@ -1690,10 +1779,30 @@ static uint64_t *map_append(TsMap *m, uint32_t h, double kn, TsString *ks) {
   return &e->val;
 }
 
+// A store under a key the table has poisoned takes the entry back where it
+// stands, as an assignment to a property node already has keeps its place.
+__attribute__((noinline, cold)) static uint64_t *map_revive(TsMap *m, MapEntry *e) {
+  tsi_unknown_ops->drop(ts_load_ptr((const char *)&e->val));
+  e->val = 0;
+  e->live = MAP_LIVE;
+  m->poisoned--;
+  map_reindex(m, m->index_cap);
+  return &e->val;
+}
+
+// The slot a store under a key it did not find writes.
+static inline uint64_t *map_add(TsMap *m, uint32_t h, double kn, TsString *ks) {
+  if (__builtin_expect(m->poisoned != 0, 0)) {
+    MapEntry *e = map_find_poisoned(m, kn, ks);
+    if (e) return map_revive(m, e);
+  }
+  return map_append(m, h, kn, ks);
+}
+
 uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks) {
   uint32_t h = map_hash(m, kn, ks);
   MapEntry *found = map_find_hashed(m, h, kn, ks);
-  return found ? map_replace(m, found) : map_append(m, h, kn, ks);
+  return found ? map_replace(m, found) : map_add(m, h, kn, ks);
 }
 
 void tsi_map_set_enumerable(TsMap *m, TsString *key, int enumerable) {
@@ -1739,7 +1848,7 @@ void ts_map_set_str(TsMap *m, TsString *key, uint64_t bits) {
   map_value_dup(m, bits);
   uint32_t h = str_hash(key);
   MapEntry *found = map_find_str(m, h, key);
-  uint64_t *slot = found ? map_replace(m, found) : map_append(m, h, 0, key);
+  uint64_t *slot = found ? map_replace(m, found) : map_add(m, h, 0, key);
   *slot = bits;
 }
 
@@ -1758,16 +1867,23 @@ int32_t ts_map_delete(TsMap *m, double kn, TsString *ks) {
     }
     slot = (slot + 1) & (uint64_t)(m->index_cap - 1);
   }
-  return 0;
+  MapEntry *e = m->poisoned ? map_find_poisoned(m, kn, ks) : NULL;
+  if (!e) return 0;
+  map_release_entry(m, e);
+  e->live = MAP_DEAD;
+  m->poisoned--;
+  m->len--;
+  return 1;
 }
 
 void ts_map_clear(TsMap *m) {
   map_forget_order(m);
   for (int64_t i = 0; i < m->used; i++) {
     if (m->entries[i].live) map_release_entry(m, &m->entries[i]);
-    m->entries[i].live = 0;
+    m->entries[i].live = MAP_DEAD;
   }
   m->len = 0;
+  m->poisoned = 0;
   if (!m->iterators) m->used = 0;
   memset(m->index, 0, sizeof(int64_t) * (size_t)m->index_cap);
 }
@@ -1829,8 +1945,9 @@ void tsi_map_trace(TsMap *m, TsVisit visit) {
       TsCounted *c = tsi_child_of(e->ks, m->kops->child);
       if (c) visit(c);
     }
-    if (m->vops) {
-      TsCounted *c = tsi_child_of(ts_load_ptr((const char *)&e->val), m->vops->child);
+    const TsElemOps *vops = entry_vops(m, e);
+    if (vops) {
+      TsCounted *c = tsi_child_of(ts_load_ptr((const char *)&e->val), vops->child);
       if (c) visit(c);
     }
   }
@@ -1849,7 +1966,7 @@ void tsi_map_release(TsMap *m) {
     if (m->key_kind == TS_MAP_KEY_STR) ts_str_drop(e->ks);
     else if (m->key_kind == TS_MAP_KEY_OBJ)
       map_release_untraced(e->ks, m->kops);
-    map_release_untraced(ts_load_ptr((const char *)&e->val), m->vops);
+    map_release_untraced(ts_load_ptr((const char *)&e->val), entry_vops(m, e));
   }
 }
 
@@ -1941,6 +2058,7 @@ int64_t tsi_map_slots(const TsMap *m) { return m->used; }
 int tsi_map_at(const TsMap *m, int64_t i, TsString **key, void **val) {
   const MapEntry *e = &m->entries[i];
   if (!e->live || !e->enumerable) return 0;
+  if (e->live == MAP_POISONED) ts_unknown_cast();
   *key = e->ks;
   memcpy(val, &e->val, sizeof *val);
   return 1;
@@ -1949,6 +2067,7 @@ int tsi_map_at(const TsMap *m, int64_t i, TsString **key, void **val) {
 int tsi_map_entry(const TsMap *m, int64_t i, double *kn, void **ks, void **val) {
   const MapEntry *e = &m->entries[i];
   if (!e->live) return 0;
+  if (e->live == MAP_POISONED) ts_unknown_cast();
   *kn = e->kn;
   *ks = e->ks;
   memcpy(val, &e->val, sizeof *val);
@@ -1980,7 +2099,7 @@ TsMap *tsi_map_like(const TsMap *m) {
 // points at. An object key hashes by address, and a copy of one is a different
 // address, so that table is rebuilt the slow way.
 TsMap *tsi_map_dense_copy(const TsMap *m) {
-  if (m->key_kind == TS_MAP_KEY_OBJ) return NULL;
+  if (m->key_kind == TS_MAP_KEY_OBJ || m->poisoned) return NULL;
   TsMap *d = tsi_xalloc_uninit_k(sizeof(TsMap), TS_K_MAP);
   d->rc = 1;
   d->kind = map_kind(m->key_kind, m->kops, m->vops);
@@ -1997,6 +2116,7 @@ TsMap *tsi_map_dense_copy(const TsMap *m) {
   d->property_get = m->property_get;
   d->query = m->query;
   d->iterators = 0;
+  d->poisoned = 0;
   if (m->entries == m->inline_entries) {
     d->entries = d->inline_entries;
   } else {
@@ -2021,6 +2141,11 @@ TsMap *tsi_map_dense_copy(const TsMap *m) {
 // slot the source's index already points at.
 TsMap *ts_dict_from_map(TsMap *m) {
   if (!m) return ts_map_new(TS_MAP_KEY_STR, NULL, NULL);
+  if (m->poisoned) {
+    TsMap *d = ts_map_new(m->key_kind, m->kops, m->vops);
+    ts_map_extend(d, m);
+    return d;
+  }
   TsMap *d = tsi_map_dense_copy(m);
   if (!d) return ts_map_new(m->key_kind, m->kops, m->vops);
   for (int64_t i = 0, n = d->used; i < n; i++) {
@@ -2163,6 +2288,7 @@ static TsArray *record_snapshot(TsMap *m, int values, int all) {
   for (int64_t i = 0; i < len; i++) {
     const MapEntry *entry = &m->entries[tsi_record_position(order, i)];
     if (!entry->live || (!all && !entry->enumerable)) continue;
+    if (values && entry->live == MAP_POISONED) map_poisoned_value();
     void *slot = ts_array_push_slot(a);
     if (values) memcpy(slot, &entry->val, (size_t)width);
     else ts_store_ptr(slot, entry->ks);
@@ -2184,6 +2310,7 @@ TsArray *ts_map_values(TsMap *m) {
   TsArray *a = ts_array_new(width, 0, m->vops);
   for (int64_t i = 0; i < m->used; i++) {
     if (!m->entries[i].live || !m->entries[i].enumerable) continue;
+    if (m->entries[i].live == MAP_POISONED) map_poisoned_value();
     memcpy(ts_array_push_slot(a), &m->entries[i].val, (size_t)width);
   }
   array_retain_all(a);
@@ -2212,7 +2339,15 @@ double *ts_map_walk_kn(TsMap *m, int64_t pos) { return &m->entries[pos].kn; }
 // The key and the value at a position as `unknown`s the caller owns, boxed
 // by what the table holds, for a walk whose type said nothing of them.
 uint64_t ts_map_walk_key_unknown(TsMap *m, int64_t pos) { return map_key_unknown(m, &m->entries[pos]); }
-uint64_t ts_map_walk_val_unknown(TsMap *m, int64_t pos) { return ts_map_slot_unknown(m, &m->entries[pos].val); }
+uint64_t ts_map_walk_val_unknown(TsMap *m, int64_t pos) {
+  const MapEntry *e = &m->entries[pos];
+  if (e->live == MAP_POISONED) {
+    void *cell = ts_load_ptr((const char *)&e->val);
+    tsi_unknown_ops->dup(cell);
+    return (uint64_t)(uintptr_t)cell;
+  }
+  return ts_map_slot_unknown(m, &m->entries[pos].val);
+}
 TsString **ts_map_walk_ks(TsMap *m, int64_t pos) { return &m->entries[pos].ks; }
 uint64_t *ts_map_walk_val(TsMap *m, int64_t pos) { return &m->entries[pos].val; }
 
@@ -3142,6 +3277,12 @@ void ts_map_extend(TsMap *into, TsMap *from) {
   for (int64_t i = 0; i < from->used; i++) {
     if (!from->entries[i].live) continue;
     MapEntry *e = &from->entries[i];
+    // A spread copies the document's value as node does, and it is no more
+    // the declared type in the copy than it was in the source.
+    if (e->live == MAP_POISONED) {
+      ts_map_poison_str(into, e->ks, ts_load_ptr((const char *)&e->val));
+      continue;
+    }
     if (boxes) {
       uint64_t word = ts_map_slot_unknown(from, &e->val);
       ts_map_set_value(into, e->kn, e->ks, word);

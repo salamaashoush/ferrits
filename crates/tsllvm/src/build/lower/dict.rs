@@ -33,7 +33,7 @@ impl<'a> Builder<'a> {
         ty: Ty,
         repr: Repr,
     ) -> RValue {
-        self.map_read(recv, MapKey::Str(key), vty, ty, repr)
+        self.record_read(recv, key, vty, ty, repr)
     }
 
     /// `d[k] = v` through a name declared a record of `unknown`s, where the

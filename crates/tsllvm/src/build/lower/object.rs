@@ -458,11 +458,11 @@ impl<'a> Builder<'a> {
                         _ => Ty::Void,
                     };
                     self.runtime_array(&e, prop, c.span)?;
-                    let helper = if own_names { "ts_record_own_names" } else if prop == "keys" { "ts_record_keys" } else { self.record_values(&e) };
+                    let helper = if own_names { "ts_record_own_names" } else if prop == "keys" { "ts_record_keys" } else { self.record_values(&o, &e) };
                     self.rt_call(helper, vec![o], ty.clone(), repr)
                 }
                 "entries" => {
-                    let values = self.record_values(&v);
+                    let values = self.record_values(&o, &v);
                     self.zip_entries(o, "ts_record_keys", values, &Ty::Str, &v, c.span)?
                 }
                 other => {
@@ -995,10 +995,10 @@ impl<'a> Builder<'a> {
                 Operand::Const(Const::Bool(true))
             }
             Ty::Dict(_) => {
-                let slot_rv = self.rt_call_args("ts_map_slot_str", vec![object.clone(), key.clone()]);
-                self.used_rt.insert("ts_map_slot_str");
-                let slot = self.into_temp(slot_rv, Ty::Undef, Repr::F64);
-                let cond = self.into_temp(RValue::Binary(BinOp::Ne, slot, Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+                // Asked of the entries rather than the index, which leaves out
+                // a name a document gave a value the record does not hold.
+                let has = self.rt_call("ts_map_has_str", vec![object.clone(), key.clone()], Ty::Bool, Repr::Int);
+                let cond = self.into_temp(has, Ty::Bool, Repr::Int);
                 let found = self.fresh();
                 self.terminate(Term::If { cond, then: found, else_: fallback });
                 self.start(found);

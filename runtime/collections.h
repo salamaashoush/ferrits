@@ -195,6 +195,12 @@ extern const TsElemOps ts_elem_iter;
 
 #endif
 void ts_map_extend(TsMap *into, TsMap *from);
+// A record read out of a document keeps a property whose value its type does
+// not hold as poisoned: see `MAP_POISONED` in `collections.c`.
+void ts_map_poison_str(TsMap *m, TsString *key, void *cell);
+void ts_map_missed_str(TsMap *m, TsString *key);
+void ts_map_whole(TsMap *m);
+int32_t ts_map_has_str(TsMap *m, TsString *key);
 
 // The set operations the 2025 standard adds. Each answers a new set and
 // changes neither argument; `collections.c` carries which of the two decides

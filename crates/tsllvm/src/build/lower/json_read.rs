@@ -166,6 +166,28 @@ impl<'a> Builder<'a> {
         })
     }
 
+    /// The kinds of value a slot of this type can be read from, or `None`
+    /// where any can, which is an `unknown`'s.
+    fn json_kinds(&self, t: &Ty) -> Option<Vec<i64>> {
+        let mut kinds = Vec::new();
+        if t.nullish().is_some_and(|n| n.null) {
+            kinds.push(0);
+        }
+        let members = match t.inner() {
+            Ty::Unknown | Ty::Any => return None,
+            Ty::Sum(u) if self.a.cell_sum == Some(*u) => return None,
+            Ty::Sum(u) => self.a.sums[*u as usize].members.clone(),
+            other => vec![other.clone()],
+        };
+        for member in &members {
+            let kind = self.json_token_kind(member)?;
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
+        }
+        Some(kinds)
+    }
+
     /// Whether a document can be read straight into this type.
     fn json_typed(&self, t: &Ty, seen: &mut Vec<u32>) -> bool {
         match t {
@@ -382,8 +404,31 @@ impl<'a> Builder<'a> {
                 self.start(body);
                 let (key, _, _) = self.convert(RValue::Use(Operand::Copy(Place::Local(name))), Ty::Str.opt(), Repr::F64, &Ty::Str, Repr::F64);
                 let key = self.into_temp(key, Ty::Str, Repr::F64);
+                // A value of a kind the record's type does not hold is kept as
+                // the document's own, poisoned, and stops where it is read:
+                // node keeps it and throws where it is used, or never.
+                let stored = self.fresh();
+                if let Some(kinds) = self.json_kinds(elem) {
+                    let kind = self.rt_call("ts_json_read_kind", vec![cursor.clone()], Ty::Num, Repr::Int);
+                    let kind = self.into_temp(kind, Ty::Num, Repr::Int);
+                    let (fits, other) = (self.fresh(), self.fresh());
+                    self.terminate(Term::Switch {
+                        scrutinee: kind,
+                        arms: kinds.into_iter().map(|k| (Const::Int(k), fits)).collect(),
+                        default: other,
+                    });
+                    self.start(other);
+                    let cell = self.rt_call("ts_json_read_unknown", vec![cursor.clone()], Ty::Unknown, Repr::F64);
+                    let cell = self.into_temp(cell, Ty::Unknown, Repr::F64);
+                    let poison = self.rt_call("ts_map_poison_str", vec![record.clone(), key.clone(), cell], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(poison));
+                    self.terminate(Term::Goto(stored));
+                    self.start(fits);
+                }
                 let value = self.json_read(cursor, elem, Repr::F64)?;
                 self.dict_set(record.clone(), key, value);
+                self.terminate(Term::Goto(stored));
+                self.start(stored);
                 let next = self.rt_call("ts_json_read_name", vec![cursor.clone(), Operand::Const(Const::Int(0))], Ty::Str.opt(), Repr::F64);
                 self.emit(StmtKind::Assign(Place::Local(name), next));
                 self.terminate(Term::Goto(head));
