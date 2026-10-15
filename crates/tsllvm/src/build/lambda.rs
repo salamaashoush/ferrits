@@ -1065,7 +1065,7 @@ impl<'a> Builder<'a> {
                 for (i, p) in params.items.iter().enumerate() {
                     let ty = lam.params.get(i).cloned().unwrap_or(Ty::Void);
                     let repr = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
-                    self.bind_param(&p.pattern, ty, repr);
+                    self.bind_param(&p.pattern, p.initializer.as_deref(), ty, repr);
                 }
                 // The rest, which is a field of its own on the parameter list
                 // and so is not one of the items above. Without it the loop
@@ -1081,7 +1081,7 @@ impl<'a> Builder<'a> {
                     let i = params.items.len();
                     let ty = lam.params.get(i).cloned().unwrap_or(Ty::Void);
                     let repr = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
-                    self.bind_param(&rest.rest.argument, ty, repr);
+                    self.bind_param(&rest.rest.argument, None, ty, repr);
                 }
                 // A callback routinely ignores trailing parameters and the
                 // type it was checked against keeps them, so the lifted
@@ -1239,6 +1239,7 @@ impl<'a> Builder<'a> {
     pub(in crate::build) fn bind_param(
         &mut self,
         pattern: &'a BindingPattern<'a>,
+        init: Option<&'a Expression<'a>>,
         ty: Ty,
         repr: Repr,
     ) -> LocalId {
@@ -1264,7 +1265,7 @@ impl<'a> Builder<'a> {
             other => {
                 let l = self.body.new_local(ty.clone(), repr, None);
                 self.body.params.push(l);
-                self.param_patterns.push((other, l, ty, repr));
+                self.param_patterns.push((other, init, l, ty, repr));
                 l
             }
         }
@@ -1272,8 +1273,28 @@ impl<'a> Builder<'a> {
 
     /// Pull the names out of every destructured parameter, once the entry
     /// block exists to hold the loads.
+    /// Each destructured parameter taken apart, its default put in its place
+    /// first where the argument is `undefined`: the pattern reads what the
+    /// default made, so the default cannot wait for `parameter_defaults`.
     pub(in crate::build) fn unpack_params(&mut self) -> R<()> {
-        for (pattern, l, ty, repr) in std::mem::take(&mut self.param_patterns) {
+        for (pattern, init, l, ty, repr) in std::mem::take(&mut self.param_patterns) {
+            let mut ty = ty;
+            if let Some(init) = init {
+                let held = self.into_temp(RValue::Use(Operand::Copy(Place::Local(l))), ty.clone(), repr);
+                let absent = self.is_undefined(held, &ty);
+                if !matches!(absent, Operand::Const(Const::Bool(false))) {
+                    let (use_default, done) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: absent, then: use_default, else_: done });
+                    self.start(use_default);
+                    let (rv, _, _) = self.expr_as(init, &ty, repr)?;
+                    self.emit(StmtKind::Assign(Place::Local(l), rv));
+                    self.terminate(Term::Goto(done));
+                    self.start(done);
+                }
+                if ty.is_opt() && ty.inner().is_ptr() {
+                    ty = ty.inner().clone();
+                }
+            }
             self.bind_pattern(pattern, Operand::Copy(Place::Local(l)), &ty, repr)?;
         }
         Ok(())

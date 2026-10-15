@@ -548,13 +548,13 @@ impl<'a> Builder<'a> {
         for (i, p) in params.items.iter().enumerate() {
             let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
             let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
-            self.bind_param(&p.pattern, ty, repr);
+            self.bind_param(&p.pattern, p.initializer.as_deref(), ty, repr);
         }
         if let Some(rest) = &params.rest {
             let i = params.items.len();
             let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
             let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
-            self.bind_param(&rest.rest.argument, ty, repr);
+            self.bind_param(&rest.rest.argument, None, ty, repr);
         }
 
         let named = params.items.len() + usize::from(params.rest.is_some());
@@ -1062,7 +1062,7 @@ impl<'a> Builder<'a> {
             for (i, p) in m.value.params.items.iter().enumerate() {
                 let ty = params.get(i).cloned().unwrap_or(Ty::Void);
                 let repr = info.ctor_repr.get(i).copied().unwrap_or(Repr::F64);
-                self.bind_param(&p.pattern, ty, repr);
+                self.bind_param(&p.pattern, p.initializer.as_deref(), ty, repr);
             }
         }
 
@@ -1289,13 +1289,13 @@ impl<'a> Builder<'a> {
         for (i, p) in params.items.iter().enumerate() {
             let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
             let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
-            self.bind_param(&p.pattern, ty, repr);
+            self.bind_param(&p.pattern, p.initializer.as_deref(), ty, repr);
         }
         if let Some(rest) = &params.rest {
             let i = params.items.len();
             let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
             let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
-            self.bind_param(&rest.rest.argument, ty, repr);
+            self.bind_param(&rest.rest.argument, None, ty, repr);
         }
 
         let named = params.items.len() + usize::from(params.rest.is_some());
@@ -1444,14 +1444,14 @@ impl<'a> Builder<'a> {
         for (i, p) in params.items.iter().enumerate() {
             let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
             let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
-            self.bind_param(&p.pattern, ty, repr);
+            self.bind_param(&p.pattern, p.initializer.as_deref(), ty, repr);
         }
         // The rest is the last parameter, and the call site already packed it.
         if let Some(rest) = &params.rest {
             let i = params.items.len();
             let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
             let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
-            self.bind_param(&rest.rest.argument, ty, repr);
+            self.bind_param(&rest.rest.argument, None, ty, repr);
         }
 
         let named = params.items.len() + usize::from(params.rest.is_some());

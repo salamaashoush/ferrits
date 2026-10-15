@@ -478,7 +478,7 @@ pub struct Builder<'a> {
     /// the parameters are declared and turned into locals once they all are.
     param_boxes: Vec<(LocalId, SymbolId, Ty, Repr)>,
     /// Destructured parameters, unpacked once the entry block exists.
-    param_patterns: Vec<(&'a BindingPattern<'a>, LocalId, Ty, Repr)>,
+    param_patterns: Vec<(&'a BindingPattern<'a>, Option<&'a Expression<'a>>, LocalId, Ty, Repr)>,
     /// Innermost-last stack of blocks a throw unwinds to. Empty means the
     /// throw leaves the function.
     unwind: Vec<BlockId>,

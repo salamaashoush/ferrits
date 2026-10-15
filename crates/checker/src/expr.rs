@@ -527,6 +527,13 @@ impl<'a> Checker<'a> {
     /// that cannot be `undefined` is not `undefined` where it is read.
     fn remove_optionality_from_declared_type(&mut self, t: TypeId, d: Decl) -> TypeId {
         let AstKind::FormalParameter(p) = self.kind(d) else { return t };
+        // A name bound inside the parameter's pattern is declared by the
+        // parameter here, where `tsc` declares it by its binding element:
+        // the default stands for the whole argument, and `{ n }` of an
+        // optional `n` is still `undefined` where the default omits it.
+        if !matches!(p.pattern, BindingPattern::BindingIdentifier(_)) {
+            return t;
+        }
         let Some(init) = &p.initializer else { return t };
         if !self.has_type_facts(t, TypeFacts::IS_UNDEFINED) {
             return t;
