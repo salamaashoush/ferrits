@@ -5910,6 +5910,13 @@ impl<'a> Infer<'a> {
         for t in &shape_fields {
             collect(t, &mut seen);
         }
+        // A union names its members by id, so `walk` stops at one: a tuple
+        // only a union holds, `Record<string, Stamp | boolean>`'s, is found
+        // here or nowhere.
+        let sum_members: Vec<Ty> = self.a.sums.iter().flat_map(|s| s.members.iter().cloned()).collect();
+        for t in &sum_members {
+            collect(t, &mut seen);
+        }
         for t in seen {
             if let Ty::Tuple(es) = &t
                 && !self.a.tuple_shape.contains_key(es.as_slice())

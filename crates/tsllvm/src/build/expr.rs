@@ -978,7 +978,7 @@ impl<'a> Builder<'a> {
                 if g == Ty::Unknown
                     && !self.guarded
                     && matches!(w, Ty::Sum(_))
-                    && self.a.tagged_members(&w).is_some_and(|ms| ms.iter().any(crate::ty::boxable))
+                    && self.a.tagged_members(&w).is_some_and(|ms| ms.iter().any(|m| crate::ty::boxable(m) || matches!(m, Ty::Tuple(_))))
                 {
                     let v = self.materialise(rv, ty, repr);
                     return self.unknown_as_sum(&v, want, wr).unwrap_or_else(|e| {
@@ -1922,6 +1922,16 @@ impl<'a> Builder<'a> {
             && let Some(adapted) = self.unknown_as(&v, want, Repr::F64)
         {
             return adapted;
+        }
+        // A tuple in a union is a layout under its own tag, and an `unknown`
+        // holds the same value as an array, so a tag test passes it and a
+        // copy of the word would read an array as the layout.
+        if *got.inner() == Ty::Unknown
+            && !self.guarded
+            && matches!(want.inner(), Ty::Sum(_))
+            && self.a.tagged_members(want.inner()).is_some_and(|ms| ms.iter().any(|m| matches!(m, Ty::Tuple(_))))
+        {
+            return self.unknown_as_sum(&v, want, Repr::F64);
         }
         // A sum of `unknown`'s own members read at a layout is the same
         // reading: `"k" in u` leaves an `unknown` as its records and its

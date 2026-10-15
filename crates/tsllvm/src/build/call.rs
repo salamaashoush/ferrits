@@ -2357,27 +2357,31 @@ impl<'a> Builder<'a> {
                     if self.a.tagged_members(at.inner()).is_some() {
                         let tag =
                             self.into_temp(RValue::SumTag(o.clone()), Ty::Num, Repr::Int);
-                        // A tagged type has at most one array
-                        // member, because two would be two shapes a
-                        // narrowing could not tell apart.
+                        // A tagged type has at most one array member, because
+                        // two would be two shapes a narrowing could not tell
+                        // apart, but a tuple is an array to node and sits
+                        // under a tag of its own beside it.
                         let members =
                             self.a.tagged_members(at.inner()).unwrap_or_default();
                         let of = at.inner().clone();
-                        let want = members
+                        let tags: Vec<u8> = members
                             .iter()
-                            .find(|t| matches!(t, Ty::Array(_)))
-                            .and_then(|t| self.a.slot_of(&of, t))
-                            .map(|(_, t)| t);
-                        let rv = match want {
-                            Some(w) => RValue::Binary(
-                                BinOp::Eq,
-                                tag,
-                                Operand::Const(Const::Int(i64::from(w))),
-                            ),
-                            None => {
-                                RValue::Use(Operand::Const(Const::Bool(false)))
-                            }
-                        };
+                            .filter(|t| matches!(t, Ty::Array(_) | Ty::Tuple(_)))
+                            .filter_map(|t| self.a.slot_of(&of, t))
+                            .map(|(_, t)| t)
+                            .collect();
+                        let mut rv = RValue::Use(Operand::Const(Const::Bool(false)));
+                        for w in tags {
+                            let is = RValue::Binary(BinOp::Eq, tag.clone(), Operand::Const(Const::Int(i64::from(w))));
+                            rv = match rv {
+                                RValue::Use(Operand::Const(Const::Bool(false))) => is,
+                                held => {
+                                    let held = self.into_temp(held, Ty::Bool, Repr::Int);
+                                    let is = self.into_temp(is, Ty::Bool, Repr::Int);
+                                    RValue::Binary(BinOp::BitOr, held, is)
+                                }
+                            };
+                        }
                         // A match is an array that went in as the type it is.
                         if members.contains(&Ty::Described) && self.a.described.contains(&Ty::MatchResult) {
                             let array = self.into_temp(rv, Ty::Bool, Repr::Int);
@@ -2387,7 +2391,7 @@ impl<'a> Builder<'a> {
                         }
                         return Ok((rv, Ty::Bool, Repr::Int));
                     }
-                    let yes = matches!(at.inner(), Ty::Array(_));
+                    let yes = matches!(at.inner(), Ty::Array(_) | Ty::Tuple(_));
                     if yes && at.nullish().is_some() {
                         let absent = self.is_nullish(o, &at);
                         return Ok((RValue::Unary(UnOp::Not, absent), Ty::Bool, Repr::Int));

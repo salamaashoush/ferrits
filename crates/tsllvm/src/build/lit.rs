@@ -730,8 +730,10 @@ impl<'a> Builder<'a> {
         // that shape: read into it a slot at a time, each slot narrowed on
         // the way and the program stopped on one that is not what the member
         // says, as `x as T` reads one. `workspaces: string[] | { packages }`
-        // off a package.json is the shape.
-        let arrays: Vec<&Ty> = members.iter().filter(|m| matches!(m.inner(), Ty::Array(_))).collect();
+        // off a package.json is the shape. A tuple is one of the arrays: a
+        // document holds it as an array, and the union holds it as a layout
+        // under a tag of its own.
+        let arrays: Vec<&Ty> = members.iter().filter(|m| matches!(m.inner(), Ty::Array(_) | Ty::Tuple(_))).collect();
         let records: Vec<&Ty> = members
             .iter()
             .filter(|m| matches!(m.inner(), Ty::Dict(_)) || matches!(m.inner(), Ty::Shape(i) if !self.a.shapes[*i as usize].iface))
@@ -744,6 +746,11 @@ impl<'a> Builder<'a> {
             self.start(yes);
             let built = match member.inner() {
                 Ty::Array(elem) => self.unknown_array_as(value, elem)?,
+                Ty::Tuple(items) => {
+                    let source = self.sum_get(&Ty::Unknown, &shape, value.clone());
+                    let source = self.into_temp(source, shape.clone(), Repr::F64);
+                    self.array_tuple(&source, items)?
+                }
                 Ty::Dict(elem) => self.unknown_record_as(value, elem)?,
                 Ty::Shape(i) => self.unknown_shape_as(value, *i)?,
                 _ => unreachable!("filtered above"),
