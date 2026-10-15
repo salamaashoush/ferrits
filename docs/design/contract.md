@@ -278,9 +278,13 @@ the answer.
 - A value in an `unknown`'s described box prints as the type it went in as,
   so `catch (e) { console.log(e) }` prints the class that was thrown; one of a
   type the printer has no walk for stops naming `e instanceof Error` as the
-  fix. The slots of an array or record inside an `unknown` are read only if it
-  went in as one of `unknown`s; one that came from a typed value throws a
-  `TypeError` where node reads its elements. `tests/divergent/unknown_array.ts`.
+  fix. An array or a record of strings, numbers or booleans inside an
+  `unknown` is read through the container, which says what its slots hold;
+  a value stored through the wider name that the slots cannot hold throws a
+  `TypeError` where node stores it
+  (`tests/divergent/typed_array_store_through_unknown.ts`). An array or a
+  record of objects that came from a typed value still throws one where node
+  reads its elements.
   An assertion naming what it holds is not that read: `u as string[]` and
   `u as Config` build the copy an assertion already builds, and ask the
   container what each slot is on the way, so either kind answers.
