@@ -342,7 +342,27 @@ static void bump_retire_tail(TsArena *a) {
   a->free_list[c] = a->bump_ptr;
 }
 
+// Under the address sanitiser every block is the C library's own, so a
+// write through a pointer to one already freed is reported where it is made
+// rather than surfacing later as a free list that hands out rubbish.
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define TSI_ASAN 1
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__)
+#define TSI_ASAN 1
+#endif
+
 static void *raw_alloc(size_t n) {  // `n` is already a multiple of TS_GRAIN
+#ifdef TSI_ASAN
+  void *own = malloc(n);
+  if (!own) {
+    fputs("tsllvm: out of memory\n", stderr);
+    exit(1);
+  }
+  return own;
+#endif
   TsArena *a = &arena;
   size_t c = n / TS_GRAIN;
   if (c < TS_NCLASS) {
@@ -393,6 +413,9 @@ static void raw_free(void *p, size_t n) {
   if (n > TS_SIZE_TAG) memset((char *)p + TS_SIZE_TAG, TS_POISON, n - TS_SIZE_TAG);
 #endif
   size_t c = n / TS_GRAIN;
+#ifdef TSI_ASAN
+  c = TS_NCLASS;
+#endif
   if (c < TS_NCLASS) {
     TsArena *a = &arena;
     ts_store_ptr(p, a->free_list[c]);

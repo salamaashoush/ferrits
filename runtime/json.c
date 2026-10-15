@@ -1486,7 +1486,9 @@ static inline int json_same(const char *a, const char *b, int64_t n) {
 
 static TsString *json_intern(const char *p, int64_t n, uint32_t h) {
   TsString **slot = &tsi_keys[h & (TSI_KEY_SLOTS - 1)];
-  TsString *have = *slot;
+  // Every thread parses through one table, so a name is published whole
+  // and a thread that lost the race to fill a slot reads the winner's.
+  TsString *have = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
   if (have) {
     if (have->len == n && (uint32_t)have->hash == h && json_same(have->data, p, n)) {
       return have;
@@ -1505,7 +1507,13 @@ static TsString *json_intern(const char *p, int64_t n, uint32_t h) {
   s->right = NULL;
   s->u16len = n;
   s->hash = (int32_t)h;
-  *slot = s;
+  TsString *empty = NULL;
+  if (!__atomic_compare_exchange_n(slot, &empty, s, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+    free(bytes);
+    free(s);
+    tsi_stat_release((size_t)n + 1 + sizeof(TsString));
+    return empty->len == n && (uint32_t)empty->hash == h && json_same(empty->data, p, n) ? empty : NULL;
+  }
   return s;
 }
 

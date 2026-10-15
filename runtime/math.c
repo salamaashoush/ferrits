@@ -224,8 +224,10 @@ double ts_math_round(double x) {
 // is the distribution and that two runs differ, and a fixed seed would break
 // the second. So this is the one member here with no byte-identical answer to
 // be held to.
-static uint64_t rng_state[2];
-static int rng_ready;
+// Each thread its own sequence, seeded on its first draw: two threads
+// stepping one state would race on it.
+static _Thread_local uint64_t rng_state[2];
+static _Thread_local int rng_ready;
 
 double ts_math_random(void) {
   if (!rng_ready) {

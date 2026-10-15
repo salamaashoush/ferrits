@@ -83,8 +83,9 @@ typedef struct {
   int bare;
 } Frame;
 
-static Frame stack[32];
-static int top = -1;
+// A thread's own: a worker prints while the main thread does.
+static _Thread_local Frame stack[32];
+static _Thread_local int top = -1;
 
 static void *xgrow(void *p, size_t n) {
   void *q = realloc(p, n);

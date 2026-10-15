@@ -564,7 +564,9 @@ void *ts_array_pop_slot(TsArray *a) {
 
 void *ts_array_shift_slot(TsArray *a) {
   if (a->len == 0) return a->data;
-  static char held[16];
+  // One a thread: a worker shifts its own arrays while the main thread
+  // shifts its, and the slot handed back is read after this returns.
+  static _Thread_local char held[16];
   memcpy(held, a->data, (size_t)a->elem_size);
   memmove(a->data, a->data + a->elem_size, (size_t)((a->len - 1) * a->elem_size));
   a->len--;
