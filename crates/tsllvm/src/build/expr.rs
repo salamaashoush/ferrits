@@ -1936,9 +1936,16 @@ impl<'a> Builder<'a> {
         // A sum of `unknown`'s own members read at a layout is the same
         // reading: `"k" in u` leaves an `unknown` as its records and its
         // described boxes, and either may be what the layout is read out of.
+        // So is one read at a container whose slots are typed, `object as
+        // Record<string, Entry>`: its record member holds cells, and the tag
+        // test alone would hand them over as entries.
+        let typed_container = matches!(want.inner(), Ty::Union(_) | Ty::Tuple(_))
+            || matches!(want.inner(), Ty::Array(e) | Ty::Dict(e) if !matches!(**e, Ty::Unknown | Ty::Any))
+            || (matches!(want.inner(), Ty::Sum(_))
+                && self.a.tagged_members(want.inner()).is_some_and(|ms| ms.iter().any(crate::ty::read_from_unknown_by_conversion)));
         if let Ty::Sum(id) = got.inner()
             && !self.guarded
-            && matches!(want.inner(), Ty::Shape(_))
+            && (matches!(want.inner(), Ty::Shape(_)) || typed_container)
             && {
                 // The box is `unknown`'s member only in a program that
                 // boxes something, and an `object` names it either way.
@@ -1948,6 +1955,9 @@ impl<'a> Builder<'a> {
         {
             let (urv, ut, ur) = self.convert(RValue::Use(v.clone()), got.clone(), r, &Ty::Unknown, Repr::F64);
             let u = self.materialise(urv, ut, ur);
+            if typed_container {
+                return self.checked_narrow(RValue::Use(u), Ty::Unknown, Repr::F64, want);
+            }
             if let Some(adapted) = self.unknown_as(&u, want, Repr::F64) {
                 return adapted;
             }
