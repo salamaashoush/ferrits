@@ -7,6 +7,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // emitted from the static type and the widths are measured here, which is
     // the split `runtime/inspect.c` opens with.
     rt("ts_ins_begin", "void", &["i32"], Flag::NOUNWIND),
+    rt("ts_ins_deep", "i32", &["i32"], Flag::NOUNWIND),
     rt("ts_ins_base", "void", &["ptr", "double"], Flag::NOUNWIND),
     rt("ts_ins_more", "void", &["i64"], Flag::NOUNWIND),
     rt("ts_ins_key", "void", &["ptr"], Flag::NOUNWIND),

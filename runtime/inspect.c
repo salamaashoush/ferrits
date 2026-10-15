@@ -9,10 +9,10 @@
 //
 // What is split between the two halves, and why:
 //
-//   the compiler knows every type ahead of time, so the *walk* is emitted. It
-//     knows that a `{a: {b: {c: number}}}` is three levels deep and writes the
-//     `[Object]` at the depth limit as a constant, where node discovers the
-//     shape at run time and counts as it goes;
+//   the compiler knows every type ahead of time, so the *walk* is emitted,
+//     once a type. Where node writes `[Object]` at the depth limit is asked of
+//     the frames open here (`ts_ins_deep`), so one printer serves every depth
+//     a type is reached at;
 //   the runtime knows the *rendered widths*, which nothing static can, since
 //     whether `{ a: 1, b: 2 }` fits on one line depends on how the numbers
 //     came out. So entries are accumulated here and joined here.
@@ -389,6 +389,12 @@ void ts_ins_arrow(void) {
 }
 
 // ------------------------------------------------------------- the frames
+
+// How many composites are open around the value about to be printed, which is
+// node's `recurseTimes` counted the other way: past `depth` a composite is its
+// kind in brackets. Asked at run time so each type's printer is written once
+// whatever depth it is reached at.
+int32_t ts_ins_deep(int32_t limit) { return top + 1 > limit; }
 
 void ts_ins_begin(int32_t kind) {
   if (top + 1 >= (int)(sizeof stack / sizeof stack[0])) {

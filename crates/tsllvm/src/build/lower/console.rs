@@ -342,7 +342,7 @@ impl<'a> Builder<'a> {
             for (b, m) in plan {
                 self.start(b);
                 if m == Ty::Described {
-                    self.inspect_described(o.clone(), &of, None)?;
+                    self.inspect_described(o.clone(), &of, false)?;
                     self.terminate(Term::Goto(join));
                     continue;
                 }
@@ -367,7 +367,7 @@ impl<'a> Builder<'a> {
         // at the top level is written raw; the same string inside a container
         // is quoted, which is the one place the two disagree.
         if !Self::is_scalar_log(ty) {
-            self.ins_one(o, ty, repr, 0)?;
+            self.ins_one(o, ty, repr)?;
             let built = self.rt_call("ts_ins_take", vec![], Ty::Str, Repr::F64);
             let sv = self.materialise(built, Ty::Str, Repr::F64);
             let rv = self.rt_call("ts_log_str", vec![sv], Ty::Void, Repr::Int);
@@ -417,7 +417,7 @@ impl<'a> Builder<'a> {
     /// A layout's properties, in one of the orders its values were made in.
     /// A value made at this layout, in the order `Object.keys` answers,
     /// which is the order the keys were written and not the layout order.
-    fn ins_layout(&mut self, o: &Operand, sh: u32, depth: u32) -> R<()> {
+    fn ins_layout(&mut self, o: &Operand, sh: u32) -> R<()> {
         let Some(shape) = self.a.shapes.get(sh as usize).cloned() else {
             return err(self.file, Span::default(), "unknown object layout");
         };
@@ -436,13 +436,13 @@ impl<'a> Builder<'a> {
         };
         let owner = FieldOwner::Shape(sh);
         self.each_key_order(base, sh, |b, entry| match entry {
-            Entry::Declared(order, _) => b.inspect_fields(base, sh, &shape, &owner, order, depth),
+            Entry::Declared(order, _) => b.inspect_fields(base, sh, &shape, &owner, order),
             // Printed as a record's entry is, the name and its value both
             // data.
             Entry::Other { key, value } => {
                 let name = b.rt_call("ts_ins_key", vec![key], Ty::Void, Repr::Int);
                 b.emit(StmtKind::Eval(name));
-                b.ins_one(value, &Ty::Unknown, Repr::F64, depth + 1)
+                b.ins_one(value, &Ty::Unknown, Repr::F64)
             }
         })?;
         let end = self.rt_call("ts_ins_end", vec![], Ty::Void, Repr::Int);
@@ -457,7 +457,6 @@ impl<'a> Builder<'a> {
         shape: &crate::infer::Shape,
         owner: &FieldOwner,
         order: &[String],
-        depth: u32,
     ) -> R<()> {
         for name in order {
             let Some((i, f)) = shape.field(name) else { continue };
@@ -513,7 +512,7 @@ impl<'a> Builder<'a> {
                 fty.clone(),
                 frepr,
             );
-            self.ins_one(fv, &fty, frepr, depth + 1)?;
+            self.ins_one(fv, &fty, frepr)?;
             if let Some(after) = join {
                 self.terminate(Term::Goto(after));
                 self.start(after);
@@ -522,8 +521,58 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    pub(in crate::build) fn ins_one(&mut self, o: Operand, ty: &Ty, repr: Repr, depth: u32) -> R<()> {
-        if *ty == Ty::Any { return self.ins_one(o, &Ty::Unknown, repr, depth); }
+    pub(in crate::build) fn ins_one(&mut self, o: Operand, ty: &Ty, repr: Repr) -> R<()> {
+        self.ins_closing(|b| b.ins_one_walk(o, ty, repr))
+    }
+
+    /// Whether the value about to be printed sits past the depth node walks
+    /// to, asked of the frames open around it. Asked as the program runs, so
+    /// each type's printer is one function whatever depth reaches it, where a
+    /// depth known while compiling made a copy of it for every level. Emits
+    /// the test and starts the arm past the limit; `ins_within` ends it.
+    fn ins_past(&mut self) -> BlockId {
+        let limit = Operand::Const(Const::Int(i64::from(self.ins_depth)));
+        let deep = self.rt_call("ts_ins_deep", vec![limit], Ty::Bool, Repr::Int);
+        let deep = self.into_temp(deep, Ty::Bool, Repr::Int);
+        let (past, within) = (self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: deep, then: past, else_: within });
+        self.start(past);
+        within
+    }
+
+    /// The arm past the limit is written: what follows is the walk, which
+    /// meets it where the printer returns.
+    fn ins_within(&mut self, within: BlockId) {
+        let join = self.fresh();
+        self.terminate(Term::Goto(join));
+        self.start(within);
+        self.ins_joins.push(join);
+    }
+
+    /// `[Object]` past the limit, the walk within it.
+    fn ins_deep_word(&mut self, word: &str) {
+        let within = self.ins_past();
+        let w = self.intern(word);
+        let rv = self.rt_call("ts_ins_word", vec![Operand::Const(Const::Str(w))], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        self.ins_within(within);
+    }
+
+    /// A printer whose limit tests meet their walks where it returns.
+    fn ins_closing(&mut self, walk: impl FnOnce(&mut Self) -> R<()>) -> R<()> {
+        let mark = self.ins_joins.len();
+        let done = walk(self);
+        for join in self.ins_joins.split_off(mark).into_iter().rev() {
+            if done.is_ok() {
+                self.terminate(Term::Goto(join));
+                self.start(join);
+            }
+        }
+        done
+    }
+
+    fn ins_one_walk(&mut self, o: Operand, ty: &Ty, repr: Repr) -> R<()> {
+        if *ty == Ty::Any { return self.ins_one(o, &Ty::Unknown, repr); }
         let composite = matches!(
             ty,
             Ty::Array(_) | Ty::ArrayMin(..) | Ty::Tuple(_) | Ty::Map(..) | Ty::Set(_) | Ty::Dict(_)
@@ -533,7 +582,7 @@ impl<'a> Builder<'a> {
             if self.value_inspecting.as_ref() == Some(ty) {
                 self.value_inspecting = None;
             } else {
-                return self.ins_value_called(o, ty, depth);
+                return self.ins_value_called(o, ty);
             }
         }
         let call0 = |b: &mut Self, name: &'static str| {
@@ -599,7 +648,7 @@ impl<'a> Builder<'a> {
             let (urv, ut, ur) =
                 self.convert(RValue::Use(o), ty.clone(), repr, &inner, Repr::F64);
             let uo = self.materialise(urv, ut.clone(), ur);
-            self.ins_one(uo, &ut, ur, depth)?;
+            self.ins_one(uo, &ut, ur)?;
             self.terminate(Term::Goto(done));
             self.start(done);
             return Ok(());
@@ -655,7 +704,7 @@ impl<'a> Builder<'a> {
                 if self.ins_hidden {
                     let at = self.rt_call("ts_regexp_last_index", vec![o], Ty::Num, Repr::F64);
                     let at = self.materialise(at, Ty::Num, Repr::F64);
-                    self.ins_last_index(sv, at, depth)?;
+                    self.ins_last_index(sv, at)?;
                 } else {
                     let rv = self.rt_call("ts_ins_word", vec![sv], Ty::Void, Repr::Int);
                     self.emit(StmtKind::Eval(rv));
@@ -708,7 +757,7 @@ impl<'a> Builder<'a> {
             // has, which for one compiled where it is written is always 0.
             Ty::Regex if self.ins_hidden => {
                 let zero = Operand::Const(Const::F64(0f64.to_bits()));
-                self.ins_last_index(o, zero, depth)?;
+                self.ins_last_index(o, zero)?;
             }
             Ty::Regex => {
                 let rv = self.rt_call("ts_ins_word", vec![o], Ty::Void, Repr::Int);
@@ -734,13 +783,10 @@ impl<'a> Builder<'a> {
                     return Ok(());
                 }
                 // node stops at `depth: 2` and writes the kind in brackets.
-                if depth > self.ins_depth {
-                    match prim {
-                        Some(p) => word(self, &format!("[{}]", p.name())),
-                        None => word(self, "[Array]"),
-                    }
-                    return Ok(());
-                }
+                self.ins_deep_word(&match prim {
+                    Some(p) => format!("[{}]", p.name()),
+                    None => "[Array]".to_string(),
+                });
                 // A match result is an array of the groups and prints as one,
                 // with the two properties node hangs off it after the elements.
                 let is_match = matches!(ty.inner(), Ty::MatchResult);
@@ -830,7 +876,7 @@ impl<'a> Builder<'a> {
                     None => (load, (*elem).clone(), elem_repr),
                 };
                 let ev = self.into_temp(load, et.clone(), er);
-                self.ins_one(ev, &et, er, depth + 1)?;
+                self.ins_one(ev, &et, er)?;
                 self.emit(StmtKind::Assign(
                     Place::Local(idx),
                     RValue::Binary(
@@ -849,7 +895,7 @@ impl<'a> Builder<'a> {
                 );
                 self.emit(StmtKind::Eval(rv));
                 if self.ins_hidden {
-                    self.ins_hidden_entries(&o, prim, len_all, depth)?;
+                    self.ins_hidden_entries(&o, prim, len_all)?;
                 }
                 if is_match {
                     for (key, helper) in
@@ -870,7 +916,7 @@ impl<'a> Builder<'a> {
                         };
                         let v = self.rt_call(helper, vec![o.clone()], vt.clone(), vr);
                         let v = self.into_temp(v, vt.clone(), vr);
-                        self.ins_one(v, &vt, vr, depth + 1)?;
+                        self.ins_one(v, &vt, vr)?;
                     }
                     let k = self.intern("groups");
                     let rv = self.rt_call(
@@ -912,17 +958,14 @@ impl<'a> Builder<'a> {
                         Repr::Int,
                     );
                     self.emit(StmtKind::Eval(rv));
-                    self.ins_one(g, &dict, Repr::F64, depth + 1)?;
+                    self.ins_one(g, &dict, Repr::F64)?;
                     self.terminate(Term::Goto(join));
                     self.start(join);
                 }
                 call0(self, "ts_ins_end");
             }
             Ty::Tuple(items) => {
-                if depth > self.ins_depth {
-                    word(self, "[Array]");
-                    return Ok(());
-                }
+                self.ins_deep_word("[Array]");
                 let Ty::Tuple(_) = ty.inner() else { unreachable!() };
                 let begin = self.rt_call(
                     "ts_ins_begin",
@@ -933,23 +976,20 @@ impl<'a> Builder<'a> {
                 self.emit(StmtKind::Eval(begin));
                 self.walk_tuple(&o, &items, |b, _, ty, load| {
                     let field = b.materialise(load, ty.clone(), Repr::F64);
-                    b.ins_one(field, ty, Repr::F64, depth + 1)
+                    b.ins_one(field, ty, Repr::F64)
                 })?;
                 call0(self, "ts_ins_end");
             }
             Ty::Shape(sh) => {
-                if depth > self.ins_depth {
-                    word(self, "[Object]");
-                    return Ok(());
-                }
-                self.ins_layout_called(o, sh, depth)?;
+                self.ins_deep_word("[Object]");
+                self.ins_layout_called(o, sh)?;
             }
             // A discriminated union prints as whichever member the layout
             // number in its header says it is.
             Ty::Union(_) => {
                 let of = ty.inner().clone();
                 self.dispatch_members(o, &of, Ty::Void, Repr::Int, Span::default(), |b, value, member| {
-                    b.ins_one(value, &member, Repr::F64, depth)?;
+                    b.ins_one(value, &member, Repr::F64)?;
                     Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
                 })?;
             }
@@ -987,7 +1027,7 @@ impl<'a> Builder<'a> {
                 for (b, m) in plan {
                     self.start(b);
                     if m == Ty::Described {
-                        self.inspect_described(o.clone(), &of, Some(depth))?;
+                        self.inspect_described(o.clone(), &of, true)?;
                         self.terminate(Term::Goto(join));
                         continue;
                     }
@@ -997,7 +1037,7 @@ impl<'a> Builder<'a> {
                     // an integer, so `0.1` printed as `0`.
                     let mr = Repr::F64;
                     let inner = self.tagged_member_read(&of, &m, o.clone(), mr);
-                    self.ins_one(inner, &m, mr, depth)?;
+                    self.ins_one(inner, &m, mr)?;
                     self.terminate(Term::Goto(join));
                 }
                 self.start(default);
@@ -1011,10 +1051,7 @@ impl<'a> Builder<'a> {
             // no arrows, because in JavaScript it *is* an object and node has
             // no idea a table is what holds it.
             Ty::Dict(vt) => {
-                if depth > self.ins_depth {
-                    word(self, "[Object]");
-                    return Ok(());
-                }
+                self.ins_deep_word("[Object]");
                 let vt = (*vt).clone();
                 // `[Object: null prototype] ` where the table says so, which
                 // is what `querystring.parse` answers and what node prints in
@@ -1038,14 +1075,11 @@ impl<'a> Builder<'a> {
                 let values = self.record_values(&o, &vt);
                 let va = self.ins_snapshot(o, values, &vt)?;
                 let vr = self.a.elem_repr(&vt);
-                self.ins_pairs(ka, va, &Ty::Str, Repr::F64, &vt, vr, depth, true)?;
+                self.ins_pairs(ka, va, &Ty::Str, Repr::F64, &vt, vr, true)?;
                 call0(self, "ts_ins_end");
             }
             Ty::Map(kt, vt) => {
-                if depth > self.ins_depth {
-                    word(self, "[Object]");
-                    return Ok(());
-                }
+                self.ins_deep_word("[Object]");
                 let (kt, vt) = ((*kt).clone(), (*vt).clone());
                 let begin = self.rt_call(
                     "ts_ins_begin",
@@ -1059,14 +1093,11 @@ impl<'a> Builder<'a> {
                 let va = self.ins_snapshot(o, "ts_map_values", &vt)?;
                 let kr = self.a.elem_repr(&kt);
                 let vr = self.a.elem_repr(&vt);
-                self.ins_pairs(ka, va, &kt, kr, &vt, vr, depth, false)?;
+                self.ins_pairs(ka, va, &kt, kr, &vt, vr, false)?;
                 call0(self, "ts_ins_end");
             }
             Ty::Set(et) => {
-                if depth > self.ins_depth {
-                    word(self, "[Object]");
-                    return Ok(());
-                }
+                self.ins_deep_word("[Object]");
                 let et = (*et).clone();
                 let begin = self.rt_call(
                     "ts_ins_begin",
@@ -1080,14 +1111,14 @@ impl<'a> Builder<'a> {
                 // values nothing reads.
                 let ea = self.ins_snapshot(o, "ts_map_keys", &et)?;
                 let er = self.a.elem_repr(&et);
-                self.ins_pairs(ea, None, &et, er, &et, er, depth, false)?;
+                self.ins_pairs(ea, None, &et, er, &et, er, false)?;
                 call0(self, "ts_ins_end");
             }
-            Ty::Class(class) => self.ins_class_called(o, &class, depth)?,
-            Ty::Fn(_) => self.ins_function(o, depth)?,
+            Ty::Class(class) => self.ins_class_called(o, &class)?,
+            Ty::Fn(_) => self.ins_function(o)?,
             // A view prints as the value it holds, which is the value's own
             // type and every property it has.
-            Ty::Iface(view) => self.view_walk(o, view, crate::build::witness::PropertyAccess::Inspect(depth)),
+            Ty::Iface(view) => self.view_walk(o, view, crate::build::witness::PropertyAccess::Inspect),
             other => {
                 return err(
                     self.file,
@@ -1103,7 +1134,7 @@ impl<'a> Builder<'a> {
     /// the properties a program set on it; under `showHidden` its `length`,
     /// its `name` and, for one with a prototype, the prototype, whose
     /// `constructor` is the function again.
-    fn ins_function(&mut self, o: Operand, depth: u32) -> R<()> {
+    fn ins_function(&mut self, o: Operand) -> R<()> {
         self.fn_meta_used = true;
         let str_const = |b: &mut Self, s: &str| Operand::Const(Const::Str(b.intern(s)));
         let header = self.rt_call("ts_fn_inspect", vec![o.clone()], Ty::Str, Repr::F64);
@@ -1117,23 +1148,23 @@ impl<'a> Builder<'a> {
         // Past the depth node walks to, a function with properties is its
         // constructor's name and nothing of it is read: the walk below reads
         // each property as `unknown`, which may hold a function again.
-        if depth > self.ins_depth {
-            let none = self.into_temp(RValue::Binary(BinOp::Eq, count, Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+        let within = self.ins_past();
+        {
+            let none = self.into_temp(RValue::Binary(BinOp::Eq, count.clone(), Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
             let (bare, brief) = (self.fresh(), self.fresh());
             self.terminate(Term::If { cond: none, then: bare, else_: brief });
             self.start(bare);
-            let rv = self.rt_call("ts_ins_word", vec![header], Ty::Void, Repr::Int);
+            let rv = self.rt_call("ts_ins_word", vec![header.clone()], Ty::Void, Repr::Int);
             self.emit(StmtKind::Eval(rv));
             self.terminate(Term::Goto(join));
             self.start(brief);
-            let word = self.rt_call("ts_fn_inspect_brief", vec![o], Ty::Str, Repr::F64);
+            let word = self.rt_call("ts_fn_inspect_brief", vec![o.clone()], Ty::Str, Repr::F64);
             let word = self.materialise(word, Ty::Str, Repr::F64);
             let rv = self.rt_call("ts_ins_word", vec![word], Ty::Void, Repr::Int);
             self.emit(StmtKind::Eval(rv));
             self.terminate(Term::Goto(join));
-            self.start(join);
-            return Ok(());
         }
+        self.start(within);
         if !hidden {
             let none = self.into_temp(RValue::Binary(BinOp::Eq, count, Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
             let (bare, full) = (self.fresh(), self.fresh());
@@ -1184,7 +1215,7 @@ impl<'a> Builder<'a> {
             b.emit(StmtKind::Eval(rv));
             let value = b.rt_call("ts_function_property_get", vec![o.clone(), key, Operand::Const(Const::Int(1))], Ty::Unknown, Repr::F64);
             let value = b.materialise(value, Ty::Unknown, Repr::F64);
-            b.ins_one(value, &Ty::Unknown, Repr::F64, depth + 1)
+            b.ins_one(value, &Ty::Unknown, Repr::F64)
         })?;
         if hidden {
             let key = |b: &mut Self, name: &str| {
@@ -1195,11 +1226,11 @@ impl<'a> Builder<'a> {
             key(self, "length");
             let length = self.rt_call("ts_fn_length", vec![o.clone()], Ty::Num, Repr::F64);
             let length = self.materialise(length, Ty::Num, Repr::F64);
-            self.ins_one(length, &Ty::Num, Repr::F64, depth + 1)?;
+            self.ins_one(length, &Ty::Num, Repr::F64)?;
             key(self, "name");
             let name = self.rt_call("ts_fn_name", vec![o.clone()], Ty::Str, Repr::F64);
             let name = self.materialise(name, Ty::Str, Repr::F64);
-            self.ins_one(name, &Ty::Str, Repr::F64, depth + 1)?;
+            self.ins_one(name, &Ty::Str, Repr::F64)?;
             // An ordinary function's prototype is an object whose
             // `constructor` is the function, and a generator's is the object
             // its calls inherit from, which names what it makes.
@@ -1233,7 +1264,7 @@ impl<'a> Builder<'a> {
                 self.emit(StmtKind::Eval(rv));
                 key(self, "Symbol(Symbol.toStringTag)");
                 let tag = str_const(self, made);
-                self.ins_one(tag, &Ty::Str, Repr::F64, depth + 2)?;
+                self.ins_one(tag, &Ty::Str, Repr::F64)?;
                 let rv = self.rt_call("ts_ins_end", vec![], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(rv));
                 self.terminate(Term::Goto(none));
@@ -1247,7 +1278,7 @@ impl<'a> Builder<'a> {
             self.terminate(Term::If { cond: tagged, then: yes, else_: no });
             self.start(yes);
             key(self, "Symbol(Symbol.toStringTag)");
-            self.ins_one(tag, &Ty::Str, Repr::F64, depth + 1)?;
+            self.ins_one(tag, &Ty::Str, Repr::F64)?;
             self.terminate(Term::Goto(no));
             self.start(no);
         }
@@ -1259,7 +1290,7 @@ impl<'a> Builder<'a> {
     }
 
     /// A pattern as `showHidden` writes it: its source, then `lastIndex`.
-    fn ins_last_index(&mut self, text: Operand, at: Operand, depth: u32) -> R<()> {
+    fn ins_last_index(&mut self, text: Operand, at: Operand) -> R<()> {
         let space = Operand::Const(Const::Str(self.intern(" ")));
         let head = self.rt_call("ts_str_concat", vec![text, space], Ty::Str, Repr::F64);
         let head = self.materialise(head, Ty::Str, Repr::F64);
@@ -1270,7 +1301,7 @@ impl<'a> Builder<'a> {
         let key = Operand::Const(Const::Str(self.intern("lastIndex")));
         let rv = self.rt_call("ts_ins_hidden_key", vec![key], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(rv));
-        self.ins_one(at, &Ty::Num, Repr::F64, depth + 1)?;
+        self.ins_one(at, &Ty::Num, Repr::F64)?;
         let rv = self.rt_call("ts_ins_end", vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(rv));
         Ok(())
@@ -1289,14 +1320,14 @@ impl<'a> Builder<'a> {
     /// A class instance as node writes one, by the class the value is rather
     /// than the one its type names: where subclasses of that one are made, the
     /// object's header says which, and each prints its own fields.
-    fn ins_class(&mut self, o: Operand, class: &str, depth: u32) -> R<()> {
+    fn ins_class(&mut self, o: Operand, class: &str) -> R<()> {
         let candidates: Vec<String> = self.a.class_order.iter()
             .filter(|k| self.a.instantiated.contains(*k) && crate::infer::Infer::derives_from(self.a, k, class))
             .cloned()
             .collect();
         if candidates.len() <= 1 || !self.a.classes.get(class).is_some_and(|c| c.polymorphic) {
             let k = candidates.first().filter(|k| k.as_str() == class).cloned().unwrap_or_else(|| class.to_string());
-            return self.ins_instance_called(o, &k, depth);
+            return self.ins_instance_called(o, &k);
         }
         let which = self.into_temp(RValue::UnionIndex(o.clone()), Ty::Num, Repr::Int);
         let join = self.fresh();
@@ -1312,11 +1343,11 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Switch { scrutinee: which, arms, default });
         for (block, k) in plan {
             self.start(block);
-            self.ins_instance_called(o.clone(), &k, depth)?;
+            self.ins_instance_called(o.clone(), &k)?;
             self.terminate(Term::Goto(join));
         }
         self.start(default);
-        self.ins_instance_called(o, class, depth)?;
+        self.ins_instance_called(o, class)?;
         self.terminate(Term::Goto(join));
         self.start(join);
         Ok(())
@@ -1345,7 +1376,11 @@ impl<'a> Builder<'a> {
     /// base's first and each class's in the order it declares them, which
     /// is the order the fields are defined in when the object is made. A
     /// private `#` field is not a property and is not written.
-    fn ins_instance(&mut self, o: Operand, class: &str, depth: u32) -> R<()> {
+    fn ins_instance(&mut self, o: Operand, class: &str) -> R<()> {
+        self.ins_closing(|b| b.ins_instance_walk(o, class))
+    }
+
+    fn ins_instance_walk(&mut self, o: Operand, class: &str) -> R<()> {
         let Some(info) = self.a.classes.get(class).cloned() else {
             return err(self.file, Span::default(), format!("console.log cannot print a `{class}`"));
         };
@@ -1354,15 +1389,10 @@ impl<'a> Builder<'a> {
                 "console.log cannot print a `{class}` yet: a class over a runtime value prints as that value, which this walk does not reach"));
         }
         if self.a.builtin_error && crate::infer::Infer::derives_from(self.a, class, "Error") {
-            return self.ins_error(o, class, &info, depth);
+            return self.ins_error(o, class, &info);
         }
         let name = self.class_js_name(class);
-        if depth > self.ins_depth {
-            let word = self.intern(&format!("[{name}]"));
-            let rv = self.rt_call("ts_ins_word", vec![Operand::Const(Const::Str(word))], Ty::Void, Repr::Int);
-            self.emit(StmtKind::Eval(rv));
-            return Ok(());
-        }
+        self.ins_deep_word(&format!("[{name}]"));
         if !name.is_empty() {
             let brace = self.intern(&format!("{name} "));
             let rv = self.rt_call("ts_ins_brace", vec![Operand::Const(Const::Str(brace))], Ty::Void, Repr::Int);
@@ -1377,7 +1407,7 @@ impl<'a> Builder<'a> {
             self.emit(StmtKind::Eval(rv));
             let Some((rv, t, r)) = self.named_field_value(&o, &ty, &field.name, Span::default())? else { continue };
             let v = self.materialise(rv, t.clone(), r);
-            self.ins_one(v, &t, r, depth + 1)?;
+            self.ins_one(v, &t, r)?;
         }
         let rv = self.rt_call("ts_ins_end", vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(rv));
@@ -1388,7 +1418,7 @@ impl<'a> Builder<'a> {
     /// error here: `[Name: message]` in brackets, the class named in front
     /// where it is not the error's `name`, and after it the fields its class
     /// adds and a `cause` or an aggregate's `errors` where there is one.
-    fn ins_error(&mut self, o: Operand, class: &str, info: &crate::infer::ClassInfo, depth: u32) -> R<()> {
+    fn ins_error(&mut self, o: Operand, class: &str, info: &crate::infer::ClassInfo) -> R<()> {
         let ty = Ty::Class(class.to_string());
         let read = |b: &mut Self, name: &str| -> R<Option<(Operand, Ty, Repr)>> {
             Ok(b.named_field_value(&o, &ty, name, Span::default())?
@@ -1445,14 +1475,7 @@ impl<'a> Builder<'a> {
             self.terminate(Term::Goto(join));
             self.start(full);
         }
-        if depth > self.ins_depth {
-            let word = self.intern(&format!("[{js_name}]"));
-            let rv = self.rt_call("ts_ins_word", vec![Operand::Const(Const::Str(word))], Ty::Void, Repr::Int);
-            self.emit(StmtKind::Eval(rv));
-            self.terminate(Term::Goto(join));
-            self.start(join);
-            return Ok(());
-        }
+        self.ins_deep_word(&format!("[{js_name}]"));
         let rv = self.rt_call("ts_ins_begin", vec![Operand::Const(Const::Int(0))], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(rv));
         let rv = self.rt_call("ts_ins_stack", vec![header], Ty::Void, Repr::Int);
@@ -1478,7 +1501,7 @@ impl<'a> Builder<'a> {
             let rv = self.rt_call("ts_ins_key", vec![Operand::Const(Const::Str(key))], Ty::Void, Repr::Int);
             self.emit(StmtKind::Eval(rv));
             if let Some((v, t, r)) = value {
-                self.ins_one(v, &t, r, depth + 1)?;
+                self.ins_one(v, &t, r)?;
             }
             if let Some(gone) = skip {
                 self.terminate(Term::Goto(gone));
@@ -1492,7 +1515,7 @@ impl<'a> Builder<'a> {
             let key = self.intern("cause");
             let rv = self.rt_call("ts_ins_hidden_key", vec![Operand::Const(Const::Str(key))], Ty::Void, Repr::Int);
             self.emit(StmtKind::Eval(rv));
-            self.ins_one(c, &t, r, depth + 1)?;
+            self.ins_one(c, &t, r)?;
             self.terminate(Term::Goto(no));
             self.start(no);
         }
@@ -1500,7 +1523,7 @@ impl<'a> Builder<'a> {
             let key = self.intern("errors");
             let rv = self.rt_call("ts_ins_hidden_key", vec![Operand::Const(Const::Str(key))], Ty::Void, Repr::Int);
             self.emit(StmtKind::Eval(rv));
-            self.ins_one(v, &t, r, depth + 1)?;
+            self.ins_one(v, &t, r)?;
         }
         let rv = self.rt_call("ts_ins_end", vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(rv));
@@ -1514,19 +1537,19 @@ impl<'a> Builder<'a> {
     /// cause and the properties after them, was the whole of it again at
     /// every `console.log`, and once more for each class under it where
     /// the value may be any of them.
-    fn ins_class_called(&mut self, value: Operand, class: &str, depth: u32) -> R<()> {
-        self.ins_called(value, class, false, depth)
+    fn ins_class_called(&mut self, value: Operand, class: &str) -> R<()> {
+        self.ins_called(value, class, false)
     }
 
     /// The same for the class a value is known to be.
-    fn ins_instance_called(&mut self, value: Operand, class: &str, depth: u32) -> R<()> {
-        self.ins_called(value, class, true, depth)
+    fn ins_instance_called(&mut self, value: Operand, class: &str) -> R<()> {
+        self.ins_called(value, class, true)
     }
 
     /// A value made of others printed by the one function that prints its
     /// type at this depth.
-    fn ins_value_called(&mut self, value: Operand, ty: &Ty, depth: u32) -> R<()> {
-        let key = (ty.clone(), depth, self.ins_depth, self.ins_hidden);
+    fn ins_value_called(&mut self, value: Operand, ty: &Ty) -> R<()> {
+        let key = (ty.clone(), self.ins_depth, self.ins_hidden);
         let name = if let Some(name) = self.value_inspectors.get(&key) { name.clone() } else {
             let name = format!("ts.inspect.value.{}", self.value_inspectors.len());
             self.value_inspectors.insert(key, name.clone());
@@ -1537,7 +1560,7 @@ impl<'a> Builder<'a> {
             let entry = self.fresh();
             self.start_entry(entry);
             let outer = self.value_inspecting.replace(ty.clone());
-            let built = self.ins_one(Operand::Copy(Place::Local(input)), ty, Repr::F64, depth);
+            let built = self.ins_one(Operand::Copy(Place::Local(input)), ty, Repr::F64);
             self.value_inspecting = outer;
             self.terminate(Term::Return(None));
             let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
@@ -1552,8 +1575,8 @@ impl<'a> Builder<'a> {
 
     /// A layout's value printed by the one function that prints it at this
     /// depth, whichever wider layout it was made at.
-    fn ins_layout_called(&mut self, value: Operand, shape: u32, depth: u32) -> R<()> {
-        let key = (shape, depth, self.ins_depth, self.ins_hidden);
+    fn ins_layout_called(&mut self, value: Operand, shape: u32) -> R<()> {
+        let key = (shape, self.ins_depth, self.ins_hidden);
         let name = if let Some(name) = self.layout_inspectors.get(&key) { name.clone() } else {
             let name = format!("ts.inspect.layout.{}", self.layout_inspectors.len());
             self.layout_inspectors.insert(key, name.clone());
@@ -1564,7 +1587,7 @@ impl<'a> Builder<'a> {
             let entry = self.fresh();
             self.start_entry(entry);
             let value = Operand::Copy(Place::Local(input));
-            let built = self.each_widened(&value, shape, |b, value, layout| b.ins_layout(&value, layout, depth));
+            let built = self.each_widened(&value, shape, |b, value, layout| b.ins_layout(&value, layout));
             self.terminate(Term::Return(None));
             let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
             self.swap_in(saved);
@@ -1576,8 +1599,8 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    fn ins_called(&mut self, value: Operand, class: &str, own: bool, depth: u32) -> R<()> {
-        let key = (class.to_string(), own, depth, self.ins_depth, self.ins_hidden);
+    fn ins_called(&mut self, value: Operand, class: &str, own: bool) -> R<()> {
+        let key = (class.to_string(), own, self.ins_depth, self.ins_hidden);
         let name = if let Some(name) = self.class_inspectors.get(&key) { name.clone() } else {
             let name = format!("ts.inspect.class.{}", self.class_inspectors.len());
             self.class_inspectors.insert(key, name.clone());
@@ -1588,7 +1611,7 @@ impl<'a> Builder<'a> {
             let entry = self.fresh();
             self.start_entry(entry);
             let value = Operand::Copy(Place::Local(input));
-            let built = if own { self.ins_instance(value, class, depth) } else { self.ins_class(value, class, depth) };
+            let built = if own { self.ins_instance(value, class) } else { self.ins_class(value, class) };
             self.terminate(Term::Return(None));
             let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
             self.swap_in(saved);
@@ -1600,8 +1623,8 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    fn inspect_described(&mut self, value: Operand, source: &Ty, depth: Option<u32>) -> R<()> {
-        let key = (source.clone(), depth, self.ins_depth, self.ins_hidden);
+    fn inspect_described(&mut self, value: Operand, source: &Ty, nested: bool) -> R<()> {
+        let key = (source.clone(), nested, self.ins_depth, self.ins_hidden);
         let name = if let Some(name) = self.described_inspectors.get(&key) { name.clone() } else {
             let name = format!("ts.inspect.described.{}", self.described_inspectors.len());
             self.described_inspectors.insert(key, name.clone());
@@ -1611,7 +1634,7 @@ impl<'a> Builder<'a> {
             self.body.params.push(input);
             let entry = self.fresh();
             self.start_entry(entry);
-            let built = self.inspect_described_body(Operand::Copy(Place::Local(input)), source, depth);
+            let built = self.inspect_described_body(Operand::Copy(Place::Local(input)), source, nested);
             self.terminate(Term::Return(None));
             let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
             self.swap_in(saved);
@@ -1623,7 +1646,7 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    fn inspect_described_body(&mut self, value: Operand, source: &Ty, depth: Option<u32>) -> R<()> {
+    fn inspect_described_body(&mut self, value: Operand, source: &Ty, nested: bool) -> R<()> {
         let join = self.fresh();
         // What a box holds is printed as the type it went in as, which for a
         // class is then its own class's walk: a thrown `TypeError` caught as
@@ -1640,7 +1663,7 @@ impl<'a> Builder<'a> {
             self.start(found);
             let raw = RValue::SumGet { value: value.clone(), ty: ty.clone(), slot: crate::ty::SumSlot::Desc };
             let raw = self.into_temp(raw, ty.clone(), Repr::F64);
-            if let Some(depth) = depth { self.ins_one(raw, &ty, Repr::F64, depth)?; }
+            if nested { self.ins_one(raw, &ty, Repr::F64)?; }
             else { self.log_one(raw, &ty, Repr::F64)?; }
             self.terminate(Term::Goto(join));
             self.start(next);
@@ -1705,7 +1728,6 @@ impl<'a> Builder<'a> {
         kr: Repr,
         vt: &Ty,
         vr: Repr,
-        depth: u32,
         as_property: bool,
     ) -> R<()> {
         let Some(kbase) = keys else {
@@ -1748,7 +1770,7 @@ impl<'a> Builder<'a> {
             let rv = self.rt_call("ts_ins_key", vec![kv], Ty::Void, Repr::Int);
             self.emit(StmtKind::Eval(rv));
         } else {
-            self.ins_one(kv, kt, kr, depth + 1)?;
+            self.ins_one(kv, kt, kr)?;
         }
         if let Some(vbase) = values {
             if !as_property {
@@ -1763,7 +1785,7 @@ impl<'a> Builder<'a> {
                 vt.clone(),
                 vr,
             );
-            self.ins_one(vv, vt, vr, depth + 1)?;
+            self.ins_one(vv, vt, vr)?;
         }
         self.emit(StmtKind::Assign(
             Place::Local(idx),
@@ -2021,7 +2043,7 @@ impl<'a> Builder<'a> {
                     let keys = match entry {
                         Entry::Declared(keys, _) => keys,
                         Entry::Other { key, value } => {
-                            b.ins_one(value, &Ty::Unknown, Repr::F64, 2)?;
+                            b.ins_cell(value, &Ty::Unknown, Repr::F64)?;
                             let built = b.rt_call("ts_ins_take", vec![], Ty::Str, Repr::F64);
                             let cell = b.materialise(built, Ty::Str, Repr::F64);
                             let rv = b.rt_call("ts_table_named", vec![key, cell], Ty::Void, Repr::Int);
@@ -2043,7 +2065,7 @@ impl<'a> Builder<'a> {
                             fty.clone(),
                             frepr,
                         );
-                        b.ins_one(fv, &fty, frepr, 2)?;
+                        b.ins_cell(fv, &fty, frepr)?;
                         let built = b.rt_call("ts_ins_take", vec![], Ty::Str, Repr::F64);
                         let sv = b.materialise(built, Ty::Str, Repr::F64);
                         let key = Operand::Const(Const::Str(b.intern(name)));
@@ -2096,10 +2118,18 @@ impl<'a> Builder<'a> {
         Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
     }
 
+    /// A table's cell, which node inspects at `depth: 0`.
+    fn ins_cell(&mut self, o: Operand, ty: &Ty, repr: Repr) -> R<()> {
+        let limit = std::mem::replace(&mut self.ins_depth, 0);
+        let written = self.ins_one(o, ty, repr);
+        self.ins_depth = limit;
+        written
+    }
+
     /// One cell, inspected at the depth node uses for a table: the value shows
     /// one level and anything inside it is the kind in brackets.
     fn table_cell(&mut self, o: Operand, ty: &Ty, repr: Repr) -> R<()> {
-        self.ins_one(o, ty, repr, 2)?;
+        self.ins_cell(o, ty, repr)?;
         let built = self.rt_call("ts_ins_take", vec![], Ty::Str, Repr::F64);
         let sv = self.materialise(built, Ty::Str, Repr::F64);
         let rv = self.rt_call("ts_table_cell", vec![sv], Ty::Void, Repr::Int);
@@ -2185,7 +2215,7 @@ impl<'a> Builder<'a> {
             // `undefined` where nothing is there.
             let first = self.logged_values(c)?.into_iter().next();
             let write = |b: &mut Self, o: Operand, t: Ty, r: Repr| -> R<()> {
-                b.ins_one(o, &t, r, 0)?;
+                b.ins_one(o, &t, r)?;
                 let built = b.rt_call("ts_ins_take", vec![], Ty::Str, Repr::F64);
                 let sv = b.materialise(built, Ty::Str, Repr::F64);
                 let rv = b.rt_call("ts_log_raw", vec![sv], Ty::Void, Repr::Int);
@@ -2389,7 +2419,7 @@ impl<'a> Builder<'a> {
                     self.ins_depth = 4;
                     self.ins_hidden = true;
                 }
-                let written = self.ins_one(o, ty, repr, 0);
+                let written = self.ins_one(o, ty, repr);
                 self.ins_depth = depth;
                 self.ins_hidden = shown;
                 written?;
@@ -2405,13 +2435,13 @@ impl<'a> Builder<'a> {
     /// What `showHidden` adds after an array's elements: its `length`, and for
     /// a typed array the five accessors node lists in its place, the buffer
     /// written with only its own length, as node writes a typed array's.
-    fn ins_hidden_entries(&mut self, o: &Operand, prim: Option<crate::ty::Prim>, len: Operand, depth: u32) -> R<()> {
+    fn ins_hidden_entries(&mut self, o: &Operand, prim: Option<crate::ty::Prim>, len: Operand) -> R<()> {
         let key = |b: &mut Self, name: &str| {
             let k = b.intern(name);
             let rv = b.rt_call("ts_ins_hidden_key", vec![Operand::Const(Const::Str(k))], Ty::Void, Repr::Int);
             b.emit(StmtKind::Eval(rv));
         };
-        let int = |b: &mut Self, v: Operand| -> R<()> { b.ins_one(v, &Ty::Num, Repr::Int, depth + 1) };
+        let int = |b: &mut Self, v: Operand| -> R<()> { b.ins_one(v, &Ty::Num, Repr::Int) };
         let Some(p) = prim else {
             key(self, "length");
             return int(self, len);
@@ -2485,7 +2515,7 @@ impl<'a> Builder<'a> {
             // `%s` inspects what is not a primitive at `depth: 0`, so what is
             // inside it is its kind in brackets.
             let depth = std::mem::replace(&mut self.ins_depth, 0);
-            let written = self.ins_one(o, ty, repr, 0);
+            let written = self.ins_one(o, ty, repr);
             self.ins_depth = depth;
             written?;
             let built = self.rt_call("ts_ins_take", vec![], Ty::Str, Repr::F64);
@@ -2577,7 +2607,7 @@ impl<'a> Builder<'a> {
             let o = self.materialise(rv, t.clone(), r);
             // `dir` quotes a bare string, which is where it differs from `log`
             // handing the same string straight through.
-            self.ins_one(o, &t, r, 0)?;
+            self.ins_one(o, &t, r)?;
             let built = self.rt_call("ts_ins_take", vec![], Ty::Str, Repr::F64);
             let sv = self.materialise(built, Ty::Str, Repr::F64);
             let rv = self.rt_call("ts_log_str", vec![sv], Ty::Void, Repr::Int);

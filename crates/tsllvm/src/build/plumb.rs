@@ -55,6 +55,7 @@ impl<'a> Builder<'a> {
             class_inspectors: HashMap::default(),
             layout_inspectors: HashMap::default(),
             value_inspectors: HashMap::default(),
+            ins_joins: Vec::new(),
             value_inspecting: None,
             json_described: None,
             refused: None,

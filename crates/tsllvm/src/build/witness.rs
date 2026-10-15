@@ -12,7 +12,7 @@ pub(super) enum PropertyAccess {
     /// The value written as JSON into the writer `ts_json_active` answers.
     Json,
     /// The value printed at this depth into the inspector's buffer.
-    Inspect(u32),
+    Inspect,
     /// The value's own property names, as `Object.keys` answers them.
     Keys,
     /// Whether the value holds the member as something to call, which an
@@ -239,9 +239,9 @@ impl<'a> Builder<'a> {
                     .then(|| Operand::Const(Const::Str(self.intern(member))))
             }
         };
-        let built = if let PropertyAccess::Inspect(depth) = access {
+        let built = if let PropertyAccess::Inspect = access {
             let absent = Operand::Const(Const::Undef);
-            self.ins_one(absent, &Ty::Undef, Repr::F64, depth).map(|()| self.terminate(Term::Return(None)))
+            self.ins_one(absent, &Ty::Undef, Repr::F64).map(|()| self.terminate(Term::Return(None)))
         } else {
             let absent = Operand::Const(Const::Int(0));
             let throws = match (access, key) {
@@ -288,7 +288,7 @@ impl<'a> Builder<'a> {
         }
         // What a view holds is written and printed as the value it is, with
         // every property it has, so the entry is that value's own walk.
-        if matches!(access, PropertyAccess::Json | PropertyAccess::Inspect(_) | PropertyAccess::Keys) {
+        if matches!(access, PropertyAccess::Json | PropertyAccess::Inspect | PropertyAccess::Keys) {
             let saved = self.swap_out();
             let built = self.witness_walk(&name, &receiver, access);
             self.swap_in(saved);
@@ -346,7 +346,7 @@ impl<'a> Builder<'a> {
         let saved = self.swap_out();
         let built = match access {
             PropertyAccess::Index | PropertyAccess::Has(_) => unreachable!("indexed queries use shared property adapters"),
-            PropertyAccess::Json | PropertyAccess::Inspect(_) | PropertyAccess::Keys => unreachable!("walks are built above"),
+            PropertyAccess::Json | PropertyAccess::Inspect | PropertyAccess::Keys => unreachable!("walks are built above"),
             PropertyAccess::Present => unreachable!("presence is built above"),
             PropertyAccess::Layout(_) => unreachable!("a layout's entry is built above"),
             PropertyAccess::Delete => unreachable!("a removal is built above"),
@@ -454,7 +454,7 @@ impl<'a> Builder<'a> {
                 self.json_compact = compact;
                 written?;
             }
-            PropertyAccess::Inspect(depth) => self.ins_one(recv, receiver, Repr::F64, depth)?,
+            PropertyAccess::Inspect => self.ins_one(recv, receiver, Repr::F64)?,
             _ => unreachable!("only the two walks are built here"),
         }
         Ok(self.finish_adapter_body(RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int, &Ty::Void))
