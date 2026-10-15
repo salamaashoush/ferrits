@@ -465,6 +465,8 @@ the answer.
   this engine's reason rather than V8's.
 - `process.versions` carries `node` beside `tsllvm`, because bun and deno do
   the same and the field is asked whether the node API surface is present.
+  `process.version` is that node version too, as theirs is: it is what a
+  package's `engines` range is tested against.
   Nothing else is invented; a key appears the day its library is linked.
 - `process.report.getReport()` answers seventeen keys of the header, the ones
   that are facts about the machine and the process, in node's order, and none
@@ -492,8 +494,7 @@ the answer.
   Blink's own resampler and differ in the last few dozen outputs, and 154
   differs where the source index lands on an exact integer.
 - `navigator.userAgent` is `tsllvm/<version>` where node's is `Node.js/26`,
-  for the reason `process.version` is this runtime's own: bun and deno name
-  themselves there too. `language`, `languages`, `platform` and
+  as bun and deno name themselves there. `language`, `languages`, `platform` and
   `hardwareConcurrency` are node's, derived the way node derives them.
 
 **Intl and time.**
