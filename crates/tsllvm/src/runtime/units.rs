@@ -117,8 +117,7 @@ pub fn runtime_units(
         .cloned()
         .chain(["-std=c++20".to_string()])
         .collect();
-    // The same again for the units that cannot throw, which is every C++ one
-    // except `ada`.
+    // The same again for the units that cannot throw, which is every C++ one.
     //
     // This is worth a flag of its own because of what one reference costs.
     // Compiled as C++, `dtoa.cpp` names a personality routine even though
@@ -680,6 +679,25 @@ pub fn runtime_units(
     // reference while discarding the definition: "defined in discarded
     // section", on every program that reaches C++. There is nothing here for a
     // sanitiser to find anyway, the whole file being `free` and `abort`.
+    // ada as the rest of the C++ here is built: it reports a URL that does
+    // not parse as a value rather than by throwing, so `-fno-exceptions` takes
+    // nothing from it, and nothing in it asks a type its name at run time.
+    // Built the way its own release does, it reached `__cxa_throw` and the
+    // type-info vtables in libstdc++, and those reached the rest: a hello world
+    // that never names a URL was 600 KB, nearly all of it locale facets.
+    // URLPattern is left out because nothing here offers one.
+    //
+    // `_GLIBCXX_ASSERTIONS` is the one switch libstdc++ offers that stops
+    // `std::string` being declared as instantiated inside the library, where
+    // it is built with exceptions and reaches the unwinder; with it ada
+    // instantiates its own, as it does every other container, and pays a
+    // bounds check on each indexed read.
+
+    let ada_flags: Vec<String> = cxx_nothrow_flags
+        .iter()
+        .cloned()
+        .chain(["-fno-rtti", "-DADA_INCLUDE_URL_PATTERN=0", "-D_GLIBCXX_ASSERTIONS"].map(String::from))
+        .collect();
     let shim_flags: Vec<String> = cxx_nothrow_flags
         .iter()
         .filter(|f| f.as_str() != "-flto" && !sanitize_flags.contains(&f.as_str()))
@@ -706,7 +724,7 @@ pub fn runtime_units(
         let name = VENDOR_CXX_UNITS[i];
         let flags = match name {
             "cxxshim.cc" => &shim_flags,
-            n if CXX_THROWS.contains(&n) => &cxx_flags,
+            "vendor/ada/ada.cpp" => &ada_flags,
             n if n.starts_with("vendor/libyuv/") => &libyuv_flags,
             n if n.starts_with("vendor/skcms/") => &skcms_flags,
             _ => &cxx_nothrow_flags,
@@ -3156,14 +3174,6 @@ pub const VENDOR_CXX_UNITS: [&str; 31] = [
     "vendor/skcms/skcms.cc", "vendor/skcms/src/skcms_TransformBaseline.cc",
 ];
 
-/// The C++ units that can raise, which is the one that allocates.
-///
-/// `ada` builds `std::string`, so a failed allocation there throws and the
-/// frames it passes have to be able to carry it. The other three are
-/// arithmetic over doubles: Dragonbox and fdlibm allocate nothing, hold no
-/// state and have no I/O, so `-fno-exceptions` says what is already true of
-/// them rather than taking anything away.
-pub const CXX_THROWS: &[&str] = &["vendor/ada/ada.cpp"];
 
 #[cfg(test)]
 mod tests {

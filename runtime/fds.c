@@ -210,20 +210,37 @@ _Thread_local TsStdioForward tsi_stdio_forward;
 // worker and the stream is one of the standard ones. A short write is
 // retried, and an interrupted one is not an error: `write` answering EINTR has
 // written nothing and is asked again.
-static void stdio_out(TsStdio *s, const char *p, size_t n) {
-  if (n == 0) return;
+// Answers the errno a write stopped on, or zero.
+static int stdio_write_all(TsStdio *s, const char *p, size_t n) {
+  if (n == 0) return 0;
   if (tsi_stdio_forward && s->rc == TS_RC_PERSISTENT && s->fd != 0 && tsi_stdio_forward(s->fd, p, n))
-    return;
+    return 0;
   size_t off = 0;
   while (off < n) {
     ssize_t k = write(s->fd, p + off, n - off);
     if (k < 0) {
       if (errno == EINTR) continue;
-      stdio_failed(s, errno);
-      break;
+      return errno;
     }
     off += (size_t)k;
   }
+  return 0;
+}
+
+static void stdio_out(TsStdio *s, const char *p, size_t n) {
+  int err = stdio_write_all(s, p, n);
+  if (err) stdio_failed(s, err);
+}
+
+// A console's line, whose failure node swallows: `Console` writes with an
+// `error` listener of its own that does nothing, so `console.log` into a
+// closed pipe exits 0 where `process.stdout.write` into one throws. Kept apart
+// from `stdio_out` so a program that only logs links none of the error a
+// stream raises, which was most of a hello world.
+void tsi_stdio_quiet(TsStdio *s, const char *p, size_t n) {
+  (void)stdio_write_all(s, s->buf.data, s->buf.len);
+  tsi_buf_reset(&s->buf);
+  (void)stdio_write_all(s, p, n);
 }
 
 // Everything buffered, then written.

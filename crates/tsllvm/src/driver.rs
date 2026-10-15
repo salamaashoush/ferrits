@@ -623,7 +623,11 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
         .args(match (!tc.cross() && cfg!(target_os = "macos"), sanitize) {
             (_, true) => &[][..],
             (true, false) => &["-Wl,-dead_strip", "-Wl,-dead_strip_dylibs"][..],
-            (false, false) => &["-Wl,--gc-sections", "-Wl,--as-needed"][..],
+            // `noseparate-code` lets the read-only data share pages with the
+            // code instead of starting a fresh page for each, which every
+            // linker here defaults to on Linux: 8 KB of padding in a 43 KB
+            // hello world, and the same few pages in any program.
+            (false, false) => &["-Wl,--gc-sections", "-Wl,--as-needed", "-Wl,-z,noseparate-code"][..],
         })
         // The symbol table, which is a tenth to a fifth of every binary here
         // and which nothing at run time reads. The one thing that would is

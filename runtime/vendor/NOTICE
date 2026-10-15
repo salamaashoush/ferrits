@@ -84,9 +84,19 @@ nothing can cache, checksums equal across all three:
 bun has no ada in it at all, which is why it is the row that wins: JavaScript
 Core brings WebKit's own parser, and that one is not extractable as a library.
 
-It is the only C++ here, which is what put the C++ standard library on the link
-line: `-lc++` on macOS and `-lstdc++` on Linux, where the personality symbol
-alone used to be enough.
+It was the only C++ here that put the C++ standard library into a program, and
+it put the whole of it there: one `<iostream>` include names
+`std::ios_base_library_init`, which brought iostream, every locale facet and
+the exception machinery into every program linking the runtime, 445 KB of a
+600 KB hello world. It is built `-fno-exceptions -fno-rtti` now, with
+URLPattern compiled out and `_GLIBCXX_ASSERTIONS` set so `std::string` is
+instantiated in it rather than taken from the library, and `cxxshim.cc` answers
+what is left. A hello world is 43 KB and links no C++ library on Linux.
+
+Two patches, marked `tsllvm:` in the source, both moving a static initialiser
+that ran in every program to first use: the two fixed Huffman tables the IDNA
+decoder reads, and the empty parameter list a default search-params iterator
+points at, which was also registered for destruction at exit.
 
 fdlibm/ieee754.cc is copied verbatim from v8/v8 at e04c3a1 (branch 14.6.202),
 which is the V8 the pinned node ships. It carries Sun Microsystems' 1993 fdlibm
@@ -177,6 +187,10 @@ that prose where zlib writes 0.4164, which is 34% more bytes for 2.8x the
 speed. bun writes 0.5578 too. A program that writes `level: 1` and cares about
 the size should write a higher one, and that is a difference from node rather
 than a bug in either.
+
+One patch, marked `tsllvm:` in the source: the constructor that fills the
+function table at load is gone, the stubs filling it on first use. As a
+constructor it kept every implementation in every program, compressing or not.
 
 The gap widens on a corpus with a very small vocabulary, which is where
 zlib-ng's level 6 `deflate_medium` loses most to zlib's `deflate_slow`: on 4 MB

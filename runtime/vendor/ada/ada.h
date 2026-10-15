@@ -9504,7 +9504,7 @@ struct url_search_params {
  */
 template <typename T, url_search_params_iter_type Type>
 struct url_search_params_iter {
-  inline url_search_params_iter() : params(EMPTY) {}
+  inline url_search_params_iter() : params(empty()) {}
   url_search_params_iter(const url_search_params_iter& u) = default;
   url_search_params_iter(url_search_params_iter&& u) noexcept = default;
   url_search_params_iter& operator=(url_search_params_iter&& u) noexcept =
@@ -9525,7 +9525,13 @@ struct url_search_params_iter {
   inline bool has_next() const;
 
  private:
-  static url_search_params EMPTY;
+  // tsllvm: one built on first use and never destroyed. A static member was
+  // constructed at load and registered for destruction at exit in every
+  // program that links ada, and kept the parameter list's code with it.
+  static url_search_params& empty() {
+    static url_search_params* params = new url_search_params();
+    return *params;
+  }
   inline url_search_params_iter(url_search_params& params_) : params(params_) {}
 
   url_search_params& params;
@@ -9560,9 +9566,6 @@ namespace ada {
 // strings (ada.h includes both headers).
 uint32_t get_max_input_length();
 
-// A default, empty url_search_params for use with empty iterators.
-template <typename T, ada::url_search_params_iter_type Type>
-url_search_params url_search_params_iter<T, Type>::EMPTY;
 
 inline void url_search_params::reset(std::string_view input) {
   params.clear();

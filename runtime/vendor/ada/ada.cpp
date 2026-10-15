@@ -507,14 +507,21 @@ inline Huff make_fixed_dist_huff() {
   return h;
 }
 
-// NOLINTNEXTLINE(cert-err58-cpp) -- intentional process-lifetime tables
-inline const Huff kFixedLitLenHuff = make_fixed_litlen_huff();
-// NOLINTNEXTLINE(cert-err58-cpp)
-inline const Huff kFixedDistHuff = make_fixed_dist_huff();
+// tsllvm: built on first use rather than by a static initialiser, which ran
+// in every program that links ada and kept the decoder behind it, whether or
+// not the program ever reads an internationalised domain name.
+inline const Huff& fixed_litlen_huff() {
+  static const Huff h = make_fixed_litlen_huff();
+  return h;
+}
+inline const Huff& fixed_dist_huff() {
+  static const Huff h = make_fixed_dist_huff();
+  return h;
+}
 
-inline int fixed_litlen(BitReader& br) { return kFixedLitLenHuff.decode(br); }
+inline int fixed_litlen(BitReader& br) { return fixed_litlen_huff().decode(br); }
 
-inline int fixed_dist(BitReader& br) { return kFixedDistHuff.decode(br); }
+inline int fixed_dist(BitReader& br) { return fixed_dist_huff().decode(br); }
 
 // length and distance base tables
 static const uint16_t len_base[29] = {

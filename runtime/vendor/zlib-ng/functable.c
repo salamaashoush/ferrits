@@ -465,11 +465,10 @@ static int init_functable(void) {
     return Z_OK;
 }
 
-#if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
-static void __attribute__((constructor)) functable_constructor(void) {
-    FUNCTABLE_INIT_ABORT;
-}
-#endif
+/* tsllvm: upstream fills the table from a constructor as well. The stubs
+ * below fill it on first use, so the constructor is only an earlier start, and
+ * as a constructor it held every implementation in every program that links
+ * the library, whether or not it compresses. */
 
 /* stub functions */
 static int force_init_stub(void) {

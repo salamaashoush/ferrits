@@ -233,7 +233,7 @@ static void console_flush(void) {
     return;
   }
   tsi_stdio_lock(ctarget);
-  tsi_stdio_big(ctarget, cbuf, clen);
+  tsi_stdio_quiet(ctarget, cbuf, clen);
   tsi_stdio_unlock(ctarget);
   clen = 0;
 }
@@ -258,7 +258,7 @@ static void out_put_slow(const char *p, size_t n) {
   console_flush();
   if (n >= TS_LINE_CAP) {
     tsi_stdio_lock(ctarget);
-    tsi_stdio_big(ctarget, p, n);
+    tsi_stdio_quiet(ctarget, p, n);
     tsi_stdio_unlock(ctarget);
     return;
   }

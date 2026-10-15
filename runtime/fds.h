@@ -70,6 +70,8 @@ void tsi_stdio_flush(TsStdio *s);
 void tsi_log_flush(void);
 // A write too large to be worth buffering goes straight to the descriptor.
 void tsi_stdio_big(TsStdio *s, const char *p, size_t n);
+// The same for a console's line, whose write errors are not raised.
+void tsi_stdio_quiet(TsStdio *s, const char *p, size_t n);
 // The two questions another unit asks of a stream it was handed. `readline`
 // needs the descriptor to watch and whether the destination takes escape
 // sequences, and neither is worth reaching into the struct for.
