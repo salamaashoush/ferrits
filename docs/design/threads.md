@@ -53,6 +53,17 @@ first, and what was thrown reaches the parent's `error` listener ahead of
 `exit` with code 1, an unhandled rejection included.
 [unwinding](unwinding.md) has how the copy is made.
 
+**A worker's standard output is written by its parent.** Node's worker has
+no descriptors of its own: its `process.stdout` is a stream whose chunks the
+parent writes from its loop. A worker writing straight to descriptor 1 was
+usually behind the parent's first lines only because starting a thread took
+longer than printing them, and under load it printed first. A worker's thread
+sets `tsi_stdio_forward`, so what its standard streams flush becomes a message
+on the queue `exit` travels on, and the parent writes it through its own
+stream, forwarding it again where the parent is a worker itself. A line can
+then never land ahead of what the parent's current turn prints, and never
+after the `exit` (`tests/modules/worker_stdio`).
+
 **A thread that ends hands its arena to the next.** A chunk can never go back
 to the OS, since a block moved across a port is freed by the thread that
 received it and a block this thread allocated may still be alive elsewhere.
