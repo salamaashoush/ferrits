@@ -193,7 +193,13 @@ value says, since nothing about it is known while compiling.
 tag is copied by what its own operations say its slots hold. A described box
 goes through the walk the emitter files under the box's id in
 `@tsi_desc_clone`, each of those types a root of its own and memoised as a
-container's element is. A box whose type has no walk, a function among them, is `DataCloneError`,
+container's element is. A value held as a structural view, which a witness
+stands for, crosses as the value behind it: that value copied by the walk
+its type's box has, found through the element operations the witness's
+table carries, under a new witness over the same table, which both threads
+only read (`ts_clone_iface`, `tests/conformance/worker_shared_values.ts`).
+So every layout and class a sent or `structuredClone`d type reaches a view
+of is boxed while compiling. A box whose type has no walk, a function among them, is `DataCloneError`,
 as it is in node; the walk records the refusal in the memo and carries on with
 `undefined`, and the entry point releases the partial copy and throws once the
 walk is over, because an emitted walk is `nounwind`. A class instance is copied into its class,
