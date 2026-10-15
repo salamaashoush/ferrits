@@ -192,9 +192,13 @@ void tsi_array_free_blocks(TsArray *a) {
 }
 
 __attribute__((noinline)) static void array_free(TsArray *a) {
+  // Whether the collector may be holding it: traced now, or buffered while
+  // its operations traced, which a table handed over since (`ts_array_holds`)
+  // need not still say. One in the buffer is the collector's to give back.
+  const int collected = (!a->owner && a->eops && a->eops->child) || ((uint32_t)a->kind & TS_BUFFERED);
   // A buffered root whose last reference is gone must not be mistaken for
   // an externally held value if a child release triggers collection.
-  if (!a->owner && a->eops && a->eops->child) a->rc = 0;
+  if (collected) a->rc = 0;
   if (a->eops && a->eops->drop) {
     // The stride, the payload and the release are held rather than read per
     // element. The call in the loop can write anything as far as the compiler
@@ -209,8 +213,7 @@ __attribute__((noinline)) static void array_free(TsArray *a) {
     int64_t w = a->elem_size;
     for (int64_t i = 0, n = a->len; i < n; i++, at += w) drop(ts_load_ptr(at));
   }
-  if (!a->owner && a->eops && a->eops->child)
-    tsi_cycle_free((TsCounted *)a);
+  if (collected) tsi_cycle_free((TsCounted *)a);
   else tsi_array_free_blocks(a);
 }
 
