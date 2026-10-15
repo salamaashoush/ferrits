@@ -165,8 +165,7 @@ impl<'a> Builder<'a> {
             }
         }
         let built = match &inner {
-            Ty::Array(elem) => self.unknown_array_as(value, elem)?,
-            Ty::Dict(elem) => self.unknown_record_as(value, elem)?,
+            Ty::Array(_) | Ty::Dict(_) => self.unknown_container_as(value, &inner)?,
             Ty::Shape(shape) => self.unknown_shape_as(value, *shape)?,
             Ty::Union(union) => self.unknown_union_as(value, *union)?,
             _ => unreachable!("`unknown_as` admits these four"),
@@ -176,6 +175,42 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(join));
         self.start(join);
         Ok((RValue::Use(Operand::Copy(Place::Local(out))), want.clone(), wr))
+    }
+
+    /// An array or a record out of an `unknown`, through the one function
+    /// that reads that container type. Each asks of every type a program
+    /// boxes, the record a layout's fields for each layout, so written out at
+    /// every read they were most of a large program's code.
+    fn unknown_container_as(&mut self, value: &Operand, container: &Ty) -> R<Operand> {
+        let reader = self.container_reader(container)?;
+        let call = self.user_call(reader, vec![value.clone()], container.clone(), Repr::F64);
+        Ok(self.into_temp(call, container.clone(), Repr::F64))
+    }
+
+    fn container_reader(&mut self, container: &Ty) -> R<String> {
+        if let Some(name) = self.container_readers.get(container) { return Ok(name.clone()); }
+        let name = format!("ts.unknown.container.{}", self.container_readers.len());
+        self.container_readers.insert(container.clone(), name.clone());
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), (container.clone(), Repr::F64));
+        let input = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        self.body.params.push(input);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let input = Operand::Copy(Place::Local(input));
+        let built = match container {
+            Ty::Array(elem) => self.unknown_array_as(&input, elem),
+            Ty::Dict(elem) => self.unknown_record_as(&input, elem),
+            _ => unreachable!("a container reader reads an array or a record"),
+        };
+        if let Ok(value) = &built {
+            self.terminate(Term::Return(Some(value.clone())));
+        }
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        built?;
+        self.extra.push(body);
+        Ok(name)
     }
 
     /// The container under the tag, read a slot at a time into one of the
@@ -269,21 +304,17 @@ impl<'a> Builder<'a> {
             self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(copied)));
             self.terminate(Term::Goto(join));
             self.start(other);
-            let tag = self.desc_tag(&Ty::Unknown);
-            for layout in boxed {
-                let test = RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(layout.clone()), tag };
-                let cond = self.into_temp(test, Ty::Bool, Repr::Int);
-                let (found, next) = (self.fresh(), self.fresh());
-                self.terminate(Term::If { cond, then: found, else_: next });
-                self.start(found);
-                let raw = RValue::SumGet { value: value.clone(), ty: layout.clone(), slot: crate::ty::SumSlot::Desc };
-                let (rv, _, _) = self.convert(raw, layout.clone(), Repr::F64, &slots, Repr::F64);
-                let fields = self.into_temp(rv, slots.clone(), Repr::F64);
-                let copied = if cells { fields } else { self.record_typed(&fields, elem)? };
-                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(copied)));
-                self.terminate(Term::Goto(join));
-                self.start(next);
-            }
+            let fields = self.boxed_fields(value);
+            let given = self.into_temp(RValue::Binary(BinOp::Ne, fields.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+            let (found, none) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: given, then: found, else_: none });
+            self.start(found);
+            let (rv, _, _) = self.convert(RValue::Use(fields), crate::infer::rest_ty(), Repr::F64, &slots, Repr::F64);
+            let fields = self.into_temp(rv, slots.clone(), Repr::F64);
+            let copied = if cells { fields } else { self.record_typed(&fields, elem)? };
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(copied)));
+            self.terminate(Term::Goto(join));
+            self.start(none);
             let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
             self.emit(StmtKind::Eval(refuse));
             self.terminate(Term::Unreachable);
@@ -294,6 +325,52 @@ impl<'a> Builder<'a> {
         let source = self.sum_get(&Ty::Unknown, &slots, value.clone());
         let source = self.into_temp(source, slots, Repr::F64);
         self.record_typed(&source, elem)
+    }
+
+    /// The record of a boxed layout's fields, or `undefined` for a value that
+    /// is not one: one function testing every layout the program boxes,
+    /// where a read of an `unknown` as a record and a spread of one each wrote
+    /// that test and the copy of each layout's fields out in place.
+    pub(in crate::build) fn boxed_fields(&mut self, value: &Operand) -> Operand {
+        let held = crate::infer::rest_ty();
+        let name = match &self.boxed_fields_reader {
+            Some(name) => name.clone(),
+            None => {
+                let name = "ts.unknown.fields".to_string();
+                self.boxed_fields_reader = Some(name.clone());
+                let saved = self.swap_out();
+                self.body = Body::new(name.clone(), (held.clone(), Repr::F64));
+                let input = self.body.new_local(Ty::Unknown, Repr::F64, None);
+                self.body.params.push(input);
+                let entry = self.fresh();
+                self.start_entry(entry);
+                let input = Operand::Copy(Place::Local(input));
+                let record = Ty::Dict(Box::new(Ty::Unknown));
+                let tag = self.desc_tag(&Ty::Unknown);
+                let boxed: Vec<Ty> = self.a.described.iter().filter(|t| matches!(t, Ty::Shape(_))).cloned().collect();
+                for layout in boxed {
+                    let test = RValue::DescIs { value: input.clone(), ask: crate::mir::DescAsk::Exact(layout.clone()), tag };
+                    let cond = self.into_temp(test, Ty::Bool, Repr::Int);
+                    let (found, next) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond, then: found, else_: next });
+                    self.start(found);
+                    let raw = RValue::SumGet { value: input.clone(), ty: layout.clone(), slot: crate::ty::SumSlot::Desc };
+                    let (rv, t, r) = self.convert(raw, layout, Repr::F64, &record, Repr::F64);
+                    let made = self.materialise(rv, t, r);
+                    let (rv, t, r) = self.convert(RValue::Use(made), record.clone(), Repr::F64, &held, Repr::F64);
+                    let out = self.materialise(rv, t, r);
+                    self.terminate(Term::Return(Some(out)));
+                    self.start(next);
+                }
+                self.terminate(Term::Return(Some(Operand::Const(Const::Undef))));
+                let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+                self.swap_in(saved);
+                self.extra.push(body);
+                name
+            }
+        };
+        let call = self.user_call(name, vec![value.clone()], held.clone(), Repr::F64);
+        self.into_temp(call, held, Repr::F64)
     }
 
     /// The global object as a record of `elem`: one table a thread, whose
@@ -793,13 +870,13 @@ impl<'a> Builder<'a> {
                     let raw = self.sum_get(&Ty::Unknown, &shape, value.clone());
                     self.into_temp(raw, shape.clone(), Repr::F64)
                 }
-                Ty::Array(elem) => self.unknown_array_as(value, elem)?,
+                Ty::Array(_) => self.unknown_container_as(value, member.inner())?,
                 Ty::Tuple(items) => {
                     let source = self.sum_get(&Ty::Unknown, &shape, value.clone());
                     let source = self.into_temp(source, shape.clone(), Repr::F64);
                     self.array_tuple(&source, items)?
                 }
-                Ty::Dict(elem) => self.unknown_record_as(value, elem)?,
+                Ty::Dict(_) => self.unknown_container_as(value, member.inner())?,
                 Ty::Shape(i) => self.unknown_shape_as(value, *i)?,
                 _ => unreachable!("filtered above"),
             };
@@ -1177,10 +1254,45 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Assign(Place::Local(count), RValue::Use(next)));
     }
 
-    /// An object of another type read into a layout: each of the layout's
-    /// fields the object has, as an `unknown` narrowed into the field, and
-    /// `undefined` for one it has not.
+    /// An object of another type read into a layout, through the one
+    /// function that does it for this pair of types.
+    ///
+    /// Written out where it was asked for, every reader of an `unknown` held
+    /// one copy per type that may be behind the tag, and each copy held the
+    /// copies its own fields needed: four readers in upm were a megabyte each.
     pub(in crate::build) fn object_shape(&mut self, object: &Operand, from: &Ty, shape: u32) -> R<Operand> {
+        let reader = self.object_reader(from, shape)?;
+        let want = self.a.shape_ty(shape);
+        let call = self.user_call(reader, vec![object.clone()], want.clone(), Repr::F64);
+        Ok(self.into_temp(call, want, Repr::F64))
+    }
+
+    fn object_reader(&mut self, from: &Ty, shape: u32) -> R<String> {
+        let key = (from.clone(), shape);
+        if let Some(name) = self.object_readers.get(&key) { return Ok(name.clone()); }
+        let name = format!("ts.object.layout.{}", self.object_readers.len());
+        self.object_readers.insert(key, name.clone());
+        let want = self.a.shape_ty(shape);
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), (want, Repr::F64));
+        let input = self.body.new_local(from.clone(), Repr::F64, None);
+        self.body.params.push(input);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let built = self.object_fields(&Operand::Copy(Place::Local(input)), from, shape);
+        if let Ok(value) = &built {
+            self.terminate(Term::Return(Some(value.clone())));
+        }
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        built?;
+        self.extra.push(body);
+        Ok(name)
+    }
+
+    /// Each of the layout's fields the object has, as an `unknown` narrowed
+    /// into the field, and `undefined` for one it has not.
+    fn object_fields(&mut self, object: &Operand, from: &Ty, shape: u32) -> R<Operand> {
         let from = from.clone();
         self.shape_from(shape, None, |b, field| {
             match b.named_field_value(object, &from, &field.name, Span::default())? {

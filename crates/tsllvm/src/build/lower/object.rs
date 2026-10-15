@@ -2022,20 +2022,17 @@ impl<'a> Builder<'a> {
         for (b, m) in plan {
             self.start(b);
             if m == Ty::Described {
-                let desc = self.desc_tag(of);
-                let boxed: Vec<Ty> = self.a.described.iter().filter(|t| matches!(t, Ty::Shape(_))).cloned().collect();
-                for ty in boxed {
-                    let test = RValue::DescIs { value: o.clone(), ask: crate::mir::DescAsk::Exact(ty.clone()), tag: desc };
-                    let cond = self.into_temp(test, Ty::Bool, Repr::Int);
-                    let (found, next) = (self.fresh(), self.fresh());
-                    self.terminate(Term::If { cond, then: found, else_: next });
-                    self.start(found);
-                    let raw = RValue::SumGet { value: o.clone(), ty: ty.clone(), slot: crate::ty::SumSlot::Desc };
-                    let (rv, _, _) = self.convert(raw, ty.clone(), Repr::F64, &record, Repr::F64);
-                    self.emit(StmtKind::Assign(Place::Local(out), rv));
-                    self.terminate(Term::Goto(done));
-                    self.start(next);
-                }
+                let (rv, t, r) = self.convert(RValue::Use(o.clone()), of.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
+                let cell = self.materialise(rv, t, r);
+                let fields = self.boxed_fields(&cell);
+                let given = self.into_temp(RValue::Binary(BinOp::Ne, fields.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+                let (found, next) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: given, then: found, else_: next });
+                self.start(found);
+                let (rv, _, _) = self.convert(RValue::Use(fields), crate::infer::rest_ty(), Repr::F64, &record, Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                self.terminate(Term::Goto(done));
+                self.start(next);
                 let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(refuse));
                 self.terminate(Term::Unreachable);

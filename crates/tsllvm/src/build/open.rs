@@ -314,19 +314,13 @@ impl<'a> Builder<'a> {
         let record = Ty::Dict(Box::new(Ty::Unknown));
         let held = crate::infer::rest_ty();
         let join = self.fresh();
-        let tag = self.desc_tag(&Ty::Unknown);
-        let boxed: Vec<Ty> = self.a.described.iter().filter(|t| matches!(t, Ty::Shape(_))).cloned().collect();
-        for ty in boxed {
-            let is = RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(ty.clone()), tag };
-            let is = self.into_temp(is, Ty::Bool, Repr::Int);
+        if self.a.described.iter().any(|t| matches!(t, Ty::Shape(_))) {
+            let fields = self.boxed_fields(value);
+            let given = self.into_temp(RValue::Binary(BinOp::Ne, fields.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
             let (found, next) = (self.fresh(), self.fresh());
-            self.terminate(Term::If { cond: is, then: found, else_: next });
+            self.terminate(Term::If { cond: given, then: found, else_: next });
             self.start(found);
-            let raw = RValue::SumGet { value: value.clone(), ty: ty.clone(), slot: crate::ty::SumSlot::Desc };
-            let (rv, t, r) = self.convert(raw, ty.clone(), Repr::F64, &record, Repr::F64);
-            let made = self.materialise(rv, t, r);
-            let (rv, _, _) = self.convert(RValue::Use(made), record.clone(), Repr::F64, &held, Repr::F64);
-            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(fields)));
             self.terminate(Term::Goto(join));
             self.start(next);
         }

@@ -1624,6 +1624,38 @@ impl<'a> Builder<'a> {
     /// answers false for every value of the other.
     fn unbox_interface(&mut self, value: Operand, of: &Ty, shape: u32, repr: Repr) -> (RValue, Ty, Repr) {
         let want = Ty::Iface(shape);
+        let unboxer = self.view_unboxer(of, shape);
+        let call = self.user_call(unboxer, vec![value], want.clone(), Repr::F64);
+        let (rv, _, _) = self.convert(call, want.clone(), Repr::F64, &want, repr);
+        (rv, want, repr)
+    }
+
+    /// The function that opens a value of a tagged type as one view, once for
+    /// the pair. It tests every type that may be behind the tag, which in a
+    /// program that boxes a few hundred is a few hundred tests, and those were
+    /// written out at every read of a view out of an `unknown`.
+    fn view_unboxer(&mut self, of: &Ty, shape: u32) -> String {
+        let key = (of.clone(), shape);
+        if let Some(name) = self.view_unboxers.get(&key) { return name.clone(); }
+        let name = format!("ts.unbox.view.{}", self.view_unboxers.len());
+        self.view_unboxers.insert(key, name.clone());
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), (Ty::Iface(shape), Repr::F64));
+        let input = self.body.new_local(of.clone(), Repr::F64, None);
+        self.body.params.push(input);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let (rv, ty, r) = self.unbox_interface_tests(Operand::Copy(Place::Local(input)), of, shape, Repr::F64);
+        let out = self.materialise(rv, ty, r);
+        self.terminate(Term::Return(Some(out)));
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        self.extra.push(body);
+        name
+    }
+
+    fn unbox_interface_tests(&mut self, value: Operand, of: &Ty, shape: u32, repr: Repr) -> (RValue, Ty, Repr) {
+        let want = Ty::Iface(shape);
         let sources: Vec<Ty> = {
             let boxed = std::cell::RefCell::default();
             let assuming = std::cell::RefCell::default();

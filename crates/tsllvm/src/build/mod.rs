@@ -520,6 +520,17 @@ pub struct Builder<'a> {
     /// The function that reads an `unknown` at one discriminated union,
     /// named before its body is written so a union that holds itself calls it.
     union_readers: HashMap<u32, String>,
+    /// The function that reads an object of one type into a layout, field by
+    /// field, named before its body for the same reason.
+    object_readers: HashMap<(Ty, u32), String>,
+    /// The function that opens a tagged value of one type as a view: the test
+    /// of every type that may be behind the tag, written once rather than at
+    /// every read of a view out of an `unknown`.
+    view_unboxers: HashMap<(Ty, u32), String>,
+    /// The function that reads an `unknown` as one array or record type.
+    container_readers: HashMap<Ty, String>,
+    /// `ts.unknown.fields`, once something has asked for it.
+    boxed_fields_reader: Option<String>,
     /// The family the next lambda built is a member of: see `Family`.
     family: Option<std::rc::Rc<Family>>,
     /// The cells made for bindings a closure captured above their
