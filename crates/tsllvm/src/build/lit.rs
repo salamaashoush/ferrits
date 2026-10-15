@@ -930,15 +930,20 @@ impl<'a> Builder<'a> {
         let mut kinds: Vec<Ty> = Vec::new();
         for member in &members {
             let kind = match member {
-                Ty::Dict(_) | Ty::Shape(_) | Ty::Union(_) => Ty::Dict(Box::new(Ty::Unknown)),
+                Ty::Dict(_) | Ty::Shape(_) | Ty::Iface(_) | Ty::Union(_) => Ty::Dict(Box::new(Ty::Unknown)),
                 Ty::Array(_) | Ty::Tuple(_) => Ty::Array(Box::new(Ty::Unknown)),
                 Ty::StrLit(_) | Ty::StrSet(_) => Ty::Str,
                 Ty::NumSet(_) => Ty::Num,
                 Ty::BoolLit(_) => Ty::Bool,
                 other => other.clone(),
             };
-            if matches!(member, Ty::Shape(_)) && !kinds.contains(member) && self.a.described.contains(member) {
-                kinds.push(member.clone());
+            // A boxed object may stand behind a layout or a view, and which
+            // one it is is the slot's own read to ask.
+            if matches!(member, Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_))
+                && !self.a.described.is_empty()
+                && !kinds.contains(&Ty::Described)
+            {
+                kinds.push(Ty::Described);
             }
             if !kinds.contains(&kind) {
                 kinds.push(kind);
