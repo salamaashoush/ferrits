@@ -376,8 +376,10 @@ the answer.
   names. An object of a declared layout asserted to a plain record,
   `m as Record<string, unknown>`, is a copy the same way, holding every
   property the object has; asserted to a record with members named beside
-  it, it is the same object. `u as object` on a primitive stops, as every
-  assertion to a type the value is not does.
+  it, it is the same object. An array of a sum, `(string | number)[]`, put
+  in an `unknown` is a copy of `unknown`s the same way, its slots holding the
+  sum's own tags (`tests/divergent/sum_array_widened_copy.ts`). `u as object`
+  on a primitive stops, as every assertion to a type the value is not does.
 - A promise rejects with whatever it is handed, and a reason is read as an
   `Error` where `tsc`'s `any` is read for a member: a `catch` handler that
   reads one off its parameter, `Promise.any`'s `errors` and an `allSettled`
