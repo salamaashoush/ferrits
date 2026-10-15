@@ -338,11 +338,12 @@ fn rewrite_await(
     body.blocks[take as usize].term = match suspend {
         Suspend::Await { promise, dest, ret, unwind } => {
             // Taking the value needs the promise the resume path just
-            // reloaded, so it reads the local rather than the operand the
-            // terminator held.
-            let p = match promise.local() {
-                Some(l) => Operand::Copy(Place::Local(l)),
-                None => promise,
+            // reloaded, so it reads the place rather than moving out of it.
+            // A captured variable's place is its cell's content, and reading
+            // the local instead handed the runtime the cell.
+            let p = match promise {
+                Operand::Move(place) => Operand::Copy(place),
+                other => other,
             };
             Term::Call {
                 func: Callee::Runtime("ts_await_value"),
