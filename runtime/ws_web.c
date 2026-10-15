@@ -285,6 +285,7 @@ TS_WEB_EXPORT("tsllvm_ws_error") void tsi_web_ws_did_error(int32_t id) {
   void *err = tsi_error_new("");
   WsEvent e = {.w = w, .bytes = NULL, .len = 0, .bin = 0, .error = err};
   tsi_emit1_at(&w->on_error, err, ws_error_event, ws_event_drop, tsi_event_phase, &e);
+  if (err && tsi_error_ops) tsi_error_ops->drop(err);
 }
 
 // The connection is over, with the code and whether it closed cleanly as

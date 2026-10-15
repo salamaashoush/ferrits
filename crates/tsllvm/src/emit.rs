@@ -1495,18 +1495,23 @@ impl<'a> Emitter<'a> {
                 && self.a.classes.contains_key(crate::infer::decl::ERRNO_ERROR)
                 && let Some(info) = self.a.classes.get("Error").cloned()
             {
+                // And which of them the program also writes a value of another
+                // type into, which makes the field an `unknown` the runtime
+                // has to box what it stores in.
                 let offsets = self.class_offsets(&info);
                 let bias = self.field_bias(&FieldOwner::Class("Error".into())) as usize;
-                let at: Vec<String> = crate::infer::decl::ERRNO_FIELDS
+                let (at, cells): (Vec<String>, Vec<String>) = crate::infer::decl::ERRNO_FIELDS
                     .iter()
                     .map(|(name, _)| {
                         let index = info.fields.iter().position(|f| f.name == *name).expect("a system error field");
-                        format!("i64 {}", offsets[bias + index])
+                        let cell = matches!(info.fields[index].ty.inner(), Ty::Unknown);
+                        (format!("i64 {}", offsets[bias + index]), format!("i64 {}", i64::from(cell)))
                     })
-                    .collect();
+                    .unzip();
                 self.pending_globals.push(format!("@ts.errno.fields = private constant [{} x i64] [{}]\n", at.len(), at.join(", ")));
+                self.pending_globals.push(format!("@ts.errno.cells = private constant [{} x i64] [{}]\n", cells.len(), cells.join(", ")));
                 self.rt_used("ts_set_errno_fields");
-                let _ = writeln!(entry, "  call void @ts_set_errno_fields(ptr @ts.errno.fields, i64 {})", at.len());
+                let _ = writeln!(entry, "  call void @ts_set_errno_fields(ptr @ts.errno.fields, ptr @ts.errno.cells, i64 {})", at.len());
             }
             // The same for `CancellationError`, which the runtime builds when
             // a task is cancelled with no reason of its own. It is a subclass,

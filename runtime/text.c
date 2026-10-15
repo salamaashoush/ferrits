@@ -1191,14 +1191,22 @@ TsString *tsi_str_sub(TsString *s, int64_t from, int64_t to) {
 }
 
 /// A NUL-terminated view of the bytes, for the C library. Slices usually
-/// already end at a terminator or at a byte that happens to be zero; only the
-/// remaining cases copy.
+/// already end at a terminator or at a byte that happens to be zero; one that
+/// does not becomes a flat string of its own, the way a rope is flattened, so
+/// the terminated copy lives exactly as long as the string the caller holds.
+/// A copy handed back on the side had no owner and was never given back.
 const char *tsi_cstr(TsString *s) {
   const char *d = ts_str_flatten(s);
   if (d[s->len] == 0) return d;
-  char *buf = bump((size_t)s->len + 1);
+  if (s->kind != TS_STR_VIEW) trap("a string that owns its bytes has no terminator");
+  char *buf = tsi_bump_k((size_t)s->len + 1, TS_K_STR_DATA);
   memcpy(buf, d, (size_t)s->len);
   buf[s->len] = 0;
+  TsString *owner = s->left;
+  s->data = buf;
+  s->kind = TS_STR_FLAT;
+  s->left = NULL;
+  ts_str_drop(owner);
   return buf;
 }
 

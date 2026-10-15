@@ -1734,8 +1734,9 @@ TsString *ts_intl_number_numbering(TsNumberFormat *f, TsString *written) {
   char id[ULOC_FULLNAME_CAPACITY];
   char kv[64];
   snprintf(kv, sizeof kv, "numbers=%s", written ? tsi_cstr(written) : "");
-  tsi_apply_keywords(id, sizeof id, f->locale.id,
-                     written && ts_str_bytes(written) > 0 ? ts_str_new_lit(kv) : NULL);
+  TsString *keywords = written && ts_str_bytes(written) > 0 ? ts_str_new_lit(kv) : NULL;
+  tsi_apply_keywords(id, sizeof id, f->locale.id, keywords);
+  if (keywords) ts_str_drop(keywords);
   return tsi_numbering_of(id);
 }
 
@@ -3581,8 +3582,9 @@ TsString *ts_intl_datetime_numbering(TsDateTimeFormat *f, TsString *written) {
   char id[ULOC_FULLNAME_CAPACITY];
   char kv[64];
   snprintf(kv, sizeof kv, "numbers=%s", written ? tsi_cstr(written) : "");
-  tsi_apply_keywords(id, sizeof id, f->locale.id,
-                     written && ts_str_bytes(written) > 0 ? ts_str_new_lit(kv) : NULL);
+  TsString *keywords = written && ts_str_bytes(written) > 0 ? ts_str_new_lit(kv) : NULL;
+  tsi_apply_keywords(id, sizeof id, f->locale.id, keywords);
+  if (keywords) ts_str_drop(keywords);
   return tsi_numbering_of(id);
 }
 

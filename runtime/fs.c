@@ -261,16 +261,34 @@ void tsi_uv_error(int err, const char **code, const char **text) {
 // behind it and where it keeps each of those are the compiler's, which says
 // once at startup; a program that reaches nothing raising one never does, and
 // gets the message on a plain `Error`.
+//
+// A field the program also writes a value of another type into is an
+// `unknown` there, `class E extends Error { code = 1 }` making `code` one, and
+// what goes in it has to be boxed: a bare string in a cell's slot is read as
+// whatever its low bits tag, and released as that.
 static int64_t errno_fields[9];
+static int64_t errno_cells[9];
 static int errno_ready;
 
-void ts_set_errno_fields(const int64_t *offsets, int64_t n) {
+void ts_set_errno_fields(const int64_t *offsets, const int64_t *cells, int64_t n) {
   if (n != 9) return;
   memcpy(errno_fields, offsets, sizeof errno_fields);
+  memcpy(errno_cells, cells, sizeof errno_cells);
   errno_ready = 1;
 }
 
+static void errno_store(void *e, int at, void *v) {
+  memcpy((char *)e + errno_fields[at], &v, sizeof v);
+}
+
 static void errno_number(void *e, int at, int present, double v) {
+  if (errno_cells[at]) {
+    if (!present) return;
+    void *cell = ts_alloc_raw(8, TS_OBJ_PLAIN);
+    memcpy(cell, &v, sizeof v);
+    errno_store(e, at, tsi_unknown(cell, TSI_UNK_NUM));
+    return;
+  }
   uint64_t bits;
   if (present) {
     memcpy(&bits, &v, sizeof bits);
@@ -283,7 +301,7 @@ static void errno_number(void *e, int at, int present, double v) {
 static void errno_text(void *e, int at, const char *v) {
   if (!v) return;
   TsString *s = ts_str_new_lit(v);
-  memcpy((char *)e + errno_fields[at], &s, sizeof s);
+  errno_store(e, at, errno_cells[at] ? tsi_unknown(s, TSI_UNK_STR) : (void *)s);
 }
 
 void *tsi_system_error(const char *message, int err, const TsSysCall *call) {
@@ -305,7 +323,15 @@ void *tsi_system_error(const char *message, int err, const TsSysCall *call) {
   errno_text(e, 5, call->address);
   errno_number(e, 6, call->has_port, (double)call->port);
   errno_text(e, 7, call->hostname);
-  if (call->args) {
+  if (call->args && errno_cells[8]) {
+    TsArray *cells = ts_array_new(TS_PTR, 0, tsi_unknown_ops);
+    for (int64_t i = 0; i < call->args->len; i++) {
+      TsString *arg = ts_load_ptr((char *)call->args->data + i * 8);
+      ts_str_dup(arg);
+      ts_store_ptr(ts_array_push_slot(cells), tsi_unknown(arg, TSI_UNK_STR));
+    }
+    errno_store(e, 8, tsi_unknown(cells, TSI_UNK_ARR));
+  } else if (call->args) {
     ts_array_dup(call->args);
     memcpy((char *)e + errno_fields[8], &call->args, sizeof call->args);
   }

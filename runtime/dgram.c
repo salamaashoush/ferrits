@@ -788,7 +788,7 @@ static void udp_events_read(TsUdp *u) {
     if (n < 0) {
       if (errno == EAGAIN || errno == EWOULDBLOCK) return;
       if (u->ev && tsi_listening(u->ev->on_error)) {
-        tsi_emit1(&u->ev->on_error, tsi_error_new("recv failed"));
+        tsi_emit_error(&u->ev->on_error, tsi_error_new("recv failed"));
       }
       udp_finish(u);
       return;
@@ -817,7 +817,7 @@ void tsi_udp_events_event(void *tag, int32_t what, int32_t err) {
   if (u->fd < 0 || !u->ev) return;
   if ((what & TS_EV_ERROR) && err) {
     if (tsi_listening(u->ev->on_error)) {
-      tsi_emit1(&u->ev->on_error, tsi_error_new("socket error"));
+      tsi_emit_error(&u->ev->on_error, tsi_error_new("socket error"));
     }
     udp_finish(u);
     return;
@@ -922,7 +922,7 @@ TsPromise *ts_udp_bind_to(TsUdp *u, TsString *host, double port, int32_t reuse) 
   if (bind(u->fd, &ss.sa, len) != 0) {
     tsi_reject_addr(p, "bind", errno, h ? h : "", (int32_t)port);
     if (u->ev && tsi_listening(u->ev->on_error)) {
-      tsi_emit1(&u->ev->on_error, tsi_error_new("bind failed"));
+      tsi_emit_error(&u->ev->on_error, tsi_error_new("bind failed"));
     }
     return p;
   }
@@ -944,7 +944,7 @@ int32_t ts_udp_send_to(TsUdp *u, TsArray *msg, double port, TsString *host) {
   socklen_t len = 0;
   if (!tsi_addr_parse(host, (int32_t)port, &to, &len)) {
     if (u->ev && tsi_listening(u->ev->on_error)) {
-      tsi_emit1(&u->ev->on_error, tsi_error_new("send needs a numeric address"));
+      tsi_emit_error(&u->ev->on_error, tsi_error_new("send needs a numeric address"));
     }
     return 0;
   }
@@ -955,7 +955,7 @@ int32_t ts_udp_send_to(TsUdp *u, TsArray *msg, double port, TsString *host) {
   } while (n < 0 && errno == EINTR);
   if (n < 0) {
     if (u->ev && tsi_listening(u->ev->on_error)) {
-      tsi_emit1(&u->ev->on_error, tsi_error_new("send failed"));
+      tsi_emit_error(&u->ev->on_error, tsi_error_new("send failed"));
     }
     return 0;
   }

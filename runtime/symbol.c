@@ -147,5 +147,10 @@ TsString *ts_symbol_to_string(TsSymbol *s) {
   TsString *mid = (s && s->desc) ? s->desc : ts_str_new_lit("");
   if (s && s->desc) ts_str_dup(mid);
   TsString *a = ts_str_concat(open, mid);
-  return ts_str_concat(a, close);
+  TsString *out = ts_str_concat(a, close);
+  ts_str_drop(open);
+  ts_str_drop(close);
+  ts_str_drop(mid);
+  ts_str_drop(a);
+  return out;
 }

@@ -2244,7 +2244,7 @@ void tsi_msg_aborted(TsMessage *m) {
   m->was_aborted = 1;
   tsi_emit0(&m->on_aborted);
   if (tsi_listening(m->on_error)) {
-    tsi_emit1(&m->on_error, tsi_error_new("aborted"));
+    tsi_emit_error(&m->on_error, tsi_error_new("aborted"));
   }
   tsi_msg_closed(m);
 }

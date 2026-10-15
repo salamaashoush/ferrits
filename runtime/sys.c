@@ -925,6 +925,7 @@ TsString *ts_title(void) {
     const char *slash = strrchr(d, '/');
     title_cache = ts_str_new_lit(slash ? slash + 1 : d);
     title_cache->rc = TS_RC_PERSISTENT;
+    ts_str_drop(p);
   }
   ts_str_dup(title_cache);
   return title_cache;

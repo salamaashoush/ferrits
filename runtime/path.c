@@ -587,6 +587,8 @@ int32_t ts_path_is_absolute(TsString *p) {
 //
 // Both sides are resolved first, which used to mean building a one-element
 // array twice per call; the segment form takes the bytes straight.
+static TsString *relative_resolved(TsString *from, TsString *to);
+
 TsString *ts_path_relative(TsString *from_s, TsString *to_s) {
   if (from_s->len == to_s->len &&
       !memcmp(ts_str_flatten(from_s), ts_str_flatten(to_s), (size_t)from_s->len))
@@ -595,6 +597,15 @@ TsString *ts_path_relative(TsString *from_s, TsString *to_s) {
   TsString *from = resolve_segs(&one);
   Segs two = segs_of(to_s, NULL, NULL);
   TsString *to = resolve_segs(&two);
+  TsString *out = relative_resolved(from, to);
+  ts_str_drop(from);
+  ts_str_drop(to);
+  return out;
+}
+
+// Both sides already resolved and borrowed; a slice of `to` takes its own
+// reference.
+static TsString *relative_resolved(TsString *from, TsString *to) {
   const char *f = ts_str_flatten(from);
   const char *t = ts_str_flatten(to);
   if (from->len == to->len && !memcmp(f, t, (size_t)from->len)) return str_empty();

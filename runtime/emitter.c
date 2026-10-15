@@ -347,6 +347,11 @@ void tsi_emit0(TsListener **head) { tsi_emit(head, NULL, 0); }
 
 void tsi_emit1(TsListener **head, void *arg) { tsi_emit(head, &arg, 1); }
 
+void tsi_emit_error(TsListener **head, void *error) {
+  tsi_emit(head, &error, 1);
+  if (error && tsi_error_ops) tsi_error_ops->drop(error);
+}
+
 void tsi_emit0_at(TsListener **head, TS_EMIT_HOOKS) {
   tsi_emit_at(head, NULL, 0, event_of, event_drop, event_phase, ctx);
 }

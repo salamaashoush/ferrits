@@ -172,7 +172,7 @@ static void es_fail(TsEventSource *es, const char *why) {
   if (!tsi_listening(es->on_error)) return;
   // Handed over rather than lent, for the reason `ws_emit_error` gives: a
   // listener that keeps it holds the only reference.
-  tsi_emit1(&es->on_error, tsi_error_new(why));
+  tsi_emit_error(&es->on_error, tsi_error_new(why));
 }
 
 typedef struct EsStep {

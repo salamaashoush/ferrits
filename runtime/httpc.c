@@ -668,7 +668,7 @@ static void hc_aborted(void *ctx) {
     if (reason && tsi_error_ops) tsi_error_ops->drop(reason);
     r->body_done = 1;
     hc_timer_cancel(r);
-    tsi_emit1(&r->on_error, tsi_error_named("AbortError", "The operation was aborted"));
+    tsi_emit_error(&r->on_error, tsi_error_named("AbortError", "The operation was aborted"));
     tsi_emit0(&r->on_close);
     hc_listeners_done(r);
     return;
@@ -749,7 +749,7 @@ static void hc_fail_caused(HcReq *r, const char *why, void *cause) {
     // straight in and let the listener keep what it wants. Dropping it after
     // releases a reference nobody took, which is a use after free the moment
     // a listener holds on to it.
-    tsi_emit1(&r->on_error, tsi_error_new(why));
+    tsi_emit_error(&r->on_error, tsi_error_new(why));
     // `close` follows `error`, which is node's order for a request that
     // failed before it was answered.
     tsi_emit0(&r->on_close);
@@ -1756,11 +1756,9 @@ static void hc_connected(void *p) {
         return;
       }
       if (tsi_listening(r->on_error)) {
-        // Handed over rather than lent, which is what every emitter here
-        // does; the reference `take_error` gave is the one that travels.
         r->body_done = 1;
         hc_timer_cancel(r);
-        tsi_emit1(&r->on_error, err);
+        tsi_emit_error(&r->on_error, err);
         tsi_emit0(&r->on_close);
         hc_listeners_done(r);
         return;

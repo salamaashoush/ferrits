@@ -1315,7 +1315,7 @@ void ts_socket_ref(TsWatch *w) {
 static void watch_fail(TsWatch *w, const char *why) {
   if (w->ev) {
     w->ev->had_error = 1;
-    if (w->ev->on_error) tsi_emit1(&w->ev->on_error, tsi_error_new(why));
+    if (w->ev->on_error) tsi_emit_error(&w->ev->on_error, tsi_error_new(why));
   }
   watch_finish(w);
 }
@@ -1367,7 +1367,7 @@ static void events_accept(TsWatch *w) {
       // says nothing about the listener.
       if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED) return;
       if (w->ev && w->ev->on_error) {
-        tsi_emit1(&w->ev->on_error, tsi_error_new("accept failed"));
+        tsi_emit_error(&w->ev->on_error, tsi_error_new("accept failed"));
       }
       return;
     }
@@ -1757,7 +1757,7 @@ static void listen_events_done(TsWork *ww) {
     // The promise carries the reason, and a program with an `error` listener
     // is told through it as well, because that is where node reports it.
     if (w->ev && w->ev->on_error) {
-      tsi_emit1(&w->ev->on_error, tsi_error_new("listen failed"));
+      tsi_emit_error(&w->ev->on_error, tsi_error_new("listen failed"));
     }
   } else {
     w->fd = fd;
@@ -1915,8 +1915,7 @@ static void connect_events_event(TsWatch *w, int32_t what, int32_t err) {
     void *failure = connect_error(w, w->retry, e);
     if (w->ev) {
       w->ev->had_error = 1;
-      if (w->ev->on_error) tsi_emit1(&w->ev->on_error, failure);
-      else if (tsi_error_ops) tsi_error_ops->drop(failure);
+      tsi_emit_error(&w->ev->on_error, failure);
     } else if (tsi_error_ops) {
       tsi_error_ops->drop(failure);
     }

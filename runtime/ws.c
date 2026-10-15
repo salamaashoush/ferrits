@@ -643,13 +643,13 @@ static void ws_event_drop(void *ev) { ts_event_drop(ev); }
 
 static void ws_emit_error(TsWs *w, const char *msg) {
   if (!tsi_listening(w->on_error)) return;
-  // The error is handed over rather than lent: a listener that keeps it holds
-  // the only reference, and dropping it here would be a use after free the
-  // moment one did.
+  // Lent, as every emitted argument is: a listener that keeps the error takes
+  // its own reference, and so does the event built for one that wants it.
   void *err = tsi_error_new(msg);
   WsEvent e = {.w = w, .bytes = NULL, .bin = 0, .error = err};
   tsi_emit1_at(&w->on_error, err, ws_error_event, ws_event_drop,
                tsi_event_phase, &e);
+  if (err && tsi_error_ops) tsi_error_ops->drop(err);
 }
 
 // The terminal state, which is where the listener lists go back.
@@ -1796,15 +1796,15 @@ void tsi_ws_start(void *p) {
 int32_t ts_ws_ready_state(TsWs *w) { return w->state; }
 
 TsString *ts_ws_url(TsWs *w) {
-  TsString *s = w->url ? w->url : ts_str_new_lit("");
-  ts_str_dup(s);
-  return s;
+  if (!w->url) return ts_str_new_lit("");
+  ts_str_dup(w->url);
+  return w->url;
 }
 
 TsString *ts_ws_protocol(TsWs *w) {
-  TsString *s = w->protocol ? w->protocol : ts_str_new_lit("");
-  ts_str_dup(s);
-  return s;
+  if (!w->protocol) return ts_str_new_lit("");
+  ts_str_dup(w->protocol);
+  return w->protocol;
 }
 
 // What the handshake agreed to speak on top of the framing, which is the
@@ -2495,9 +2495,7 @@ static void ws_server_bound(void *p) {
   // rather than sit there bound to nothing.
   void *err = ts_promise_take_error(st->p);
   if (!tsi_listening(s->on_error)) ts_throw(err, tsi_error_ops);
-  // Handed over rather than lent, for the reason `ws_emit_error` gives: a
-  // listener that keeps it holds the only reference.
-  tsi_emit1(&s->on_error, err);
+  tsi_emit_error(&s->on_error, err);
 }
 
 // The turn after the constructor, which is what the banner above is about.

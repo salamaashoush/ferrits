@@ -79,6 +79,10 @@ void tsi_emit(TsListener **head, void *const *args, int32_t n);
 void tsi_emit0(TsListener **head);
 void tsi_emit1(TsListener **head, void *arg);
 
+// Every listener borrows what it is handed, so an error made for the event is
+// still the emitter's afterwards: this emits it and gives it back.
+void tsi_emit_error(TsListener **head, void *error);
+
 // The two shapes an argument that is not a pointer needs.
 //
 // `tsi_emit` hands every argument over as a `void *`, which is what every
