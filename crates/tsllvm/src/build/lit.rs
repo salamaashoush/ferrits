@@ -426,7 +426,7 @@ impl<'a> Builder<'a> {
         // An object of another type that has the fields, a class instance
         // or a wider layout, read into this one field by field.
         let from: Vec<Ty> = self.a.described.iter()
-            .filter(|t| matches!(t, Ty::Class(_) | Ty::Fn(_)) || matches!(t, Ty::Shape(i) if *i != shape))
+            .filter(|t| matches!(t, Ty::Class(_) | Ty::Fn(_) | Ty::Iface(_)) || matches!(t, Ty::Shape(i) if *i != shape))
             .filter(|t| self.reads_into(t, shape))
             .cloned()
             .collect();
@@ -1050,7 +1050,21 @@ impl<'a> Builder<'a> {
                     let (rv, t, r) = b.convert(rv, t, r, &Ty::Unknown, Repr::F64);
                     Ok((b.materialise(rv, t, r), Ty::Unknown, Repr::F64))
                 }
-                None => Ok((Operand::Const(Const::Undef), Ty::Undef, Repr::F64)),
+                // A layout that keeps what a document had past its type may
+                // hold the field there, `scripts` on a manifest read at a type
+                // that does not name it.
+                None => match &from {
+                    Ty::Shape(i) if b.may_hold_rest(*i) => {
+                        let key = Operand::Const(Const::Str(b.intern(&field.name)));
+                        Ok((b.rest_value(object, *i, key)?, Ty::Unknown, Repr::F64))
+                    }
+                    // A view asks the value behind it, which may hold it.
+                    Ty::Iface(view) => {
+                        let (rv, t, r) = b.view_property_get(object.clone(), *view, &field.name);
+                        Ok((b.materialise(rv, t, r), Ty::Unknown, Repr::F64))
+                    }
+                    _ => Ok((Operand::Const(Const::Undef), Ty::Undef, Repr::F64)),
+                },
             }
         })
     }
@@ -1061,7 +1075,7 @@ impl<'a> Builder<'a> {
         let Some(layout) = self.a.shapes.get(shape as usize) else { return false };
         let has = |name: &str| match from {
             Ty::Class(c) => self.a.classes.get(c).is_some_and(|ci| ci.field(name).is_some()),
-            Ty::Shape(i) => self.a.shapes.get(*i as usize).is_some_and(|sh| sh.field(name).is_some()),
+            Ty::Shape(i) | Ty::Iface(i) => self.a.shapes.get(*i as usize).is_some_and(|sh| sh.field(name).is_some()),
             // A function has its `name` and `length`, and whatever the
             // program declared on it.
             Ty::Fn(signature) => {

@@ -741,8 +741,15 @@ impl<'a> Builder<'a> {
         if matches!((&ty, want), (Ty::Promise(_), Ty::Promise(_))) {
             return (rv, want.clone(), wr);
         }
+        // `object` is the cell an `unknown` is with its primitives left
+        // out, so a view goes into it erased the same way.
+        let cell = |a: &crate::infer::Analysis, t: &Ty| {
+            matches!(t, Ty::Sum(_)) && a.tagged_members(t).is_some_and(|members| members.contains(&Ty::Described))
+        };
         if let Ty::Iface(shape) = ty.inner()
-            && (*want.inner() == Ty::Unknown || (crate::ty::boxable(want.inner()) && !matches!(want.inner(), Ty::Iface(_))))
+            && (*want.inner() == Ty::Unknown
+                || cell(self.a, want.inner())
+                || (crate::ty::boxable(want.inner()) && !matches!(want.inner(), Ty::Iface(_))))
         {
             // Into a layout of data members the view's table answers, which
             // knows the value it stands over where an `unknown` would have

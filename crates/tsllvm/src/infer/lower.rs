@@ -679,7 +679,15 @@ impl<'a> Infer<'a> {
             // unboxed to.
             let span = reference.span();
             return Some(match self.lower_narrowed(span, n) {
-                Ok((t, _)) if !matches!(t.inner(), Ty::Sum(_) | Ty::Error | Ty::Any | Ty::Unknown) => t,
+                Ok((t, _)) if !matches!(t.inner(), Ty::Sum(_) | Ty::Error | Ty::Any | Ty::Unknown) => {
+                    // A guard's narrowing is the read `x as T` makes, so the
+                    // layout it builds keeps what the document had past its
+                    // type, as that read's does.
+                    if matches!(t.inner(), Ty::Shape(_) | Ty::Array(_) | Ty::Dict(_) | Ty::Tuple(_) | Ty::Union(_)) {
+                        self.order_reads.borrow_mut().insert(t.clone());
+                    }
+                    t
+                }
                 _ => Ty::Unknown,
             });
         }

@@ -338,8 +338,11 @@ pub fn shape_log(a: &Analysis, i: u32) -> Option<(u32, u32)> {
     Some((slot, log_words(sh.fields.len())))
 }
 
+/// One word at least: a layout of no fields that keeps a list is one read
+/// out of a document, every key of it past its type, and the walks over the
+/// list read its first word before they ask the record.
 pub fn log_words(fields: usize) -> u32 {
-    fields.div_ceil(4) as u32
+    fields.div_ceil(4).max(1) as u32
 }
 
 /// Where an `open` layout's value keeps the properties its type does not
@@ -2205,6 +2208,9 @@ pub struct Analysis {
     /// Each layout a value was made at and the layout it went into as a
     /// view: what a write through the view may land on.
     pub view_sources: std::cell::RefCell<std::collections::BTreeSet<(u32, u32)>>,
+    /// The same for a class whose instance went into a view, which is
+    /// what a view erased into an `unknown` may hand over.
+    pub view_classes: std::cell::RefCell<std::collections::BTreeSet<(String, u32)>>,
     /// Whether some record of a declared value type is held where a
     /// `Record<string, unknown>` is declared. A table then may not hold what
     /// that type says, so a read, a listing and a store through it ask the

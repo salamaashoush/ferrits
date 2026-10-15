@@ -664,10 +664,14 @@ impl TypeRelation<'_> {
             return false;
         }
         self.viewed.borrow_mut().insert(b);
-        if let Ty::Shape(from) = got.inner()
-            && !self.type_level
-        {
-            self.a.view_sources.borrow_mut().insert((*from, b));
+        match got.inner() {
+            Ty::Shape(from) if !self.type_level => {
+                self.a.view_sources.borrow_mut().insert((*from, b));
+            }
+            Ty::Class(class) if !self.type_level => {
+                self.a.view_classes.borrow_mut().insert((class.clone(), b));
+            }
+            _ => {}
         }
         true
     }

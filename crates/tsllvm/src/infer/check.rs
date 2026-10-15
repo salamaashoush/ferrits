@@ -1776,6 +1776,15 @@ impl<'a> Infer<'a> {
                 self.boxed.borrow_mut().insert(Ty::Shape(from));
             }
         }
+        // And every class an instance of went into a boxed view.
+        let classes: Vec<String> = {
+            let boxed = self.boxed.borrow();
+            self.a.view_classes.borrow().iter()
+                .filter(|(_, to)| boxed.contains(&Ty::Shape(*to)) || boxed.contains(&Ty::Iface(*to)))
+                .map(|(class, _)| class.clone())
+                .collect()
+        };
+        self.boxed.borrow_mut().extend(classes.into_iter().map(Ty::Class));
         self.boxed.borrow().iter().cloned().collect()
     }
 
