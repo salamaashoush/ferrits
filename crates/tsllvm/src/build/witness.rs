@@ -116,6 +116,9 @@ impl<'a> Builder<'a> {
                     (None, Some(shape)) if !unwritable && !matches!(field.ty.inner(), Ty::Fn(_)) => {
                         Some(self.witness_rest_setter(&name, &receiver, shape, &field.name, &field.ty))
                     }
+                    (None, None) if matches!(receiver.inner(), Ty::Dict(v) if **v == Ty::Unknown) => {
+                        Some(self.witness_record_setter(&name, &receiver, &field.name, &field.ty))
+                    }
                     _ => None,
                 }
             }
@@ -351,6 +354,9 @@ impl<'a> Builder<'a> {
             PropertyAccess::Write => match (held, self.rest_receiver(&receiver)) {
                 (Some(held), _) => self.witness_setter(&name, &receiver, &member, &held, &Ty::Unknown),
                 (None, Some(shape)) => self.witness_rest_setter(&name, &receiver, shape, &member, &Ty::Unknown),
+                (None, None) if matches!(receiver.inner(), Ty::Dict(v) if **v == Ty::Unknown) => {
+                    self.witness_record_setter(&name, &receiver, &member, &Ty::Unknown)
+                }
                 (None, None) => err(self.file, self.span, format!("`{}` has no storage for dynamic property `{member}`", self.a.show(&receiver))),
             },
         };
@@ -691,6 +697,21 @@ impl<'a> Builder<'a> {
         let value = self.materialise(rv, Ty::Unknown, Repr::F64);
         let key = Operand::Const(Const::Str(self.intern(member)));
         self.store_named(&recv, &FieldOwner::Shape(shape), key, value, self.span)?;
+        self.terminate(Term::Return(None));
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
+    /// The entry that writes a member into a record behind a view: the
+    /// record's entry under that name.
+    fn witness_record_setter(&mut self, symbol: &str, receiver: &Ty, member: &str, want: &Ty) -> R<Body> {
+        let target = crate::ty::FnTy::new(vec![want.clone()], Ty::Void);
+        let (data, taken, _) = self.start_adapter_body(symbol, &target, receiver.clone(), None);
+        let recv = Operand::Copy(Place::Local(data));
+        let value = Operand::Copy(Place::Local(taken[0]));
+        let (rv, _, _) = self.adapt_one(RValue::Use(value), want.clone(), &Ty::Unknown, Repr::F64);
+        let value = self.materialise(rv, Ty::Unknown, Repr::F64);
+        let key = Operand::Const(Const::Str(self.intern(member)));
+        self.dict_set(recv, key, value);
         self.terminate(Term::Return(None));
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
     }

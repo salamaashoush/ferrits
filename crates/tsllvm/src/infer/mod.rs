@@ -2289,6 +2289,9 @@ pub struct Analysis {
     /// `Record<string, unknown> & { pnpm?: P }`. It is one of the record's,
     /// asked of the value as the program runs.
     pub indexed_reads: HashSet<NodeId>,
+    /// A key read off an `unknown` narrowed to a record, where a described
+    /// box answers it as the type the box holds would.
+    pub described_reads: HashSet<NodeId>,
     /// A `for...of` over a union of iterables.
     pub union_walks: HashSet<NodeId>,
     /// Calls through a method under `!` or `as`, `c.m!(x)` and `(c.m as F)(x)`,

@@ -794,7 +794,10 @@ _Noreturn void ts_fn_missing_arg(void) {
 
 TsMap *ts_unknown_record(void *u) {
   TsMap *m = (TsMap *)((uintptr_t)u & ~(uintptr_t)7);
-  tsi_unknown_record_check(m);
+  // A table of values an `unknown` has a shape for keeps its own slots, and
+  // once one can reach an `unknown` the compiler reads every record of
+  // `unknown`s by asking the table what they are (`records_widened`).
+  if (!m || !tsi_map_vops(m) || !ts_map_values_boxable(m)) tsi_unknown_record_check(m);
   ts_map_dup(m);
   return m;
 }
@@ -1555,6 +1558,11 @@ void *ts_unknown_member(void *value, TsString *key) {
   const int length = strcmp(tsi_cstr(key), "length") == 0;
   switch (slot) {
     case TSI_UNK_REC: {
+      TsMap *m = bare;
+      if (tsi_map_vops(m) && tsi_map_vops(m)->any != TSI_ANY_UNKNOWN && ts_map_values_boxable(m)) {
+        uint64_t *at = ts_map_slot(m, 0, key);
+        return at ? (void *)(uintptr_t)ts_map_slot_unknown(m, at) : NULL;
+      }
       tsi_unknown_record_check(bare);
       uint64_t *at = ts_map_slot((TsMap *)bare, 0, key);
       void *held = at ? tsi_word_ptr(*at) : NULL;

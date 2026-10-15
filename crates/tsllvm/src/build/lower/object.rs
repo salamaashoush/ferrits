@@ -1243,6 +1243,41 @@ impl<'a> Builder<'a> {
         Ok(RValue::Use(Operand::Copy(Place::Local(out))))
     }
 
+    /// A property of a described box under a name known as the program runs,
+    /// as `unknown`: the type the box holds answers it as it would held
+    /// alone, through the same entry a view's table calls.
+    pub(in crate::build) fn described_property_get(&mut self, subject: &Operand, of: &Ty, key: Operand) -> R<Operand> {
+        let out = self.temp(Ty::Unknown, Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))));
+        let join = self.fresh();
+        let tag = self.desc_tag(of);
+        for holder in self.a.described.clone() {
+            let ask = match &holder {
+                Ty::Class(c) => crate::mir::DescAsk::Class(c.clone()),
+                other => crate::mir::DescAsk::Exact(other.clone()),
+            };
+            let is = self.into_temp(RValue::DescIs { value: subject.clone(), ask, tag }, Ty::Bool, Repr::Int);
+            let (yes, next) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: is, then: yes, else_: next });
+            self.start(yes);
+            if self.a.answers_presence(&holder) {
+                let raw = RValue::SumGet { value: subject.clone(), ty: holder.clone(), slot: crate::ty::SumSlot::Desc };
+                let object = self.into_temp(raw, holder.clone(), Repr::F64);
+                let getter = self.property_getter(&holder)?;
+                let call = RValue::Call { func: Callee::Static(getter), args: vec![object, key.clone(), Operand::Const(Const::Int(1))] };
+                self.emit(StmtKind::Assign(Place::Local(out), call));
+            } else {
+                let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(refuse));
+            }
+            self.terminate(Term::Goto(join));
+            self.start(next);
+        }
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok(Operand::Copy(Place::Local(out)))
+    }
+
     fn union_has_property(&mut self, object: Operand, ty: &Ty, key: Operand, inherited: bool) -> R<RValue> {
         let (selector, members): (_, Vec<(i64, Ty)>) = match ty.inner() {
             Ty::Union(id) => {

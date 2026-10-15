@@ -443,6 +443,13 @@ impl<'a> Builder<'a> {
             Expression::CallExpression(call) if Self::has_optional_link(object) => {
                 self.chain_call(call, bail)?
             }
+            // `(u as T)?.x` with `u` absent: node reads nothing off it, so
+            // the absence leaves the chain before the assertion asks.
+            Expression::ParenthesizedExpression(p) if optional && matches!(p.expression.without_parentheses(), Expression::TSAsExpression(_)) => {
+                let inner = p.expression.without_parentheses();
+                let Expression::TSAsExpression(t) = inner else { unreachable!("matched above") };
+                self.assertion(inner, t, Some(bail))?
+            }
             other => self.expr(other)?,
         };
         let o = self.materialise(rv, ty.clone(), repr);
@@ -1551,10 +1558,8 @@ impl<'a> Builder<'a> {
         if let Ty::Sum(u) = ot.inner() {
             let of = ot.inner().clone();
             let members = self.a.sums[*u as usize].members.clone();
-            // The described box is not one of the members that answers, which
-            // is the same reading the checker takes: it stands for every type
-            // outside the six an `unknown` names and none of those is a record.
-            // What it gets is an arm that stops the program by name.
+            // The described box is not one of the records: what it holds
+            // answers the name as that type would held alone.
             let records: Vec<&Ty> =
                 members.iter().filter(|m| **m != Ty::Described).collect();
             let vals: Option<Vec<Ty>> = records
@@ -1587,8 +1592,10 @@ impl<'a> Builder<'a> {
                 self.terminate(Term::Switch { scrutinee: tag, arms, default });
                 if let Some(b) = opaque {
                     self.start(b);
-                    let rv = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
-                    self.emit(StmtKind::Eval(rv));
+                    let held = self.described_property_get(&o, &of, key.clone())?;
+                    let (rv, t, r) = self.convert(RValue::Use(held), Ty::Unknown, Repr::F64, &ty, repr);
+                    let v = self.materialise(rv, t, r);
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(v)));
                     self.terminate(Term::Goto(join));
                 }
                 for (b, m, vty) in plan {

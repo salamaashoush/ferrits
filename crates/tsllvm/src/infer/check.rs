@@ -1712,7 +1712,7 @@ impl<'a> Infer<'a> {
     /// Whether the program reads a property of a value under an `unknown` by
     /// a name it only has as it runs.
     pub(super) fn reads_described(&self) -> bool {
-        self.a.dynamic_prototypes.get() || !self.a.indexed_reads.is_empty() || !self.a.any_reads.is_empty()
+        self.a.dynamic_prototypes.get() || !self.a.indexed_reads.is_empty() || !self.a.any_reads.is_empty() || !self.a.described_reads.is_empty()
     }
 
     /// Every type a value under an `unknown` may be, each with what its

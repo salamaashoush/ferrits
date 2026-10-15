@@ -4,6 +4,207 @@
 use super::*;
 
 impl<'a> Builder<'a> {
+    /// `x as T`, and where `bail` is given, a `?.` after it: an absent
+    /// value leaves the chain before the assertion is asked of it, as
+    /// node's would read nothing off it.
+    pub(in crate::build) fn assertion(
+        &mut self, e: &'a Expression<'a>, t: &'a TSAsExpression<'a>, bail: Option<BlockId>,
+    ) -> R<(RValue, Ty, Repr)> {
+        let want = self.node_ty_opt(e.node_id());
+        if let Some(want) = &want
+            && let Some(read) = self.json_parse_as(&t.expression, want, Repr::F64)?
+        {
+            return Ok(read);
+        }
+        if let (Some(want), Expression::CallExpression(call)) = (&want, &t.expression)
+            && !matches!(want, Ty::Void | Ty::Never | Ty::Any)
+            && let Some(result) = self.direct_dynamic_call(call, want)?
+        {
+            return Ok(result);
+        }
+        if let (Some(want), Expression::CallExpression(call)) = (&want, &t.expression)
+            && let Some(result) = self.dynamic_map_narrow(call, want)?
+        {
+            return Ok(result);
+        }
+        // `x as unknown as T` over an object or a function is that value
+        // read at `T`, and `null as unknown as T` is a null of it: the
+        // first assertion changed nothing about the value, so the
+        // conversion starts from what `x` is rather than from a box it
+        // was never put in.
+        let object = |t: &Ty| matches!(t.inner(), Ty::Class(_) | Ty::Shape(_) | Ty::Iface(_) | Ty::Fn(_));
+        let source = match t.expression.without_parentheses() {
+            Expression::TSAsExpression(inner)
+                if matches!(self.node_ty(t.expression.node_id()).inner(), Ty::Unknown | Ty::Any)
+                    && want.as_ref().is_some_and(|w| !matches!(w.inner(), Ty::Unknown | Ty::Any))
+                    && {
+                        let from = self.node_ty(inner.expression.node_id());
+                        let to = want.as_ref().map(|w| w.inner().clone()).unwrap_or(Ty::Void);
+                        (object(&from) && object(&to))
+                            || (matches!(from.inner(), Ty::Null | Ty::Undef) && to.is_ptr())
+                            || (from.is_opt() && from.inner().is_ptr() && *from.inner() == to)
+                    } =>
+            {
+                &inner.expression
+            }
+            _ => &t.expression,
+        };
+        let (rv, got, r) = self.expr(source)?;
+        let (rv, got, r) = match bail {
+            Some(bail) if want.as_ref().is_some_and(|w| !w.is_opt()) && (got.is_opt() || matches!(got.inner(), Ty::Unknown | Ty::Any | Ty::Sum(_))) => {
+                let held = self.materialise(rv, got.clone(), r);
+                let nullish = self.is_nullish(held.clone(), &got);
+                let present = self.fresh();
+                self.terminate(Term::If { cond: nullish, then: bail, else_: present });
+                self.start(present);
+                let narrowed = if got.is_opt() { got.inner().clone() } else { got };
+                (RValue::Use(held), narrowed, r)
+            }
+            _ => (rv, got, r),
+        };
+        let reading = want.as_ref().and_then(|w| self.asserted(&got, w)).filter(|reading| reading.composite());
+        if let (Some(reading), Some(w)) = (&reading, &want) {
+            let wr = self.node_repr(e.node_id());
+            let held = self.materialise(rv, got.clone(), r);
+            let read = self.read_asserted(reading, held, &got, r, w, wr)?;
+            return Ok((RValue::Use(read), w.clone(), wr));
+        }
+        match want {
+            // A sum every member of which is walked, asserted to be
+            // an `AsyncIterable`: a widening, which `convert` makes
+            // member by member, and not the test that one member is
+            // in there.
+            Some(w)
+                if matches!(got, Ty::Sum(_))
+                    && matches!(w, Ty::AsyncGen(_))
+                    && self.asserted(&got, &w) == Some(crate::relation::Asserted::Widened) =>
+            {
+                let wr = self.node_repr(e.node_id());
+                Ok(self.convert(rv, got, r, &w, wr))
+            }
+            Some(w)
+                if matches!(got.inner(), Ty::Sum(_) | Ty::Unknown)
+                    && !matches!(w.inner(), Ty::Sum(_) | Ty::Unknown) =>
+            {
+                self.checked_narrow(rv, got, r, &w)
+            }
+            // `x as T` over a `T | undefined` is `x!` written the other
+            // way round, and the value is looked at where `!` looks.
+            Some(w) if got.is_opt()
+                && !w.is_opt()
+                && !matches!(got.inner(), Ty::Sum(_) | Ty::Unknown)
+                && (*got.inner() == w || got.inner().assignable_to(&w))
+                && crate::infer::Infer::downcast_base(self.a, &got, &w).is_none() =>
+            {
+                let node = e.node_id();
+                let wr = self.node_repr(node);
+                let r = if got.inner().is_ptr() { r } else { Repr::F64 };
+                let read = self.read_after(node);
+                if !got.inner().is_ptr() && read.is_none() {
+                    return Ok(self.convert(rv, got, r, &w, wr));
+                }
+                let o = self.materialise(rv, got.clone(), r);
+                self.assert_present_reading(o.clone(), &got, read)?;
+                let from = if got.inner().is_ptr() || got.inner().is_num() { got.inner().clone() } else { got.clone() };
+                Ok(self.convert(RValue::Use(o), from, r, &w, wr))
+            }
+            Some(w) if matches!(w.inner(), Ty::Iface(_)) => {
+                let wr = self.node_repr(e.node_id());
+                Ok(self.convert(rv, got, r, &w, wr))
+            }
+            // `u as string[]` after `Array.isArray(u)`: the slots are
+            // `unknown`s, so each is narrowed into a new array rather
+            // than the old one being read at a type its slots are not.
+            Some(w) if !got.is_opt() && !w.is_opt() && crate::ty::reads_unknown_slots(&got, &w) => {
+                let source = self.materialise(rv, got, r);
+                let built = match &w {
+                    Ty::Array(elem) => self.array_typed(&source, elem)?,
+                    Ty::Dict(elem) => self.record_typed(&source, elem)?,
+                    _ => unreachable!("`reads_unknown_slots` admits these two"),
+                };
+                Ok((RValue::Use(built), w, Repr::F64))
+            }
+            // `u as object`: the tag has to be one of the sum's, or
+            // the value is not what the assertion named and stops.
+            Some(w) if *got.inner() == Ty::Unknown
+                && matches!(w.inner(), Ty::Sum(_))
+                && self.a.tagged_members(w.inner()).is_some_and(|ms| {
+                    let within = self.a.tagged_members(&Ty::Unknown).unwrap_or_default();
+                    ms.iter().all(|m| within.contains(m))
+                }) =>
+            {
+                let v = self.materialise(rv, got.clone(), r);
+                let tag = self.into_temp(RValue::SumTag(v.clone()), Ty::Num, Repr::Int);
+                let mut ok = Operand::Const(Const::Bool(false));
+                for m in self.a.tagged_members(w.inner()).unwrap_or_default() {
+                    let Some((_, t)) = self.a.slot_of(&Ty::Unknown, &m) else { continue };
+                    let one = self.into_temp(RValue::Binary(BinOp::Eq, tag.clone(), Operand::Const(Const::Int(i64::from(t)))), Ty::Bool, Repr::Int);
+                    ok = self.into_temp(RValue::Binary(BinOp::BitOr, ok, one), Ty::Bool, Repr::Int);
+                }
+                let (good, bad) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: ok, then: good, else_: bad });
+                self.start(bad);
+                let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(refuse));
+                self.terminate(Term::Unreachable);
+                self.start(good);
+                let wr = self.node_repr(e.node_id());
+                Ok(self.convert(RValue::Use(v), got, r, &w, wr))
+            }
+            // A record of `unknown`s read at a layout, which is the
+            // record as an `unknown` read at it: `"k" in u` narrowed
+            // the `unknown` to the record it holds.
+            Some(w) if matches!(got.inner(), Ty::Dict(v) if **v == Ty::Unknown)
+                && !got.is_opt()
+                && !matches!(w.inner(), Ty::Dict(_))
+                && self.a.reads_from_unknown(&w) =>
+            {
+                let (urv, ut, ur) = self.convert(rv, got, r, &Ty::Unknown, Repr::F64);
+                self.checked_narrow(urv, ut, ur, &w)
+            }
+            // An array asserted to hold at least `n`: the positions
+            // under `n` are read as present, so a shorter one stops
+            // here, the way a class asserted to a subclass does.
+            Some(w) if !got.is_opt() && matches!(&w, Ty::ArrayMin(array, _) if **array == got) => {
+                let Ty::ArrayMin(_, least) = w.clone() else { unreachable!("matched above") };
+                let v = self.materialise(rv, got.clone(), r);
+                let len = self.into_temp(RValue::Len(v.clone()), Ty::Num, Repr::Int);
+                let ok = self.into_temp(
+                    RValue::Binary(BinOp::Ge, len, Operand::Const(Const::Int(least as i64))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let (good, bad) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: ok, then: good, else_: bad });
+                self.start(bad);
+                let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(refuse));
+                self.terminate(Term::Unreachable);
+                self.start(good);
+                Ok((RValue::Use(v), w, r))
+            }
+            // `T | undefined as T`, which is `x!` written the other
+            // way round. A payload that is not a pointer is in a box,
+            // so this is the read back out of it rather than a
+            // forward: `TSNonNullExpression` is the same two lines.
+            Some(w) if got.is_opt() && (*got.inner() == w || (!w.is_opt() && matches!((got.inner(), &w), (Ty::Fn(_), Ty::Fn(_))))) => {
+                let wr = self.node_repr(e.node_id());
+                Ok(self.convert(rv, got, r, &w, wr))
+            }
+            // Anything else the assertion names is what the value is
+            // converted to: `d as unknown` boxes a class the way an
+            // assignment to an `unknown` does, and `d as { x?: number }`
+            // is the layout an assignment would build. Handing the value
+            // on as it was left the node's type and the value's
+            // disagreeing, and whatever read it next read the class's
+            // memory as the layout's.
+            Some(w) if w != got && !matches!(w, Ty::Any | Ty::Void | Ty::Never) && got != Ty::Never => {
+                let wr = self.node_repr(e.node_id());
+                Ok(self.convert(rv, got, r, &w, wr))
+            }
+            _ => Ok((rv, got, r)),
+        }
+    }
     /// Lower an expression, returning its rvalue and the type it produced.
     pub(in crate::build) fn expr(&mut self, e: &'a Expression<'a>) -> R<(RValue, Ty, Repr)> {
         let (rv, ty, repr) = self.expr_inner(e)?;
@@ -125,190 +326,7 @@ impl<'a> Builder<'a> {
             // right, so it is tested and a value that is something else stops
             // the program by name: an assertion that read the member without
             // asking would be a wrong load.
-            Expression::TSAsExpression(t) => {
-                let want = self.node_ty_opt(e.node_id());
-                if let Some(want) = &want
-                    && let Some(read) = self.json_parse_as(&t.expression, want, Repr::F64)?
-                {
-                    return Ok(read);
-                }
-                if let (Some(want), Expression::CallExpression(call)) = (&want, &t.expression)
-                    && !matches!(want, Ty::Void | Ty::Never | Ty::Any)
-                    && let Some(result) = self.direct_dynamic_call(call, want)?
-                {
-                    return Ok(result);
-                }
-                if let (Some(want), Expression::CallExpression(call)) = (&want, &t.expression)
-                    && let Some(result) = self.dynamic_map_narrow(call, want)?
-                {
-                    return Ok(result);
-                }
-                // `x as unknown as T` over an object or a function is that value
-                // read at `T`, and `null as unknown as T` is a null of it: the
-                // first assertion changed nothing about the value, so the
-                // conversion starts from what `x` is rather than from a box it
-                // was never put in.
-                let object = |t: &Ty| matches!(t.inner(), Ty::Class(_) | Ty::Shape(_) | Ty::Iface(_) | Ty::Fn(_));
-                let source = match t.expression.without_parentheses() {
-                    Expression::TSAsExpression(inner)
-                        if matches!(self.node_ty(t.expression.node_id()).inner(), Ty::Unknown | Ty::Any)
-                            && want.as_ref().is_some_and(|w| !matches!(w.inner(), Ty::Unknown | Ty::Any))
-                            && {
-                                let from = self.node_ty(inner.expression.node_id());
-                                let to = want.as_ref().map(|w| w.inner().clone()).unwrap_or(Ty::Void);
-                                (object(&from) && object(&to))
-                                    || (matches!(from.inner(), Ty::Null | Ty::Undef) && to.is_ptr())
-                                    || (from.is_opt() && from.inner().is_ptr() && *from.inner() == to)
-                            } =>
-                    {
-                        &inner.expression
-                    }
-                    _ => &t.expression,
-                };
-                let (rv, got, r) = self.expr(source)?;
-                let reading = want.as_ref().and_then(|w| self.asserted(&got, w)).filter(|reading| reading.composite());
-                if let (Some(reading), Some(w)) = (&reading, &want) {
-                    let wr = self.node_repr(e.node_id());
-                    let held = self.materialise(rv, got.clone(), r);
-                    let read = self.read_asserted(reading, held, &got, r, w, wr)?;
-                    return Ok((RValue::Use(read), w.clone(), wr));
-                }
-                match want {
-                    // A sum every member of which is walked, asserted to be
-                    // an `AsyncIterable`: a widening, which `convert` makes
-                    // member by member, and not the test that one member is
-                    // in there.
-                    Some(w)
-                        if matches!(got, Ty::Sum(_))
-                            && matches!(w, Ty::AsyncGen(_))
-                            && self.asserted(&got, &w) == Some(crate::relation::Asserted::Widened) =>
-                    {
-                        let wr = self.node_repr(e.node_id());
-                        Ok(self.convert(rv, got, r, &w, wr))
-                    }
-                    Some(w)
-                        if matches!(got.inner(), Ty::Sum(_) | Ty::Unknown)
-                            && !matches!(w.inner(), Ty::Sum(_) | Ty::Unknown) =>
-                    {
-                        self.checked_narrow(rv, got, r, &w)
-                    }
-                    // `x as T` over a `T | undefined` is `x!` written the other
-                    // way round, and the value is looked at where `!` looks.
-                    Some(w) if got.is_opt()
-                        && !w.is_opt()
-                        && !matches!(got.inner(), Ty::Sum(_) | Ty::Unknown)
-                        && (*got.inner() == w || got.inner().assignable_to(&w))
-                        && crate::infer::Infer::downcast_base(self.a, &got, &w).is_none() =>
-                    {
-                        let node = e.node_id();
-                        let wr = self.node_repr(node);
-                        let r = if got.inner().is_ptr() { r } else { Repr::F64 };
-                        let read = self.read_after(node);
-                        if !got.inner().is_ptr() && read.is_none() {
-                            return Ok(self.convert(rv, got, r, &w, wr));
-                        }
-                        let o = self.materialise(rv, got.clone(), r);
-                        self.assert_present_reading(o.clone(), &got, read)?;
-                        let from = if got.inner().is_ptr() || got.inner().is_num() { got.inner().clone() } else { got.clone() };
-                        Ok(self.convert(RValue::Use(o), from, r, &w, wr))
-                    }
-                    Some(w) if matches!(w.inner(), Ty::Iface(_)) => {
-                        let wr = self.node_repr(e.node_id());
-                        Ok(self.convert(rv, got, r, &w, wr))
-                    }
-                    // `u as string[]` after `Array.isArray(u)`: the slots are
-                    // `unknown`s, so each is narrowed into a new array rather
-                    // than the old one being read at a type its slots are not.
-                    Some(w) if !got.is_opt() && !w.is_opt() && crate::ty::reads_unknown_slots(&got, &w) => {
-                        let source = self.materialise(rv, got, r);
-                        let built = match &w {
-                            Ty::Array(elem) => self.array_typed(&source, elem)?,
-                            Ty::Dict(elem) => self.record_typed(&source, elem)?,
-                            _ => unreachable!("`reads_unknown_slots` admits these two"),
-                        };
-                        Ok((RValue::Use(built), w, Repr::F64))
-                    }
-                    // `u as object`: the tag has to be one of the sum's, or
-                    // the value is not what the assertion named and stops.
-                    Some(w) if *got.inner() == Ty::Unknown
-                        && matches!(w.inner(), Ty::Sum(_))
-                        && self.a.tagged_members(w.inner()).is_some_and(|ms| {
-                            let within = self.a.tagged_members(&Ty::Unknown).unwrap_or_default();
-                            ms.iter().all(|m| within.contains(m))
-                        }) =>
-                    {
-                        let v = self.materialise(rv, got.clone(), r);
-                        let tag = self.into_temp(RValue::SumTag(v.clone()), Ty::Num, Repr::Int);
-                        let mut ok = Operand::Const(Const::Bool(false));
-                        for m in self.a.tagged_members(w.inner()).unwrap_or_default() {
-                            let Some((_, t)) = self.a.slot_of(&Ty::Unknown, &m) else { continue };
-                            let one = self.into_temp(RValue::Binary(BinOp::Eq, tag.clone(), Operand::Const(Const::Int(i64::from(t)))), Ty::Bool, Repr::Int);
-                            ok = self.into_temp(RValue::Binary(BinOp::BitOr, ok, one), Ty::Bool, Repr::Int);
-                        }
-                        let (good, bad) = (self.fresh(), self.fresh());
-                        self.terminate(Term::If { cond: ok, then: good, else_: bad });
-                        self.start(bad);
-                        let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
-                        self.emit(StmtKind::Eval(refuse));
-                        self.terminate(Term::Unreachable);
-                        self.start(good);
-                        let wr = self.node_repr(e.node_id());
-                        Ok(self.convert(RValue::Use(v), got, r, &w, wr))
-                    }
-                    // A record of `unknown`s read at a layout, which is the
-                    // record as an `unknown` read at it: `"k" in u` narrowed
-                    // the `unknown` to the record it holds.
-                    Some(w) if matches!(got.inner(), Ty::Dict(v) if **v == Ty::Unknown)
-                        && !got.is_opt()
-                        && !matches!(w.inner(), Ty::Dict(_))
-                        && self.a.reads_from_unknown(&w) =>
-                    {
-                        let (urv, ut, ur) = self.convert(rv, got, r, &Ty::Unknown, Repr::F64);
-                        self.checked_narrow(urv, ut, ur, &w)
-                    }
-                    // An array asserted to hold at least `n`: the positions
-                    // under `n` are read as present, so a shorter one stops
-                    // here, the way a class asserted to a subclass does.
-                    Some(w) if !got.is_opt() && matches!(&w, Ty::ArrayMin(array, _) if **array == got) => {
-                        let Ty::ArrayMin(_, least) = w.clone() else { unreachable!("matched above") };
-                        let v = self.materialise(rv, got.clone(), r);
-                        let len = self.into_temp(RValue::Len(v.clone()), Ty::Num, Repr::Int);
-                        let ok = self.into_temp(
-                            RValue::Binary(BinOp::Ge, len, Operand::Const(Const::Int(least as i64))),
-                            Ty::Bool,
-                            Repr::Int,
-                        );
-                        let (good, bad) = (self.fresh(), self.fresh());
-                        self.terminate(Term::If { cond: ok, then: good, else_: bad });
-                        self.start(bad);
-                        let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
-                        self.emit(StmtKind::Eval(refuse));
-                        self.terminate(Term::Unreachable);
-                        self.start(good);
-                        Ok((RValue::Use(v), w, r))
-                    }
-                    // `T | undefined as T`, which is `x!` written the other
-                    // way round. A payload that is not a pointer is in a box,
-                    // so this is the read back out of it rather than a
-                    // forward: `TSNonNullExpression` is the same two lines.
-                    Some(w) if got.is_opt() && (*got.inner() == w || (!w.is_opt() && matches!((got.inner(), &w), (Ty::Fn(_), Ty::Fn(_))))) => {
-                        let wr = self.node_repr(e.node_id());
-                        Ok(self.convert(rv, got, r, &w, wr))
-                    }
-                    // Anything else the assertion names is what the value is
-                    // converted to: `d as unknown` boxes a class the way an
-                    // assignment to an `unknown` does, and `d as { x?: number }`
-                    // is the layout an assignment would build. Handing the value
-                    // on as it was left the node's type and the value's
-                    // disagreeing, and whatever read it next read the class's
-                    // memory as the layout's.
-                    Some(w) if w != got && !matches!(w, Ty::Any | Ty::Void | Ty::Never) && got != Ty::Never => {
-                        let wr = self.node_repr(e.node_id());
-                        Ok(self.convert(rv, got, r, &w, wr))
-                    }
-                    _ => Ok((rv, got, r)),
-                }
-            }
+            Expression::TSAsExpression(t) => self.assertion(e, t, None),
             Expression::TSSatisfiesExpression(t) => self.expr(&t.expression),
             // `x!` strips the nullish part, which for a payload that is not a
             // pointer means reading the value back out of its box. Forwarding
@@ -1592,7 +1610,13 @@ impl<'a> Builder<'a> {
             // are all optional admits them, and a witness built over the
             // double was a module that did not assemble. They stop below with
             // everything else that is not one of these.
-            sources.retain(|source| *source != Ty::Described && source.is_ptr() && relation.satisfies_view(source, shape));
+            // A record stands behind any view, its members read by name
+            // through the table and each checked as the view's type there.
+            sources.retain(|source| {
+                *source != Ty::Described
+                    && source.is_ptr()
+                    && (relation.satisfies_view(source, shape) || matches!(source, Ty::Dict(v) if **v == Ty::Unknown))
+            });
             sources.sort();
             sources.dedup();
             sources

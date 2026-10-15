@@ -40,6 +40,16 @@ impl TypeRelation<'_> {
         let compatible = self.compatible_types(got, want);
         if compatible && !self.type_level {
             self.value_view(got, want);
+            // A record of values an `unknown` has a shape for keeps its own
+            // slots under the tag, so every reader of a record of `unknown`s
+            // asks the table what they are from then on, as it does where
+            // the record is widened to one directly.
+            if let (Ty::Dict(held), Ty::Unknown) = (got.inner(), want)
+                && !matches!(**held, Ty::Unknown | Ty::Any)
+                && (2..=8).contains(&crate::rt::any_kind(held.inner(), false))
+            {
+                self.a.records_widened.set(true);
+            }
             if matches!(want.inner(), Ty::Iface(_)) && !matches!(got.inner(), Ty::Iface(_)) {
                 // Erasing a witness boxes its original receiver, not the interface.
                 self.compatible(got, &Ty::Unknown);

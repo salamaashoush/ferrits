@@ -1888,6 +1888,8 @@ void *ts_map_property_get(void *value, TsString *name, int64_t argc) {
   if (m->property_get) return m->property_get(m, name, 1);
   uint64_t *slot = ts_map_slot(m, 0, name);
   if (!slot) return NULL;
+  if (m->vops && m->vops->any != TSI_ANY_UNKNOWN && ts_map_values_boxable(m))
+    return (void *)(uintptr_t)ts_map_slot_unknown(m, slot);
   tsi_unknown_record_check(m);
   void *result;
   memcpy(&result, slot, sizeof result);

@@ -1836,7 +1836,7 @@ impl<'a> Infer<'a> {
                         let e = self.spread_elem(&t, sp.span);
                         match &inferred {
                             Some(w) if annotated => self.check(sp.span, &e, w),
-                            Some(w) if !self.compatible(&e, w) => {
+                            Some(w) if !self.type_relation().compatible(&e, w) => {
                                 let mut members = UnionParts::default();
                                 self.collect_member(w.clone(), &mut members);
                                 self.collect_member(e, &mut members);
@@ -1908,7 +1908,10 @@ impl<'a> Infer<'a> {
                         Some(w) if let Some(joined) = join_fns(w, &t) => inferred = Some(joined),
                         Some(w) if holds_never(w) && self.compatible(w, &t) => inferred = Some(t),
                         Some(w) if holds_never(&t) && self.compatible(&t, w) => {}
-                        Some(w) if !self.compatible(&t, w) || matches!(t, Ty::Null | Ty::Undef) || matches!(w.inner(), Ty::Null | Ty::Undef) => {
+                        // Joined by the relation alone: an `unknown` after a
+                        // `boolean` is the union of the two, where reading it
+                        // into the first one's type would test its truth.
+                        Some(w) if !self.type_relation().compatible(&t, w) || matches!(t, Ty::Null | Ty::Undef) || matches!(w.inner(), Ty::Null | Ty::Undef) => {
                             let mut members = UnionParts::default();
                             self.collect_member(w.clone(), &mut members);
                             self.collect_member(t, &mut members);
@@ -4783,13 +4786,12 @@ impl<'a> Infer<'a> {
         // switches on the tag to apply the right one.
         if let Ty::Sum(u) = obj.inner() {
             let members = self.a.sums[*u as usize].members.clone();
-            // The described box is not one of the members that has to answer.
-            // It stands for every type outside the six an `unknown` names, and
-            // none of those is a record, so what it does at run time is stop
-            // the program by name; leaving it out here is what lets `object`
-            // be indexed at all. Without it a `typeof v === "object"` narrowing
-            // in a program that boxes anything anywhere answered a type nobody
-            // could read a key off.
+            // The described box is not one of the records. What it holds
+            // answers the key as that type would held alone, an `unknown`,
+            // so it adds nothing to the type; leaving it out here is what lets
+            // `object` be indexed at all. Without it a `typeof v === "object"`
+            // narrowing in a program that boxes anything anywhere answered a
+            // type nobody could read a key off.
             let vals: Option<Vec<Ty>> = members
                 .iter()
                 .filter(|mem| **mem != Ty::Described)
@@ -4799,6 +4801,9 @@ impl<'a> Infer<'a> {
                 })
                 .collect();
             if let Some(vals) = vals.filter(|v| !v.is_empty()) {
+                if members.contains(&Ty::Described) {
+                    self.a.described_reads.insert(m.node_id());
+                }
                 let k = self.tc_expr(&m.expression, Some(&Ty::Str));
                 if !crate::ty::record_key(&k) {
                     self.err(
