@@ -407,6 +407,15 @@ pub fn runtime_units(
     };
     let opus_sse41 = kernel(&["sse4.1"]);
     let opus_avx2 = kernel(&["avx", "fma", "avx2"]);
+    // zlib-ng as its own build makes it on x86-64: every file told which
+    // kernels exist, each kernel built for its instruction set and chosen by
+    // CPUID on first use. Inflating is 1.8x the portable C, and it is a fifth
+    // of a cold package install.
+    let zng_flags: Vec<String> = vendor_flags
+        .iter()
+        .cloned()
+        .chain(x86_64.then_some(ZLIB_NG_X86_DEFINES).into_iter().flatten().map(|d| (*d).to_string()))
+        .collect();
     // libvpx as Chromium builds it for each platform: its `x64`
     // configuration on x86-64 and its `arm64-highbd` one on arm64, Linux and
     // macOS alike, each of which picks among its kernels by what the CPU has
@@ -488,6 +497,7 @@ pub fn runtime_units(
                 &raylib_flags
             }
             "vendor/sqlite/sqlite3.c" => &sqlite_flags,
+            n if n.starts_with("vendor/zlib-ng/") => &zng_flags,
             n if n.starts_with("vendor/stb/") => &stb_flags,
             _ => &vendor_flags,
         };
@@ -504,6 +514,12 @@ pub fn runtime_units(
                 &opus_flags
             };
             units.push(Unit::new(&vendor_dir.join(name), name, flags));
+        }
+    }
+    if x86_64 {
+        for (name, features) in ZLIB_NG_X86 {
+            let flags: Vec<String> = native(&zng_flags).chain(kernel_features(tc, features)).collect();
+            units.push(Unit::new(&vendor_dir.join(name), name, &flags));
         }
     }
     if aarch64 {
@@ -1174,6 +1190,42 @@ pub const LIBYUV_SME: [&str; 3] = [
     "vendor/libyuv/source/rotate_sme.cc",
     "vendor/libyuv/source/row_sme.cc",
     "vendor/libyuv/source/scale_sme.cc",
+];
+
+/// What every zlib-ng file is told on x86-64, upstream's CMake answers for a
+/// compiler that has every one of these.
+pub const ZLIB_NG_X86_DEFINES: &[&str] = &[
+    "-DWITH_OPTIM", "-DX86_FEATURES", "-DHAVE_CPUID_GNU", "-DX86_HAVE_XSAVE_INTRIN", "-DX86_SSE2",
+    "-DX86_SSSE3", "-DX86_SSE41", "-DX86_SSE42", "-DX86_PCLMULQDQ_CRC", "-DX86_AVX2", "-DX86_AVX2VNNI",
+    "-DX86_AVX512", "-DX86_AVX512VNNI", "-DX86_VPCLMULQDQ_AVX2", "-DX86_VPCLMULQDQ_AVX512",
+];
+
+const AVX512: &[&str] = &["avx512f", "avx512dq", "avx512bw", "avx512vl", "bmi", "bmi2"];
+
+/// zlib-ng's x86 kernels, each with the instruction set its file is built for,
+/// as upstream's CMake lists them.
+pub const ZLIB_NG_X86: [(&str, &[&str]); 21] = [
+    ("vendor/zlib-ng/arch/x86/x86_features.c", &["xsave"]),
+    ("vendor/zlib-ng/arch/x86/chunkset_sse2.c", &["sse2"]),
+    ("vendor/zlib-ng/arch/x86/compare256_sse2.c", &["sse2"]),
+    ("vendor/zlib-ng/arch/x86/crc32_chorba_sse2.c", &["sse2"]),
+    ("vendor/zlib-ng/arch/x86/slide_hash_sse2.c", &["sse2"]),
+    ("vendor/zlib-ng/arch/x86/adler32_ssse3.c", &["ssse3"]),
+    ("vendor/zlib-ng/arch/x86/chunkset_ssse3.c", &["ssse3"]),
+    ("vendor/zlib-ng/arch/x86/crc32_chorba_sse41.c", &["sse4.1"]),
+    ("vendor/zlib-ng/arch/x86/adler32_sse42.c", &["sse4.2"]),
+    ("vendor/zlib-ng/arch/x86/crc32_pclmulqdq.c", &["sse4.2", "pclmul"]),
+    ("vendor/zlib-ng/arch/x86/slide_hash_avx2.c", &["avx2", "bmi", "bmi2"]),
+    ("vendor/zlib-ng/arch/x86/chunkset_avx2.c", &["avx2", "bmi", "bmi2"]),
+    ("vendor/zlib-ng/arch/x86/compare256_avx2.c", &["avx2", "bmi", "bmi2"]),
+    ("vendor/zlib-ng/arch/x86/adler32_avx2.c", &["avx2", "bmi", "bmi2"]),
+    ("vendor/zlib-ng/arch/x86/adler32_avx2_vnni.c", &["avx2", "avxvnni", "bmi", "bmi2"]),
+    ("vendor/zlib-ng/arch/x86/adler32_avx512.c", AVX512),
+    ("vendor/zlib-ng/arch/x86/chunkset_avx512.c", AVX512),
+    ("vendor/zlib-ng/arch/x86/compare256_avx512.c", AVX512),
+    ("vendor/zlib-ng/arch/x86/adler32_avx512_vnni.c", &["avx512f", "avx512dq", "avx512bw", "avx512vl", "avx512vnni", "bmi", "bmi2"]),
+    ("vendor/zlib-ng/arch/x86/crc32_vpclmulqdq_avx2.c", &["pclmul", "vpclmulqdq", "avx2", "bmi", "bmi2"]),
+    ("vendor/zlib-ng/arch/x86/crc32_vpclmulqdq_avx512.c", &["pclmul", "vpclmulqdq", "avx512f", "avx512dq", "avx512bw", "avx512vl", "bmi", "bmi2"]),
 ];
 
 /// libopus's x86 kernels and the dispatch that picks among them, which an
@@ -2544,12 +2596,9 @@ pub const VENDOR_UNITS: [&str; 203] = [
     "vendor/opus/silk/float/scale_copy_vector_FLP.c", "vendor/opus/silk/float/scale_vector_FLP.c",
     "vendor/opus/silk/float/schur_FLP.c", "vendor/opus/silk/float/sort_FLP.c",
     "vendor/opus/silk/float/warped_autocorrelation_FLP.c", "vendor/opus/silk/float/wrappers_FLP.c",
-    // zlib-ng, which is `node:zlib` and HTTP content encoding.
-    //
-    // The portable half of it: no runtime dispatch, no per-file vector flags
-    // and so no `cpu_features` table to keep, which is what made it vendorable
-    // the way BoringSSL was. `runtime/vendor/NOTICE` carries the measurement
-    // against zlib and against zlib-ng's own vector build.
+    // zlib-ng, which is `node:zlib` and HTTP content encoding: the portable
+    // C every target builds, with the x86-64 kernels in `ZLIB_NG_X86` beside
+    // it. `runtime/vendor/NOTICE` carries the measurements.
     "vendor/zlib-ng/adler32.c", "vendor/zlib-ng/arch/generic/adler32_c.c",
     "vendor/zlib-ng/arch/generic/chunkset_c.c",
     "vendor/zlib-ng/arch/generic/compare256_c.c",

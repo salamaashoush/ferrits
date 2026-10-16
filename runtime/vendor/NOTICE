@@ -173,13 +173,24 @@ this machine, best of five:
     zlib-ng, this 1037.7     1541.5     0.220   84.4      2537.0   0.108
     zlib-ng, SIMD  752.3     2838.1     0.220   78.4      4645.5   0.108
 
-The middle row is what is vendored: zlib-ng's portable C, with no runtime CPU
-dispatch and no per-file vector flags. It is 3.2x zlib compressing at level 1,
-1.3x at level 6, and 2.2x inflating, at the same ratio at the level anything
-uses. The bottom row is zlib-ng's own vector build, which is another 1.8x
-inflating and would cost twenty more translation units, a CPU feature table and
-a flag set per file; it is also *slower* compressing at level 1 on this data,
-which is what its SSE2 `compare256` does against the C one here.
+The middle row is zlib-ng's portable C, which is what every target builds. It
+is 3.2x zlib compressing at level 1, 1.3x at level 6, and 2.2x inflating, at
+the same ratio at the level anything uses. The bottom row is zlib-ng's own
+vector build, another 1.8x inflating.
+
+On x86-64 the vector build is vendored as well: `arch/x86` and `arch/shared`
+copied from the same commit, each kernel built for its own instruction set and
+chosen by CPUID on first use, as upstream's CMake builds them (`ZLIB_NG_X86` in
+`crates/tsllvm/src/runtime/units.rs`). It was left out at first for its twenty
+translation units, and measured against a package manager it is worth them.
+Inflating 5.9 MB of registry documents twenty times on a Ryzen 9 9950X3D took
+16% fewer cycles and 40% fewer instructions, through `inflate_fast_avx512` and
+`crc32_vpclmulqdq_avx512`, and a cold install of `nuxt` by upm compiled here
+spent about 8% less CPU. A program that inflates is 65,536 bytes larger, and one
+that does not reach zlib is unchanged: a hello world is 14,728 bytes either
+way. Compressing is not slower: levels 1, 6 and 9 took 2.8%, 2.3% and 0.4%
+fewer cycles with byte-identical output. The level-1 loss in the table above is
+its SSE2 `compare256`, which a CPU with AVX2 does not run.
 
 What it does not match is zlib's ratio at level 1. zlib-ng's level 1 is a
 different algorithm, `deflate_quick`, aimed at throughput: it writes 0.5578 of
