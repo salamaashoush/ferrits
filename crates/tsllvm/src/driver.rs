@@ -75,6 +75,8 @@ pub struct Options {
     /// The linker, by the name `-fuse-ld` takes: `lld`, `gold`, `bfd`, `mold`
     /// or a path.
     pub linker: Option<String>,
+    /// Link a position-independent executable where the profile would not.
+    pub pie: bool,
     /// Flags for every C and C++ unit the runtime is made of and for the
     /// program's own object, after the ones this compiler chooses.
     pub cflags: Vec<String>,
@@ -643,6 +645,27 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
             (false, false) => &["-Wl,--strip-all"][..],
             _ => &[][..],
         })
+        // A position-independent executable is loaded by rewriting every
+        // pointer in its tables before `main`. upm carries 21,498 of them:
+        // 517 KB of `.rela.dyn`, and 17% of the cycles of `upm --help`, which
+        // is the whole of a no-op run. A release build for Linux is therefore
+        // linked at a fixed address, as Go's are, and gives up randomising its
+        // own image; the libraries it loads are still randomised. Packed
+        // relocations were the other way out and cost 15% more start-up
+        // cycles than the table they replace.
+        //
+        // macOS has no fixed-address executables on arm64, and the sanitisers
+        // keep the layout their own runtimes are tested against.
+        .args(
+            match (
+                !tc.cross() && cfg!(target_os = "macos"),
+                sanitize,
+                opts.pie || build.pie.unwrap_or(!opts.release),
+            ) {
+                (false, false, false) => &["-no-pie"][..],
+                _ => &[][..],
+            },
+        )
         .args(&ldflags_user)
         .arg("-o")
         .arg(exe)

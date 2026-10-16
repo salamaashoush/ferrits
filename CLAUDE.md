@@ -394,7 +394,7 @@ exit 0, so the key was possible and was never ours. `tsconfig.json` stays
 TypeScript's and is still read for `types` and `typeRoots`, which are.
 
 It holds two sections. `[build]` is the settings a program carries rather
-than one invocation: `opt`, `lto`, `linker`, `cflags` and `ldflags`, the way
+than one invocation: `opt`, `lto`, `linker`, `pie`, `cflags` and `ldflags`, the way
 cargo's profile and `[build]` are, and a flag on the command line wins over
 each; `driver::link` is where the two are resolved, under `--release`'s
 defaults. `[sql]`'s two keys are the schema a program is checked against

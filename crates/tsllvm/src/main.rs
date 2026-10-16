@@ -95,6 +95,15 @@ struct BuildOptions {
     #[usage(long, value_name = "NAME", help_heading = "Optimisation")]
     linker: Option<String>,
 
+    /// Link a position-independent executable under --release too
+    ///
+    /// A release build for Linux is not one, because loading one rewrites
+    /// every pointer in its tables before `main`: 21,498 relocations and a
+    /// fifth of the start-up of a package manager. This keeps the address
+    /// randomisation of the program's own image instead.
+    #[usage(long, help_heading = "Optimisation")]
+    pie: bool,
+
     /// A flag for every C and C++ unit and the program's own object, after
     /// this compiler's own; may be repeated
     #[usage(long, value_name = "FLAG", var, allow_hyphen_values, help_heading = "Optimisation")]
@@ -203,6 +212,7 @@ impl BuildOptions {
             opt: self.opt.as_ref().map(|level| format!("-O{level}")),
             lto: self.lto,
             linker: self.linker.clone(),
+            pie: self.pie,
             cflags: self.cflag.clone(),
             ldflags: self.ldflag.clone(),
             icu,
@@ -456,6 +466,7 @@ impl Test {
             (o.strict_f64, "--strict-f64"),
             (o.unchecked_index, "--unchecked-index"),
             (o.fips_module, "--fips-module"),
+            (o.pie, "--pie"),
             (o.rc_check, "--rc-check"),
             (o.sanitize, "--sanitize"),
             (o.tsan, "--tsan"),
@@ -712,7 +723,9 @@ mod tests {
     fn the_level_and_the_link_are_what_was_written() {
         let Command::Build(b) = parse(&["build", "--release", "a.ts"]).command else { panic!() };
         let o = b.options.resolve();
-        assert!(o.release && o.opt.is_none() && o.lto.is_none());
+        assert!(o.release && o.opt.is_none() && o.lto.is_none() && !o.pie);
+        let Command::Build(b) = parse(&["build", "--release", "--pie", "a.ts"]).command else { panic!() };
+        assert!(b.options.resolve().pie);
         let Command::Build(b) =
             parse(&["build", "-O2", "--release", "--lto", "thin", "--linker=mold", "a.ts"]).command
         else {

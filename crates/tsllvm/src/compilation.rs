@@ -41,6 +41,7 @@ impl Compilation {
             &opts.opt,
             opts.lto,
             &opts.linker,
+            opts.pie,
             &opts.cflags,
             &opts.ldflags,
             opts.fast_math,

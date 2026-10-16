@@ -194,6 +194,7 @@ It holds two sections.
 opt = "2"             # 0, 1, 2, 3 or s, without the -O
 lto = "thin"          # off, thin or fat; --release means fat
 linker = "lld"        # what -fuse-ld is handed
+pie = true            # keep a position-independent executable under --release
 cflags = ["-march=native"]
 ldflags = ["-Wl,--icf=all"]
 
@@ -209,6 +210,18 @@ then the file, then what `--release` implies, so a flag on the command line
 wins over the file and the file over the default. `cflags` and `ldflags` from
 the file come before the command line's on the same line, and both come after
 every flag this compiler chooses.
+
+**A release build for Linux is not position independent.** Loading a PIE
+rewrites every pointer in its tables before `main`. upm carries 21,498 of
+those relocations, 517 KB of `.rela.dyn`, and applying them is 17% of the
+cycles of `upm --help`, which is the whole of a no-op run. Linked at a fixed
+address, upm is 582 KB smaller and starts in 439 microseconds rather than 540.
+What it gives up is randomising the program's own image; the libraries it
+loads are still randomised, and Go links the same way. Packed relocations
+(`-z pack-relative-relocs`) were measured as the other way out: they save 508
+KB and cost 15% more start-up cycles than the table they replace. `pie = true`
+or `--pie` keeps a PIE, a development build has one unless `pie = false`
+says otherwise, and macOS and a sanitiser build always have one.
 
 One of the flags it chooses is the instruction set. An x86-64 build is for
 `x86-64-v2`, every x86 since 2009 and what bun's own binary is built for as

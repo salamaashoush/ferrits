@@ -45,6 +45,9 @@ pub struct Build {
     pub lto: Option<crate::driver::Lto>,
     /// What `-fuse-ld` is handed.
     pub linker: Option<String>,
+    /// Whether an ELF executable is position independent. Unset is the
+    /// default `driver::link` picks for the profile.
+    pub pie: Option<bool>,
     /// After every flag this compiler chooses, for the runtime's units and
     /// the program's own object.
     pub cflags: Vec<String>,
@@ -77,7 +80,7 @@ pub struct Config {
 /// nothing. A config that decides whether a program's SQL is checked at all is
 /// the last place to accept a key and ignore it.
 const KEYS: &[(&str, &[&str])] =
-    &[("build", &["opt", "lto", "linker", "cflags", "ldflags", "target-cpu", "target-features"]), ("sql", &["sqlite", "postgres"]), ("features", &[]), ("dependencies", &[]), ("dev-dependencies", &[])];
+    &[("build", &["opt", "lto", "linker", "pie", "cflags", "ldflags", "target-cpu", "target-features"]), ("sql", &["sqlite", "postgres"]), ("features", &[]), ("dependencies", &[]), ("dev-dependencies", &[])];
 
 impl Config {
     /// The first `tsllvm.toml` at or above the entry, and what it says.
@@ -252,6 +255,7 @@ impl Build {
             }
             "lto" => self.lto = Some(one()?.parse()?),
             "linker" => self.linker = Some(one()?.to_string()),
+            "pie" => self.pie = Some(value.as_bool().ok_or("is true or false")?),
             "cflags" => self.cflags = many()?,
             "ldflags" => self.ldflags = many()?,
             _ => {}
