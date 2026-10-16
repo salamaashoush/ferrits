@@ -368,40 +368,36 @@ impl<'a> Builder<'a> {
                 self.start_entry(entry);
                 let input = Operand::Copy(Place::Local(input));
                 let record = Ty::Dict(Box::new(Ty::Unknown));
-                let tag = self.desc_tag(&Ty::Unknown);
-                let classes: Vec<String> = self.a.described.iter()
-                    .filter_map(|t| match t {
-                        Ty::Class(c) if crate::infer::Infer::native_of(self.a, c).is_none() => Some(c.clone()),
-                        _ => None,
-                    })
+                let classes: Vec<Ty> = self.a.described.iter()
+                    .filter(|t| matches!(t, Ty::Class(c) if crate::infer::Infer::native_of(self.a, c).is_none()))
+                    .cloned()
                     .collect();
-                for class in classes {
-                    let ty = Ty::Class(class.clone());
-                    let test = RValue::DescIs { value: input.clone(), ask: crate::mir::DescAsk::Exact(ty.clone()), tag };
-                    let cond = self.into_temp(test, Ty::Bool, Repr::Int);
-                    let (found, next) = (self.fresh(), self.fresh());
-                    self.terminate(Term::If { cond, then: found, else_: next });
-                    self.start(found);
-                    let raw = RValue::SumGet { value: input.clone(), ty: ty.clone(), slot: crate::ty::SumSlot::Desc };
-                    let object = self.into_temp(raw, ty.clone(), Repr::F64);
-                    let made = self.dict_new(&Ty::Unknown, record.clone());
-                    let d = self.into_temp(made, record.clone(), Repr::F64);
-                    let names: Vec<String> = self.a.classes.get(&class)
+                let classes = crate::infer::with_descendants(self.a, classes);
+                let out = self.temp(held.clone(), Repr::F64);
+                let join = self.fresh();
+                let built = self.desc_switch(&input, Some(&Ty::Unknown), join, |_, t| classes.contains(t), |b, object, ty| {
+                    let Ty::Class(class) = ty else { unreachable!("only classes are admitted") };
+                    let made = b.dict_new(&Ty::Unknown, record.clone());
+                    let d = b.into_temp(made, record.clone(), Repr::F64);
+                    let names: Vec<String> = b.a.classes.get(class)
                         .map(|info| info.fields.iter().map(|f| f.name.clone()).filter(|n| !n.starts_with('#')).collect())
                         .unwrap_or_default();
                     for field in names {
-                        let Ok(Some((rv, t, r))) = self.named_field_value(&object, &ty, &field, self.span) else { continue };
-                        let (cv, ct, cr) = self.convert(rv, t, r, &Ty::Unknown, Repr::F64);
-                        let cell = self.materialise(cv, ct, cr);
-                        let key = Operand::Const(Const::Str(self.intern(&field)));
-                        self.dict_set(d.clone(), key, cell);
+                        let Ok(Some((rv, t, r))) = b.named_field_value(&object, ty, &field, b.span) else { continue };
+                        let (cv, ct, cr) = b.convert(rv, t, r, &Ty::Unknown, Repr::F64);
+                        let cell = b.materialise(cv, ct, cr);
+                        let key = Operand::Const(Const::Str(b.intern(&field)));
+                        b.dict_set(d.clone(), key, cell);
                     }
-                    let (rv, t, r) = self.convert(RValue::Use(d), record.clone(), Repr::F64, &held, Repr::F64);
-                    let out = self.materialise(rv, t, r);
-                    self.terminate(Term::Return(Some(out)));
-                    self.start(next);
-                }
-                self.terminate(Term::Return(Some(Operand::Const(Const::Undef))));
+                    let (rv, _, _) = b.convert(RValue::Use(d), record.clone(), Repr::F64, &held, Repr::F64);
+                    b.emit(StmtKind::Assign(Place::Local(out), rv));
+                    Ok(())
+                });
+                if let Err(e) = built { self.record(e); }
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                self.terminate(Term::Return(Some(Operand::Copy(Place::Local(out)))));
                 let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
                 self.swap_in(saved);
                 self.extra.push(body);
@@ -440,26 +436,25 @@ impl<'a> Builder<'a> {
                 self.start_entry(entry);
                 let input = Operand::Copy(Place::Local(input));
                 let record = Ty::Dict(Box::new(Ty::Unknown));
-                let tag = self.desc_tag(&Ty::Unknown);
                 let boxed: Vec<Ty> = self.a.described.iter()
                     .filter(|t| matches!(t, Ty::Shape(_)) || (instances && matches!(t, Ty::Class(_))))
                     .cloned()
                     .collect();
-                for layout in boxed {
-                    let test = RValue::DescIs { value: input.clone(), ask: crate::mir::DescAsk::Exact(layout.clone()), tag };
-                    let cond = self.into_temp(test, Ty::Bool, Repr::Int);
-                    let (found, next) = (self.fresh(), self.fresh());
-                    self.terminate(Term::If { cond, then: found, else_: next });
-                    self.start(found);
-                    let raw = RValue::SumGet { value: input.clone(), ty: layout.clone(), slot: crate::ty::SumSlot::Desc };
-                    let (rv, t, r) = self.convert(raw, layout, Repr::F64, &record, Repr::F64);
-                    let made = self.materialise(rv, t, r);
-                    let (rv, t, r) = self.convert(RValue::Use(made), record.clone(), Repr::F64, &held, Repr::F64);
-                    let out = self.materialise(rv, t, r);
-                    self.terminate(Term::Return(Some(out)));
-                    self.start(next);
-                }
-                self.terminate(Term::Return(Some(Operand::Const(Const::Undef))));
+                let boxed = crate::infer::with_descendants(self.a, boxed);
+                let out = self.temp(held.clone(), Repr::F64);
+                let join = self.fresh();
+                let built = self.desc_switch(&input, Some(&Ty::Unknown), join, |_, t| boxed.contains(t), |b, raw, layout| {
+                    let (rv, t, r) = b.convert(RValue::Use(raw), layout.clone(), Repr::F64, &record, Repr::F64);
+                    let made = b.materialise(rv, t, r);
+                    let (rv, _, _) = b.convert(RValue::Use(made), record.clone(), Repr::F64, &held, Repr::F64);
+                    b.emit(StmtKind::Assign(Place::Local(out), rv));
+                    Ok(())
+                });
+                if let Err(e) = built { self.record(e); }
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                self.terminate(Term::Return(Some(Operand::Copy(Place::Local(out)))));
                 let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
                 self.swap_in(saved);
                 self.extra.push(body);
@@ -4022,7 +4017,7 @@ impl<'a> Builder<'a> {
                 let id = self.into_temp(RValue::DescId(o.clone()), Ty::Num, Repr::Int);
                 let mut arms: Vec<(Const, BlockId)> = Vec::new();
                 let mut inner: Vec<(BlockId, Ty)> = Vec::new();
-                for (i, t) in self.a.described.clone().into_iter().enumerate() {
+                for (i, t) in self.a.described_ids().into_iter().enumerate() {
                     let b = self.fresh();
                     arms.push((Const::Int(i as i64), b));
                     inner.push((b, t));
@@ -4139,7 +4134,7 @@ impl<'a> Builder<'a> {
     fn described_to_string(&mut self, o: Operand, of: &Ty, span: Span) -> R<Operand> {
         let out = self.temp(Ty::Str, Repr::F64);
         let join = self.fresh();
-        let types = self.a.described.clone();
+        let types = self.a.described_ids();
         let id = self.into_temp(RValue::DescId(o.clone()), Ty::Num, Repr::Int);
         let mut arms: Vec<(Const, BlockId)> = Vec::new();
         let mut plan: Vec<(BlockId, Ty)> = Vec::new();

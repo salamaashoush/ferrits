@@ -8948,7 +8948,7 @@ fn described_types(bodies: &[Body], a: &crate::infer::Analysis) -> Vec<Ty> {
     // operations and is boxed in the runtime, where the id has to already
     // exist. A type in one and not the other costs an arm in three switches
     // and nothing else.
-    let mut seen: BTreeSet<Ty> = a.described.iter().cloned().collect();
+    let mut seen: BTreeSet<Ty> = BTreeSet::new();
     let properties = reaches_helper(bodies, |name| name.starts_with("ts_function_property_"));
     for body in bodies {
         for blk in &body.blocks {
@@ -8968,22 +8968,15 @@ fn described_types(bodies: &[Body], a: &crate::infer::Analysis) -> Vec<Ty> {
             }
         }
     }
-    // A base-typed operand can hold any descendant. Walk each ancestry once
-    // instead of comparing every described base with every declared class.
-    let bases: BTreeSet<_> = seen.iter().filter_map(|ty| match ty {
-        Ty::Class(c) => Some(c.clone()), _ => None,
-    }).collect();
-    for class in a.classes.keys() {
-        let mut ancestor = Some(class.as_str());
-        while let Some(name) = ancestor {
-            if bases.contains(name) {
-                seen.insert(Ty::Class(class.clone()));
-                break;
-            }
-            ancestor = a.classes.get(name).and_then(|c| c.base.as_deref());
-        }
+    // The builder's ids come first and in its order, because it switches on
+    // a box's id by its index in `Analysis::described_ids`. What only the
+    // bodies box goes after them, with every class deriving from one of them.
+    let mut ids = a.described_ids();
+    let fresh: Vec<Ty> = seen.into_iter().filter(|ty| !ids.contains(ty)).collect();
+    for ty in crate::infer::with_descendants(a, fresh) {
+        if !ids.contains(&ty) { ids.push(ty); }
     }
-    seen.into_iter().collect()
+    ids
 }
 
 /// The symbol for one question asked of a described box.

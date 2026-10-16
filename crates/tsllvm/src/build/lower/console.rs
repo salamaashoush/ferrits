@@ -1626,10 +1626,9 @@ impl<'a> Builder<'a> {
     }
 
     fn inspect_described(&mut self, value: Operand, source: &Ty, nested: bool) -> R<()> {
-        // What the walk reads off the word is the box under the described
-        // tag, which is all a tagged type contributes: every one sharing the
-        // tag shares the walk, which was a few hundred arms a type.
-        let key = (self.desc_tag(source), nested, self.ins_hidden);
+        // What the walk reads off the word is the box, whatever tag it is
+        // under, so every tagged type shares the walk.
+        let key = (nested, self.ins_hidden);
         let name = if let Some(name) = self.described_inspectors.get(&key) { name.clone() } else {
             let name = format!("ts.inspect.described.{}", self.described_inspectors.len());
             self.described_inspectors.insert(key, name.clone());
@@ -1640,7 +1639,7 @@ impl<'a> Builder<'a> {
             self.body.params.push(input);
             let entry = self.fresh();
             self.start_entry(entry);
-            let built = self.inspect_described_body(Operand::Copy(Place::Local(input)), source, nested);
+            let built = self.inspect_described_body(Operand::Copy(Place::Local(input)), nested);
             self.terminate(Term::Return(None));
             let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
             self.swap_in(saved);
@@ -1652,28 +1651,14 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    fn inspect_described_body(&mut self, value: Operand, source: &Ty, nested: bool) -> R<()> {
+    fn inspect_described_body(&mut self, value: Operand, nested: bool) -> R<()> {
         let join = self.fresh();
         // What a box holds is printed as the type it went in as, which for a
         // class is then its own class's walk: a thrown `TypeError` caught as
         // `unknown` prints as one, and a function as `[Function: f]`.
-        let described: Vec<Ty> = self.a.described.iter().filter(|ty| inspectable(self.a, ty, 8)).cloned().collect();
-        for ty in described {
-            let test = RValue::DescIs {
-                value: value.clone(), ask: crate::mir::DescAsk::Exact(ty.clone()), tag: self.desc_tag(source),
-            };
-            let cond = self.into_temp(test, Ty::Bool, Repr::Int);
-            let found = self.fresh();
-            let next = self.fresh();
-            self.terminate(Term::If { cond, then: found, else_: next });
-            self.start(found);
-            let raw = RValue::SumGet { value: value.clone(), ty: ty.clone(), slot: crate::ty::SumSlot::Desc };
-            let raw = self.into_temp(raw, ty.clone(), Repr::F64);
-            if nested { self.ins_one(raw, &ty, Repr::F64)?; }
-            else { self.log_one(raw, &ty, Repr::F64)?; }
-            self.terminate(Term::Goto(join));
-            self.start(next);
-        }
+        self.desc_switch(&value, None, join, |b, ty| inspectable(b.a, ty, 8), |b, raw, ty| {
+            if nested { b.ins_one(raw, ty, Repr::F64) } else { b.log_one(raw, ty, Repr::F64) }
+        })?;
         let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(refuse));
         self.terminate(Term::Goto(join));

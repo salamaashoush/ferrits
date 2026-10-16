@@ -593,6 +593,17 @@ pub enum StaticMember {
 }
 
 impl Analysis {
+    /// The types a described box may carry the id of, in id order: the
+    /// checker's own, then every class deriving from one of them, which is
+    /// what a box made of a base-typed value resolves to as the program runs.
+    pub fn described_ids(&self) -> Vec<Ty> {
+        let mut ids = self.described.clone();
+        for ty in with_descendants(self, self.described.clone()) {
+            if !ids.contains(&ty) { ids.push(ty); }
+        }
+        ids
+    }
+
     pub fn global_name<'a>(
         &self,
         expression: &Expression<'a>,
@@ -5169,4 +5180,23 @@ fn erase_literal_types(a: &mut Analysis) {
             (k, v)
         })
         .collect();
+}
+
+/// These types and every class deriving from a class among them, sorted.
+pub fn with_descendants(a: &Analysis, types: Vec<Ty>) -> Vec<Ty> {
+    let mut seen: std::collections::BTreeSet<Ty> = types.into_iter().collect();
+    let bases: std::collections::BTreeSet<String> = seen.iter().filter_map(|ty| match ty {
+        Ty::Class(c) => Some(c.clone()), _ => None,
+    }).collect();
+    for class in a.classes.keys() {
+        let mut ancestor = Some(class.as_str());
+        while let Some(name) = ancestor {
+            if bases.contains(name) {
+                seen.insert(Ty::Class(class.clone()));
+                break;
+            }
+            ancestor = a.classes.get(name).and_then(|c| c.base.as_deref());
+        }
+    }
+    seen.into_iter().collect()
 }

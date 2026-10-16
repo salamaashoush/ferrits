@@ -1918,6 +1918,51 @@ impl<'a> Builder<'a> {
         (RValue::Use(Operand::Copy(Place::Local(out))), want.clone(), wr)
     }
 
+    /// An arm for each type a described box may hold that `admits`, chosen
+    /// by the box's id and handed the value out of the box, each going on to
+    /// `join`. A switch rather than a test a type, so a subclass of a type
+    /// the program boxes is the id of its own it resolves to as the program
+    /// runs. Leaves the default arm started, for the caller to finish.
+    ///
+    /// `of` is the tagged type of a value that may be something other than a
+    /// box, which is asked first: the id is read through the box.
+    pub(in crate::build) fn desc_switch(
+        &mut self, value: &Operand, of: Option<&Ty>, join: BlockId,
+        admits: impl Fn(&Self, &Ty) -> bool,
+        mut arm: impl FnMut(&mut Self, Operand, &Ty) -> R<()>,
+    ) -> R<()> {
+        let default = self.fresh();
+        if let Some(of) = of {
+            let tag = self.into_temp(RValue::SumTag(value.clone()), Ty::Num, Repr::Int);
+            let boxed = Operand::Const(Const::Int(i64::from(self.desc_tag(of))));
+            let is = self.into_temp(RValue::Binary(BinOp::Eq, tag, boxed), Ty::Bool, Repr::Int);
+            let present = self.into_temp(RValue::Binary(BinOp::Ne, value.clone(), Operand::Const(Const::Null)), Ty::Bool, Repr::Int);
+            let both = self.into_temp(RValue::Binary(BinOp::BitAnd, is, present), Ty::Bool, Repr::Int);
+            let read = self.fresh();
+            self.terminate(Term::If { cond: both, then: read, else_: default });
+            self.start(read);
+        }
+        let id = self.into_temp(RValue::DescId(value.clone()), Ty::Num, Repr::Int);
+        let mut arms: Vec<(Const, BlockId)> = Vec::new();
+        let mut plan: Vec<(BlockId, Ty)> = Vec::new();
+        for (i, ty) in self.a.described_ids().into_iter().enumerate() {
+            if !admits(self, &ty) { continue; }
+            let b = self.fresh();
+            arms.push((Const::Int(i as i64), b));
+            plan.push((b, ty));
+        }
+        self.terminate(Term::Switch { scrutinee: id, arms, default });
+        for (b, ty) in plan {
+            self.start(b);
+            let raw = RValue::SumGet { value: value.clone(), ty: ty.clone(), slot: crate::ty::SumSlot::Desc };
+            let raw = self.into_temp(raw, ty.clone(), Repr::F64);
+            arm(self, raw, &ty)?;
+            self.terminate(Term::Goto(join));
+        }
+        self.start(default);
+        Ok(())
+    }
+
     pub(in crate::build) fn desc_tag(&self, of: &Ty) -> u8 {
         self.a.slot_of(of, &Ty::Described).map_or(0, |(_, t)| t)
     }

@@ -1027,19 +1027,8 @@ impl<'a> Builder<'a> {
         let built = (|| -> R<()> {
             let (w, value) = (Operand::Copy(Place::Local(w)), Operand::Copy(Place::Local(value)));
             let join = self.fresh();
-            let tag = self.desc_tag(&Ty::Unknown);
-            for ty in types {
-                let test = RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(ty.clone()), tag };
-                let cond = self.into_temp(test, Ty::Bool, Repr::Int);
-                let (found, next) = (self.fresh(), self.fresh());
-                self.terminate(Term::If { cond, then: found, else_: next });
-                self.start(found);
-                let raw = RValue::SumGet { value: value.clone(), ty: ty.clone(), slot: crate::ty::SumSlot::Desc };
-                let raw = self.into_temp(raw, ty.clone(), Repr::F64);
-                self.json_write(&w, raw, &ty, Repr::F64, span)?;
-                self.terminate(Term::Goto(join));
-                self.start(next);
-            }
+            let written = crate::infer::with_descendants(self.a, types);
+            self.desc_switch(&value, None, join, |_, ty| written.contains(ty), |b, raw, ty| b.json_write(&w, raw, ty, Repr::F64, span))?;
             let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
             self.emit(StmtKind::Eval(refuse));
             self.terminate(Term::Goto(join));
