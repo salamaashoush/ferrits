@@ -6,8 +6,8 @@ cleanup on success and failure, interruption after acquisition, Schema decoding,
 and stream transformations. Interruption waits for an explicit signal before
 interrupting the child, so the test does not depend on scheduling delays.
 
-The reference is Effect 4.0.0-rc.112, source checkout commit `9bbe1a5`, with Node
-26.8.1. All ten programs pass the checked-in expected outputs under Node and
+The reference is Effect 4.0.5, the release tagged `effect@4.0.5`, source checkout
+commit `7f524e25c`, with Node 26.10.0. All ten programs pass the checked-in expected outputs under Node and
 pass TypeScript with the options in `tsconfig.json`. Index checking follows the
 Effect source project's setting; it does not enable `noUncheckedIndexedAccess`.
 
@@ -34,11 +34,18 @@ expected stdout and no stderr. Each failing run writes its full result to a
 separate temporary log. A crash, timeout, mismatch, or compilation error fails
 the run; there are no expected native failures or skip exceptions.
 
-The current native result is **1/10 pass**. `functions.ts` exercises `pipe`,
-`flow`, and `dual` with direct, curried, predicate, and fallback-arity calls. It
-also passes with reference-count checks and the address and undefined-behavior
-sanitizers. The other nine programs fail compilation, including prototype-chain
-operations, mixed index signatures and named properties, and class intersections.
+The current native result is **0/10 pass**. `functions.ts`, which exercises
+`pipe`, `flow` and `dual` and nothing else, compiles and stops as the module
+`Pipeable.ts` initialises: `Class` is `function PipeableBase() {}` with its
+`prototype` assigned, returned `as any` and typed `new () => Pipeable`. A
+plain function read as a constructor is a signature it was not built with, and
+since `7587a06e` that read is checked where it crosses rather than taken on
+trust, so every program that imports Effect stops there. It passed before
+only because the read was unchecked. A constructor function with a prototype
+is what Effect's own classes extend (`Data`, `Schema`, `Request`), so the
+prototype model is the first thing in the way at run time. The other nine fail
+compilation first, on a class's constructor rest parameter and an indexed
+access over a union.
 The broader Effect goal remains unfinished. This corpus runs separately from
 the dependency-free `just ready` gate so a green compiler gate cannot be mistaken
 for successful Effect execution.
