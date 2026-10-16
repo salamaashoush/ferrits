@@ -2149,13 +2149,19 @@ impl RValue {
 /// so the call's answer is owned where the load's was borrowed. A store and
 /// a push can stop the program, so the builder makes those itself, where it
 /// knows the handler (`Builder::widened_array`).
+///
+/// A load the builder made as a borrow of the array stops being one: the
+/// element it answers is a reference of its own, which a borrow never
+/// releases.
 pub fn ask_widened_arrays(body: &mut Body) {
+    let mut owned = Vec::new();
     for b in 0..body.blocks.len() {
         for stmt in &mut body.blocks[b].stmts {
-            let StmtKind::Assign(_, RValue::Load(Place::Index { base, index })) = &stmt.kind else { continue };
+            let StmtKind::Assign(to, RValue::Load(Place::Index { base, index })) = &stmt.kind else { continue };
             if !matches!(body.locals[*base as usize].ty.inner(), Ty::Array(e) if **e == Ty::Unknown) {
                 continue;
             }
+            if let Place::Local(l) = to { owned.push(*l); }
             let call = RValue::Call {
                 func: Callee::Runtime("ts_array_unknown_at"),
                 args: vec![Operand::Copy(Place::Local(*base)), (**index).clone()],
@@ -2163,5 +2169,10 @@ pub fn ask_widened_arrays(body: &mut Body) {
             let StmtKind::Assign(_, rv) = &mut stmt.kind else { unreachable!("matched above") };
             *rv = call;
         }
+    }
+    for l in owned {
+        let local = &mut body.locals[l as usize];
+        local.borrowed = false;
+        local.borrows = None;
     }
 }
