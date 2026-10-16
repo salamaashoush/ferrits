@@ -1475,11 +1475,20 @@ static void events_flush(TsWatch *w) {
 // Bytes arrived. A chunk is a fresh `Uint8Array` per read, which is what node
 // does with its `Buffer` and what the shape requires: the listener owns what
 // it was handed and may keep it.
+// Per thread: two workers reading sockets at once read into one buffer.
+static _Thread_local char *read_buf;
+
+static void read_buf_finish(void) {
+  free(read_buf);
+  read_buf = NULL;
+}
+
 static void events_read(TsWatch *w) {
-  static char *buf;
   static const size_t cap = 64 * 1024;
+  char *buf = read_buf;
   if (!buf) {
-    buf = malloc(cap);
+    tsi_thread_finisher(read_buf_finish);
+    buf = read_buf = malloc(cap);
     if (!buf) trap("out of memory reading a socket");
   }
   for (;;) {

@@ -937,6 +937,11 @@ void *ts_closure_identity(void *p);
 int32_t ts_class_is(void *value, void *entry);
 void *ts_class_base(void *value);
 void tsi_function_properties_finish(void);
+// State a runtime file keeps per thread and allocates on first use, let go of
+// when a worker's thread ends. A file registers its finisher from that first
+// use, so a program that never reaches the file carries none of it.
+void tsi_thread_finisher(void (*fn)(void));
+void tsi_thread_finish(void);
 void ts_check_initialized(void *value, TsString *message);
 extern const TsElemOps ts_elem_closure;
 

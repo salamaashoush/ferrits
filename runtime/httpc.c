@@ -176,13 +176,26 @@ static HcAgent *hc_agent_alloc(int32_t secure) {
 // `new Agent()`: node's defaults for one made by a program.
 HcAgent *ts_agent_new(void) { return hc_agent_alloc(0); }
 
-// `http.globalAgent` and `https.globalAgent`, made on first use and never
-// released: node's keep connections alive, since 19.
-static HcAgent *hc_globals[2];
+// `http.globalAgent` and `https.globalAgent`, made on first use and kept for
+// the thread: node's keep connections alive, since 19. Each worker has its
+// own, as each of node's has: one shared pool had two threads taking the same
+// idle connection, whose socket was registered with the other's loop.
+static _Thread_local HcAgent *hc_globals[2];
+static _Thread_local void *hc_tls_ctx;
+
+static void hc_thread_finish(void) {
+  for (int k = 0; k < 2; k++) {
+    if (hc_globals[k]) hc_agent_free(hc_globals[k]);
+    hc_globals[k] = NULL;
+  }
+  if (hc_tls_ctx) ts_tlsctx_drop(hc_tls_ctx);
+  hc_tls_ctx = NULL;
+}
 
 HcAgent *ts_agent_global(int32_t secure) {
   HcAgent *a = hc_globals[secure ? 1 : 0];
   if (!a) {
+    tsi_thread_finisher(hc_thread_finish);
     a = hc_agent_alloc(secure);
     a->rc = TS_RC_PERSISTENT;
     a->keep_alive = 1;
@@ -2409,10 +2422,10 @@ HcReq *ts_http_request(TsString *url, TsString *method, void *headers) {
 // The TLS connector, and **the one function in this file that names anything
 // in `tls.c`**.
 //
-// One context for every request a program makes, which is what node's global
+// One context for every request a thread makes, which is what node's global
 // agent is: the trust anchors are the platform's and are read once, and
-// building a second would read them again. It is never released, being the
-// process's for as long as it runs.
+// building a second would read them again. A worker's is released with the
+// thread, beside its agents.
 //
 // Declared here rather than in a header so that the reference is visible where
 // the rule about it is written.
@@ -2420,8 +2433,6 @@ void *ts_tlsctx_new(TsString *cert, TsString *key, TsString *ca, TsString *alpn,
                     int32_t reject_unauthorized, int32_t server);
 TsPromise *ts_tls_connect(TsString *host, double port, void *ctx,
                           TsString *servername);
-
-static void *hc_tls_ctx;
 
 // `user` is the request, whose own context and server name stand in for the
 // shared ones where the options gave either.
@@ -2432,6 +2443,7 @@ static TsPromise *hc_open_tls(const char *host, int32_t port, int32_t secure,
   void *ctx = r && r->tls_ctx ? r->tls_ctx : NULL;
   if (!ctx) {
     if (!hc_tls_ctx) {
+      tsi_thread_finisher(hc_thread_finish);
       TsString *alpn = ts_str_new_lit("http/1.1");
       hc_tls_ctx = ts_tlsctx_new(NULL, NULL, NULL, alpn, 1, 0);
       ts_str_drop(alpn);

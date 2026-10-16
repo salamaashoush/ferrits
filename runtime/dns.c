@@ -582,7 +582,9 @@ typedef struct {
   int32_t attempts;
 } DnsConf;
 
-static DnsConf conf;
+// Per thread, as node's default resolver is per worker: `setServers` in one
+// does not reach another, and the sockets below are registered with a loop.
+static _Thread_local DnsConf conf;
 
 // One server, in any of the four forms node accepts: a bare address of either
 // family, `1.2.3.4:5353`, and `[2001:db8::1]:5353`. Answers 0 for anything
@@ -703,7 +705,7 @@ static void conf_load(void) {
 // also connected to the server it asked, which is what makes the kernel drop
 // anything that did not come from there.
 
-static uint64_t rng_state;
+static _Thread_local uint64_t rng_state;
 
 static uint16_t next_id(void) {
   if (!rng_state) {
@@ -794,7 +796,20 @@ struct TsDnsSock {
   TsDnsQ *queries;
 };
 
-static TsDnsSock sockets[DNS_MAX_SERVERS];
+static _Thread_local TsDnsSock sockets[DNS_MAX_SERVERS];
+
+static void sock_sync(TsDnsSock *s);
+
+static void sockets_finish(void) {
+  for (int i = 0; i < DNS_MAX_SERVERS; i++) {
+    TsDnsSock *s = &sockets[i];
+    if (s->fd <= 0) continue;
+    s->queries = NULL;
+    sock_sync(s);
+    close(s->fd);
+    s->fd = 0;
+  }
+}
 
 void tsi_dnsq_dup(void *p) {
   TsDnsQ *q = p;
@@ -846,6 +861,7 @@ static void sock_sync(TsDnsSock *s) {
 static TsDnsSock *sock_for(int32_t server) {
   TsDnsSock *s = &sockets[server];
   if (s->fd > 0) return s;
+  tsi_thread_finisher(sockets_finish);
   s->rc = TS_RC_PERSISTENT;
   s->kind = TS_OBJ_DNSQ;
   s->server = server;

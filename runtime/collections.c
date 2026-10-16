@@ -679,8 +679,10 @@ int64_t ts_array_check_index(TsArray *a, double i) {
   return (int64_t)at;
 }
 
-static int32_t sort_kind;
-static TsClosureRef sort_cmp;
+// What the comparator below reads, `qsort` taking no context: the sorting
+// thread's own, or two workers sorting at once compare by each other's.
+static _Thread_local int32_t sort_kind;
+static _Thread_local TsClosureRef sort_cmp;
 
 // `Array.prototype.sort` with no comparator compares the *string* forms of
 // the elements. That surprises people with numbers ([1,10,2]), but matching
@@ -694,7 +696,7 @@ static int cmp_via_str(TsString *a, TsString *b) {
   return r;
 }
 
-static int32_t sort_inner = -1;
+static _Thread_local int32_t sort_inner = -1;
 
 static int cmp_default(const void *x, const void *y) {
   switch (sort_kind) {

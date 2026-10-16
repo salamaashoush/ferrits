@@ -52,12 +52,24 @@ typedef struct {
   size_t off, len;
 } Entry;
 
-static TsBuf arena;
-static Entry *ents;
-static size_t ents_n, ents_cap;
+// Every piece of this is the thread's own, the stack below included: a worker
+// formats while the main thread does.
+static _Thread_local TsBuf arena;
+static _Thread_local Entry *ents;
+static _Thread_local size_t ents_n, ents_cap;
 // Rendering reads the arena and writes a result that then goes into it, so it
 // builds here first: appending while reading could move what is being read.
-static TsBuf scratch;
+static _Thread_local TsBuf scratch;
+
+static void inspect_finish(void) {
+  free(arena.data);
+  free(scratch.data);
+  free(ents);
+  arena = (TsBuf){0};
+  scratch = (TsBuf){0};
+  ents = NULL;
+  ents_n = ents_cap = 0;
+}
 
 typedef struct {
   // Where this frame's entries start in the shared stack.
@@ -83,7 +95,6 @@ typedef struct {
   int bare;
 } Frame;
 
-// A thread's own: a worker prints while the main thread does.
 static _Thread_local Frame stack[32];
 static _Thread_local int top = -1;
 
@@ -103,6 +114,7 @@ static inline char *scratch_for(size_t n) { return tsi_buf_tip(&scratch, n); }
 
 static void ents_push(size_t off, size_t len) {
   if (ents_n == ents_cap) {
+    if (!ents_cap) tsi_thread_finisher(inspect_finish);
     ents_cap = ents_cap ? ents_cap * 2 : 32;
     ents = xgrow(ents, ents_cap * sizeof(Entry));
   }
@@ -114,12 +126,12 @@ static void ents_push(size_t off, size_t len) {
 // ------------------------------------------------------------- the entries
 
 // A pending key, written before the next value as `key: `.
-static size_t pending_off, pending_len;
-static int has_pending;
+static _Thread_local size_t pending_off, pending_len;
+static _Thread_local int has_pending;
 
 // A pending brace prefix, taken by the next frame that opens.
-static size_t brace_off, brace_len;
-static int has_brace;
+static _Thread_local size_t brace_off, brace_len;
+static _Thread_local int has_brace;
 
 static void emit_entry(const char *body, size_t n) {
   if (has_pending) {
@@ -473,7 +485,7 @@ static int has_newline(size_t first, size_t n);
 // `console.table` inspects each cell with `breakLength: Infinity` and
 // `maxArrayLength: 3`, so a cell never becomes several lines. Both are node's
 // own options for that call rather than a mode invented here.
-static int flat_mode;
+static _Thread_local int flat_mode;
 
 void ts_ins_flat(int32_t on) { flat_mode = on; }
 
@@ -485,7 +497,7 @@ void ts_ins_flat(int32_t on) { flat_mode = on; }
 // `internal/assert/assertion_error.js` is where those two options come from,
 // and the reason for them is the line diff underneath: a diff wants one field
 // to a line, and two objects written in different orders are the same object.
-static int expand_mode;
+static _Thread_local int expand_mode;
 
 void ts_ins_expand(int32_t on) { expand_mode = on; }
 
@@ -996,7 +1008,7 @@ TsString *ts_error_inspect_header(TsString *name, TsString *message, TsString *c
 
 // The number node gives the next object it marks `<ref *n>`, counted from
 // one within a value.
-static int32_t refs_given;
+static _Thread_local int32_t refs_given;
 
 double ts_ins_next_ref(void) { return ++refs_given; }
 

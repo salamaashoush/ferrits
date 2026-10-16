@@ -1027,6 +1027,8 @@ static void *worker_thread(void *arg) {
   // so a value released here to a count above zero and later to zero would
   // otherwise wait in a buffer nothing reads again.
   tsi_cycle_finish();
+  // Before the loop retires: a pooled connection is closed through it.
+  tsi_thread_finish();
 
   // Node's code is 1 for a worker its parent terminated or that threw, and 0
   // for one whose own loop ran out of work.

@@ -1351,6 +1351,22 @@ typedef struct FunctionPropertiesRoot {
 
 static _Thread_local FunctionPropertiesRoot *function_properties_roots;
 
+static _Thread_local void (*thread_finishers[16])(void);
+static _Thread_local int thread_finisher_n;
+
+void tsi_thread_finisher(void (*fn)(void)) {
+  for (int i = 0; i < thread_finisher_n; i++)
+    if (thread_finishers[i] == fn) return;
+  if (thread_finisher_n == (int)(sizeof thread_finishers / sizeof thread_finishers[0]))
+    trap("too many runtime files keep state for this thread");
+  thread_finishers[thread_finisher_n++] = fn;
+}
+
+// Last registered first, the order `atexit` keeps.
+void tsi_thread_finish(void) {
+  while (thread_finisher_n > 0) thread_finishers[--thread_finisher_n]();
+}
+
 void tsi_function_properties_finish(void) {
   while (function_properties_roots) {
     FunctionPropertiesRoot *root = function_properties_roots;

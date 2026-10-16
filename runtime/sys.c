@@ -590,8 +590,17 @@ typedef struct {
   int timing;
 } Label;
 
-static Label *labels;
-static size_t nlabels, caplabels;
+// A worker's console is its own, as node's is: its counts and timers start
+// fresh and are not the main thread's.
+static _Thread_local Label *labels;
+static _Thread_local size_t nlabels, caplabels;
+
+static void labels_finish(void) {
+  for (size_t i = 0; i < nlabels; i++) free(labels[i].name);
+  free(labels);
+  labels = NULL;
+  nlabels = caplabels = 0;
+}
 
 static int64_t mono_ns(void) {
   struct timespec t;
@@ -605,6 +614,7 @@ static Label *label_find(const char *d, size_t n, int create) {
   }
   if (!create) return NULL;
   if (nlabels == caplabels) {
+    if (!caplabels) tsi_thread_finisher(labels_finish);
     caplabels = caplabels ? caplabels * 2 : 8;
     Label *grown = realloc(labels, caplabels * sizeof(Label));
     if (!grown) trap("out of memory tracking a console label");
@@ -1270,8 +1280,21 @@ typedef struct TsPerfEntry {
 
 // Held by the buffer as well as by whatever the program kept, so an entry
 // cleared while a program is still holding one stays alive.
-static TsPerfEntry *perf_head;
-static TsPerfEntry *perf_tail;
+// The thread's own timeline, as a worker's `performance` is in node.
+static _Thread_local TsPerfEntry *perf_head;
+static _Thread_local TsPerfEntry *perf_tail;
+
+void ts_perf_entry_drop(void *p);
+
+static void perf_finish(void) {
+  while (perf_head) {
+    TsPerfEntry *e = perf_head;
+    perf_head = e->next;
+    e->next = NULL;
+    ts_perf_entry_drop(e);
+  }
+  perf_tail = NULL;
+}
 
 void ts_perf_entry_dup(void *p) {
   TsPerfEntry *e = p;
@@ -1313,6 +1336,7 @@ static TsPerfEntry *perf_new(TsString *name, int what, double start,
   // The buffer's own reference, given back by `clearMarks` and
   // `clearMeasures`.
   ts_perf_entry_dup(e);
+  if (!perf_head) tsi_thread_finisher(perf_finish);
   if (perf_tail) perf_tail->next = e;
   else perf_head = e;
   perf_tail = e;

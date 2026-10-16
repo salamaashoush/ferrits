@@ -1262,7 +1262,8 @@ static void find_line_start(TsRegExp *r) {
 
 // Why the last `ts_regexp_new` answered NULL. Read once, immediately, by the
 // thunk that turns it into the thrown `SyntaxError`.
-static const char *g_regexp_err;
+static _Thread_local const char *g_regexp_err;
+static const char BAD_FLAG[] = "that is not a regular expression flag";
 
 const char *tsi_regexp_error(void) {
   return g_regexp_err ? g_regexp_err : "this pattern is not supported";
@@ -1335,7 +1336,7 @@ static TsRegExp *lre_try(TsString *source, TsString *flags) {
   int bad = 0;
   int f = lre_flags_of(fd, fl, &bad);
   if (bad) {
-    g_regexp_err = "that is not a regular expression flag";
+    g_regexp_err = BAD_FLAG;
     return NULL;
   }
   char err[128];
@@ -1397,12 +1398,34 @@ static TsRegExp *lre_try(TsString *source, TsString *flags) {
 // construct; here there is nothing to refuse until it arrives, so it is the
 // same sentence thrown. Returning nothing instead left the caller with a null
 // object and the next call to it a segmentation fault.
-[[noreturn]] static void tsi_throw_bad_pattern(TsString *source, const char *why) {
+//
+// A `SyntaxError`, as node's is, so a `catch` that tests for one takes it, and
+// the flags are written after the pattern as node writes them.
+[[noreturn]] static void throw_syntax(char *msg, size_t n) {
+  if (!tsi_error_size) tsi_throw_message(msg);
+  void *e = tsi_error_named("SyntaxError", msg);
+  tsi_bump_free(msg, n);
+  ts_throw(e, tsi_error_ops);
+}
+
+[[noreturn]] static void tsi_throw_bad_pattern(TsString *source, TsString *flags, const char *why) {
+  const char *fd = flags ? ts_str_flatten(flags) : "";
+  if (why == BAD_FLAG) {
+    size_t n = strlen(fd) + 64;
+    char *msg = tsi_bump_k(n, TS_K_MISC);
+    snprintf(msg, n, "Invalid flags supplied to RegExp constructor '%s'", fd);
+    throw_syntax(msg, n);
+  }
   const char *src = source ? ts_str_flatten(source) : "";
+  char canon[16];
+  int k = 0;
+  for (const char *order = "dgimsuvy"; *order && k < 15; order++)
+    if (strchr(fd, *order)) canon[k++] = *order;
+  canon[k] = 0;
   size_t n = strlen(src) + strlen(why) + 64;
   char *msg = tsi_bump_k(n, TS_K_MISC);
-  snprintf(msg, n, "Invalid regular expression: /%s/: %s", src, why);
-  tsi_throw_message(msg);
+  snprintf(msg, n, "Invalid regular expression: /%s/%s: %s", src, canon, why);
+  throw_syntax(msg, n);
 }
 
 // The same, answering NULL and leaving the reason in `tsi_regexp_error`
@@ -1419,6 +1442,11 @@ TsRegExp *tsi_regexp_try(TsString *source, TsString *flags) {
   const char *fd = ts_str_flatten(flags);
   int64_t fn = ts_str_bytes(flags);
   for (int64_t k = 0; k < fn && !g_regexp_err; k++) {
+    // A flag written twice, or `u` beside `v`, is no set of flags at all.
+    if (memchr(fd, fd[k], (size_t)k) || (fd[k] == 'u' && memchr(fd, 'v', (size_t)fn))) {
+      g_regexp_err = BAD_FLAG;
+      break;
+    }
     switch (fd[k]) {
       case 'g': r->global = 1; break;
       case 'i': r->ignore_case = 1; break;
@@ -1428,7 +1456,7 @@ TsRegExp *tsi_regexp_try(TsString *source, TsString *flags) {
       case 'u':
       case 'v': r->unicode = 1; break;
       case 'd': g_regexp_err = "that regular expression flag is not supported yet"; break;
-      default: g_regexp_err = "that is not a regular expression flag"; break;
+      default: g_regexp_err = BAD_FLAG; break;
     }
   }
   if (g_regexp_err || r->unicode) {
@@ -1500,7 +1528,7 @@ TsRegExp *tsi_regexp_try(TsString *source, TsString *flags) {
 
 TsRegExp *ts_regexp_new(TsString *source, TsString *flags) {
   TsRegExp *r = tsi_regexp_try(source, flags);
-  if (!r) tsi_throw_bad_pattern(source, tsi_regexp_error());
+  if (!r) tsi_throw_bad_pattern(source, flags, tsi_regexp_error());
   return r;
 }
 

@@ -86,18 +86,29 @@
 // for as long as it stays connected.
 #define BODY_KEEP (64 * 1024)
 
-static char *shared_recv;
-static char *shared_cork;
-static size_t cork_used;
+// Per thread, as the loop serving the connections is: a server in each of two
+// workers would otherwise parse into one buffer.
+static _Thread_local char *shared_recv;
+static _Thread_local char *shared_cork;
+static _Thread_local size_t cork_used;
 // `Date`, which every HTTP server sends and which nothing needs to be right to
 // the millisecond. Rebuilt once a second, from a clock read taken once per
 // batch of requests rather than once per request.
-static char date_line[48];
-static size_t date_len;
-static int64_t date_second = -1;
+static _Thread_local char date_line[48];
+static _Thread_local size_t date_len;
+static _Thread_local int64_t date_second = -1;
+
+static void shared_finish(void) {
+  free(shared_recv);
+  free(shared_cork);
+  shared_recv = NULL;
+  shared_cork = NULL;
+  cork_used = 0;
+}
 
 static int shared_ready(void) {
   if (shared_recv) return 1;
+  tsi_thread_finisher(shared_finish);
   shared_recv = malloc(RECV_LEN + RECV_PAD);
   shared_cork = malloc(CORK_LEN);
   if (!shared_recv || !shared_cork) {
@@ -674,7 +685,7 @@ static int flush(TsHttp *c) {
 // connection is; `tsi_http_flush_held` is the whole of the interface and
 // `pump_once` calls it in the one place it matters, immediately before it
 // would sleep.
-static TsHttp *held_head;
+static _Thread_local TsHttp *held_head;
 
 // No reference is taken, and it does not need one. A connection joins only
 // while a handler of its own is out, and the `Pending` that handler parked on

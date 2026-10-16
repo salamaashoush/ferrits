@@ -90,8 +90,16 @@ typedef struct JsonHop {
 // `stringify` inside a `stringify` argument is what the flag is for. The
 // nested one gets a buffer of its own rather than scribbling on the outer
 // one's, which is rare enough to cost nothing and wrong enough to matter.
-static TsBuf shared_buf;
-static int shared_busy;
+//
+// Per thread, as a worker's loop is: two workers writing JSON at once wrote
+// into one buffer.
+static _Thread_local TsBuf shared_buf;
+static _Thread_local int shared_busy;
+
+static void json_thread_finish(void) {
+  free(shared_buf.data);
+  shared_buf = (TsBuf){0};
+}
 
 // Room for `need` more bytes, and the cursor to write them through.
 //
@@ -856,6 +864,7 @@ static void json_writer_free(Json *j) {
   if (json_active == j) json_active = j->outer;
   if (j->shared) {
     // Hand the buffer back to the loop with whatever capacity it reached.
+    if (!shared_buf.data && j->b.data) tsi_thread_finisher(json_thread_finish);
     shared_buf = j->b;
     shared_busy = 0;
   } else {
