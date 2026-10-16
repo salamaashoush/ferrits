@@ -981,11 +981,23 @@ pub struct LocalDecl {
 /// `cell` says the slot holds a heap cell rather than the value: a captured
 /// variable something assigns to is shared through one, so releasing the
 /// environment has to let go of the cell and not of what it points at.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EnvSlot {
     pub ll: &'static str,
     pub ty: Ty,
     pub cell: bool,
+}
+
+/// Each environment layout's representative: the first with the same slots.
+///
+/// An environment is opaque past its slots, so two closures capturing the
+/// same types are one layout as far as anything emitted is concerned: one
+/// type, one alias set for each slot, one release, one traversal and one
+/// number in the collector's table. Made one per closure, upm carried a
+/// thousand releases and as many traversals for a few hundred layouts.
+pub fn env_representatives(envs: &[Vec<EnvSlot>]) -> Vec<u32> {
+    let mut first: HashMap<&[EnvSlot], u32> = HashMap::default();
+    envs.iter().enumerate().map(|(i, slots)| *first.entry(slots.as_slice()).or_insert(i as u32)).collect()
 }
 
 /// Where a class constructor's environment holds the constructor it extends.

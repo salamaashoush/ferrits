@@ -147,6 +147,9 @@ pub struct Emitter<'a> {
     word_division_used: bool,
     /// Captured-environment layouts, in the order the builder assigned them.
     pub envs: Vec<Vec<EnvSlot>>,
+    /// `mir::env_representatives` of `envs`, which every name an environment
+    /// is emitted under goes through.
+    env_representative: Vec<u32>,
     /// Coroutine frame layouts, in the order the builder assigned them.
     pub frames: Vec<Vec<FrameSlot>>,
     /// Top-level functions used as values. Each gets a thunk with the closure
@@ -398,6 +401,7 @@ impl<'a> Emitter<'a> {
             intrinsics: BTreeSet::new(),
             word_division_used: false,
             envs: Vec::new(),
+            env_representative: Vec::new(),
             frames: Vec::new(),
             fn_thunks: BTreeSet::new(),
             fn_meta: Vec::new(),
@@ -543,6 +547,7 @@ impl<'a> Emitter<'a> {
     // ------------------------------------------------------------ module
 
     pub fn analyse_cycles(&mut self, bodies: &[Body]) {
+        self.env_representative = crate::mir::env_representatives(&self.envs);
         self.desc_types = described_types(bodies, self.a);
         self.cyclic = crate::cycle::analyse(
             self.a, &self.envs, &self.desc_types, &self.witnesses,
@@ -2297,7 +2302,7 @@ impl<'a> Emitter<'a> {
             // A tuple layout is an interned shape, from the same table, so the
             // two have to share a naming or one index would mean two sets.
             FieldOwner::Shape(i) | FieldOwner::Tuple(i) => format!("ts.prop.{i}.{index}"),
-            FieldOwner::Env(i) => format!("ts.env.{i}.{index}"),
+            FieldOwner::Env(i) => format!("ts.env.{}.{index}", self.env_representative.get(*i as usize).copied().unwrap_or(*i)),
             FieldOwner::Frame(i) => format!("ts.frame.{i}.{index}"),
             FieldOwner::Closure => format!("ts.closure.{index}"),
             // A union has no fields of its own: its release dispatches on the
@@ -4089,14 +4094,25 @@ impl<'a> Emitter<'a> {
 
     /// The symbol for a layout's release, recorded so the body is written.
     fn layout_drop(&mut self, owner: &FieldOwner) -> String {
+        let owner = &self.representative(owner);
         let sym = drop_symbol(owner);
         self.drops.insert(sym.clone(), owner.clone());
         sym
     }
 
+    /// The layout an owner is emitted as: an environment's representative,
+    /// and every other owner itself.
+    fn representative(&self, owner: &FieldOwner) -> FieldOwner {
+        match owner {
+            FieldOwner::Env(i) => FieldOwner::Env(self.env_representative.get(*i as usize).copied().unwrap_or(*i)),
+            other => other.clone(),
+        }
+    }
+
     /// The symbol for a layout's finaliser, which is its release with the
     /// count already known to have reached zero.
     fn layout_finalize(&mut self, owner: &FieldOwner) -> String {
+        let owner = &self.representative(owner);
         let sym = finalize_symbol(owner);
         self.finalizes.insert(sym.clone(), owner.clone());
         sym
@@ -5026,6 +5042,7 @@ impl<'a> Emitter<'a> {
     /// carries its number so the slot can release it as what it is. Nothing
     /// else pays for any of the three.
     fn kind_word(&self, owner: &FieldOwner) -> Option<u32> {
+        let owner = &self.representative(owner);
         let union_member =
             self.a.unions.iter().any(|u| u.members.iter().any(|(_, m)| m == owner));
         let traced = self.cyclic.of(owner);
@@ -6561,7 +6578,7 @@ impl<'a> Emitter<'a> {
             FieldOwner::Class(c) => format!("%C.{c}"),
             FieldOwner::Shape(i) => format!("%S.{i}"),
             FieldOwner::Tuple(i) => format!("%T.{i}"),
-            FieldOwner::Env(i) => format!("%Env.{i}"),
+            FieldOwner::Env(i) => format!("%Env.{}", self.env_representative.get(*i as usize).copied().unwrap_or(*i)),
             FieldOwner::Frame(i) => format!("%AFrame.{i}"),
             FieldOwner::Closure => "%TsClosure".to_string(),
             // A union has no fields of its own: its release dispatches on the

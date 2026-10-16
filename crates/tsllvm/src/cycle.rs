@@ -321,10 +321,13 @@ impl Graph<'_> {
 
     fn build(&mut self, envs: &[Vec<EnvSlot>], function_properties: bool) {
         self.has_closures = !envs.is_empty();
+        let representatives = crate::mir::env_representatives(envs);
         // A captured environment is a layout like any other. A slot holding a
         // cell is not an edge: the cell is an allocation of its own that the
         // walk cannot name, the same way a map's contents are out of reach.
+        // One node for each set of slots, which is what the emitter numbers.
         for (i, slots) in envs.iter().enumerate() {
+            if representatives[i] != i as u32 { continue; }
             let tys: Vec<Ty> = slots
                 .iter()
                 .filter(|s| !s.cell)
@@ -344,7 +347,7 @@ impl Graph<'_> {
         // every environment behind the one node is what makes that release
         // nothing at all.
         if self.has_closures {
-            let mut all: Vec<_> = (0..envs.len() as u32).map(FieldOwner::Env).collect();
+            let mut all: Vec<_> = (0..envs.len() as u32).filter(|i| representatives[*i as usize] == *i).map(FieldOwner::Env).collect();
             if function_properties {
                 all.extend(self.reach_all(&[Ty::Unknown]));
             }
