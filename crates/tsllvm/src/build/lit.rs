@@ -501,6 +501,31 @@ impl<'a> Builder<'a> {
         self.body.params.extend([receiver, key, count]);
         let entry = self.fresh();
         self.start_entry(entry);
+        // Every name is made as an `unknown` and narrowed to `elem`, so the
+        // walk over the names is the `unknown` resolver's alone and a typed
+        // one is that answer narrowed: twenty copies of the walk was 112 KB.
+        if !matches!(elem.inner(), Ty::Unknown | Ty::Any) {
+            let built = (|| -> R<()> {
+                let every = self.global_resolver(&Ty::Unknown)?;
+                let args = vec![Operand::Copy(Place::Local(receiver)), Operand::Copy(Place::Local(key)), Operand::Copy(Place::Local(count))];
+                let call = self.user_call(every, args, Ty::Unknown, Repr::F64);
+                let found = self.into_temp(call, Ty::Unknown, Repr::F64);
+                let absent = self.into_temp(RValue::Binary(BinOp::Eq, found.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+                let (none, some) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: absent, then: none, else_: some });
+                self.start(none);
+                self.terminate(Term::Return(Some(Operand::Const(Const::Undef))));
+                self.start(some);
+                let held = self.narrowed_slot(RValue::Use(found), elem, Repr::F64)?;
+                self.terminate(Term::Return(Some(held)));
+                Ok(())
+            })();
+            let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+            self.swap_in(saved);
+            built?;
+            self.extra.push(body);
+            return Ok(name);
+        }
         let key = Operand::Copy(Place::Local(key));
         let built = (|| -> R<()> {
             let mut names: Vec<&str> = crate::api::globalthis::NODE_GLOBALS.to_vec();
