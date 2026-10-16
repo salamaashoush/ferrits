@@ -3113,30 +3113,50 @@ fn insert_edge_drops(
     }
 
     let preds = body.predecessors();
-    for (from, to, dying) in edges {
-        let drops: Vec<Stmt> = dying
-            .iter()
-            .map(|l| {
-                Stmt::new(
-                    StmtKind::Drop(Operand::Copy(Place::Local(*l))),
-                    body.blocks[from as usize].span,
-                )
-            })
-            .collect();
-        report.drops += drops.len();
+    // The releases on the edges into one block, shared by their tails. A
+    // body's long-lived values are live across most of its calls, so the
+    // edges into the one pad an `async` body's calls unwind to each released
+    // nearly the same list, written out again for every call: a thousand
+    // releases in a body with a hundred awaits. Ordered newest first, a list's
+    // tail is the values live longest, and each tail is one block that every
+    // list ending in it jumps into.
+    let mut chains: HashMap<(BlockId, Vec<LocalId>), BlockId> = HashMap::default();
+    for (from, to, mut dying) in edges {
+        report.drops += dying.len();
+        let span = body.blocks[from as usize].span;
 
         // Where the edge is the only way in, the releases can go at the top of
         // the target rather than in a block of their own.
         if preds.get(&to).map(|p| p.len() == 1).unwrap_or(false) {
-            let mut head = drops;
+            let mut head: Vec<Stmt> = dying
+                .iter()
+                .map(|l| Stmt::new(StmtKind::Drop(Operand::Copy(Place::Local(*l))), span))
+                .collect();
             head.extend(std::mem::take(&mut body.blocks[to as usize].stmts));
             body.blocks[to as usize].stmts = head;
             continue;
         }
-        let span = body.blocks[from as usize].span;
+        dying.reverse();
+        let mut next = to;
+        for k in (0..dying.len()).rev() {
+            let key = (to, dying[k..].to_vec());
+            next = match chains.get(&key) {
+                Some(block) => *block,
+                None => {
+                    let block = body.new_block();
+                    body.blocks[block as usize].stmts =
+                        vec![Stmt::new(StmtKind::Drop(Operand::Copy(Place::Local(dying[k]))), span)];
+                    body.blocks[block as usize].term = Term::Goto(next);
+                    body.blocks[block as usize].span = span;
+                    chains.insert(key, block);
+                    block
+                }
+            };
+        }
+        // An edge enters through a block of its own, which an unwind edge
+        // needs, a landing pad being entered only by unwinding.
         let shim = body.new_block();
-        body.blocks[shim as usize].stmts = drops;
-        body.blocks[shim as usize].term = Term::Goto(to);
+        body.blocks[shim as usize].term = Term::Goto(next);
         body.blocks[shim as usize].span = span;
         redirect(&mut body.blocks[from as usize].term, to, shim);
     }
