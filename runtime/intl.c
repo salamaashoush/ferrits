@@ -2182,11 +2182,13 @@ TsListFormat *ts_intl_list_new(TsString *tag, double type, double style) {
   static const UListFormatterWidth WIDTHS[3] = {
     ULISTFMT_WIDTH_WIDE, ULISTFMT_WIDTH_SHORT, ULISTFMT_WIDTH_NARROW,
   };
+  TsiLocale locale;
+  tsi_open_locale(tag, TSI_PATH_LIST, &locale);
   TsListFormat *f = ts_alloc((int64_t)sizeof(TsListFormat));
   memset(f, 0, sizeof *f);
   f->rc = 1;
   f->kind = TS_OBJ_LIST_FORMAT;
-  tsi_open_locale(tag, TSI_PATH_LIST, &f->locale);
+  f->locale = locale;
   UErrorCode err = U_ZERO_ERROR;
   f->fmt = ulistfmt_openForType(f->locale.id, TYPES[(int)type], WIDTHS[(int)style], &err);
   if (U_FAILURE(err)) tsi_icu_failed(err);
@@ -2326,6 +2328,7 @@ TS_ELEM_OPS(ts_elem_plural_rules, void, ts_intl_plural_dup, ts_intl_plural_drop)
 TsPluralRules *ts_intl_plural_new(
   UNumberFormatter **slot, TsString *tag, double ordinal, TsString *skeleton
 ) {
+  if (tag && ts_str_bytes(tag) > 0) tsi_check_tag(tag);
   TsPluralRules *p = ts_alloc((int64_t)sizeof(TsPluralRules));
   memset(p, 0, sizeof *p);
   p->rc = 1;
@@ -2490,11 +2493,13 @@ TS_ELEM_OPS(ts_elem_collator, void, ts_intl_collator_dup, ts_intl_collator_drop)
 TsCollator *ts_intl_collator_new(TsString *tag, double usage, double sensitivity,
                                  double ignore_punct, double numeric,
                                  double case_first, TsString *collation) {
+  TsiLocale locale;
+  tsi_open_locale(tag, TSI_PATH_COLLATOR, &locale);
   TsCollator *c = ts_alloc((int64_t)sizeof(TsCollator));
   memset(c, 0, sizeof *c);
   c->rc = 1;
   c->kind = TS_OBJ_COLLATOR;
-  tsi_open_locale(tag, TSI_PATH_COLLATOR, &c->locale);
+  c->locale = locale;
   // Only `collation` goes on the identifier, because only it selects a
   // different table: `de-DE-u-co-phonebk` is a collation ICU opens and
   // `numeric` and `caseFirst` are attributes of whichever one it opened.
@@ -2744,12 +2749,14 @@ TsRelativeFormat *ts_intl_reltime_new(TsString *tag, double numeric, double styl
   static const UDateRelativeDateTimeFormatterStyle STYLES[3] = {
     UDAT_STYLE_LONG, UDAT_STYLE_SHORT, UDAT_STYLE_NARROW,
   };
+  TsiLocale locale;
+  tsi_locale_of(tag, TSI_PATH_RELATIVE, &locale);
   TsRelativeFormat *f = ts_alloc((int64_t)sizeof(TsRelativeFormat));
   memset(f, 0, sizeof *f);
   f->rc = 1;
   f->kind = TS_OBJ_RELATIVE_FORMAT;
   f->numeric = (int32_t)numeric;
-  tsi_locale_of(tag, TSI_PATH_RELATIVE, &f->locale);
+  f->locale = locale;
   UErrorCode err = U_ZERO_ERROR;
   // The number format is handed over rather than left to ICU's own. ECMA-402
   // formats the count with a plain decimal format, which groups by the
@@ -2940,13 +2947,15 @@ TsDisplayNames *ts_intl_display_new(TsString *tag, double type, double style,
   static const UDisplayContext LENGTH[3] = {
     UDISPCTX_LENGTH_FULL, UDISPCTX_LENGTH_SHORT, UDISPCTX_LENGTH_SHORT,
   };
+  TsiLocale locale;
+  tsi_locale_of(tag, TSI_PATH_DISPLAY, &locale);
   TsDisplayNames *d = ts_alloc((int64_t)sizeof(TsDisplayNames));
   memset(d, 0, sizeof *d);
   d->rc = 1;
   d->kind = TS_OBJ_DISPLAY_NAMES;
   d->type = (int32_t)type;
   d->fallback = (int32_t)fallback;
-  tsi_locale_of(tag, TSI_PATH_DISPLAY, &d->locale);
+  d->locale = locale;
   // `languageDisplay` is ECMA-402's name for the choice between `en-GB` as
   // "British English" and as "English (United Kingdom)", which ICU calls a
   // dialect handling rather than a display length.
@@ -4202,12 +4211,14 @@ void ts_intl_segments_drop(void *v) {
 TS_ELEM_OPS(ts_elem_segments, void, ts_intl_segments_dup, ts_intl_segments_drop);
 
 TsSegmenter *ts_intl_segmenter_new(TsString *tag, double granularity) {
+  TsiLocale locale;
+  tsi_locale_of(tag, TSI_PATH_SEGMENTER, &locale);
   TsSegmenter *s = ts_alloc((int64_t)sizeof(TsSegmenter));
   memset(s, 0, sizeof *s);
   s->rc = 1;
   s->kind = TS_OBJ_SEGMENTER;
   s->granularity = (int32_t)granularity;
-  tsi_locale_of(tag, TSI_PATH_SEGMENTER, &s->locale);
+  s->locale = locale;
   return s;
 }
 
