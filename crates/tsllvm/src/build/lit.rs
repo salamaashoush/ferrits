@@ -1782,6 +1782,11 @@ impl<'a> Builder<'a> {
         let Some(shape) = self.a.shapes.get(idx as usize).cloned() else {
             return err(self.file, o.span, "unknown object layout");
         };
+        if given.is_none()
+            && let Some(si) = self.copies_then_writes(o, idx, &shape)
+        {
+            return self.copy_then_write(o, si, idx, ty);
+        }
 
         // Fields are written in layout order, not source order, so a literal
         // that lists them the other way round still lands in the right slots.
@@ -2561,6 +2566,134 @@ impl<'a> Builder<'a> {
         let (rv, t, r) = self.convert(rv, t, r, &Ty::Unknown, Repr::F64);
         let value = self.materialise(rv, t, r);
         self.spread_asked(idx, shape, value, later, values, spread)
+    }
+
+    /// The source layout of `{ ...src, a: x, b: y }` where the literal can be
+    /// made as a copy of `src` with `a` and `b` written into it: a spread of
+    /// a layout first, then only plain named properties, into a layout that
+    /// keeps one order of its properties and nothing past its type.
+    fn copies_then_writes(&self, o: &'a ObjectExpression<'a>, idx: u32, shape: &crate::infer::Shape) -> Option<u32> {
+        let Some(ObjectPropertyKind::SpreadProperty(sp)) = o.properties.first() else { return None };
+        let node = sp.argument.node_id();
+        if self.a.dynamic_spreads.contains(&node) || self.a.conditional_spreads.contains(&node) {
+            return None;
+        }
+        let Some(Ty::Shape(si)) = self.node_ty_opt(node) else { return None };
+        let source = self.a.shapes.get(si as usize)?;
+        // One order, or a list of each value's own, which the copy carries
+        // and a store adds to.
+        let single = |sh: &crate::infer::Shape| sh.key_orders.len() <= 1 || sh.ordered;
+        if !single(shape)
+            || !single(source)
+            || crate::infer::shape_order_slot(self.a, si).is_some()
+            || crate::infer::shape_order_slot(self.a, idx).is_some()
+            || crate::infer::shape_rest_slot(self.a, idx).is_some()
+            || self.may_hold_rest(si)
+            || self.wider_extra(si, &shape.fields).is_some()
+        {
+            return None;
+        }
+        // In an ordered layout a store lists a property it makes present, and
+        // only one that may be absent is made present by a store: a required
+        // one the source lacks would be written and never listed.
+        let plain = o.properties.iter().skip(1).all(|p| match p {
+            ObjectPropertyKind::ObjectProperty(p) => {
+                p.kind == PropertyKind::Init && !p.method && !p.computed
+                    && self.key_name(&p.key).is_some_and(|name| {
+                        shape.field(&name).is_some_and(|(_, f)| {
+                            !shape.ordered || f.may_be_absent() || source.field(&name).is_some_and(|(_, g)| !g.may_be_absent())
+                        })
+                    })
+            }
+            ObjectPropertyKind::SpreadProperty(_) => false,
+        });
+        plain.then_some(si)
+    }
+
+    /// `{ ...src, a: x }` as the copy of `src` the layout's one copier makes,
+    /// with `a` written into it the way `o.a = x` writes it. Read out field by
+    /// field at each literal, the spread was a load, a presence test and a
+    /// count for every field of the layout at every site: thirty-four of each
+    /// at the dozen places upm's argument parser answers a copy of what it
+    /// has parsed.
+    fn copy_then_write(&mut self, o: &'a ObjectExpression<'a>, si: u32, idx: u32, ty: Ty) -> R<(RValue, Ty, Repr)> {
+        let Some(ObjectPropertyKind::SpreadProperty(sp)) = o.properties.first() else { unreachable!("a copy starts with a spread") };
+        let (rv, sty, sr) = self.expr(&sp.argument)?;
+        let src = self.materialise(rv, sty, sr);
+        let copier = self.layout_copier(si, idx, sp.span)?;
+        let made = self.user_call(copier, vec![src], ty.clone(), Repr::F64);
+        let copy = self.into_temp(made, ty.clone(), Repr::F64);
+        let Some(base) = copy.local() else { return err(self.file, o.span, "a copy needs a local") };
+        for prop in o.properties.iter().skip(1) {
+            let ObjectPropertyKind::ObjectProperty(p) = prop else { continue };
+            let Some(name) = self.key_name(&p.key) else { continue };
+            let Some((at, field)) = self.a.shapes[idx as usize].field(&name).map(|(at, f)| (at, f.clone())) else { continue };
+            let (rv, t, r) = self.expr_as(&p.value, &field.ty, field.repr)?;
+            let value = self.materialise(rv, t, r);
+            self.emit(StmtKind::Assign(
+                Place::Field { base, index: at as u32, owner: FieldOwner::Shape(idx) },
+                RValue::Use(value),
+            ));
+        }
+        Ok((RValue::Use(copy), ty, Repr::F64))
+    }
+
+    /// The function that copies a value of one layout into another, once for
+    /// the pair: what a spread of it writes, field by field and its presence
+    /// with it.
+    fn layout_copier(&mut self, si: u32, idx: u32, span: Span) -> R<String> {
+        if let Some(name) = self.layout_copiers.get(&(si, idx)) { return Ok(name.clone()); }
+        let name = format!("ts.layout.copy.{}", self.layout_copiers.len());
+        self.layout_copiers.insert((si, idx), name.clone());
+        let ty = self.a.shape_ty(idx);
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), (ty.clone(), Repr::F64));
+        let input = self.body.new_local(self.a.shape_ty(si), Repr::F64, None);
+        self.body.params.push(input);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let built = (|| -> R<()> {
+            let shape = self.a.shapes[idx as usize].clone();
+            let source = self.a.shapes[si as usize].clone();
+            let mut values: Vec<Option<Operand>> = vec![None; shape.fields.len()];
+            let mut written = crate::mir::Presence::default();
+            let mut spread: Vec<(Operand, Vec<(u32, u32)>)> = Vec::new();
+            let mut carried: Vec<(u32, u32)> = Vec::new();
+            for (j, f) in source.fields.iter().enumerate() {
+                let Some(at) = shape.fields.iter().position(|g| g.name == f.name) else { continue };
+                carried.push((j as u32, at as u32));
+                let want = shape.fields[at].clone();
+                values[at] = Some(self.spread_field(input, si, j as u32, f, &want, None, span)?);
+            }
+            self.carried_presence(input, si, carried, &mut written, &mut spread);
+            if shape.ordered {
+                let mut steps: Vec<crate::mir::LogStep> = Vec::new();
+                self.spread_log(input, si, &shape, &mut steps, &mut spread);
+                written.log = Some(steps);
+            }
+            // A field the target requires is there in every value of it: the
+            // source has it, or the literal writes it, which a store marks
+            // only for a field that may be absent.
+            for (at, field) in shape.fields.iter().enumerate() {
+                if !field.may_be_absent() {
+                    written.set(at);
+                }
+            }
+            let fields: Vec<Operand> = values
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| v.unwrap_or_else(|| zero_of(&shape.fields[i].ty, shape.fields[i].repr)))
+                .collect();
+            let object = RValue::Object { shape: idx, fields, present: written, spread, on_stack: false };
+            let out = self.into_temp(object, ty.clone(), Repr::F64);
+            self.terminate(Term::Return(Some(out)));
+            Ok(())
+        })();
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        built?;
+        self.extra.push(body);
+        Ok(name)
     }
 
     /// The properties of a literal's layout that an entry after `at` writes

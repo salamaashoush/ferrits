@@ -537,6 +537,9 @@ pub struct Builder<'a> {
     /// `ts.unknown.fields` and its layouts-only twin, by whether instances
     /// are among what they open, once something has asked for each.
     boxed_fields_readers: HashMap<bool, String>,
+    /// The function that copies a value of one layout into another, by the
+    /// pair, which a spread followed by plain properties is made from.
+    layout_copiers: HashMap<(u32, u32), String>,
     /// `ts.unknown.instance_props`, once something has asked for it.
     instance_props_reader: Option<String>,
     /// The family the next lambda built is a member of: see `Family`.
