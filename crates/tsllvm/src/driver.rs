@@ -182,7 +182,9 @@ pub fn analyze(graph: &loader::Graph<'_>, opts: &Options) -> infer::Analysis {
         graph,
         infer::Options {
             strict_f64: opts.strict_f64,
-            unchecked_index: opts.unchecked_index,
+            // The flag, or a `tsconfig.json` that does not ask for
+            // `noUncheckedIndexedAccess`, which is `tsc`'s own default.
+            unchecked_index: opts.unchecked_index || graph.no_unchecked_indexed_access == Some(false),
             target: graph.compilation.target.layout,
         },
     ) {

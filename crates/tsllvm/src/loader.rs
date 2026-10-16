@@ -298,6 +298,9 @@ pub struct Graph<'a> {
     /// and neither seeing what the other wrote. Empty for a program that
     /// starts no worker, which is what makes this cost such a program nothing.
     pub per_thread: std::collections::BTreeSet<FileId>,
+    /// `noUncheckedIndexedAccess` as the `tsconfig.json` governing the entry
+    /// says, `None` where none does.
+    pub no_unchecked_indexed_access: Option<bool>,
     /// Whether some `new Worker(...)` names its file by a value rather than
     /// by one of the two literal spellings, so the file is found while the
     /// program runs, among the ones `worker_table` lists.
@@ -572,7 +575,22 @@ fn own_types_package(name: &str) -> bool {
     name == "node"
 }
 
-fn tsconfig_types(entry: &Path) -> Vec<PathBuf> {
+/// What the `tsconfig.json` governing a program says that this compiler reads:
+/// the type packages it names, and whether an indexed read may be absent.
+struct TsConfig {
+    types: Vec<PathBuf>,
+    /// `noUncheckedIndexedAccess`, `false` where the file leaves it out as
+    /// `tsc` defaults it; `None` where no `tsconfig.json` governs the entry.
+    no_unchecked_indexed_access: Option<bool>,
+}
+
+fn tsconfig(entry: &Path) -> TsConfig {
+    let mut no_unchecked: Option<bool> = None;
+    let types = tsconfig_types(entry, &mut no_unchecked);
+    TsConfig { types, no_unchecked_indexed_access: no_unchecked }
+}
+
+fn tsconfig_types(entry: &Path, no_unchecked: &mut Option<bool>) -> Vec<PathBuf> {
     let mut dir = entry.parent();
     let mut found = None;
     while let Some(d) = dir {
@@ -584,6 +602,7 @@ fn tsconfig_types(entry: &Path) -> Vec<PathBuf> {
         dir = d.parent();
     }
     let Some(config) = found else { return Vec::new() };
+    let mut unchecked_set: Option<bool> = None;
     let mut names: Vec<String> = Vec::new();
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut at = Some(config.clone());
@@ -598,6 +617,11 @@ fn tsconfig_types(entry: &Path) -> Vec<PathBuf> {
         let parsed = Parser::new(&alloc, &wrapped, SourceType::ts()).parse();
         let Some(obj) = json_object(&parsed.program) else { break };
         if let Some(opts) = json_field(obj, "compilerOptions").and_then(json_as_object) {
+            if unchecked_set.is_none()
+                && let Some(Expression::BooleanLiteral(b)) = json_field(opts, "noUncheckedIndexedAccess")
+            {
+                unchecked_set = Some(b.value);
+            }
             if names.is_empty() {
                 names = json_strings(opts, "types");
             }
@@ -616,6 +640,7 @@ fn tsconfig_types(entry: &Path) -> Vec<PathBuf> {
             }
         });
     }
+    *no_unchecked = Some(unchecked_set.unwrap_or(false));
     if names.is_empty() {
         return Vec::new();
     }
@@ -1122,8 +1147,9 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::driver::Option
     // The global type packages before the entry, so that what they declare is
     // in scope for every file: `declare_types` files a global script's names
     // as it reads it, and the order a unit is added in is the order that runs.
-    for t in tsconfig_types(&entry) {
-        l.add(&t, None);
+    let ts = tsconfig(&entry);
+    for t in &ts.types {
+        l.add(t, None);
     }
     // Against the entry, at its first character, because a `tsllvm.toml` is not
     // a unit and has no `FileId` of its own. The message carries the file and
@@ -1147,6 +1173,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::driver::Option
                 entry: 0,
                 cuts: Default::default(),
                 per_thread: Default::default(),
+                no_unchecked_indexed_access: ts.no_unchecked_indexed_access,
                 workers_by_value: false,
                 config,
                 compilation,
@@ -1299,6 +1326,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::driver::Option
                 entry: 0,
                 cuts: Default::default(),
                 per_thread: Default::default(),
+                no_unchecked_indexed_access: ts.no_unchecked_indexed_access,
                 workers_by_value: false,
                 config,
                 compilation,
@@ -1335,6 +1363,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::driver::Option
             Graph {
                 entry,
                 per_thread: per_thread(&l.units, &cuts),
+                no_unchecked_indexed_access: ts.no_unchecked_indexed_access,
                 workers_by_value,
                 units: l.units,
                 order,
@@ -1358,6 +1387,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::driver::Option
                 entry: 0,
                 cuts: Default::default(),
                 per_thread: Default::default(),
+                no_unchecked_indexed_access: ts.no_unchecked_indexed_access,
                 workers_by_value: false,
                 config,
                 compilation,

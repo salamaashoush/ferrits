@@ -44,7 +44,7 @@ pub struct Checked<'a> {
 }
 
 impl<'a> Checked<'a> {
-    pub fn new(graph: &'a Graph<'a>) -> Self {
+    pub fn new(graph: &'a Graph<'a>, unchecked_index: bool) -> Self {
         let mut files = checker::parse_libs(Some("esnext"), &[]);
         files.extend(checker::parse_node_types());
         let mut unit_of: Vec<Option<FileId>> = vec![None; files.len()];
@@ -69,7 +69,7 @@ impl<'a> Checked<'a> {
         }
         let mut checker = checker::Checker::new(files);
         checker.options = checker::Options {
-            no_unchecked_indexed_access: true,
+            no_unchecked_indexed_access: !unchecked_index,
             no_implicit_any: true,
             strict_property_initialization: true,
             assertions_keep_impossible: true,
@@ -94,7 +94,7 @@ impl<'a> Checked<'a> {
 impl<'a> Infer<'a> {
     fn checked(&mut self) -> &mut Checked<'a> {
         if self.checked.is_none() {
-            self.checked = Some(Box::new(Checked::new(self.graph)));
+            self.checked = Some(Box::new(Checked::new(self.graph, self.a.unchecked_index)));
             self.declare_host();
         }
         self.checked.as_mut().expect("made above")
