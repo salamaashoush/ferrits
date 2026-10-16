@@ -384,9 +384,12 @@ type id and a payload, with a table from the id to that type's counting pair,
 the word `typeof` answers and the class `instanceof` compares against. It is
 what `catch (e)` hands a program and what `runError = error` puts an `Error`
 into. A value in the box prints as the type it went in as. The printer is
-emitted from types rather than discovered from values, so it tests the box's
-id against every type a program boxes that it has a walk for (a class, layout,
-tuple, function or container of those) and writes the one it holds. A class
+emitted from types rather than discovered from values, so it switches on the
+box's id over every type a program boxes that it has a walk for (a class,
+layout, tuple, function or container of those) and writes the one it holds.
+The ids are `Analysis::described_ids`: the checker's types, then every class
+deriving from one, because a box made of a base-typed value carries its own
+class's id. A class
 then dispatches again on the object's own class, since what node prints is
 the class the value is. The box's tag is per sum rather than the program's:
 `unknown` numbers it 6 and the `object` beside it numbers the same box 3, and

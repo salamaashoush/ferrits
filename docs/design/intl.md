@@ -207,7 +207,22 @@ look a word up, so Japanese was one segment rather than four without it.
 suggests, and `res_index.res` is the list ICU reads to know which locales it
 has. The fallback goes up and never down: `de` needs `root` and not `de_DE`,
 and taking every tag the written one is a prefix of kept 245 English currency
-bundles for a program that wrote `en`.
+bundles for a program that wrote `en`. Both edges are the bundle's own to
+claim, read from its attribute bits: a supplemental table such as
+`metadata.res` is opened without fallback and is not built against the pool,
+and giving it a parent anyway put the main tree's `root.res` and `pool.res`,
+293 KB, in a program that only compares strings.
+
+One item is rewritten rather than kept whole. `coll/root.res` is 342 KB, and
+243 KB of it is `UCARules`, the root collation as rule text, which only
+`getRules` reads; a collator opens the compiled table. The slicer takes the
+string out of the bundle's sixteen-bit area and moves every offset past it
+down by a multiple of sixteen bytes, which keeps the compiled tables after it
+aligned. `tests/conformance/collation_types_sliced.ts` reads every collation
+type the root carries out of the rewritten bundle. A `normalize` written as
+NFC or NFD at the call takes `ts_str_canonical`, whose tables are compiled
+in, so only a compatibility form or one chosen as the program runs carries
+`nfkc.nrm`.
 
 The code axis was measured and declined. `uconfig.h` carries thirteen switches
 that compile whole subsystems out; nine of them link and are worth 4,136 bytes
