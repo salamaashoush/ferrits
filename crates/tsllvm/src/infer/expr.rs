@@ -582,7 +582,12 @@ impl<'a> Infer<'a> {
                 // Without it a wrapper taking a `RegExp` could only ever be
                 // called with `new RegExp("...")`, which is the shape
                 // `t.assert.match(s, /re/)` has.
-                let as_value = hint.is_some_and(|h| h.inner() == &Ty::RegExp);
+                // So is one written where a pattern cannot go and the object
+                // can: an `unknown`, an element of `unknown[]`.
+                let as_value = hint.is_some_and(|h| {
+                    h.inner() == &Ty::RegExp
+                        || (!self.compatible(&Ty::Regex, h) && self.compatible(&Ty::RegExp, h))
+                });
                 match crate::regex::parse(&src, &flags) {
                     Ok(re) => {
                         let i = self.intern_regex(re);
@@ -1872,12 +1877,19 @@ impl<'a> Infer<'a> {
                     // `tsc` types it with nothing around the literal: the
                     // first element's return type is no claim on the second,
                     // so `[() => make(), () => { log(); }]` holds both.
+                    // So is a list written in the list: `[[1, 2], ["a"]]` is
+                    // `(number[] | string[])[]`, and typed against the first
+                    // list the second read the first one's type as its own
+                    // annotation and was refused. A list of nothing but
+                    // empty lists still takes its siblings' type.
                     let alone = !annotated
-                        && matches!(
+                        && (matches!(
                             x.without_parentheses(),
                             Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
-                        )
-                        && inferred.as_ref().is_some_and(|w| matches!(w.inner(), Ty::Fn(_)));
+                        ) && inferred.as_ref().is_some_and(|w| matches!(w.inner(), Ty::Fn(_)))
+                            || matches!(x.without_parentheses(), Expression::ArrayExpression(_))
+                                && !empty_array_tree(x)
+                                && inferred.is_some());
                     // A first element that can never hold a value, the
                     // `Promise<never>` of `Promise.reject(e)`, says nothing
                     // about the next: it takes whatever that one is.
