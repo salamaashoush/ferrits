@@ -771,6 +771,15 @@ impl<'a> Builder<'a> {
                 || cell(self.a, want.inner())
                 || (crate::ty::boxable(want.inner()) && !matches!(want.inner(), Ty::Iface(_))))
         {
+            // A layout that is itself viewed is held as its view, which is
+            // what `view_layout` answers: reading it again through the table
+            // read it back forever, and the compiler ran out of stack.
+            if let Ty::Shape(target) = want.inner()
+                && *ty.inner() == Ty::Iface(*target)
+                && self.a.shape_ty(*target) == Ty::Iface(*target)
+            {
+                return (rv, want.clone(), wr);
+            }
             // Into a layout of data members the view's table answers, which
             // knows the value it stands over where an `unknown` would have
             // to be asked: `Builder::witness_layout`.
