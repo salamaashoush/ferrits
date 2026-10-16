@@ -1389,8 +1389,10 @@ static TsMap *function_property_map(TsClosureRef *closure, const TsElemOps *ops)
   return ((ObjectProperties *)closure->properties)->own;
 }
 
-void ts_function_property_set(void *value, TsString *name, void *property,
-                              const TsElemOps *ops) {
+// Out of line: every witness entry that writes a member of a function calls
+// this, and the map insert inlined into each was most of 220 KB in upm.
+__attribute__((noinline)) void ts_function_property_set(void *value, TsString *name, void *property,
+                                                        const TsElemOps *ops) {
   TsClosureRef *closure = function_property_receiver(value);
   ts_map_set_value(function_property_map(closure, ops), 0, name, (uint64_t)(uintptr_t)property);
 }
