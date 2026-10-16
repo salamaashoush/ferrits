@@ -3003,6 +3003,12 @@ impl<'a> Builder<'a> {
         if let Some(dep @ (Dep::File(_) | Dep::Builtin(_))) = self.a.namespaces.get(&sym).copied() {
             return Ok(self.module_word(dep));
         }
+        if let Some(init) = self.literal_consts.get(&sym).copied()
+            && let Some((_, ty, repr)) = self.globals.get(&sym).cloned()
+        {
+            let (rv, _, _) = self.expr_as(init, &ty, repr)?;
+            return Ok((rv, ty, repr));
+        }
         if let Some((name, ty, repr)) = self.globals.get(&sym).cloned() {
             // The worklet scope's `port`, which the library declares once and
             // the checker typed by the conversation's pair. The value is the

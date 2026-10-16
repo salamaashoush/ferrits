@@ -34,6 +34,12 @@ impl<'a> Builder<'a> {
                     if !self.a.captured.contains(&sym) || self.globals.contains_key(&sym) {
                         continue;
                     }
+                    if decl.kind == VariableDeclarationKind::Const
+                        && let Some(init) = &d.init
+                        && literal(init)
+                    {
+                        self.literal_consts.insert(sym, init);
+                    }
                     let ty = self.var_ty(sym);
                     let repr = self.var_repr(sym);
                     let name = self.unique_global(id.name.as_str());
@@ -1571,4 +1577,16 @@ fn global_init(t: &Ty, r: Repr) -> String {
 
 fn zero_init(ll: &str) -> String {
     if ll == "double" { "0.0" } else { "zeroinitializer" }.to_string()
+}
+
+/// A value written out in full, which reads the same wherever it is read.
+fn literal(e: &Expression<'_>) -> bool {
+    match e {
+        Expression::NumericLiteral(_) | Expression::StringLiteral(_) | Expression::BooleanLiteral(_) => true,
+        Expression::UnaryExpression(u) => {
+            u.operator == UnaryOperator::UnaryNegation && matches!(u.argument, Expression::NumericLiteral(_))
+        }
+        Expression::ParenthesizedExpression(p) => literal(&p.expression),
+        _ => false,
+    }
 }

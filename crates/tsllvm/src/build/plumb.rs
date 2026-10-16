@@ -96,6 +96,7 @@ impl<'a> Builder<'a> {
             string_index: HashMap::default(),
             used_rt: std::collections::BTreeSet::new(),
             globals: HashMap::default(),
+            literal_consts: HashMap::default(),
             envs: Vec::new(),
             frames: Vec::new(),
             frame_of: HashMap::default(),

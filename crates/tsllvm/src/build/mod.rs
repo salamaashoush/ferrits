@@ -401,6 +401,12 @@ pub struct Builder<'a> {
     /// Top-level bindings some function body reads, which live at module scope
     /// rather than in main's frame.
     globals: HashMap<SymbolId, (String, Ty, Repr)>,
+    /// A module `const` whose initialiser is a literal, read as the literal
+    /// wherever it is named rather than loaded: a read before the declaration
+    /// is a temporal dead zone error, so every read that runs sees this value.
+    /// Without it a worker program kept each such constant in a thread-local
+    /// global, and a byte compared with one went through a double.
+    literal_consts: HashMap<SymbolId, &'a Expression<'a>>,
     /// Captured-environment layouts, one per lambda, in assignment order.
     pub envs: Vec<Vec<crate::mir::EnvSlot>>,
     /// The environment layout each class's bound methods share, which is one
