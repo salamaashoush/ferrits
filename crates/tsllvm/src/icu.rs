@@ -554,7 +554,7 @@ pub fn roots(pkg: &Package, needs: &Needs, surfaces: &Surfaces, all: &[String]) 
     // whose only `Intl` is `localeCompare` was half its ICU.
     let formats = surfaces.number || surfaces.list || surfaces.plural || surfaces.relative || surfaces.display
         || surfaces.datetime || surfaces.duration || surfaces.locale || surfaces.zone || surfaces.supported
-        || surfaces.segmenter || surfaces.normalize || surfaces.shaping;
+        || surfaces.segmenter || surfaces.shaping;
     if formats {
         want("supplementalData.res");
         want("numberingSystems.res");
@@ -564,7 +564,7 @@ pub fn roots(pkg: &Package, needs: &Needs, surfaces: &Surfaces, all: &[String]) 
     // NFD are. The dictionary break iterators normalise before they look a
     // word up, so without it Japanese came back as one segment rather than
     // four and nothing said why. 55 KB, and several other paths reach it.
-    if formats {
+    if formats || surfaces.normalize {
         want("nfkc.nrm");
     }
     // Every BCP-47 keyword type alias, whatever the name suggests:
