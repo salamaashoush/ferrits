@@ -1262,7 +1262,7 @@ impl<'a> Builder<'a> {
         let entry = self.fresh();
         self.start_entry(entry);
         let (subject, key) = (Operand::Copy(Place::Local(subject)), Operand::Copy(Place::Local(key)));
-        let out = self.temp(answer.clone(), repr);
+        let out = self.temp(answer, repr);
         let absent = if presence.is_some() { Const::Int(0) } else { Const::Undef };
         self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(absent))));
         let join = self.fresh();

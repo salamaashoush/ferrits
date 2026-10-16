@@ -436,22 +436,36 @@ impl<'a> Builder<'a> {
                 self.start_entry(entry);
                 let input = Operand::Copy(Place::Local(input));
                 let record = Ty::Dict(Box::new(Ty::Unknown));
-                let boxed: Vec<Ty> = self.a.described.iter()
-                    .filter(|t| matches!(t, Ty::Shape(_)) || (instances && matches!(t, Ty::Class(_))))
-                    .cloned()
-                    .collect();
-                let boxed = crate::infer::with_descendants(self.a, boxed);
                 let out = self.temp(held.clone(), Repr::F64);
                 let join = self.fresh();
-                let built = self.desc_switch(&input, Some(&Ty::Unknown), join, |_, t| boxed.contains(t), |b, raw, layout| {
-                    let (rv, t, r) = b.convert(RValue::Use(raw), layout.clone(), Repr::F64, &record, Repr::F64);
-                    let made = b.materialise(rv, t, r);
-                    let (rv, _, _) = b.convert(RValue::Use(made), record.clone(), Repr::F64, &held, Repr::F64);
-                    b.emit(StmtKind::Assign(Place::Local(out), rv));
-                    Ok(())
-                });
-                if let Err(e) = built { self.record(e); }
-                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))));
+                if instances {
+                    let boxed: Vec<Ty> = self.a.described.iter()
+                        .filter(|t| matches!(t, Ty::Shape(_) | Ty::Class(_)))
+                        .cloned()
+                        .collect();
+                    let boxed = crate::infer::with_descendants(self.a, boxed);
+                    let built = self.desc_switch(&input, Some(&Ty::Unknown), join, |_, t| boxed.contains(t), |b, raw, layout| {
+                        let (rv, t, r) = b.convert(RValue::Use(raw), layout.clone(), Repr::F64, &record, Repr::F64);
+                        let made = b.materialise(rv, t, r);
+                        let (rv, _, _) = b.convert(RValue::Use(made), record.clone(), Repr::F64, &held, Repr::F64);
+                        b.emit(StmtKind::Assign(Place::Local(out), rv));
+                        Ok(())
+                    });
+                    if let Err(e) = built { self.record(e); }
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))));
+                } else {
+                    // The instances' record less the instances, rather than a
+                    // second copy of every layout's conversion.
+                    let classes: Vec<Ty> = self.a.described.iter().filter(|t| matches!(t, Ty::Class(_))).cloned().collect();
+                    let classes = crate::infer::with_descendants(self.a, classes);
+                    let built = self.desc_switch(&input, Some(&Ty::Unknown), join, |_, t| classes.contains(t), |b, _, _| {
+                        b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))));
+                        Ok(())
+                    });
+                    if let Err(e) = built { self.record(e); }
+                    let every = self.boxed_record(&input, true);
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(every)));
+                }
                 self.terminate(Term::Goto(join));
                 self.start(join);
                 self.terminate(Term::Return(Some(Operand::Copy(Place::Local(out)))));
