@@ -2859,21 +2859,11 @@ impl<'a> Infer<'a> {
                         );
                         continue;
                     };
-                    // A member written as a method takes the object it is
-                    // called on as `this`, the way `tsc` reads it. The view
-                    // it reads that through is the type itself, which has
-                    // no index while its members are being read, so
-                    // `unknown` stands for it and a call decides from the
-                    // object it has: `with_receiver` in the builder.
                     // `setup?(ctx): void` is optional the same way
                     // `setup?: (ctx) => void` is. Dropping the mark made
                     // every literal that left one out miss a required
                     // property.
-                    let mut sig = sig;
-                    if !sig.construct && sig.this_param.is_none() {
-                        sig.this_param = Some(Box::new(Ty::Unknown));
-                    }
-                    let mut ty = Ty::Fn(Box::new(sig));
+                    let mut ty = Ty::Fn(Box::new(method_receiver(sig)));
                     if m2.optional {
                         ty = ty.opt_with(Nullish::UNDEF);
                     }
@@ -12644,3 +12634,14 @@ impl<'a> Infer<'a> {
     }
 }
 
+/// A member written as a method takes the object it is called on as `this`,
+/// the way `tsc` reads it. The view it reads that through is the type itself,
+/// which has no index while its members are being read, so `unknown` stands
+/// for it and a call decides from the object it has: `with_receiver` in the
+/// builder.
+pub(super) fn method_receiver(mut sig: crate::ty::FnTy) -> crate::ty::FnTy {
+    if !sig.construct && sig.this_param.is_none() {
+        sig.this_param = Some(Box::new(Ty::Unknown));
+    }
+    sig
+}

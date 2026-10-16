@@ -644,6 +644,12 @@ impl<'a> Infer<'a> {
         let mut fields = Vec::with_capacity(properties.len());
         for p in properties {
             let mut ty = self.lower(span, p.t)?;
+            if p.method {
+                ty = match ty {
+                    Ty::Fn(sig) => Ty::Fn(Box::new(super::decl::method_receiver(*sig))),
+                    other => other,
+                };
+            }
             if p.optional {
                 ty = ty.opt_with(Nullish::UNDEF);
             }
