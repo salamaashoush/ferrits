@@ -174,10 +174,7 @@ static int traceable(const TsCounted *h) {
 // The one caller is the release of a doomed object over a slot of function
 // type: which closure is in one is not a type question, so what the trial
 // decrement did with it can only be asked of the value.
-//
-// Out of line: every emitted cycle release asks it once a slot, and inlined
-// it was a hundred bytes a slot in code that runs only while collecting.
-__attribute__((noinline)) int32_t tsi_traceable(TsCounted *h) { return traceable(h); }
+int32_t tsi_traceable(TsCounted *h) { return traceable(h); }
 
 // Only a value the collector offered itself should ever be a root, which is
 // what says the layout analysis and the emitted release agree.
