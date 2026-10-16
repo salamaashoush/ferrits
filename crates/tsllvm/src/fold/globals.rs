@@ -4,24 +4,39 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 #[cfg(test)]
 mod tests;
 
-fn initializer(bodies: &[Body]) -> Option<usize> {
-    if bodies.iter().any(|body| body.is_worker) { return None; }
-    let entry = bodies.iter().position(|body| body.is_entry)?;
+/// The bodies that run a thread's module top levels: `main`, or the coroutine
+/// it spawns, and each worker's own. A binding a worker evaluates is stored by
+/// that worker's body on its own thread, so each of these is where a store can
+/// come first.
+fn initializers(bodies: &[Body]) -> Vec<usize> {
+    let mut out: Vec<usize> = bodies
+        .iter()
+        .enumerate()
+        .filter(|(_, body)| body.is_worker && !body.is_teardown)
+        .map(|(index, _)| index)
+        .collect();
+    let Some(entry) = bodies.iter().position(|body| body.is_entry) else { return out };
     let body = &bodies[entry];
-    for stmt in &body.blocks.first()?.stmts {
+    for stmt in body.blocks.first().map_or(&[][..], |block| &block.stmts[..]) {
         if let StmtKind::Assign(_, RValue::Call { func: Callee::Runtime("ts_spawn"), args }) = &stmt.kind
             && let Some(Operand::Const(Const::FnRef(name))) = args.first()
             && name == "main.body"
         {
-            return bodies.iter().position(|body| body.name == *name && body.is_async && body.coroutine.is_some());
+            if let Some(spawned) =
+                bodies.iter().position(|body| body.name == *name && body.is_async && body.coroutine.is_some())
+            {
+                out.push(spawned);
+            }
+            return out;
         }
     }
-    Some(entry)
+    out.push(entry);
+    out
 }
 
-fn writes(bodies: &[Body]) -> HashMap<String, usize> {
+fn writes_in(bodies: &[Body], which: &[usize]) -> HashMap<String, usize> {
     let mut writes = HashMap::default();
-    for body in bodies {
+    for body in which.iter().map(|&i| &bodies[i]) {
         for block in &body.blocks {
             let mut note = |place: &Place| {
                 if let Place::Global(name) = place { *writes.entry(name.clone()).or_default() += 1; }
@@ -219,13 +234,37 @@ fn prefix(body: &Body, writes: &HashMap<String, usize>, strings: &[String], effe
 }
 
 pub fn run(bodies: &mut [Body], strings: &mut Vec<String>, ptr_bytes: u64) {
-    let Some(initializer) = initializer(bodies) else { return };
+    let initializers = initializers(bodies);
+    if initializers.is_empty() { return; }
+    // A worker's teardown clears its thread's bindings after the last thing
+    // on that thread has run, so it is no write anything can observe.
+    let live: Vec<usize> = (0..bodies.len()).filter(|&i| !bodies[i].is_teardown).collect();
+    let all = writes_in(bodies, &live);
     // Analyzed synchronous calls may run, but none can observe a candidate
     // before its sole store. Opaque calls and suspension remain prefix barriers.
-    let globals = prefix(&bodies[initializer], &writes(bodies), strings, &mut Effects::new(bodies));
+    let mut found: HashMap<String, (Value, usize)> = HashMap::default();
+    let mut differ: HashSet<String> = HashSet::default();
+    let mut effects = Effects::new(bodies);
+    for &at in &initializers {
+        let own = writes_in(bodies, &[at]);
+        for (name, value) in prefix(&bodies[at], &own, strings, &mut effects) {
+            match found.get_mut(&name) {
+                Some((seen, count)) if *seen == value => *count += 1,
+                Some(_) => { differ.insert(name); }
+                None => { found.insert(name, (value, 1)); }
+            }
+        }
+    }
+    // Every store of the binding anywhere is one of these, so whichever thread
+    // reads it has had it stored first.
+    let globals: HashMap<String, Value> = found
+        .into_iter()
+        .filter(|(name, (_, count))| !differ.contains(name) && all.get(name) == Some(count))
+        .map(|(name, (value, _))| (name, value))
+        .collect();
     if globals.is_empty() { return; }
     for (index, body) in bodies.iter_mut().enumerate() {
-        if index != initializer && body.is_entry { continue; }
+        if body.is_entry && !initializers.contains(&index) { continue; }
         let mut changed = false;
         for block in &mut body.blocks {
             for stmt in &mut block.stmts {

@@ -130,7 +130,7 @@ fn initializer_read_before_store_prevents_propagation() {
 }
 
 #[test]
-fn worker_presence_prevents_global_propagation() {
+fn main_prefix_store_reaches_worker_readers() {
     let mut main = body("main");
     main.is_entry = true;
     main.blocks[0].stmts.push(store("stable", 7));
@@ -140,7 +140,55 @@ fn worker_presence_prevents_global_propagation() {
     worker.blocks[0].term = Term::Return(Some(Operand::Const(Const::Int(0))));
     let mut bodies = vec![main, reader("reader", "stable"), worker];
     run(&mut bodies, &mut Vec::new(), 8);
-    assert_eq!(loads(&bodies[1], "stable"), 1);
+    assert_eq!(loads(&bodies[1], "stable"), 0);
+    assert!(has_constant(&bodies[1], 7));
+}
+
+fn worker_storing(name: &str, value: i64) -> Body {
+    let mut worker = body(name);
+    worker.is_worker = true;
+    worker.blocks[0].stmts.push(store("bound", value));
+    worker.blocks[0].term = Term::Return(Some(Operand::Const(Const::Int(0))));
+    worker
+}
+
+#[test]
+fn per_thread_binding_folds_when_every_thread_stores_the_same() {
+    let mut main = body("main");
+    main.is_entry = true;
+    main.blocks[0].stmts.push(store("bound", 34));
+    main.blocks[0].term = Term::Return(Some(Operand::Const(Const::Int(0))));
+    let mut end = worker_storing("worker.end", 0);
+    end.is_teardown = true;
+    let mut bodies = vec![main, worker_storing("worker", 34), end, reader("reader", "bound")];
+    run(&mut bodies, &mut Vec::new(), 8);
+    assert_eq!(loads(&bodies[3], "bound"), 0);
+    assert!(has_constant(&bodies[3], 34));
+}
+
+#[test]
+fn threads_storing_different_values_keep_the_load() {
+    let mut main = body("main");
+    main.is_entry = true;
+    main.blocks[0].stmts.push(store("bound", 34));
+    main.blocks[0].term = Term::Return(Some(Operand::Const(Const::Int(0))));
+    let mut bodies = vec![main, worker_storing("worker", 35), reader("reader", "bound")];
+    run(&mut bodies, &mut Vec::new(), 8);
+    assert_eq!(loads(&bodies[2], "bound"), 1);
+}
+
+#[test]
+fn a_store_outside_every_prefix_keeps_the_load() {
+    let mut main = body("main");
+    main.is_entry = true;
+    main.blocks[0].stmts.push(store("bound", 34));
+    main.blocks[0].term = Term::Return(Some(Operand::Const(Const::Int(0))));
+    let mut late = body("late");
+    late.blocks[0].stmts.push(store("bound", 34));
+    late.blocks[0].term = Term::Return(Some(Operand::Const(Const::Int(0))));
+    let mut bodies = vec![main, worker_storing("worker", 34), late, reader("reader", "bound")];
+    run(&mut bodies, &mut Vec::new(), 8);
+    assert_eq!(loads(&bodies[3], "bound"), 1);
 }
 
 fn after_initializer(callee: &str) -> Body {
