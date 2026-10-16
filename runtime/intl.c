@@ -32,10 +32,12 @@
 
 #include "rt.h"
 
+#include <ctype.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include <unicode/ubrk.h>
 #include <unicode/ucal.h>
@@ -230,37 +232,91 @@ static int tsi_after(int role) {
   }
 }
 
-/// Whether a tag fits ECMA-402's grammar, which is stricter than ICU's reader.
-///
-/// ICU takes `en-GB-oed`, a grandfathered tag, and maps it to
-/// `en-GB-oxendict`; it takes `de-DE-` and ignores the empty subtag. The
-/// standard refuses both, and every engine refuses both, so the grammar is
-/// walked here rather than left to `uloc_forLanguageTag`. Three letters after
-/// a region is a language and not a variant, which is the whole of why
-/// `en-GB-oed` fits nothing.
-static int tsi_structural(const char *in, size_t len) {
-  if (len == 0) return 0;
+enum { TSI_TAG_OK = 0, TSI_TAG_BASE = 1, TSI_TAG_TAIL = 2 };
+
+/// Where a tag stops fitting, if it does: in its language, script, region and
+/// variants, or after them. V8 names a tag that fails in the second place
+/// lowercased, having lowercased it to look further, and one that fails in
+/// the first as written.
+static int tsi_tag_fault(const char *in, size_t len) {
+  if (len == 0) return TSI_TAG_BASE;
+  const char *parts[64];
+  size_t sizes[64];
+  int n = 0;
   size_t from = 0;
-  int where = 0;
   for (size_t at = 0; at <= len; at++) {
-    if (at != len && in[at] != '-' && in[at] != '_') continue;
+    if (at != len && in[at] != '-') continue;
     size_t part = at - from;
-    if (part == 0 || part >= 64) return 0;
-    int role = tsi_subtag_role(in + from, part, where);
-    if (role < 0) return 0;
+    if (part == 0) return at == len && n > 0 ? TSI_TAG_TAIL : TSI_TAG_BASE;
+    if (part > 8 || n == 64) return TSI_TAG_BASE;
+    for (size_t i = 0; i < part; i++) {
+      if (!tsi_alnum(in[from + i])) return TSI_TAG_BASE;
+    }
+    parts[n] = in + from;
+    sizes[n++] = part;
     from = at + 1;
+  }
+  int alpha = 1;
+  for (size_t k = 0; k < sizes[0]; k++) alpha &= tsi_alpha(parts[0][k]);
+  if (!alpha || !(sizes[0] == 2 || sizes[0] == 3 || sizes[0] >= 5)) return TSI_TAG_BASE;
+  int i = 1;
+  int where = TSI_SCRIPT;
+  int variants = 0;
+  int doubled = 0;
+  for (; i < n && sizes[i] != 1; i++) {
+    int role = tsi_subtag_role(parts[i], sizes[i], where);
+    if (role < 0 || role == TSI_EXTENSION || role == TSI_LANGUAGE) return TSI_TAG_BASE;
+    if (role == TSI_VARIANT) {
+      for (int v = i - variants; v < i; v++) {
+        if (sizes[v] == sizes[i] && strncasecmp(parts[v], parts[i], sizes[i]) == 0) doubled = 1;
+      }
+      variants++;
+    }
     where = tsi_after(role);
   }
-  return 1;
+  if (doubled) return TSI_TAG_TAIL;
+  char seen[36] = {0};
+  while (i < n) {
+    char single = (char)tolower((unsigned char)parts[i][0]);
+    int slot = isdigit((unsigned char)single) ? single - '0' : 10 + (single - 'a');
+    if (seen[slot]) return TSI_TAG_TAIL;
+    seen[slot] = 1;
+    int start = ++i;
+    size_t least = single == 'x' ? 1 : 2;
+    for (; i < n && (single == 'x' || sizes[i] != 1); i++) {
+      if (sizes[i] < least) return TSI_TAG_TAIL;
+    }
+    if (i == start) return TSI_TAG_TAIL;
+  }
+  return TSI_TAG_OK;
+}
+
+/// Whether a tag fits ECMA-402's grammar, which is stricter than ICU's reader:
+/// a Unicode locale identifier, `-` between subtags and nothing else. ICU
+/// takes `en-GB-oed`, a grandfathered tag, `de-DE-` with its empty subtag,
+/// `en_US` and `x-private`; the standard and every engine refuse all four.
+/// Three letters after a region is a language and not a variant, which is the
+/// whole of why `en-GB-oed` fits nothing. An extension's subtags are two to
+/// eight characters and a private-use one's one to eight; neither a singleton
+/// nor a variant may appear twice.
+static int tsi_structural(const char *in, size_t len) {
+  return tsi_tag_fault(in, len) == TSI_TAG_OK;
 }
 
 /// A tag that is not structurally a language tag, refused the way every engine
-/// refuses one.
+/// refuses one: V8 names the tag, and `Intl.Locale` alone says it otherwise.
 static void tsi_check_tag(TsString *tag) {
   int64_t len = ts_str_bytes(tag);
-  if (!tsi_structural(tsi_cstr(tag), (size_t)len)) {
-    tsi_throw_named("RangeError", "Incorrect locale information provided");
-  }
+  const char *text = tsi_cstr(tag);
+  int fault = tsi_tag_fault(text, (size_t)len);
+  if (fault == TSI_TAG_OK) return;
+  char named[257];
+  int64_t shown = len > 256 ? 256 : len;
+  for (int64_t i = 0; i < shown; i++) named[i] = fault == TSI_TAG_TAIL ? (char)tolower((unsigned char)text[i]) : text[i];
+  named[shown] = 0;
+  char msg[300];
+  snprintf(msg, sizeof msg, "Invalid language tag: %s", named);
+  tsi_throw_named("RangeError", msg);
 }
 
 static void tsi_check_tags(TsArray *tags) {
@@ -425,6 +481,7 @@ static void tsi_locale_of(TsString *tag, int surface, TsiLocale *out) {
     tsi_default_locale(out);
     return;
   }
+  tsi_check_tag(tag);
   UErrorCode err = U_ZERO_ERROR;
   uloc_forLanguageTag(tsi_cstr(tag), out->id, sizeof out->id, NULL, &err);
   if (U_FAILURE(err) || out->id[0] == 0) {
@@ -4959,7 +5016,9 @@ static TsLocale *tsi_locale_hold(const char *id) {
 /// `new Intl.Locale("de", { calendar: "buddhist" })` is `de@calendar=buddhist`
 /// and answers `buddhist` from the same call every other tag does.
 TsLocale *ts_intl_locale_new(TsString *tag, TsString *keywords) {
-  tsi_check_tag(tag);
+  if (!tsi_structural(tsi_cstr(tag), (size_t)ts_str_bytes(tag))) {
+    tsi_throw_named("RangeError", "Incorrect locale information provided");
+  }
   char id[ULOC_FULLNAME_CAPACITY * 2];
   UErrorCode err = U_ZERO_ERROR;
   // An empty identifier is not a failure: `und` is the root locale and ICU
