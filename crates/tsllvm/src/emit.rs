@@ -451,11 +451,10 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// Define the module's globals. A pointer starts null and a number starts
-    /// zero, which is what a binding reads before main assigns it.
-    pub fn globals_of(&mut self, defs: &[(String, &'static str, bool)]) {
-        for (name, ll, per_thread) in defs {
-            let init = if *ll == "double" { "0.0" } else { "zeroinitializer" };
+    /// Define the module's globals, each holding what `build::global_init`
+    /// says a binding reads before main assigns it.
+    pub fn globals_of(&mut self, defs: &[(String, &'static str, String, bool)]) {
+        for (name, ll, init, per_thread) in defs {
             // A worker's own module bindings are the thread's rather than the
             // program's, which is the whole of shared-nothing at this level:
             // two workers running one file get two of everything it binds and

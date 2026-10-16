@@ -128,13 +128,13 @@ impl<'a> Builder<'a> {
 
     /// Every module global, for the emitter to define, and whether each is one
     /// thread's or the program's.
-    pub fn global_defs(&self) -> Vec<(String, &'static str, bool)> {
-        let mut out: Vec<(String, &'static str)> = self
+    pub fn global_defs(&self) -> Vec<(String, &'static str, String, bool)> {
+        let mut out: Vec<(String, &'static str, String)> = self
             .globals
             .values()
-            .map(|(n, t, r)| (n.clone(), t.ll_repr(*r)))
+            .map(|(n, t, r)| (n.clone(), t.ll_repr(*r), global_init(t, *r)))
             .collect();
-        out.extend(self.static_globals.iter().map(|(n, t)| (n.clone(), *t)));
+        out.extend(self.static_globals.iter().map(|(n, t)| (n.clone(), *t, zero_init(t))));
         // A global the program declared, which has no symbol in any file's
         // scope and so is not in `globals` above: `declare global` binds a
         // name and nothing else.
@@ -142,14 +142,14 @@ impl<'a> Builder<'a> {
             self.a
                 .ext_globals
                 .values()
-                .map(|g| (g.slot.clone(), g.ty.ll_repr(g.repr))),
+                .map(|g| (g.slot.clone(), g.ty.ll_repr(g.repr), global_init(&g.ty, g.repr))),
         );
         out.sort();
         out.dedup();
         out.into_iter()
-            .map(|(n, t)| {
+            .map(|(n, t, init)| {
                 let per_thread = self.worker_globals.contains_key(&n);
-                (n, t, per_thread)
+                (n, t, init, per_thread)
             })
             .collect()
     }
@@ -1554,4 +1554,21 @@ fn arrow_under<'a>(e: &'a Expression<'a>, node: NodeId) -> Option<&'a ArrowFunct
         }
         _ => None,
     }
+}
+
+/// What a module binding holds before `main` reaches its declaration, which a
+/// function called earlier can read: `let n: number | undefined;` is
+/// `undefined` there, and an optional number's `undefined` is one of its spare
+/// NaNs rather than the zero every other type starts as.
+fn global_init(t: &Ty, r: Repr) -> String {
+    match t {
+        Ty::Opt(inner, n) if inner.is_num() => {
+            format!("0x{:016X}", crate::ty::opt_num_absent(*n))
+        }
+        _ => zero_init(t.ll_repr(r)),
+    }
+}
+
+fn zero_init(ll: &str) -> String {
+    if ll == "double" { "0.0" } else { "zeroinitializer" }.to_string()
 }
