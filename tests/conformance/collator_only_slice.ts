@@ -31,7 +31,7 @@ for (const [name, c] of collators) {
   for (let i = 0; i + 1 < words.length; i++) mix(c.compare(words[i]!, words[i + 1]!));
   console.log(name, h);
 }
-for (const loc of ["de", "sv", "en-US", "fr"]) {
+for (const loc of ["de", "sv", "en-US", "fr", "zz", "en-u-kn-true", "de-u-co-phonebk", "zh-u-co-pinyin", "ja", "und", "en-GB", "nb"]) {
   h = 0;
   for (let i = 0; i + 1 < words.length; i++) mix(words[i]!.localeCompare(words[i + 1]!, loc));
   console.log(loc, h);

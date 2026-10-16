@@ -540,9 +540,6 @@ pub fn roots(pkg: &Package, needs: &Needs, surfaces: &Surfaces, all: &[String]) 
     // is small: `root` is the bundle every fallback ends at, `pool` holds the
     // keys every other bundle's are offsets into, and `res_index` is the list
     // ICU reads to know which locales the package has.
-    want("root.res");
-    want("pool.res");
-    want("res_index.res");
     want("metadata.res");
     want("keyTypeData.res");
     want("icuver.res");
@@ -555,7 +552,14 @@ pub fn roots(pkg: &Package, needs: &Needs, surfaces: &Surfaces, all: &[String]) 
     let formats = surfaces.number || surfaces.list || surfaces.plural || surfaces.relative || surfaces.display
         || surfaces.datetime || surfaces.duration || surfaces.locale || surfaces.zone || surfaces.supported
         || surfaces.segmenter || surfaces.shaping;
+    // The main tree's own root, pool and index, which every locale's main
+    // bundle is read through. A collator reads the `coll/` tree, which has
+    // its own, and nothing of a locale's main bundle: a program whose only
+    // `Intl` is comparing strings carried the main tree's 300 KB for nothing.
     if formats {
+        want("root.res");
+        want("pool.res");
+        want("res_index.res");
         want("supplementalData.res");
         want("numberingSystems.res");
         want("langInfo.res");
@@ -571,7 +575,7 @@ pub fn roots(pkg: &Package, needs: &Needs, surfaces: &Surfaces, all: &[String]) 
     // `gregory` to `gregorian` and `phonebk` to `phonebook` are both in here,
     // and without it `uloc_toLegacyType` answers the tag back and the option
     // silently does nothing. 20 KB.
-    if formats {
+    if formats || surfaces.collator {
         want("timezoneTypes.res");
     }
     // The rest is per surface, which is the half no engine can do: the API
@@ -635,7 +639,7 @@ pub fn roots(pkg: &Package, needs: &Needs, surfaces: &Surfaces, all: &[String]) 
     // currency bundle whatever it is formatting: without it a decimal format
     // fails at `format` and `udat_open` fails outright, both with an error
     // that names no resource.
-    let mut dirs: Vec<&str> = if formats { vec!["", "curr/"] } else { vec![""] };
+    let mut dirs: Vec<&str> = if formats { vec!["", "curr/"] } else { Vec::new() };
     // Every unit a duration names is a measure, so it reaches the whole of
     // `unit/` rather than the one a call wrote: the ten are fixed by the
     // standard rather than by the program.
