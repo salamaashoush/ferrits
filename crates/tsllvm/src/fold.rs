@@ -167,6 +167,12 @@ pub(crate) fn parse_bigint(text: &str) -> Option<BigInt> {
 
 fn runtime(name: &str, args: &[Operand], facts: &[Fact], strings: &[String]) -> Answer {
     let arg = |i| operand(&args[i], facts, strings);
+    // Two strings the compiler already has are equal or not here: an `in`
+    // over a constant key wrote one test a name of the prototype it asks.
+    if name == "ts_str_eq" {
+        let (Value::Str(a), Value::Str(b)) = (arg(0)?, arg(1)?) else { return Err(Fact::Unknown) };
+        return Ok(Value::Bool(a == b));
+    }
     let value = match name {
         "ts_bigint_literal" => {
             let Value::Str(text) = arg(1)? else { return Err(Fact::Unknown) };
