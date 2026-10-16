@@ -543,23 +543,37 @@ pub fn roots(pkg: &Package, needs: &Needs, surfaces: &Surfaces, all: &[String]) 
     want("root.res");
     want("pool.res");
     want("res_index.res");
-    want("supplementalData.res");
     want("metadata.res");
-    want("numberingSystems.res");
     want("keyTypeData.res");
-    want("langInfo.res");
     want("icuver.res");
     want("icustd.res");
+    // What a formatter reads and a collator does not: the supplemental tables
+    // a number, a date or a currency is written by, the numbering systems, the
+    // plural rules, the currency bundles and the locale matcher's data. A
+    // program that only compares strings carries none of it, which in one
+    // whose only `Intl` is `localeCompare` was half its ICU.
+    let formats = surfaces.number || surfaces.list || surfaces.plural || surfaces.relative || surfaces.display
+        || surfaces.datetime || surfaces.duration || surfaces.locale || surfaces.zone || surfaces.supported
+        || surfaces.segmenter || surfaces.normalize || surfaces.shaping;
+    if formats {
+        want("supplementalData.res");
+        want("numberingSystems.res");
+        want("langInfo.res");
+    }
     // The NFKC table, which is not compiled into the library the way NFC and
     // NFD are. The dictionary break iterators normalise before they look a
     // word up, so without it Japanese came back as one segment rather than
     // four and nothing said why. 55 KB, and several other paths reach it.
-    want("nfkc.nrm");
+    if formats {
+        want("nfkc.nrm");
+    }
     // Every BCP-47 keyword type alias, whatever the name suggests:
     // `gregory` to `gregorian` and `phonebk` to `phonebook` are both in here,
     // and without it `uloc_toLegacyType` answers the tag back and the option
     // silently does nothing. 20 KB.
-    want("timezoneTypes.res");
+    if formats {
+        want("timezoneTypes.res");
+    }
     // The rest is per surface, which is the half no engine can do: the API
     // table is the whole surface, so a program that never writes
     // `Intl.PluralRules` is not carrying CLDR's rules for 224 languages.
@@ -567,8 +581,10 @@ pub fn roots(pkg: &Package, needs: &Needs, surfaces: &Surfaces, all: &[String]) 
     // A compact number, a currency written long and every relative time pick a
     // form by plural category, and `ureldatefmt_open` fails outright without
     // them. 38 KB for the pair.
-    want("plurals.res");
-    want("pluralRanges.res");
+    if formats {
+        want("plurals.res");
+        want("pluralRanges.res");
+    }
     if surfaces.datetime {
         want("zoneinfo64.res");
         want("metaZones.res");
@@ -589,7 +605,9 @@ pub fn roots(pkg: &Package, needs: &Needs, surfaces: &Surfaces, all: &[String]) 
         want("grammaticalFeatures.res");
     }
     // Not only where a currency was written, for the reason `curr/` is not.
-    want("currencyNumericCodes.res");
+    if formats {
+        want("currencyNumericCodes.res");
+    }
     // The currency metadata, which is a bundle in the `curr/` tree rather than
     // a locale in it and so is reached by neither of the rules below. It holds
     // the fraction digits every currency amount is rounded to, so without it
@@ -617,7 +635,7 @@ pub fn roots(pkg: &Package, needs: &Needs, surfaces: &Surfaces, all: &[String]) 
     // currency bundle whatever it is formatting: without it a decimal format
     // fails at `format` and `udat_open` fails outright, both with an error
     // that names no resource.
-    let mut dirs: Vec<&str> = vec!["", "curr/"];
+    let mut dirs: Vec<&str> = if formats { vec!["", "curr/"] } else { vec![""] };
     // Every unit a duration names is a measure, so it reaches the whole of
     // `unit/` rather than the one a call wrote: the ten are fixed by the
     // standard rather than by the program.
