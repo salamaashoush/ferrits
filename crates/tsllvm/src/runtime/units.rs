@@ -2839,7 +2839,7 @@ pub const BORINGSSL_UNITS: [&str; 282] = [
 /// itself (`#if !defined(OPENSSL_NO_ASM) && defined(OPENSSL_X86_64) &&
 /// defined(__ELF__)`) and the ones that do not apply produce an empty object.
 /// That is why there is no per-platform list here to rot.
-pub const BORINGSSL_ASM: [&str; 123] = [
+pub const BORINGSSL_ASM: [&str; 125] = [
     "vendor/boringssl/crypto/curve25519/asm/x25519-asm-arm.S",
     "vendor/boringssl/crypto/hrss/asm/poly_rq_mul.S",
     "vendor/boringssl/crypto/poly1305/poly1305_arm_asm.S",
@@ -2911,6 +2911,8 @@ pub const BORINGSSL_ASM: [&str; 123] = [
     "vendor/boringssl/gen/bcm/sha512-armv8-win.S",
     "vendor/boringssl/gen/bcm/sha512-x86_64-apple.S",
     "vendor/boringssl/gen/bcm/sha512-x86_64-linux.S",
+    "vendor/boringssl/gen/bcm/sha512-avx2-x86_64-apple.S",
+    "vendor/boringssl/gen/bcm/sha512-avx2-x86_64-linux.S",
     "vendor/boringssl/gen/bcm/vpaes-armv7-linux.S",
     "vendor/boringssl/gen/bcm/vpaes-armv8-apple.S",
     "vendor/boringssl/gen/bcm/vpaes-armv8-linux.S", "vendor/boringssl/gen/bcm/vpaes-armv8-win.S",
