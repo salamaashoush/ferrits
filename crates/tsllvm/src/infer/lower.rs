@@ -32,6 +32,13 @@ pub struct Checked<'a> {
     standing: rustc_hash::FxHashMap<Ty, checker::TypeId>,
     standing_for: rustc_hash::FxHashMap<checker::TypeId, Ty>,
     raising: Vec<Ty>,
+    /// Every type raised so far, so each is one check-stage type however
+    /// often it is handed over: a function type raised anew each time is a
+    /// fresh signature and symbols, and a library raised per reference grew
+    /// without bound.
+    /// With it, whether that raise handed over a stand-in, which a hit says
+    /// again through `opaque` as the raise did.
+    raised: rustc_hash::FxHashMap<Ty, (checker::TypeId, bool)>,
     /// Whether a raise since this was cleared handed over a stand-in.
     opaque: bool,
 }
@@ -80,7 +87,7 @@ impl<'a> Checked<'a> {
             }
         }
         checker.set_module_resolutions(resolutions);
-        Checked { checker, file_of, unit_of, lowering: Vec::new(), standing: Default::default(), standing_for: Default::default(), raising: Vec::new(), opaque: false }
+        Checked { checker, file_of, unit_of, lowering: Vec::new(), standing: Default::default(), standing_for: Default::default(), raising: Vec::new(), raised: Default::default(), opaque: false }
     }
 }
 
@@ -1443,6 +1450,22 @@ impl<'a> Infer<'a> {
     /// A held type as the check stage's type, where it has one: what infer
     /// knows that the platform's declarations do not say.
     fn raise(&mut self, t: &Ty) -> Option<checker::TypeId> {
+        let checked = self.checked();
+        if let Some(&(r, stand_in)) = checked.raised.get(t) {
+            checked.opaque |= stand_in;
+            return Some(r);
+        }
+        let before = std::mem::replace(&mut self.checked().opaque, false);
+        let r = self.raise_uncached(t);
+        let checked = self.checked();
+        let stand_in = checked.opaque;
+        checked.opaque |= before;
+        let r = r?;
+        checked.raised.insert(t.clone(), (r, stand_in));
+        Some(r)
+    }
+
+    fn raise_uncached(&mut self, t: &Ty) -> Option<checker::TypeId> {
         // A union that holds itself, `Json` as an array of `Json`, has no
         // type the check stage can be handed without an alias to name it.
         if matches!(t, Ty::Sum(_) | Ty::Union(_)) {

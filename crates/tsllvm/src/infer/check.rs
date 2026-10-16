@@ -1587,7 +1587,7 @@ impl<'a> Infer<'a> {
     }
 
     /// The members of a discriminated union or a sum, as types.
-    fn union_members(&self, t: &Ty) -> Option<Vec<Ty>> {
+    pub(super) fn union_members(&self, t: &Ty) -> Option<Vec<Ty>> {
         match t {
             Ty::Union(u) => Some(
                 self.a.unions.get(*u as usize)?.members.iter().map(|(_, o)| self.a.member_ty(o)).collect(),

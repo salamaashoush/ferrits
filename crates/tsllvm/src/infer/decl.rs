@@ -3508,6 +3508,18 @@ impl<'a> Infer<'a> {
         {
             return (**value).clone();
         }
+        // `(A | B)["_tag"]` is `A["_tag"] | B["_tag"]`, as `tsc` distributes
+        // an indexed access over the object's members.
+        if matches!(obj.inner(), Ty::Union(_) | Ty::Sum(_))
+            && let Some(members) = self.union_members(obj.inner())
+        {
+            let mut values = UnionParts::default();
+            for member in members {
+                let value = self.indexed_access(span, &member, key);
+                self.collect_member(value, &mut values);
+            }
+            return self.assemble_union(span, values);
+        }
         let one = |me: &mut Self, name: &str| -> Ty {
             match obj.inner() {
                 Ty::Class(class) => match me.class_projection_member(obj, name) {
@@ -8820,7 +8832,10 @@ impl<'a> Infer<'a> {
                         }
                         match m.kind {
                             MethodDefinitionKind::Constructor => {
-                                if f.params.rest.is_some() {
+                                // A signature with no body builds nothing, so
+                                // its rest parameter is only an argument list
+                                // `new` accepts.
+                                if f.params.rest.is_some() && f.body.is_some() {
                                     self.err(
                                         m.span,
                                         "a constructor cannot take a rest parameter yet",
