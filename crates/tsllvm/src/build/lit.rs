@@ -140,7 +140,7 @@ impl<'a> Builder<'a> {
             Ty::Union(_) => true,
             _ => false,
         };
-        if !adapts || matches!(want, Ty::ArrayMin(..) | Ty::Indexed { .. }) {
+        if !adapts || matches!(want, Ty::ArrayMin(..)) {
             return None;
         }
         Some(self.unknown_as_inner(value, want, wr))

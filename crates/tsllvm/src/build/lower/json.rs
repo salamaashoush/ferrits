@@ -169,6 +169,11 @@ impl<'a> Builder<'a> {
             self.start(after);
             return Ok(());
         }
+        // A layout with a string index is held as the layout, whose
+        // properties past its fields are its rest.
+        if let Ty::Indexed { object, .. } = ty {
+            return self.json_write(w, v, object, repr, span);
+        }
         // A type that can hold itself is written by a function of its own
         // rather than where the call is, the walk written out in place having
         // nowhere to stop. The one occurrence that is the function's own body

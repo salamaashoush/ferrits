@@ -394,7 +394,18 @@ void ts_ins_arrow(void) {
 // node's `recurseTimes` counted the other way: past `depth` a composite is its
 // kind in brackets. Asked at run time so each type's printer is written once
 // whatever depth it is reached at.
-int32_t ts_ins_deep(int32_t limit) { return top + 1 > limit; }
+// node's `depth` option, which is 2 for `console.log` and something else
+// only for one value at a time: a `console.table` cell and `%s` print at 0,
+// and `showHidden` at 4. Set around that value and put back after it.
+static _Thread_local int32_t depth_limit = 2;
+
+int32_t ts_ins_limit(int32_t limit) {
+  int32_t was = depth_limit;
+  depth_limit = limit;
+  return was;
+}
+
+int32_t ts_ins_deep(void) { return top + 1 > depth_limit; }
 
 void ts_ins_begin(int32_t kind) {
   if (top + 1 >= (int)(sizeof stack / sizeof stack[0])) {

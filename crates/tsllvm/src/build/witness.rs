@@ -80,7 +80,7 @@ impl<'a> Builder<'a> {
             return self.ensure_module_entry(symbol, (view, entry), operation, slot, module, &field);
         }
         let held = self.a.data_member(&receiver, &field.name)
-            .or_else(|| matches!(receiver.inner(), Ty::Fn(_)).then_some(Ty::Unknown));
+            .or_else(|| matches!(receiver.inner(), Ty::Fn(_) | Ty::Unknown).then_some(Ty::Unknown));
         let source = if operation == 0 || (operation == 1 && held.is_none()) {
             self.a.bound_method(&receiver, &field.name)
         } else { None };
@@ -900,6 +900,44 @@ impl<'a> Builder<'a> {
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
     }
 
+    /// A member written into whichever layout a box holds, under the type
+    /// that layout gives it, or among its properties past its fields.
+    fn boxed_member_store(&mut self, recv: &Operand, member: &str, value: Operand) -> R<()> {
+        let tag = self.desc_tag(&Ty::Unknown);
+        let join = self.fresh();
+        for holder in self.a.described.clone() {
+            let Ty::Shape(shape) = holder else { continue };
+            let field = self.a.data_member(&holder, member);
+            let rest = self.rest_receiver(&holder);
+            if field.is_none() && rest.is_none() { continue; }
+            let ask = crate::mir::DescAsk::Exact(holder.clone());
+            let is = self.into_temp(RValue::DescIs { value: recv.clone(), ask, tag }, Ty::Bool, Repr::Int);
+            let (yes, next) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: is, then: yes, else_: next });
+            self.start(yes);
+            let raw = RValue::SumGet { value: recv.clone(), ty: holder.clone(), slot: crate::ty::SumSlot::Desc };
+            let object = self.into_temp(raw, holder.clone(), Repr::F64);
+            match field {
+                Some(held) => {
+                    let (rv, ty, repr) = self.convert(RValue::Use(value.clone()), Ty::Unknown, Repr::F64, &held, Repr::F64);
+                    let v = self.materialise(rv, ty, repr);
+                    self.member_store(object, &holder, member, &held, v)?;
+                }
+                None => {
+                    let key = Operand::Const(Const::Str(self.intern(member)));
+                    self.store_named(&object, &FieldOwner::Shape(shape), key, value.clone(), self.span)?;
+                }
+            }
+            self.terminate(Term::Goto(join));
+            self.start(next);
+        }
+        let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(refuse));
+        self.terminate(Term::Unreachable);
+        self.start(join);
+        Ok(())
+    }
+
     /// One data member read off a value of a known layout: a field of a
     /// layout or a class, a class getter, or a callable's property.
     pub(in crate::build) fn member_value(&mut self, recv: Operand, receiver: &Ty, member: &str, held: &Ty) -> R<(RValue, Ty, Repr)> {
@@ -944,6 +982,12 @@ impl<'a> Builder<'a> {
         }
         if matches!(receiver.inner(), Ty::Fn(_)) {
             return self.function_property_read(recv, member, held, Repr::F64);
+        }
+        if *receiver.inner() == Ty::Unknown {
+            let getter = self.property_getter(&Ty::Unknown)?;
+            let key = Operand::Const(Const::Str(self.intern(member)));
+            let call = RValue::Call { func: Callee::Static(getter), args: vec![recv, key, Operand::Const(Const::Int(1))] };
+            return Ok(self.convert(call, Ty::Unknown, Repr::F64, held, Repr::F64));
         }
         // A property behind an accessor: the getter the layout holds, called
         // with the object as its receiver, or `undefined` where it has only
@@ -990,6 +1034,11 @@ impl<'a> Builder<'a> {
 
     /// One data member written into a value of a known layout.
     pub(in crate::build) fn member_store(&mut self, recv: Operand, receiver: &Ty, member: &str, held: &Ty, value: Operand) -> R<()> {
+        if *receiver.inner() == Ty::Unknown {
+            let (rv, ty, repr) = self.convert(RValue::Use(value), held.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
+            let value = self.materialise(rv, ty, repr);
+            return self.boxed_member_store(&recv, member, value);
+        }
         if let Ty::Fn(sig) = receiver.inner()
             && let Some(class) = crate::infer::class_constructed(sig)
             && self.a.static_target(&class, member, true).is_some()

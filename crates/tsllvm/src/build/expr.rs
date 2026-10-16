@@ -1741,14 +1741,30 @@ impl<'a> Builder<'a> {
         };
         let out = self.temp(want.clone(), repr);
         let join = self.fresh();
+        // Every boxed type the view admits goes under one table, whose entries
+        // read each member by name off whatever the box holds. A table for
+        // each was a view's whole witness once per type the program boxes: a
+        // manifest's view, all of whose members are optional, had 163 of them.
+        // Only a layout is read by name off its box; a builtin's members are
+        // its surface, and an index signature has no name to read under.
+        let boxed = self.fresh();
+        let mut any_boxed = false;
+        let by_name = self.a.shapes[shape as usize].index_value.is_none();
         for source in sources {
-            let is = if self.a.slot_of(of, &source).is_some() {
+            let described = self.a.slot_of(of, &source).is_none() && source != want;
+            let is = if !described {
                 self.narrow_test(&value, of, &source).unwrap_or(Operand::Const(Const::Bool(false)))
             } else {
                 self.into_temp(RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(source.clone()), tag: self.desc_tag(of) }, Ty::Bool, Repr::Int)
             };
-            let adapt = self.fresh();
             let next = self.fresh();
+            if described && by_name && matches!(source, Ty::Shape(_)) {
+                any_boxed = true;
+                self.terminate(Term::If { cond: is, then: boxed, else_: next });
+                self.start(next);
+                continue;
+            }
+            let adapt = self.fresh();
             self.terminate(Term::If { cond: is, then: adapt, else_: next });
             self.start(adapt);
             let got = self.tagged_member_read(of, &source, value.clone(), Repr::F64);
@@ -1764,6 +1780,16 @@ impl<'a> Builder<'a> {
         let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(refuse));
         self.terminate(Term::Unreachable);
+        self.start(boxed);
+        if any_boxed {
+            let (rv, t, r) = self.convert(RValue::Use(value.clone()), of.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
+            let cell = self.materialise(rv, t, r);
+            let (rv, _, _) = self.witness(RValue::Use(cell), Ty::Unknown, Repr::F64, shape, &want, repr);
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(join));
+        } else {
+            self.terminate(Term::Unreachable);
+        }
         self.start(join);
         (RValue::Use(Operand::Copy(Place::Local(out))), want, repr)
     }

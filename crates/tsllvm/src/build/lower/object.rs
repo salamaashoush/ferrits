@@ -378,9 +378,15 @@ impl<'a> Builder<'a> {
                 }
                 // A value that is one of several is asked which, and answers
                 // as that one does.
-                Ty::Sum(_) | Ty::Union(_) => {
+                Ty::Sum(_) | Ty::Union(_) | Ty::Unknown => {
                     let span = self.span;
+                    let whole = receiver.clone();
+                    let of = prototype.inner().clone();
                     let (rv, ty, repr) = self.dispatch_members(receiver, prototype.inner(), Ty::Unknown, Repr::F64, span, |b, held, member| {
+                        if member == Ty::Described {
+                            let out = b.described_property_get(&whole, &of, key.clone())?;
+                            return Ok((RValue::Use(out), Ty::Unknown, Repr::F64));
+                        }
                         let getter = b.property_getter(&member)?;
                         let call = RValue::Call {
                             func: Callee::Static(getter),
@@ -631,8 +637,17 @@ impl<'a> Builder<'a> {
             }
             // A value that is one of several is asked which, and answers as
             // that one does.
-            Ty::Sum(_) | Ty::Union(_) => {
+            Ty::Sum(_) | Ty::Union(_) | Ty::Unknown => {
+                let whole = o.clone();
+                let of = ty.inner().clone();
                 let (rv, _, _) = self.dispatch_members(o.clone(), ty.inner(), names.clone(), Repr::F64, span, |b, member, mt| {
+                    if mt == Ty::Described {
+                        let (rv, t, r) = b.convert(RValue::Use(whole.clone()), of.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
+                        let cell = b.materialise(rv, t, r);
+                        let fields = b.boxed_fields(&cell);
+                        let keys = b.rt_call("ts_record_keys", vec![fields], Ty::Array(Box::new(Ty::Str)), Repr::F64);
+                        return Ok((keys, Ty::Array(Box::new(Ty::Str)), Repr::F64));
+                    }
                     let keys = b.own_keys(&member, &mt, span)?;
                     Ok((RValue::Use(keys), Ty::Array(Box::new(Ty::Str)), Repr::F64))
                 })?;
@@ -1247,6 +1262,38 @@ impl<'a> Builder<'a> {
     /// as `unknown`: the type the box holds answers it as it would held
     /// alone, through the same entry a view's table calls.
     pub(in crate::build) fn described_property_get(&mut self, subject: &Operand, of: &Ty, key: Operand) -> R<Operand> {
+        let name = self.described_getter(of)?;
+        let call = self.user_call(name, vec![subject.clone(), key], Ty::Unknown, Repr::F64);
+        Ok(self.into_temp(call, Ty::Unknown, Repr::F64))
+    }
+
+    /// The function that reads a property by name off a described box held in
+    /// a tagged type, once for the type: an arm for every type the program
+    /// boxes, which written at each read was a few hundred arms a read.
+    fn described_getter(&mut self, of: &Ty) -> R<String> {
+        if let Some(name) = self.described_getters.get(of) { return Ok(name.clone()); }
+        let name = format!("ts.described.get.{}", self.described_getters.len());
+        self.described_getters.insert(of.clone(), name.clone());
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), (Ty::Unknown, Repr::F64));
+        self.body.small = true;
+        let subject = self.body.new_local(of.clone(), Repr::F64, None);
+        let key = self.body.new_local(Ty::Str, Repr::F64, None);
+        self.body.params.extend([subject, key]);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let built = self.described_property_walk(&Operand::Copy(Place::Local(subject)), of, Operand::Copy(Place::Local(key)));
+        if let Ok(out) = &built {
+            self.terminate(Term::Return(Some(out.clone())));
+        }
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        built?;
+        self.extra.push(body);
+        Ok(name)
+    }
+
+    fn described_property_walk(&mut self, subject: &Operand, of: &Ty, key: Operand) -> R<Operand> {
         let out = self.temp(Ty::Unknown, Repr::F64);
         self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))));
         let join = self.fresh();

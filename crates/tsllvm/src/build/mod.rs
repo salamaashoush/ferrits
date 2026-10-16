@@ -495,13 +495,10 @@ pub struct Builder<'a> {
     /// stops and counts the rest.
     ///
     /// node's `maxArrayLength`, which is 100 for `console.log` and unbounded
-    /// for the two sides of an assertion. A field rather than another
-    /// parameter beside `depth`, because the walk reads it in one place and
+    /// for the two sides of an assertion. A field rather than a parameter,
+    /// because the walk reads it in one place and
     /// threading it through every recursion would say it at twelve.
     pub(in crate::build) ins_max_array: i64,
-    /// node's `depth`, 2 for `console.log` and 4 for `%o`, past which a
-    /// container is written as its kind in brackets.
-    pub(in crate::build) ins_depth: u32,
     /// `showHidden`, which `%o` turns on: an array's `length` and a typed
     /// array's five accessors are written after its elements, in brackets.
     pub(in crate::build) ins_hidden: bool,
@@ -540,6 +537,9 @@ pub struct Builder<'a> {
     /// The function that copies a value of one layout into another, by the
     /// pair, which a spread followed by plain properties is made from.
     layout_copiers: HashMap<(u32, u32), String>,
+    /// The function that reads a property by name off a described box, by the
+    /// tagged type the box is held in.
+    described_getters: HashMap<Ty, String>,
     /// `ts.unknown.instance_props`, once something has asked for it.
     instance_props_reader: Option<String>,
     /// The family the next lambda built is a member of: see `Family`.
@@ -553,21 +553,21 @@ pub struct Builder<'a> {
     /// that answers a value's record of them, made where it had none.
     layout_setters: HashMap<u32, String>,
     rest_openers: HashMap<u32, String>,
-    described_inspectors: HashMap<(Ty, bool, u32, bool), String>,
+    described_inspectors: HashMap<(u8, bool, bool), String>,
     /// The function that prints an instance of each class, by whether the
-    /// class is the value's own or one it may derive from, the depth it is
-    /// printed at and the walk's own state: emitted once and called from
+    /// class is the value's own or one it may derive from and the walk's
+    /// own state: emitted once and called from
     /// every place one is printed.
-    class_inspectors: HashMap<(String, bool, u32, bool), String>,
+    class_inspectors: HashMap<(String, bool, bool), String>,
     /// The same for a layout's value: a layout inside a layout printed in
     /// place repeated the inner one's whole walk at every place it is held,
     /// and a box that may hold any of them was every walk at every depth.
-    layout_inspectors: HashMap<(u32, u32, bool), String>,
+    layout_inspectors: HashMap<(u32, bool), String>,
     /// And for every other value made of others, an array, a map, a sum: the
-    /// printer is emitted once a type and a depth and called from each place.
+    /// printer is emitted once a type and called from each place.
     /// `value_inspecting` is the type the body being emitted prints, which
     /// that body's own walk prints in place.
-    value_inspectors: HashMap<(Ty, u32, bool), String>,
+    value_inspectors: HashMap<(Ty, bool), String>,
     value_inspecting: Option<Ty>,
     /// Where each printer's tests against the depth limit meet the walks they
     /// skip, closed as the printer returns. See `ins_closing`.

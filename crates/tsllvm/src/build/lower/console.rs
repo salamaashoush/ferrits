@@ -531,8 +531,7 @@ impl<'a> Builder<'a> {
     /// depth known while compiling made a copy of it for every level. Emits
     /// the test and starts the arm past the limit; `ins_within` ends it.
     fn ins_past(&mut self) -> BlockId {
-        let limit = Operand::Const(Const::Int(i64::from(self.ins_depth)));
-        let deep = self.rt_call("ts_ins_deep", vec![limit], Ty::Bool, Repr::Int);
+        let deep = self.rt_call("ts_ins_deep", vec![], Ty::Bool, Repr::Int);
         let deep = self.into_temp(deep, Ty::Bool, Repr::Int);
         let (past, within) = (self.fresh(), self.fresh());
         self.terminate(Term::If { cond: deep, then: past, else_: within });
@@ -1549,7 +1548,7 @@ impl<'a> Builder<'a> {
     /// A value made of others printed by the one function that prints its
     /// type at this depth.
     fn ins_value_called(&mut self, value: Operand, ty: &Ty) -> R<()> {
-        let key = (ty.clone(), self.ins_depth, self.ins_hidden);
+        let key = (ty.clone(), self.ins_hidden);
         let name = if let Some(name) = self.value_inspectors.get(&key) { name.clone() } else {
             let name = format!("ts.inspect.value.{}", self.value_inspectors.len());
             self.value_inspectors.insert(key, name.clone());
@@ -1577,7 +1576,7 @@ impl<'a> Builder<'a> {
     /// A layout's value printed by the one function that prints it at this
     /// depth, whichever wider layout it was made at.
     fn ins_layout_called(&mut self, value: Operand, shape: u32) -> R<()> {
-        let key = (shape, self.ins_depth, self.ins_hidden);
+        let key = (shape, self.ins_hidden);
         let name = if let Some(name) = self.layout_inspectors.get(&key) { name.clone() } else {
             let name = format!("ts.inspect.layout.{}", self.layout_inspectors.len());
             self.layout_inspectors.insert(key, name.clone());
@@ -1602,7 +1601,7 @@ impl<'a> Builder<'a> {
     }
 
     fn ins_called(&mut self, value: Operand, class: &str, own: bool) -> R<()> {
-        let key = (class.to_string(), own, self.ins_depth, self.ins_hidden);
+        let key = (class.to_string(), own, self.ins_hidden);
         let name = if let Some(name) = self.class_inspectors.get(&key) { name.clone() } else {
             let name = format!("ts.inspect.class.{}", self.class_inspectors.len());
             self.class_inspectors.insert(key, name.clone());
@@ -1627,7 +1626,10 @@ impl<'a> Builder<'a> {
     }
 
     fn inspect_described(&mut self, value: Operand, source: &Ty, nested: bool) -> R<()> {
-        let key = (source.clone(), nested, self.ins_depth, self.ins_hidden);
+        // What the walk reads off the word is the box under the described
+        // tag, which is all a tagged type contributes: every one sharing the
+        // tag shares the walk, which was a few hundred arms a type.
+        let key = (self.desc_tag(source), nested, self.ins_hidden);
         let name = if let Some(name) = self.described_inspectors.get(&key) { name.clone() } else {
             let name = format!("ts.inspect.described.{}", self.described_inspectors.len());
             self.described_inspectors.insert(key, name.clone());
@@ -2124,9 +2126,17 @@ impl<'a> Builder<'a> {
 
     /// A table's cell, which node inspects at `depth: 0`.
     fn ins_cell(&mut self, o: Operand, ty: &Ty, repr: Repr) -> R<()> {
-        let limit = std::mem::replace(&mut self.ins_depth, 0);
-        let written = self.ins_one(o, ty, repr);
-        self.ins_depth = limit;
+        self.ins_at_depth(0, |b| b.ins_one(o, ty, repr))
+    }
+
+    /// One value inspected at a `depth` other than `console.log`'s, which the
+    /// runtime holds for as long as the value takes to print.
+    fn ins_at_depth(&mut self, limit: i64, walk: impl FnOnce(&mut Self) -> R<()>) -> R<()> {
+        let set = self.rt_call("ts_ins_limit", vec![Operand::Const(Const::Int(limit))], Ty::Num, Repr::Int);
+        let was = self.into_temp(set, Ty::Num, Repr::Int);
+        let written = walk(self);
+        let back = self.rt_call("ts_ins_limit", vec![was], Ty::Num, Repr::Int);
+        self.emit(StmtKind::Eval(back));
         written
     }
 
@@ -2418,13 +2428,13 @@ impl<'a> Builder<'a> {
             }
             FmtKind::Inspect | FmtKind::InspectHidden => {
                 let hidden = matches!(kind, FmtKind::InspectHidden);
-                let (depth, shown) = (self.ins_depth, self.ins_hidden);
-                if hidden {
-                    self.ins_depth = 4;
+                let shown = self.ins_hidden;
+                let written = if hidden {
                     self.ins_hidden = true;
-                }
-                let written = self.ins_one(o, ty, repr);
-                self.ins_depth = depth;
+                    self.ins_at_depth(4, |b| b.ins_one(o, ty, repr))
+                } else {
+                    self.ins_one(o, ty, repr)
+                };
                 self.ins_hidden = shown;
                 written?;
                 let built = self.rt_call("ts_ins_take", vec![], Ty::Str, Repr::F64);
@@ -2518,10 +2528,7 @@ impl<'a> Builder<'a> {
         if !Self::is_scalar_log(ty) {
             // `%s` inspects what is not a primitive at `depth: 0`, so what is
             // inside it is its kind in brackets.
-            let depth = std::mem::replace(&mut self.ins_depth, 0);
-            let written = self.ins_one(o, ty, repr);
-            self.ins_depth = depth;
-            written?;
+            self.ins_at_depth(0, |b| b.ins_one(o, ty, repr))?;
             let built = self.rt_call("ts_ins_take", vec![], Ty::Str, Repr::F64);
             let sv = self.materialise(built, Ty::Str, Repr::F64);
             let rv = self.rt_call("ts_log_raw", vec![sv], Ty::Void, Repr::Int);
