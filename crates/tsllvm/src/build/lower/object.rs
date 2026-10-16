@@ -1227,102 +1227,66 @@ impl<'a> Builder<'a> {
     /// holds does. One of a kind nothing here asks stops the program by
     /// name if a run ever holds it, rather than the build for an arm no run
     /// may take.
-    fn described_has_property(&mut self, subject: &Operand, of: &Ty, key: Operand, inherited: bool) -> R<RValue> {
-        let out = self.temp(Ty::Bool, Repr::Int);
-        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(false)))));
-        let join = self.fresh();
-        let tag = self.desc_tag(of);
-        for holder in self.a.described.clone() {
-            let ask = match &holder {
-                Ty::Class(c) => crate::mir::DescAsk::Class(c.clone()),
-                other => crate::mir::DescAsk::Exact(other.clone()),
-            };
-            let is = self.into_temp(RValue::DescIs { value: subject.clone(), ask, tag }, Ty::Bool, Repr::Int);
-            let (yes, next) = (self.fresh(), self.fresh());
-            self.terminate(Term::If { cond: is, then: yes, else_: next });
-            self.start(yes);
-            if self.a.answers_presence(&holder) {
-                let raw = RValue::SumGet { value: subject.clone(), ty: holder.clone(), slot: crate::ty::SumSlot::Desc };
-                let object = self.into_temp(raw, holder.clone(), Repr::F64);
-                let rv = self.object_has_property(object, &holder, key.clone(), inherited)?;
-                self.emit(StmtKind::Assign(Place::Local(out), rv));
-            } else {
-                let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
-                self.emit(StmtKind::Eval(refuse));
-            }
-            self.terminate(Term::Goto(join));
-            self.start(next);
-        }
-        self.terminate(Term::Goto(join));
-        self.start(join);
-        Ok(RValue::Use(Operand::Copy(Place::Local(out))))
+    fn described_has_property(&mut self, subject: &Operand, _of: &Ty, key: Operand, inherited: bool) -> R<RValue> {
+        let name = self.described_reader(Some(inherited))?;
+        let call = self.user_call(name, vec![subject.clone(), key], Ty::Num, Repr::Int);
+        let found = self.into_temp(call, Ty::Num, Repr::Int);
+        Ok(RValue::Binary(BinOp::Ne, found, Operand::Const(Const::Int(0))))
     }
 
     /// A property of a described box under a name known as the program runs,
     /// as `unknown`: the type the box holds answers it as it would held
     /// alone, through the same entry a view's table calls.
-    pub(in crate::build) fn described_property_get(&mut self, subject: &Operand, of: &Ty, key: Operand) -> R<Operand> {
-        let name = self.described_getter(of)?;
+    pub(in crate::build) fn described_property_get(&mut self, subject: &Operand, _of: &Ty, key: Operand) -> R<Operand> {
+        let name = self.described_reader(None)?;
         let call = self.user_call(name, vec![subject.clone(), key], Ty::Unknown, Repr::F64);
         Ok(self.into_temp(call, Ty::Unknown, Repr::F64))
     }
 
-    /// The function that reads a property by name off a described box held in
-    /// a tagged type, once for the type: an arm for every type the program
-    /// boxes, which written at each read was a few hundred arms a read.
-    fn described_getter(&mut self, of: &Ty) -> R<String> {
-        if let Some(name) = self.described_getters.get(of) { return Ok(name.clone()); }
-        let name = format!("ts.described.get.{}", self.described_getters.len());
-        self.described_getters.insert(of.clone(), name.clone());
+    /// The function that reads a property by name off a described box, or
+    /// asks whether it has one, once for the program: the box's id picks the
+    /// type it holds, and that type's own reader answers. Written at each read
+    /// it was every boxed layout's field names compared in turn, 1,625 string
+    /// comparisons in one of upm's functions.
+    fn described_reader(&mut self, presence: Option<bool>) -> R<String> {
+        if let Some(name) = self.described_readers.get(&presence) { return Ok(name.clone()); }
+        let name = format!("ts.described.{}.{}", if presence.is_some() { "has" } else { "get" }, self.described_readers.len());
+        self.described_readers.insert(presence, name.clone());
         let saved = self.swap_out();
-        self.body = Body::new(name.clone(), (Ty::Unknown, Repr::F64));
+        let (answer, repr) = if presence.is_some() { (Ty::Num, Repr::Int) } else { (Ty::Unknown, Repr::F64) };
+        self.body = Body::new(name.clone(), (answer.clone(), repr));
         self.body.small = true;
-        let subject = self.body.new_local(of.clone(), Repr::F64, None);
+        let subject = self.body.new_local(Ty::Unknown, Repr::F64, None);
         let key = self.body.new_local(Ty::Str, Repr::F64, None);
         self.body.params.extend([subject, key]);
         let entry = self.fresh();
         self.start_entry(entry);
-        let built = self.described_property_walk(&Operand::Copy(Place::Local(subject)), of, Operand::Copy(Place::Local(key)));
-        if let Ok(out) = &built {
-            self.terminate(Term::Return(Some(out.clone())));
+        let (subject, key) = (Operand::Copy(Place::Local(subject)), Operand::Copy(Place::Local(key)));
+        let out = self.temp(answer.clone(), repr);
+        let absent = if presence.is_some() { Const::Int(0) } else { Const::Undef };
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(absent))));
+        let join = self.fresh();
+        let built = self.desc_switch(&subject, None, join, |_, _| true, |b, object, holder| {
+            if !b.a.answers_presence(holder) {
+                let refuse = b.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+                b.emit(StmtKind::Eval(refuse));
+                return Ok(());
+            }
+            let reader = b.property_adapter(holder, presence)?;
+            let call = RValue::Call { func: Callee::Static(reader), args: vec![object, key.clone(), Operand::Const(Const::Int(1))] };
+            b.emit(StmtKind::Assign(Place::Local(out), call));
+            Ok(())
+        });
+        if built.is_ok() {
+            self.terminate(Term::Goto(join));
+            self.start(join);
+            self.terminate(Term::Return(Some(Operand::Copy(Place::Local(out)))));
         }
         let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
         self.swap_in(saved);
         built?;
         self.extra.push(body);
         Ok(name)
-    }
-
-    fn described_property_walk(&mut self, subject: &Operand, of: &Ty, key: Operand) -> R<Operand> {
-        let out = self.temp(Ty::Unknown, Repr::F64);
-        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))));
-        let join = self.fresh();
-        let tag = self.desc_tag(of);
-        for holder in self.a.described.clone() {
-            let ask = match &holder {
-                Ty::Class(c) => crate::mir::DescAsk::Class(c.clone()),
-                other => crate::mir::DescAsk::Exact(other.clone()),
-            };
-            let is = self.into_temp(RValue::DescIs { value: subject.clone(), ask, tag }, Ty::Bool, Repr::Int);
-            let (yes, next) = (self.fresh(), self.fresh());
-            self.terminate(Term::If { cond: is, then: yes, else_: next });
-            self.start(yes);
-            if self.a.answers_presence(&holder) {
-                let raw = RValue::SumGet { value: subject.clone(), ty: holder.clone(), slot: crate::ty::SumSlot::Desc };
-                let object = self.into_temp(raw, holder.clone(), Repr::F64);
-                let getter = self.property_getter(&holder)?;
-                let call = RValue::Call { func: Callee::Static(getter), args: vec![object, key.clone(), Operand::Const(Const::Int(1))] };
-                self.emit(StmtKind::Assign(Place::Local(out), call));
-            } else {
-                let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
-                self.emit(StmtKind::Eval(refuse));
-            }
-            self.terminate(Term::Goto(join));
-            self.start(next);
-        }
-        self.terminate(Term::Goto(join));
-        self.start(join);
-        Ok(Operand::Copy(Place::Local(out)))
     }
 
     fn union_has_property(&mut self, object: Operand, ty: &Ty, key: Operand, inherited: bool) -> R<RValue> {

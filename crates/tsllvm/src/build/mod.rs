@@ -537,9 +537,10 @@ pub struct Builder<'a> {
     /// The function that copies a value of one layout into another, by the
     /// pair, which a spread followed by plain properties is made from.
     layout_copiers: HashMap<(u32, u32), String>,
-    /// The function that reads a property by name off a described box, by the
-    /// tagged type the box is held in.
-    described_getters: HashMap<Ty, String>,
+    /// The function that reads a property by name off a described box, under
+    /// `None`, and the one that asks whether it has one, under whether an
+    /// inherited one counts.
+    described_readers: HashMap<Option<bool>, String>,
     /// `ts.unknown.instance_props`, once something has asked for it.
     instance_props_reader: Option<String>,
     /// The family the next lambda built is a member of: see `Family`.

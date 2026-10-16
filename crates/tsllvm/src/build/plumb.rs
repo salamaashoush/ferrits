@@ -47,7 +47,7 @@ impl<'a> Builder<'a> {
             boxed_fields_readers: HashMap::default(),
             instance_props_reader: None,
             layout_copiers: HashMap::default(),
-            described_getters: HashMap::default(),
+            described_readers: HashMap::default(),
             tagged_converters: HashMap::default(),
             converting: None,
             family: None,
