@@ -22,6 +22,7 @@
 #include <openssl/digest.h>
 #include <openssl/cipher.h>
 #include <openssl/err.h>
+#include <strings.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/mem.h>
@@ -44,22 +45,35 @@ TsString *ts_bytes_to_base64(TsArray *a, int32_t url, int32_t omit_padding);
 static const EVP_MD *digest_for(TsString *alg) {
   const char *n = ts_str_flatten(alg);
   int64_t len = alg->len;
-#define TS_ALG(lit, md)                                            \
-  if (len == (int64_t)(sizeof(lit) - 1) && memcmp(n, lit, sizeof(lit) - 1) == 0) return md
-  TS_ALG("sha256", EVP_sha256());
-  TS_ALG("sha512", EVP_sha512());
-  TS_ALG("sha384", EVP_sha384());
-  TS_ALG("sha224", EVP_sha224());
-  TS_ALG("sha1", EVP_sha1());
-  TS_ALG("md5", EVP_md5());
-  TS_ALG("sha-256", EVP_sha256());
-  TS_ALG("sha-512", EVP_sha512());
-  TS_ALG("sha-384", EVP_sha384());
-  TS_ALG("sha-1", EVP_sha1());
-#undef TS_ALG
-  // No SHA-3 and no BLAKE2: BoringSSL's `digest.h` declares neither, so a
-  // program asking for one is refused by name rather than given a different
-  // digest.
+  // Every spelling node's OpenSSL gives these, compared without case as it
+  // compares them.
+  static const struct {
+    const char *name;
+    const EVP_MD *(*md)(void);
+  } names[] = {
+      {"sha256", EVP_sha256}, {"sha-256", EVP_sha256}, {"sha2-256", EVP_sha256},
+      {"rsa-sha256", EVP_sha256}, {"sha256withrsaencryption", EVP_sha256},
+      {"sha512", EVP_sha512}, {"sha-512", EVP_sha512}, {"sha2-512", EVP_sha512},
+      {"rsa-sha512", EVP_sha512}, {"sha512withrsaencryption", EVP_sha512},
+      {"sha384", EVP_sha384}, {"sha-384", EVP_sha384}, {"sha2-384", EVP_sha384},
+      {"rsa-sha384", EVP_sha384}, {"sha384withrsaencryption", EVP_sha384},
+      {"sha224", EVP_sha224}, {"sha-224", EVP_sha224}, {"sha2-224", EVP_sha224},
+      {"rsa-sha224", EVP_sha224}, {"sha224withrsaencryption", EVP_sha224},
+      {"sha512-256", EVP_sha512_256}, {"sha-512/256", EVP_sha512_256},
+      {"sha2-512/256", EVP_sha512_256}, {"rsa-sha512/256", EVP_sha512_256},
+      {"sha512-256withrsaencryption", EVP_sha512_256},
+      {"sha1", EVP_sha1}, {"sha-1", EVP_sha1}, {"rsa-sha1", EVP_sha1}, {"ssl3-sha1", EVP_sha1},
+      {"sha1withrsaencryption", EVP_sha1}, {"rsa-sha1-2", EVP_sha1},
+      {"md5", EVP_md5}, {"rsa-md5", EVP_md5}, {"ssl3-md5", EVP_md5},
+      {"md5withrsaencryption", EVP_md5}, {"md5-sha1", EVP_md5_sha1},
+  };
+  for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+    if ((int64_t)strlen(names[i].name) == len && strncasecmp(n, names[i].name, (size_t)len) == 0)
+      return names[i].md();
+  }
+  // No SHA-3, no BLAKE2, no RIPEMD-160 and no SM3: BoringSSL's `digest.h`
+  // declares none of them, so a program asking for one is refused by name
+  // rather than given a different digest.
   return NULL;
 }
 
