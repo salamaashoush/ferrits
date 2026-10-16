@@ -692,8 +692,32 @@ pub fn run(exe: &Path, args: &[String], tc: &Toolchain) -> ! {
         }
         None => Command::new(path),
     };
-    let code = cmd.args(args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
+    let code = cmd.args(args).status().map(|s| s.code().unwrap_or_else(|| killed(&s))).unwrap_or(1);
     std::process::exit(code);
+}
+
+/// A program a signal ended, said and answered the way a shell does: its
+/// exit status was none, and answering 1 for it said nothing at all.
+#[cfg(unix)]
+fn killed(status: &std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    let Some(signal) = status.signal() else { return 1 };
+    let what = match signal {
+        4 => "an illegal instruction",
+        6 => "an abort",
+        7 => "a bus error",
+        8 => "a floating point exception",
+        9 => "a kill",
+        11 => "a segmentation fault",
+        _ => "a signal",
+    };
+    eprintln!("tsllvm: the program was ended by {what} (signal {signal})");
+    128 + signal
+}
+
+#[cfg(not(unix))]
+fn killed(_: &std::process::ExitStatus) -> i32 {
+    1
 }
 
 /// What wasmtime is told, so a module sees of the machine what a native
