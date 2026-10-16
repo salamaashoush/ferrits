@@ -1018,6 +1018,8 @@ static int32_t tsi_to_utf16(TsString *s, UChar *out, int32_t cap) {
 // is the file that has it. The text goes to UTF-16 and back, which is what
 // every other ICU call here does: the normaliser's whole interface is over
 // code units.
+static TsString *tsi_normalize_with(TsString *s, const UNormalizer2 *n2, UErrorCode err);
+
 TsString *ts_str_normalize(TsString *s, TsString *form) {
   if (!s || s->len == 0) {
     if (s) ts_str_dup(s);
@@ -1034,6 +1036,23 @@ TsString *ts_str_normalize(TsString *s, TsString *form) {
     tsi_throw_named("RangeError",
                     "The normalization form should be one of NFC, NFD, NFKC, NFKD.");
   }
+  return tsi_normalize_with(s, n2, err);
+}
+
+// The two canonical forms, written at the call. ICU compiles their tables in,
+// where the compatibility forms' are `nfkc.nrm` in the data, so a program that
+// only ever writes these is sliced without it.
+TsString *ts_str_canonical(TsString *s, int32_t decompose) {
+  if (!s || s->len == 0) {
+    if (s) ts_str_dup(s);
+    return s ? s : ts_str_new_lit("");
+  }
+  UErrorCode err = U_ZERO_ERROR;
+  const UNormalizer2 *n2 = decompose ? unorm2_getNFDInstance(&err) : unorm2_getNFCInstance(&err);
+  return tsi_normalize_with(s, n2, err);
+}
+
+static TsString *tsi_normalize_with(TsString *s, const UNormalizer2 *n2, UErrorCode err) {
   if (U_FAILURE(err) || !n2) tsi_icu_failed(err);
   int64_t bytes = ts_str_bytes(s);
   // One UTF-16 unit per byte bounds the input, and a decomposition can grow:

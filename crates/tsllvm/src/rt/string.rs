@@ -76,4 +76,5 @@ pub(super) static MEMBERS: &[Rt] = &[
     // `runtime/intl.c`: that is the file that has ICU. Not `NOUNWIND`, a form
     // outside the four being the `RangeError` node throws.
     rt("ts_str_normalize", "ptr", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_str_canonical", "ptr", &["ptr", "i32"], Flag::NONE),
 ];

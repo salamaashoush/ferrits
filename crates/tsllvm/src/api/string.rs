@@ -152,14 +152,10 @@ members! {
         fn toLocaleUpperCase() -> Str = Lower::Rt("ts_str_upper", &[Recv]);
         fn toLocaleLowerCase() -> Str = Lower::Rt("ts_str_lower", &[Recv]);
 
-        // Unicode normalisation needs the decomposition and composition
-        // tables, which are a hundred kilobytes of data this does not carry.
-        // Declared so a program asking for it is told that by name.
         // ICU's normaliser under the four names the standard gives it,
         // which is `runtime/intl.c` because that is the file that has ICU.
         // Outside those four is the `RangeError` node throws.
-        opt0 normalize(Str) -> Str =
-            Lower::Rt("ts_str_normalize", &[Recv, AtOr(0, S("NFC"))]);
+        opt0 normalize(Str) -> Str = Lower::Custom(crate::build::lower::string::normalize);
     }
 
     "String" {
