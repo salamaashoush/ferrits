@@ -1,11 +1,6 @@
-// A conditional's pattern is matched rather than resolved, and the walk that
-// matches it is shallow: a shape it has no arm for answers no and the false
-// arm is taken. What it must never do is resolve the pattern, because
-// resolving an `infer` reports that the `infer` is outside the subset, which
-// is a message about a position the program wrote correctly.
-//
-// So `has_infer` has to be complete over the shapes an `infer` can stand in,
-// and not merely over the ones the match knows.
+// An `infer` inside a union in a conditional's pattern, matched as `tsc`'s
+// `inferTypes` matches it: the check stage decides the conditional at the
+// arguments the alias is instantiated with, and infer holds the answer.
 
 interface Box<A> {
   readonly v: A;

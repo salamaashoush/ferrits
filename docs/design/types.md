@@ -1132,36 +1132,21 @@ each imports `effect`, whose index reaches most of the library.
 
 Fourteen of the 107 mention `<refused>` and are cascades of the rest.
 
-**A conditional's pattern is matched and never resolved**, and `has_infer` is
-what decides which of the two happens. It has to be complete over the shapes an
-`infer` can stand in rather than over the ones the match knows, because
-answering `false` sends the pattern to `resolve`, and resolving an `infer`
-reports that the `infer` is outside the subset: a message about a position the
-program wrote correctly. Effect read 152 of those and 125 were one declaration,
-`Effectify`, whose pattern is an object type of ten call signatures.
-
-Two shapes are matched now. A union is read member by member in the order it
-was written, the first that matches winning and a member that fails leaving no
-bindings behind, which is what makes `Effect<infer A, infer E, infer R> | infer _`
-answer the first member rather than the wildcard. And `readonly` is looked
-through, a promise about writing having nothing to do with the tuple's
-elements.
-
-A shape with no arm at all is refused by name, which is not what a *position*
-inside a pattern gets. The walk is shallow by design and a position it cannot
-read answers no, so the conditional takes its false arm: that is a no, and a no
-is an answer. A pattern whose own shape it cannot read is not knowing, and the
-false arm for one would be a wrong type where `tsc` has a right one. `tsc`
-matches `Effectify` against an overload set and answers a tuple; this says
-which shape it is instead, once per pattern rather than once per `infer` in it,
-which is 24 sites where 138 were.
-
-**A name the matching member never reached is `unknown`**, which is what `tsc`
-gives an `infer` that nothing inferred. A union pattern is where that arises:
-`Effect<infer A, infer E, infer R> | infer _` matched by its wildcard binds `_`
-and nothing else, and the true arm naming the other three read as "unknown type
-`A`". `EffectUnify` is written exactly that way and it was 7 declaration
-sites.
+**A conditional type is the check stage's.** infer matched patterns itself
+until 2026-10-17, with a shallow walk of its own (`has_infer`, `infer_match`,
+800 lines) that refused a pattern shape it had no arm for. `Effectify`, an
+object type of ten call signatures, was 125 of Effect's 152 sites under it.
+The check stage has `tsc`'s `getConditionalType` and `inferTypes` ported.
+A conditional type and a template literal type are read there now, at the
+type arguments infer has bound in scope. `Checker::type_of_type_node_under`
+instantiates the written type by name before it is lowered, so `T extends
+[infer A, infer B]` is decided at what `T` is. A union pattern takes the
+member `tsc` takes, and an object pattern is matched against an overload set
+as `tsc` matches it. infer's matcher is deleted. What infer adds is the
+handover: a tuple, a constructor type and a program's own class are raised
+to the check stage's types, the class through its declaration
+(`Analysis::class_declarations`), so an instantiation infer made is the one
+the conditional tests.
 
 **Two instantiations of one interface are two layouts**, `instantiate`
 reserving one per set of arguments rather than interning it, and the pair has

@@ -2692,6 +2692,10 @@ pub struct Analysis {
     /// its own, so a parameter declared `Box<A>` has nothing in the value to
     /// read `A` off without this.
     pub class_origin: HashMap<String, (String, Vec<Ty>)>,
+    /// Where each class the program declares is written, and the type
+    /// arguments of the instantiation it is: what the check stage is handed
+    /// for a value of it, so a type written over one is decided at that class.
+    pub class_declarations: HashMap<String, (crate::loader::FileId, NodeId, Vec<Ty>)>,
     /// How a `number` living in an array's payload is held.
     ///
     /// `number[]` is one type, so a function taking one sees every array in

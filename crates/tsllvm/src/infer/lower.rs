@@ -212,6 +212,40 @@ impl<'a> Infer<'a> {
         self.lower(span, t).ok()
     }
 
+    /// A type written in the program, as the check stage types it under the
+    /// type arguments infer has bound in scope, lowered.
+    ///
+    /// The bindings are handed over by name, which is how infer's scopes hold
+    /// them, and instantiated before the type is read, so a conditional over
+    /// `T` is decided at what `T` is here rather than lowered deferred.
+    pub(super) fn checked_type_node(&mut self, t: &'a oxc_ast::ast::TSType<'a>) -> Ty {
+        use oxc_span::GetSpan;
+        let span = t.span();
+        let unit = self.file;
+        let Some(file) = self.checked().file_of.get(unit as usize).copied().flatten() else {
+            self.err(span, "this type is written where the check stage has no file");
+            return Ty::Error;
+        };
+        let mut bound: Vec<(String, Ty)> = Vec::new();
+        for scope in self.type_params.iter().rev() {
+            for (name, ty) in scope {
+                if !bound.iter().any(|(n, _)| n == name) {
+                    bound.push((name.clone(), ty.clone()));
+                }
+            }
+        }
+        let names: Vec<(String, checker::TypeId)> =
+            bound.iter().filter_map(|(n, ty)| self.raise(ty).map(|r| (n.clone(), r))).collect();
+        let ct = self.checked().checker.type_of_type_node_under(file, t, names);
+        match self.lower(span, ct) {
+            Ok(ty) => ty,
+            Err(why) => {
+                self.err(span, why);
+                Ty::Error
+            }
+        }
+    }
+
     /// A type the platform declares under a global name, `ResponseInit`, as
     /// the check stage reads it and lowered: what a position that takes one
     /// hints its argument with.
@@ -1456,7 +1490,7 @@ impl<'a> Infer<'a> {
                 }
                 self.checked().checker.union_of(&parts)
             }
-            Ty::Fn(f) if !f.construct => {
+            Ty::Fn(f) => {
                 let f = f.clone();
                 let mut params = Vec::with_capacity(f.params.len());
                 for p in &f.params {
@@ -1470,7 +1504,7 @@ impl<'a> Infer<'a> {
                     Some(t) => t,
                     None => self.checked().checker.intrinsic_type("unknown")?,
                 };
-                self.checked().checker.function_type(&params, f.min_args, f.rest, ret)
+                self.checked().checker.function_type(&params, f.min_args, f.rest, ret, f.construct)
             }
             Ty::Union(u) => {
                 let owners: Vec<crate::mir::FieldOwner> = self.a.unions.get(*u as usize)?.members.iter().map(|(_, o)| o.clone()).collect();
@@ -1528,6 +1562,19 @@ impl<'a> Infer<'a> {
             }
             // `{}` is the check stage's "anything not nullish", which a
             // layout with no fields is not.
+            Ty::Tuple(items) => {
+                let items = items.clone();
+                let mut elements = Vec::with_capacity(items.len());
+                for (i, item) in items.iter().enumerate() {
+                    elements.push((self.raise(item)?, items.is_optional(i)));
+                }
+                self.checked().checker.tuple_of(&elements)
+            }
+            Ty::Class(key) if let Some((unit, node, args)) = self.a.class_declarations.get(key).cloned() => {
+                let file = self.checked().file_of.get(unit as usize).copied().flatten()?;
+                let args = args.iter().map(|a| self.raise(a)).collect::<Option<Vec<_>>>()?;
+                self.checked().checker.class_instance_type(file, node, args)?
+            }
             Ty::Shape(i) | Ty::Iface(i) if !self.a.member_fields(&crate::mir::FieldOwner::Shape(*i)).is_empty() => {
                 if let Some(s) = self.checked().standing.get(t) {
                     return Some(*s);

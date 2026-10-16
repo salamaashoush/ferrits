@@ -63,9 +63,9 @@ functions in a variable, field, array or record, called by index or key
 a method with its receiver              c.m.bind(c)
 ```
 
-A conditional type's pattern is matched against the checked type rather than
-compared, so `T extends (infer U)[] ? U : never` and every `Awaited` or
-`ReturnType` written by hand resolve. `<const T>` keeps the literal types a
+A conditional type is decided by the check stage at the arguments the
+instantiation was given, so `T extends (infer U)[] ? U : never` and every
+`Awaited` or `ReturnType` written by hand resolve as `tsc` resolves them. `<const T>` keeps the literal types a
 value was written with and reads each entry at its constraint. A callee is
 specialised on the layout it was handed, which is the answer a whole-program
 compiler has where a per-call one has to copy.

@@ -303,6 +303,24 @@ impl<'a> Checker<'a> {
 
     // ------------------------------------------------------- type syntax
 
+    /// The type a type node denotes with each type parameter named in
+    /// `bound` replaced by the type beside it: a host that instantiates by
+    /// name reads a written type at its own bindings, so a conditional over
+    /// one is decided there rather than left deferred.
+    pub fn type_of_type_node_under(
+        &mut self,
+        f: FileId,
+        node: &'a TSType<'a>,
+        bound: Vec<(String, TypeId)>,
+    ) -> TypeId {
+        let t = self.get_type_from_type_node(f, node);
+        if bound.is_empty() {
+            return t;
+        }
+        let m = self.mapper(crate::mapper::Mapper::Names(bound));
+        self.instantiate_type(t, Some(m))
+    }
+
     pub fn get_type_from_type_node(&mut self, f: FileId, node: &'a TSType<'a>) -> TypeId {
         use oxc_span::GetSpan;
         let key = Self::decl(f, ts_type_node_id(node));

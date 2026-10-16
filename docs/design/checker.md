@@ -431,3 +431,16 @@ for one area, deletes what it replaced, and is measured on upm's refusals.
 
 infer is done when it is the walk, `lower`, layouts and the passes listed
 above, and none of its own typing is left.
+
+Step 5 has begun with the type syntax infer evaluated for itself. Measured
+first: infer's `resolve` against the check stage's type of the same node,
+lowered, agreed on 97% of 150,000 type nodes in the fixtures and upm, and the
+disagreement was concentrated by construct. Template literal types agreed
+everywhere and conditional types wherever infer's bindings reached the check
+stage, so both are read there now (`Infer::checked_type_node`) and infer's
+evaluators for them are deleted. Indexed access and `typeof` agreed least,
+47% and 49%, and both for one reason: the compiler's own surfaces
+(`crates/tsllvm/src/api/`) have no declarations the check stage can read, so
+a type derived from one, `Parameters<typeof raw.createRenderPipeline>[1]`, is
+`unknown` there. Declaring the table to the check stage comes before infer's
+evaluator for those can go.

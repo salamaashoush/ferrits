@@ -114,7 +114,8 @@ impl Checker<'_> {
 
     /// A function type a host declares: its parameters' types, how many a
     /// call must pass, whether the last is a rest, and its result.
-    pub fn function_type(&mut self, params: &[TypeId], min_args: usize, rest: bool, ret: TypeId) -> TypeId {
+    /// A function type of one signature, a call or with `construct` a `new`.
+    pub fn function_type(&mut self, params: &[TypeId], min_args: usize, rest: bool, ret: TypeId, construct: bool) -> TypeId {
         use crate::symbol::{Symbol, SymbolFlags};
         let mut ids = Vec::with_capacity(params.len());
         for (i, p) in params.iter().enumerate() {
@@ -129,7 +130,11 @@ impl Checker<'_> {
             resolved_return: Some(ret),
             ..Default::default()
         });
-        self.anonymous_with_signatures(vec![s], Vec::new())
+        if construct {
+            self.anonymous_with_signatures(Vec::new(), vec![s])
+        } else {
+            self.anonymous_with_signatures(vec![s], Vec::new())
+        }
     }
 
     /// Whether a declaration in play answers a module specifier or a global
@@ -285,6 +290,27 @@ impl Checker<'_> {
         let index_infos = vec![crate::types::IndexInfo { key: self.string, value, readonly: false, declaration: None }];
         self.resolved.insert(t, crate::types::Resolved { index_infos, ..Default::default() });
         t
+    }
+
+    /// A tuple of these elements, each required unless marked optional.
+    pub fn tuple_of(&mut self, elements: &[(TypeId, bool)]) -> TypeId {
+        let types = elements.iter().map(|e| e.0).collect();
+        let flags = elements
+            .iter()
+            .map(|e| if e.1 { crate::types::ElementFlags::OPTIONAL } else { crate::types::ElementFlags::REQUIRED })
+            .collect();
+        let labels = vec![None; elements.len()];
+        self.create_tuple_type(types, flags, false, labels)
+    }
+
+    /// The instance type of the class declared at `node`, its type parameters
+    /// given `args`.
+    pub fn class_instance_type(&mut self, f: FileId, node: NodeId, args: Vec<TypeId>) -> Option<TypeId> {
+        self.check_source_file(f);
+        let s = *self.symbols.declared.get(&Decl { file: f, node })?;
+        let params = self.local_type_parameters_of_symbol(s);
+        let args = if params.is_empty() { args } else { self.fill_missing_type_arguments(&params, args) };
+        Some(if args.is_empty() { self.get_declared_type_of_symbol(s) } else { self.type_reference_to_symbol(s, args) })
     }
 
     /// A global type by name, its type parameters given `args`.
