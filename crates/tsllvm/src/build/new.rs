@@ -1790,28 +1790,8 @@ impl<'a> Builder<'a> {
                 Repr::F64,
             );
             let p = self.materialise(rv, ty.clone(), Repr::F64);
-            // `resolve` is a closure whose environment is the promise itself,
-            // and whose code is the runtime function that stores into it.
-            let thunk: &'static str = if inner == Ty::Void {
-                "ts_resolve_void"
-            } else if inner.is_ptr() {
-                "ts_resolve_ptr"
-            } else if inner.is_bool() {
-                // Not a double: the bits a promise keeps are read back by the
-                // value's own type, and `1.0`'s low bit is zero.
-                "ts_resolve_bool"
-            } else {
-                "ts_resolve_f64"
-            };
-            self.used_rt.insert(thunk);
+            let resolve = self.resolve_closure(&p, &inner);
             let fnty = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![inner], Ty::Void)));
-            let rv = self.rt_call(
-                "ts_promise_closure",
-                vec![Operand::Const(Const::Global(thunk)), p.clone()],
-                fnty.clone(),
-                Repr::F64,
-            );
-            let resolve = self.materialise(rv, fnty.clone(), Repr::F64);
             let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) else {
                 return err(self.file, n.span, "`new Promise` takes an executor");
             };

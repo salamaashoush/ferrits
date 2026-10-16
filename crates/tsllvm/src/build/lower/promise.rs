@@ -136,12 +136,16 @@ impl<'a> Builder<'a> {
     pub(in crate::build) fn resolve_closure(&mut self, promise: &Operand, inner: &Ty) -> Operand {
         let thunk: &'static str = if *inner == Ty::Void {
             "ts_resolve_void"
-        } else if inner.is_ptr() {
-            "ts_resolve_ptr"
         } else if inner.is_bool() {
             // Not a double: the bits a promise keeps are read back by the
             // value's own type, and `1.0`'s low bit is zero.
             "ts_resolve_bool"
+        } else if inner.ll_repr(Repr::F64) == "ptr" {
+            // By how the value is held rather than by `is_ptr`, which says no
+            // to `M | undefined`: that is a pointer too, and through the
+            // double thunk it was stored without the promise owning it, so the
+            // `await` read freed memory.
+            "ts_resolve_ptr"
         } else {
             "ts_resolve_f64"
         };
