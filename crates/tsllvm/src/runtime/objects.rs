@@ -580,7 +580,7 @@ pub fn icu_data_object(
     let source = runtime_dir().join("vendor/icu/data/icudt78l.dat");
     let bytes = std::fs::read(&source)
         .unwrap_or_else(|e| fail(&format!("reading {}: {e}", source.display())));
-    let package = icu::Package::read(&bytes).unwrap_or_else(|e| fail(&e));
+    let mut package = icu::Package::read(&bytes).unwrap_or_else(|e| fail(&e));
     let all: Vec<String> = package.items.iter().map(|i| i.name.clone()).collect();
     // What the call sites asked for, widened by what `--icu` named.
     let mut needs = needs.clone();
@@ -599,6 +599,10 @@ pub fn icu_data_object(
     let keep = if every {
         all.iter().cloned().collect()
     } else {
+        // The root collation's rules as text, which only `getRules` reads and
+        // no surface here has: a collator opens the compiled table. 243 KB of
+        // every program that compares strings.
+        package.drop_string("coll/root.res", "UCARules");
         package.closure(&icu::roots(&package, &needs, &surfaces, &all))
     };
     let sliced = package.write(&keep);

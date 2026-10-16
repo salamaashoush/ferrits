@@ -160,6 +160,16 @@ impl Package {
         out
     }
 
+    /// One string taken out of one bundle, where the item and the string are
+    /// there and the bundle is one this can rewrite; otherwise the package is
+    /// left as it was.
+    pub fn drop_string(&mut self, item: &str, key: &str) {
+        let Some(item) = self.items.iter_mut().find(|i| i.name == item) else { return };
+        if let Some(data) = without_string(&item.data, key) {
+            item.data = data;
+        }
+    }
+
     /// Everything the named items need, which is what makes this a package
     /// rather than a selection.
     pub fn closure(&self, roots: &BTreeSet<String>) -> BTreeSet<String> {
@@ -195,18 +205,24 @@ impl Package {
             return out;
         }
         let stem = &base[..base.len() - 4];
+        // What the bundle says of itself: a supplemental table is opened
+        // without fallback and has no parent, and only a bundle built against
+        // the pool reads it. Both edges on every bundle put the main tree's
+        // root and pool, 300 KB, under `metadata.res` in a program that
+        // formats nothing.
+        let attributes = self.find(name).map_or(URES_ATT_USES_POOL_BUNDLE, |item| res_attributes(&item.data));
         // The parent, by truncating at the last `_`, and `root` where there is
         // none. `root` itself has no parent, which is where the walk stops.
-        if stem != "root" {
+        if stem != "root" && attributes & URES_ATT_NO_FALLBACK == 0 {
             let parent = match stem.rsplit_once('_') {
                 Some((head, _)) => head.to_string(),
                 None => "root".to_string(),
             };
             out.push(format!("{dir}{parent}.res"));
         }
-        // A bundle built against a pool bundle cannot be read without it, and
-        // every locale in this package is.
-        out.push(format!("{dir}pool.res"));
+        if attributes & URES_ATT_USES_POOL_BUNDLE != 0 {
+            out.push(format!("{dir}pool.res"));
+        }
         let Some(item) = self.find(name) else { return out };
         let pool = self.find(&format!("{dir}pool.res")).map(|p| p.data.as_slice());
         for target in aliases(&item.data, pool) {
@@ -226,6 +242,151 @@ impl Package {
         }
         out
     }
+}
+
+/// A bundle with one top-level string taken out of its sixteen-bit area.
+///
+/// The string's units go and every offset past them moves down: a string or a
+/// sixteen-bit container past them, a sixteen-bit table's strings past them,
+/// and everything in the thirty-two-bit area after the sixteen-bit one. What
+/// goes is a multiple of sixteen bytes, because a binary resource is aligned
+/// to sixteen and a collation's is read in place; the few units short of that
+/// stay where they were, unread. The resource the key named becomes the empty
+/// string at offset zero.
+///
+/// A bundle built against the pool is refused rather than rewritten: its
+/// sixteen-bit offsets are split between two areas, and nothing this is used
+/// for is one.
+fn without_string(item: &[u8], key: &str) -> Option<Vec<u8>> {
+    let header = usize::from(u16_at(item, 0)?);
+    if item.get(12..16) != Some(b"ResB") { return None; }
+    let body = item.get(header..)?;
+    let index = |i: usize| u32_at(body, 4 + 4 * i);
+    if (index(0)? & 0xff) <= 6 || index(5)? & URES_ATT_USES_POOL_BUNDLE != 0 { return None; }
+    let units = index(1)? as usize * 4;
+    let top16 = index(6)? as usize * 4;
+    let unit = |at: usize| u16_at(body, units + 2 * at);
+    if unit(0)? != 0 { return None; }
+
+    let root = u32_at(body, 0)?;
+    let (slot, string) = top_level(body, units, root, key)?;
+    if res_type(string) != 6 { return None; }
+    let start = (string & 0x0fff_ffff) as usize;
+    let first = unit(start)?;
+    let end = if first < 0xdc00 {
+        let mut at = start;
+        while unit(at)? != 0 { at += 1; }
+        at + 1
+    } else if first < 0xdfef {
+        start + 1 + usize::from(first & 0x3ff)
+    } else if first < 0xdfff {
+        start + 2 + ((usize::from(first - 0xdfef) << 16) | usize::from(unit(start + 1)?))
+    } else {
+        start + 3 + ((usize::from(unit(start + 1)?) << 16) | usize::from(unit(start + 2)?))
+    };
+    let gone = (end - start) / 8 * 8;
+    if gone == 0 || units + 2 * end > top16 { return None; }
+    let past = start + gone;
+
+    let moved = |word: u32| -> u32 {
+        let offset = (word & 0x0fff_ffff) as usize;
+        let kind = word & 0xf000_0000;
+        let offset = match res_type(word) {
+            5 | 6 | 9 if offset >= past => offset - gone,
+            0 | 1 | 2 | 3 | 4 | 8 | 14 if offset * 4 >= top16 => offset - gone / 2,
+            _ => offset,
+        };
+        kind | u32::try_from(offset).unwrap_or(0)
+    };
+    let mut out = body.to_vec();
+    let put32 = |out: &mut Vec<u8>, at: usize, v: u32| out[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    let put16 = |out: &mut Vec<u8>, at: usize, v: u16| out[at..at + 2].copy_from_slice(&v.to_le_bytes());
+
+    // Every resource word, found by walking from the root and patched where
+    // it sits in the original; the splice below moves them all at once.
+    let mut seen: BTreeSet<u32> = BTreeSet::new();
+    let mut words: Vec<usize> = Vec::new();
+    let mut queue: VecDeque<u32> = VecDeque::from([root]);
+    while let Some(word) = queue.pop_front() {
+        if !seen.insert(word) { continue; }
+        let offset = (word & 0x0fff_ffff) as usize;
+        match res_type(word) {
+            2 if offset != 0 => {
+                let at = offset * 4;
+                let count = usize::from(u16_at(body, at)?);
+                let values = at + 2 + 2 * count + if count % 2 == 0 { 2 } else { 0 };
+                for i in 0..count { words.push(values + 4 * i); queue.push_back(u32_at(body, values + 4 * i)?); }
+            }
+            4 if offset != 0 => {
+                let at = offset * 4;
+                let count = u32_at(body, at)? as usize;
+                let values = at + 4 + 4 * count;
+                for i in 0..count { words.push(values + 4 * i); queue.push_back(u32_at(body, values + 4 * i)?); }
+            }
+            8 if offset != 0 => {
+                let at = offset * 4;
+                let count = u32_at(body, at)? as usize;
+                for i in 0..count { words.push(at + 4 + 4 * i); queue.push_back(u32_at(body, at + 4 + 4 * i)?); }
+            }
+            5 | 9 => {
+                let at = units + 2 * offset;
+                let count = usize::from(u16_at(body, at)?);
+                let values = if res_type(word) == 5 { at + 2 + 2 * count } else { at + 2 };
+                for i in 0..count {
+                    let v = usize::from(u16_at(body, values + 2 * i)?);
+                    if v >= past { put16(&mut out, values + 2 * i, u16::try_from(v - gone).ok()?); }
+                }
+            }
+            _ => {}
+        }
+    }
+    put32(&mut out, 0, moved(root));
+    for at in words {
+        let word = u32_at(body, at)?;
+        put32(&mut out, at, if at == slot { 0x6000_0000 } else { moved(word) });
+    }
+    // The tops of the resources, the bundle and the sixteen-bit area.
+    for i in [2, 3, 6] {
+        put32(&mut out, 4 + 4 * i, index(i)? - u32::try_from(gone / 2).ok()?);
+    }
+    out.drain(units + 2 * start..units + 2 * past);
+    let mut item_out = item[..header].to_vec();
+    item_out.extend_from_slice(&out);
+    Some(item_out)
+}
+
+/// Where a top-level key's resource word sits in a bundle and what it is.
+fn top_level(body: &[u8], units: usize, root: u32, key: &str) -> Option<(usize, u32)> {
+    let offset = (root & 0x0fff_ffff) as usize;
+    let name_at = |k: usize| -> Option<&str> {
+        let end = body.get(k..)?.iter().position(|b| *b == 0)? + k;
+        std::str::from_utf8(&body[k..end]).ok()
+    };
+    match res_type(root) {
+        2 => {
+            let at = offset * 4;
+            let count = usize::from(u16_at(body, at)?);
+            let values = at + 2 + 2 * count + if count % 2 == 0 { 2 } else { 0 };
+            (0..count).find_map(|i| {
+                let k = usize::from(u16_at(body, at + 2 + 2 * i)?);
+                (k < units && name_at(k)? == key).then(|| Some((values + 4 * i, u32_at(body, values + 4 * i)?)))?
+            })
+        }
+        _ => None,
+    }
+}
+
+const URES_ATT_NO_FALLBACK: u32 = 1;
+const URES_ATT_USES_POOL_BUNDLE: u32 = 4;
+
+/// The attribute bits of a resource bundle's index, `uresdata.h`'s, or none
+/// for an item that is not a bundle.
+fn res_attributes(item: &[u8]) -> u32 {
+    let Some(header_size) = u16_at(item, 0).map(usize::from) else { return 0 };
+    let Some(body) = item.get(header_size..) else { return 0 };
+    if item.get(12..16) != Some(b"ResB") { return 0; }
+    let index_len = u32_at(body, 4).map_or(0, |v| (v & 0xff) as usize);
+    if index_len > 5 { u32_at(body, 4 + 5 * 4).map_or(0, |v| v & 0xf) } else { 0 }
 }
 
 /// Every locale a bundle names, from its aliases and its top-level strings.
@@ -537,9 +698,7 @@ pub fn roots(pkg: &Package, needs: &Needs, surfaces: &Surfaces, all: &[String]) 
     let mut out: BTreeSet<String> = BTreeSet::new();
     let mut want = |name: &str| out.insert(name.to_string());
     // What opening ICU at all needs. None of it is per locale and all of it
-    // is small: `root` is the bundle every fallback ends at, `pool` holds the
-    // keys every other bundle's are offsets into, and `res_index` is the list
-    // ICU reads to know which locales the package has.
+    // is small: the tag aliases, the keyword types and the package's version.
     want("metadata.res");
     want("keyTypeData.res");
     want("icuver.res");
