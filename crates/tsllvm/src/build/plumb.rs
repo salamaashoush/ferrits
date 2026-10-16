@@ -47,6 +47,8 @@ impl<'a> Builder<'a> {
             instance_props_reader: None,
             layout_copiers: HashMap::default(),
             described_readers: HashMap::default(),
+            stringing: HashSet::default(),
+            tagged_stringers: HashMap::default(),
             tagged_converters: HashMap::default(),
             converting: None,
             family: None,

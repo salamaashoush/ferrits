@@ -4214,7 +4214,47 @@ impl<'a> Builder<'a> {
         Ok(Operand::Copy(Place::Local(out)))
     }
 
+    /// A tagged value's string form, written in place. A type whose form
+    /// holds itself, an `unknown` holding an array of `unknown`s, calls one
+    /// function for the type where it recurs, which is where writing it in
+    /// place had no end.
     fn tagged_to_string(&mut self, o: Operand, ty: &Ty, span: Span) -> R<Operand> {
+        if self.stringing.contains(ty) {
+            let name = self.tagged_stringer(ty, span)?;
+            let call = self.user_call(name, vec![o], Ty::Str, Repr::F64);
+            return Ok(self.into_temp(call, Ty::Str, Repr::F64));
+        }
+        self.stringing.insert(ty.clone());
+        let written = self.tagged_to_string_here(o, ty, span);
+        self.stringing.remove(ty);
+        written
+    }
+
+    fn tagged_stringer(&mut self, ty: &Ty, span: Span) -> R<String> {
+        if let Some(name) = self.tagged_stringers.get(ty) { return Ok(name.clone()); }
+        let name = format!("ts.string.{}", self.tagged_stringers.len());
+        self.tagged_stringers.insert(ty.clone(), name.clone());
+        let saved = self.swap_out();
+        let outer = std::mem::replace(&mut self.stringing, std::iter::once(ty.clone()).collect());
+        self.body = Body::new(name.clone(), (Ty::Str, Repr::F64));
+        self.body.small = true;
+        let input = self.body.new_local(ty.clone(), Repr::F64, None);
+        self.body.params.push(input);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let built = self.tagged_to_string_here(Operand::Copy(Place::Local(input)), ty, span);
+        if let Ok(out) = &built {
+            self.terminate(Term::Return(Some(out.clone())));
+        }
+        self.stringing = outer;
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        built?;
+        self.extra.push(body);
+        Ok(name)
+    }
+
+    fn tagged_to_string_here(&mut self, o: Operand, ty: &Ty, span: Span) -> R<Operand> {
         let of = ty.inner().clone();
         let members = self.a.tagged_members(&of).unwrap_or_default();
         let out = self.temp(Ty::Str, Repr::F64);
@@ -4281,19 +4321,8 @@ impl<'a> Builder<'a> {
                         Ty::Array(e) => {
                             let e = (**e).clone();
                             let er = self.a.elem_repr(&e);
-                            let kind = crate::rt::elem_kind(&e, er == Repr::Int);
-                            let i = self.intern(",");
-                            let rv = self.rt_call(
-                                "ts_array_join",
-                                vec![
-                                    inner,
-                                    Operand::Const(Const::Str(i)),
-                                    Operand::Const(Const::Int(kind as i64)),
-                                ],
-                                Ty::Str,
-                                Repr::F64,
-                            );
-                            self.into_temp(rv, Ty::Str, Repr::F64)
+                            let comma = Operand::Const(Const::Str(self.intern(",")));
+                            self.join_op(inner, &e, er, comma, span)?
                         }
                         _ => self.to_string_op(inner, &m, mr, span)?,
                     }

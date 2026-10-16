@@ -584,6 +584,13 @@ impl<'a> Infer<'a> {
         {
             return Ok(Ty::Dict(Box::new(self.lower(span, v)?)));
         }
+        // `{}` is every value but `null` and `undefined`, which is what
+        // `NonNullable<unknown>` is: a string or a number is one. Held as an
+        // empty layout, `u!` over an `unknown` read whatever it held as an
+        // object with no fields, and a record there was read as a box.
+        if o.properties.is_empty() && o.number_index.is_none() {
+            return Ok(Ty::Unknown);
+        }
         let fields = self.lower_fields(span, &o.properties)?;
         let index_value = match o.string_index {
             Some(v) => Some(self.lower(span, v)?),

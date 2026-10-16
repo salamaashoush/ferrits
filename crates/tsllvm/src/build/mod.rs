@@ -538,6 +538,10 @@ pub struct Builder<'a> {
     /// `None`, and the one that asks whether it has one, under whether an
     /// inherited one counts.
     described_readers: HashMap<Option<bool>, String>,
+    /// The tagged types whose string form is being written in place, and
+    /// the function each has where it recurs into itself.
+    stringing: HashSet<Ty>,
+    tagged_stringers: HashMap<Ty, String>,
     /// `ts.unknown.instance_props`, once something has asked for it.
     instance_props_reader: Option<String>,
     /// The family the next lambda built is a member of: see `Family`.

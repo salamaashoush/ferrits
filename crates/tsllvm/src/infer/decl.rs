@@ -6597,6 +6597,11 @@ impl<'a> Infer<'a> {
                 if let Some(v) = self.index_value(&l.members) {
                     return Ty::Dict(Box::new(v));
                 }
+                // `{}` is every value but `null` and `undefined`, as the
+                // checker's lowering of it says.
+                if l.members.is_empty() {
+                    return Ty::Unknown;
+                }
                 let methods = Self::all_methods(&l.members);
                 let index_value = self.signature_index(&l.members);
                 let fields = self.signature_fields(&l.members);
@@ -7094,7 +7099,15 @@ impl<'a> Infer<'a> {
             // once, which is what `&` over anything but object types would
             // ask for.
             TSType::TSIntersectionType(i) => {
-                let all: Vec<Ty> = i.types.iter().map(|t| self.resolve(t)).collect();
+                // A written `{}` here says "not nullish", which `intersect`
+                // reads off the empty layout; on its own it is `unknown`.
+                let all: Vec<Ty> = i.types.iter().map(|t| match t {
+                    TSType::TSTypeLiteral(l) if l.members.is_empty() => {
+                        let empty = self.intern_layout(Vec::new(), LayoutOptions::default());
+                        Ty::Shape(empty)
+                    }
+                    t => self.resolve(t),
+                }).collect();
                 let spans: Vec<Span> = i.types.iter().map(|t| t.span()).collect();
                 self.intersect(all, &spans, i.span)
             }            // `v is string` and `asserts v is string`. What the call answers is
