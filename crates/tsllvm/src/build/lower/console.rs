@@ -699,14 +699,15 @@ impl<'a> Builder<'a> {
             Ty::RegExp => {
                 let s = self.rt_call("ts_regexp_to_str", vec![o.clone()], Ty::Str, Repr::F64);
                 let sv = self.materialise(s, Ty::Str, Repr::F64);
-                if self.ins_hidden {
-                    let at = self.rt_call("ts_regexp_last_index", vec![o], Ty::Num, Repr::F64);
-                    let at = self.materialise(at, Ty::Num, Repr::F64);
-                    self.ins_last_index(sv, at)?;
-                } else {
-                    let rv = self.rt_call("ts_ins_word", vec![sv], Ty::Void, Repr::Int);
-                    self.emit(StmtKind::Eval(rv));
-                }
+                let plain = self.ins_if_hidden();
+                let at = self.rt_call("ts_regexp_last_index", vec![o], Ty::Num, Repr::F64);
+                let at = self.materialise(at, Ty::Num, Repr::F64);
+                self.ins_last_index(sv.clone(), at)?;
+                let after = self.ins_otherwise(plain);
+                let rv = self.rt_call("ts_ins_word", vec![sv], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+                self.terminate(Term::Goto(after));
+                self.start(after);
             }
             // `Blob { size: 3, type: 'x/y' }` and a `File` with its name and
             // `lastModified` after them: an object group under the class's
@@ -753,13 +754,15 @@ impl<'a> Builder<'a> {
             // is that answer already interned.
             // Under `showHidden` node shows the one own property a pattern
             // has, which for one compiled where it is written is always 0.
-            Ty::Regex if self.ins_hidden => {
-                let zero = Operand::Const(Const::F64(0f64.to_bits()));
-                self.ins_last_index(o, zero)?;
-            }
             Ty::Regex => {
+                let plain = self.ins_if_hidden();
+                let zero = Operand::Const(Const::F64(0f64.to_bits()));
+                self.ins_last_index(o.clone(), zero)?;
+                let after = self.ins_otherwise(plain);
                 let rv = self.rt_call("ts_ins_word", vec![o], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(rv));
+                self.terminate(Term::Goto(after));
+                self.start(after);
             }
             Ty::Array(_) | Ty::MatchResult | Ty::TypedArray(_) => {
                 // A typed array walks as an array does, its payload being one
@@ -892,9 +895,11 @@ impl<'a> Builder<'a> {
                     Repr::Int,
                 );
                 self.emit(StmtKind::Eval(rv));
-                if self.ins_hidden {
-                    self.ins_hidden_entries(&o, prim, len_all)?;
-                }
+                let plain = self.ins_if_hidden();
+                self.ins_hidden_entries(&o, prim, len_all)?;
+                let after = self.ins_otherwise(plain);
+                self.terminate(Term::Goto(after));
+                self.start(after);
                 if is_match {
                     for (key, helper) in
                         [("index", "ts_match_index"), ("input", "ts_match_input")]
@@ -1142,7 +1147,7 @@ impl<'a> Builder<'a> {
         let keys = self.materialise(keys, keys_ty, Repr::F64);
         let count = self.into_temp(RValue::Len(keys.clone()), Ty::Num, Repr::Int);
         let join = self.fresh();
-        let hidden = self.ins_hidden;
+        let hidden = self.ins_showing_hidden();
         // Past the depth node walks to, a function with properties is its
         // constructor's name and nothing of it is read: the walk below reads
         // each property as `unknown`, which may hold a function again.
@@ -1163,8 +1168,10 @@ impl<'a> Builder<'a> {
             self.terminate(Term::Goto(join));
         }
         self.start(within);
-        if !hidden {
+        {
             let none = self.into_temp(RValue::Binary(BinOp::Eq, count, Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+            let shown = self.into_temp(RValue::Binary(BinOp::Eq, hidden.clone(), Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int);
+            let none = self.into_temp(RValue::Binary(BinOp::BitAnd, none, shown), Ty::Bool, Repr::Int);
             let (bare, full) = (self.fresh(), self.fresh());
             self.terminate(Term::If { cond: none, then: bare, else_: full });
             self.start(bare);
@@ -1186,7 +1193,7 @@ impl<'a> Builder<'a> {
         let head = self.temp(Ty::Str, Repr::F64);
         let space = str_const(self, " ");
         let (marked, plain, headed) = (self.fresh(), self.fresh(), self.fresh());
-        let cond = if hidden { prototype } else { Operand::Const(Const::Bool(false)) };
+        let cond = self.into_temp(RValue::Binary(BinOp::BitAnd, prototype, hidden.clone()), Ty::Bool, Repr::Int);
         self.terminate(Term::If { cond, then: marked, else_: plain });
         self.start(marked);
         let n = self.rt_call("ts_ins_next_ref", vec![], Ty::Num, Repr::F64);
@@ -1215,7 +1222,10 @@ impl<'a> Builder<'a> {
             let value = b.materialise(value, Ty::Unknown, Repr::F64);
             b.ins_one(value, &Ty::Unknown, Repr::F64)
         })?;
-        if hidden {
+        {
+            let (shown, plain) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: hidden, then: shown, else_: plain });
+            self.start(shown);
             let key = |b: &mut Self, name: &str| {
                 let k = str_const(b, name);
                 let rv = b.rt_call("ts_ins_hidden_key", vec![k], Ty::Void, Repr::Int);
@@ -1279,6 +1289,8 @@ impl<'a> Builder<'a> {
             self.ins_one(tag, &Ty::Str, Repr::F64)?;
             self.terminate(Term::Goto(no));
             self.start(no);
+            self.terminate(Term::Goto(plain));
+            self.start(plain);
         }
         let rv = self.rt_call("ts_ins_end", vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(rv));
@@ -1547,7 +1559,7 @@ impl<'a> Builder<'a> {
     /// A value made of others printed by the one function that prints its
     /// type at this depth.
     fn ins_value_called(&mut self, value: Operand, ty: &Ty) -> R<()> {
-        let key = (ty.clone(), self.ins_hidden);
+        let key = ty.clone();
         let name = if let Some(name) = self.value_inspectors.get(&key) { name.clone() } else {
             let name = format!("ts.inspect.value.{}", self.value_inspectors.len());
             self.value_inspectors.insert(key, name.clone());
@@ -1575,7 +1587,7 @@ impl<'a> Builder<'a> {
     /// A layout's value printed by the one function that prints it at this
     /// depth, whichever wider layout it was made at.
     fn ins_layout_called(&mut self, value: Operand, shape: u32) -> R<()> {
-        let key = (shape, self.ins_hidden);
+        let key = shape;
         let name = if let Some(name) = self.layout_inspectors.get(&key) { name.clone() } else {
             let name = format!("ts.inspect.layout.{}", self.layout_inspectors.len());
             self.layout_inspectors.insert(key, name.clone());
@@ -1600,7 +1612,7 @@ impl<'a> Builder<'a> {
     }
 
     fn ins_called(&mut self, value: Operand, class: &str, own: bool) -> R<()> {
-        let key = (class.to_string(), own, self.ins_hidden);
+        let key = (class.to_string(), own);
         let name = if let Some(name) = self.class_inspectors.get(&key) { name.clone() } else {
             let name = format!("ts.inspect.class.{}", self.class_inspectors.len());
             self.class_inspectors.insert(key, name.clone());
@@ -1629,10 +1641,9 @@ impl<'a> Builder<'a> {
         // under, so every tagged type shares the walk. Nothing a box holds
         // prints without a frame, so `console.log` of one is the nested walk
         // taken as a string.
-        let key = self.ins_hidden;
-        let name = if let Some(name) = self.described_inspectors.get(&key) { name.clone() } else {
-            let name = format!("ts.inspect.described.{}", self.described_inspectors.len());
-            self.described_inspectors.insert(key, name.clone());
+        let name = if let Some(name) = &self.described_inspector { name.clone() } else {
+            let name = "ts.inspect.described".to_string();
+            self.described_inspector = Some(name.clone());
             let saved = self.swap_out();
             self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
             self.body.small = true;
@@ -2121,6 +2132,32 @@ impl<'a> Builder<'a> {
         self.ins_at_depth(0, |b| b.ins_one(o, ty, repr))
     }
 
+    /// Whether `showHidden` is on for the value being printed, which the
+    /// runtime holds for as long as `%o` takes to print it.
+    fn ins_showing_hidden(&mut self) -> Operand {
+        let shown = self.rt_call("ts_ins_hidden", vec![], Ty::Bool, Repr::Int);
+        self.into_temp(shown, Ty::Bool, Repr::Int)
+    }
+
+    /// Starts the arm `showHidden` takes, handing back the other one for
+    /// `ins_otherwise`.
+    fn ins_if_hidden(&mut self) -> BlockId {
+        let cond = self.ins_showing_hidden();
+        let (shown, plain) = (self.fresh(), self.fresh());
+        self.terminate(Term::If { cond, then: shown, else_: plain });
+        self.start(shown);
+        plain
+    }
+
+    /// Ends the `showHidden` arm and starts the other, answering where both
+    /// meet.
+    fn ins_otherwise(&mut self, plain: BlockId) -> BlockId {
+        let after = self.fresh();
+        self.terminate(Term::Goto(after));
+        self.start(plain);
+        after
+    }
+
     /// One value inspected at a `depth` other than `console.log`'s, which the
     /// runtime holds for as long as the value takes to print.
     fn ins_at_depth(&mut self, limit: i64, walk: impl FnOnce(&mut Self) -> R<()>) -> R<()> {
@@ -2419,16 +2456,15 @@ impl<'a> Builder<'a> {
                 Ok(())
             }
             FmtKind::Inspect | FmtKind::InspectHidden => {
-                let hidden = matches!(kind, FmtKind::InspectHidden);
-                let shown = self.ins_hidden;
-                let written = if hidden {
-                    self.ins_hidden = true;
-                    self.ins_at_depth(4, |b| b.ins_one(o, ty, repr))
+                if matches!(kind, FmtKind::InspectHidden) {
+                    let set = self.rt_call("ts_ins_show_hidden", vec![Operand::Const(Const::Int(1))], Ty::Num, Repr::Int);
+                    let was = self.into_temp(set, Ty::Num, Repr::Int);
+                    self.ins_at_depth(4, |b| b.ins_one(o, ty, repr))?;
+                    let back = self.rt_call("ts_ins_show_hidden", vec![was], Ty::Num, Repr::Int);
+                    self.emit(StmtKind::Eval(back));
                 } else {
-                    self.ins_one(o, ty, repr)
-                };
-                self.ins_hidden = shown;
-                written?;
+                    self.ins_one(o, ty, repr)?;
+                }
                 let built = self.rt_call("ts_ins_take", vec![], Ty::Str, Repr::F64);
                 let sv = self.materialise(built, Ty::Str, Repr::F64);
                 let rv = self.rt_call("ts_log_raw", vec![sv], Ty::Void, Repr::Int);

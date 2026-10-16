@@ -499,9 +499,6 @@ pub struct Builder<'a> {
     /// because the walk reads it in one place and
     /// threading it through every recursion would say it at twelve.
     pub(in crate::build) ins_max_array: i64,
-    /// `showHidden`, which `%o` turns on: an array's `length` and a typed
-    /// array's five accessors are written after its elements, in brackets.
-    pub(in crate::build) ins_hidden: bool,
     /// Top-level functions used as values, each of which needs a closure
     /// thunk emitted for it.
     pub fn_thunks: std::collections::BTreeSet<String>,
@@ -554,21 +551,21 @@ pub struct Builder<'a> {
     /// that answers a value's record of them, made where it had none.
     layout_setters: HashMap<u32, String>,
     rest_openers: HashMap<u32, String>,
-    described_inspectors: HashMap<bool, String>,
+    described_inspector: Option<String>,
     /// The function that prints an instance of each class, by whether the
     /// class is the value's own or one it may derive from and the walk's
     /// own state: emitted once and called from
     /// every place one is printed.
-    class_inspectors: HashMap<(String, bool, bool), String>,
+    class_inspectors: HashMap<(String, bool), String>,
     /// The same for a layout's value: a layout inside a layout printed in
     /// place repeated the inner one's whole walk at every place it is held,
     /// and a box that may hold any of them was every walk at every depth.
-    layout_inspectors: HashMap<(u32, bool), String>,
+    layout_inspectors: HashMap<u32, String>,
     /// And for every other value made of others, an array, a map, a sum: the
     /// printer is emitted once a type and called from each place.
     /// `value_inspecting` is the type the body being emitted prints, which
     /// that body's own walk prints in place.
-    value_inspectors: HashMap<(Ty, bool), String>,
+    value_inspectors: HashMap<Ty, String>,
     value_inspecting: Option<Ty>,
     /// Where each printer's tests against the depth limit meet the walks they
     /// skip, closed as the printer returns. See `ins_closing`.

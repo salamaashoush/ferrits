@@ -407,6 +407,17 @@ int32_t ts_ins_limit(int32_t limit) {
 
 int32_t ts_ins_deep(void) { return top + 1 > depth_limit; }
 
+// node's `showHidden`, which `%o` turns on for the one value it prints.
+static _Thread_local int32_t show_hidden;
+
+int32_t ts_ins_show_hidden(int32_t on) {
+  int32_t was = show_hidden;
+  show_hidden = on;
+  return was;
+}
+
+int32_t ts_ins_hidden(void) { return show_hidden; }
+
 void ts_ins_begin(int32_t kind) {
   if (top + 1 >= (int)(sizeof stack / sizeof stack[0])) {
     trap("console.log nested deeper than the formatter allows");
