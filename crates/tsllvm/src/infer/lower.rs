@@ -144,6 +144,11 @@ impl<'a> Infer<'a> {
                     let params = if member.params_from.is_some() { vec![Ty::Any; sig.params.len()] } else { sig.params };
                     Ty::Fn(Box::new(FnTy::with_rest(params, ret, sig.min, sig.variadic)))
                 });
+                // A record the table names is laid out first, so the check
+                // stage sees its fields rather than an open object.
+                let quiet = std::mem::replace(&mut self.quiet, true);
+                let t = self.table_records(&t).unwrap_or(t);
+                self.quiet = quiet;
                 if let Some(raised) = self.raise(&t) {
                     exports.push((member.name.to_string(), raised));
                 }

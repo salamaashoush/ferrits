@@ -4676,6 +4676,18 @@ impl<'a> Infer<'a> {
         if clean { Ty::Unknown } else { Ty::Class("Error".into()) }
     }
 
+    /// A table type with every record it names laid out, the way a call to
+    /// the member interns them.
+    pub(super) fn table_records(&mut self, t: &Ty) -> Result<Ty, String> {
+        let mut cx = RetCtx {
+            inf: self, member: "", args: Vec::new(), type_args: Vec::new(), names: Vec::new(),
+            opts: Vec::new(), literals: Vec::new(), recv: Ty::Void, proves: Vec::new(), at: None,
+            intl: None, query_reads: None,
+        };
+        let resolved = crate::api::record::resolve(&mut cx, t)?;
+        Ok(cx.inf.a.viewed_ty(&resolved))
+    }
+
     pub(super) fn record_ty(&mut self, name: &str) -> Option<Ty> {
         let mut cx = RetCtx {
             inf: self,
