@@ -410,10 +410,9 @@ impl<'a> Builder<'a> {
     /// The `util.inspect` walk, emitted from the static type.
     ///
     /// node discovers a value's shape as it goes and counts depth at run time;
-    /// here the shape is known, so the `[Object]` at the depth limit is a
-    /// constant and the field names are constants too. What the runtime is
-    /// left with is the part nothing static can answer, which is how wide each
-    /// rendered child came out.
+    /// here the shape is known, so the field names are constants. What the
+    /// runtime is left with is what nothing static can answer: how deep the
+    /// walk is and how wide each rendered child came out.
     /// A layout's properties, in one of the orders its values were made in.
     /// A value made at this layout, in the order `Object.keys` answers,
     /// which is the order the keys were written and not the layout order.
@@ -1627,8 +1626,10 @@ impl<'a> Builder<'a> {
 
     fn inspect_described(&mut self, value: Operand, source: &Ty, nested: bool) -> R<()> {
         // What the walk reads off the word is the box, whatever tag it is
-        // under, so every tagged type shares the walk.
-        let key = (nested, self.ins_hidden);
+        // under, so every tagged type shares the walk. Nothing a box holds
+        // prints without a frame, so `console.log` of one is the nested walk
+        // taken as a string.
+        let key = self.ins_hidden;
         let name = if let Some(name) = self.described_inspectors.get(&key) { name.clone() } else {
             let name = format!("ts.inspect.described.{}", self.described_inspectors.len());
             self.described_inspectors.insert(key, name.clone());
@@ -1639,7 +1640,7 @@ impl<'a> Builder<'a> {
             self.body.params.push(input);
             let entry = self.fresh();
             self.start_entry(entry);
-            let built = self.inspect_described_body(Operand::Copy(Place::Local(input)), nested);
+            let built = self.inspect_described_body(Operand::Copy(Place::Local(input)));
             self.terminate(Term::Return(None));
             let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
             self.swap_in(saved);
@@ -1648,16 +1649,22 @@ impl<'a> Builder<'a> {
             name
         };
         self.emit(StmtKind::Eval(RValue::Call { func: Callee::Static(name), args: vec![value] }));
+        if !nested {
+            let built = self.rt_call("ts_ins_take", vec![], Ty::Str, Repr::F64);
+            let text = self.materialise(built, Ty::Str, Repr::F64);
+            let rv = self.rt_call("ts_log_str", vec![text], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rv));
+        }
         Ok(())
     }
 
-    fn inspect_described_body(&mut self, value: Operand, nested: bool) -> R<()> {
+    fn inspect_described_body(&mut self, value: Operand) -> R<()> {
         let join = self.fresh();
         // What a box holds is printed as the type it went in as, which for a
         // class is then its own class's walk: a thrown `TypeError` caught as
         // `unknown` prints as one, and a function as `[Function: f]`.
         self.desc_switch(&value, None, join, |b, ty| inspectable(b.a, ty, 8), |b, raw, ty| {
-            if nested { b.ins_one(raw, ty, Repr::F64) } else { b.log_one(raw, ty, Repr::F64) }
+            b.ins_one(raw, ty, Repr::F64)
         })?;
         let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(refuse));
