@@ -55,8 +55,17 @@ void operator delete[](void *p, const std::nothrow_t &) noexcept { free(p); }
 
 // One lock for every guarded static, held across the initialiser. Recursive,
 // because an initialiser may reach another function's static; contention is
-// the first use of each, once a program.
-static pthread_mutex_t guard_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+// the first use of each, once a program. Made by attribute rather than by
+// glibc's static initialiser, which neither macOS nor wasi-libc has.
+static pthread_mutex_t guard_lock;
+static pthread_once_t guard_made = PTHREAD_ONCE_INIT;
+static void make_guard_lock() {
+  pthread_mutexattr_t recursive;
+  pthread_mutexattr_init(&recursive);
+  pthread_mutexattr_settype(&recursive, PTHREAD_MUTEX_RECURSIVE);
+  pthread_mutex_init(&guard_lock, &recursive);
+  pthread_mutexattr_destroy(&recursive);
+}
 
 extern "C" {
 // A pure virtual reached through a vtable, which a correct program never does.
@@ -66,6 +75,7 @@ __attribute__((weak, noreturn)) void __cxa_pure_virtual() {
 }
 __attribute__((weak)) int __cxa_guard_acquire(long long *g) {
   if (__atomic_load_n(reinterpret_cast<char *>(g), __ATOMIC_ACQUIRE)) return 0;
+  pthread_once(&guard_made, make_guard_lock);
   pthread_mutex_lock(&guard_lock);
   if (*reinterpret_cast<char *>(g)) {
     pthread_mutex_unlock(&guard_lock);
@@ -94,7 +104,10 @@ __attribute__((weak, noreturn)) void __throw_logic_error(const char *what) { fai
 __attribute__((weak, noreturn)) void __throw_out_of_range(const char *what) { failed(what); }
 __attribute__((weak, noreturn)) void __throw_invalid_argument(const char *what) { failed(what); }
 __attribute__((weak, noreturn)) void __throw_bad_alloc() { out_of_memory(); }
+// libc++, which wasi-sdk builds against, defines this one inline in `<new>`.
+#ifdef __GLIBCXX__
 __attribute__((weak, noreturn)) void __throw_bad_array_new_length() { out_of_memory(); }
+#endif
 __attribute__((weak, noreturn)) void __glibcxx_assert_fail(const char *file, int line, const char *function,
                                                            const char *condition) noexcept {
   fprintf(stderr, "tsllvm: %s:%d: %s: assertion '%s' failed inside a C++ library\n", file, line, function,
