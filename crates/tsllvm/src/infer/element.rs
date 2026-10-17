@@ -69,7 +69,7 @@ impl<'a> Infer<'a> {
                 At::Pattern(_) => (**e).clone().opt(),
                 _ => maybe((**e).clone()),
             },
-            Ty::Gen(e) | Ty::Iter(e) if matches!(at, At::Pattern(_)) => (**e).clone().opt(),
+            Ty::Gen(e, ..) | Ty::Iter(e) if matches!(at, At::Pattern(_)) => (**e).clone().opt(),
             // A typed array's element is a `number` at every width but the
             // `BigInt64Array` pair, whose values are not numbers at any size.
             Ty::TypedArray(p) => maybe(p.elem_ty()),
@@ -84,7 +84,7 @@ impl<'a> Infer<'a> {
         Ok(match indexable(obj) {
             Ty::Any => Ty::Array(Box::new(Ty::Any)),
             Ty::Error => Ty::Error,
-            Ty::Array(e) | Ty::Gen(e) | Ty::Iter(e) => Ty::Array(e.clone()),
+            Ty::Array(e) | Ty::Gen(e, ..) | Ty::Iter(e) => Ty::Array(e.clone()),
             Ty::ArrayMin(array, _) => (**array).clone(),
             Ty::MatchResult => Ty::Array(Box::new(Ty::Str.opt())),
             // The elements it did not name, which is a tuple of its own and

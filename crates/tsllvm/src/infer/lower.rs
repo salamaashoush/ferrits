@@ -191,6 +191,23 @@ impl<'a> Infer<'a> {
         self.lower(Span::default(), t).ok()
     }
 
+    /// What the check stage says a generator function's `return` hands back
+    /// and its `yield`s are sent, where each has a representation. A `never`
+    /// sent is a generator nobody types a `next(v)` for, and what a driver
+    /// that does not know the type sends it is held as `unknown`.
+    pub(super) fn checked_generator_parts(&mut self, func: NodeId) -> Option<(Ty, Ty)> {
+        let unit = self.file;
+        let c = self.checked();
+        let file = (*c.file_of.get(unit as usize)?)?;
+        let (_, returned, sent) = c.checker.generator_types(file, func)?;
+        let returned = self.lower(Span::default(), returned).ok()?;
+        let sent = match self.lower(Span::default(), sent).ok()? {
+            Ty::Never => Ty::Unknown,
+            t => t,
+        };
+        Some((returned, sent))
+    }
+
     /// What the check stage says calling `callee` proves.
     pub(super) fn checked_predicate(&mut self, callee: &oxc_ast::ast::Expression<'a>) -> Option<super::Predicate> {
         let unit = self.file;
@@ -1598,7 +1615,7 @@ impl<'a> Infer<'a> {
                 let v = self.raise(v)?;
                 self.checked().checker.global_type_of("Set", vec![v])?
             }
-            Ty::Gen(v) => {
+            Ty::Gen(v, ..) => {
                 let v = self.raise(v)?;
                 self.checked().checker.global_type_of("Generator", vec![v])?
             }

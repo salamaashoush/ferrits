@@ -64,7 +64,7 @@ pub(crate) use util::max_errors;
 pub use closure::{LamBody, lambda_reads_receiver, static_element_reads_this};
 pub use call::{written_name, written_object, written_prop};
 pub use sql::{Cell, SqlColumn};
-pub use decl::{ASYNC_ITERATOR, DISPOSE, ITERATOR, field_name, symbol_spelling, well_known_symbol, well_known_symbol_of, symbol_for_key, is_symbol_new, cast_to_any, define_property_call, is_integral, is_param_property, prop_name, symbolic};
+pub use decl::{ASYNC_ITERATOR, DISPOSE, ITERATOR, TO_PRIMITIVE, field_name, symbol_spelling, well_known_symbol, well_known_symbol_of, symbol_for_key, is_symbol_new, cast_to_any, define_property_call, is_integral, is_param_property, prop_name, symbolic};
 pub use call::shown_key;
 pub use expr::MATH_INTEGRAL;
 
@@ -126,10 +126,11 @@ pub struct FnSig {
     /// The body runs as a coroutine and the callable returns a promise.
     pub is_async: bool,
     /// The body is a state machine driven by `next()` and the callable returns
-    /// a generator. What `yield` hands over is `yields`; the body itself
-    /// returns nothing.
+    /// a generator. What `yield` hands over is `yields`, what its `return`
+    /// hands back is `ret`, and what a `yield` reads of `next(v)` is `sent`.
     pub is_generator: bool,
     pub yields: Ty,
+    pub sent: Ty,
     pub params: Vec<Ty>,
     pub ret: Ty,
     pub param_repr: Vec<Repr>,
@@ -161,7 +162,7 @@ impl FnSig {
             return if self.is_async {
                 Ty::AsyncGen(Box::new(self.yields.clone()))
             } else {
-                Ty::Gen(Box::new(self.yields.clone()))
+                Ty::Gen(Box::new(self.yields.clone()), Box::new(self.ret.clone()), Box::new(self.sent.clone()))
             };
         }
         if self.is_async {
@@ -789,11 +790,67 @@ impl Analysis {
         if sig.min_args != 0 { return None; }
         let result = sig.call_result();
         let elem = match &result {
-            Ty::Gen(elem) | Ty::Iter(elem) if !asynchronous => (**elem).clone(),
+            Ty::Gen(elem, ..) | Ty::Iter(elem) if !asynchronous => (**elem).clone(),
             Ty::AsyncGen(elem) if asynchronous => (**elem).clone(),
             _ => return None,
         };
         Some((sig, elem))
+    }
+
+    /// What `[Symbol.iterator]()` answers on a value of the program's own: a
+    /// class's method or a layout's member, callable without arguments.
+    pub fn iterator_of(&self, subject: &Ty) -> Option<Ty> {
+        match subject.inner() {
+            Ty::Class(c) => {
+                let sig = self.classes.get(c)?.methods.get(ITERATOR)?;
+                (sig.min_args == 0).then(|| sig.call_result())
+            }
+            Ty::Iface(i) | Ty::Shape(i) => match self.shapes.get(*i as usize)?.field(ITERATOR)?.1.ty.inner() {
+                Ty::Fn(f) if f.min_args == 0 => Some(f.ret.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// How `yield*` walks a value of the program's own whose iterator is an
+    /// object rather than a generator: `[Symbol.iterator]()` makes one, and
+    /// `next` steps it until a step says it is done. A class's members are
+    /// its methods; a layout's are its fields. `None` where either member is
+    /// missing or takes an argument it cannot be called without.
+    pub fn iteration_protocol(&self, subject: &Ty) -> Option<IterationProtocol> {
+        let iterator = self.iterator_of(subject)?;
+        let (next_params, next_rest, step) = match iterator.inner() {
+            Ty::Class(c) => {
+                let sig = self.classes.get(c)?.methods.get("next")?;
+                (sig.params.clone(), sig.rest, sig.call_result())
+            }
+            Ty::Iface(i) | Ty::Shape(i) => match self.shapes.get(*i as usize)?.field("next")?.1.ty.inner() {
+                Ty::Fn(f) => (f.params.clone(), f.rest, f.ret.clone()),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let variants = self.layout_members(step.inner()).unwrap_or_else(|| vec![step.inner().clone()]);
+        let (mut yielded, mut returned) = (Vec::new(), Vec::new());
+        for v in &variants {
+            let fields = self.member_fields(&match v {
+                Ty::Shape(i) => FieldOwner::Shape(*i),
+                Ty::Class(c) => FieldOwner::Class(c.clone()),
+                _ => return None,
+            });
+            let value = fields.iter().find(|f| f.name == "value").map(|f| f.ty.clone()).unwrap_or(Ty::Undef);
+            let done = fields.iter().find(|f| f.name == "done").map(|f| f.ty.clone()).unwrap_or(Ty::Undef);
+            match done.inner() {
+                Ty::BoolLit(true) => returned.push(value),
+                Ty::BoolLit(false) | Ty::Undef => yielded.push(value),
+                _ => {
+                    yielded.push(value.clone());
+                    returned.push(value);
+                }
+            }
+        }
+        Some(IterationProtocol { iterator, next_params, next_rest, step, yielded, returned })
     }
 
     /// The key a static member's body is typed under, for the member as
@@ -1407,7 +1464,7 @@ impl Analysis {
             Ty::Set(e) => Ty::Set(Box::new(self.viewed_ty(e))),
             Ty::Promise(e) => Ty::Promise(Box::new(self.viewed_ty(e))),
             Ty::Iter(e) => Ty::Iter(Box::new(self.viewed_ty(e))),
-            Ty::Gen(e) => Ty::Gen(Box::new(self.viewed_ty(e))),
+            Ty::Gen(e, r, n) => Ty::Gen(Box::new(self.viewed_ty(e)), Box::new(self.viewed_ty(r)), Box::new(self.viewed_ty(n))),
             Ty::AsyncGen(e) => Ty::AsyncGen(Box::new(self.viewed_ty(e))),
             Ty::Map(k, v) => Ty::Map(Box::new(self.viewed_ty(k)), Box::new(self.viewed_ty(v))),
             Ty::Tuple(items) => {
@@ -2804,6 +2861,19 @@ pub struct LoopGuard {
     pub guarded: Vec<SymbolId>,
 }
 
+/// What `Analysis::iteration_protocol` answers: the iterator, what its `next`
+/// takes and answers, and the `value` of each kind of step, those that hand a
+/// value over and those that end the walk with one.
+#[derive(Clone, Debug)]
+pub struct IterationProtocol {
+    pub iterator: Ty,
+    pub next_params: Vec<Ty>,
+    pub next_rest: bool,
+    pub step: Ty,
+    pub yielded: Vec<Ty>,
+    pub returned: Vec<Ty>,
+}
+
 /// A discriminated union of object shapes.
 ///
 /// Every member is a layout, and every member gives the discriminant field a
@@ -3015,11 +3085,6 @@ pub struct Decl<'a> {
     /// against. `None` for a `new`, whose answer is the class and not a type
     /// the declaration wrote.
     pub ret: Option<&'a TSType<'a>>,
-    /// Whether the declaration is a signature on a value, whose one entry
-    /// already holds a parameter nothing settles as `unknown`: that is then
-    /// the answer for it, which is what `tsc` infers too. A generic
-    /// `function` is compiled per instantiation and refuses the same.
-    pub on_value: bool,
 }
 
 /// A call signature with type parameters of its own, on a value.
@@ -3486,9 +3551,11 @@ pub struct Lambda {
     pub is_async: bool,
     /// Whether the body is a `function*`, compiled as a generator's state
     /// machine with a spawner in front that hands back the generator, and
-    /// what each `yield` hands over.
+    /// what each `yield` hands over and reads of what `next(v)` sent. What its
+    /// `return` hands back is `ret`.
     pub is_generator: bool,
     pub yields: Ty,
+    pub sent: Ty,
     /// Whether the last parameter is a rest, and how few arguments a call may
     /// pass, as the type the checker answered for this lambda says.
     ///
@@ -3518,6 +3585,19 @@ pub struct Lambda {
     /// a value and not with an array, so its one parameter is the position's
     /// and `args` is a tuple built from it as the body starts.
     pub spread_rest: Option<usize>,
+}
+
+impl Lambda {
+    /// What calling it answers: the body's `ret`, or the promise or the
+    /// generator a coroutine body is driven through.
+    pub fn call_result(&self) -> Ty {
+        match (self.is_generator, self.is_async) {
+            (true, false) => Ty::Gen(Box::new(self.yields.clone()), Box::new(self.ret.clone()), Box::new(self.sent.clone())),
+            (true, true) => Ty::AsyncGen(Box::new(self.yields.clone())),
+            (false, true) => Ty::Promise(Box::new(self.ret.clone())),
+            (false, false) => self.ret.clone(),
+        }
+    }
 }
 
 impl Analysis {
@@ -5149,9 +5229,13 @@ fn erase_ty(t: &mut Ty) {
         | Ty::Set(e)
         | Ty::Promise(e)
         | Ty::Iter(e)
-        | Ty::Gen(e)
         | Ty::AsyncGen(e)
         | Ty::Group(e) => erase_ty(e),
+        Ty::Gen(e, r, n) => {
+            erase_ty(e);
+            erase_ty(r);
+            erase_ty(n);
+        }
         Ty::Opt(e, _) => erase_ty(e),
         Ty::Map(k, v) => {
             erase_ty(k);

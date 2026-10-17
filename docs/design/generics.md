@@ -223,6 +223,17 @@ Four things it reads, past a parameter declared as the variable itself:
   refused here rather than widened to the union `tsc` infers, which is the
   direction that never accepts what `tsc` rejects.
 
+What none of those settles, and the check stage's own inference for the call
+does not either, is its default, then its constraint, then `unknown`, which is
+what `tsc` infers for a parameter with no candidates. The last used to be a
+refusal for a generic function, compiled per instantiation, and an answer only
+for a signature on a value. `Effect.gen` is why it is an answer for both: its
+implementation is generic in a `Self` that only the overload taking `self`
+mentions, so a call passing just the body leaves `Self` to nothing, and an
+implementation written for every `Self` holds for `unknown`. What crosses into
+an instance at `unknown` is converted on the way, so the instance is slower
+where a better answer existed and never reads a value as the wrong type.
+
 A namespace reaches a generic the way a name does. `Ns.map(...)` knew only the
 export list's `func`, which a generic name is not in: its body is compiled once
 per set of type arguments and there is no one signature to export. Three

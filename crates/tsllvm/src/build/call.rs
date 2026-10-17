@@ -502,6 +502,22 @@ impl<'a> Builder<'a> {
         args
     }
 
+    /// `lower_arguments` for values already in hand, each converted to the
+    /// parameter it lands in, a rest's packed into its array.
+    pub(in crate::build) fn pack_operands(
+        &mut self, values: Vec<(Operand, Ty, Repr)>, span: Span, params: &[Ty], reprs: &[Repr], rest: bool,
+    ) -> R<PackedArguments> {
+        let mut pack = ArgumentPack::new(params, reprs, rest, false);
+        for (value, ty, repr) in values {
+            pack.add_count(self, Operand::Const(Const::Int(1)));
+            let Some((want, wr)) = pack.expected(self) else { continue };
+            let (rv, t, r) = self.convert(RValue::Use(value), ty, repr, &want, wr);
+            let value = self.materialise(rv, t, r);
+            pack.push(self, value);
+        }
+        pack.finish(self, span)
+    }
+
     pub(in crate::build) fn lower_arguments(
         &mut self,
         arguments: &'a [Argument<'a>],
@@ -2045,7 +2061,7 @@ impl<'a> Builder<'a> {
         // mapped call is the *source's* element type and
         // not the answer's.
         let src_ty = match at.inner() {
-            Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) | Ty::Gen(x) => {
+            Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) | Ty::Gen(x, ..) => {
                 Ty::Array(Box::new((**x).clone()))
             }
             Ty::Str => Ty::Array(Box::new(Ty::Str)),
@@ -2105,7 +2121,7 @@ impl<'a> Builder<'a> {
                 RValue::Use(out)
             }
             // Drained a step at a time, as `[...g]` drains one.
-            Ty::Gen(el) => {
+            Ty::Gen(el, ..) => {
                 let el = (**el).clone();
                 let er = self.elem_r(&el);
                 let (size, _) = el.layout(er, self.a.target);
@@ -4028,12 +4044,13 @@ impl<'a> Builder<'a> {
                 // planned before that happened.
                 return self.iter_flat_map(recv, &e, c, ty, repr, m_span);
             }
-            Ty::Gen(elem) => {
+            Ty::Gen(elem, returned, sent) => {
                 if prop != "next" {
                     return err(self.file, m_span, format!("`{base}` has no method `{prop}`"));
                 }
-                let e = (**elem).clone();
-                return self.gen_next(recv, e, ty);
+                let (elem, returned, sent) = ((**elem).clone(), (**returned).clone(), (**sent).clone());
+                let arg = c.arguments.first().and_then(|a| a.as_expression());
+                return self.gen_next(recv, (&elem, &returned, &sent), arg, ty);
             }
             Ty::Group(elem) => {
                 let e = (**elem).clone();

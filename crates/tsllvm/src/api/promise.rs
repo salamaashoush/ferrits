@@ -65,7 +65,7 @@ fn element(r: &dyn Ret, what: &str) -> Result<Ty, String> {
     let Some(t) = r.args().first() else {
         return Err(format!("`Promise.{what}` needs an iterable of promises"));
     };
-    let (Ty::Array(inner) | Ty::Set(inner) | Ty::Iter(inner) | Ty::Gen(inner)) = t.inner() else {
+    let (Ty::Array(inner) | Ty::Set(inner) | Ty::Iter(inner) | Ty::Gen(inner, ..)) = t.inner() else {
         return Err(format!("`Promise.{what}` needs an iterable of promises"));
     };
     Ok(match inner.inner() {

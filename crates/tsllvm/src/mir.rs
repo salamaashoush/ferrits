@@ -1793,7 +1793,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Set(_)
         | Ty::Promise(_)
         | Ty::Iter(_)
-        | Ty::Gen(_)
+        | Ty::Gen(..)
         | Ty::AsyncGen(_)
         | Ty::Controller
         | Ty::Signal

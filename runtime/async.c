@@ -3427,9 +3427,19 @@ typedef struct TsGen {
   void (*resume)(void *);
   void *frame;
   void (*drop_frame)(void *);
-  uint64_t value;   // the value the last `yield` handed over, as raw bits
-  const TsElemOps *value_ops;  // how to count it, from the yielded type
+  // The value the last `yield` handed over, as raw bits, and how to count it,
+  // from the yielded type. Once the body has returned a value it is that
+  // value and its type's operations instead, until the step reporting the end
+  // has been read.
+  uint64_t value;
+  const TsElemOps *value_ops;
+  // What `next(v)` sent, which the `yield` it resumes reads, tagged with the
+  // operations of the type the caller sent it as. The body takes it during
+  // that resumption or it is released when the resumption ends.
+  uint64_t sent;
+  const TsElemOps *sent_ops;
   int32_t yielded;  // set by ts_gen_yield, cleared before each entry
+  int32_t returned; // set by ts_gen_return: `value` is what the body returned
   int32_t done;
   int32_t started;
   int32_t closing;
@@ -3449,13 +3459,26 @@ void *ts_gen_new(void (*resume)(void *), void *frame, void (*drop_frame)(void *)
   return g;
 }
 
-// What the generator is still holding from its last `yield`.
-static void gen_release_value(TsGen *g) {
-  if (!g->value_ops || !g->value_ops->drop || !g->value) return;
+static void gen_release_bits(uint64_t *bits, const TsElemOps *ops) {
+  if (!ops || !ops->drop || !*bits) {
+    *bits = 0;
+    return;
+  }
   void *v;
-  memcpy(&v, &g->value, sizeof v);
-  g->value_ops->drop(v);
-  g->value = 0;
+  memcpy(&v, bits, sizeof v);
+  ops->drop(v);
+  *bits = 0;
+}
+
+// What the generator is still holding from its last `yield` or its `return`.
+static void gen_release_value(TsGen *g) {
+  gen_release_bits(&g->value, g->value_ops);
+  g->returned = 0;
+}
+
+static void gen_release_sent(TsGen *g) {
+  gen_release_bits(&g->sent, g->sent_ops);
+  g->sent_ops = NULL;
 }
 
 void ts_gen_dup(TsGen *g) {
@@ -3479,6 +3502,7 @@ void ts_gen_drop(TsGen *g) {
 #endif
   if (--g->rc > 0) return;
   gen_release_value(g);
+  gen_release_sent(g);
   if (g->frame && g->drop_frame) g->drop_frame(g->frame);
   g->frame = NULL;
   tsi_bump_free(g, sizeof(TsGen));
@@ -3489,19 +3513,26 @@ TS_ELEM_OPS(ts_elem_gen, TsGen, ts_gen_dup, ts_gen_drop);
 // Run to the next `yield`, or to the end. Answers whether a value came back.
 int32_t ts_gen_next(TsGen *g) {
   TsLoop *lp = cur_loop();
-  if (!g || g->done) return 0;
+  if (!g) return 0;
+  // The previous turn's value has been read by now, and the generator is the
+  // only thing still holding it. A finished generator's steps carry nothing
+  // after the one that reported its end.
+  gen_release_value(g);
+  if (g->done) {
+    gen_release_sent(g);
+    return 0;
+  }
   TsGen *prev = lp->cur_gen;
   lp->cur_gen = g;
-  // The previous turn's value has been read by now, and the generator is the
-  // only thing still holding it.
-  gen_release_value(g);
   g->yielded = 0;
   g->started = 1;
   g->resume(g->frame);
   lp->cur_gen = prev;
+  // What was sent and not read is the caller's value nobody took.
+  gen_release_sent(g);
   if (!g->yielded) {
     g->done = 1;
-    gen_release_value(g);
+    if (!g->returned) gen_release_value(g);
     // Nothing is live across the end of the body, so the frame can go now
     // rather than waiting for the last reference to the generator.
     if (g->frame && g->drop_frame) g->drop_frame(g->frame);
@@ -3510,6 +3541,63 @@ int32_t ts_gen_next(TsGen *g) {
   if (g->failed) ts_throw(tsi_exc, tsi_exc_ops);
   return g->yielded;
 }
+
+// `next(v)`: what the `yield` it resumes evaluates to. The generator owns it
+// until that `yield` takes it.
+void ts_gen_send(TsGen *g, uint64_t bits, const TsElemOps *ops) {
+  if (!g || g->done) {
+    gen_release_bits(&bits, ops);
+    return;
+  }
+  gen_release_sent(g);
+  g->sent = bits;
+  g->sent_ops = ops;
+}
+
+// The value the running generator was resumed with, handed to the `yield`
+// that reads it, which owns it from here. `undefined` where nothing was sent.
+uint64_t ts_gen_take_sent(void) {
+  TsGen *g = cur_loop()->cur_gen;
+  if (!g) return 0;
+  uint64_t bits = g->sent;
+  g->sent = 0;
+  return bits;
+}
+
+// What the sent value was sent as, which the `yield` reading it converts from.
+const TsElemOps *ts_gen_sent_ops(void) {
+  TsGen *g = cur_loop()->cur_gen;
+  return g ? g->sent_ops : NULL;
+}
+
+// `yield*` passing on to the generator it delegates to what the running one
+// was resumed with.
+void ts_gen_forward_sent(TsGen *inner) {
+  TsGen *g = cur_loop()->cur_gen;
+  if (!g || !inner) return;
+  uint64_t bits = g->sent;
+  const TsElemOps *ops = g->sent_ops;
+  g->sent = 0;
+  g->sent_ops = NULL;
+  ts_gen_send(inner, bits, ops);
+}
+
+// `return v` out of a generator's body: the value the step reporting its end
+// carries, owned by the generator until that step has been read.
+void ts_gen_return(uint64_t bits, const TsElemOps *ops) {
+  TsGen *g = cur_loop()->cur_gen;
+  if (!g) {
+    gen_release_bits(&bits, ops);
+    return;
+  }
+  gen_release_value(g);
+  g->value = bits;
+  g->value_ops = ops;
+  g->returned = 1;
+}
+
+// Whether the step just taken ended on a value the body returned.
+int32_t ts_gen_returned(TsGen *g) { return g && g->returned; }
 
 void ts_gen_reject_current(void) {
   TsGen *g = cur_loop()->cur_gen;

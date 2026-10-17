@@ -1627,6 +1627,15 @@ impl<'a> Builder<'a> {
         };
         let (rrv, rt, rr) = self.expr(&a.right)?;
         let right = self.materialise(rrv, rt.clone(), rr);
+        // A side whose type does not say which addition this is: the sum is
+        // what the two hold decides, read back as the target's type.
+        let untyped = |t: &Ty| matches!(t.inner(), Ty::Unknown | Ty::Any | Ty::Sum(_));
+        if a.operator == AssignmentOperator::Addition && (untyped(old_ty) || untyped(&rt)) {
+            let sum = self.dynamic_add((old, old_ty.clone(), old_repr), (right, rt, rr), a.span)?;
+            let (rv, t, r) = self.checked_narrow(RValue::Use(sum), Ty::Unknown, Repr::F64, value_ty)?;
+            let (rv, t, r) = self.convert(rv, t, r, value_ty, value_repr);
+            return Ok((self.materialise(rv, t.clone(), r), t, r));
+        }
         let (rv, repr) = if ty == Ty::BigInt {
             let Some(op) = binary_of(a.operator) else {
                 return err(self.file, a.span, format!(

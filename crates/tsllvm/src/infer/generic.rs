@@ -118,7 +118,7 @@ impl<'a> Infer<'a> {
     /// already names.
     pub(super) fn iterable_elem(&self, t: &Ty) -> Option<Ty> {
         match t.inner() {
-            Ty::Array(e) | Ty::Set(e) | Ty::Gen(e) | Ty::AsyncGen(e) | Ty::Iter(e) => Some((**e).clone()),
+            Ty::Array(e) | Ty::Set(e) | Ty::Gen(e, ..) | Ty::AsyncGen(e) | Ty::Iter(e) => Some((**e).clone()),
             Ty::TypedArray(_) => Some(Ty::Num),
             Ty::Str => Some(Ty::Str),
             Ty::Map(k, v) => Some(Ty::tuple(vec![(**k).clone(), (**v).clone()])),
@@ -160,7 +160,7 @@ impl<'a> Infer<'a> {
     /// The concrete iterable this argument is, where the parameter asks for
     /// any of them and the argument is not already one.
     ///
-    /// `Iterable<T>` resolves to `Ty::Gen(T)`, which is one shape: a parameter
+    /// `Iterable<T>` resolves to `Ty::Gen(T, ..)`, which is one shape: a parameter
     /// declared that way took a generator and refused the array, set, string
     /// and map that are every other thing `for...of` walks. The callee is
     /// specialised on what it was handed instead, which is the answer a
@@ -168,8 +168,17 @@ impl<'a> Infer<'a> {
     /// already gets; a body reaching for something only a generator has is
     /// then a refusal in that body rather than a wrong answer here.
     fn iterable_override(&mut self, want: &Ty, got: &Ty) -> Option<Ty> {
-        let Ty::Gen(elem) = want.inner() else { return None };
-        if matches!(got.inner(), Ty::Gen(_) | Ty::AsyncGen(_)) {
+        let Ty::Gen(elem, returned, sent) = want.inner() else { return None };
+        // A generator whose type says nothing of what it returns or is sent,
+        // `Generator<T>` with both at `any`, takes the generator it was
+        // handed as it is: what its last step carries is then the value that
+        // generator returns rather than an `any` nothing can be done with.
+        if let Ty::Gen(_, got_returned, got_sent) = got.inner() {
+            let loose = |t: &Ty| matches!(t, Ty::Any | Ty::Unknown);
+            let differs = (loose(returned) && got_returned != returned) || (loose(sent) && got_sent != sent);
+            return (differs && self.compatible(got, want)).then(|| got.inner().clone());
+        }
+        if matches!(got.inner(), Ty::AsyncGen(_)) {
             return None;
         }
         let step = self.iterable_elem(got)?;
@@ -297,7 +306,6 @@ impl<'a> Infer<'a> {
                 params: &f.params.items,
                 rest: f.params.rest.as_ref().and_then(|r| rest_type(r)),
                 ret: f.return_type.as_ref().map(|a| &a.type_annotation),
-                on_value: false,
             },
             &c.arguments,
             hint,
@@ -358,9 +366,9 @@ impl<'a> Infer<'a> {
                 // is not generic. Hardcoding `Ty::Void` here made an
                 // instantiated `AsyncGenerator<T>` hand over nothing:
                 // `for await (const x of g("tick"))` bound `x` to a `void`.
-                let yields = self.yields_of(&declared, f.generator, f.r#async, m.span);
+                let (yields, returned, sent) = self.yields_of(&declared, f.generator, f.r#async, m.span);
                 let ret = if f.generator {
-                    Ty::Void
+                    returned
                 } else {
                     super::decl::unwrap_async(declared, f.r#async)
                 };
@@ -373,6 +381,7 @@ impl<'a> Infer<'a> {
                     is_async: f.r#async,
                     is_generator: f.generator,
                     yields,
+                    sent,
                     ll_name: format!(
                         "@ts.{cname}.{}",
                         crate::infer::symbolic(&mangled)
@@ -689,7 +698,6 @@ impl<'a> Infer<'a> {
                 params: &g.decl.params().items,
                 rest: g.decl.params().rest.as_ref().and_then(|r| rest_type(r)),
                 ret: g.decl.return_type().map(|a| &a.type_annotation),
-                on_value: false,
             },
             &c.arguments,
             hint,
@@ -713,7 +721,7 @@ impl<'a> Infer<'a> {
         arguments: &'a [Argument<'a>],
         ctx: Option<&Ty>,
     ) -> Option<HashMap<String, Ty>> {
-        let Decl { params: decl_params, rest: decl_rest, ret: decl_ret, on_value } = decl;
+        let Decl { params: decl_params, rest: decl_rest, ret: decl_ret } = decl;
         let CallSite { span, node: call } = site;
         let mut out: HashMap<String, Ty> = HashMap::default();
         for (p, w) in gparams.iter().zip(written) {
@@ -853,18 +861,12 @@ impl<'a> Infer<'a> {
                 out.insert(p.name.clone(), t);
                 continue;
             }
-            if on_value {
-                out.insert(p.name.clone(), Ty::Unknown);
-                continue;
-            }
-            self.err(
-                span,
-                format!(
-                    "`{g_name}` cannot tell what `{}` is here; write it as `{g_name}<...>`",
-                    p.name
-                ),
-            );
-            return None;
+            // Nothing inferred it, the check stage included, which `tsc`
+            // reads as `unknown`: an implementation generic in a parameter
+            // its public overload does not have, `Effect.gen`'s `Self` where
+            // the call passed no `self`, has to hold for every type and so
+            // for that one, and what crosses into the instance is converted.
+            out.insert(p.name.clone(), Ty::Unknown);
         }
         // What the declaration says the argument may be, against what it turned
         // out to be. A constraint was a bound on the fallback above and nothing
@@ -1551,13 +1553,18 @@ impl<'a> Infer<'a> {
         self.file = save_file;
 
         // The same question, for a free function. A generator's `ret` is
-        // nothing and what a caller sees is built from `yields`.
+        // what its `return` hands back and what a caller sees is built from
+        // that and `yields`.
         // A generator that did not say what it yields is read for it below,
         // once the instance has the signature its body is typed under.
         let unsaid = g.decl.is_generator() && g.decl.return_type().is_none();
-        let yields = if unsaid { Ty::Void } else { self.yields_of(&declared, g.decl.is_generator(), g.decl.is_async(), g.decl.span()) };
+        let (yields, returned, sent) = if unsaid {
+            (Ty::Void, Ty::Void, Ty::Unknown)
+        } else {
+            self.yields_of(&declared, g.decl.is_generator(), g.decl.is_async(), g.decl.span())
+        };
         let ret = if g.decl.is_generator() {
-            Ty::Void
+            returned
         } else {
             super::decl::unwrap_async(declared, g.decl.is_async())
         };
@@ -1572,6 +1579,7 @@ impl<'a> Infer<'a> {
                 is_async: g.decl.is_async(),
                 is_generator: g.decl.is_generator(),
                 yields,
+                sent,
                 ll_name: format!("@ts.{name}"),
                 params,
                 ret,
@@ -1888,7 +1896,6 @@ impl<'a> Infer<'a> {
                 params: ctor.map(|(items, _)| items.as_slice()).unwrap_or(empty),
                 rest: ctor.and_then(|(_, rest)| rest),
                 ret: None,
-                on_value: false,
             },
             &n.arguments,
             None,
@@ -2088,7 +2095,7 @@ impl<'a> Infer<'a> {
 /// different one, or is an iterable a call may hand any of.
 fn holds_layout(t: &Ty) -> bool {
     match t.inner() {
-        Ty::Shape(_) | Ty::Union(_) | Ty::Gen(_) | Ty::Unknown => true,
+        Ty::Shape(_) | Ty::Union(_) | Ty::Gen(..) | Ty::Unknown => true,
         Ty::Array(e) | Ty::Set(e) => holds_layout(e),
         Ty::Map(_, v) => holds_layout(v),
         Ty::Tuple(items) => items.iter().any(holds_layout),

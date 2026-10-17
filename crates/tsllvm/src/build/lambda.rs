@@ -262,15 +262,7 @@ impl<'a> Builder<'a> {
             self.swap_in(saved);
             self.extra.push(spawner?);
         }
-        let ret = if lam.is_async || lam.is_generator {
-            match (lam.is_generator, lam.is_async) {
-                (true, false) => Ty::Gen(Box::new(lam.yields.clone())),
-                (true, true) => Ty::AsyncGen(Box::new(lam.yields.clone())),
-                (false, _) => Ty::Promise(Box::new(lam.ret.clone())),
-            }
-        } else {
-            lam.ret.clone()
-        };
+        let ret = lam.call_result();
 
         let mut sig = crate::ty::FnTy::with_rest(lam.params.clone(), ret, lam.min_args, lam.rest);
         sig.this_param = lam.this_param.clone().map(Box::new);
@@ -826,11 +818,12 @@ impl<'a> Builder<'a> {
     fn build_lambda_spawner(&mut self, lam: &crate::infer::Lambda, frame: u32, env_shape: u32) -> R<Body> {
         // A generator hands back the suspended state machine, and an async
         // generator one whose every step is a promise.
-        let (out, helper, held) = match (lam.is_generator, lam.is_async) {
-            (true, false) => (Ty::Gen(Box::new(lam.yields.clone())), "ts_gen_new", lam.yields.clone()),
-            (true, true) => (Ty::AsyncGen(Box::new(lam.yields.clone())), "ts_agen_new", lam.yields.clone()),
-            (false, _) => (Ty::Promise(Box::new(lam.ret.clone())), "ts_spawn", lam.ret.clone()),
+        let (helper, held) = match (lam.is_generator, lam.is_async) {
+            (true, false) => ("ts_gen_new", lam.yields.clone()),
+            (true, true) => ("ts_agen_new", lam.yields.clone()),
+            (false, _) => ("ts_spawn", lam.ret.clone()),
         };
+        let out = lam.call_result();
         self.body = Body::new(
             lam.ll_name.trim_start_matches('@').to_string(),
             (out.clone(), Repr::F64),
@@ -1178,7 +1171,9 @@ impl<'a> Builder<'a> {
         match body {
             LamBody::Block(fb) => {
                 self.scoped(&fb.statements)?;
-                if lam.ret == Ty::Void {
+                // A generator that runs off its end returns nothing, which the
+                // step reporting its end reads as `undefined`.
+                if lam.ret == Ty::Void || (lam.is_generator && !lam.is_async) {
                     self.terminate(Term::Return(None));
                 } else if crate::infer::check::voidable_ret(&lam.ret) {
                     // A declared return that admits the absence is one a body may
@@ -1563,11 +1558,7 @@ impl<'a> Builder<'a> {
             // function hands back the promise its task will settle. An async
             // generator is the first: what it hands back is stepped, and each
             // step is a promise of its own.
-            let out_ty = match (sig.is_generator, sig.is_async) {
-                (true, false) => Ty::Gen(Box::new(sig.yields.clone())),
-                (true, true) => Ty::AsyncGen(Box::new(sig.yields.clone())),
-                (false, _) => Ty::Promise(Box::new(sig.ret.clone())),
-            };
+            let out_ty = sig.call_result();
             self.body = Body::new(name.clone(), (out_ty.clone(), Repr::F64));
             self.body.self_class = self_class.map(|c| c.to_string());
             self.vars.clear();

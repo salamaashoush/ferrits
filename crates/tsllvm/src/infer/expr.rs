@@ -114,7 +114,7 @@ impl<'a> Infer<'a> {
             return e;
         }
         match t.inner() {
-            Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) | Ty::Gen(x) => (**x).clone(),
+            Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) | Ty::Gen(x, ..) => (**x).clone(),
             Ty::TypedArray(p) => p.elem_ty(),
             Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => Ty::Str,
             Ty::Tuple(items) => {
@@ -285,6 +285,53 @@ impl<'a> Infer<'a> {
                 .get(*u as usize)
                 .is_some_and(|s| s.members.iter().any(|m| f(m.inner()))),
             _ => false,
+        }
+    }
+
+    /// What `yield* subject` hands over, one at a time, and what it is worth
+    /// once `subject` is done: a generator's `return`, the `value` of the
+    /// step that ends an iterator of the program's own, and `undefined` for a
+    /// walk over a collection. What the enclosing generator is sent is passed
+    /// on to the one it delegates to, so the second has to take it.
+    pub(super) fn delegated(&mut self, subject: &Ty, span: Span) -> Option<(Ty, Ty)> {
+        let returned_value = |r: &Ty| if matches!(r, Ty::Void) { Ty::Undef } else { r.clone() };
+        match subject.inner() {
+            Ty::Gen(t, r, n) => {
+                let sent = self.cur_sent();
+                self.compatible(&sent, n);
+                Some(((**t).clone(), returned_value(r)))
+            }
+            Ty::Array(t) | Ty::Iter(t) | Ty::Set(t) => Some(((**t).clone(), Ty::Undef)),
+            Ty::Str => Some((Ty::Str, Ty::Undef)),
+            // Delegating to an async generator suspends on every step, which
+            // only an `async function*` can do.
+            Ty::AsyncGen(t) => {
+                if !self.in_async {
+                    self.err(span, format!("`yield* {}` suspends, so it needs an `async function*`", self.a.show(subject)));
+                }
+                Some(((**t).clone(), Ty::Undef))
+            }
+            Ty::Class(_) | Ty::Iface(_) | Ty::Shape(_) => {
+                let iterator = self.a.iterator_of(subject)?;
+                if matches!(iterator.inner(), Ty::Gen(..) | Ty::Iter(_)) {
+                    return self.delegated(&iterator, span);
+                }
+                let p = self.a.iteration_protocol(subject)?;
+                let yielded = self.join_types(p.yielded)?;
+                let returned = if p.returned.is_empty() { Ty::Undef } else { self.join_types(p.returned)? };
+                // `next(received)`, so the one parameter takes what was sent.
+                let takes = match (p.next_rest, p.next_params.first()) {
+                    (true, Some(Ty::Array(e))) => Some((**e).clone()),
+                    (false, Some(t)) => Some(t.clone()),
+                    _ => None,
+                };
+                if let Some(takes) = takes {
+                    let sent = self.cur_sent();
+                    self.compatible(&sent, &takes);
+                }
+                Some((yielded, returned))
+            }
+            _ => None,
         }
     }
 
@@ -1054,75 +1101,54 @@ impl<'a> Infer<'a> {
                     other => other.clone(),
                 }
             }
-            // `yield v` hands `v` to whoever called `next()`. What comes back
-            // in is always `undefined`, because `next(v)` with an argument is
-            // an error: carrying the sent value would need the third parameter
-            // of `Generator`, which nothing here reads.
+            // `yield v` hands `v` to whoever called `next()`, and is what the
+            // next `next(v)` sends back in.
             Expression::YieldExpression(y) => {
                 let Some(want) = self.yield_ty.clone() else {
                     self.err(y.span, "`yield` outside a generator function");
                     return Ty::Undef;
                 };
-                // `yield* inner` hands over everything `inner` hands over.
-                // Its own value is `inner`'s `return` value, which is always
-                // `undefined` here because a generator that returns one is
-                // rejected above.
                 // A generator that did not say what it yields is read once for
                 // it: what each `yield` hands over is recorded, and nothing is
                 // held to a type there is not one of yet.
                 if self.yield_probe.is_some() {
-                    let handed = match &y.argument {
+                    let (handed, value) = match &y.argument {
                         Some(e) => {
                             let got = self.tc_expr(e, None);
                             if y.delegate {
-                                match got.inner() {
-                                    Ty::Gen(t) | Ty::AsyncGen(t) | Ty::Array(t) | Ty::Iter(t) | Ty::Set(t) => (**t).clone(),
-                                    Ty::Str => Ty::Str,
-                                    _ => Ty::Error,
-                                }
+                                self.delegated(&got, e.span()).unwrap_or((Ty::Error, Ty::Error))
                             } else {
-                                got.widen_lits()
+                                (got.widen_lits(), self.cur_sent())
                             }
                         }
-                        None => Ty::Undef,
+                        None => (Ty::Undef, self.cur_sent()),
                     };
                     if let Some(seen) = &mut self.yield_probe
                         && !seen.contains(&handed)
                     {
                         seen.push(handed);
                     }
-                    return Ty::Undef;
+                    return value;
                 }
+                // `yield* inner` hands over everything `inner` hands over, and
+                // is what `inner` returns once it is done.
                 if y.delegate {
                     let Some(e) = &y.argument else {
                         self.err(y.span, "`yield*` needs something to delegate to");
                         return Ty::Undef;
                     };
                     let got = self.tc_expr(e, None);
-                    let inner = match got.inner() {
-                        Ty::Gen(t) | Ty::Array(t) | Ty::Iter(t) | Ty::Set(t) => (**t).clone(),
-                        Ty::Str => Ty::Str,
-                        // Delegating to an async generator suspends on every
-                        // step, which only an `async function*` can do.
-                        Ty::AsyncGen(t) => {
-                            if !self.in_async {
-                                self.err(
-                                    e.span(),
-                                    format!("`yield* {}` suspends, so it needs an `async function*`", self.a.show(&got)),
-                                );
-                            }
-                            (**t).clone()
-                        }
-                        other => {
+                    let Some((inner, returned)) = self.delegated(&got, e.span()) else {
+                        if got != Ty::Error {
                             self.err(
                                 e.span(),
-                                format!("`yield*` needs a generator, array, iterator, set or string, got `{}`", self.a.show(other)),
+                                format!("`yield*` needs a generator, array, iterator, set or string, got `{}`", self.a.show(&got)),
                             );
-                            return Ty::Undef;
                         }
+                        return Ty::Error;
                     };
                     self.check_assign(e.span(), &inner, &want);
-                    return Ty::Undef;
+                    return returned;
                 }
                 match &y.argument {
                     Some(e) => {
@@ -1135,7 +1161,7 @@ impl<'a> Infer<'a> {
                         }
                     }
                 }
-                Ty::Undef
+                self.cur_sent()
             }
             // `this.#x` is an ordinary field under a name no ordinary property
             // can collide with, so the layout carries it like any other.
@@ -1650,7 +1676,19 @@ impl<'a> Infer<'a> {
                         let big = target.inner() == &Ty::BigInt
                             && got.inner() == &Ty::BigInt
                             && a.operator != AssignmentOperator::ShiftRightZeroFill;
-                        let ok = (target.is_num() && got.is_num())
+                        // An `any` on either side of `+=` is the dynamic
+                        // `+`, whose answer is read back as the target's.
+                        let untyped = |t: &Ty| matches!(t.inner(), Ty::Unknown | Ty::Any | Ty::Sum(_));
+                        let dynamic = a.operator == AssignmentOperator::Addition
+                            && (untyped(&target) || untyped(&got))
+                            && got != Ty::Void;
+                        if dynamic {
+                            for t in [&target, &got, &Ty::Str, &Ty::Num, &Ty::BigInt] {
+                                self.compatible(t, &Ty::Unknown);
+                            }
+                        }
+                        let ok = dynamic
+                            || (target.is_num() && got.is_num())
                             || big
                             || (target == Ty::Str
                                 && a.operator == AssignmentOperator::Addition
@@ -3154,6 +3192,21 @@ impl<'a> Infer<'a> {
                     );
                 }
                 Ty::BigInt
+            }
+            // `+` where a side's type does not say which addition it is, an
+            // `any` read off a generator's return or a union of a string and
+            // a number: what each side holds at run time decides, as it does
+            // in JavaScript, and the answer is held as what it turned out to
+            // be. Both sides go in as `unknown`s, and so does the answer.
+            B::Addition
+                if [&l, &r].iter().any(|t| matches!(t.inner(), Ty::Unknown | Ty::Any | Ty::Sum(_)))
+                    && printable(&l)
+                    && printable(&r) =>
+            {
+                for t in [&l, &r, &Ty::Str, &Ty::Num, &Ty::BigInt] {
+                    self.compatible(t, &Ty::Unknown);
+                }
+                Ty::Unknown
             }
             B::Addition | B::Subtraction | B::Multiplication | B::Division | B::Remainder
             | B::Exponential => {

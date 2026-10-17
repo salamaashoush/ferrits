@@ -353,7 +353,7 @@ pub(super) fn recv_args(recv: &Ty) -> Vec<Ty> {
         | Ty::Set(e)
         | Ty::Promise(e)
         | Ty::Iter(e)
-        | Ty::Gen(e)
+        | Ty::Gen(e, ..)
         | Ty::AsyncGen(e) => vec![(**e).clone()],
         Ty::Map(k, v) => vec![(**k).clone(), (**v).clone()],
         _ => Vec::new(),
@@ -957,7 +957,7 @@ impl<'a> Infer<'a> {
             mtp,
             decl_file,
             &written,
-            Decl { params: items, rest: None, ret: None, on_value: false },
+            Decl { params: items, rest: None, ret: None },
             &c.arguments,
             None,
         );
@@ -1051,9 +1051,9 @@ impl<'a> Infer<'a> {
         // here the way `collect_fns` unwraps a `function`'s.
         let is_async = body.func.r#async;
         let is_generator = body.func.generator;
-        let yields = match (&rty, is_generator, is_async) {
-            (Ty::Gen(t), true, false) => (**t).clone(),
-            (Ty::AsyncGen(t), true, true) => (**t).clone(),
+        let (yields, returned, sent) = match (&rty, is_generator, is_async) {
+            (Ty::Gen(t, r, n), true, false) => ((**t).clone(), (**r).clone(), (**n).clone()),
+            (Ty::AsyncGen(t), true, true) => ((**t).clone(), Ty::Void, Ty::Unknown),
             (_, true, _) => {
                 let save = self.file;
                 self.file = decl_file;
@@ -1066,11 +1066,11 @@ impl<'a> Infer<'a> {
                     ),
                 );
                 self.file = save;
-                Ty::Error
+                (Ty::Error, Ty::Void, Ty::Unknown)
             }
-            _ => Ty::Void,
+            _ => (Ty::Void, Ty::Void, Ty::Unknown),
         };
-        let rty = if is_generator { Ty::Void } else { super::decl::unwrap_async(rty, is_async) };
+        let rty = if is_generator { returned } else { super::decl::unwrap_async(rty, is_async) };
 
         let count = ptypes.len();
         self.a.fns.insert(
@@ -1083,6 +1083,7 @@ impl<'a> Infer<'a> {
                 is_async,
                 is_generator,
                 yields,
+                sent,
                 ll_name: format!("@ts.{fkey}"),
                 params: ptypes,
                 ret: rty,
@@ -1214,9 +1215,9 @@ impl<'a> Infer<'a> {
         // program waits for it, which is ordinary rather than exotic.
         let is_async = body.func.r#async;
         let is_generator = body.func.generator;
-        let yields = match (&vty, is_generator, is_async) {
-            (Ty::Gen(t), true, false) => (**t).clone(),
-            (Ty::AsyncGen(t), true, true) => (**t).clone(),
+        let (yields, returned, sent) = match (&vty, is_generator, is_async) {
+            (Ty::Gen(t, r, n), true, false) => ((**t).clone(), (**r).clone(), (**n).clone()),
+            (Ty::AsyncGen(t), true, true) => ((**t).clone(), Ty::Void, Ty::Unknown),
             (_, true, _) => {
                 let save = self.file;
                 self.file = decl_file;
@@ -1229,11 +1230,11 @@ impl<'a> Infer<'a> {
                     ),
                 );
                 self.file = save;
-                Ty::Error
+                (Ty::Error, Ty::Void, Ty::Unknown)
             }
-            _ => Ty::Void,
+            _ => (Ty::Void, Ty::Void, Ty::Unknown),
         };
-        let read = if is_generator { Ty::Void } else { super::decl::unwrap_async(vty, is_async) };
+        let read = if is_generator { returned } else { super::decl::unwrap_async(vty, is_async) };
         let (params, rty) =
             if setter { (vec![read], Ty::Void) } else { (Vec::new(), read) };
         let count = params.len();
@@ -1247,6 +1248,7 @@ impl<'a> Infer<'a> {
                 is_async,
                 is_generator,
                 yields,
+                sent,
                 ll_name: format!("@ts.{fkey}"),
                 params,
                 ret: rty,
@@ -1324,10 +1326,5 @@ impl<'a> Infer<'a> {
 /// does. One function because the checker and the builder both need the
 /// answer, and a disagreement between them is a value read at the wrong type.
 pub(crate) fn accessor_result(sig: &crate::infer::FnSig) -> Ty {
-    match (sig.is_generator, sig.is_async) {
-        (true, true) => Ty::AsyncGen(Box::new(sig.yields.clone())),
-        (true, false) => Ty::Gen(Box::new(sig.yields.clone())),
-        (false, true) => Ty::Promise(Box::new(sig.ret.clone())),
-        (false, false) => sig.ret.clone(),
-    }
+    sig.call_result()
 }

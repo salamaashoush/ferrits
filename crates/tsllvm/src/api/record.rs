@@ -538,7 +538,7 @@ fn map_records<E>(value: &Ty, resolve: &mut impl FnMut(&str) -> Result<Ty, E>) -
     match &mut value {
         Ty::Array(inner) | Ty::Opt(inner, _) | Ty::Dict(inner) | Ty::Set(inner)
         | Ty::Promise(inner) | Ty::Iter(inner) | Ty::ArrayMin(inner, _) | Ty::RowIter(inner)
-        | Ty::PgStatement(inner) | Ty::Statement(inner) | Ty::Gen(inner) | Ty::AsyncGen(inner)
+        | Ty::PgStatement(inner) | Ty::Statement(inner) | Ty::Gen(inner, ..) | Ty::AsyncGen(inner)
         | Ty::Readable(inner) | Ty::Writable(inner) | Ty::AsyncLocalStorage(inner)
         | Ty::Channel(inner) | Ty::TracingChannel(inner) | Ty::PortEvent(inner)
         | Ty::ReadableStream(inner)

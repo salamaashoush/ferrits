@@ -1670,3 +1670,8 @@ void *ts_unknown_member(void *value, TsString *key) {
 // read, naming the callee.
 [[noreturn]] void ts_not_a_function(TsString *message);
 [[noreturn]] void ts_not_a_function(TsString *message) { tsi_throw_named("TypeError", tsi_cstr(message)); }
+
+// A `TypeError` in node's words, where the compiler decided which one at the
+// operation: `+` mixing a `bigint` with another type, or converting a symbol.
+[[noreturn]] void ts_type_error(TsString *message);
+[[noreturn]] void ts_type_error(TsString *message) { tsi_throw_named("TypeError", tsi_cstr(message)); }

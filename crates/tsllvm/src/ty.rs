@@ -497,7 +497,12 @@ pub enum Ty {
     /// What a `function*` returns: a suspended state machine that hands back
     /// one value per `next()`. Unlike `Iter`, which is a snapshot the runtime
     /// already built, this is lazy and may never end.
-    Gen(Box<Ty>),
+    ///
+    /// `Generator<T, TReturn, TNext>`: what each `yield` hands over, what the
+    /// body's `return` hands back once, and what `next(v)` sends in to the
+    /// `yield` it resumes. Each crosses as bits tagged with its own type's
+    /// operations, so a reader holding another type converts where it reads.
+    Gen(Box<Ty>, Box<Ty>, Box<Ty>),
     /// What an `async function*` returns. The same state machine, suspending
     /// at `await` as well as at `yield`, so a step is a promise rather than a
     /// value and the scheduler drives the gaps between yields.
@@ -1608,7 +1613,7 @@ impl Ty {
                 | Ty::Set(_)
                 | Ty::Promise(_)
                 | Ty::Iter(_)
-                | Ty::Gen(_)
+                | Ty::Gen(..)
                 | Ty::AsyncGen(_)
                 | Ty::ReadableStream(_)
                 | Ty::Readable(_)
@@ -1817,6 +1822,24 @@ impl Ty {
         }
     }
 
+    /// A generator of `elem` whose body returns nothing and reads nothing it
+    /// is sent, which is every generator whose type said only what it yields.
+    pub fn generator(elem: Ty) -> Ty {
+        Ty::Gen(Box::new(elem), Box::new(Ty::Void), Box::new(Ty::Unknown))
+    }
+
+    /// The `value` of the step a generator returning this ends on: what its
+    /// body returned, or `undefined` after that step or where it ran off its
+    /// end.
+    pub fn generator_end(&self) -> Ty {
+        match self {
+            Ty::Void | Ty::Undef => Ty::Undef,
+            Ty::Unknown | Ty::Any => self.clone(),
+            r if r.nullish().is_some_and(|n| n.undef) => r.clone(),
+            r => r.clone().opt(),
+        }
+    }
+
     /// `T | undefined`, which is what a missing lookup produces.
     pub fn opt(self) -> Ty {
         self.opt_with(Nullish::UNDEF)
@@ -1865,7 +1888,6 @@ impl Ty {
             | Ty::Set(t)
             | Ty::Promise(t)
             | Ty::Iter(t)
-            | Ty::Gen(t)
             | Ty::AsyncGen(t)
             | Ty::AsyncLocalStorage(t)
             | Ty::Channel(t)
@@ -1888,6 +1910,7 @@ impl Ty {
             | Ty::RowIter(t)
             | Ty::Group(t) => t.refused(),
             Ty::Map(k, v) | Ty::TransformStream(k, v) => k.refused() || v.refused(),
+            Ty::Gen(y, r, n) => y.refused() || r.refused() || n.refused(),
             Ty::Tuple(ts) => ts.iter().any(Ty::refused),
             Ty::Fn(f) => f.ret.refused() || f.params.iter().any(Ty::refused),
             Ty::Num
@@ -2178,7 +2201,8 @@ impl std::fmt::Display for Ty {
             Ty::Set(t) => write!(f, "Set<{t}>"),
             Ty::Promise(t) => write!(f, "Promise<{t}>"),
             Ty::Iter(t) => write!(f, "IterableIterator<{t}>"),
-            Ty::Gen(t) => write!(f, "Generator<{t}>"),
+            Ty::Gen(t, r, n) if **r == Ty::Void && **n == Ty::Unknown => write!(f, "Generator<{t}>"),
+            Ty::Gen(t, r, n) => write!(f, "Generator<{t}, {r}, {n}>"),
             Ty::AsyncGen(t) => write!(f, "AsyncGenerator<{t}>"),
             Ty::Controller => f.write_str("AbortController"),
             Ty::Signal => f.write_str("AbortSignal"),
@@ -3212,7 +3236,7 @@ pub fn walked(t: &Ty, asynchronous: bool) -> Option<bool> {
     }
     match t {
         Ty::AsyncGen(_) | Ty::ReadableStream(_) | Ty::Readable(_) | Ty::Zlib => Some(asynchronous),
-        Ty::Array(_) | Ty::Tuple(_) | Ty::Gen(_) | Ty::Iter(_) | Ty::Set(_) | Ty::Map(..) | Ty::TypedArray(_) => {
+        Ty::Array(_) | Ty::Tuple(_) | Ty::Gen(..) | Ty::Iter(_) | Ty::Set(_) | Ty::Map(..) | Ty::TypedArray(_) => {
             Some(!asynchronous)
         }
         _ => None,

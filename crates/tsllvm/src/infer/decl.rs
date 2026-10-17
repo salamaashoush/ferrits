@@ -2089,8 +2089,8 @@ impl<'a> Infer<'a> {
             // interface inherits: `interface Chunk<A> extends Iterable<A>`
             // is a layout with an `@@iterator` answering the elements, and
             // its own body may declare it again.
-            Ty::Gen(a) => {
-                let entry = crate::ty::FnTy::new(Vec::new(), Ty::Gen(a.clone()));
+            Ty::Gen(..) => {
+                let entry = crate::ty::FnTy::new(Vec::new(), base.inner().clone());
                 let field = Field { optional: false, name: ITERATOR.into(), ty: Ty::Fn(Box::new(entry)), repr: Repr::Int };
                 return Some(self.intern_shape(vec![field]));
             }
@@ -2556,7 +2556,6 @@ impl<'a> Infer<'a> {
                 params: &params.items,
                 rest: params.rest.as_ref().and_then(|r| crate::infer::generic::rest_type(r)),
                 ret,
-                on_value: true,
             },
         })
     }
@@ -3189,7 +3188,15 @@ impl<'a> Infer<'a> {
         // cell does not. That is `tsc`'s own simplification, and without it
         // `string | unknown` was a sum of two whose `unknown` member no plain
         // `unknown` fitted.
+        // Each member beside it is then held in one, so each is boxed the way
+        // a value going into an `unknown` is: an array read out of a union
+        // with one is an array the box has to describe.
         if members.contains(&Ty::Unknown) {
+            for m in &members {
+                if *m != Ty::Unknown {
+                    self.compatible(m, &Ty::Unknown);
+                }
+            }
             return Ty::Unknown;
         }
         if is_cell {
@@ -5410,8 +5417,13 @@ impl<'a> Infer<'a> {
                         }
                         out.push(t.clone());
                     }
-                    Ty::Array(e) | Ty::Iter(e) | Ty::Set(e) | Ty::Promise(e) | Ty::Gen(e) | Ty::AsyncGen(e) | Ty::Opt(e, _) => {
+                    Ty::Array(e) | Ty::Iter(e) | Ty::Set(e) | Ty::Promise(e) | Ty::AsyncGen(e) | Ty::Opt(e, _) => {
                         walk(e, out)
+                    }
+                    Ty::Gen(e, r, n) => {
+                        walk(e, out);
+                        walk(r, out);
+                        walk(n, out);
                     }
                     // The pair a `Map` walks as, which is a layout nothing
                     // else registers: `entries()` mentions the tuple in its
@@ -7383,21 +7395,22 @@ impl<'a> Infer<'a> {
         generator: bool,
         is_async: bool,
         span: Span,
-    ) -> Ty {
+    ) -> (Ty, Ty, Ty) {
         if !generator {
-            return Ty::Void;
+            return (Ty::Void, Ty::Void, Ty::Unknown);
         }
         match (declared, is_async) {
-            (Ty::Gen(t), false) | (Ty::AsyncGen(t), true) => (**t).clone(),
+            (Ty::Gen(t, r, n), false) => ((**t).clone(), (**r).clone(), (**n).clone()),
+            (Ty::AsyncGen(t), true) => ((**t).clone(), Ty::Void, Ty::Unknown),
             // Not said: `infer_member_yields` reads it off the body.
-            (Ty::Void, _) => Ty::Void,
+            (Ty::Void, _) => (Ty::Void, Ty::Void, Ty::Unknown),
             (_, false) => {
                 self.err(span, "a generator method needs a `Generator<T>` return type");
-                Ty::Error
+                (Ty::Error, Ty::Void, Ty::Unknown)
             }
             (_, true) => {
                 self.err(span, "an `async` generator method needs an `AsyncGenerator<T>` return type");
-                Ty::Error
+                (Ty::Error, Ty::Void, Ty::Unknown)
             }
         }
     }
@@ -7487,7 +7500,7 @@ impl<'a> Infer<'a> {
                 function_kind: crate::ty::FunctionKind::NonConstructor,
                 reads_arguments: false,
                 ll_name: "@ts.Error.toString".into(), min_args: 0, rest: false,
-                is_async: false, is_generator: false, yields: Ty::Void,
+                is_async: false, is_generator: false, yields: Ty::Void, sent: Ty::Unknown,
                 params: Vec::new(), ret: Ty::Str, param_repr: Vec::new(),
                 ret_repr: Repr::F64, receiver: None, properties: None, predicate: None,
             },
@@ -7502,7 +7515,7 @@ impl<'a> Infer<'a> {
                 function_kind: crate::ty::FunctionKind::NonConstructor,
                 reads_arguments: false,
                 ll_name: ERROR_STACK_GETTER.into(), min_args: 0, rest: false,
-                is_async: false, is_generator: false, yields: Ty::Void,
+                is_async: false, is_generator: false, yields: Ty::Void, sent: Ty::Unknown,
                 params: Vec::new(), ret: Ty::Str, param_repr: Vec::new(),
                 ret_repr: Repr::F64, receiver: None, properties: None, predicate: None,
             },
@@ -7763,7 +7776,7 @@ impl<'a> Infer<'a> {
                     function_kind: crate::ty::FunctionKind::NonConstructor,
                     reads_arguments: false, ll_name: "@ts.DOMException.get$code".into(),
                     min_args: 0, rest: false, is_async: false, is_generator: false,
-                    yields: Ty::Void, params: vec![], ret: Ty::Num, param_repr: vec![],
+                    yields: Ty::Void, sent: Ty::Unknown, params: vec![], ret: Ty::Num, param_repr: vec![],
                     ret_repr: Repr::F64, receiver: None, properties: None, predicate: None,
                 });
             }
@@ -8754,7 +8767,7 @@ impl<'a> Infer<'a> {
                                 rest: false,
                                 is_async: false,
                                 is_generator: false,
-                                yields: Ty::Void,
+                                yields: Ty::Void, sent: Ty::Unknown,
                                 ll_name: ll,
                                 params,
                                 ret,
@@ -8838,8 +8851,8 @@ impl<'a> Infer<'a> {
                             self.deferred_sigs.push((DeferredSig::Fn(key.clone()), self.file, f));
                         }
                         static_methods.insert(mname.clone(), key.clone());
-                        let yields = self.yields_of(&ret, f.generator, f.r#async, m.span);
-                        let ret = if f.generator { Ty::Void } else { unwrap_async(ret, f.r#async) };
+                        let (yields, returned, sent) = self.yields_of(&ret, f.generator, f.r#async, m.span);
+                        let ret = if f.generator { returned } else { unwrap_async(ret, f.r#async) };
                         // The key is the name the tables are searched by and
                         // the symbol is what the assembler reads, so a member
                         // a computed key named goes through `symbolic` for the
@@ -8856,6 +8869,7 @@ impl<'a> Infer<'a> {
                                 is_async: f.r#async,
                                 is_generator: f.generator,
                                 yields,
+                                sent,
                                 ll_name: ll,
                                 params,
                                 ret,
@@ -8996,13 +9010,13 @@ impl<'a> Infer<'a> {
                                     continue;
                                 };
                                 let declared = ret_ann.unwrap_or(Ty::Void);
-                                let yields = self.yields_of(&declared, f.generator, f.r#async, m.span);
+                                let (yields, returned, sent) = self.yields_of(&declared, f.generator, f.r#async, m.span);
                                 // The body returns `T`; callers see
                                 // `Promise<T>`, exactly as for a function. A
-                                // generator's body returns nothing at all:
-                                // what it hands over goes through `yield`.
+                                // generator's body returns its `TReturn`, once,
+                                // after what it hands over through `yield`.
                                 let ret = if f.generator {
-                                    Ty::Void
+                                    returned
                                 } else {
                                     unwrap_async(declared, f.r#async)
                                 };
@@ -9041,6 +9055,7 @@ impl<'a> Infer<'a> {
                                         is_async: f.r#async,
                                         is_generator: f.generator,
                                         yields,
+                                        sent,
                                         ll_name: format!("@ts.{name}.{}", symbolic(&mname)),
                                         params,
                                         ret,
@@ -9087,7 +9102,7 @@ impl<'a> Infer<'a> {
                                     rest: false,
                                     is_async: false,
                                     is_generator: false,
-                                    yields: Ty::Void,
+                                    yields: Ty::Void, sent: Ty::Unknown,
                                     ll_name: format!(
                                         "@ts.{name}.{}{pname}",
                                         if is_get { "get$" } else { "set$" }
@@ -10413,31 +10428,32 @@ impl<'a> Infer<'a> {
                 }
             };
             // The body returns `T`; callers see `Promise<T>`. A generator's
-            // body returns nothing at all: what it hands over goes through
-            // `yield`, and the declared `Generator<T>` says what that is. An
-            // `async function*` is annotated `AsyncGenerator<T>` and is the
-            // same state machine, suspending at `await` as well.
-            let yields = match (&declared, f.generator, f.r#async) {
-                (Ty::Gen(t), true, false) => (**t).clone(),
-                (Ty::AsyncGen(t), true, true) => (**t).clone(),
+            // body hands values over through `yield` and its `TReturn` back
+            // through `return`, and the declared `Generator<T, TReturn,
+            // TNext>` says what each is. An `async function*` is annotated
+            // `AsyncGenerator<T>` and is the same state machine, suspending at
+            // `await` as well.
+            let (yields, returned, sent) = match (&declared, f.generator, f.r#async) {
+                (Ty::Gen(t, r, n), true, false) => ((**t).clone(), (**r).clone(), (**n).clone()),
+                (Ty::AsyncGen(t), true, true) => ((**t).clone(), Ty::Void, Ty::Unknown),
                 // Not said, so read off the body by `infer_returns`, as what a
                 // function returns is where that is not said.
-                (_, true, _) if f.return_type.is_none() => Ty::Void,
+                (_, true, _) if f.return_type.is_none() => (Ty::Void, Ty::Void, Ty::Unknown),
                 (_, true, false) => {
                     self.err(f.span, "a generator function's return type is a `Generator<T>`");
-                    Ty::Error
+                    (Ty::Error, Ty::Void, Ty::Unknown)
                 }
                 (_, true, true) => {
                     self.err(
                         f.span,
                         "an `async function*`'s return type is an `AsyncGenerator<T>`",
                     );
-                    Ty::Error
+                    (Ty::Error, Ty::Void, Ty::Unknown)
                 }
-                _ => Ty::Void,
+                _ => (Ty::Void, Ty::Void, Ty::Unknown),
             };
             let ret = if f.generator {
-                Ty::Void
+                returned
             } else {
                 unwrap_async(declared, f.r#async)
             };
@@ -10457,6 +10473,7 @@ impl<'a> Infer<'a> {
                     is_async: f.r#async,
                     is_generator: f.generator,
                     yields,
+                    sent,
                     ll_name: format!("@ts.{name}"),
                     params,
                     ret,
@@ -11362,6 +11379,9 @@ pub const ASYNC_ITERATOR: &str = "@@asyncIterator";
 pub const DISPOSE: &str = "@@dispose";
 pub const ASYNC_DISPOSE: &str = "@@asyncDispose";
 
+/// What a class writes to say how it converts to a primitive.
+pub const TO_PRIMITIVE: &str = "@@toPrimitive";
+
 pub fn is_integral(v: f64) -> bool {
     v.fract() == 0.0 && v.abs() < 9.007_199_254_740_992e15 && v.is_finite()
 }
@@ -11494,7 +11514,7 @@ impl Infer<'_> {
                                 rest: false,
                                 is_async: false,
                                 is_generator: false,
-                                yields: Ty::Void,
+                                yields: Ty::Void, sent: Ty::Unknown,
                                 params: s.params,
                                 ret: s.ret,
                                 param_repr: s.param_repr,
@@ -12336,12 +12356,15 @@ impl<'a> Infer<'a> {
                 return Some(self.iterator_result_variant(value, false));
             }
             "ReadableStreamReadDoneResult" => return Some(self.iterator_result_variant(Ty::Undef, true)),
-            // `Generator<T, TReturn, TNext>`: only the yielded type is
-            // carried. A `return` with a value and a `next(v)` that
-            // sends one are both compile errors, so the other two
-            // parameters would describe nothing.
+            // `Generator<T, TReturn, TNext>`, and the three interfaces
+            // a generator is: each defaults its last two to `any`, which on a
+            // value is `unknown`, as `IteratorResult`'s second is above.
             "Generator" | "IterableIterator" | "Iterable" | "Iterator" => {
-                return Some(Ty::Gen(Box::new(self.type_arg(span, &n, args, 0))))
+                let yields = self.type_arg(span, &n, args, 0);
+                let loose = |t: Ty| if t == Ty::Any { Ty::Unknown } else { t };
+                let returned = loose(self.type_arg_or(args, 1, Ty::Unknown));
+                let sent = loose(self.type_arg_or(args, 2, Ty::Unknown));
+                return Some(Ty::Gen(Box::new(yields), Box::new(returned), Box::new(sent)));
             }
             "AsyncGenerator" | "AsyncIterableIterator" | "AsyncIterable"
             | "AsyncIterator" => return Some(Ty::AsyncGen(Box::new(self.type_arg(span, &n, args, 0)))),

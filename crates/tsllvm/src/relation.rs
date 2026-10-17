@@ -88,7 +88,18 @@ impl TypeRelation<'_> {
     fn value_view(&self, got: &Ty, want: &Ty) {
         let (producer, from, to) = match (got.inner(), want.inner()) {
             (Ty::Promise(from), Ty::Promise(to)) | (Ty::AsyncGen(from), Ty::AsyncGen(to)) => (ValueProducer::Promise, from, to),
-            (Ty::Gen(from), Ty::Gen(to)) => (ValueProducer::Generator, from, to),
+            // What a generator returns crosses the way what it yields does,
+            // and what it is sent crosses the other way: the caller holding
+            // the wider type is the one writing it.
+            (Ty::Gen(from, from_ret, from_sent), Ty::Gen(to, to_ret, to_sent)) => {
+                for (from, to) in [(from_ret, to_ret), (to_sent, from_sent)] {
+                    if from != to && **from != Ty::Never && **from != Ty::Void {
+                        self.a.value_views.borrow_mut().insert((ValueProducer::Generator, (**from).clone(), (**to).clone()));
+                        self.compatible(from, &Ty::Unknown);
+                    }
+                }
+                (ValueProducer::Generator, from, to)
+            }
             _ => return,
         };
         if from != to && **from != Ty::Never {
@@ -255,9 +266,10 @@ impl TypeRelation<'_> {
                 true
             }
             (Ty::Dict(a), Ty::Dict(b)) => self.compatible(a, b) && self.same_slot(a, b),
-            (Ty::Gen(a), Ty::Gen(b)) | (Ty::AsyncGen(a), Ty::AsyncGen(b)) => {
-                self.compatible(a, b)
+            (Ty::Gen(a, a_ret, a_sent), Ty::Gen(b, b_ret, b_sent)) => {
+                self.compatible(a, b) && self.compatible(a_ret, b_ret) && self.compatible(b_sent, a_sent)
             }
+            (Ty::AsyncGen(a), Ty::AsyncGen(b)) => self.compatible(a, b),
             // A stream is an `AsyncIterable` of its chunks, which is what
             // `for await` over one already reads it as.
             (Ty::ReadableStream(chunk) | Ty::Readable(chunk), Ty::AsyncGen(step)) => self.compatible(chunk, step),
@@ -359,7 +371,7 @@ impl TypeRelation<'_> {
                         self.compatible(value, &Ty::Unknown);
                     }
                     Ty::Set(key) => { self.compatible(key, &Ty::Unknown); }
-                    Ty::Gen(elem) | Ty::Iter(elem) => { self.compatible(elem, &Ty::Unknown); }
+                    Ty::Gen(elem, ..) | Ty::Iter(elem) => { self.compatible(elem, &Ty::Unknown); }
                     Ty::Tuple(items) => {
                         for elem in items.iter() { self.compatible(elem, &Ty::Unknown); }
                     }

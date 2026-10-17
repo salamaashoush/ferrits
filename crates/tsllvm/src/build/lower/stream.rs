@@ -123,7 +123,7 @@ pub fn readable_from<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr
             let rv = b.rt_call("ts_readable_from", vec![source], cx.ty.clone(), Repr::F64);
             return Ok((rv, cx.ty, Repr::F64));
         }
-        Ty::Gen(elem) => ("ts_readable_from_gen", crate::infer::ValueProducer::Generator, elem),
+        Ty::Gen(elem, ..) => ("ts_readable_from_gen", crate::infer::ValueProducer::Generator, elem),
         Ty::AsyncGen(elem) => ("ts_readable_from_agen", crate::infer::ValueProducer::Promise, elem),
         other => {
             return err(b.file, cx.span, format!("`Readable.from` cannot read a `{other}`"));

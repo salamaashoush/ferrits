@@ -452,6 +452,18 @@ refused every program that imported it. Forty-six sites, and the errors behind
 them were not about `any` at all. A generic default of `= any` is a different
 case again and is read as the constraint ([generics.md](generics.md)).
 
+`+` is the one operation `tsc` allows on an `any` without a test first, so it
+is built rather than refused: where a side is an `unknown` or a sum, both go in
+as `unknown`s and `Builder::dynamic_add` decides at run time what the
+specification decides. A string, or an object whose primitive is its string
+form, on either side joins the two strings; two `bigint`s add; a `bigint`
+beside anything else and a symbol are node's `TypeError`s; and the rest add as
+numbers. The answer is an `unknown`, and `x += y` reads it back as `x`'s type,
+checked. An object whose class says how it converts, `valueOf` or
+`Symbol.toPrimitive`, stops there as a tagged value's conversion to a number
+does. A `Generator<T>` is where most programs meet this: its return type
+defaults to `any`, so `g.next().value` is a `T | any` (`tests/conformance/add_any.ts`).
+
 `Function` and `PropertyKey` go with it, each answered rather than refused.
 `PropertyKey` is `string`: a number key is its own decimal string wherever one
 is a key at all, `o[1]` and `o["1"]` being one property in JavaScript, so the

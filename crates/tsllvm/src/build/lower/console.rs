@@ -2232,7 +2232,7 @@ impl<'a> Builder<'a> {
             // `Map.keys()` and `Set.values()` both answer this snapshot, and
             // neither of the two questions can tell them apart.
             "isMapIterator" | "isSetIterator" => matches!(ty.inner(), T::Iter(_)),
-            "isGeneratorObject" => matches!(ty.inner(), T::Gen(_) | T::AsyncGen(_)),
+            "isGeneratorObject" => matches!(ty.inner(), T::Gen(..) | T::AsyncGen(_)),
             // `Ty::Regex` is a pattern written where it is used, which the
             // builder compiles rather than making a value of; `Ty::RegExp` is
             // one held in a variable. Both are a `RegExp` to a program.

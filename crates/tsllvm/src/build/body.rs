@@ -1332,7 +1332,9 @@ impl<'a> Builder<'a> {
                 Repr::Int,
             );
             self.terminate(Term::Return(Some(no)));
-        } else if out || sig.ret == Ty::Void {
+        } else if out || sig.ret == Ty::Void || (sig.is_generator && !sig.is_async) {
+            // A generator that runs off its end returns nothing, which the
+            // step reporting its end reads as `undefined`.
             self.terminate(Term::Return(None));
         } else if crate::infer::check::voidable_ret(&sig.ret) {
             // A declared return that admits the absence is one a body may
@@ -1527,7 +1529,9 @@ impl<'a> Builder<'a> {
                 Repr::Int,
             );
             self.terminate(Term::Return(Some(no)));
-        } else if out || sig.ret == Ty::Void {
+        } else if out || sig.ret == Ty::Void || (sig.is_generator && !sig.is_async) {
+            // A generator that runs off its end returns nothing, which the
+            // step reporting its end reads as `undefined`.
             self.terminate(Term::Return(None));
         } else if crate::infer::check::voidable_ret(&sig.ret) {
             // A declared return that admits the absence is one a body may

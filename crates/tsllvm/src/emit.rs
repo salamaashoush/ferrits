@@ -2413,7 +2413,7 @@ impl<'a> Emitter<'a> {
             // said and this did not.
             Ty::Array(_) | Ty::TypedArray(_) => self.rt_eops("@ts_elem_array"),
             Ty::Iter(_) => self.rt_eops("@ts_elem_iter"),
-            Ty::Gen(_) => self.rt_eops("@ts_elem_gen"),
+            Ty::Gen(..) => self.rt_eops("@ts_elem_gen"),
             Ty::AsyncGen(_) => self.rt_eops("@ts_elem_agen"),
             Ty::Statement(_) | Ty::RowIter(_) => self.rt_eops("@ts_elem_sqlite_stmt"),
             Ty::PgStatement(_) => self.rt_eops("@ts_elem_pg_stmt"),
@@ -8536,6 +8536,18 @@ impl<'a> Emitter<'a> {
             // inside an async function resolved that function's promise
             // before its own `throw` could reject it.
             Term::Return(None) if b.is_generator && !b.is_async => self.line("ret void"),
+            // `return v` out of one hands the value to the generator, which
+            // owns it until the step reporting the end has been read, tagged
+            // with its type's operations so a reader holding another type
+            // converts it as it would a yielded one.
+            Term::Return(Some(o)) if b.is_generator && !b.is_async => {
+                let (v, ll) = self.operand(b, o);
+                let bits = self.to_bits(&v, &ll);
+                let ops = self.value_ops_symbol(&b.ret.0);
+                self.rt_used("ts_gen_return");
+                self.line(format!("call void @ts_gen_return(i64 {bits}, ptr {ops})"));
+                self.line("ret void");
+            }
             Term::Return(None) if b.coroutine.is_some() => {
                 self.rt_used("ts_task_resolve");
                 self.line("call void @ts_task_resolve(i64 0)");

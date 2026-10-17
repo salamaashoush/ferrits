@@ -115,6 +115,14 @@ impl<'a> Infer<'a> {
                         None => self.err(f.span, "this generator yields nothing a type can be read from; give it a `Generator<T>` return type"),
                     }
                 }
+                if f.return_type.is_none()
+                    && !f.r#async
+                    && let Some((returned, sent)) = self.checked_generator_parts(f.node_id())
+                    && let Some(e) = self.a.fns.get_mut(&name)
+                {
+                    e.ret = returned;
+                    e.sent = sent;
+                }
                 continue;
             }
             // A body cannot say what it answers until its own parameters have
@@ -231,6 +239,7 @@ impl<'a> Infer<'a> {
                 // `infer_body_yield` binds itself.
                 if !method.r#static { self.this_sym.push(Ty::Class(key.clone())); }
                 let found = self.infer_body_yield(GenericSyntax::Fn(f), &sig.ll_name, &sig);
+                let parts = if f.r#async { None } else { self.checked_generator_parts(f.node_id()) };
                 if !method.r#static { self.this_sym.pop(); }
                 self.type_params = outer_params;
                 self.file = outer_file;
@@ -242,14 +251,17 @@ impl<'a> Infer<'a> {
                 // A member is copied into every class that inherits it, so
                 // what was read is written wherever the same body is named.
                 let ll = sig.ll_name.clone();
-                for info in self.a.classes.values_mut() {
-                    for held in info.methods.values_mut().filter(|s| s.ll_name == ll) {
-                        held.yields = yields.clone();
-                    }
-                }
-                for held in self.a.fns.values_mut().filter(|s| s.ll_name == ll) {
+                let settle = |held: &mut FnSig| {
                     held.yields = yields.clone();
+                    if let Some((returned, sent)) = &parts {
+                        held.ret = returned.clone();
+                        held.sent = sent.clone();
+                    }
+                };
+                for info in self.a.classes.values_mut() {
+                    info.methods.values_mut().filter(|s| s.ll_name == ll).for_each(settle);
                 }
+                self.a.fns.values_mut().filter(|s| s.ll_name == ll).for_each(settle);
             }
         }
     }
@@ -726,7 +738,7 @@ impl<'a> Infer<'a> {
                     let ex = self.exhaustive_in(self.file);
                     always_returns(&body.statements, &ex)
                 };
-                if !voidable_ret(&sig.ret) && !answered {
+                if !voidable_ret(&sig.ret) && !answered && !sig.is_generator {
                     self.err(f.span(), "not all code paths return a value");
                 }
             }
@@ -801,7 +813,7 @@ impl<'a> Infer<'a> {
             let ex = self.exhaustive_in(self.file);
             always_returns(&b.statements, &ex)
         };
-        if !voidable_ret(&sig.ret) && !answered {
+        if !voidable_ret(&sig.ret) && !answered && !sig.is_generator {
             self.err(m.span, "not all code paths return a value");
         }
         self.yield_ty = prev_yield;
@@ -898,7 +910,7 @@ impl<'a> Infer<'a> {
                         let ex = self.exhaustive_in(self.file);
                         always_returns(&b.statements, &ex)
                     };
-                    if !voidable_ret(&sig.ret) && !answered {
+                    if !voidable_ret(&sig.ret) && !answered && !sig.is_generator {
                         self.err(m.span, "not all code paths return a value");
                     }
                 }
@@ -952,7 +964,7 @@ impl<'a> Infer<'a> {
                             let ex = self.exhaustive_in(self.file);
                             always_returns(&b.statements, &ex)
                         };
-                        if !voidable_ret(&sig.ret) && !answered {
+                        if !voidable_ret(&sig.ret) && !answered && !sig.is_generator {
                             self.err(m.span, "not all code paths return a value");
                         }
                     }
@@ -1570,7 +1582,7 @@ impl<'a> Infer<'a> {
             (
                 Ty::Readable(g)
                 | Ty::ReadableStream(g)
-                | Ty::Gen(g)
+                | Ty::Gen(g, ..)
                 | Ty::AsyncGen(g),
                 Ty::AsyncGen(w),
             ) => self.satisfies_bound(g, w, d + 1),
@@ -1896,7 +1908,7 @@ impl<'a> Infer<'a> {
                 }
                 let want = self.cur_ret();
                 match (&r.argument, want) {
-                    (None, Ty::Void | Ty::Unknown) => {}
+                    (None, Ty::Void | Ty::Unknown | Ty::Any) => {}
                     // A declared return that admits the absence is one a bare
                     // `return` answers: `void | Promise<void>` is what a
                     // handler is declared with and returning nothing is how
@@ -1908,14 +1920,14 @@ impl<'a> Infer<'a> {
                         // `return log(x)` where `log` is itself void is a
                         // statement and an exit, which `tsc` takes: the value
                         // is `undefined` either way.
-                        if self.yield_ty.is_none() && matches!(got.inner(), Ty::Void | Ty::Undef) {
+                        if matches!(got.inner(), Ty::Void | Ty::Undef) {
                         } else if self.yield_ty.is_none() && self.in_async && matches!(&got, Ty::Promise(settles) if matches!(settles.inner(), Ty::Void | Ty::Undef)) {
                             // `return work()` out of an `async` body that
                             // answers nothing: its promise adopts `work`'s.
-                        } else if self.yield_ty.is_some() {
+                        } else if self.yield_ty.is_some() && self.in_async {
                             self.err(
                                 r.span,
-                                "a generator's `return` value needs the second type parameter of `Generator`, which nothing here carries",
+                                "an async generator's `return` value needs the second type parameter of `AsyncGenerator`, which nothing here carries",
                             );
                         } else {
                             self.err(r.span, "this function returns void");
@@ -2022,7 +2034,7 @@ impl<'a> Infer<'a> {
                     );
                 }
                 let elem = match arr.inner() {
-                    Ty::Array(e) | Ty::Iter(e) | Ty::Set(e) | Ty::Gen(e) => (**e).clone(),
+                    Ty::Array(e) | Ty::Iter(e) | Ty::Set(e) | Ty::Gen(e, ..) => (**e).clone(),
                     // A typed array's element is a `number` whatever its
                     // width: the width is storage, and the load widens it.
                     Ty::TypedArray(p) => p.elem_ty(),
@@ -2633,6 +2645,26 @@ impl<'a> Infer<'a> {
             Some(FnKey::Lambda(n)) => {
                 self.lam(*n).map(|l| l.ret.clone()).unwrap_or(Ty::Void)
             }
+        }
+    }
+
+    /// What a `yield` in the generator being typed reads of `next(v)`.
+    pub(super) fn cur_sent(&self) -> Ty {
+        // An async generator's `next` sends nothing here.
+        if self.in_async {
+            return Ty::Undef;
+        }
+        match &self.cur_fn {
+            None | Some(FnKey::Ctor(_)) => Ty::Unknown,
+            Some(FnKey::Free(n)) => self.a.fns.get(n).map(|f| f.sent.clone()).unwrap_or(Ty::Unknown),
+            Some(FnKey::Method(c, m)) => self
+                .a
+                .classes
+                .get(c)
+                .and_then(|c| c.methods.get(m))
+                .map(|s| s.sent.clone())
+                .unwrap_or(Ty::Unknown),
+            Some(FnKey::Lambda(n)) => self.lam(*n).map(|l| l.sent.clone()).unwrap_or(Ty::Unknown),
         }
     }
 

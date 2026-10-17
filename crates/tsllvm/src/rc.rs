@@ -63,7 +63,7 @@ pub fn runtime_counts(ty: &Ty) -> bool {
             | Ty::Array(_)
             | Ty::TypedArray(_)
             | Ty::Iter(_)
-            | Ty::Gen(_)
+            | Ty::Gen(..)
             | Ty::AsyncGen(_)
             | Ty::ReadableStream(_)
             | Ty::Readable(_)
@@ -171,7 +171,7 @@ pub fn counting_ops(ty: &Ty) -> Option<(&'static str, &'static str)> {
         // the scope that made it has long closed.
         Ty::Addon(_) => Some(("ts_napi_obj_dup", "ts_napi_obj_drop")),
         Ty::Iter(_) => Some(("ts_iter_dup", "ts_iter_drop")),
-        Ty::Gen(_) => Some(("ts_gen_dup", "ts_gen_drop")),
+        Ty::Gen(..) => Some(("ts_gen_dup", "ts_gen_drop")),
         Ty::AsyncGen(_) => Some(("ts_agen_dup", "ts_agen_drop")),
         // The three descriptors outlive every value that names them, so the
         // pair is a no-op and the count never moves.

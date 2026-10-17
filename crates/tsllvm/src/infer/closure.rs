@@ -770,12 +770,26 @@ impl<'a> Infer<'a> {
         let is_generator = function_kind == crate::ty::FunctionKind::Generator;
         // What a `function*`'s `yield`s hand over: its annotation's, the
         // position's, or failing both what its body yields, read once quietly.
-        let yields = if is_generator {
-            let declared = ret_ann
+        let declared_gen = if is_generator {
+            ret_ann
                 .map(|a| self.resolve(&a.type_annotation))
-                .or_else(|| hint_fn.as_ref().map(|f| f.ret.clone()));
-            match declared.as_ref().map(Ty::inner) {
-                Some(Ty::Gen(t) | Ty::AsyncGen(t)) => (**t).clone(),
+                .or_else(|| hint_fn.as_ref().map(|f| f.ret.clone()))
+        } else {
+            None
+        };
+        // What its `return` hands back and what its `yield`s are sent: what
+        // it or its position says, or else what the check stage read off it.
+        let (gen_ret, sent) = match declared_gen.as_ref().map(Ty::inner) {
+            Some(Ty::Gen(_, r, n)) if **r != Ty::Never => ((**r).clone(), match &**n {
+                Ty::Never => Ty::Unknown,
+                n => n.clone(),
+            }),
+            _ if is_generator && !is_async => self.checked_generator_parts(node).unwrap_or((Ty::Void, Ty::Unknown)),
+            _ => (Ty::Void, Ty::Unknown),
+        };
+        let yields = if is_generator {
+            match declared_gen.as_ref().map(Ty::inner) {
+                Some(Ty::Gen(t, ..) | Ty::AsyncGen(t)) => (**t).clone(),
                 _ => {
                     let quiet = std::mem::replace(&mut self.quiet, true);
                     let prev_yield = self.yield_ty.replace(Ty::Unknown);
@@ -800,7 +814,7 @@ impl<'a> Infer<'a> {
             Ty::Void
         };
         let declared_ret = match ret_ann {
-            _ if is_generator => Some(Ty::Void),
+            _ if is_generator => Some(gen_ret),
             // `: any` on a closure inside a generic function's instance is
             // the implementation saying nothing, and the position says what
             // it answers; the body is typed against that rather than
@@ -855,7 +869,7 @@ impl<'a> Infer<'a> {
         // An `async` function's declared return type is what it resolves to,
         // and a generator's is the generator.
         let outer_ret = match (is_generator, is_async) {
-            (true, false) => Ty::Gen(Box::new(yields.clone())),
+            (true, false) => Ty::Gen(Box::new(yields.clone()), Box::new(inner_ret.clone()), Box::new(sent.clone())),
             (true, true) => Ty::AsyncGen(Box::new(yields.clone())),
             (false, true) => Ty::Promise(Box::new(inner_ret.clone())),
             (false, false) => inner_ret.clone(),
@@ -874,6 +888,7 @@ impl<'a> Infer<'a> {
             || inner_ret == Ty::Never
             || inner_ret.nullish().is_some_and(|n| n.undef);
         if !voidable
+            && !is_generator
             && let LamBody::Block(b) = &body
         {
             let answered = {
@@ -914,6 +929,7 @@ impl<'a> Infer<'a> {
                 is_async,
                 is_generator,
                 yields: yields.clone(),
+                sent,
                 // The same two the type below carries, so the builder reads
                 // them rather than working them out from `params` again.
                 rest,
@@ -1144,7 +1160,6 @@ impl<'a> Infer<'a> {
                 params: &f.params.items,
                 rest: f.params.rest.as_ref().and_then(|r| super::generic::rest_type(r)),
                 ret: f.return_type.as_ref().map(|a| &a.type_annotation),
-                on_value: false,
             },
             &c.arguments,
             hint,

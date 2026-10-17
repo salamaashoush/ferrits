@@ -14,6 +14,14 @@ struct Spread<'s> {
     keys: &'s [String],
 }
 
+
+/// What `Builder::addend_kind` answers: which addition an `unknown` takes
+/// part in.
+const ADDEND_NUMBER: i64 = 0;
+const ADDEND_STRING: i64 = 1;
+const ADDEND_BIGINT: i64 = 2;
+const ADDEND_SYMBOL: i64 = 3;
+
 impl<'a> Builder<'a> {
     pub(in crate::build) fn tuple_length(&mut self, value: &Operand, items: &crate::ty::TupleTy) -> Operand {
         let shape = self.a.tuple_shape[items.as_slice()];
@@ -3218,7 +3226,7 @@ impl<'a> Builder<'a> {
         };
         let elem = match t.inner() {
             Ty::Map(k, v) => Ty::tuple(vec![(**k).clone(), (**v).clone()]),
-            Ty::Set(e) | Ty::Gen(e) | Ty::Iter(e) => (**e).clone(),
+            Ty::Set(e) | Ty::Gen(e, ..) | Ty::Iter(e) => (**e).clone(),
             Ty::Class(c) => match self.a.iterator_method(c, false) {
                 Some((_, e)) => e,
                 None => return Ok((rv, t, r)),
@@ -3248,7 +3256,7 @@ impl<'a> Builder<'a> {
     /// one path.
     pub(in crate::build) fn sync_iterator_of(&mut self, src: &Operand, st: &Ty, span: Span) -> R<Option<(Operand, Ty, SyncIterator)>> {
         Ok(match st.inner() {
-            Ty::Gen(e) => Some((src.clone(), (**e).clone(), SyncIterator::Generator)),
+            Ty::Gen(e, ..) => Some((src.clone(), (**e).clone(), SyncIterator::Generator)),
             Ty::Iter(e) => Some((src.clone(), (**e).clone(), SyncIterator::Iterator)),
             Ty::Class(cname) => {
                 let cname = cname.clone();
@@ -4023,6 +4031,172 @@ impl<'a> Builder<'a> {
             }),
             _ => false,
         }
+    }
+
+    /// `a + b` where the types do not say which addition it is, decided by
+    /// what each side holds the way the specification decides it: a string,
+    /// or an object whose primitive is its string form, on either side joins
+    /// the two strings; two `bigint`s add; a `bigint` beside anything else, or
+    /// a symbol, is node's `TypeError`; and the rest add as numbers. An object
+    /// whose class says how it converts, `valueOf` or `Symbol.toPrimitive`,
+    /// stops there, as a tagged value's conversion to a number does.
+    pub(in crate::build) fn dynamic_add(
+        &mut self, left: (Operand, Ty, Repr), right: (Operand, Ty, Repr), span: Span,
+    ) -> R<Operand> {
+        let mut sides = Vec::with_capacity(2);
+        for (o, t, r) in [left, right] {
+            let (rv, t, r) = self.convert(RValue::Use(o), t, r, &Ty::Unknown, Repr::F64);
+            sides.push(self.materialise(rv, t, r));
+        }
+        let (a, b) = (sides[0].clone(), sides[1].clone());
+        let ka = self.addend_kind(a.clone());
+        let kb = self.addend_kind(b.clone());
+        let out = self.temp(Ty::Unknown, Repr::F64);
+        let join = self.fresh();
+        let is = |me: &mut Self, k: &Operand, n: i64| {
+            me.into_temp(RValue::Binary(BinOp::Eq, k.clone(), Operand::Const(Const::Int(n))), Ty::Bool, Repr::Int)
+        };
+        let either = |me: &mut Self, n: i64| {
+            let x = is(me, &ka, n);
+            let y = is(me, &kb, n);
+            me.into_temp(RValue::Binary(BinOp::BitOr, x, y), Ty::Bool, Repr::Int)
+        };
+        let fail = |me: &mut Self, message: &str| {
+            let message = me.intern(message);
+            let call = me.rt_call("ts_type_error", vec![Operand::Const(Const::Str(message))], Ty::Void, Repr::Int);
+            me.emit(StmtKind::Eval(call));
+            me.terminate(Term::Unreachable);
+        };
+
+        let joins = either(self, ADDEND_STRING);
+        let (strings, numbers) = (self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: joins, then: strings, else_: numbers });
+
+        self.start(strings);
+        let symbol = either(self, ADDEND_SYMBOL);
+        let (refused, joined) = (self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: symbol, then: refused, else_: joined });
+        self.start(refused);
+        fail(self, "Cannot convert a Symbol value to a string");
+        self.start(joined);
+        let sa = self.to_string_op(a.clone(), &Ty::Unknown, Repr::F64, span)?;
+        let sb = self.to_string_op(b.clone(), &Ty::Unknown, Repr::F64, span)?;
+        let (rv, t, r) = self.join_parts(vec![sa, sb]);
+        let (rv, _, _) = self.convert(rv, t, r, &Ty::Unknown, Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(join));
+
+        self.start(numbers);
+        let symbol = either(self, ADDEND_SYMBOL);
+        let (refused, arithmetic) = (self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: symbol, then: refused, else_: arithmetic });
+        self.start(refused);
+        fail(self, "Cannot convert a Symbol value to a number");
+        self.start(arithmetic);
+        let big_a = is(self, &ka, ADDEND_BIGINT);
+        let big_b = is(self, &kb, ADDEND_BIGINT);
+        let both = self.into_temp(RValue::Binary(BinOp::BitAnd, big_a.clone(), big_b.clone()), Ty::Bool, Repr::Int);
+        let one = self.into_temp(RValue::Binary(BinOp::BitOr, big_a, big_b), Ty::Bool, Repr::Int);
+        let (bigints, mixed, plain) = (self.fresh(), self.fresh(), self.fresh());
+        let not_both = self.fresh();
+        self.terminate(Term::If { cond: both, then: bigints, else_: not_both });
+        self.start(not_both);
+        self.terminate(Term::If { cond: one, then: mixed, else_: plain });
+        self.start(mixed);
+        fail(self, "Cannot mix BigInt and other types, use explicit conversions");
+
+        self.start(bigints);
+        let mut big = Vec::with_capacity(2);
+        for o in [&a, &b] {
+            let (rv, t, r) = self.checked_narrow(RValue::Use(o.clone()), Ty::Unknown, Repr::F64, &Ty::BigInt)?;
+            let (rv, t, r) = self.convert(rv, t, r, &Ty::BigInt, Repr::F64);
+            big.push(self.materialise(rv, t, r));
+        }
+        let sum = self.rt_call("ts_bigint_add", big, Ty::BigInt, Repr::F64);
+        let sum = self.materialise(sum, Ty::BigInt, Repr::F64);
+        let (rv, _, _) = self.convert(RValue::Use(sum), Ty::BigInt, Repr::F64, &Ty::Unknown, Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(join));
+
+        self.start(plain);
+        let na = self.to_number_op(a, &Ty::Unknown, Repr::F64, Repr::F64, span)?;
+        let na = self.materialise(na.0, Ty::Num, Repr::F64);
+        let nb = self.to_number_op(b, &Ty::Unknown, Repr::F64, Repr::F64, span)?;
+        let nb = self.materialise(nb.0, Ty::Num, Repr::F64);
+        let n = self.into_temp(RValue::Binary(BinOp::Add, na, nb), Ty::Num, Repr::F64);
+        let (rv, _, _) = self.convert(RValue::Use(n), Ty::Num, Repr::F64, &Ty::Unknown, Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(join));
+
+        self.start(join);
+        Ok(Operand::Copy(Place::Local(out)))
+    }
+
+    /// Which addition an `unknown` takes part in, one of the `ADDEND_` kinds.
+    fn addend_kind(&mut self, o: Operand) -> Operand {
+        let out = self.temp(Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Int(ADDEND_NUMBER)))));
+        let join = self.fresh();
+        let absent = self.into_temp(RValue::Binary(BinOp::Eq, o.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+        let present = self.fresh();
+        self.terminate(Term::If { cond: absent, then: join, else_: present });
+        self.start(present);
+        let tag = self.into_temp(RValue::SumTag(o.clone()), Ty::Num, Repr::Int);
+        let mut arms: Vec<(Const, BlockId)> = Vec::new();
+        let mut blocks: Vec<(BlockId, Ty)> = Vec::new();
+        for m in self.a.tagged_members(&Ty::Unknown).unwrap_or_default() {
+            let Some((_, slot)) = self.a.slot_of(&Ty::Unknown, &m) else { continue };
+            let b = self.fresh();
+            arms.push((Const::Int(i64::from(slot)), b));
+            blocks.push((b, m));
+        }
+        self.terminate(Term::Switch { scrutinee: tag, arms, default: join });
+        for (b, m) in blocks {
+            self.start(b);
+            if m == Ty::Described {
+                let id = self.into_temp(RValue::DescId(o.clone()), Ty::Num, Repr::Int);
+                let mut arms: Vec<(Const, BlockId)> = Vec::new();
+                let mut inner: Vec<(BlockId, Ty)> = Vec::new();
+                for (i, t) in self.a.described_ids().into_iter().enumerate() {
+                    let b = self.fresh();
+                    arms.push((Const::Int(i as i64), b));
+                    inner.push((b, t));
+                }
+                self.terminate(Term::Switch { scrutinee: id, arms, default: join });
+                for (b, t) in inner {
+                    self.start(b);
+                    self.addend_member(&t, out);
+                    self.terminate(Term::Goto(join));
+                }
+                continue;
+            }
+            self.addend_member(&m, out);
+            self.terminate(Term::Goto(join));
+        }
+        self.start(join);
+        Operand::Copy(Place::Local(out))
+    }
+
+    fn addend_member(&mut self, m: &Ty, out: LocalId) {
+        let primitive_hook = |me: &Self, t: &Ty| match t {
+            Ty::Class(c) => ["valueOf", crate::infer::TO_PRIMITIVE].iter().any(|h| me.a.public_class_member(c, h)),
+            Ty::Shape(i) => me.a.shapes.get(*i as usize).is_some_and(|s| {
+                s.fields.iter().any(|f| f.name == "valueOf" || f.name == crate::infer::TO_PRIMITIVE)
+            }),
+            _ => false,
+        };
+        if primitive_hook(self, m) {
+            let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(refuse));
+            return;
+        }
+        let kind = match m.inner() {
+            Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::BoolLit(_) | Ty::Null | Ty::Undef => ADDEND_NUMBER,
+            Ty::BigInt => ADDEND_BIGINT,
+            Ty::Symbol | Ty::UniqueSym(_) => ADDEND_SYMBOL,
+            _ => ADDEND_STRING,
+        };
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Int(kind)))));
     }
 
     /// The numeric form of a tagged value, as a switch over what it may hold.

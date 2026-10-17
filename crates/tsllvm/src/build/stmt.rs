@@ -133,7 +133,7 @@ impl<'a> Builder<'a> {
                 // stored, and nobody reads it. Saying so here is what stops
                 // the place being read back: for a counted one that read is a
                 // load, a retain and a release, all of them per store.
-                self.discard = matches!(&e.expression, Expression::AssignmentExpression(_));
+                self.discard = matches!(&e.expression, Expression::AssignmentExpression(_) | Expression::YieldExpression(_));
                 let (rv, ty, repr) = self.expr(&e.expression)?;
                 self.discard = false;
                 if ty == Ty::Void && matches!(rv, RValue::Use(Operand::Const(Const::Undef))) {
@@ -617,7 +617,7 @@ impl<'a> Builder<'a> {
                     return self.bind_iterator_pattern(a, iterator, &Ty::Any, SyncIterator::Iterator);
                 }
                 match src_ty.inner() {
-                    Ty::Gen(elem) => return self.bind_iterator_pattern(a, src, elem, SyncIterator::Generator),
+                    Ty::Gen(elem, ..) => return self.bind_iterator_pattern(a, src, elem, SyncIterator::Generator),
                     Ty::Iter(elem) => return self.bind_iterator_pattern(a, src, elem, SyncIterator::Iterator),
                     _ => {}
                 }
@@ -1734,22 +1734,227 @@ impl<'a> Builder<'a> {
         Ok((Operand::Copy(Place::Local(p_l)), Operand::Copy(Place::Local(dest))))
     }
 
-    /// `yield* inner`: hand over everything `inner` hands over, one at a time.
+    /// `yield* inner`: hand over everything `inner` hands over, one at a time,
+    /// and answer what it returns once it is done, as `result` where the
+    /// value is read.
     ///
-    /// A loop around the inner generator rather than a transfer of control,
-    /// which is all the difference there is here: `return` out of a generator
-    /// and `next(v)` into one are both compile errors, and a generator has no
-    /// `throw` or `return` method to pass through, so there is nothing a
-    /// transfer would carry that this loop drops.
-    pub(in crate::build) fn yield_delegate(&mut self, inner: &'a Expression<'a>, span: Span) -> R<()> {
+    /// A loop around the inner source rather than a transfer of control. What
+    /// the enclosing generator is sent at each of its `yield`s goes on to the
+    /// inner one's next step, which is the value a transfer would carry.
+    pub(in crate::build) fn yield_delegate(
+        &mut self, inner: &'a Expression<'a>, span: Span, result: Option<(Ty, Repr)>,
+    ) -> R<Option<Operand>> {
         let (rv, ity, ir) = self.expr(inner)?;
         let subject = self.materialise(rv, ity.clone(), ir);
+        self.delegate_to(subject, ity, span, result)
+    }
+
+    fn delegate_to(&mut self, subject: Operand, ity: Ty, span: Span, result: Option<(Ty, Repr)>) -> R<Option<Operand>> {
         match ity.inner().clone() {
-            Ty::Gen(e) => self.delegate_sync(subject, *e, SyncIterator::Generator),
-            Ty::Iter(e) => self.delegate_sync(subject, *e, SyncIterator::Iterator),
-            Ty::AsyncGen(e) => self.delegate_async_generator(subject, *e, span),
-            _ => self.delegate_snapshot(subject, ity, span),
+            Ty::Gen(e, returned, _) => {
+                self.delegate_sync(subject.clone(), *e, SyncIterator::Generator)?;
+                result.map(|(ty, repr)| self.generator_result(subject, &returned, &ty, repr)).transpose()
+            }
+            Ty::Iter(e) => {
+                self.delegate_sync(subject, *e, SyncIterator::Iterator)?;
+                result.map(|(ty, repr)| self.undefined_as(&ty, repr)).transpose()
+            }
+            Ty::AsyncGen(e) => {
+                self.delegate_async_generator(subject, *e, span)?;
+                result.map(|(ty, repr)| self.undefined_as(&ty, repr)).transpose()
+            }
+            Ty::Class(_) | Ty::Iface(_) | Ty::Shape(_) if self.a.iterator_of(&ity).is_some() => {
+                self.delegate_protocol(subject, &ity, span, result)
+            }
+            _ => {
+                self.delegate_snapshot(subject, ity, span)?;
+                result.map(|(ty, repr)| self.undefined_as(&ty, repr)).transpose()
+            }
         }
+    }
+
+    /// `recv.name(...values)` on a value of the program's own already in
+    /// hand: a class's method, a view's bound entry, or a closure a layout
+    /// holds, called with what the method's own `this` is.
+    fn call_member_operands(
+        &mut self, recv: Operand, recv_ty: &Ty, name: &str, values: Vec<(Operand, Ty, Repr)>, span: Span,
+    ) -> R<(Operand, Ty, Repr)> {
+        match recv_ty.inner() {
+            Ty::Class(c) => {
+                let c = c.clone();
+                let Some(sig) = self.a.classes.get(&c).and_then(|ci| ci.methods.get(name)).cloned() else {
+                    return err(self.file, span, format!("`{c}` has no method `{name}`"));
+                };
+                let member = crate::infer::VSlot::Method(name.to_string());
+                let out = sig.call_result();
+                let repr = if sig.is_async || sig.is_generator { Repr::F64 } else { sig.ret_repr };
+                let func = match self.virtual_slot(&c, &member) {
+                    Some(slot) => Callee::Virtual { recv: recv.clone(), class: c.clone(), slot },
+                    None => Callee::Static(self.exact_impl(&c, &member).unwrap_or_else(|| sig.ll_name.clone())),
+                };
+                let packed = self.pack_operands(values, span, &sig.params, &sig.param_repr, sig.rest)?;
+                let mut args = self.named_arguments(packed, &sig);
+                args.insert(0, recv);
+                let rv = self.call_with(func, args, out.clone(), repr);
+                Ok((self.materialise(rv, out.clone(), repr), out, repr))
+            }
+            Ty::Iface(i) | Ty::Shape(i) => {
+                let i = *i;
+                let Some((slot, field)) = self.a.shapes.get(i as usize).and_then(|sh| sh.field(name)).map(|(k, f)| (k as u32, f.clone())) else {
+                    return err(self.file, span, format!("`{recv_ty}` has no method `{name}`"));
+                };
+                let Ty::Fn(sig) = field.ty.inner().clone() else {
+                    return err(self.file, span, format!("`{name}` on `{recv_ty}` is not a method"));
+                };
+                let reprs = vec![Repr::F64; sig.params.len()];
+                let packed = self.pack_operands(values, span, &sig.params, &reprs, sig.rest)?;
+                let mut args = packed.values;
+                self.pad_closure_args(&mut args, &sig.params);
+                let func = if matches!(recv_ty.inner(), Ty::Iface(_)) {
+                    // A view's entry is bound to its value already.
+                    Callee::Bound { witness: recv, slot }
+                } else {
+                    let Some(base) = recv.local() else {
+                        return err(self.file, span, "a method call needs its receiver in a local");
+                    };
+                    let held = RValue::Load(Place::Field { base, index: slot, owner: FieldOwner::Shape(i) });
+                    let f = self.into_temp(held, field.ty.clone(), field.repr);
+                    if sig.this_param.is_some() {
+                        args.insert(0, recv);
+                    }
+                    Callee::Closure(f)
+                };
+                let rv = self.closure_call_n(func, args, packed.count, sig.ret.clone(), Repr::F64);
+                Ok((self.materialise(rv, sig.ret.clone(), Repr::F64), sig.ret.clone(), Repr::F64))
+            }
+            other => err(self.file, span, format!("calling `{name}` on `{other}` is not supported yet in the MIR builder")),
+        }
+    }
+
+    /// `yield*` over a value whose iterator is an object of the program's
+    /// own: `[Symbol.iterator]()` once, then `next(received)` until a step is
+    /// done, handing each step's `value` over and answering the last one's.
+    /// `received` is `undefined` the first time and what the enclosing
+    /// generator was sent after that, which is the specification's loop.
+    fn delegate_protocol(
+        &mut self, subject: Operand, ity: &Ty, span: Span, result: Option<(Ty, Repr)>,
+    ) -> R<Option<Operand>> {
+        let (iterator, ity_iter, _) = self.call_member_operands(subject, ity, crate::infer::ITERATOR, Vec::new(), span)?;
+        if matches!(ity_iter.inner(), Ty::Gen(..) | Ty::Iter(_)) {
+            return self.delegate_to(iterator, ity_iter, span, result);
+        }
+        let Some(p) = self.a.iteration_protocol(ity) else {
+            return err(self.file, span, format!("`{ity_iter}` has no `next` that `yield*` can step"));
+        };
+        let takes = match (p.next_rest, p.next_params.first()) {
+            (true, Some(Ty::Array(e))) => Some((**e).clone()),
+            (false, Some(t)) => Some(t.clone()),
+            _ => None,
+        };
+        let elem = self.body.yields.clone().unwrap_or(Ty::Unknown);
+        let out = result.as_ref().map(|(t, r)| self.temp(t.clone(), *r));
+        let (test, going, ended) = (self.fresh(), self.fresh(), self.fresh());
+        let undefined = match &takes {
+            Some(t) => vec![(self.undefined_as(t, Repr::F64)?, t.clone(), Repr::F64)],
+            None => Vec::new(),
+        };
+        let (first, first_ty, first_repr) = self.call_member_operands(iterator.clone(), &ity_iter, "next", undefined, span)?;
+        let step_ty = first_ty;
+        let step = self.temp(step_ty.clone(), first_repr);
+        self.emit(StmtKind::Assign(Place::Local(step), RValue::Use(first)));
+        self.terminate(Term::Goto(test));
+        let step = Operand::Copy(Place::Local(step));
+
+        self.start(test);
+        let (done, _, _) = self.dispatch_steps(step.clone(), &step_ty, Ty::Bool, Repr::Int, span, |b, member, finished| {
+            Ok(match finished {
+                Some(f) => (RValue::Use(Operand::Const(Const::Bool(f))), Ty::Bool, Repr::Int),
+                None => {
+                    let (rv, t, r) = b.step_field(member, "done", span)?;
+                    let held = b.materialise(rv, t.clone(), r);
+                    (RValue::Use(b.truthy(held, &t)), Ty::Bool, Repr::Int)
+                }
+            })
+        })?;
+        let done = self.into_temp(done, Ty::Bool, Repr::Int);
+        self.terminate(Term::If { cond: done, then: ended, else_: going });
+
+        self.start(going);
+        let (value, _, _) = self.dispatch_steps(step.clone(), &step_ty, elem.clone(), Repr::F64, span, |b, member, finished| {
+            if finished == Some(true) {
+                return Ok((RValue::Use(zero_of(&elem, Repr::F64)), elem.clone(), Repr::F64));
+            }
+            b.step_field(member, "value", span)
+        })?;
+        let value = self.materialise(value, elem.clone(), Repr::F64);
+        let handed = self.coerce(value, elem.clone(), Repr::F64, Repr::F64);
+        self.suspend_yield(handed)?;
+        let args = match &takes {
+            Some(t) => vec![(self.take_sent(t, Repr::F64)?, t.clone(), Repr::F64)],
+            None => Vec::new(),
+        };
+        let (next, next_ty, next_repr) = self.call_member_operands(iterator, &ity_iter, "next", args, span)?;
+        let (rv, _, _) = self.convert(RValue::Use(next), next_ty, next_repr, &step_ty, first_repr);
+        let Some(held) = step.local() else { return err(self.file, span, "a step is held in a local") };
+        self.emit(StmtKind::Assign(Place::Local(held), rv));
+        self.terminate(Term::Goto(test));
+
+        self.start(ended);
+        if let (Some(out), Some((ty, repr))) = (out, result) {
+            let (value, _, _) = self.dispatch_steps(step, &step_ty, ty.clone(), repr, span, |b, member, finished| {
+                if finished == Some(false) {
+                    return Ok((RValue::Use(zero_of(&ty, repr)), ty.clone(), repr));
+                }
+                b.step_field(member, "value", span)
+            })?;
+            self.emit(StmtKind::Assign(Place::Local(out), value));
+            return Ok(Some(Operand::Copy(Place::Local(out))));
+        }
+        Ok(None)
+    }
+
+    /// An operation on each kind of step a `next` answers, told whether the
+    /// kind says it is done: `Some` where its `done` is a literal, `None`
+    /// where it has to be read.
+    fn dispatch_steps(
+        &mut self, step: Operand, step_ty: &Ty, result: Ty, repr: Repr, span: Span,
+        mut op: impl FnMut(&mut Self, (Operand, Ty), Option<bool>) -> R<(RValue, Ty, Repr)>,
+    ) -> R<(RValue, Ty, Repr)> {
+        let finished = |b: &Self, member: &Ty| -> Option<bool> {
+            let owner = match member {
+                Ty::Shape(i) => FieldOwner::Shape(*i),
+                Ty::Class(c) => FieldOwner::Class(c.clone()),
+                _ => return None,
+            };
+            let fields = b.a.member_fields(&owner);
+            match fields.iter().find(|f| f.name == "done").map(|f| f.ty.clone()) {
+                None => Some(false),
+                Some(t) => match t.inner() {
+                    Ty::BoolLit(true) => Some(true),
+                    Ty::BoolLit(false) | Ty::Undef => Some(false),
+                    _ => None,
+                },
+            }
+        };
+        if self.a.layout_members(step_ty.inner()).is_some() {
+            return self.dispatch_members(step, step_ty.inner(), result, repr, span, |b, value, member| {
+                let f = finished(b, &member);
+                op(b, (value, member), f)
+            });
+        }
+        let f = finished(self, step_ty.inner());
+        let (rv, t, r) = op(self, (step, step_ty.inner().clone()), f)?;
+        Ok(self.convert(rv, t, r, &result, repr))
+    }
+
+    /// `step.name` on one kind of step.
+    fn step_field(&mut self, member: (Operand, Ty), name: &str, span: Span) -> R<(RValue, Ty, Repr)> {
+        let (value, ty) = member;
+        let Some(base) = value.local() else {
+            return err(self.file, span, "a step needs its value in a local");
+        };
+        let (place, fty, frepr) = self.field_place(base, &ty, name, span)?;
+        Ok((RValue::Load(place), fty, frepr))
     }
 
     /// Whatever a `for...of` would walk by index: an array, and the dense
@@ -1823,8 +2028,13 @@ impl<'a> Builder<'a> {
         self.start(head);
         let v = self.sync_iteration_step(subject.clone(), &elem, kind, body_b, exit)?;
         let value = self.yield_operand(v, elem.clone(), Repr::F64);
-        let delegate = matches!(kind, SyncIterator::Generator).then_some((subject, elem));
+        let delegate = matches!(kind, SyncIterator::Generator).then_some((subject.clone(), elem));
         self.suspend_yield_from(value, delegate)?;
+        // What this generator was sent goes on to the one it delegates to.
+        if matches!(kind, SyncIterator::Generator) && !self.body.is_async {
+            let call = self.rt_call("ts_gen_forward_sent", vec![subject], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(call));
+        }
         self.terminate(Term::Goto(head));
 
         self.start(exit);
@@ -1968,7 +2178,7 @@ impl<'a> Builder<'a> {
         match subject_ty.inner().clone() {
             Ty::Set(_) if !s.r#await => return self.for_of_walk(s, d, subject, &subject_ty, Walk::Keys),
             Ty::Map(..) if !s.r#await => return self.for_of_walk(s, d, subject, &subject_ty, Walk::Entries),
-            Ty::Gen(e) => return self.for_of_sync(s, d, subject, *e, SyncIterator::Generator),
+            Ty::Gen(e, ..) => return self.for_of_sync(s, d, subject, *e, SyncIterator::Generator),
             Ty::Iter(e) => return self.for_of_sync(s, d, subject, *e, SyncIterator::Iterator),
             Ty::FormData(value) => {
                 let (rv, ty, repr) = self.formdata_iterator(subject, &Ty::Sum(value), 2, s.span)?;

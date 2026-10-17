@@ -457,14 +457,19 @@ impl<'a> Builder<'a> {
             Expression::YieldExpression(y) => {
                 // A `yield` always suspends, so it is a terminator like an
                 // `await` and `coro.rs` splits the body here. What comes back
-                // in is `undefined`: `next()` takes no argument.
+                // in is what `next(v)` sent, read only where something reads
+                // it: what nobody took is released when the step ends.
+                let used = !std::mem::take(&mut self.discard);
                 let ty = self.node_ty(y.node_id());
+                let wanted = (used && !matches!(ty, Ty::Void | Ty::Undef)).then(|| (ty.clone(), Repr::F64));
                 if y.delegate {
                     let Some(inner) = &y.argument else {
                         return err(self.file, y.span, "`yield*` needs something to delegate to");
                     };
-                    self.yield_delegate(inner, y.span)?;
-                    return Ok((RValue::Use(Operand::Const(Const::Undef)), ty, Repr::F64));
+                    return Ok(match self.yield_delegate(inner, y.span, wanted)? {
+                        Some(value) => (RValue::Use(value), ty, Repr::F64),
+                        None => (RValue::Use(Operand::Const(Const::Undef)), ty, Repr::F64),
+                    });
                 }
                 // A generator carries its value as raw bits and reads them
                 // back as a double, so an integer widens before it is packed.
@@ -504,7 +509,13 @@ impl<'a> Builder<'a> {
                     None => Operand::Const(Const::Undef),
                 };
                 self.suspend_yield(value)?;
-                Ok((RValue::Use(Operand::Const(Const::Undef)), ty, Repr::F64))
+                match wanted {
+                    Some((t, r)) if !self.body.is_async => {
+                        let sent = self.take_sent(&t, r)?;
+                        Ok((RValue::Use(sent), t, r))
+                    }
+                    _ => Ok((RValue::Use(Operand::Const(Const::Undef)), ty, Repr::F64)),
+                }
             }
             Expression::AwaitExpression(aw) => {
                 // The body has a real stack, so awaiting is a call that parks
@@ -2825,6 +2836,22 @@ impl<'a> Builder<'a> {
     fn unpack_producer_value(
         &mut self, kind: crate::infer::ValueProducer, producer: Operand, bits: Operand, ty: &Ty, repr: Repr,
     ) -> R<Operand> {
+        let getter = match kind {
+            crate::infer::ValueProducer::Promise => "ts_promise_value_ops",
+            crate::infer::ValueProducer::Generator => "ts_gen_value_ops",
+        };
+        self.unpack_tagged(kind, bits, ty, repr, |b| {
+            let ops = b.rt_call(getter, vec![producer], Ty::Undef, Repr::F64);
+            b.into_temp(ops, Ty::Undef, Repr::F64)
+        })
+    }
+
+    /// Bits a producer holds, read as `ty`: directly where nothing of another
+    /// type can reach it, and otherwise by asking `ops` which type wrote them.
+    pub(in crate::build) fn unpack_tagged(
+        &mut self, kind: crate::infer::ValueProducer, bits: Operand, ty: &Ty, repr: Repr,
+        ops: impl FnOnce(&mut Self) -> Operand,
+    ) -> R<Operand> {
         let views = self.a.value_views.borrow();
         let mut sources = std::collections::BTreeSet::from([ty.clone()]);
         loop {
@@ -2842,12 +2869,7 @@ impl<'a> Builder<'a> {
             let (rv, t, r) = self.convert(RValue::Use(value), ty.clone(), Repr::F64, ty, repr);
             return Ok(self.materialise(rv, t, r));
         }
-        let getter = match kind {
-            crate::infer::ValueProducer::Promise => "ts_promise_value_ops",
-            crate::infer::ValueProducer::Generator => "ts_gen_value_ops",
-        };
-        let ops = self.rt_call(getter, vec![producer], Ty::Undef, Repr::F64);
-        let ops = self.into_temp(ops, Ty::Undef, Repr::F64);
+        let ops = ops(self);
         let result = self.temp(ty.clone(), repr);
         let done = self.fresh();
         for source in sources {
@@ -3264,6 +3286,16 @@ impl<'a> Builder<'a> {
         // string before the concatenation, by what it is rather than by what
         // the result type says. A chain of them is one concatenation rather
         // than one per operator, which is what `concat_parts` gathers.
+        if b.operator == BinaryOperator::Addition && ty == Ty::Unknown {
+            let (rv, lt, lr) = self.expr(&b.left)?;
+            let left = self.materialise(rv, lt.clone(), lr);
+            let later = !self.pure_expr(&b.right);
+            let left = self.snapshot(left, &lt, lr, later);
+            let (rv, rt, rr) = self.expr(&b.right)?;
+            let right = self.materialise(rv, rt.clone(), rr);
+            let sum = self.dynamic_add((left, lt, lr), (right, rt, rr), b.span)?;
+            return Ok((RValue::Use(sum), Ty::Unknown, Repr::F64));
+        }
         if b.operator == BinaryOperator::Addition && ty == Ty::Str {
             let mut leaves = Vec::new();
             self.concat_leaves(&b.left, &mut leaves);

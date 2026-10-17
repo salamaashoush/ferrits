@@ -29,7 +29,7 @@ impl<'a> Builder<'a> {
     fn boxed_iterator_body(&mut self, value: Operand) -> R<()> {
         let mut types = vec![Ty::Str, Ty::Array(Box::new(Ty::Unknown))];
         types.extend(self.a.described.iter().filter(|ty| matches!(ty,
-            Ty::Tuple(_) | Ty::Gen(_) | Ty::Iter(_) | Ty::Map(..) | Ty::Set(_) | Ty::Class(_) | Ty::TypedArray(_)
+            Ty::Tuple(_) | Ty::Gen(..) | Ty::Iter(_) | Ty::Map(..) | Ty::Set(_) | Ty::Class(_) | Ty::TypedArray(_)
         )).cloned());
         for ty in types {
             if let Ty::Class(name) = &ty {
@@ -78,7 +78,7 @@ impl<'a> Builder<'a> {
             }
             let callback = self.boxed_iterator_callback(&ty)?;
             let close = match ty {
-                Ty::Gen(_) => Some("ts_gen_close"),
+                Ty::Gen(..) => Some("ts_gen_close"),
                 Ty::Iter(_) => Some("ts_iter_close"),
                 _ => None,
             };
@@ -141,9 +141,9 @@ impl<'a> Builder<'a> {
                 let value = self.coerce(value, elem.clone(), repr, Repr::F64);
                 self.boxed_iterator_store(output, value, elem);
             }
-            Ty::Gen(elem) | Ty::Iter(elem) => {
+            Ty::Gen(elem, ..) | Ty::Iter(elem) => {
                 let yielded = self.fresh();
-                let kind = if matches!(ty, Ty::Gen(_)) { SyncIterator::Generator } else { SyncIterator::Iterator };
+                let kind = if matches!(ty, Ty::Gen(..)) { SyncIterator::Generator } else { SyncIterator::Iterator };
                 let value = self.sync_iteration_step(source, elem, kind, yielded, done)?;
                 self.boxed_iterator_store(output, value, (**elem).clone());
             }
@@ -330,7 +330,17 @@ impl<'a> Builder<'a> {
     /// Unlike an iterator, which walks a snapshot the runtime already built,
     /// this runs the program's own code up to the next `yield`. The value
     /// comes back as raw bits because one helper serves every yielded type.
-    pub(in crate::build) fn gen_next(&mut self, recv: Operand, elem: Ty, ty: Ty) -> R<(RValue, Ty, Repr)> {
+    pub(in crate::build) fn gen_next(
+        &mut self, recv: Operand, generator: (&Ty, &Ty, &Ty), arg: Option<&'a Expression<'a>>, ty: Ty,
+    ) -> R<(RValue, Ty, Repr)> {
+        let (elem, returned, sent) = (generator.0.clone(), generator.1.clone(), generator.2.clone());
+        // `next(v)`: handed to the generator before it runs, for the `yield`
+        // it resumes to read.
+        if let Some(arg) = arg {
+            let (rv, t, r) = self.expr_as(arg, &sent, Repr::F64)?;
+            let value = self.owned(rv, t.clone(), r);
+            self.send_to(recv.clone(), value, &t, r);
+        }
         let call = self.rt_call("ts_gen_next", vec![recv.clone()], Ty::Bool, Repr::Int);
         let got = self.into_temp(call, Ty::Bool, Repr::Int);
         let done = self.into_temp(
@@ -341,6 +351,8 @@ impl<'a> Builder<'a> {
 
         let vty = elem.clone().opt();
         let value = self.temp(vty.clone(), Repr::F64);
+        let end_ty = returned.generator_end();
+        let ended = self.temp(end_ty.clone(), Repr::F64);
         let some = self.fresh();
         let fin = self.fresh();
         let join = self.fresh();
@@ -353,9 +365,10 @@ impl<'a> Builder<'a> {
             Repr::Int,
         );
         self.used_rt.insert("ts_gen_value");
-        let raw = self.unpack_generator_value(recv, bits, &elem, Repr::F64)?;
+        let raw = self.unpack_generator_value(recv.clone(), bits, &elem, Repr::F64)?;
         let (conv, _, _) = self.convert(RValue::Use(raw), elem.clone(), Repr::F64, &vty, Repr::F64);
         self.emit(StmtKind::Assign(Place::Local(value), conv));
+        self.emit(StmtKind::Assign(Place::Local(ended), RValue::Use(zero_of(&end_ty, Repr::F64))));
         self.terminate(Term::Goto(join));
 
         self.start(fin);
@@ -363,11 +376,98 @@ impl<'a> Builder<'a> {
             Place::Local(value),
             RValue::Use(Operand::Const(Const::Undef)),
         ));
+        let result = self.generator_result(recv, &returned, &end_ty, Repr::F64)?;
+        self.emit(StmtKind::Assign(Place::Local(ended), RValue::Use(result)));
         self.terminate(Term::Goto(join));
 
         self.start(join);
-        let answer = self.step_answer(&ty, done, value, &elem)?;
+        let answer = self.step_answer(&ty, done, value, &elem, Some((ended, end_ty)))?;
         Ok((answer, ty, Repr::F64))
+    }
+
+    /// A value handed to a generator for the `yield` it resumes, which owns
+    /// it from here, tagged with the type it was sent as.
+    pub(in crate::build) fn send_to(&mut self, generator: Operand, value: Operand, ty: &Ty, repr: Repr) {
+        let value = self.coerce(value, ty.clone(), repr, Repr::F64);
+        if value.local().is_some_and(|l| crate::rc::runtime_counts(&self.body.locals[l as usize].ty)) {
+            self.emit(StmtKind::Dup(value.clone()));
+        }
+        let bits = self.into_temp(RValue::ToBits(value), Ty::Num, Repr::Int);
+        let call = self.rt_call(
+            "ts_gen_send",
+            vec![generator, bits, Operand::Const(Const::ValueOps(ty.clone()))],
+            Ty::Void,
+            Repr::Int,
+        );
+        self.emit(StmtKind::Eval(call));
+    }
+
+    /// What the generator just stepped returned, as `ty`: the value its body
+    /// handed back, or `undefined` where it ran off its end or had ended
+    /// before.
+    pub(in crate::build) fn generator_result(&mut self, generator: Operand, returned: &Ty, ty: &Ty, repr: Repr) -> R<Operand> {
+        if matches!(returned, Ty::Void | Ty::Undef) {
+            return self.undefined_as(ty, repr);
+        }
+        let out = self.temp(ty.clone(), repr);
+        let call = self.rt_call("ts_gen_returned", vec![generator.clone()], Ty::Bool, Repr::Int);
+        let has = self.into_temp(call, Ty::Bool, Repr::Int);
+        let (read, absent, join) = (self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: has, then: read, else_: absent });
+        self.start(read);
+        let call = self.rt_call("ts_gen_value", vec![generator.clone()], Ty::Num, Repr::Int);
+        let bits = self.into_temp(call, Ty::Num, Repr::Int);
+        let value = self.unpack_generator_value(generator, bits, returned, Repr::F64)?;
+        let (rv, _, _) = self.convert(RValue::Use(value), returned.clone(), Repr::F64, ty, repr);
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(join));
+        self.start(absent);
+        let undefined = self.undefined_as(ty, repr)?;
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(undefined)));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok(Operand::Copy(Place::Local(out)))
+    }
+
+    /// What the running generator's `yield` was sent, as `ty`.
+    pub(in crate::build) fn take_sent(&mut self, ty: &Ty, repr: Repr) -> R<Operand> {
+        let call = self.rt_call("ts_gen_take_sent", vec![], Ty::Num, Repr::Int);
+        let bits = self.into_temp(call, Ty::Num, Repr::Int);
+        let call = self.rt_call("ts_gen_sent_ops", vec![], Ty::Undef, Repr::F64);
+        let ops = self.into_temp(call, Ty::Undef, Repr::F64);
+        let absent = self.into_temp(
+            RValue::Binary(BinOp::Eq, ops.clone(), Operand::Const(Const::Null)),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let out = self.temp(ty.clone(), repr);
+        let (nothing, sent, join) = (self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: absent, then: nothing, else_: sent });
+        self.start(nothing);
+        let undefined = self.undefined_as(ty, repr)?;
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(undefined)));
+        self.terminate(Term::Goto(join));
+        self.start(sent);
+        let value = self.unpack_tagged(crate::infer::ValueProducer::Generator, bits, ty, repr, |_| ops)?;
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(value)));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok(Operand::Copy(Place::Local(out)))
+    }
+
+    /// `undefined` read as `ty`. Where `ty` cannot hold it, which is a
+    /// `next()` that sent nothing to a `yield` typed as what it is sent, the
+    /// read is the checked one an `unknown` gets and throws as that does.
+    pub(in crate::build) fn undefined_as(&mut self, ty: &Ty, repr: Repr) -> R<Operand> {
+        let undefined = RValue::Use(Operand::Const(Const::Undef));
+        if crate::infer::check::voidable_ret(ty) || matches!(ty.inner(), Ty::Unknown | Ty::Any) {
+            let (rv, t, r) = self.convert(undefined, Ty::Undef, Repr::F64, ty, repr);
+            return Ok(self.materialise(rv, t, r));
+        }
+        let (rv, t, r) = self.convert(undefined, Ty::Undef, Repr::F64, &Ty::Unknown, Repr::F64);
+        let (rv, t, r) = self.checked_narrow(rv, t, r, ty)?;
+        let (rv, t, r) = self.convert(rv, t, r, ty, repr);
+        Ok(self.materialise(rv, t, r))
     }
 
     /// `it.next()` on an async generator: `Promise<{ value, done }>`.
@@ -511,7 +611,7 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(join));
 
         self.start(join);
-        let answer = self.step_answer(result, done, value, elem)?;
+        let answer = self.step_answer(result, done, value, elem, None)?;
         let obj = self.into_temp(answer, result.clone(), Repr::F64);
         self.terminate(Term::Return(Some(obj)));
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
@@ -561,7 +661,7 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(join));
 
         self.start(join);
-        let answer = self.step_answer(&ty, done, value, &elem)?;
+        let answer = self.step_answer(&ty, done, value, &elem, None)?;
         Ok((answer, ty, Repr::F64))
     }
 }
@@ -970,7 +1070,7 @@ impl<'a> Builder<'a> {
     /// What a step answers, from whether the sequence ended and the value it
     /// held where it did not: `IteratorResult`, the variant whose `done` is
     /// `true` or the one whose `done` is `false`, widened to the union.
-    fn step_answer(&mut self, result: &Ty, done: Operand, value: LocalId, elem: &Ty) -> R<RValue> {
+    fn step_answer(&mut self, result: &Ty, done: Operand, value: LocalId, elem: &Ty, returned: Option<(LocalId, Ty)>) -> R<RValue> {
         // A step declared as one layout of `value` and `done`, which a
         // surface's own table may still name.
         if let Ty::Shape(idx) = result.inner() {
@@ -987,7 +1087,7 @@ impl<'a> Builder<'a> {
         self.terminate(Term::If { cond: done, then: ended, else_: going });
         for (block, finished) in [(ended, true), (going, false)] {
             self.start(block);
-            let answer = self.step_variant(result, finished, value, elem)?;
+            let answer = self.step_variant(result, finished, value, elem, returned.as_ref())?;
             self.emit(StmtKind::Assign(Place::Local(out), answer));
             self.terminate(Term::Goto(join));
         }
@@ -995,10 +1095,12 @@ impl<'a> Builder<'a> {
         Ok(RValue::Use(Operand::Copy(Place::Local(out))))
     }
 
-    fn step_variant(&mut self, result: &Ty, finished: bool, value: LocalId, elem: &Ty) -> R<RValue> {
-        let members = self.a.tagged_members(result.inner()).unwrap_or_default();
+    fn step_variant(&mut self, result: &Ty, finished: bool, value: LocalId, elem: &Ty, returned: Option<&(LocalId, Ty)>) -> R<RValue> {
+        let members = self.a.layout_members(result.inner())
+            .or_else(|| self.a.tagged_members(result.inner()))
+            .unwrap_or_default();
         let found = members.iter().find_map(|m| match m {
-            Ty::Shape(i) => {
+            Ty::Shape(i) | Ty::Iface(i) => {
                 let done = self.a.shapes[*i as usize].fields.iter().find(|f| f.name == "done")?;
                 (matches!(done.ty.inner(), Ty::BoolLit(true)) == finished).then_some(*i)
             }
@@ -1013,7 +1115,10 @@ impl<'a> Builder<'a> {
             let (rv, t, r) = if f.name == "done" {
                 (RValue::Use(Operand::Const(Const::Bool(finished))), Ty::BoolLit(finished), Repr::Int)
             } else if finished {
-                (RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64)
+                match returned {
+                    Some((l, t)) => (RValue::Use(Operand::Copy(Place::Local(*l))), t.clone(), Repr::F64),
+                    None => (RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64),
+                }
             } else {
                 (RValue::Use(Operand::Copy(Place::Local(value))), elem.clone().opt(), Repr::F64)
             };

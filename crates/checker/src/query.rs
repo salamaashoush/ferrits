@@ -350,6 +350,23 @@ impl Checker<'_> {
         Some(if is_async { self.get_awaited_type(t) } else { t })
     }
 
+    /// What a synchronous generator function's `yield`s hand over, its
+    /// `return` hands back and its `yield`s are sent, as `tsc` reads them
+    /// off the return type it declared or inferred. `None` for anything else.
+    pub fn generator_types(&mut self, f: FileId, node: NodeId) -> Option<(TypeId, TypeId, TypeId)> {
+        self.check_source_file(f);
+        let d = Decl { file: f, node };
+        let (is_async, is_generator) = self.function_flags(d);
+        if !is_generator || is_async {
+            return None;
+        }
+        let s = self.signature_of_declaration(d)?;
+        let t = self.return_type_of_signature(s);
+        let types = self.get_iteration_types_of_generator_function_return_type(t, false);
+        use crate::iteration::IterationTypeKind as K;
+        Some((types.get(K::Yield)?, types.get(K::Return)?, types.get(K::Next)?))
+    }
+
     /// The type a type reference written at `node` names, where it names one.
     pub fn type_of_type_reference(&mut self, f: FileId, node: NodeId) -> Option<TypeId> {
         let AstKind::TSTypeReference(r) = self.sem(f).nodes().kind(node) else { return None };

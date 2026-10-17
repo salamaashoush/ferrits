@@ -146,7 +146,7 @@ fn from_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         _ => t.clone(),
     };
     let el = match walked.inner() {
-        Ty::Array(el) | Ty::Gen(el) | Ty::AsyncGen(el) => (**el).clone(),
+        Ty::Array(el) | Ty::Gen(el, ..) | Ty::AsyncGen(el) => (**el).clone(),
         Ty::Iter(_) | Ty::Set(_) | Ty::Map(..) => {
             return Err(format!(
                 "`Readable.from` reads an array, a generator or an async generator, and \

@@ -3842,7 +3842,7 @@ impl<'a> Infer<'a> {
             };
             if cname == "Set" {
                 return match got.inner() {
-                    Ty::Array(e) | Ty::Iter(e) | Ty::Gen(e) => Ty::Set(e.clone()),
+                    Ty::Array(e) | Ty::Iter(e) | Ty::Gen(e, ..) => Ty::Set(e.clone()),
                     Ty::Set(e) => Ty::Set(e.clone()),
                     Ty::Class(_) if let Some(e) = self.iterable_elem(&got) => Ty::Set(Box::new(e)),
                     // A string is iterable and iterates by code point, so
@@ -3861,7 +3861,7 @@ impl<'a> Infer<'a> {
                 };
             }
             return match got.inner() {
-                Ty::Array(e) | Ty::Iter(e) | Ty::Gen(e) => match e.inner() {
+                Ty::Array(e) | Ty::Iter(e) | Ty::Gen(e, ..) => match e.inner() {
                     Ty::Tuple(items) if items.len() == 2 => {
                         Ty::Map(Box::new(items[0].clone()), Box::new(items[1].clone()))
                     }
@@ -6036,12 +6036,25 @@ impl<'a> Infer<'a> {
         if recv.inner() == &Ty::Library && prop == "registerCallback" {
             return self.tc_ffi_callback(c, m.span);
         }
-        if let Ty::AsyncGen(t) | Ty::Gen(t) | Ty::Iter(t) = &recv {
+        if let Ty::AsyncGen(t) | Ty::Gen(t, ..) | Ty::Iter(t) = &recv {
             if prop == "next" {
-                if !matches!(recv, Ty::Iter(_)) && !c.arguments.is_empty() {
-                    self.err(m.span, "`next` with an argument is not supported: nothing here reads what a `yield` is sent");
+                if matches!(recv, Ty::AsyncGen(_)) && !c.arguments.is_empty() {
+                    self.err(m.span, "`next` with an argument is not supported on an async generator: nothing here reads what its `yield` is sent");
                 }
-                let step = self.native_step_type(t, Ty::Undef);
+                // `next(v)` is what the `yield` it resumes evaluates to, and
+                // the step that ends it carries what the body returned.
+                let returned = match &recv {
+                    Ty::Gen(_, r, n) => {
+                        let n = (**n).clone();
+                        if let Some(arg) = c.arguments.first().and_then(|a| a.as_expression()) {
+                            let got = self.tc_expr(arg, Some(&n));
+                            self.check_assign(arg.span(), &got, &n);
+                        }
+                        r.generator_end()
+                    }
+                    _ => Ty::Undef,
+                };
+                let step = self.native_step_type(t, returned);
                 return if matches!(recv, Ty::AsyncGen(_)) {
                     Ty::Promise(Box::new(step))
                 } else {
@@ -6550,7 +6563,7 @@ impl<'a> Infer<'a> {
         // back `5,6`.
         if let Some(cb) = c.arguments.get(1).and_then(|a| a.as_expression()) {
             let value = match t.inner() {
-                Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) | Ty::Gen(x) => (**x).clone(),
+                Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) | Ty::Gen(x, ..) => (**x).clone(),
                 Ty::Str => Ty::Str,
                 Ty::TypedArray(p) => p.elem_ty(),
                 // The `{ length: n }` form has no values in
@@ -6588,7 +6601,7 @@ impl<'a> Infer<'a> {
             return Ty::Array(Box::new(f.ret.clone()));
         }
         match t.inner() {
-            Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) | Ty::Gen(x) => Ty::Array(x.clone()),
+            Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) | Ty::Gen(x, ..) => Ty::Array(x.clone()),
             Ty::Str => Ty::Array(Box::new(Ty::Str)),
             // A typed array is an iterable of its element,
             // which for every width but the `BigInt64Array`
@@ -6624,7 +6637,7 @@ impl<'a> Infer<'a> {
     /// itself from.
     pub(crate) fn iterates_itself(recv: &Ty, name: &str) -> bool {
         match recv.inner() {
-            Ty::Gen(_) | Ty::Iter(_) => name == super::decl::ITERATOR,
+            Ty::Gen(..) | Ty::Iter(_) => name == super::decl::ITERATOR,
             Ty::AsyncGen(_) => name == super::decl::ASYNC_ITERATOR,
             _ => false,
         }

@@ -1381,7 +1381,7 @@ impl<'a> Infer<'a> {
                 }
                 let bound_f64 = walked || match &arr_ty {
                     Some(Ty::Array(e))
-                    | Some(Ty::Gen(e))
+                    | Some(Ty::Gen(e, ..))
                     | Some(Ty::AsyncGen(e))
                     | Some(Ty::ReadableStream(e)) => e.is_num() && self.elem_r(e) == Repr::F64,
                     // An iterator's element is read as a double whatever the
@@ -2359,7 +2359,7 @@ impl<'a> Infer<'a> {
             let integral = match self.ty_at_opt(sp.argument.node_id()).as_ref().map(Ty::inner) {
                 Some(Ty::Array(_) | Ty::Tuple(_) | Ty::Arguments | Ty::Str) => true,
                 Some(Ty::TypedArray(p)) => !p.is_float(),
-                Some(Ty::Set(e) | Ty::Iter(e) | Ty::Gen(e)) => !e.is_num(),
+                Some(Ty::Set(e) | Ty::Iter(e) | Ty::Gen(e, ..)) => !e.is_num(),
                 _ => false,
             };
             if !integral {
@@ -3124,7 +3124,7 @@ fn same_binding(a: &Expression<'_>, b: &Expression<'_>) -> bool {
 /// What `yield* subject` hands over, one at a time.
 fn delegated_elem(t: &Ty) -> Option<Ty> {
     match t.inner() {
-        Ty::Gen(e) | Ty::AsyncGen(e) | Ty::Array(e) | Ty::Iter(e) | Ty::Set(e) => {
+        Ty::Gen(e, ..) | Ty::AsyncGen(e) | Ty::Array(e) | Ty::Iter(e) | Ty::Set(e) => {
             Some((**e).clone())
         }
         Ty::Str => Some(Ty::Str),

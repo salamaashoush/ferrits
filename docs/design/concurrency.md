@@ -101,14 +101,39 @@ element the generator declares it hands over, so a `Generator<string |
 Uint8Array>` tags a string before handing it out; before that the pointer went
 untagged and every string arrived as bytes.
 
+`Ty::Gen` carries all three of `Generator<T, TReturn, TNext>`, and the other
+two cross the way the yielded value does: as bits in the generator, tagged with
+the operations of the type that wrote them, so a reader holding a different
+type converts through the same value views. `return v` hands its value to the
+generator (`ts_gen_return`), which owns it until the step reporting the end is
+read; a body that runs off its end returns nothing, and that step's `value` is
+`undefined`. `next(v)` parks `v` in the generator (`ts_gen_send`) for the
+`yield` it resumes, which takes it only where something reads its value, and
+whatever was not taken is released when the step ends. A delegating `yield*`
+passes each value it is sent on to the generator it delegates to, and
+evaluates to that generator's return value. Where `TNext` cannot hold
+`undefined` and a `next()` sent nothing, the read is the checked one an
+`unknown` gets and throws rather than holding a value of the wrong type.
+
+`yield*` over a value of the program's own runs the iterator protocol, which
+is how Effect's `Effect.gen` steps an `Effect`: `[Symbol.iterator]()` once,
+then `next(received)` until a step is done, each step's `value` handed over
+and the last one's what `yield*` evaluates to. `received` is `undefined` the
+first time and what the enclosing generator was sent after that, which is the
+specification's loop. `Analysis::iteration_protocol` is the one answer infer
+and build both read: the iterator, what its `next` takes, and which kinds of
+step end the walk, by their `done`'s literal type where it has one and by
+reading it where it does not.
+
 A generator whose object goes nowhere but the `for...of` that made it is not
 a state machine at all: its body is copied into that loop, as the optimisations
-document describes under "A generator runs in the loop that made it".
+document describes under "A generator runs in the loop that made it". A body
+that reads what it is sent or returns a value is not copied, the loop having
+nothing to send and nowhere to put the value.
 
-Two things are refused by name. `next(v)` with an argument, because nothing
-here reads what a `yield` is sent, and `return v` out of a generator, which
-needs the second type parameter of `Generator` that nothing carries. An
-`async function*` needs its `AsyncGenerator<T>` return type written.
+An async generator's `next(v)` and `return v` are still refused by name:
+nothing carries them across the step's promise. An `async function*` needs its
+`AsyncGenerator<T>` return type written.
 
 ## The promise surface
 
