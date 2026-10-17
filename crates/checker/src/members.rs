@@ -41,12 +41,20 @@ impl<'a> Checker<'a> {
                 // The declared members, then each base's not redeclared,
                 // as `resolveObjectTypeMembers` does for the target type.
                 let Some(sym) = ty.symbol else { return Resolved::default() };
+                // A base's `this` is this type's own, still open, as
+                // `resolveObjectTypeMembers` leaves it: a reference to this
+                // type closes it over whatever the reference is, so a member
+                // a subclass inherits from two levels up still answers the
+                // subclass. Closing it here over this type made it answer
+                // the class in between.
                 let mut r = self.members_of_symbol(sym, false);
-                let this = this_type.unwrap_or(t);
-                let reference = if type_parameters.is_empty() { t } else { self.create_type_reference(t, type_parameters.clone()) };
-                let _ = this;
+                let this = match this_type {
+                    Some(this) => *this,
+                    None if type_parameters.is_empty() => t,
+                    None => self.create_type_reference(t, type_parameters.clone()),
+                };
                 for base in self.get_base_types(t) {
-                    let base_members = self.members_of_type_as(base, reference);
+                    let base_members = self.members_of_type_as(base, this);
                     self.inherit(&mut r, &base_members);
                 }
                 r
