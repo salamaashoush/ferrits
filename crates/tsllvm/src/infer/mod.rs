@@ -2696,6 +2696,10 @@ pub struct Analysis {
     /// arguments of the instantiation it is: what the check stage is handed
     /// for a value of it, so a type written over one is decided at that class.
     pub class_declarations: HashMap<String, (crate::loader::FileId, NodeId, Vec<Ty>)>,
+    /// Module bindings that are the global of their own name,
+    /// `const Array = globalThis.Array`: one value in JavaScript, so a
+    /// reference to the binding resolves as the bare global does.
+    pub global_aliases: HashSet<SymbolId>,
     /// How a `number` living in an array's payload is held.
     ///
     /// `number[]` is one type, so a function taking one sees every array in
@@ -4603,6 +4607,7 @@ fn typed<'a>(
         json_kinds: None,
     };
     inf.a.described = described.to_vec();
+    inf.a.global_aliases = global_aliases(graph);
     inf.a.fn_scope = vec![HashMap::default(); n];
     inf.a.class_scope = vec![HashMap::default(); n];
     inf.a.enum_scope = vec![HashMap::default(); n];
@@ -5203,4 +5208,33 @@ pub fn with_descendants(a: &Analysis, types: Vec<Ty>) -> Vec<Ty> {
         }
     }
     seen.into_iter().collect()
+}
+
+/// Every `const NAME = globalThis.NAME` at a module's top level, by symbol.
+fn global_aliases(graph: &crate::loader::Graph<'_>) -> HashSet<SymbolId> {
+    let mut out = HashSet::default();
+    for unit in &graph.units {
+        for top in crate::loader::top_level(&unit.program.body) {
+            let Some(Statement::VariableDeclaration(decl)) = top.as_stmt() else { continue };
+            if decl.kind != VariableDeclarationKind::Const {
+                continue;
+            }
+            for d in &decl.declarations {
+                let BindingPattern::BindingIdentifier(id) = &d.id else { continue };
+                let Some(Expression::StaticMemberExpression(m)) = d.init.as_ref().map(|e| e.without_parentheses()) else { continue };
+                let Expression::Identifier(root) = &m.object else { continue };
+                let unbound = root.reference_id.get()
+                    .and_then(|r| unit.semantic.scoping().get_reference(r).symbol_id())
+                    .is_none();
+                if unbound
+                    && matches!(root.name.as_str(), "globalThis" | "global")
+                    && m.property.name == id.name
+                    && let Some(s) = id.symbol_id.get()
+                {
+                    out.insert(SymbolId::from_usize(s.index() + unit.sym_base));
+                }
+            }
+        }
+    }
+    out
 }

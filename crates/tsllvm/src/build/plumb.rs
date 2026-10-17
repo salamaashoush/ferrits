@@ -407,8 +407,11 @@ impl<'a> Builder<'a> {
         let resolved = id.reference_id.get()
             .and_then(|rid| self.sem().scoping().get_reference(rid).symbol_id());
         let Some(s) = resolved else { return self.global_value(id.name.as_str()) };
-        let g = self.global_sym(s);
-        Some(self.a.aliased(g))
+        let g = self.a.aliased(self.global_sym(s));
+        if self.a.global_aliases.contains(&g) {
+            return self.global_value(id.name.as_str());
+        }
+        Some(g)
     }
 
     /// The binding behind a global whose library exports one of its own name,
@@ -466,11 +469,14 @@ impl<'a> Builder<'a> {
         {
             return Some((RValue::Load(Place::Global(name)), ty, repr));
         }
-        cast?;
-        if let Some(m) = crate::infer::global_module(prop) {
-            return Some(self.module_word(crate::loader::Dep::Builtin(m)));
+        // `globalThis.Array` is the value the bare `Array` is, cast or not.
+        if crate::infer::global_module(prop).is_none()
+            && let Some(s) = crate::api::surface_name(prop)
+        {
+            return Some(self.module_word(crate::loader::Dep::Builtin(s)));
         }
-        crate::api::surface_name(prop).map(|s| self.module_word(crate::loader::Dep::Builtin(s)))
+        cast?;
+        crate::infer::global_module(prop).map(|m| self.module_word(crate::loader::Dep::Builtin(m)))
     }
 
     /// The builder's half of the same question, from the store that survives

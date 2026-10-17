@@ -352,7 +352,11 @@ impl<'a> Infer<'a> {
         let g = self.global_sym(s);
         // An imported binding and the binding it was exported from are one
         // variable, so a read here reaches the same slot the other file wrote.
-        Some(self.a.aliased(g))
+        let g = self.a.aliased(g);
+        if self.a.global_aliases.contains(&g) {
+            return self.global_value(id.name.as_str());
+        }
+        Some(g)
     }
 
     /// Where a type name is declared: in a function body, which infer does

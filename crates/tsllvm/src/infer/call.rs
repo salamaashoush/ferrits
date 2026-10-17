@@ -2249,14 +2249,17 @@ impl<'a> Infer<'a> {
                 Some(a) if !a.params.is_empty() => self.resolve(&a.params[0]),
                 _ => match hint.map(Ty::inner) {
                     Some(Ty::Array(t)) => (**t).clone(),
-                    _ => {
-                        self.err(
-                            n.span,
-                            "`new Array` here cannot tell what it holds: write \
-                             `new Array<number>(n)`, or annotate what it is assigned to",
-                        );
-                        Ty::Error
-                    }
+                    _ => match self.filled_with(super::fill::Empty::Array) {
+                        Some(Ty::Array(t)) => *t,
+                        _ => {
+                            self.err(
+                                n.span,
+                                "`new Array` here cannot tell what it holds: write \
+                                 `new Array<number>(n)`, or annotate what it is assigned to",
+                            );
+                            Ty::Error
+                        }
+                    },
                 },
             };
             if let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) {

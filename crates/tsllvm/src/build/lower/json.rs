@@ -144,6 +144,10 @@ impl<'a> Builder<'a> {
         repr: Repr,
         span: Span,
     ) -> R<()> {
+        // `[A, ...A[]]` is written as the array it wraps.
+        if let Ty::ArrayMin(array, _) = ty {
+            return self.json_write(w, v, &array.clone(), repr, span);
+        }
         // Nullish is one answer whichever of the two it is: JSON writes `null`
         // for both in a value position, and the difference only matters for a
         // property, where `undefined` is what makes the name disappear.

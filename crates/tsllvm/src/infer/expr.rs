@@ -4516,10 +4516,11 @@ impl<'a> Infer<'a> {
         if let Some(t) = self.ext_global_ty(&m.object, &prop) {
             return t;
         }
+        // `globalThis.Array` is the value the bare `Array` is.
         if let Expression::Identifier(g) = &m.object
             && g.name == "globalThis"
             && self.sym_of(g).is_none()
-            && let Some(module) = crate::infer::global_module(&prop)
+            && let Some(module) = crate::infer::global_module(&prop).or_else(|| crate::api::surface_name(&prop))
         {
             return Ty::Module(Dep::Builtin(module));
         }

@@ -52,7 +52,7 @@ impl<'a> Infer<'a> {
     /// nobody wrote down is a guess, and the alternative to a divergence is
     /// stopping. Where this answers nothing the literal keeps the message it
     /// has today, which is what keeps the rule additive.
-    fn filled_with(&mut self, kind: Empty) -> Option<Ty> {
+    pub(super) fn filled_with(&mut self, kind: Empty) -> Option<Ty> {
         let (root, field) = self.bound_to.clone()?;
         let targets = self.carried_to(root);
         let method = kind.method();
@@ -63,6 +63,19 @@ impl<'a> Infer<'a> {
         let mut args: Vec<&'a Expression<'a>> = Vec::new();
         let mut vals: Vec<&'a Expression<'a>> = Vec::new();
         for node in self.sem().nodes().iter() {
+            // `out[i] = v` is a write as much as `out.push(v)` is, and is how
+            // a list made at its length, `new Array(n)`, is filled.
+            if kind == Empty::Array
+                && field.is_none()
+                && let AstKind::AssignmentExpression(a) = node.kind()
+                && a.operator == oxc_syntax::operator::AssignmentOperator::Assign
+                && let AssignmentTarget::ComputedMemberExpression(cm) = &a.left
+                && let Expression::Identifier(id) = &cm.object
+                && self.sym_of(id).is_some_and(|s| targets.contains(&s))
+            {
+                args.push(&a.right);
+                continue;
+            }
             let AstKind::CallExpression(c) = node.kind() else { continue };
             let Expression::StaticMemberExpression(m) = &c.callee else { continue };
             if m.property.name.as_str() != method {
