@@ -7405,6 +7405,11 @@ impl<'a> Infer<'a> {
         let only = call
             .and_then(|c| self.checked_overload(c.node_id()))
             .filter(|i| *i < overloads.len());
+        // The check stage chose this signature, so an error inside an
+        // argument, a lambda's body, is that error and not a signature that
+        // failed to fit: it is reported where it is when the arguments are
+        // typed again for the call, and the call takes the signature.
+        let decided = only.is_some();
         let quiet = std::mem::replace(&mut self.quiet, true);
         let previous_errors = self.quiet_errors;
         let mut shown: Vec<Ty> = Vec::new();
@@ -7421,7 +7426,7 @@ impl<'a> Infer<'a> {
             if let Some(member) = member
                 && let Some((c, _, hint)) = generic
             {
-                if let Some(inst) = self.generic_member_fit(c, args, &member, o, hint) {
+                if let Some(inst) = self.generic_member_fit(c, args, &member, o, hint, decided) {
                     let got: Vec<Ty> = args
                         .iter()
                         .enumerate()
@@ -7446,7 +7451,7 @@ impl<'a> Infer<'a> {
                 .zip(&wants)
                 .map(|(e, want)| self.tc_expr(e, want.as_ref()))
                 .collect();
-            if self.quiet_errors == errors
+            if (decided || self.quiet_errors == errors)
                 && wants.iter().zip(&got).all(|(w, g)| w.as_ref().is_some_and(|w| self.compatible(g, w))) {
                 hit = Some((i, None));
                 shown = got;
@@ -7577,6 +7582,7 @@ impl<'a> Infer<'a> {
         member: &crate::infer::GenericMember<'a>,
         entry: &crate::infer::Overload,
         hint: Option<&Ty>,
+        decided: bool,
     ) -> Option<crate::infer::Instantiated> {
         let fixed = member.decl.params.len();
         let min = crate::infer::decl::required_args(member.formal);
@@ -7647,7 +7653,7 @@ impl<'a> Infer<'a> {
                 };
                 let got = self.tc_expr(e, Some(&want));
                 let slot = entry.params.get(j).or_else(|| entry.params.last());
-                self.errors.len() == clean
+                (decided || self.errors.len() == clean)
                     && self.compatible(&got, &want)
                     && slot.is_some_and(|slot| self.compatible(&got, slot))
             });
