@@ -566,9 +566,16 @@ impl<'a> Builder<'a> {
                     let value = self.snapshot(value, &ty, repr, later);
                     pack.push(self, value);
                 } else {
-                    // An ignored argument still runs its side effects.
-                    let (rv, _, _) = self.expr(e)?;
-                    self.emit(StmtKind::Eval(rv));
+                    // An ignored argument still runs its side effects, and
+                    // a counted one is released, as a discarded statement's
+                    // value is.
+                    let (rv, ty, repr) = self.expr(e)?;
+                    if crate::mir::rc_managed(&ty) {
+                        let o = self.into_temp(rv, ty, repr);
+                        self.emit(StmtKind::Eval(RValue::Use(o)));
+                    } else {
+                        self.emit(StmtKind::Eval(rv));
+                    }
                 }
             }
         }
