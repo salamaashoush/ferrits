@@ -304,9 +304,7 @@ impl<'a> Infer<'a> {
         );
         self.type_params.pop();
         let args = args?;
-        let targs: Vec<Ty> =
-            params.iter().filter_map(|p| args.get(&p.name).cloned()).collect();
-        let member = self.method_instance(cname, prop, file, m, outer, args, targs)?;
+        let member = self.method_instance(cname, prop, file, m, outer, args)?;
         let sig = self.a.classes.get(cname)?.methods.get(&member)?.clone();
         self.a.call_target.insert((self.scope, c.node_id()), member);
         let what = format!("`{cname}.{prop}`");
@@ -315,7 +313,6 @@ impl<'a> Infer<'a> {
 
     /// One member of a generic method per set of type arguments, under a
     /// mangled name, its body queued to be typed in a scope of its own.
-    #[allow(clippy::too_many_arguments)]
     fn method_instance(
         &mut self,
         cname: &str,
@@ -324,9 +321,12 @@ impl<'a> Infer<'a> {
         m: &'a MethodDefinition<'a>,
         outer: HashMap<String, Ty>,
         args: HashMap<String, Ty>,
-        targs: Vec<Ty>,
     ) -> Option<String> {
         let f = &m.value;
+        let targs: Vec<Ty> = type_params_of(f.type_parameters.as_ref()?)
+            .iter()
+            .filter_map(|p| args.get(&p.name).cloned())
+            .collect();
         let id = (cname.to_string(), prop.to_string(), targs.clone());
         Some(match self.method_instances.get(&id) {
             Some(k) => k.clone(),
@@ -410,7 +410,8 @@ impl<'a> Infer<'a> {
         })
     }
 
-    /// Every generic method of a class that takes part in no hierarchy, made
+    /// Every generic method of a class that takes part in no hierarchy and
+    /// implements an interface, made
     /// once more at its type parameters' bounds, which `bound_methods` files
     /// under the name it was written as. That is the member an interface reads: `getRef:
     /// <A>(ref: Reference<A>) => A` is one entry in a view's table, which a
@@ -423,6 +424,15 @@ impl<'a> Infer<'a> {
         for (cname, prop) in keys {
             let Some(ci) = self.a.classes.get(&cname) else { continue };
             if ci.polymorphic || ci.methods.contains_key(&prop) {
+                continue;
+            }
+            // Only a class that says it implements something is read
+            // through a view by declaration, and a body instantiated at
+            // bounds no call asked for may not compile at them.
+            let implements = self.a.class_declarations.get(&cname)
+                .and_then(|(f, node, _)| self.graph.unit(*f).class_at(*node))
+                .is_some_and(|c| !c.implements.is_empty());
+            if !implements {
                 continue;
             }
             let (file, m) = self.generic_methods[&(cname.clone(), prop.clone())];
@@ -447,8 +457,7 @@ impl<'a> Infer<'a> {
             }
             self.type_params.pop();
             self.file = save;
-            let targs: Vec<Ty> = params.iter().filter_map(|p| args.get(&p.name).cloned()).collect();
-            if let Some(member) = self.method_instance(&cname, &prop, file, m, outer, args, targs) {
+            if let Some(member) = self.method_instance(&cname, &prop, file, m, outer, args) {
                 self.a.bound_methods.insert((cname, prop), member);
             }
         }
