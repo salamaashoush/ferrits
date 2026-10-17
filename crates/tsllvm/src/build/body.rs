@@ -946,6 +946,10 @@ impl<'a> Builder<'a> {
                 let Some(fbody) = &m.value.body else { continue };
                 match m.kind {
                     MethodDefinitionKind::Constructor => declared_ctor = Some((&**m, &**fbody)),
+                    // One with type parameters of its own is built once per
+                    // instance, the one at its bounds included, from the list
+                    // infer made of them.
+                    MethodDefinitionKind::Method if m.value.type_parameters.is_some() => {}
                     MethodDefinitionKind::Method => {
                         let Some(mname) = crate::infer::member_name(self.a, &m.key) else { continue };
                         let Some(sig) = info.methods.get(&mname).cloned() else { continue };

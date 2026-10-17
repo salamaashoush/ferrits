@@ -1185,7 +1185,8 @@ impl Analysis {
             if !self.class_member_visible(c, name) {
                 return None;
             }
-            if let Some(sig) = self.classes.get(c)?.methods.get(name) {
+            let member = self.bound_methods.get(&(c.clone(), name.to_string())).map_or(name, String::as_str);
+            if let Some(sig) = self.classes.get(c)?.methods.get(member) {
                 return Some(sig.as_value());
             }
             return None;
@@ -2313,6 +2314,10 @@ pub struct Analysis {
     /// The class whose slots a class made out of a prototype object reads
     /// what it does not hold itself: the prototype's, and that one's own.
     pub proto_parents: HashMap<String, String>,
+    /// A generic method's instance at its type parameters' bounds, by class
+    /// and the name it was written as: the member a view reads, where a
+    /// call on the class reads its own type arguments instead.
+    pub bound_methods: HashMap<(String, String), String>,
     /// A function whose `prototype` the program sets to a prototype object,
     /// by its binding: the class `new` makes of it.
     /// The flag says whether `new` runs the function, which one with an
@@ -4850,6 +4855,7 @@ fn typed<'a>(
     }
     inf.error_properties();
     inf.prototype_objects();
+    inf.bound_method_instances();
     inf.resolve_hierarchy();
     crate::rc::set_native_classes(
         inf.a.classes.keys()

@@ -1030,6 +1030,7 @@ impl TypeRelation<'_> {
                 ci.field(name).is_some()
                     || ci.getters.contains_key(name)
                     || ci.methods.contains_key(name)
+                    || self.a.bound_methods.contains_key(&(c.clone(), name.to_string()))
                     || self.a.proto_slot(c, name).is_some()
             }),
             Ty::Shape(s) => self.a.shapes.get(*s as usize).is_some_and(|sh| sh.field(name).is_some()),

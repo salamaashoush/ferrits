@@ -4226,9 +4226,13 @@ impl<'a> Builder<'a> {
                     if sig.this_param.is_some() {
                         args.remove(0);
                     }
+                    // The entry answers what the slot was declared to, and a
+                    // generic member's call reads its own instance of that:
+                    // `getRef(N)` is a `number` here where the slot hands
+                    // back the `unknown` its bound says.
                     let func = Callee::Bound { witness: recv, slot };
-                    let rv = self.closure_call_n(func, args, count, ty.clone(), repr);
-                    return Ok((rv, ty, repr));
+                    let rv = self.closure_call_n(func, args, count, sig.ret.clone(), Repr::F64);
+                    return Ok(self.convert(rv, sig.ret.clone(), Repr::F64, &ty, repr));
                 }
             }
             _ => {}

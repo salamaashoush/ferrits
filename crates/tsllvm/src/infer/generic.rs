@@ -306,8 +306,29 @@ impl<'a> Infer<'a> {
         let args = args?;
         let targs: Vec<Ty> =
             params.iter().filter_map(|p| args.get(&p.name).cloned()).collect();
+        let member = self.method_instance(cname, prop, file, m, outer, args, targs)?;
+        let sig = self.a.classes.get(cname)?.methods.get(&member)?.clone();
+        self.a.call_target.insert((self.scope, c.node_id()), member);
+        let what = format!("`{cname}.{prop}`");
+        Some(self.tc_sig_call(c, &sig, &what))
+    }
+
+    /// One member of a generic method per set of type arguments, under a
+    /// mangled name, its body queued to be typed in a scope of its own.
+    #[allow(clippy::too_many_arguments)]
+    fn method_instance(
+        &mut self,
+        cname: &str,
+        prop: &str,
+        file: FileId,
+        m: &'a MethodDefinition<'a>,
+        outer: HashMap<String, Ty>,
+        args: HashMap<String, Ty>,
+        targs: Vec<Ty>,
+    ) -> Option<String> {
+        let f = &m.value;
         let id = (cname.to_string(), prop.to_string(), targs.clone());
-        let member = match self.method_instances.get(&id) {
+        Some(match self.method_instances.get(&id) {
             Some(k) => k.clone(),
             None => {
                 let mangled = format!(
@@ -386,11 +407,51 @@ impl<'a> Infer<'a> {
                 ));
                 mangled
             }
-        };
-        let sig = self.a.classes.get(cname)?.methods.get(&member)?.clone();
-        self.a.call_target.insert((self.scope, c.node_id()), member);
-        let what = format!("`{cname}.{prop}`");
-        Some(self.tc_sig_call(c, &sig, &what))
+        })
+    }
+
+    /// Every generic method of a class that takes part in no hierarchy, made
+    /// once more at its type parameters' bounds, which `bound_methods` files
+    /// under the name it was written as. That is the member an interface reads: `getRef:
+    /// <A>(ref: Reference<A>) => A` is one entry in a view's table, which a
+    /// call through the view reaches with the bounds, so a class declaring
+    /// `getRef<X>` satisfies it. A call on the class itself still reads the
+    /// type arguments off the call and reaches an instance of its own.
+    pub(super) fn bound_method_instances(&mut self) {
+        let mut keys: Vec<(String, String)> = self.generic_methods.keys().cloned().collect();
+        keys.sort();
+        for (cname, prop) in keys {
+            let Some(ci) = self.a.classes.get(&cname) else { continue };
+            if ci.polymorphic || ci.methods.contains_key(&prop) {
+                continue;
+            }
+            let (file, m) = self.generic_methods[&(cname.clone(), prop.clone())];
+            let Some(ps) = m.value.type_parameters.as_ref() else { continue };
+            let params = type_params_of(ps);
+            let outer = self.class_args.get(&cname).cloned().unwrap_or_default();
+            let save = self.file;
+            self.file = file;
+            self.type_params.push(outer.clone());
+            let mut args: HashMap<String, Ty> = HashMap::default();
+            for p in &params {
+                let t = match p.constraint {
+                    Some(c) => {
+                        let quiet = std::mem::replace(&mut self.quiet, true);
+                        let t = self.resolve(c);
+                        self.quiet = quiet;
+                        t
+                    }
+                    None => Ty::Unknown,
+                };
+                args.insert(p.name.clone(), if t == Ty::Error { Ty::Unknown } else { t });
+            }
+            self.type_params.pop();
+            self.file = save;
+            let targs: Vec<Ty> = params.iter().filter_map(|p| args.get(&p.name).cloned()).collect();
+            if let Some(member) = self.method_instance(&cname, &prop, file, m, outer, args, targs) {
+                self.a.bound_methods.insert((cname, prop), member);
+            }
+        }
     }
 
     /// Each queued generic method body, typed under the scope it was

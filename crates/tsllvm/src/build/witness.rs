@@ -1221,6 +1221,11 @@ impl<'a> Builder<'a> {
         let (data, taken, count) = self.start_adapter_body(symbol, target, receiver.clone(), None);
         let input = AdapterInput { sig: target, taken: &taken, count };
         let recv = Operand::Copy(Place::Local(data));
+        let bound = match receiver {
+            Ty::Class(class) => self.a.bound_methods.get(&(class.clone(), member.to_string())).cloned(),
+            _ => None,
+        };
+        let member = bound.as_deref().unwrap_or(member);
         let (rv, ret, repr) = if let Ty::Class(class) = receiver
             && self.a.classes.get(class).is_some_and(|ci| ci.methods.contains_key(member))
         {
