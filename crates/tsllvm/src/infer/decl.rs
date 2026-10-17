@@ -4588,6 +4588,26 @@ impl<'a> Infer<'a> {
         self.a.sums.len() as u32 - 1
     }
 
+    /// Whether class `key` is a class expression bound to a `const` declared
+    /// as `new (...) => name`.
+    fn constructs_named(&self, key: &str, name: &str) -> bool {
+        let Some((f, node, _)) = self.a.class_declarations.get(key) else { return false };
+        let unit = self.graph.unit(*f);
+        let Some(local) = unit.local_node_id(*node) else { return false };
+        let nodes = unit.semantic.nodes();
+        if !matches!(nodes.kind(local), oxc_ast::AstKind::Class(c) if c.r#type == ClassType::ClassExpression) {
+            return false;
+        }
+        let Some(declarator) = nodes.ancestor_ids(local).find(|&n| !matches!(nodes.kind(n), oxc_ast::AstKind::ParenthesizedExpression(_))) else {
+            return false;
+        };
+        let oxc_ast::AstKind::VariableDeclarator(d) = nodes.kind(declarator) else { return false };
+        let Some(annotation) = &d.type_annotation else { return false };
+        let TSType::TSConstructorType(ctor) = &annotation.type_annotation else { return false };
+        matches!(&ctor.return_type.type_annotation, TSType::TSTypeReference(r)
+            if matches!(&r.type_name, TSTypeName::IdentifierReference(id) if id.name == name))
+    }
+
     fn build_union(&mut self, _span: Span, members: &[(Span, Ty)]) -> Option<Ty> {
         let idx: Vec<FieldOwner> = members
             .iter()
@@ -5624,15 +5644,16 @@ impl<'a> Infer<'a> {
             if let Some(t) = self.iface_alias[file].get(&n).cloned() {
                 return t;
             }
-            // An interface beside a `const` of its name holding a class,
-            // `const Unknown: new () => Unknown = class extends Base {}`,
-            // which is how a file writes a class without merging the two:
-            // the values of the type are that class's, as they are where a
-            // class and an interface merge.
+            // An interface beside a `const` of its name holding a class and
+            // declared as that interface's constructor, `const Unknown: new
+            // () => Unknown = class extends Base {}`, which is how a file
+            // writes a class without merging the two: the annotation says the
+            // values of the type are the class's, as they are where a class
+            // and an interface merge. Without it the interface is its own
+            // type, and a literal may be one.
             if self.shape_by_name[file].contains_key(&n)
                 && let Some(k) = self.class_key_in(&n, home)
-                && self.a.class_declarations.get(k).and_then(|(f, node, _)| self.graph.unit(*f).class_at(*node))
-                    .is_some_and(|c| c.r#type == ClassType::ClassExpression)
+                && self.constructs_named(k, &n)
             {
                 return Ty::Class(k.clone());
             }
