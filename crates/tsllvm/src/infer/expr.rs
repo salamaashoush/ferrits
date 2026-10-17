@@ -3266,13 +3266,15 @@ impl<'a> Infer<'a> {
                             return Ty::Bool;
                         };
                         // An error's attached properties are there only where
-                        // something set them, so there the question has an answer.
+                        // something set them, and so is any other property a
+                        // value of the class may be without: the object's
+                        // presence bits answer it.
                         if !self.a.attached_error_property(c, &name)
                             && !self.a.error_stack(c, &name)
                             && self.a.classes.get(c).and_then(|ci| ci.field(&name))
                                 .is_some_and(|(_, f)| f.ty.is_opt())
                         {
-                            self.err(b.span, "`in` over optional class properties needs presence tracking");
+                            self.a.observed_class_properties.insert(c.clone());
                         }
                     }
                     // A discriminated union answers this from its layout: the

@@ -3444,6 +3444,18 @@ impl<'a> Builder<'a> {
     /// one every object inherits.
     fn class_to_string(&mut self, o: Operand, class: &str, span: Span) -> R<Operand> {
         let member = crate::infer::VSlot::Method("toString".to_string());
+        // One its prototype holds, called with the instance as its receiver.
+        if self.a.slot_sig(class, &member).is_none()
+            && let Some((owner, slot)) = self.a.proto_slot(class, "toString")
+            && let Ty::Fn(sig) = slot.ty.inner()
+        {
+            let g = Analysis::proto_global(&owner, "toString");
+            let callee = self.into_temp(RValue::Load(Place::Global(g)), slot.ty.clone(), slot.repr);
+            let args = if sig.this_param.is_some() { vec![o] } else { Vec::new() };
+            let rv = self.closure_call(Callee::Closure(callee), args, 0, sig.ret.clone(), Repr::F64);
+            let (rv, t, r) = self.convert(rv, sig.ret.clone(), Repr::F64, &Ty::Str, Repr::F64);
+            return Ok(self.materialise(rv, t, r));
+        }
         let Some(sig) = self.a.slot_sig(class, &member).cloned() else {
             let i = self.intern("[object Object]");
             return Ok(Operand::Const(Const::Str(i)));

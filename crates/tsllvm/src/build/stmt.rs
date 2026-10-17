@@ -231,7 +231,14 @@ impl<'a> Builder<'a> {
             if let Some((name, ty, repr)) = self.globals.get(&sym).cloned() {
                 if let Some(init) = &d.init {
                     let (rv, _, _) = self.expr_as(init, &ty, repr)?;
-                    self.emit(StmtKind::Assign(Place::Global(name), rv));
+                    self.emit(StmtKind::Assign(Place::Global(name.clone()), rv));
+                }
+                // A prototype `Object.create` makes objects out of: its
+                // properties are the slots of the class holding them, here
+                // and for a local below.
+                if let Some(class) = self.a.proto_objects.get(&d.node_id()).cloned() {
+                    let value = self.into_temp(RValue::Use(Operand::Copy(Place::Global(name))), ty.clone(), repr);
+                    self.store_proto_slots(&class, &value, &ty, None, d.span)?;
                 }
                 continue;
             }
@@ -272,7 +279,11 @@ impl<'a> Builder<'a> {
             };
             if let Some(v) = init_val {
                 let dest = if boxed { Place::Cell(l) } else { Place::Local(l) };
-                self.emit(StmtKind::Assign(dest, RValue::Use(v)));
+                self.emit(StmtKind::Assign(dest.clone(), RValue::Use(v)));
+                if let Some(class) = self.a.proto_objects.get(&d.node_id()).cloned() {
+                    let value = self.into_temp(RValue::Use(Operand::Copy(dest)), ty.clone(), repr);
+                    self.store_proto_slots(&class, &value, &ty, None, d.span)?;
+                }
             } else if !boxed && ty.nullish().is_some_and(|n| n.undef) {
                 // `let x;` holds `undefined`. A counted local is nulled where
                 // the function starts and this store is dead there; one that
@@ -1926,6 +1937,10 @@ impl<'a> Builder<'a> {
             return self.for_of_walk(s, d, recv, &cty, walk);
         }
         let (rv, subject_ty, sr) = self.expr(&s.right)?;
+        let subject_ty = match subject_ty {
+            t @ (Ty::StrLit(_) | Ty::StrSet(_)) => t.widen_lits(),
+            t => t,
+        };
         let subject = self.materialise(rv, subject_ty.clone(), sr);
         // A union of iterables runs the loop its member's own type gets, the
         // body built once per member. Reading every member into one array

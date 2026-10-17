@@ -2006,7 +2006,11 @@ impl<'a> Infer<'a> {
                              scope said out loud",
                         );
                     }
-                let arr = self.tc_expr(&s.right, None);
+                // A string constant is its literal, and walks as the string.
+                let arr = match self.tc_expr(&s.right, None) {
+                    t @ (Ty::StrLit(_) | Ty::StrSet(_)) => t.widen_lits(),
+                    t => t,
+                };
                 // Iterating one of these walks a null pointer, and the match
                 // below reads through `inner()`, so without this a nullable
                 // array is iterated as an array and the program dies at the

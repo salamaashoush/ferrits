@@ -51,6 +51,7 @@ pub mod extend;
 mod fill;
 use fill::Empty;
 mod expando;
+mod proto;
 mod keylog;
 pub mod probe;
 mod lower;
@@ -741,7 +742,7 @@ impl Analysis {
             if let Some(f) = ci.proto.iter().find(|f| f.name == name) {
                 return Some((k, f.clone()));
             }
-            cur = ci.base.clone();
+            cur = ci.base.clone().or_else(|| self.proto_parents.get(&k).cloned());
         }
         None
     }
@@ -2299,6 +2300,15 @@ pub struct Analysis {
     /// `Object.assign(C.prototype, source)` calls, by node: the class and
     /// the names copied, for the builder to store into the slots.
     pub proto_assigns: HashMap<(u32, NodeId), (String, Vec<String>)>,
+    /// A module's `const` that `Object.create` makes objects out of, by its
+    /// declarator: the class holding its properties as prototype slots,
+    /// which the builder stores from the value where it is declared.
+    pub proto_objects: HashMap<NodeId, String>,
+    /// `Object.create(P)` calls, by node: the class the object they make is.
+    pub created: HashMap<NodeId, String>,
+    /// The class whose slots a class made out of a prototype object reads
+    /// what it does not hold itself: the prototype's, and that one's own.
+    pub proto_parents: HashMap<String, String>,
     /// `(x as any)[k]` read through the cast: the member `x` has under `k`,
     /// which is what the cast was hiding from `tsc` and not from the value.
     pub cast_reads: HashSet<NodeId>,
@@ -4807,6 +4817,7 @@ fn typed<'a>(
         inf.resolve_base_expressions();
     }
     inf.error_properties();
+    inf.prototype_objects();
     inf.resolve_hierarchy();
     crate::rc::set_native_classes(
         inf.a.classes.keys()

@@ -365,9 +365,11 @@ with an optional property now carries a word of presence bits after its
 fields, so no index the MIR names moves and a layout with nothing optional
 pays nothing. A literal sets the bits it wrote, a store sets the bit it
 wrote, a spread carries the source's word rather than its slots, and
-`delete` clears it, which is the one thing `delete` removes here. A class has
-none: a declared field is an own property in JavaScript whether or not the
-constructor assigned it. `tests/conformance/optional_props.ts` pins all of it
+`delete` clears it, which is the one thing `delete` removes here. A class
+has none where a declared field is an own property in JavaScript whether or
+not the constructor assigned it, which is every field but one written
+`declare x?: T`: that defines nothing, so the class keeps the bits and every
+view enumerating its objects reads them. `tests/conformance/optional_props.ts` pins all of it
 against node, including the two cases that look alike and are not, a
 property left out and one written as `undefined`.
 
@@ -379,6 +381,27 @@ diverges. Node answers `[]` to `Object.keys` for it and `{}` to
 `JSON.stringify`, where this compiler built a field; `{ __proto__ }`,
 `{ __proto__() {} }` and a computed key are own properties in node too and
 compile here.
+
+## A prototype object is a class
+
+`Object.create(P)` with `P` a module's `const` is how Effect writes a class
+without `class`, at 288 sites. `infer/proto.rs` lays each `P` out as a class
+whose prototype slots are `P`'s properties, stored once where `P` is declared.
+Each object made out of it is a class of its own. Its fields are what the
+program writes onto it, through `Object.assign(Object.create(P), {...})` or
+`const o = Object.create(P)` and `o.x = v`, and it reads the rest through
+`P`'s slots. Two factories over one prototype that write different properties
+make two layouts, which is what an engine's hidden classes are, so a field one
+of them always writes is never optional. A `P` made out of another prototype
+holds its own properties at their literal types, since nothing writes them
+again, and reads the rest through that one's. A function in a slot is called
+with the object as its receiver. Node prints such an object without a class
+name, and so does this.
+
+What a slot call still costs is the receiver: a method declared `this: View`
+reads the object through a view built at entry. Interfaces over plain classes
+pay the same, 421M cycles against 73M for a loop calling one method through an
+interface rather than on the class.
 
 ## What a program is told
 

@@ -1370,6 +1370,11 @@ impl<'a> Builder<'a> {
         if key == crate::infer::decl::ERRNO_ERROR {
             return "Error".into();
         }
+        // An object `Object.create` made out of a plain object, whose
+        // constructor is still `Object`.
+        if self.a.proto_parents.contains_key(key) {
+            return String::new();
+        }
         if let Some(inst) = self.a.class_instances.iter().find(|i| i.key == key)
             && let Some(class) = self.graph.unit(inst.file).class_at(inst.node)
         {
@@ -1411,13 +1416,30 @@ impl<'a> Builder<'a> {
         let rv = self.rt_call("ts_ins_begin", vec![Operand::Const(Const::Int(0))], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(rv));
         let ty = Ty::Class(class.to_string());
-        for field in info.fields.iter().filter(|f| !f.name.starts_with('#') && !info.hidden.contains(&f.name)) {
+        let owner = FieldOwner::Class(class.to_string());
+        for (index, field) in info.fields.iter().enumerate().filter(|(_, f)| !f.name.starts_with('#') && !info.hidden.contains(&f.name)) {
+            // A property the object may not have is printed where it has it.
+            let present = match o.local() {
+                Some(base) if field.may_be_absent() && self.presence_of(&owner).is_some() => self.is_present(base, &owner, index as u32),
+                _ => None,
+            };
+            let after = present.map(|present| {
+                let (write, after) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: present, then: write, else_: after });
+                self.start(write);
+                after
+            });
             let key = self.intern(&field.name);
             let rv = self.rt_call("ts_ins_key", vec![Operand::Const(Const::Str(key))], Ty::Void, Repr::Int);
             self.emit(StmtKind::Eval(rv));
-            let Some((rv, t, r)) = self.named_field_value(&o, &ty, &field.name, Span::default())? else { continue };
-            let v = self.materialise(rv, t.clone(), r);
-            self.ins_one(v, &t, r)?;
+            if let Some((rv, t, r)) = self.named_field_value(&o, &ty, &field.name, Span::default())? {
+                let v = self.materialise(rv, t.clone(), r);
+                self.ins_one(v, &t, r)?;
+            }
+            if let Some(after) = after {
+                self.terminate(Term::Goto(after));
+                self.start(after);
+            }
         }
         let rv = self.rt_call("ts_ins_end", vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(rv));

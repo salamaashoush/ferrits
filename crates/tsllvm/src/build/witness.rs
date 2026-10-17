@@ -1170,6 +1170,11 @@ impl<'a> Builder<'a> {
             }
         }
         for name in self.a.class_order.clone() {
+            // A prototype object's slots are a class no value is ever an
+            // instance of.
+            if self.a.proto_objects.values().any(|p| *p == name) {
+                continue;
+            }
             let ty = Ty::Class(name.clone());
             if let Some(id) = self.a.layout_id(&FieldOwner::Class(name.clone()))
                 && relation.satisfies_view(&ty, view)

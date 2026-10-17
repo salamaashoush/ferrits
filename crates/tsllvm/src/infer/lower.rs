@@ -300,6 +300,10 @@ impl<'a> Infer<'a> {
         for p in view.properties {
             let widened = self.checked().checker.get_widened_literal_type(p.t);
             if let Ok(ty) = self.lower(span, widened) {
+                let ty = match ty {
+                    Ty::Fn(sig) if p.method => Ty::Fn(Box::new(super::decl::method_receiver(*sig))),
+                    ty => ty,
+                };
                 out.push((p.name, ty));
             }
         }

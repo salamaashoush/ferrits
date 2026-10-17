@@ -3530,6 +3530,16 @@ impl<'a> Builder<'a> {
                     let boxed = self.materialise(boxed, bt, br);
                     return Ok((RValue::Binary(BinOp::Ne, boxed, Operand::Const(Const::Undef)), Ty::Bool, Repr::Int));
                 }
+                // A property the object may be without is its presence bit.
+                Ty::Class(c) if let Some(base) = subject.local()
+                    && let Some((index, f)) = self.a.classes[c].field(&name)
+                    && f.may_be_absent()
+                    && self.presence_of(&FieldOwner::Class(c.clone())).is_some() =>
+                {
+                    let owner = FieldOwner::Class(c.clone());
+                    let present = self.is_present(base, &owner, index as u32).expect("tracked");
+                    return Ok((RValue::Use(present), Ty::Bool, Repr::Int));
+                }
                 Ty::Class(c) => {
                     self.a.classes.get(c).is_some_and(|ci| ci.field(&name).is_some())
                 }

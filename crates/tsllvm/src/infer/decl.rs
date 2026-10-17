@@ -8637,6 +8637,13 @@ impl<'a> Infer<'a> {
                         if p.optional && !p.definite {
                             ty = ty.opt_with(Nullish::UNDEF);
                         }
+                        // `declare label?: string` defines nothing, so an
+                        // object has the property once something writes it
+                        // and not before, which only the object can say,
+                        // through whatever view enumerates it.
+                        if p.declare && p.optional && !p.r#static {
+                            self.a.observed_class_properties.insert(name.to_string());
+                        }
                         if p.r#static {
                             statics.push(Field { optional: p.optional, name: fname, ty, repr: Repr::Int });
                         } else {

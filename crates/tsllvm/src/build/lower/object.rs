@@ -23,7 +23,12 @@ pub fn set_prototype<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr
 }
 
 /// `Object.create(null)`: an empty record marked as having no prototype.
+/// `Object.create(P)` with `P` laid out as a class is an instance of it with
+/// nothing run, which is what the call does.
 pub fn create<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    if let Some(class) = b.a.created.get(&cx.call.node_id()).cloned() {
+        return Ok((RValue::New { class, args: Vec::new(), on_stack: false, ctor: false }, cx.ty, Repr::F64));
+    }
     let Ty::Dict(value) = cx.ty.inner().clone() else {
         return err(b.file, cx.span, "`Object.create(null)` answers a record");
     };
@@ -95,6 +100,33 @@ fn define_function_getter<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<Option<(RVa
 }
 
 impl<'a> Builder<'a> {
+    /// Each property of a prototype object, a layout or an object made out
+    /// of another prototype, stored into the slot `class` holds for it; only
+    /// the `names` given where some are.
+    pub(in crate::build) fn store_proto_slots(
+        &mut self, class: &str, value: &Operand, ty: &Ty, names: Option<&[String]>, span: Span,
+    ) -> R<()> {
+        let fields = match ty.inner() {
+            Ty::Class(c) => self.a.classes[c].fields.clone(),
+            t => match t.named_shape() {
+                Some(shape) => self.a.shapes[shape as usize].fields.clone(),
+                None => return err(self.file, span, "a prototype's properties need a declared layout"),
+            },
+        };
+        for field in &fields {
+            if names.is_some_and(|n| !n.contains(&field.name)) {
+                continue;
+            }
+            let Some((slot_owner, slot)) = self.a.proto_slot(class, &field.name) else { continue };
+            let g = Analysis::proto_global(&slot_owner, &field.name);
+            let (rv, fty, fr) = self.member_value(value.clone(), ty, &field.name, &field.ty)?;
+            let (rv, _, _) = self.convert(rv, fty, fr, &slot.ty, slot.repr);
+            let v = self.materialise(rv, slot.ty.clone(), slot.repr);
+            self.emit(StmtKind::Assign(Place::Global(g), RValue::Use(v)));
+        }
+        Ok(())
+    }
+
     fn set_function_prototype(&mut self, function: Operand, parent: Operand, ty: &Ty) -> R<()> {
         if matches!(ty.inner(), Ty::Unknown) {
             let setter = self.dynamic_prototype_setter()?;
@@ -1379,7 +1411,7 @@ impl<'a> Builder<'a> {
             variants.push((FieldOwner::Class(candidate.clone()), fields, order));
         }
         if variants.is_empty() {
-            return err(self.file, span, "Object.keys has no reachable class instance");
+            return err(self.file, span, format!("Object.keys has no reachable instance of `{class}`"));
         }
         let names = |fields: &[crate::infer::Field], order: &[usize]| {
             order.iter().map(|&i| (fields[i].name.clone(), fields[i].may_be_absent())).collect::<Vec<_>>()
@@ -1485,22 +1517,8 @@ impl<'a> Builder<'a> {
         if let Some((class, names)) = self.a.proto_assigns.get(&(self.scope, c.node_id())).cloned() {
             for source in &args[1..] {
                 let (rv, at, ar) = self.expr(source)?;
-                let Some(shape) = at.named_shape() else {
-                    return err(self.file, span, "a prototype's assigned properties need a declared source layout");
-                };
                 let value = self.materialise(rv, at.clone(), ar);
-                let fields = self.a.shapes[shape as usize].fields.clone();
-                for field in &fields {
-                    if !names.contains(&field.name) {
-                        continue;
-                    }
-                    let Some((slot_owner, slot)) = self.a.proto_slot(&class, &field.name) else { continue };
-                    let g = Analysis::proto_global(&slot_owner, &field.name);
-                    let (rv, fty, fr) = self.member_value(value.clone(), &at, &field.name, &field.ty)?;
-                    let (rv, _, _) = self.convert(rv, fty, fr, &slot.ty, slot.repr);
-                    let v = self.materialise(rv, slot.ty.clone(), slot.repr);
-                    self.emit(StmtKind::Assign(Place::Global(g), RValue::Use(v)));
-                }
+                self.store_proto_slots(&class, &value, &at, Some(&names), span)?;
             }
             return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int));
         }

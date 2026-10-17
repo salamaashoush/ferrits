@@ -5186,6 +5186,17 @@ impl<'a> Infer<'a> {
                 "Object" if prop == "assign" && self.prototype_target(c).is_some() => {
                     return self.tc_proto_assign(c);
                 }
+                // `Object.create(P)` with `P` a prototype object laid out
+                // as a class: an instance of it, its fields what the program
+                // writes onto it next.
+                "Object" if prop == "create" && self.a.created.contains_key(&c.node_id()) => {
+                    if let Some(e) = c.arguments[0].as_expression() {
+                        self.tc_expr(e, None);
+                    }
+                    let class = self.a.created[&c.node_id()].clone();
+                    self.a.instantiated.insert(class.clone());
+                    return Ty::Class(class);
+                }
                 // `Symbol.for("s")` with the key written out is one
                 // symbol, the registry's, and its type says which: a
                 // `unique symbol` under the spelling `[k]` names a slot
