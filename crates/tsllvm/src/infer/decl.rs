@@ -5624,6 +5624,18 @@ impl<'a> Infer<'a> {
             if let Some(t) = self.iface_alias[file].get(&n).cloned() {
                 return t;
             }
+            // An interface beside a `const` of its name holding a class,
+            // `const Unknown: new () => Unknown = class extends Base {}`,
+            // which is how a file writes a class without merging the two:
+            // the values of the type are that class's, as they are where a
+            // class and an interface merge.
+            if self.shape_by_name[file].contains_key(&n)
+                && let Some(k) = self.class_key_in(&n, home)
+                && self.a.class_declarations.get(k).and_then(|(f, node, _)| self.graph.unit(*f).class_at(*node))
+                    .is_some_and(|c| c.r#type == ClassType::ClassExpression)
+            {
+                return Ty::Class(k.clone());
+            }
             if let Some(&idx) = self.shape_by_name[file].get(&n) {
                 return match self.predeclare_interface_call(idx) {
                     Some(signature) => Ty::Fn(Box::new(signature)),
@@ -6886,6 +6898,38 @@ impl<'a> Infer<'a> {
         // The layouts that contributed a name, so a join that is one of them
         // can answer that one rather than a copy of it under a fresh index.
         let mut contributors: Vec<u32> = Vec::new();
+        // A class joined with object types it already has every member of,
+        // `AnyOf & { readonly input: unknown }` where `AnyOf` declares
+        // `input`: a predicate's narrowing, which adds no member and so no
+        // layout. The values are the class's.
+        let classes: Vec<&String> = parts.iter().filter_map(|p| match p.inner() {
+            Ty::Class(c) => Some(c),
+            _ => None,
+        }).collect();
+        if let [class] = classes.as_slice() {
+            let held = Ty::Class((*class).clone());
+            // Through the bases as well: what a class inherits is not merged
+            // into it until every class is defined, and this is read before.
+            let member = |name: &str| -> Option<Ty> {
+                let mut at = Some((*class).clone());
+                while let Some(c) = at {
+                    if let Some(t) = self.a.data_member(&Ty::Class(c.clone()), name) {
+                        return Some(t);
+                    }
+                    at = self.a.classes.get(&c).and_then(|ci| ci.base.clone());
+                }
+                None
+            };
+            let covered = parts.iter().all(|p| match p.inner() {
+                Ty::Class(_) => true,
+                Ty::Shape(i) | Ty::Iface(i) => self.a.shapes[*i as usize].fields.iter()
+                    .all(|f| member(&f.name).is_some_and(|t| self.compatible(&t, &f.ty) || self.compatible(&f.ty, &t))),
+                _ => false,
+            });
+            if covered {
+                return held;
+            }
+        }
         for (p, t) in parts.iter().zip(written) {
             let idx = match p.inner() {
                 // A view is its layout's members for the join: what comes
