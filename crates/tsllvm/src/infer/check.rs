@@ -3013,6 +3013,26 @@ impl<'a> Infer<'a> {
                 },
             };
             let mut ty = ty;
+            // `const k = "a"` is the literal `"a"`, as `tsc` types a `const`
+            // its initialiser cannot widen; a string literal type is held as
+            // a string, so it costs nothing and a position wanting the literal
+            // takes it.
+            if decl.kind == VariableDeclarationKind::Const
+                && d.type_annotation.is_none()
+                && let Some(Expression::StringLiteral(lit)) = d.init.as_ref().map(|e| e.without_parentheses())
+                && ty == Ty::Str
+            {
+                ty = Ty::StrLit(lit.value.as_str().to_string());
+            }
+            // A binding that can be reassigned widens a string literal it is
+            // handed, `let copy = TypeId`, unless it was written `as const`.
+            if decl.kind != VariableDeclarationKind::Const
+                && d.type_annotation.is_none()
+                && matches!(ty, Ty::StrLit(_) | Ty::StrSet(_))
+                && !matches!(d.init.as_ref().map(|e| e.without_parentheses()), Some(Expression::TSAsExpression(a)) if matches!(&a.type_annotation, TSType::TSTypeReference(r) if matches!(&r.type_name, TSTypeName::IdentifierReference(n) if n.name == "const")))
+            {
+                ty = ty.widen_lits();
+            }
             if ty == Ty::Void {
                 self.err(d.span, "cannot declare a variable of type void");
             }

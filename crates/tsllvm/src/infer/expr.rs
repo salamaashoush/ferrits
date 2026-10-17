@@ -116,7 +116,7 @@ impl<'a> Infer<'a> {
         match t.inner() {
             Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) | Ty::Gen(x) => (**x).clone(),
             Ty::TypedArray(p) => p.elem_ty(),
-            Ty::Str => Ty::Str,
+            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => Ty::Str,
             Ty::Tuple(items) => {
                 let items = items.clone();
                 self.tuple_walk(&items, span, "a spread")
