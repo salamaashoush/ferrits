@@ -3351,6 +3351,14 @@ pub fn global_module(name: &str) -> Option<&'static str> {
     }
 }
 
+pub(crate) struct DeferredUnion<'a> {
+    at: u32,
+    from: FileId,
+    name: String,
+    body: &'a TSType<'a>,
+    span: Span,
+}
+
 pub(crate) struct DeferredJoin {
     at: u32,
     parts: Vec<Ty>,
@@ -4021,6 +4029,11 @@ pub struct Infer<'a> {
     /// one interface naming two others whose `extends` is merged later. The
     /// layout is reserved where it is written and filled once both are.
     deferred_joins: Vec<DeferredJoin>,
+    /// An alias for a union of interfaces read while one of them was not yet
+    /// whole, which has no field to tell its members apart until it is: the
+    /// discriminated union is reserved where the alias was read and filled
+    /// once they are, so every occurrence is the one union.
+    deferred_unions: Vec<DeferredUnion<'a>>,
     interface_headers: HashMap<u32, InterfaceHeaderState>,
     interface_projections: HashSet<(u32, String)>,
     /// A `function f<T>(...)`, by name. It has no signature until a call site
@@ -4602,6 +4615,7 @@ fn typed<'a>(
         interface_declarations: HashMap::default(),
         interfaces_done: HashSet::default(),
         deferred_joins: Vec::new(),
+        deferred_unions: Vec::new(),
         interface_headers: HashMap::default(),
         interface_projections: HashSet::default(),
         generic_fns: vec![HashMap::default(); n],

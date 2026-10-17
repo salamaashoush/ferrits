@@ -3131,6 +3131,17 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
         self.out.push((spec, it.source.span));
     }
 
+    /// `export { a, b }` of bindings the module already has is a live binding
+    /// to each, read by whoever imports it and not while this body runs, so a
+    /// name it re-exports from another file is no ordering constraint on that
+    /// file. tsc-ts's checker re-exports `getTypeOfSymbol` from the module
+    /// that imports it back, which is a cycle only a read would close.
+    fn visit_export_named_declaration(&mut self, it: &ExportNamedDeclaration<'a>) {
+        self.depth += 1;
+        walk::walk_export_named_declaration(self, it);
+        self.depth -= 1;
+    }
+
     fn visit_export_all_declaration(&mut self, it: &ExportAllDeclaration<'a>) {
         let spec = it.source.value.to_string();
         if !it.export_kind.is_type() {

@@ -275,7 +275,17 @@ impl<'a> Infer<'a> {
         let f = &m.value;
         let ps = f.type_parameters.as_ref()?;
         let params = type_params_of(ps);
-        if self.a.classes.get(cname).is_some_and(|ci| ci.polymorphic) {
+        // A hierarchy where nothing under the class declares the member again
+        // reaches this body whatever the receiver turns out to be, so the
+        // call goes to its instance directly, as a class with no subclass's
+        // does.
+        let overridden = self.a.class_order.iter().any(|d| {
+            d != cname
+                && Self::derives_from(&self.a, d, cname)
+                && (self.generic_methods.contains_key(&(d.clone(), prop.to_string()))
+                    || self.a.classes.get(d).is_some_and(|ci| ci.methods.contains_key(prop)))
+        });
+        if overridden && self.a.classes.get(cname).is_some_and(|ci| ci.polymorphic) {
             self.err(
                 c.span,
                 format!(

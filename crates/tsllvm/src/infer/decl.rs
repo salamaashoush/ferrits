@@ -1894,6 +1894,83 @@ impl<'a> Infer<'a> {
         self.fill_deferred_joins(false);
     }
 
+    /// An alias's body read as a union of layouts while an interface among
+    /// them is not yet whole: it has no member to tell them apart by, so
+    /// settling on the `Sum` that answers here would make the alias one type
+    /// now and the discriminated union once the interface is whole. The union
+    /// is reserved instead, the alias answers it from here on, and
+    /// `fill_deferred_joins` fills it.
+    fn union_awaiting_interfaces(&mut self, from: FileId, name: &str, body: &'a TSType<'a>, span: Span, t: Ty) -> Ty {
+        let nullish = t.nullish().unwrap_or_default();
+        let reserved = self.alias_unions.get(&(from, name.to_string())).copied();
+        if let (Some(at), Ty::Union(built)) = (reserved, t.inner()) {
+            self.fill_reserved_union(at, *built);
+            return opt_if(Ty::Union(at), nullish);
+        }
+        if !self.awaits_interfaces(&t) || !self.tagged_as_written(from, body) {
+            return t;
+        }
+        let fresh = !self.alias_unions.contains_key(&(from, name.to_string()));
+        let at = self.reserve_union(from, name);
+        if fresh {
+            self.deferred_unions.push(crate::infer::DeferredUnion { at, from, name: name.to_string(), body, span });
+        }
+        opt_if(Ty::Union(at), nullish)
+    }
+
+    /// Whether a union of interfaces names a discriminant as written: one
+    /// property every member declares with a literal type. Read off the
+    /// declarations because the layouts are not whole yet, and only to decide
+    /// whether waiting for them can end in a discriminated union at all; one
+    /// with no such property is the `Sum` it already is.
+    fn tagged_as_written(&self, from: FileId, body: &'a TSType<'a>) -> bool {
+        let TSType::TSUnionType(u) = body else { return false };
+        let mut common: Option<Vec<String>> = None;
+        for member in &u.types {
+            let TSType::TSTypeReference(r) = member else { return false };
+            let TSTypeName::IdentifierReference(id) = &r.type_name else { return false };
+            let Some(idx) = self.shape_by_name.get(from as usize).and_then(|m| m.get(id.name.as_str())) else { return false };
+            let Some((_, _, d)) = self.interface_declarations.get(idx) else { return false };
+            let literal: Vec<String> = d
+                .body
+                .body
+                .iter()
+                .filter_map(|sig| match sig {
+                    TSSignature::TSPropertySignature(p) if matches!(
+                        p.type_annotation.as_ref().map(|a| &a.type_annotation),
+                        Some(TSType::TSLiteralType(_))
+                    ) => crate::infer::prop_name(&p.key),
+                    _ => None,
+                })
+                .collect();
+            common = Some(match common {
+                None => literal,
+                Some(c) => c.into_iter().filter(|n| literal.contains(n)).collect(),
+            });
+        }
+        common.is_some_and(|c| !c.is_empty())
+    }
+
+    /// Whether a type is a union of layouts one of which is an interface
+    /// not yet whole.
+    fn awaits_interfaces(&self, t: &Ty) -> bool {
+        let Ty::Sum(i) = t.inner() else { return false };
+        let members = &self.a.sums[*i as usize].members;
+        members.iter().all(|m| matches!(m, Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_)))
+            && members.iter().any(|m| matches!(m, Ty::Shape(s) | Ty::Iface(s) if self.interface_pending(*s)))
+    }
+
+    /// The reservation `at` made the union `built` is, so the two are one.
+    fn fill_reserved_union(&mut self, at: u32, built: u32) {
+        if built == at || !self.a.unions[at as usize].members.is_empty() {
+            return;
+        }
+        self.a.unions[at as usize] = self.a.unions[built as usize].clone();
+        if built as usize == self.a.unions.len() - 1 {
+            self.a.unions.pop();
+        }
+    }
+
     fn interface_pending(&self, idx: u32) -> bool {
         self.interface_declarations.contains_key(&idx) && !self.interfaces_done.contains(&idx)
     }
@@ -1935,6 +2012,28 @@ impl<'a> Infer<'a> {
             }
         }
         self.deferred_joins.extend(pending);
+        let unions = std::mem::take(&mut self.deferred_unions);
+        for u in unions {
+            if !self.a.unions[u.at as usize].members.is_empty() {
+                continue;
+            }
+            let outer = std::mem::replace(&mut self.file, u.from);
+            let scope = std::mem::replace(&mut self.ns_scope, ns_prefix(&u.name));
+            self.expanding.insert((u.from, u.name.clone()));
+            let t = self.resolve(u.body);
+            self.expanding.remove(&(u.from, u.name.clone()));
+            self.recursed.remove(&(u.from, u.name.clone()));
+            self.ns_scope = scope;
+            self.file = outer;
+            match t.inner() {
+                Ty::Union(built) => self.fill_reserved_union(u.at, *built),
+                _ if !last && self.awaits_interfaces(&t) => self.deferred_unions.push(u),
+                _ => self.err(u.span, format!(
+                    "`{}` is a union of interfaces with no member that tells them apart once they are whole, and it was read as one before they were",
+                    u.name
+                )),
+            }
+        }
     }
 
     /// The fields the bases contribute, merged in front of the ones the
@@ -5762,7 +5861,7 @@ impl<'a> Infer<'a> {
                 self.file = save;
                 self.expanding.remove(&(from, n.clone()));
                 if !self.recursed.remove(&(from, n.clone())) {
-                    return t;
+                    return self.union_awaiting_interfaces(from, &n, body, span, t);
                 }
                 // Named itself, so what it settled on decides it. A union
                 // in the cycle reaching `unknown` is what says the shapes

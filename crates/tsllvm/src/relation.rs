@@ -438,9 +438,11 @@ impl TypeRelation<'_> {
                     self.a.unions[*u as usize].members.iter().map(|(_, o)| self.a.member_ty(o)).collect();
                 !members.is_empty() && members.iter().all(|m| self.compatible(m, w))
             }
-            // A sum of objects into one layout: every member goes, each on
-            // its own terms, as a discriminated union's do.
-            (Ty::Sum(_), Ty::Shape(_)) => self.a.tagged_members(got).is_some_and(|ms| {
+            // A sum of objects into one layout or class: every member goes,
+            // each on its own terms, as a discriminated union's do. An
+            // `instanceof` test over two subclasses narrows to the sum of
+            // them, and the base is what both are.
+            (Ty::Sum(_), Ty::Shape(_) | Ty::Class(_)) => self.a.tagged_members(got).is_some_and(|ms| {
                 !ms.is_empty() && ms.iter().all(|m| self.compatible(m, want))
             }),
             // And a sum of things that are walked, into an `AsyncIterable`:

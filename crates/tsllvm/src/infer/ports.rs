@@ -665,22 +665,22 @@ fn whole(a: &Analysis, t: &Ty, sent: bool) -> Result<(), String> {
         // neither: it has an emit shape of its own, which is the whole of what
         // it needed.
         Ty::Bool | Ty::BoolLit(_) => Ok(()),
-        _ if crossable_pointer(t) => carriable(a, t, &mut Vec::new()),
-        Ty::Opt(inner, _) if crossable_pointer(inner) => carriable(a, inner, &mut Vec::new()),
+        _ if crossable_pointer(t) => carriable(a, t, &mut HashSet::default()),
+        Ty::Opt(inner, _) if crossable_pointer(inner) => carriable(a, inner, &mut HashSet::default()),
         // A union whose members share no layout crosses as the `unknown` it
         // widens into, which is the cell the far end is handed whatever was
         // sent: each member has to be something that cell may hold.
         Ty::Sum(_) if sent => whole_sum(a, t),
         Ty::Opt(inner, _) if sent && matches!(**inner, Ty::Sum(_)) => whole_sum(a, inner),
-        Ty::Sum(_) => carriable(a, t, &mut Vec::new()),
-        Ty::Opt(inner, _) if matches!(**inner, Ty::Sum(_)) => carriable(a, inner, &mut Vec::new()),
+        Ty::Sum(_) => carriable(a, t, &mut HashSet::default()),
+        Ty::Opt(inner, _) if matches!(**inner, Ty::Sum(_)) => carriable(a, inner, &mut HashSet::default()),
         // What is left is one of two things and the walk tells them apart. A
         // type it cannot copy at all is refused for that, which is the more
         // useful reason and so is asked first. One it *can* copy is a value
         // that has no way of travelling on its own: a `boolean` is neither a
         // double nor a pointer, and inside a record it costs nothing.
         other => {
-            carriable(a, other, &mut Vec::new())?;
+            carriable(a, other, &mut HashSet::default())?;
             Err(format!(
                 "a `{}` is a value a message may hold rather than one a message may be: send a \
                  record carrying it",
@@ -710,7 +710,7 @@ fn whole_sum(a: &Analysis, t: &Ty) -> Result<(), String> {
             a.show(m)
         ));
     }
-    carriable(a, t, &mut Vec::new())
+    carriable(a, t, &mut HashSet::default())
 }
 
 /// Whether a whole message of this type travels as a pointer to a copy.
@@ -750,11 +750,17 @@ pub fn crossable_pointer(t: &Ty) -> bool {
 
 /// Whether the emitted walk can copy a value of this type.
 ///
-/// `seen` is the shapes already on the path, so a type that reaches itself is
-/// answered rather than walked for ever. The copy of one terminates for the
+/// `seen` is every layout this walk has entered, so a type that reaches itself
+/// is answered rather than walked for ever. The copy of one terminates for the
 /// same reason at run time: the memo holds the half-built copy, which is what
 /// makes this a structured clone and not a deep one.
-fn carriable(a: &Analysis, t: &Ty, seen: &mut Vec<String>) -> Result<(), String> {
+///
+/// A layout stays in `seen` once its walk is over. The walk stops at the first
+/// refusal, so one met again has been proved or is still being walked, and
+/// either answers yes until that walk says otherwise. Taking it off again made
+/// every layout reachable by two paths walked once per path: tsc-ts's syntax
+/// tree, posted between threads, did not finish in twenty minutes.
+fn carriable(a: &Analysis, t: &Ty, seen: &mut HashSet<String>) -> Result<(), String> {
     // `undefined` is the null pointer and `null` is a singleton the module
     // emits, so an optional *pointer* is the pointer and two addresses the
     // walk already tests for. An optional boolean is a heap cell holding its
@@ -831,15 +837,13 @@ fn carriable(a: &Analysis, t: &Ty, seen: &mut Vec<String>) -> Result<(), String>
                     a.show(t)
                 ));
             }
-            seen.push(key);
+            seen.insert(key);
             let fields = sh.fields.clone();
-            let out = fields.iter().try_for_each(|f| {
+            fields.iter().try_for_each(|f| {
                 carriable(a, &f.ty, seen).map_err(|why| {
                     format!("`{}`, whose `{}` is the problem: {why}", a.show(t), f.name)
                 })
-            });
-            seen.pop();
-            out
+            })
         }
         // The one class a message may hold, and the one node's own clone
         // answers with a class at all: it keeps `message` and the `name` where
@@ -878,7 +882,7 @@ fn carriable(a: &Analysis, t: &Ty, seen: &mut Vec<String>) -> Result<(), String>
             let Some(info) = a.classes.get(c) else {
                 return Err(format!("a `{c}` has no layout in this program"));
             };
-            seen.push(key);
+            seen.insert(key);
             // Every class a value declared as this one may be, because the
             // copy is whichever of their walks the value's vtable names. A
             // subclass with a field this cannot copy stops the base too, which
@@ -892,15 +896,13 @@ fn carriable(a: &Analysis, t: &Ty, seen: &mut Vec<String>) -> Result<(), String>
             } else {
                 vec![c.clone()]
             };
-            let out = kin.iter().try_for_each(|d| {
+            kin.iter().try_for_each(|d| {
                 let fields = a.classes.get(d).map(|i| i.fields.clone()).unwrap_or_default();
                 fields.iter().try_for_each(|f| {
                     carriable(a, &f.ty, seen)
                         .map_err(|why| format!("`{d}`, whose `{}` is the problem: {why}", f.name))
                 })
-            });
-            seen.pop();
-            out
+            })
         }
         // A union of layouts is copied as whichever member the value is, the
         // number in its header saying which, so what has to hold is that each
@@ -911,13 +913,11 @@ fn carriable(a: &Analysis, t: &Ty, seen: &mut Vec<String>) -> Result<(), String>
             if seen.contains(&key) {
                 return Ok(());
             }
-            seen.push(key);
-            let out = a
+            seen.insert(key);
+            a
                 .union_arms(*u)
                 .into_iter()
-                .try_for_each(|(_, layout, _)| carriable(a, &a.member_ty(&layout), seen));
-            seen.pop();
-            out
+                .try_for_each(|(_, layout, _)| carriable(a, &a.member_ty(&layout), seen))
         }
         // And a union with no layout in common is the member its tag names,
         // copied by that member's own walk.
@@ -929,10 +929,8 @@ fn carriable(a: &Analysis, t: &Ty, seen: &mut Vec<String>) -> Result<(), String>
             let Some(sum) = a.sums.get(*u as usize) else {
                 return Err(format!("a `{}` has no members in this program", a.show(t)));
             };
-            seen.push(key);
-            let out = sum.members.iter().try_for_each(|m| carriable(a, m, seen));
-            seen.pop();
-            out
+            seen.insert(key);
+            sum.members.iter().try_for_each(|m| carriable(a, m, seen))
         }
         other => Err(format!(
             "a `{}` is not a layout this compiler can copy: a message holds numbers, booleans, \

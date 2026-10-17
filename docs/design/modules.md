@@ -685,7 +685,12 @@ statements. The edge from a `.js` to the declaration that types it is not an
 import; `deps_of` adds it so a signature resolves in the right scope. The
 pairing of a *dependency's* declaration has no specifier of its own. And an
 import whose names are read only inside a function or only in a type position
-is read after every module body has run. Those edges still order the collection of types,
+is read after every module body has run. `export { name }` of a binding the
+file already has is in neither place: it is a live binding to the name, read
+by whoever imports it, and counting it as a read made tsc-ts's checker a
+cycle, `checker-symbols.ts` re-exporting the `getTypeOfSymbol` it imports from
+the module that imports it back (`tests/modules/reexport_cycle`). Those edges
+still order the collection of types,
 which is why `deps_of` keeps them. What they are not is a reason to refuse a
 program.
 

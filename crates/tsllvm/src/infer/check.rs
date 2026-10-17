@@ -1034,7 +1034,7 @@ impl<'a> Infer<'a> {
                 }
                 _ => None,
             };
-            let inside = own.unwrap_or_else(|| ty.clone().without_undef());
+            let mut inside = own.unwrap_or_else(|| ty.clone().without_undef());
             if let Some(init) = &p.initializer {
                 // Against what the parameter declares. A body compiled for
                 // the layout one call handed it holds that layout here, is
@@ -1052,7 +1052,16 @@ impl<'a> Infer<'a> {
                 };
                 let against = declared.unwrap_or_else(|| inside.clone());
                 let got = self.in_body_elsewhere(init, Some(&against));
-                self.check_assign(init.span(), &got, &against);
+                // A default that may itself be `undefined`, `tracker: T |
+                // undefined = undefined`, leaves the parameter what it was
+                // declared, which is what `tsc` reads it as inside.
+                let absent = |t: &Ty| matches!(t.inner(), Ty::Undef | Ty::Void) || t.nullish().is_some_and(|n| n.undef);
+                if absent(&got) && absent(ty) {
+                    inside = ty.clone();
+                    self.check_assign(init.span(), &got, ty);
+                } else {
+                    self.check_assign(init.span(), &got, &against);
+                }
             }
             let bound = if p.initializer.is_some() { inside } else { ty.clone() };
             self.bind_pattern(&p.pattern, bound, true);

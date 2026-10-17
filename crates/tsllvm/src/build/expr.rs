@@ -1221,6 +1221,46 @@ impl<'a> Builder<'a> {
                         wr,
                     );
                 }
+                // A class held at its base, read where an `instanceof` test
+                // has narrowed it to some of the classes under that base: the
+                // member is whichever of them the object is, asked the way the
+                // test asked it, the class deepest in the hierarchy first.
+                if let Ty::Class(base) = ty.inner()
+                    && !ty.is_opt()
+                    && let Some(members) = self.a.tagged_members(&w)
+                    && !members.is_empty()
+                    && members.iter().all(|m| matches!(m, Ty::Class(c) if crate::infer::Infer::derives_from(self.a, c, base)))
+                {
+                    let base = base.clone();
+                    let mut members = members;
+                    let depth = |c: &Ty| match c {
+                        Ty::Class(c) => self.a.class_order.iter().filter(|k| crate::infer::Infer::derives_from(self.a, c, k)).count(),
+                        _ => 0,
+                    };
+                    members.sort_by_key(|m| std::cmp::Reverse(depth(m)));
+                    let o = self.materialise(rv, ty.clone(), repr);
+                    let out = self.temp(want.clone(), wr);
+                    let join = self.fresh();
+                    for m in members {
+                        let Ty::Class(class) = &m else { continue };
+                        let Some((slot, tag)) = self.a.slot_of(&w, &m) else { continue };
+                        let is = self.into_temp(
+                            RValue::IsInstance { value: o.clone(), base: base.clone(), class: class.clone() },
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        let (here, next) = (self.fresh(), self.fresh());
+                        self.terminate(Term::If { cond: is, then: here, else_: next });
+                        self.start(here);
+                        self.emit(StmtKind::Assign(Place::Local(out), RValue::SumNew { tag, slot, value: o.clone(), desc: None }));
+                        self.terminate(Term::Goto(join));
+                        self.start(next);
+                    }
+                    // The test that narrowed it said it is one of them.
+                    self.terminate(Term::Unreachable);
+                    self.start(join);
+                    return (RValue::Use(Operand::Copy(Place::Local(out))), want.clone(), wr);
+                }
                 // No member to put it under, and handing the value through
                 // untagged is the one thing that cannot be done: a sum keeps
                 // the tag in the low three bits, so an untagged pointer reads
@@ -1378,6 +1418,23 @@ impl<'a> Builder<'a> {
                 let o = self.materialise(rv, ty, repr);
                 let got = self.tagged_member_read(&g, &m, o, mr);
                 return self.convert(RValue::Use(got), m, mr, want, wr);
+            }
+            // A sum of classes read as a class every one of them derives
+            // from: whichever member the tag says is there, as that base.
+            if let Ty::Class(base) = want.inner()
+                && let Some(members) = self.a.tagged_members(&g)
+                && !members.is_empty()
+                && members.iter().all(|m| matches!(m, Ty::Class(c) if crate::infer::Infer::derives_from(self.a, c, base)))
+                && !ty.is_opt()
+            {
+                let o = self.materialise(rv, ty, repr);
+                let span = self.span;
+                return self
+                    .dispatch_members(o, &g, want.clone(), wr, span, |_, value, member| Ok((RValue::Use(value), member, Repr::F64)))
+                    .unwrap_or_else(|e| {
+                        self.record(e);
+                        (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
+                    });
             }
             // The mirror of the widening above, and wrong in the other
             // direction: what would go through here is the cell rather than
