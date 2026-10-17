@@ -258,6 +258,14 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// Which overload of its callee the check stage resolves the call at
+    /// `call` to, by position.
+    pub(super) fn checked_overload(&mut self, call: NodeId) -> Option<usize> {
+        let unit = self.file;
+        let file = self.checked().file_of.get(unit as usize).copied().flatten()?;
+        self.checked().checker.chosen_overload(file, call)
+    }
+
     /// A type the platform declares under a global name, `ResponseInit`, as
     /// the check stage reads it and lowered: what a position that takes one
     /// hints its argument with.

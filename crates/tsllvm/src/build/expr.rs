@@ -2005,6 +2005,9 @@ impl<'a> Builder<'a> {
             // this is exact rather than a widening: `b && "s"` keeps `b` on
             // the branch where it was false, and the member there is `false`.
             .or_else(|| members.iter().find(|m| ty.is_bool() && m.is_bool()))
+            // `[A, ...A[]]` is the array it wraps with a minimum length the
+            // checker has proved, held in the same storage.
+            .or_else(|| members.iter().find(|m| matches!(m, Ty::ArrayMin(array, _) if **array == *ty.inner())))
             .cloned()
             // An `unknown`'s array member stands for any array and its record
             // member for any record, so a `string[]` goes in under the tag its

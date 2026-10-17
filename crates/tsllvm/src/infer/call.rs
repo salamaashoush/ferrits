@@ -7354,17 +7354,27 @@ impl<'a> Infer<'a> {
     /// it a `number` and every member on it an error. `tc_sig_call` types every
     /// argument again against whichever signature is picked, so the trial is
     /// not what the call ends up believing.
+    /// `call` is the call being resolved, whose overload the check stage
+    /// chooses where it resolves one: only that one is then fitted, which is
+    /// `tsc`'s choice and not a second search beside it.
     fn overload_fit(
         &mut self,
         args: &[&'a Expression<'a>],
         overloads: &[crate::infer::Overload],
         generic: Option<(&'a CallExpression<'a>, u32, Option<&Ty>)>,
+        call: Option<&'a CallExpression<'a>>,
     ) -> (Option<(usize, Option<crate::infer::Instantiated>)>, Vec<Ty>) {
+        let only = call
+            .and_then(|c| self.checked_overload(c.node_id()))
+            .filter(|i| *i < overloads.len());
         let quiet = std::mem::replace(&mut self.quiet, true);
         let previous_errors = self.quiet_errors;
         let mut shown: Vec<Ty> = Vec::new();
         let mut hit = None;
         for (i, o) in overloads.iter().enumerate() {
+            if only.is_some_and(|k| k != i) {
+                continue;
+            }
             // A member with type parameters of its own is read again for
             // this call rather than at its bounds: `GenericMember` says why.
             let member = generic.and_then(|(_, set, _)| {
@@ -7638,7 +7648,7 @@ impl<'a> Infer<'a> {
         if args.len() != flat.len() {
             return None;
         }
-        let (fits, got) = self.overload_fit(&args, &overloads, None);
+        let (fits, got) = self.overload_fit(&args, &overloads, None, None);
         if fits.is_some() {
             return Some(true);
         }
@@ -7726,7 +7736,7 @@ impl<'a> Infer<'a> {
         if args.len() != flat.len() {
             return None;
         }
-        let (fits, got) = self.overload_fit(&args, &overloads, None);
+        let (fits, got) = self.overload_fit(&args, &overloads, None, Some(c));
         if let Some((index, _)) = fits {
             if let Some(predicate) = &overloads[index].predicate {
                 self.call_predicates.insert((self.scope, c.node_id()), predicate.clone());
@@ -7787,7 +7797,7 @@ impl<'a> Infer<'a> {
         if args.len() != flat.len() {
             return Ok(None);
         }
-        let (fits, got) = self.overload_fit(&args, &overloads, Some((c, set, hint)));
+        let (fits, got) = self.overload_fit(&args, &overloads, Some((c, set, hint)), Some(c));
         if let Some(i) = fits {
             return Ok(Some(i));
         }

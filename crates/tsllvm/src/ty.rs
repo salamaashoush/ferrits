@@ -1596,6 +1596,7 @@ impl Ty {
                 | Ty::Unknown
                 | Ty::Any
                 | Ty::Array(_)
+                | Ty::ArrayMin(..)
                 | Ty::TypedArray(_)
                 | Ty::Class(_)
                 | Ty::Addon(_)

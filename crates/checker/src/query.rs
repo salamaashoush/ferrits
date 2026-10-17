@@ -292,6 +292,15 @@ impl Checker<'_> {
         t
     }
 
+    /// Which of its callee's signatures the call at `node` resolves to, by
+    /// position in declaration order, where the callee has several and the
+    /// call resolves to one of them.
+    pub fn chosen_overload(&mut self, f: FileId, node: NodeId) -> Option<usize> {
+        self.check_source_file(f);
+        let _ = self.get_resolved_signature(f, node, crate::expr::CheckMode::NORMAL);
+        self.chosen_overloads.get(&Decl { file: f, node }).copied()
+    }
+
     /// A tuple of these elements, each required unless marked optional.
     pub fn tuple_of(&mut self, elements: &[(TypeId, bool)]) -> TypeId {
         let types = elements.iter().map(|e| e.0).collect();

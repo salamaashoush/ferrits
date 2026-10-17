@@ -321,8 +321,24 @@ impl<'a> Checker<'a> {
         self.unknown_signature
     }
 
-    /// `resolveCall`.
-    fn resolve_call(&mut self, f: FileId, node: NodeId, signatures: Vec<SignatureId>, _mode: CheckMode) -> SignatureId {
+    /// `resolveCall`, noting which of the callee's own signatures the answer
+    /// is, for a host that holds the overloads in that order.
+    fn resolve_call(&mut self, f: FileId, node: NodeId, signatures: Vec<SignatureId>, mode: CheckMode) -> SignatureId {
+        let result = self.resolve_call_among(f, node, signatures.clone(), mode);
+        if signatures.len() > 1 {
+            let mut s = Some(result);
+            while let Some(at) = s {
+                if let Some(i) = signatures.iter().position(|c| *c == at) {
+                    self.chosen_overloads.insert(Self::decl(f, node), i);
+                    break;
+                }
+                s = self.signature(at).target;
+            }
+        }
+        result
+    }
+
+    fn resolve_call_among(&mut self, f: FileId, node: NodeId, signatures: Vec<SignatureId>, _mode: CheckMode) -> SignatureId {
         let type_arguments = match self.sem(f).nodes().kind(node) {
             AstKind::TaggedTemplateExpression(t) => t.type_arguments.as_deref(),
             AstKind::CallExpression(c) => c.type_arguments.as_deref(),

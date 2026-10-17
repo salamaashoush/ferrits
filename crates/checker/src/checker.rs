@@ -225,6 +225,9 @@ pub struct Checker<'a> {
     pub(crate) resolved_symbols: FxHashMap<Decl, SymbolId>,
     /// The signature each call picked, `None` while it is being resolved.
     pub(crate) resolved_signatures: FxHashMap<Decl, Option<SignatureId>>,
+    /// For a call of a callee with several signatures, the position among
+    /// them of the one it resolved to.
+    pub(crate) chosen_overloads: FxHashMap<Decl, usize>,
     pub(crate) effects_signatures: FxHashMap<Decl, Option<SignatureId>>,
     pub(crate) flow: crate::flow::FlowCaches,
     _files: std::marker::PhantomData<&'a ()>,
@@ -366,6 +369,7 @@ impl<'a> Checker<'a> {
             unique_symbols: FxHashMap::default(),
             resolved_symbols: FxHashMap::default(),
             resolved_signatures: FxHashMap::default(),
+            chosen_overloads: FxHashMap::default(),
             effects_signatures: FxHashMap::default(),
             flow: crate::flow::FlowCaches::default(),
             _files: std::marker::PhantomData,
