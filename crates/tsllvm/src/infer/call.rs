@@ -7405,11 +7405,12 @@ impl<'a> Infer<'a> {
         let only = call
             .and_then(|c| self.checked_overload(c.node_id()))
             .filter(|i| *i < overloads.len());
-        // The check stage chose this signature, so an error inside an
-        // argument, a lambda's body, is that error and not a signature that
-        // failed to fit: it is reported where it is when the arguments are
-        // typed again for the call, and the call takes the signature.
-        let decided = only.is_some();
+        // The check stage chose this signature, or there is only the one, so
+        // an error inside an argument, a lambda's body, is that error and not
+        // a signature that failed to fit: it is reported where it is when the
+        // arguments are typed again for the call, and the call takes the
+        // signature. Errors tell candidates apart only where there are two.
+        let decided = only.is_some() || overloads.len() == 1;
         let quiet = std::mem::replace(&mut self.quiet, true);
         let previous_errors = self.quiet_errors;
         let mut shown: Vec<Ty> = Vec::new();
@@ -7787,6 +7788,9 @@ impl<'a> Infer<'a> {
             }
             return Some(overloads[index].clone());
         }
+        if got.iter().any(|g| matches!(g.inner(), Ty::Error)) {
+            return None;
+        }
         let shapes: Vec<String> = overloads
             .iter()
             .map(|o| {
@@ -7844,6 +7848,11 @@ impl<'a> Infer<'a> {
         let (fits, got) = self.overload_fit(&args, &overloads, Some((c, set, hint)), Some(c));
         if let Some(i) = fits {
             return Ok(Some(i));
+        }
+        // An argument already refused said so where it is; no signature
+        // takes it, and saying that again is the same error twice.
+        if got.iter().any(|g| matches!(g.inner(), Ty::Error)) {
+            return Err(());
         }
         let shapes: Vec<String> = overloads
             .iter()
