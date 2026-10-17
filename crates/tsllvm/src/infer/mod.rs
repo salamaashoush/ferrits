@@ -675,7 +675,11 @@ impl Analysis {
                 }
                 exported_class(namespace, member.property.name.as_str())
             }
+            Expression::CallExpression(c) => self.class_inits.get(&c.node_id()).cloned(),
             Expression::Identifier(id) => {
+                if let Some(class) = symbol(id).and_then(|s| self.ctor_values.get(&s)) {
+                    return Some(class.clone());
+                }
                 // A lexical variable shadows a class or builtin of the same
                 // spelling. Runtime constructor values use callable origins.
                 if symbol(id).is_some_and(|symbol| self.var_ty.contains_key(&symbol)) {
@@ -2309,6 +2313,26 @@ pub struct Analysis {
     /// The class whose slots a class made out of a prototype object reads
     /// what it does not hold itself: the prototype's, and that one's own.
     pub proto_parents: HashMap<String, String>,
+    /// A function whose `prototype` the program sets to a prototype object,
+    /// by its binding: the class `new` makes of it.
+    /// The flag says whether `new` runs the function, which one with an
+    /// empty body has nothing to do.
+    pub proto_ctors: HashMap<SymbolId, (String, bool)>,
+    /// The same functions by node, for the `this` their bodies write.
+    pub ctor_this: HashMap<NodeId, String>,
+    /// The cast around such a function where its `const` casts it, which is
+    /// the function's own value here.
+    pub ctor_inits: HashSet<NodeId>,
+    /// `F.prototype = P` for one of them. The store still runs, for a
+    /// program that reads `F.prototype`; what it means for `new F` was
+    /// settled while compiling.
+    pub prototype_writes: HashSet<NodeId>,
+    /// A `const` whose initialiser only defines one of them and answers it,
+    /// `(function () { function F() {} F.prototype = P; return F })()`: the
+    /// class, which is the value, by the binding.
+    pub ctor_values: HashMap<SymbolId, String>,
+    /// Those initialisers, by node, which build nothing but the class value.
+    pub class_inits: HashMap<NodeId, String>,
     /// `(x as any)[k]` read through the cast: the member `x` has under `k`,
     /// which is what the cast was hiding from `tsc` and not from the value.
     pub cast_reads: HashSet<NodeId>,
@@ -4230,6 +4254,9 @@ pub struct Infer<'a> {
     /// The scope each instance's declaration was typed in, by the
     /// instance's scope and the binding.
     local_generic_owner: HashMap<(u32, SymbolId), u32>,
+    /// What `prototype_classes` found before the classes were defined, for
+    /// `prototype_objects` to lay out once types can be read.
+    proto_plan: proto::Plan,
     /// Each instance's body, the file it is in and its scope, for the passes
     /// that walk bodies after typing.
     local_instance_fns: Vec<(FileId, u32, &'a Function<'a>)>,
@@ -4579,6 +4606,7 @@ fn typed<'a>(
         reason_probe: false,
         local_generic_instances: HashMap::default(),
         local_generic_owner: HashMap::default(),
+        proto_plan: proto::Plan::default(),
         local_instance_fns: Vec::new(),
         unify_nested: 0,
         recording: false,
@@ -4751,6 +4779,10 @@ fn typed<'a>(
     // wrote, so a file's whole list has to have run before the file that
     // imports it starts. Splitting the phases over the graph unbinds every
     // import in the program, which is 121 of the gate's checks.
+    // Functions a program makes classes of by setting their prototype, before
+    // any class is defined, so a class extending one finds it.
+    let sources: Vec<FileId> = graph.order.iter().copied().filter(|f| !graph.unit(*f).declaration).collect();
+    inf.prototype_classes(&sources);
     for f in graph.order.clone() {
         inf.file = f;
         let body = &graph.unit(f).program.body;
@@ -5248,4 +5280,16 @@ fn global_aliases(graph: &crate::loader::Graph<'_>) -> HashSet<SymbolId> {
         }
     }
     out
+}
+
+/// The expression under any casts around it.
+pub fn cast_inner<'b, 'a>(mut e: &'b Expression<'a>) -> &'b Expression<'a> {
+    loop {
+        e = match e.without_parentheses() {
+            Expression::TSAsExpression(x) => &x.expression,
+            Expression::TSSatisfiesExpression(x) => &x.expression,
+            Expression::TSNonNullExpression(x) => &x.expression,
+            other => return other,
+        };
+    }
 }

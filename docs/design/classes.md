@@ -398,6 +398,15 @@ again, and reads the rest through that one's. A function in a slot is called
 with the object as its receiver. Node prints such an object without a class
 name, and so does this.
 
+A function whose `prototype` the program sets is the same mechanism from the
+other side. `const F = function (this: any, v) { this.x = v }`, however it is
+cast, with `F.prototype = P`, is a class whose fields are what `F` writes onto
+`this` and whose slots are `P`'s. `new F(v)` allocates one and runs `F` with
+it as `this`. A call that only defines such a function, sets its prototype and
+returns it is that class as a value, which is `Pipeable.Class`, so `class X
+extends Pipeable.Class` has a base to extend. The store to `F.prototype` still
+runs, for a program that reads it back.
+
 What a slot call still costs is the receiver: a method declared `this: View`
 reads the object through a view built at entry. Interfaces over plain classes
 pay the same, 421M cycles against 73M for a loop calling one method through an

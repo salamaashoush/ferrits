@@ -328,6 +328,9 @@ impl<'a> Builder<'a> {
             // right, so it is tested and a value that is something else stops
             // the program by name: an assertion that read the member without
             // asking would be a wrong load.
+            Expression::TSAsExpression(t) if self.a.ctor_inits.contains(&t.node_id()) => {
+                self.expr(crate::infer::cast_inner(&t.expression))
+            }
             Expression::TSAsExpression(t) => self.assertion(e, t, None),
             Expression::TSSatisfiesExpression(t) => self.expr(&t.expression),
             // `x!` strips the nullish part, which for a payload that is not a

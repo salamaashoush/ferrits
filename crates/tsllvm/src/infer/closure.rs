@@ -619,6 +619,13 @@ impl<'a> Infer<'a> {
                     }
                 }
                 None => match hint_fn.as_ref().and_then(|f| f.argument_type(i)) {
+                    // A view where the check stage has the class: `this` in a
+                    // signature is the receiver's type there, which a view
+                    // spelled once for the declaring type cannot say.
+                    Some(t @ (Ty::Iface(_) | Ty::Shape(_))) => match self.checked_parameter(&p.pattern) {
+                        Some(c @ Ty::Class(_)) if self.compatible(&c, &t) => c,
+                        _ => t,
+                    },
                     Some(t) => t,
                     None => match forwarded(params, &body) {
                         Some(declared) => declared.get(i).cloned().unwrap_or(Ty::Unknown),

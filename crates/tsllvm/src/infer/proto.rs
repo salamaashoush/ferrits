@@ -35,11 +35,78 @@ fn create_argument<'a>(c: &'a CallExpression<'a>) -> Option<&'a IdentifierRefere
 }
 
 impl<'a> Infer<'a> {
+    /// Before any class is defined: every function whose `prototype` the
+    /// program sets, as a class of its own, and every `const` whose value is
+    /// one of those, so that `class X extends Base` finds its base.
+    pub(super) fn prototype_classes(&mut self, files: &[FileId]) {
+        for &f in files {
+            self.file = f;
+            let sem = self.sem();
+            for node in sem.nodes().iter() {
+                let AstKind::AssignmentExpression(a) = node.kind() else { continue };
+                let Some(ctor) = self.prototype_write(a) else { continue };
+                let Some((file, declarator, binding, init)) = self.module_const(ctor.proto) else { continue };
+                let proto = self.proto_class(ctor.proto, file, declarator, binding, init);
+                let class = self.unique(&ctor.name);
+                self.a.proto_parents.insert(class.clone(), proto);
+                self.a.class_order.push(class.clone());
+                self.a.classes.insert(class.clone(), blank_class(class.clone()));
+                self.a.proto_ctors.insert(ctor.sym, (class.clone(), ctor.runs));
+                self.a.ctor_this.insert(ctor.function, class.clone());
+                self.a.prototype_writes.insert(ctor.write);
+                if let Some(init) = ctor.init {
+                    self.a.ctor_inits.insert(init);
+                }
+                self.proto_plan.ctors.push((f, ctor.function, class));
+            }
+            for node in sem.nodes().iter() {
+                let AstKind::VariableDeclarator(d) = node.kind() else { continue };
+                let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init) else { continue };
+                let Expression::CallExpression(call) = crate::infer::cast_inner(init) else { continue };
+                let Some(class) = self.class_iife(call) else { continue };
+                let Some(local) = id.symbol_id.get() else { continue };
+                let sym = self.global_sym(local);
+                self.a.ctor_values.insert(sym, class.clone());
+                self.a.class_inits.insert(call.node_id(), class);
+            }
+        }
+    }
+
+    /// `(function () { function F() {} F.prototype = P; return F })()`, or
+    /// the same with an arrow or a `const F = function`: a call that defines
+    /// one constructor function, sets its prototype and answers it, which is
+    /// its class and nothing else.
+    fn class_iife(&self, call: &'a CallExpression<'a>) -> Option<String> {
+        if !call.arguments.is_empty() {
+            return None;
+        }
+        let statements = match call.callee.without_parentheses() {
+            Expression::FunctionExpression(f) if f.params.items.is_empty() && !f.r#async && !f.generator => &f.body.as_ref()?.statements,
+            Expression::ArrowFunctionExpression(f) if f.params.items.is_empty() && !f.r#async => match &f.body {
+                ArrowFunctionBody::FunctionBody(b) => &b.statements,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let (Statement::ReturnStatement(r), rest) = statements.split_last()? else { return None };
+        let Expression::Identifier(answered) = crate::infer::cast_inner(r.argument.as_ref()?) else { return None };
+        let sym = self.sym_of(answered)?;
+        let (class, _) = self.a.proto_ctors.get(&sym)?;
+        let only_it = rest.iter().all(|st| match st {
+            Statement::FunctionDeclaration(f) => f.id.as_ref().is_some_and(|id| id.name == answered.name),
+            Statement::VariableDeclaration(v) => v.declarations.iter().all(|d| {
+                matches!(&d.id, BindingPattern::BindingIdentifier(id) if id.name == answered.name)
+            }),
+            Statement::ExpressionStatement(e) => self.a.prototype_writes.contains(&e.expression.without_parentheses().node_id()),
+            _ => false,
+        });
+        only_it.then(|| class.clone())
+    }
+
     pub(super) fn prototype_objects(&mut self) {
         // Every place an object is made out of a prototype, and the class
         // each prototype's slots are held in.
         let mut sites: Vec<Site> = Vec::new();
-        let mut protos: Vec<(SymbolId, String, FileId, NodeId, NodeId)> = Vec::new();
         for f in self.code.clone() {
             self.file = f;
             let sem = self.sem();
@@ -54,19 +121,29 @@ impl<'a> Infer<'a> {
                 }
                 let Some(sym) = self.sym_of(p) else { continue };
                 let Some((file, declarator, binding, init)) = self.module_const(sym) else { continue };
-                let proto = match protos.iter().find(|(s, ..)| *s == sym) {
-                    Some((_, class, ..)) => class.clone(),
-                    None => {
-                        let class = self.unique(&format!("{}.prototype", p.name));
-                        self.a.proto_objects.insert(declarator, class.clone());
-                        protos.push((sym, class.clone(), file, binding, init));
-                        class
-                    }
-                };
+                let proto = self.proto_class(sym, file, declarator, binding, init);
                 let (made, own) = self.created_writes(at);
                 sites.push(Site { call: c.node_id(), made, proto, own });
             }
         }
+        // A function whose `prototype` the program sets is a class: `new F`
+        // makes an object of it and runs `F` with the object as `this`, and
+        // its fields are what `F` writes there.
+        for (file, function, class) in std::mem::take(&mut self.proto_plan.ctors) {
+            self.file = file;
+            let mut absent = false;
+            let mut fields = Vec::new();
+            for w in self.constructor_writes(function) {
+                absent |= !w.always;
+                let ty = if w.always { w.ty } else { w.ty.opt() };
+                fields.push(Field { optional: !w.always, name: w.name, ty, repr: Repr::F64 });
+            }
+            if absent {
+                self.a.observed_class_properties.insert(class.clone());
+            }
+            self.a.classes.get_mut(&class).expect("registered").fields = fields;
+        }
+        let protos = std::mem::take(&mut self.proto_plan.protos);
         // One class per prototype and set of own properties, which is what
         // an engine's hidden class is: the objects one factory makes share
         // a layout, and the slots are the prototype's.
@@ -126,7 +203,7 @@ impl<'a> Infer<'a> {
                 }
                 None => self.checked_properties(binding, Span::default()),
             };
-            let mut info = blank_class(class.clone());
+            let info = self.a.classes.get_mut(&class).expect("registered");
             for (name, ty) in slots {
                 let ty = match ty {
                     Ty::Fn(sig) => Ty::Fn(Box::new(method_receiver(*sig))),
@@ -134,9 +211,117 @@ impl<'a> Infer<'a> {
                 };
                 info.proto.push(Field { optional: false, name, ty, repr: Repr::F64 });
             }
-            self.a.class_order.push(class.clone());
-            self.a.classes.insert(class, info);
         }
+    }
+
+    /// The class a prototype's slots are held in, made the first time the
+    /// prototype is met.
+    fn proto_class(
+        &mut self,
+        sym: SymbolId,
+        file: FileId,
+        declarator: NodeId,
+        binding: NodeId,
+        init: NodeId,
+    ) -> String {
+        if let Some((_, class, ..)) = self.proto_plan.protos.iter().find(|(s, ..)| *s == sym) {
+            return class.clone();
+        }
+        let class = self.unique(&format!("{}.prototype", self.graph.symbol_name(sym)));
+        self.a.proto_objects.insert(declarator, class.clone());
+        // Registered now so a class may name it before its slots are read.
+        self.a.class_order.push(class.clone());
+        self.a.classes.insert(class.clone(), blank_class(class.clone()));
+        self.proto_plan.protos.push((sym, class.clone(), file, binding, init));
+        class
+    }
+
+    /// `F.prototype = P` with `F` a function this file binds and `P` a name:
+    /// a function expression a `const` holds, however it is cast, or a
+    /// declared function with nothing in its body.
+    fn prototype_write(&self, a: &'a AssignmentExpression<'a>) -> Option<Ctor> {
+        if a.operator != AssignmentOperator::Assign {
+            return None;
+        }
+        let AssignmentTarget::StaticMemberExpression(m) = &a.left else { return None };
+        let Expression::Identifier(f) = &m.object else { return None };
+        let Expression::Identifier(p) = a.right.without_parentheses() else { return None };
+        if m.property.name != "prototype" {
+            return None;
+        }
+        let sem = self.sem();
+        let local = sem.scoping().get_reference(f.reference_id.get()?).symbol_id()?;
+        let declared = sem.scoping().symbol_declaration(local);
+        let (function, init) = match sem.nodes().kind(declared) {
+            AstKind::VariableDeclarator(d) => {
+                let AstKind::VariableDeclaration(v) = sem.nodes().parent_kind(declared) else { return None };
+                if v.kind != VariableDeclarationKind::Const {
+                    return None;
+                }
+                let init = d.init.as_ref()?;
+                let mut e = init.without_parentheses();
+                loop {
+                    e = match e {
+                        Expression::TSAsExpression(x) => x.expression.without_parentheses(),
+                        Expression::TSSatisfiesExpression(x) => x.expression.without_parentheses(),
+                        Expression::TSNonNullExpression(x) => x.expression.without_parentheses(),
+                        _ => break,
+                    };
+                }
+                let Expression::FunctionExpression(function) = e else { return None };
+                let outer = init.without_parentheses().node_id();
+                (&**function, (outer != function.node_id()).then_some(outer))
+            }
+            AstKind::Function(function) if function.body.as_ref().is_some_and(|b| b.statements.is_empty()) => (function, None),
+            _ => return None,
+        };
+        if function.r#async || function.generator {
+            return None;
+        }
+        Some(Ctor {
+            runs: function.body.as_ref().is_some_and(|b| !b.statements.is_empty()),
+            sym: self.sym_of(f)?,
+            name: f.name.to_string(),
+            function: function.node_id(),
+            init,
+            write: a.node_id(),
+            proto: self.sym_of(p)?,
+        })
+    }
+
+    /// What a constructor function writes onto `this` in its own body, each
+    /// name once and in the order written, `always` where the write is a
+    /// statement of the body itself.
+    fn constructor_writes(&mut self, function: NodeId) -> Vec<Write> {
+        let sem = self.sem();
+        let nodes = sem.nodes();
+        let Some(local) = self.graph.unit(self.file).local_node_id(function) else { return Vec::new() };
+        let mut out: Vec<Write> = Vec::new();
+        for (at, node) in nodes.iter_enumerated() {
+            let AstKind::AssignmentExpression(a) = node.kind() else { continue };
+            if a.operator != AssignmentOperator::Assign {
+                continue;
+            }
+            let AssignmentTarget::StaticMemberExpression(m) = &a.left else { continue };
+            if !matches!(m.object, Expression::ThisExpression(_)) {
+                continue;
+            }
+            let owner = nodes.ancestor_ids(at).find(|&n| matches!(nodes.kind(n), AstKind::Function(_)));
+            if owner != Some(local) {
+                continue;
+            }
+            let statement = nodes.parent_id(at);
+            let always = matches!(nodes.kind(statement), AstKind::ExpressionStatement(_))
+                && matches!(nodes.parent_kind(statement), AstKind::FunctionBody(_))
+                && nodes.parent_id(nodes.parent_id(statement)) == local;
+            let Some(ty) = self.checked_lowered(a.right.node_id(), a.right.span()) else { continue };
+            let name = m.property.name.to_string();
+            match out.iter_mut().find(|w| w.name == name) {
+                Some(w) => w.always |= always,
+                None => out.push(Write { name, ty, lit: None, span: a.right.span(), always }),
+            }
+        }
+        out
     }
 
     /// The `const` at a module's top level a program-wide symbol is, as the
@@ -260,6 +445,28 @@ impl<'a> Infer<'a> {
 fn is_object_assign(c: &CallExpression<'_>) -> bool {
     let Expression::StaticMemberExpression(m) = c.callee.without_parentheses() else { return false };
     matches!(&m.object, Expression::Identifier(o) if o.name == "Object") && m.property.name == "assign"
+}
+
+/// What the first pass found for the second to lay out.
+#[derive(Default)]
+pub(super) struct Plan {
+    /// Prototype objects: the binding, the class of its slots, and where it
+    /// is declared.
+    protos: Vec<(SymbolId, String, FileId, NodeId, NodeId)>,
+    /// Constructor functions: the file, the function's node and its class.
+    ctors: Vec<(FileId, NodeId, String)>,
+}
+
+/// A function whose `prototype` is set to a prototype object.
+struct Ctor {
+    runs: bool,
+    sym: SymbolId,
+    name: String,
+    function: NodeId,
+    /// The initialiser around the function where it is cast.
+    init: Option<NodeId>,
+    write: NodeId,
+    proto: SymbolId,
 }
 
 /// One place an object is made out of a prototype.

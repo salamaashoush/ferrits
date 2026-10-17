@@ -531,6 +531,43 @@ impl<'a> Builder<'a> {
     }
 
     pub(in crate::build) fn new_expr(&mut self, n: &'a NewExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        // A function whose prototype the program set: the object, then the
+        // function run with it as `this`.
+        if let Expression::Identifier(id) = n.callee.without_parentheses()
+            && let Some((class, runs)) = self.sym_of_ref(id).and_then(|s| self.a.proto_ctors.get(&s)).cloned()
+        {
+            let ty = Ty::Class(class.clone());
+            let object = self.into_temp(RValue::New { class, args: Vec::new(), on_stack: false, ctor: false }, ty.clone(), Repr::F64);
+            if runs {
+                let (rv, fty, repr) = self.expr(&n.callee)?;
+                let Ty::Fn(sig) = fty.inner().clone() else {
+                    return err(self.file, n.span, "a constructor function has to be a function here");
+                };
+                let function = self.materialise(rv, fty, repr);
+                let reprs = vec![Repr::F64; sig.params.len()];
+                let packed = self.lower_arguments(&n.arguments, n.span, &sig.params, &reprs, sig.rest, false)?;
+                let mut args = packed.values;
+                self.pad_closure_args(&mut args, &sig.params);
+                if sig.this_param.is_some() {
+                    args.insert(0, object.clone());
+                }
+                let rv = self.closure_call_n(Callee::Closure(function), args, packed.count, Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+            } else {
+                for arg in &n.arguments {
+                    if let Some(e) = arg.as_expression() {
+                        let (rv, t, r) = self.expr(e)?;
+                        if crate::mir::rc_managed(&t) {
+                            let o = self.into_temp(rv, t, r);
+                            self.emit(StmtKind::Eval(RValue::Use(o)));
+                        } else {
+                            self.emit(StmtKind::Eval(rv));
+                        }
+                    }
+                }
+            }
+            return Ok((RValue::Use(object), ty, Repr::F64));
+        }
         if let Ty::Fn(sig) = self.node_ty(n.callee.node_id()).inner().clone()
             && sig.construct
         {

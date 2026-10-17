@@ -619,6 +619,11 @@ impl<'a> Infer<'a> {
                 let t = self.tc_expr(&p.expression, None);
                 t.inner().clone()
             }
+            // A constructor function cast to the type `tsc` is told it has
+            // is the function, which is what `new` runs.
+            Expression::TSAsExpression(a) if self.a.ctor_inits.contains(&a.node_id()) => {
+                self.tc_expr(crate::infer::cast_inner(&a.expression), hint)
+            }
             Expression::TSAsExpression(a) => {
                 // `as const` is not a type to reinterpret to: it asks for the
                 // narrowest type the expression can have, which for everything
@@ -1712,6 +1717,12 @@ impl<'a> Infer<'a> {
                     return Ty::Error;
                 }
                 Ty::Num
+            }
+            // A call that only defines a constructor function and answers
+            // it is that function's class, which is all it builds.
+            Expression::CallExpression(c) if self.a.class_inits.contains_key(&c.node_id()) => {
+                let class = self.a.class_inits[&c.node_id()].clone();
+                Ty::Fn(Box::new(self.class_value_type(&class)))
             }
             Expression::CallExpression(c) => {
                 let outer = std::mem::replace(&mut self.call_wanted, hint.cloned());
@@ -2876,6 +2887,11 @@ impl<'a> Infer<'a> {
     /// the idiom a `function` written for `call` and `apply` uses, so they
     /// declare no receiver and the entry stays an ordinary closure.
     pub(super) fn declared_this(&mut self, f: &'a Function<'a>) -> Option<Ty> {
+        // A constructor function's `this` is the object `new` made of it,
+        // whatever its parameter said: `this: any` is how one is written.
+        if let Some(class) = self.a.ctor_this.get(&f.node_id()) {
+            return Some(Ty::Class(class.clone()));
+        }
         self.declared_receiver(f.this_param.as_deref())
     }
 
@@ -4145,7 +4161,8 @@ impl<'a> Infer<'a> {
     /// an instance of one.
     pub(super) fn class_value(&self, e: &Expression<'a>) -> Option<String> {
         self.a.class_value(e, self.file, |id| self.sym_of(id), |namespace, name| {
-            self.exports[self.namespace_file(namespace)? as usize].get(name)?.class.clone()
+            let export = self.exports[self.namespace_file(namespace)? as usize].get(name)?;
+            export.class.clone().or_else(|| self.a.ctor_values.get(&export.var?).cloned())
         })
     }
 

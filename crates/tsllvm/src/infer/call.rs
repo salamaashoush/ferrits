@@ -2040,6 +2040,30 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn tc_new(&mut self, n: &'a NewExpression<'a>, hint: Option<&Ty>) -> Ty {
+        // A function whose prototype the program set: an object of its
+        // class, with the function run over it.
+        if let Expression::Identifier(id) = n.callee.without_parentheses()
+            && let Some((class, runs)) = self.sym_of(id).and_then(|s| self.a.proto_ctors.get(&s)).cloned()
+        {
+            let callee = self.tc_expr(&n.callee, None);
+            match callee.inner() {
+                Ty::Fn(sig) if runs => {
+                    let sig = (**sig).clone();
+                    self.tc_arguments(&n.arguments, n.span,
+                        ArgumentTypes { params: &sig.params, min_args: sig.min_args, rest: sig.rest },
+                        "this constructor");
+                }
+                _ => {
+                    for arg in &n.arguments {
+                        if let Some(e) = arg.as_expression() {
+                            self.tc_expr(e, None);
+                        }
+                    }
+                }
+            }
+            self.a.instantiated.insert(class.clone());
+            return Ty::Class(class);
+        }
         // Named classes keep their direct allocation path. A constructor
         // held in a variable, property, or returned by a call is a value.
         let held = self.class_value(&n.callee)
