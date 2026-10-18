@@ -558,8 +558,11 @@ static void collect(int full) {
   // A walk that found almost nothing waits much longer for the next: a
   // program keeping what it builds, a checker's types and symbols, walked
   // them every few thousand releases to free none of them. One that found a
-  // good share waits only the four times its walk.
-  const size_t factor = found * 64 < traced ? 16 : 4;
+  // good share waits only the four times its walk. "Almost nothing" is under
+  // a sixteenth: tsc-ts's checkers free about one value in fifty of what
+  // they walk, and at one in sixty-four as the line the collector was 5% of
+  // the run and walked the same live types three times a thread.
+  const size_t factor = found * 16 < traced ? 16 : 4;
   roots_limit = traced * factor > roots_floor ? traced * factor : roots_floor;
   roots_limit += old_kept;
   full_due = old_kept * 2 > roots_limit;
