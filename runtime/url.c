@@ -165,8 +165,14 @@ TsString *ts_file_url_to_path(TsString *input) {
   if (host.length != 0
       && !(host.length == 9 && memcmp(host.data, "localhost", 9) == 0)) {
     ada_free(raw);
+    // node names the platform it runs on, which is `process.platform`.
+#if defined(__APPLE__)
+    tsi_throw_coded("TypeError", "ERR_INVALID_FILE_URL_HOST",
+                    "File URL host must be \"localhost\" or empty on darwin");
+#else
     tsi_throw_coded("TypeError", "ERR_INVALID_FILE_URL_HOST",
                     "File URL host must be \"localhost\" or empty on linux");
+#endif
   }
   ada_string path = ada_get_pathname(raw);
   // Counted first, so the answer is allocated at exactly its size and the
