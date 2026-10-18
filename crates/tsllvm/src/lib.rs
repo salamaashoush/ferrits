@@ -21,6 +21,7 @@ pub mod cycle;
 pub mod devirt;
 pub mod driver;
 pub mod effects;
+pub mod forward;
 pub mod emit;
 pub mod icu;
 pub mod infer;

@@ -224,6 +224,7 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
     }
     crate::generators::run(&mut all);
     let mutable_fields = rc::mutable_fields(analysis, &all);
+    crate::forward::run(&mut all);
     crate::inline::run(&mut all, analysis);
     for body in &mut all { crate::fold::run(body, &mut b.strings, analysis.target.ptr_bytes); }
     crate::fold::globals(&mut all, &mut b.strings, analysis.target.ptr_bytes);
@@ -1178,6 +1179,7 @@ fn build_via_mir(
     // ordinary code it is.
     crate::generators::run(&mut bodies);
     let mutable_fields = rc::mutable_fields(analysis, &bodies);
+    crate::forward::run(&mut bodies);
     crate::inline::run(&mut bodies, analysis);
     for body in &mut bodies { crate::fold::run(body, &mut b.strings, analysis.target.ptr_bytes); }
     crate::fold::globals(&mut bodies, &mut b.strings, analysis.target.ptr_bytes);
