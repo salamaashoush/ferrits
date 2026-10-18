@@ -277,6 +277,8 @@ pub struct Emitter<'a> {
     value_ops: std::collections::BTreeMap<Ty, String>,
     /// The LLVM type held in each module global.
     global_ll: HashMap<String, &'static str>,
+    /// The module globals that are each thread's own.
+    thread_globals: HashSet<String>,
     /// The type of the place the statement being written stores a call's
     /// result straight into, where that place is no local: a module binding
     /// or a field. A call is typed by where it lands, and `place_ty` knows
@@ -465,6 +467,7 @@ impl<'a> Emitter<'a> {
             eops: std::collections::BTreeMap::new(),
             value_ops: std::collections::BTreeMap::new(),
             global_ll: HashMap::default(),
+            thread_globals: HashSet::default(),
             lands_in: None,
         }
     }
@@ -485,6 +488,9 @@ impl<'a> Emitter<'a> {
             let tls = if *per_thread { "thread_local(localexec) " } else { "" };
             let _ = writeln!(self.globals, "@{name} = internal {tls}global {ll} {init}");
             self.global_ll.insert(name.clone(), ll);
+            if *per_thread {
+                self.thread_globals.insert(name.clone());
+            }
         }
     }
 
@@ -6592,8 +6598,25 @@ impl<'a> Emitter<'a> {
                 let v = self.narrow(v, ll, sll, self.elem_prim(b, *base));
                 self.line(format!("store {sll} {v}, ptr {p}{tag}"));
             }
-            Place::Global(g) => self.line(format!("store {ll} {v}, ptr @{g}")),
+            Place::Global(g) => {
+                let p = self.global_addr(g);
+                self.line(format!("store {ll} {v}, ptr {p}"));
+            }
         }
+    }
+
+    /// Where a module global is, as an operand. A thread's own global is
+    /// asked for through the intrinsic, which is what lets LLVM treat its
+    /// address as one value through the body: written bare, every block
+    /// recomputed it, and on Darwin that is a call into `_tlv_get_addr`.
+    fn global_addr(&mut self, g: &str) -> String {
+        if !self.thread_globals.contains(g) {
+            return format!("@{g}");
+        }
+        self.intrinsics.insert("declare ptr @llvm.threadlocal.address.p0(ptr)".into());
+        let t = self.t();
+        self.line(format!("{t} = call ptr @llvm.threadlocal.address.p0(ptr @{g})"));
+        t
     }
 
     /// The object a field read or an element read hangs off.
@@ -7542,7 +7565,12 @@ impl<'a> Emitter<'a> {
                         let _ = writeln!(self.globals,
                             "@{sym}.value = internal thread_local(localexec) global {{ i32, i32, %TsClosure }} {{ i32 0, i32 0, %TsClosure {{ ptr @{sym}, ptr null, ptr null, ptr null, ptr null, i64 {prototype} }} }}, align 8");
                     }
-                    return (format!("getelementptr ({{ i32, i32, %TsClosure }}, ptr @{sym}.value, i32 0, i32 2)"), "ptr".into());
+                    self.intrinsics.insert("declare ptr @llvm.threadlocal.address.p0(ptr)".into());
+                    let at = self.t();
+                    self.line(format!("{at} = call ptr @llvm.threadlocal.address.p0(ptr @{sym}.value)"));
+                    let value = self.t();
+                    self.line(format!("{value} = getelementptr inbounds {{ i32, i32, %TsClosure }}, ptr {at}, i32 0, i32 2"));
+                    return (value, "ptr".into());
                 }
                 self.rt_used("ts_alloc");
                 let envp = self.t();
@@ -8164,8 +8192,9 @@ impl<'a> Emitter<'a> {
             }
             Place::Global(g) => {
                 let ll = self.global_ll.get(g.as_str()).copied().unwrap_or("ptr");
+                let p = self.global_addr(g);
                 let t = self.t();
-                self.line(format!("{t} = load {ll}, ptr @{g}"));
+                self.line(format!("{t} = load {ll}, ptr {p}"));
                 (t, ll.into())
             }
         }
