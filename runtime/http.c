@@ -289,6 +289,13 @@ struct TsHttp {
   // requests arrived, and the buffer the unparsed ones are sitting in is the
   // loop's rather than this connection's.
   int32_t waiting;
+  // Set while `http_shut` takes the connection down, for what it settles
+  // on the way: a parked handler's wait must not serve a connection going.
+  int32_t shutting;
+  // The promise a parked dispatch waits on, borrowed from that wait: settled
+  // when the connection goes, since a response the handler let go of
+  // unfinished never will be, and the wait holds this connection.
+  TsPromise *parked;
   // A request's body while it is still arriving. Nothing is collected at all
   // for one that came whole in a single read, which is every request a client
   // sent in one go: the message borrows those bytes where they lie, exactly as
@@ -485,6 +492,7 @@ static int trailer_gather(TsHttp *c, const char *p, size_t n);
 
 static void http_shut(TsHttp *h) {
   held_leave(h);
+  h->shutting = 1;
   if (h->role == ROLE_CONN) conn_unlink_all(h);
   if (h->conn_at) {
     *h->conn_at = h->conn_next;
@@ -526,6 +534,15 @@ static void http_shut(TsHttp *h) {
   }
   close(h->fd);
   h->fd = -1;
+  // Last, with a reference held across it: settling ends the wait, and the
+  // wait's release may be the connection's last.
+  if (h->parked) {
+    TsPromise *p = h->parked;
+    h->parked = NULL;
+    ts_http_dup(h);
+    if (!ts_promise_settled(p)) tsi_promise_settle_void(p);
+    ts_http_drop(h);
+  }
   if (had) ts_http_drop(h);
 }
 
@@ -1371,6 +1388,21 @@ static void conn_unlink_all(TsHttp *c) {
     ts_msg_dup(m);
     if (m->srv || m->complete) tsi_msg_closed(m);
     else tsi_msg_aborted(m);
+    // A response the handler never finished still owes the promise its
+    // dispatch is parked on, and that wait holds the connection: a request
+    // left unanswered when its socket timed out kept the connection, the
+    // request and the response alive for the life of the process. Settled
+    // here, the wait finds the connection gone and lets go of it.
+    if (m->srv) {
+      SrvRes *r = srv_of(m);
+      if (r->done) {
+        TsPromise *p = r->done;
+        r->done = NULL;
+        ts_msg_dup(m);
+        tsi_promise_settle_ptr(p, m);
+        ts_promise_drop(p);
+      }
+    }
     ts_msg_drop(m);
   }
   if (c->socket_view) {
@@ -1483,6 +1515,7 @@ static int dispatch(TsHttp *c, TsMessage *req, int keep, int *parked) {
     w->promise = answer;
     w->keep_alive = keep;
     c->waiting = 1;
+    c->parked = answer;
     *parked = 1;
     tsi_promise_continue(answer, handler_settled, w, pending_drop);
     return 1;
@@ -2155,7 +2188,8 @@ static void handler_settled(void *ctx) {
   Pending *w = ctx;
   TsHttp *c = w->conn;
   c->waiting = 0;
-  if (c->fd < 0) return;
+  c->parked = NULL;
+  if (c->fd < 0 || c->shutting) return;
   cork_used = 0;
   refresh_date();
   // The state and not whether it settled, which is 0 or 1. This one answered
@@ -2294,6 +2328,8 @@ static void listener_readable(TsHttp *s) {
     if (tsi_listening(s->on_connection) && c->fd >= 0) {
       void *view = conn_socket(c, NULL);
       tsi_emit1(&s->on_connection, view);
+      // The listener took whatever reference it wanted; this one was ours.
+      ts_watch_drop(view);
     }
     ts_http_drop(c);
   }
@@ -2387,6 +2423,7 @@ static void sweep_tick(void *p) {
       if (tsi_listening(s->on_timeout)) {
         void *view = conn_socket(c, NULL);
         tsi_emit1(&s->on_timeout, view);
+        ts_watch_drop(view);
       } else {
         http_shut(c);
       }
