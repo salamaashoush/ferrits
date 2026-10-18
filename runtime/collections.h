@@ -13,6 +13,8 @@ void ts_array_drop(TsArray *a);
 void *ts_array_push_slot(TsArray *a);
 void tsi_array_free_blocks(TsArray *a);
 void tsi_match_free_blocks(TsArray *a);
+void tsi_array_payload_free(TsArray *a);
+extern char tsi_no_payload[8];
 // The deep half of `ts_share_array`: the element's own walk comes in as a
 // function, because only the emitter knows what a record holds.
 void ts_share_elems(void *p, void (*f)(void *));

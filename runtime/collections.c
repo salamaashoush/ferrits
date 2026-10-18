@@ -10,6 +10,22 @@
 
 // ----------------------------------------------------------------- arrays
 
+// What an array with no room points at: an address no write ever reaches,
+// since a store into an array of capacity zero grows it first, and one that is
+// never handed to `free` or `realloc`.
+char tsi_no_payload[8];
+
+void tsi_array_payload_free(TsArray *a) {
+  if (a->data && a->data != tsi_no_payload) {
+    tsi_stat_release((size_t)(a->cap * a->elem_size));
+#ifdef TS_RC_CHECK
+    memset(a->data, TS_POISON, (size_t)(a->cap * a->elem_size));
+#endif
+    free(a->data);
+  }
+  a->data = NULL;
+}
+
 TsArray *ts_array_new(int64_t elem_size, int64_t len, const TsElemOps *eops) {
   // The header comes from the bump chunks, recycled through its size class.
   // It once measured slower there, `03_array_write` at twice the time and a
@@ -25,13 +41,20 @@ TsArray *ts_array_new(int64_t elem_size, int64_t len, const TsElemOps *eops) {
   a->rc = 1;
   a->kind = TS_OBJ_ARRAY;
   a->len = len;
-  a->cap = len < 8 ? 8 : len;
+  // Exactly what it holds, as `Vec::with_capacity` and Swift's literal
+  // initialiser reserve: `[]` asks for no payload slots at all, and the first
+  // push grows it. Eight slots for every array was a third of a compiled
+  // checker's array memory spent on lists that never reached one.
+  a->cap = len;
   a->elem_size = elem_size;
   // The payload has to arrive zeroed: a slot past `len` is read as a hole and
   // a counted one is released, and neither survives reading uninitialised
-  // memory. It also comes from malloc rather than the bump chunks, so a large
-  // one goes back to the OS instead of pinning a chunk.
-  a->data = tsi_xalloc_k((size_t)(a->cap * elem_size), TS_K_ARRAY_DATA);
+  // memory. It comes from the C library, whose `realloc` grows a block in
+  // place when the memory after it is free: an array pushed to sixty-four
+  // elements from the size classes was a copy at every doubling, and a quarter
+  // of the cycles of a churn of them. An empty one is `tsi_no_payload` and
+  // asks for nothing.
+  a->data = len ? tsi_xalloc_k((size_t)(len * elem_size), TS_K_ARRAY_DATA) : tsi_no_payload;
   a->eops = eops;
   // Owns its payload, which every array made here does. A view is made by
   // `ts_buffer_view` instead and is the only thing that sets this.
@@ -53,9 +76,9 @@ TsArray *tsi_array_uninit(int64_t elem_size, int64_t len, const TsElemOps *eops)
   a->rc = 1;
   a->kind = TS_OBJ_ARRAY;
   a->len = len;
-  a->cap = len < 8 ? 8 : len;
+  a->cap = len;
   a->elem_size = elem_size;
-  a->data = tsi_xalloc_uninit_k((size_t)(a->cap * elem_size), TS_K_ARRAY_DATA);
+  a->data = len ? tsi_xalloc_uninit_k((size_t)(len * elem_size), TS_K_ARRAY_DATA) : tsi_no_payload;
   a->eops = eops;
   a->owner = NULL;
   if (a->cap > len) memset(a->data + len * elem_size, 0, (size_t)((a->cap - len) * elem_size));
@@ -181,12 +204,7 @@ void tsi_array_free_blocks(TsArray *a) {
     tsi_bump_free(a, sizeof(TsArray));
     return;
   }
-  tsi_stat_release((size_t)(a->cap * a->elem_size));
-#ifdef TS_RC_CHECK
-  memset(a->data, TS_POISON, (size_t)(a->cap * a->elem_size));
-#endif
-  free(a->data);
-  a->data = NULL;
+  tsi_array_payload_free(a);
 #ifdef TS_RC_CHECK
   memset(a, TS_POISON, sizeof(TsArray));
 #endif
@@ -297,10 +315,12 @@ static void claim_pages(char *p, size_t n) {
 // pass only while it stays that size. With this body in line it was a call per
 // element, and building an array of five million objects paid one.
 __attribute__((noinline, cold)) static void grow_to(TsArray *a, int64_t cap) {
-  int64_t n = a->cap ? a->cap : 8;
+  // Doubling from four, `Vec`'s minimum for a small element: an array that
+  // was made empty and takes one push costs four slots rather than eight.
+  int64_t n = a->cap ? a->cap * 2 : 4;
   while (n < cap) n *= 2;
   size_t carried = (size_t)(a->cap * a->elem_size);
-  char *d = realloc(a->data, (size_t)(n * a->elem_size));
+  char *d = realloc(a->data == tsi_no_payload ? NULL : a->data, (size_t)(n * a->elem_size));
   if (!d) trap("out of memory");
   tsi_stat_req_k((size_t)((n - a->cap) * a->elem_size), TS_K_ARRAY_DATA);
   tsi_stat_reserve((size_t)((n - a->cap) * a->elem_size));
@@ -937,20 +957,18 @@ enum { MAP_DEAD = 0, MAP_LIVE = 1, MAP_POISONED = 2 };
 // value's and an array's `eops` names its elements'.
 enum { TS_MAP_KEY_NUM = 0, TS_MAP_KEY_STR = 1, TS_MAP_KEY_OBJ = 2 };
 
-// A small table keeps its entries and its index inside itself.
+// A table allocates nothing until its first entry, as Rust's `HashMap::new`
+// and Swift's empty `Dictionary` do: its index is `map_no_index`, one slot
+// that is always empty, so every probe misses through the same loop with no
+// test in front of it. The first entry takes room for four and an index of
+// eight, and both double from there.
 //
-// The three allocations a table used to be were the whole cost of a small
-// one, and small is what a table nearly always is: an object in a document
-// has half a dozen names, and a parse of a page of records built four hundred
-// blocks and gave them all back again. The inline room is exactly what the
-// two allocations reserved anyway, so an empty table is the same number of
-// bytes and one call rather than three.
-//
-// A table that outgrows either goes to the heap for that half and never comes
-// back, which is what `entries != inline_entries` says. Only the three places
-// that allocate look at it.
-#define TS_MAP_INLINE 8
-#define TS_MAP_INDEX_INLINE 16
+// The inline room this replaced held eight entries and sixteen slots in
+// every table, 384 bytes before anything was put in it. Of a compiled
+// checker's 166,000 tables, 23% stayed empty and 39% held one entry, so that
+// room was most of its 272 MB of tables.
+#define TS_MAP_FIRST 4
+static int64_t map_no_index[1];
 
 typedef struct TsMap {
   int32_t rc;
@@ -973,8 +991,6 @@ typedef struct TsMap {
   int64_t iterators;
   // How many entries are poisoned, which is what a miss asks first.
   int64_t poisoned;
-  MapEntry inline_entries[TS_MAP_INLINE];
-  int64_t inline_index[TS_MAP_INDEX_INLINE];
 } TsMap;
 
 static void map_forget_order(TsMap *m) {
@@ -1270,8 +1286,7 @@ TsMap *ts_map_new(int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops
   // Only the index has to arrive zeroed, a zero there meaning an empty slot.
   // The entries are bounded by `used` and every field below is assigned, so
   // zeroing the whole block was four hundred bytes of memset per table.
-  TsMap *m = tsi_xalloc_uninit_k(sizeof(TsMap), TS_K_MAP);
-  memset(m->inline_index, 0, sizeof m->inline_index);
+  TsMap *m = tsi_bump_k(sizeof(TsMap), TS_K_MAP);
   m->len = 0;
   m->used = 0;
   m->rc = 1;
@@ -1284,26 +1299,27 @@ TsMap *ts_map_new(int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops
   m->query = NULL;
   m->poisoned = 0;
   m->iterators = 0;
-  m->cap = TS_MAP_INLINE;
-  m->entries = m->inline_entries;
-  m->index_cap = TS_MAP_INDEX_INLINE;
-  m->index = m->inline_index;
+  m->cap = 0;
+  m->entries = NULL;
+  m->index_cap = 1;
+  m->index = map_no_index;
   return m;
 }
 
 static void map_reindex(TsMap *m, int64_t new_cap) {
-  if (m->index == m->inline_index) {
-    if (new_cap <= TS_MAP_INDEX_INLINE) {
-      memset(m->inline_index, 0, sizeof m->inline_index);
-      m->index_cap = new_cap;
-      goto refill;
-    }
+  if (m->index == map_no_index) {
+    if (new_cap <= 1) return;
+  } else if (new_cap == m->index_cap) {
+    // The same size again, which is what a delete asks: the slots are
+    // cleared in place rather than given back and asked for again.
+    memset(m->index, 0, sizeof(int64_t) * (size_t)new_cap);
+    goto refill;
   } else {
-    tsi_stat_release(sizeof(int64_t) * (size_t)m->index_cap);
-    free(m->index);
+    tsi_bump_free(m->index, sizeof(int64_t) * (size_t)m->index_cap);
   }
   m->index_cap = new_cap;
-  m->index = tsi_xalloc_k(sizeof(int64_t) * (size_t)new_cap, TS_K_MAP);
+  m->index = tsi_bump_k(sizeof(int64_t) * (size_t)new_cap, TS_K_MAP);
+  memset(m->index, 0, sizeof(int64_t) * (size_t)new_cap);
 refill:;
   for (int64_t i = 0; i < m->used; i++) {
     if (m->entries[i].live != MAP_LIVE) continue;
@@ -1769,22 +1785,21 @@ static uint64_t *map_replace(TsMap *m, MapEntry *e) {
 __attribute__((noinline, cold)) static void map_grow(TsMap *m) {
   if (m->used == m->cap) {
     if (!m->iterators) map_compact(m);
-    if (m->used * 2 > m->cap) {
-      m->cap *= 2;
-      if (m->entries == m->inline_entries) {
-        MapEntry *heap = tsi_xalloc_k(sizeof(MapEntry) * (size_t)m->cap, TS_K_MAP);
-        memcpy(heap, m->inline_entries, sizeof m->inline_entries);
-        m->entries = heap;
-      } else {
-        m->entries = realloc(m->entries, sizeof(MapEntry) * (size_t)m->cap);
-        if (!m->entries) trap("out of memory");
-      }
-      tsi_stat_req_k(sizeof(MapEntry) * (size_t)m->cap / 2, TS_K_MAP);
-      tsi_stat_reserve(sizeof(MapEntry) * (size_t)m->cap / 2);
+    if (m->cap == 0 || m->used * 2 > m->cap) {
+      const int64_t was = m->cap;
+      m->cap = was ? was * 2 : TS_MAP_FIRST;
+      // From the size classes, as an array's payload is: a table's first
+      // entries are a few hundred bytes, which the C library's `realloc`
+      // made the most expensive part of an insert.
+      m->entries = was ? tsi_bump_grow(m->entries, sizeof(MapEntry) * (size_t)was,
+                                       sizeof(MapEntry) * (size_t)m->cap, TS_K_MAP)
+                       : tsi_bump_k(sizeof(MapEntry) * (size_t)m->cap, TS_K_MAP);
     }
     map_reindex(m, m->index_cap);
   }
-  if ((m->len + 1) * 2 > m->index_cap) map_reindex(m, m->index_cap * 2);
+  if ((m->len + 1) * 2 > m->index_cap) {
+    map_reindex(m, m->index_cap < 2 * TS_MAP_FIRST ? 2 * TS_MAP_FIRST : m->index_cap * 2);
+  }
 }
 
 // A new entry under a hash already computed, taking the key's reference.
@@ -1927,7 +1942,7 @@ void ts_map_clear(TsMap *m) {
   m->len = 0;
   m->poisoned = 0;
   if (!m->iterators) m->used = 0;
-  memset(m->index, 0, sizeof(int64_t) * (size_t)m->index_cap);
+  if (m->index != map_no_index) memset(m->index, 0, sizeof(int64_t) * (size_t)m->index_cap);
 }
 
 double ts_map_size(TsMap *m) { return (double)m->len; }
@@ -1962,21 +1977,14 @@ void ts_map_drop(TsMap *m) {
 // The collector separates releasing children from freeing storage so every
 // child remains readable throughout the release pass.
 void tsi_map_free_blocks(TsMap *m) {
-  if (m->entries != m->inline_entries) {
-    tsi_stat_release(sizeof(MapEntry) * (size_t)m->cap);
-    free(m->entries);
-  }
-  if (m->index != m->inline_index) {
-    tsi_stat_release(sizeof(int64_t) * (size_t)m->index_cap);
-    free(m->index);
-  }
+  if (m->entries) tsi_bump_free(m->entries, sizeof(MapEntry) * (size_t)m->cap);
+  if (m->index != map_no_index) tsi_bump_free(m->index, sizeof(int64_t) * (size_t)m->index_cap);
   m->entries = NULL;
   m->index = NULL;
-  tsi_stat_release(sizeof(TsMap));
 #ifdef TS_RC_CHECK
   memset(m, TS_POISON, sizeof(TsMap));
 #endif
-  free(m);
+  tsi_bump_free(m, sizeof(TsMap));
 }
 
 void tsi_map_trace(TsMap *m, TsVisit visit) {
@@ -2142,7 +2150,7 @@ TsMap *tsi_map_like(const TsMap *m) {
 // address, so that table is rebuilt the slow way.
 TsMap *tsi_map_dense_copy(const TsMap *m) {
   if (m->key_kind == TS_MAP_KEY_OBJ || m->poisoned) return NULL;
-  TsMap *d = tsi_xalloc_uninit_k(sizeof(TsMap), TS_K_MAP);
+  TsMap *d = tsi_bump_k(sizeof(TsMap), TS_K_MAP);
   d->rc = 1;
   d->kind = map_kind(m->key_kind, m->kops, m->vops);
   d->key_kind = m->key_kind;
@@ -2159,18 +2167,16 @@ TsMap *tsi_map_dense_copy(const TsMap *m) {
   d->query = m->query;
   d->iterators = 0;
   d->poisoned = 0;
-  if (m->entries == m->inline_entries) {
-    d->entries = d->inline_entries;
-  } else {
-    d->entries = tsi_xalloc_uninit_k(sizeof(MapEntry) * (size_t)m->cap, TS_K_MAP);
+  d->entries = NULL;
+  if (m->cap) {
+    d->entries = tsi_bump_k(sizeof(MapEntry) * (size_t)m->cap, TS_K_MAP);
+    memcpy(d->entries, m->entries, sizeof(MapEntry) * (size_t)m->used);
   }
-  memcpy(d->entries, m->entries, sizeof(MapEntry) * (size_t)m->used);
-  if (m->index == m->inline_index) {
-    d->index = d->inline_index;
-  } else {
-    d->index = tsi_xalloc_uninit_k(sizeof(int64_t) * (size_t)m->index_cap, TS_K_MAP);
+  d->index = map_no_index;
+  if (m->index != map_no_index) {
+    d->index = tsi_bump_k(sizeof(int64_t) * (size_t)m->index_cap, TS_K_MAP);
+    memcpy(d->index, m->index, sizeof(int64_t) * (size_t)m->index_cap);
   }
-  memcpy(d->index, m->index, sizeof(int64_t) * (size_t)m->index_cap);
   return d;
 }
 
@@ -3156,8 +3162,7 @@ void *ts_iter_next_slot(TsIter *it) {
 /// Replaces `dst`'s contents with `src`'s, used when building an array
 /// literal that contains a spread.
 void ts_array_adopt(TsArray *dst, TsArray *src) {
-  tsi_stat_release((size_t)(dst->cap * dst->elem_size));
-  free(dst->data);
+  tsi_array_payload_free(dst);
   dst->len = src->len;
   dst->cap = src->cap;
   dst->elem_size = src->elem_size;

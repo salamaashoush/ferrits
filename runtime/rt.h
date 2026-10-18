@@ -1015,6 +1015,7 @@ void *tsi_bump_k_at(size_t n, enum TsAllocKind k, const char *file, int line);
 #define tsi_bump_k(n, k) tsi_bump_k_at((n), (k), __FILE__, __LINE__)
 #define bump(n) tsi_bump_k((n), TS_K_MISC)
 void tsi_bump_free(void *p, size_t n);
+void *tsi_bump_grow(void *p, size_t old_n, size_t new_n, enum TsAllocKind k);
 
 // A thread that is ending hands its chunk and its free lists back, and one
 // starting takes them.

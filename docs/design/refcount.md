@@ -607,7 +607,16 @@ another joins the freeing thread's list, which is what a value moved across a
 port does.
 
 An array's header comes from the bump chunks and its payload from `malloc`,
-which can hand a large one back. The header once measured slower there:
+which can hand a large one back and whose `realloc` grows a block in place
+when the memory after it is free; from the size classes every doubling was a
+copy, a quarter of the cycles of a churn of small arrays. A payload is exactly
+what the array holds, as `Vec::with_capacity` reserves, and an empty one is
+`tsi_no_payload` and asks for nothing; growth doubles from four. A table is the
+same idea from Rust's `HashMap::new`: nothing until its first entry, then four
+entries and an eight-slot index from the size classes, where a table's few
+hundred bytes measured faster than the C library's `realloc`. Eight inline
+entries in every table had been most of a compiled checker's 272 MB of tables,
+23% of which stayed empty and 39% of which held one entry. The header once measured slower there:
 `benchmarks/suite/03_array_write.ts` took 4 ms against 2, with the emitted code
 identical either way. That was the chunks' faults stalling on huge-page
 compaction, which the chunks no longer ask for under `always`; without it the

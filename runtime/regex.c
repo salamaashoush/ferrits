@@ -502,12 +502,7 @@ void ts_match_drop(TsArray *a) {
 
 void tsi_match_free_blocks(TsArray *a) {
   TsMatch *m = (TsMatch *)(void *)a;
-  tsi_stat_release((size_t)(a->cap * a->elem_size));
-#ifdef TS_RC_CHECK
-  memset(a->data, TS_POISON, (size_t)(a->cap * a->elem_size));
-#endif
-  free(a->data);
-  a->data = NULL;
+  tsi_array_payload_free(a);
   ts_str_drop(m->input);
   if (m->names) {
     tsi_stat_release(m->names_len);

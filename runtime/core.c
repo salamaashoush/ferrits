@@ -507,6 +507,33 @@ void *tsi_bump_k_at(size_t n, [[maybe_unused]] enum TsAllocKind k,
   return raw + TS_SIZE_TAG;
 }
 
+// A block from `tsi_bump_k` at `new_n` bytes, its first `old_n` kept and the
+// rest as it lies. Within the size classes that is a block of the new class,
+// a copy and the old block back on its list, which is a load and a store
+// either side of the `memcpy`; past them both are the C library's, and
+// `realloc` may move the pages rather than copy them. An array growing from
+// empty to sixty-four elements took four `realloc`s of the C library's when its
+// payload was there, and `grow_to` was 3% of a compiled checker's run.
+void *tsi_bump_grow(void *p, size_t old_n, size_t new_n, enum TsAllocKind k) {
+#if !defined(TS_RC_CHECK) && !defined(TSI_ASAN)
+  if (old_n > TS_SMALL_MAX && new_n > TS_SMALL_MAX) {
+    const size_t now = (new_n + (TS_GRAIN - 1)) & ~(size_t)(TS_GRAIN - 1);
+    void *q = realloc(p, now);
+    if (!q) {
+      fputs("tsllvm: out of memory\n", stderr);
+      exit(1);
+    }
+    tsi_stat_req_k(now - ((old_n + (TS_GRAIN - 1)) & ~(size_t)(TS_GRAIN - 1)), k);
+    tsi_stat_reserve(now - ((old_n + (TS_GRAIN - 1)) & ~(size_t)(TS_GRAIN - 1)));
+    return q;
+  }
+#endif
+  void *q = tsi_bump_k_at(new_n, k, __FILE__, __LINE__);
+  memcpy(q, p, old_n < new_n ? old_n : new_n);
+  tsi_bump_free(p, old_n);
+  return q;
+}
+
 // Paired with tsi_bump_k: releases an allocation back to its size class.
 void tsi_bump_free(void *p, size_t n) {
   if (n < TS_GRAIN) n = TS_GRAIN;
