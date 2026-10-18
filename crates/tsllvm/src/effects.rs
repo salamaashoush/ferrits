@@ -353,7 +353,7 @@ impl Effects {
                         s.effects.insert(Effect::Elements(self.elem_key(e)));
                     }
                 }
-                Ty::Map(_, v) => {
+                Ty::Map(_, v) | Ty::Dict(v) => {
                     if writes_map {
                         s.effects.insert(Effect::MapValues(self.elem_key(v)));
                     } else if !KEEPS_MAP_VALUES.contains(&name) {
