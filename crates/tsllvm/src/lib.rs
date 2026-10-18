@@ -20,6 +20,7 @@ pub mod coro;
 pub mod cycle;
 pub mod devirt;
 pub mod driver;
+pub mod effects;
 pub mod emit;
 pub mod icu;
 pub mod infer;

@@ -32,7 +32,7 @@ fn unreachable_normal_return_does_not_make_a_callback_safe() {
     body.blocks[handler as usize].catches = true;
     body.blocks[handler as usize].stmts.push(assign(result, RValue::Len(read(value))));
     body.blocks[handler as usize].term = Term::Return(Some(read(result)));
-    mark_slot_borrows(&mut body);
+    mark_slot_borrows(&mut body, &crate::effects::Effects::default());
     assert!(!body.locals[value as usize].borrowed);
 }
 
@@ -49,7 +49,7 @@ fn replacing_one_alias_does_not_end_the_other_alias_lifetime() {
         assign(result, RValue::Len(read(alias))),
     ]);
     body.blocks[0].term = Term::Return(Some(read(result)));
-    mark_slot_borrows(&mut body);
+    mark_slot_borrows(&mut body, &crate::effects::Effects::default());
     assert!(!body.locals[value as usize].borrowed);
     assert!(!body.locals[alias as usize].borrowed);
 }

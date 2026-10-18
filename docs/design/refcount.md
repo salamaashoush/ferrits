@@ -295,6 +295,24 @@ of safety, because a callback can mutate the array and throw into a handler
 that still reads the element. `array_branch_borrow.ts` covers branches,
 replacement, callbacks, escaping elements and mixed-source assignments.
 
+**A call is opaque only where its effects are.** `crates/tsllvm/src/effects.rs`
+summarises, per body and solved to a fixed point over the call graph, what the
+body and everything it calls may take out of a container: an element removed
+from or overwritten in an array, keyed by the element's class root, and a field
+written, keyed by its class root and index. A closure called through a value, a
+witness, a foreign function, an `await` and a runtime helper handed a closure
+or an object are anything at all; a lookup and a pure helper are nothing; a
+helper handed an array may take its elements unless it only reads, copies or
+adds. A slot borrow, an element or a field, stands across a call, and may be
+handed to one, when the call's summary cannot take it out of its container and
+cannot take the container out of whatever holds it, followed back through
+copies and loads to a parameter or an owned local; a region whose container was
+read out of a field writes no field itself. That is Swift's side-effect
+analysis. `maybeTypeOfKind(u, kind)` over `typesOf(t)` paid an increment and a
+release of every element around its recursive call, and pays neither now;
+`borrow_across_calls.ts` holds the calls that pop, splice, overwrite the field
+or reach either through a method or a closure to keeping the count.
+
 **A value read out of a slot and consumed where it was read borrows the
 container.** `m.get(k) as number` on a `Map<K, any>` loads the cell the table
 holds and takes the number out of it; the value is the table's for as long as
@@ -938,8 +956,8 @@ becomes a reuse token, and the array header measurement above says the
 allocator has to be measured as a whole when it lands.
 
 Borrowed parameters stop at a copy. A parameter copied into a local is retained
-by that copy, and following the copy to see whether *it* is retained needs an
-interprocedural fixed point that does not exist. Ownership transfer into a
+by that copy; the effects summaries above are the interprocedural fixed point
+this needs, and they are so far asked only about slot borrows. Ownership transfer into a
 runtime helper's argument position does not exist either: every helper borrows,
 so a last read passed to one still pays its pair.
 

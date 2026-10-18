@@ -765,6 +765,9 @@ pub struct Slots {
     /// object's whole life, so a read of it off a parameter the body holds
     /// is that parameter's borrow one level in.
     mutable_fields: HashSet<(String, u32)>,
+    /// What each body, and everything it calls, may take out of a container,
+    /// which is what lets a borrow stand across a call: `effects.rs`.
+    effects: crate::effects::Effects,
 }
 
 impl Slots {
@@ -780,6 +783,7 @@ impl Slots {
             frozen: frozen_globals(bodies, &stable),
             stable,
             mutable_fields: mutable_fields(a, bodies),
+            effects: crate::effects::Effects::compute(a, bodies),
             class: a
                 .classes
                 .iter()
@@ -973,7 +977,7 @@ pub fn insert(body: &mut Body, slots: &Slots) -> Report {
     mark_env_borrows(body);
     mark_frozen_element_borrows(body, slots);
     mark_element_borrows(body);
-    mark_slot_borrows(body);
+    mark_slot_borrows(body, &slots.effects);
     mark_sum_borrows(body);
     mark_field_region_borrows(body);
     let mut report = Report { dups: 0, drops: 0, cancelled: 0 };
@@ -1511,7 +1515,7 @@ pub(crate) fn split_shared_pads(body: &mut Body) {
 /// through a cell or a global, or reassigns the container. Marking the group
 /// `borrows` is what keeps the container alive across every read, exactly as
 /// it does for the slot.
-fn mark_slot_borrows(body: &mut Body) {
+fn mark_slot_borrows(body: &mut Body, effects: &crate::effects::Effects) {
     let mut seeds = Vec::new();
     for (b, blk) in body.blocks.iter().enumerate() {
         for (i, st) in blk.stmts.iter().enumerate() {
@@ -1530,10 +1534,11 @@ fn mark_slot_borrows(body: &mut Body) {
     // what is live through it and not whether it is live.
     let live_out = live_out_sets(body);
     let mut index = SlotIndex::of(body, &live_out);
-    let groups: Vec<(LocalId, Vec<LocalId>)> = seeds
+    let groups: Vec<(LocalId, Vec<LocalId>, bool)> = seeds
         .into_iter()
         .filter_map(|(b, at, x, container)| {
-            slot_borrow_group(body, b, at, x, container, &live_out, &mut index).map(|g| (container, g))
+            slot_borrow_group(body, b, at, x, container, &live_out, &mut index, effects)
+                .map(|(g, own)| (container, g, own))
         })
         .collect();
     // A group may read elements out of itself, which take counts of their
@@ -1541,13 +1546,16 @@ fn mark_slot_borrows(body: &mut Body) {
     // its container's proof covered, so only the outermost of a chain is a
     // borrow. `page[i]` out of a `page` borrowed from `this.pages` is the
     // shape, and the element is what a lookup answers.
-    let members: HashSet<LocalId> = groups.iter().flat_map(|(_, g)| g.iter().copied()).collect();
-    for (container, group) in groups {
+    let members: HashSet<LocalId> = groups.iter().flat_map(|(_, g, _)| g.iter().copied()).collect();
+    for (container, group, own_proof) in groups {
         // Nor from an element the straight-line pass already borrowed, for
         // the same reason.
         let element_borrow = body.locals[container as usize].borrowed
             && body.locals[container as usize].borrows.is_some_and(|c| matches!(body.ty_of(c).inner(), Ty::Array(_)));
-        if members.contains(&container) || element_borrow {
+        // Unless its own proof followed the container back to a holder this
+        // frame keeps, every call and store in its region asked about each
+        // step of the way: then the container being a borrow too is covered.
+        if (members.contains(&container) && !own_proof) || element_borrow {
             continue;
         }
         for l in group {
@@ -1648,9 +1656,46 @@ fn slot_borrow_group(
     container: LocalId,
     live_out: &HashMap<BlockId, HashSet<LocalId>>,
     index: &mut SlotIndex,
-) -> Option<Vec<LocalId>> {
+    effects: &crate::effects::Effects,
+) -> Option<(Vec<LocalId>, bool)> {
     let field_seed = matches!(&body.blocks[b as usize].stmts[at].kind,
         StmtKind::Assign(_, RValue::Load(Place::Field { .. })));
+    // What would take the value out of its container, which a call may do
+    // only where its summary says so. Only where this frame keeps the
+    // container: a parameter, which its caller holds for the call, or a
+    // counted local of its own. A container borrowed in turn may be freed
+    // whole by a call, and that is not a question about its elements.
+    let taken_by = match &body.blocks[b as usize].stmts[at].kind {
+        StmtKind::Assign(_, RValue::Load(Place::Index { base, .. })) => match body.ty_of(*base).inner() {
+            Ty::Array(e) => Some(crate::effects::Effect::Elements(effects.elem_key(e))),
+            _ => None,
+        },
+        StmtKind::Assign(_, RValue::Load(Place::Field { owner, index, .. })) => {
+            Some(crate::effects::Effect::Field(effects.field_key(owner, *index)))
+        }
+        _ => None,
+    };
+    // And what would take the container out of whatever holds it, followed
+    // back to a holder this frame keeps.
+    let held = container_provenance(body, container, effects, 0);
+    // A chain through a field is a field this region must not write either.
+    let chain_fields = held.as_ref().is_some_and(|c| c.iter().any(|e| matches!(e, crate::effects::Effect::Field(_))));
+    let call_leaves = |func: &Callee, args: &[Operand]| -> bool {
+        let (Some(e), Some(chain)) = (&taken_by, &held) else { return false };
+        if args.iter().any(|o| matches!(o, Operand::Move(_))) {
+            return false;
+        }
+        let summary = effects.of_call(body, func, args);
+        !summary.may(e) && !chain.iter().any(|c| summary.may(c))
+    };
+    let statement_leaves = |k: &StmtKind| -> bool {
+        match k {
+            StmtKind::Assign(_, RValue::Call { func, args }) | StmtKind::Eval(RValue::Call { func, args }) => {
+                call_leaves(func, args)
+            }
+            _ => false,
+        }
+    };
     // The group: the seed and every local it moves into, closed over copies.
     let mut group = vec![x];
     let mut next = 0;
@@ -1693,11 +1738,15 @@ fn slot_borrow_group(
                 }
                 continue;
             }
-            if !slot_borrow_use_is_safe(&st.kind, &group) {
+            // Handed to a call that cannot take it out of its container: the
+            // callee borrows what it is handed, and counts what it keeps.
+            if !slot_borrow_use_is_safe(&st.kind, &group) && !statement_leaves(&st.kind) {
                 return None;
             }
         }
-        if terminator_reads(&blk.term).iter().any(|l| group.contains(l)) {
+        if terminator_reads(&blk.term).iter().any(|l| group.contains(l))
+            && !matches!(&blk.term, Term::Call { func, args, .. } if call_leaves(func, args))
+        {
             return None;
         }
         if matches!(&blk.term,
@@ -1719,9 +1768,10 @@ fn slot_borrow_group(
             .flatten().copied().filter(|l| group.contains(l)).collect();
         // An unwind successor may still read the element after a callback
         // mutates its container, even when the normal successor is unreachable.
-        if !live.is_empty() && matches!(blk.term,
-            Term::Call { .. } | Term::Await { .. } | Term::Yield { .. } | Term::Park)
-        {
+        if !live.is_empty() && matches!(blk.term, Term::Await { .. } | Term::Yield { .. } | Term::Park) {
+            return None;
+        }
+        if !live.is_empty() && matches!(&blk.term, Term::Call { func, args, .. } if !call_leaves(func, args)) {
             return None;
         }
         for st in blk.stmts.iter().rev() {
@@ -1729,10 +1779,11 @@ fn slot_borrow_group(
                 let allocation = matches!(&st.kind,
                     StmtKind::Assign(_, RValue::New { ctor: false, args, .. }) if args.is_empty());
                 let unsafe_statement = (statement_calls(&st.kind) && !readonly_call(&st.kind) && !allocation
-                        && !(field_seed && trap_call(&st.kind)))
-                    // Any field written, for a field's borrow: it may be the
-                    // field the value was read from, through another name.
-                    || (field_seed && matches!(&st.kind, StmtKind::Assign(Place::Field { .. }, _)))
+                        && !(field_seed && trap_call(&st.kind)) && !statement_leaves(&st.kind))
+                    // Any field written, for a field's borrow or one whose
+                    // container was read out of a field: it may be that
+                    // field, through another name.
+                    || ((field_seed || chain_fields) && matches!(&st.kind, StmtKind::Assign(Place::Field { .. }, _)))
                     || matches!(&st.kind, StmtKind::Assign(Place::Cell(_) | Place::Global(_), _))
                     || stores_through_index(&st.kind)
                     || matches!(&st.kind, StmtKind::Assign(Place::Local(w), _) if *w == container)
@@ -1747,7 +1798,70 @@ fn slot_borrow_group(
             live.extend(reads.into_iter().filter(|l| group.contains(l)));
         }
     }
-    Some(group)
+    // Whether the proof above covered the container's own holder, so that it
+    // stands whether or not the container is itself a borrow.
+    let own_proof = held.as_ref().is_some_and(|c| !c.is_empty());
+    Some((group, own_proof))
+}
+
+/// What would take a container out of what holds it, followed back through
+/// copies and loads to a holder this frame keeps: a parameter, which its
+/// caller holds for the call, or a counted local of its own. `None` where the
+/// chain reaches anything else, or more than one definition. `t.types` read
+/// off a parameter is the parameter's, and a call that cannot write `types`
+/// cannot take the array from it.
+fn container_provenance(
+    body: &Body,
+    l: LocalId,
+    effects: &crate::effects::Effects,
+    depth: u32,
+) -> Option<Vec<crate::effects::Effect>> {
+    if body.params.contains(&l) {
+        return Some(Vec::new());
+    }
+    // A counted local holds what it holds, unless it is a copy or a load,
+    // which is what this same pass may yet turn into a borrow: its chain is
+    // followed whatever it is today.
+    let owns = counted(body, l) && !body.locals[l as usize].borrowed;
+    if depth > 8 {
+        return owns.then(Vec::new);
+    }
+    let mut def = None;
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            if let StmtKind::Assign(Place::Local(w), rv) = &st.kind
+                && *w == l
+            {
+                if def.is_some() {
+                    return owns.then(Vec::new);
+                }
+                def = Some(rv);
+            }
+        }
+        if matches!(&blk.term, Term::Call { dest: Some(Place::Local(w)), .. } | Term::Await { dest: Some(Place::Local(w)), .. } if *w == l) {
+            return owns.then(Vec::new);
+        }
+    }
+    let Some(def) = def else { return owns.then(Vec::new) };
+    match def {
+        RValue::Use(Operand::Copy(Place::Local(m)) | Operand::Move(Place::Local(m))) => {
+            container_provenance(body, *m, effects, depth + 1)
+        }
+        RValue::Load(Place::Field { base, owner, index }) => {
+            let mut chain = container_provenance(body, *base, effects, depth + 1)?;
+            chain.push(crate::effects::Effect::Field(effects.field_key(owner, *index)));
+            Some(chain)
+        }
+        RValue::Load(Place::Index { base, .. }) => match body.ty_of(*base).inner() {
+            Ty::Array(e) => {
+                let mut chain = container_provenance(body, *base, effects, depth + 1)?;
+                chain.push(crate::effects::Effect::Elements(effects.elem_key(e)));
+                Some(chain)
+            }
+            _ => None,
+        },
+        _ => owns.then(Vec::new),
+    }
 }
 
 /// A local that only ever holds `undefined` or `null`, which is what the
