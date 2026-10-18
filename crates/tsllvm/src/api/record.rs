@@ -342,6 +342,21 @@ records! {
     #[omits(javascriptStack, javascriptHeap, nativeStack, resourceUsage, uvthreadResourceUsage, libuv, workers, environmentVariables, userLimits, sharedObjects)]
     Report { header: (Rec<ReportHeader>) }
 
+    // What `spawnSync` answers, under an encoding and without one. `error` is
+    // there only where the child could not be started, which the presence
+    // word says; the outputs are `null` for a descriptor that was not piped
+    // and `undefined` where there was no child at all, both of them node's.
+    SpawnSyncText {
+        error: (Opt<Error>), status: (Null<Num>), signal: (Null<Str>),
+        output: (Null<[(Null<Str>)]>), pid: Num,
+        stdout: (Opt<(Null<Str>)>), stderr: (Opt<(Null<Str>)>)
+    }
+    SpawnSyncBytes {
+        error: (Opt<Error>), status: (Null<Num>), signal: (Null<Str>),
+        output: (Null<[(Null<Buffer>)]>), pid: Num,
+        stdout: (Opt<(Null<Buffer>)>), stderr: (Opt<(Null<Buffer>)>)
+    }
+
     // `module.enableCompileCache()`: the status, and a message where the
     // cache is not on, and the directory where it is, which here is never.
     CompileCache { status: Num, message: (Opt<Str>), directory: (Opt<Str>) }
@@ -720,6 +735,15 @@ pub fn layout(r: &Record) -> Result<String, String> {
             // optional number is not this, being a double with a reserved NaN,
             // and is left out until something needs one.
             Ty::Opt(inner, _) if **inner == Ty::Str => "ptr",
+            // A `number | null`, which is the double with the reserved NaN
+            // `tsi_opt_num_null` answers: no counting, one word.
+            Ty::Opt(inner, _) if **inner == Ty::Num => "double",
+            // An array that may be absent, and the runtime's `Error`, which it
+            // builds and releases through the table the program's own `Error`
+            // layout hands it at startup. A null pointer is `undefined` for
+            // either and `tsi_null` is `null`.
+            Ty::Opt(inner, _) if matches!(**inner, Ty::Array(_) | Ty::TypedArray(_)) => "ptr",
+            Ty::Opt(inner, _) if matches!(&**inner, Ty::Class(c) if c == "Error") => "ptr",
             Ty::Opt(inner, _) if crate::ty::builtin(inner).is_some() => "ptr",
             Ty::Opt(inner, _) if nested(inner).is_some_and(|n| find(n).is_some()) => "ptr",
             // Another record, which is a pointer to its own layout. The name

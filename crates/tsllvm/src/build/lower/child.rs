@@ -27,10 +27,15 @@ fn options_of<'a>(b: &Builder<'a>, cx: &Cx<'a>) -> Option<&'a Expression<'a>> {
 
 /// The two node takes that this runs a command with, and a reason for each of
 /// the rest.
+///
+/// `stdio` is where `spawnSync` reads its routes into, which the other two
+/// have no use for: they answer the child's output, so there is nothing left
+/// for it to select.
 fn cwd_and_input<'a>(
     b: &mut Builder<'a>,
     cx: &Cx<'a>,
     opts: Option<&'a Expression<'a>>,
+    mut stdio: Option<&mut i64>,
 ) -> R<(Operand, Operand)> {
     let what = cx.name();
     if let Some(Expression::ObjectExpression(o)) = opts.map(Expression::without_parentheses) {
@@ -43,6 +48,13 @@ fn cwd_and_input<'a>(
             };
             let why = match name.as_str() {
                 "cwd" | "encoding" | "input" => continue,
+                "stdio" if stdio.is_some() => {
+                    let bits = stdio_bits(b, cx, &p.value)?;
+                    if let Some(out) = stdio.as_deref_mut() {
+                        *out = bits;
+                    }
+                    continue;
+                }
                 "env" => {
                     "the environment the child is given, which this hands over \
                      whole from `process.env` rather than replacing"
@@ -104,7 +116,7 @@ pub fn exec_sync<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let (rv, t, r) = b.expr_as(e, &Ty::Str, Repr::F64)?;
     let command = b.materialise(rv, t, r);
     let opts = options_of(b, &cx);
-    let (cwd, input) = cwd_and_input(b, &cx, opts)?;
+    let (cwd, input) = cwd_and_input(b, &cx, opts, None)?;
     let name = helper(&cx, "ts_exec_sync", "ts_exec_sync_text");
     let rv = b.rt_call(name, vec![command, cwd, input], cx.ty.clone(), Repr::F64);
     Ok((rv, cx.ty, Repr::F64))
@@ -125,8 +137,17 @@ pub fn exec_file_sync<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Rep
         .get(1)
         .and_then(|a| a.as_expression())
         .filter(|e| opts.is_none_or(|o| !std::ptr::eq(*e, o)));
+    let args = args_of(b, listed)?;
+    let (cwd, input) = cwd_and_input(b, &cx, opts, None)?;
+    let name = helper(&cx, "ts_exec_file_sync", "ts_exec_file_sync_text");
+    let rv = b.rt_call(name, vec![file, args, cwd, input], cx.ty.clone(), Repr::F64);
+    Ok((rv, cx.ty, Repr::F64))
+}
+
+/// The argument list as written, or an empty one where none was.
+fn args_of<'a>(b: &mut Builder<'a>, listed: Option<&'a Expression<'a>>) -> R<Operand> {
     let want = Ty::Array(Box::new(Ty::Str));
-    let args = match listed {
+    Ok(match listed {
         Some(e) => {
             let (rv, t, r) = b.expr_as(e, &want, Repr::F64)?;
             b.materialise(rv, t, r)
@@ -135,10 +156,39 @@ pub fn exec_file_sync<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Rep
             let rv = RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items: Vec::new(), on_stack: false };
             b.into_temp(rv, want, Repr::F64)
         }
+    })
+}
+
+/// `spawnSync(file, args, options)`, which is `execFileSync`'s run answered as
+/// a record: the routes `stdio` names, and both tables the runtime needs, the
+/// record's and its `output` list's.
+pub fn spawn_sync<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let file = arg_as(b, &cx, 0, &Ty::Str, "`spawnSync` needs a file to run")?;
+    let opts = options_of(b, &cx);
+    let listed = cx
+        .call
+        .arguments
+        .get(1)
+        .and_then(|a| a.as_expression())
+        .filter(|e| opts.is_none_or(|o| !std::ptr::eq(*e, o)));
+    let args = args_of(b, listed)?;
+    let mut stdio = 0;
+    let (cwd, input) = cwd_and_input(b, &cx, opts, Some(&mut stdio))?;
+    let Ty::Shape(i) = cx.ty.inner() else {
+        return err(b.file, cx.span, format!("`spawnSync` answers a record, and this is a `{}`", cx.ty));
     };
-    let (cwd, input) = cwd_and_input(b, &cx, opts)?;
-    let name = helper(&cx, "ts_exec_file_sync", "ts_exec_file_sync_text");
-    let rv = b.rt_call(name, vec![file, args, cwd, input], cx.ty.clone(), Repr::F64);
+    let item = b.a.shapes[*i as usize].fields.iter().find(|f| f.name == "output").and_then(|f| match f.ty.inner() {
+        Ty::Array(e) => Some((**e).clone()),
+        _ => None,
+    });
+    let Some(item) = item else {
+        return err(b.file, cx.span, "`spawnSync`'s record has no `output` list");
+    };
+    let name = if matches!(item.inner(), Ty::Str) { "ts_spawn_sync_text" } else { "ts_spawn_sync" };
+    let ops = Operand::Const(Const::ElemOps(cx.ty.inner().clone()));
+    let item_ops = Operand::Const(Const::ElemOps(item));
+    let stdio = Operand::Const(Const::Int(stdio));
+    let rv = b.rt_call(name, vec![file, args, cwd, input, stdio, ops, item_ops], cx.ty.clone(), Repr::F64);
     Ok((rv, cx.ty, Repr::F64))
 }
 
@@ -156,7 +206,7 @@ pub fn exec<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let opts = (cx.call.arguments.len() > 2)
         .then(|| cx.call.arguments.get(1).and_then(|a| a.as_expression()))
         .flatten();
-    let (cwd, input) = cwd_and_input(b, &cx, opts)?;
+    let (cwd, input) = cwd_and_input(b, &cx, opts, None)?;
     let cb = callback_of(b, &cx, cx.call.arguments.len() - 1)?;
     let call = b.rt_call(
         "ts_exec_async",
@@ -175,7 +225,7 @@ pub fn exec_file<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let opts = (cx.call.arguments.len() > 3)
         .then(|| cx.call.arguments.get(2).and_then(|a| a.as_expression()))
         .flatten();
-    let (cwd, input) = cwd_and_input(b, &cx, opts)?;
+    let (cwd, input) = cwd_and_input(b, &cx, opts, None)?;
     let cb = callback_of(b, &cx, cx.call.arguments.len() - 1)?;
     let call = b.rt_call(
         "ts_exec_file_async",
@@ -276,30 +326,8 @@ fn spawn_options<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<Option<SpawnOptions>
                 out.env = b.materialise(rv, t, r);
                 continue;
             }
-            // One string for all three, or a list of one a descriptor.
             "stdio" => {
-                let routes: Option<Vec<i64>> = match p.value.without_parentheses() {
-                    Expression::StringLiteral(s) => stdio_route(&s.value).map(|r| vec![r; 3]),
-                    Expression::ArrayExpression(list) if list.elements.len() <= 3 => list
-                        .elements
-                        .iter()
-                        .map(|el| match el.as_expression().map(Expression::without_parentheses) {
-                            Some(Expression::StringLiteral(s)) => stdio_route(&s.value),
-                            _ => None,
-                        })
-                        .collect(),
-                    _ => None,
-                };
-                let Some(routes) = routes else {
-                    return err(
-                        b.file,
-                        cx.span,
-                        "`spawn`'s `stdio` is built as `\"pipe\"`, `\"inherit\"` or `\"ignore\"`, \
-                         written out for all three descriptors or a list of them: a stream, a \
-                         descriptor number and `\"ipc\"` are not built",
-                    );
-                };
-                out.stdio = routes.iter().enumerate().fold(0, |bits, (fd, route)| bits | (route << (2 * fd)));
+                out.stdio = stdio_bits(b, cx, &p.value)?;
                 continue;
             }
             // Two Windows options, which node reads on Windows alone.
@@ -329,4 +357,34 @@ fn spawn_options<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<Option<SpawnOptions>
         return err(b.file, cx.span, format!("`spawn`'s `{name}` is {why}, and is not built"));
     }
     Ok(Some(out))
+}
+
+/// `stdio`'s routes, two bits a descriptor with the first lowest: one string
+/// for all three, or a list of one a descriptor.
+fn stdio_bits<'a>(b: &Builder<'a>, cx: &Cx<'a>, value: &'a Expression<'a>) -> R<i64> {
+    let what = cx.name();
+    let routes: Option<Vec<i64>> = match value.without_parentheses() {
+        Expression::StringLiteral(s) => stdio_route(&s.value).map(|r| vec![r; 3]),
+        Expression::ArrayExpression(list) if list.elements.len() <= 3 => list
+            .elements
+            .iter()
+            .map(|el| match el.as_expression().map(Expression::without_parentheses) {
+                Some(Expression::StringLiteral(s)) => stdio_route(&s.value),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    };
+    let Some(routes) = routes else {
+        return err(
+            b.file,
+            cx.span,
+            format!(
+                "`{what}`'s `stdio` is built as `\"pipe\"`, `\"inherit\"` or `\"ignore\"`, \
+                 written out for all three descriptors or a list of them: a stream, a \
+                 descriptor number and `\"ipc\"` are not built"
+            ),
+        );
+    };
+    Ok(routes.iter().enumerate().fold(0, |bits, (fd, route)| bits | (route << (2 * fd))))
 }

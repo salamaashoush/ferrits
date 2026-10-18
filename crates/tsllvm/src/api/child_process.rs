@@ -40,15 +40,14 @@ members! {
         opt1 execFileSync(Str, [Str], Opts) -> _ from output_ty =
             Lower::Custom(crate::build::lower::child::exec_file_sync);
 
-        // Declared and not built, each for a reason that is not effort.
-        //
-        // `spawnSync` answers `{ status, signal, output, pid, stdout, stderr }`
-        // and, where the child could not be started at all, an `error` in
-        // front of those six. A record here has one field set and one order,
-        // so it would answer a key node's does not have on every successful
-        // call and print it: `Object.keys` and `console.log` both show it.
-        // That is what `getUnpackedSettings` is refused for one file over.
-        rest spawnSync() -> Str = Lower::Todo;
+        // `spawnSync(file, args, options)`, which answers the whole run as a
+        // record rather than raising: `status`, `signal`, `output`, `pid`,
+        // `stdout`, `stderr`, and `error` in front of them where the child
+        // could not be started. Its options are `execFileSync`'s three and
+        // `stdio`.
+        opt1 spawnSync(Str, [Str], Opts) -> _ from spawn_sync_ty =
+            Lower::Custom(crate::build::lower::child::spawn_sync);
+
         // The buffered asynchronous two: the same run on a pool thread with
         // the outcome handed to a callback rather than raised.
         //
@@ -138,6 +137,15 @@ fn output_ty(r: &mut dyn Ret) -> Result<Ty, String> {
             "`{other}` is not an encoding this runs a command with; it takes \
              `utf8` for text and nothing at all for bytes"
         )),
+    }
+}
+
+/// `spawnSync`'s record, whose two outputs follow the encoding the way
+/// `execFileSync`'s answer does.
+fn spawn_sync_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    match output_ty(r)? {
+        Ty::Str => record::ty(r, "SpawnSyncText"),
+        _ => record::ty(r, "SpawnSyncBytes"),
     }
 }
 

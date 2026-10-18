@@ -81,38 +81,57 @@ static void child_close(int *fd) {
   *fd = -1;
 }
 
+enum { CHILD_PIPE = 0, CHILD_INHERIT = 1, CHILD_IGNORE = 2 };
+
+// One of the child's descriptors, as its option says: the child's end of a
+// pipe in its place, nothing where it is this process's own, and the null
+// device where it goes nowhere.
+static void child_route(posix_spawn_file_actions_t *fa, int fd, const int ends[2], int child_end, int how) {
+  if (how == CHILD_PIPE) {
+    posix_spawn_file_actions_adddup2(fa, ends[child_end], fd);
+    posix_spawn_file_actions_addclose(fa, ends[1 - child_end]);
+  } else if (how == CHILD_IGNORE) {
+    posix_spawn_file_actions_addopen(fa, fd, "/dev/null", fd == 0 ? O_RDONLY : O_WRONLY, 0);
+  }
+}
+
 // The whole run: start the child, feed it, drain it, and wait for it. Answers
 // zero where the child ran and an `errno` where it could not be started, which
 // is the difference between a command that failed and one that is not there.
+//
+// `routes` says where each of the three descriptors goes, as `spawnSync`'s
+// `stdio` does; the others pipe all three. A descriptor that is not piped has
+// nothing here to drain or feed, so its end is never opened.
 static int child_run(char *const argv[], const char *cwd, const char *input,
                      int64_t input_len, ChildBuf *out, ChildBuf *err,
-                     int *wait_status, int forward) {
+                     int *wait_status, int forward, const int routes[3],
+                     pid_t *started) {
+  static const int piped[3] = {CHILD_PIPE, CHILD_PIPE, CHILD_PIPE};
+  if (!routes) routes = piped;
   int inpair[2] = {-1, -1};
   int outpipe[2] = {-1, -1};
   int errpipe[2] = {-1, -1};
   int why = 0;
-  if (socketpair(AF_UNIX, SOCK_STREAM, 0, inpair) != 0) return errno;
-  if (pipe(outpipe) != 0) {
+  if (routes[0] == CHILD_PIPE && socketpair(AF_UNIX, SOCK_STREAM, 0, inpair) != 0) return errno;
+  if (routes[1] == CHILD_PIPE && pipe(outpipe) != 0) {
     why = errno;
     goto closing;
   }
-  if (pipe(errpipe) != 0) {
+  if (routes[2] == CHILD_PIPE && pipe(errpipe) != 0) {
     why = errno;
     goto closing;
   }
 
   posix_spawn_file_actions_t fa;
   if ((why = posix_spawn_file_actions_init(&fa)) != 0) goto closing;
-  posix_spawn_file_actions_adddup2(&fa, inpair[1], 0);
-  posix_spawn_file_actions_adddup2(&fa, outpipe[1], 1);
-  posix_spawn_file_actions_adddup2(&fa, errpipe[1], 2);
-  posix_spawn_file_actions_addclose(&fa, inpair[0]);
-  posix_spawn_file_actions_addclose(&fa, outpipe[0]);
-  posix_spawn_file_actions_addclose(&fa, errpipe[0]);
+  child_route(&fa, 0, inpair, 1, routes[0]);
+  child_route(&fa, 1, outpipe, 1, routes[1]);
+  child_route(&fa, 2, errpipe, 1, routes[2]);
   if (cwd) posix_spawn_file_actions_addchdir_np(&fa, cwd);
 
   pid_t pid = -1;
   why = posix_spawnp(&pid, argv[0], &fa, NULL, argv, environ);
+  if (started) *started = why ? 0 : pid;
   posix_spawn_file_actions_destroy(&fa);
   // The ends the child owns now. Closing them here is what makes the reads
   // below see an end at all.
@@ -224,7 +243,7 @@ static ChildRun child_collect(char *const argv[], TsString *cwd,
   const char *fed = input ? tsi_utf8(input) : NULL;
   int64_t fed_len = input ? input->len : 0;
   r.why = child_run(argv, cwd && cwd->len ? tsi_cstr(cwd) : NULL, fed, fed_len,
-                    &r.out, &r.err, &status, 1);
+                    &r.out, &r.err, &status, 1, NULL, NULL);
   r.failed = !r.why && (!WIFEXITED(status) || WEXITSTATUS(status) != 0);
   return r;
 }
@@ -453,7 +472,7 @@ static void child_async_run(TsWork *w) {
   ChildAsync *a = (ChildAsync *)w;
   int status = 0;
   a->why = child_run(a->args.argv, a->cwd, a->input, a->input_len, &a->out,
-                     &a->err, &status, 0);
+                     &a->err, &status, 0, NULL, NULL);
   a->failed = !a->why && (!WIFEXITED(status) || WEXITSTATUS(status) != 0);
 }
 
@@ -941,7 +960,6 @@ static void child_deferred_drop(void *ctx) { ts_child_drop(ctx); }
 
 // Where `spawn`'s `stdio` sends one of the child's three descriptors: a pipe
 // this side reads or writes, this process's own descriptor, or nowhere.
-enum { CHILD_PIPE = 0, CHILD_INHERIT = 1, CHILD_IGNORE = 2 };
 
 // What a `spawn` call's options say about the child. A null `cwd` is this
 // process's directory and a null `envp` its environment.
@@ -950,18 +968,6 @@ typedef struct {
   char *const *envp;
   int stdio[3];
 } ChildOptions;
-
-// One of the child's descriptors, as its option says: the child's end of a
-// pipe in its place, nothing where it is this process's own, and the null
-// device where it goes nowhere.
-static void child_route(posix_spawn_file_actions_t *fa, int fd, const int ends[2], int child_end, int how) {
-  if (how == CHILD_PIPE) {
-    posix_spawn_file_actions_adddup2(fa, ends[child_end], fd);
-    posix_spawn_file_actions_addclose(fa, ends[1 - child_end]);
-  } else if (how == CHILD_IGNORE) {
-    posix_spawn_file_actions_addopen(fa, fd, "/dev/null", fd == 0 ? O_RDONLY : O_WRONLY, 0);
-  }
-}
 
 static TsChildProcess *child_spawn(const char *const *parts, int64_t n, const ChildOptions *o) {
   static const ChildOptions plain = {NULL, NULL, {CHILD_PIPE, CHILD_PIPE, CHILD_PIPE}};
@@ -1119,4 +1125,143 @@ TsChildProcess *ts_spawn_child_with(TsString *file, TsArray *args, TsString *cwd
   }
   free(parts);
   return c;
+}
+
+// ------------------------------------------------------------ `spawnSync`
+//
+// The same run answering everything about it rather than raising: node hands
+// back the status, the signal, the outputs and the pid, and an `error` in front
+// of them only where the child could not be started. That key is what the
+// presence word is for, so a run that started lists six keys and one that did
+// not lists seven, which is what `Object.keys` answers in node.
+//
+// Two records because the outputs are strings under an encoding and `Buffer`s
+// without one. Their layouts are the same pointers in the same places, so one
+// function builds either and the two typedefs exist for `abi-check`.
+typedef struct {
+  void *error;
+  TsArray *output;
+  double pid;
+  TsString *signal;
+  double status;
+  void *stderr_;
+  void *stdout_;
+  int32_t present;
+} TsRecSpawnSyncText;
+
+typedef TsRecSpawnSyncText TsRecSpawnSyncBytes;
+
+// In the layout's own order, which is alphabetical.
+#define SPAWN_HAS_ERROR 1
+#define SPAWN_HAS_OUTPUT 2
+#define SPAWN_HAS_PID 4
+#define SPAWN_HAS_SIGNAL 8
+#define SPAWN_HAS_STATUS 16
+#define SPAWN_HAS_STDERR 32
+#define SPAWN_HAS_STDOUT 64
+
+static void *spawn_output(ChildBuf *b, int routed, int text) {
+  if (routed != CHILD_PIPE) {
+    free(b->data);
+    return tsi_null;
+  }
+  return text ? (void *)child_text(b) : (void *)child_bytes(b);
+}
+
+static TsRecSpawnSyncText *spawn_sync(TsString *file, TsArray *args,
+                                      TsString *cwd, TsString *input,
+                                      int32_t stdio, int text,
+                                      const TsElemOps *ops,
+                                      const TsElemOps *item_ops) {
+  (void)ops;
+  int64_t n = args ? args->len : 0;
+  if (n > CHILD_MAX_ARGS - 2) {
+    tsi_throw_message("spawnSync takes at most 4094 arguments");
+  }
+  const char **parts = calloc((size_t)n + 1, sizeof *parts);
+  if (!parts) trap("out of memory running a command");
+  parts[0] = tsi_cstr(file);
+  for (int64_t i = 0; i < n; i++) {
+    TsString *s = NULL;
+    memcpy(&s, args->data + i * args->elem_size, sizeof s);
+    parts[i + 1] = tsi_cstr(s);
+  }
+  ChildArgs a = {NULL, NULL, NULL};
+  int ok = child_args_build(&a, parts, n + 1);
+  free(parts);
+  if (!ok) {
+    child_args_free(&a);
+    trap("out of memory running a command");
+  }
+  const int routes[3] = {stdio & 3, (stdio >> 2) & 3, (stdio >> 4) & 3};
+  ChildBuf out = {NULL, 0, 0};
+  ChildBuf err = {NULL, 0, 0};
+  int status = 0;
+  pid_t pid = 0;
+  const char *fed = input ? tsi_utf8(input) : NULL;
+  int64_t fed_len = input ? input->len : 0;
+  int why = child_run(a.argv, cwd && cwd->len ? tsi_cstr(cwd) : NULL, fed,
+                      fed_len, &out, &err, &status, 0, routes, &pid);
+
+  TsRecSpawnSyncText *r = ts_alloc((int64_t)sizeof *r);
+  r->present = SPAWN_HAS_OUTPUT | SPAWN_HAS_PID | SPAWN_HAS_SIGNAL |
+               SPAWN_HAS_STATUS | SPAWN_HAS_STDERR | SPAWN_HAS_STDOUT;
+  r->error = NULL;
+  r->status = tsi_opt_num_null();
+  r->signal = tsi_null;
+  if (why) {
+    // Node's message names the file alone and the code, and leaves both
+    // outputs `undefined` rather than `null`: there was no child to have any.
+    const char *code;
+    const char *what;
+    tsi_uv_error(why, &code, &what);
+    (void)what;
+    char msg[4096];
+    snprintf(msg, sizeof msg, "spawnSync %s %s", a.argv[0], code);
+    child_args_free(&a);
+    free(out.data);
+    free(err.data);
+    r->error = tsi_error_new(msg);
+    r->present |= SPAWN_HAS_ERROR;
+    r->output = tsi_null;
+    r->pid = 0;
+    r->stdout_ = NULL;
+    r->stderr_ = NULL;
+    return r;
+  }
+  child_args_free(&a);
+  if (WIFEXITED(status)) {
+    r->status = (double)WEXITSTATUS(status);
+  } else if (WIFSIGNALED(status)) {
+    r->signal = ts_str_new_lit(tsi_signal_name(WTERMSIG(status)));
+  }
+  r->pid = (double)pid;
+  r->stdout_ = spawn_output(&out, routes[1], text);
+  r->stderr_ = spawn_output(&err, routes[2], text);
+  // `[stdin, stdout, stderr]`, whose first is always `null`: node keeps what
+  // the parent wrote to the child nowhere. The two outputs are the same values
+  // as the fields, so each is counted once more for its second holder.
+  TsArray *list = ts_array_new(TS_PTR, 3, item_ops);
+  void *items[3] = {tsi_null, r->stdout_, r->stderr_};
+  if (item_ops && item_ops->dup) {
+    item_ops->dup(items[1]);
+    item_ops->dup(items[2]);
+  }
+  memcpy(list->data, items, sizeof items);
+  r->output = list;
+  return r;
+}
+
+TsRecSpawnSyncText *ts_spawn_sync_text(TsString *file, TsArray *args,
+                                       TsString *cwd, TsString *input,
+                                       int32_t stdio, const TsElemOps *ops,
+                                       const TsElemOps *item_ops) {
+  return spawn_sync(file, args, cwd, input, stdio, 1, ops, item_ops);
+}
+
+TsRecSpawnSyncBytes *ts_spawn_sync(TsString *file, TsArray *args,
+                                   TsString *cwd, TsString *input,
+                                   int32_t stdio, const TsElemOps *ops,
+                                   const TsElemOps *item_ops) {
+  return spawn_sync(file, args, cwd, input, stdio, 0, ops, item_ops);
 }
