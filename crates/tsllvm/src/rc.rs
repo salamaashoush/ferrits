@@ -1029,6 +1029,7 @@ pub fn insert(body: &mut Body, slots: &Slots) -> Report {
     }
     seed_locals(body, &mut report);
     cancel_pairs(body, &mut report);
+    sink_dups(body, &mut report);
     report
 }
 
@@ -1079,6 +1080,142 @@ fn cancel_pairs(body: &mut Body, report: &mut Report) {
     }
 }
 
+/// An increment carried forward to where it is wanted, Swift's retain code
+/// motion over this pass's output.
+///
+/// The pass places an increment where a value starts needing a reference of
+/// its own, which for a borrowed parameter a function may return is its
+/// first line, and the release on every other way out. `getMergedSymbol`
+/// answers its argument on one path and a table's entry on the other, and paid
+/// an increment and a release of the argument on the path that answered the
+/// entry: a compiled checker spent 146 million instructions in that one
+/// function against 9 with no counting at all.
+///
+/// An increment moves forward past what `count_neutral` allows, which is what
+/// `cancel_pairs` already moves it past within a block, and across a branch
+/// into each successor that has no other way in, so every path still takes
+/// exactly one. Where the paths join again, an increment every one of them
+/// carries to the join moves into it. One that meets its value's release
+/// before anything needed the reference cancels with it. Calls, returns and
+/// releases of anything else stop it where it is: an unwind edge keeps the
+/// pairs it was written with.
+fn sink_dups(body: &mut Body, report: &mut Report) {
+    fn dup_local(st: &Stmt) -> Option<LocalId> {
+        match st.kind {
+            StmtKind::Dup(Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l))) => Some(l),
+            _ => None,
+        }
+    }
+    // Whether an increment of `x` may move past this statement.
+    fn passes(st: &Stmt, x: LocalId) -> bool {
+        match &st.kind {
+            StmtKind::StorageLive(_) | StmtKind::StorageDead(_) | StmtKind::Dup(_) => true,
+            StmtKind::Assign(place, rv) => count_neutral(place, rv, &[x]),
+            _ => false,
+        }
+    }
+    let goto_of = |body: &Body, b: BlockId| match body.blocks[b as usize].term {
+        Term::Goto(s) => Some(s),
+        _ => None,
+    };
+    for _ in 0..16 {
+        let mut changed = false;
+        // Within a block: to the end, or into the release it meets.
+        for b in 0..body.blocks.len() {
+            let mut i = 0;
+            while i < body.blocks[b].stmts.len() {
+                let Some(x) = dup_local(&body.blocks[b].stmts[i]) else {
+                    i += 1;
+                    continue;
+                };
+                let mut j = i + 1;
+                let mut cancel = None;
+                while j < body.blocks[b].stmts.len() {
+                    let st = &body.blocks[b].stmts[j];
+                    if matches!(st.kind, StmtKind::Drop(Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l))) if l == x) {
+                        cancel = Some(j);
+                        break;
+                    }
+                    if !passes(st, x) {
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some(j) = cancel {
+                    body.blocks[b].stmts.remove(j);
+                    body.blocks[b].stmts.remove(i);
+                    report.dups -= 1;
+                    report.drops -= 1;
+                    report.cancelled += 1;
+                    changed = true;
+                    continue;
+                }
+                // To the end only past something other than increments, so two
+                // at the end of a block do not trade places for ever.
+                let past = body.blocks[b].stmts[i + 1..j].iter().any(|st| dup_local(st).is_none());
+                if j == body.blocks[b].stmts.len() && past {
+                    let st = body.blocks[b].stmts.remove(i);
+                    body.blocks[b].stmts.push(st);
+                    changed = true;
+                    continue;
+                }
+                i += 1;
+            }
+        }
+        let preds = body.predecessors();
+        let only_from = |s: BlockId, b: BlockId| {
+            preds.get(&s).is_some_and(|ps| ps.iter().all(|p| *p == b)) && s != b
+        };
+        // Across a branch, into successors with no other way in.
+        for b in 0..body.blocks.len() as BlockId {
+            if body.blocks[b as usize].stmts.last().and_then(dup_local).is_none() {
+                continue;
+            }
+            if !matches!(body.blocks[b as usize].term, Term::If { .. } | Term::Switch { .. } | Term::Goto(_)) {
+                continue;
+            }
+            let mut succ = body.blocks[b as usize].term.successors();
+            succ.sort_unstable();
+            succ.dedup();
+            if succ.is_empty() || !succ.iter().all(|s| only_from(*s, b)) {
+                continue;
+            }
+            let st = body.blocks[b as usize].stmts.pop().expect("the increment just found");
+            for s in &succ {
+                body.blocks[*s as usize].stmts.insert(0, st.clone());
+            }
+            report.dups += succ.len() - 1;
+            changed = true;
+        }
+        // Into a join every way into which carries the same increment.
+        let preds = body.predecessors();
+        for s in 0..body.blocks.len() as BlockId {
+            let Some(ps) = preds.get(&s) else { continue };
+            let mut ps = ps.clone();
+            ps.sort_unstable();
+            ps.dedup();
+            if ps.len() < 2 || ps.contains(&s) || !ps.iter().all(|p| goto_of(body, *p) == Some(s)) {
+                continue;
+            }
+            let carried = body.blocks[ps[0] as usize].stmts.last().and_then(dup_local);
+            let Some(x) = carried else { continue };
+            if !ps.iter().all(|p| body.blocks[*p as usize].stmts.last().and_then(dup_local) == Some(x)) {
+                continue;
+            }
+            let mut st = None;
+            for p in &ps {
+                st = body.blocks[*p as usize].stmts.pop();
+            }
+            body.blocks[s as usize].stmts.insert(0, st.expect("an increment from each way in"));
+            report.dups -= ps.len() - 1;
+            changed = true;
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
 /// A statement that moves no count and reads none of `aliases` but as the
 /// base of a field.
 fn count_neutral(place: &Place, rv: &RValue, aliases: &[LocalId]) -> bool {
@@ -1086,8 +1223,12 @@ fn count_neutral(place: &Place, rv: &RValue, aliases: &[LocalId]) -> bool {
         return false;
     }
     match rv {
+        // A lookup as well as a pure helper: it writes nothing a program can
+        // reach, so it releases nothing, and a count cannot move under it.
         RValue::Call { func: Callee::Runtime(name), .. } => {
-            if !crate::rt::find(name).is_some_and(|r| r.flags.has(crate::rt::Flag::PURE)) {
+            if !crate::rt::find(name)
+                .is_some_and(|r| r.flags.has(crate::rt::Flag::PURE) || r.flags.has(crate::rt::Flag::READONLY))
+            {
                 return false;
             }
         }
