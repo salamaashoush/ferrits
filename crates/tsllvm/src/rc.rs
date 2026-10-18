@@ -1673,6 +1673,7 @@ fn slot_borrow_group(
         StmtKind::Assign(_, RValue::Load(Place::Field { owner, index, .. })) => {
             Some(crate::effects::Effect::Field(effects.field_key(owner, *index)))
         }
+        StmtKind::Assign(_, RValue::Load(Place::Cell(slot))) => map_values_of(body, *slot, effects),
         _ => None,
     };
     // And what would take the container out of whatever holds it, followed
@@ -1860,7 +1861,25 @@ fn container_provenance(
             }
             _ => None,
         },
+        RValue::Load(Place::Cell(slot)) => match (map_values_of(body, *slot, effects), body.locals[*slot as usize].borrows) {
+            (Some(taken), Some(map)) => {
+                let mut chain = container_provenance(body, map, effects, depth + 1)?;
+                chain.push(taken);
+                Some(chain)
+            }
+            _ => owns.then(Vec::new),
+        },
         _ => owns.then(Vec::new),
+    }
+}
+
+/// What takes a value out of the `Map` slot a lookup handed back: a write to
+/// a table of that kind of value. `None` for a slot into anything else.
+fn map_values_of(body: &Body, slot: LocalId, effects: &crate::effects::Effects) -> Option<crate::effects::Effect> {
+    let map = body.locals[slot as usize].borrows?;
+    match body.ty_of(map).inner() {
+        Ty::Map(_, v) => Some(crate::effects::Effect::MapValues(effects.elem_key(v))),
+        _ => None,
     }
 }
 

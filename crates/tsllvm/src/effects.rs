@@ -30,6 +30,9 @@ pub enum Effect {
     Elements(ElemKey),
     /// A field written: an old value released, a new one in its place.
     Field(FieldKey),
+    /// A value replaced in, or removed from, a `Map` holding values of this
+    /// kind, keyed the way an array's elements are.
+    MapValues(ElemKey),
 }
 
 /// An array's element as the summaries tell arrays apart: a class by the
@@ -108,6 +111,37 @@ const KEEPS_ELEMENTS: &[&str] = &[
     "ts_array_includes",
     "ts_array_dup",
     "ts_iter_new",
+];
+
+/// Runtime helpers that may be handed a `Map` and never replace or remove a
+/// value in it: they walk it, list it, or refuse a read the table cannot answer.
+const KEEPS_MAP_VALUES: &[&str] = &[
+    "ts_map_walk_open",
+    "ts_map_walk_close",
+    "ts_map_keys",
+    "ts_map_values",
+    "ts_map_own_names",
+    "ts_map_iter_values",
+    "ts_map_iter_keys",
+    "ts_map_missed_str",
+    "ts_map_whole",
+    "ts_map_dup",
+];
+
+/// And the ones that do, which is every write: a new value in a slot gives up
+/// the old one.
+const WRITES_MAP_VALUES: &[&str] = &[
+    "ts_map_set_value",
+    "ts_map_set_int",
+    "ts_map_set_f64",
+    "ts_map_set_str",
+    "ts_map_set_str_unknown",
+    "ts_map_insert",
+    "ts_map_delete",
+    "ts_map_clear",
+    "ts_map_extend",
+    "ts_map_poison_str",
+    "ts_map_narrow_values",
 ];
 
 /// What a body does itself, and the bodies it calls.
@@ -251,6 +285,15 @@ impl Effects {
                             Place::Field { owner, index, .. } => {
                                 own.effects.insert(Effect::Field(self.field_key(owner, *index)));
                             }
+                            // A store through the slot a `Map` lookup handed back
+                            // replaces the value in it.
+                            Place::Cell(slot) => {
+                                if let Some(map) = body.locals[*slot as usize].borrows
+                                    && let Ty::Map(_, v) = body.ty_of(map).inner()
+                                {
+                                    own.effects.insert(Effect::MapValues(self.elem_key(v)));
+                                }
+                            }
                             _ => {}
                         }
                         if let RValue::Call { func, args } = rv {
@@ -273,10 +316,10 @@ impl Effects {
     }
 
     /// A runtime helper: nothing for a lookup or a pure one, and otherwise
-    /// what it may do to what it is handed. An array is the one container a
-    /// borrow here is read out of that a helper is handed; a closure means the
-    /// program's own code runs, and an object is something a helper may write
-    /// through.
+    /// what it may do to what it is handed. An array and a `Map` are the
+    /// containers a borrow here is read out of that a helper is handed; a
+    /// closure means the program's own code runs, and an object is something a
+    /// helper may write through.
     fn runtime(&self, body: &Body, name: &str, args: &[Operand]) -> Summary {
         let Some(r) = crate::rt::find(name) else { return Summary::everything() };
         if r.flags.has(crate::rt::Flag::PURE) || r.flags.has(crate::rt::Flag::READONLY) {
@@ -292,6 +335,13 @@ impl Effects {
                 Ty::Array(e) => {
                     if !KEEPS_ELEMENTS.contains(&name) {
                         s.effects.insert(Effect::Elements(self.elem_key(e)));
+                    }
+                }
+                Ty::Map(_, v) => {
+                    if WRITES_MAP_VALUES.contains(&name) {
+                        s.effects.insert(Effect::MapValues(self.elem_key(v)));
+                    } else if !KEEPS_MAP_VALUES.contains(&name) {
+                        return Summary::everything();
                     }
                 }
                 Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::BoolLit(_)
