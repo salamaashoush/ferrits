@@ -747,7 +747,7 @@ impl<'a> Builder<'a> {
                     ArrowFunctionBody::FunctionBody(b) => {
                         b.statements.iter().all(|s| pure_stmt_of(&pure_expr, s))
                     }
-                    other => other.as_expression().map(&pure_expr).unwrap_or(false),
+                    other => other.as_expression().map(pure_expr).unwrap_or(false),
                 }
             }
             Expression::FunctionExpression(f) => match &f.body {
@@ -798,7 +798,7 @@ impl<'a> Builder<'a> {
                 Expression::TSNonNullExpression(a) => pure_expr(&a.expression),
                 Expression::CallExpression(c) => {
                     self.pure_call(c) && c.arguments.iter().all(|a| {
-                        a.as_expression().map(&pure_expr).unwrap_or(false)
+                        a.as_expression().map(pure_expr).unwrap_or(false)
                     })
                 }
                 _ => false,

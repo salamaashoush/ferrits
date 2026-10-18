@@ -1627,7 +1627,7 @@ impl Analysis {
             }
         }
         for sh in &mut a.shapes {
-            sh.index_value = sh.index_value.as_ref().map(&map);
+            sh.index_value = sh.index_value.as_ref().map(map);
             for f in &mut sh.fields {
                 f.ty = map(&f.ty);
             }
@@ -1647,23 +1647,23 @@ impl Analysis {
         for l in a.lambdas.values_mut() {
             l.params = l.params.iter().map(&map).collect();
             l.ret = map(&l.ret);
-            l.captures_this = l.captures_this.as_ref().map(&map);
-            l.this_param = l.this_param.as_ref().map(&map);
+            l.captures_this = l.captures_this.as_ref().map(map);
+            l.this_param = l.this_param.as_ref().map(map);
         }
         for s in &mut a.sums {
-            s.members = s.members.iter().map(&map).collect();
+            s.members = s.members.iter().map(map).collect();
         }
         for (p, q) in a.ports.values_mut() {
-            *p = p.as_ref().map(&map);
-            *q = q.as_ref().map(&map);
+            *p = p.as_ref().map(map);
+            *q = q.as_ref().map(map);
         }
         for (p, q) in a.channels.values_mut() {
-            *p = p.as_ref().map(&map);
-            *q = q.as_ref().map(&map);
+            *p = p.as_ref().map(map);
+            *q = q.as_ref().map(map);
         }
         for (p, q) in a.worklet_ports.values_mut() {
-            *p = p.as_ref().map(&map);
-            *q = q.as_ref().map(&map);
+            *p = p.as_ref().map(map);
+            *q = q.as_ref().map(map);
         }
         for t in a.worklet_port_types.values_mut() {
             *t = map(t);

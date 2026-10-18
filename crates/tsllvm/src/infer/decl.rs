@@ -363,7 +363,7 @@ impl<'a> Infer<'a> {
                         }
                     };
                     let elsewhere = crate::api::module_with_class(name)
-                        .map(&spec)
+                        .map(spec)
                         .or_else(|| crate::api::library_under(module));
                     // A class the module does export and this compiler has
                     // no surface for is a gap rather than a mistake in the

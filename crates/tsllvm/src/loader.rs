@@ -1735,7 +1735,7 @@ impl<'a> Loader<'a> {
         let usable = |p: &PathBuf| {
             *p != code && p.extension().is_some_and(|e| e == "ts" || e == "mts" || e == "cts")
         };
-        let decl = match found.ok().map(|r| absolute(r.path())).filter(&usable) {
+        let decl = match found.ok().map(|r| absolute(r.path())).filter(usable) {
             Some(p) => p,
             // TypeScript's algorithm looks beside the file, and a package may
             // keep its declarations somewhere else entirely. `tsc` never needs

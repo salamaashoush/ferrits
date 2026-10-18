@@ -41,10 +41,11 @@ pub enum ElemKey {
     Other,
 }
 
-/// A field as the summaries tell fields apart: a class's by the root of its
-/// hierarchy and the index, which a subclass inherits unchanged, and any other
-/// layout's by the index alone, a structural value being readable through
-/// layouts that are not its own.
+/// A field as the summaries tell fields apart.
+///
+/// A class's is the root of its hierarchy and the index, which a subclass
+/// inherits unchanged, and any other layout's is the index alone, a
+/// structural value being readable through layouts that are not its own.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum FieldKey {
     Class(String, u32),
