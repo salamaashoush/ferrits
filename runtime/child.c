@@ -1136,20 +1136,36 @@ TsChildProcess *ts_spawn_child_with(TsString *file, TsArray *args, TsString *cwd
 // not lists seven, which is what `Object.keys` answers in node.
 //
 // Two records because the outputs are strings under an encoding and `Buffer`s
-// without one. Their layouts are the same pointers in the same places, so one
-// function builds either and the two typedefs exist for `abi-check`.
-typedef struct {
-  void *error;
-  TsArray *output;
-  double pid;
-  TsString *signal;
-  double status;
-  void *stderr_;
-  void *stdout_;
+// without one. Their layouts are the same pointers in the same places: the run
+// fills one `SpawnRun`, and each entry point copies it into its own record.
+#define SPAWN_SYNC_FIELDS \
+  void *error;            \
+  TsArray *output;        \
+  double pid;             \
+  TsString *signal;       \
+  double status;          \
+  void *stderr_;          \
+  void *stdout_;          \
   int32_t present;
-} TsRecSpawnSyncText;
 
-typedef TsRecSpawnSyncText TsRecSpawnSyncBytes;
+typedef struct { SPAWN_SYNC_FIELDS } SpawnRun;
+typedef struct { SPAWN_SYNC_FIELDS } TsRecSpawnSyncText;
+typedef struct { SPAWN_SYNC_FIELDS } TsRecSpawnSyncBytes;
+
+#define SPAWN_SYNC_RECORD(T, run)              \
+  do {                                         \
+    const SpawnRun got = (run);                \
+    T *rec = ts_alloc((int64_t)sizeof *rec);   \
+    rec->error = got.error;                    \
+    rec->output = got.output;                  \
+    rec->pid = got.pid;                        \
+    rec->signal = got.signal;                  \
+    rec->status = got.status;                  \
+    rec->stderr_ = got.stderr_;                \
+    rec->stdout_ = got.stdout_;                \
+    rec->present = got.present;                \
+    return rec;                                \
+  } while (0)
 
 // In the layout's own order, which is alphabetical.
 #define SPAWN_HAS_ERROR 1
@@ -1168,11 +1184,11 @@ static void *spawn_output(ChildBuf *b, int routed, int text) {
   return text ? (void *)child_text(b) : (void *)child_bytes(b);
 }
 
-static TsRecSpawnSyncText *spawn_sync(TsString *file, TsArray *args,
-                                      TsString *cwd, TsString *input,
-                                      int32_t stdio, int text,
-                                      const TsElemOps *ops,
-                                      const TsElemOps *item_ops) {
+static SpawnRun spawn_sync(TsString *file, TsArray *args,
+                           TsString *cwd, TsString *input,
+                           int32_t stdio, int text,
+                           const TsElemOps *ops,
+                           const TsElemOps *item_ops) {
   (void)ops;
   int64_t n = args ? args->len : 0;
   if (n > CHILD_MAX_ARGS - 2) {
@@ -1203,7 +1219,8 @@ static TsRecSpawnSyncText *spawn_sync(TsString *file, TsArray *args,
   int why = child_run(a.argv, cwd && cwd->len ? tsi_cstr(cwd) : NULL, fed,
                       fed_len, &out, &err, &status, 0, routes, &pid);
 
-  TsRecSpawnSyncText *r = ts_alloc((int64_t)sizeof *r);
+  SpawnRun run;
+  SpawnRun *r = &run;
   r->present = SPAWN_HAS_OUTPUT | SPAWN_HAS_PID | SPAWN_HAS_SIGNAL |
                SPAWN_HAS_STATUS | SPAWN_HAS_STDERR | SPAWN_HAS_STDOUT;
   r->error = NULL;
@@ -1227,7 +1244,7 @@ static TsRecSpawnSyncText *spawn_sync(TsString *file, TsArray *args,
     r->pid = 0;
     r->stdout_ = NULL;
     r->stderr_ = NULL;
-    return r;
+    return run;
   }
   child_args_free(&a);
   if (WIFEXITED(status)) {
@@ -1249,19 +1266,19 @@ static TsRecSpawnSyncText *spawn_sync(TsString *file, TsArray *args,
   }
   memcpy(list->data, items, sizeof items);
   r->output = list;
-  return r;
+  return run;
 }
 
 TsRecSpawnSyncText *ts_spawn_sync_text(TsString *file, TsArray *args,
                                        TsString *cwd, TsString *input,
                                        int32_t stdio, const TsElemOps *ops,
                                        const TsElemOps *item_ops) {
-  return spawn_sync(file, args, cwd, input, stdio, 1, ops, item_ops);
+  SPAWN_SYNC_RECORD(TsRecSpawnSyncText, spawn_sync(file, args, cwd, input, stdio, 1, ops, item_ops));
 }
 
 TsRecSpawnSyncBytes *ts_spawn_sync(TsString *file, TsArray *args,
                                    TsString *cwd, TsString *input,
                                    int32_t stdio, const TsElemOps *ops,
                                    const TsElemOps *item_ops) {
-  return spawn_sync(file, args, cwd, input, stdio, 0, ops, item_ops);
+  SPAWN_SYNC_RECORD(TsRecSpawnSyncBytes, spawn_sync(file, args, cwd, input, stdio, 0, ops, item_ops));
 }
