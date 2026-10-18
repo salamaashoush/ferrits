@@ -7,6 +7,9 @@ planned, with counts the compiler generates, and a design document per area
 describing how that area works today, the decisions in it and why, and the
 measurements that decided them.
 
+- [development.md](development.md): how work here is done: the rules a session
+  follows, the gate, the measurement traps, the corpus and its commits, the
+  oracles and machine setup, and where each push stands.
 - [roadmap.md](roadmap.md): what is built, what is declared and refused by
   name, and what comes next in order, with counts `just ledger` writes.
 - [ledger.md](ledger.md): every member of the ECMAScript, Web and node surfaces
@@ -18,6 +21,9 @@ measurements that decided them.
   numeric optimization evidence, toolchain provenance and remaining gaps.
 - [plans/graphics-foundation.md](plans/graphics-foundation.md): the next objective,
   shared windowing followed by Dawn WebGPU and Skia Canvas 2D.
+- [plans/tsc-ts-performance.md](plans/tsc-ts-performance.md): vercel-labs/tsc-ts
+  compiled here against its scriptc build, what landed, what is next and how
+  to measure it.
 - [WebGPU coverage](design/webgpu.md): the pinned API ledger, implemented
   transfer/compute paths, ownership and remaining browser-parity work.
 - [Canvas 2D](design/canvas.md): the browser's context over Skia Graphite,

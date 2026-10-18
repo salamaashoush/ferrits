@@ -1,0 +1,20 @@
+diff --git i/crates/tsllvm/src/emit.rs w/crates/tsllvm/src/emit.rs
+index 57f35dc0..1bdf1ad6 100644
+--- i/crates/tsllvm/src/emit.rs
++++ w/crates/tsllvm/src/emit.rs
+@@ -6180,6 +6180,7 @@ impl<'a> Emitter<'a> {
+     /// sum: a retain used to be one increment for everything the compiler laid
+     /// out, and a sum is now whichever member it holds.
+     fn emit_retain(&mut self, v: &str, ty: &Ty) {
++        if std::env::var_os("TSLLVM_MEASURE_NO_RC").is_some() { let _ = (v, ty); return; }
+         if let Some(sym) = self.tagged_retain(ty) {
+             self.line(format!("call void @{sym}(ptr {v})"));
+             return;
+@@ -6306,6 +6307,7 @@ impl<'a> Emitter<'a> {
+     }
+ 
+     fn emit_release(&mut self, v: &str, ty: &Ty) {
++        if std::env::var_os("TSLLVM_MEASURE_NO_RC").is_some() { let _ = (v, ty); return; }
+         if let Some((_, drop)) = crate::rc::counting_ops(ty) {
+             self.rt_used(drop);
+             self.line(format!("call void @{drop}(ptr {v})"));
