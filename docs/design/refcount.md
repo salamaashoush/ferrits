@@ -810,6 +810,24 @@ exit runs only where something counts what it frees: `--stats`, `--rc-check`
 and the leak sanitiser; otherwise it walked the whole live heap on the way
 out.
 
+**Generations.** Waiting longer still walked the long-lived graph each time:
+a checker's types, symbols and links survived every collection and were
+trial-decremented by every one. A value a full collection finds alive is
+marked `TS_OLD`, bit 27 of its kind word, and a young collection treats an old
+value the way it treats an untraceable one: referenced from outside, neither
+walked into nor decremented, which can only keep a dead cycle longer and never
+frees a live one. Only a full collection promotes, because its walk does not
+ask the bit; promoting during a young walk left a value's count decremented by
+the step that came back to restore it, and freed it while it was held. An old
+root stays buffered for the next full collection, which runs when what the
+young collections walked again reaches a quarter of what the last full one
+found alive, the shape of CPython's rule for its oldest generation, or when
+old roots would fill the buffer. What a doomed value still holds is released by
+`tsi_followed`, whether this collection walked into it, rather than by
+`tsi_traceable`, since an old child of a young dead value kept its count; and
+the doomed values' releases may buffer again, an old value whose count fell
+being exactly what may have become a dead cycle.
+
 A root that was published or shared after it was buffered is left without a
 write to its header: other threads read that header from then on.
 

@@ -613,7 +613,7 @@ void tsi_target_release(void *p) {
   TsEventTarget *t = p;
   // A block the walk went through is on the same doomed list; one it could
   // not follow is this target's to let go of.
-  if (t->ext && !tsi_traceable(tsi_child_of(t->ext, TS_CHILD_OBJECT)))
+  if (t->ext && !tsi_followed(tsi_child_of(t->ext, TS_CHILD_OBJECT)))
     tsi_native_release(t->ext);
   t->ext = NULL;
   TsTargetEntry *e = t->head;
@@ -621,7 +621,7 @@ void tsi_target_release(void *p) {
   while (e) {
     TsTargetEntry *next = e->next;
     if (e->type) ts_str_drop(e->type);
-    if (e->cb && !tsi_traceable(tsi_child_of(e->cb, TS_CHILD_OBJECT)))
+    if (e->cb && !tsi_followed(tsi_child_of(e->cb, TS_CHILD_OBJECT)))
       ts_closure_drop(e->cb);
     free(e);
     e = next;

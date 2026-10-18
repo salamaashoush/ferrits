@@ -1251,6 +1251,7 @@ impl<'a> Emitter<'a> {
         m.push_str("declare void @tsi_cycle_finish()\n");
         m.push_str("declare void @tsi_cycle_free(ptr)\n");
         m.push_str("declare i32 @tsi_traceable(ptr)\n");
+        m.push_str("declare i32 @tsi_followed(ptr)\n");
         m.push_str("\nattributes #0 = { nounwind mustprogress }\n");
         // The two a wasm function takes. Neither claims `mustprogress`: a
         // `loop` with no exit is a legal wasm program that has to keep
@@ -2166,7 +2167,7 @@ impl<'a> Emitter<'a> {
         // and one that does is in that table's entry, which throws.
         out.push_str("  %isnull = icmp eq ptr %p, null\n  br i1 %isnull, label %none, label %read\nnone:\n  br label %make\nread:\n");
         out.push_str("  %kp = getelementptr inbounds i8, ptr %p, i64 -4\n  %k = load i32, ptr %kp\n");
-        out.push_str("  %kind = and i32 %k, 255\n  %id0 = lshr i32 %k, 8\n  %id = and i32 %id0, 1048575\n");
+        out.push_str("  %kind = and i32 %k, 255\n  %id0 = lshr i32 %k, 8\n  %id = and i32 %id0, 524287\n");
         let _ = write!(out, "  %isw = icmp eq i32 %kind, {TS_OBJ_IFACE}\n  br i1 %isw, label %wit, label %lay\n");
         let mut blocks = String::new();
         let mut phis: Vec<String> = vec![format!("[@{}, %none]", crate::mir::absent_witness(view))];
@@ -3959,7 +3960,7 @@ impl<'a> Emitter<'a> {
             return "\ndefine hidden i64 @tsi_desc_resolve(ptr %value, i64 %id) #0 {\n  ret i64 %id\n}\n".into();
         }
         format!(
-            "\ndefine hidden i64 @tsi_desc_resolve(ptr %value, i64 %id) #0 {{\nentry:\n  %null = icmp eq ptr %value, null\n  br i1 %null, label %keep, label %type\ntype:\n  switch i64 %id, label %keep [ {} ]\nclass:\n  %at = getelementptr inbounds i8, ptr %value, i64 -4\n  %kind = load i32, ptr %at\n  %shifted = lshr i32 %kind, 8\n  %layout = and i32 %shifted, 1048575\n  switch i32 %layout, label %keep [ {} ]\n{results}keep:\n  ret i64 %id\n}}\n",
+            "\ndefine hidden i64 @tsi_desc_resolve(ptr %value, i64 %id) #0 {{\nentry:\n  %null = icmp eq ptr %value, null\n  br i1 %null, label %keep, label %type\ntype:\n  switch i64 %id, label %keep [ {} ]\nclass:\n  %at = getelementptr inbounds i8, ptr %value, i64 -4\n  %kind = load i32, ptr %at\n  %shifted = lshr i32 %kind, 8\n  %layout = and i32 %shifted, 524287\n  switch i32 %layout, label %keep [ {} ]\n{results}keep:\n  ret i64 %id\n}}\n",
             input.join(" "), layouts.join(" ")
         )
     }
@@ -4265,7 +4266,7 @@ impl<'a> Emitter<'a> {
             // into the header at allocation. A null pointer has no header;
             // the `null` singleton and a stack object read as this layout
             // and are persistent, so the release below does nothing to them.
-            // Bits 8 to 27 are the number, and `TS_ID_MASK` in
+            // Bits 8 to 26 are the number, and `TS_ID_MASK` in
             // `runtime/rt.h` is what takes the collector's marks off it.
             let null = self.t();
             self.line(format!("{null} = icmp eq ptr %p, null"));
@@ -4278,7 +4279,7 @@ impl<'a> Emitter<'a> {
             let shifted = self.t();
             self.line(format!("{shifted} = lshr i32 {kind}, 8"));
             let tag = self.t();
-            self.line(format!("{tag} = and i32 {shifted}, 1048575"));
+            self.line(format!("{tag} = and i32 {shifted}, 524287"));
             let arms: Vec<String> = wider.iter().map(|(w, _)| format!("i32 {w}, label %w{w}")).collect();
             self.line(format!("switch i32 {tag}, label %own [ {} ]", arms.join(" ")));
             for (w, d) in &wider {
@@ -4824,7 +4825,7 @@ impl<'a> Emitter<'a> {
                     let shifted = self.t();
                     self.line(format!("{shifted} = lshr i32 {kind}, 8"));
                     let tag = self.t();
-                    self.line(format!("{tag} = and i32 {shifted}, 1048575"));
+                    self.line(format!("{tag} = and i32 {shifted}, 524287"));
                     let targets: Vec<String> = arms.iter().map(|(id, _)| format!("i32 {id}, label %pm{id}")).collect();
                     self.line(format!("switch i32 {tag}, label %done [ {} ]", targets.join(" ")));
                     for (id, t) in arms {
@@ -5364,7 +5365,7 @@ impl<'a> Emitter<'a> {
         self.line(format!("{shifted} = lshr i32 {kind}, 8"));
         // The top bits of the word are the collector's.
         let tag = self.t();
-        self.line(format!("{tag} = and i32 {shifted}, 1048575"));
+        self.line(format!("{tag} = and i32 {shifted}, 524287"));
         let targets: Vec<String> = arms.iter().map(|(id, _)| format!("i32 {id}, label %um{id}")).collect();
         // The default is unreachable: the number was written by the
         // allocation of a member and nothing else can be here. It answers
@@ -5529,6 +5530,8 @@ impl<'a> Emitter<'a> {
         // carries a number that means the same thing to the collector's table
         // and to the tag the builder compares against.
         let id = traced.or_else(|| self.a.layout_id(owner)).unwrap_or(0);
+        // Nineteen bits, `TS_ID_MASK`: the one above them is `TS_OLD`.
+        debug_assert!(id < 1 << 19, "layout number {id} does not fit the kind word");
         // 1 << 30 is `TS_TRACED` in `runtime/rt.h`.
         let flag = if traced.is_some() { 1u32 << 30 } else { 0 };
         Some(TS_OBJ_PLAIN | (id << 8) | flag)
@@ -5706,9 +5709,10 @@ impl<'a> Emitter<'a> {
         header
     }
 
-    /// Release a child only when the trial traversal left its count alone.
+    /// Release a child only when the trial traversal left its count alone,
+    /// which `tsi_followed` answers for the collection running now.
     fn release_if_untraced(&mut self, v: &str, ty: &Ty) {
-        self.rt_used("tsi_traceable");
+        self.rt_used("tsi_followed");
         let null = self.t();
         self.line(format!("{null} = icmp eq ptr {v}, null"));
         let n = self.tmp;
@@ -5717,7 +5721,7 @@ impl<'a> Emitter<'a> {
         let child = self.cyclic.traced_child(ty).expect("a potentially traced child");
         let hdr = self.child_header(v, child);
         let ans = self.t();
-        self.line(format!("{ans} = call i32 @tsi_traceable(ptr {hdr})"));
+        self.line(format!("{ans} = call i32 @tsi_followed(ptr {hdr})"));
         let no = self.t();
         self.line(format!("{no} = icmp eq i32 {ans}, 0"));
         self.line(format!("br i1 {no}, label %cr{n}, label %cs{n}"));
@@ -5794,7 +5798,7 @@ impl<'a> Emitter<'a> {
         let shifted = self.t();
         self.line(format!("{shifted} = lshr i32 {kind}, 8"));
         let tag = self.t();
-        self.line(format!("{tag} = and i32 {shifted}, 1048575"));
+        self.line(format!("{tag} = and i32 {shifted}, 524287"));
         let arms: Vec<String> = drops
             .iter()
             .map(|(m, _)| format!("i32 {m}, label %m{m}"))
@@ -6830,7 +6834,7 @@ impl<'a> Emitter<'a> {
         let shifted = self.t();
         self.line(format!("{shifted} = lshr i32 {kind}, 8"));
         let which = self.t();
-        self.line(format!("{which} = and i32 {shifted}, 1048575"));
+        self.line(format!("{which} = and i32 {shifted}, 524287"));
         let labels: Vec<String> = wider.iter().map(|_| self.cont_label()).collect();
         let (own, done) = (self.cont_label(), self.cont_label());
         let arms: Vec<String> = wider.iter().zip(&labels).map(|(w, label)| format!("i32 {w}, label %{label}")).collect();
@@ -7319,7 +7323,7 @@ impl<'a> Emitter<'a> {
                 // The top four bits of the word are the collector's, so the
                 // layout number is masked out of it rather than shifted out.
                 let idx = self.t();
-                self.line(format!("{idx} = and i32 {shifted}, 1048575"));
+                self.line(format!("{idx} = and i32 {shifted}, 524287"));
                 let wide = self.t();
                 self.line(format!("{wide} = zext i32 {idx} to i64"));
                 (wide, "i64".into())
@@ -7336,7 +7340,7 @@ impl<'a> Emitter<'a> {
                 // The top four bits of the word are the collector's, so the
                 // layout number is masked out of it rather than shifted out.
                 let idx = self.t();
-                self.line(format!("{idx} = and i32 {shifted}, 1048575"));
+                self.line(format!("{idx} = and i32 {shifted}, 524287"));
                 let wide = self.t();
                 self.line(format!("{wide} = zext i32 {idx} to i64"));
                 let slot = self.t();

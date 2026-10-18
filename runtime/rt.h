@@ -118,12 +118,15 @@ static inline void tsi_rc_share(int32_t *rc) {
 // is one load rather than a field with no shared offset. Every test of `kind`
 // on such an object therefore masks first.
 #define TS_KIND_MASK 0xFF
-// The layout number lives in bits 8 to 27, which leaves the top four for the
+// The layout number lives in bits 8 to 26, which leaves the top five for the
 // cycle collector's own marks. Every read of the number masks them off, and the
 // emitter's union tag does the same, so the two uses of one word cannot see
 // each other.
 #define TS_ID_SHIFT 8
-#define TS_ID_MASK 0xFFFFF
+#define TS_ID_MASK 0x7FFFF
+// A value a collection found alive, which the next young collection treats as
+// referenced from outside rather than walking: `runtime/cycle.c`.
+#define TS_OLD (1u << 27)
 #define TS_KIND_TAG(k) ((int32_t)((((uint32_t)(k)) >> TS_ID_SHIFT) & TS_ID_MASK))
 
 // A layout number is only meaningful where this says one was written. Shape
@@ -742,6 +745,8 @@ static inline TsCounted *tsi_child_of(void *p, int32_t child) {
 void tsi_cycle_candidate(TsCounted *h);
 void tsi_cycle_free(TsCounted *h);
 int32_t tsi_traceable(TsCounted *h);
+// Whether the collection running now walked into this value: `runtime/cycle.c`.
+int32_t tsi_followed(TsCounted *h);
 void tsi_collect_cycles(void);
 void tsi_cycle_finish(void);
 void tsi_mark_gray_child(TsCounted *c);

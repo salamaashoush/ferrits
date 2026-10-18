@@ -110,7 +110,11 @@ void ts_array_drop(TsArray *a) {
     rc_fail("drop of an array with a corrupt kind, probably already freed", a);
 #endif
   if (!tsi_rc_release_read(&a->rc, n)) {
-    if (tsi_rc_read(&a->rc) > 0 && !a->owner && a->eops && a->eops->child)
+    // Offered once until a collection takes it: the bit is the test the
+    // collector would make first, made here so that an array already waiting
+    // costs no call. A compiled checker's arrays of types were released
+    // millions of times between collections, each a call that returned.
+    if (tsi_rc_read(&a->rc) > 0 && !((uint32_t)a->kind & TS_BUFFERED) && !a->owner && a->eops && a->eops->child)
       tsi_cycle_candidate((TsCounted *)a);
     return;
   }
@@ -1965,7 +1969,7 @@ void ts_map_drop(TsMap *m) {
     rc_fail("drop of a map with a corrupt kind, probably already freed", m);
 #endif
   if (--m->rc > 0) {
-    if ((uint32_t)m->kind & TS_TRACED) tsi_cycle_candidate((TsCounted *)m);
+    if (((uint32_t)m->kind & (TS_TRACED | TS_BUFFERED)) == TS_TRACED) tsi_cycle_candidate((TsCounted *)m);
     return;
   }
   for (int64_t i = 0; i < m->used; i++)
@@ -2006,7 +2010,7 @@ void tsi_map_trace(TsMap *m, TsVisit visit) {
 static void map_release_untraced(void *p, const TsElemOps *ops) {
   if (!ops || !ops->drop) return;
   TsCounted *c = tsi_child_of(p, ops->child);
-  if (!c || !tsi_traceable(c)) ops->drop(p);
+  if (!c || !tsi_followed(c)) ops->drop(p);
 }
 
 void tsi_map_release(TsMap *m) {
