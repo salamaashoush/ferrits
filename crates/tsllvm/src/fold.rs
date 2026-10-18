@@ -336,7 +336,11 @@ pub fn run(body: &mut Body, strings: &mut Vec<String>, ptr_bytes: u64) {
         let mut changed = false;
         for block in &mut body.blocks {
             block.stmts.retain(|stmt| {
-                let dead = matches!(&stmt.kind, StmtKind::Assign(Place::Local(l), rv) if !read[*l as usize] && (discardable(rv) || evaluate(rv, &facts, strings).is_ok()));
+                // An expression statement over the same rvalues does nothing
+                // either, and it was the one read keeping a discarded call
+                // answer's chain of copies alive into the counting pass.
+                let dead = matches!(&stmt.kind, StmtKind::Assign(Place::Local(l), rv) if !read[*l as usize] && (discardable(rv) || evaluate(rv, &facts, strings).is_ok()))
+                    || matches!(&stmt.kind, StmtKind::Eval(rv) if discardable(rv));
                 changed |= dead;
                 !dead
             });
