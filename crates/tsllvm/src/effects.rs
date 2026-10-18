@@ -265,7 +265,12 @@ impl Effects {
 
     fn of_name(&self, name: &str) -> Summary {
         let name = name.trim_start_matches('@');
-        if let Some(s) = self.by_name.get(name).or_else(|| name.strip_suffix(".thunk").and_then(|f| self.by_name.get(f))) {
+        if let Some(s) = self
+            .by_name
+            .get(name)
+            .or_else(|| name.strip_suffix(".thunk").and_then(|f| self.by_name.get(f)))
+            .or_else(|| name.strip_suffix(crate::rc::returns::SUFFIX).and_then(|f| self.by_name.get(f)))
+        {
             return s.clone();
         }
         if emitted_alone(name) { Summary::default() } else { Summary::everything() }

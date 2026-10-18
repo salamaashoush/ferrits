@@ -239,8 +239,9 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
     if analysis.arrays_widened.get() {
         all.iter_mut().for_each(crate::mir::ask_widened_arrays);
     }
-    let slots = rc::Slots::new(analysis, &b.envs, &frames, &b.global_types(), &all)
+    let mut slots = rc::Slots::new(analysis, &b.envs, &frames, &b.global_types(), &all)
         .with_mutable_fields(mutable_fields);
+    slots.borrowed_returns(&mut all);
     let unwinding = may_unwind(analysis, &all);
     let unwinds = |c: &Callee| unwinding.may_unwind(c);
     for body in &mut all {
@@ -1210,8 +1211,9 @@ fn build_via_mir(
     if analysis.arrays_widened.get() {
         bodies.iter_mut().for_each(crate::mir::ask_widened_arrays);
     }
-    let slots = rc::Slots::new(analysis, &b.envs, &frames, &b.global_types(), &bodies)
+    let mut slots = rc::Slots::new(analysis, &b.envs, &frames, &b.global_types(), &bodies)
         .with_mutable_fields(mutable_fields);
+    slots.borrowed_returns(&mut bodies);
     let unwinding = may_unwind(analysis, &bodies);
     let unwinds = |c: &Callee| unwinding.may_unwind(c);
     for (i, body) in bodies.iter_mut().enumerate() {
@@ -1236,7 +1238,7 @@ fn build_via_mir(
         if std::env::var_os("TSLLVM_RC_STATS").is_some() {
             eprintln!(
                 "rc {}: {} dup, {} drop, {} cancelled, {} devirtualised",
-                body.name, r.dups, r.drops, r.cancelled, direct[i]
+                body.name, r.dups, r.drops, r.cancelled, direct.get(i).copied().unwrap_or(0)
             );
         }
         // A pass that produces a malformed graph is caught here rather than at

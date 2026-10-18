@@ -35,6 +35,7 @@ use crate::ty::{Repr, Ty};
 
 #[cfg(test)]
 mod borrow_tests;
+pub mod returns;
 
 /// Whether a promise of this value carries operations the runtime names.
 ///
@@ -301,8 +302,9 @@ fn produces_owned(rv: &RValue) -> bool {
     match rv {
         // The runtime's convention: helpers borrow their arguments and the
         // value they return belongs to the caller.
-        RValue::Call { .. }
-        | RValue::New { .. }
+        // Unless the callee is a twin that answers at +0, `returns.rs`.
+        RValue::Call { func, .. } => !returns::answers_borrowed(func),
+        RValue::New { .. }
         | RValue::NativeNew { .. }
         | RValue::Array { .. }
         | RValue::Object { .. }
@@ -768,6 +770,8 @@ pub struct Slots {
     /// What each body, and everything it calls, may take out of a container,
     /// which is what lets a borrow stand across a call: `effects.rs`.
     effects: crate::effects::Effects,
+    /// The bodies that answer at +0, and what each answer depends on.
+    returns: returns::Twins,
 }
 
 impl Slots {
@@ -813,7 +817,14 @@ impl Slots {
                 .map(|fs| fs.iter().map(|f| (f.ty.clone(), f.cell)).collect())
                 .collect(),
             global: globals.iter().cloned().collect(),
+            returns: HashMap::default(),
         }
+    }
+
+    /// Give every body that can answer at +0 its twin, `returns.rs`, and keep
+    /// what each answer depends on for the callers' half.
+    pub fn borrowed_returns(&mut self, bodies: &mut Vec<Body>) {
+        self.returns = returns::run(bodies, &self.effects);
     }
 
     pub(crate) fn with_mutable_fields(mut self, fields: HashSet<(String, u32)>) -> Self {
@@ -981,6 +992,7 @@ pub fn insert(body: &mut Body, slots: &Slots) -> Report {
     mark_sum_borrows(body);
     mark_field_region_borrows(body, &slots.effects);
     mark_chain_borrows(body, &slots.effects);
+    returns::mark_answers(body, &slots.effects, &slots.returns);
     let mut report = Report { dups: 0, drops: 0, cancelled: 0 };
     // A body that owns nothing counted usually has nothing to do, and skipping
     // it is most of what makes this pass cheap. It is not enough on its own: a
@@ -2938,6 +2950,9 @@ fn borrowed_to_the_end(
 struct Post {
     borrowed: Vec<LocalId>,
     produced: Vec<LocalId>,
+    /// A call's answer that arrives at +0 into a counted local still wanted,
+    /// which takes its reference where the call returns.
+    answered: Option<LocalId>,
 }
 
 fn rewrite_block(
@@ -2997,15 +3012,26 @@ fn rewrite_block(
         // receives it is owed a reference of its own. The operand itself and
         // not what `through_borrows` adds, which is the container kept alive
         // for it and is not handed anywhere.
+        // A twin's own answer is the exception: it answers at +0, and its
+        // callers take the reference where they need one.
+        let twin_answer = body.name.ends_with(returns::SUFFIX)
+            && matches!(body.blocks[b as usize].term, Term::Return(_));
         if let Some(l) = escaping_borrow(body, &body.blocks[b as usize].term)
             && !term_dup.contains(&l)
+            && !twin_answer
         {
             term_dup.push(l);
         }
     }
     let mut term_made: Vec<LocalId> = Vec::new();
+    let mut answered: Option<LocalId> = None;
+    let borrowed_answer = matches!(&body.blocks[b as usize].term, Term::Call { func, .. } if returns::answers_borrowed(func));
     if let Some(w) = terminator_writes(&body.blocks[b as usize].term) {
-        if counted(body, w) && !live.contains(&w) && !term_last.contains(&w) {
+        if borrowed_answer {
+            if counted(body, w) && live.contains(&w) {
+                answered = Some(w);
+            }
+        } else if counted(body, w) && !live.contains(&w) && !term_last.contains(&w) {
             term_made.push(w);
         }
         live.remove(&w);
@@ -3224,9 +3250,11 @@ fn rewrite_block(
                 for s in after.into_iter().rev() {
                     out.push(s);
                 }
+                // A borrowed value nothing reads is neither taken nor let go.
+                let unread_borrow = !wanted_after && !produces_owned(&rv);
                 // Stored and never read: release it at once rather than
                 // carrying a value nothing wants to the end of its block.
-                if !wanted_after {
+                if !wanted_after && !unread_borrow {
                     out.push(Stmt::new(
                         StmtKind::Drop(Operand::Copy(Place::Local(w))),
                         span,
@@ -3247,7 +3275,7 @@ fn rewrite_block(
                     ));
                     report.drops += 1;
                 }
-                if !produces_owned(&rv) {
+                if !produces_owned(&rv) && !unread_borrow {
                     out.push(Stmt::new(
                         StmtKind::Dup(Operand::Copy(Place::Local(tmp))),
                         span,
@@ -3264,10 +3292,10 @@ fn rewrite_block(
 
     out.reverse();
     body.blocks[b as usize].stmts = out;
-    if post_call.is_empty() && term_made.is_empty() {
+    if post_call.is_empty() && term_made.is_empty() && answered.is_none() {
         None
     } else {
-        Some(Post { borrowed: post_call, produced: term_made })
+        Some(Post { borrowed: post_call, produced: term_made, answered })
     }
 }
 
@@ -3284,13 +3312,13 @@ fn place_after_call(body: &mut Body, b: BlockId, post: Post, arrivals: &[u32], r
             edges.sort_unstable();
             edges.dedup();
             for edge in edges {
-                place_on_edge(body, b, edge, &post.borrowed, arrivals, report);
+                place_on_edge(body, b, edge, &[], &post.borrowed, arrivals, report);
             }
             return;
         }
         _ => return,
     };
-    let Post { borrowed: dying, produced } = post;
+    let Post { borrowed: dying, produced, answered } = post;
     // A call borrows its arguments, so a value whose last read is one of them
     // is still this frame's when the call throws. Releasing it only on the
     // way back leaked it on the way out: `await` of a promise that rejects
@@ -3301,7 +3329,11 @@ fn place_after_call(body: &mut Body, b: BlockId, post: Post, arrivals: &[u32], r
         if edge == ret {
             here.extend(produced.iter().copied());
         }
-        place_on_edge(body, b, edge, &here, arrivals, report);
+        let taken: &[LocalId] = match answered {
+            Some(ref a) if edge == ret => std::slice::from_ref(a),
+            _ => &[],
+        };
+        place_on_edge(body, b, edge, taken, &here, arrivals, report);
     }
 }
 
@@ -3316,19 +3348,24 @@ fn place_on_edge(
     body: &mut Body,
     b: BlockId,
     edge: BlockId,
+    taken: &[LocalId],
     dying: &[LocalId],
     arrivals: &[u32],
     report: &mut Report,
 ) {
     let span = body.blocks[b as usize].span;
-    let drops: Vec<Stmt> = dying
+    report.dups += taken.len();
+    report.drops += dying.len();
+    // The increments first: an answer at +0 may be one of the arguments the
+    // call borrowed, and releasing that argument first would free it.
+    let drops: Vec<Stmt> = taken
         .iter()
-        .map(|l| Stmt::new(StmtKind::Drop(Operand::Copy(Place::Local(*l))), span))
+        .map(|l| Stmt::new(StmtKind::Dup(Operand::Copy(Place::Local(*l))), span))
+        .chain(dying.iter().map(|l| Stmt::new(StmtKind::Drop(Operand::Copy(Place::Local(*l))), span)))
         .collect();
     if drops.is_empty() {
         return;
     }
-    report.drops += drops.len();
 
     // Where more than one call returns to the same block, each needs its own
     // landing spot or one call's releases run for another's arguments.
