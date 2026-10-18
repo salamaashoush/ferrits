@@ -379,7 +379,7 @@ answers `Ty::CryptoKey`, which does not say which algorithm the key is, so the
 shape would have to travel in the type the way `Map<K, V>` carries its two.
 That was costed rather than guessed at: `Ty::CryptoKey` is named at 13 sites
 across 6 files, parameterising it takes it out of `ty::BUILTINS`, whose rows
-hold a bare `Ty`, and the five exhaustive matches in `CLAUDE.md` would be paid
+hold a bare `Ty`, and the five exhaustive matches in `AGENTS.md` would be paid
 twice because `KeyObject.asymmetricKeyType` asks the same question. All of
 that to spell an object whose interesting fields are already properties:
 `algorithmName`, `hashName`, `namedCurve` and `length`, one call each and no

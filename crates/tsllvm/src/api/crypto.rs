@@ -195,7 +195,7 @@ members! {
         //
         // Costed rather than guessed at: `Ty::CryptoKey` is named at 13 sites
         // across 6 files, and parameterising it takes it out of `ty::BUILTINS`,
-        // whose rows hold a bare `Ty`. `CLAUDE.md` says what that costs, an arm
+        // whose rows hold a bare `Ty`. `AGENTS.md` says what that costs, an arm
         // in each of five exhaustive matches, and it would be paid twice:
         // `KeyObject` is a second `Ty` over the same `TsCryptoKey` and its
         // `asymmetricKeyType` asks the same question. All of that to spell an

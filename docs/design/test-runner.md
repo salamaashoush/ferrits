@@ -68,7 +68,7 @@ dotted name to find it.
 ## `node:test` is TypeScript
 
 A test file is a tree of closures, a run is a walk over that tree and a report
-is a fold of that walk. That is a data structure, which is what `CLAUDE.md`
+is a fold of that walk. That is a data structure, which is what `AGENTS.md`
 says belongs under `lib/`, so `node:test` is `lib/node/test/` compiled into the
 program that imports it. `index.ts` is the registration surface, the walk and
 the flags; `tree.ts` is `Node`, `TestContext`, `SuiteContext` and `TestAssert`;

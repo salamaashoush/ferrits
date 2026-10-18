@@ -2,7 +2,7 @@
 //! program's own source cannot say.
 //!
 //! A file of this project's own rather than a key in `tsconfig.json`, and that
-//! is the same rule `CLAUDE.md` states for module names one level up: a
+//! is the same rule `AGENTS.md` states for module names one level up: a
 //! surface this project invented goes under a name it owns, because claiming
 //! one in somebody else's namespace shadows whatever they put there next.
 //! Measured, `tsc` 7.0.2 does take a `"tsllvm"` key beside `compilerOptions`

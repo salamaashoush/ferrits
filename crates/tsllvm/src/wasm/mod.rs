@@ -18,7 +18,7 @@
 //!
 //! The decoded module names every field the format has, including the ones no
 //! translation reads yet. That is deliberate and is the working loop
-//! `CLAUDE.md` describes: the gap is countable when the shape is complete.
+//! `AGENTS.md` describes: the gap is countable when the shape is complete.
 
 #![allow(dead_code)]
 

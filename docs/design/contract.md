@@ -96,7 +96,7 @@ interface ([io.md](io.md)). And `Todo` is declared and not built, with
 `Refused(reason)` beside it for a member declared and not going to be built,
 whose sentence is what a program is told. `just abi` holds the table against the runtime's C
 surface in-process: a helper a member names must exist and take the number of
-arguments the member passes it. `CLAUDE.md` is the how-to for adding a member,
+arguments the member passes it. `AGENTS.md` is the how-to for adding a member,
 a surface, a `tsllvm:` module or a library under `lib/`.
 
 ## Divergences, named

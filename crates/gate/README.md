@@ -177,7 +177,7 @@ misspelling cannot become prose that holds the file to nothing.
     linux         the runtime compiled and run on linux in a container (ready only)
 
 `conformance` now compares the exit status as well as the output, which the
-scripts did not; the contract in `CLAUDE.md` names both. The C tests get the
+scripts did not; the contract in `AGENTS.md` names both. The C tests get the
 runtime's unit list from the compiler's own `runtime_units`, linked as a
 library, rather than from `sed` over
 `crates/tsllvm/src/main.rs`.

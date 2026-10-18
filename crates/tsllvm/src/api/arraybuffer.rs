@@ -2,7 +2,7 @@
 //!
 //! Nothing here is built yet. The whole surface is declared so that a program
 //! reaching one is told which member is missing rather than finding the type
-//! absent, which is the working loop `CLAUDE.md` describes.
+//! absent, which is the working loop `AGENTS.md` describes.
 //!
 //! It is resizable and transferable, which is the decision that shapes the
 //! runtime rather than a corner of the surface. A view cannot cache a pointer

@@ -122,7 +122,7 @@ same shape `runtime/sqlite.c` has, one protocol over.
 ## The surface is bun's spelling
 
 `tsllvm:sql` exports `SQL`, `SQLConnection` and `SQLStatement`, and the prefix
-is part of the name for the rule in `CLAUDE.md`: a surface of this project's
+is part of the name for the rule in `AGENTS.md`: a surface of this project's
 own carries `tsllvm:`, and `sql` is not a name node has, so nothing here claims
 one. `tsllvm:sql` is a line in `MODULES` and its three classes are the
 table's, in `crates/tsllvm/src/api/pg.rs`.
@@ -393,7 +393,7 @@ state, with the pool at its default of one, the binder, the pin carrying types,
 
 The same table taken earlier, before the pool existed, read `floor 91, libpq
 100, tsllvm 101, bun 124` in the first column and `13.1, 1.9, 0.27` for
-tsllvm's last three, which are the figures `CLAUDE.md` and `tests/sql/hello.ts`
+tsllvm's last three, which are the figures `AGENTS.md` and `tests/sql/hello.ts`
 quote. The read column is at the floor, so what the pool's borrow added to a
 row is below what this can measure, which is what a bit test and a branch
 should be; `tests/sql/hello.ts` produced byte-identical output under the
@@ -693,7 +693,7 @@ fingerprinting. `pg_query_parse` answers a JSON tree, which `serde_json` was
 already a dependency for, and every node carries a byte `location`.
 
 It is under `crates/pgcheck/` and not `runtime/vendor/`, and that is the rule
-in `CLAUDE.md` about C the compiler calls. `crates/tsllvm/build.rs` packs every
+in `AGENTS.md` about C the compiler calls. `crates/tsllvm/build.rs` packs every
 `.c` and `.h` under `runtime/` into the compiler binary, because `runtime/` is
 what a program links. This is what the compiler links, so 9.5 MB of postgres
 headers there would be nine megabytes inside every binary and every unpacked
@@ -900,7 +900,7 @@ as a laid-out record with a narrowed cell per column.
 whole. It is a file of this project's own and not a key in `tsconfig.json`,
 which reverses what was first designed: `tsc` 7.0.2 takes a `"tsllvm"` key
 beside `compilerOptions` and exits 0 with nothing to say, which says the key is
-possible. It was never ours. `CLAUDE.md`'s rule for module names is the same
+possible. It was never ours. `AGENTS.md`'s rule for module names is the same
 question one level up: a surface this project invented goes under a name it
 owns, because claiming one in somebody else's namespace shadows whatever they
 put there next. Two things follow from the file rather than the key. JSON has
