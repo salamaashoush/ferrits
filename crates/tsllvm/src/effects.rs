@@ -144,6 +144,14 @@ const WRITES_MAP_VALUES: &[&str] = &[
     "ts_map_narrow_values",
 ];
 
+/// The functions the emitter writes with no body here that take nothing out of
+/// any container: a constructor it writes, which only fills in the object
+/// being built, a regular expression's matcher and the string index helper,
+/// which read a string. A thunk is the function it wraps, found by name.
+fn emitted_alone(name: &str) -> bool {
+    name.ends_with(".ctor") || name.starts_with("ts.re.") || name.starts_with("ts.str.index.")
+}
+
 /// What a body does itself, and the bodies it calls.
 struct Direct {
     own: Summary,
@@ -196,7 +204,9 @@ impl Effects {
                         impls.push(sig.ll_name.trim_start_matches('@').to_string());
                     }
                 }
-                fx.slots.insert((class.clone(), slot as u32), impls);
+                // By the index a vtable is read at, which a call carries: the
+                // release and the finaliser are slots zero and one.
+                fx.slots.insert((class.clone(), slot as u32 + 2), impls);
             }
         }
         let direct: Vec<Direct> = bodies.iter().map(|body| fx.direct(body)).collect();
@@ -206,8 +216,9 @@ impl Effects {
         let mut callers: Vec<Vec<usize>> = vec![Vec::new(); bodies.len()];
         for (i, d) in direct.iter().enumerate() {
             for callee in &d.calls {
-                match index.get(callee.as_str()) {
+                match index.get(callee.as_str()).or_else(|| callee.strip_suffix(".thunk").and_then(|f| index.get(f))) {
                     Some(&j) => callers[j].push(i),
+                    None if emitted_alone(callee) => {}
                     // A symbol with no body here is nothing the analysis can see.
                     None => sums[i] = Summary::everything(),
                 }
@@ -253,7 +264,11 @@ impl Effects {
     }
 
     fn of_name(&self, name: &str) -> Summary {
-        self.by_name.get(name.trim_start_matches('@')).cloned().unwrap_or_else(Summary::everything)
+        let name = name.trim_start_matches('@');
+        if let Some(s) = self.by_name.get(name).or_else(|| name.strip_suffix(".thunk").and_then(|f| self.by_name.get(f))) {
+            return s.clone();
+        }
+        if emitted_alone(name) { Summary::default() } else { Summary::everything() }
     }
 
     fn direct(&self, body: &Body) -> Direct {
@@ -326,6 +341,7 @@ impl Effects {
             return Summary::default();
         }
         let mut s = Summary::default();
+        let writes_map = WRITES_MAP_VALUES.contains(&name);
         for arg in args {
             let ty = match arg {
                 Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => body.ty_of(*l),
@@ -338,12 +354,15 @@ impl Effects {
                     }
                 }
                 Ty::Map(_, v) => {
-                    if WRITES_MAP_VALUES.contains(&name) {
+                    if writes_map {
                         s.effects.insert(Effect::MapValues(self.elem_key(v)));
                     } else if !KEEPS_MAP_VALUES.contains(&name) {
                         return Summary::everything();
                     }
                 }
+                // What a table writer stores it holds a reference to and
+                // writes nothing through.
+                _ if writes_map => {}
                 Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::BoolLit(_)
                 | Ty::BigInt | Ty::Undef | Ty::Null | Ty::Void => {}
                 _ => return Summary::everything(),
