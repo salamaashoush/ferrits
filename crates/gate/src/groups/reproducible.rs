@@ -139,7 +139,13 @@ fn same_binary(ctx: &Ctx, p: &Program) -> Outcome {
     let mut exes = Vec::new();
     for n in 0..2 {
         let _ = std::fs::remove_dir_all(inner.join("modules"));
-        let out = dir.join(format!("exe{n}"));
+        // One name in two directories: macOS's linker signs a binary under
+        // its file name and hashes that into the UUID, so two names are two
+        // binaries however the build went.
+        let out = dir.join(format!("{n}")).join("exe");
+        if let Err(e) = std::fs::create_dir_all(out.parent().unwrap_or(&dir)) {
+            return Outcome::Fail(format!("creating {}: {e}", out.display()));
+        }
         let mut cmd = ctx.tsllvm(&[]);
         cmd.env("TSLLVM_CACHE_DIR", &cache).arg(&p.path).arg("-o").arg(&out);
         let r = ctx.run_for(&mut cmd, Stdin::Null, Capture::Merged, std::time::Duration::from_secs(600));
