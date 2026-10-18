@@ -184,27 +184,28 @@ void ts_exc_release(void *hdr) {
   exit(1);
 }
 
-// Emitted by the compiler, which is the side that can write a landing pad:
-// weak, so the runtime's own tests link without a program and call through.
-extern int32_t tsi_guard(void (*)(void *), void *) __attribute__((weak));
+// Emitted by the compiler, which is the side that can write a landing pad.
+// These weak definitions are what a program that never needed one, and the
+// runtime's own tests, link instead: they call straight through.
+int32_t tsi_guard(void (*)(void *), void *);
+void tsi_protect(void (*)(void *), void (*)(void *), void *);
+
+__attribute__((weak, visibility("hidden"))) int32_t tsi_guard(void (*fn)(void *), void *arg) {
+  fn(arg);
+  return 0;
+}
+
+__attribute__((weak, visibility("hidden"))) void tsi_protect(void (*body)(void *), void (*cleanup)(void *), void *arg) {
+  body(arg);
+  cleanup(arg);
+}
 
 int32_t tsi_guarded(void (*fn)(void *), void *arg) {
-  if (!tsi_guard) {
-    fn(arg);
-    return 0;
-  }
   return tsi_guard(fn, arg);
 }
 
-extern void tsi_protect(void (*)(void *), void (*)(void *), void *) __attribute__((weak));
-
 void tsi_protected(void (*body)(void *), void (*cleanup)(void *), void *arg) {
-  if (tsi_protect) {
-    tsi_protect(body, cleanup, arg);
-    return;
-  }
-  body(arg);
-  cleanup(arg);
+  tsi_protect(body, cleanup, arg);
 }
 
 _Thread_local TsUncaught tsi_uncaught_hook;
@@ -212,12 +213,22 @@ _Thread_local TsUncaught tsi_uncaught_hook;
 // Emitted by the compiler, which is the side that knows which classes derive
 // from `Error`: by the counting operations a value was thrown with, and by the
 // id an `unknown` boxes one under.
-extern int32_t tsi_ops_is_error(const TsElemOps *) __attribute__((weak));
-extern int32_t tsi_desc_is_error(int64_t) __attribute__((weak));
+int32_t tsi_ops_is_error(const TsElemOps *);
+int32_t tsi_desc_is_error(int64_t);
+
+__attribute__((weak, visibility("hidden"))) int32_t tsi_ops_is_error(const TsElemOps *ops) {
+  (void)ops;
+  return 0;
+}
+
+__attribute__((weak, visibility("hidden"))) int32_t tsi_desc_is_error(int64_t id) {
+  (void)id;
+  return 0;
+}
 
 void *tsi_error_of(void *v, const TsElemOps *ops) {
   if (!v || !ops) return NULL;
-  if (ops == tsi_error_ops || (tsi_ops_is_error && tsi_ops_is_error(ops))) return v;
+  if (ops == tsi_error_ops || tsi_ops_is_error(ops)) return v;
   // Rethrown out of a `catch` binding, which holds what it caught as an
   // `unknown`: a class instance in one is a described box, its id first.
   if (ops != tsi_unknown_ops || !tsi_unknown_ready()) return NULL;
@@ -228,7 +239,7 @@ void *tsi_error_of(void *v, const TsElemOps *ops) {
   void *inner;
   memcpy(&id, box, sizeof id);
   memcpy(&inner, box + 8, sizeof inner);
-  return tsi_desc_is_error && tsi_desc_is_error(id) ? inner : NULL;
+  return tsi_desc_is_error(id) ? inner : NULL;
 }
 
 // What node prints for a thrown value that is not an `Error`, which is the

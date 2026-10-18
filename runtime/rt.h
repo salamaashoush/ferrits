@@ -698,7 +698,7 @@ enum {
   TSI_SUM_FN = 5,
   TSI_SUM_IFACE = 6
 };
-extern void *tsi_desc_identity(void *, int64_t) __attribute__((weak));
+void *tsi_desc_identity(void *, int64_t);
 #define TSI_SUM_TAGGED ((int64_t)1 << 32)
 #define TSI_SUM_KIND(slots, tag) ((int)(((slots) >> (4 * (tag))) & 15))
 

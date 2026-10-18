@@ -55,10 +55,14 @@
 
 // One entry per layout the walk can reach, written by the emitter.
 //
-// Weak, so a program with no cyclic layout links without them and every
-// function here folds away to nothing.
-extern const TsTraceEntry tsi_trace_table[] __attribute__((weak));
-extern const int32_t tsi_trace_count __attribute__((weak));
+// Weak definitions of an empty table, so a program with no cyclic layout
+// links without them and every function here folds away to nothing. A weak
+// reference left undefined would do the same on ELF, and Mach-O's linker
+// refuses one.
+extern const TsTraceEntry tsi_trace_table[];
+extern const int32_t tsi_trace_count;
+__attribute__((weak, visibility("hidden"))) const TsTraceEntry tsi_trace_table[1];
+__attribute__((weak, visibility("hidden"))) const int32_t tsi_trace_count = 0;
 
 // The candidate roots, and how many may gather before a collection runs.
 //
@@ -133,7 +137,7 @@ static inline void set_buffered(TsCounted *h, int on) {
 static const TsTraceEntry *entry_of(const TsCounted *h) {
   if (((uint32_t)h->kind & TS_TRACED) == 0) return NULL;
   int32_t id = TS_KIND_TAG(h->kind);
-  if (!tsi_trace_table || id < 0 || id >= tsi_trace_count) return NULL;
+  if (id < 0 || id >= tsi_trace_count) return NULL;
   const TsTraceEntry *e = &tsi_trace_table[id];
   return e->trace ? e : NULL;
 }
@@ -164,8 +168,10 @@ static inline TsArray *as_array(const TsCounted *h) {
 
 // Described boxes and structural witnesses each own one value. Both use
 // the receiver's existing element operations for traversal and release.
-extern const TsElemOps *const tsi_desc_ops[] __attribute__((weak));
-extern const int32_t tsi_desc_count __attribute__((weak));
+extern const TsElemOps *const tsi_desc_ops[];
+extern const int32_t tsi_desc_count;
+__attribute__((weak, visibility("hidden"))) const TsElemOps *const tsi_desc_ops[1];
+__attribute__((weak, visibility("hidden"))) const int32_t tsi_desc_count = 0;
 
 static int is_value_wrapper(const TsCounted *h) {
   int kind = h->kind & TS_KIND_MASK;
@@ -177,7 +183,6 @@ static const TsElemOps *wrapped_ops(const TsCounted *h) {
     const TsIface *w = (const TsIface *)(const void *)((const char *)h + TS_HDR);
     return w->vt[0];
   }
-  if (!tsi_desc_ops || !&tsi_desc_count) return NULL;
   int64_t id;
   memcpy(&id, (const char *)h + TS_HDR, sizeof id);
   return id >= 0 && id < tsi_desc_count ? tsi_desc_ops[id] : NULL;

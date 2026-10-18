@@ -663,10 +663,20 @@ void ts_set_unknown_layout(void *true_v, void *false_v, const int32_t *tags,
 // that anybody wants one.
 // Standalone runtime probes have no emitted module. Compiled programs supply
 // the resolver, using the same layout numbers as their ordinary allocations.
-extern int64_t tsi_desc_resolve(void *, int64_t) __attribute__((weak));
+int64_t tsi_desc_resolve(void *, int64_t);
+
+__attribute__((weak, visibility("hidden"))) int64_t tsi_desc_resolve(void *v, int64_t id) {
+  (void)v;
+  return id;
+}
+
+__attribute__((weak, visibility("hidden"))) void *tsi_desc_identity(void *v, int64_t id) {
+  (void)id;
+  return v;
+}
 
 void *tsi_unknown_desc(void *v, int64_t id) {
-  if (tsi_desc_resolve) id = tsi_desc_resolve(v, id);
+  id = tsi_desc_resolve(v, id);
   void *box = ts_alloc_raw(16, TS_OBJ_DESC);
   memcpy(box, &id, sizeof id);
   memcpy((char *)box + 8, &v, sizeof v);
@@ -741,7 +751,7 @@ int32_t ts_sum_eq(void *a, void *b, int64_t sa, int64_t sb, int32_t mode) {
   if (ka == TSI_SUM_DESC) {
     int64_t id;
     desc_parts(x, &id, &x);
-    if (tsi_desc_identity) x = tsi_desc_identity(x, id);
+    x = tsi_desc_identity(x, id);
     ka = id == tsi_bigint_desc ? TSI_SUM_BIGINT : TSI_SUM_WORD;
   } else if (ka == TSI_SUM_FN || ka == TSI_SUM_IFACE) {
     x = ka == TSI_SUM_FN ? ts_closure_identity(x) : ts_iface_identity(x);
@@ -750,7 +760,7 @@ int32_t ts_sum_eq(void *a, void *b, int64_t sa, int64_t sb, int32_t mode) {
   if (kb == TSI_SUM_DESC) {
     int64_t id;
     desc_parts(y, &id, &y);
-    if (tsi_desc_identity) y = tsi_desc_identity(y, id);
+    y = tsi_desc_identity(y, id);
     kb = id == tsi_bigint_desc ? TSI_SUM_BIGINT : TSI_SUM_WORD;
   } else if (kb == TSI_SUM_FN || kb == TSI_SUM_IFACE) {
     y = kb == TSI_SUM_FN ? ts_closure_identity(y) : ts_iface_identity(y);

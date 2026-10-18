@@ -649,8 +649,10 @@ void *ts_clone_blob(void *p, void *memo) {
 // left is a described box, a value of a type the tag cannot name, and for one
 // of those the emitter writes a table of the walks by the box's id.
 
-extern const TsCloneFn tsi_desc_clone[] __attribute__((weak));
-extern const int32_t tsi_desc_clone_count __attribute__((weak));
+extern const TsCloneFn tsi_desc_clone[];
+extern const int32_t tsi_desc_clone_count;
+__attribute__((weak, visibility("hidden"))) const TsCloneFn tsi_desc_clone[1];
+__attribute__((weak, visibility("hidden"))) const int32_t tsi_desc_clone_count = 0;
 
 static void *clone_contained(void *p, void *memo, int32_t any);
 
@@ -676,7 +678,7 @@ static TsCloneFn slot_clone(const TsElemOps *ops, void *memo) {
     case TSI_ANY_REC: return clone_contained_record;
     // An object's own walk, found by the id a box of its type carries.
     case TSI_ANY_DESC:
-      if (tsi_desc_clone && &tsi_desc_clone_count && ops->desc >= 0 && ops->desc < tsi_desc_clone_count
+      if (ops->desc >= 0 && ops->desc < tsi_desc_clone_count
           && tsi_desc_clone[ops->desc])
         return tsi_desc_clone[ops->desc];
       ((TsCloneMemo *)memo)->refused = "a value of this type could not be cloned";
@@ -723,7 +725,7 @@ void *ts_clone_iface(void *p, void *memo) {
     case TSI_ANY_ARR:
     case TSI_ANY_REC: data = clone_contained(w->data, memo, ops->any); break;
     case TSI_ANY_DESC:
-      if (tsi_desc_clone && &tsi_desc_clone_count && ops->desc >= 0 && ops->desc < tsi_desc_clone_count
+      if (ops->desc >= 0 && ops->desc < tsi_desc_clone_count
           && tsi_desc_clone[ops->desc]) {
         data = tsi_desc_clone[ops->desc](w->data, memo);
         break;
@@ -778,7 +780,7 @@ void *ts_clone_unknown(void *v, void *memo) {
   memcpy(&id, bare, sizeof id);
   memcpy(&inner, (char *)bare + 8, sizeof inner);
   TsCloneFn f = NULL;
-  if (tsi_desc_clone && &tsi_desc_clone_count && id >= 0 && id < tsi_desc_clone_count)
+  if (id >= 0 && id < tsi_desc_clone_count)
     f = tsi_desc_clone[id];
   if (!f) {
     ((TsCloneMemo *)memo)->refused = "a value of this type could not be cloned";
