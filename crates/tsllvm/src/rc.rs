@@ -2642,9 +2642,9 @@ fn retained_locals(body: &Body, borrowing: &HashSet<LocalId>) -> HashSet<LocalId
                 _ => {}
             }
         }
-        if let Term::Return(Some(o)) | Term::Throw { value: o, .. } = &b.term {
-            note(o, &mut retained);
-        }
+        // A return or a throw does not keep what it names: `rewrite_block`
+        // gives a borrow it hands on an increment of its own right there, so
+        // a parameter answered on one path stays borrowed on every other.
     }
     let mut grew = true;
     while grew {
@@ -3033,6 +3033,22 @@ fn rewrite_block(
     // `out` is built backwards and reversed at the end, so what goes in first
     // runs last: immediately before the terminator, which is where the
     // reference it hands on has to exist.
+    //
+    // A borrow a return hands on reads its container only to keep it alive,
+    // through `through_borrows`, and a return gives away only its operand: the
+    // container's own reference is released here, after the increment the
+    // borrow is given and before the return. Treated as handed on, it was
+    // never released at all.
+    if escaping_borrow(body, &body.blocks[b as usize].term).is_some() {
+        let direct = terminator_reads(&body.blocks[b as usize].term);
+        let span = body.blocks[b as usize].span;
+        for &l in &term_reads {
+            if !direct.contains(&l) && counted(body, l) && !live_out[&b].contains(&l) {
+                out.push(Stmt::new(StmtKind::Drop(Operand::Copy(Place::Local(l))), span));
+                report.drops += 1;
+            }
+        }
+    }
     for l in term_dup {
         let span = body.blocks[b as usize].span;
         out.push(Stmt::new(StmtKind::Dup(Operand::Copy(Place::Local(l))), span));
@@ -5111,12 +5127,19 @@ fn field_region_holds(
             live.remove(&w);
         }
         live.extend(ends);
-        for st in blk.stmts.iter().rev() {
+        let last = blk.stmts.len();
+        for (si, st) in blk.stmts.iter().enumerate().rev() {
             let (reads, writes) = statement_effects(&st.kind);
-            if live.iter().any(in_group) && replaces_a_field(&st.kind, base, &keys, fx) && !statement_leaves(&st.kind) {
+            // A runtime helper the block ends unreachable after never comes
+            // back: it throws or exits, building nothing but its error first,
+            // which is `!` on an absent value and writes no field.
+            let traps = si + 1 == last
+                && matches!(blk.term, Term::Unreachable)
+                && matches!(&st.kind, StmtKind::Eval(RValue::Call { func: Callee::Runtime(_), .. }));
+            if live.iter().any(in_group) && !traps && replaces_a_field(&st.kind, base, &keys, fx) && !statement_leaves(&st.kind) {
                 return false;
             }
-            if reads.iter().any(in_group) && !field_borrow_use_is_safe(&st.kind, group) && !statement_leaves(&st.kind) {
+            if reads.iter().any(in_group) && !traps && !field_borrow_use_is_safe(&st.kind, group) && !statement_leaves(&st.kind) {
                 return false;
             }
             if let Some(w) = writes {
