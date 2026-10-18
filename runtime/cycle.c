@@ -158,7 +158,10 @@ static int traceable(const TsCounted *h) {
   if (!h) return 0;
   if (is_array(h)) {
     const TsArray *a = as_array(h);
-    return a->eops && a->eops->child != TS_CHILD_NONE && !a->owner;
+    // A published array is immortal and walked by nobody; a layout and a
+    // table say the same by losing `TS_TRACED` when they are published.
+    return a->eops && a->eops->child != TS_CHILD_NONE && !a->owner
+           && ((uint32_t)h->kind & TS_ARRAY_PUBLISHED) == 0;
   }
   if (is_value_wrapper(h)) {
     const TsElemOps *ops = wrapped_ops(h);

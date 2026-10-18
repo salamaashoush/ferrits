@@ -220,6 +220,14 @@ pub struct Emitter<'a> {
     /// The same for the walk that hands a value to the threads, which differs
     /// from the clone in what it does at each node and in nothing else.
     shares: std::collections::BTreeMap<String, Ty>,
+    /// The same for `publish`, which marks every object a value reaches
+    /// immortal and immutable; and the walks of one class exactly, which a
+    /// hierarchy's walk dispatches to by vtable.
+    publishes: std::collections::BTreeMap<String, Ty>,
+    publish_exacts: std::collections::BTreeMap<String, String>,
+    /// The walk at a position `publish` may not take, by symbol, and the
+    /// message it refuses with where a value is there.
+    publish_refusals: std::collections::BTreeMap<String, String>,
     /// The retains a tagged type needs written, by symbol.
     retains: std::collections::BTreeMap<String, Ty>,
     /// Whether the runtime this links against validates every count.
@@ -425,6 +433,9 @@ impl<'a> Emitter<'a> {
             unknown_roots: Vec::new(),
             memo_free: std::collections::HashSet::new(),
             shares: std::collections::BTreeMap::new(),
+            publishes: std::collections::BTreeMap::new(),
+            publish_exacts: std::collections::BTreeMap::new(),
+            publish_refusals: std::collections::BTreeMap::new(),
             union_tables: std::collections::BTreeSet::new(),
             builds_unknown: false,
             drains_port: false,
@@ -1102,14 +1113,53 @@ impl<'a> Emitter<'a> {
                 .filter(|(k, _)| !written.contains(*k))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
+            let publishes: Vec<(String, Ty)> = self
+                .publishes
+                .iter()
+                .filter(|(k, _)| !written.contains(*k))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let publish_exacts: Vec<(String, String)> = self
+                .publish_exacts
+                .iter()
+                .filter(|(k, _)| !written.contains(*k))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let refusals: Vec<(String, String)> = self
+                .publish_refusals
+                .iter()
+                .filter(|(k, _)| !written.contains(*k))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
             if pending.is_empty()
                 && cells.is_empty()
                 && fins.is_empty()
                 && clones.is_empty()
                 && shares.is_empty()
                 && exacts.is_empty()
+                && publishes.is_empty()
+                && publish_exacts.is_empty()
+                && refusals.is_empty()
             {
                 break;
+            }
+            for (sym, message) in refusals {
+                written.insert(sym.clone());
+                self.rt_used("ts_publish_refuse");
+                let _ = write!(
+                    m,
+                    "\ndefine internal void @{sym}(ptr %p) #0 {{\nentry:\n  %u = icmp eq ptr %p, null\n  br i1 %u, label %done, label %notundef\nnotundef:\n  %n = icmp eq ptr %p, {NULL_VALUE}\n  br i1 %n, label %done, label %live\nlive:\n  call void @ts_publish_refuse(ptr {message})\n  br label %done\ndone:\n  ret void\n}}\n"
+                );
+            }
+            for (sym, ty) in publishes {
+                written.insert(sym.clone());
+                let text = self.layout_publish_body(&sym, &ty, false);
+                m.push_str(&text);
+            }
+            for (sym, class) in publish_exacts {
+                written.insert(sym.clone());
+                let text = self.layout_publish_body(&sym, &Ty::Class(class), true);
+                m.push_str(&text);
             }
             for (sym, ty) in shares {
                 written.insert(sym.clone());
@@ -1144,6 +1194,11 @@ impl<'a> Emitter<'a> {
                 let text = self.cell_drop_body(&sym, &inner);
                 m.push_str(&text);
             }
+        }
+        // What the walks above asked for, a publication's refusal message
+        // being one.
+        for g in std::mem::take(&mut self.pending_globals) {
+            m.push_str(&g);
         }
 
         m.push_str(&self.globals);
@@ -4410,6 +4465,13 @@ impl<'a> Emitter<'a> {
                 self.rt_used("ts_clone_unknown");
                 "@ts_clone_unknown".into()
             }
+            // Refused where one is present, as node's clone refuses it: the
+            // walk carries on with `undefined` in its place and the entry
+            // point throws `DataCloneError` once it is over.
+            Ty::Fn(_) => {
+                self.rt_used("ts_clone_function");
+                "@ts_clone_function".into()
+            }
             // The value behind a view goes through `@tsi_desc_clone` too,
             // found by the id its table's element operations carry.
             Ty::Iface(_) => {
@@ -4522,6 +4584,247 @@ impl<'a> Emitter<'a> {
         format!("\ndefine internal void @{sym}(ptr %p) #0 {{\nentry:\n{body}done:\n  ret void\n}}\n")
     }
 
+    /// The walk `publish` runs over a value of this type, or `null` where the
+    /// type owns nothing.
+    ///
+    /// The mirror of `share_symbol`, and of `clone_symbol` for what that one
+    /// does not reach: a class in a hierarchy goes by its vtable, a union by
+    /// the layout number its member wrote, a sum by its tag, and a table and a
+    /// set by their entries.
+    fn publish_symbol(&mut self, t: &Ty) -> String {
+        if !crate::rc::runtime_counts(t) {
+            return "null".into();
+        }
+        if matches!(t, Ty::Opt(inner, _) if crate::ty::opt_boxed(inner)) {
+            self.rt_used("ts_publish_mark");
+            let sym = "ts.publish.box".to_string();
+            self.publishes.insert(sym.clone(), Ty::Undef);
+            return format!("@{sym}");
+        }
+        match t.inner() {
+            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
+                self.rt_used("ts_publish_str");
+                "@ts_publish_str".into()
+            }
+            Ty::BigInt => {
+                self.rt_used("ts_publish_bigint");
+                "@ts_publish_bigint".into()
+            }
+            other if self.publish_walks(other) => {
+                let sym = publish_symbol_of(other);
+                self.publishes.insert(sym.clone(), other.clone());
+                format!("@{sym}")
+            }
+            // A value the contract does not allow. Static types say more than
+            // a graph holds, so this is refused only where one is present:
+            // the walk records it and `publish` throws once it is undone.
+            other => {
+                let why = match other {
+                    Ty::Fn(_) => "Cannot publish a function".to_string(),
+                    Ty::Symbol | Ty::UniqueSym(_) => "Cannot publish a symbol".to_string(),
+                    Ty::Unknown | Ty::Any => "Cannot publish a value held as `unknown`".to_string(),
+                    _ => format!("Cannot publish a {} object", self.a.show(other)),
+                };
+                let sym = format!("ts.publish.refuse.{}", sanitise_ty(&why));
+                if !self.publish_refusals.contains_key(&sym) {
+                    let message = self.static_string(&why);
+                    self.publish_refusals.insert(sym.clone(), message);
+                }
+                format!("@{sym}")
+            }
+        }
+    }
+
+    /// Whether a value of this type is one `publish` walks, rather than one it
+    /// refuses where it meets it.
+    fn publish_walks(&self, t: &Ty) -> bool {
+        match t {
+            Ty::Array(_) | Ty::Map(..) | Ty::Set(_) | Ty::Dict(_) => true,
+            Ty::Class(c) => c != "Error" && !self.a.classes.get(c).is_some_and(|i| i.native.is_some()),
+            other => match self.layout_of(other) {
+                Some(FieldOwner::Shape(i)) => self.a.shapes.get(i as usize).is_some_and(|sh| !sh.iface && !sh.open),
+                Some(FieldOwner::Tuple(_) | FieldOwner::Union(_) | FieldOwner::Sum(_)) => true,
+                Some(FieldOwner::Class(_)) => true,
+                _ => false,
+            },
+        }
+    }
+
+    /// The walk for one type, written once every function is emitted. The
+    /// mark is the walk's own memo: an object already published is a graph
+    /// already walked, which is what ends one that reaches itself.
+    fn layout_publish_body(&mut self, sym: &str, ty: &Ty, exact: bool) -> String {
+        let saved = std::mem::take(&mut self.body);
+        let saved_tmp = std::mem::replace(&mut self.tmp, 0);
+        let undef = self.t();
+        self.line(format!("{undef} = icmp eq ptr %p, null"));
+        self.line(format!("br i1 {undef}, label %done, label %notundef"));
+        self.body.push_str("notundef:\n");
+        let isnull = self.t();
+        self.line(format!("{isnull} = icmp eq ptr %p, {NULL_VALUE}"));
+        self.line(format!("br i1 {isnull}, label %done, label %live"));
+        self.body.push_str("live:\n");
+        match ty {
+            // An optional boolean's cell, a block with a header and one word.
+            Ty::Undef => {
+                self.line("call i32 @ts_publish_mark(ptr %p)");
+                self.line("br label %done");
+            }
+            Ty::Array(e) => {
+                let f = self.publish_symbol(e);
+                self.rt_used("ts_publish_elems");
+                self.line(format!("call void @ts_publish_elems(ptr %p, ptr {f})"));
+                self.line("br label %done");
+            }
+            Ty::Map(k, v) => {
+                let (fk, fv) = (self.publish_symbol(k), self.publish_symbol(v));
+                self.rt_used("ts_publish_map");
+                self.line(format!("call void @ts_publish_map(ptr %p, ptr {fk}, ptr {fv})"));
+                self.line("br label %done");
+            }
+            Ty::Dict(v) => {
+                let fv = self.publish_symbol(v);
+                self.rt_used("ts_publish_map");
+                self.rt_used("ts_publish_str");
+                self.line(format!("call void @ts_publish_map(ptr %p, ptr @ts_publish_str, ptr {fv})"));
+                self.line("br label %done");
+            }
+            Ty::Set(k) => {
+                let fk = self.publish_symbol(k);
+                self.rt_used("ts_publish_set");
+                self.line(format!("call void @ts_publish_set(ptr %p, ptr {fk})"));
+                self.line("br label %done");
+            }
+            other => match self.layout_of(other) {
+                Some(FieldOwner::Union(u)) => {
+                    let mut arms: Vec<(u32, Ty)> = Vec::new();
+                    for (_, layout, _) in self.a.union_arms(u) {
+                        let mut kin: Vec<FieldOwner> = match &layout {
+                            FieldOwner::Class(c) => self.hierarchy_of(c).into_iter().map(FieldOwner::Class).collect(),
+                            _ => Vec::new(),
+                        };
+                        if !kin.contains(&layout) {
+                            kin.push(layout);
+                        }
+                        for k in kin {
+                            if let Some(id) = self.a.layout_id(&k)
+                                && !arms.iter().any(|(seen, _)| *seen == id)
+                            {
+                                arms.push((id, self.a.member_ty(&k)));
+                            }
+                        }
+                    }
+                    let kp = self.t();
+                    self.line(format!("{kp} = getelementptr inbounds i8, ptr %p, i64 -4"));
+                    let kind = self.t();
+                    self.line(format!("{kind} = load i32, ptr {kp}"));
+                    let shifted = self.t();
+                    self.line(format!("{shifted} = lshr i32 {kind}, 8"));
+                    let tag = self.t();
+                    self.line(format!("{tag} = and i32 {shifted}, 1048575"));
+                    let targets: Vec<String> = arms.iter().map(|(id, _)| format!("i32 {id}, label %pm{id}")).collect();
+                    self.line(format!("switch i32 {tag}, label %done [ {} ]", targets.join(" ")));
+                    for (id, t) in arms {
+                        let _ = writeln!(self.body, "pm{id}:");
+                        let f = self.publish_symbol(&t);
+                        self.line(format!("call void {f}(ptr %p)"));
+                        self.line("br label %done");
+                    }
+                }
+                Some(FieldOwner::Sum(_)) => {
+                    let held: Vec<(Ty, crate::ty::SumSlot, u8)> = self
+                        .a
+                        .tagged_slots(other)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|(m, slot, _)| match slot {
+                            crate::ty::SumSlot::Box => true,
+                            crate::ty::SumSlot::Ptr => crate::rc::runtime_counts(m),
+                            _ => false,
+                        })
+                        .collect();
+                    let z = self.t();
+                    self.line(format!("{z} = ptrtoint ptr %p to i64"));
+                    let tag = self.t();
+                    self.line(format!("{tag} = and i64 {z}, 7"));
+                    let targets: Vec<String> = held.iter().map(|(_, _, t)| format!("i64 {t}, label %ps{t}")).collect();
+                    self.line(format!("switch i64 {tag}, label %done [ {} ]", targets.join(" ")));
+                    for (m, slot, t) in held {
+                        let _ = writeln!(self.body, "ps{t}:");
+                        let bare = self.untag("%p");
+                        if slot == crate::ty::SumSlot::Box {
+                            self.rt_used("ts_publish_mark");
+                            self.line(format!("call i32 @ts_publish_mark(ptr {bare})"));
+                        } else {
+                            let f = self.publish_symbol(&m);
+                            self.line(format!("call void {f}(ptr {bare})"));
+                        }
+                        self.line("br label %done");
+                    }
+                }
+                Some(owner) => {
+                    let kin = match &owner {
+                        FieldOwner::Class(c) if !exact => self.hierarchy_of(c),
+                        _ => Vec::new(),
+                    };
+                    if !kin.is_empty() {
+                        // Which class the value is, by its vtable, and that
+                        // class's own walk: a base's fields are a prefix of a
+                        // subclass's and the rest would be left unpublished.
+                        let FieldOwner::Class(c) = &owner else { unreachable!() };
+                        let vp = self.t();
+                        self.line(format!("{vp} = getelementptr inbounds %C.{c}, ptr %p, i32 0, i32 0"));
+                        let vt = self.t();
+                        self.line(format!("{vt} = load ptr, ptr {vp}"));
+                        for (i, d) in kin.iter().enumerate() {
+                            let sym = publish_exact_symbol_of(d);
+                            self.publish_exacts.insert(sym.clone(), d.clone());
+                            let last = i + 1 == kin.len();
+                            let miss = format!("pk{}_{i}", self.tmp);
+                            if !last {
+                                let eq = self.t();
+                                self.line(format!("{eq} = icmp eq ptr {vt}, @vt.{d}"));
+                                let hit = format!("ph{}_{i}", self.tmp);
+                                self.line(format!("br i1 {eq}, label %{hit}, label %{miss}"));
+                                let _ = writeln!(self.body, "{hit}:");
+                            }
+                            self.line(format!("call void @{sym}(ptr %p)"));
+                            self.line("br label %done");
+                            if !last {
+                                let _ = writeln!(self.body, "{miss}:");
+                            }
+                        }
+                    } else {
+                        let (fields, _) = self.layout_fields(&owner);
+                        self.rt_used("ts_publish_mark");
+                        let was = self.t();
+                        self.line(format!("{was} = call i32 @ts_publish_mark(ptr %p)"));
+                        let stop = self.t();
+                        self.line(format!("{stop} = icmp ne i32 {was}, 0"));
+                        self.line(format!("br i1 {stop}, label %done, label %fields"));
+                        self.body.push_str("fields:\n");
+                        for (i, fty, _) in fields {
+                            let f = self.publish_symbol(&fty);
+                            if f == "null" {
+                                continue;
+                            }
+                            let fp = self.field_ptr("%p", i, &owner);
+                            let v = self.t();
+                            self.line(format!("{v} = load ptr, ptr {fp}"));
+                            self.line(format!("call void {f}(ptr {v})"));
+                        }
+                        self.line("br label %done");
+                    }
+                }
+                // Refused by `infer::publishable` before it gets here.
+                None => self.line("br label %done"),
+            },
+        }
+        let body = std::mem::replace(&mut self.body, saved);
+        self.tmp = saved_tmp;
+        format!("\ndefine internal void @{sym}(ptr %p) #0 {{\nentry:\n{body}done:\n  ret void\n}}\n")
+    }
+
     /// The walk for a type that has one, or `null` for a value that is its own
     /// word.
     ///
@@ -4595,9 +4898,13 @@ impl<'a> Emitter<'a> {
                 self.line(format!("ret ptr {out}"));
             }
             other => match self.layout_of(other) {
-                Some(FieldOwner::Union(u)) => self.union_clone(u),
+                Some(FieldOwner::Union(u)) => {
+                    self.published_crosses_as_itself();
+                    self.union_clone(u)
+                }
                 Some(FieldOwner::Sum(_)) => self.sum_clone(other),
                 Some(owner) => {
+                    self.published_crosses_as_itself();
                     // A class a value of this type may be a *subclass* of goes
                     // through its vtable first, for the reason the release
                     // beside it does. The exact body is the same function with
@@ -4626,6 +4933,29 @@ impl<'a> Emitter<'a> {
         format!(
             "\ndefine internal ptr @{sym}(ptr %p, ptr %memo) #0 {{\nentry:\n{body}same:\n  ret ptr %p\n}}\n"
         )
+    }
+
+    /// A published object is immutable and immortal, so a message holding one
+    /// holds the object itself and the copy stops there: its count is zero
+    /// and its colour white, the two header words `runtime/clone.c`'s
+    /// `ts_published` reads, tested here in one load.
+    fn published_crosses_as_itself(&mut self) {
+        if self.a.published.borrow().is_empty() {
+            return;
+        }
+        let hp = self.t();
+        self.line(format!("{hp} = getelementptr inbounds i8, ptr %p, i64 -8"));
+        let h = self.t();
+        self.line(format!("{h} = load i64, ptr {hp}"));
+        let masked = self.t();
+        // The count is the low word and the colour bits 28 and 29 of the
+        // `kind` word above it: zero and white.
+        self.line(format!("{masked} = and i64 {h}, {}", 0x3000_0000_FFFF_FFFFu64));
+        let published = self.t();
+        self.line(format!("{published} = icmp eq i64 {masked}, {}", 0x2000_0000_0000_0000u64));
+        let copy = format!("cp{}", self.tmp);
+        self.line(format!("br i1 {published}, label %same, label %{copy}"));
+        let _ = writeln!(self.body, "{copy}:");
     }
 
     /// The layouts no clone in this program can reach twice, so their copies
@@ -7719,6 +8049,7 @@ impl<'a> Emitter<'a> {
                 self.clone_symbol(t)
             }
             Const::ShareOf(t) => self.share_symbol(t),
+            Const::PublishOf(t) => self.publish_symbol(t),
             Const::AnyOps(t) => self.any_ops_symbol(t),
             Const::BigIntSlot(i) => {
                 let sym = format!("@ts.bigint.{i}");
@@ -8832,6 +9163,18 @@ fn is_str(t: &Ty) -> bool {
 /// A second symbol beside `clone_symbol_of` rather than a flag, because the
 /// dispatching one names it: a class is in its own descendant list, so one
 /// symbol would be a call to itself.
+fn publish_symbol_of(ty: &Ty) -> String {
+    match ty {
+        Ty::Shape(i) => format!("ts.publish.S.{i}"),
+        Ty::Class(c) => format!("ts.publish.C.{c}"),
+        other => format!("ts.publish.{}", sanitise_ty(&format!("{other}"))),
+    }
+}
+
+fn publish_exact_symbol_of(class: &str) -> String {
+    format!("ts.publishat.C.{class}")
+}
+
 fn clone_exact_symbol_of(class: &str) -> String {
     format!("ts.cloneat.C.{class}")
 }
@@ -8906,6 +9249,7 @@ fn const_ll(c: &Const) -> String {
         | Const::ValueOps(_)
         | Const::CloneOf(_)
         | Const::ShareOf(_)
+        | Const::PublishOf(_)
         | Const::AnyOps(_)
         | Const::BigIntSlot(_)
         | Const::IntlSlot(_) => "ptr".into(),

@@ -1192,6 +1192,9 @@ pub enum Const {
     /// everything under it to the threads, which the emitter writes for the
     /// same reason it writes the clone beside it.
     ShareOf(Ty),
+    /// The address of the walk `publish` runs over a value of this type,
+    /// marking every object under it immortal and immutable.
+    PublishOf(Ty),
     /// The table a container names for its slots.
     ///
     /// Separate from `ElemOps` because a container has a question nothing else
@@ -2019,6 +2022,7 @@ impl std::fmt::Display for Const {
             Const::ValueOps(t) => write!(f, "@vops({t})"),
             Const::CloneOf(t) => write!(f, "@clone({t})"),
             Const::ShareOf(t) => write!(f, "@share({t})"),
+            Const::PublishOf(t) => write!(f, "@publish({t})"),
             Const::AnyOps(t) => write!(f, "@anyops({t})"),
             Const::BigIntSlot(i) => write!(f, "@bigint#{i}"),
             Const::IntlSlot(i) => write!(f, "@intl#{i}"),

@@ -800,6 +800,12 @@ fn carriable(a: &Analysis, t: &Ty, seen: &mut HashSet<String>) -> Result<(), Str
         // `exportKey`, and a clone hands the material to another thread rather
         // than to the program.
         Ty::CryptoKey => Ok(()),
+        // A function has no copy, and node's clone throws `DataCloneError`
+        // where it meets one rather than where the message's type names one:
+        // a graph whose type reaches a host object holding a callback is
+        // sent all the time with no callback in it, or published, when it
+        // crosses as itself. So the copy refuses one where it is present.
+        Ty::Fn(_) => Ok(()),
         Ty::Map(k, v) => {
             carriable(a, k, seen)?;
             carriable(a, v, seen)

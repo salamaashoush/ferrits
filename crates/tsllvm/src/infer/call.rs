@@ -139,6 +139,10 @@ impl crate::api::Ret for RetCtx<'_, '_> {
     fn compatible(&self, got: &Ty, want: &Ty) -> bool { self.inf.compatible(got, want) }
     fn message(&self, t: &Ty) -> Result<(), String> { self.inf.sendable(t) }
     fn cloned(&self, t: &Ty) { self.inf.cloned.borrow_mut().push(t.clone()); }
+    fn published(&self, t: &Ty) -> Result<(), String> {
+        self.inf.a.published.borrow_mut().insert(t.inner().clone());
+        Ok(())
+    }
     fn args(&self) -> &[Ty] {
         self.reads_call();
         &self.args

@@ -3902,6 +3902,30 @@ impl<'a> Builder<'a> {
     }
 
 
+    /// A method that writes its receiver, called on a type the program
+    /// publishes: node's frozen array refuses the write the method would make
+    /// first, and a published table or set refuses every one.
+    fn publish_guard_mutator(&mut self, recv: Operand, base: &Ty, prop: &str) {
+        let (helper, message): (&'static str, Option<&str>) = match (base.inner(), prop) {
+            (Ty::Array(_), "push" | "unshift") => ("ts_publish_guard_grow", None),
+            (Ty::Array(_), "pop") => ("ts_publish_guard_shrink", None),
+            (Ty::Array(_), "shift" | "splice" | "sort" | "reverse" | "fill" | "copyWithin") => (
+                "ts_publish_guard_head",
+                Some("Cannot assign to read only property '0' of object '[object Array]'"),
+            ),
+            (Ty::Map(..) | Ty::Dict(_), "set" | "delete" | "clear") => ("ts_publish_guard_head", Some("Cannot modify a published Map")),
+            (Ty::Set(_), "add" | "delete" | "clear") => ("ts_publish_guard_head", Some("Cannot modify a published Set")),
+            _ => return,
+        };
+        let mut args = vec![recv];
+        if let Some(m) = message {
+            args.push(Operand::Const(Const::Str(self.intern(m))));
+        }
+        let rv = self.call_with(Callee::Runtime(helper), args, Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        self.used_rt.insert(helper);
+    }
+
     /// Call a method on a receiver that has already been evaluated.
     pub(in crate::build) fn method_on(
         &mut self,
@@ -3923,6 +3947,9 @@ impl<'a> Builder<'a> {
         // `EventTarget` is the runtime's own.
         let base = crate::infer::Infer::member_receiver(self.a, base, &prop);
         let m_span = span;
+        if self.a.publish_guarded(&base) {
+            self.publish_guard_mutator(recv.clone(), &base, &prop);
+        }
 
         if matches!(base, Ty::Sum(_) | Ty::Union(_))
             && let Some(results) = self.a.union_calls.get(&c.node_id()).cloned()

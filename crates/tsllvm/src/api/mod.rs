@@ -286,6 +286,9 @@ pub trait Ret {
     /// A value copied by `structuredClone`, whose views copy the values
     /// behind them and so need those values' walks.
     fn cloned(&self, _t: &Ty) {}
+    /// A value handed to `publish`: one whose whole reach the publication
+    /// walk can mark, recorded so the walk is written and its stores guarded.
+    fn published(&self, t: &Ty) -> Result<(), String> { Err(format!("a `{t}` cannot be published here")) }
     /// The order that layout enumerates its properties in, which is not the
     /// order `fields_of` answers: that one is the layout's, which is
     /// alphabetical so two literals written with their keys in different
@@ -1199,6 +1202,9 @@ pub static MODULES: &[&str] = &[
     // node has nothing like it: what it replaces there is `worker_threads`
     // plus a second file plus a message protocol per call site.
     "tsllvm:parallel",
+    // Immutable object graphs shared between threads by reference rather
+    // than copied: `publish` and `sharesPublishedGraphs`.
+    "tsllvm:threads",
     // A pseudoterminal and a child on the far end of it, which node has no
     // surface for at all: a terminal pane in a TUI needs one, and
     // `child_process` cannot give a child a controlling terminal.
@@ -2060,7 +2066,16 @@ pub fn surface_has(surface: &str, name: &str) -> Option<bool> {
 /// namespace this project invented, and taking the bare `tui` would quietly
 /// shadow whatever a program had at `./tui.ts` or in `node_modules`. So the
 /// prefix is required, which is also what makes the namespace safe to grow.
+/// Packages of another compiler's whose contract a surface of this project's
+/// own implements, so a program written against one compiles here unchanged:
+/// the import resolves to ours ahead of whatever `node_modules` holds, which
+/// for these is the Node.js fallback the package ships.
+const PACKAGE_REPLACEMENTS: &[(&str, &str)] = &[("@scriptc/threads", "tsllvm:threads")];
+
 pub fn normalise(spec: &str) -> Option<&'static str> {
+    if let Some((_, ours)) = PACKAGE_REPLACEMENTS.iter().find(|(theirs, _)| *theirs == spec) {
+        return MODULES.iter().find(|m| *m == ours).copied();
+    }
     if let Some(name) = spec.strip_prefix(TSLLVM_NS) {
         return MODULES
             .iter()

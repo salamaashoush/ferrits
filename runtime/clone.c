@@ -30,7 +30,10 @@
 #include "rt.h"
 #include "text.h"
 
+#include <stdio.h>
 #include <string.h>
+
+int32_t ts_published_head(void *p);
 
 // Every clone function has this shape, the emitted ones and the four here
 // alike, so a field's clone is a call through one type whatever the field is.
@@ -162,6 +165,12 @@ void ts_clone_add(void *p, void *key, void *val) {
 //
 // Null and the `null` singleton both fall out: `tsi_rc_share` and `ts_str_dup`
 // leave a persistent count alone, and the singleton is one.
+// A function reached by a copy, which node's structured clone refuses.
+void *ts_clone_function(void *p, void *memo) {
+  if (p && !((TsCloneMemo *)memo)->refused) ((TsCloneMemo *)memo)->refused = "a function could not be cloned";
+  return NULL;
+}
+
 void *ts_clone_str(void *s, void *memo) {
   if (!s) return s;
   if (((const TsCloneMemo *)memo)->share) ts_share_str(s);
@@ -273,6 +282,8 @@ static void *clone_with(void *p, TsCloneFn f, void *transfers, int32_t share,
 // below writes every byte of it. `ts_array_new` zeroes, which for a thousand
 // numbers was 8 KB written twice.
 void *ts_clone_plain(void *p, void *memo) {
+  // A published value is immutable and immortal, so it crosses as itself.
+  if (ts_published_head(p)) return p;
   TsArray *a = p;
   if (!a) return NULL;
   void *hit = ts_clone_find(memo, a);
@@ -288,6 +299,8 @@ void *ts_clone_plain(void *p, void *memo) {
 
 // An array of strings, which is the plain copy with each element shared.
 void *ts_clone_strs(void *p, void *memo) {
+  // A published value is immutable and immortal, so it crosses as itself.
+  if (ts_published_head(p)) return p;
   TsArray *a = p;
   if (!a) return NULL;
   void *hit = ts_clone_find(memo, a);
@@ -315,6 +328,8 @@ void *ts_clone_strs(void *p, void *memo) {
 // into the memo before the elements do, so an array reaching itself finds the
 // copy rather than making a second one.
 void *ts_clone_elems(void *p, void *memo, TsCloneFn f) {
+  // A published value is immutable and immortal, so it crosses as itself.
+  if (ts_published_head(p)) return p;
   TsArray *a = p;
   if (!a) return NULL;
   void *hit = ts_clone_find(memo, a);
@@ -373,6 +388,8 @@ void *ts_clone_shared(void *p, void *memo) {
 // `ts_map_insert` takes a reference on the key of its own, so the one the
 // walk just made is one too many and goes straight back.
 void *ts_clone_map(void *p, void *memo, TsCloneFn key, TsCloneFn val) {
+  // A published value is immutable and immortal, so it crosses as itself.
+  if (ts_published_head(p)) return p;
   TsMap *m = p;
   if (!m) return NULL;
   void *hit = ts_clone_find(memo, m);
@@ -425,6 +442,8 @@ void *ts_clone_map(void *p, void *memo, TsCloneFn key, TsCloneFn val) {
 // A `Set`, which is the same table with no value at all: the slot each insert
 // hands back is left as it is, exactly as `set_like` in `collections.c` does.
 void *ts_clone_set(void *p, void *memo, TsCloneFn key) {
+  // A published value is immutable and immortal, so it crosses as itself.
+  if (ts_published_head(p)) return p;
   TsMap *m = p;
   if (!m) return NULL;
   void *hit = ts_clone_find(memo, m);
@@ -765,4 +784,203 @@ void *ts_clone_unknown(void *v, void *memo) {
     return NULL;
   }
   return tsi_unknown_desc(f(inner, memo), id);
+}
+
+// ---------------------------------------------------------------- publish
+//
+// `tsllvm:threads`' `publish`: every object a value reaches becomes immortal
+// and immutable, and from then on it crosses a port as the pointer it is.
+//
+// Immortal is the count encoding's zero, so a dup or a release of a published
+// object costs the one comparison every count already pays and never an
+// atomic, however many threads read it. What says *published* rather than
+// merely persistent is the colour bits of the `kind` word read white: a stack
+// object and an emitted constant are persistent too, and both read black. The
+// collector never leaves a live object white and its root loop frees only a
+// black object at zero. A published object also loses `TS_TRACED`, and an
+// array gains `TS_ARRAY_PUBLISHED`, which is what keeps the collector from
+// walking into one from an object it is trying: a count of zero cannot,
+// because its trial decrement takes live counts to zero and back. A store into a type the
+// program publishes tests the same two words before it writes.
+//
+// The walks are the emitter's, one per type, for the reason the clone's are:
+// only the compiler knows where an object's references are. These are the
+// parts no layout decides.
+
+// Each mark this walk made, so a walk that meets a value it may not publish
+// leaves the graph as it found it: `publish` is all or nothing, and checking
+// first would walk the graph twice with a memo to stop the first walk.
+typedef struct {
+  int32_t *rc;
+  int32_t was_rc;
+  int32_t was_kind;
+} TsPublishUndo;
+
+static _Thread_local TsPublishUndo *undo;
+static _Thread_local size_t undo_len, undo_cap;
+static _Thread_local TsString *publish_refused;
+
+static void undo_push(int32_t *rc, int32_t was_rc, int32_t was_kind) {
+  if (undo_len == undo_cap) {
+    undo_cap = undo_cap ? undo_cap * 2 : 1024;
+    undo = realloc(undo, undo_cap * sizeof *undo);
+    if (!undo) abort();
+  }
+  undo[undo_len++] = (TsPublishUndo){rc, was_rc, was_kind};
+}
+
+static int32_t publish_word(int32_t *rc, int32_t *kind) {
+  if (*rc == TS_RC_PERSISTENT && ((uint32_t)*kind & TS_COLOUR_MASK) == TS_WHITE) return 1;
+  undo_push(rc, *rc, *kind);
+  *rc = TS_RC_PERSISTENT;
+  // Untraced from here: the collector's trial decrement takes a live count to
+  // zero and back, so a count of zero cannot be what keeps it out.
+  *kind = (int32_t)(((uint32_t)*kind & ~(TS_COLOUR_MASK | TS_TRACED)) | TS_WHITE);
+  return 0;
+}
+
+static int32_t publish_counted(TsCounted *h) { return publish_word(&h->rc, &h->kind); }
+
+int32_t ts_published(void *p) {
+  if (!p) return 0;
+  const TsHeader *h = ts_header(p);
+  return h->rc == TS_RC_PERSISTENT && ((uint32_t)h->kind & TS_COLOUR_MASK) == TS_WHITE;
+}
+
+int32_t ts_published_head(void *p) {
+  if (!p) return 0;
+  const TsCounted *h = p;
+  return h->rc == TS_RC_PERSISTENT && ((uint32_t)h->kind & TS_COLOUR_MASK) == TS_WHITE;
+}
+
+// A layout the compiler wrote: the header is the eight bytes before it.
+// Answers whether it was published already, which is the mark that stops a
+// walk on a graph that reaches itself.
+int32_t ts_publish_mark(void *p) {
+  if (!p) return 1;
+  TsHeader *h = ts_header(p);
+  return publish_word(&h->rc, &h->kind);
+}
+
+// A value the walk reached that the contract does not allow, named the way
+// node's implementation names it. The walk goes on to its end and the first
+// refusal is what `publish` throws once every mark is undone.
+void ts_publish_refuse(TsString *message) {
+  if (!publish_refused) publish_refused = message;
+}
+
+void ts_publish_value(void *p, void (*f)(void *)) {
+  if (!p || !f) return;
+  undo_len = 0;
+  publish_refused = NULL;
+  f(p);
+  TsString *refused = publish_refused;
+  if (refused) {
+    while (undo_len > 0) {
+      TsPublishUndo u = undo[--undo_len];
+      u.rc[0] = u.was_rc;
+      u.rc[1] = u.was_kind;
+    }
+    publish_refused = NULL;
+    free(undo);
+    undo = NULL;
+    undo_cap = 0;
+    tsi_throw_named("TypeError", tsi_cstr(refused));
+  }
+  // Given back each time rather than kept per thread: a worker that exits
+  // has no hook here to free it at, and a publication is coarse enough that
+  // the allocation is nothing beside the walk.
+  undo_len = 0;
+  free(undo);
+  undo = NULL;
+  undo_cap = 0;
+}
+
+// Immutable already, so only immortal: a rope is flattened first, because a
+// flatten writes the node and two threads reading one would race on it.
+void ts_publish_str(void *p) {
+  TsString *s = p;
+  if (!s || s->rc == TS_RC_PERSISTENT) return;
+  if (s->kind == TS_STR_ROPE) ts_str_flatten(s);
+  if (s->kind == TS_STR_VIEW && s->left) ts_publish_str(s->left);
+  undo_push(&s->rc, s->rc, s->kind);
+  s->rc = TS_RC_PERSISTENT;
+}
+
+void ts_publish_bigint(void *p) {
+  TsBigInt *b = p;
+  if (!b || ((uintptr_t)b & 1) || b->rc == TS_RC_PERSISTENT) return;
+  undo_push(&b->rc, b->rc, b->kind);
+  b->rc = TS_RC_PERSISTENT;
+}
+
+// An array is its own header, and its elements are walked by the element's
+// walk; one with none holds numbers or booleans and nothing to mark.
+void ts_publish_elems(void *p, void (*f)(void *)) {
+  TsArray *a = p;
+  if (!a || publish_counted((TsCounted *)a)) return;
+  a->kind = (int32_t)((uint32_t)a->kind | TS_ARRAY_PUBLISHED);
+  if (!f) return;
+  for (int64_t i = 0; i < a->len; i++) {
+    void *e = ts_load_ptr(a->data + i * a->elem_size);
+    if (e) f(e);
+  }
+}
+
+void ts_publish_map(void *p, void (*key)(void *), void (*val)(void *)) {
+  TsMap *m = p;
+  if (!m || publish_counted((TsCounted *)m)) return;
+  for (int64_t i = 0, n = tsi_map_slots(m); i < n; i++) {
+    double kn;
+    void *ks;
+    void *v;
+    if (!tsi_map_entry(m, i, &kn, &ks, &v)) continue;
+    if (key && ks) key(ks);
+    if (val && v) val(v);
+  }
+}
+
+void ts_publish_set(void *p, void (*key)(void *)) {
+  ts_publish_map(p, key, NULL);
+}
+
+// A store into a type the program publishes: the object it lands in may be a
+// published one, which is immutable on every thread, and node's frozen
+// object refuses the write with these words. One test of the two header
+// words; the store itself is the caller's, after it.
+void ts_publish_guard(void *obj, TsString *message) {
+  if (ts_published(obj)) tsi_throw_named("TypeError", tsi_cstr(message));
+}
+
+// The same for an object the runtime lays out, whose header is its first
+// eight bytes: a table, a set, an array.
+void ts_publish_guard_head(void *obj, TsString *message) {
+  if (ts_published_head(obj)) tsi_throw_named("TypeError", tsi_cstr(message));
+}
+
+// `a[i] = v` into a published array, with the index in the message as node
+// writes it.
+void ts_publish_guard_index(void *arr, double index) {
+  if (!ts_published_head(arr)) return;
+  char buf[128];
+  snprintf(buf, sizeof buf, "Cannot assign to read only property '%.17g' of object '[object Array]'", index);
+  tsi_throw_named("TypeError", buf);
+}
+
+// `push` and `unshift`, which add an element where there is no room for one.
+void ts_publish_guard_grow(void *arr) {
+  if (!ts_published_head(arr)) return;
+  char buf[128];
+  snprintf(buf, sizeof buf, "Cannot add property %lld, object is not extensible", (long long)((TsArray *)arr)->len);
+  tsi_throw_named("TypeError", buf);
+}
+
+// `pop`, which deletes the last element.
+void ts_publish_guard_shrink(void *arr) {
+  if (!ts_published_head(arr)) return;
+  int64_t len = ((TsArray *)arr)->len;
+  if (len == 0) tsi_throw_named("TypeError", "Cannot assign to read only property 'length' of object '[object Array]'");
+  char buf[128];
+  snprintf(buf, sizeof buf, "Cannot delete property '%lld' of [object Array]", (long long)(len - 1));
+  tsi_throw_named("TypeError", buf);
 }

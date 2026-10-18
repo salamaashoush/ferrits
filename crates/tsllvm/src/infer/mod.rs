@@ -797,6 +797,58 @@ impl Analysis {
         Some((sig, elem))
     }
 
+    /// Whether a store into a value of this type may be a store into a
+    /// published one, which `publish` made immutable: every layout, array,
+    /// table and set a published value's type reaches, a class's subclasses
+    /// included.
+    pub fn publish_guarded(&self, t: &Ty) -> bool {
+        if self.published.borrow().is_empty() {
+            return false;
+        }
+        let reach = self.published_reach.get_or_init(|| {
+            let mut seen: HashSet<String> = HashSet::default();
+            let mut queue: Vec<Ty> = self.published.borrow().iter().cloned().collect();
+            while let Some(t) = queue.pop() {
+                let t = t.inner().clone();
+                let Some(key) = publish_key(&t) else {
+                    match &t {
+                        Ty::Union(u) => queue.extend(self.union_arms(*u).into_iter().map(|(_, l, _)| self.member_ty(&l))),
+                        Ty::Sum(_) => queue.extend(self.tagged_members(&t).unwrap_or_default()),
+                        _ => {}
+                    }
+                    continue;
+                };
+                if !seen.insert(key) {
+                    continue;
+                }
+                match &t {
+                    Ty::Array(e) | Ty::Set(e) | Ty::Dict(e) => queue.push((**e).clone()),
+                    Ty::Map(k, v) => {
+                        queue.push((**k).clone());
+                        queue.push((**v).clone());
+                    }
+                    Ty::Tuple(items) => queue.extend(items.iter().cloned()),
+                    Ty::Shape(i) => {
+                        if let Some(sh) = self.shapes.get(*i as usize) {
+                            queue.extend(sh.fields.iter().map(|f| f.ty.clone()));
+                        }
+                    }
+                    Ty::Class(c) => {
+                        for d in self.class_order.iter().filter(|d| Infer::derives_from(self, d, c)) {
+                            queue.push(Ty::Class(d.clone()));
+                            if let Some(info) = self.classes.get(d) {
+                                queue.extend(info.fields.iter().map(|f| f.ty.clone()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            seen
+        });
+        publish_key(t.inner()).is_some_and(|k| reach.contains(&k))
+    }
+
     /// What `[Symbol.iterator]()` answers on a value of the program's own: a
     /// class's method or a layout's member, callable without arguments.
     pub fn iterator_of(&self, subject: &Ty) -> Option<Ty> {
@@ -2275,6 +2327,12 @@ pub struct Analysis {
     pub json_described: Vec<Ty>,
     pub dynamic_prototypes: std::cell::Cell<bool>,
     pub value_views: std::cell::RefCell<std::collections::BTreeSet<(ValueProducer, Ty, Ty)>>,
+    /// Every type `publish` is handed, which is where the emitter writes a
+    /// publication walk from and which types' stores carry the guard.
+    pub published: std::cell::RefCell<std::collections::BTreeSet<Ty>>,
+    /// Every object type a published value can reach, by `publish_key`,
+    /// settled once checking is over: a store into one carries the guard.
+    pub published_reach: std::cell::OnceCell<HashSet<String>>,
     /// The pairs of `value_views` that are an async generator read as one of
     /// another element: a promise's are not, though both settle through the
     /// same value slot, and only these say what a generator may be yielding.
@@ -2859,6 +2917,16 @@ pub struct LoopGuard {
     /// The other arrays a store in the body indexes at that variable. Each one
     /// long enough is what the guard tests.
     pub guarded: Vec<SymbolId>,
+}
+
+/// The name an object type is filed under in `Analysis::published_reach`.
+fn publish_key(t: &Ty) -> Option<String> {
+    match t {
+        Ty::Shape(i) => Some(format!("S{i}")),
+        Ty::Class(c) => Some(format!("C{c}")),
+        Ty::Array(_) | Ty::Set(_) | Ty::Map(..) | Ty::Dict(_) | Ty::Tuple(_) => Some(format!("{t}")),
+        _ => None,
+    }
 }
 
 /// What `Analysis::iteration_protocol` answers: the iterator, what its `next`

@@ -16,6 +16,28 @@ pub(super) static MEMBERS: &[Rt] = &[
     // The emitted walks are handed one and pass it down, and these two are the
     // whole of what is reached from outside `runtime/clone.c`.
     rt("ts_clone_find", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_clone_function", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    // `tsllvm:threads`' publication: the marks and the walks no layout
+    // decides, beside the clone a published value no longer needs.
+    rt("ts_published", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_published_head", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_publish_mark", "i32", &["ptr"], Flag::NOUNWIND),
+    // Throws node's `TypeError` where the walk met a value it may not
+    // publish, once every mark it made is undone.
+    rt("ts_publish_value", "void", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_publish_refuse", "void", &["ptr"], Flag::NOUNWIND),
+    // The stores into a type the program publishes, each throwing node's
+    // frozen-object `TypeError` where the object is a published one.
+    rt("ts_publish_guard", "void", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_publish_guard_head", "void", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_publish_guard_index", "void", &["ptr", "double"], Flag::NONE),
+    rt("ts_publish_guard_grow", "void", &["ptr"], Flag::NONE),
+    rt("ts_publish_guard_shrink", "void", &["ptr"], Flag::NONE),
+    rt("ts_publish_str", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_publish_bigint", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_publish_elems", "void", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_publish_map", "void", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_publish_set", "void", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_clone_add", "void", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
     // Each entry takes the root's counting operations as well, which is what
     // lets go of a copy the walk could not finish: a value under an `unknown`

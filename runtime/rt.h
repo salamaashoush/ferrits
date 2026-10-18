@@ -130,6 +130,10 @@ static inline void tsi_rc_share(int32_t *rc) {
 // zero is a real layout, so the absence of a number cannot be told from the
 // number itself.
 #define TS_TRACED (1u << 30)
+// An array carries no layout number, so the first of those bits says it was
+// published: its elements decide whether the collector may walk it, and a
+// published one it never may (`runtime/clone.c`).
+#define TS_ARRAY_PUBLISHED (1u << TS_ID_SHIFT)
 // Where the collector has got to with this object, in Bacon and Rajan's
 // colours: black is in use, gray is being trial-decremented, white is provably
 // garbage, and purple is a candidate waiting in the buffer.

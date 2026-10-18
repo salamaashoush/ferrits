@@ -386,6 +386,63 @@ its second visit and needs no memo. `TsWorker` and `TsBuffer` keep a flag and an
 atomic count of their own rather than the sign, because what the flag keeps is
 `--rc-check`'s invariant that a negative count on a plain value is a bug.
 
+## Published graphs cross by reference
+
+A message is a copy because two threads must not count one object with
+thread-local counts. A graph nobody will write again needs neither the copy nor
+the count, and `tsllvm:threads` is the surface that says so: `publish(v)` marks
+`v` and everything it reaches immortal and immutable, and from then on it
+crosses a port, `workerData` included, as the pointer it is.
+`sharesPublishedGraphs` answers `true`. The contract is scriptc's
+`@scriptc/threads`, and that specifier resolves here (`PACKAGE_REPLACEMENTS` in
+`crates/tsllvm/src/api/mod.rs`) ahead of the Node.js fallback the package ships,
+so a program written against it, tsc-ts's parallel parse and check, compiles
+unchanged.
+
+**Immortal is the count encoding's zero.** A dup or a release of a published
+object is the one comparison every count already pays and never an atomic,
+however many threads read it. That is what a tree walked by eight checker
+threads needs, a shared count making every borrowed child a locked
+read-modify-write on a line every thread touches. What says *published* rather
+than merely persistent is the colour bits reading white, since a stack object
+and an emitted constant are persistent too and both read black. A published
+layout or table also loses `TS_TRACED`, and an array gains
+`TS_ARRAY_PUBLISHED`, so the cycle collector never walks into one from an
+object it is trying. A count of zero cannot do that job: the trial decrement
+takes live counts to zero and back, and testing for zero there lost a third of
+a tree's nodes in the first version of this.
+
+**The walk is the emitter's**, one function per type (`publish_symbol` beside
+`share_symbol` and `clone_symbol`): a class in a hierarchy by its vtable, a
+union by the layout number its member wrote, a sum by its tag, a table and a
+set by their entries. Static types say more than a graph holds, tsc-ts's
+`SourceFile` reaching a `Uint8Array` through four classes of checker state, so
+a value the contract does not allow is refused only where one is present, with
+node's words (`Cannot publish a Uint8Array object`). The walk is all or
+nothing: each mark goes on an undo log, and a walk that refused anything puts
+every mark back before it throws, which is one pass where checking first would
+be two and a memo.
+
+**A clone stops at a published object**: the emitted record, class and union
+copies test the two header words in one 64-bit load and hand the object over
+as itself, and the runtime's array, table and set copies do the same. A program
+that never publishes pays nothing, the test being emitted only where something
+is.
+
+**Stores are guarded** where they may land in a published object: every
+layout, array, table and set a published type reaches, a class's subclasses
+included (`Analysis::publish_guarded`). The guard is one call before the store,
+inlined at `--release`, and it throws node's frozen-object `TypeError`: `Cannot
+assign to read only property 'x' of object '#<Point>'`, `Cannot add property 3,
+object is not extensible`, `Cannot modify a published Map`. A constructor's own
+`this` is unguarded, being the object under construction. A store through a
+structural view of a published class is not guarded yet.
+
+A 265,720-node tree handed to a worker in `workerData` and counted there takes
+12 ms published and 64 ms copied, the publication walk included
+(`tests/modules/publish_graph` is the fixture, with a Node.js stand-in for the
+package so node runs it too).
+
 ## tsllvm:parallel
 
 Seventeen members over two halves, declared in

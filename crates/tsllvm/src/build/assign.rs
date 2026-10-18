@@ -20,7 +20,45 @@ impl<'a> Builder<'a> {
         let Some(base_local) = o.local() else {
             return err(self.file, m.span, "this assignment target is not supported yet in the MIR builder");
         };
-        self.field_place(base_local, &ot, m.property.name.as_str(), m.span)
+        let place = self.field_place(base_local, &ot, m.property.name.as_str(), m.span)?;
+        let this = matches!(m.object, Expression::ThisExpression(_));
+        self.publish_guard_field(o, &ot, m.property.name.as_str(), this);
+        Ok(place)
+    }
+
+    /// A store into a field of a type the program publishes, which may be a
+    /// published object and so an immutable one: the guard throws node's
+    /// frozen-object `TypeError` before the store. A constructor's own `this`
+    /// is the object being built, which nothing has published yet.
+    pub(in crate::build) fn publish_guard_field(&mut self, object: Operand, ot: &Ty, prop: &str, this: bool) {
+        if !self.a.publish_guarded(ot) || (this && self.body.name.ends_with(".ctor")) {
+            return;
+        }
+        let what = match ot.inner() {
+            Ty::Class(c) => format!("#<{}>", self.class_js_name(c)),
+            _ => "#<Object>".to_string(),
+        };
+        let message = self.intern(&format!("Cannot assign to read only property '{prop}' of object '{what}'"));
+        let rv = self.call_with(
+            Callee::Runtime("ts_publish_guard"),
+            vec![object, Operand::Const(Const::Str(message))],
+            Ty::Void,
+            Repr::Int,
+        );
+        self.emit(StmtKind::Eval(rv));
+        self.used_rt.insert("ts_publish_guard");
+    }
+
+    /// The same for a published array's element, an index the message names.
+    pub(in crate::build) fn publish_guard_index(&mut self, array: Operand, ot: &Ty, index: Operand, index_ty: &Ty, index_repr: Repr) {
+        if !self.a.publish_guarded(ot) {
+            return;
+        }
+        let (rv, t, r) = self.convert(RValue::Use(index), index_ty.clone(), index_repr, &Ty::Num, Repr::F64);
+        let index = self.materialise(rv, t, r);
+        let rv = self.call_with(Callee::Runtime("ts_publish_guard_index"), vec![array, index], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        self.used_rt.insert("ts_publish_guard_index");
     }
 
     /// The place a member is at where its object is a name rather than a
@@ -369,9 +407,18 @@ impl<'a> Builder<'a> {
         if matches!(ot.inner(), Ty::Shape(_) | Ty::Class(_))
             && let Some(name) = self.evaluated_index_key(&m.expression)?
         {
-            return self.field_place(base_local, &ot, &name, m.span);
+            let place = self.field_place(base_local, &ot, &name, m.span)?;
+            self.publish_guard_field(o, &ot, &name, false);
+            return Ok(place);
         }
         let (irv, it, ir) = self.expr(&m.expression)?;
+        let irv = if matches!(ot.inner(), Ty::Array(_)) && self.a.publish_guarded(&ot) {
+            let index = self.materialise(irv, it.clone(), ir);
+            self.publish_guard_index(o.clone(), &ot, index.clone(), &it, ir);
+            RValue::Use(index)
+        } else {
+            irv
+        };
         let num = it.is_num();
         let idx = self.materialise(irv, it, ir);
         match ot.inner() {
