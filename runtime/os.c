@@ -52,6 +52,7 @@ static int setpriority(int which, id_t who, int prio) {
 #endif
 
 #if defined(__APPLE__)
+#include <mach/mach.h>
 #include <mach/mach_host.h>
 #include <sys/sysctl.h>
 #elif defined(__wasi__)
@@ -229,7 +230,7 @@ double ts_os_totalmem(void) {
 double ts_os_freemem(void) {
 #if defined(__APPLE__)
   vm_statistics_data_t info;
-  mach_msg_type_number_t count = sizeof info / sizeof natural_t;
+  mach_msg_type_number_t count = sizeof info / sizeof(natural_t);
   if (host_statistics(mach_host_self(), HOST_VM_INFO, (host_info_t)&info, &count) !=
       KERN_SUCCESS)
     return 0;
@@ -412,15 +413,41 @@ TsArray *ts_os_cpus(const TsElemOps *ops, const TsElemOps *times_ops) {
   (void)times_ops;
   TsArray *out = ts_array_new(TS_PTR, 0, ops);
 #if defined(__APPLE__)
-  long n = sysconf(_SC_NPROCESSORS_ONLN);
-  for (long i = 0; i < (n > 0 ? n : 1); i++) {
+  // libuv's `uv_cpu_info`, which is node's: the brand string, the per-core
+  // ticks Mach keeps, and 2400 MHz where the kernel has no frequency to give,
+  // which is every Apple Silicon machine.
+  long ticks = sysconf(_SC_CLK_TCK);
+  double mul = ticks > 0 ? (double)(1000 / ticks) : 10.0;
+  char model[512];
+  size_t size = sizeof model;
+  if (sysctlbyname("machdep.cpu.brand_string", model, &size, NULL, 0) != 0) {
+    size = sizeof model;
+    if (sysctlbyname("hw.model", model, &size, NULL, 0) != 0) return out;
+  }
+  uint64_t hz = 0;
+  size = sizeof hz;
+  sysctlbyname("hw.cpufrequency", &hz, &size, NULL, 0);
+  if (hz == 0) hz = 2400000000U;
+  natural_t count = 0;
+  mach_msg_type_number_t words = 0;
+  processor_cpu_load_info_data_t *load = NULL;
+  if (host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &count,
+                          (processor_info_array_t *)&load, &words) != KERN_SUCCESS)
+    return out;
+  for (natural_t i = 0; i < count; i++) {
     TsRecCpuTimes *t = ts_alloc((int64_t)sizeof *t);
+    t->user = (double)load[i].cpu_ticks[CPU_STATE_USER] * mul;
+    t->nice = (double)load[i].cpu_ticks[CPU_STATE_NICE] * mul;
+    t->sys = (double)load[i].cpu_ticks[CPU_STATE_SYSTEM] * mul;
+    t->idle = (double)load[i].cpu_ticks[CPU_STATE_IDLE] * mul;
+    t->irq = 0;
     TsRecCpuInfo *c = ts_alloc((int64_t)sizeof *c);
-    c->model = ts_str_new_lit("unknown");
-    c->speed = 0;
+    c->model = ts_str_new_lit(model);
+    c->speed = (double)(hz / 1000000);
     c->times = t;
     ts_store_ptr(ts_array_push_slot(out), c);
   }
+  vm_deallocate(mach_task_self(), (vm_address_t)load, words * sizeof(integer_t));
   return out;
 #else
   // Ticks to milliseconds, which is what node reports. `_SC_CLK_TCK` is 100
