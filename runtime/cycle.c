@@ -217,7 +217,9 @@ int32_t tsi_traceable(TsCounted *h) { return traceable(h); }
 // reference the trial decrement took, and one it did not is still owed it.
 // A traceable value outside the walk is an old one during a young collection.
 static inline int followed(const TsCounted *h) {
-  return traceable(h) && !(young && is_old(h));
+  // The header bit before the thread-local: most children are not old, and
+  // on Darwin every read of a thread-local is a call.
+  return traceable(h) && !(is_old(h) && young);
 }
 
 int32_t tsi_followed(TsCounted *h) { return h && followed(h); }
