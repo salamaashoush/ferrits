@@ -979,8 +979,8 @@ pub fn insert(body: &mut Body, slots: &Slots) -> Report {
     mark_element_borrows(body);
     mark_slot_borrows(body, &slots.effects);
     mark_sum_borrows(body);
-    mark_field_region_borrows(body);
-    mark_chain_borrows(body);
+    mark_field_region_borrows(body, &slots.effects);
+    mark_chain_borrows(body, &slots.effects);
     let mut report = Report { dups: 0, drops: 0, cancelled: 0 };
     // A body that owns nothing counted usually has nothing to do, and skipping
     // it is most of what makes this pass cheap. It is not enough on its own: a
@@ -4747,7 +4747,7 @@ fn mark_held_field_borrows(body: &mut Body, slots: &Slots) {
 /// any other way, an element borrowed out of an array for a stretch of its
 /// own, is refused rather than reasoned about, which is why this runs after
 /// every other borrow has been decided.
-fn mark_field_region_borrows(body: &mut Body) {
+fn mark_field_region_borrows(body: &mut Body, fx: &crate::effects::Effects) {
     if body.name.ends_with(".ctor")
         || body.is_async || body.is_generator || body.coroutine.is_some()
     {
@@ -4818,7 +4818,7 @@ fn mark_field_region_borrows(body: &mut Body) {
                 }
             }
         }
-        if !field_region_holds(body, &group, base, &live_out, false) {
+        if !field_region_holds(body, &group, base, &live_out, false, fx) {
             continue;
         }
         for &l in &group {
@@ -4848,7 +4848,7 @@ fn mark_field_region_borrows(body: &mut Body) {
 /// off one root, a copy of a member, or a null, closed over all three; the
 /// root is an object the frame holds, as `holds_the_object` says, and every
 /// member borrows it so that it is live wherever they are.
-fn mark_chain_borrows(body: &mut Body) {
+fn mark_chain_borrows(body: &mut Body, fx: &crate::effects::Effects) {
     if body.name.ends_with(".ctor")
         || body.is_async || body.is_generator || body.coroutine.is_some()
     {
@@ -4975,7 +4975,7 @@ fn mark_chain_borrows(body: &mut Body) {
     let mut marked: Vec<(LocalId, LocalId)> = Vec::new();
     for (set, the_root, ok) in groups {
         let Some(r) = the_root else { continue };
-        if !ok || !field_region_holds(body, &set, r, &live_out, true) {
+        if !ok || !field_region_holds(body, &set, r, &live_out, true, fx) {
             continue;
         }
         for l in set {
@@ -5046,8 +5046,37 @@ fn field_region_holds(
     base: LocalId,
     live_out: &HashMap<BlockId, HashSet<LocalId>>,
     escapes: bool,
+    fx: &crate::effects::Effects,
 ) -> bool {
     let in_group = |l: &LocalId| group.contains(l);
+    // The fields the group was read through: a call whose summary writes none
+    // of them, and moves nothing in, leaves every value the group names where
+    // it was. The object they were read off is the frame's either way, so no
+    // call can let it go.
+    let mut keys: Vec<crate::effects::FieldKey> = Vec::new();
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            if let StmtKind::Assign(Place::Local(l), RValue::Load(Place::Field { owner, index, .. })) = &st.kind
+                && group.contains(l)
+            {
+                let k = fx.field_key(owner, *index);
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
+            }
+        }
+    }
+    let call_leaves = |func: &Callee, args: &[Operand]| -> bool {
+        if args.iter().any(|o| matches!(o, Operand::Move(_))) {
+            return false;
+        }
+        let summary = fx.of_call(body, func, args);
+        !summary.all && !keys.iter().any(|k| summary.may(&crate::effects::Effect::Field(k.clone())))
+    };
+    let statement_leaves = |k: &StmtKind| match k {
+        StmtKind::Assign(_, RValue::Call { func, args }) | StmtKind::Eval(RValue::Call { func, args }) => call_leaves(func, args),
+        _ => false,
+    };
     for (bi, blk) in body.blocks.iter().enumerate() {
         let mut live: HashSet<LocalId> =
             live_out.get(&(bi as BlockId)).cloned().unwrap_or_default();
@@ -5066,7 +5095,13 @@ fn field_region_holds(
                     return false;
                 }
             }
-            Term::Call { .. } | Term::Await { .. } | Term::Yield { .. } => {
+            Term::Call { func, args, dest, .. } => {
+                let into_group = matches!(dest, Some(Place::Local(d)) if group.contains(d));
+                if (read || live.iter().any(in_group)) && (into_group || !call_leaves(func, args)) {
+                    return false;
+                }
+            }
+            Term::Await { .. } | Term::Yield { .. } => {
                 if read || live.iter().any(in_group) {
                     return false;
                 }
@@ -5078,10 +5113,10 @@ fn field_region_holds(
         live.extend(ends);
         for st in blk.stmts.iter().rev() {
             let (reads, writes) = statement_effects(&st.kind);
-            if live.iter().any(in_group) && replaces_a_field(&st.kind, base) {
+            if live.iter().any(in_group) && replaces_a_field(&st.kind, base, &keys, fx) && !statement_leaves(&st.kind) {
                 return false;
             }
-            if reads.iter().any(in_group) && !field_borrow_use_is_safe(&st.kind, group) {
+            if reads.iter().any(in_group) && !field_borrow_use_is_safe(&st.kind, group) && !statement_leaves(&st.kind) {
                 return false;
             }
             if let Some(w) = writes {
@@ -5096,11 +5131,18 @@ fn field_region_holds(
 /// A statement that could write a field of the object a borrow was read off,
 /// or let the object go: a call that is not a lookup, a store into any
 /// field, and an assignment to the local holding the object.
-fn replaces_a_field(k: &StmtKind, base: LocalId) -> bool {
+fn replaces_a_field(k: &StmtKind, base: LocalId, keys: &[crate::effects::FieldKey], fx: &crate::effects::Effects) -> bool {
     if statement_calls(k) && !readonly_call(k) {
         return true;
     }
     match k {
+        // Another class's field, or another field of this one, is another
+        // slot: what it held going is no reference the group was read
+        // through. A structural layout may be read under another view, so
+        // any store into one is the field as far as this can tell.
+        StmtKind::Assign(Place::Field { owner: owner @ FieldOwner::Class(_), index, .. }, _) => {
+            keys.contains(&fx.field_key(owner, *index))
+        }
         StmtKind::Assign(Place::Field { .. }, _) => true,
         StmtKind::Assign(Place::Local(w), _) => *w == base,
         StmtKind::Assign(_, RValue::NapiCall(_) | RValue::NapiNew(_))
