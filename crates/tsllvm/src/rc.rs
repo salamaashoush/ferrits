@@ -980,6 +980,7 @@ pub fn insert(body: &mut Body, slots: &Slots) -> Report {
     mark_slot_borrows(body, &slots.effects);
     mark_sum_borrows(body);
     mark_field_region_borrows(body);
+    mark_chain_borrows(body);
     let mut report = Report { dups: 0, drops: 0, cancelled: 0 };
     // A body that owns nothing counted usually has nothing to do, and skipping
     // it is most of what makes this pass cheap. It is not enough on its own: a
@@ -989,6 +990,7 @@ pub fn insert(body: &mut Body, slots: &Slots) -> Report {
     // leaked precisely the value that was replaced.
     if !(0..body.locals.len() as LocalId).any(|l| counted(body, l))
         && !overwrites_a_counted_slot(body, slots)
+        && !body.blocks.iter().any(|blk| escaping_borrow(body, &blk.term).is_some())
     {
         return report;
     }
@@ -2990,6 +2992,16 @@ fn rewrite_block(
                 term_dup.push(l);
             }
         }
+        // A borrow handed on by a `return` or a `throw`, which only a chain's
+        // proof allows: the value is still its container's here, and whoever
+        // receives it is owed a reference of its own. The operand itself and
+        // not what `through_borrows` adds, which is the container kept alive
+        // for it and is not handed anywhere.
+        if let Some(l) = escaping_borrow(body, &body.blocks[b as usize].term)
+            && !term_dup.contains(&l)
+        {
+            term_dup.push(l);
+        }
     }
     let mut term_made: Vec<LocalId> = Vec::new();
     if let Some(w) = terminator_writes(&body.blocks[b as usize].term) {
@@ -3378,6 +3390,15 @@ fn counted_operand(body: &Body, o: &Operand) -> bool {
 
 /// Whether a terminator merely inspects the values it reads, rather than
 /// handing them on to someone who will release them.
+/// The borrowed local a `return` or a `throw` hands on, which then needs a
+/// reference of its own.
+fn escaping_borrow(body: &Body, t: &Term) -> Option<LocalId> {
+    let (Term::Return(Some(o)) | Term::Throw { value: o, .. }) = t else { return None };
+    let (Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l))) = o else { return None };
+    let d = &body.locals[*l as usize];
+    (d.borrowed && !d.boxed && !d.cell && rc_managed(&d.ty) && runtime_counts(&d.ty)).then_some(*l)
+}
+
 fn terminator_borrows(t: &Term) -> bool {
     match t {
         // A returned or thrown value goes to whoever catches it.
@@ -4797,7 +4818,7 @@ fn mark_field_region_borrows(body: &mut Body) {
                 }
             }
         }
-        if !field_region_holds(body, &group, base, &live_out) {
+        if !field_region_holds(body, &group, base, &live_out, false) {
             continue;
         }
         for &l in &group {
@@ -4808,6 +4829,162 @@ fn mark_field_region_borrows(body: &mut Body) {
     for (l, base) in marked {
         body.locals[l as usize].borrowed = true;
         body.locals[l as usize].borrows = Some(base);
+    }
+}
+
+/// A walk up a chain of fields, `for (n = start; n; n = n.parent)`, borrowed
+/// from the object it started at.
+///
+/// `mark_field_region_borrows` wants every definition of a local read off one
+/// object, and a walk reads each step off the step before, so every link paid
+/// an increment and a release: `getSourceFileOfNode` and the conditional-type
+/// walk in `getTypeFromTypeNode` spent all of their counting there. The value
+/// in each local is held by a field of the value before it, back to the
+/// object the walk began at, so while no field is written and nothing but a
+/// lookup is called anywhere one of them is live, every value the walk can
+/// name is still held: the root by the frame, each link by the link before.
+///
+/// The group is the locals defined only by a class field read off a member or
+/// off one root, a copy of a member, or a null, closed over all three; the
+/// root is an object the frame holds, as `holds_the_object` says, and every
+/// member borrows it so that it is live wherever they are.
+fn mark_chain_borrows(body: &mut Body) {
+    if body.name.ends_with(".ctor")
+        || body.is_async || body.is_generator || body.coroutine.is_some()
+    {
+        return;
+    }
+    let written = written_locals(body);
+    let eligible = |l: LocalId| -> bool {
+        let d = &body.locals[l as usize];
+        !d.borrowed && !d.boxed && !d.cell && !d.on_stack && !body.params.contains(&l)
+            && counted(body, l)
+    };
+    #[derive(Clone, Copy)]
+    enum Def {
+        Load(LocalId),
+        Copy(LocalId),
+        Null,
+    }
+    let n = body.locals.len();
+    let mut defs: Vec<Vec<Def>> = vec![Vec::new(); n];
+    let mut other = vec![false; n];
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            let StmtKind::Assign(Place::Local(l), rv) = &st.kind else { continue };
+            let d = match rv {
+                RValue::Use(Operand::Const(Const::Undef | Const::Null)) => Some(Def::Null),
+                RValue::Load(Place::Field { base, owner: FieldOwner::Class(_), .. }) => Some(Def::Load(*base)),
+                RValue::Use(o) => match o.place() {
+                    Some(Place::Local(m)) => Some(Def::Copy(*m)),
+                    _ => None,
+                },
+                RValue::Load(Place::Local(m)) => Some(Def::Copy(*m)),
+                _ => None,
+            };
+            match d {
+                Some(d) => defs[*l as usize].push(d),
+                None => other[*l as usize] = true,
+            }
+        }
+        if let Some(l) = terminator_writes(&blk.term) {
+            other[l as usize] = true;
+        }
+    }
+    // The candidates: eligible, defined only in the three ways, and reading at
+    // least one field so that a group is a walk and not a copy.
+    let mut member: Vec<bool> = (0..n as LocalId)
+        .map(|l| eligible(l) && !other[l as usize] && !defs[l as usize].is_empty())
+        .collect();
+    // What lies outside a candidate's definitions has to be its one root.
+    let mut root: Vec<Option<LocalId>> = vec![None; n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for l in 0..n {
+            if !member[l] {
+                continue;
+            }
+            let mut ok = true;
+            let mut outside: Option<LocalId> = None;
+            for d in &defs[l] {
+                let from = match *d {
+                    Def::Load(b) | Def::Copy(b) => b,
+                    Def::Null => continue,
+                };
+                if member[from as usize] {
+                    continue;
+                }
+                if !holds_the_object(body, from, &written) || outside.is_some_and(|o| o != from) {
+                    ok = false;
+                    break;
+                }
+                outside = Some(from);
+            }
+            if !ok {
+                member[l] = false;
+                changed = true;
+                continue;
+            }
+            root[l] = outside;
+        }
+    }
+    // Members joined by a definition are one group, and a group has one root.
+    let mut group_of: Vec<Option<usize>> = vec![None; n];
+    let mut groups: Vec<(HashSet<LocalId>, Option<LocalId>, bool)> = Vec::new();
+    for start in 0..n {
+        if !member[start] || group_of[start].is_some() {
+            continue;
+        }
+        let id = groups.len();
+        let mut set: HashSet<LocalId> = HashSet::default();
+        let mut todo = vec![start as LocalId];
+        let mut the_root: Option<LocalId> = None;
+        let mut mixed = false;
+        let mut loads = false;
+        while let Some(l) = todo.pop() {
+            if !set.insert(l) {
+                continue;
+            }
+            group_of[l as usize] = Some(id);
+            if let Some(r) = root[l as usize] {
+                if the_root.is_some_and(|t| t != r) {
+                    mixed = true;
+                }
+                the_root = Some(r);
+            }
+            for d in &defs[l as usize] {
+                match *d {
+                    Def::Load(b) => {
+                        loads = true;
+                        if member[b as usize] { todo.push(b); }
+                    }
+                    Def::Copy(b) => if member[b as usize] { todo.push(b) },
+                    Def::Null => {}
+                }
+            }
+            for (m, ds) in defs.iter().enumerate() {
+                if member[m] && ds.iter().any(|d| matches!(*d, Def::Load(b) | Def::Copy(b) if b == l)) {
+                    todo.push(m as LocalId);
+                }
+            }
+        }
+        groups.push((set, the_root, !mixed && loads));
+    }
+    let live_out = live_out_sets(body);
+    let mut marked: Vec<(LocalId, LocalId)> = Vec::new();
+    for (set, the_root, ok) in groups {
+        let Some(r) = the_root else { continue };
+        if !ok || !field_region_holds(body, &set, r, &live_out, true) {
+            continue;
+        }
+        for l in set {
+            marked.push((l, r));
+        }
+    }
+    for (l, r) in marked {
+        body.locals[l as usize].borrowed = true;
+        body.locals[l as usize].borrows = Some(r);
     }
 }
 
@@ -4868,6 +5045,7 @@ fn field_region_holds(
     group: &HashSet<LocalId>,
     base: LocalId,
     live_out: &HashMap<BlockId, HashSet<LocalId>>,
+    escapes: bool,
 ) -> bool {
     let in_group = |l: &LocalId| group.contains(l);
     for (bi, blk) in body.blocks.iter().enumerate() {
@@ -4881,8 +5059,10 @@ fn field_region_holds(
             // across it, and a return or a throw keeps what it names.
             Term::Goto(_) | Term::If { .. } | Term::Switch { .. } | Term::Unreachable
             | Term::Resume | Term::Park => {}
+            // Unless the value may leave with an increment of its own, which
+            // `rewrite_block` gives a borrow a return or a throw names.
             Term::Return(_) | Term::Throw { .. } => {
-                if read {
+                if read && !escapes {
                     return false;
                 }
             }
