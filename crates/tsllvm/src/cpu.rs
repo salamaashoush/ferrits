@@ -246,6 +246,12 @@ impl Config {
                 String::from_utf8_lossy(&output.stderr)
             ));
         }
+        // x86's front end refuses a feature it does not know; AArch64's lets
+        // it through to the backend, which says so on stderr and drops it.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if let Some(line) = stderr.lines().find(|l| l.contains("is not a recognized feature")) {
+            return Err(line.trim().to_string());
+        }
         let ir = std::fs::read_to_string(&file.0).map_err(|e| e.to_string())?;
         let definition = ir
             .lines()
