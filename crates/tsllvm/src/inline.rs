@@ -1,6 +1,7 @@
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::mir::*;
+use crate::ty::Ty;
 
 mod scalar;
 mod unswitch;
@@ -15,6 +16,9 @@ const SMALL_BODY_COST: usize = MAX_LOCALS + MAX_STATEMENTS + MAX_BLOCKS;
 struct Template {
     locals: Vec<LocalDecl>,
     params: Vec<LocalId>,
+    /// The parameters the body never assigns, which a call may hand its own
+    /// local for rather than a copy of it.
+    fixed: Vec<bool>,
     stmts: Vec<Stmt>,
     result: Option<Operand>,
 }
@@ -22,7 +26,121 @@ struct Template {
 struct Flow {
     locals: Vec<LocalDecl>,
     params: Vec<LocalId>,
+    fixed: Vec<bool>,
     blocks: Vec<Block>,
+}
+
+/// Which of `params` nothing in `blocks` assigns.
+fn fixed_params(params: &[LocalId], blocks: &[Block]) -> Vec<bool> {
+    let mut written: HashSet<LocalId> = HashSet::default();
+    for block in blocks {
+        for stmt in &block.stmts {
+            if let StmtKind::Assign(Place::Local(l), _) = &stmt.kind { written.insert(*l); }
+        }
+        if let Term::Call { dest: Some(Place::Local(l)), .. } = &block.term { written.insert(*l); }
+    }
+    params.iter().map(|p| !written.contains(p)).collect()
+}
+
+/// The temporaries of an inlined body that are only ever a copy of a parameter
+/// nothing writes, folded into that parameter.
+///
+/// The builder evaluates an argument into a temporary before a call, so a body
+/// passing its parameter on holds it twice, and once inlined the temporary is a
+/// counted copy of the caller's local where the parameter is the local itself.
+/// One assignment of a value nothing changes is that value wherever it is read,
+/// in a loop or not.
+fn fold_param_copies(locals: &[LocalDecl], params: &[LocalId], fixed: &[bool], blocks: &mut [Block]) {
+    let mut defs: HashMap<LocalId, u32> = HashMap::default();
+    for block in blocks.iter() {
+        for stmt in &block.stmts {
+            if let StmtKind::Assign(Place::Local(l), _) = &stmt.kind { *defs.entry(*l).or_default() += 1; }
+        }
+        if let Term::Call { dest: Some(Place::Local(l)), .. } = &block.term { *defs.entry(*l).or_default() += 2; }
+    }
+    let fixed: HashSet<LocalId> = params.iter().zip(fixed).filter(|(_, f)| **f).map(|(p, _)| *p).collect();
+    let mut alias: HashMap<LocalId, LocalId> = HashMap::default();
+    loop {
+        let mut grew = false;
+        for block in blocks.iter() {
+            for stmt in &block.stmts {
+                let StmtKind::Assign(Place::Local(t), RValue::Use(Operand::Copy(Place::Local(from)))) = &stmt.kind else { continue };
+                let root = alias.get(from).copied().unwrap_or(*from);
+                if alias.contains_key(t) || params.contains(t) || defs.get(t) != Some(&1) || !fixed.contains(&root) {
+                    continue;
+                }
+                let (decl, want) = (&locals[*t as usize], &locals[root as usize]);
+                let same = decl.ty == want.ty || matches!((&decl.ty, &want.ty), (Ty::Class(_), Ty::Class(_)));
+                if decl.boxed || decl.cell || !same { continue; }
+                alias.insert(*t, root);
+                grew = true;
+            }
+        }
+        if !grew { break; }
+    }
+    if alias.is_empty() { return; }
+    let subst = |l: &mut LocalId| if let Some(&to) = alias.get(l) { *l = to };
+    let place = |p: &mut Place| match p {
+        Place::Local(l) | Place::Field { base: l, .. } => subst(l),
+        _ => {}
+    };
+    let operand = |o: &mut Operand| if let Operand::Copy(p) = o { place(p) };
+    for block in blocks.iter_mut() {
+        block.stmts.retain(|stmt| !matches!(&stmt.kind,
+            StmtKind::Assign(Place::Local(t), _) | StmtKind::StorageLive(t) | StmtKind::StorageDead(t) if alias.contains_key(t)));
+        for stmt in &mut block.stmts {
+            match &mut stmt.kind {
+                StmtKind::Assign(p, rv) => { place(p); operands(rv, operand); }
+                StmtKind::Eval(rv) => { operands(rv, operand); }
+                _ => {}
+            }
+        }
+        match &mut block.term {
+            Term::If { cond, .. } => operand(cond),
+            Term::Switch { scrutinee, .. } => operand(scrutinee),
+            Term::Call { args, .. } => args.iter_mut().for_each(operand),
+            Term::Return(Some(value)) | Term::Throw { value, .. } => operand(value),
+            _ => {}
+        }
+    }
+}
+
+/// Where each parameter of an inlined body lives in the caller: the caller's
+/// own local where the body never writes the parameter and the argument is a
+/// plain local the inlined code cannot change, and a fresh copy otherwise.
+///
+/// The copy was a counted local of its own, so an argument the callee only
+/// borrowed took an increment at the call and a release where the inlined body
+/// last read it, which a call left out of line never paid. Reading the
+/// caller's local instead, the count is the caller's and liveness carries it.
+/// A cell or a global may change under a call the inlined body makes, and an
+/// argument of another type may be held another way, so those keep the copy.
+fn bind_params(
+    body: &Body,
+    locals: &[LocalDecl],
+    params: &[LocalId],
+    fixed: &[bool],
+    args: &[Operand],
+    offset: LocalId,
+) -> (HashMap<LocalId, LocalId>, Vec<(LocalId, Operand)>) {
+    let mut subst = HashMap::default();
+    let mut copies = Vec::new();
+    for ((&param, arg), &fixed) in params.iter().zip(args).zip(fixed) {
+        let shared = match arg {
+            Operand::Copy(Place::Local(a)) if fixed => {
+                let decl = &body.locals[*a as usize];
+                let want = &locals[param as usize].ty;
+                let same = decl.ty == *want || matches!((&decl.ty, want), (Ty::Class(_), Ty::Class(_)));
+                (!decl.boxed && !decl.cell && decl.borrows.is_none() && same).then_some(*a)
+            }
+            _ => None,
+        };
+        match shared {
+            Some(a) => { subst.insert(param, a); }
+            None => copies.push((param + offset, arg.clone())),
+        }
+    }
+    (subst, copies)
 }
 
 fn eligible(body: &Body) -> bool {
@@ -36,16 +154,20 @@ fn simple(o: &Operand) -> bool {
     matches!(o, Operand::Copy(Place::Local(_) | Place::Global(_) | Place::Field { .. }) | Operand::Const(_))
 }
 
-fn rename_place(place: &mut Place, offset: LocalId) {
+fn rename_local(l: &mut LocalId, offset: LocalId, subst: &HashMap<LocalId, LocalId>) {
+    *l = subst.get(l).copied().unwrap_or(*l + offset);
+}
+
+fn rename_place(place: &mut Place, offset: LocalId, subst: &HashMap<LocalId, LocalId>) {
     match place {
-        Place::Local(l) | Place::Field { base: l, .. } => *l += offset,
+        Place::Local(l) | Place::Field { base: l, .. } => rename_local(l, offset, subst),
         Place::Global(_) => {}
         _ => unreachable!(),
     }
 }
 
-fn rename_operand(operand: &mut Operand, offset: LocalId) {
-    if let Operand::Copy(place) = operand { rename_place(place, offset); }
+fn rename_operand(operand: &mut Operand, offset: LocalId, subst: &HashMap<LocalId, LocalId>) {
+    if let Operand::Copy(place) = operand { rename_place(place, offset, subst); }
 }
 
 fn outer_unwind(body: &Body, unwind: Option<BlockId>) -> bool {
@@ -88,7 +210,9 @@ fn flow(body: &Body) -> Option<Flow> {
             _ => return None,
         }
     }
-    Some(Flow { locals: body.locals.clone(), params: body.params.clone(), blocks })
+    let fixed = fixed_params(&body.params, &blocks);
+    fold_param_copies(&body.locals, &body.params, &fixed, &mut blocks);
+    Some(Flow { locals: body.locals.clone(), params: body.params.clone(), fixed, blocks })
 }
 
 fn operands(rv: &mut RValue, mut visit: impl FnMut(&mut Operand)) -> bool {
@@ -131,7 +255,13 @@ fn template(body: &Body) -> Option<Template> {
             && !crate::rt::find(name).is_some_and(|r| r.flags.has(crate::rt::Flag::NOUNWIND))
         { return None; }
     }
-    Some(Template { locals: body.locals.clone(), params: body.params.clone(), stmts, result: result.clone() })
+    let fixed = fixed_params(&body.params, std::slice::from_ref(first));
+    let mut block = first.clone();
+    block.stmts = stmts;
+    block.term = Term::Return(result.clone());
+    fold_param_copies(&body.locals, &body.params, &fixed, std::slice::from_mut(&mut block));
+    let Term::Return(result) = block.term else { unreachable!() };
+    Some(Template { locals: body.locals.clone(), params: body.params.clone(), fixed, stmts: block.stmts, result })
 }
 
 fn expand_flow(body: &mut Body, index: usize, flow: &Flow, out: &mut Vec<Stmt>) {
@@ -139,17 +269,18 @@ fn expand_flow(body: &mut Body, index: usize, flow: &Flow, out: &mut Vec<Stmt>) 
     let span = body.blocks[index].span;
     let offset = body.locals.len() as LocalId;
     let entry = body.blocks.len() as BlockId;
+    let (subst, copies) = bind_params(body, &flow.locals, &flow.params, &flow.fixed, &args, offset);
     body.locals.extend(flow.locals.iter().cloned());
-    let rename = |o: &mut Operand| rename_operand(o, offset);
-    for (&param, arg) in flow.params.iter().zip(args) {
-        out.push(Stmt::new(StmtKind::Assign(Place::Local(param + offset), RValue::Use(arg)), span));
+    let rename = |o: &mut Operand| rename_operand(o, offset, &subst);
+    for (local, arg) in copies {
+        out.push(Stmt::new(StmtKind::Assign(Place::Local(local), RValue::Use(arg)), span));
     }
     for mut block in flow.blocks.clone() {
         for stmt in &mut block.stmts {
             match &mut stmt.kind {
-                StmtKind::Assign(place, rv) => { rename_place(place, offset); operands(rv, rename); }
+                StmtKind::Assign(place, rv) => { rename_place(place, offset, &subst); operands(rv, rename); }
                 StmtKind::Eval(rv) => { operands(rv, rename); }
-                StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => *l += offset,
+                StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => rename_local(l, offset, &subst),
                 _ => unreachable!(),
             }
         }
@@ -163,7 +294,7 @@ fn expand_flow(body: &mut Body, index: usize, flow: &Flow, out: &mut Vec<Stmt>) 
             }
             Term::Call { args, dest, ret, unwind: pad, .. } => {
                 for arg in args { rename(arg); }
-                if let Some(Place::Local(l)) = dest { *l += offset; }
+                if let Some(Place::Local(l)) = dest { rename_local(l, offset, &subst); }
                 *ret += entry;
                 // The callee has no handler of its own. Counting has not run
                 // yet, so the caller's unwind edge will release both frames'
@@ -192,17 +323,18 @@ fn expand_flow(body: &mut Body, index: usize, flow: &Flow, out: &mut Vec<Stmt>) 
 
 fn expand(body: &mut Body, template: &Template, args: &[Operand], dest: Option<Place>, span: oxc_span::Span) -> Vec<Stmt> {
     let offset = body.locals.len() as LocalId;
+    let (subst, copies) = bind_params(body, &template.locals, &template.params, &template.fixed, args, offset);
     body.locals.extend(template.locals.iter().cloned());
-    let rename = |o: &mut Operand| rename_operand(o, offset);
+    let rename = |o: &mut Operand| rename_operand(o, offset, &subst);
     let mut out = Vec::new();
-    for (&param, arg) in template.params.iter().zip(args) {
-        out.push(Stmt::new(StmtKind::Assign(Place::Local(param + offset), RValue::Use(arg.clone())), span));
+    for (local, arg) in copies {
+        out.push(Stmt::new(StmtKind::Assign(Place::Local(local), RValue::Use(arg)), span));
     }
     for mut stmt in template.stmts.clone() {
         match &mut stmt.kind {
-            StmtKind::Assign(place, rv) => { rename_place(place, offset); operands(rv, rename); }
+            StmtKind::Assign(place, rv) => { rename_place(place, offset, &subst); operands(rv, rename); }
             StmtKind::Eval(rv) => { operands(rv, rename); }
-            StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => *l += offset,
+            StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => rename_local(l, offset, &subst),
             _ => unreachable!(),
         }
         out.push(stmt);
