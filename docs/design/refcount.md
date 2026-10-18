@@ -207,42 +207,6 @@ typed at the value rather than as bits: `ToBits` erased the type, so the
 ordinary container rule never took a reference for it and the map held a
 dangling pointer.
 
-### A class that lives for the program is not counted
-
-A class whose `implements` clause names `ProgramLifetime` from
-`@scriptc/types` promises that its instances, and its subclasses', are kept
-until the process exits. A compiler's syntax tree, symbols and types are the
-shape: allocated by the million, never let go of, and most of the heap. Counting
-them buys nothing and costs a dup and a release at every read, and as
-candidates for the collector they made every collection a walk over the whole
-program. The marker is scriptc's, and a program written for scriptc says it in
-the type; honouring it changes memory and nothing node would observe.
-
-`Analysis::program_lifetime` is the set, computed once every generic class is
-instantiated, because a subclass made late is under its root's promise like
-any other. An instance comes from `ts_alloc_lasting`, persistent from the
-start, so a retain or a release that reaches one through a wider type is the
-no-op it is for a literal, and none is written where the type is the class:
-`rc::program_lifetime` takes such a local and such a slot out of `counted` and
-`overwritten`. That makes the allocation the invariant. An instance with a live
-count would be freed by the first release that reached it through an array's
-element, while every reference typed as the class still held it, so the clone
-of one comes from the same helper. The leak sanitiser is told about each, which
-keeps it and everything it holds out of the report.
-
-What it holds is counted as usual: a node's array of children is an array.
-Persistent is not published, which is why the colour stays black: a publish
-still walks one once, making the arrays inside it persistent too and the node
-white, and a share marks it gray rather than reading a count that is no mark
-(`ts_share_lifetime`). The cycle collector never sees one; see
-[the collector](#the-cycle-collector) and `cycle.rs`.
-
-On tsc-ts checking its own source, which marks its tree, symbols, types,
-signatures, links and flow nodes this way, honouring the marker took the run
-from 14.4 billion instructions to 9.95 billion, under scriptc's 11.85 for the
-same binary's source, and the collector's walk, its buffering and the releases
-of those objects left the profile entirely.
-
 ## Borrowing: what needs no count of its own
 
 Naive counting emits an increment for every borrowed store and a release at

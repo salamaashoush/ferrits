@@ -68,9 +68,6 @@ pub(super) static MEMBERS: &[Rt] = &[
     // array's elements.
     rt("ts_share_mark", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_share_head", "i32", &["ptr"], Flag::NOUNWIND),
-    // The mark on an object of a class that lives for the program, whose
-    // count is persistent from the start and so cannot be the mark.
-    rt("ts_share_lifetime", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_share_elems", "void", &["ptr", "ptr"], Flag::NOUNWIND),
     // The one call from outside a walk, which is a trampoline: the walk is a
     // symbol the emitter wrote and the MIR cannot call one through an address.

@@ -2905,12 +2905,6 @@ pub struct Analysis {
     /// `const Array = globalThis.Array`: one value in JavaScript, so a
     /// reference to the binding resolves as the bare global does.
     pub global_aliases: HashSet<SymbolId>,
-    /// The classes whose instances live until the process exits: one that
-    /// says `implements ProgramLifetime` with the interface from
-    /// `@scriptc/types`, and every class under it. Each is allocated with
-    /// the persistent count, so nothing counts it, the collector never walks
-    /// it, and a reference to one is not an edge of the cycle graph.
-    pub program_lifetime: HashSet<String>,
     /// How a `number` living in an array's payload is held.
     ///
     /// `number[]` is one type, so a function taking one sees every array in
@@ -4697,7 +4691,6 @@ pub struct Options {
 /// value's own type, so what the first pass finds is what the second will.
 pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<Error>> {
     crate::rc::set_native_classes(HashMap::default());
-    crate::rc::set_program_lifetime(HashSet::default());
     let mut boxed = Vec::new();
     let first = analyze_once(graph, opts, &[], &mut boxed);
     if boxed.is_empty() {
@@ -5220,7 +5213,6 @@ fn typed<'a>(
 /// compiler does not make.
 pub fn probe<'a>(graph: &'a Graph<'a>, opts: Options) -> (Analysis, Vec<Error>) {
     crate::rc::set_native_classes(HashMap::default());
-    crate::rc::set_program_lifetime(HashSet::default());
     let first = typed(graph, opts, &[], true);
     let boxed = match &first {
         Ok(inf) => inf.boxed_types(),
@@ -5252,12 +5244,6 @@ fn analyze_once<'a>(
         *boxed_out = inf.boxed_types();
         return Err(inf.errors);
     }
-    // After every generic class is instantiated, so a subclass made late is
-    // under its root's promise like any other: a reference typed as the root
-    // is not counted, and one to an object counted from one is a free while
-    // that reference still holds it.
-    inf.extend_program_lifetime();
-    crate::rc::set_program_lifetime(inf.a.program_lifetime.clone());
 
     // Structural fields have a uniform floating representation. Establish it
     // before inferring their readers; changing it only in finish_layouts leaves

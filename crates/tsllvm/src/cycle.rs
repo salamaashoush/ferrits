@@ -28,12 +28,6 @@
 //! looks externally referenced and survives, which is the direction a
 //! conservative collector has to err in.
 //!
-//! **A class that lives for the program is no node at all.** Its objects are
-//! allocated persistent and never freed, so a cycle through one is never
-//! garbage, and a reference to one is no edge. Leaving them out is what takes
-//! a syntax tree, its symbols and its types out of every collection: they are
-//! most of a compiler's heap and none of what a collection can free.
-//!
 //! **A closure is an edge, and it is the one whose far end is a whole-program
 //! question.** A slot of function type says nothing about which lambda is in
 //! it, so there is one node for every closure and its edges are every captured
@@ -235,7 +229,7 @@ pub fn analyse(
             root = b;
         }
         for k in &a.class_order {
-            if !a.program_lifetime.contains(k) && crate::infer::Infer::derives_from(a, k, &root) {
+            if crate::infer::Infer::derives_from(a, k, &root) {
                 candidate.insert(FieldOwner::Class(k.clone()));
             }
         }
@@ -385,9 +379,6 @@ impl Graph<'_> {
         }
         let classes: Vec<String> = self.a.class_order.clone();
         for c in &classes {
-            if self.a.program_lifetime.contains(c) {
-                continue;
-            }
             let Some(info) = self.a.classes.get(c) else {
                 continue;
             };
@@ -462,9 +453,7 @@ impl Graph<'_> {
                         push(FieldOwner::Closure, out);
                     }
                     for name in &self.a.class_order {
-                        if !self.a.program_lifetime.contains(name)
-                            && crate::infer::Infer::derives_from(self.a, name, c)
-                        {
+                        if crate::infer::Infer::derives_from(self.a, name, c) {
                             push(FieldOwner::Class(name.clone()), out);
                         }
                     }
@@ -474,9 +463,7 @@ impl Graph<'_> {
                 // The field holds whichever class was constructed, so every
                 // one that derives from this is reachable through it.
                 for name in &self.a.class_order {
-                    if !self.a.program_lifetime.contains(name)
-                        && crate::infer::Infer::derives_from(self.a, name, c)
-                    {
+                    if crate::infer::Infer::derives_from(self.a, name, c) {
                         push(FieldOwner::Class(name.clone()), out);
                     }
                 }
@@ -522,9 +509,7 @@ impl Graph<'_> {
             Ty::Union(u) => {
                 if let Some(info) = self.a.unions.get(*u as usize) {
                     for (_, owner) in &info.members {
-                        if !matches!(owner, FieldOwner::Class(c) if self.a.program_lifetime.contains(c)) {
-                            push(owner.clone(), out);
-                        }
+                        push(owner.clone(), out);
                     }
                 }
             }

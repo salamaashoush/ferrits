@@ -28,7 +28,6 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_obj_release", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_free", "void", &["ptr", "i64"], Flag::NOUNWIND),
     rt("ts_alloc", "ptr", &["i64"], Flag::NOUNWIND),
-    rt("ts_alloc_lasting", "ptr", &["i64"], Flag::NOUNWIND),
     rt("ts_alloc_raw", "ptr", &["i64", "i32"], Flag::NOUNWIND),
     rt("ts_oob", "void", &["i64", "i64"], f3(Flag::NORETURN, Flag::COLD, Flag::NOUNWIND)),
     // What an assertion that turned out to be false does. It only throws, so

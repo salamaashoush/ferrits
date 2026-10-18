@@ -8154,9 +8154,6 @@ impl<'a> Infer<'a> {
                 continue;
             }
             let name = self.unique(&local);
-            if declares_program_lifetime(self.graph.unit(self.file), class) {
-                self.a.program_lifetime.insert(name.clone());
-            }
             self.a.class_declarations.insert(name.clone(), (self.file, class.node_id(), Vec::new()));
             self.a.class_scope[file].insert(local, name.clone());
             self.a.class_order.push(name.clone());
@@ -9632,20 +9629,6 @@ impl<'a> Infer<'a> {
             Ty::Class(base) if base != target && Self::derives_from(a, target, base) => Some(base.clone()),
             other if Self::native_of(a, target).as_ref() == Some(other) => Self::native_root(a, target),
             _ => None,
-        }
-    }
-
-    /// Every class under one that declared `ProgramLifetime`, which is what
-    /// the marker promises: instances of the class and of its subclasses.
-    pub(super) fn extend_program_lifetime(&mut self) {
-        if self.a.program_lifetime.is_empty() {
-            return;
-        }
-        let roots: Vec<String> = self.a.program_lifetime.iter().cloned().collect();
-        for c in self.a.class_order.clone() {
-            if roots.iter().any(|r| Self::derives_from(&self.a, &c, r)) {
-                self.a.program_lifetime.insert(c);
-            }
         }
     }
 
@@ -11146,39 +11129,6 @@ pub(super) enum Flat<'a> {
     /// compiled. It stands for however many arguments there turn out to be, so
     /// it is only a call at all where a rest parameter is what receives them.
     Rest(Span, Ty, usize),
-}
-
-/// Whether a class's `implements` clause names `ProgramLifetime` from
-/// `@scriptc/types`, by a named import or through a namespace one.
-///
-/// The package is scriptc's, and the marker is a promise about memory only:
-/// instances are never freed, so counting them buys nothing. A program
-/// written for scriptc says it in the type, and honouring it here changes
-/// nothing node would observe.
-pub(super) fn declares_program_lifetime(unit: &crate::loader::Unit<'_>, class: &Class<'_>) -> bool {
-    const PACKAGE: &str = "@scriptc/types";
-    const MARKER: &str = "ProgramLifetime";
-    let imported = |local: &str, namespace: bool| {
-        unit.program.body.iter().any(|stmt| {
-            let Statement::ImportDeclaration(d) = stmt else { return false };
-            d.source.value.as_str() == PACKAGE
-                && d.specifiers.iter().flatten().any(|sp| match sp {
-                    ImportDeclarationSpecifier::ImportSpecifier(is) => {
-                        !namespace && is.local.name == local && export_name(&is.imported) == MARKER
-                    }
-                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns) => namespace && ns.local.name == local,
-                    ImportDeclarationSpecifier::ImportDefaultSpecifier(_) => false,
-                })
-        })
-    };
-    class.implements.iter().any(|clause| match &clause.expression {
-        TSTypeName::IdentifierReference(id) => imported(&id.name, false),
-        TSTypeName::QualifiedName(q) => {
-            q.right.name == MARKER
-                && matches!(&q.left, TSTypeName::IdentifierReference(ns) if imported(&ns.name, true))
-        }
-        TSTypeName::ThisExpression(_) => false,
-    })
 }
 
 fn export_name(n: &ModuleExportName<'_>) -> String {

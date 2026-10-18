@@ -4659,13 +4659,9 @@ impl<'a> Emitter<'a> {
             other => match self.layout_of(other) {
                 Some(owner) => {
                     let (fields, _) = self.layout_fields(&owner);
-                    let mark = match &owner {
-                        FieldOwner::Class(c) if self.a.program_lifetime.contains(c) => "ts_share_lifetime",
-                        _ => "ts_share_mark",
-                    };
-                    self.rt_used(mark);
+                    self.rt_used("ts_share_mark");
                     let was = self.t();
-                    self.line(format!("{was} = call i32 @{mark}(ptr %p)"));
+                    self.line(format!("{was} = call i32 @ts_share_mark(ptr %p)"));
                     let stop = self.t();
                     self.line(format!("{stop} = icmp ne i32 {was}, 0"));
                     self.line(format!("br i1 {stop}, label %done, label %fields"));
@@ -5467,9 +5463,8 @@ impl<'a> Emitter<'a> {
             self.body.push_str("fresh:\n");
         }
         let dst = self.t();
-        let alloc = self.alloc_symbol(owner);
-        self.rt_used(alloc);
-        self.line(format!("{dst} = call ptr @{alloc}(i64 {size})"));
+        self.rt_used("ts_alloc");
+        self.line(format!("{dst} = call ptr @ts_alloc(i64 {size})"));
         if let Some(k) = self.kind_word(owner) {
             let kp = self.t();
             self.line(format!("{kp} = getelementptr inbounds i8, ptr {dst}, i64 -4"));
@@ -5502,21 +5497,6 @@ impl<'a> Emitter<'a> {
             self.line(format!("store ptr {c}, ptr {dp}"));
         }
         self.line(format!("ret ptr {dst}"));
-    }
-
-    /// What allocates an object of this layout: `ts_alloc`, or for a class
-    /// that lives for the program the one that hands it out persistent.
-    ///
-    /// Every reference typed as such a class goes uncounted, so an instance
-    /// with a live count would be freed by the first release that reached it
-    /// some other way, an array's element going, while those references still
-    /// held it. Its colour stays black, which is what tells it from a
-    /// published value: a publish still walks it once and makes it white.
-    fn alloc_symbol(&self, owner: &FieldOwner) -> &'static str {
-        match owner {
-            FieldOwner::Class(c) if self.a.program_lifetime.contains(c) => "ts_alloc_lasting",
-            _ => "ts_alloc",
-        }
     }
 
     /// The `kind` word a value of this layout is allocated with.
@@ -8558,9 +8538,8 @@ impl<'a> Emitter<'a> {
                 self.line(format!("store i32 {k}, ptr {kp}"));
             }
         } else {
-            let alloc = self.alloc_symbol(&FieldOwner::Class(class.to_string()));
-            self.rt_used(alloc);
-            self.line(format!("{obj} = call ptr @{alloc}(i64 {size})"));
+            self.rt_used("ts_alloc");
+            self.line(format!("{obj} = call ptr @ts_alloc(i64 {size})"));
             if let Some(k) = self.kind_word(&FieldOwner::Class(class.to_string())) {
                 let kp = self.t();
                 self.line(format!("{kp} = getelementptr inbounds i8, ptr {obj}, i64 -4"));

@@ -1781,9 +1781,6 @@ impl<'a> Infer<'a> {
         // finds the name rather than instantiating again.
         self.class_instances.insert(id, name.clone());
         self.a.class_origin.insert(name.clone(), (g.name.clone(), key.clone()));
-        if super::decl::declares_program_lifetime(self.graph.unit(g.file), g.decl) {
-            self.a.program_lifetime.insert(name.clone());
-        }
         self.a.class_declarations.insert(name.clone(), (g.file, g.decl.node_id(), key));
         self.a.class_order.push(name.clone());
         self.a.classes.insert(name.clone(), super::decl::blank_class(name.clone()));

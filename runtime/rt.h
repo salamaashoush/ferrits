@@ -1131,7 +1131,6 @@ static inline void *tsi_unknown(const void *p, int slot) {
 static inline int tsi_unknown_ready(void) { return tsi_unknown_ops != NULL; }
 
 void *ts_alloc(int64_t size);
-void *ts_alloc_lasting(int64_t size);
 void *ts_alloc_raw(int64_t size, int32_t kind);
 void ts_free(void *p, int64_t size);
 void ts_obj_dup(void *p);
@@ -1142,11 +1141,9 @@ void ts_obj_dup(void *p);
 // is already negative says the walk under it is done, which is what makes this
 // need no memo where the structured clone beside it does. Two spellings
 // because the count lives in two places: before the pointer for a value the
-// compiler laid out, and as the first field for one the runtime did. The
-// third is a class that lives for the program, whose count is no mark.
+// compiler laid out, and as the first field for one the runtime did.
 int32_t ts_share_mark(void *p);
 int32_t ts_share_head(void *p);
-int32_t ts_share_lifetime(void *p);
 void ts_share_value(void *p, void (*f)(void *));
 int32_t ts_obj_release(void *p);
 void *ts_closure_new(void *code, void *env);

@@ -1571,20 +1571,6 @@ threads spent 0.6 s of system time in those stalls against 0.17 s unadvised,
 165 ms of wall clock against 130. Nothing in a chunk is touched until it is
 written, so the reservation is address space rather than memory.
 
-What a process holds is freed again on the way out, and the kernel does that
-before it tells the parent the process has ended: about 20 microseconds a
-megabyte of small pages on this machine. tsc-ts finished checking its own
-source sooner than the scriptc build of it and still exited 14 ms later, all
-of it between `exit` and the parent's `wait`. scriptc's answer is the one
-taken: `exit_detach` in `runtime/sys.c`, an `atexit` handler, clones a helper
-that shares the address space and nothing else, and the helper holds the
-memory until the process is gone, so the kernel frees it under a task nothing
-waits for. It closes every descriptor but the pipe it waits on, so a reader of
-the output sees its end when the program ends; it blocks every signal and makes
-system calls only, beside threads that are being killed holding whatever lock
-they held. A process under 32 MB resident, or one a sanitiser or `--rc-check`
-is watching, exits as before.
-
 The arena is per thread, because a worker runs this program's own compiled code
 and two threads bumping one pointer is a torn allocation with no lock to stop
 it. What that costs is the addressing mode: a `%fs:`-prefixed load does not

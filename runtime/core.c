@@ -375,9 +375,6 @@ static void bump_retire_tail(TsArena *a) {
 #if defined(__SANITIZE_ADDRESS__)
 #define TSI_ASAN 1
 #endif
-#ifdef TSI_ASAN
-#include <sanitizer/lsan_interface.h>
-#endif
 
 static void *raw_alloc(size_t n) {  // `n` is already a multiple of TS_GRAIN
 #ifdef TSI_ASAN
@@ -886,19 +883,6 @@ void *ts_alloc(int64_t size) {
   return raw + TS_HDR;
 }
 
-// An object of a class that lives for the program: persistent from the start,
-// so no count is ever taken on it and nothing frees it. The leak sanitiser is
-// told, which keeps it and everything it holds out of the report, the way a
-// published graph's roots are kept.
-void *ts_alloc_lasting(int64_t size) {
-  void *p = ts_alloc(size);
-  ts_header(p)->rc = TS_RC_PERSISTENT;
-#ifdef TSI_ASAN
-  __lsan_ignore_object(p);
-#endif
-  return p;
-}
-
 // The same block with its payload left alone, for a caller that writes every
 // byte of it before anything reads one.
 //
@@ -994,20 +978,6 @@ int32_t ts_share_head(void *p) {
   return share_rc(&((TsCounted *)p)->rc);
 }
 
-// An object of a class that lives for the program is persistent from its
-// allocation, so a count of zero says nothing about whether a walk has been
-// through it, and what it holds is counted like anything else. The colour
-// says it instead: black until the first walk, gray after. The collector never
-// reads either, such an object carrying no layout number for it, and a
-// published one is white and done.
-int32_t ts_share_lifetime(void *p) {
-  if (!p) return 1;
-  TsHeader *h = ts_header(p);
-  uint32_t kind = (uint32_t)h->kind;
-  if (tsi_rc_read(&h->rc) != TS_RC_PERSISTENT || (kind & TS_COLOUR_MASK) != TS_BLACK) return 1;
-  h->kind = (int32_t)((kind & ~TS_COLOUR_MASK) | TS_GRAY);
-  return 0;
-}
 
 // The one call a caller outside the emitted walks makes. A trampoline because
 // the walk is a symbol the emitter wrote and the MIR has no way to call one

@@ -132,29 +132,6 @@ pub(crate) fn set_native_classes(classes: HashMap<String, Ty>) {
     NATIVE_CLASSES.with(|n| *n.borrow_mut() = classes);
 }
 
-thread_local! {
-    /// `Analysis::program_lifetime`, for the questions below that are asked
-    /// of a type alone, the way `NATIVE_CLASSES` is.
-    static PROGRAM_LIFETIME: std::cell::RefCell<HashSet<String>> =
-        std::cell::RefCell::new(HashSet::default());
-}
-
-pub(crate) fn set_program_lifetime(classes: HashSet<String>) {
-    PROGRAM_LIFETIME.with(|p| *p.borrow_mut() = classes);
-}
-
-/// Whether every value of this type is allocated persistent, so a reference
-/// to one is not counted.
-///
-/// Only a class says so. A union with one among its members still counts,
-/// the release finding the persistent count on that member at run time.
-pub fn program_lifetime(ty: &Ty) -> bool {
-    match ty.inner() {
-        Ty::Class(c) => PROGRAM_LIFETIME.with(|p| p.borrow().contains(c)),
-        _ => false,
-    }
-}
-
 /// The pair of counting operations for a type the runtime names on its own.
 ///
 /// A class, a structural object and a tuple are absent: their release is a
@@ -312,7 +289,7 @@ fn counted(body: &Body, l: LocalId) -> bool {
         // is not an allocation of its own.
         return false;
     }
-    rc_managed(&d.ty) && runtime_counts(&d.ty) && !program_lifetime(&d.ty)
+    rc_managed(&d.ty) && runtime_counts(&d.ty)
 }
 
 /// Where a value came from decides whether holding onto it needs an increment.
@@ -868,7 +845,7 @@ impl Slots {
     /// either because the slot holds something uncounted or because whatever
     /// owns the slot releases it itself.
     fn overwritten(&self, body: &Body, place: &Place) -> Option<(Ty, bool)> {
-        let plain = |t: &Ty| (runtime_counts(t) && !program_lifetime(t)).then(|| (t.clone(), false));
+        let plain = |t: &Ty| runtime_counts(t).then(|| (t.clone(), false));
         match place {
             Place::Local(_) => None,
             Place::Field { index, owner, .. } => {
@@ -914,7 +891,7 @@ impl Slots {
 
     fn slot_of(&self, table: &[Vec<(Ty, bool)>], i: u32, index: usize) -> Option<(Ty, bool)> {
         let (ty, cell) = table.get(i as usize)?.get(index)?;
-        if !*cell && (!runtime_counts(ty) || program_lifetime(ty)) {
+        if !*cell && !runtime_counts(ty) {
             return None;
         }
         Some((ty.clone(), *cell))
