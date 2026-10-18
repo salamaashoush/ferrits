@@ -8,6 +8,9 @@
 
 #include <errno.h>
 #include <string.h>
+#if !defined(__wasi__)
+#include <sys/resource.h>
+#endif
 #include <unistd.h>
 
 // Four is libuv's default and the number a file workload saturates well before
@@ -226,4 +229,21 @@ int64_t tsi_pool_outstanding(TsQueue *q) {
   int64_t n = q->outstanding;
   pthread_mutex_unlock(&q->lock);
   return n;
+}
+
+int tsi_program_thread(pthread_t *t, size_t stack, void *(*fn)(void *), void *arg) {
+  if (!stack) {
+    stack = (size_t)8 << 20;
+#if !defined(__wasi__)
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur >= (1u << 20))
+      stack = (size_t)rl.rlim_cur;
+#endif
+  }
+  pthread_attr_t attr;
+  if (pthread_attr_init(&attr) != 0) return pthread_create(t, NULL, fn, arg);
+  int e = pthread_attr_setstacksize(&attr, stack);
+  e = pthread_create(t, e == 0 ? &attr : NULL, fn, arg);
+  pthread_attr_destroy(&attr);
+  return e;
 }

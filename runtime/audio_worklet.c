@@ -249,7 +249,7 @@ static AudioWorklet *worklet_start(AudioEngine *e) {
   pthread_mutex_init(&w->lock, NULL);
   pthread_cond_init(&w->ready_cond, NULL);
   pthread_cond_init(&w->render_cond, NULL);
-  if (pthread_create(&w->thread, NULL, worklet_main, w) != 0) {
+  if (tsi_program_thread(&w->thread, 0, worklet_main, w) != 0) {
     pthread_cond_destroy(&w->render_cond);
     pthread_cond_destroy(&w->ready_cond);
     pthread_mutex_destroy(&w->lock);

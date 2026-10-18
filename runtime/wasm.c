@@ -3,6 +3,7 @@
 
 #include "except.h"
 #include "collections.h"
+#include "pool.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -276,7 +277,7 @@ int32_t ts_wasi_thread_spawn(TsWasmMemory *m, TsWasmThreadEntry entry, int32_t a
   // answered: under load the child ran first and the id answered was
   // whatever the allocator had written over the freed block, which
   // wasi-libc read as a failed spawn.
-  int e = pthread_create(&thread, NULL, wasm_thread, t);
+  int e = tsi_program_thread(&thread, 0, wasm_thread, t);
   if (e != 0) {
     free(t);
     return -e;

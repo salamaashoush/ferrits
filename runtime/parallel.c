@@ -26,6 +26,7 @@
 #include "except.h"
 #include "text.h"
 #include "parallel.h"
+#include "pool.h"
 #include "rt.h"
 
 #include <pthread.h>
@@ -476,14 +477,9 @@ static void *par_thread(void *arg) {
 static int32_t par_start_threads(void) {
   if (par_threads) return par_threads;
   int32_t w = (int32_t)ts_par_width();
-  pthread_attr_t attr;
-  pthread_attr_t *ap = NULL;
-  if (par_stack && pthread_attr_init(&attr) == 0) {
-    if (pthread_attr_setstacksize(&attr, par_stack) == 0) ap = &attr;
-  }
   for (int32_t i = 0; i < w - 1; i++) {
     pthread_t th;
-    if (pthread_create(&th, ap, par_thread, (void *)(intptr_t)i) != 0) {
+    if (tsi_program_thread(&th, par_stack, par_thread, (void *)(intptr_t)i) != 0) {
       // As many as were started, which is a correct schedule with fewer
       // slices rather than a failure: the width follows the threads.
       par_width_cached = i + 1;
@@ -492,7 +488,6 @@ static int32_t par_start_threads(void) {
     pthread_detach(th);
     par_threads = i + 1;
   }
-  if (ap) pthread_attr_destroy(ap);
   if (!par_threads) par_width_cached = 1;
   return par_threads;
 }

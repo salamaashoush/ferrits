@@ -119,4 +119,11 @@ int64_t tsi_pool_outstanding(TsQueue *q);
 // queue, after which nothing but this thread can reach it.
 void tsi_pool_quiesce(TsQueue *q);
 
+// A thread that runs the program's own code, with a stack of `stack` bytes or,
+// for 0, the size glibc gives every thread: the main thread's soft
+// `RLIMIT_STACK`, 8 MB where that is unlimited. Darwin's default is 512 KB, a
+// sixteenth of what the same program has on Linux, and an emitted walk over
+// a deep graph overflowed it. Answers what `pthread_create` does.
+int tsi_program_thread(pthread_t *t, size_t stack, void *(*fn)(void *), void *arg);
+
 #endif

@@ -1204,7 +1204,7 @@ void ts_worker_run(void *p) {
   // between `pthread_create` and its first instruction the parent may already
   // have dropped its own.
   worker_dup(w);
-  if (pthread_create(&w->thread, NULL, worker_thread, w) != 0) {
+  if (tsi_program_thread(&w->thread, 0, worker_thread, w) != 0) {
     worker_release(w);
     tsi_pool_hold(w->parent, -1);
     w->holds[TS_END_HOST] = 0;
