@@ -302,6 +302,10 @@ void tsi_wasi_handle_free(int32_t h);
 
 int32_t tsi_wasi_desc_new(int host, int is_dir);
 
+// `advise` by `wasi:filesystem`'s numbering of the advice, answering an
+// errno or 0.
+int tsi_wasi_fadvise(int host, int64_t offset, int64_t len, int32_t advice);
+
 // ---------------------------------------------------------------- errors
 
 // `wasi:filesystem/types.error-code` and `wasi:sockets/network.error-code`

@@ -1299,7 +1299,20 @@ static void *sink_main(void *arg) {
     int64_t ns = next.tv_nsec + step;
     next.tv_sec += (time_t)(ns / 1000000000);
     next.tv_nsec = (long)(ns % 1000000000);
+#if defined(__APPLE__)
+    // No `clock_nanosleep` on Darwin: sleep what is left of the quantum, so a
+    // late wakeup still shortens the next one and the clock does not drift.
+    struct timespec now, left;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    int64_t wait = (int64_t)(next.tv_sec - now.tv_sec) * 1000000000 + (next.tv_nsec - now.tv_nsec);
+    if (wait > 0) {
+      left.tv_sec = (time_t)(wait / 1000000000);
+      left.tv_nsec = (long)(wait % 1000000000);
+      nanosleep(&left, NULL);
+    }
+#else
     clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
+#endif
   }
   for (int32_t c = 0; c < e->channels; c++) free(planes[c]);
   return NULL;

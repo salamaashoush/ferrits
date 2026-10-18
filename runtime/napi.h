@@ -13,7 +13,12 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#if __has_include(<uchar.h>)
 #include <uchar.h>
+#else
+// Darwin's libc has no `<uchar.h>`; C11 defines the type as this.
+typedef uint_least16_t char16_t;
+#endif
 
 typedef struct napi_env__ *napi_env;
 typedef struct napi_env__ *node_api_basic_env;

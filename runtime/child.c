@@ -86,6 +86,16 @@ enum { CHILD_PIPE = 0, CHILD_INHERIT = 1, CHILD_IGNORE = 2 };
 // One of the child's descriptors, as its option says: the child's end of a
 // pipe in its place, nothing where it is this process's own, and the null
 // device where it goes nowhere.
+// POSIX 2024 named it without the suffix, and the macOS 26 SDK deprecates the
+// old name; glibc still has only the `_np` spelling.
+static int spawn_chdir(posix_spawn_file_actions_t *fa, const char *dir) {
+#if defined(__APPLE__) && defined(__MAC_26_0)
+  return posix_spawn_file_actions_addchdir(fa, dir);
+#else
+  return posix_spawn_file_actions_addchdir_np(fa, dir);
+#endif
+}
+
 static void child_route(posix_spawn_file_actions_t *fa, int fd, const int ends[2], int child_end, int how) {
   if (how == CHILD_PIPE) {
     posix_spawn_file_actions_adddup2(fa, ends[child_end], fd);
@@ -127,7 +137,7 @@ static int child_run(char *const argv[], const char *cwd, const char *input,
   child_route(&fa, 0, inpair, 1, routes[0]);
   child_route(&fa, 1, outpipe, 1, routes[1]);
   child_route(&fa, 2, errpipe, 1, routes[2]);
-  if (cwd) posix_spawn_file_actions_addchdir_np(&fa, cwd);
+  if (cwd) spawn_chdir(&fa, cwd);
 
   pid_t pid = -1;
   why = posix_spawnp(&pid, argv[0], &fa, NULL, argv, environ);
@@ -999,7 +1009,7 @@ static TsChildProcess *child_spawn(const char *const *parts, int64_t n, const Ch
       child_route(&fa, 0, in, 1, o->stdio[0]);
       child_route(&fa, 1, out, 1, o->stdio[1]);
       child_route(&fa, 2, err, 1, o->stdio[2]);
-      if (o->cwd) posix_spawn_file_actions_addchdir_np(&fa, o->cwd);
+      if (o->cwd) spawn_chdir(&fa, o->cwd);
       pid_t pid = -1;
       why = posix_spawnp(&pid, args.argv[0], &fa, NULL, args.argv, o->envp ? o->envp : environ);
       posix_spawn_file_actions_destroy(&fa);

@@ -1115,7 +1115,12 @@ void ts_proc_initgroups(double uid, TsString *user, double gid,
     snprintf(name, sizeof name, "%s", out->pw_name);
   }
   gid_t g = group ? gid_of_name(group) : (gid_t)gid;
+#if defined(__APPLE__)
+  // Darwin's `initgroups` takes the group as an `int`.
+  if (initgroups(name, (int)g) != 0) cred_fail(errno);
+#else
   if (initgroups(name, g) != 0) cred_fail(errno);
+#endif
 }
 #endif
 

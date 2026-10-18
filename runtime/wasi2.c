@@ -678,16 +678,7 @@ void ts_wasi2_fs_descriptor_append_via_stream(TsWasmMemory *m, TsWasiRealloc rea
 void ts_wasi2_fs_descriptor_advise(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t h, int64_t offset, int64_t len, int32_t advice, int32_t ret) {
   (void)realloc_fn;
   TsWasiDesc *f = desc(h);
-  int a;
-  switch (advice) {
-    case 1: a = POSIX_FADV_SEQUENTIAL; break;
-    case 2: a = POSIX_FADV_RANDOM; break;
-    case 3: a = POSIX_FADV_WILLNEED; break;
-    case 4: a = POSIX_FADV_DONTNEED; break;
-    case 5: a = POSIX_FADV_NOREUSE; break;
-    default: a = POSIX_FADV_NORMAL; break;
-  }
-  int e = posix_fadvise(f->host, (off_t)offset, (off_t)len, a);
+  int e = tsi_wasi_fadvise(f->host, offset, len, advice);
   if (e) {
     fail_at(m, ret, 2, 1, tsi_wasi_fs_code(e));
     return;

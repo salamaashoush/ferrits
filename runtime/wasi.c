@@ -11,11 +11,13 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 // ------------------------------------------------------------ guest memory
@@ -385,6 +387,33 @@ int32_t tsi_wasi_desc_new(int host, int is_dir) {
   f->host = host;
   f->is_dir = is_dir;
   return h;
+}
+
+int tsi_wasi_fadvise(int host, int64_t offset, int64_t len, int32_t advice) {
+#if defined(__APPLE__)
+  // Darwin has no `posix_fadvise`. The advice is a hint the specification
+  // lets a host ignore, so what is kept is the half a guest can observe:
+  // Linux's ESPIPE for a pipe or socket, and EBADF from the descriptor.
+  struct stat st;
+  if (fstat(host, &st) != 0) return errno;
+  if (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)) return ESPIPE;
+  if (advice == 3 && len > 0 && len <= INT_MAX) {
+    struct radvisory ra = {.ra_offset = (off_t)offset, .ra_count = (int)len};
+    (void)fcntl(host, F_RDADVISE, &ra);
+  }
+  return 0;
+#else
+  int a;
+  switch (advice) {
+    case 1: a = POSIX_FADV_SEQUENTIAL; break;
+    case 2: a = POSIX_FADV_RANDOM; break;
+    case 3: a = POSIX_FADV_WILLNEED; break;
+    case 4: a = POSIX_FADV_DONTNEED; break;
+    case 5: a = POSIX_FADV_NOREUSE; break;
+    default: a = POSIX_FADV_NORMAL; break;
+  }
+  return posix_fadvise(host, (off_t)offset, (off_t)len, a);
+#endif
 }
 
 // ---------------------------------------------------------------- errors
@@ -768,7 +797,16 @@ void tsi_wasi_ip_write(char *p, const TsSockAddr *sa) {
 int32_t tsi_wasi_socket_open(int32_t family, int type, int *fd_out) {
   if (family != 0 && family != 1) return TSI_WASI_NET_INVALID;
   int af = family == 1 ? AF_INET6 : AF_INET;
+#if defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
   int fd = socket(af, type | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+#else
+  // Darwin's `socket` takes neither flag in the type.
+  int fd = socket(af, type, 0);
+  if (fd >= 0) {
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+  }
+#endif
   if (fd < 0) return tsi_wasi_net_code(errno);
   if (af == AF_INET6) {
     int one = 1;
