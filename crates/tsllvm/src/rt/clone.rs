@@ -28,11 +28,15 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_publish_refuse", "void", &["ptr"], Flag::NOUNWIND),
     // The stores into a type the program publishes, each throwing node's
     // frozen-object `TypeError` where the object is a published one.
-    rt("ts_publish_guard", "void", &["ptr", "ptr"], Flag::NONE),
-    rt("ts_publish_guard_head", "void", &["ptr", "ptr"], Flag::NONE),
-    rt("ts_publish_guard_index", "void", &["ptr", "double"], Flag::NONE),
-    rt("ts_publish_guard_grow", "void", &["ptr"], Flag::NONE),
-    rt("ts_publish_guard_shrink", "void", &["ptr"], Flag::NONE),
+    // Each reads a header and throws or does nothing, which is a lookup as
+    // `READONLY` means it: before every store into anything a published type
+    // reaches, they made half of a checker's bodies "may do anything" to the
+    // effects analysis and ended every borrow held across them.
+    rt("ts_publish_guard", "void", &["ptr", "ptr"], Flag::READONLY),
+    rt("ts_publish_guard_head", "void", &["ptr", "ptr"], Flag::READONLY),
+    rt("ts_publish_guard_index", "void", &["ptr", "double"], Flag::READONLY),
+    rt("ts_publish_guard_grow", "void", &["ptr"], Flag::READONLY),
+    rt("ts_publish_guard_shrink", "void", &["ptr"], Flag::READONLY),
     rt("ts_publish_str", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_publish_bigint", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_publish_elems", "void", &["ptr", "ptr"], Flag::NOUNWIND),
