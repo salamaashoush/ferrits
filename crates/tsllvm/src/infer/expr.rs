@@ -1422,6 +1422,13 @@ impl<'a> Infer<'a> {
                             // `x = "a"; x ?? "b"` is `"a"` however `x` was
                             // declared.
                             narrowed
+                        } else if rt.is_opt() && !narrowed.is_opt() && self.compatible(&narrowed, &rt) {
+                            // A right that may be absent leaves the answer
+                            // that may be absent too. Taken as the narrowed
+                            // left, `x ?? y ?? u` over two optional objects
+                            // was an object, and the outer `??` was built as
+                            // a test that could never pass.
+                            rt
                         } else if self.compatible(&rt, &narrowed) {
                             narrowed
                         } else if self.compatible(&narrowed, &rt) {
