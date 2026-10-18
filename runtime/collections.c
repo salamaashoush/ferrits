@@ -972,7 +972,7 @@ enum { TS_MAP_KEY_NUM = 0, TS_MAP_KEY_STR = 1, TS_MAP_KEY_OBJ = 2 };
 // checker's 166,000 tables, 23% stayed empty and 39% held one entry, so that
 // room was most of its 272 MB of tables.
 #define TS_MAP_FIRST 4
-static int64_t map_no_index[1];
+static uint32_t map_no_index[1];
 
 typedef struct TsMap {
   int32_t rc;
@@ -982,19 +982,25 @@ typedef struct TsMap {
   // appending invalidates by changing `used`, without work on that path.
   // Compaction and clear must invalidate before reusing a previous slot count.
   uint32_t flags;
-  int64_t len;       // live entries
-  int64_t used;      // entries array occupancy, including tombstones
-  int64_t cap;
+  // Thirty-two bits each, as the index slots are: a compiled checker holds
+  // hundreds of thousands of small tables, and these were sixteen bytes of
+  // each one's header more than any table needs.
+  int32_t len;       // live entries
+  int32_t used;      // entries array occupancy, including tombstones
+  int32_t cap;
+  int32_t index_cap;
+  int32_t iterators;
+  // How many entries are poisoned, which is what a miss asks first.
+  int32_t poisoned;
   MapEntry *entries;
-  int64_t *index;    // open-addressed: entry index + 1, or 0 for empty
-  int64_t index_cap;
+  // Open-addressed: entry index + 1, or 0 for empty. Thirty-two bits, which
+  // is four billion entries where node stops a `Map` at sixteen million, and
+  // half of what a small table spent on its index.
+  uint32_t *index;
   const TsElemOps *kops;
   const TsElemOps *vops;
   TsPropertyGet property_get;
   void *(*query)(void *, void *, int64_t);
-  int64_t iterators;
-  // How many entries are poisoned, which is what a miss asks first.
-  int64_t poisoned;
 } TsMap;
 
 static void map_forget_order(TsMap *m) {
@@ -1316,20 +1322,20 @@ static void map_reindex(TsMap *m, int64_t new_cap) {
   } else if (new_cap == m->index_cap) {
     // The same size again, which is what a delete asks: the slots are
     // cleared in place rather than given back and asked for again.
-    memset(m->index, 0, sizeof(int64_t) * (size_t)new_cap);
+    memset(m->index, 0, sizeof *m->index * (size_t)new_cap);
     goto refill;
   } else {
-    tsi_bump_free(m->index, sizeof(int64_t) * (size_t)m->index_cap);
+    tsi_bump_free(m->index, sizeof *m->index * (size_t)m->index_cap);
   }
   m->index_cap = new_cap;
-  m->index = tsi_bump_k(sizeof(int64_t) * (size_t)new_cap, TS_K_MAP);
-  memset(m->index, 0, sizeof(int64_t) * (size_t)new_cap);
+  m->index = tsi_bump_k(sizeof *m->index * (size_t)new_cap, TS_K_MAP);
+  memset(m->index, 0, sizeof *m->index * (size_t)new_cap);
 refill:;
   for (int64_t i = 0; i < m->used; i++) {
     if (m->entries[i].live != MAP_LIVE) continue;
     uint64_t slot = m->entries[i].hash & (uint64_t)(new_cap - 1);
     while (m->index[slot]) slot = (slot + 1) & (uint64_t)(new_cap - 1);
-    m->index[slot] = i + 1;
+    m->index[slot] = (uint32_t)(i + 1);
   }
 }
 
@@ -1834,7 +1840,7 @@ static uint64_t *map_append(TsMap *m, uint32_t h, double kn, TsString *ks) {
   e->enumerable = 1;
   uint64_t slot = h & (uint64_t)(m->index_cap - 1);
   while (m->index[slot]) slot = (slot + 1) & (uint64_t)(m->index_cap - 1);
-  m->index[slot] = m->used + 1;
+  m->index[slot] = (uint32_t)(m->used + 1);
   m->used++;
   m->len++;
   return &e->val;
@@ -1946,7 +1952,7 @@ void ts_map_clear(TsMap *m) {
   m->len = 0;
   m->poisoned = 0;
   if (!m->iterators) m->used = 0;
-  if (m->index != map_no_index) memset(m->index, 0, sizeof(int64_t) * (size_t)m->index_cap);
+  if (m->index != map_no_index) memset(m->index, 0, sizeof *m->index * (size_t)m->index_cap);
 }
 
 double ts_map_size(TsMap *m) { return (double)m->len; }
@@ -1982,7 +1988,7 @@ void ts_map_drop(TsMap *m) {
 // child remains readable throughout the release pass.
 void tsi_map_free_blocks(TsMap *m) {
   if (m->entries) tsi_bump_free(m->entries, sizeof(MapEntry) * (size_t)m->cap);
-  if (m->index != map_no_index) tsi_bump_free(m->index, sizeof(int64_t) * (size_t)m->index_cap);
+  if (m->index != map_no_index) tsi_bump_free(m->index, sizeof *m->index * (size_t)m->index_cap);
   m->entries = NULL;
   m->index = NULL;
 #ifdef TS_RC_CHECK
@@ -2178,8 +2184,8 @@ TsMap *tsi_map_dense_copy(const TsMap *m) {
   }
   d->index = map_no_index;
   if (m->index != map_no_index) {
-    d->index = tsi_bump_k(sizeof(int64_t) * (size_t)m->index_cap, TS_K_MAP);
-    memcpy(d->index, m->index, sizeof(int64_t) * (size_t)m->index_cap);
+    d->index = tsi_bump_k(sizeof *m->index * (size_t)m->index_cap, TS_K_MAP);
+    memcpy(d->index, m->index, sizeof *m->index * (size_t)m->index_cap);
   }
   return d;
 }
