@@ -388,6 +388,45 @@ pub fn checked_twin(name: &str) -> Option<&'static str> {
     CHECKED.iter().find(|(raising, _)| *raising == name).map(|(_, checked)| *checked)
 }
 
+/// Whether a helper belongs to a surface that holds no program code of its
+/// own: no listener it fires, no timer or microtask a drain runs, no callback
+/// a stream, a socket or a database keeps. A helper of one of these runs
+/// program code only through a closure or an object it is handed, which is
+/// what lets `effects` read its arguments as the whole of what it may do. A
+/// `process.emit` handed nothing but a string runs every listener, and the
+/// surfaces left out are the ones with helpers of that shape.
+pub fn holds_no_program_code(name: &str) -> bool {
+    static IDX: std::sync::OnceLock<rustc_hash::FxHashSet<&'static str>> = std::sync::OnceLock::new();
+    IDX.get_or_init(|| {
+        [
+            self::array::MEMBERS,
+            self::arraybuffer::MEMBERS,
+            self::bigint::MEMBERS,
+            self::buffer::MEMBERS,
+            self::collection::MEMBERS,
+            self::core::MEMBERS,
+            self::date::MEMBERS,
+            self::intl::MEMBERS,
+            self::json::MEMBERS,
+            self::math::MEMBERS,
+            self::order::MEMBERS,
+            self::path::MEMBERS,
+            self::querystring::MEMBERS,
+            self::regex::MEMBERS,
+            self::string::MEMBERS,
+            self::symbol::MEMBERS,
+            self::text::MEMBERS,
+            self::url::MEMBERS,
+        ]
+        .iter()
+        .flat_map(|t| t.iter())
+        .filter(|r| !r.flags.has(Flag::LOOP))
+        .map(|r| r.name)
+        .collect()
+    })
+    .contains(name)
+}
+
 pub fn find(name: &str) -> Option<&'static Rt> {
     static IDX: std::sync::OnceLock<rustc_hash::FxHashMap<&'static str, &'static Rt>> =
         std::sync::OnceLock::new();

@@ -117,7 +117,7 @@ fn a_field_only_compared_is_borrowed_across_branches() {
         Operand::Const(Const::Null))));
     body.blocks[2].term = Term::Goto(3);
     body.blocks[3].term = Term::Return(Some(read(answer)));
-    mark_field_region_borrows(&mut body);
+    mark_field_region_borrows(&mut body, &crate::effects::Effects::default());
     assert!(body.locals[handle as usize].borrowed);
     assert_eq!(body.locals[handle as usize].borrows, Some(object));
 }
@@ -130,7 +130,7 @@ fn a_call_while_the_field_is_live_ends_the_borrow() {
     }), oxc_span::Span::default()));
     body.blocks[0].stmts.push(is_null(answer, handle));
     body.blocks[0].term = Term::Return(Some(read(answer)));
-    mark_field_region_borrows(&mut body);
+    mark_field_region_borrows(&mut body, &crate::effects::Effects::default());
     assert!(!body.locals[handle as usize].borrowed);
 }
 
@@ -143,7 +143,7 @@ fn a_field_store_while_the_field_is_live_ends_the_borrow() {
     ), oxc_span::Span::default()));
     body.blocks[0].stmts.push(is_null(answer, handle));
     body.blocks[0].term = Term::Return(Some(read(answer)));
-    mark_field_region_borrows(&mut body);
+    mark_field_region_borrows(&mut body, &crate::effects::Effects::default());
     assert!(!body.locals[handle as usize].borrowed);
 }
 
@@ -151,7 +151,7 @@ fn a_field_store_while_the_field_is_live_ends_the_borrow() {
 fn a_field_handed_to_a_call_or_returned_is_not_borrowed() {
     let (mut body, _, handle, _) = field_fixture();
     body.blocks[0].term = Term::Return(Some(read(handle)));
-    mark_field_region_borrows(&mut body);
+    mark_field_region_borrows(&mut body, &crate::effects::Effects::default());
     assert!(!body.locals[handle as usize].borrowed);
 
     let (mut body, _, handle, _) = field_fixture();
@@ -161,7 +161,7 @@ fn a_field_handed_to_a_call_or_returned_is_not_borrowed() {
         dest: None, ret: after, unwind: None,
     };
     body.blocks[after as usize].term = Term::Return(None);
-    mark_field_region_borrows(&mut body);
+    mark_field_region_borrows(&mut body, &crate::effects::Effects::default());
     assert!(!body.locals[handle as usize].borrowed);
 }
 

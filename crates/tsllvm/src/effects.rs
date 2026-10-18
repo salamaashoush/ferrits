@@ -20,7 +20,7 @@
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::infer::Analysis;
-use crate::mir::{Body, Callee, FieldOwner, Operand, Place, RValue, StmtKind, Term};
+use crate::mir::{Body, Callee, Const, FieldOwner, Operand, Place, RValue, StmtKind, Term};
 use crate::ty::Ty;
 
 /// One way a call may take a value out of a container.
@@ -340,11 +340,16 @@ impl Effects {
         if r.flags.has(crate::rt::Flag::PURE) || r.flags.has(crate::rt::Flag::READONLY) {
             return Summary::default();
         }
+        if !crate::rt::holds_no_program_code(name) {
+            return Summary::everything();
+        }
         let mut s = Summary::default();
         let writes_map = WRITES_MAP_VALUES.contains(&name);
         for arg in args {
             let ty = match arg {
                 Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => body.ty_of(*l),
+                // A function named as a value is one the helper may call.
+                Operand::Const(Const::FnRef(_) | Const::Global(_)) => return Summary::everything(),
                 _ => continue,
             };
             match ty.inner() {
