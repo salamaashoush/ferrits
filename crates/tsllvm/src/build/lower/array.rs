@@ -86,6 +86,8 @@ impl<'a> Builder<'a> {
                     };
                     let (rv, t, r) = self.elem_as(e, elem, elem_repr)?;
                     let v = self.materialise(rv, t, r);
+                    let written = self.node_ty(e.node_id());
+                    self.covariant_guard(&recv, elem, &v, Some(&written));
                     self.push_array(&recv, v, elem, elem_repr);
                     last = Some(());
                 }
@@ -110,7 +112,10 @@ impl<'a> Builder<'a> {
                         return err(self.file, span, "this argument form is not supported");
                     };
                     let (rv, t, r) = self.elem_as(e, elem, elem_repr)?;
-                    values.push(self.materialise(rv, t, r));
+                    let v = self.materialise(rv, t, r);
+                    let written = self.node_ty(e.node_id());
+                    self.covariant_guard(&recv, elem, &v, Some(&written));
+                    values.push(v);
                 }
                 for v in values.into_iter().rev() {
                     self.unshift_one(&recv, v, elem, elem_repr);
@@ -383,22 +388,34 @@ impl<'a> Builder<'a> {
                 let start = args.first().cloned().unwrap_or(zero.clone());
                 let count = args.get(1).cloned().unwrap_or(zero);
                 let removed_ty = Ty::Array(Box::new(elem.clone()));
-                let removed = self.rt_call(
-                    "ts_array_splice",
-                    vec![
-                        subject.clone(),
-                        start.clone(),
-                        count,
-                        Operand::Const(Const::Bool(c.arguments.len() > 1)),
-                    ],
-                    removed_ty.clone(),
-                    Repr::F64,
-                );
-                let removed = self.into_temp(removed, removed_ty, Repr::F64);
+                let unread = !copying && self.discarded_calls.contains(&c.node_id());
+                let has_count = Operand::Const(Const::Bool(c.arguments.len() > 1));
+                let removed = if unread {
+                    let rv = self.rt_call(
+                        "ts_array_splice_drop",
+                        vec![subject.clone(), start.clone(), count, has_count],
+                        Ty::Void,
+                        Repr::Int,
+                    );
+                    self.emit(StmtKind::Eval(rv));
+                    None
+                } else {
+                    let rv = self.rt_call(
+                        "ts_array_splice",
+                        vec![subject.clone(), start.clone(), count, has_count],
+                        removed_ty.clone(),
+                        Repr::F64,
+                    );
+                    Some(self.into_temp(rv, removed_ty, Repr::F64))
+                };
                 // The inserts, front to back, each opening one slot. `start`
                 // is re-resolved per insert against the length as it grows,
                 // which is why the offset is added here rather than in C.
                 let inserts = self.elem_args_from(c, 2, elem, elem_repr)?;
+                for (i, v) in inserts.iter().enumerate() {
+                    let written = c.arguments.get(i + 2).and_then(|a| a.as_expression()).map(|e| self.node_ty(e.node_id()));
+                    self.covariant_guard(&subject, elem, v, written.as_ref());
+                }
                 for (i, v) in inserts.into_iter().enumerate() {
                     let at = self.into_temp(
                         RValue::Binary(
@@ -419,10 +436,10 @@ impl<'a> Builder<'a> {
                     self.emit(StmtKind::Assign(Place::Local(slot), call));
                     self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(v)));
                 }
-                if copying {
-                    Ok((RValue::Use(subject), ty, repr))
-                } else {
-                    Ok((RValue::Use(removed), ty, repr))
+                match removed {
+                    _ if copying => Ok((RValue::Use(subject), ty, repr)),
+                    Some(removed) => Ok((RValue::Use(removed), ty, repr)),
+                    None => Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::F64)),
                 }
             }
             // The payload itself rather than a copy of it, which is both what
@@ -875,6 +892,8 @@ impl<'a> Builder<'a> {
                 let Some(v) = args.first().cloned() else {
                     return err(self.file, span, "`fill` needs a value");
                 };
+                let written = c.arguments.first().and_then(|a| a.as_expression()).map(|e| self.node_ty(e.node_id()));
+                self.covariant_guard(&recv, elem, &v, written.as_ref());
                 let idx = self.body.new_temp(Ty::Num, Repr::Int);
                 self.emit(StmtKind::Assign(
                     Place::Local(idx),
@@ -915,15 +934,24 @@ impl<'a> Builder<'a> {
                 self.start(exit);
                 Ok((RValue::Use(recv), ty, repr))
             }
+            // Each array after the receiver in turn, the receiver itself left
+            // as it is: `a.concat()` is a copy of `a`.
             "concat" => {
-                let args = self.args_as(c, std::slice::from_ref(&ty), &[Repr::F64])?;
-                let rv = self.rt_call(
-                    "ts_array_concat",
-                    vec![recv, args[0].clone()],
-                    ty.clone(),
-                    repr,
-                );
-                Ok((rv, ty, repr))
+                let wants = vec![ty.clone(); c.arguments.len()];
+                let reprs = vec![Repr::F64; c.arguments.len()];
+                let args = self.args_as(c, &wants, &reprs)?;
+                if args.is_empty() {
+                    return Ok((RValue::Use(self.array_copy(&recv, &ty, repr)), ty, repr));
+                }
+                let mut joined = recv;
+                for (i, arg) in args.into_iter().enumerate() {
+                    let rv = self.rt_call("ts_array_concat", vec![joined, arg], ty.clone(), repr);
+                    if i + 1 == c.arguments.len() {
+                        return Ok((rv, ty, repr));
+                    }
+                    joined = self.into_temp(rv, ty.clone(), repr);
+                }
+                unreachable!("the last argument returned")
             }
             other => err(self.file, 
                 span,

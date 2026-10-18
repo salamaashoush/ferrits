@@ -412,6 +412,51 @@ reads the object through a view built at entry. Interfaces over plain classes
 pay the same, 421M cycles against 73M for a loop calling one method through an
 interface rather than on the class.
 
+## A downcast is tested where the subclass is needed
+
+`x as Sub` over a base is unchecked in TypeScript, and node reads whatever
+object is there. A wrong one is a wrong load here, so the assertion is tested,
+and the question is where. At the cast was too early for code that relies on
+node's leniency: `const t = getDeclaredTypeOfSymbol(c, s) as InterfaceType`
+followed by `if (t.flags & Object)` reads a base field off a value that may be
+the error type, and only the branch that then treats it as an interface needs
+it to be one.
+
+So a `const` bound to a downcast is tested at each read that needs the
+subclass, and a read of a field the base declares is not tested at all. And a
+field read straight through the cast, `(constraint as
+PrefixUnaryExpression).operator` over a `TypeOperatorNode`, reads the field
+from whichever class the object is among those under the base that declare it
+with that type, an abstract declaring class included, since its subclasses
+are what is made. An object that has no such field stops, where node would
+answer `undefined`. `tests/conformance/field_through_sibling_cast.ts`.
+
+## An array of a subclass is an array of its base
+
+`tsc` takes a `Sub[]` where a `Base[]` is wanted, arrays being covariant
+there, and node hands over the same array. Here too: a subclass instance is
+its base's pointer, so the array crosses as itself and every read through the
+wider view is sound. What is not sound is a store through it. A `Base` put
+into an array made for `Sub` is read later at `Sub`'s offsets, which is memory
+the object does not have.
+
+So the crossing is recorded, `Analysis::covariant` holding each pair, and a
+store through a base's view of an array that may be a subclass's is checked
+against the array's own element operations: an array keeps the table it was
+made with, so `ts_array_made_for` says which class it was made for and an
+instance test says whether the value is one. A store whose value's static
+class is already below that class emits nothing, which is nearly every store,
+and a program with no such crossing emits no test at all. A store that fails
+stops the program naming both classes; node would have stored it, and there
+is no representation for the array afterwards.
+
+An array of objects where a `readonly` array of a layout they each have a view
+into is wanted is the other shape, `ProjectReference[]` into `readonly {
+originalPath; circular }[]`. The elements are not the layout's bytes, so the
+array that crosses is one of views, built where the check stage says the
+target is `readonly`: nothing can store through it, so only `===` tells it from
+the original.
+
 ## What a program is told
 
 Every construct that asks for an open world is a compile error naming it,

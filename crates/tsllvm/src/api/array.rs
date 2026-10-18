@@ -61,7 +61,7 @@ members! {
         // Either end may be written as `undefined`, which is the end left
         // off: `xs.slice(at, end < 0 ? undefined : end)`.
         opt0 slice((Opt<Num>), (Opt<Num>)) -> Self = Lower::Custom(crate::build::lower::array::method);
-        fn concat(Self) -> Self = Lower::Custom(crate::build::lower::array::method);
+        rest concat(Self) -> Self = Lower::Custom(crate::build::lower::array::method);
         fn reverse() -> Self = Lower::Custom(crate::build::lower::array::method);
         fn fill(Elem) -> Self = Lower::Custom(crate::build::lower::array::method);
 

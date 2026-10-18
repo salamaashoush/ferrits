@@ -489,11 +489,84 @@ impl<'a> Builder<'a> {
         self.static_member_read(m)
     }
 
+    /// `(x as Sub).f` over an `x` of a base class, where `f` is a field.
+    ///
+    /// Node never tests an `as`: it reads `f` off whatever object is there.
+    /// `(constraint as PrefixUnaryExpression).operator` over a
+    /// `TypeOperatorNode` is the shape, two classes under one base that each
+    /// declare an `operator`, and the read is that object's own. So the field
+    /// is read from whichever class the object is, among those that declare
+    /// it with the type the read wants, and only an object with no such field
+    /// is refused, where node would answer `undefined`.
+    fn field_through_downcast(&mut self, m: &'a StaticMemberExpression<'a>) -> R<Option<(RValue, Ty, Repr)>> {
+        let Expression::TSAsExpression(cast) = m.object.without_parentheses() else { return Ok(None) };
+        let got = self.node_ty(cast.expression.node_id());
+        let want = self.node_ty(cast.node_id());
+        let Ty::Class(sub) = want.inner().clone() else { return Ok(None) };
+        if got.is_opt() || want.is_opt() {
+            return Ok(None);
+        }
+        let Some(base) = crate::infer::Infer::downcast_base(self.a, &got, &want) else { return Ok(None) };
+        if !self.a.classes.contains_key(&base) {
+            return Ok(None);
+        }
+        let prop = m.property.name.as_str();
+        let Some((_, field)) = self.a.classes.get(&sub).and_then(|ci| ci.field(prop)).map(|(i, f)| (i, f.clone())) else {
+            return Ok(None);
+        };
+        let ty = self.node_ty(m.node_id());
+        let repr = self.node_repr(m.node_id());
+        let (rv, gt, gr) = self.expr(&cast.expression)?;
+        let value = self.materialise(rv, gt, gr);
+        let Some(local) = value.local() else { return Ok(None) };
+        // Declared where the base already has it: the read is the base's, and
+        // the cast changed nothing about it.
+        if self.a.classes.get(&base).is_some_and(|bi| bi.field(prop).is_some()) {
+            let (place, ft, fr) = self.field_place(local, &got, prop, m.span)?;
+            return Ok(Some(self.convert(RValue::Load(place), ft, fr, &ty, repr)));
+        }
+        // Every class that declares it, made or not: an abstract one is made
+        // through its subclasses, which the instance test below covers.
+        let roots: Vec<String> = crate::infer::Infer::field_roots(self.a, &base, prop, false)
+            .into_iter()
+            .filter(|r| {
+                self.a.classes.get(r).and_then(|ci| ci.field(prop)).is_some_and(|(_, f)| f.ty == field.ty)
+            })
+            .collect();
+        let out = self.temp(ty.clone(), repr);
+        let done = self.fresh();
+        for root in &roots {
+            let is = self.into_temp(
+                RValue::IsInstance { value: value.clone(), base: base.clone(), class: root.clone() },
+                Ty::Bool,
+                Repr::Int,
+            );
+            let (hit, next) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: is, then: hit, else_: next });
+            self.start(hit);
+            let held = self.into_temp(RValue::Use(value.clone()), Ty::Class(root.clone()), Repr::F64);
+            let Some(held) = held.local() else { return Ok(None) };
+            let (place, ft, fr) = self.field_place(held, &Ty::Class(root.clone()), prop, m.span)?;
+            let (rv, _, _) = self.convert(RValue::Load(place), ft, fr, &ty, repr);
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(done));
+            self.start(next);
+        }
+        let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(refuse));
+        self.terminate(Term::Unreachable);
+        self.start(done);
+        Ok(Some((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr)))
+    }
+
     fn static_member_read(&mut self, m: &'a StaticMemberExpression<'a>) -> R<(RValue, Ty, Repr)> {
         let node = m.node_id();
         let _ty = self.node_ty(node);
         let _repr = self.node_repr(node);
         let prop = m.property.name.as_str();
+        if let Some(read) = self.field_through_downcast(m)? {
+            return Ok(read);
+        }
         // `globalThis.x`, which reads the same slot the bare name does.
         if let Some(g) = self.ext_global_slot(&m.object, prop) {
             return Ok((RValue::Load(Place::Global(g.slot)), g.ty, g.repr));

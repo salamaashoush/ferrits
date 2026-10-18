@@ -787,8 +787,13 @@ void ts_init_argv(int argc, char **argv) {
   // process.argv[0] is the executable and [1] is the script; a compiled
   // binary has no script, so the executable is repeated to keep the familiar
   // "user arguments start at index 2" shape.
+  // Persistent like the array: every thread reads `process.argv`, and a
+  // string a worker counts with the thread-local encoding the main thread
+  // made it in is a count two threads write at once. That corrupted one of
+  // these strings in a compiled checker every few runs.
   for (int i = 0; i < argc + 1; i++) {
     TsString *s = ts_str_new_lit(i == 0 ? argv[0] : argv[i - 1]);
+    s->rc = TS_RC_PERSISTENT;
     ts_store_ptr(ts_array_push_slot(argv_cache), s);
   }
 }
@@ -812,8 +817,11 @@ TsMap *ts_env(void) {
     char *kb = bump((size_t)kn + 1);
     memcpy(kb, *e, (size_t)kn);
     kb[kn] = 0;
+    // Persistent, for the reason `process.argv`'s are.
     TsString *k = tsi_str_alloc(kb, kn);
     TsString *v = ts_str_new_lit(eq + 1);
+    k->rc = TS_RC_PERSISTENT;
+    v->rc = TS_RC_PERSISTENT;
     uint64_t *slot = ts_map_insert(env_cache, 0, k);
     *slot = tsi_ptr_word(v);
   }
@@ -1580,6 +1588,91 @@ int32_t ts_exit_status(void) {
   return exit_code_slot < 0 ? 0 : (int32_t)exit_code_slot;
 }
 
+// Exiting without making whoever waits for the process wait for its memory.
+//
+// The kernel frees a process's pages before it tells the parent the process
+// is gone, about 20 microseconds a megabyte on this machine, so a compiler
+// that built half a gigabyte of syntax tree spent 14 ms between its last
+// write and its exit status: tsc-ts checking its own source finished its work
+// faster than the scriptc build of it and still took longer to exit. scriptc
+// is the reference for the answer as well. On the way out a helper sharing
+// the address space but not the process is cloned, and holds the memory until
+// the process has gone; the kernel then frees it under the helper, which
+// nothing waits for. The status, the output and the moment the parent sees
+// them are the process's own, and only the freeing moved.
+//
+// The helper closes every descriptor but the one it waits on, so a reader of
+// the program's output sees its end when the program ends rather than when the
+// memory is free. It makes system calls and nothing else: it runs on a stack
+// of its own beside threads that are being killed, any of which may hold a
+// lock of the C library's. A process too small for the freeing to be worth a
+// clone, or one a sanitiser is watching, exits as it always did.
+#if defined(__linux__) && defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define TSI_EXIT_KEEPS_MEMORY 1
+#endif
+#endif
+#if defined(__linux__) && !defined(TSI_EXIT_KEEPS_MEMORY) && !defined(TS_RC_CHECK) && !defined(TS_STATS)
+#include <fcntl.h>
+#include <linux/sched.h>
+
+// The C library's, declared here because its header hides it behind
+// `_GNU_SOURCE`, which the runtime is not built under.
+int clone(int (*fn)(void *), void *stack, int flags, void *arg, ...);
+
+#define TSI_EXIT_DETACH_MIN_PAGES ((32u << 20) / 4096u)
+
+static _Alignas(16) char exit_helper_stack[16384];
+
+static int exit_helper(void *arg) {
+  const long fd = (long)(intptr_t)arg;
+  syscall(SYS_close_range, 0u, (unsigned)fd - 1u, 0u);
+  syscall(SYS_close_range, (unsigned)fd + 1u, ~0u, 0u);
+  char byte;
+  while (syscall(SYS_read, fd, &byte, 1) < 0) {}
+  syscall(SYS_exit, 0);
+  return 0;
+}
+
+static long resident_pages(void) {
+  char text[64];
+  const long fd = syscall(SYS_openat, AT_FDCWD, "/proc/self/statm", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return 0;
+  const long n = syscall(SYS_read, fd, text, sizeof text - 1);
+  syscall(SYS_close, fd);
+  if (n <= 0) return 0;
+  text[n] = 0;
+  const char *at = strchr(text, ' ');
+  return at ? strtol(at + 1, NULL, 10) : 0;
+}
+
+static void exit_detach(void) {
+  if (resident_pages() < (long)TSI_EXIT_DETACH_MIN_PAGES) return;
+  int ends[2];
+  if (syscall(SYS_pipe2, ends, O_CLOEXEC) != 0) return;
+  // No exit signal: the helper is nobody's child to reap by the time it ends,
+  // and a parent handed an unexpected SIGCHLD would wait on a process it never
+  // started.
+  // With every signal blocked, which the helper inherits: a handler is the
+  // program's code, and the helper is not a thread it can run on.
+  sigset_t all, was;
+  sigfillset(&all);
+  pthread_sigmask(SIG_SETMASK, &all, &was);
+  const int pid = clone(exit_helper, exit_helper_stack + sizeof exit_helper_stack,
+                        CLONE_VM | CLONE_UNTRACED, (void *)(intptr_t)ends[0]);
+  pthread_sigmask(SIG_SETMASK, &was, NULL);
+  close(ends[0]);
+  if (pid < 0) close(ends[1]);
+  // The write end stays open in this process, and closing it is the last
+  // thing the kernel does for the process on its way out.
+}
+
+__attribute__((constructor)) static void exit_detach_install(void) {
+  // Registered before anything the program registers, so it runs after them.
+  atexit(exit_detach);
+}
+#endif
+
 // `process.exit(code)` sets `process.exitCode` first, so an `exit`
 // listener reads it; with no code it exits with the one already set.
 [[noreturn]] void ts_exit(double code, int32_t given) {
@@ -1805,6 +1898,38 @@ TsRecCpuUsage *ts_cpu_usage(double prev_user, double prev_system,
   TsRecCpuUsage *r = ts_alloc((int64_t)sizeof *r);
   r->user = (double)u.ru_utime.tv_sec * 1e6 + (double)u.ru_utime.tv_usec - prev_user;
   r->system = (double)u.ru_stime.tv_sec * 1e6 + (double)u.ru_stime.tv_usec - prev_system;
+  return r;
+}
+
+// The calling thread's alone: `RUSAGE_THREAD` where the kernel has it, the
+// thread's own basic information on Darwin, and the process's where a target
+// has one thread anyway.
+TsRecCpuUsage *ts_thread_cpu_usage(double prev_user, double prev_system,
+                                   const TsElemOps *ops) {
+  (void)ops;
+  double user = 0, system = 0;
+#if defined(__APPLE__)
+  mach_port_t thread = mach_thread_self();
+  thread_basic_info_data_t info;
+  mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+  if (thread_info(thread, THREAD_BASIC_INFO, (thread_info_t)&info, &count) == KERN_SUCCESS) {
+    user = (double)info.user_time.seconds * 1e6 + (double)info.user_time.microseconds;
+    system = (double)info.system_time.seconds * 1e6 + (double)info.system_time.microseconds;
+  }
+  mach_port_deallocate(mach_task_self(), thread);
+#else
+  struct rusage u;
+#if defined(RUSAGE_THREAD)
+  getrusage(RUSAGE_THREAD, &u);
+#else
+  getrusage(RUSAGE_SELF, &u);
+#endif
+  user = (double)u.ru_utime.tv_sec * 1e6 + (double)u.ru_utime.tv_usec;
+  system = (double)u.ru_stime.tv_sec * 1e6 + (double)u.ru_stime.tv_usec;
+#endif
+  TsRecCpuUsage *r = ts_alloc((int64_t)sizeof *r);
+  r->user = user - prev_user;
+  r->system = system - prev_system;
   return r;
 }
 

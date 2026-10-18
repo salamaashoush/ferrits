@@ -145,8 +145,12 @@ impl<'a> FreshCheck<'_, 'a> {
     /// or choose between two of those.
     fn answers_fresh(&mut self, e: &Expression<'a>) -> bool {
         match e {
+            // Not one whose constructor hands `this` to something that keeps
+            // it: the object is reachable from there, so no caller's frame can
+            // be where it lives.
             Expression::NewExpression(n) => {
                 matches!(self.want, Ty::Class(d) if self.inf.new_class_name(n).as_deref() == Some(d))
+                    && !self.inf.ctor_keeps_this(self.inf.new_class_name(n).as_deref().unwrap_or(""), self.sums)
             }
             // A literal written out in full, each property a name and a
             // value: a spread, a computed key or an accessor is a literal the
@@ -519,6 +523,7 @@ impl<'a> Infer<'a> {
                 }
             }
             if !changed {
+                self.unfresh_kept(&mut sums);
                 return sums;
             }
         }
@@ -526,6 +531,35 @@ impl<'a> Infer<'a> {
             *e = Escapes::unknown();
         }
         sums
+    }
+
+    /// Takes back a fresh answer whose class's constructor hands `this` out.
+    ///
+    /// A body is read as answering fresh in whatever round proves it, and a
+    /// constructor's `keeps_this` may only settle rounds later, so the two are
+    /// reconciled once both have: a body that builds such a class, or hands
+    /// on what one built, answers into the heap.
+    fn unfresh_kept(&self, sums: &mut Summaries) {
+        loop {
+            let gone: Vec<String> = sums
+                .iter()
+                .filter(|(_, e)| {
+                    let built = matches!(&e.fresh, Some(Ty::Class(d)) if self.ctor_keeps_this(d, sums));
+                    let handed = e.fresh.is_some()
+                        && e.delegates.iter().any(|k| sums.get(k).is_none_or(|d| d.fresh.is_none()));
+                    built || handed
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            if gone.is_empty() {
+                return;
+            }
+            for k in gone {
+                if let Some(e) = sums.get_mut(&k) {
+                    e.fresh = None;
+                }
+            }
+        }
     }
 
     /// Every body in this file a call site can resolve to by name.
@@ -617,7 +651,18 @@ impl<'a> Infer<'a> {
                             MethodDefinitionKind::Method => &info.methods,
                             MethodDefinitionKind::Get => &info.getters,
                             MethodDefinitionKind::Set => &info.setters,
-                            MethodDefinitionKind::Constructor => continue,
+                            // Read for whether it lets `this` out, under a key
+                            // no call names: `new` is where it is asked.
+                            MethodDefinitionKind::Constructor => {
+                                out.push(Callable {
+                                    key: ctor_key(&info.name),
+                                    file: self.file,
+                                    func: &m.value,
+                                    ret: Ty::Void,
+                                    scope: self.scope,
+                                });
+                                continue;
+                            }
                         };
                         let Some(sig) = table.get(id.name.as_str()) else { continue };
                         // An inherited member's signature belongs to the class
@@ -1095,7 +1140,8 @@ impl<'a> Infer<'a> {
                         self.esc_expr(x, sc, true);
                     }
                 }
-                if !out && self.new_class_name(n).is_some()
+                if !out
+                    && self.new_class_name(n).is_some_and(|class| !self.ctor_keeps_this(&class, sc.sums))
                     && let Some(u) = &mut sc.unnamed
                 {
                     u.push(Site::New(e.node_id()));
@@ -1212,7 +1258,8 @@ impl<'a> Infer<'a> {
     fn allocation_site(&self, e: &'a Expression<'a>, sums: &Summaries) -> Option<Site> {
         match e {
             Expression::NewExpression(n) => {
-                self.new_class_name(n).map(|_| Site::New(e.node_id()))
+                let class = self.new_class_name(n)?;
+                (!self.ctor_keeps_this(&class, sums)).then(|| Site::New(e.node_id()))
             }
             Expression::CallExpression(c) => self.fresh_call_site(c, sums),
             _ => None,
@@ -1316,6 +1363,22 @@ impl<'a> Infer<'a> {
         sc.this |= m.this;
     }
 
+    /// Whether building one of `class` lets the new object out before `new`
+    /// answers: a constructor here or in any base that hands `this` to
+    /// something that keeps it, `this.mapper = new Mapper(this)` being the
+    /// shape. Such an object is reachable from what it handed itself to, so
+    /// the frame that ran `new` cannot be where it lives.
+    fn ctor_keeps_this(&self, class: &str, sums: &Summaries) -> bool {
+        let mut cur = Some(class.to_string());
+        while let Some(k) = cur {
+            if sums.get(&ctor_key(&k)).is_some_and(|e| e.keeps_this) {
+                return true;
+            }
+            cur = self.a.classes.get(&k).and_then(|c| c.base.clone());
+        }
+        false
+    }
+
     /// The class a `new` builds, where the program declares it. A builtin
     /// surface with a constructor is not one: what it lays out is the runtime's
     /// and not this compiler's.
@@ -1393,4 +1456,10 @@ fn compares(op: BinaryOperator) -> bool {
             | BinaryOperator::Instanceof
             | BinaryOperator::In
     )
+}
+
+/// The summary key a class's constructor is read under, which no call site
+/// can name.
+fn ctor_key(class: &str) -> String {
+    format!("ctor {class}")
 }

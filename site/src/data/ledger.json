@@ -35,13 +35,13 @@
   ],
   "counts": {
     "all": {
-      "built": 5255,
-      "declared": 1107,
-      "undeclared": 1429,
+      "built": 5260,
+      "declared": 1105,
+      "undeclared": 1428,
       "no-type": 322,
       "no-module": 165,
       "unclear": 732,
-      "total": 9010
+      "total": 9012
     },
     "realms": {
       "ecmascript": {
@@ -63,22 +63,22 @@
         "total": 584
       },
       "node": {
-        "built": 866,
-        "declared": 94,
-        "undeclared": 1335,
+        "built": 869,
+        "declared": 92,
+        "undeclared": 1334,
         "no-type": 172,
         "no-module": 165,
         "unclear": 503,
         "total": 3135
       },
       "tsllvm": {
-        "built": 3420,
+        "built": 3422,
         "declared": 919,
         "undeclared": 0,
         "no-type": 0,
         "no-module": 0,
         "unclear": 0,
-        "total": 4339
+        "total": 4341
       }
     },
     "editions": {
@@ -141,28 +141,28 @@
     },
     "targets": {
       "wasm32-wasip1": {
-        "built": 1640,
-        "refused": 139,
+        "built": 1641,
+        "refused": 141,
         "failed": 0,
-        "probed": 1779
+        "probed": 1782
       },
       "wasm32-wasip2": {
-        "built": 1741,
-        "refused": 38,
+        "built": 1742,
+        "refused": 40,
         "failed": 0,
-        "probed": 1779
+        "probed": 1782
       },
       "wasm32-wasip3": {
-        "built": 1741,
-        "refused": 38,
+        "built": 1742,
+        "refused": 40,
         "failed": 0,
-        "probed": 1779
+        "probed": 1782
       },
       "wasm32-wasip1-threads": {
-        "built": 1662,
-        "refused": 117,
+        "built": 1663,
+        "refused": 119,
         "failed": 0,
-        "probed": 1779
+        "probed": 1782
       }
     }
   },
@@ -21399,12 +21399,17 @@
       "surface": "node:child_process",
       "name": "spawnSync",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`child_process.spawnSync` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:child_process`: WASI has no `fork` and no `posix_spawn`",
+        "wasm32-wasip1-threads": "refused: `node:child_process`: WASI has no `fork` and no `posix_spawn`",
+        "wasm32-wasip2": "refused: `node:child_process`: WASI has no `fork` and no `posix_spawn`",
+        "wasm32-wasip3": "refused: `node:child_process`: WASI has no `fork` and no `posix_spawn`"
+      }
     },
     {
       "realm": "node",
@@ -30752,12 +30757,17 @@
       "surface": "node:fs",
       "name": "watch",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`fs.watch` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `fs.watch`: WASI has no file notification interface",
+        "wasm32-wasip1-threads": "refused: `fs.watch`: WASI has no file notification interface",
+        "wasm32-wasip2": "refused: `fs.watch`: WASI has no file notification interface",
+        "wasm32-wasip3": "refused: `fs.watch`: WASI has no file notification interface"
+      }
     },
     {
       "realm": "node",
@@ -45568,12 +45578,17 @@
       "surface": "node:process",
       "name": "threadCpuUsage",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`process.threadCpuUsage` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -99475,6 +99490,24 @@
       "surface": "SQLStatement.prototype",
       "name": "values",
       "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:threads",
+      "surface": "tsllvm:threads",
+      "name": "publish",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:threads",
+      "surface": "tsllvm:threads",
+      "name": "sharesPublishedGraphs",
+      "kind": "value",
       "verdict": "built",
       "source": "table"
     },

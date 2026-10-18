@@ -151,6 +151,16 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_statwatcher_on_change", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_statwatcher_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_statwatcher_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // `fs.watch`, which throws node's error for a path it cannot watch.
+    rt("ts_fs_watch", "ptr", &["ptr", "i32", "ptr"], Flag::LOOP),
+    rt("ts_fswatcher_close", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_fswatcher_ref", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_fswatcher_unref", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_fswatcher_on_change", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_fswatcher_on_error", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_fswatcher_on_close", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_fswatcher_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_fswatcher_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // `Dirent`, which `readdir` answers under `withFileTypes`. The kind comes
     // back with the entry, so the questions read bits rather than a `stat`.
     rt("ts_dirent_name", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),

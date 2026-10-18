@@ -8,6 +8,9 @@
 
 #include <stdlib.h>
 #include <unwind.h>
+#if defined(TS_RC_CHECK) && !defined(__wasi__)
+#include <execinfo.h>
+#endif
 
 // --------------------------------------------------------------- exceptions
 //
@@ -595,6 +598,18 @@ void *tsi_error_strings(const char *type, TsString *name, TsString *message) {
 }
 
 [[noreturn]] void tsi_throw_named(const char *name, const char *message) {
+#if defined(TS_RC_CHECK) && !defined(__wasi__)
+  // Where the runtime raised it, for a program built to be debugged: the
+  // error carries no position of the program's, and a `catch` upstream may
+  // swallow it whole. `TSLLVM_TRACE_THROWS=1` under `--rc-check` and nothing
+  // otherwise.
+  if (getenv("TSLLVM_TRACE_THROWS")) {
+    fprintf(stderr, "tsllvm: throwing %s: %s\n", name, message);
+    void *fr[40];
+    int nf = backtrace(fr, 40);
+    backtrace_symbols_fd(fr, nf, 2);
+  }
+#endif
   if (!tsi_error_size) tsi_throw_message(message);
   ts_throw(tsi_error_named(name, message), tsi_error_ops);
 }

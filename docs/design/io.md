@@ -574,6 +574,30 @@ read loop costs 2.20 ms a read at twenty iterations and 0.77 at a hundred,
 while bun and node stay flat at 1.27 and 1.61. Every benchmark here runs long
 enough to be measuring the work rather than the promotion.
 
+### Watching a path, and running a command
+
+`fs.watch` is inotify, with libuv's reading of it: an attribute or content
+change is `change` and anything else on the event, the `IN_IGNORED` after a
+watched path goes away included, is `rename`, named by the entry or, for a file
+watched directly, by its own last component. One inotify descriptor per loop,
+registered once with the poller under a persistent tag, because the kernel caps
+instances at 128 a user and a watch over a project's directories passes that;
+one kernel watch per inode, because `inotify_add_watch` answers the same
+descriptor for the same inode. The descriptor keeps the loop up while any
+watcher is referenced and only wakes it once every one is `unref`ed. `close`
+stops the events at once and emits `close` on the next tick, node's order. It
+is `runtime/fswatch.c` on its own so a WebAssembly build refuses it while
+compiling, and Darwin, where libuv watches a directory through FSEvents and a
+file through kqueue, throws naming that rather than answering differently.
+
+`spawnSync` answers the run as node's record: `status`, `signal`, `output`,
+`pid`, `stdout` and `stderr`, with `error` in front only where the child never
+started, which is what the record's presence word is for. Under `stdio` a
+descriptor that is not piped is inherited or sent to `/dev/null` and its output
+is `null`; a child that never started has `undefined` outputs. `tsc` types both
+outputs as present, so a read through one that is `null` asserts it where node
+throws its `TypeError`, the same test `!` makes.
+
 ## Sockets, and the watcher
 
 `runtime/net.c` is the socket layer, and the design item in it was the

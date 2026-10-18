@@ -80,6 +80,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_rss", "double", &[], Flag::NOUNWIND),
     rt("ts_memory_usage", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_cpu_usage", "ptr", &["double", "double", "ptr"], Flag::NOUNWIND),
+    rt("ts_thread_cpu_usage", "ptr", &["double", "double", "ptr"], Flag::NOUNWIND),
     rt("ts_resource_usage", "ptr", &["ptr"], Flag::NOUNWIND),
     // `runtime/os.c`, being mostly what the machine is: the report and the
     // header inside it, each with its own counting operations.

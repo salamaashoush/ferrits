@@ -55,6 +55,16 @@ pub fn split(module: &str, n: usize) -> Vec<String> {
     for it in &mut items {
         it.chunk = (fnv(it.name) as usize) % n;
     }
+    // An alias must name a definition in its own module, never a declaration.
+    let homes: HashMap<_, _> = items.iter().map(|item| (item.name, item.chunk)).collect();
+    for it in &mut items {
+        if !it.func
+            && let Some((_, aliased)) = it.text.split_once(" alias ")
+            && let Some(home) = symbols(aliased).find_map(|name| homes.get(name))
+        {
+            it.chunk = *home;
+        }
+    }
 
     let indices: HashMap<_, _> = items.iter().enumerate().map(|(index, item)| (item.name, index)).collect();
     let references: Vec<Vec<usize>> = items.iter().map(|item| {
@@ -291,6 +301,12 @@ fn declare(it: &Item) -> String {
     // `@x = <linkage> <attrs> <type> <initialiser>` becomes
     // `@x = external <global|constant> <type>`.
     let (head, rest) = it.text.split_once(" = ").unwrap_or((it.text, ""));
+    // An alias, `@x = <linkage> alias <type>, <aliasee>`, is declared as a
+    // global of the type it names: a vtable named past the walk in front of it.
+    if let Some((_, aliased)) = rest.split_once(" alias ") {
+        let ty = aliased.split_once(", ").map_or(aliased, |(t, _)| t);
+        return format!("{head} = external constant {ty}");
+    }
     let kind = if rest.contains(" constant ") || rest.starts_with("constant ") {
         "constant"
     } else {
@@ -388,6 +404,22 @@ mod tests {
         assert!(pieces[1].contains(&format!("@{identity} = constant ptr @{leaf}")));
         assert!(!pieces[0].contains(&format!("@{identity} = constant ptr")));
         assert_eq!(pieces, split(&text, 2));
+    }
+
+    #[test]
+    fn an_alias_lives_beside_its_aliasee_and_is_declared_by_its_type() {
+        let table = name("table", 0);
+        let alias = name("alias", 1);
+        let reader = name("reader", 1);
+        let text = format!("@{table} = internal unnamed_addr constant {{ ptr, [1 x ptr] }} zeroinitializer, align 8\n\
+            @{alias} = internal unnamed_addr alias [1 x ptr], getelementptr inbounds ({{ ptr, [1 x ptr] }}, ptr @{table}, i32 0, i32 1)\n{}{}",
+            function(&reader, "", &format!("  %slot = load ptr, ptr @{alias}\n")),
+            function(&name("filler", 0), "", ""));
+        let pieces = split(&text, 2);
+        assert_eq!(pieces.len(), 2);
+        assert!(pieces[0].contains(&format!("@{alias} = unnamed_addr alias [1 x ptr]")));
+        assert!(pieces[1].contains(&format!("@{alias} = external constant [1 x ptr]")));
+        assert!(!pieces[1].contains(&format!("@{table} =")));
     }
 
     #[test]

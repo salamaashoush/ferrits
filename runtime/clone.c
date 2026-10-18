@@ -28,6 +28,7 @@
 #include "except.h"
 #include "regexp.h"
 #include "rt.h"
+#include <pthread.h>
 #include "text.h"
 
 #include <stdio.h>
@@ -830,8 +831,17 @@ static void undo_push(int32_t *rc, int32_t was_rc, int32_t was_kind) {
 }
 
 static int32_t publish_word(int32_t *rc, int32_t *kind) {
-  if (*rc == TS_RC_PERSISTENT && ((uint32_t)*kind & TS_COLOUR_MASK) == TS_WHITE) return 1;
-  undo_push(rc, *rc, *kind);
+  const int32_t was = tsi_rc_read(rc);
+  if (was == TS_RC_PERSISTENT && ((uint32_t)*kind & TS_COLOUR_MASK) == TS_WHITE) return 1;
+  // A count below zero is one other threads are already moving, atomically,
+  // so it becomes persistent the same way and is not put back if the publish
+  // is refused: an immortal value is safe where a restored stale count is not.
+  if (was < 0) {
+    __atomic_store_n(rc, TS_RC_PERSISTENT, __ATOMIC_RELEASE);
+    *kind = (int32_t)(((uint32_t)*kind & ~(TS_COLOUR_MASK | TS_TRACED)) | TS_WHITE);
+    return 0;
+  }
+  undo_push(rc, was, *kind);
   *rc = TS_RC_PERSISTENT;
   // Untraced from here: the collector's trial decrement takes a live count to
   // zero and back, so a count of zero cannot be what keeps it out.
@@ -869,6 +879,39 @@ void ts_publish_refuse(TsString *message) {
   if (!publish_refused) publish_refused = message;
 }
 
+// A published graph is immortal, which is the promise: nothing frees it and
+// another thread may hold it until the process ends. The leak sanitiser reads
+// a graph nothing points at as lost, so under it the roots are kept where it
+// can see them, and nowhere else: a long-running program publishing every
+// message would otherwise grow the list without end.
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define PUBLISH_KEEPS_ROOTS 1
+#endif
+#endif
+
+#ifdef PUBLISH_KEEPS_ROOTS
+static void **published_roots;
+static size_t published_len, published_cap;
+static pthread_mutex_t published_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void published_root(void *p) {
+  pthread_mutex_lock(&published_lock);
+  if (published_len == published_cap) {
+    size_t cap = published_cap ? published_cap * 2 : 64;
+    void **grown = realloc(published_roots, cap * sizeof *grown);
+    if (grown) {
+      published_roots = grown;
+      published_cap = cap;
+    }
+  }
+  if (published_len < published_cap) published_roots[published_len++] = p;
+  pthread_mutex_unlock(&published_lock);
+}
+#else
+static void published_root(void *p) { (void)p; }
+#endif
+
 void ts_publish_value(void *p, void (*f)(void *)) {
   if (!p || !f) return;
   undo_len = 0;
@@ -894,15 +937,31 @@ void ts_publish_value(void *p, void (*f)(void *)) {
   free(undo);
   undo = NULL;
   undo_cap = 0;
+  published_root(p);
 }
 
 // Immutable already, so only immortal: a rope is flattened first, because a
 // flatten writes the node and two threads reading one would race on it.
 void ts_publish_str(void *p) {
   TsString *s = p;
-  if (!s || s->rc == TS_RC_PERSISTENT) return;
+  if (!s) return;
+  const int32_t was = tsi_rc_read(&s->rc);
+  if (was == TS_RC_PERSISTENT) return;
+  // Shared already, and counted atomically by the threads holding it: made
+  // persistent the same way, and left so if the publish is refused.
+  if (was < 0) {
+    if (s->kind == TS_STR_VIEW && s->left) ts_publish_str(s->left);
+    __atomic_store_n(&s->rc, TS_RC_PERSISTENT, __ATOMIC_RELEASE);
+    return;
+  }
   if (s->kind == TS_STR_ROPE) ts_str_flatten(s);
+  // A view that does not end at a terminator is made flat here, for the
+  // reason a rope is: `tsi_cstr` turns one into a flat string in place, a
+  // field at a time, and on a string every thread can read another thread
+  // saw it flat with the view's bytes and trapped on the missing terminator.
+  if (s->kind == TS_STR_VIEW && s->data[s->len] != 0) (void)tsi_cstr(s);
   if (s->kind == TS_STR_VIEW && s->left) ts_publish_str(s->left);
+  tsi_str_index_ahead(s);
   undo_push(&s->rc, s->rc, s->kind);
   s->rc = TS_RC_PERSISTENT;
 }

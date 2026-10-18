@@ -1049,6 +1049,16 @@ impl<'a> Infer<'a> {
         if matches!(got, Ty::Never) || self.compatible(got, want) {
             return;
         }
+        // Either of two sources, `members ?? []`: each has to be one, and one
+        // that is not says so itself.
+        if let (Ty::Sum(_), false) = (got.inner(), got.is_opt())
+            && let Some(members) = self.a.tagged_members(got.inner())
+        {
+            for m in members {
+                self.check_init(want, &m, span);
+            }
+            return;
+        }
         // A string iterates by code point, so it is a set's entries the way
         // `ts_str_chars` walks it.
         if let Ty::Set(e) = want
@@ -5511,10 +5521,27 @@ impl<'a> Infer<'a> {
                 None => self.tc_expr(&m.object, recv_hint),
             },
         };
+        let obj = self.never_object(&m.object, obj);
         let opt_call = m.optional || c.optional;
-        if obj.is_opt() && !matches!(obj, Ty::Null | Ty::Undef) && !opt_call {
-            self.err(m.span, format!("`{}` may be null; use `?.` or narrow it", self.a.show(&obj)));
+        // A method read off a value that is only ever `undefined` or `null`,
+        // in a branch the types say is never taken and that runs anyway where
+        // their narrowing is wrong: node throws its `TypeError` at the read,
+        // before an argument is evaluated, which is what the build emits. The
+        // arguments are still typed for the build to have them, and the call
+        // answers what the check stage says it does.
+        if matches!(obj, Ty::Null | Ty::Undef) && !opt_call {
+            for a in &c.arguments {
+                if let Some(e) = a.as_expression() {
+                    self.tc_expr(e, None);
+                }
+            }
+            return self.checked_lowered(c.node_id(), c.span).filter(|t| *t != Ty::Error).unwrap_or(Ty::Never);
         }
+        let obj = if matches!(obj, Ty::Null | Ty::Undef) {
+            obj
+        } else {
+            self.read_through(&m.object, obj, opt_call, m.span, "`?.` or narrow it")
+        };
         // `a?.m()` is typed as it is where it runs, on the value that is
         // there: the `undefined` of a chain that stopped is the whole
         // chain's, and its `ChainExpression` is what adds it.
@@ -7893,6 +7920,12 @@ impl<'a> Infer<'a> {
 
     /// A pending return is a dependency, never a final `void` answer.
     pub(super) fn inferred_call_result(&mut self, sig: &FnSig) -> Ty {
+        // The member whose answer is being read calling itself, which says
+        // nothing about what it answers: waiting on it would wait for ever,
+        // and `join_returns` reads a `void` as the nothing it is.
+        if self.inferring_member.as_deref() == Some(sig.ll_name.as_str()) {
+            return Ty::Void;
+        }
         if self.pending_member_returns.contains(&sig.ll_name) {
             self.member_read_pending = true;
             Ty::Error

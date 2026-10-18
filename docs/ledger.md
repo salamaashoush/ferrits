@@ -9,13 +9,13 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **5255** built
-- **1107** declared and refused by name
-- **1429** refused, and not in the API table at all
+- **5260** built
+- **1105** declared and refused by name
+- **1428** refused, and not in the API table at all
 - **322** on a type that does not exist here
 - **165** on a module this compiler does not implement
 - **732** known to the checker, no probe could call them
-- 9010 members in all
+- 9012 members in all
 
 Every bucket but the first is a compile error naming the member, so the
 contract holds across the whole surface: nothing here is silently absent.
@@ -31,13 +31,14 @@ surface's name. The `tsllvm:` realm is the table's word and is not on this
 axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 `tsllvm:parallel` except the threaded one, and `tsllvm:sql` on preview 1.
 
-### `wasm32-wasip1`: 1640 of 1779 built members compile, 139 refused by name
+### `wasm32-wasip1`: 1641 of 1782 built members compile, 141 refused by name
 
-- `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
+- `node:child_process`, 6: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
 - `node:dns`, 3: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:dns/promises`, 13: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
+- `node:fs`, 1: `fs.watch`: WASI has no file notification interface
 - `node:http`, 30: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it
 - `node:http2`, 2: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `node:https`, 4: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it
@@ -50,33 +51,36 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebSocket`, 8: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `globals`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip2`: 1741 of 1779 built members compile, 38 refused by name
+### `wasm32-wasip2`: 1742 of 1782 built members compile, 40 refused by name
 
-- `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
+- `node:child_process`, 6: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
+- `node:fs`, 1: `fs.watch`: WASI has no file notification interface
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
 - `node:worker_threads`, 15: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `MessagePort`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 4: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip3`: 1741 of 1779 built members compile, 38 refused by name
+### `wasm32-wasip3`: 1742 of 1782 built members compile, 40 refused by name
 
-- `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
+- `node:child_process`, 6: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
+- `node:fs`, 1: `fs.watch`: WASI has no file notification interface
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
 - `node:worker_threads`, 15: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `MessagePort`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 4: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip1-threads`: 1662 of 1779 built members compile, 117 refused by name
+### `wasm32-wasip1-threads`: 1663 of 1782 built members compile, 119 refused by name
 
-- `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
+- `node:child_process`, 6: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
 - `node:dns`, 3: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:dns/promises`, 13: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
+- `node:fs`, 1: `fs.watch`: WASI has no file notification interface
 - `node:http`, 30: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it
 - `node:http2`, 2: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `node:https`, 4: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it
@@ -1121,11 +1125,10 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:buffer.constants.MAX_LENGTH` undeclared: `buffer.constants` is not supported
 - `node:buffer.constants.MAX_STRING_LENGTH` undeclared: `buffer.constants` is not supported
 
-### `node:child_process`: 5 of 13 built
+### `node:child_process`: 6 of 13 built
 
 - `ChildProcess` unclear: `spawn` needs its arguments
 - `fork` undeclared: `child_process.fork` is not supported
-- `spawnSync` declared: `child_process.spawnSync` is declared and not built yet
 - `node:child_process.ChildProcess.prototype.Symbol(Symbol.dispose)` no-type: `ChildProcess` is not exported by `node:child_process`
 - `node:child_process.ChildProcess.prototype.kill` no-type: `ChildProcess` is not exported by `node:child_process`
 - `node:child_process.ChildProcess.prototype.ref` no-type: `ChildProcess` is not exported by `node:child_process`
@@ -1619,7 +1622,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:ffi.types.UINT_8` undeclared: `ffi.types` is not supported
 - `node:ffi.types.VOID` undeclared: `ffi.types` is not supported
 
-### `node:fs`: 125 of 187 built
+### `node:fs`: 126 of 187 built
 
 - `FileReadStream` undeclared: `fs.FileReadStream` is not supported
 - `FileWriteStream` undeclared: `fs.FileWriteStream` is not supported
@@ -1656,7 +1659,6 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `statfs` undeclared: `fs.statfs` is not supported
 - `truncate` unclear: expected `string`, found `number`
 - `utimes` unclear: expected `string`, found `number`
-- `watch` declared: `fs.watch` is declared and not built yet
 - `write` undeclared: `fs.write` is not supported
 - `writeSync` unclear: expected `number`, found `string`
 - `writev` undeclared: `fs.writev` is not supported
@@ -2268,7 +2270,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:perf_hooks.constants.NODE_PERFORMANCE_MILESTONE_TIME_ORIGIN_TIMESTAMP` undeclared: `perf_hooks.constants` is not supported
 - `node:perf_hooks.constants.NODE_PERFORMANCE_MILESTONE_V8_START` undeclared: `perf_hooks.constants` is not supported
 
-### `node:process`: 76 of 244 built
+### `node:process`: 77 of 244 built
 
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 - `addUncaughtExceptionCaptureCallback` undeclared: `process.addUncaughtExceptionCaptureCallback` is not supported
@@ -2288,7 +2290,6 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `setSourceMapsEnabled` declared: `process.setSourceMapsEnabled` is declared and not built: a compiled program has no JavaScript frames for a source map to name
 - `setUncaughtExceptionCaptureCallback` declared: `process.setUncaughtExceptionCaptureCallback` is declared and not built yet
 - `sourceMapsEnabled` undeclared: `process.sourceMapsEnabled` is not supported
-- `threadCpuUsage` undeclared: `process.threadCpuUsage` is not supported
 - `unref` undeclared: `process.unref` is not supported
 - `node:process.config.target_defaults.cflags` undeclared: `string` has no property `target_defaults`
 - `node:process.config.target_defaults.conditions` undeclared: `string` has no property `target_defaults`
@@ -4212,6 +4213,9 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 ### `tsllvm:sql`: 20 of 21 built
 
 - `SQLConnection.prototype.begin` declared: `SQLConnection.prototype.begin` is declared and not built yet
+
+### `tsllvm:threads`: 2 of 2 built
+
 
 ### `tsllvm:tui`: 37 of 37 built
 

@@ -381,6 +381,21 @@ member's type through it where it binds the name. On `tsc`'s baselines
 that is 4151 cases clean of 5869 and 314,878 types of 324,952, sixteen
 more types and none fewer. `tests/conformance/destructure_narrowed_property.ts`.
 
+**Where `tsc`'s narrowing is wrong, the value is read.** `tsc` assumes a call
+does not write the caller's locals, so `let s: T | undefined = undefined;
+run(() => { s = new T() }); const early: T | undefined = s` types `s`, and
+then `early`, as `undefined`, and the branch on `early === undefined` that
+reads `early.n` as `never`. Node runs that branch. A checked type is a fact
+about which operations are allowed and not about which value is there, so a
+read narrowed to `undefined` or `null`, where the position does not itself
+want one, keeps the binding's declared type and loads it; a binding a closure
+assigns does the same for any type with one value. A `never` stays one, since
+it may go anywhere, and a member read or called off a binding narrowed to it
+reads the binding at its declared type. A method read off a value only ever
+`undefined` is node's `TypeError` at the read rather than a refusal. `tests/conformance/closure_assigned_narrowing.ts`; it was a compiled
+checker starting a second parse session because the first one's handle read
+as the constant `undefined`.
+
 ## The check stage
 
 The checker is a stage of the compiler, and its purpose is that the compiler

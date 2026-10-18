@@ -1401,6 +1401,76 @@ pub fn watch_file<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> 
     Ok((rv, Ty::StatWatcher, Repr::F64))
 }
 
+/// `fs.watch(path[, options][, listener])`.
+///
+/// The listener is the last argument where it is a function, and the options
+/// sit between it and the path. `encoding` is built for the spellings of UTF-8,
+/// which is node's default; `recursive` is node's own walk over the tree
+/// rather than the kernel's, and is refused where it is anything but `false`.
+pub fn watch<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let path = path_of(b, &cx, "watch")?;
+    let listener = (cx.call.arguments.len() > 1)
+        .then(|| cx.call.arguments.last().and_then(|a| a.as_expression()))
+        .flatten()
+        .filter(|e| matches!(b.node_ty(e.node_id()).inner(), Ty::Fn(_)));
+    let opts = arg_at(&cx, 1).filter(|o| listener.is_none_or(|l| !std::ptr::eq(*o, l)));
+    if let Some(o) = opts {
+        b.reject_unknown_options(o, &["persistent", "encoding", "recursive"], "watch", cx.span)?;
+        if let Expression::ObjectExpression(lit) = o.without_parentheses() {
+            for p in &lit.properties {
+                let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
+                let Some(name) = crate::infer::prop_name(&p.key) else { continue };
+                let fine = match (name.as_str(), p.value.without_parentheses()) {
+                    ("encoding", Expression::StringLiteral(s)) => {
+                        matches!(s.value.as_str(), "utf8" | "utf-8" | "UTF-8" | "UTF8")
+                    }
+                    ("recursive", Expression::BooleanLiteral(v)) => !v.value,
+                    ("encoding" | "recursive", _) => false,
+                    _ => true,
+                };
+                if !fine {
+                    return err(
+                        b.file,
+                        cx.span,
+                        format!(
+                            "`watch`'s `{name}` is built as `encoding: \"utf8\"` and \
+                             `recursive: false`: a filename as a `Buffer` and node's own \
+                             walk over a tree are not built"
+                        ),
+                    );
+                }
+            }
+        } else {
+            let held = b.options_of(Some(o), String::new, cx.span)?;
+            if b.option_named(&held, "encoding")? || b.option_named(&held, "recursive")? {
+                return err(b.file, cx.span, "`watch`'s `encoding` and `recursive` have to be written out at the call");
+            }
+        }
+    }
+    let persistent = b
+        .option_as(opts, "persistent", &Ty::Bool, Repr::Int, cx.span)?
+        .unwrap_or(Operand::Const(Const::Bool(true)));
+    let cb = match listener {
+        Some(l) => {
+            let want = (cx.member.params)(&Ty::Void).last().cloned().unwrap_or(Ty::Void);
+            let (rv, t, r) = b.expr_as(l, &want, Repr::F64)?;
+            b.materialise(rv, t, r)
+        }
+        None => Operand::Const(Const::Undef),
+    };
+    let rv = b.rt_call("ts_fs_watch", vec![path, persistent, cb], Ty::FsWatcher, Repr::F64);
+    Ok((rv, Ty::FsWatcher, Repr::F64))
+}
+
+/// `ref()` and `unref()` on an `FSWatcher`, which answer it.
+pub fn fs_watcher<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let helper = if cx.name() == "ref" { "ts_fswatcher_ref" } else { "ts_fswatcher_unref" };
+    let call = b.rt_call(helper, vec![recv.clone()], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
+    Ok((RValue::Use(recv), Ty::FsWatcher, cx.repr))
+}
+
 /// `fs.unwatchFile(path[, listener])`, which is the watcher's own `stop` where
 /// no listener is named.
 pub fn unwatch_file<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {

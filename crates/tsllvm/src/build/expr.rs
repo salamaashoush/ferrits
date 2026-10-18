@@ -62,6 +62,12 @@ impl<'a> Builder<'a> {
             }
             _ => (rv, got, r),
         };
+        if self.a.deferred_casts.contains(&e.node_id())
+            && let Some(w) = &want
+            && matches!(self.asserted(&got, w), Some(crate::relation::Asserted::Instance(_)))
+        {
+            return Ok((rv, w.clone(), r));
+        }
         let reading = want.as_ref().and_then(|w| self.asserted(&got, w)).filter(|reading| reading.composite());
         if let (Some(reading), Some(w)) = (&reading, &want) {
             let wr = self.node_repr(e.node_id());
@@ -213,6 +219,17 @@ impl<'a> Builder<'a> {
         if let Some((span, why)) = self.refused.take() {
             return err(self.file, span, why);
         }
+        if let Expression::Identifier(id) = e
+            && let Some(sym) = self.sym_of_ref(id)
+            && let Some(base) = self.a.deferred_bindings.get(&sym).cloned()
+            && let Ty::Class(class) = ty.inner().clone()
+        {
+            return self.deferred_cast_read(e.node_id(), rv, ty, repr, &base, &class);
+        }
+        if ty.is_opt() && self.a.implied_present.contains(&e.node_id()) {
+            let want = ty.inner().clone();
+            return self.asserted_present(e.node_id(), want, rv, ty, repr);
+        }
         Ok((rv, if ty == Ty::Any { Ty::Unknown } else { ty }, repr))
     }
 
@@ -338,33 +355,8 @@ impl<'a> Builder<'a> {
             // the inner expression unchanged left the box in hand and used it
             // as the number.
             Expression::TSNonNullExpression(t) => {
-                let node = e.node_id();
-                let want = self.node_ty(node);
-                let wr = self.node_repr(node);
                 let (rv, ty, repr) = self.expr(&t.expression)?;
-                // The assertion is where the value is looked at. Nothing here
-                // can prove it, and erasing it left the null to be read as a
-                // value: `cache["missing"]!.length` answered `0` where node
-                // throws a `TypeError`, and a pointer payload walked it.
-                //
-                // A payload that is not a pointer is tested only where a read
-                // follows, which is where node throws: `n!.toFixed()` on an
-                // absent number is the read's `TypeError`, and `n! + 1` is
-                // `NaN`, which is what the absent number converts to.
-                // An optional number is boxed in a double whatever the repr the
-                // present one would have had.
-                let repr = if ty.is_opt() && !ty.inner().is_ptr() { Repr::F64 } else { repr };
-                let read = self.read_after(node);
-                if ty.is_opt() && !want.is_opt() && (ty.inner().is_ptr() || read.is_some()) {
-                    let o = self.materialise(rv, ty.clone(), repr);
-                    self.assert_present_reading(o.clone(), &ty, read)?;
-                    // A pointer is its own payload once it is known to be
-                    // there, and so is a number, whose box is the double
-                    // itself; anything else is read out of its box by `convert`.
-                    let from = if ty.inner().is_ptr() || ty.inner().is_num() { ty.inner().clone() } else { ty.clone() };
-                    return Ok(self.convert(RValue::Use(o), from, repr, &want, wr));
-                }
-                Ok(self.convert(rv, ty, repr, &want, wr))
+                self.asserted_present(e.node_id(), self.node_ty(e.node_id()), rv, ty, repr)
             }
             Expression::Identifier(id)
                 if matches!(id.name.as_str(), "NaN" | "Infinity")
@@ -573,6 +565,32 @@ impl<'a> Builder<'a> {
     /// Lower an expression and convert it to the wanted type and machine
     /// representation.
     pub(in crate::build) fn expr_as(&mut self, e: &'a Expression<'a>, want: &Ty, wr: Repr) -> R<(RValue, Ty, Repr)> {
+        if self.a.array_views.contains(&e.node_id())
+            && let Ty::Array(to) = want.inner()
+        {
+            let (rv, got, r) = self.expr(e)?;
+            if let Ty::Array(from) = got.inner().clone() {
+                let source = self.materialise(rv, got.clone(), r);
+                let Some(base) = source.local() else {
+                    return err(self.file, e.span(), "this array is not supported yet in the MIR builder");
+                };
+                let (fr, tr) = (self.elem_r(&from), self.elem_r(to));
+                let out = self.into_temp(
+                    RValue::Array { elem: (**to).clone(), elem_repr: tr, items: Vec::new(), on_stack: false },
+                    want.inner().clone(),
+                    Repr::F64,
+                );
+                self.each_index(&source, |b, index| {
+                    let held = b.into_temp(RValue::Load(Place::Index { base, index: Box::new(index) }), (*from).clone(), fr);
+                    let (rv, t, r) = b.convert(RValue::Use(held), (*from).clone(), fr, to, tr);
+                    let item = b.materialise(rv, t, r);
+                    b.push_array(&out, item, to, tr);
+                    Ok(())
+                })?;
+                return Ok(self.convert(RValue::Use(out), want.inner().clone(), Repr::F64, want, wr));
+            }
+            return Ok(self.convert(rv, got, r, want, wr));
+        }
         if let Some(read) = self.json_parse_as(e, want, wr)? {
             return Ok(read);
         }
@@ -711,7 +729,7 @@ impl<'a> Builder<'a> {
             }
             return (RValue::Use(v), want.clone(), wr);
         }
-        if ty == Ty::Void && *want == Ty::Unknown {
+        if ty == Ty::Void && (*want == Ty::Unknown || want.nullish().is_some_and(|n| n.undef)) {
             self.emit(StmtKind::Eval(rv));
             return self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, want, wr);
         }
@@ -4913,6 +4931,74 @@ impl<'a> Builder<'a> {
 
         self.start(join);
         Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
+    }
+
+    /// A read of a binding a downcast made, which `Analysis::deferred_bindings`
+    /// names: a field the base declares is read off whatever the value is, as
+    /// node reads it, and anything else is where the assertion is tested.
+    fn deferred_cast_read(&mut self, node: NodeId, rv: RValue, ty: Ty, repr: Repr, base: &str, class: &str) -> R<(RValue, Ty, Repr)> {
+        let value = self.materialise(rv, ty.clone(), repr);
+        let base_field = match self.read_after(node) {
+            Some(ReadAfter::Name(name)) => {
+                let mut cur = Some(base.to_string());
+                let mut found = false;
+                while let Some(k) = cur {
+                    let Some(info) = self.a.classes.get(&k) else { break };
+                    if info.fields.iter().any(|f| f.name == name) {
+                        found = true;
+                        break;
+                    }
+                    cur = info.base.clone();
+                }
+                found && !self.written_through(node)
+            }
+            _ => false,
+        };
+        if !base_field {
+            let held = self.into_temp(
+                RValue::IsInstance { value: value.clone(), base: base.to_string(), class: class.to_string() },
+                Ty::Bool,
+                Repr::Int,
+            );
+            let (good, bad) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: held, then: good, else_: bad });
+            self.start(bad);
+            let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(refuse));
+            self.terminate(Term::Unreachable);
+            self.start(good);
+        }
+        Ok((RValue::Use(value), ty, repr))
+    }
+
+    /// `x!`, or a read the check stage proves present through a value held as
+    /// one that may be absent (`Analysis::implied_present`): the value is
+    /// looked at where node would throw.
+    fn asserted_present(&mut self, node: NodeId, want: Ty, rv: RValue, ty: Ty, repr: Repr) -> R<(RValue, Ty, Repr)> {
+        let wr = self.node_repr(node);
+        // The assertion is where the value is looked at. Nothing here
+        // can prove it, and erasing it left the null to be read as a
+        // value: `cache["missing"]!.length` answered `0` where node
+        // throws a `TypeError`, and a pointer payload walked it.
+        //
+        // A payload that is not a pointer is tested only where a read
+        // follows, which is where node throws: `n!.toFixed()` on an
+        // absent number is the read's `TypeError`, and `n! + 1` is
+        // `NaN`, which is what the absent number converts to.
+        // An optional number is boxed in a double whatever the repr the
+        // present one would have had.
+        let repr = if ty.is_opt() && !ty.inner().is_ptr() { Repr::F64 } else { repr };
+        let read = self.read_after(node);
+        if ty.is_opt() && !want.is_opt() && (ty.inner().is_ptr() || read.is_some()) {
+            let o = self.materialise(rv, ty.clone(), repr);
+            self.assert_present_reading(o.clone(), &ty, read)?;
+            // A pointer is its own payload once it is known to be
+            // there, and so is a number, whose box is the double
+            // itself; anything else is read out of its box by `convert`.
+            let from = if ty.inner().is_ptr() || ty.inner().is_num() { ty.inner().clone() } else { ty.clone() };
+            return Ok(self.convert(RValue::Use(o), from, repr, &want, wr));
+        }
+        Ok(self.convert(rv, ty, repr, &want, wr))
     }
 
     /// True when a value is null or undefined. `undefined` is the null pointer

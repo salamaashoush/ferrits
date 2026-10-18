@@ -301,11 +301,135 @@ static _Thread_local struct {
   int64_t len, unit, byte;
 } cursor;
 
+// Where every 64th UTF-16 unit of a long string that is not ASCII starts, so
+// an index into it is a table read and at most 64 units of walking.
+//
+// The cursor above is one position on this thread, which serves a loop over
+// one string in order and nothing else: a scanner reading a source file it
+// shares with other threads gets no cursor at all, a shared string's count
+// being negative, and walked the file from its first byte on every
+// `charCodeAt`. That was 25 times the instructions of checking `lib.dom.d.ts`.
+//
+// Kept in `left`, which only a view and a rope use. Built once, by whichever
+// thread asks first: the table is the same whoever builds it, so a thread
+// that loses the race frees its own and reads the winner's.
+// Whether eight bytes are all ASCII, which is one load and one mask.
+static inline bool ascii8(const char *p) {
+  uint64_t w;
+  memcpy(&w, p, sizeof w);
+  return (w & 0x8080808080808080ull) == 0;
+}
+
+#define STR_INDEX_SHIFT 6
+#define STR_INDEX_MIN 512
+
+typedef struct {
+  int64_t len;
+  int32_t at[][2];  // the byte and the unit the code point holding unit 64j starts at
+} StrIndex;
+
+// A persistent string is a literal in read-only memory or one `publish` has
+// handed to every thread, and only the second can have a table: `publish`
+// builds it while the string is still its owner's, and a literal never gets
+// one. Any other string builds its own the first time it is indexed.
+static bool str_indexes(const TsString *s) {
+  return s->len >= STR_INDEX_MIN && s->len < INT32_MAX &&
+         (s->kind == TS_STR_FLAT || s->kind == TS_STR_OWNED) &&
+         (s->left || tsi_rc_read(&s->rc) != TS_RC_PERSISTENT);
+}
+
+static const StrIndex *str_index(const TsString *s) {
+  // The table is a cache beside the bytes, which the `const` is about.
+  TsString *w = (TsString *)(uintptr_t)s;
+  const StrIndex *have = __atomic_load_n((StrIndex **)&w->left, __ATOMIC_ACQUIRE);
+  if (have) return have;
+  const int64_t blocks = (s->u16len >> STR_INDEX_SHIFT) + 1;
+  StrIndex *made = malloc(sizeof(StrIndex) + (size_t)blocks * sizeof made->at[0]);
+  if (!made) return NULL;
+  made->len = s->len;
+  const char *d = s->data;
+  const int64_t n = s->len;
+  int64_t u = 0, b = 0;
+  for (int64_t j = 0; j < blocks; j++) {
+    const int64_t target = j << STR_INDEX_SHIFT;
+    // To the code point holding unit `target`, eight bytes at a stride where
+    // they are ASCII, which in a source file is nearly all of them.
+    while (b < n) {
+      if (target - u >= 8 && b + 8 <= n && ascii8(d + b)) {
+        u += 8;
+        b += 8;
+        continue;
+      }
+      const int adv = utf8_adv((unsigned char)d[b]);
+      const int64_t units = adv == 4 ? 2 : 1;
+      if (u + units > target) break;
+      u += units;
+      b += adv;
+    }
+    made->at[j][0] = (int32_t)b;
+    made->at[j][1] = (int32_t)u;
+  }
+  StrIndex *none = NULL;
+  if (__atomic_compare_exchange_n((StrIndex **)&w->left, &none, made, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+    return made;
+  free(made);
+  return none;
+}
+
+// The table for a string about to be published, built here because once it is
+// persistent nothing may write to it.
+void tsi_str_index_ahead(TsString *s) {
+  if (s->u16len != s->len && str_indexes(s)) (void)str_index(s);
+}
+
+// The table goes with the string, from the release that frees it.
+static void str_index_free(TsString *s) {
+  if ((s->kind == TS_STR_FLAT || s->kind == TS_STR_OWNED) && s->left) {
+    free(s->left);
+    s->left = NULL;
+  }
+}
+
 // The byte offset of the code point holding UTF-16 unit `k` of a flat string
 // that is not ASCII, `k` being inside it, and in `*start` the unit that code
 // point starts at.
 static int64_t unit_seek(const TsString *s, int64_t k, int64_t *start) {
   const char *d = s->data;
+  if (str_indexes(s)) {
+    const StrIndex *idx = str_index(s);
+    if (idx) {
+      const int64_t j = k >> STR_INDEX_SHIFT;
+      const int32_t *at = idx->at[j];
+      int64_t b = at[0], u = at[1];
+      // A block as many bytes long as it is units has nothing in it but
+      // ASCII, which in a source file is nearly every block, and in one of
+      // those the offset is arithmetic.
+      if (j < (s->u16len >> STR_INDEX_SHIFT)) {
+        const int32_t *next = idx->at[j + 1];
+        if (next[0] - b == next[1] - u) {
+          *start = k;
+          return b + (k - u);
+        }
+      } else if (s->len - b == s->u16len - u) {
+        *start = k;
+        return b + (k - u);
+      }
+      for (;;) {
+        if (k - u >= 8 && b + 8 <= s->len && ascii8(d + b)) {
+          u += 8;
+          b += 8;
+          continue;
+        }
+        const int adv = utf8_adv((unsigned char)d[b]);
+        const int64_t units = adv == 4 ? 2 : 1;
+        if (k < u + units) break;
+        u += units;
+        b += adv;
+      }
+      *start = u;
+      return b;
+    }
+  }
   const bool keep = tsi_rc_read(&s->rc) >= 0;
   int64_t u = 0, b = 0;
   if (keep && cursor.s == s && cursor.data == d && cursor.len == s->len && k >= cursor.unit / 2) {
@@ -346,8 +470,40 @@ static int64_t byte_at(const TsString *s, int64_t idx) {
   return start == idx ? b : b + 4;
 }
 
+// The UTF-16 index of a byte offset at a code point's start, which is what a
+// search answers in. The index table is sorted by byte as well as by unit, so
+// it is a binary search and at most 64 units of walking; without it this was
+// the length of the string before the hit, every time, and `indexOf` over a
+// source file was two thirds of checking `lib.dom.d.ts`.
 static int64_t u16_at(const TsString *s, int64_t byte) {
   if (s->u16len == s->len) return byte;
+  if (str_indexes(s)) {
+    const StrIndex *idx = str_index(s);
+    if (idx) {
+      int64_t lo = 0, hi = s->u16len >> STR_INDEX_SHIFT;
+      while (lo < hi) {
+        const int64_t mid = (lo + hi + 1) / 2;
+        if (idx->at[mid][0] <= byte) lo = mid;
+        else hi = mid - 1;
+      }
+      int64_t b = idx->at[lo][0], u = idx->at[lo][1];
+      const int64_t nb = lo < (s->u16len >> STR_INDEX_SHIFT) ? idx->at[lo + 1][0] : s->len;
+      const int64_t nu = lo < (s->u16len >> STR_INDEX_SHIFT) ? idx->at[lo + 1][1] : s->u16len;
+      if (nb - b == nu - u) return u + (byte - b);
+      const char *d = s->data;
+      while (b < byte) {
+        if (byte - b >= 8 && ascii8(d + b)) {
+          u += 8;
+          b += 8;
+          continue;
+        }
+        const int adv = utf8_adv((unsigned char)d[b]);
+        u += adv == 4 ? 2 : 1;
+        b += adv;
+      }
+      return u;
+    }
+  }
   return u16_len_of(s->data, byte);
 }
 
@@ -415,6 +571,7 @@ __attribute__((noinline)) static void str_free(TsString *s) {
     // one loop do both.
     if (!tsi_rc_release(&s->rc)) return;
     if (cursor.s == s) cursor.s = NULL;
+    str_index_free(s);
     // The UTF-8 copy `tsi_utf8` keeps beside a string that has a lone
     // surrogate in it, in the slot only a rope uses otherwise.
     if (s->kind != TS_STR_ROPE && s->right) ts_str_drop(s->right);
@@ -538,9 +695,9 @@ __attribute__((noinline)) static const char *rope_flatten(TsString *s) {
   // references it held have to go. Clearing the fields without releasing them
   // is what would strand the whole left spine of a concatenation loop.
   TsString *l = s->left, *r = s->right;
-  s->kind = TS_STR_FLAT;
   s->left = NULL;
   s->right = NULL;
+  s->kind = TS_STR_FLAT;
   ts_str_drop(l);
   ts_str_drop(r);
   return buf;
@@ -831,6 +988,15 @@ TsString *ts_str_concat_n(TsString **parts, int64_t n) {
   return s;
 }
 
+// The bytes of two strings of one length, out of line so that what is left of
+// `ts_str_eq` is small enough for the link-time pass to put at every call.
+__attribute__((noinline)) static int32_t str_eq_bytes(TsString *a, TsString *b) {
+  return memcmp(ts_str_flatten(a), ts_str_flatten(b), (size_t)a->len) == 0;
+}
+
+// Against a literal, which is most comparisons, the length is a constant once
+// this is inlined: a `switch` over thirty names is thirty compares of one word
+// and the byte comparison of whichever has the length.
 int32_t ts_str_eq(TsString *a, TsString *b) {
   // A string that is not there is `undefined`, which the compiler holds as the
   // null pointer. It equals nothing but itself, and comparing one against a
@@ -839,7 +1005,7 @@ int32_t ts_str_eq(TsString *a, TsString *b) {
   if (a == b) return 1;
   if (!a || !b) return 0;
   if (a->len != b->len) return 0;
-  return memcmp(ts_str_flatten(a), ts_str_flatten(b), (size_t)a->len) == 0;
+  return str_eq_bytes(a, b);
 }
 
 // `Number.prototype.toString(radix)`, which for any radix but ten is not a
@@ -1202,19 +1368,64 @@ const char *tsi_cstr(TsString *s) {
   char *buf = tsi_bump_k((size_t)s->len + 1, TS_K_STR_DATA);
   memcpy(buf, d, (size_t)s->len);
   buf[s->len] = 0;
+  // `left` is cleared before the kind says flat: on a flat string it is the
+  // UTF-16 index, and the owner pointer read as one is not.
   TsString *owner = s->left;
+  s->left = NULL;
   s->data = buf;
   s->kind = TS_STR_FLAT;
-  s->left = NULL;
   ts_str_drop(owner);
   return buf;
+}
+
+// UTF-16 units `from` up to `to` of a flat string, which is what every
+// slicing member answers. A cut through a surrogate pair keeps the half on
+// this side of it, as node does: `"😀".slice(0, 1)` is the lone high half,
+// spelled in WTF-8 the way every lone surrogate here is. Taking the whole
+// code point instead answered two units for a slice of one.
+static TsString *char_at_byte(TsString *s, int64_t from, int64_t to);
+
+static TsString *str_units(TsString *s, int64_t from, int64_t to) {
+  if (s->u16len == s->len || from >= to) return tsi_str_sub(s, byte_at(s, from), byte_at(s, to));
+  const char *d = s->data;
+  int64_t first, last;
+  const int64_t head = unit_seek(s, from, &first);
+  const int64_t tail = unit_seek(s, to - 1, &last);
+  const bool tail_adv4 = utf8_adv((unsigned char)d[tail]) == 4;
+  const bool head_half = first != from;
+  const bool tail_half = tail_adv4 && last == to - 1;
+  const int64_t mid_from = head_half ? head + 4 : head;
+  const int64_t mid_to = tail_half ? tail : tail + utf8_adv((unsigned char)d[tail]);
+  if (!head_half && !tail_half) return char_at_byte(s, mid_from, mid_to);
+  const int64_t mid = mid_to > mid_from ? mid_to - mid_from : 0;
+  const int64_t n = mid + (head_half ? 3 : 0) + (tail_half ? 3 : 0);
+  char *out = bump((size_t)n + 1);
+  int64_t o = 0;
+  if (head_half) {
+    const uint32_t cp = tsi_utf8_decode(d + head, 4) - 0x10000;
+    const uint32_t unit = 0xDC00 + (cp & 0x3FF);
+    out[o++] = (char)(0xE0 | (unit >> 12));
+    out[o++] = (char)(0x80 | ((unit >> 6) & 0x3F));
+    out[o++] = (char)(0x80 | (unit & 0x3F));
+  }
+  if (mid) memcpy(out + o, d + mid_from, (size_t)mid);
+  o += mid;
+  if (tail_half) {
+    const uint32_t cp = tsi_utf8_decode(d + tail, 4) - 0x10000;
+    const uint32_t unit = 0xD800 + (cp >> 10);
+    out[o++] = (char)(0xE0 | (unit >> 12));
+    out[o++] = (char)(0x80 | ((unit >> 6) & 0x3F));
+    out[o++] = (char)(0x80 | (unit & 0x3F));
+  }
+  out[o] = 0;
+  return tsi_str_known(out, o, to - from);
 }
 
 TsString *ts_str_slice(TsString *s, double a, double b, int32_t has_b) {
   ts_str_flatten(s);
   int64_t from = tsi_clamp_index(a, s->u16len);
   int64_t to = has_b ? tsi_clamp_index(b, s->u16len) : s->u16len;
-  return tsi_str_sub(s, byte_at(s, from), byte_at(s, to));
+  return str_units(s, from, to);
 }
 
 // `String.prototype.substr`, which Annex B keeps and which is not `slice`: the
@@ -1233,7 +1444,7 @@ TsString *ts_str_substr(TsString *s, double from, double count, int32_t has_coun
   int64_t n = has_count ? to_integer(count) : len - start;
   if (n < 0) n = 0;
   if (n > len - start) n = len - start;
-  return tsi_str_sub(s, byte_at(s, start), byte_at(s, start + n));
+  return str_units(s, start, start + n);
 }
 
 TsString *ts_str_substring(TsString *s, double a, double b, int32_t has_b) {
@@ -1245,7 +1456,7 @@ TsString *ts_str_substring(TsString *s, double a, double b, int32_t has_b) {
     from = to;
     to = t;
   }
-  return tsi_str_sub(s, byte_at(s, from), byte_at(s, to));
+  return str_units(s, from, to);
 }
 
 /// Searching byte by byte with `memcmp` costs a call per position. Anchoring
@@ -1704,7 +1915,7 @@ TsString *ts_str_char_at(TsString *s, double i) {
     b[0] = 0;
     return tsi_str_known(b, 0, 0);
   }
-  return tsi_str_sub(s, byte_at(s, k), byte_at(s, k + 1));
+  return str_units(s, k, k + 1);
 }
 
 // `String.prototype.at`, which is not `charAt`.
@@ -1768,7 +1979,8 @@ TsString *ts_str_index(TsString *s, double i) {
   ts_str_flatten(s);
   k = to_integer(i);
   if (k < 0 || k >= s->u16len) return NULL;
-  return char_at_byte(s, byte_at(s, k), byte_at(s, k + 1));
+  if (s->len == s->u16len) return char_at_byte(s, k, k + 1);
+  return str_units(s, k, k + 1);
 }
 
 TsString *ts_str_at(TsString *s, double i) {
@@ -1776,7 +1988,8 @@ TsString *ts_str_at(TsString *s, double i) {
   int64_t k = to_integer(i);
   if (k < 0) k += s->u16len;
   if (k < 0 || k >= s->u16len) return NULL;
-  return char_at_byte(s, byte_at(s, k), byte_at(s, k + 1));
+  if (s->len == s->u16len) return char_at_byte(s, k, k + 1);
+  return str_units(s, k, k + 1);
 }
 
 // UTF-8, and an unpaired surrogate in the three bytes the same arithmetic

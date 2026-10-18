@@ -209,3 +209,36 @@ pub fn from<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         ),
     }
 }
+
+/// `buf.write(s, offset?, length?, encoding?)`, where the numbers come first
+/// and a string ends them: `write(s, "utf16le")` writes at zero.
+pub fn write<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(recv) = cx.recv.clone() else {
+        return err(b.file, cx.span, "`write` needs the buffer it writes into");
+    };
+    let Some(text) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`write` needs the string to write");
+    };
+    let (rv, t, r) = b.expr_as(text, &Ty::Str, Repr::F64)?;
+    let text = b.materialise(rv, t, r);
+    let mut numbers = Vec::new();
+    let mut encoding = None;
+    for arg in cx.call.arguments.iter().skip(1) {
+        let Some(e) = arg.as_expression() else {
+            return err(b.file, cx.span, "`write` takes no spread");
+        };
+        if b.node_ty(e.node_id()).inner().widen_lits() == Ty::Str {
+            let want = crate::api::buffer::enc_ty();
+            let (rv, t, r) = b.expr_as(e, &want, Repr::F64)?;
+            encoding = Some(b.materialise(rv, t, r));
+        } else {
+            let (rv, t, r) = b.expr_as(e, &Ty::Num, Repr::F64)?;
+            numbers.push(b.materialise(rv, t, r));
+        }
+    }
+    let offset = numbers.first().cloned().unwrap_or(Operand::Const(Const::F64(0f64.to_bits())));
+    let length = numbers.get(1).cloned().unwrap_or(Operand::Const(Const::F64(f64::INFINITY.to_bits())));
+    let encoding = encoding.unwrap_or_else(|| Operand::Const(Const::Str(b.intern("utf8"))));
+    let rv = b.rt_call("ts_buf_write", vec![recv, text, offset, length, encoding], Ty::Num, Repr::Int);
+    Ok(b.convert(rv, Ty::Num, Repr::Int, &cx.ty, cx.repr))
+}

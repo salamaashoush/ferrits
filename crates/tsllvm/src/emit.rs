@@ -709,6 +709,24 @@ impl<'a> Emitter<'a> {
                     None => "ptr null".to_string(),
                 }
             }));
+            // A class a published value can reach keeps its exact publish
+            // walk one word in front of slot zero, behind an alias that names
+            // slot zero, so every other slot keeps its index. A walk over a
+            // base-typed value is then one load and one call where it was a
+            // comparison with every subclass's vtable, and a syntax tree's
+            // base has hundreds.
+            if self.publish_slot(&c.name) {
+                let walk = publish_exact_symbol_of(&c.name);
+                self.publish_exacts.insert(walk.clone(), c.name.clone());
+                let n = entries.len();
+                let _ = writeln!(
+                    m,
+                    "@vt.{name}.full = internal unnamed_addr constant {{ ptr, [{n} x ptr] }} {{ ptr @{walk}, [{n} x ptr] [{}] }}, align 8\n@vt.{name} = internal unnamed_addr alias [{n} x ptr], getelementptr inbounds ({{ ptr, [{n} x ptr] }}, ptr @vt.{name}.full, i32 0, i32 1)",
+                    entries.join(", "),
+                    name = c.name,
+                );
+                continue;
+            }
             let _ = writeln!(
                 m,
                 "@vt.{} = internal unnamed_addr constant [{} x ptr] [{}]",
@@ -4270,6 +4288,47 @@ impl<'a> Emitter<'a> {
             }
             self.body.push_str("own:\n");
         }
+        // A class a deferred downcast is typed as may be holding its base, or
+        // a sibling: `const t = declared() as Iface` is a `Type` until a read
+        // asks, and released as an `Iface` it was freed as the bigger block.
+        // An object whose vtable is not this class's is released by the
+        // exact release in slot zero of its own.
+        if let FieldOwner::Class(c) = owner
+            && self.a.deferred_targets.contains(c)
+            && self.a.classes.get(c).is_some_and(|i| i.polymorphic)
+        {
+            let null = self.t();
+            self.line(format!("{null} = icmp eq ptr %p, null"));
+            self.line(format!("br i1 {null}, label %done, label %counted"));
+            // The `null` singleton and a frame's object read as persistent and
+            // carry no vtable worth the name, so the count is asked first.
+            self.body.push_str("counted:\n");
+            let h = self.t();
+            self.line(format!("{h} = getelementptr inbounds i8, ptr %p, i64 -{TS_HDR}"));
+            let rc = self.t();
+            self.line(format!("{rc} = load atomic i32, ptr {h} monotonic, align 4"));
+            let persistent = self.t();
+            self.line(format!("{persistent} = icmp eq i32 {rc}, 0"));
+            self.line(format!("br i1 {persistent}, label %done, label %asserted"));
+            self.body.push_str("asserted:\n");
+            let vp = self.t();
+            self.line(format!("{vp} = getelementptr inbounds %C.{c}, ptr %p, i32 0, i32 0"));
+            let vt = self.t();
+            self.line(format!("{vt} = load ptr, ptr {vp}"));
+            let own = self.t();
+            if self.live(c) {
+                self.line(format!("{own} = icmp eq ptr {vt}, @vt.{c}"));
+            } else {
+                self.line(format!("{own} = icmp eq ptr {vt}, null"));
+            }
+            self.line(format!("br i1 {own}, label %as_self, label %as_other"));
+            self.body.push_str("as_other:\n");
+            let f = self.t();
+            self.line(format!("{f} = load ptr, ptr {vt}"));
+            self.line(format!("call void {f}(ptr %p)"));
+            self.line("br label %done");
+            self.body.push_str("as_self:\n");
+        }
         // A class the collector watches is released here whatever it was typed
         // as, and what it was typed as may be a base: `catch (e) { if (e
         // instanceof Error) ... }` holds a `Mine extends Error` as an `Error`,
@@ -4295,14 +4354,38 @@ impl<'a> Emitter<'a> {
             self.line(format!("{vp} = getelementptr inbounds %C.{c}, ptr %p, i32 0, i32 0"));
             let vt = self.t();
             self.line(format!("{vt} = load ptr, ptr {vp}"));
-            for (i, (d, drop)) in derived.iter().enumerate() {
-                let eq = self.t();
-                self.line(format!("{eq} = icmp eq ptr {vt}, @vt.{d}"));
-                self.line(format!("br i1 {eq}, label %is{i}, label %not{i}"));
-                let _ = writeln!(self.body, "is{i}:");
-                self.line(format!("call void @{drop}(ptr %p)"));
+            if derived.len() <= 3 {
+                for (i, (d, drop)) in derived.iter().enumerate() {
+                    let eq = self.t();
+                    self.line(format!("{eq} = icmp eq ptr {vt}, @vt.{d}"));
+                    self.line(format!("br i1 {eq}, label %is{i}, label %not{i}"));
+                    let _ = writeln!(self.body, "is{i}:");
+                    self.line(format!("call void @{drop}(ptr %p)"));
+                    self.line("br label %done");
+                    let _ = writeln!(self.body, "not{i}:");
+                }
+            } else {
+                // More than a few, and the class's own release is slot zero
+                // of its vtable: one load and an indirect call. Naming each
+                // one in turn was a compare per subclass on every release,
+                // and a syntax tree's base has hundreds of them, which made
+                // this one function a fifth of a compiled checker's time.
+                // The class's own release finds its own vtable and goes on
+                // below, so the call cannot come back here.
+                // A class nothing makes has no vtable of its own to compare.
+                let own = self.t();
+                if self.live(c) {
+                    self.line(format!("{own} = icmp eq ptr {vt}, @vt.{c}"));
+                } else {
+                    self.line(format!("{own} = icmp eq ptr {vt}, null"));
+                }
+                self.line("br i1 {o}, label %self, label %other".replace("{o}", &own));
+                self.body.push_str("other:\n");
+                let f = self.t();
+                self.line(format!("{f} = load ptr, ptr {vt}"));
+                self.line(format!("call void {f}(ptr %p)"));
                 self.line("br label %done");
-                let _ = writeln!(self.body, "not{i}:");
+                self.body.push_str("self:\n");
             }
         }
         let dead = self.t();
@@ -4323,6 +4406,26 @@ impl<'a> Emitter<'a> {
             self.body.push_str("live:\n");
             let h = self.t();
             self.line(format!("{h} = getelementptr inbounds i8, ptr %p, i64 -{TS_HDR}"));
+            // Already a candidate, or a count no buffer takes: both read off
+            // the header here, the sign bit of the kind word being the
+            // buffered flag. Most releases of a node in a tree are of one
+            // already waiting, and each was a call doing only this test.
+            let kp = self.t();
+            self.line(format!("{kp} = getelementptr inbounds i8, ptr {h}, i64 4"));
+            let kind = self.t();
+            self.line(format!("{kind} = load i32, ptr {kp}"));
+            let buffered = self.t();
+            self.line(format!("{buffered} = icmp slt i32 {kind}, 0"));
+            let rc = self.t();
+            self.line(format!("{rc} = load i32, ptr {h}"));
+            let counted = self.t();
+            self.line(format!("{counted} = icmp sgt i32 {rc}, 0"));
+            let not_buffered = self.t();
+            self.line(format!("{not_buffered} = xor i1 {buffered}, true"));
+            let offer = self.t();
+            self.line(format!("{offer} = and i1 {counted}, {not_buffered}"));
+            self.line(format!("br i1 {offer}, label %offer, label %done"));
+            self.body.push_str("offer:\n");
             self.line(format!("call void @tsi_cycle_candidate(ptr {h})"));
             self.line("br label %done");
         }
@@ -4556,9 +4659,13 @@ impl<'a> Emitter<'a> {
             other => match self.layout_of(other) {
                 Some(owner) => {
                     let (fields, _) = self.layout_fields(&owner);
-                    self.rt_used("ts_share_mark");
+                    let mark = match &owner {
+                        FieldOwner::Class(c) if self.a.program_lifetime.contains(c) => "ts_share_lifetime",
+                        _ => "ts_share_mark",
+                    };
+                    self.rt_used(mark);
                     let was = self.t();
-                    self.line(format!("{was} = call i32 @ts_share_mark(ptr %p)"));
+                    self.line(format!("{was} = call i32 @{mark}(ptr %p)"));
                     let stop = self.t();
                     self.line(format!("{stop} = icmp ne i32 {was}, 0"));
                     self.line(format!("br i1 {stop}, label %done, label %fields"));
@@ -4772,11 +4879,36 @@ impl<'a> Emitter<'a> {
                         // class's own walk: a base's fields are a prefix of a
                         // subclass's and the rest would be left unpublished.
                         let FieldOwner::Class(c) = &owner else { unreachable!() };
+                        let slotted = kin.len() > 3 && kin.iter().all(|d| self.publish_slot(d));
+                        // Published already, which is most of what a walk
+                        // over a tree of shared nodes meets: the mark is read
+                        // here, before the comparison with every subclass's
+                        // vtable that finding the exact walk takes. A count of
+                        // zero and the white colour, as `ts_published` reads
+                        // them.
+                        let hp = self.t();
+                        self.line(format!("{hp} = getelementptr inbounds i8, ptr %p, i64 -{TS_HDR}"));
+                        let word = self.t();
+                        self.line(format!("{word} = load i64, ptr {hp}"));
+                        let masked = self.t();
+                        self.line(format!("{masked} = and i64 {word}, {}", 0x3000_0000_FFFF_FFFFu64));
+                        let marked = self.t();
+                        self.line(format!("{marked} = icmp eq i64 {masked}, {}", 0x2000_0000_0000_0000u64));
+                        self.line(format!("br i1 {marked}, label %done, label %unmarked"));
+                        self.body.push_str("unmarked:\n");
                         let vp = self.t();
                         self.line(format!("{vp} = getelementptr inbounds %C.{c}, ptr %p, i32 0, i32 0"));
                         let vt = self.t();
                         self.line(format!("{vt} = load ptr, ptr {vp}"));
-                        for (i, d) in kin.iter().enumerate() {
+                        if slotted {
+                            let wp = self.t();
+                            self.line(format!("{wp} = getelementptr inbounds ptr, ptr {vt}, i64 -1"));
+                            let walk = self.t();
+                            self.line(format!("{walk} = load ptr, ptr {wp}"));
+                            self.line(format!("call void {walk}(ptr %p)"));
+                            self.line("br label %done");
+                        }
+                        for (i, d) in kin.iter().enumerate().filter(|_| !slotted) {
                             let sym = publish_exact_symbol_of(d);
                             self.publish_exacts.insert(sym.clone(), d.clone());
                             let last = i + 1 == kin.len();
@@ -5149,6 +5281,15 @@ impl<'a> Emitter<'a> {
 
     /// The classes a value declared as this one may actually be, or nothing
     /// where there is only ever the one layout.
+    /// Whether a class's vtable carries its exact publish walk in front of
+    /// slot zero: a value of it can be published, which is what
+    /// `Analysis::publish_guarded` already answers for the stores.
+    fn publish_slot(&self, class: &str) -> bool {
+        self.a.classes.get(class).is_some_and(|i| i.polymorphic)
+            && self.live(class)
+            && self.a.publish_guarded(&Ty::Class(class.to_string()))
+    }
+
     fn hierarchy_of(&self, class: &str) -> Vec<String> {
         if !self.a.classes.get(class).is_some_and(|i| i.polymorphic)
             || !crate::infer::Infer::has_descendant(self.a, class)
@@ -5304,7 +5445,6 @@ impl<'a> Emitter<'a> {
     /// already answers with exactly the fields that do not.
     fn record_clone(&mut self, ty: &Ty, owner: &FieldOwner) {
         let (fields, size) = self.layout_fields(owner);
-        self.rt_used("ts_alloc");
         // A layout no walk in this program can reach twice needs no entry, and
         // `memo_free_layouts` is what proves it: the memo is there for
         // aliasing and a graph with none asks it nothing. Two calls and a hash
@@ -5327,7 +5467,9 @@ impl<'a> Emitter<'a> {
             self.body.push_str("fresh:\n");
         }
         let dst = self.t();
-        self.line(format!("{dst} = call ptr @ts_alloc(i64 {size})"));
+        let alloc = self.alloc_symbol(owner);
+        self.rt_used(alloc);
+        self.line(format!("{dst} = call ptr @{alloc}(i64 {size})"));
         if let Some(k) = self.kind_word(owner) {
             let kp = self.t();
             self.line(format!("{kp} = getelementptr inbounds i8, ptr {dst}, i64 -4"));
@@ -5360,6 +5502,21 @@ impl<'a> Emitter<'a> {
             self.line(format!("store ptr {c}, ptr {dp}"));
         }
         self.line(format!("ret ptr {dst}"));
+    }
+
+    /// What allocates an object of this layout: `ts_alloc`, or for a class
+    /// that lives for the program the one that hands it out persistent.
+    ///
+    /// Every reference typed as such a class goes uncounted, so an instance
+    /// with a live count would be freed by the first release that reached it
+    /// some other way, an array's element going, while those references still
+    /// held it. Its colour stays black, which is what tells it from a
+    /// published value: a publish still walks it once and makes it white.
+    fn alloc_symbol(&self, owner: &FieldOwner) -> &'static str {
+        match owner {
+            FieldOwner::Class(c) if self.a.program_lifetime.contains(c) => "ts_alloc_lasting",
+            _ => "ts_alloc",
+        }
     }
 
     /// The `kind` word a value of this layout is allocated with.
@@ -6188,6 +6345,7 @@ impl<'a> Emitter<'a> {
             if self.a.classes.get(c).is_some_and(|i| i.polymorphic)
                 && crate::infer::Infer::has_descendant(self.a, c)
                 && !self.cyclic.is_candidate(&owner)
+                && !self.a.deferred_targets.contains(c)
             {
                 // The decrement first, and inline. It is the same instruction
                 // for every class in the hierarchy, so putting it behind the
@@ -6251,6 +6409,55 @@ impl<'a> Emitter<'a> {
             }
         }
         let sym = self.layout_drop(&owner);
+        // A layout the collector watches has a release too big to inline, and
+        // nearly every call of it was a count above one going down by one and
+        // a value already waiting in the buffer: the whole of that is here,
+        // and only the last release and a first offer to the collector call.
+        // A count of zero or below, persistent or shared, takes the call as
+        // well, the function being where those are told apart.
+        if self.cyclic.is_candidate(&owner) && !self.rc_check {
+            let n = self.tmp;
+            let (check, fast, offer, slow, done) =
+                (format!("rc{n}"), format!("rf{n}"), format!("ro{n}"), format!("rs{n}"), format!("rd{n}"));
+            let null = self.t();
+            self.line(format!("{null} = icmp eq ptr {v}, null"));
+            self.line(format!("br i1 {null}, label %{done}, label %{check}"));
+            let _ = writeln!(self.body, "{check}:");
+            let h = self.t();
+            self.line(format!("{h} = getelementptr inbounds i8, ptr {v}, i64 -{TS_HDR}"));
+            let rc = self.t();
+            self.line(format!("{rc} = load i32, ptr {h}"));
+            // Persistent is nothing to do at all, and a published tree is
+            // persistent in every node of it.
+            let persistent = self.t();
+            self.line(format!("{persistent} = icmp eq i32 {rc}, 0"));
+            let counted = format!("rk{n}");
+            self.line(format!("br i1 {persistent}, label %{done}, label %{counted}"));
+            let _ = writeln!(self.body, "{counted}:");
+            let many = self.t();
+            self.line(format!("{many} = icmp sgt i32 {rc}, 1"));
+            self.line(format!("br i1 {many}, label %{fast}, label %{slow}"));
+            let _ = writeln!(self.body, "{fast}:");
+            let less = self.t();
+            self.line(format!("{less} = sub i32 {rc}, 1"));
+            self.line(format!("store i32 {less}, ptr {h}"));
+            let kp = self.t();
+            self.line(format!("{kp} = getelementptr inbounds i8, ptr {h}, i64 4"));
+            let kind = self.t();
+            self.line(format!("{kind} = load i32, ptr {kp}"));
+            let buffered = self.t();
+            self.line(format!("{buffered} = icmp slt i32 {kind}, 0"));
+            self.line(format!("br i1 {buffered}, label %{done}, label %{offer}"));
+            let _ = writeln!(self.body, "{offer}:");
+            self.rt_used("tsi_cycle_candidate");
+            self.line(format!("call void @tsi_cycle_candidate(ptr {h})"));
+            self.line(format!("br label %{done}"));
+            let _ = writeln!(self.body, "{slow}:");
+            self.line(format!("call void @{sym}(ptr {v})"));
+            self.line(format!("br label %{done}"));
+            let _ = writeln!(self.body, "{done}:");
+            return;
+        }
         self.line(format!("call void @{sym}(ptr {v})"));
     }
 
@@ -8351,8 +8558,9 @@ impl<'a> Emitter<'a> {
                 self.line(format!("store i32 {k}, ptr {kp}"));
             }
         } else {
-            self.rt_used("ts_alloc");
-            self.line(format!("{obj} = call ptr @ts_alloc(i64 {size})"));
+            let alloc = self.alloc_symbol(&FieldOwner::Class(class.to_string()));
+            self.rt_used(alloc);
+            self.line(format!("{obj} = call ptr @{alloc}(i64 {size})"));
             if let Some(k) = self.kind_word(&FieldOwner::Class(class.to_string())) {
                 let kp = self.t();
                 self.line(format!("{kp} = getelementptr inbounds i8, ptr {obj}, i64 -4"));

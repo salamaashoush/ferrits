@@ -4449,7 +4449,9 @@ double ts_read_sync(double fd, TsArray *into, double offset, double length,
   int64_t want = (int64_t)length;
   ssize_t n;
   for (;;) {
-    n = position < 0 ? read((int)fd, into->data + off, (size_t)want)
+    // A negative position and node's `null`, which arrives as the NaN a
+    // `number | null` keeps for it, both read from where the descriptor is.
+    n = !(position >= 0) ? read((int)fd, into->data + off, (size_t)want)
                      : pread((int)fd, into->data + off, (size_t)want,
                              (off_t)position);
     if (n >= 0) break;
@@ -4686,3 +4688,4 @@ void ts_unwatch_file(TsString *path, void *cb) {
     return;
   }
 }
+

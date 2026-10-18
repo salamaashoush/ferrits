@@ -386,6 +386,17 @@ its second visit and needs no memo. `TsWorker` and `TsBuffer` keep a flag and an
 atomic count of their own rather than the sign, because what the flag keeps is
 `--rc-check`'s invariant that a negative count on a plain value is a bug.
 
+**What every thread reads is persistent from the start.** `process.argv` and
+`process.env` are built once by the main thread and read by every worker's top
+level, so their strings are persistent like the array and the table that hold
+them; with thread-local counts two workers' increments raced and freed one of
+them under a compiled checker every few runs. The same goes for anything a
+thread writes to a value others can see: a string's cached hash is stored with
+a relaxed atomic, a table's walk count moves atomically unless the table is
+the thread's own, and `publish` makes an already shared value persistent with
+an atomic store and leaves it so if the publish is refused, because restoring
+a count other threads have since moved is the one undo that is wrong.
+
 ## Published graphs cross by reference
 
 A message is a copy because two threads must not count one object with

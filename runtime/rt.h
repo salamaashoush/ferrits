@@ -134,6 +134,11 @@ static inline void tsi_rc_share(int32_t *rc) {
 // published: its elements decide whether the collector may walk it, and a
 // published one it never may (`runtime/clone.c`).
 #define TS_ARRAY_PUBLISHED (1u << TS_ID_SHIFT)
+// The second says the array is a regular expression's match, whose block holds
+// the subject and the group names past the array's own fields. A match goes
+// where a `string[]` does, so the release that frees it may be an array's,
+// which hands the blocks to `tsi_match_free_blocks` on seeing this.
+#define TS_ARRAY_MATCH (2u << TS_ID_SHIFT)
 // Where the collector has got to with this object, in Bacon and Rajan's
 // colours: black is in use, gray is being trial-decremented, white is provably
 // garbage, and purple is a candidate waiting in the buffer.
@@ -249,6 +254,10 @@ enum {
   TS_OBJ_MEDIA = 0xA2,
   TS_OBJ_PROC_SIGNAL = 0xA3,
   TS_OBJ_HISTOGRAM = 0xA4,
+  TS_OBJ_FSWATCHER = 0xA5,
+  // The loop's one `inotify` descriptor, which `fs.watch` shares. Persistent,
+  // like the reaper's tag.
+  TS_OBJ_FSWATCH_HUB = 0xA6,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*
@@ -1122,6 +1131,7 @@ static inline void *tsi_unknown(const void *p, int slot) {
 static inline int tsi_unknown_ready(void) { return tsi_unknown_ops != NULL; }
 
 void *ts_alloc(int64_t size);
+void *ts_alloc_lasting(int64_t size);
 void *ts_alloc_raw(int64_t size, int32_t kind);
 void ts_free(void *p, int64_t size);
 void ts_obj_dup(void *p);
@@ -1132,9 +1142,11 @@ void ts_obj_dup(void *p);
 // is already negative says the walk under it is done, which is what makes this
 // need no memo where the structured clone beside it does. Two spellings
 // because the count lives in two places: before the pointer for a value the
-// compiler laid out, and as the first field for one the runtime did.
+// compiler laid out, and as the first field for one the runtime did. The
+// third is a class that lives for the program, whose count is no mark.
 int32_t ts_share_mark(void *p);
 int32_t ts_share_head(void *p);
+int32_t ts_share_lifetime(void *p);
 void ts_share_value(void *p, void (*f)(void *));
 int32_t ts_obj_release(void *p);
 void *ts_closure_new(void *code, void *env);

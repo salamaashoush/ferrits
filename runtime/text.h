@@ -96,6 +96,9 @@ TsString *ts_str_from_code_point(TsArray *a);
 int32_t ts_str_is_well_formed(TsString *s);
 TsString *ts_str_to_well_formed(TsString *s);
 const char *ts_str_flatten(TsString *s);
+// Builds the UTF-16 index of a long string that is not ASCII before `publish`
+// makes it persistent, after which nothing may write to it.
+void tsi_str_index_ahead(TsString *s);
 
 // The same, without the call where there is nothing to do.
 //

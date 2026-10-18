@@ -433,7 +433,7 @@ TsArray *ts_buffer_view(TsBuffer *b, int64_t elem_size, double offset, double le
 // function the emitter writes one into is.
 TsArray *tsi_buffer_view_at(TsBuffer *b, int64_t elem_size, int64_t off, int64_t n,
                             int32_t tracking) {
-  TsArray *a = tsi_xalloc_uninit_k(sizeof(TsArray), TS_K_ARRAY_HDR);
+  TsArray *a = tsi_bump_k(sizeof(TsArray), TS_K_ARRAY_HDR);
   a->rc = 1;
   a->kind = TS_OBJ_ARRAY;
   a->len = n;

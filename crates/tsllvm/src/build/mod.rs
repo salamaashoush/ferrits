@@ -422,6 +422,10 @@ pub struct Builder<'a> {
     /// `benchmarks/dispatch/alloc.ts` that was a retain and a release of the
     /// element that had just been stored, with nothing between them.
     discard: bool,
+    /// The calls written as statements, whose answer nobody reads. A member
+    /// that builds its answer for nothing else asks here and skips it:
+    /// `splice` as a statement takes elements out without an array of them.
+    discarded_calls: HashSet<NodeId>,
     /// The bound-method thunks already written, so a second `bind` of one
     /// method names the first rather than defining it again.
     bound_thunks: std::collections::BTreeSet<String>,

@@ -61,6 +61,54 @@ impl<'a> Builder<'a> {
         self.used_rt.insert("ts_publish_guard_index");
     }
 
+    /// A store into an array of `elem` that may be an array of one of its
+    /// subclasses, which `Analysis::covariant` records: the value has to be an
+    /// instance of the class the array was made for, read off the array's own
+    /// element operations. A value whose static class is already below that
+    /// class needs no test, so most stores emit nothing.
+    pub(in crate::build) fn covariant_guard(&mut self, array: &Operand, elem: &Ty, value: &Operand, written: Option<&Ty>) {
+        let Ty::Class(base) = elem else { return };
+        for sub in self.a.covariant_sources(base) {
+            if let Some(Ty::Class(w)) = written.map(Ty::inner)
+                && self.a.descends(w, &sub)
+            {
+                continue;
+            }
+            let ops = Operand::Const(Const::ElemOps(Ty::Class(sub.clone())));
+            let holds = self.call_with(Callee::Runtime("ts_array_made_for"), vec![array.clone(), ops], Ty::Bool, Repr::Int);
+            self.used_rt.insert("ts_array_made_for");
+            let holds = self.into_temp(holds, Ty::Bool, Repr::Int);
+            let (check, next, bad) = (self.fresh(), self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: holds, then: check, else_: next });
+            self.start(check);
+            let fits = self.into_temp(
+                RValue::IsInstance { value: value.clone(), base: base.clone(), class: sub.clone() },
+                Ty::Bool,
+                Repr::Int,
+            );
+            self.terminate(Term::If { cond: fits, then: next, else_: bad });
+            self.start(bad);
+            let message = self.intern(&format!(
+                "a `{}` stored into an array made as `{}[]` and held as `{}[]`: its elements are read \
+                 at `{}`'s layout, which this value does not have",
+                self.class_js_name(base),
+                self.class_js_name(&sub),
+                self.class_js_name(base),
+                self.class_js_name(&sub),
+            ));
+            let call = self.call_with(
+                Callee::Runtime("ts_covariant_refuse"),
+                vec![Operand::Const(Const::Str(message))],
+                Ty::Void,
+                Repr::Int,
+            );
+            self.used_rt.insert("ts_covariant_refuse");
+            self.emit(StmtKind::Eval(call));
+            self.terminate(Term::Unreachable);
+            self.start(next);
+        }
+    }
+
     /// The place a member is at where its object is a name rather than a
     /// value: a declared global's slot or a class's static. Nothing is
     /// evaluated for either.
@@ -1240,7 +1288,16 @@ impl<'a> Builder<'a> {
         let elem_store = matches!(place, Place::Index { .. });
         let rv = match a.operator {
             AssignmentOperator::Assign if elem_store => {
-                self.elem_as(&a.right, &ty, repr)?.0
+                let (rv, vt, vr) = self.elem_as(&a.right, &ty, repr)?;
+                match &place {
+                    Place::Index { base, .. } if matches!(ty, Ty::Class(_)) => {
+                        let value = self.materialise(rv, vt, vr);
+                        let written = self.node_ty(a.right.node_id());
+                        self.covariant_guard(&Operand::Copy(Place::Local(*base)), &ty, &value, Some(&written));
+                        RValue::Use(value)
+                    }
+                    _ => rv,
+                }
             }
             // `acc = acc + x` is what a string built in a loop looks like, and
             // the runtime can append to the buffer rather than build a rope

@@ -1083,6 +1083,18 @@ is the local the receiver is read out of, so the callee would be writing the
 object it is reading. Nothing about the analysis is stopping it, and nothing
 should.
 
+**A constructor that hands `this` out.** `this.mapper = new Mapper(this)` in a
+constructor makes the new object reachable from something that outlives the
+`new`, so neither the frame that ran `new` nor a caller's frame, through a
+body that only answers fresh objects, can be where it lives. Constructors are
+read for `keeps_this` like methods, under a key no call names, and a class
+whose constructor chain keeps `this` is never a candidate. A body's fresh
+answer is taken back after the summaries settle where the class it builds
+turns out to keep `this`, since the two settle in different rounds. Before
+this, a checker's inference context lived in the frame of the function that
+made it while its mappers still pointed at it.
+`tests/conformance/ctor_hands_out_this.ts` pins both shapes.
+
 ### What was tried instead
 
 **Telling LLVM that `ts_alloc` is an allocator.** `allockind`, `allocsize` and
@@ -1229,6 +1241,26 @@ rope are shallow and recurse.
 
 `08_string_concat` went from 347 ms to under 1 ms. This is what V8's ConsString
 and JSC's rope strings do, for the same reason.
+
+### Indexing a string that is not ASCII
+
+The bytes are UTF-8 and a program indexes in UTF-16 units, so for a string
+that is not ASCII every `charCodeAt`, `slice` and `indexOf` is a conversion
+between the two. A thread-local cursor serves a loop over one string in order
+and nothing else, and it is off for a string other threads can see. A compiled
+checker's scanner reading a source file shared with its parse threads walked
+the file from its first byte on every index, and turning `indexOf`'s byte
+answer back into units did the same: 25 times the instructions of checking
+`lib.dom.d.ts`.
+
+A long string that is not ASCII now carries, in the `left` slot only views and
+ropes use, a table of where every 64th unit starts. An index is one load and at
+most 64 units of walking, and a byte offset back to units is a binary search
+over the same table. It is built the first time it is wanted, by whichever
+thread asks, and published with a compare-and-swap; a published string has it
+built before `publish` makes it persistent, since nothing may write to one
+after. A cut through a surrogate pair keeps the lone half, as node does, which
+the old byte-range slicing did not. `tests/conformance/string_units_non_ascii.ts`.
 
 ## Chain fusion
 
@@ -1530,10 +1562,28 @@ not the order they were allocated in spent 30.5 million of its twenty million
 reads in the page walker. With the chunks aligned it is 1.02 million, and the
 walk is 83 ms against 90. A one-megabyte chunk can never be a huge page
 whatever the system is set to, so the size is the whole of it. `bump_chunk`
-asks with `madvise(MADV_HUGEPAGE)` and only asks: with
-`transparent_hugepage/enabled` at `always` the kernel has already decided, and
-at `madvise` this is what decides it. Nothing in a chunk is touched until it is
+asks with `madvise(MADV_HUGEPAGE)` only where `transparent_hugepage/enabled`
+is `madvise`, which is where the advice decides it. At `always` the kernel has
+already decided, and advising there is not free: the advice changes what a
+fault does when no huge page is to hand, and under the default `defrag` of
+`madvise` it stops and compacts. tsc-ts checking its own source on thirty-two
+threads spent 0.6 s of system time in those stalls against 0.17 s unadvised,
+165 ms of wall clock against 130. Nothing in a chunk is touched until it is
 written, so the reservation is address space rather than memory.
+
+What a process holds is freed again on the way out, and the kernel does that
+before it tells the parent the process has ended: about 20 microseconds a
+megabyte of small pages on this machine. tsc-ts finished checking its own
+source sooner than the scriptc build of it and still exited 14 ms later, all
+of it between `exit` and the parent's `wait`. scriptc's answer is the one
+taken: `exit_detach` in `runtime/sys.c`, an `atexit` handler, clones a helper
+that shares the address space and nothing else, and the helper holds the
+memory until the process is gone, so the kernel frees it under a task nothing
+waits for. It closes every descriptor but the pipe it waits on, so a reader of
+the output sees its end when the program ends; it blocks every signal and makes
+system calls only, beside threads that are being killed holding whatever lock
+they held. A process under 32 MB resident, or one a sanitiser or `--rc-check`
+is watching, exits as before.
 
 The arena is per thread, because a worker runs this program's own compiled code
 and two threads bumping one pointer is a torn allocation with no lock to stop

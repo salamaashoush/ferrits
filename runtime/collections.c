@@ -11,17 +11,17 @@
 // ----------------------------------------------------------------- arrays
 
 TsArray *ts_array_new(int64_t elem_size, int64_t len, const TsElemOps *eops) {
-  // The header stays on the general allocator rather than the bump chunks.
-  // Recycling it through a size class is faster on a workload that churns
-  // small arrays (300k three-element arrays: 9 ms against 13 ms), and slower
-  // on one that keeps a single large one (`03_array_write`: 4 ms against 2 ms,
-  // reproducibly, with the emitted code identical either way). Header reuse
-  // belongs with Perceus's reuse analysis, where the allocator can be measured
-  // as a whole rather than one object at a time.
+  // The header comes from the bump chunks, recycled through its size class.
+  // It once measured slower there, `03_array_write` at twice the time and a
+  // compiled type checker at 193 ms against 142, and both were the chunks'
+  // faults stalling on huge-page compaction (`bump_chunk`). Without the stall,
+  // `03_array_write` is 107.5 million cycles against 108.4 with the header on
+  // `malloc`, a churn of three-element arrays is 259 million against 384, and
+  // tsc-ts allocates its arrays at the pace of everything else.
   // Every field of the header is assigned below, so the block does not have to
   // arrive zeroed. Only the payload does, a slot past `len` being read as a
   // hole and a counted one released.
-  TsArray *a = tsi_xalloc_uninit_k(sizeof(TsArray), TS_K_ARRAY_HDR);
+  TsArray *a = tsi_bump_k(sizeof(TsArray), TS_K_ARRAY_HDR);
   a->rc = 1;
   a->kind = TS_OBJ_ARRAY;
   a->len = len;
@@ -49,7 +49,7 @@ TsArray *ts_array_new(int64_t elem_size, int64_t len, const TsElemOps *eops) {
 // the invariant that mattered: a slot past the end is read as a hole and a
 // counted one is released.
 TsArray *tsi_array_uninit(int64_t elem_size, int64_t len, const TsElemOps *eops) {
-  TsArray *a = tsi_xalloc_uninit_k(sizeof(TsArray), TS_K_ARRAY_HDR);
+  TsArray *a = tsi_bump_k(sizeof(TsArray), TS_K_ARRAY_HDR);
   a->rc = 1;
   a->kind = TS_OBJ_ARRAY;
   a->len = len;
@@ -165,17 +165,20 @@ void ts_share_elems(void *p, void (*f)(void *)) {
 // Normal release and cycle collection both arrive after releasing elements.
 // Keeping block cleanup here also preserves buffered roots until collection.
 void tsi_array_free_blocks(TsArray *a) {
+  if ((uint32_t)a->kind & TS_ARRAY_MATCH) {
+    tsi_match_free_blocks(a);
+    return;
+  }
   // A view frees nothing of the payload: the bytes belong to the buffer and to
   // every other view of it, and what it gives back is the reference it holds.
   if (a->owner) {
     tsi_view_release(a->owner, a);
     a->owner = NULL;
     a->data = NULL;
-    tsi_stat_release(sizeof(TsArray));
 #ifdef TS_RC_CHECK
     memset(a, TS_POISON, sizeof(TsArray));
 #endif
-    free(a);
+    tsi_bump_free(a, sizeof(TsArray));
     return;
   }
   tsi_stat_release((size_t)(a->cap * a->elem_size));
@@ -184,11 +187,10 @@ void tsi_array_free_blocks(TsArray *a) {
 #endif
   free(a->data);
   a->data = NULL;
-  tsi_stat_release(sizeof(TsArray));
 #ifdef TS_RC_CHECK
   memset(a, TS_POISON, sizeof(TsArray));
 #endif
-  free(a);
+  tsi_bump_free(a, sizeof(TsArray));
 }
 
 __attribute__((noinline)) static void array_free(TsArray *a) {
@@ -538,6 +540,19 @@ TsArray *ts_array_slice(TsArray *a, double from, double to, int32_t has_to) {
   return r;
 }
 
+// Whether an array was made for elements of the type `ops` counts, which is
+// what a store through a base class's view of a subclass's array asks.
+int32_t ts_array_made_for(const TsArray *a, const TsElemOps *ops) {
+  return a && a->eops == ops;
+}
+
+// A store the array cannot hold: an instance of a base class into an array a
+// subclass made, which every later read at the subclass's offsets would take
+// apart. Node stores it; this compiler stops, naming both.
+[[noreturn]] void ts_covariant_refuse(TsString *message) {
+  trap(tsi_cstr(message));
+}
+
 TsArray *ts_array_concat(TsArray *a, TsArray *b) {
   // Either source may be the one carrying counted elements; taking whichever
   // does makes the result retain and release the whole payload, which is right
@@ -601,6 +616,23 @@ TsArray *ts_array_splice(TsArray *a, double start, double count,
           (size_t)((a->len - f - n) * es));
   a->len -= n;
   return r;
+}
+
+// `splice` as a statement, whose answer nobody reads: what it takes out is
+// released where it lies rather than moved into an array built to be dropped.
+// `types.splice(i, 0, t)` is how a sorted list takes an insert, and the empty
+// array each one made was most of what checking a program allocated.
+void ts_array_splice_drop(TsArray *a, double start, double count, int32_t has_count) {
+  int64_t es = a->elem_size;
+  int64_t f = tsi_clamp_index(start, a->len);
+  int64_t n = has_count ? (int64_t)trunc(count) : a->len - f;
+  if (n < 0) n = 0;
+  if (n > a->len - f) n = a->len - f;
+  if (n == 0) return;
+  if (a->eops && a->eops->drop)
+    for (int64_t i = 0; i < n; i++) a->eops->drop(ts_load_ptr(a->data + (f + i) * es));
+  memmove(a->data + f * es, a->data + (f + n) * es, (size_t)((a->len - f - n) * es));
+  a->len -= n;
 }
 
 // One slot opened at `at`, for a value a `splice` inserts. The same shape as
@@ -1047,23 +1079,26 @@ uint32_t tsi_hash_bytes(const char *p, int64_t n) {
 // below inline.
 __attribute__((noinline, cold)) static uint32_t str_hash_fill(TsString *ks) {
   uint32_t h = tsi_hash_bytes(ts_str_flatten(ks), ks->len);
-  ks->hash = (int32_t)h;
+  // Relaxed and atomic: a key read by several threads has its hash filled in
+  // by whichever asks first, and every one of them writes the same word.
+  __atomic_store_n(&ks->hash, (int32_t)h, __ATOMIC_RELAXED);
   return h;
 }
 
 static inline uint32_t str_hash(TsString *ks) {
-  if (ks->hash) {
+  const int32_t cached = __atomic_load_n(&ks->hash, __ATOMIC_RELAXED);
+  if (cached) {
 #ifdef TS_RC_CHECK
     // A cached hash that is not the hash of these bytes puts the key in the
     // wrong bucket and the table simply loses it: a wrong answer, not a
     // crash. Every way a string is built has to clear this field, and the
     // one that appends in place has to clear it again; this is what says so
     // rather than leaving it to be discovered.
-    if ((uint32_t)ks->hash != tsi_hash_bytes(ts_str_flatten(ks), ks->len)) {
+    if ((uint32_t)cached != tsi_hash_bytes(ts_str_flatten(ks), ks->len)) {
       rc_fail("a string's cached hash is not the hash of its bytes", ks);
     }
 #endif
-    return (uint32_t)ks->hash;
+    return (uint32_t)cached;
   }
   return str_hash_fill(ks);
 }
@@ -1749,12 +1784,17 @@ __attribute__((noinline, cold)) static void map_grow(TsMap *m) {
     }
     map_reindex(m, m->index_cap);
   }
-  if ((m->len + 1) * 4 > m->index_cap * 3) map_reindex(m, m->index_cap * 2);
+  if ((m->len + 1) * 2 > m->index_cap) map_reindex(m, m->index_cap * 2);
 }
 
 // A new entry under a hash already computed, taking the key's reference.
 static uint64_t *map_append(TsMap *m, uint32_t h, double kn, TsString *ks) {
-  if (m->used == m->cap || (m->len + 1) * 4 > m->index_cap * 3) map_grow(m);
+  // Half full at most. Linear probing past that is long on a miss, a miss
+  // walking to the next empty slot: at three quarters that is eight and a half
+  // probes on average, and a cache in front of a computation is looked up
+  // mostly to miss. tsc-ts spent 180 million instructions in that walk under
+  // `getResolvedSymbol` alone.
+  if (m->used == m->cap || (m->len + 1) * 2 > m->index_cap) map_grow(m);
   if (m->key_kind == TS_MAP_KEY_STR) ts_str_dup(ks);
   else if (m->key_kind == TS_MAP_KEY_OBJ && m->kops && m->kops->dup) m->kops->dup(ks);
   MapEntry *e = &m->entries[m->used];
@@ -2326,8 +2366,17 @@ TsArray *ts_map_values(TsMap *m) {
 // the way node reaches it. The count is what keeps a `delete` from
 // compacting the array under the position; `close` runs on every way out of
 // the loop, a throw included.
-void ts_map_walk_open(TsMap *m) { m->iterators++; }
-void ts_map_walk_close(TsMap *m) { m->iterators--; }
+//
+// A table every thread can read, published or shared, is walked from several
+// at once, and nothing may compact one anyway: the count goes up and down
+// atomically there so the walks do not lose each other's.
+static inline void map_walkers(TsMap *m, int64_t by) {
+  if (tsi_rc_read(&m->rc) > 0) m->iterators += by;
+  else __atomic_fetch_add(&m->iterators, by, __ATOMIC_RELAXED);
+}
+
+void ts_map_walk_open(TsMap *m) { map_walkers(m, 1); }
+void ts_map_walk_close(TsMap *m) { map_walkers(m, -1); }
 
 int64_t ts_map_walk_next(TsMap *m, int64_t pos) {
   const MapEntry *e = m->entries;
@@ -2924,7 +2973,7 @@ static int32_t map_cursor_next(void *state, int64_t position, uint64_t *value) {
 
 static void map_cursor_drop(void *state) {
   TsMapCursor *cursor = state;
-  cursor->map->iterators--;
+  map_walkers(cursor->map, -1);
   ts_map_drop(cursor->map);
 }
 
@@ -2937,7 +2986,7 @@ static TsIter *map_iter(TsMap *map, uint64_t (*box)(double, void *, uint64_t),
   TsIter *iterator = tsi_iter_source_new(&map_cursor_source, elements);
   TsMapCursor *cursor = tsi_iter_source_state(iterator);
   *cursor = (TsMapCursor){ map, 0, 0, box, values, boxed };
-  map->iterators++;
+  map_walkers(map, 1);
   ts_map_dup(map);
   return iterator;
 }

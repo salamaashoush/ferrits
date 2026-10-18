@@ -67,7 +67,20 @@ extern const int32_t tsi_trace_count __attribute__((weak));
 // lack of room is a leak.
 static _Thread_local TsCounted **roots;
 static _Thread_local size_t roots_len, roots_cap;
-static const size_t roots_limit = 8192;
+//
+// The limit grows with the graph a collection had to walk. A root's trial
+// decrement reaches everything behind it, and behind one node of a syntax
+// tree with parent links is the whole tree: at a fixed 8,192 roots a program
+// holding a two-million-node tree walked it once per 8,192 releases, which was
+// a seventh of checking `lib.dom.d.ts`. Waiting for as many roots as the last
+// walk visited makes the walking linear in the releases that paid for it, the
+// way CPython's generation thresholds and every tracing collector's heap
+// growth factor do. Four times rather than once: a program building a tree it
+// keeps to the end walks it a quarter as often, and the garbage a cycle holds
+// waits at most four times as long.
+static const size_t roots_floor = 8192;
+static _Thread_local size_t roots_limit = 8192;
+static _Thread_local size_t traced;
 // Set while a collection is running, so a release from inside one buffers
 // nothing.
 static _Thread_local int collecting;
@@ -308,6 +321,7 @@ void tsi_cycle_free(TsCounted *h) {
 static void mark_gray(TsCounted *h) {
   if (colour_of(h) == TS_GRAY) return;
   set_colour(h, TS_GRAY);
+  traced++;
   children(h, tsi_mark_gray_child);
 }
 
@@ -435,6 +449,7 @@ static void free_white(TsCounted *h) {
 void tsi_collect_cycles(void) {
   if (collecting || roots_len == 0) return;
   collecting = 1;
+  traced = 0;
 
   // Mark. A root that reached zero on its way here was freed by its own
   // release and is only still in the buffer because it was purple when it went
@@ -442,6 +457,12 @@ void tsi_collect_cycles(void) {
   size_t kept = 0;
   for (size_t i = 0; i < roots_len; i++) {
     TsCounted *h = roots[i];
+    // Buffered and then handed to every thread: `publish` makes a value
+    // persistent and white whatever it was, and a count below zero is one
+    // threads share. Either is read by other threads from then on, so this one
+    // lets go of it without writing a bit of its header; the buffered flag it
+    // keeps is never asked again, a shared value being nobody's candidate.
+    if (h->rc < 0 || (h->rc == TS_RC_PERSISTENT && colour_of(h) == TS_WHITE)) continue;
     if (colour_of(h) == TS_PURPLE && h->rc > 0) {
       mark_gray(h);
       roots[kept++] = h;
@@ -466,12 +487,28 @@ void tsi_collect_cycles(void) {
   doomed_len = 0;
   for (size_t i = 0; i < roots_len; i++) collect_white(roots[i]);
   roots_len = 0;
+  const size_t found = doomed_len;
   for (size_t i = 0; i < doomed_len; i++) release_white(doomed[i]);
   for (size_t i = 0; i < doomed_len; i++) free_white(doomed[i]);
   doomed_len = 0;
 
+  // A walk that found almost nothing waits much longer for the next: a
+  // program keeping what it builds, a checker's types and symbols, walked
+  // them every few thousand releases to free none of them. One that found a
+  // good share waits only the four times its walk.
+  const size_t factor = found * 64 < traced ? 16 : 4;
+  roots_limit = traced * factor > roots_floor ? traced * factor : roots_floor;
   collecting = 0;
 }
+
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define CYCLE_UNDER_ASAN 1
+#endif
+#endif
+#ifndef CYCLE_UNDER_ASAN
+#define CYCLE_UNDER_ASAN 0
+#endif
 
 // Everything still buffered, at the end of the program.
 //
@@ -480,7 +517,13 @@ void tsi_collect_cycles(void) {
 // checker, which cannot tell a cycle the collector would have taken from one it
 // never could, and would report both.
 void tsi_cycle_finish(void) {
+  // The last collection walks everything a candidate reaches, which for a
+  // program exiting with its whole tree alive is the whole heap, and nothing
+  // but a count of live blocks reads what it frees. So it runs where one is
+  // being kept: `--stats`, `--rc-check` and the leak sanitiser.
+#if defined(TS_STATS) || defined(TS_RC_CHECK) || CYCLE_UNDER_ASAN
   tsi_collect_cycles();
+#endif
   free(roots);
   roots = NULL;
   roots_len = roots_cap = 0;

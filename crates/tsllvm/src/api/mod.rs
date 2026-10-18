@@ -723,6 +723,7 @@ macro_rules! t {
     ($r:expr, Stats) => { Ty::Stats };
     ($r:expr, BigIntStats) => { Ty::BigIntStats };
     ($r:expr, StatWatcher) => { Ty::StatWatcher };
+    ($r:expr, FSWatcher) => { Ty::FsWatcher };
     ($r:expr, Dirent) => { Ty::Dirent };
     ($r:expr, PerfEntry) => { Ty::PerfEntry };
     ($r:expr, IntervalHistogram) => { Ty::IntervalHistogram };
@@ -1249,7 +1250,7 @@ pub static MODULE_CLASSES: &[(&str, &[&str])] = &[
     ("dgram", &["Socket"]),
     ("diagnostics_channel", &["Channel"]),
     ("events", &["EventEmitter"]),
-    ("fs", &["Dir", "Dirent", "ReadStream", "Stats", "WriteStream"]),
+    ("fs", &["Dir", "Dirent", "FSWatcher", "ReadStream", "Stats", "WriteStream"]),
     (
         "http",
         &[

@@ -215,14 +215,36 @@ void *tsi_xalloc_k(size_t n, [[maybe_unused]] enum TsAllocKind k) {
 // link-time pass, and what decides whether it still is is how big it is. With
 // this body in line the whole allocator stopped being inlined and `alloc.ts`
 // paid a call and nineteen instructions an object, which is 36% of it.
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+// Whether a chunk has to ask for huge pages to get them, which is the case
+// only where `transparent_hugepage/enabled` says `madvise`.
+//
+// Asking where the kernel says `always` is not free. It already backs an
+// aligned chunk with a huge page whenever one is to hand, and the advice
+// changes only what happens when none is: under the default `defrag` of
+// `madvise`, an advised fault stops and compacts memory until one exists.
+// tsc-ts checking its own source on thirty-two threads spent 0.6 s of system
+// time in those stalls against 0.17 s without the advice, and 165 ms of wall
+// clock against 130.
+static pthread_once_t thp_once = PTHREAD_ONCE_INIT;
+static int thp_ask;
+
+static void thp_read(void) {
+  FILE *f = fopen("/sys/kernel/mm/transparent_hugepage/enabled", "r");
+  if (!f) return;
+  char mode[64] = {0};
+  if (fgets(mode, sizeof mode, f)) thp_ask = strstr(mode, "[madvise]") != NULL;
+  fclose(f);
+}
+#endif
+
 __attribute__((noinline, cold)) static char *bump_chunk(size_t bytes) {
   size_t want = (bytes + (TS_CHUNK - 1)) & ~(size_t)(TS_CHUNK - 1);
   char *p = aligned_alloc(TS_CHUNK, want);
   if (!p) return malloc(bytes);
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-  // Only asks. With `transparent_hugepage/enabled` at `always` the kernel has
-  // already decided, and at `madvise` this is what decides it.
-  (void)madvise(p, want, MADV_HUGEPAGE);
+  pthread_once(&thp_once, thp_read);
+  if (thp_ask) (void)madvise(p, want, MADV_HUGEPAGE);
 #endif
   return p;
 }
@@ -352,6 +374,9 @@ static void bump_retire_tail(TsArena *a) {
 #endif
 #if defined(__SANITIZE_ADDRESS__)
 #define TSI_ASAN 1
+#endif
+#ifdef TSI_ASAN
+#include <sanitizer/lsan_interface.h>
 #endif
 
 static void *raw_alloc(size_t n) {  // `n` is already a multiple of TS_GRAIN
@@ -861,6 +886,19 @@ void *ts_alloc(int64_t size) {
   return raw + TS_HDR;
 }
 
+// An object of a class that lives for the program: persistent from the start,
+// so no count is ever taken on it and nothing frees it. The leak sanitiser is
+// told, which keeps it and everything it holds out of the report, the way a
+// published graph's roots are kept.
+void *ts_alloc_lasting(int64_t size) {
+  void *p = ts_alloc(size);
+  ts_header(p)->rc = TS_RC_PERSISTENT;
+#ifdef TSI_ASAN
+  __lsan_ignore_object(p);
+#endif
+  return p;
+}
+
 // The same block with its payload left alone, for a caller that writes every
 // byte of it before anything reads one.
 //
@@ -954,6 +992,21 @@ int32_t ts_share_mark(void *p) {
 int32_t ts_share_head(void *p) {
   if (!p) return 1;
   return share_rc(&((TsCounted *)p)->rc);
+}
+
+// An object of a class that lives for the program is persistent from its
+// allocation, so a count of zero says nothing about whether a walk has been
+// through it, and what it holds is counted like anything else. The colour
+// says it instead: black until the first walk, gray after. The collector never
+// reads either, such an object carrying no layout number for it, and a
+// published one is white and done.
+int32_t ts_share_lifetime(void *p) {
+  if (!p) return 1;
+  TsHeader *h = ts_header(p);
+  uint32_t kind = (uint32_t)h->kind;
+  if (tsi_rc_read(&h->rc) != TS_RC_PERSISTENT || (kind & TS_COLOUR_MASK) != TS_BLACK) return 1;
+  h->kind = (int32_t)((kind & ~TS_COLOUR_MASK) | TS_GRAY);
+  return 0;
 }
 
 // The one call a caller outside the emitted walks makes. A trampoline because

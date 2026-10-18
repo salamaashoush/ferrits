@@ -36,6 +36,15 @@ fn view<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<(Operand, Operand)> {
         return err(b.file, cx.span, format!("`Atomics.{}` needs a typed array", cx.name()));
     };
     let (rv, ty, repr) = b.expr(e)?;
+    // A module binding the check stage narrowed past `undefined`, which the
+    // value is still held as here: it is looked at where node would refuse it.
+    let (rv, ty) = if ty.is_opt() && kind_of(ty.inner()).is_some() {
+        let held = b.materialise(rv, ty.clone(), repr);
+        b.assert_present(held.clone(), &ty);
+        (RValue::Use(held), ty.inner().clone())
+    } else {
+        (rv, ty)
+    };
     let Some(kind) = kind_of(&ty) else {
         return err(
             b.file,

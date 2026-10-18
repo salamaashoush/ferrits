@@ -350,6 +350,35 @@ impl<'a> Builder<'a> {
 
         let (rv, got, r) = self.expr(init)?;
         let src = self.materialise(rv, got.clone(), r);
+        let literal = matches!(init.without_parentheses(), Expression::ArrayExpression(_));
+        // Either of two sources, `members ?? []`: whichever the value is,
+        // read the way that member is read on its own.
+        if matches!(got.inner(), Ty::Sum(_)) && !got.is_opt() {
+            let recv = recv.clone();
+            self.dispatch_members(src, got.inner(), Ty::Void, Repr::Int, span, |b, value, member| {
+                b.collection_init_from(&recv, (value, member, false), (ty, kty, vty), span)?;
+                Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+            })?;
+            return Ok(());
+        }
+        self.collection_init_from(recv, (src, got, literal), (ty, kty, vty), span)
+    }
+
+    /// The entries of a collection from a value already in hand: a table or
+    /// a set copied, a string by code point, any other iterable drained, and
+    /// an array walked. `literal` is an array the program wrote, whose payload
+    /// is already at the program's own element representation.
+    fn collection_init_from(
+        &mut self,
+        recv: &Operand,
+        (src, got, literal): (Operand, Ty, bool),
+        (ty, kty, vty): (&Ty, &Ty, &Ty),
+        span: Span,
+    ) -> R<()> {
+        let is_set = matches!(ty.inner(), Ty::Set(_));
+        if matches!(got.inner(), Ty::Array(e) if **e == Ty::Never) {
+            return Ok(());
+        }
         if matches!(got.inner(), Ty::Map(..) | Ty::Set(_)) {
             let call =
                 self.rt_call("ts_map_extend", vec![recv.clone(), src], Ty::Void, Repr::Int);
@@ -390,7 +419,7 @@ impl<'a> Builder<'a> {
         // decided, so reading it at the program's element representation would
         // be a wrong load. An array literal is the program's own and is
         // already at that representation, spread or not.
-        if !built && !matches!(init.without_parentheses(), Expression::ArrayExpression(_)) {
+        if !built && !literal {
             self.runtime_array(&elem, "a collection's entries", span)?;
         }
         let Some(base) = src.local() else {

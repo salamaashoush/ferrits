@@ -207,6 +207,42 @@ typed at the value rather than as bits: `ToBits` erased the type, so the
 ordinary container rule never took a reference for it and the map held a
 dangling pointer.
 
+### A class that lives for the program is not counted
+
+A class whose `implements` clause names `ProgramLifetime` from
+`@scriptc/types` promises that its instances, and its subclasses', are kept
+until the process exits. A compiler's syntax tree, symbols and types are the
+shape: allocated by the million, never let go of, and most of the heap. Counting
+them buys nothing and costs a dup and a release at every read, and as
+candidates for the collector they made every collection a walk over the whole
+program. The marker is scriptc's, and a program written for scriptc says it in
+the type; honouring it changes memory and nothing node would observe.
+
+`Analysis::program_lifetime` is the set, computed once every generic class is
+instantiated, because a subclass made late is under its root's promise like
+any other. An instance comes from `ts_alloc_lasting`, persistent from the
+start, so a retain or a release that reaches one through a wider type is the
+no-op it is for a literal, and none is written where the type is the class:
+`rc::program_lifetime` takes such a local and such a slot out of `counted` and
+`overwritten`. That makes the allocation the invariant. An instance with a live
+count would be freed by the first release that reached it through an array's
+element, while every reference typed as the class still held it, so the clone
+of one comes from the same helper. The leak sanitiser is told about each, which
+keeps it and everything it holds out of the report.
+
+What it holds is counted as usual: a node's array of children is an array.
+Persistent is not published, which is why the colour stays black: a publish
+still walks one once, making the arrays inside it persistent too and the node
+white, and a share marks it gray rather than reading a count that is no mark
+(`ts_share_lifetime`). The cycle collector never sees one; see
+[the collector](#the-cycle-collector) and `cycle.rs`.
+
+On tsc-ts checking its own source, which marks its tree, symbols, types,
+signatures, links and flow nodes this way, honouring the marker took the run
+from 14.4 billion instructions to 9.95 billion, under scriptc's 11.85 for the
+same binary's source, and the collector's walk, its buffering and the releases
+of those objects left the profile entirely.
+
 ## Borrowing: what needs no count of its own
 
 Naive counting emits an increment for every borrowed store and a release at
@@ -577,7 +613,9 @@ the state machine looks like is in [concurrency.md](concurrency.md).
 A pointer bump cannot hand anything back, which is the whole reason nothing was
 freed before counting. `runtime/core.c` bumps inside two-megabyte chunks,
 aligned to two megabytes so the kernel can back one with a single huge page;
-the translation measurement is in [optimisations.md](optimisations.md). Over
+the translation measurement, and why a chunk advises the kernel only where
+`transparent_hugepage/enabled` is `madvise`, are in
+[optimisations.md](optimisations.md). Over
 the chunks it recycles through segregated free lists, one list per size class,
 so freeing a value and immediately allocating one the same size hits the same
 address. That is what a reuse analysis would need, and it is what keeps
@@ -604,14 +642,16 @@ and becomes the next worker's, and a block allocated on one thread and freed on
 another joins the freeing thread's list, which is what a value moved across a
 port does.
 
-One measured cost sits at the boundary between the allocator and the counting.
-`benchmarks/suite/03_array_write.ts` runs at 2 ms and counting does not change
-that, but an array header taken from the bump chunks instead of the general
-allocator made it 4 ms, reproducibly, with the emitted code identical either
-way; the same change made a churn of 300,000 three-element arrays 9 ms instead
-of 13. Header reuse therefore belongs with the reuse analysis, where the
-allocator can be measured as a whole rather than one object at a time, and
-arrays still take their headers and payloads from `malloc`.
+An array's header comes from the bump chunks and its payload from `malloc`,
+which can hand a large one back. The header once measured slower there:
+`benchmarks/suite/03_array_write.ts` took 4 ms against 2, with the emitted code
+identical either way. That was the chunks' faults stalling on huge-page
+compaction, which the chunks no longer ask for under `always`; without it the
+benchmark is 107.5 million cycles against 108.4 with the header on `malloc`,
+and a churn of 300,000 three-element arrays is 259 million against 384. A
+regular expression's match is an array with more behind it, allocated on its
+own, and `TS_ARRAY_MATCH` in its header is what sends an array release of one,
+held in a union with an ordinary array, to the match's own.
 
 Two conventions bind every helper in `runtime/`, and both have cost a debugging
 session. A fold has to release its intermediates: `ts_array_join` built its
@@ -786,6 +826,32 @@ not need a second type registry. Tagged `unknown` and sum values carry child
 metadata with two bits per tag; emitted field traversal and runtime container
 traversal decode the same representation. Arrays also offer candidate roots,
 including cycles containing no compiler-owned layout.
+
+**How often it runs.** A root's trial decrement reaches everything behind it,
+and behind one node of a syntax tree with parent links is the whole tree, so a
+fixed 8,192 roots walked a two-million-node tree once per 8,192 releases. The
+next collection now waits for as many roots as the last one visited, never
+fewer than 8,192, which keeps the walking linear in the releases that paid for
+it, the way a tracing collector grows its heap by a factor. The collection at
+exit runs only where something counts what it frees: `--stats`, `--rc-check`
+and the leak sanitiser; otherwise it walked the whole live heap on the way
+out.
+
+A root that was published or shared after it was buffered is left without a
+write to its header: other threads read that header from then on.
+
+A candidate class makes its whole family candidates, the root of its
+hierarchy and everything under it. An object is buffered by whichever release
+saw a count that did not reach zero, through that site's static type, and
+freed by whichever saw the last, through another; a release that is not a
+candidate's frees the block outright, and the collector read it at exit.
+`tests/conformance/cyclic_family_release.ts`.
+
+A class the collector watches is released through its own function whatever
+its static type, and with more than three subclasses that function reaches the
+derived release through slot zero of the vtable rather than by comparing the
+vtable with each subclass's in turn. A syntax tree's base class has hundreds,
+and the comparisons were a fifth of a compiled checker's time.
 
 Collector buffers are thread-local. Workers finish collection before posting
 exit and retiring their allocation arenas; parallel threads collect before

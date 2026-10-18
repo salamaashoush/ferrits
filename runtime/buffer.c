@@ -112,6 +112,16 @@ static int64_t units_of(const char *d, int64_t n, uint16_t *out) {
   return u;
 }
 
+// The length of the one sequence at `d`, as `units_of` reads it: a lead byte
+// whose continuation runs past the end is one byte of its own.
+static int64_t utf8_len_at(const char *d, int64_t left) {
+  unsigned char c = (unsigned char)d[0];
+  if ((c & 0xE0) == 0xC0 && left >= 2) return 2;
+  if ((c & 0xF0) == 0xE0 && left >= 3) return 3;
+  if ((c & 0xF8) == 0xF0 && left >= 4) return 4;
+  return 1;
+}
+
 static uint16_t *units_alloc(TsString *s, int64_t *count) {
   const char *d = ts_str_flatten(s);
   int64_t u = units_of(d, s->len, NULL);
@@ -446,8 +456,79 @@ int64_t ts_buf_copy(TsArray *a, TsArray *target, double tstart, double sstart, d
   return n > 0 ? n : 0;
 }
 
+// `utf16le` straight into the buffer, one pass and no copy: a source file's
+// characters written into its own code-unit array is how a scanner gets O(1)
+// indexing, and the general path below decoded the text twice and copied it
+// once. Only whole units go in, as node writes them.
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+typedef uint8_t utf16le_bytes __attribute__((vector_size(16)));
+typedef uint16_t utf16le_units __attribute__((vector_size(32)));
+#endif
+
+static int64_t write_utf16le(char *out, int64_t max, TsString *s) {
+  const char *d = ts_str_flatten(s);
+  const int64_t n = s->len;
+  int64_t o = 0;
+  for (int64_t i = 0; i < n && o + 2 <= max;) {
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    // Sixteen ASCII bytes widened into sixteen units in one conversion, which
+    // on a little-endian machine is their UTF-16LE spelling.
+    if (i + 16 <= n && o + 32 <= max) {
+      utf16le_bytes v;
+      memcpy(&v, d + i, sizeof v);
+      uint64_t lo, hi;
+      memcpy(&lo, d + i, sizeof lo);
+      memcpy(&hi, d + i + 8, sizeof hi);
+      if (((lo | hi) & 0x8080808080808080ull) == 0) {
+        const utf16le_units w = __builtin_convertvector(v, utf16le_units);
+        memcpy(out + o, &w, sizeof w);
+        o += 32;
+        i += 16;
+        continue;
+      }
+    }
+#endif
+    // Eight ASCII bytes into sixteen, which is most of a source file.
+    if (i + 8 <= n && o + 16 <= max) {
+      uint64_t w;
+      memcpy(&w, d + i, sizeof w);
+      if ((w & 0x8080808080808080ull) == 0) {
+        for (int k = 0; k < 8; k++) {
+          out[o + 2 * k] = d[i + k];
+          out[o + 2 * k + 1] = 0;
+        }
+        o += 16;
+        i += 8;
+        continue;
+      }
+    }
+    unsigned char c = (unsigned char)d[i];
+    if (c < 0x80) {
+      out[o] = (char)c;
+      out[o + 1] = 0;
+      o += 2;
+      i++;
+      continue;
+    }
+    uint16_t pair[2];
+    int64_t units = units_of(d + i, utf8_len_at(d + i, n - i), pair);
+    i += utf8_len_at(d + i, n - i);
+    for (int64_t k = 0; k < units && o + 2 <= max; k++) {
+      out[o] = (char)(pair[k] & 0xFF);
+      out[o + 1] = (char)(pair[k] >> 8);
+      o += 2;
+    }
+  }
+  return o;
+}
+
 int64_t ts_buf_write(TsArray *a, TsString *s, double offset, double len, TsString *enc) {
   int64_t off = bound(offset, a->len);
+  if (enc_of(enc) == ENC_UTF16LE) {
+    int64_t room = a->len - off;
+    if (len >= 0 && len < (double)room) room = (int64_t)len;
+    return room > 0 ? write_utf16le(a->data + off, room, s) : 0;
+  }
   TsArray *bytes = ts_buf_from_str(s, enc);
   int64_t room = a->len - off;
   int64_t n = bytes->len;

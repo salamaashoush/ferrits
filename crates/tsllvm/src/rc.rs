@@ -132,6 +132,29 @@ pub(crate) fn set_native_classes(classes: HashMap<String, Ty>) {
     NATIVE_CLASSES.with(|n| *n.borrow_mut() = classes);
 }
 
+thread_local! {
+    /// `Analysis::program_lifetime`, for the questions below that are asked
+    /// of a type alone, the way `NATIVE_CLASSES` is.
+    static PROGRAM_LIFETIME: std::cell::RefCell<HashSet<String>> =
+        std::cell::RefCell::new(HashSet::default());
+}
+
+pub(crate) fn set_program_lifetime(classes: HashSet<String>) {
+    PROGRAM_LIFETIME.with(|p| *p.borrow_mut() = classes);
+}
+
+/// Whether every value of this type is allocated persistent, so a reference
+/// to one is not counted.
+///
+/// Only a class says so. A union with one among its members still counts,
+/// the release finding the persistent count on that member at run time.
+pub fn program_lifetime(ty: &Ty) -> bool {
+    match ty.inner() {
+        Ty::Class(c) => PROGRAM_LIFETIME.with(|p| p.borrow().contains(c)),
+        _ => false,
+    }
+}
+
 /// The pair of counting operations for a type the runtime names on its own.
 ///
 /// A class, a structural object and a tuple are absent: their release is a
@@ -289,7 +312,7 @@ fn counted(body: &Body, l: LocalId) -> bool {
         // is not an allocation of its own.
         return false;
     }
-    rc_managed(&d.ty) && runtime_counts(&d.ty)
+    rc_managed(&d.ty) && runtime_counts(&d.ty) && !program_lifetime(&d.ty)
 }
 
 /// Where a value came from decides whether holding onto it needs an increment.
@@ -845,7 +868,7 @@ impl Slots {
     /// either because the slot holds something uncounted or because whatever
     /// owns the slot releases it itself.
     fn overwritten(&self, body: &Body, place: &Place) -> Option<(Ty, bool)> {
-        let plain = |t: &Ty| runtime_counts(t).then(|| (t.clone(), false));
+        let plain = |t: &Ty| (runtime_counts(t) && !program_lifetime(t)).then(|| (t.clone(), false));
         match place {
             Place::Local(_) => None,
             Place::Field { index, owner, .. } => {
@@ -891,7 +914,7 @@ impl Slots {
 
     fn slot_of(&self, table: &[Vec<(Ty, bool)>], i: u32, index: usize) -> Option<(Ty, bool)> {
         let (ty, cell) = table.get(i as usize)?.get(index)?;
-        if !*cell && !runtime_counts(ty) {
+        if !*cell && (!runtime_counts(ty) || program_lifetime(ty)) {
             return None;
         }
         Some((ty.clone(), *cell))
@@ -1389,12 +1412,29 @@ fn mark_slot_borrows(body: &mut Body) {
     // what is live through it and not whether it is live.
     let live_out = live_out_sets(body);
     let mut index = SlotIndex::of(body, &live_out);
-    for (b, at, x, container) in seeds {
-        if let Some(group) = slot_borrow_group(body, b, at, x, container, &live_out, &mut index) {
-            for l in group {
-                body.locals[l as usize].borrowed = true;
-                body.locals[l as usize].borrows = Some(container);
-            }
+    let groups: Vec<(LocalId, Vec<LocalId>)> = seeds
+        .into_iter()
+        .filter_map(|(b, at, x, container)| {
+            slot_borrow_group(body, b, at, x, container, &live_out, &mut index).map(|g| (container, g))
+        })
+        .collect();
+    // A group may read elements out of itself, which take counts of their
+    // own; a group borrowing from one of those would be read past the region
+    // its container's proof covered, so only the outermost of a chain is a
+    // borrow. `page[i]` out of a `page` borrowed from `this.pages` is the
+    // shape, and the element is what a lookup answers.
+    let members: HashSet<LocalId> = groups.iter().flat_map(|(_, g)| g.iter().copied()).collect();
+    for (container, group) in groups {
+        // Nor from an element the straight-line pass already borrowed, for
+        // the same reason.
+        let element_borrow = body.locals[container as usize].borrowed
+            && body.locals[container as usize].borrows.is_some_and(|c| matches!(body.ty_of(c).inner(), Ty::Array(_)));
+        if members.contains(&container) || element_borrow {
+            continue;
+        }
+        for l in group {
+            body.locals[l as usize].borrowed = true;
+            body.locals[l as usize].borrows = Some(container);
         }
     }
 }
@@ -1403,8 +1443,24 @@ fn load_container(body: &Body, rv: &RValue) -> Option<LocalId> {
     match rv {
         RValue::Load(Place::Cell(slot)) => body.locals[*slot as usize].borrows,
         RValue::Load(Place::Index { base, .. }) if matches!(body.ty_of(*base).inner(), Ty::Array(_)) => Some(*base),
+        // A field of an object, which holds what it points at until the field
+        // is written: `this.chars[this.pos]` was a count up and a count down
+        // of the array on every character a scanner read.
+        RValue::Load(Place::Field { base, .. }) => Some(*base),
         _ => None,
     }
+}
+
+/// A runtime helper that cannot come back and cannot unwind, which is a trap:
+/// it runs none of the program's code, so it cannot write what a borrow
+/// borrows.
+fn trap_call(k: &StmtKind) -> bool {
+    let rv = match k {
+        StmtKind::Assign(_, rv) | StmtKind::Eval(rv) => rv,
+        _ => return false,
+    };
+    let RValue::Call { func: Callee::Runtime(name), .. } = rv else { return false };
+    crate::rt::find(name).is_some_and(|r| r.flags.has(crate::rt::Flag::NORETURN) && r.flags.has(crate::rt::Flag::NOUNWIND))
 }
 
 /// What the slot borrows of a body ask of it, gathered once: which locals
@@ -1475,6 +1531,8 @@ fn slot_borrow_group(
     live_out: &HashMap<BlockId, HashSet<LocalId>>,
     index: &mut SlotIndex,
 ) -> Option<Vec<LocalId>> {
+    let field_seed = matches!(&body.blocks[b as usize].stmts[at].kind,
+        StmtKind::Assign(_, RValue::Load(Place::Field { .. })));
     // The group: the seed and every local it moves into, closed over copies.
     let mut group = vec![x];
     let mut next = 0;
@@ -1552,7 +1610,11 @@ fn slot_borrow_group(
             if !live.is_empty() {
                 let allocation = matches!(&st.kind,
                     StmtKind::Assign(_, RValue::New { ctor: false, args, .. }) if args.is_empty());
-                let unsafe_statement = (statement_calls(&st.kind) && !readonly_call(&st.kind) && !allocation)
+                let unsafe_statement = (statement_calls(&st.kind) && !readonly_call(&st.kind) && !allocation
+                        && !(field_seed && trap_call(&st.kind)))
+                    // Any field written, for a field's borrow: it may be the
+                    // field the value was read from, through another name.
+                    || (field_seed && matches!(&st.kind, StmtKind::Assign(Place::Field { .. }, _)))
                     || matches!(&st.kind, StmtKind::Assign(Place::Cell(_) | Place::Global(_), _))
                     || stores_through_index(&st.kind)
                     || matches!(&st.kind, StmtKind::Assign(Place::Local(w), _) if *w == container)
@@ -1769,12 +1831,20 @@ fn mark_element_borrows(body: &mut Body) {
     let live_out = live_out_sets(body);
     let preds = predecessor_counts(body);
     let confinement = Confinement::of(body);
+    // The locals this pass made borrows. An element of one of those takes a
+    // count of its own: the outer borrow's region was proved without its
+    // reads, which `borrow_use_is_safe` lets it make.
+    let mut marked: HashSet<LocalId> = HashSet::default();
     for b in 0..body.blocks.len() as BlockId {
         for seed in element_borrow_seeds(body, b) {
+            if marked.contains(&seed.1) {
+                continue;
+            }
             let Some(group) = borrow_group(body, b, seed, &live_out, &preds, &confinement) else { continue };
             for l in group {
                 body.locals[l as usize].borrowed = true;
                 body.locals[l as usize].borrows = Some(seed.1);
+                marked.insert(l);
             }
         }
     }
@@ -2103,6 +2173,11 @@ fn borrow_use_is_safe(k: &StmtKind, group: &[LocalId]) -> bool {
         }
         StmtKind::Assign(Place::Local(_), RValue::Len(o)) => {
             o.local().is_some_and(|l| group.contains(&l))
+        }
+        // An element read out of it, which takes a count of its own where it
+        // is read, as a field read does.
+        StmtKind::Assign(Place::Local(_), RValue::Load(Place::Index { base, index })) => {
+            group.contains(base) && !index.local().is_some_and(|l| group.contains(&l))
         }
         // A lookup answers a question about what it is handed and keeps none
         // of it, which `m.get(keys[i])` is.

@@ -4304,6 +4304,20 @@ impl<'a> Builder<'a> {
                 return crate::build::lower::ffi::call(self, c, ptr, &sig, m_span);
             }
         }
+        // A method read off `undefined` or `null`, which a branch the types
+        // say is never taken still spells: `revival === undefined ? a :
+        // revival.result(x)` where `revival` is only ever `undefined`. Node
+        // throws its `TypeError` at the read, before any argument runs.
+        if matches!(base, Ty::Undef | Ty::Null) {
+            let is_null = Operand::Const(Const::Int(i64::from(base == Ty::Null)));
+            let key = Operand::Const(Const::Str(self.intern(&prop)));
+            let call = self.rt_call("ts_null_read", vec![is_null, key], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(call));
+            self.terminate(Term::Unreachable);
+            let after = self.fresh();
+            self.start(after);
+            return Ok((RValue::Use(zero_of(&ty, repr)), ty, repr));
+        }
         err(self.file, m_span, format!("calling `{prop}` on {base} is not supported yet in the MIR builder"))
     }
 

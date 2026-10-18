@@ -24,6 +24,8 @@ int tsi_loop_watch(int fd, int was, int mask, void *tag);
 int tsi_loop_watch_weak(int fd, int was, int mask, void *tag);
 // A signal arrived for a `process.on` listener: see `runtime/procsig.c`.
 void tsi_procsig_ready(void *tag, int32_t what);
+// `fs.watch`'s descriptor, which `runtime/fs.c` reads.
+void tsi_fswatch_ready(void *tag, int32_t what);
 // `process.on("exit")`'s listeners, run once as the process exits.
 void tsi_procsig_exit(int code);
 

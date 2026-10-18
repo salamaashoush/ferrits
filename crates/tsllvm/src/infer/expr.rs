@@ -865,6 +865,8 @@ impl<'a> Infer<'a> {
                     if let Some(declared) = self.var_ty_of(s).cloned()
                         && let Some(t) = self.flow_ty(e, &declared)
                         && t != declared
+                        && !(self.a.boxed.contains(&s) && is_unit(&t))
+                        && !(matches!(t, Ty::Undef | Ty::Null) && !matches!(hint, Some(Ty::Undef | Ty::Null | Ty::Void)))
                     {
                         return t;
                     }
@@ -2497,7 +2499,9 @@ impl<'a> Infer<'a> {
                     self.bound_to = outer;
                     let ty = match fhint {
                         Some(w) => {
-                            self.check_assign(pr.value.span(), &got, &w);
+                            if !self.readonly_array_view(&pr.value, &got, &w) {
+                                self.check_assign(pr.value.span(), &got, &w);
+                            }
                             w
                         }
                         None => got,
@@ -3103,6 +3107,10 @@ impl<'a> Infer<'a> {
                 // A nullable object narrowed to its absence, which answers
                 // false the way the null half of `T | null` does.
                 Ty::Null | Ty::Undef => {}
+                // A value narrowed to nothing, where no run reaches the test:
+                // `x instanceof A || x instanceof B` in an instance at `A`
+                // leaves the second test nothing to ask about.
+                Ty::Never => {}
                 other => {
                     let shown = self.a.show(other);
                     self.err(
@@ -4203,6 +4211,13 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn enum_value(&self, e: &Expression<'a>) -> Option<String> {
+        // `ns.E`, an enum another file declares read through `import * as ns`.
+        if let Expression::StaticMemberExpression(m) = e
+            && let Expression::Identifier(ns) = &m.object
+            && let Some(f) = self.namespace_file(ns)
+        {
+            return self.a.enum_scope[f as usize].get(m.property.name.as_str()).cloned();
+        }
         let Expression::Identifier(id) = e else { return None };
         if self.sym_of(id).is_some_and(|s| self.a.var_ty.contains_key(&s)) {
             return None;
@@ -4652,12 +4667,8 @@ impl<'a> Infer<'a> {
             }
         }
         let obj = self.tc_expr(&m.object, None);
-        if obj.is_opt() && !m.optional {
-            self.err(
-                m.span,
-                format!("`{}` may be null; use `?.`, `!`, or narrow it", self.a.show(&obj)),
-            );
-        }
+        let obj = self.never_object(&m.object, obj);
+        let obj = self.read_through(&m.object, obj, m.optional, m.span, "`?.`, `!`, or narrow it");
         if prop == "port" && let Some(t) = self.worklet_port(m, &obj) {
             return t;
         }
@@ -4830,9 +4841,8 @@ impl<'a> Infer<'a> {
             }
         }
         let obj = self.tc_expr(&m.object, None);
-        if obj.is_opt() && !m.optional {
-            self.err(m.span, format!("`{}` may be null; use `?.`, `!`, or narrow it", self.a.show(&obj)));
-        }
+        let obj = self.never_object(&m.object, obj);
+        let obj = self.read_through(&m.object, obj, m.optional, m.span, "`?.`, `!`, or narrow it");
         // A record is keyed by strings, so the index is one and the answer may
         // be missing.
         //
@@ -5779,4 +5789,19 @@ pub fn class_constructed(sig: &crate::ty::FnTy) -> Option<String> {
         Ty::Class(c) if sig.construct => Some(c.clone()),
         _ => None,
     }
+}
+
+/// A type with one value, which a read typed as it is built as that value
+/// rather than loaded. A binding a closure assigns is never read that way:
+/// `let s: T | undefined = undefined; run(() => { s = new T() }); s` is typed
+/// `undefined` by the narrowing `tsc` does too, and node reads what the
+/// closure stored. `undefined` and `null` are never read that way at all,
+/// above: a binding holding one is the same value at its declared type, and
+/// the narrowing is the one place `tsc` is unsound in a way a program relies
+/// on, `const early: T | undefined = s` carrying the same wrong `undefined`.
+/// Its other branch narrows to `never`, which stays: a `never` goes anywhere,
+/// as `tsc` lets it. What reads a member off one is `Infer::never_object`.
+fn is_unit(t: &Ty) -> bool {
+    matches!(t, Ty::Undef | Ty::Null | Ty::Void | Ty::Never | Ty::StrLit(_) | Ty::BoolLit(_))
+        || matches!(t, Ty::NumSet(v) if v.len() == 1)
 }

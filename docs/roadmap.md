@@ -29,13 +29,13 @@ compiler tsllvm 0.1.0, surface from node 26.10.0 and bun 1.4.2
                             built  declared  undeclared  no-type  no-module  unclear    all
 ECMAScript                    745        77          20       27          0       83    952
 Web APIs                      224        17          74      123          0      146    584
-node modules and globals      866        94        1335      172        165      503   3135
-tsllvm: modules              3420       919           0        0          0        0   4339
+node modules and globals      869        92        1334      172        165      503   3135
+tsllvm: modules              3422       919           0        0          0        0   4341
 
-wasm32-wasip1               1640 of 1779 built members compile, 139 refused by name, 0 failed
-wasm32-wasip2               1741 of 1779 built members compile, 38 refused by name, 0 failed
-wasm32-wasip3               1741 of 1779 built members compile, 38 refused by name, 0 failed
-wasm32-wasip1-threads       1662 of 1779 built members compile, 117 refused by name, 0 failed
+wasm32-wasip1               1641 of 1782 built members compile, 141 refused by name, 0 failed
+wasm32-wasip2               1742 of 1782 built members compile, 40 refused by name, 0 failed
+wasm32-wasip3               1742 of 1782 built members compile, 40 refused by name, 0 failed
+wasm32-wasip1-threads       1663 of 1782 built members compile, 119 refused by name, 0 failed
 
 ES2015                    23 of 25 built
 ES2016                     1 of 1 built
@@ -57,7 +57,7 @@ node:assert                   14 of 41 built
 node:assert/strict            14 of 22 built
 node:async_hooks               2 of 82 built
 node:buffer                   59 of 122 built
-node:child_process             5 of 13 built
+node:child_process             6 of 13 built
 node:cluster                   0 of 19 built
 node:console                  18 of 46 built
 node:crypto                   20 of 212 built
@@ -68,7 +68,7 @@ node:dns/promises             13 of 61 built
 node:domain                    0 of 12 built
 node:events                    0 of 33 built
 node:ffi                       3 of 65 built
-node:fs                      125 of 187 built
+node:fs                      126 of 187 built
 node:fs/promises              29 of 32 built
 node:http                     31 of 150 built
 node:http2                     3 of 316 built
@@ -80,7 +80,7 @@ node:net                      29 of 55 built
 node:os                      145 of 146 built
 node:path                     13 of 28 built
 node:perf_hooks                2 of 40 built
-node:process                  76 of 244 built
+node:process                  77 of 244 built
 node:punycode                  0 of 7 built
 node:querystring               4 of 7 built
 node:readline                  2 of 18 built
@@ -136,6 +136,7 @@ tsllvm:raylib/raw/shapes      75 of 75 built
 tsllvm:raylib/raw/text        77 of 81 built
 tsllvm:raylib/raw/textures   131 of 133 built
 tsllvm:sql                    20 of 21 built
+tsllvm:threads                 2 of 2 built
 tsllvm:tui                    37 of 37 built
 tsllvm:tui/editor             12 of 12 built
 tsllvm:tui/widgets            60 of 60 built

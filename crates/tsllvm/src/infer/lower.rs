@@ -208,6 +208,85 @@ impl<'a> Infer<'a> {
         Some((returned, sent))
     }
 
+    /// The object of a member read narrowed to `never`, which a branch the
+    /// narrowing calls unreachable reads when it runs anyway: the binding at
+    /// its declared type, so the read answers what node's does. `early.n` in
+    /// the arm of `early === undefined ? a : early.n` that `tsc`'s wrong
+    /// narrowing of a closure-assigned binding types `never` is the shape.
+    pub(super) fn never_object(&mut self, object: &'a oxc_ast::ast::Expression<'a>, obj: Ty) -> Ty {
+        if obj != Ty::Never {
+            return obj;
+        }
+        let oxc_ast::ast::Expression::Identifier(id) = object.without_parentheses() else { return obj };
+        let Some(sym) = self.sym_of(id) else { return obj };
+        match self.var_ty_of(sym).cloned() {
+            Some(declared) if declared != Ty::Never => {
+                self.set_ty(object.node_id(), declared.clone());
+                declared
+            }
+            _ => obj,
+        }
+    }
+
+    /// The object of a read, as the read sees it. One held as possibly absent
+    /// is refused unless the check stage types it as present, which is what
+    /// `tsc` accepted; then the read asserts it, as `!` would, and node's
+    /// `TypeError` is what an absent one answers.
+    pub(super) fn read_through(
+        &mut self,
+        object: &'a oxc_ast::ast::Expression<'a>,
+        obj: Ty,
+        optional: bool,
+        span: Span,
+        advice: &str,
+    ) -> Ty {
+        if !obj.is_opt() || optional {
+            return obj;
+        }
+        let node = object.node_id();
+        let present = !matches!(obj, Ty::Null | Ty::Undef)
+            && !self.checked_is_error(node)
+            && self.checked_type(node).is_some_and(|t| self.checked().checker.get_non_nullable_type(t) == t);
+        if !present {
+            self.err(span, format!("`{}` may be null; use {advice}", self.a.show(&obj)));
+            return obj;
+        }
+        self.a.implied_present.insert(node);
+        obj.inner().clone()
+    }
+
+    /// Whether an array of objects goes where the check stage wants a
+    /// `readonly` array of a layout each element has a view into, which
+    /// `Analysis::array_views` records for the build.
+    pub(super) fn readonly_array_view(&mut self, value: &'a oxc_ast::ast::Expression<'a>, got: &Ty, want: &Ty) -> bool {
+        let (Ty::Array(from), Ty::Array(to)) = (got.inner(), want.inner()) else { return false };
+        if from.is_opt() || to.is_opt() || !matches!(to.inner(), Ty::Shape(_)) || from == to {
+            return false;
+        }
+        if !matches!(from.inner(), Ty::Class(_) | Ty::Shape(_) | Ty::Iface(_)) || !self.compatible(from, to) {
+            return false;
+        }
+        let node = value.node_id();
+        let unit = self.file;
+        let c = self.checked();
+        let Some(file) = c.file_of.get(unit as usize).copied().flatten() else { return false };
+        let Some(t) = c.checker.get_contextual_type(file, node) else { return false };
+        let t = c.checker.get_non_nullable_type(t);
+        if !matches!(c.checker.view(t), checker::TypeView::Array { readonly: true, .. }) {
+            return false;
+        }
+        self.a.array_views.insert(node);
+        true
+    }
+
+    /// Whether the check stage proves the `switch` at `node` exhaustive.
+    pub(super) fn checked_switch_exhaustive(&mut self, node: NodeId) -> bool {
+        let unit = self.file;
+        let c = self.checked();
+        let Some(file) = c.file_of.get(unit as usize).copied().flatten() else { return false };
+        c.checker.switch_is_exhaustive(file, node)
+    }
+
     /// What the check stage says calling `callee` proves.
     pub(super) fn checked_predicate(&mut self, callee: &oxc_ast::ast::Expression<'a>) -> Option<super::Predicate> {
         let unit = self.file;

@@ -112,7 +112,10 @@ impl TypeRelation<'_> {
     }
 
     fn compatible_types(&self, got: &Ty, want: &Ty) -> bool {
-        if *got == Ty::Void && *want == Ty::Unknown { return true; }
+        // A `void` value is `undefined` at run time, so it goes wherever
+        // `undefined` does: `cb: () => boolean | void` returning a call that
+        // answers nothing is the shape.
+        if *got == Ty::Void && (*want == Ty::Unknown || want.nullish().is_some_and(|n| n.undef)) { return true; }
         if *want == Ty::Any { return self.compatible(got, &Ty::Unknown); }
         if *got == Ty::Any { return *want != Ty::Never; }
         match (got, want) {
@@ -519,6 +522,19 @@ impl TypeRelation<'_> {
                         && self.a.shapes[*y as usize].brands.is_empty()
                         && self.same_layout(*x, *y, &mut Vec::new())
                 }
+                // An array of a subclass where an array of its base is wanted,
+                // which `tsc` takes because arrays are covariant there. The
+                // array crosses as itself: a subclass instance is its base's
+                // pointer, and reads through the wider view are sound. A store
+                // through it is not, a base instance in an array made for the
+                // subclass being read later at the subclass's offsets, so the
+                // crossing is recorded and those stores are checked.
+                (Ty::Class(x), Ty::Class(y))
+                    if !a.is_opt() && !b.is_opt() && x != y && self.a.descends(x, y) =>
+                {
+                    self.a.covariant.borrow_mut().insert((y.clone(), x.clone()));
+                    true
+                }
                 _ => false,
             },
             // A class or a witness into a layout of data members: never a
@@ -631,6 +647,11 @@ impl TypeRelation<'_> {
                     // reaches the caller is still a boolean.
                     && (b.ret == Ty::Void
                         || b.ret == Ty::Bool
+                        // A function that answers nothing where the position
+                        // admits `undefined`, `boolean | void` being held as
+                        // `boolean | undefined`: the call answers `undefined`
+                        // through the adapter, which is what it answers.
+                        || (a.ret == Ty::Void && b.ret.nullish().is_some_and(|n| n.undef))
                         || self.compatible(&a.ret, &b.ret))
             }
             _ => false,

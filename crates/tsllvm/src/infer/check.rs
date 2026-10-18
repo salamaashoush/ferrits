@@ -429,8 +429,10 @@ impl<'a> Infer<'a> {
                         let sig = signature.as_ref().expect("method signature");
                         self.bind_params(&method.value.params, &sig.params);
                         let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
+                        let outer = self.inferring_member.replace(sig.ll_name.clone());
                         let found = method.value.body.as_ref()
                             .and_then(|body| self.body_return_ty(method.value.node_id(), &body.statements, None));
+                        self.inferring_member = outer;
                         self.in_async = prev_async;
                         found
                     }
@@ -2323,27 +2325,13 @@ impl<'a> Infer<'a> {
             }
             Statement::SwitchStatement(s) => {
                 let d = self.tc_expr(&s.discriminant, None);
-                // A switch over a set of string literals that names every one
-                // of them needs no `default`: there is no value left for one
-                // to catch. TypeScript reads it the same way, which is what
-                // lets a function whose every arm returns end at the switch.
-                if !d.is_opt() {
-                    let members: Vec<String> = match d.inner() {
-                        Ty::StrSet(ms) => ms.clone(),
-                        Ty::StrLit(l) => vec![l.clone()],
-                        _ => Vec::new(),
-                    };
-                    let covered: Vec<String> = s
-                        .cases
-                        .iter()
-                        .filter_map(|c| match c.test.as_ref() {
-                            Some(Expression::StringLiteral(l)) => Some(l.value.to_string()),
-                            _ => None,
-                        })
-                        .collect();
-                    if !members.is_empty() && members.iter().all(|m| covered.contains(m)) {
-                        self.exhaustive.insert((self.file, s.span.start));
-                    }
+                // A switch that names every value its discriminant can take
+                // needs no `default`: there is no value left for one to catch,
+                // which is what lets a function whose every arm returns end at
+                // the switch. The check stage decides it as `tsc` does, an
+                // enum's members and a union's literals alike.
+                if self.checked_switch_exhaustive(s.node_id()) {
+                    self.exhaustive.insert((self.file, s.span.start));
                 }
                 for case in &s.cases {
                     if let Some(t) = &case.test {
@@ -2914,6 +2902,31 @@ impl<'a> Infer<'a> {
                 continue;
             }
             let mutable = decl.kind != VariableDeclarationKind::Const;
+            if !mutable
+                && let BindingPattern::BindingIdentifier(id) = &d.id
+                && let Some(Expression::TSAsExpression(cast)) = d.init.as_ref().map(Expression::without_parentheses)
+                && !super::expr::is_const_assertion(&cast.type_annotation)
+                && let Some(sym) = self.binding_sym(id)
+            {
+                // Read off the check stage rather than typed here: typing the
+                // expression ahead of the declaration does it without the hint
+                // the declaration gives, and an arrow cast to a signature
+                // took its parameters from nothing.
+                let from = self
+                    .checked_lowered(cast.expression.node_id(), cast.expression.span())
+                    .unwrap_or(Ty::Unknown);
+                let to = self.resolve(&cast.type_annotation);
+                if !from.is_opt()
+                    && let Some(base) = Self::downcast_base(&self.a, &from, &to)
+                    && self.a.classes.contains_key(&base)
+                {
+                    self.a.deferred_casts.insert(cast.node_id());
+                    self.a.deferred_bindings.insert(sym, base);
+                    if let Ty::Class(target) = to.inner() {
+                        self.a.deferred_targets.insert(target.clone());
+                    }
+                }
+            }
             if !matches!(d.id, BindingPattern::BindingIdentifier(_)) {
                 let ty = match (&d.type_annotation, &d.init) {
                     (Some(a), Some(e)) => {

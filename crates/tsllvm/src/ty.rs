@@ -549,6 +549,9 @@ pub enum Ty {
     /// descriptor: `uv_fs_poll` has none for a poller to hold, which is why
     /// node documents a change as reported up to `interval` late.
     StatWatcher,
+    /// What `fs.watch` answers: a kernel watch over a path, shared through the
+    /// loop's one `inotify` descriptor, and the listeners its events reach.
+    FsWatcher,
     /// One entry of a directory: its name, the directory it was found in, and
     /// the kind `readdir` reported with it. What `readdirSync` answers under
     /// `withFileTypes`.
@@ -1970,6 +1973,7 @@ impl Ty {
             | Ty::Stats
             | Ty::BigIntStats
             | Ty::StatWatcher
+            | Ty::FsWatcher
             | Ty::Dirent
             | Ty::ChildProcess
             | Ty::PerfEntry
@@ -2209,6 +2213,7 @@ impl std::fmt::Display for Ty {
             Ty::Stats => f.write_str("Stats"),
             Ty::BigIntStats => f.write_str("BigIntStats"),
             Ty::StatWatcher => f.write_str("StatWatcher"),
+            Ty::FsWatcher => f.write_str("FSWatcher"),
             Ty::Dirent => f.write_str("Dirent"),
             Ty::PerfEntry => f.write_str("PerformanceEntry"),
             Ty::IntervalHistogram => f.write_str("IntervalHistogram"),
@@ -2693,6 +2698,7 @@ pub static BUILTINS: &[Builtin] = &[
     // the fields are read, which is the surface.
     b(Ty::BigIntStats, Some("BigIntStats.prototype"), ("ts_stats_dup", "ts_stats_drop"), "@ts_elem_stats"),
     b(Ty::StatWatcher, Some("StatWatcher.prototype"), ("ts_statwatcher_dup", "ts_statwatcher_drop"), "@ts_elem_statwatcher"),
+    b(Ty::FsWatcher, Some("FSWatcher.prototype"), ("ts_fswatcher_dup", "ts_fswatcher_drop"), "@ts_elem_fswatcher"),
     b(Ty::Dirent, Some("Dirent.prototype"), ("ts_dirent_dup", "ts_dirent_drop"), "@ts_elem_dirent"),
     b(Ty::PerfEntry, Some("PerformanceEntry.prototype"), ("ts_perf_entry_dup", "ts_perf_entry_drop"), "@ts_elem_perf_entry"),
     b(Ty::IntervalHistogram, Some("IntervalHistogram.prototype"), ("ts_histogram_dup", "ts_histogram_drop"), "@ts_elem_histogram"),

@@ -2167,6 +2167,10 @@ static void deliver(TsPollEvent *evs, int n) {
 #endif
       case TS_OBJ_READLINE: tsi_readline_ready(evs[i].tag, evs[i].what); break;
       case TS_OBJ_PIPE_SRC: tsi_pipe_source_ready(evs[i].tag, evs[i].what); break;
+#if defined(__linux__)
+      // Persistent, as the reaper's is.
+      case TS_OBJ_FSWATCH_HUB: tsi_fswatch_ready(evs[i].tag, evs[i].what); break;
+#endif
     }
   }
   for (int i = 0; i < n; i++) {

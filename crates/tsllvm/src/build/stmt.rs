@@ -134,6 +134,9 @@ impl<'a> Builder<'a> {
                 // the place being read back: for a counted one that read is a
                 // load, a retain and a release, all of them per store.
                 self.discard = matches!(&e.expression, Expression::AssignmentExpression(_) | Expression::YieldExpression(_));
+                if let Expression::CallExpression(c) = e.expression.without_parentheses() {
+                    self.discarded_calls.insert(c.node_id());
+                }
                 let (rv, ty, repr) = self.expr(&e.expression)?;
                 self.discard = false;
                 if ty == Ty::Void && matches!(rv, RValue::Use(Operand::Const(Const::Undef))) {
@@ -2772,9 +2775,12 @@ impl<'a> Builder<'a> {
     }
 
     fn continue_stmt(&mut self, s: &'a ContinueStatement<'a>) -> R<()> {
+        // The innermost loop rather than the innermost target: a `switch` is
+        // something to break out of and nothing to continue, so a `continue`
+        // in one of its cases is the enclosing loop's.
         let target = match &s.label {
             Some(l) => self.labels.get(l.name.as_str()).cloned(),
-            None => self.loops.last().cloned(),
+            None => self.loops.iter().rev().find(|t| t.cont.is_some()).cloned(),
         };
         let Some(t) = target.and_then(|t| t.cont.map(|c| (c, t.finally_depth))) else {
             return err(self.file, s.span, "continue outside a loop");

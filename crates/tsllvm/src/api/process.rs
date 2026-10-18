@@ -124,6 +124,10 @@ members! {
         // this measurable across a section of a program.
         opt0 cpuUsage(Opts) -> _ from cpu_ty =
             Lower::Custom(crate::build::lower::process::cpu_usage);
+        // The same reading for the calling thread alone, which is what a
+        // worker measures itself by.
+        opt0 threadCpuUsage(Opts) -> _ from cpu_ty =
+            Lower::Custom(crate::build::lower::process::cpu_usage);
         fn resourceUsage() -> _ from resource_ty =
             Lower::Rt("ts_resource_usage", &[Ops]);
 
@@ -309,8 +313,9 @@ fn cpu_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         None => Ok(want),
         Some(got) if got.inner() == &want => Ok(want),
         Some(got) => Err(format!(
-            "`process.cpuUsage` takes a previous reading of its own, which is \
-             `{{ user: number, system: number }}`, and this is a `{got}`"
+            "`process.{}` takes a previous reading of its own, which is \
+             `{{ user: number, system: number }}`, and this is a `{got}`",
+            r.member()
         )),
     }
 }

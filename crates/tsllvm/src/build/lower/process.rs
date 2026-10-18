@@ -130,7 +130,8 @@ pub fn cpu_usage<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         }
     };
     let ops = Operand::Const(Const::ElemOps(cx.ty.inner().clone()));
-    let rv = b.rt_call("ts_cpu_usage", vec![user, system, ops], cx.ty.clone(), cx.repr);
+    let helper = if cx.member.name == "threadCpuUsage" { "ts_thread_cpu_usage" } else { "ts_cpu_usage" };
+    let rv = b.rt_call(helper, vec![user, system, ops], cx.ty.clone(), cx.repr);
     Ok((rv, cx.ty, cx.repr))
 }
 

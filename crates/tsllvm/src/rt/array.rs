@@ -1,6 +1,6 @@
 //! `Array.prototype`.
 
-use super::{Flag, Rt, rt};
+use super::{Flag, Rt, f, rt};
 
 pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_array_new", "ptr", &["i64", "i64", "ptr"], Flag::NOUNWIND),
@@ -16,6 +16,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_array_search_from", "i64", &["double", "i64"], Flag::NOUNWIND),
     rt("ts_array_search_until", "i64", &["double", "i64"], Flag::NOUNWIND),
     rt("ts_array_concat", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_array_made_for", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_covariant_refuse", "void", &["ptr"], f(Flag::NOUNWIND, Flag::NORETURN)),
     rt("ts_array_reverse", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_array_pop_slot", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_array_shift_slot", "ptr", &["ptr"], Flag::NOUNWIND),
@@ -29,6 +31,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // The removed elements move into the array this answers rather than being
     // retained into it, so neither of these touches a count.
     rt("ts_array_splice", "ptr", &["ptr", "double", "double", "i32"], Flag::NOUNWIND),
+    rt("ts_array_splice_drop", "void", &["ptr", "double", "double", "i32"], Flag::NOUNWIND),
     rt("ts_array_insert_slot", "ptr", &["ptr", "double"], Flag::NOUNWIND),
     rt("ts_array_copy_within", "void", &["ptr", "double", "double", "double", "i32"], Flag::NOUNWIND),
     rt("ts_array_flat", "ptr", &["ptr", "double", "i64", "ptr"], Flag::NOUNWIND),

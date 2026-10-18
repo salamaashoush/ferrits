@@ -271,7 +271,38 @@ impl<'a> Infer<'a> {
     /// and has no other half, which is nearly every import in every program
     /// here.
     fn export_of(&self, from: FileId, name: &str) -> Export<'a> {
+        self.export_through(from, name, 0)
+    }
+
+    /// `export_of`, following a re-exported import to the file it came from.
+    /// What the origin exports wins over what was copied when the re-export
+    /// was recorded; the depth stops a pair of files re-exporting each other.
+    fn export_through(&self, from: FileId, name: &str, depth: u32) -> Export<'a> {
         let mut e = self.exports[from as usize].get(name).cloned().unwrap_or_default();
+        if let Some((origin, imported)) = e.via.clone()
+            && depth < 32
+        {
+            let o = self.export_through(origin, &imported, depth + 1);
+            if !o.is_empty() {
+                let via = e.via.take();
+                e = Export {
+                    type_origin: o.type_origin.or(e.type_origin),
+                    func: o.func.or(e.func),
+                    class: o.class.or(e.class),
+                    shape: o.shape.or(e.shape),
+                    alias: o.alias.or(e.alias),
+                    generic_alias: o.generic_alias.or(e.generic_alias),
+                    generic_shape: o.generic_shape.or(e.generic_shape),
+                    generic_fn: o.generic_fn.or(e.generic_fn),
+                    generic_class: o.generic_class.or(e.generic_class),
+                    type_ns: o.type_ns.or(e.type_ns),
+                    var: o.var.or(e.var),
+                    enumeration: o.enumeration.or(e.enumeration),
+                    module: o.module.or(e.module),
+                    via,
+                };
+            }
+        }
         let Some(d) = self.graph.unit(from).types else { return e };
         let Some(t) = self.exports[d as usize].get(name) else { return e };
         if !e.has_type() { e.type_origin = t.type_origin.clone(); }
@@ -725,7 +756,11 @@ impl<'a> Infer<'a> {
             enumeration: self.a.enum_scope[file].get(name).cloned(),
             var: None,
             module: None,
+            via: None,
         };
+        if !shadowed {
+            e.via = self.import_origin(name);
+        }
         if e.has_type() {
             e.type_origin = Some(self.imported_type_origins[file].get(name).cloned()
                 .unwrap_or_else(|| (self.file, name.to_string())));
@@ -751,6 +786,29 @@ impl<'a> Infer<'a> {
     /// `top_binding` answers nothing for it and the export read as a name the
     /// file does not declare. `a.alias` already points the local symbol at the
     /// one it was imported from, so the export is that symbol like any other.
+    fn import_origin(&self, name: &str) -> Option<(FileId, String)> {
+        let unit = self.graph.unit(self.file);
+        for stmt in &unit.program.body {
+            let Statement::ImportDeclaration(d) = stmt else { continue };
+            let Some(specs) = &d.specifiers else { continue };
+            for sp in specs {
+                let (local, imported) = match sp {
+                    ImportDeclarationSpecifier::ImportSpecifier(is) => (&is.local, export_name(&is.imported)),
+                    ImportDeclarationSpecifier::ImportDefaultSpecifier(ds) => (&ds.local, "default".to_string()),
+                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => continue,
+                };
+                if local.name != name {
+                    continue;
+                }
+                return match self.dep_of(d.source.value.as_str()) {
+                    Some(Dep::File(f)) => Some((f, imported)),
+                    _ => None,
+                };
+            }
+        }
+        None
+    }
+
     fn import_binding(&self, name: &str) -> Option<SymbolId> {
         let unit = self.graph.unit(self.file);
         for stmt in &unit.program.body {
@@ -8096,6 +8154,9 @@ impl<'a> Infer<'a> {
                 continue;
             }
             let name = self.unique(&local);
+            if declares_program_lifetime(self.graph.unit(self.file), class) {
+                self.a.program_lifetime.insert(name.clone());
+            }
             self.a.class_declarations.insert(name.clone(), (self.file, class.node_id(), Vec::new()));
             self.a.class_scope[file].insert(local, name.clone());
             self.a.class_order.push(name.clone());
@@ -9571,6 +9632,20 @@ impl<'a> Infer<'a> {
             Ty::Class(base) if base != target && Self::derives_from(a, target, base) => Some(base.clone()),
             other if Self::native_of(a, target).as_ref() == Some(other) => Self::native_root(a, target),
             _ => None,
+        }
+    }
+
+    /// Every class under one that declared `ProgramLifetime`, which is what
+    /// the marker promises: instances of the class and of its subclasses.
+    pub(super) fn extend_program_lifetime(&mut self) {
+        if self.a.program_lifetime.is_empty() {
+            return;
+        }
+        let roots: Vec<String> = self.a.program_lifetime.iter().cloned().collect();
+        for c in self.a.class_order.clone() {
+            if roots.iter().any(|r| Self::derives_from(&self.a, &c, r)) {
+                self.a.program_lifetime.insert(c);
+            }
         }
     }
 
@@ -11073,6 +11148,39 @@ pub(super) enum Flat<'a> {
     Rest(Span, Ty, usize),
 }
 
+/// Whether a class's `implements` clause names `ProgramLifetime` from
+/// `@scriptc/types`, by a named import or through a namespace one.
+///
+/// The package is scriptc's, and the marker is a promise about memory only:
+/// instances are never freed, so counting them buys nothing. A program
+/// written for scriptc says it in the type, and honouring it here changes
+/// nothing node would observe.
+pub(super) fn declares_program_lifetime(unit: &crate::loader::Unit<'_>, class: &Class<'_>) -> bool {
+    const PACKAGE: &str = "@scriptc/types";
+    const MARKER: &str = "ProgramLifetime";
+    let imported = |local: &str, namespace: bool| {
+        unit.program.body.iter().any(|stmt| {
+            let Statement::ImportDeclaration(d) = stmt else { return false };
+            d.source.value.as_str() == PACKAGE
+                && d.specifiers.iter().flatten().any(|sp| match sp {
+                    ImportDeclarationSpecifier::ImportSpecifier(is) => {
+                        !namespace && is.local.name == local && export_name(&is.imported) == MARKER
+                    }
+                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns) => namespace && ns.local.name == local,
+                    ImportDeclarationSpecifier::ImportDefaultSpecifier(_) => false,
+                })
+        })
+    };
+    class.implements.iter().any(|clause| match &clause.expression {
+        TSTypeName::IdentifierReference(id) => imported(&id.name, false),
+        TSTypeName::QualifiedName(q) => {
+            q.right.name == MARKER
+                && matches!(&q.left, TSTypeName::IdentifierReference(ns) if imported(&ns.name, true))
+        }
+        TSTypeName::ThisExpression(_) => false,
+    })
+}
+
 fn export_name(n: &ModuleExportName<'_>) -> String {
     match n {
         ModuleExportName::IdentifierName(i) => i.name.as_str().to_string(),
@@ -12479,6 +12587,8 @@ impl<'a> Infer<'a> {
             // comes from, so naming it in an annotation is all a
             // program can do with the name.
             "Dirent" => return Some(Ty::Dirent),
+            // What `fs.watch` answers, for the same reason.
+            "FSWatcher" => return Some(Ty::FsWatcher),
             // The three of node's classes that share one surface here:
             // `entryType` is what tells a mark from a measure, and it is
             // the only thing a program can ask.

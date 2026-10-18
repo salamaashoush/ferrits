@@ -146,7 +146,7 @@ members! {
         // wherever the descriptor is rather than from a fixed offset. A
         // length left off is the rest of the buffer, which no constant can
         // say, so whether one was written travels beside it.
-        opt2 readSync(Num, Bytes, Num, Num, Num) -> Num =
+        opt2 readSync(Num, Bytes, Num, Num, (Null<Num>)) -> Num =
             Lower::Rt("ts_read_sync",
                       &[At(0), At(1), AtOr(2, F(0.0)), AtOr(3, F(0.0)), AtOr(4, F(-1.0)), Have(3)]);
         // One descriptor's bytes into or out of several buffers in one
@@ -168,13 +168,14 @@ members! {
         opt1 opendirSync(Str, Opts) -> Dir =
             Lower::Args(crate::build::lower::fs::opendir);
 
-        // Declared and not built: it watches a path and delivers an event per
-        // change, which needs the platform's own notification interface,
-        // `inotify` here and `kqueue` on Darwin, and node's own answer differs
-        // between the two. The pair below was grouped with it and is not that
-        // at all: node's `watchFile` is a stat every interval, which is why
-        // node documents this one as the one to prefer.
-        fn watch(Str) -> Void = Lower::Todo;
+        // A path watched through the kernel rather than polled, which is why
+        // node documents it as the one to prefer over `watchFile` below. The
+        // listener is the `change` event's, and the options sit between the
+        // two the way `watchFile`'s do: `persistent` and a UTF-8 `encoding`
+        // are built, and `recursive` and `signal` are refused by name in the
+        // lowering.
+        opt1 watch(Str, Opts, (Fn(Str, (Null<Str>)) -> Void)) -> FSWatcher =
+            Lower::Custom(crate::build::lower::fs::watch);
         // A `Blob` over a file, read when it is read: node 19's promise form
         // and node 26.10's synchronous one.
         opt1 openAsBlob(Str, Opts) -> _ = Lower::Todo;

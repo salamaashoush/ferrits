@@ -74,6 +74,7 @@ impl<'a> Builder<'a> {
             constructor_thunks: std::collections::BTreeSet::new(),
             class_envs: HashMap::default(),
             discard: false,
+            discarded_calls: HashSet::default(),
             bound_envs: HashMap::default(),
             bound_thunks: std::collections::BTreeSet::new(),
             method_decls: HashMap::default(),
@@ -502,6 +503,13 @@ impl<'a> Builder<'a> {
 
     /// The enum an expression names.
     pub(in crate::build) fn enum_value(&self, e: &Expression<'_>) -> Option<String> {
+        // `ns.E`, as `Infer::enum_value` reads it.
+        if let Expression::StaticMemberExpression(m) = e
+            && let Expression::Identifier(ns) = &m.object
+            && let Some(f) = self.namespace_file(ns)
+        {
+            return self.a.enum_scope[f as usize].get(m.property.name.as_str()).cloned();
+        }
         let Expression::Identifier(id) = e else { return None };
         if self.sym_of_ref(id).is_some_and(|s| self.a.var_ty.contains_key(&s)) {
             return None;

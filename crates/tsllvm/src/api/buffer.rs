@@ -21,6 +21,20 @@
 
 use super::*;
 
+/// What `buf.write(s, ...)` takes after the string: an offset and a length,
+/// each a number, up to an encoding.
+fn buf_write_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let mut encoded = false;
+    for (i, t) in r.args().iter().enumerate().skip(1) {
+        let is_str = matches!(t.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_));
+        if encoded || (!is_str && !t.is_num()) || (is_str && i > 3) || (!is_str && i == 3) {
+            return Err("`write` takes the string, then an offset and a length, then an encoding".into());
+        }
+        encoded = is_str;
+    }
+    Ok(Ty::Num)
+}
+
 members! {
     "buffer" {
         // The two node reports, and they are node's numbers rather than this
@@ -69,10 +83,11 @@ members! {
     "Buffer.prototype" {
         opt0 toString(BufEnc, Num, Num) -> Str =
             Lower::Rt("ts_buf_to_str", &[Recv, AtOr(0, S("utf8")), AtOr(1, I(0)), AtOrLen(2)]);
-        opt1 write(Str, Num, Num, BufEnc) -> Num = Lower::Rt(
-            "ts_buf_write",
-            &[Recv, At(0), AtOr(1, I(0)), AtOr(2, F(f64::INFINITY)), AtOr(3, S("utf8"))],
-        );
+        // Node's three spellings: `(s, encoding)`, `(s, offset, encoding)` and
+        // `(s, offset, length, encoding)`, which one being what the arguments
+        // after the string are: numbers until the encoding.
+        opt1 write(Str, _, _, _) -> Num from buf_write_ty =
+            Lower::Custom(crate::build::lower::buffer::write);
         fn equals(Buffer) -> Bool = Lower::Rt("ts_buf_equals", &[Recv, At(0)]);
         fn compare(Buffer) -> Num = Lower::Rt("ts_buf_compare", &[Recv, At(0)]);
         opt1 copy(Buffer, Num, Num, Num) -> Num =

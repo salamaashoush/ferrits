@@ -801,6 +801,32 @@ impl Analysis {
     /// published one, which `publish` made immutable: every layout, array,
     /// table and set a published value's type reaches, a class's subclasses
     /// included.
+    /// Whether `sub` is `base` or a class below it.
+    pub fn descends(&self, sub: &str, base: &str) -> bool {
+        let mut cur = Some(sub.to_string());
+        while let Some(k) = cur {
+            if k == base {
+                return true;
+            }
+            cur = self.classes.get(&k).and_then(|c| c.base.clone());
+        }
+        false
+    }
+
+    /// The subclasses whose arrays may be held as an array of `base`, which
+    /// is where a store through that view has something to check.
+    pub fn covariant_sources(&self, base: &str) -> Vec<String> {
+        let crossed = self.covariant.borrow();
+        let mut out: Vec<String> = crossed
+            .iter()
+            .map(|(_, sub)| sub.clone())
+            .filter(|sub| sub != base && self.descends(sub, base))
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
     pub fn publish_guarded(&self, t: &Ty) -> bool {
         if self.published.borrow().is_empty() {
             return false;
@@ -2330,6 +2356,11 @@ pub struct Analysis {
     /// Every type `publish` is handed, which is where the emitter writes a
     /// publication walk from and which types' stores carry the guard.
     pub published: std::cell::RefCell<std::collections::BTreeSet<Ty>>,
+    /// Every array of a subclass the program hands over as an array of one of
+    /// its bases, as `(base, subclass)`. The array crosses as itself, which is
+    /// node's, and a store through the base's view that the subclass's array
+    /// cannot hold is what `Builder::covariant_guard` stops.
+    pub covariant: std::cell::RefCell<std::collections::BTreeSet<(String, String)>>,
     /// Every object type a published value can reach, by `publish_key`,
     /// settled once checking is over: a store into one carries the guard.
     pub published_reach: std::cell::OnceCell<HashSet<String>>,
@@ -2456,6 +2487,26 @@ pub struct Analysis {
     /// `(x as any)[k]` read through the cast: the member `x` has under `k`,
     /// which is what the cast was hiding from `tsc` and not from the value.
     pub cast_reads: HashSet<NodeId>,
+    /// An array of objects handed over where a `readonly` array of a layout
+    /// they each have a view into is wanted: the build makes the array of
+    /// views. Only under `readonly`, where nothing can store through the copy
+    /// and so nothing tells it from the original but `===`.
+    pub array_views: HashSet<NodeId>,
+    /// `const t = x as Sub` over an `x` of a base class: the assertion at that
+    /// node is not tested, and the binding, keyed here with the base, is
+    /// tested at each read that needs the subclass. Node never tests an `as`,
+    /// so `t.flags` off a value that is only the base is node's answer, and
+    /// only a read the base cannot answer stops.
+    pub deferred_casts: HashSet<NodeId>,
+    pub deferred_bindings: HashMap<SymbolId, String>,
+    /// The classes such a binding is typed as. A value held as one may be any
+    /// class of its base's, so its release asks the vtable which.
+    pub deferred_targets: HashSet<String>,
+    /// The object of a read the check stage types as present where the value
+    /// is held as one that may be absent: `r.stdout.trim()` over a record
+    /// whose `stdout` this compiler knows can be `null`. Node throws its
+    /// `TypeError` off such a read, so the build asserts there as `!` does.
+    pub implied_present: HashSet<NodeId>,
     /// `json.name` off a value `tsc` types `any` and this compiler holds as an
     /// `unknown`: the property the value has at run time, read by name.
     pub any_reads: HashSet<NodeId>,
@@ -2854,6 +2905,12 @@ pub struct Analysis {
     /// `const Array = globalThis.Array`: one value in JavaScript, so a
     /// reference to the binding resolves as the bare global does.
     pub global_aliases: HashSet<SymbolId>,
+    /// The classes whose instances live until the process exits: one that
+    /// says `implements ProgramLifetime` with the interface from
+    /// `@scriptc/types`, and every class under it. Each is allocated with
+    /// the persistent count, so nothing counts it, the collector never walks
+    /// it, and a reference to one is not an edge of the cycle graph.
+    pub program_lifetime: HashSet<String>,
     /// How a `number` living in an array's payload is held.
     ///
     /// `number[]` is one type, so a function taking one sees every array in
@@ -3787,6 +3844,11 @@ pub struct Export<'a> {
     enumeration: Option<String>,
     /// `export * as ns from "./m"`.
     module: Option<Dep>,
+    /// `import { x } from "./m"` and then `export { x }`: the export is
+    /// whatever `./m` exports as `x` when it is read, rather than what it had
+    /// when this file was walked. In a cycle the two differ, a chain of these
+    /// reaching its origin before the origin's own functions are collected.
+    via: Option<(FileId, String)>,
 }
 
 impl Export<'_> {
@@ -4343,6 +4405,8 @@ pub struct Infer<'a> {
     inferring_members: bool,
     /// Return types a member inference attempt must wait for.
     pending_member_returns: HashSet<String>,
+    /// The member whose return is being read off its body, by symbol.
+    inferring_member: Option<String>,
     member_read_pending: bool,
     pending_getters: Vec<(String, String, FileId, Span)>,
     /// The fields whose type only their initialiser knows, waiting for a pass
@@ -4633,6 +4697,7 @@ pub struct Options {
 /// value's own type, so what the first pass finds is what the second will.
 pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<Error>> {
     crate::rc::set_native_classes(HashMap::default());
+    crate::rc::set_program_lifetime(HashSet::default());
     let mut boxed = Vec::new();
     let first = analyze_once(graph, opts, &[], &mut boxed);
     if boxed.is_empty() {
@@ -4666,6 +4731,7 @@ fn typed<'a>(
         runs_elsewhere: false,
         inferring_members: false,
         pending_member_returns: HashSet::default(),
+        inferring_member: None,
         member_read_pending: false,
         pending_getters: Vec::new(),
         pending_fields: Vec::new(),
@@ -5154,6 +5220,7 @@ fn typed<'a>(
 /// compiler does not make.
 pub fn probe<'a>(graph: &'a Graph<'a>, opts: Options) -> (Analysis, Vec<Error>) {
     crate::rc::set_native_classes(HashMap::default());
+    crate::rc::set_program_lifetime(HashSet::default());
     let first = typed(graph, opts, &[], true);
     let boxed = match &first {
         Ok(inf) => inf.boxed_types(),
@@ -5185,6 +5252,12 @@ fn analyze_once<'a>(
         *boxed_out = inf.boxed_types();
         return Err(inf.errors);
     }
+    // After every generic class is instantiated, so a subclass made late is
+    // under its root's promise like any other: a reference typed as the root
+    // is not counted, and one to an object counted from one is a free while
+    // that reference still holds it.
+    inf.extend_program_lifetime();
+    crate::rc::set_program_lifetime(inf.a.program_lifetime.clone());
 
     // Structural fields have a uniform floating representation. Establish it
     // before inferring their readers; changing it only in finish_layouts leaves

@@ -360,7 +360,7 @@ static TsArray *build_match(TsString *s, const int64_t *caps, int32_t ngroups,
                             const char *names) {
   TsMatch *m = tsi_xalloc_k(sizeof(TsMatch), TS_K_ARRAY_HDR);
   m->a.rc = 1;
-  m->a.kind = TS_OBJ_ARRAY;
+  m->a.kind = (int32_t)(TS_OBJ_ARRAY | TS_ARRAY_MATCH);
   m->a.len = ngroups + 1;
   m->a.cap = ngroups + 1;
   m->a.elem_size = TS_PTR;
@@ -473,22 +473,35 @@ TsString *ts_match_input(TsArray *a) {
   return in;
 }
 
-// The array's own release, plus the subject and the two extra fields. It
-// cannot be `ts_array_drop`: that frees `sizeof(TsArray)` and would leave the
-// pair past the end, and the subject, behind.
+// The array's own release, plus the subject and the two extra fields. A match
+// released as an array, which is what one held as a `string[]` is, reaches the
+// same blocks through `TS_ARRAY_MATCH`.
 void ts_match_drop(TsArray *a);
 TS_ELEM_OPS(ts_elem_match, TsArray, ts_array_dup, ts_match_drop);
 
 void ts_match_drop(TsArray *a) {
-  if (!a || a->rc == TS_RC_PERSISTENT) return;
+  // `null`, which is what a failed match answers, is persistent like a literal.
+  if (!a || tsi_rc_read(&a->rc) == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
-  if (a->rc < 0) rc_fail("drop of a match whose count is already negative", a);
-  if (a->kind != TS_OBJ_ARRAY)
+  if ((a->kind & TS_KIND_MASK) != TS_OBJ_ARRAY)
     rc_fail("drop of a match with a corrupt kind, probably already freed", a);
 #endif
-  if (--a->rc > 0) return;
-  TsMatch *m = (TsMatch *)(void *)a;
+  // And the other way round: a slot that may hold either answers this release
+  // for an ordinary array too, `s.match(re) ?? ["none"]` being one.
+  if (((uint32_t)a->kind & TS_ARRAY_MATCH) == 0) {
+    ts_array_drop(a);
+    return;
+  }
+  // Through the two halves of the encoding, as every release is: a match
+  // handed to another thread carries a shared count, which a plain decrement
+  // read as one already past its last reference.
+  if (!tsi_rc_release(&a->rc)) return;
   for (int64_t i = 0; i < a->len; i++) ts_str_drop(ts_load_ptr(a->data + i * TS_PTR));
+  tsi_match_free_blocks(a);
+}
+
+void tsi_match_free_blocks(TsArray *a) {
+  TsMatch *m = (TsMatch *)(void *)a;
   tsi_stat_release((size_t)(a->cap * a->elem_size));
 #ifdef TS_RC_CHECK
   memset(a->data, TS_POISON, (size_t)(a->cap * a->elem_size));

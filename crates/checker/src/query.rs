@@ -367,6 +367,15 @@ impl Checker<'_> {
         Some((types.get(K::Yield)?, types.get(K::Return)?, types.get(K::Next)?))
     }
 
+    /// Whether the `switch` at `node` names every value its discriminant can
+    /// take, as `tsc` decides it: an enum's members, a union's literals, a
+    /// `typeof`'s answers.
+    pub fn switch_is_exhaustive(&mut self, f: FileId, node: NodeId) -> bool {
+        self.check_source_file(f);
+        let AstKind::SwitchStatement(s) = self.sem(f).nodes().kind(node) else { return false };
+        self.is_exhaustive_switch_statement(f, s)
+    }
+
     /// The type a type reference written at `node` names, where it names one.
     pub fn type_of_type_reference(&mut self, f: FileId, node: NodeId) -> Option<TypeId> {
         let AstKind::TSTypeReference(r) = self.sem(f).nodes().kind(node) else { return None };

@@ -2095,6 +2095,16 @@ impl<'a> Infer<'a> {
             }
             Expression::StaticMemberExpression(m) => {
                 let prop = m.property.name.as_str().to_string();
+                // An enum member is a constant, and the builder emits an
+                // integral one as an integer. Answering a double here made
+                // every value it reached one: a flag word built from
+                // `FlowFlags.Assignment` was a double through every field,
+                // parameter and `&` it went through.
+                if let Some(e) = self.enum_value(&m.object)
+                    && let Some(EnumVal::Num(x)) = self.a.enums.get(&e).and_then(|info| info.value(&prop))
+                {
+                    return if crate::infer::is_integral(*x) { Repr::Int } else { Repr::F64 };
+                }
                 self.member_read_as_value(m, &prop);
                 if let Some(c) = self.class_value(&m.object) {
                     return self.static_repr(&c, &prop, true);

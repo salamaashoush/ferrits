@@ -123,6 +123,15 @@ events! {
         change(Stats, Stats) = "ts_statwatcher_on_change";
     }
 
+    // `fs.watch`'s watcher. `change` is every event, `rename` or `change` by
+    // libuv's reading of it, with the entry's name; `close` is the tick after
+    // `close()`.
+    args "FSWatcher.prototype" {
+        change(Str, (Null<Str>)) = "ts_fswatcher_on_change";
+        error(Error) = "ts_fswatcher_on_error";
+        close() = "ts_fswatcher_on_close";
+    }
+
     // A worker, from the thread that started it, and the port the worker's own
     // file reaches back through. Two surfaces because the two ends hear
     // different things: only the parent can be told the worker has gone.

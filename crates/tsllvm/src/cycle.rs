@@ -28,6 +28,12 @@
 //! looks externally referenced and survives, which is the direction a
 //! conservative collector has to err in.
 //!
+//! **A class that lives for the program is no node at all.** Its objects are
+//! allocated persistent and never freed, so a cycle through one is never
+//! garbage, and a reference to one is no edge. Leaving them out is what takes
+//! a syntax tree, its symbols and its types out of every collection: they are
+//! most of a compiler's heap and none of what a collection can free.
+//!
 //! **A closure is an edge, and it is the one whose far end is a whole-program
 //! question.** A slot of function type says nothing about which lambda is in
 //! it, so there is one node for every closure and its edges are every captured
@@ -209,7 +215,31 @@ pub fn analyse(
         has_closures: false,
     };
     g.build(envs, function_properties);
-    let candidate = g.self_reaching();
+    let mut candidate = g.self_reaching();
+    // A candidate class makes its whole family one: an object is buffered by
+    // whichever release saw a count that did not reach zero, through its
+    // static type, and freed by whichever saw the last, through another. A
+    // `Union` buffered as a `Kind` and then let go as an element of a list of
+    // `Union`s was freed by a release that did not know to leave the block to
+    // the collector, which read it at exit.
+    let families: Vec<String> = candidate
+        .iter()
+        .filter_map(|o| match o {
+            FieldOwner::Class(c) => Some(c.clone()),
+            _ => None,
+        })
+        .collect();
+    for c in families {
+        let mut root = c;
+        while let Some(b) = a.classes.get(&root).and_then(|ci| ci.base.clone()) {
+            root = b;
+        }
+        for k in &a.class_order {
+            if !a.program_lifetime.contains(k) && crate::infer::Infer::derives_from(a, k, &root) {
+                candidate.insert(FieldOwner::Class(k.clone()));
+            }
+        }
+    }
     let tagged = std::iter::once(Ty::Unknown)
         .chain((0..a.sums.len() as u32).map(Ty::Sum))
         .filter_map(|ty| a.tagged_slots(&ty).map(|slots| (ty, slots)))
@@ -355,6 +385,9 @@ impl Graph<'_> {
         }
         let classes: Vec<String> = self.a.class_order.clone();
         for c in &classes {
+            if self.a.program_lifetime.contains(c) {
+                continue;
+            }
             let Some(info) = self.a.classes.get(c) else {
                 continue;
             };
@@ -429,7 +462,9 @@ impl Graph<'_> {
                         push(FieldOwner::Closure, out);
                     }
                     for name in &self.a.class_order {
-                        if crate::infer::Infer::derives_from(self.a, name, c) {
+                        if !self.a.program_lifetime.contains(name)
+                            && crate::infer::Infer::derives_from(self.a, name, c)
+                        {
                             push(FieldOwner::Class(name.clone()), out);
                         }
                     }
@@ -439,7 +474,9 @@ impl Graph<'_> {
                 // The field holds whichever class was constructed, so every
                 // one that derives from this is reachable through it.
                 for name in &self.a.class_order {
-                    if crate::infer::Infer::derives_from(self.a, name, c) {
+                    if !self.a.program_lifetime.contains(name)
+                        && crate::infer::Infer::derives_from(self.a, name, c)
+                    {
                         push(FieldOwner::Class(name.clone()), out);
                     }
                 }
@@ -485,7 +522,9 @@ impl Graph<'_> {
             Ty::Union(u) => {
                 if let Some(info) = self.a.unions.get(*u as usize) {
                     for (_, owner) in &info.members {
-                        push(owner.clone(), out);
+                        if !matches!(owner, FieldOwner::Class(c) if self.a.program_lifetime.contains(c)) {
+                            push(owner.clone(), out);
+                        }
                     }
                 }
             }
