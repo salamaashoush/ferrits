@@ -2996,8 +2996,19 @@ fn rewrite_block(
 fn place_after_call(body: &mut Body, b: BlockId, post: Post, arrivals: &[u32], report: &mut Report) {
     let (ret, unwind) = match &body.blocks[b as usize].term {
         Term::Call { ret, unwind, .. } | Term::Await { ret, unwind, .. } => (*ret, *unwind),
-        // Nothing else both borrows and continues, so there is nowhere else to
-        // put them and nothing that needs them put there.
+        // A branch borrows what it tests and continues, which matters only
+        // for a cell: `if (failed)` over a captured `let` reads the cell's
+        // contents, and the cell itself dies there. Released on every edge
+        // out, it was released on none, once per call of the function.
+        Term::If { .. } | Term::Switch { .. } => {
+            let mut edges: Vec<BlockId> = body.blocks[b as usize].term.successors();
+            edges.sort_unstable();
+            edges.dedup();
+            for edge in edges {
+                place_on_edge(body, b, edge, &post.borrowed, arrivals, report);
+            }
+            return;
+        }
         _ => return,
     };
     let Post { borrowed: dying, produced } = post;
