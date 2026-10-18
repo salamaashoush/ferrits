@@ -3242,7 +3242,10 @@ impl<'a> Specs<'a, '_> {
         // is the only one there is; the `import.meta.url` one is relative to
         // this file and is left as written, which is what every other
         // specifier in this list already means.
-        let resolved = if relative {
+        let resolved = if lit == SELF_ENTRY {
+            let own = self.eval.file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            format!("./{own}")
+        } else if relative {
             lit.to_string()
         } else {
             absolute(Path::new(lit)).to_string_lossy().into_owned()
@@ -3566,9 +3569,29 @@ pub fn is_add_module(c: &CallExpression<'_>) -> bool {
 fn entry_arg_of<'a>(e: &'a Expression<'a>) -> Option<(&'a str, Span, bool)> {
     match e {
         Expression::StringLiteral(s) => Some((s.value.as_str(), s.span, false)),
+        Expression::NewExpression(u) if meta_url_self(u) => Some((SELF_ENTRY, u.span, true)),
         Expression::NewExpression(u) => meta_url_literal(u).map(|(lit, span)| (lit, span, true)),
         _ => None,
     }
+}
+
+/// What `new URL(import.meta.url)` names as a worker's file: its own.
+///
+/// Node's spelling for a program that runs itself on a thread, telling the
+/// two apart by `isMainThread`. A NUL, which no specifier holds, resolved as
+/// the file's own name where the edge is made.
+pub const SELF_ENTRY: &str = "\0self";
+
+/// Whether this is `new URL(import.meta.url)`, the file's own address.
+fn meta_url_self(u: &NewExpression<'_>) -> bool {
+    let Expression::Identifier(id) = &u.callee else { return false };
+    if id.name != "URL" || u.arguments.len() != 1 {
+        return false;
+    }
+    let Some(Expression::StaticMemberExpression(m)) = u.arguments[0].as_expression() else {
+        return false;
+    };
+    m.property.name == "url" && matches!(&m.object, Expression::ImportMeta(_))
 }
 
 /// The literal a `new URL("./w.ts", import.meta.url)` names, which is node's
