@@ -322,6 +322,9 @@ struct TsHttp {
   // The consumer cancelled, so the rest of the body is read past rather than
   // kept: a server that stopped reading would parse it as the next request.
   int32_t body_dropping;
+  // A `request` listener has returned while the body was still arriving, so
+  // its `data` and `end` wait for `body_finished` rather than going out empty.
+  int32_t deliver_pending;
   struct phr_chunked_decoder chunk;
   // Read off the request line and its `connection` field, and wanted again
   // when the body finishes arriving several reads later.
@@ -1150,8 +1153,10 @@ static void *call_handler(TsHttp *c, TsMessage *req) {
     // After the listener has returned and not during it, which is the whole of
     // what an event surface promises: a handler registers for the body on the
     // line after it was handed the request, and a body delivered inside the
-    // emit would arrive before anything had asked for it.
-    tsi_msg_deliver_body(req, 0);
+    // emit would arrive before anything had asked for it. A body whose head
+    // came in one read and whose bytes are still coming waits for them.
+    if (c->collecting) c->deliver_pending = 1;
+    else tsi_msg_deliver_body(req, 0);
     ts_msg_drop(req);
     ts_msg_drop(res);
     return answer;
@@ -1944,6 +1949,10 @@ static void body_finished(TsHttp *c) {
   // A `text()`, `bytes()`, `json()` or `arrayBuffer()` that asked before the
   // bytes were here.
   if (req) tsi_msg_body_settled(req);
+  if (req && c->deliver_pending) {
+    c->deliver_pending = 0;
+    tsi_msg_deliver_body(req, 0);
+  }
   c->body_paused = 0;
   c->body_dropping = 0;
 }
