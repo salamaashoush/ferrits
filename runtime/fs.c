@@ -236,6 +236,17 @@ static const UvOwn uv_own[] = {
     {-3011, "EAI_SOCKTYPE", "socket type not supported"},
     {-3013, "EAI_BADHINTS", "invalid value for hints"},
     {-3014, "EAI_PROTOCOL", "resolved protocol is unknown"},
+    // An errno the platform does not have gets libuv's own number instead,
+    // which is how Darwin's node lists these three.
+#ifndef EUNATCH
+    {-4023, "EUNATCH", "protocol driver not attached"},
+#endif
+#ifndef EREMOTEIO
+    {-4030, "EREMOTEIO", "remote I/O error"},
+#endif
+#ifndef ENONET
+    {-4056, "ENONET", "machine is not on the network"},
+#endif
     {-4080, "ECHARSET", "invalid Unicode character"},
     {-4094, "UNKNOWN", "unknown error"},
     {-4095, "EOF", "end of file"},
