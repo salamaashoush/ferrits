@@ -59,52 +59,77 @@
 extern const TsTraceEntry tsi_trace_table[];
 extern const int32_t tsi_trace_count;
 
-// The candidate roots, and how many may gather before a collection runs.
-//
-// Growable rather than fixed, because a program that makes many cycles at once
-// should collect once rather than many times, and because a root dropped for
-// lack of room is a leak.
-static _Thread_local TsCounted **roots;
-static _Thread_local size_t roots_len, roots_cap;
-//
-// The limit grows with the graph a collection had to walk. A root's trial
-// decrement reaches everything behind it, and behind one node of a syntax
-// tree with parent links is the whole tree: at a fixed 8,192 roots a program
-// holding a two-million-node tree walked it once per 8,192 releases, which was
-// a seventh of checking `lib.dom.d.ts`. Waiting for as many roots as the last
-// walk visited makes the walking linear in the releases that paid for it, the
-// way CPython's generation thresholds and every tracing collector's heap
-// growth factor do. Four times rather than once: a program building a tree it
-// keeps to the end walks it a quarter as often, and the garbage a cycle holds
-// waits at most four times as long.
+// Everything the collector keeps, one per thread. One structure rather than a
+// thread-local apiece, because on Darwin every thread-local is reached through
+// a call into `_tlv_get_addr`, once per variable: a candidate's buffering read
+// five of them and paid five calls, where one structure is one call a function.
 static const size_t roots_floor = 8192;
-static _Thread_local size_t roots_limit = 8192;
-static _Thread_local size_t traced;
-// Set while a collection is running: one while it walks, when a release from
-// inside it buffers nothing, and two while the doomed let go of what they
-// hold, when one that does not reach zero is buffered like any other. A young
-// collection's doomed values release the old ones they point at, and an old
-// value whose count went down is exactly what may have become a dead cycle.
-static _Thread_local int collecting;
 
-// Generations, CPython's answer to a trial decrement that walks everything
-// behind a root. A value a full collection found alive is marked `TS_OLD`, and
-// a young collection treats an old value as referenced from outside: it neither
-// walks into one nor takes its count, which can only keep garbage longer, never
-// free something alive. A checker's types, symbols and links were walked again
-// by every collection to free none of them; now they are walked when what the
-// young collections walked again reaches a quarter of what the last full one
-// found alive, which is the shape of CPython's rule for its oldest generation.
-static _Thread_local int young;
-static _Thread_local size_t old_population;
-// What the young collections since the last full one walked again. Once that
-// is a quarter of what the full one found alive, another full one costs less
-// than the walking it saves, and it makes those survivors old.
-static _Thread_local size_t young_walked;
-static _Thread_local size_t blackened;
-// The old roots a young collection leaves buffered for a full one.
-static _Thread_local TsCounted **old_roots;
-static _Thread_local size_t old_roots_cap;
+struct Collector {
+  // The candidate roots, and how many may gather before a collection runs.
+  //
+  // Growable rather than fixed, because a program that makes many cycles at
+  // once should collect once rather than many times, and because a root
+  // dropped for lack of room is a leak.
+  TsCounted **roots;
+  size_t roots_len, roots_cap;
+  //
+  // The limit grows with the graph a collection had to walk. A root's trial
+  // decrement reaches everything behind it, and behind one node of a syntax
+  // tree with parent links is the whole tree: at a fixed 8,192 roots a program
+  // holding a two-million-node tree walked it once per 8,192 releases, which
+  // was a seventh of checking `lib.dom.d.ts`. Waiting for as many roots as the
+  // last walk visited makes the walking linear in the releases that paid for
+  // it, the way CPython's generation thresholds and every tracing collector's
+  // heap growth factor do. Four times rather than once: a program building a
+  // tree it keeps to the end walks it a quarter as often, and the garbage a
+  // cycle holds waits at most four times as long.
+  size_t roots_limit;
+  size_t traced;
+  // Set while a collection is running: one while it walks, when a release from
+  // inside it buffers nothing, and two while the doomed let go of what they
+  // hold, when one that does not reach zero is buffered like any other. A
+  // young collection's doomed values release the old ones they point at, and
+  // an old value whose count went down is exactly what may have become a dead
+  // cycle.
+  int collecting;
+
+  // Generations, CPython's answer to a trial decrement that walks everything
+  // behind a root. A value a full collection found alive is marked `TS_OLD`,
+  // and a young collection treats an old value as referenced from outside: it
+  // neither walks into one nor takes its count, which can only keep garbage
+  // longer, never free something alive. A checker's types, symbols and links
+  // were walked again by every collection to free none of them; now they are
+  // walked when what the young collections walked again reaches a quarter of
+  // what the last full one found alive, which is the shape of CPython's rule
+  // for its oldest generation.
+  int young;
+  size_t old_population;
+  // What the young collections since the last full one walked again. Once
+  // that is a quarter of what the full one found alive, another full one costs
+  // less than the walking it saves, and it makes those survivors old.
+  size_t young_walked;
+  // The old roots a young collection leaves buffered for a full one.
+  TsCounted **old_roots;
+  size_t old_roots_cap;
+  // Old roots a young collection left in the buffer, so the next one is full
+  // when they would otherwise fill it and every release would start a walk
+  // that cannot take them.
+  int full_due;
+
+  // The white values, gathered rather than freed as they are found.
+  //
+  // Freeing during the walk would read the colour of a block that had already
+  // gone back: two paths into one value is ordinary, and the second reads what
+  // the first freed. Gathering costs one pointer a value and leaves the walk
+  // reading only live memory.
+  TsCounted **doomed;
+  size_t doomed_len, doomed_cap;
+
+  int finish_registered;
+};
+
+static _Thread_local struct Collector cc = {.roots_limit = 8192};
 
 
 static inline int is_old(const TsCounted *h) {
@@ -219,7 +244,7 @@ int32_t tsi_traceable(TsCounted *h) { return traceable(h); }
 static inline int followed(const TsCounted *h) {
   // The header bit before the thread-local: most children are not old, and
   // on Darwin every read of a thread-local is a call.
-  return traceable(h) && !(is_old(h) && young);
+  return traceable(h) && !(is_old(h) && cc.young);
 }
 
 int32_t tsi_followed(TsCounted *h) { return h && followed(h); }
@@ -276,16 +301,16 @@ static void children(TsCounted *h, TsVisit visit) {
 // ------------------------------------------------------------ the buffer
 
 static void roots_push(TsCounted *h) {
-  if (roots_len == roots_cap) {
-    size_t want = roots_cap ? roots_cap * 2 : 1024;
-    TsCounted **grown = realloc(roots, want * sizeof *grown);
+  if (cc.roots_len == cc.roots_cap) {
+    size_t want = cc.roots_cap ? cc.roots_cap * 2 : 1024;
+    TsCounted **grown = realloc(cc.roots, want * sizeof *grown);
     // No room for one more root is a cycle that stays. It is not a reason to
     // stop the program.
     if (!grown) return;
-    roots = grown;
-    roots_cap = want;
+    cc.roots = grown;
+    cc.roots_cap = want;
   }
-  roots[roots_len++] = h;
+  cc.roots[cc.roots_len++] = h;
 }
 
 // A release that did not reach zero, on a value whose layout can reach itself.
@@ -295,22 +320,21 @@ static void roots_push(TsCounted *h) {
 // program with no cyclic layout has no handler at all. It runs before the leak
 // checker's, `atexit` being last in first out and this one registered from
 // inside `main`.
-static _Thread_local int finish_registered;
 static pthread_once_t finish_once = PTHREAD_ONCE_INIT;
 
 static void register_finish(void) { atexit(tsi_cycle_finish); }
 
 void tsi_cycle_candidate(TsCounted *h) {
-  if (collecting == 1 || !h || h->rc <= 0 || buffered(h)) return;
+  if (cc.collecting == 1 || !h || h->rc <= 0 || buffered(h)) return;
   check_traceable(h);
-  if (!finish_registered) {
-    finish_registered = 1;
+  if (!cc.finish_registered) {
+    cc.finish_registered = 1;
     pthread_once(&finish_once, register_finish);
   }
   set_colour(h, TS_PURPLE);
   set_buffered(h, 1);
   roots_push(h);
-  if (roots_len >= roots_limit) tsi_collect_cycles();
+  if (cc.roots_len >= cc.roots_limit) tsi_collect_cycles();
 }
 
 // The block of a value whose children have already been released.
@@ -353,7 +377,7 @@ void tsi_cycle_free(TsCounted *h) {
 static void mark_gray(TsCounted *h) {
   if (colour_of(h) == TS_GRAY) return;
   set_colour(h, TS_GRAY);
-  traced++;
+  cc.traced++;
   children(h, tsi_mark_gray_child);
 }
 
@@ -373,13 +397,12 @@ void tsi_scan_black_child(TsCounted *c) {
 
 static void scan_black(TsCounted *h) {
   set_colour(h, TS_BLACK);
-  blackened++;
   // Alive at a full collection, and so old: young collections stop here
   // until the next full one. Only a full collection promotes, because it is
   // the one whose walk does not ask the bit: a value made old halfway through
   // a young walk would have its count left trial-decremented by the step that
   // came back to restore it.
-  if (!young) h->kind = (int32_t)((uint32_t)h->kind | TS_OLD);
+  if (!cc.young) h->kind = (int32_t)((uint32_t)h->kind | TS_OLD);
   children(h, tsi_scan_black_child);
 }
 
@@ -397,24 +420,15 @@ void tsi_scan_child(TsCounted *c) {
   if (followed(c)) scan(c);
 }
 
-// The white values, gathered rather than freed as they are found.
-//
-// Freeing during the walk would read the colour of a block that had already
-// gone back: two paths into one value is ordinary, and the second reads what
-// the first freed. Gathering costs one pointer a value and leaves the walk
-// reading only live memory.
-static _Thread_local TsCounted **doomed;
-static _Thread_local size_t doomed_len, doomed_cap;
-
 static void doom(TsCounted *h) {
-  if (doomed_len == doomed_cap) {
-    size_t want = doomed_cap ? doomed_cap * 2 : 256;
-    TsCounted **grown = realloc(doomed, want * sizeof *grown);
+  if (cc.doomed_len == cc.doomed_cap) {
+    size_t want = cc.doomed_cap ? cc.doomed_cap * 2 : 256;
+    TsCounted **grown = realloc(cc.doomed, want * sizeof *grown);
     if (!grown) return;
-    doomed = grown;
-    doomed_cap = want;
+    cc.doomed = grown;
+    cc.doomed_cap = want;
   }
-  doomed[doomed_len++] = h;
+  cc.doomed[cc.doomed_len++] = h;
 }
 
 static void collect_white(TsCounted *h) {
@@ -485,35 +499,29 @@ static void free_white(TsCounted *h) {
   free_block(h);
 }
 
-// Old roots a young collection left in the buffer, so the next one is full
-// when they would otherwise fill it and every release would start a walk that
-// cannot take them.
-static _Thread_local int full_due;
-
 static void collect(int full) {
-  if (collecting || roots_len == 0) return;
-  collecting = 1;
-  traced = 0;
-  blackened = 0;
-  full = full || full_due || young_walked * 4 > old_population;
-  young = !full;
+  if (cc.collecting || cc.roots_len == 0) return;
+  cc.collecting = 1;
+  cc.traced = 0;
+  full = full || cc.full_due || cc.young_walked * 4 > cc.old_population;
+  cc.young = !full;
 
   // Mark. A root that reached zero on its way here was freed by its own
   // release and is only still in the buffer because it was purple when it went
   // in; the colour is what tells one from the other. An old root waits for a
   // full collection, still buffered, at the front of the list.
   size_t kept = 0, old_kept = 0;
-  if (young && old_roots_cap < roots_len) {
-    TsCounted **grown = realloc(old_roots, roots_len * sizeof *grown);
+  if (cc.young && cc.old_roots_cap < cc.roots_len) {
+    TsCounted **grown = realloc(cc.old_roots, cc.roots_len * sizeof *grown);
     if (grown) {
-      old_roots = grown;
-      old_roots_cap = roots_len;
+      cc.old_roots = grown;
+      cc.old_roots_cap = cc.roots_len;
     } else {
-      young = 0;
+      cc.young = 0;
     }
   }
-  for (size_t i = 0; i < roots_len; i++) {
-    TsCounted *h = roots[i];
+  for (size_t i = 0; i < cc.roots_len; i++) {
+    TsCounted *h = cc.roots[i];
     // Buffered and then handed to every thread: `publish` makes a value
     // persistent and white whatever it was, and a count below zero is one
     // threads share. Either is read by other threads from then on, so this one
@@ -521,12 +529,12 @@ static void collect(int full) {
     // keeps is never asked again, a shared value being nobody's candidate.
     if (h->rc < 0 || (h->rc == TS_RC_PERSISTENT && colour_of(h) == TS_WHITE)) continue;
     if (colour_of(h) == TS_PURPLE && h->rc > 0) {
-      if (young && is_old(h)) {
-        old_roots[old_kept++] = h;
+      if (cc.young && is_old(h)) {
+        cc.old_roots[old_kept++] = h;
         continue;
       }
       mark_gray(h);
-      roots[kept++] = h;
+      cc.roots[kept++] = h;
     } else {
       // Black and at zero is a value whose own release reached zero while it
       // waited here: its children are already released and the block is what
@@ -537,25 +545,28 @@ static void collect(int full) {
       if (colour_of(h) == TS_BLACK && h->rc == 0) free_block(h);
     }
   }
-  roots_len = kept;
+  cc.roots_len = kept;
 
-  for (size_t i = 0; i < roots_len; i++) scan(roots[i]);
+  for (size_t i = 0; i < cc.roots_len; i++) scan(cc.roots[i]);
 
   // Collect. The buffered flag comes off first, because `collect_white`
   // refuses a buffered value: one still in the list is a root of this pass and
   // its own turn has not come.
-  for (size_t i = 0; i < roots_len; i++) set_buffered(roots[i], 0);
-  doomed_len = 0;
-  for (size_t i = 0; i < roots_len; i++) collect_white(roots[i]);
+  for (size_t i = 0; i < cc.roots_len; i++) set_buffered(cc.roots[i], 0);
+  cc.doomed_len = 0;
+  for (size_t i = 0; i < cc.roots_len; i++) collect_white(cc.roots[i]);
   // The old ones go back, still purple and buffered. The buffer held them
   // before, so it has the room.
-  if (old_kept) memcpy(roots, old_roots, old_kept * sizeof *roots);
-  roots_len = old_kept;
-  const size_t found = doomed_len;
-  collecting = 2;
-  for (size_t i = 0; i < doomed_len; i++) release_white(doomed[i]);
-  for (size_t i = 0; i < doomed_len; i++) free_white(doomed[i]);
-  doomed_len = 0;
+  if (old_kept) memcpy(cc.roots, cc.old_roots, old_kept * sizeof *cc.roots);
+  cc.roots_len = old_kept;
+  const size_t found = cc.doomed_len;
+  // Everything the walk turned gray ends black or doomed, so what it found
+  // alive is the difference and the blackening pays for no count of its own.
+  const size_t blackened = cc.traced - found;
+  cc.collecting = 2;
+  for (size_t i = 0; i < cc.doomed_len; i++) release_white(cc.doomed[i]);
+  for (size_t i = 0; i < cc.doomed_len; i++) free_white(cc.doomed[i]);
+  cc.doomed_len = 0;
 
   // A walk that found almost nothing waits much longer for the next: a
   // program keeping what it builds, a checker's types and symbols, walked
@@ -564,18 +575,18 @@ static void collect(int full) {
   // a sixteenth: tsc-ts's checkers free about one value in fifty of what
   // they walk, and at one in sixty-four as the line the collector was 5% of
   // the run and walked the same live types three times a thread.
-  const size_t factor = found * 16 < traced ? 16 : 4;
-  roots_limit = traced * factor > roots_floor ? traced * factor : roots_floor;
-  roots_limit += old_kept;
-  full_due = old_kept * 2 > roots_limit;
+  const size_t factor = found * 16 < cc.traced ? 16 : 4;
+  cc.roots_limit = cc.traced * factor > roots_floor ? cc.traced * factor : roots_floor;
+  cc.roots_limit += old_kept;
+  cc.full_due = old_kept * 2 > cc.roots_limit;
   if (full) {
-    old_population = blackened;
-    young_walked = 0;
+    cc.old_population = blackened;
+    cc.young_walked = 0;
   } else {
-    young_walked += blackened;
+    cc.young_walked += blackened;
   }
-  young = 0;
-  collecting = 0;
+  cc.young = 0;
+  cc.collecting = 0;
 }
 
 void tsi_collect_cycles(void) { collect(0); }
@@ -603,13 +614,13 @@ void tsi_cycle_finish(void) {
 #if defined(TS_STATS) || defined(TS_RC_CHECK) || CYCLE_UNDER_ASAN
   collect(1);
 #endif
-  free(roots);
-  roots = NULL;
-  roots_len = roots_cap = 0;
-  free(doomed);
-  doomed = NULL;
-  doomed_len = doomed_cap = 0;
-  free(old_roots);
-  old_roots = NULL;
-  old_roots_cap = 0;
+  free(cc.roots);
+  cc.roots = NULL;
+  cc.roots_len = cc.roots_cap = 0;
+  free(cc.doomed);
+  cc.doomed = NULL;
+  cc.doomed_len = cc.doomed_cap = 0;
+  free(cc.old_roots);
+  cc.old_roots = NULL;
+  cc.old_roots_cap = 0;
 }
