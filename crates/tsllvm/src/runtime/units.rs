@@ -736,10 +736,21 @@ pub fn runtime_units(
         .cloned()
         .chain(["-DSKCMS_DISABLE_HSW", "-DSKCMS_DISABLE_SKX", "-ffp-contract=off"].map(String::from))
         .collect();
+    // fdlibm with multiplies and adds fused wherever the compiler sees one,
+    // which is clang's default and so how V8 is built: on AArch64 every one
+    // becomes an FMA and node answers `Math.tan(7.25)` one ulp from the
+    // unfused 1.4492795301268255. x86-64's baseline has no FMA, so there the
+    // two agree and the project's `off` stays.
+    let fdlibm_flags: Vec<String> = cxx_nothrow_flags
+        .iter()
+        .cloned()
+        .chain(aarch64.then(|| "-ffp-contract=on".to_string()))
+        .collect();
     for (i, p) in vendored_cxx.iter().enumerate() {
         let name = VENDOR_CXX_UNITS[i];
         let flags = match name {
             "cxxshim.cc" => &shim_flags,
+            "vendor/fdlibm/ieee754.cc" => &fdlibm_flags,
             "vendor/ada/ada.cpp" => &ada_flags,
             n if n.starts_with("vendor/libyuv/") => &libyuv_flags,
             n if n.starts_with("vendor/skcms/") => &skcms_flags,
