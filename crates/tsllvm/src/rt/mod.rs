@@ -389,8 +389,10 @@ pub fn checked_twin(name: &str) -> Option<&'static str> {
 }
 
 /// Whether a helper belongs to a surface that holds no program code of its
-/// own: no listener it fires, no timer or microtask a drain runs, no callback
-/// a stream, a socket or a database keeps. A helper of one of these runs
+/// own.
+///
+/// Such a surface fires no listener, drains no timer or microtask, and keeps
+/// no callback for a stream, a socket or a database. A helper of one of these runs
 /// program code only through a closure or an object it is handed, which is
 /// what lets `effects` read its arguments as the whole of what it may do. A
 /// `process.emit` handed nothing but a string runs every listener, and the

@@ -26,7 +26,9 @@ use crate::mir::*;
 use crate::ty::{Repr, Ty};
 
 /// Every body that answers an argument is specialised and its thunk added
-/// beside it. Before inlining, so that a body inlined at a call answers with
+/// beside it.
+///
+/// Before inlining, so that a body inlined at a call answers with
 /// the caller's own local rather than with a copy of the parameter it was
 /// handed: inlined first, the argument's copy took a count for the answer and
 /// the discarded answer gave it back a block later, where nothing cancels.
