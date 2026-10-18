@@ -147,6 +147,8 @@ pub struct Emitter<'a> {
     word_division_used: bool,
     /// Captured-environment layouts, in the order the builder assigned them.
     pub envs: Vec<Vec<EnvSlot>>,
+    /// `cpu::Config::function_attributes`, appended to every attribute group.
+    pub target_attributes: String,
     /// `mir::env_representatives` of `envs`, which every name an environment
     /// is emitted under goes through.
     env_representative: Vec<u32>,
@@ -409,6 +411,7 @@ impl<'a> Emitter<'a> {
             intrinsics: BTreeSet::new(),
             word_division_used: false,
             envs: Vec::new(),
+            target_attributes: String::new(),
             env_representative: Vec::new(),
             frames: Vec::new(),
             fn_thunks: BTreeSet::new(),
@@ -1252,13 +1255,14 @@ impl<'a> Emitter<'a> {
         m.push_str("declare void @tsi_cycle_free(ptr)\n");
         m.push_str("declare i32 @tsi_traceable(ptr)\n");
         m.push_str("declare i32 @tsi_followed(ptr)\n");
-        m.push_str("\nattributes #0 = { nounwind mustprogress }\n");
+        let target = &self.target_attributes;
+        let _ = writeln!(m, "\nattributes #0 = {{ nounwind mustprogress{target} }}");
         // The two a wasm function takes. Neither claims `mustprogress`: a
         // `loop` with no exit is a legal wasm program that has to keep
         // looping, and that attribute is a licence to delete one.
         if !self.wasm_ir.is_empty() {
-            m.push_str("attributes #2 = { nounwind }\n");
-            m.push_str("attributes #3 = { uwtable }\n");
+            let _ = writeln!(m, "attributes #2 = {{ nounwind{target} }}");
+            let _ = writeln!(m, "attributes #3 = {{ uwtable{target} }}");
         }
         // A function with a landing pad in it does unwind, and saying so is
         // what the whole mechanism rests on. `uwtable` goes with it: without
@@ -1267,10 +1271,10 @@ impl<'a> Emitter<'a> {
         // finds nothing and reports the throw as uncaught.
         // `benchmarks/run.sh` is where the cost of the lost `nounwind` shows.
         if self.unwind_attr_used {
-            m.push_str("attributes #1 = { mustprogress uwtable }\n");
+            let _ = writeln!(m, "attributes #1 = {{ mustprogress uwtable{target} }}");
         }
         if self.browser_turn_used {
-            m.push_str("attributes #4 = { mustprogress uwtable \"wasm-export-name\"=\"tsllvm_turn\" }\n");
+            let _ = writeln!(m, "attributes #4 = {{ mustprogress uwtable \"wasm-export-name\"=\"tsllvm_turn\"{target} }}");
         }
         // Alias sets. An array's payload, its header, a class instance and a
         // structural object are separate allocations of unrelated kinds, and no

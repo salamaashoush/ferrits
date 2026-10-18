@@ -17,6 +17,9 @@ pub struct Info {
     pub cpu: String,
     pub enabled: BTreeSet<String>,
     pub disabled: BTreeSet<String>,
+    /// The two attributes as the backend wrote them, ready to append to an
+    /// attribute group.
+    pub attributes: String,
 }
 
 impl Config {
@@ -118,6 +121,42 @@ impl Config {
             })
             .as_ref()
             .map_err(Clone::clone)
+    }
+
+    /// The `"target-cpu"` and `"target-features"` the backend gives a C
+    /// function compiled with these flags, which is every runtime function.
+    ///
+    /// The emitted module states the same two on its own functions. A
+    /// function without them is compiled for whatever CPU the backend
+    /// running it defaults to, and under LTO that is the linker's: ld64 asks
+    /// for `cyclone` on arm64 while clang compiles the runtime for `apple-m1`,
+    /// so no runtime function had a feature set the caller's included and the
+    /// inliner refused every one, `ts_obj_dup` among them. lld is handed the
+    /// `-march` CPU by clang and so matched by accident.
+    ///
+    /// Kept on disk by toolchain and flags: the probe is a compiler run of its
+    /// own, and a third of a small build.
+    pub fn function_attributes(&self) -> Result<String, String> {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        let tc = crate::toolchain::Toolchain::select(self.target.clone());
+        tc.hash_into(&mut hash);
+        tc.arch_flags(&self.flags).hash(&mut hash);
+        self.flags.hash(&mut hash);
+        let dir = crate::cache::cache_root().join("cpu");
+        let path = dir.join(format!("{:016x}", hash.finish()));
+        if let Ok(attributes) = std::fs::read_to_string(&path) {
+            return Ok(attributes);
+        }
+        let attributes = self.info()?.attributes.clone();
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let staging = dir.join(format!(".{:016x}.{}", hash.finish(), std::process::id()));
+            if std::fs::write(&staging, &attributes).is_ok() {
+                let _ = std::fs::rename(&staging, &path);
+            }
+            crate::cache::bound_count(&dir, 64);
+        }
+        Ok(attributes)
     }
 
     pub fn validate_options(&self) -> Result<(), String> {
@@ -235,6 +274,12 @@ impl Config {
         let cpu = attribute("target-cpu")
             .ok_or("backend did not report target-cpu")?
             .to_string();
+        let features = attribute("target-features").unwrap_or_default();
+        let attributes = if features.is_empty() {
+            format!(" \"target-cpu\"=\"{cpu}\"")
+        } else {
+            format!(" \"target-cpu\"=\"{cpu}\" \"target-features\"=\"{features}\"")
+        };
         let mut enabled = BTreeSet::new();
         let mut disabled = BTreeSet::new();
         for feature in attribute("target-features").unwrap_or_default().split(',') {
@@ -249,6 +294,7 @@ impl Config {
             cpu,
             enabled,
             disabled,
+            attributes,
         })
     }
 }

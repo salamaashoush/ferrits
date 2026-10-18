@@ -1330,6 +1330,7 @@ fn build_via_mir(
     let te = std::time::Instant::now();
     let strings = b.strings.clone();
     let mut e = emit::Emitter::new(analysis, &strings);
+    e.target_attributes = graph.compilation.cpu.function_attributes().unwrap_or_else(|e| fail(&e));
 
     e.envs = std::mem::take(&mut b.envs);
     e.frames = frames;

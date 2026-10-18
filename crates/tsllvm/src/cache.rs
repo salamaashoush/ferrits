@@ -181,7 +181,7 @@ pub fn lock_steal(lock: &Path) -> Option<Heartbeat> {
 /// Every directory a build writes is named here, so `tsllvm clean` can say
 /// what it is removing and remove only what it made.
 pub fn contents() -> Vec<(&'static str, usize, u64)> {
-    const KINDS: &[&str] = &["archives", "objects", "runtime", "modules", "thinlto", "build", "run", "test"];
+    const KINDS: &[&str] = &["archives", "objects", "runtime", "modules", "thinlto", "build", "run", "test", "cpu"];
     let root = cache_root();
     KINDS
         .iter()
