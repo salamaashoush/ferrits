@@ -1800,12 +1800,15 @@ void ts_server_listen(TsWatch *w, TsString *host, double port) {
 
 int32_t ts_socket_write_now(TsWatch *w, TsArray *bytes) {
   borrowed_refuse(w);
-  if (w->fd < 0) return 0;
   WatchEvents *e = events_of(w);
   if (e->end_after || w->ending) return 0;
   int64_t off = 0;
-  // Behind whatever is already waiting, so the bytes keep their order.
-  int queued = e->pending && e->pending_off < e->pending->len;
+  // Behind whatever is already waiting, so the bytes keep their order. A
+  // socket still resolving its address has no descriptor yet and one still
+  // connecting has nowhere to send: node holds what is written to either
+  // until `connect`, and Darwin answers a send on the second ENOTCONN.
+  int unconnected = w->fd < 0 || w->connecting;
+  int queued = unconnected || (e->pending && e->pending_off < e->pending->len);
   while (!queued && off < bytes->len) {
     ssize_t n = send(w->fd, bytes->data + off, (size_t)(bytes->len - off),
                      TS_SEND_FLAGS);
@@ -1834,6 +1837,9 @@ int32_t ts_socket_write_now(TsWatch *w, TsArray *bytes) {
   memcpy(e->pending->data + e->pending->len, bytes->data + off, (size_t)rest);
   e->pending->len += rest;
   events_sync(w);
+  // Node's answer for a write it is holding: whether what it holds is still
+  // under the socket's high-water mark, 64 KiB.
+  if (unconnected) return e->pending->len - e->pending_off < 65536;
   return 0;
 }
 
@@ -1867,11 +1873,12 @@ void ts_socket_write_callback(TsWatch *w, int32_t went, void *cb) {
 // on `close` ran before a program under node would have.
 void ts_socket_end_now(TsWatch *w) {
   borrowed_refuse(w);
-  if (w->fd < 0) return;
   // Bytes still waiting go first: the FIN follows the last of them, which
-  // is what `end` means.
-  if (w->ev && w->ev->pending && w->ev->pending_off < w->ev->pending->len) {
-    w->ev->end_after = 1;
+  // is what `end` means. A socket not connected yet ends once it is, the way
+  // what was written to it goes then.
+  if (w->fd < 0 || w->connecting
+      || (w->ev && w->ev->pending && w->ev->pending_off < w->ev->pending->len)) {
+    events_of(w)->end_after = 1;
     return;
   }
   socket_fin(w);
@@ -1905,7 +1912,16 @@ static void connect_events_ready(TsWatch *w) {
     tsi_emit0(&cb);
     tsi_listeners_free(&cb);
   }
-  if (w->fd >= 0) events_sync(w);
+  if (w->fd < 0) return;
+  // An `end` asked for before the connect, with nothing written ahead of it
+  // to carry the FIN after.
+  WatchEvents *e = w->ev;
+  if (e && e->end_after && !(e->pending && e->pending_off < e->pending->len)) {
+    e->end_after = 0;
+    socket_fin(w);
+    return;
+  }
+  events_sync(w);
 }
 
 // The connect completed or failed, which on a non-blocking socket is a
