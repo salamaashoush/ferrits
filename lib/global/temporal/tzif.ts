@@ -334,6 +334,10 @@ function offsetZone(id: string): Zone {
 /// one `stat`. Only a name that is not there is matched a component at a time
 /// against the directory, which is what makes the search case-insensitive
 /// without listing the database to answer `America/New_York`.
+///
+/// A filesystem that ignores case, which is macOS's, finds every spelling on
+/// the first try, so a hit is believed only where the same name with its case
+/// flipped is not there too.
 function spellingOf(id: string): string | undefined {
   const parts = id.split("/");
   for (let i = 0; i < parts.length; i++) {
@@ -343,7 +347,10 @@ function spellingOf(id: string): string | undefined {
     }
   }
   if (isTzif(ZONEINFO + id)) {
-    return id;
+    const upper = id.toUpperCase();
+    if (!isTzif(ZONEINFO + (upper === id ? id.toLowerCase() : upper))) {
+      return id;
+    }
   }
   let at = ZONEINFO;
   let out = "";
