@@ -112,10 +112,16 @@ impl TypeRelation<'_> {
     }
 
     fn compatible_types(&self, got: &Ty, want: &Ty) -> bool {
-        // A `void` value is `undefined` at run time, so it goes wherever
-        // `undefined` does: `cb: () => boolean | void` returning a call that
-        // answers nothing is the shape.
-        if *got == Ty::Void && (*want == Ty::Unknown || want.nullish().is_some_and(|n| n.undef)) { return true; }
+        // A `void` value is `undefined` at run time, so it goes where a union
+        // admitting `undefined` is wanted: `cb: () => boolean | void`, held as
+        // `boolean | undefined`, returning a call that answers nothing is the
+        // shape. Not where `undefined` alone is, which the program wrote as
+        // such and which `tsc` refuses a `void` for.
+        if *got == Ty::Void
+            && (*want == Ty::Unknown || (*want != Ty::Undef && want.nullish().is_some_and(|n| n.undef)))
+        {
+            return true;
+        }
         if *want == Ty::Any { return self.compatible(got, &Ty::Unknown); }
         if *got == Ty::Any { return *want != Ty::Never; }
         match (got, want) {

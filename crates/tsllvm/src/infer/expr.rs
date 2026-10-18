@@ -866,7 +866,10 @@ impl<'a> Infer<'a> {
                         && let Some(t) = self.flow_ty(e, &declared)
                         && t != declared
                         && !(self.a.boxed.contains(&s) && is_unit(&t))
-                        && !(matches!(t, Ty::Undef | Ty::Null) && !matches!(hint, Some(Ty::Undef | Ty::Null | Ty::Void)))
+                        && !(matches!(t, Ty::Undef | Ty::Null)
+                            && !matches!(hint, Some(Ty::Undef | Ty::Null | Ty::Void))
+                            && hint.is_none_or(|want| self.compatible(&declared, want))
+                            && !self.const_initialised_absent(s))
                     {
                         return t;
                     }
@@ -5791,6 +5794,20 @@ pub fn class_constructed(sig: &crate::ty::FnTy) -> Option<String> {
     }
 }
 
+impl<'a> Infer<'a> {
+    /// A `const` written `= null` or `= undefined`, whose narrowing to that
+    /// value is the binding's own and cannot be the wrong one a closure's
+    /// store leaves behind.
+    fn const_initialised_absent(&self, s: SymbolId) -> bool {
+        self.const_initializers.get(&s).is_some_and(|init| match init.expression.without_parentheses() {
+            Expression::NullLiteral(_) => true,
+            Expression::Identifier(id) => id.name == "undefined",
+            Expression::UnaryExpression(u) => u.operator == UnaryOperator::Void,
+            _ => false,
+        })
+    }
+}
+
 /// A type with one value, which a read typed as it is built as that value
 /// rather than loaded. A binding a closure assigns is never read that way:
 /// `let s: T | undefined = undefined; run(() => { s = new T() }); s` is typed
@@ -5799,6 +5816,9 @@ pub fn class_constructed(sig: &crate::ty::FnTy) -> Option<String> {
 /// above: a binding holding one is the same value at its declared type, and
 /// the narrowing is the one place `tsc` is unsound in a way a program relies
 /// on, `const early: T | undefined = s` carrying the same wrong `undefined`.
+/// Except where the declared type does not fit the position and the narrowed
+/// one does: `if (data === undefined) make(data)` passes `string | JsValue |
+/// undefined` as a `string | undefined` only because the test narrowed it.
 /// Its other branch narrows to `never`, which stays: a `never` goes anywhere,
 /// as `tsc` lets it. What reads a member off one is `Infer::never_object`.
 fn is_unit(t: &Ty) -> bool {

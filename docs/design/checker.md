@@ -388,7 +388,10 @@ then `early`, as `undefined`, and the branch on `early === undefined` that
 reads `early.n` as `never`. Node runs that branch. A checked type is a fact
 about which operations are allowed and not about which value is there, so a
 read narrowed to `undefined` or `null`, where the position does not itself
-want one, keeps the binding's declared type and loads it; a binding a closure
+want one and the declared type fits it, keeps the binding's declared type and
+loads it. Where only the narrowed type fits, as in `if (data === undefined)
+make(data)` with a parameter wider than `make` takes, the narrowing stands,
+since it is what the program compiles by. A binding a closure
 assigns does the same for any type with one value. A `never` stays one, since
 it may go anywhere, and a member read or called off a binding narrowed to it
 reads the binding at its declared type. A method read off a value only ever
