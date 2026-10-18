@@ -55,14 +55,9 @@
 
 // One entry per layout the walk can reach, written by the emitter.
 //
-// Weak definitions of an empty table, so a program with no cyclic layout
-// links without them and every function here folds away to nothing. A weak
-// reference left undefined would do the same on ELF, and Mach-O's linker
-// refuses one.
+// A program with no cyclic layout links `fallback.c`'s empty one instead.
 extern const TsTraceEntry tsi_trace_table[];
 extern const int32_t tsi_trace_count;
-__attribute__((weak, visibility("hidden"))) const TsTraceEntry tsi_trace_table[1];
-__attribute__((weak, visibility("hidden"))) const int32_t tsi_trace_count = 0;
 
 // The candidate roots, and how many may gather before a collection runs.
 //
@@ -170,8 +165,6 @@ static inline TsArray *as_array(const TsCounted *h) {
 // the receiver's existing element operations for traversal and release.
 extern const TsElemOps *const tsi_desc_ops[];
 extern const int32_t tsi_desc_count;
-__attribute__((weak, visibility("hidden"))) const TsElemOps *const tsi_desc_ops[1];
-__attribute__((weak, visibility("hidden"))) const int32_t tsi_desc_count = 0;
 
 static int is_value_wrapper(const TsCounted *h) {
   int kind = h->kind & TS_KIND_MASK;

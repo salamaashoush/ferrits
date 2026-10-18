@@ -651,8 +651,6 @@ void *ts_clone_blob(void *p, void *memo) {
 
 extern const TsCloneFn tsi_desc_clone[];
 extern const int32_t tsi_desc_clone_count;
-__attribute__((weak, visibility("hidden"))) const TsCloneFn tsi_desc_clone[1];
-__attribute__((weak, visibility("hidden"))) const int32_t tsi_desc_clone_count = 0;
 
 static void *clone_contained(void *p, void *memo, int32_t any);
 

@@ -184,21 +184,10 @@ void ts_exc_release(void *hdr) {
   exit(1);
 }
 
-// Emitted by the compiler, which is the side that can write a landing pad.
-// These weak definitions are what a program that never needed one, and the
-// runtime's own tests, link instead: they call straight through.
+// Emitted by the compiler, which is the side that can write a landing pad;
+// `fallback.c` calls straight through for a program that never needed one.
 int32_t tsi_guard(void (*)(void *), void *);
 void tsi_protect(void (*)(void *), void (*)(void *), void *);
-
-__attribute__((weak, visibility("hidden"))) int32_t tsi_guard(void (*fn)(void *), void *arg) {
-  fn(arg);
-  return 0;
-}
-
-__attribute__((weak, visibility("hidden"))) void tsi_protect(void (*body)(void *), void (*cleanup)(void *), void *arg) {
-  body(arg);
-  cleanup(arg);
-}
 
 int32_t tsi_guarded(void (*fn)(void *), void *arg) {
   return tsi_guard(fn, arg);
@@ -215,16 +204,6 @@ _Thread_local TsUncaught tsi_uncaught_hook;
 // id an `unknown` boxes one under.
 int32_t tsi_ops_is_error(const TsElemOps *);
 int32_t tsi_desc_is_error(int64_t);
-
-__attribute__((weak, visibility("hidden"))) int32_t tsi_ops_is_error(const TsElemOps *ops) {
-  (void)ops;
-  return 0;
-}
-
-__attribute__((weak, visibility("hidden"))) int32_t tsi_desc_is_error(int64_t id) {
-  (void)id;
-  return 0;
-}
 
 void *tsi_error_of(void *v, const TsElemOps *ops) {
   if (!v || !ops) return NULL;

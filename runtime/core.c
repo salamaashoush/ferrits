@@ -665,16 +665,6 @@ void ts_set_unknown_layout(void *true_v, void *false_v, const int32_t *tags,
 // the resolver, using the same layout numbers as their ordinary allocations.
 int64_t tsi_desc_resolve(void *, int64_t);
 
-__attribute__((weak, visibility("hidden"))) int64_t tsi_desc_resolve(void *v, int64_t id) {
-  (void)v;
-  return id;
-}
-
-__attribute__((weak, visibility("hidden"))) void *tsi_desc_identity(void *v, int64_t id) {
-  (void)id;
-  return v;
-}
-
 void *tsi_unknown_desc(void *v, int64_t id) {
   id = tsi_desc_resolve(v, id);
   void *box = ts_alloc_raw(16, TS_OBJ_DESC);
