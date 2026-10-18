@@ -488,7 +488,7 @@ pub(crate) fn statement_effects(k: &StmtKind) -> (Vec<LocalId>, Option<LocalId>)
     (reads, writes)
 }
 
-fn rvalue_reads(rv: &RValue, op: &mut impl FnMut(&Operand)) {
+pub(crate) fn rvalue_reads(rv: &RValue, op: &mut impl FnMut(&Operand)) {
     match rv {
         // A static address the emitter wrote, which reads no operand.
         RValue::FfiPool(_) | RValue::NativeNew { .. } => {}

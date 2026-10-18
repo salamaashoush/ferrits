@@ -314,6 +314,9 @@ pub struct Emitter<'a> {
     /// The bodies an exception can leave, which are the ones that must not
     /// claim `nounwind`.
     unwinding: HashSet<String>,
+    /// The class fields held in 32 bits, by class and then by index:
+    /// `integer::storage::fields`.
+    narrow: HashMap<String, Vec<bool>>,
     /// Whether any function in the module needed the attribute set without
     /// `nounwind` in it.
     unwind_attr_used: bool,
@@ -392,6 +395,7 @@ impl<'a> Emitter<'a> {
             exc_known: None,
             personality_used: false,
             unwinding: HashSet::default(),
+            narrow: HashMap::default(),
             unwind_attr_used: false,
             browser_turn_used: false,
             wasm_ir: String::new(),
@@ -569,6 +573,14 @@ impl<'a> Emitter<'a> {
     }
 
     pub fn module(&mut self, bodies: &[Body], module_name: &str) -> String {
+        self.integer_returns = crate::integer::storage::returns(bodies);
+        for (class, index) in crate::integer::storage::fields(bodies, self.a, &self.integer_returns, &self.witnesses, &self.envs) {
+            let Some(info) = self.a.classes.get(&class) else { continue };
+            let bits = self.narrow.entry(class).or_insert_with(|| vec![false; info.fields.len()]);
+            if let Some(b) = bits.get_mut(index as usize) {
+                *b = true;
+            }
+        }
         self.drains_loop = drains_loop(bodies);
         self.sets_exit_code = reaches_helper(bodies, |n| n == "ts_set_exit_code");
         // A clone that can reach an `unknown` reads the encoding too, and it
@@ -676,7 +688,7 @@ impl<'a> Emitter<'a> {
                 fields.push("ptr");
             }
             fields.extend(std::iter::repeat_n("i32", c.presence_words as usize));
-            fields.extend(c.fields.iter().map(|f| f.ty.ll_held(f.repr)));
+            fields.extend(self.class_field_lls(name));
             let _ = writeln!(m, "%C.{} = type {{ {} }}", c.name, fields.join(", "));
         }
         for name in self.a.class_order.clone() {
@@ -923,7 +935,6 @@ impl<'a> Emitter<'a> {
         for name in self.fn_thunks.clone() {
             m.push_str(&self.fn_thunk(&name));
         }
-        self.integer_returns = crate::integer::storage::returns(bodies);
         for b in bodies {
             let text = self.function(b);
             // A body can ask for a constant while it is being written, and the
@@ -1516,7 +1527,7 @@ impl<'a> Emitter<'a> {
             if size != 0 && !self.a.synth_errors.is_empty() {
                 let mut layouts = Vec::new();
                 for name in &self.a.synth_errors {
-                    let size = self.a.classes[name].size;
+                    let size = self.class_size(name);
                     let kind = self.kind_word(&FieldOwner::Class(name.clone())).unwrap_or(0);
                     let symbol = format!("ts.error.name.{name}");
                     self.pending_globals.push(Self::napi_cstr(&symbol, name));
@@ -2573,7 +2584,7 @@ impl<'a> Emitter<'a> {
             .map_or(0, |i| offsets[bias + i]);
         let vt = if info.polymorphic { "@vt.Error".to_string() } else { "null".into() };
         let ops = self.elem_ops_symbol(&Ty::Class("Error".into()));
-        (off, name_off, info.size, vt, ops)
+        (off, name_off, self.class_size("Error"), vt, ops)
     }
 
     /// The tags `unknown`'s six members carry, as a constant the startup call
@@ -4150,7 +4161,7 @@ impl<'a> Emitter<'a> {
         let off = self.class_offsets(&info)[self.field_bias(&owner) as usize];
         let vt = if info.polymorphic { "@vt.CancellationError".to_string() } else { "null".into() };
         let ops = self.elem_ops_symbol(&Ty::Class("CancellationError".into()));
-        Some((off, info.size, vt, ops))
+        Some((off, self.class_size("CancellationError"), vt, ops))
     }
 
     /// The layout a counted value of this type has, when the compiler is the
@@ -6082,7 +6093,7 @@ impl<'a> Emitter<'a> {
         };
         match owner {
             FieldOwner::Class(c) => match self.a.classes.get(c) {
-                Some(info) => (pick(&info.fields), info.size),
+                Some(info) => (pick(&info.fields), self.class_size(c)),
                 None => (Vec::new(), 8),
             },
             FieldOwner::Tuple(i) => match self.a.shapes.get(*i as usize) {
@@ -6541,7 +6552,12 @@ impl<'a> Emitter<'a> {
                 let obj = self.block_of(&obj, owner);
                 let p = self.field_ptr(&obj, *index, owner);
                 let tag = self.field_tbaa(owner, *index);
-                self.line(format!("store {ll} {v}, ptr {p}{tag}"));
+                if self.narrow_field(owner, *index) {
+                    let w = self.integer_resize(v.to_string(), 64, 32, true);
+                    self.line(format!("store i32 {w}, ptr {p}{tag}"));
+                } else {
+                    self.line(format!("store {ll} {v}, ptr {p}{tag}"));
+                }
                 // Writing a property is what makes it one. Doing it here
                 // rather than at each of the places that store a field is what
                 // makes a constructor, a destructuring assignment and an
@@ -6742,11 +6758,43 @@ impl<'a> Emitter<'a> {
     /// The byte offset of every field of a class's `%C.` type, the vtable
     /// pointer first where the class has one.
     fn class_offsets(&self, info: &crate::infer::ClassInfo) -> Vec<u64> {
+        self.class_layout(info).0
+    }
+
+    /// Where each word of a class's layout sits and how big it is, which is
+    /// `%C.<name>` exactly: the vtable, the presence words and the fields, a
+    /// narrow one in 32 bits.
+    fn class_layout(&self, info: &crate::infer::ClassInfo) -> (Vec<u64>, u64) {
         let t = self.a.target;
         let vt = info.polymorphic.then(|| ll_layout("ptr", t));
-        let fields = info.fields.iter().map(|f| ll_layout(f.ty.ll_repr(f.repr), t));
+        let fields: Vec<(u64, u64)> = self.class_field_lls(&info.name).into_iter().map(|ll| ll_layout(ll, t)).collect();
         let presence = std::iter::repeat_n(ll_layout("i32", t), info.presence_words as usize);
-        struct_layout(vt.into_iter().chain(presence).chain(fields)).0
+        struct_layout(vt.into_iter().chain(presence).chain(fields))
+    }
+
+    /// The type each declared field of a class is held at in memory.
+    fn class_field_lls(&self, class: &str) -> Vec<&'static str> {
+        let Some(info) = self.a.classes.get(class) else { return Vec::new() };
+        let narrow = self.narrow.get(class);
+        info.fields
+            .iter()
+            .enumerate()
+            .map(|(i, f)| if narrow.is_some_and(|n| n.get(i).copied().unwrap_or(false)) { "i32" } else { f.ty.ll_held(f.repr) })
+            .collect()
+    }
+
+    /// The bytes a class's instance takes, which is what `new` allocates and
+    /// the release gives back.
+    fn class_size(&self, class: &str) -> u64 {
+        self.a.classes.get(class).map_or(8, |info| self.class_layout(info).1)
+    }
+
+    /// Whether a field is held in 32 bits.
+    fn narrow_field(&self, owner: &FieldOwner, index: u32) -> bool {
+        match owner {
+            FieldOwner::Class(c) => self.narrow.get(c).is_some_and(|n| n.get(index as usize).copied().unwrap_or(false)),
+            _ => false,
+        }
     }
 
     /// `TsIface`, two pointers: the value and its table.
@@ -6761,7 +6809,7 @@ impl<'a> Emitter<'a> {
         let t = self.a.target;
         let of = |lls: Vec<&str>| struct_layout(lls.into_iter().map(|ll| ll_layout(ll, t))).1;
         match owner {
-            FieldOwner::Class(c) => self.a.classes.get(c).map_or(8, |info| info.size),
+            FieldOwner::Class(c) => self.class_size(c),
             FieldOwner::Shape(i) => self.a.shapes.get(*i as usize).map_or(8, |sh| sh.size),
             // The tuple's fields and the length word after them, as
             // `tuple_layouts` spells the type.
@@ -8065,6 +8113,10 @@ impl<'a> Emitter<'a> {
                 let fp = self.field_ptr(&obj, *index, owner);
                 let tag = self.field_tbaa(owner, *index);
                 let t = self.t();
+                if self.narrow_field(owner, *index) {
+                    self.line(format!("{t} = load i32, ptr {fp}{tag}"));
+                    return (self.integer_resize(t, 32, 64, true), ll);
+                }
                 self.line(format!("{t} = load {ll}, ptr {fp}{tag}"));
                 (t, ll)
             }
@@ -8518,7 +8570,7 @@ impl<'a> Emitter<'a> {
         ctor: bool,
     ) -> (String, String) {
         let info = self.a.classes.get(class).cloned();
-        let size = info.as_ref().map(|i| i.size).unwrap_or(8);
+        let size = if info.is_some() { self.class_size(class) } else { 8 };
         let obj = self.t();
         if on_stack {
             // Escape analysis proved the object does not outlive the frame, so
