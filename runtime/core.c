@@ -471,6 +471,64 @@ static void tag_size(void *raw, size_t n, enum TsAllocKind k, const char *file, 
   ts_store_ptr((char *)raw + 2 * TS_GRAIN, (void *)(uintptr_t)file);
   ts_store_ptr((char *)raw + 3 * TS_GRAIN, (void *)(uintptr_t)line);
 }
+// What is still allocated, by the place that allocated it, for a leak that
+// `--stats` can only count. `TSLLVM_LIVE_SITES=1` on a program built
+// `--rc-check` prints every site with blocks left at exit, the most bytes
+// first. A block the compiler laid out names `ts_alloc`, so the kind and the
+// size are what tell those apart.
+typedef struct {
+  const char *file;
+  int line;
+  int kind;
+  size_t size;
+  long live;
+} LiveSite;
+
+enum { LIVE_SITES = 8192 };
+static LiveSite live_sites[LIVE_SITES];
+static pthread_mutex_t live_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t live_once = PTHREAD_ONCE_INIT;
+
+static int live_order(const void *a, const void *b) {
+  const LiveSite *x = a;
+  const LiveSite *y = b;
+  size_t bx = x->size * (size_t)(x->live > 0 ? x->live : 0);
+  size_t by = y->size * (size_t)(y->live > 0 ? y->live : 0);
+  return bx < by ? 1 : bx > by ? -1 : 0;
+}
+
+static void live_report(void) {
+  pthread_mutex_lock(&live_lock);
+  qsort(live_sites, LIVE_SITES, sizeof *live_sites, live_order);
+  for (int i = 0; i < LIVE_SITES && live_sites[i].live > 0; i++) {
+    const LiveSite *e = &live_sites[i];
+    fprintf(stderr, "tsllvm-live %6ld x %6zu bytes  %-9s %s:%d\n", e->live, e->size,
+            (size_t)e->kind < TS_K__N ? ts_kind_name[e->kind] : "?", e->file, e->line);
+  }
+  pthread_mutex_unlock(&live_lock);
+}
+
+static void live_register(void) {
+  if (getenv("TSLLVM_LIVE_SITES")) atexit(live_report);
+}
+
+static void live_note(const char *file, int line, int kind, size_t size, long delta) {
+  pthread_once(&live_once, live_register);
+  uintptr_t h = (uintptr_t)file * 31u + (uintptr_t)line * 131u + (uintptr_t)kind * 7u + size;
+  pthread_mutex_lock(&live_lock);
+  for (size_t i = 0; i < LIVE_SITES; i++) {
+    LiveSite *e = &live_sites[(h + i) % LIVE_SITES];
+    if (e->file == NULL) {
+      *e = (LiveSite){file, line, kind, size, 0};
+    } else if (e->file != file || e->line != line || e->kind != kind || e->size != size) {
+      continue;
+    }
+    e->live += delta;
+    break;
+  }
+  pthread_mutex_unlock(&live_lock);
+}
+
 static void check_size(void *raw, size_t n) {
   size_t was = (size_t)ts_load_ptr((char *)raw);
   if (was == n) return;
@@ -502,6 +560,7 @@ void *tsi_bump_k_at(size_t n, [[maybe_unused]] enum TsAllocKind k,
   char *raw = raw_alloc(n + TS_SIZE_TAG);
 #ifdef TS_RC_CHECK
   tag_size(raw, n, k, file, line);
+  live_note(file, line, (int)k, n, 1);
 #endif
   tsi_stat_req_k(n, k);
   return raw + TS_SIZE_TAG;
@@ -541,6 +600,8 @@ void tsi_bump_free(void *p, size_t n) {
   char *raw = (char *)p - TS_SIZE_TAG;
 #ifdef TS_RC_CHECK
   check_size(raw, n);
+  live_note((const char *)ts_load_ptr(raw + 2 * TS_GRAIN), (int)(uintptr_t)ts_load_ptr(raw + 3 * TS_GRAIN),
+            (int)(size_t)ts_load_ptr(raw + TS_GRAIN), n, -1);
 #endif
   tsi_stat_release(n);
   raw_free(raw, n + TS_SIZE_TAG);
