@@ -290,9 +290,20 @@ gate or a measurement reaches for:
 - **Screenshots**: a raylib program's own `window.screenshot(path)` after
   flushing rlgl, or `hyprctl clients -j` for geometry and `grim -g`.
 - `perf`, `strace` and `ulimit -v` are Linux tools. On macOS the instruction
-  counts come from Instruments' CPU counters (`xctrace`), and the
-  numbers recorded in these docs are Linux x86-64 numbers: compare a macOS
-  measurement only with another macOS measurement.
+  counts come from `/usr/bin/time -l` (instructions retired and cycles
+  elapsed, which the `performance` group reads) or Instruments' CPU Profiler
+  (`xctrace`), and the numbers recorded in these docs are Linux x86-64
+  numbers: compare a macOS measurement only with another macOS measurement.
+  A Mac cannot pin a process to a core, so its `performance` gate compares
+  instructions against `benchmarks/core/baseline.macos.aarch64.json` and
+  leaves the time against bun out of the verdict.
+- **The Mac's gate needs**: SDL3 from Homebrew (the link adds Homebrew's
+  `lib`), zig for every `--target` build including the cross-target unit
+  tests, wasi-sdk 34 for arm64 macOS under `~/.local/share/wasi-sdk-34`, and
+  a running colima for the `linux` group. The default colima VM of 2 CPUs and
+  2 GiB is too small for the container's build; it runs at 8 and 16 GiB. Its
+  own ledger is `site/src/data/ledger.macos.json`, because node's surface
+  differs by OS.
 
 ## Where each push stands
 

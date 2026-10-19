@@ -50,7 +50,9 @@ command: `just ledger` is `cargo gate ledger`, under `crates/gate/src/ledger/`,
 and it probes every member node and bun have by compiling a program that
 reaches it, writes `docs/ledger.md`, `site/src/data/ledger.json` and the
 counts in `docs/roadmap.md`, and the `ledger` group in `just ready` fails when
-the committed JSON stops being what the compiler answers. Read the ledger
+the committed JSON stops being what the compiler answers. That is Linux's;
+node's surface differs by OS, so any other system writes and checks
+`site/src/data/ledger.<os>.json` instead. Read the ledger
 rather than trusting a number in prose. A grep over `crates/tsllvm/src/api/`
 is not the same question and gets it wrong in both directions.
 
