@@ -79,9 +79,13 @@ cell loads. It measured 12.16G against 12.14G, neutral.
 5. **A smaller heap**, which is the exit teardown: a smaller `TsString` header
    (56 bytes now; small strings inline as Swift's are), object headers,
    32-bit map index slots.
-6. **The collector** costs 450 to 700M and varies run to run. Generations help
-   little here because each object lives through about four collections; most
-   of the walk is a function pointer call per child.
+6. **The collector**, measured on macOS with the walk on a work list: 30 to
+   37 ms of CPU a run across threads, about 3%. Of 3.3 million roots buffered,
+   1.7 million are values published to the checker threads after they were
+   buffered, which the collection skips but each still paid a buffering and a
+   header read for; a publish that took its own roots back out of the buffer
+   is the next lever. Generations help little because each object lives
+   through about four collections.
 
 The functions spending the most on counting, last measured:
 `isTypeRelatedTo`, `getTypeAtFlowNode`, `someTypeIsGenericWithUnionConstraint`,

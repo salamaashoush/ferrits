@@ -732,6 +732,20 @@ discriminated union already writes into `kind`, so the tag and the trace table
 read the same field, and the rest are numbered in a sorted order so `just
 reproducible` keeps holding.
 
+A trace adds each child to a work list, `TsTrace`, and each of the four passes
+takes values off it in a loop; nothing in the walk recurses. That is how Nim's
+ORC and PHP's collector run Bacon and Rajan's passes, and the recursive form
+it replaced cost twice. A ring of 800,000 objects ran the main thread off the
+end of its stack (`tests/conformance/long_cycle.ts`, which node runs). And
+every edge was a call through the visitor, a stack frame and, on Darwin, a
+`_tlv_get_addr` call for the collector's thread state; the passes now take
+that state once, as an argument. On tsc-ts checking itself, about three
+million edges a run, that is 50 to 100 million fewer instructions out of 12.1
+billion, and cycles do not move: the walk waits on memory, not on
+instructions. With the walk measured phase by phase, collection is 30 to 37 ms
+of the run's second of CPU across its threads: 11 to 13 ms reading the root
+buffer, 8 to 16 in the trial decrement and about 7 in the scan.
+
 **What cannot be walked is not walked through.** Only what the collector can
 walk is in the graph. A field of a type the traversal cannot follow is not an
 edge, so a cycle running through a promise is not
