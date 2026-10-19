@@ -277,12 +277,14 @@ impl<'a> Infer<'a> {
     /// read first, once each, and what they do with what they are handed is
     /// what the walk below consults.
     pub fn escape_all(&mut self) {
+        self.escape_callees.get_mut().clear();
         let sums = self.escape_summaries();
         for f in self.code.clone() {
             self.file = f;
             let p = self.graph.unit(f).program;
             self.escape_program(p, &sums);
         }
+        self.escape_callees.get_mut().clear();
     }
 
     fn escape_program(&mut self, program: &'a Program<'a>, sums: &Summaries) {
@@ -1331,12 +1333,18 @@ impl<'a> Infer<'a> {
                 // override is, and a widget library is a hierarchy in which
                 // almost nothing is overridden. Both halves read `method_impls`
                 // so neither can decide a call the other did not.
-                let member = VSlot::Method(m.property.name.as_str().to_string());
-                let impls = Self::method_impls(&self.a, &name, &member);
-                match impls.len() {
-                    1 => Some(impls[0].clone()),
-                    _ => None,
+                let key = (name, m.property.name.as_str().to_string());
+                if let Some(callee) = self.escape_callees.borrow().get(&key) {
+                    return callee.clone();
                 }
+                let member = VSlot::Method(key.1.clone());
+                let impls = Self::method_impls(&self.a, &key.0, &member);
+                let callee = match impls.as_slice() {
+                    [only] => Some(only.clone()),
+                    _ => None,
+                };
+                self.escape_callees.borrow_mut().insert(key, callee.clone());
+                callee
             }
             _ => None,
         }

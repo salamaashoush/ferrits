@@ -4367,6 +4367,11 @@ pub struct Infer<'a> {
     /// type arguments name a class an instance of the same function made is
     /// one generation further.
     instance_generation: HashMap<u32, (FileId, String, u32)>,
+    /// The one implementation of a method a receiver class reaches, per
+    /// class and method, while `escape_all` runs: nothing it does changes a
+    /// class, and asking `method_impls` per call was a sixth of checking
+    /// tsc-ts.
+    escape_callees: std::cell::RefCell<HashMap<(String, String), Option<String>>>,
     type_container_depth: usize,
     shape_by_name: Vec<HashMap<String, u32>>,
     /// An interface whose whole body is a call signature, which is a function
@@ -4821,6 +4826,7 @@ fn typed<'a>(
         alias_sums: HashMap::default(),
         sum_index: HashMap::default(),
         instance_generation: HashMap::default(),
+        escape_callees: Default::default(),
         type_container_depth: 0,
         expanding: HashSet::default(),
         cells: 0,
