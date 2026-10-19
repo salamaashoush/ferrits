@@ -20,9 +20,14 @@ fn bounded_bigint_returns_keep_the_indirect_pointer_abi() {
         assert!(wrapper.contains(constructor), "wrapper changed signedness");
         assert!(ir.contains(&format!("call ptr @ts.{name}(")), "indirect thunk lost pointer ABI");
     }
+    assert!(ir.contains("define ptr @ts.mixedWord.args("), "unproven return changed ABI");
+    // A function answering its own argument has a void twin its callers read
+    // the argument around, and the pointer thunk only where a value names it.
+    assert!(
+        ir.contains("define ptr @ts.identity(") || ir.contains("define void @ts.identity.void("),
+        "unproven return changed ABI"
+    );
     for name in ["mixedWord", "identity"] {
-        let suffix = if name == "mixedWord" { ".args" } else { "" };
-        assert!(ir.contains(&format!("define ptr @ts.{name}{suffix}(")), "unproven return changed ABI");
         assert!(!ir.contains(&format!("@ts.{name}.word(")), "unproven return was narrowed");
     }
 }
