@@ -61,36 +61,40 @@ cell loads. It measured 12.16G against 12.14G, neutral.
 
 ## What is next, in order
 
-1. **Borrowed returns.** Getters retain what they return and the caller
-   releases it: `getMergedSymbol` alone is about 119M instructions,
-   `getResolvedSymbol` and `symbolLinks` are close behind. Infer per function
-   a return provenance ("answers parameter i, or a field, element or map value
-   reached from it"), and at a call site treat the result as a borrow with that
-   chain, valid while `effects.rs` says nothing in the caller's region can take
-   it. Map writes need their own effect key first (`MapValues`).
-2. **Parameters reassigned from their own fields.**
-   `source = source.regularType` in `isTypeRelatedTo` turns a borrowed
-   parameter into an owned local. Following every definition in
-   `container_provenance`, not just one, covers it.
-3. **Parent-chain walks** (`getSourceFileOfNode`): a local defined by a load
-   through itself, in a loop.
-4. **Perceus reuse analysis.** A release at count one followed by an
-   allocation of the same size reuses the block in place. Not started.
+Measured on macOS (Apple M5, 2026-10-19), counting is no longer where
+tsc-ts spends its time. With every inline retain and release removed
+(`norc.patch`) the run is 11.42G instructions against 12.17G, about 6%, and
+slower in cycles because nothing is freed. A build that let every closure
+call through the borrow checks, unsound and only a measurement, saved
+nothing. Borrowed returns (`rc/returns.rs`), parent-chain walks and
+parameters walked along their own fields are built; the last stays counted
+in `isTypeRelatedTo` because a closure call inside its region may do
+anything as far as the summaries know.
+
+By CPU samples the remaining costs are the collector, about 4.7% with its
+buffering; the map runtime, about 5.5%; `memcmp`, now inlined for short
+keys; the C library's `realloc` growing small array payloads, about 0.8%;
+Darwin's `_tlv_get_addr`, 1.2%; and the checker's own code for the rest.
+
+1. **The collector.** Of 3.3 million roots buffered a run, about half are
+   published to the checker threads afterwards. Discounting them from the
+   trigger, and compacting the buffer right after the publish that made
+   them stale, both measured as no change and were reverted: collections
+   are few, and the cost is the walk and the buffering spread through the
+   parser. What is left is fewer candidates at the source.
+2. **Small array payloads off the C library.** macOS's `realloc` copies a
+   tiny block on every doubling. Moving payloads up to `TS_SMALL_MAX` onto
+   the size classes touches the 84 places in 21 units that set a payload,
+   and the Linux measurement that chose `malloc` has to be repeated first.
+3. **Closure-call summaries.** The union of the lambdas that can reach a
+   closure call would let the parameter borrows engage in `isTypeRelatedTo`;
+   the measured ceiling on tsc-ts is near zero.
+4. **Perceus reuse analysis.** Not started; 663 static sites in tsc-ts
+   release a class just before allocating one of the same class, none of
+   them on a hot path.
 5. **A smaller heap**, which is the exit teardown: a smaller `TsString` header
    (56 bytes now; small strings inline as Swift's are), object headers,
    32-bit map index slots.
-6. **The collector**, measured on macOS with the walk on a work list: 30 to
-   37 ms of CPU a run across threads, about 3%. Of 3.3 million roots buffered,
-   1.7 million are values published to the checker threads after they were
-   buffered, which the collection skips but each still paid a buffering and a
-   header read for; a publish that took its own roots back out of the buffer
-   is the next lever. Generations help little because each object lives
-   through about four collections.
-
-The functions spending the most on counting, last measured:
-`isTypeRelatedTo`, `getTypeAtFlowNode`, `someTypeIsGenericWithUnionConstraint`,
-`getMergedSymbol`, `narrowTypeByBinaryExpression`, `keywordKindAt`,
-`Scanner.scanIdentifier`, `getSourceFileOfNode`.
 
 ## Open bugs found during this work
 
