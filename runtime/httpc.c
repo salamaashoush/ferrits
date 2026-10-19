@@ -260,16 +260,35 @@ static void *hc_take(HcAgent *a, const char *key) {
   void *w = c->watch;
   free(c->key);
   free(c);
+  tsi_watch_unpark(w);
   return w;
+}
+
+// An idle connection's peer closed it, or said something nobody asked for,
+// and either way it cannot carry another request: node's agent drops a free
+// socket on its `close`. Without this a connection the server had closed
+// stayed in the pool, a descriptor and its socket, until a request tried it
+// or the program ended.
+static void hc_idle_gone(void *ctx, TsWatch *w) {
+  HcAgent *a = ctx;
+  for (HcConn **at = &a->idle; *at; at = &(*at)->next) {
+    HcConn *c = *at;
+    if (c->watch != w) continue;
+    *at = c->next;
+    a->idle_n--;
+    free(c->key);
+    free(c);
+    hc_shut(w);
+    return;
+  }
 }
 
 // Keeping a connection the server said it would hold open. The reference is
 // handed over.
 //
-// An idle socket registers nothing with the poller, its interest having
-// dropped to zero when its last read settled, so the pool does not keep a
-// program alive. What it does keep is a descriptor, which is why there is a
-// bound: a client talking to many origins would otherwise hold one per origin
+// An idle socket is parked rather than read, registered without keeping the
+// loop up, so the pool does not keep a program alive and still hears its peer
+// close. What it does keep is a descriptor, which is why there is a bound: a client talking to many origins would otherwise hold one per origin
 // for as long as it ran.
 static void hc_keep(HcAgent *a, const char *key, void *watch) {
   if (!a->keep_alive || !(a->max_free > 0)) {
@@ -289,6 +308,7 @@ static void hc_keep(HcAgent *a, const char *key, void *watch) {
   c->next = a->idle;
   a->idle = c;
   a->idle_n++;
+  tsi_watch_park(watch, hc_idle_gone, a);
   while ((double)a->idle_n > a->max_free) {
     // The oldest, which is the one at the end.
     HcConn **at = &a->idle;

@@ -187,6 +187,9 @@ typedef struct TsWatch {
   // says the connection has gone.
   void *owner;
   void (*owner_destroy)(void *owner);
+  // Parked in a pool: `tsi_watch_park`.
+  void (*parked)(void *ctx, TsWatch *w);
+  void *parked_ctx;
 } TsWatch;
 
 void ts_watch_dup(void *p) {
@@ -281,6 +284,7 @@ static int watch_sync(TsWatch *w) {
 // this file's own `interest` describing a descriptor that no longer exists.
 static void watch_shut(TsWatch *w) {
   if (w->fd < 0) return;
+  tsi_watch_unpark(w);
   if (w->borrowed) {
     w->fd = -1;
     return;
@@ -781,8 +785,35 @@ TsString *ts_watch_peer_address(TsWatch *w) { return ts_str_new_lit(w->peer); }
 
 static void events_event(TsWatch *w, int32_t what, int32_t err);
 
+// The park's registration holds a reference of its own, as every one does,
+// and gives it back last.
+void tsi_watch_park(TsWatch *w, void (*gone)(void *ctx, TsWatch *w), void *ctx) {
+  if (w->fd < 0 || w->parked || w->interest) return;
+  if (!tsi_loop_watch_weak(w->fd, 0, TS_POLL_READ, w)) return;
+  w->parked = gone;
+  w->parked_ctx = ctx;
+  ts_watch_dup(w);
+}
+
+void tsi_watch_unpark(TsWatch *w) {
+  if (!w->parked) return;
+  tsi_loop_watch_weak(w->fd, TS_POLL_READ, 0, w);
+  w->parked = NULL;
+  w->parked_ctx = NULL;
+  ts_watch_drop(w);
+}
+
 void tsi_watch_event(void *tag, int32_t what, int32_t err) {
   TsWatch *w = tag;
+  if (w && w->parked) {
+    void (*gone)(void *, TsWatch *) = w->parked;
+    void *ctx = w->parked_ctx;
+    // The owner's reference outlives the park's, so `w` is still there to
+    // hand over.
+    tsi_watch_unpark(w);
+    gone(ctx, w);
+    return;
+  }
   // A watcher a program drives with listeners is read whenever there are
   // bytes; one it drives with promises is read when it asks. The two never
   // share a socket, so this is the whole of the routing.

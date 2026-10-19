@@ -78,6 +78,13 @@ TsWatch *tsi_watch_adopt(int fd);
 TsWatch *tsi_watch_view(int fd);
 void tsi_watch_view_owner(TsWatch *w, void *owner, void (*destroy)(void *owner));
 void tsi_watch_view_closed(TsWatch *w);
+// A socket a pool keeps between requests, which reads for nothing and still
+// has to hear its peer close, as a free socket in node's agent does. Parked,
+// it is registered for readability without keeping the loop up, and the
+// first event, a FIN or bytes nobody asked for, goes to `gone` instead of
+// any operation. A parked socket has none; unparking is what reusing it is.
+void tsi_watch_park(TsWatch *w, void (*gone)(void *ctx, TsWatch *w), void *ctx);
+void tsi_watch_unpark(TsWatch *w);
 // The handshake, as an operation the poller drives. Answers the promise it
 // will settle with the socket itself.
 TsPromise *tsi_watch_handshake(TsWatch *w);
