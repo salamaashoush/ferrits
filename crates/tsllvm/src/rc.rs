@@ -992,6 +992,7 @@ pub fn insert(body: &mut Body, slots: &Slots) -> Report {
     mark_sum_borrows(body);
     mark_field_region_borrows(body, &slots.effects);
     mark_chain_borrows(body, &slots.effects);
+    mark_persistent_locals(body);
     returns::mark_answers(body, &slots.effects, &slots.returns);
     let mut report = Report { dups: 0, drops: 0, cancelled: 0 };
     // A body that owns nothing counted usually has nothing to do, and skipping
@@ -4559,6 +4560,35 @@ fn mark_env_borrows(body: &mut Body) {
     }
 }
 
+/// A local that only ever holds what lives in read-only memory: a string
+/// literal, or the discriminant a union's tag answers, and copies of those.
+///
+/// Such a value's count is zero for the whole run, so an increment of it is
+/// a test that does nothing and its release the same. They were still
+/// written, because the local holding one was counted like any other:
+/// `value.kind === "left"` over a discriminated union read the tag, took a
+/// reference to the literal for the comparison and gave it back, an
+/// increment, a release and their two tests on every turn of
+/// `benchmarks/core/union_narrowing.ts`.
+fn mark_persistent_locals(body: &mut Body) {
+    let defs = copy_defs(body);
+    let eligible = |l: LocalId| -> bool {
+        let d = &body.locals[l as usize];
+        !d.borrowed && !d.boxed && !d.cell && !d.on_stack && !body.params.contains(&l)
+    };
+    let seeds: HashSet<LocalId> = (0..body.locals.len() as LocalId)
+        .filter(|&l| {
+            let ds = &defs[l as usize];
+            eligible(l)
+                && ds.iter().any(|d| matches!(d, CopyDef::Persistent))
+                && ds.iter().all(|d| matches!(d, CopyDef::Persistent | CopyDef::Null | CopyDef::Undef))
+        })
+        .collect();
+    for l in close_borrow_group(body, &defs, seeds, eligible) {
+        body.locals[l as usize].borrowed = true;
+    }
+}
+
 fn mark_global_borrows(body: &mut Body, slots: &Slots) {
     let defs = copy_defs(body);
     let eligible = |l: LocalId| -> bool {
@@ -5243,6 +5273,10 @@ enum CopyDef<'a> {
     /// A `null` literal, which owns nothing and so joins a borrow rather than
     /// ending it.
     Null,
+    /// A value in read-only memory, whose count is zero for the whole run: a
+    /// string literal, or the discriminant a union's tag names. Nothing holds
+    /// one and nothing can free one, so it joins any borrow as a null does.
+    Persistent,
     Other,
 }
 
@@ -5256,6 +5290,7 @@ fn copy_defs(body: &Body) -> Vec<Vec<CopyDef<'_>>> {
                 RValue::Load(Place::Local(m)) => CopyDef::Copy(*m),
                 RValue::Use(Operand::Const(Const::Undef)) => CopyDef::Undef,
                 RValue::Use(Operand::Const(Const::Null)) => CopyDef::Null,
+                RValue::Use(Operand::Const(Const::Str(_))) | RValue::UnionTag { .. } => CopyDef::Persistent,
                 RValue::Use(o) => match o.place() {
                     Some(Place::Local(m)) => CopyDef::Copy(*m),
                     _ => CopyDef::Other,
@@ -5297,7 +5332,7 @@ fn close_borrow_group(
                 continue;
             }
             let joins = defs[l as usize].iter().all(|d| match d {
-                CopyDef::Undef | CopyDef::Null => true,
+                CopyDef::Undef | CopyDef::Null | CopyDef::Persistent => true,
                 CopyDef::Copy(m) => group.contains(m),
                 _ => false,
             });
