@@ -1794,7 +1794,14 @@ static uint64_t *map_replace(TsMap *m, MapEntry *e) {
 // only while the growth it carries does not count against it.
 __attribute__((noinline, cold)) static void map_grow(TsMap *m) {
   if (m->used == m->cap) {
+    const int64_t before = m->used;
     if (!m->iterators) map_compact(m);
+    // The index holds positions rather than addresses, so moving the
+    // entries to a bigger block leaves it right, and only a compaction that
+    // dropped something moved a position. Indexing the same table again
+    // whatever happened was a second pass over it on every growth, a fifth
+    // of tsc-ts's time in tables.
+    const int moved = m->used != before;
     if (m->cap == 0 || m->used * 2 > m->cap) {
       const int64_t was = m->cap;
       m->cap = was ? was * 2 : TS_MAP_FIRST;
@@ -1805,7 +1812,7 @@ __attribute__((noinline, cold)) static void map_grow(TsMap *m) {
                                        sizeof(MapEntry) * (size_t)m->cap, TS_K_MAP)
                        : tsi_bump_k(sizeof(MapEntry) * (size_t)m->cap, TS_K_MAP);
     }
-    map_reindex(m, m->index_cap);
+    if (moved && (m->len + 1) * 2 <= m->index_cap) map_reindex(m, m->index_cap);
   }
   if ((m->len + 1) * 2 > m->index_cap) {
     map_reindex(m, m->index_cap < 2 * TS_MAP_FIRST ? 2 * TS_MAP_FIRST : m->index_cap * 2);
