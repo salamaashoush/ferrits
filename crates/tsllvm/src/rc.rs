@@ -5202,9 +5202,14 @@ fn field_region_holds(
         StmtKind::Assign(_, RValue::Call { func, args }) | StmtKind::Eval(RValue::Call { func, args }) => call_leaves(func, args),
         _ => false,
     };
+    // Only whether some member is live is ever asked, so only the members
+    // are followed.
+    let members: Vec<LocalId> = group.iter().copied().collect();
     for (bi, blk) in body.blocks.iter().enumerate() {
-        let mut live: HashSet<LocalId> =
-            live_out.get(&(bi as BlockId)).cloned().unwrap_or_default();
+        let mut live: HashSet<LocalId> = match live_out.get(&(bi as BlockId)) {
+            Some(out) => members.iter().copied().filter(|l| out.contains(l)).collect(),
+            None => HashSet::default(),
+        };
         let ends = terminator_reads(&blk.term);
         let read = ends.iter().any(in_group);
         match &blk.term {
@@ -5222,12 +5227,12 @@ fn field_region_holds(
             }
             Term::Call { func, args, dest, .. } => {
                 let into_group = matches!(dest, Some(Place::Local(d)) if group.contains(d));
-                if (read || live.iter().any(in_group)) && (into_group || !call_leaves(func, args)) {
+                if (read || !live.is_empty()) && (into_group || !call_leaves(func, args)) {
                     return false;
                 }
             }
             Term::Await { .. } | Term::Yield { .. } => {
-                if read || live.iter().any(in_group) {
+                if read || !live.is_empty() {
                     return false;
                 }
             }
@@ -5235,7 +5240,7 @@ fn field_region_holds(
         if let Some(w) = terminator_writes(&blk.term) {
             live.remove(&w);
         }
-        live.extend(ends);
+        live.extend(ends.into_iter().filter(in_group));
         let last = blk.stmts.len();
         for (si, st) in blk.stmts.iter().enumerate().rev() {
             let (reads, writes) = statement_effects(&st.kind);
@@ -5245,21 +5250,21 @@ fn field_region_holds(
             let traps = si + 1 == last
                 && matches!(blk.term, Term::Unreachable)
                 && matches!(&st.kind, StmtKind::Eval(RValue::Call { func: Callee::Runtime(_), .. }));
-            if live.iter().any(in_group) && !traps && replaces_a_field(&st.kind, base, &keys, fx) && !statement_leaves(&st.kind) {
+            if !live.is_empty() && !traps && replaces_a_field(&st.kind, base, &keys, fx) && !statement_leaves(&st.kind) {
                 return false;
             }
             // A store into another field of a member lets go of what that
             // field held, which no member was read through.
             let other_field = matches!(&st.kind,
                 StmtKind::Assign(Place::Field { base: b, owner: owner @ FieldOwner::Class(_), index }, rv)
-                    if group.contains(b) && !keys.contains(&fx.field_key(owner, *index)) && !rvalue_touches(rv, &group.iter().copied().collect::<Vec<_>>()));
+                    if group.contains(b) && !keys.contains(&fx.field_key(owner, *index)) && !rvalue_touches(rv, &members));
             if reads.iter().any(in_group) && !traps && !other_field && !field_borrow_use_is_safe(&st.kind, group) && !statement_leaves(&st.kind) {
                 return false;
             }
             if let Some(w) = writes {
                 live.remove(&w);
             }
-            live.extend(reads);
+            live.extend(reads.into_iter().filter(in_group));
         }
     }
     true
