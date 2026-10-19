@@ -2392,7 +2392,9 @@ fn statement_calls(k: &StmtKind) -> bool {
         StmtKind::Assign(_, rv) | StmtKind::Eval(rv) => rv,
         _ => return false,
     };
-    matches!(rv, RValue::Call { .. } | RValue::New { .. })
+    // A `new` whose constructor is a call of its own is an allocation, which
+    // runs nothing and can take nothing out of anything.
+    matches!(rv, RValue::Call { .. } | RValue::New { ctor: true, .. })
 }
 
 /// A call to a runtime helper that is a lookup, which `Flag::READONLY` says:
@@ -4931,6 +4933,13 @@ fn mark_field_region_borrows(body: &mut Body, fx: &crate::effects::Effects) {
 /// off one root, a copy of a member, or a null, closed over all three; the
 /// root is an object the frame holds, as `holds_the_object` says, and every
 /// member borrows it so that it is live wherever they are.
+///
+/// A parameter the body reassigns from its own fields is the same walk with
+/// the caller holding the root: `if (isFresh(source)) source =
+/// source.regularType` in `isTypeRelatedTo` left `source` and `target`
+/// counted, an increment each on entry and a release each on the way out of
+/// one of a checker's hottest functions. The value it arrived with is the
+/// caller's for the whole call, so such a group borrows nothing in the frame.
 fn mark_chain_borrows(body: &mut Body, fx: &crate::effects::Effects) {
     if body.name.ends_with(".ctor")
         || body.is_async || body.is_generator || body.coroutine.is_some()
@@ -4938,9 +4947,12 @@ fn mark_chain_borrows(body: &mut Body, fx: &crate::effects::Effects) {
         return;
     }
     let written = written_locals(body);
+    // A root no local names: the value a reassigned parameter arrived with.
+    const CALLER: LocalId = LocalId::MAX;
     let eligible = |l: LocalId| -> bool {
         let d = &body.locals[l as usize];
-        !d.borrowed && !d.boxed && !d.cell && !d.on_stack && !body.params.contains(&l)
+        !d.borrowed && !d.boxed && !d.cell && !d.on_stack
+            && (!body.params.contains(&l) || written.contains(&l))
             && counted(body, l)
     };
     #[derive(Clone, Copy)]
@@ -4989,7 +5001,8 @@ fn mark_chain_borrows(body: &mut Body, fx: &crate::effects::Effects) {
                 continue;
             }
             let mut ok = true;
-            let mut outside: Option<LocalId> = None;
+            let mut outside: Option<LocalId> =
+                body.params.contains(&(l as LocalId)).then_some(CALLER);
             for d in &defs[l] {
                 let from = match *d {
                     Def::Load(b) | Def::Copy(b) => b,
@@ -5058,16 +5071,31 @@ fn mark_chain_borrows(body: &mut Body, fx: &crate::effects::Effects) {
     let mut marked: Vec<(LocalId, LocalId)> = Vec::new();
     for (set, the_root, ok) in groups {
         let Some(r) = the_root else { continue };
-        if !ok || !field_region_holds(body, &set, r, &live_out, true, fx) {
+        if !ok {
             continue;
         }
-        for l in set {
-            marked.push((l, r));
+        if field_region_holds(body, &set, r, &live_out, true, fx) {
+            marked.extend(set.into_iter().map(|l| (l, r)));
+            continue;
+        }
+        // The walk without the reads hanging off it. A member nothing else is
+        // defined from is a field read for a question, `t.fresh === t`, and
+        // not a step of the walk, and its field is one more a call has to
+        // leave alone: `freshOf` writing `fresh` ended a walk up `regular`.
+        // Such a read is a field read off a member, which the walk allows.
+        let feeds = |l: LocalId| {
+            set.iter().any(|&m| defs[m as usize].iter().any(|d| matches!(*d, Def::Load(b) | Def::Copy(b) if b == l)))
+        };
+        let walk: HashSet<LocalId> =
+            set.iter().copied().filter(|&l| body.params.contains(&l) || feeds(l)).collect();
+        let loads = walk.iter().any(|&l| defs[l as usize].iter().any(|d| matches!(d, Def::Load(_))));
+        if loads && walk.len() < set.len() && field_region_holds(body, &walk, r, &live_out, true, fx) {
+            marked.extend(walk.into_iter().map(|l| (l, r)));
         }
     }
     for (l, r) in marked {
         body.locals[l as usize].borrowed = true;
-        body.locals[l as usize].borrows = Some(r);
+        body.locals[l as usize].borrows = (r != CALLER).then_some(r);
     }
 }
 
@@ -5206,7 +5234,12 @@ fn field_region_holds(
             if live.iter().any(in_group) && !traps && replaces_a_field(&st.kind, base, &keys, fx) && !statement_leaves(&st.kind) {
                 return false;
             }
-            if reads.iter().any(in_group) && !traps && !field_borrow_use_is_safe(&st.kind, group) && !statement_leaves(&st.kind) {
+            // A store into another field of a member lets go of what that
+            // field held, which no member was read through.
+            let other_field = matches!(&st.kind,
+                StmtKind::Assign(Place::Field { base: b, owner: owner @ FieldOwner::Class(_), index }, rv)
+                    if group.contains(b) && !keys.contains(&fx.field_key(owner, *index)) && !rvalue_touches(rv, &group.iter().copied().collect::<Vec<_>>()));
+            if reads.iter().any(in_group) && !traps && !other_field && !field_borrow_use_is_safe(&st.kind, group) && !statement_leaves(&st.kind) {
                 return false;
             }
             if let Some(w) = writes {
@@ -5252,9 +5285,11 @@ fn field_borrow_use_is_safe(k: &StmtKind, group: &HashSet<LocalId>) -> bool {
             RValue::Load(Place::Field { base, .. }) => group.contains(base),
             RValue::IsInstance { .. } | RValue::UnionTag { .. } | RValue::SumTag(_)
             | RValue::Len(_) => true,
+            // A concatenation takes a reference of its own to whatever part
+            // of the result it keeps.
             RValue::Binary(op, _, _) => matches!(
                 op,
-                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Concat
             ),
             _ => readonly_call(k),
         },
