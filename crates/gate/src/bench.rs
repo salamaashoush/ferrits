@@ -247,6 +247,27 @@ fn parse_output(out: &Output, cases: &[String]) -> (Vec<(String, f64)>, Option<S
     (times, last)
 }
 
+/// How a measurement was placed on the machine, which a baseline has to
+/// share. Linux pins it to two CPUs with `taskset`; macOS has no way to pin a
+/// process and says so, so its baselines compare only with each other.
+fn affinity() -> Option<&'static str> {
+    if benchmark_cpu().is_some() {
+        Some("two_cpus")
+    } else if cfg!(target_os = "macos") {
+        Some("unpinned")
+    } else {
+        None
+    }
+}
+
+/// The reviewed baseline the gate compares this machine against. Linux's is
+/// named by its architecture alone, as it was first; any other system's
+/// carries the system too, its counters and its scheduling being its own.
+fn gate_baseline() -> String {
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    if os == "linux" { format!("benchmarks/core/baseline.{arch}.json") } else { format!("benchmarks/core/baseline.{os}.{arch}.json") }
+}
+
 fn benchmark_cpu() -> Option<&'static (PathBuf, String)> {
     static CPU: std::sync::OnceLock<Option<(PathBuf, String)>> = std::sync::OnceLock::new();
     CPU.get_or_init(|| {
@@ -276,7 +297,11 @@ fn run_once(ctx: &Ctx, engine: &Engine, stdin: Option<&[u8]>, perf: bool) -> (Ou
         cmd.args(["-c", cpu]).arg(program);
         cmd
     } else { command(program) };
-    if counting {
+    let time = counting && program.file_name().is_some_and(|n| n == "time");
+    if time {
+        cmd.arg("-l");
+        cmd.args(&engine.argv);
+    } else if counting {
         cmd.args(["stat", "-x;", "-e", "instructions:u", "-e", "cycles:u", "--"]);
         cmd.args(&engine.argv);
     } else {
@@ -289,6 +314,20 @@ fn run_once(ctx: &Ctx, engine: &Engine, stdin: Option<&[u8]>, perf: bool) -> (Ou
     }
     let mut instructions = None;
     let mut cycles = None;
+    if time {
+        // `time -l` prints each counter as a number and its name.
+        for line in out.stderr_str().lines() {
+            let line = line.trim();
+            let Some((count, event)) = line.split_once(char::is_whitespace) else { continue };
+            let Ok(n) = count.parse::<u64>() else { continue };
+            match event.trim() {
+                "instructions retired" => instructions = Some(n),
+                "cycles elapsed" => cycles = Some(n),
+                _ => {}
+            }
+        }
+        return (out, instructions.zip(cycles));
+    }
     for line in out.stderr_str().lines() {
         let mut parts = line.split(';');
         let (Some(count), Some(_unit), Some(event)) = (parts.next(), parts.next(), parts.next()) else { continue };
@@ -525,7 +564,7 @@ fn to_json(ctx: &Ctx, table: &Table) -> serde_json::Value {
     serde_json::json!({
         "commit": git_head(ctx),
         "architecture": std::env::consts::ARCH,
-        "affinity": benchmark_cpu().map(|_| "two_cpus"),
+        "affinity": affinity(),
         "cpu": benchmark_cpu().map(|(_, cpu)| cpu),
         "load": load,
         "compiler": format!("{:016x}", ctx.compiler_id),
@@ -558,7 +597,7 @@ fn performance_failures(
     threshold: f64,
 ) -> Vec<String> {
     let mut failures = Vec::new();
-    if current["affinity"] != "two_cpus" || current["affinity"] != baseline["affinity"] {
+    if current["affinity"].is_null() || current["affinity"] != baseline["affinity"] {
         failures.push("performance measurements require the same CPU affinity policy as the baseline".into());
     }
     if current["architecture"].as_str().is_none()
@@ -610,6 +649,13 @@ fn performance_failures(
             (Some(_), Some(_)) => {}
             _ => failures.push(format!("{name}: native instruction baseline or measurement is missing")),
         }
+        // Only a pinned run's time is compared. Unpinned, the scheduler puts
+        // either engine on a performance or an efficiency core: measured on an
+        // M5 with nothing changed, `class_dispatch` moved 13.5% against bun
+        // between two runs. The instructions above are the same either way.
+        if baseline["affinity"] == "unpinned" {
+            continue;
+        }
         let ratio = |value: &serde_json::Value| -> Option<f64> {
             let native = value["tsllvm"]["ms"].as_f64()?;
             let bun = value["bun"]["ms"].as_f64()?;
@@ -653,7 +699,7 @@ fn delta(now: f64, before: f64) -> String {
 
 pub fn checks(_ctx: &Ctx) -> Vec<crate::sched::Check> {
     vec![crate::sched::Check::new("performance", "core", |ctx| {
-        let baseline = format!("benchmarks/core/baseline.{}.json", std::env::consts::ARCH);
+        let baseline = gate_baseline();
         let args = ["core".to_string(), "--gate".into(), "--against".into(), baseline];
         if main(ctx, &args) {
             crate::sched::Outcome::Pass("core instruction counts and native/Bun timing ratios stayed within their limits".into())
@@ -665,8 +711,8 @@ pub fn checks(_ctx: &Ctx) -> Vec<crate::sched::Check> {
 
 pub fn main(ctx: &Ctx, args: &[String]) -> bool {
     let o = parse(args);
-    if o.gate && (ctx.perf.is_none() || ctx.bun.is_none() || benchmark_cpu().is_none()) {
-        eprintln!("performance gate requires perf counters, Bun and taskset with two allowed CPUs; missing measurements cannot pass");
+    if o.gate && (ctx.perf.is_none() || ctx.bun.is_none() || affinity().is_none()) {
+        eprintln!("performance gate requires counters (perf, or time on macOS), Bun and, on Linux, taskset with two allowed CPUs; missing measurements cannot pass");
         return false;
     }
     if o.gate && o.against.as_deref().and_then(|name| load_baseline(ctx, name)).is_none() {

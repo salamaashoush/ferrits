@@ -93,6 +93,8 @@ pub struct Ctx {
     pub clang: Tool,
     pub opt: Option<PathBuf>,
     pub python: Option<PathBuf>,
+    /// What a benchmark is counted under: `perf stat` on Linux, and on macOS
+    /// `/usr/bin/time -l`, which reads the same two counters off the kernel.
     pub perf: Option<PathBuf>,
     /// The engine the `wasm` group runs a WebAssembly build under, and the
     /// wasi-sdk the compiler builds one with. Either missing skips the group.
@@ -269,7 +271,10 @@ pub fn open(root: PathBuf, opts: &Options) -> Ctx {
         clang,
         opt,
         python: which("python3"),
-        perf: which("perf"),
+        perf: which("perf").or_else(|| {
+            let time = PathBuf::from("/usr/bin/time");
+            (cfg!(target_os = "macos") && time.is_file()).then_some(time)
+        }),
         wasmtime: probe_wasmtime(),
         wasi_sdk: tsllvm::toolchain::wasi_sdk().and_then(|sdk| Tool::probe(sdk.join("bin").join("clang"), "--version")),
         wasmtime_threads: tsllvm::toolchain::wasmtime_threads().and_then(|p| Tool::probe(p, "--version")),
