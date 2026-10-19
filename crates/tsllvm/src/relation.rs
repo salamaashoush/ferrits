@@ -151,10 +151,13 @@ impl TypeRelation<'_> {
         // pays nothing for this.
         // A class too, now that one may go into a layout as a view: a class
         // whose field names the interface it implements comes back round
-        // through that field.
+        // through that field. And a container into `unknown`, which asks the
+        // same of each member of its element: a JSON value is a sum holding
+        // an array of itself, and Hono's overflowed the stack.
         let cyclic = matches!(
             (got.inner(), want.inner()),
             (Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_), Ty::Shape(_) | Ty::Iface(_))
+                | (Ty::Array(_) | Ty::Dict(_), Ty::Unknown)
         ) || matches!((got.inner(), want.inner()), (Ty::Fn(a), Ty::Fn(b)) if a.properties.is_some() && b.properties.is_some());
         if !cyclic {
             return self.compatible_inner(got, want);
