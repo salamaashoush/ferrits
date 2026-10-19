@@ -923,6 +923,14 @@ release, which read as a 64 KB leak that was not there, so a number that
 surprises is worth checking against the allocator before it is worth debugging
 as a leak.
 
+Where `--stats` counts a leak, `--rc-check` can name it. Every block already
+carries its allocation site there, so the allocator also keeps a count of live
+blocks per site, kind and size, and `TSLLVM_LIVE_SITES=1` prints the sites
+still holding any at exit, most bytes first. A block the compiler laid out
+names `ts_alloc`, so its size is what says which layout it is. Diffing that
+list between a run that leaked and one that did not is what found the pooled
+connection behind `tests/leaks/sse.ts` reading two different numbers.
+
 The gates are groups in `crates/gate/`, run by `just check` at `-O1` and by
 `just ready` with every program built `--release`, which is what ships and
 where the dups and drops LTO inlines are exactly the code under test. `just rc`

@@ -192,7 +192,12 @@ imported out of `node:http` is the module's own: `Server` there is
 waits its turn, `maxTotalSockets` bounds them all, `maxFreeSockets` bounds the
 idle ones kept, `keepAlive` decides whether any is, `scheduling` picks the
 most recently returned or the longest idle, and `destroy` closes the idle
-ones. `globalAgent` is one per module and keeps connections alive, as node's
+ones. An idle connection is parked (`tsi_watch_park` in `runtime/net.c`):
+registered for readability without keeping the loop up, so the first FIN or
+unasked-for byte takes it out of the pool and closes it, as a free socket's
+`close` does in node's agent. Before that a connection the server had closed
+stayed pooled until a request tried it, and whether the last one of
+`tests/leaks/sse.ts` was pooled or closed decided its `live=` by 280 bytes. `globalAgent` is one per module and keeps connections alive, as node's
 has since 19; `new Agent()` neither keeps nor bounds, so its requests say
 `Connection: close`, which is node's rule for a pool that would never reuse
 one; `agent: false` is a connection of the request's own. A name that
