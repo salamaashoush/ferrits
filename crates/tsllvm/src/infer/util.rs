@@ -21,6 +21,18 @@ pub(crate) fn max_errors() -> usize {
 }
 
 impl<'a> Infer<'a> {
+    /// `err` for a message worth building only where it is reported: an
+    /// overload tried while another is chosen fails quietly, and often.
+    #[track_caller]
+    pub(super) fn err_with(&mut self, span: Span, msg: impl FnOnce(&Self) -> String) {
+        if self.quiet {
+            self.quiet_errors += 1;
+            return;
+        }
+        let msg = msg(self);
+        self.err(span, msg);
+    }
+
     #[track_caller]
     pub(super) fn err(&mut self, span: Span, msg: impl Into<String>) {
         if self.quiet {

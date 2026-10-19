@@ -4353,7 +4353,7 @@ impl<'a> Builder<'a> {
             }
             let mut held: Option<Ty> = None;
             for (_, o) in &info.members {
-                match self.a.member_fields(o).into_iter().find(|f| f.name == prop) {
+                match self.a.member_fields(o).iter().find(|f| f.name == prop) {
                     Some(f) if callable(&f.ty) => match &held {
                         None => held = Some(f.ty.inner().clone()),
                         Some(t) if *t == *f.ty.inner() => {}

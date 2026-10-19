@@ -7898,23 +7898,21 @@ impl<'a> Infer<'a> {
         if got.iter().any(|g| matches!(g.inner(), Ty::Error)) {
             return Err(());
         }
-        let shapes: Vec<String> = overloads
-            .iter()
-            .map(|o| {
-                let ps: Vec<String> =
-                    o.params.iter().map(|p| self.a.show(p).to_string()).collect();
-                format!("({})", ps.join(", "))
-            })
-            .collect();
-        let shown: Vec<String> = got.iter().map(|g| self.a.show(g).to_string()).collect();
-        self.err(
-            c.span,
+        self.err_with(c.span, |me| {
+            let shapes: Vec<String> = overloads
+                .iter()
+                .map(|o| {
+                    let ps: Vec<String> = o.params.iter().map(|p| me.a.show(p).to_string()).collect();
+                    format!("({})", ps.join(", "))
+                })
+                .collect();
+            let shown: Vec<String> = got.iter().map(|g| me.a.show(g).to_string()).collect();
             format!(
                 "no signature of this function takes ({}); it is declared as {}",
                 shown.join(", "),
                 shapes.join(" and ")
-            ),
-        );
+            )
+        });
         Err(())
     }
 

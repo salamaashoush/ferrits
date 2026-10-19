@@ -5635,8 +5635,7 @@ impl<'a> Infer<'a> {
                 {
                     return Some(Ty::Union(u as u32));
                 }
-                self.a.unions.push(UnionInfo { tag: tag.to_string(), members, numeric: false });
-                Some(Ty::Union(self.a.unions.len() as u32 - 1))
+                Some(Ty::Union(self.a.push_union(UnionInfo { tag: tag.to_string(), members, numeric: false })))
             }
         }
     }
@@ -5662,9 +5661,9 @@ impl<'a> Infer<'a> {
             }
             let mut common: Option<Ty> = None;
             for (_, o) in &info.members {
-                let f = self.a.member_fields(o).into_iter().find(|f| f.name == prop)?;
+                let f = self.a.member_fields(o).iter().find(|f| f.name == prop)?;
                 match &common {
-                    None => common = Some(f.ty),
+                    None => common = Some(f.ty.clone()),
                     Some(t) if *t == f.ty => {}
                     Some(t) => common = Some(crate::ty::same_but_receiver(t, &f.ty)?),
                 }

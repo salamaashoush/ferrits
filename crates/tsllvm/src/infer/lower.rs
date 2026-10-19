@@ -497,11 +497,13 @@ impl<'a> Infer<'a> {
         // before it is read, as `T` alone always was.
         // What no instance binds is read at its constraint, as a written
         // generic signature's parameters are (`own_type_params`).
-        let bound = self.bound_names();
-        let at = self.checked().checker.instantiate_by_names(t, &bound);
-        let at = self.checked().checker.instantiate_at_constraints(at);
-        if at != t {
-            return self.lower(span, at);
+        if self.checked().checker.could_contain_type_variables(t) {
+            let bound = self.bound_names();
+            let at = self.checked().checker.instantiate_by_names(t, &bound);
+            let at = self.checked().checker.instantiate_at_constraints(at);
+            if at != t {
+                return self.lower(span, at);
+            }
         }
         self.checked().lowering.push(t);
         let r = self.lower_view(span, t);
@@ -1305,7 +1307,7 @@ impl<'a> Infer<'a> {
             Ty::Shape(i) | Ty::Iface(i) => crate::mir::FieldOwner::Shape(*i),
             _ => return false,
         };
-        let fields = self.a.member_fields(&owner);
+        let fields = self.a.member_fields(&owner).to_vec();
         let (o, _) = self.split_in_witness(o);
         let c = &mut self.checked().checker;
         if !matches!(c.view(o), V::Object(_) | V::Reference { .. }) {
@@ -1726,7 +1728,7 @@ impl<'a> Infer<'a> {
                 let s = self.checked().checker.new_object();
                 self.checked().standing.insert(t.clone(), s);
                 self.checked().standing_for.insert(s, t.clone());
-                let fields = self.a.member_fields(&crate::mir::FieldOwner::Shape(*i));
+                let fields = self.a.member_fields(&crate::mir::FieldOwner::Shape(*i)).to_vec();
                 let mut properties = Vec::with_capacity(fields.len());
                 for f in fields {
                     let ft = match self.raise(&f.ty) {

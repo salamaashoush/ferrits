@@ -595,6 +595,15 @@ pub enum StaticMember {
 }
 
 impl Analysis {
+    pub(crate) fn push_union(&mut self, u: UnionInfo) -> u32 {
+        self.union_shapes.extend(u.members.iter().filter_map(|(_, o)| match o {
+            FieldOwner::Shape(s) => Some(*s),
+            _ => None,
+        }));
+        self.unions.push(u);
+        self.unions.len() as u32 - 1
+    }
+
     /// The types a described box may carry the id of, in id order: the
     /// checker's own, then every class deriving from one of them, which is
     /// what a box made of a base-typed value resolves to as the program runs.
@@ -2157,15 +2166,11 @@ impl Analysis {
         }
     }
 
-    pub fn member_fields(&self, owner: &FieldOwner) -> Vec<Field> {
+    pub fn member_fields(&self, owner: &FieldOwner) -> &[Field] {
         match owner {
-            FieldOwner::Class(c) => {
-                self.classes.get(c).map(|ci| ci.fields.clone()).unwrap_or_default()
-            }
-            FieldOwner::Shape(i) => {
-                self.shapes.get(*i as usize).map(|s| s.fields.clone()).unwrap_or_default()
-            }
-            _ => Vec::new(),
+            FieldOwner::Class(c) => self.classes.get(c).map_or(&[], |ci| &ci.fields),
+            FieldOwner::Shape(i) => self.shapes.get(*i as usize).map_or(&[], |s| &s.fields),
+            _ => &[],
         }
     }
 
@@ -2334,6 +2339,9 @@ pub struct Analysis {
     pub sql_bigints: bool,
     /// Discriminated unions, indexed by `Ty::Union`.
     pub unions: Vec<UnionInfo>,
+    /// Every shape some union in `unions` has as a member. A union's members
+    /// are only ever added or copied to another slot, so this only grows.
+    pub union_shapes: HashSet<u32>,
     /// Every class that is a member of a discriminated union, sorted.
     ///
     /// A shape's layout number is its index, which the builder and the

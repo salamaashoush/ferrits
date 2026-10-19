@@ -707,8 +707,7 @@ impl TypeRelation<'_> {
         // number in its header, which a witness has not got. A sum is not
         // that: its tag is the member's position, and a witness is a
         // pointer like the layout was.
-        let owner = FieldOwner::Shape(b);
-        if self.a.unions.iter().any(|u| u.members.iter().any(|(_, m)| *m == owner)) {
+        if self.a.union_shapes.contains(&b) {
             return false;
         }
         if !self.satisfies_with(got, b, narrowing) {
@@ -987,7 +986,7 @@ impl TypeRelation<'_> {
         {
             return false;
         }
-        sh.fields.clone().iter().all(|f| {
+        sh.fields.iter().all(|f| {
             let Ty::Fn(_) = f.ty.inner() else {
                 // A data member is read and written through the witness's
                 // table, so the value has to hold one of that name at a

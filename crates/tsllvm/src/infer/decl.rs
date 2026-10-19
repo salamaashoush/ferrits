@@ -4696,8 +4696,7 @@ impl<'a> Infer<'a> {
         if let Some(i) = self.alias_unions.get(&(from, name.to_string())) {
             return *i;
         }
-        let i = self.a.unions.len() as u32;
-        self.a.unions.push(UnionInfo {
+        let i = self.a.push_union(UnionInfo {
             tag: String::new(),
             members: Vec::new(),
             numeric: false,
@@ -4810,10 +4809,9 @@ impl<'a> Infer<'a> {
         // about: `type AST = Declaration | Null | ...` is a union of classes
         // wherever an interface stands beside a class of its name, and
         // reading only shapes made twenty-one of those a `Sum`.
-        let fields: Vec<Vec<Field>> =
-            idx.iter().map(|o| self.a.member_fields(o)).collect();
-        let field_of = |at: usize, name: &str| -> Option<Field> {
-            fields[at].iter().find(|f| f.name == name).cloned()
+        let fields: Vec<&[Field]> = idx.iter().map(|o| self.a.member_fields(o)).collect();
+        let field_of = |at: usize, name: &str| -> Option<&Field> {
+            fields[at].iter().find(|f| f.name == name)
         };
 
         // A field is a candidate when every member has it with a literal type.
@@ -4868,8 +4866,7 @@ impl<'a> Infer<'a> {
         if let Some(u) = self.a.unions.iter().position(|u| u.tag == tag && u.members == list && u.numeric == numeric) {
             return Some(Ty::Union(u as u32));
         }
-        self.a.unions.push(UnionInfo { tag, members: list, numeric });
-        Some(Ty::Union(self.a.unions.len() as u32 - 1))
+        Some(Ty::Union(self.a.push_union(UnionInfo { tag, members: list, numeric })))
     }
 
     /// Remove nullish alternatives using the same union normalization as `|`.
