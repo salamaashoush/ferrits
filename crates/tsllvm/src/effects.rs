@@ -20,7 +20,7 @@
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::infer::Analysis;
-use crate::mir::{Body, Callee, Const, FieldOwner, Operand, Place, RValue, StmtKind, Term};
+use crate::mir::{Body, Callee, Const, FieldOwner, LocalId, Operand, Place, RValue, StmtKind, Term};
 use crate::ty::Ty;
 
 /// One way a call may take a value out of a container.
@@ -95,6 +95,10 @@ pub struct Effects {
     slots: HashMap<(String, u32), Vec<String>>,
     /// Each class's hierarchy root, which is what a key names it by.
     roots: HashMap<String, String>,
+    // The class that declares each field a class holds, by its index there.
+    declared: HashMap<(String, u32), String>,
+    // The bodies every one of whose answers is an object they made.
+    fresh: HashSet<String>,
 }
 
 /// Runtime helpers that may be handed an array and never take an element out
@@ -152,6 +156,113 @@ fn emitted_alone(name: &str) -> bool {
     name.ends_with(".ctor") || name.starts_with("ts.re.") || name.starts_with("ts.str.index.")
 }
 
+/// Where a local's value came from, as far as whether this call made it.
+#[derive(Clone, Copy)]
+enum Made {
+    New,
+    Copy(LocalId),
+    Absent,
+    Other,
+}
+
+fn made_defs(body: &Body, fresh: &HashSet<String>) -> Vec<Vec<Made>> {
+    let mut defs: Vec<Vec<Made>> = vec![Vec::new(); body.locals.len()];
+    // A constructor runs on the object its `new` has just made, or on that
+    // same object through `super(...)`, so its `this` is one this call made.
+    let ctor = body.name.ends_with(".ctor");
+    for (i, &p) in body.params.iter().enumerate() {
+        defs[p as usize].push(if ctor && i == 0 { Made::New } else { Made::Other });
+    }
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            let StmtKind::Assign(Place::Local(l), rv) = &st.kind else { continue };
+            defs[*l as usize].push(match rv {
+                RValue::New { .. } => Made::New,
+                RValue::Use(Operand::Const(Const::Undef | Const::Null)) => Made::Absent,
+                RValue::Load(Place::Local(m)) => Made::Copy(*m),
+                RValue::Use(o) | RValue::Cast { val: o, .. } => match o.place() {
+                    Some(Place::Local(m)) => Made::Copy(*m),
+                    _ => Made::Other,
+                },
+                _ => Made::Other,
+            });
+        }
+        match &blk.term {
+            Term::Call { dest: Some(Place::Local(l)), func: Callee::Static(name), .. }
+                if fresh.contains(name.trim_start_matches('@')) =>
+            {
+                defs[*l as usize].push(Made::New);
+            }
+            Term::Call { dest: Some(Place::Local(l)), .. } | Term::Await { dest: Some(Place::Local(l)), .. } => {
+                defs[*l as usize].push(Made::Other);
+            }
+            _ => {}
+        }
+    }
+    defs
+}
+
+/// The locals that only ever hold an object this call made, or nothing.
+///
+/// Assumed of every local at first and taken back from any with another
+/// source, so a copy of a copy of a `new` stays one however the copies cycle.
+fn made_here(body: &Body, fresh: &HashSet<String>) -> Vec<bool> {
+    let defs = made_defs(body, fresh);
+    let mut made: Vec<bool> = defs.iter().map(|ds| ds.iter().any(|d| matches!(d, Made::New | Made::Copy(_)))).collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (l, ds) in defs.iter().enumerate() {
+            if !made[l] {
+                continue;
+            }
+            let ok = ds.iter().all(|d| match *d {
+                Made::New | Made::Absent => true,
+                Made::Copy(m) => made[m as usize],
+                Made::Other => false,
+            });
+            if !ok {
+                made[l] = false;
+                changed = true;
+            }
+        }
+    }
+    made
+}
+
+/// The bodies whose every answer is an object the call made, which is a
+/// factory: `newLiteralType` answers the `new LiteralType()` it built. The
+/// greatest such set, so two factories answering each other's results are
+/// both factories.
+fn fresh_makers(bodies: &[Body]) -> HashSet<String> {
+    let mut fresh: HashSet<String> = bodies
+        .iter()
+        .filter(|b| !b.is_async && !b.is_generator && b.coroutine.is_none())
+        .filter(|b| b.blocks.iter().any(|blk| matches!(blk.term, Term::Return(Some(_)))))
+        .map(|b| b.name.clone())
+        .collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in bodies {
+            if !fresh.contains(&b.name) {
+                continue;
+            }
+            let made = made_here(b, &fresh);
+            let ok = b.blocks.iter().all(|blk| match &blk.term {
+                Term::Return(Some(o)) => o.local().is_some_and(|l| made[l as usize]),
+                Term::Return(None) => false,
+                _ => true,
+            });
+            if !ok {
+                fresh.remove(&b.name);
+                changed = true;
+            }
+        }
+    }
+    fresh
+}
+
 /// What a body does itself, and the bodies it calls.
 struct Direct {
     own: Summary,
@@ -166,9 +277,18 @@ impl Effects {
         }
     }
 
+    /// A class field by the class that declares it. A field keeps its index
+    /// in every class below the one declaring it, and two classes beside each
+    /// other in a hierarchy hold different fields at the same index, so this
+    /// names one slot where the hierarchy's root and the index named every
+    /// field at that index of every subclass: a store into a `TypeExtra`
+    /// ended a borrow of a `LiteralType`'s `regularType`.
     pub fn field_key(&self, owner: &FieldOwner, index: u32) -> FieldKey {
         match owner {
-            FieldOwner::Class(c) => FieldKey::Class(self.root_of(c), index),
+            FieldOwner::Class(c) => match self.declared.get(&(c.clone(), index)) {
+                Some(d) => FieldKey::Class(d.clone(), index),
+                None => FieldKey::Class(self.root_of(c), index),
+            },
             _ => FieldKey::Layout(index),
         }
     }
@@ -188,6 +308,24 @@ impl Effects {
                 }
             }
             fx.roots.insert(name.clone(), root);
+        }
+        // Up the hierarchy while the class above holds the same field at the
+        // same index, which is the class that put it there: read off the
+        // layouts rather than the origins, so a field three classes up names
+        // one class from every one below it.
+        for (name, info) in &a.classes {
+            for (i, f) in info.fields.iter().enumerate() {
+                let mut by = name.clone();
+                for _ in 0..=a.classes.len() {
+                    let Some(base) = a.classes.get(&by).and_then(|c| c.base.clone()) else { break };
+                    let holds = a.classes.get(&base).and_then(|b| b.fields.get(i)).is_some_and(|g| g.name == f.name);
+                    if !holds {
+                        break;
+                    }
+                    by = base;
+                }
+                fx.declared.insert((name.clone(), i as u32), by);
+            }
         }
         for (class, info) in &a.classes {
             for (slot, vslot) in info.vslots.iter().enumerate() {
@@ -209,6 +347,7 @@ impl Effects {
                 fx.slots.insert((class.clone(), slot as u32 + 2), impls);
             }
         }
+        fx.fresh = fresh_makers(bodies);
         let direct: Vec<Direct> = bodies.iter().map(|body| fx.direct(body)).collect();
         let index: HashMap<&str, usize> = bodies.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
         let mut sums: Vec<Summary> = direct.iter().map(|d| d.own.clone()).collect();
@@ -277,6 +416,7 @@ impl Effects {
     }
 
     fn direct(&self, body: &Body) -> Direct {
+        let made = made_here(body, &self.fresh);
         let mut own = Summary::default();
         let mut calls = Vec::new();
         let mut call = |own: &mut Summary, callee: &Callee, args: &[Operand]| match callee {
@@ -302,6 +442,11 @@ impl Effects {
                                     own.effects.insert(Effect::Elements(self.elem_key(e)));
                                 }
                             }
+                            // A store into an object this call made takes
+                            // nothing out of one a caller holds: whatever a
+                            // caller borrows was read off an object that
+                            // existed before the call began.
+                            Place::Field { base, .. } if made[*base as usize] => {}
                             Place::Field { owner, index, .. } => {
                                 own.effects.insert(Effect::Field(self.field_key(owner, *index)));
                             }
@@ -375,6 +520,9 @@ impl Effects {
                 _ if writes_map => {}
                 Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::BoolLit(_)
                 | Ty::BigInt | Ty::Undef | Ty::Null | Ty::Void => {}
+                // Bytes hold no reference to anything counted, so writing,
+                // viewing or detaching them takes nothing out of a container.
+                Ty::TypedArray(_) | Ty::ArrayBuffer | Ty::SharedArrayBuffer => {}
                 _ => return Summary::everything(),
             }
         }
