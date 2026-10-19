@@ -147,6 +147,7 @@ misspelling cannot become prose that holds the file to nothing.
     tsc-rejects: TS2322        tsc refuses it and this compiler must too
     output-diverges            exit status compared, output only non-empty
     irreconcilable             a divergent program no flag reconciles
+    turns: 40 80               the two sizes the leaks group runs it at
 
 ## The groups
 

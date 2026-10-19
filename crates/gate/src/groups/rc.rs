@@ -39,7 +39,12 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
     // The leak programs default to tens of thousands of turns because that
     // is what makes a leak visible in `--stats`. A counting mistake shows on
     // the first turn, so this runs them short.
-    files.extend(ts_files(&tests.join("leaks")).into_iter().map(|p| (p, Shape { flags: &[], args: vec!["200".into()], drop_first_line: false })));
+    // A program that names its own turns runs at the smaller, where that is
+    // fewer.
+    files.extend(ts_files(&tests.join("leaks")).into_iter().map(|p| {
+        let turns = Program::load(&ctx.root, &p).header.turns.map_or(200, |(small, _)| small.min(200));
+        (p, Shape { flags: &[], args: vec![turns.to_string()], drop_first_line: false })
+    }));
     files.extend(ts_files(&tests.join("extensions")).into_iter().map(plain));
     files.extend(main_files(&tests.join("modules")).into_iter().map(plain));
     files.extend(main_files(&tests.join("wasm")).into_iter().map(plain));

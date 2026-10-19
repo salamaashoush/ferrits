@@ -46,6 +46,7 @@ pub const DIRECTIVES: &[&str] = &[
     "load-body",
     "node-comparable",
     "args",
+    "turns",
 ];
 
 #[derive(Clone, Debug, Default)]
@@ -67,6 +68,9 @@ pub struct Header {
     pub node_comparable: bool,
     pub stdin_lines: Option<usize>,
     pub load_body: Option<usize>,
+    /// The two turn counts the `leaks` group runs a program at, where the
+    /// default 500 and 1,000 cost more than the leak needs to show.
+    pub turns: Option<(u64, u64)>,
     /// The first unknown directive, for the error that names it.
     pub unknown: Option<(usize, String)>,
     /// Whether the source declares an `enum`, which a stripping-only node
@@ -112,6 +116,10 @@ pub fn header(source: &str) -> Header {
             "bun-diverges" => {}
             "stdin-lines" => h.stdin_lines = value.parse().ok(),
             "load-body" => h.load_body = value.parse().ok(),
+            "turns" => {
+                let mut n = value.split_whitespace().filter_map(|v| v.parse::<u64>().ok());
+                h.turns = n.next().zip(n.next()).filter(|(a, b)| a < b);
+            }
             "node-comparable" => h.node_comparable = true,
             _ => {
                 if h.unknown.is_none() {

@@ -39,14 +39,15 @@ fn flat(ctx: &Ctx, p: &Program) -> Outcome {
         let args = vec![turns.to_string()];
         build::run(ctx, p, &art, &RunSpec { args: &args, stdin: p.header.stdin.as_deref(), timeout: ctx.timeout, ..RunSpec::default() })
     };
-    let small = run_at("500");
-    let large = run_at("1000");
+    let (a, b) = p.header.turns.unwrap_or((500, 1000));
+    let small = run_at(&a.to_string());
+    let large = run_at(&b.to_string());
     if small.timed_out || large.timed_out {
         return Outcome::Fail(format!("timed out after {}s", ctx.timeout.as_secs()));
     }
     match (live_of(&small.stdout), live_of(&large.stdout)) {
-        (Some(a), Some(b)) if a == b => Outcome::Pass(format!("live={a}, flat in the turn count")),
-        (Some(a), Some(b)) => Outcome::Fail(format!("live={a} at 500 turns and {b} at 1000, so it leaks")),
+        (Some(x), Some(y)) if x == y => Outcome::Pass(format!("live={x}, flat in the turn count")),
+        (Some(x), Some(y)) => Outcome::Fail(format!("live={x} at {a} turns and {y} at {b}, so it leaks")),
         _ => Outcome::Fail(format!("--stats printed no live=: {} / {}", small.first_line(), large.first_line())),
     }
 }

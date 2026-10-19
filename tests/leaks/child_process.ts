@@ -9,6 +9,11 @@
 // the two growing buffers the child's output arrives in. The failure paths are
 // the ones worth measuring, because `tsi_throw_message` does not come back and
 // anything still held when it is reached is held for good.
+//
+// Forty and eighty in the gate as well: each turn starts several processes,
+// and at five hundred and a thousand that was a minute on a Mac, where a spawn
+// costs node and this runtime alike 2.2 ms.
+// turns: 40 80
 import { exec, execFile, execFileSync, execSync, spawn } from "node:child_process";
 
 const TURNS = Number(process.argv[2] ?? "40");
