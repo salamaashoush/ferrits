@@ -139,15 +139,31 @@ const WEB_GLOBALS: &[&str] = &[
     "reportError",
 ];
 
-/// The `ledger` group: one check, that `site/src/data/ledger.json` is what the
+/// The ledger this machine writes and checks.
+///
+/// One per operating system, because the members are enumerated out of the
+/// node running here and node's surface is not the same everywhere: a Mac has
+/// `fs.lchmod` and `fs.constants.O_SYMLINK`, and its `os.constants` and
+/// `process.config.variables` differ, so no Mac can reproduce a Linux ledger.
+/// Linux's is the one the site reads and `docs/` counts.
+fn json_name() -> String {
+    match std::env::consts::OS {
+        "linux" => "site/src/data/ledger.json".to_string(),
+        os => format!("site/src/data/ledger.{os}.json"),
+    }
+}
+
+/// The `ledger` group: one check, that this machine's ledger is what the
 /// compiler answers now. It fails naming the command that rewrites it rather
 /// than writing into the tree itself.
 pub fn checks(ctx: &Ctx) -> Vec<crate::sched::Check> {
     let _ = ctx;
-    vec![crate::sched::Check::new("ledger", "site/src/data/ledger.json is what the compiler answers today", |ctx| {
+    let name = json_name();
+    let title = format!("{name} is what the compiler answers today");
+    vec![crate::sched::Check::new("ledger", title, move |ctx| {
         let ledger = measure(ctx);
         let json = report::json(&ledger);
-        let on_disk = std::fs::read_to_string(ctx.root.join("site/src/data/ledger.json")).unwrap_or_default();
+        let on_disk = std::fs::read_to_string(ctx.root.join(&name)).unwrap_or_default();
         if on_disk == json {
             crate::sched::Outcome::Pass(format!("{} rows agree", ledger.rows.len()))
         } else {
@@ -160,17 +176,22 @@ pub fn main(ctx: &Ctx, args: &[String]) -> bool {
     let check_only = args.iter().any(|a| a == "--check");
     let ledger = measure(ctx);
     let json = report::json(&ledger);
-    let json_path = ctx.root.join("site/src/data/ledger.json");
+    let name = json_name();
+    let json_path = ctx.root.join(&name);
     if check_only {
         let on_disk = std::fs::read_to_string(&json_path).unwrap_or_default();
         if on_disk == json {
-            println!("ledger: {} rows, and site/src/data/ledger.json agrees", ledger.rows.len());
+            println!("ledger: {} rows, and {name} agrees", ledger.rows.len());
             return true;
         }
-        eprintln!("ledger: site/src/data/ledger.json is not what the compiler answers now; run `just ledger`");
+        eprintln!("ledger: {name} is not what the compiler answers now; run `just ledger`");
         return false;
     }
     write(&json_path, &json);
+    if std::env::consts::OS != "linux" {
+        println!("{} members; wrote {name}", ledger.rows.len());
+        return true;
+    }
     let md_path = ctx.root.join("docs/ledger.md");
     write(&md_path, &report::markdown(&ledger));
     let roadmap = ctx.root.join("docs/roadmap.md");
