@@ -64,7 +64,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // `String(e)`, which for an error is its name and its message. It reads
     // the message through the offset `ts_set_error_layout` installed, so it
     // works for a subclass without knowing the layout.
-    rt("ts_error_to_str", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_error_to_str", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_error_dom_code", "double", &["ptr"], Flag::NOUNWIND),
     rt("ts_error_format", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     // It raises, so it is the one helper that must not be `nounwind`: LLVM
@@ -134,7 +134,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // tag is an argument because each sum numbers its members differently.
     rt("ts_sum_eq_str", "i32", &["ptr", "ptr", "i32"], Flag::NOUNWIND),
     rt("ts_sum_eq_num", "i32", &["ptr", "double", "i32"], Flag::NOUNWIND),
-    rt("ts_sum_eq", "i32", &["ptr", "ptr", "i64", "i64", "i32"], Flag::NOUNWIND),
+    rt("ts_sum_eq", "i32", &["ptr", "ptr", "i64", "i64", "i32"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_set_bigint_desc", "void", &["i64"], Flag::NOUNWIND),
     rt("ts_set_errno_fields", "void", &["ptr", "ptr", "i64"], Flag::NOUNWIND),
     rt("ts_set_error_cause", "void", &["i64"], Flag::NOUNWIND),

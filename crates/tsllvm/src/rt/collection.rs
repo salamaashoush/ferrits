@@ -31,7 +31,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_map_slot_unknown", "i64", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
     rt("ts_record_values_unknown", "ptr", &["ptr"], Flag::UNKNOWN),
     rt("ts_map_set_str_unknown", "void", &["ptr", "ptr", "ptr"], Flag::UNKNOWN),
-    rt("ts_map_set_query", "void", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_map_set_query", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_map_query", "ptr", &["ptr", "ptr", "i64", "ptr"], Flag::NONE),
     rt("ts_map_matches", "i32", &["ptr", "i32", "ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_map_values_are", "i32", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
@@ -47,7 +47,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_map_clear", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_map_size", "double", &["ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_map_own_names", "ptr", &["ptr"], Flag::NOUNWIND),
-    rt("ts_record_keys", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_record_keys", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_record_values", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_record_own_names", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_map_keys", "ptr", &["ptr"], Flag::NOUNWIND),
@@ -60,8 +60,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     // The walk in place a `for...of` over a table is: the next live position
     // and the three fields of the entry there, each an interior pointer that
     // borrows the table exactly as a lookup's slot does.
-    rt("ts_map_walk_open", "void", &["ptr"], Flag::NOUNWIND),
-    rt("ts_map_walk_close", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_map_walk_open", "void", &["ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
+    rt("ts_map_walk_close", "void", &["ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_map_walk_next", "i64", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_map_walk_kn", "ptr", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_map_walk_ks", "ptr", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::READONLY)),

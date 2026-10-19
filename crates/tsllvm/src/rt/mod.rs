@@ -403,6 +403,11 @@ pub fn holds_no_program_code(name: &str) -> bool {
         [
             self::array::MEMBERS,
             self::arraybuffer::MEMBERS,
+            // Raw bytes and the waits and stores over them: nothing in either
+            // calls a closure or fires a listener, `Atomics.wait` blocking the
+            // thread rather than running anything.
+            self::atomics::MEMBERS,
+            self::bytes::MEMBERS,
             self::bigint::MEMBERS,
             self::buffer::MEMBERS,
             self::collection::MEMBERS,

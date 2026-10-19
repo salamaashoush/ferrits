@@ -7,7 +7,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_argv0", "ptr", &[], Flag::NOUNWIND),
     rt("ts_exec_argv", "ptr", &[], Flag::NOUNWIND),
     rt("ts_exec_path", "ptr", &[], Flag::NOUNWIND),
-    rt("ts_env", "ptr", &[], Flag::NOUNWIND),
+    rt("ts_env", "ptr", &[], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_exit", "void", &["double", "i32"], f(Flag::NORETURN, Flag::NOUNWIND)),
     // `runtime/procsig.c`: a listener for a signal by name, or `exit`.
     rt("ts_process_on", "void", &["ptr", "ptr", "double"], Flag::NONE),
@@ -42,7 +42,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // The control group's memory limit, which is two files read and no
     // allocation at all.
     rt("ts_constrained_memory", "double", &[], Flag::NOUNWIND),
-    rt("ts_perf_now", "double", &[], Flag::NOUNWIND),
+    rt("ts_perf_now", "double", &[], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_perf_time_origin", "double", &[], Flag::NOUNWIND),
     // The two optional readings this is a span between, as null pointers where
     // the call left them out.
