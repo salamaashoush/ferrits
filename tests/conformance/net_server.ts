@@ -7,7 +7,10 @@
 // it, so bun and node run the same bytes and all three have to agree.
 //
 // What it pins is the order, which is the whole of what an event surface
-// observably is, and the two shapes that are easy to get subtly wrong:
+// observably is, and each socket's is kept on its own: the server's
+// `connection` and the client's `connect` become ready on the same handshake,
+// node orders neither against the other, and under load a loop can see them
+// either way round. Two shapes are easy to get subtly wrong:
 // `address()` answers a record whose `family` is the string `IPv4` where
 // `dns.lookup` answers the number 4, and `listen`'s callback and a
 // `listening` listener are the same slot and run in the order they were
@@ -26,23 +29,24 @@
 import net from "node:net";
 
 const enc = new TextEncoder();
+const served: string[] = [];
 const order: string[] = [];
 
 const server = net.createServer((s) => {
-  order.push("connection from " + s.remoteAddress + " " + s.remoteFamily);
+  served.push("connection from " + s.remoteAddress + " " + s.remoteFamily);
   s.on("data", (c) => {
-    order.push("server data " + c.length + " bytes");
+    served.push("server data " + c.length + " bytes");
     s.write(c);
     s.end();
   });
-  s.on("close", () => { order.push("server socket close"); });
+  s.on("close", () => { served.push("server socket close"); });
 });
 
 // Registered before the one `listen` takes, so this runs first.
-server.on("listening", () => { order.push("listening event"); });
+server.on("listening", () => { served.push("listening event"); });
 
 server.listen(0, "127.0.0.1", () => {
-  order.push("listen callback");
+  served.push("listen callback");
   const a = server.address();
   // The key order is not checked: bun enumerates `family` before `address`
   // and node the other way round, so there is no answer that matches both.
@@ -65,6 +69,7 @@ server.listen(0, "127.0.0.1", () => {
   client.on("close", () => {
     order.push("client close");
     server.close();
+    console.log(served.join("\n"));
     console.log(order.join("\n"));
   });
 });
