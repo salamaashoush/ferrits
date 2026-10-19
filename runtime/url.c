@@ -24,6 +24,9 @@ TsString *ts_path_resolve1(TsString *a);
 
 #include "ada_c.h"
 
+TsString *ts_platform(void);
+
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -165,14 +168,11 @@ TsString *ts_file_url_to_path(TsString *input) {
   if (host.length != 0
       && !(host.length == 9 && memcmp(host.data, "localhost", 9) == 0)) {
     ada_free(raw);
-    // node names the platform it runs on, which is `process.platform`.
-#if defined(__APPLE__)
-    tsi_throw_coded("TypeError", "ERR_INVALID_FILE_URL_HOST",
-                    "File URL host must be \"localhost\" or empty on darwin");
-#else
-    tsi_throw_coded("TypeError", "ERR_INVALID_FILE_URL_HOST",
-                    "File URL host must be \"localhost\" or empty on linux");
-#endif
+    // node names the platform it runs on, which is `process.platform`, and
+    // so does this: a WebAssembly build is `wasi` there and here alike.
+    char msg[96];
+    snprintf(msg, sizeof msg, "File URL host must be \"localhost\" or empty on %s", tsi_cstr(ts_platform()));
+    tsi_throw_coded("TypeError", "ERR_INVALID_FILE_URL_HOST", msg);
   }
   ada_string path = ada_get_pathname(raw);
   // Counted first, so the answer is allocated at exactly its size and the

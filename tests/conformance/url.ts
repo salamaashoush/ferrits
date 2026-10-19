@@ -171,7 +171,9 @@ for (const bad of ["http://a/b", "file://host/a", "file:///a%2Fb"]) {
   try {
     fileURLToPath(bad);
   } catch (e) {
-    console.log((e as Error).message);
+    // The host's message names the platform it runs on, which is
+    // `process.platform` wherever that is, so the word itself is not pinned.
+    console.log((e as Error).message.replace(` on ${process.platform}`, " on <platform>"));
   }
 }
 
