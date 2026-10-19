@@ -182,7 +182,7 @@ impl Checker<'_> {
     /// a conditional, an indexed access or `NoInfer` over a bound parameter
     /// is the type it comes to. `t` itself where it mentions none.
     pub fn instantiate_by_names(&mut self, t: TypeId, names: &[(String, TypeId)]) -> TypeId {
-        if names.is_empty() || !self.could_contain_type_variables(t, &mut Default::default()) {
+        if names.is_empty() || !self.could_contain_type_variables(t) {
             return t;
         }
         let m = self.mapper(crate::mapper::Mapper::Names(names.to_vec()));
@@ -192,7 +192,7 @@ impl Checker<'_> {
     /// `t` with every type parameter it still mentions read at its
     /// constraint, resolved as an instantiation is.
     pub fn instantiate_at_constraints(&mut self, t: TypeId) -> TypeId {
-        if !self.could_contain_type_variables(t, &mut Default::default()) {
+        if !self.could_contain_type_variables(t) {
             return t;
         }
         let m = self.mapper(crate::mapper::Mapper::Constraints);

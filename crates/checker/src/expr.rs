@@ -1371,7 +1371,7 @@ impl<'a> Checker<'a> {
                 && let Some(contextual) = self.contextual_signature(d)
             {
                 let ret = self.return_type_of_signature(contextual);
-                if self.could_contain_type_variables(ret, &mut rustc_hash::FxHashMap::default()) {
+                if self.could_contain_type_variables(ret) {
                     if let Some(t) = self.context_free_types.get(&d) {
                         return *t;
                     }

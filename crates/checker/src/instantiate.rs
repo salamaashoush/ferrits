@@ -12,11 +12,29 @@ use crate::types::*;
 
 impl Checker<'_> {
     pub fn map_through(&mut self, m: MapperId, t: TypeId) -> TypeId {
+        // The two that hold lists are answered through a borrow: this runs
+        // for every type every instantiation reaches, and a clone of the
+        // mapper was an allocation each time.
+        match &self.mappers[m.0 as usize] {
+            Mapper::Array { sources, targets } => {
+                return match sources.iter().position(|s| *s == t) {
+                    Some(i) => targets.get(i).copied().unwrap_or(self.any),
+                    None => t,
+                };
+            }
+            Mapper::Names(_) => {
+                if !self.flags(t).intersects(TypeFlags::TYPE_PARAMETER) {
+                    return t;
+                }
+                let Some(sym) = self.ty(t).symbol else { return t };
+                let name = &self.symbols.get(sym).name;
+                let Mapper::Names(names) = &self.mappers[m.0 as usize] else { unreachable!("matched above") };
+                return names.iter().find(|(n, _)| n == name).map_or(t, |(_, to)| *to);
+            }
+            _ => {}
+        }
         match self.mappers[m.0 as usize].clone() {
-            Mapper::Array { sources, targets } => match sources.iter().position(|s| *s == t) {
-                Some(i) => targets.get(i).copied().unwrap_or(self.any),
-                None => t,
-            },
+            Mapper::Array { .. } | Mapper::Names(_) => unreachable!("answered above"),
             Mapper::Composite(first, second) => {
                 let x = self.map_through(first, t);
                 self.instantiate_type(x, Some(second))
@@ -48,13 +66,6 @@ impl Checker<'_> {
                     None => self.unknown,
                 }
             }
-            Mapper::Names(names) => {
-                if !self.flags(t).intersects(TypeFlags::TYPE_PARAMETER) {
-                    return t;
-                }
-                let Some(name) = self.ty(t).symbol.map(|s| self.symbols.get(s).name.clone()) else { return t };
-                names.iter().find(|(n, _)| *n == name).map_or(t, |(_, to)| *to)
-            }
         }
     }
 
@@ -67,7 +78,7 @@ impl Checker<'_> {
 
     pub fn instantiate_type(&mut self, t: TypeId, mapper: Option<MapperId>) -> TypeId {
         let Some(m) = mapper else { return t };
-        if !self.could_contain_type_variables(t, &mut FxHashMap::default()) {
+        if !self.could_contain_type_variables(t) {
             return t;
         }
         // A hundred nested instantiations, or five million for one statement
@@ -234,8 +245,9 @@ impl Checker<'_> {
     /// whole type instantiates another one is.
     pub(crate) fn instantiate_type_with_alias(&mut self, t: TypeId, m: MapperId, alias: Option<Alias>) -> TypeId {
         let Some(alias) = alias else { return self.instantiate_type(t, Some(m)) };
-        let alias_has_variables = self.ty(t).alias.as_ref().is_some_and(|a| a.args.iter().any(|x| self.could_contain_type_variables(*x, &mut FxHashMap::default())));
-        if !self.could_contain_type_variables(t, &mut FxHashMap::default()) && !alias_has_variables {
+        let alias_args = self.ty(t).alias.as_ref().map(|a| a.args.clone()).unwrap_or_default();
+        let alias_has_variables = alias_args.iter().any(|x| self.could_contain_type_variables(*x));
+        if !self.could_contain_type_variables(t) && !alias_has_variables {
             return t;
         }
         if self.instantiation_depth == 100 || self.instantiation_count >= 5_000_000 {
@@ -336,29 +348,54 @@ impl Checker<'_> {
 
     /// Whether a type may mention a type parameter, which is when
     /// instantiating it can change it.
-    pub(crate) fn could_contain_type_variables(&self, t: TypeId, seen: &mut FxHashMap<TypeId, bool>) -> bool {
-        if let Some(v) = seen.get(&t) {
+    pub fn could_contain_type_variables(&mut self, t: TypeId) -> bool {
+        if let Some(v) = self.could_contain.get(&t) {
             return *v;
         }
-        seen.insert(t, false);
+        let mut exact = true;
+        let v = self.could_contain_walk(t, &mut FxHashMap::default(), &mut exact);
+        if exact {
+            self.could_contain.insert(t, v);
+        }
+        v
+    }
+
+    /// `exact` is cleared by an answer that may change: one read while a
+    /// type it reaches was still being walked, or one given for a reference
+    /// whose arguments are not resolved yet.
+    fn could_contain_walk(&self, t: TypeId, seen: &mut FxHashMap<TypeId, Option<bool>>, exact: &mut bool) -> bool {
+        if let Some(v) = self.could_contain.get(&t) {
+            return *v;
+        }
+        if let Some(v) = seen.get(&t) {
+            return v.unwrap_or_else(|| {
+                *exact = false;
+                false
+            });
+        }
+        seen.insert(t, None);
         let ty = self.ty(t);
         let v = ty.flags.intersects(TypeFlags::INSTANTIABLE)
-            || ty.alias.as_ref().is_some_and(|a| a.args.iter().any(|x| self.could_contain_type_variables(*x, seen)))
+            || ty.alias.as_ref().is_some_and(|a| a.args.iter().any(|x| self.could_contain_walk(*x, seen, exact)))
             || match &ty.data {
                 TypeData::Union { types, .. } | TypeData::Intersection { types } => {
-                    types.iter().any(|x| self.could_contain_type_variables(*x, seen))
+                    types.iter().any(|x| self.could_contain_walk(*x, seen, exact))
                 }
                 TypeData::Object(ObjectKind::Reference { node: None, resolved_type_arguments: Some(args), .. }) => {
-                    args.iter().any(|x| self.could_contain_type_variables(*x, seen))
+                    args.iter().any(|x| self.could_contain_walk(*x, seen, exact))
+                }
+                TypeData::Object(ObjectKind::Reference { node: None, .. }) => {
+                    *exact = false;
+                    true
                 }
                 // An anonymous type may name its enclosing declaration's type
                 // parameters in any member, and a deferred reference in any
                 // argument; finding out means resolving them.
                 TypeData::Object(ObjectKind::Anonymous { .. } | ObjectKind::Mapped { .. } | ObjectKind::Reference { .. }) => true,
-                TypeData::TemplateLiteral { types, .. } => types.iter().any(|x| self.could_contain_type_variables(*x, seen)),
+                TypeData::TemplateLiteral { types, .. } => types.iter().any(|x| self.could_contain_walk(*x, seen, exact)),
                 _ => false,
             };
-        seen.insert(t, v);
+        seen.insert(t, Some(v));
         v
     }
 

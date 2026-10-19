@@ -8,7 +8,6 @@
 use oxc_ast::AstKind;
 use oxc_ast::ast::*;
 use oxc_syntax::node::NodeId;
-use rustc_hash::FxHashMap;
 
 use crate::checker::Checker;
 use crate::expr::CheckMode;
@@ -470,7 +469,7 @@ impl<'a> Checker<'a> {
         let flags = if skip_binding_patterns { crate::contextual::ContextFlags::SKIP_BINDING_PATTERNS } else { crate::contextual::ContextFlags::NONE };
         if let Some(contextual) = self.get_contextual_type_ex(f, node, flags) {
             let inference_target = self.return_type_of_signature(signature);
-            if self.could_contain_type_variables(inference_target, &mut FxHashMap::default()) {
+            if self.could_contain_type_variables(inference_target) {
                 let outer = self.get_inference_context(f, node);
                 // A return type inference from a binding pattern only shapes
                 // the contextual types of the arguments; it cannot stand on
@@ -519,20 +518,20 @@ impl<'a> Checker<'a> {
             }
         }
         if let Some(this_type) = self.this_type_of_signature(signature)
-            && self.could_contain_type_variables(this_type, &mut FxHashMap::default())
+            && self.could_contain_type_variables(this_type)
         {
             let this_arg = self.this_argument_type(f, node);
             self.infer_types(ctx, this_arg, this_type, P_NONE, false);
         }
         for (i, arg) in args.iter().enumerate().take(arg_count) {
             let param_type = self.type_at_position(signature, i);
-            if self.could_contain_type_variables(param_type, &mut FxHashMap::default()) {
+            if self.could_contain_type_variables(param_type) {
                 let arg_type = self.check_argument_with_contextual_type(f, arg, param_type, Some(ctx), mode);
                 self.infer_types(ctx, arg_type, param_type, P_NONE, false);
             }
         }
         if let Some(r) = rest_type
-            && self.could_contain_type_variables(r, &mut FxHashMap::default())
+            && self.could_contain_type_variables(r)
         {
             let spread = self.get_spread_argument_type(f, args, arg_count..args.len(), r, Some(ctx), mode);
             self.infer_types(ctx, spread, r, P_NONE, false);

@@ -114,6 +114,9 @@ pub struct Checker<'a> {
     pub types: Vec<Type>,
     pub signatures: Vec<Signature>,
     pub mappers: Vec<Mapper>,
+    /// `couldContainTypeVariables` per type, where the answer cannot change:
+    /// the Go source keeps it in the type's object flags.
+    pub(crate) could_contain: FxHashMap<TypeId, bool>,
     pub links: FxHashMap<SymbolId, SymbolLinks>,
     pub diagnostics: Vec<Diagnostic>,
     pub(crate) resolved: FxHashMap<TypeId, Resolved>,
@@ -302,6 +305,7 @@ impl<'a> Checker<'a> {
             types: Vec::new(),
             signatures: Vec::new(),
             mappers: Vec::new(),
+            could_contain: FxHashMap::default(),
             links: FxHashMap::default(),
             diagnostics: Vec::new(),
             resolved: FxHashMap::default(),

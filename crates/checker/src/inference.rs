@@ -328,7 +328,7 @@ impl Checker<'_> {
 
     /// `inferFromTypes`.
     fn infer_from_types(&mut self, n: &mut State, source: TypeId, target: TypeId) {
-        if !self.could_contain_type_variables(target, &mut FxHashMap::default()) || self.is_no_infer_type(target) {
+        if !self.could_contain_type_variables(target) || self.is_no_infer_type(target) {
             return;
         }
         if source == self.wildcard {
@@ -1084,7 +1084,7 @@ impl Checker<'_> {
             return vec![(st, tt)];
         }
         let tr = self.return_type_of_signature(target);
-        if self.could_contain_type_variables(tr, &mut FxHashMap::default()) {
+        if self.could_contain_type_variables(tr) {
             let sr = self.return_type_of_signature(source);
             return vec![(sr, tr)];
         }
