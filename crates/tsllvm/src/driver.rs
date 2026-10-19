@@ -1427,16 +1427,39 @@ fn gl_libraries(ir: &str) -> Vec<String> {
     if !graphics && !windows {
         return Vec::new();
     }
-    if !graphics { return vec!["-lSDL3".to_string()]; }
-    if cfg!(target_os = "macos") {
-        ["Cocoa", "IOKit", "CoreVideo", "OpenGL"]
-            .iter()
-            .flat_map(|f| ["-framework".to_string(), (*f).to_string()])
-            .chain(["-lSDL3".to_string()])
-            .collect()
+    if graphics { graphics_libraries() } else { sdl_libraries() }
+}
+
+/// SDL3 alone, which is what a window and an audio device link.
+pub fn sdl_libraries() -> Vec<String> {
+    sdl_search_dir().map(|d| format!("-L{}", d.display())).into_iter().chain(["-lSDL3".to_string()]).collect()
+}
+
+/// SDL3 and the GL raylib draws through: a library on Linux, four frameworks
+/// on a Mac.
+pub fn graphics_libraries() -> Vec<String> {
+    let gl: Vec<String> = if cfg!(target_os = "macos") {
+        ["Cocoa", "IOKit", "CoreVideo", "OpenGL"].iter().flat_map(|f| ["-framework".to_string(), (*f).to_string()]).collect()
     } else {
-        vec!["-lGL".to_string(), "-lSDL3".to_string()]
+        vec!["-lGL".to_string()]
+    };
+    gl.into_iter().chain(sdl_libraries()).collect()
+}
+
+/// Where SDL3 is on a Mac, which is Homebrew's prefix rather than anywhere
+/// Apple's linker searches: `/opt/homebrew` on Apple silicon, `/usr/local` on
+/// Intel, and `HOMEBREW_PREFIX` for a prefix of its own. Elsewhere the
+/// library is the system's and the default search finds it.
+fn sdl_search_dir() -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return None;
     }
+    std::env::var_os("HOMEBREW_PREFIX")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain(["/opt/homebrew", "/usr/local"].map(PathBuf::from))
+        .map(|p| p.join("lib"))
+        .find(|d| d.join("libSDL3.dylib").exists())
 }
 
 /// Whether this program can open the Skia shim, which is what makes ICU its
@@ -1465,8 +1488,42 @@ fn draws_2d(ir: &str) -> bool {
 /// cannot, taking `-rdynamic` and nothing narrower, so a cross build publishes
 /// the whole program instead: more of `.dynsym`, and the same answer to every
 /// `dlsym` the named prefixes would have given.
+///
+/// Apple's linker spells all three differently, and they are written here in
+/// the ELF spelling and translated once rather than at each place that asks.
+/// A C symbol carries a leading underscore in Mach-O. An export list is
+/// `-exported_symbol`, which takes the same wildcards, and it is also what
+/// keeps a symbol LTO would otherwise make private to the executable. And
+/// there is no `--as-needed` to switch off: a library is dropped only by
+/// `-dead_strip_dylibs`, which `-needed_library` is the exception to.
 fn published(tc: &Toolchain, flags: impl Iterator<Item = String>) -> Vec<String> {
     let flags: Vec<String> = flags.collect();
+    if !tc.cross() && cfg!(target_os = "macos") {
+        let mut needed = false;
+        return flags
+            .into_iter()
+            .filter_map(|f| {
+                if f == "-Wl,--no-as-needed" {
+                    needed = true;
+                    return None;
+                }
+                if f == "-Wl,--as-needed" {
+                    needed = false;
+                    return None;
+                }
+                if let Some(p) = f.strip_prefix("-Wl,--export-dynamic-symbol=") {
+                    return Some(format!("-Wl,-exported_symbol,_{p}"));
+                }
+                if let Some(sym) = f.strip_prefix("-Wl,-u,").or_else(|| f.strip_prefix("-Wl,--undefined=")) {
+                    return Some(format!("-Wl,-u,_{sym}"));
+                }
+                if needed && !f.starts_with('-') {
+                    return Some(format!("-Wl,-needed_library,{f}"));
+                }
+                Some(f)
+            })
+            .collect();
+    }
     if !tc.cross() || !flags.iter().any(|f| f.starts_with("-Wl,--export-dynamic-symbol=")) {
         return flags;
     }

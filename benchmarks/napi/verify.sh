@@ -16,7 +16,12 @@ work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 
 cargo build --release --quiet || exit 1
 cp benchmarks/napi/addon.d.ts "$work/"
-clang -O2 -shared -fPIC -I "$INC" -o "$work/addon.node" benchmarks/napi/addon.c || exit 1
+# An addon's `napi_*` are the host's, bound when it is loaded. ELF leaves an
+# undefined symbol in a shared object for the loader by default; Mach-O has
+# to be told, which is what node-gyp's own macOS builds pass.
+undefined=()
+[ "$(uname)" = Darwin ] && undefined=(-undefined dynamic_lookup)
+clang -O2 -shared -fPIC ${undefined[@]+"${undefined[@]}"} -I "$INC" -o "$work/addon.node" benchmarks/napi/addon.c || exit 1
 cp benchmarks/napi/addon.ts "$work/"
 
 node benchmarks/napi/addon.mjs "$work/addon.node" > "$work/theirs" 2>&1

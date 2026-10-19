@@ -26,6 +26,11 @@ fn bounded(command: &mut Command) -> Output {
     Output { status, stdout, stderr }
 }
 
+// Apple's AddressSanitizer has no leak checker and aborts on being asked for
+// one, so a Mac runs the same programs with everything else it checks.
+const ASAN_OPTIONS: &str =
+    if cfg!(target_os = "macos") { "halt_on_error=1" } else { "detect_leaks=1:halt_on_error=1" };
+
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -64,7 +69,7 @@ fn native_window_ownership_and_event_lifetimes() {
         let executable = scratch.0.join(if sanitize { "sanitized" } else { "native" });
         let mut build = Command::new("clang");
         build.current_dir(&root).args(["-std=c23", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-UNDEBUG",
-            "-Iruntime", "-Iruntime/vendor/sdl3/include", "tests/window/native.c", "runtime/window_sdl.c", "-lSDL3"]);
+            "-Iruntime", "-Iruntime/vendor/sdl3/include", "tests/window/native.c", "runtime/window_sdl.c"]).args(tsllvm::driver::sdl_libraries());
         if sanitize {
             build.args(["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer"]);
         }
@@ -75,7 +80,7 @@ fn native_window_ownership_and_event_lifetimes() {
         ] {
             let output = Command::new(&executable).args(arguments)
                 .env("SDL_VIDEODRIVER", driver).env("SDL_AUDIODRIVER", "dummy")
-                .env("ASAN_OPTIONS", "detect_leaks=1:halt_on_error=1")
+                .env("ASAN_OPTIONS", ASAN_OPTIONS)
                 .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
                 .output().unwrap();
             assert_eq!(success(output), expected);
@@ -103,10 +108,14 @@ fn raylib_uses_the_shared_window_owner() {
         .args(["-std=c23", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-UNDEBUG",
             "-Iruntime", "-Iruntime/vendor/raylib", "-Iruntime/vendor/sdl3/include"])
         .args(definitions).args(["tests/window/native.c", "runtime/window_sdl.c"])
-        .args(&objects).args(["-lSDL3", "-lGL", "-lm"])
+        .args(&objects).args(tsllvm::driver::graphics_libraries()).arg("-lm")
         .arg("-o").arg(&executable).output().unwrap());
+    // `offscreen` makes its GL context through EGL, which macOS does not
+    // have. Every window here is created hidden, so Cocoa's driver gives the
+    // same context with nothing on the screen.
+    let video = if cfg!(target_os = "macos") { "cocoa" } else { "offscreen" };
     let output = Command::new(executable).arg("--raylib-coexistence")
-        .env("SDL_VIDEODRIVER", "offscreen").env("SDL_AUDIODRIVER", "dummy")
+        .env("SDL_VIDEODRIVER", video).env("SDL_AUDIODRIVER", "dummy")
         .output().unwrap();
     assert_eq!(success(output), "raylib window coexistence verified\n");
 }
@@ -195,11 +204,11 @@ fn window_close_settles_reads_before_signal_finalizers() {
         success(Command::new(compiler).args(arguments).current_dir(&root)
             .args(&flags).args(vendor_include()).arg("-Iruntime")
             .arg("tests/window/cancel_finalizer.c").args(objects)
-            .args(["-lSDL3", "-lm"])
+            .args(tsllvm::driver::sdl_libraries()).arg("-lm")
             .arg(if cfg!(target_os = "macos") { "-lc++" } else { "-lstdc++" })
             .arg("-o").arg(&executable).output().unwrap());
         let output = bounded(Command::new(executable).env("SDL_VIDEODRIVER", "dummy")
-            .env("ASAN_OPTIONS", "detect_leaks=1:halt_on_error=1")
+            .env("ASAN_OPTIONS", ASAN_OPTIONS)
             .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1"));
         assert_eq!(success(output), "window cancellation finalizers verified\n");
     }
@@ -212,8 +221,8 @@ fn typed_window_events_preserve_sdl_payloads() {
     let library = scratch.0.join("events.so");
     success(Command::new("clang").current_dir(&root)
         .args(["-std=c23", "-O1", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
-            "-Iruntime/vendor/sdl3/include", "tests/window/events.c", "-lSDL3", "-o"])
-        .arg(&library).output().unwrap());
+            "-Iruntime/vendor/sdl3/include", "tests/window/events.c"]).args(tsllvm::driver::sdl_libraries())
+        .arg("-o").arg(&library).output().unwrap());
     for (mode, flags) in [
         ("normal", vec![]), ("rc", vec!["--rc-check"]),
         ("strict", vec!["--strict-f64"]), ("sanitize", vec!["--sanitize"]),
@@ -235,8 +244,8 @@ fn typed_window_calls_survive_sdl_reentry() {
     let library = scratch.0.join("reentrant.so");
     success(Command::new("clang").current_dir(&root)
         .args(["-std=c23", "-O1", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
-            "-Iruntime/vendor/sdl3/include", "tests/window/reentrant.c", "-lSDL3", "-o"])
-        .arg(&library).output().unwrap());
+            "-Iruntime/vendor/sdl3/include", "tests/window/reentrant.c"]).args(tsllvm::driver::sdl_libraries())
+        .arg("-o").arg(&library).output().unwrap());
     for (mode, flags) in [
         ("normal", vec![]), ("rc", vec!["--rc-check"]),
         ("sanitize", vec!["--sanitize"]),
