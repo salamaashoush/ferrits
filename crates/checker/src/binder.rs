@@ -66,6 +66,9 @@ pub struct Symbols {
     pub globals: SymbolTable,
     /// Per file, the symbol of a module file, holding its exports.
     pub file_symbols: Vec<Option<SymbolId>>,
+    /// The other way: the file a module's symbol is. Asked of every object
+    /// a view is made of, where a scan of every file was most of a view.
+    pub symbol_files: FxHashMap<SymbolId, FileId>,
     /// The symbol a declaration made where it is not a binding: a member, a
     /// signature, an anonymous type or object literal.
     pub declared: FxHashMap<Decl, SymbolId>,
@@ -327,6 +330,7 @@ fn bind_exports(s: &mut Symbols, file: FileId, f: &SourceFile<'_>) {
     let module = s.add(Symbol::new(SymbolFlags::VALUE_MODULE, format!("\"{}\"", f.name)));
     s.get_mut(module).exports = Some(SymbolTable::default());
     s.file_symbols[file as usize] = Some(module);
+    s.symbol_files.insert(module, file);
     bind_module_statements(s, file, f, module, &f.program.body, false);
 }
 

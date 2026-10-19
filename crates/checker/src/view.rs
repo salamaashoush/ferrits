@@ -230,9 +230,9 @@ impl Checker<'_> {
         }
         let symbol = self.ty(t).symbol;
         if let Some(s) = symbol
-            && let Some(file) = self.symbols.file_symbols.iter().position(|m| *m == Some(s))
+            && let Some(&file) = self.symbols.symbol_files.get(&s)
         {
-            return TypeView::Namespace(file as crate::symbol::FileId);
+            return TypeView::Namespace(file);
         }
         let declaration = |c: &Self, s| c.symbols.get(s).declarations.first().copied();
         match self.ty(t).data.clone() {
