@@ -10,6 +10,10 @@ use super::pack::{
 use crate::target::Wasm;
 use crate::toolchain::Toolchain;
 
+/// What marks the unit whose contracted multiply-adds are made exact fused
+/// ones, for a target whose backend would otherwise split them.
+pub const FUSED: &str = "-DTSLLVM_FUSED_MULADD=1";
+
 /// One translation unit of the runtime: where it is, what it is compiled with,
 /// and whether anyone here edits it.
 pub struct Unit {
@@ -741,10 +745,19 @@ pub fn runtime_units(
     // becomes an FMA and node answers `Math.tan(7.25)` one ulp from the
     // unfused 1.4492795301268255. x86-64's baseline has no FMA, so there the
     // two agree and the project's `off` stays.
+    //
+    // WebAssembly answers as AArch64 does. Its backend has no FMA and lowers
+    // every multiply-add clang contracts as a multiply and an add, so the unit
+    // is contracted where clang would contract it and each of those is then
+    // made an exact `fma`, which wasi-libc computes in software:
+    // `objects::compile_fused`. The define is what says so, and keys the
+    // object apart from an unfused one.
+    let wasm = tc.wasm.is_some();
     let fdlibm_flags: Vec<String> = cxx_nothrow_flags
         .iter()
         .cloned()
-        .chain(aarch64.then(|| "-ffp-contract=on".to_string()))
+        .chain((aarch64 || wasm).then(|| "-ffp-contract=on".to_string()))
+        .chain(wasm.then(|| FUSED.to_string()))
         .collect();
     for (i, p) in vendored_cxx.iter().enumerate() {
         let name = VENDOR_CXX_UNITS[i];

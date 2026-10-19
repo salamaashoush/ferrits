@@ -519,6 +519,13 @@ pub(super) fn object_cache(cache: PathBuf, units: &[&Unit], tc: &Toolchain) -> P
             done(running.remove(0));
         }
         let u = units[i];
+        if u.flags.iter().any(|f| f == super::units::FUSED) {
+            if let Err(e) = compile_fused(tc, u, &staging.join(&u.obj)) {
+                let _ = std::fs::remove_dir_all(&lock);
+                fail(&format!("clang failed to compile {}: {e}", u.src.display()))
+            }
+            continue;
+        }
         let mut cmd = if u.asm {
             // From the runtime's root and by the unit's name, which is the
             // path the object's file symbol records, so an object is the same
@@ -552,6 +559,44 @@ pub(super) fn object_cache(cache: PathBuf, units: &[&Unit], tc: &Toolchain) -> P
         return staging;
     }
     cache
+}
+
+/// A unit whose contracted multiply-adds are made exact fused ones.
+///
+/// Through the IR, because nothing on the command line says it: clang marks a
+/// multiply and an add it may fuse as `llvm.fmuladd`, and a backend with no
+/// FMA, WebAssembly's, splits every one. `llvm.fma` may not be split, and
+/// lowers to the C library's `fma`, which is exact. So the fused points are
+/// clang's own, the ones AArch64 fuses in hardware.
+fn compile_fused(tc: &Toolchain, u: &Unit, obj: &Path) -> Result<(), String> {
+    let ll = obj.with_extension("ll");
+    let status = tc
+        .command(u.cxx)
+        .args(&u.flags)
+        .args(vendor_include())
+        .args(["-S", "-emit-llvm"])
+        .arg(&u.src)
+        .arg("-o")
+        .arg(&ll)
+        .status()
+        .map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err("to IR".into());
+    }
+    let ir = std::fs::read_to_string(&ll).map_err(|e| e.to_string())?;
+    let fused = ir.replace("@llvm.fmuladd.f64", "@llvm.fma.f64").replace("@llvm.fmuladd.f32", "@llvm.fma.f32");
+    std::fs::write(&ll, fused).map_err(|e| e.to_string())?;
+    let status = tc
+        .command(false)
+        .args(u.flags.iter().filter(|f| !f.starts_with("-std=")))
+        .args(["-Wno-override-module", "-c"])
+        .arg(&ll)
+        .arg("-o")
+        .arg(obj)
+        .status()
+        .map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(&ll);
+    if status.success() { Ok(()) } else { Err("from IR".into()) }
 }
 
 /// The program's own copy of ICU's data, sliced to what it reaches.
