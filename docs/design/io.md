@@ -587,8 +587,24 @@ descriptor for the same inode. The descriptor keeps the loop up while any
 watcher is referenced and only wakes it once every one is `unref`ed. `close`
 stops the events at once and emits `close` on the next tick, node's order. It
 is `runtime/fswatch.c` on its own so a WebAssembly build refuses it while
-compiling, and Darwin, where libuv watches a directory through FSEvents and a
-file through kqueue, throws naming that rather than answering differently.
+compiling.
+
+Darwin is libuv's other reading, and the same file. A directory is an FSEvents
+stream with libuv's flags and its 50 ms latency, filtered and worded as
+`uv__fsevents_event_cb` does: an entry by its name, nothing deeper, the
+directory itself by its own name and never as a rename. A file is the
+kernel's vnode events through a dispatch source, `change` for an attribute or
+an extension and `rename` for anything else, named by `F_GETPATH`. The source
+is armed on the next tick, which is when libuv adds its kqueue filter, so an
+append the program makes before it yields is one neither reports. Both run on
+a serial dispatch queue that touches nothing counted: an event is plain bytes
+on a locked list, and one `tsi_pool_post` per batch wakes the loop, where the
+listeners run. A referenced watcher holds the loop through `tsi_pool_hold`.
+CoreServices is opened with `dlopen`, as libuv opens it, so a program that
+never watches a directory links nothing new. `tests/conformance/fs_watch.ts`
+watches a directory it named and waits before watching, because FSEvents
+reports the directory by name and may report a change made just before the
+stream started.
 
 `spawnSync` answers the run as node's record: `status`, `signal`, `output`,
 `pid`, `stdout` and `stderr`, with `error` in front only where the child never
