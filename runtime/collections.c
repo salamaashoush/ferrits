@@ -1409,7 +1409,7 @@ static inline MapEntry *map_find_num(TsMap *m, uint32_t h, double kn, int nan) {
 // which is what `m.get(keys[i])` hits every time; a key spelled twice pays
 // this call and the `memcmp` it makes either way.
 __attribute__((noinline)) static int str_key_eq(TsString *a, TsString *b) {
-  return a->len == b->len && memcmp(tsi_bytes(a), tsi_bytes(b), (size_t)a->len) == 0;
+  return a->len == b->len && tsi_bytes_eq(tsi_bytes(a), tsi_bytes(b), (size_t)a->len);
 }
 
 // A table keyed by strings never holds `undefined`, a store of one being a

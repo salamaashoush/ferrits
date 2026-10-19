@@ -55,6 +55,36 @@
 // away without the bug going away with it: a relaxed atomic increment from two
 // threads is a lost update that no sanitiser calls a race. Making it plain is
 // what keeps `--tsan` able to say so.
+// Whether two byte ranges of one length are equal, without a call for the
+// short ones. A table's keys and a program's identifiers are a few bytes to a
+// few dozen, and `memcmp` paid a call into the C library and its length
+// dispatch for each, nearly 2% of tsc-ts. Two loads from each end cover any
+// length up to twice the load's width, overlapping in the middle.
+static inline int tsi_bytes_eq(const char *x, const char *y, size_t n) {
+  if (n >= 8 && n <= 16) {
+    uint64_t a, b, c, d;
+    memcpy(&a, x, 8);
+    memcpy(&b, y, 8);
+    memcpy(&c, x + n - 8, 8);
+    memcpy(&d, y + n - 8, 8);
+    return ((a ^ b) | (c ^ d)) == 0;
+  }
+  if (n >= 4 && n < 8) {
+    uint32_t a, b, c, d;
+    memcpy(&a, x, 4);
+    memcpy(&b, y, 4);
+    memcpy(&c, x + n - 4, 4);
+    memcpy(&d, y + n - 4, 4);
+    return ((a ^ b) | (c ^ d)) == 0;
+  }
+  if (n < 4) {
+    for (size_t i = 0; i < n; i++)
+      if (x[i] != y[i]) return 0;
+    return 1;
+  }
+  return memcmp(x, y, n) == 0;
+}
+
 // A count read for a test rather than for a change.
 //
 // Atomic for the reason the reads inside the two below are: a value that has

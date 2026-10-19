@@ -991,7 +991,8 @@ TsString *ts_str_concat_n(TsString **parts, int64_t n) {
 // The bytes of two strings of one length, out of line so that what is left of
 // `ts_str_eq` is small enough for the link-time pass to put at every call.
 __attribute__((noinline)) static int32_t str_eq_bytes(TsString *a, TsString *b) {
-  return memcmp(ts_str_flatten(a), ts_str_flatten(b), (size_t)a->len) == 0;
+  const char *x = ts_str_flatten(a);
+  return tsi_bytes_eq(x, ts_str_flatten(b), (size_t)a->len);
 }
 
 // Against a literal, which is most comparisons, the length is a constant once
@@ -1531,7 +1532,7 @@ int32_t ts_str_starts_with(TsString *s, TsString *p, double at) {
   ts_str_flatten(s);
   int64_t from = byte_at(s, tsi_clamp_index(at < 0 ? 0 : at, s->u16len));
   return s->len - from >= p->len &&
-         memcmp(s->data + from, ts_str_flatten(p), (size_t)p->len) == 0;
+         tsi_bytes_eq(s->data + from, ts_str_flatten(p), (size_t)p->len);
 }
 
 int32_t ts_str_ends_with(TsString *s, TsString *p, double end, int32_t has_end) {
@@ -1539,7 +1540,7 @@ int32_t ts_str_ends_with(TsString *s, TsString *p, double end, int32_t has_end) 
   int64_t stop =
       has_end ? byte_at(s, tsi_clamp_index(end < 0 ? 0 : end, s->u16len)) : s->len;
   return stop >= p->len &&
-         memcmp(s->data + stop - p->len, ts_str_flatten(p), (size_t)p->len) == 0;
+         tsi_bytes_eq(s->data + stop - p->len, ts_str_flatten(p), (size_t)p->len);
 }
 
 int32_t ts_str_includes(TsString *s, TsString *n, double at) {
