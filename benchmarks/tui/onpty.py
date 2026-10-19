@@ -24,19 +24,39 @@ def run(argv, cols, rows, env=None, feed=b"", settle=0.10):
         argv, stdin=slave, stdout=slave, stderr=err_w,
         preexec_fn=child, close_fds=True, env=e,
     )
-    os.close(slave)
     os.close(err_w)
-    if feed:
-        # After the program has opened the terminal and put it in raw mode.
-        # Written before that, the bytes are still delivered -- the tty buffers
-        # them -- but they arrive through the line discipline the program is
-        # about to replace, and `\r` would become `\n` on the way.
-        time.sleep(0.25)
-        os.write(master, feed)
 
     out = bytearray()
     err = bytearray()
     live = {master, err_r}
+
+    def drain(timeout):
+        ready, _, _ = select.select(list(live), [], [], timeout)
+        for fd in ready:
+            try:
+                d = os.read(fd, 1 << 20)
+            except OSError:
+                d = b""
+            if not d:
+                live.discard(fd)
+                continue
+            (out if fd == master else err).extend(d)
+
+    if feed:
+        # After the program has put the terminal in raw mode. Written before
+        # that, the bytes are still delivered -- the tty buffers them -- but
+        # they arrive through the line discipline the program is about to
+        # replace: echoed back, and `\r` made `\n` on the way. A fixed pause
+        # was a guess that a sanitised build under the gate's load outlasted,
+        # so this waits for the terminal itself to say canonical mode is off.
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and p.poll() is None:
+            if not termios.tcgetattr(slave)[3] & termios.ICANON:
+                break
+            drain(0.005)
+        os.write(master, feed)
+    os.close(slave)
+
     deadline = time.monotonic() + 30
     while live and time.monotonic() < deadline:
         ready, _, _ = select.select(list(live), [], [], 0.25)
