@@ -54,24 +54,24 @@ ASYNC="tests/conformance/basic.ts tests/conformance/fs_promises.ts
 
 stage=runtime/tests/linux/stage
 rm -rf "$stage"; mkdir -p "$stage"
+# The IR is emitted for Linux on this machine's architecture, which is what
+# the container is: what the compiler settles while compiling, the platform
+# `process.platform` names among it, is the container's and not the host's.
+TARGET=()
+[ "$(uname -s)" = Linux ] || TARGET=(--target "$(uname -m | sed 's/arm64/aarch64/')-linux-gnu")
 for c in $CASES; do
-  "$BIN" build --emit=llvm-ir "examples/$c.ts" > "$stage/$c.ll" 2>/dev/null || exit 1
+  "$BIN" build "${TARGET[@]}" --emit=llvm-ir "examples/$c.ts" > "$stage/$c.ll" 2>/dev/null || exit 1
   "$BIN" build "examples/$c.ts" -o "$stage/host-$c" >/dev/null 2>&1 || exit 1
   "$stage/host-$c" > "$stage/$c.expected" 2>&1
   rm -f "$stage/host-$c"
 done
 for f in $ASYNC; do
   c=$(basename "$f" .ts)
-  "$BIN" build --emit=llvm-ir "$f" > "$stage/$c.ll" 2>/dev/null || exit 1
+  "$BIN" build "${TARGET[@]}" --emit=llvm-ir "$f" > "$stage/$c.ll" 2>/dev/null || exit 1
   "$BIN" build "$f" -o "$stage/host-$c" >/dev/null 2>&1 || exit 1
   (cd "$stage" && "./host-$c" > "$c.expected" 2>&1)
   rm -f "$stage/host-$c"
   CASES="$CASES $c"
-done
-# node names the platform in one message `url.ts` reaches, and so does the
-# runtime, so a Mac's answer is Linux's but for that word.
-for e in "$stage"/*.expected; do
-  sed -i.bak 's/or empty on darwin$/or empty on linux/' "$e" && rm -f "$e.bak"
 done
 
 # The translation units and the flags each takes, from the compiler's own

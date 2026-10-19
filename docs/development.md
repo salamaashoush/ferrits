@@ -299,7 +299,7 @@ gate or a measurement reaches for:
   leaves the time against bun out of the verdict.
 - **The Mac's gate needs**: SDL3 from Homebrew (the link adds Homebrew's
   `lib`), zig for every `--target` build including the cross-target unit
-  tests, wasi-sdk 34 for arm64 macOS under `~/.local/share/wasi-sdk-34`, and
+  tests and the IR the `linux` group hands its container, wasi-sdk 34 for arm64 macOS under `~/.local/share/wasi-sdk-34`, and
   a running colima for the `linux` group. The default colima VM of 2 CPUs and
   2 GiB is too small for the container's build; it runs at 8 and 16 GiB. Its
   own ledger is `site/src/data/ledger.macos.json`, because node's surface
