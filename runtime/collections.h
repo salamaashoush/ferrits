@@ -141,7 +141,7 @@ uint64_t tsi_map_word(const TsMap *m, int64_t i);
 void tsi_map_key_drop(TsMap *m, void *k);
 void ts_map_dup(TsMap *m);
 void ts_map_drop(TsMap *m);
-void tsi_map_trace(TsMap *m, TsVisit visit);
+void tsi_map_trace(TsMap *m, TsTrace *t);
 void tsi_map_release(TsMap *m);
 void tsi_map_free_blocks(TsMap *m);
 

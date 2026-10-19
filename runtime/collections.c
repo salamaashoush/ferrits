@@ -1997,19 +1997,15 @@ void tsi_map_free_blocks(TsMap *m) {
   tsi_bump_free(m, sizeof(TsMap));
 }
 
-void tsi_map_trace(TsMap *m, TsVisit visit) {
+void tsi_map_trace(TsMap *m, TsTrace *t) {
   for (int64_t i = 0; i < m->used; i++) {
     MapEntry *e = &m->entries[i];
     if (!e->live) continue;
     if (m->key_kind == TS_MAP_KEY_OBJ && m->kops) {
-      TsCounted *c = tsi_child_of(e->ks, m->kops->child);
-      if (c) visit(c);
+      tsi_trace_push(t, tsi_child_of(e->ks, m->kops->child));
     }
     const TsElemOps *vops = entry_vops(m, e);
-    if (vops) {
-      TsCounted *c = tsi_child_of(ts_load_ptr((const char *)&e->val), vops->child);
-      if (c) visit(c);
-    }
+    if (vops) tsi_trace_push(t, tsi_child_of(ts_load_ptr((const char *)&e->val), vops->child));
   }
 }
 

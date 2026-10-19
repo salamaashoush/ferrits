@@ -107,7 +107,7 @@ int32_t ts_target_dispatch(TsEventTarget *t, TsEvent *ev);
 // The collector's three, for the one runtime value besides an array that it
 // walks. A registration holds a closure, and a listener that captured the
 // target it is registered on is the cycle every emitter makes.
-void tsi_target_trace(void *p, TsVisit visit);
+void tsi_target_trace(void *p, TsTrace *t);
 void tsi_target_release(void *p);
 void tsi_target_free(void *p);
 

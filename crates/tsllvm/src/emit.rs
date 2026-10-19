@@ -1272,6 +1272,7 @@ impl<'a> Emitter<'a> {
         m.push_str("declare void @tsi_cycle_free(ptr)\n");
         m.push_str("declare i32 @tsi_traceable(ptr)\n");
         m.push_str("declare i32 @tsi_followed(ptr)\n");
+        m.push_str("declare void @tsi_trace_push(ptr, ptr)\n");
         let target = &self.target_attributes;
         let _ = writeln!(m, "\nattributes #0 = {{ nounwind mustprogress{target} }}");
         // The two a wasm function takes. Neither claims `mustprogress`: a
@@ -5558,8 +5559,8 @@ impl<'a> Emitter<'a> {
         Some(TS_OBJ_PLAIN | (id << 8) | flag)
     }
 
-    /// One layout's traversal: every child the collector can follow, handed to
-    /// the visitor it was given.
+    /// One layout's traversal: every child the collector can follow, added to
+    /// the work list it was given.
     ///
     /// The value arrives as its count rather than as itself, because that is
     /// what the collector holds and what a child's own traversal will be handed
@@ -5594,7 +5595,7 @@ impl<'a> Emitter<'a> {
             self.line(format!("br i1 {null}, label %{skip}, label %{go}"));
             let _ = writeln!(self.body, "{go}:");
             let hdr = self.child_header(&v, child);
-            self.line(format!("call void %visit(ptr {hdr})"));
+            self.line(format!("call void @tsi_trace_push(ptr %t, ptr {hdr})"));
             self.line(format!("br label %{skip}"));
             let _ = writeln!(self.body, "{skip}:");
         }
@@ -5602,7 +5603,7 @@ impl<'a> Emitter<'a> {
 
         let body = std::mem::replace(&mut self.body, saved);
         self.tmp = saved_tmp;
-        format!("\ndefine internal void @{sym}(ptr %h, ptr %visit) #0 {{\nentry:\n{body}}}\n")
+        format!("\ndefine internal void @{sym}(ptr %h, ptr %t) #0 {{\nentry:\n{body}}}\n")
     }
 
     /// A closure's one traced child: the environment it captured.
@@ -5615,7 +5616,7 @@ impl<'a> Emitter<'a> {
         self.rt_used("ts_function_property_prototype_child");
         self.rt_used("ts_function_property_map_child");
         let sym = trace_symbol(&FieldOwner::Closure);
-        format!("\ndefine internal void @{sym}(ptr %h, ptr %visit) #0 {{\nentry:\n  %object = getelementptr inbounds i8, ptr %h, i64 {TS_HDR}\n  %envslot = getelementptr inbounds %TsClosure, ptr %object, i32 0, i32 1\n  %env = load ptr, ptr %envslot\n  %absent = icmp eq ptr %env, null\n  br i1 %absent, label %properties, label %environment\nenvironment:\n  %header = getelementptr inbounds i8, ptr %env, i64 -{TS_HDR}\n  call void %visit(ptr %header)\n  br label %properties\nproperties:\n  %map = call ptr @ts_function_property_map_child(ptr %object)\n  call void %visit(ptr %map)\n  %prototype = call ptr @ts_function_property_prototype_child(ptr %object)\n  call void %visit(ptr %prototype)\n  ret void\n}}\n")
+        format!("\ndefine internal void @{sym}(ptr %h, ptr %t) #0 {{\nentry:\n  %object = getelementptr inbounds i8, ptr %h, i64 {TS_HDR}\n  %envslot = getelementptr inbounds %TsClosure, ptr %object, i32 0, i32 1\n  %env = load ptr, ptr %envslot\n  %absent = icmp eq ptr %env, null\n  br i1 %absent, label %properties, label %environment\nenvironment:\n  %header = getelementptr inbounds i8, ptr %env, i64 -{TS_HDR}\n  call void @tsi_trace_push(ptr %t, ptr %header)\n  br label %properties\nproperties:\n  %map = call ptr @ts_function_property_map_child(ptr %object)\n  call void @tsi_trace_push(ptr %t, ptr %map)\n  %prototype = call ptr @ts_function_property_prototype_child(ptr %object)\n  call void @tsi_trace_push(ptr %t, ptr %prototype)\n  ret void\n}}\n")
     }
 
     /// The environment is always traced; a property map may be untraced.

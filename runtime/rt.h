@@ -708,16 +708,27 @@ void *tsi_desc_identity(void *, int64_t);
 // Low two bits identify a tagged pointer; two bits per tag follow.
 #define TS_CHILD_TAGGED 3
 
-// What the collector hands each traced child to.
-typedef void (*TsVisit)(TsCounted *child);
+// The collector's work list, which a traversal adds each traced child to.
+//
+// A list rather than a visitor called per child: every edge of the walk was a
+// call through a pointer, a thread-local lookup on Darwin and a stack frame,
+// and a ring of two million nodes recursed off the end of the stack.
+typedef struct TsTrace {
+  TsCounted **data;
+  size_t len, cap;
+} TsTrace;
+
+// What every traversal hands a child to. Null is no child, so a traversal
+// need not test for it first.
+void tsi_trace_push(TsTrace *t, TsCounted *c);
 
 // One layout the cycle collector can walk, written by the emitter.
 //
-// `trace` hands every traced child to the visitor. `release` lets go of the
+// `trace` adds every traced child to the list. `release` lets go of the
 // children `trace` did *not* hand over and gives the block back, which is the
 // ordinary finaliser minus the part the trial decrement already accounted for.
 typedef struct TsTraceEntry {
-  void (*trace)(TsCounted *h, TsVisit visit);
+  void (*trace)(TsCounted *h, TsTrace *t);
   void (*release)(TsCounted *h);
   // The block, for the one case that has to give it back without running
   // `release`: a value whose own count reached zero while it was waiting in
@@ -749,10 +760,6 @@ int32_t tsi_traceable(TsCounted *h);
 int32_t tsi_followed(TsCounted *h);
 void tsi_collect_cycles(void);
 void tsi_cycle_finish(void);
-void tsi_mark_gray_child(TsCounted *c);
-void tsi_scan_black_child(TsCounted *c);
-void tsi_scan_child(TsCounted *c);
-void tsi_collect_child(TsCounted *c);
 
 // A typed array's element width, as the compiler's `ty::Prim` numbers it.
 //

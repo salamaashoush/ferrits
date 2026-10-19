@@ -594,16 +594,14 @@ int32_t ts_target_dispatch(TsEventTarget *t, TsEvent *ev) {
 // The collector's three. A registration holds a closure and a closure holds
 // what it captured, so a listener that captured the target it was registered
 // on is a cycle counting cannot break; this is what lets the walk through it.
-void tsi_target_trace(void *p, TsVisit visit) {
-  TsEventTarget *t = p;
-  for (TsTargetEntry *e = t->head; e; e = e->next) {
-    TsCounted *c = tsi_child_of(e->cb, TS_CHILD_OBJECT);
-    if (c) visit(c);
+void tsi_target_trace(void *p, TsTrace *t) {
+  TsEventTarget *target = p;
+  for (TsTargetEntry *e = target->head; e; e = e->next) {
+    tsi_trace_push(t, tsi_child_of(e->cb, TS_CHILD_OBJECT));
   }
   // A program's class over the target keeps its own fields in a block the
   // compiler laid out, and a listener it holds there is the same cycle.
-  TsCounted *block = tsi_child_of(t->ext, TS_CHILD_OBJECT);
-  if (block) visit(block);
+  tsi_trace_push(t, tsi_child_of(target->ext, TS_CHILD_OBJECT));
 }
 
 // Exactly what the walk did not take: a closure it followed is on the same

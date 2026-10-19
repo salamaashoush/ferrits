@@ -126,6 +126,10 @@ struct Collector {
   TsCounted **doomed;
   size_t doomed_len, doomed_cap;
 
+  // The walk's work list, kept from one collection to the next so that once
+  // it has grown to the graph's width a collection allocates nothing for it.
+  TsTrace walk;
+
   int finish_registered;
 };
 
@@ -217,22 +221,25 @@ static void *wrapped_value(const TsCounted *h) {
 // at the top. An array carries no layout number, its traversal being the same
 // whatever its elements are; what says its elements are references the walk can
 // follow is the element operations, which is the same thing its release reads.
-static int traceable(const TsCounted *h) {
+static inline int traceable(const TsCounted *h) {
   if (!h) return 0;
-  if (is_array(h)) {
+  switch (h->kind & TS_KIND_MASK) {
+  case TS_OBJ_ARRAY: {
     const TsArray *a = as_array(h);
     // A published array is immortal and walked by nobody; a layout and a
     // table say the same by losing `TS_TRACED` when they are published.
     return a->eops && a->eops->child != TS_CHILD_NONE && !a->owner
            && ((uint32_t)h->kind & TS_ARRAY_PUBLISHED) == 0;
   }
-  if (is_value_wrapper(h)) {
+  case TS_OBJ_DESC:
+  case TS_OBJ_IFACE: {
     const TsElemOps *ops = wrapped_ops(h);
     return ops && ops->child != TS_CHILD_NONE;
   }
-  if (is_target(h)) return 1;
-  if (is_map(h)) return ((uint32_t)h->kind & TS_TRACED) != 0;
-  return entry_of(h) != NULL;
+  case TS_OBJ_TARGET: return 1;
+  case TS_OBJ_MAP: return ((uint32_t)h->kind & TS_TRACED) != 0;
+  default: return entry_of(h) != NULL;
+  }
 }
 
 int32_t tsi_traceable(TsCounted *h) { return traceable(h); }
@@ -241,13 +248,15 @@ int32_t tsi_traceable(TsCounted *h) { return traceable(h); }
 // doomed value's release asks of each child: one it walked into gave up the
 // reference the trial decrement took, and one it did not is still owed it.
 // A traceable value outside the walk is an old one during a young collection.
-static inline int followed(const TsCounted *h) {
+static inline int followed(const struct Collector *k, const TsCounted *h) {
+  return traceable(h) && !(is_old(h) && k->young);
+}
+
+int32_t tsi_followed(TsCounted *h) {
   // The header bit before the thread-local: most children are not old, and
   // on Darwin every read of a thread-local is a call.
   return traceable(h) && !(is_old(h) && cc.young);
 }
-
-int32_t tsi_followed(TsCounted *h) { return h && followed(h); }
 
 // Only a value the collector offered itself should ever be a root, which is
 // what says the layout analysis and the emitted release agree.
@@ -264,39 +273,58 @@ static void check_traceable(const TsCounted *h) {
 static inline void check_traceable(const TsCounted *h) { (void)h; }
 #endif
 
-// Hands every child of a value to `visit`, traceable or not.
+// Adds every child of a value to the list, traceable or not.
 //
-// The filter is the visitor's, in one place, because the emitted traversal
-// knows a field's type and not what the value in it turned out to be: a class
-// the escape analysis put in a frame has a zeroed header and no layout number,
-// and it arrives here through a field of exactly the type that does.
-static void children(TsCounted *h, TsVisit visit) {
-  if (is_value_wrapper(h)) {
+// The filter is the pass's, applied as each child comes off the list, because
+// the emitted traversal knows a field's type and not what the value in it
+// turned out to be: a class the escape analysis put in a frame has a zeroed
+// header and no layout number, and it arrives here through a field of exactly
+// the type that does.
+static void children(TsCounted *h, TsTrace *t) {
+  switch (h->kind & TS_KIND_MASK) {
+  case TS_OBJ_DESC:
+  case TS_OBJ_IFACE: {
     const TsElemOps *ops = wrapped_ops(h);
-    TsCounted *c = ops ? tsi_child_of(wrapped_value(h), ops->child) : NULL;
-    if (c) visit(c);
+    if (ops) tsi_trace_push(t, tsi_child_of(wrapped_value(h), ops->child));
     return;
   }
-  if (is_array(h)) {
+  case TS_OBJ_ARRAY: {
     TsArray *a = as_array(h);
-    for (int64_t i = 0; i < a->len; i++) {
-      TsCounted *c =
-          tsi_child_of(ts_load_ptr(a->data + i * a->elem_size), a->eops->child);
-      if (c) visit(c);
-    }
+    for (int64_t i = 0; i < a->len; i++)
+      tsi_trace_push(t, tsi_child_of(ts_load_ptr(a->data + i * a->elem_size), a->eops->child));
     return;
   }
-  if (is_map(h)) {
-    tsi_map_trace((TsMap *)h, visit);
-    return;
+  case TS_OBJ_MAP: tsi_map_trace((TsMap *)h, t); return;
+  case TS_OBJ_TARGET: tsi_target_trace(h, t); return;
+  default: {
+    const TsTraceEntry *e = entry_of(h);
+    if (e) e->trace(h, t);
   }
-  if (is_target(h)) {
-    tsi_target_trace(h, visit);
-    return;
   }
-  const TsTraceEntry *e = entry_of(h);
-  if (e) e->trace(h, visit);
 }
+
+// The slow half of a push, out of line so the half every traversal inlines is
+// a compare and a store. A list that cannot grow stops the program: a child
+// left off it in the restoring pass is a count left trial-decremented, which
+// frees a value that is still held.
+__attribute__((noinline, cold)) static void trace_grow(TsTrace *t) {
+  size_t want = t->cap ? t->cap * 2 : 1024;
+  TsCounted **grown = realloc(t->data, want * sizeof *grown);
+  if (!grown) {
+    fputs("tsllvm: out of memory\n", stderr);
+    abort();
+  }
+  t->data = grown;
+  t->cap = want;
+}
+
+void tsi_trace_push(TsTrace *t, TsCounted *c) {
+  if (!c) return;
+  if (t->len == t->cap) trace_grow(t);
+  t->data[t->len++] = c;
+}
+
+static inline TsCounted *trace_pop(TsTrace *t) { return t->data[--t->len]; }
 
 // ------------------------------------------------------------ the buffer
 
@@ -373,73 +401,103 @@ void tsi_cycle_free(TsCounted *h) {
 }
 
 // ------------------------------------------------------- the four passes
+//
+// Each is Bacon and Rajan's recursion run off the work list instead, the way
+// Nim's ORC and PHP's collector run theirs: a value's children go on the list
+// and the pass takes them off one at a time. The order a value's children are
+// visited in changes and nothing depends on it, each pass asking only which
+// values it reaches.
 
-static void mark_gray(TsCounted *h) {
-  if (colour_of(h) == TS_GRAY) return;
-  set_colour(h, TS_GRAY);
-  cc.traced++;
-  children(h, tsi_mark_gray_child);
+static void mark_gray(struct Collector *k, TsCounted *root) {
+  if (colour_of(root) == TS_GRAY) return;
+  TsTrace *t = &k->walk;
+  set_colour(root, TS_GRAY);
+  size_t traced = 1;
+  children(root, t);
+  while (t->len) {
+    TsCounted *c = trace_pop(t);
+    if (!followed(k, c)) continue;
+    c->rc--;
+    if (colour_of(c) == TS_GRAY) continue;
+    set_colour(c, TS_GRAY);
+    traced++;
+    children(c, t);
+  }
+  k->traced += traced;
 }
 
-void tsi_mark_gray_child(TsCounted *c) {
-  if (!followed(c)) return;
-  c->rc--;
-  mark_gray(c);
-}
-
-static void scan_black(TsCounted *h);
-
-void tsi_scan_black_child(TsCounted *c) {
-  if (!followed(c)) return;
-  c->rc++;
-  if (colour_of(c) != TS_BLACK) scan_black(c);
-}
-
-static void scan_black(TsCounted *h) {
+static inline void blacken(const struct Collector *k, TsCounted *h) {
   set_colour(h, TS_BLACK);
   // Alive at a full collection, and so old: young collections stop here
   // until the next full one. Only a full collection promotes, because it is
   // the one whose walk does not ask the bit: a value made old halfway through
   // a young walk would have its count left trial-decremented by the step that
   // came back to restore it.
-  if (!cc.young) h->kind = (int32_t)((uint32_t)h->kind | TS_OLD);
-  children(h, tsi_scan_black_child);
+  if (!k->young) h->kind = (int32_t)((uint32_t)h->kind | TS_OLD);
 }
 
-static void scan(TsCounted *h) {
+// Everything reachable from a value the scan found alive, given back the
+// count the trial decrement took. It runs from inside the scan and shares its
+// list, so it takes off only what it put on.
+static void scan_black(struct Collector *k, TsCounted *root) {
+  TsTrace *t = &k->walk;
+  const size_t base = t->len;
+  blacken(k, root);
+  children(root, t);
+  while (t->len > base) {
+    TsCounted *c = trace_pop(t);
+    if (!followed(k, c)) continue;
+    c->rc++;
+    if (colour_of(c) == TS_BLACK) continue;
+    blacken(k, c);
+    children(c, t);
+  }
+}
+
+static void scan_value(struct Collector *k, TsCounted *h) {
   if (colour_of(h) != TS_GRAY) return;
   if (h->rc > 0) {
-    scan_black(h);
+    scan_black(k, h);
     return;
   }
   set_colour(h, TS_WHITE);
-  children(h, tsi_scan_child);
+  children(h, &k->walk);
 }
 
-void tsi_scan_child(TsCounted *c) {
-  if (followed(c)) scan(c);
-}
-
-static void doom(TsCounted *h) {
-  if (cc.doomed_len == cc.doomed_cap) {
-    size_t want = cc.doomed_cap ? cc.doomed_cap * 2 : 256;
-    TsCounted **grown = realloc(cc.doomed, want * sizeof *grown);
-    if (!grown) return;
-    cc.doomed = grown;
-    cc.doomed_cap = want;
+static void scan(struct Collector *k, TsCounted *root) {
+  TsTrace *t = &k->walk;
+  scan_value(k, root);
+  while (t->len) {
+    TsCounted *c = trace_pop(t);
+    if (followed(k, c)) scan_value(k, c);
   }
-  cc.doomed[cc.doomed_len++] = h;
 }
 
-static void collect_white(TsCounted *h) {
+static void doom(struct Collector *k, TsCounted *h) {
+  if (k->doomed_len == k->doomed_cap) {
+    size_t want = k->doomed_cap ? k->doomed_cap * 2 : 256;
+    TsCounted **grown = realloc(k->doomed, want * sizeof *grown);
+    if (!grown) return;
+    k->doomed = grown;
+    k->doomed_cap = want;
+  }
+  k->doomed[k->doomed_len++] = h;
+}
+
+static void doom_white(struct Collector *k, TsCounted *h) {
   if (colour_of(h) != TS_WHITE || buffered(h)) return;
   set_colour(h, TS_BLACK);
-  doom(h);
-  children(h, tsi_collect_child);
+  doom(k, h);
+  children(h, &k->walk);
 }
 
-void tsi_collect_child(TsCounted *c) {
-  if (followed(c)) collect_white(c);
+static void collect_white(struct Collector *k, TsCounted *root) {
+  TsTrace *t = &k->walk;
+  doom_white(k, root);
+  while (t->len) {
+    TsCounted *c = trace_pop(t);
+    if (followed(k, c)) doom_white(k, c);
+  }
 }
 
 // What a white value still holds, let go of.
@@ -448,13 +506,13 @@ void tsi_collect_child(TsCounted *c) {
 // reference it held to each of them, and they are on the same list. Everything
 // else is released here, which is what stops a cycle of objects holding
 // strings from taking the strings with it.
-static void release_white(TsCounted *h) {
+static void release_white(const struct Collector *k, TsCounted *h) {
   if (is_value_wrapper(h)) {
     const TsElemOps *ops = wrapped_ops(h);
     if (ops && ops->drop) {
       void *v = wrapped_value(h);
       TsCounted *c = tsi_child_of(v, ops->child);
-      if (!c || !followed(c)) ops->drop(v);
+      if (!c || !followed(k, c)) ops->drop(v);
     }
     return;
   }
@@ -465,7 +523,7 @@ static void release_white(TsCounted *h) {
       TsCounted *c = tsi_child_of(e, a->eops->child);
       // Exactly the elements the walk did not follow, which are exactly the
       // ones whose count it never took.
-      if (!c || !followed(c)) a->eops->drop(e);
+      if (!c || !followed(k, c)) a->eops->drop(e);
     }
     return;
   }
@@ -500,28 +558,29 @@ static void free_white(TsCounted *h) {
 }
 
 static void collect(int full) {
-  if (cc.collecting || cc.roots_len == 0) return;
-  cc.collecting = 1;
-  cc.traced = 0;
-  full = full || cc.full_due || cc.young_walked * 4 > cc.old_population;
-  cc.young = !full;
+  struct Collector *const k = &cc;
+  if (k->collecting || k->roots_len == 0) return;
+  k->collecting = 1;
+  k->traced = 0;
+  full = full || k->full_due || k->young_walked * 4 > k->old_population;
+  k->young = !full;
 
   // Mark. A root that reached zero on its way here was freed by its own
   // release and is only still in the buffer because it was purple when it went
   // in; the colour is what tells one from the other. An old root waits for a
   // full collection, still buffered, at the front of the list.
   size_t kept = 0, old_kept = 0;
-  if (cc.young && cc.old_roots_cap < cc.roots_len) {
-    TsCounted **grown = realloc(cc.old_roots, cc.roots_len * sizeof *grown);
+  if (k->young && k->old_roots_cap < k->roots_len) {
+    TsCounted **grown = realloc(k->old_roots, k->roots_len * sizeof *grown);
     if (grown) {
-      cc.old_roots = grown;
-      cc.old_roots_cap = cc.roots_len;
+      k->old_roots = grown;
+      k->old_roots_cap = k->roots_len;
     } else {
-      cc.young = 0;
+      k->young = 0;
     }
   }
-  for (size_t i = 0; i < cc.roots_len; i++) {
-    TsCounted *h = cc.roots[i];
+  for (size_t i = 0; i < k->roots_len; i++) {
+    TsCounted *h = k->roots[i];
     // Buffered and then handed to every thread: `publish` makes a value
     // persistent and white whatever it was, and a count below zero is one
     // threads share. Either is read by other threads from then on, so this one
@@ -529,12 +588,12 @@ static void collect(int full) {
     // keeps is never asked again, a shared value being nobody's candidate.
     if (h->rc < 0 || (h->rc == TS_RC_PERSISTENT && colour_of(h) == TS_WHITE)) continue;
     if (colour_of(h) == TS_PURPLE && h->rc > 0) {
-      if (cc.young && is_old(h)) {
-        cc.old_roots[old_kept++] = h;
+      if (k->young && is_old(h)) {
+        k->old_roots[old_kept++] = h;
         continue;
       }
-      mark_gray(h);
-      cc.roots[kept++] = h;
+      mark_gray(k, h);
+      k->roots[kept++] = h;
     } else {
       // Black and at zero is a value whose own release reached zero while it
       // waited here: its children are already released and the block is what
@@ -545,28 +604,28 @@ static void collect(int full) {
       if (colour_of(h) == TS_BLACK && h->rc == 0) free_block(h);
     }
   }
-  cc.roots_len = kept;
+  k->roots_len = kept;
 
-  for (size_t i = 0; i < cc.roots_len; i++) scan(cc.roots[i]);
+  for (size_t i = 0; i < k->roots_len; i++) scan(k, k->roots[i]);
 
   // Collect. The buffered flag comes off first, because `collect_white`
   // refuses a buffered value: one still in the list is a root of this pass and
   // its own turn has not come.
-  for (size_t i = 0; i < cc.roots_len; i++) set_buffered(cc.roots[i], 0);
-  cc.doomed_len = 0;
-  for (size_t i = 0; i < cc.roots_len; i++) collect_white(cc.roots[i]);
+  for (size_t i = 0; i < k->roots_len; i++) set_buffered(k->roots[i], 0);
+  k->doomed_len = 0;
+  for (size_t i = 0; i < k->roots_len; i++) collect_white(k, k->roots[i]);
   // The old ones go back, still purple and buffered. The buffer held them
   // before, so it has the room.
-  if (old_kept) memcpy(cc.roots, cc.old_roots, old_kept * sizeof *cc.roots);
-  cc.roots_len = old_kept;
-  const size_t found = cc.doomed_len;
+  if (old_kept) memcpy(k->roots, k->old_roots, old_kept * sizeof *k->roots);
+  k->roots_len = old_kept;
+  const size_t found = k->doomed_len;
   // Everything the walk turned gray ends black or doomed, so what it found
   // alive is the difference and the blackening pays for no count of its own.
-  const size_t blackened = cc.traced - found;
-  cc.collecting = 2;
-  for (size_t i = 0; i < cc.doomed_len; i++) release_white(cc.doomed[i]);
-  for (size_t i = 0; i < cc.doomed_len; i++) free_white(cc.doomed[i]);
-  cc.doomed_len = 0;
+  const size_t blackened = k->traced - found;
+  k->collecting = 2;
+  for (size_t i = 0; i < k->doomed_len; i++) release_white(k, k->doomed[i]);
+  for (size_t i = 0; i < k->doomed_len; i++) free_white(k->doomed[i]);
+  k->doomed_len = 0;
 
   // A walk that found almost nothing waits much longer for the next: a
   // program keeping what it builds, a checker's types and symbols, walked
@@ -575,18 +634,18 @@ static void collect(int full) {
   // a sixteenth: tsc-ts's checkers free about one value in fifty of what
   // they walk, and at one in sixty-four as the line the collector was 5% of
   // the run and walked the same live types three times a thread.
-  const size_t factor = found * 16 < cc.traced ? 16 : 4;
-  cc.roots_limit = cc.traced * factor > roots_floor ? cc.traced * factor : roots_floor;
-  cc.roots_limit += old_kept;
-  cc.full_due = old_kept * 2 > cc.roots_limit;
+  const size_t factor = found * 16 < k->traced ? 16 : 4;
+  k->roots_limit = k->traced * factor > roots_floor ? k->traced * factor : roots_floor;
+  k->roots_limit += old_kept;
+  k->full_due = old_kept * 2 > k->roots_limit;
   if (full) {
-    cc.old_population = blackened;
-    cc.young_walked = 0;
+    k->old_population = blackened;
+    k->young_walked = 0;
   } else {
-    cc.young_walked += blackened;
+    k->young_walked += blackened;
   }
-  cc.young = 0;
-  cc.collecting = 0;
+  k->young = 0;
+  k->collecting = 0;
 }
 
 void tsi_collect_cycles(void) { collect(0); }
@@ -623,4 +682,7 @@ void tsi_cycle_finish(void) {
   free(cc.old_roots);
   cc.old_roots = NULL;
   cc.old_roots_cap = 0;
+  free(cc.walk.data);
+  cc.walk.data = NULL;
+  cc.walk.len = cc.walk.cap = 0;
 }
