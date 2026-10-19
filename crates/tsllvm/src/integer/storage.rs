@@ -350,6 +350,37 @@ pub fn fields(
         .filter(|b| b.ret.0.is_num() && b.ret.1 == Repr::Int && !b.returns_bits)
         .map(|b| b.name.clone())
         .collect();
+    // A round withdraws what a body's widths fail, and a body's widths are
+    // decided by its own parameters, the fields it loads and the answers of
+    // what it calls. A body none of whose inputs lost a claim last round has
+    // the widths it had, which the claims still standing already passed, so
+    // only the bodies reading a withdrawn claim are read again.
+    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::default();
+    let mut by_field: HashMap<(String, u32), Vec<usize>> = HashMap::default();
+    let mut by_callee: HashMap<&str, Vec<usize>> = HashMap::default();
+    for (at, body) in bodies.iter().enumerate() {
+        by_name.entry(body.name.as_str()).or_default().push(at);
+        for block in &body.blocks {
+            for stmt in &block.stmts {
+                let (StmtKind::Assign(_, rv) | StmtKind::Eval(rv)) = &stmt.kind else { continue };
+                match rv {
+                    RValue::Load(Place::Field { owner, index, .. }) => {
+                        if let Some(key) = key_of(owner, *index) {
+                            by_field.entry(key).or_default().push(at);
+                        }
+                    }
+                    RValue::Call { func: Callee::Static(n), .. } => {
+                        by_callee.entry(n.trim_start_matches('@')).or_default().push(at);
+                    }
+                    _ => {}
+                }
+            }
+            if let Term::Call { func: Callee::Static(n), .. } = &block.term {
+                by_callee.entry(n.trim_start_matches('@')).or_default().push(at);
+            }
+        }
+    }
+    let mut dirty = vec![true; bodies.len()];
     loop {
         let mut rets: Returns = returns.clone();
         for name in &answers {
@@ -359,25 +390,31 @@ pub fn fields(
         let mut gone_answers: Vec<String> = Vec::new();
         let mut gone: Vec<(String, u32)> = Vec::new();
         let mut gone_params: Vec<(String, usize)> = Vec::new();
-        for body in bodies {
+        for (at, body) in bodies.iter().enumerate() {
+            if !std::mem::replace(&mut dirty[at], false) {
+                continue;
+            }
             let field = |owner: &FieldOwner, index: u32| {
                 key_of(owner, index).filter(|k| narrow.contains(k)).map(|_| n32)
             };
             let own: Vec<Option<Width>> = params.get(&body.name)
                 .map(|c| c.iter().map(|&n| n.then_some(n32)).collect())
                 .unwrap_or_default();
-            let widths = bounds_params(body, returns, &field, &own, true);
+            // Most bodies store no claimed field and call nothing claimed, and
+            // the dataflow is the cost of each round: run only where read.
+            let widths = std::cell::OnceCell::new();
+            let widths = || widths.get_or_init(|| bounds_params(body, returns, &field, &own, true));
             if answers.contains(&body.name) {
                 for block in &body.blocks {
                     if let Term::Return(value) = &block.term
-                        && !value.as_ref().and_then(|v| operand(v, &widths)).is_some_and(fits)
+                        && !value.as_ref().and_then(|v| operand(v, widths())).is_some_and(fits)
                     {
                         gone_answers.push(body.name.clone());
                         break;
                     }
                 }
             }
-            let arg_fits = |o: &Operand| operand(o, &widths).is_some_and(fits);
+            let arg_fits = |o: &Operand| operand(o, widths()).is_some_and(fits);
             let check_call = |name: &str, args: &[Operand], skip: usize, gone_params: &mut Vec<(String, usize)>| {
                 let name = name.trim_start_matches('@');
                 let Some(claims) = params.get(name) else { return };
@@ -398,7 +435,7 @@ pub fn fields(
                     if let RValue::Closure { env, env_shape, .. } = rv {
                         for (i, o) in env.iter().enumerate() {
                             let key = (env_key(*env_shape), i as u32);
-                            if narrow.contains(&key) && !operand(o, &widths).is_some_and(fits) {
+                            if narrow.contains(&key) && !operand(o, widths()).is_some_and(fits) {
                                 gone.push(key);
                             }
                         }
@@ -418,7 +455,7 @@ pub fn fields(
                     let width = if let RValue::Call { func, .. } = rv {
                         Some(call_width(func, returns))
                     } else {
-                        value_with(rv, &widths, &field)
+                        value_with(rv, widths(), &field)
                     };
                     if !width.is_some_and(fits) {
                         gone.push(key);
@@ -450,15 +487,29 @@ pub fn fields(
             break;
         }
         let mut changed = false;
+        let mut touch = |readers: Option<&Vec<usize>>| {
+            for &at in readers.into_iter().flatten() {
+                dirty[at] = true;
+            }
+        };
         for name in gone_answers {
-            changed |= answers.remove(&name);
+            if answers.remove(&name) {
+                changed = true;
+                touch(by_callee.get(name.as_str()));
+            }
         }
         for key in gone {
-            changed |= narrow.remove(&key);
+            if narrow.remove(&key) {
+                changed = true;
+                touch(by_field.get(&key));
+            }
         }
         for (name, i) in gone_params {
-            if let Some(c) = params.get_mut(&name).and_then(|c| c.get_mut(i)) {
-                changed |= std::mem::replace(c, false);
+            if let Some(c) = params.get_mut(&name).and_then(|c| c.get_mut(i))
+                && std::mem::replace(c, false)
+            {
+                changed = true;
+                touch(by_name.get(name.as_str()));
             }
         }
         if !changed {
