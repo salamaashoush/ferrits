@@ -2006,6 +2006,7 @@ fn mark_sum_borrows(body: &mut Body) {
 
     // A chain of them is one borrow of the root: the builder puts the re-tag in
     // a temporary and the narrowed name reads that.
+    let views = SumViews::of(body);
     let mut group = HashMap::default();
     for l in 0..body.locals.len() as LocalId {
         if !counted(body, l) || body.locals[l as usize].boxed {
@@ -2031,7 +2032,7 @@ fn mark_sum_borrows(body: &mut Body) {
             continue;
         }
         let Some(root) = root else { continue };
-        if !sum_view_somewhere(body, l, root) {
+        if !views.somewhere(l, root) {
             continue;
         }
         group.insert(l, root);
@@ -2049,34 +2050,47 @@ fn mark_sum_borrows(body: &mut Body) {
     }
 }
 
-/// Whether the chain extracts or re-tags a payload held by the root.
-fn sum_view_somewhere(body: &Body, from: LocalId, root: LocalId) -> bool {
-    for b in &body.blocks {
-        for st in &b.stmts {
-            let StmtKind::Assign(Place::Local(t),
-                RValue::SumRetag { value: o, .. } | RValue::SumGet { value: o, .. }) = &st.kind
-            else {
-                continue;
-            };
-            if o.local() == Some(root) && (*t == from || reaches(body, from, *t)) {
-                return true;
-            }
-        }
-    }
-    false
+/// The body's re-tags and payload reads of a local, and its plain copies,
+/// read once rather than once per candidate.
+struct SumViews {
+    /// The local each `SumRetag` or `SumGet` reads, and the one it writes.
+    views: HashMap<LocalId, Vec<LocalId>>,
+    /// `t = of` copies, as `(t, of)`.
+    copies: HashSet<(LocalId, LocalId)>,
 }
 
-/// Whether `from` is assigned, directly or through copies, out of `of`.
-fn reaches(body: &Body, from: LocalId, of: LocalId) -> bool {
-    for b in &body.blocks {
-        for st in &b.stmts {
-            let StmtKind::Assign(Place::Local(t), RValue::Use(o)) = &st.kind else { continue };
-            if *t == from && o.local() == Some(of) {
-                return true;
+impl SumViews {
+    fn of(body: &Body) -> Self {
+        let mut views: HashMap<LocalId, Vec<LocalId>> = HashMap::default();
+        let mut copies = HashSet::default();
+        for b in &body.blocks {
+            for st in &b.stmts {
+                let StmtKind::Assign(Place::Local(t), rv) = &st.kind else { continue };
+                match rv {
+                    RValue::SumRetag { value: o, .. } | RValue::SumGet { value: o, .. } => {
+                        if let Some(root) = o.local() {
+                            views.entry(root).or_default().push(*t);
+                        }
+                    }
+                    RValue::Use(o) => {
+                        if let Some(of) = o.local() {
+                            copies.insert((*t, of));
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
+        SumViews { views, copies }
     }
-    false
+
+    /// Whether the chain extracts or re-tags a payload held by the root:
+    /// `from` is one of root's views, or a copy of one.
+    fn somewhere(&self, from: LocalId, root: LocalId) -> bool {
+        self.views
+            .get(&root)
+            .is_some_and(|ts| ts.iter().any(|t| *t == from || self.copies.contains(&(from, *t))))
+    }
 }
 
 /// A local that names an element of a container without keeping it alive.
