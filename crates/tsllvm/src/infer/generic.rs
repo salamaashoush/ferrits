@@ -1531,8 +1531,37 @@ impl<'a> Infer<'a> {
             .keys()
             .filter(|(f, n, _)| *f == g.file && *n == g.name)
             .count();
+        // A function whose instance makes a class and hands that class back
+        // to the same function, Effect's `makeClass` whose class's `extend`
+        // calls `makeClass(this, ...)`, is a new instance per class without
+        // end, each class extending the last. The count below stopped it
+        // after four thousand, by which time every class carried every one
+        // before it: twelve million fields and ten gigabytes to check one
+        // program. Sixteen generations is past any hierarchy written by hand.
+        let generation = key
+            .iter()
+            .filter_map(|t| match t {
+                Ty::Class(k) => Some(k),
+                Ty::Fn(f) => match &f.ret { Ty::Class(k) => Some(k), _ => None },
+                _ => None,
+            })
+            .filter_map(|k| self.class_sources.get(k).map(|(_, scope, _)| *scope))
+            .filter_map(|scope| self.instance_generation.get(&scope))
+            .filter(|(file, name, _)| *file == g.file && *name == g.name)
+            .map(|(_, _, generation)| generation + 1)
+            .max()
+            .unwrap_or(0);
+        if generation > 16 {
+            let save_file = std::mem::replace(&mut self.file, g.file);
+            self.err(g.decl.span(), format!("`{}` instantiates itself without end", g.name));
+            self.file = save_file;
+            return None;
+        }
         let plain_is_built = g.code().1.type_parameters().is_none();
         let scope = if seen == 0 && !plain_is_built { 0 } else { self.fresh_scope() };
+        if scope != 0 {
+            self.instance_generation.insert(scope, (g.file, g.name.clone(), generation));
+        }
         let mangled = format!(
             "{}${}",
             g.name,
@@ -1956,11 +1985,17 @@ impl<'a> Infer<'a> {
     /// Types every body a call site asked for, and every body those ask for in
     /// turn. A generic function calling another is why this is a queue.
     pub(super) fn drain_instances(&mut self) {
-        let mut guard = 0;
+        // Counted per generic: a program the size of Effect drains more than
+        // this many instances in all, and a count over all of them refused
+        // whichever function happened to come next.
+        let mut drained: HashMap<(FileId, String), u32> = HashMap::default();
         while let Some((g, args, scope, name)) = self.pending_instances.pop() {
-            guard += 1;
-            if guard > 4096 {
+            let n = drained.entry((g.file, g.name.clone())).or_default();
+            *n += 1;
+            if *n > 4096 {
+                let save_file = std::mem::replace(&mut self.file, g.file);
                 self.err(g.decl.span(), format!("`{}` instantiates itself without end", g.name));
+                self.file = save_file;
                 return;
             }
             let (body_file, body) = g.code();

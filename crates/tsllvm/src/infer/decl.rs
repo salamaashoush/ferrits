@@ -3095,6 +3095,7 @@ impl<'a> Infer<'a> {
         document.sort();
         let is_document = members == document;
         self.a.sums[index as usize].members = members;
+        self.note_sum(index);
         if is_document {
             let cell = Ty::Sum(self.cell_sum());
             self.cells += 1;
@@ -3150,6 +3151,7 @@ impl<'a> Infer<'a> {
         members.sort();
         members.dedup();
         self.a.sums[index as usize].members = members;
+        self.note_sum(index);
         // What it holds came to `unknown`, which already holds a record and
         // an array of itself, so the alias is the container of that.
         let answer = if **element == Ty::Unknown { built } else { container };
@@ -4200,6 +4202,7 @@ impl<'a> Infer<'a> {
                 members.sort();
                 members.dedup();
                 self.a.sums[index as usize].members = members;
+                self.note_sum(index);
                 // A sum is the reservation itself, so the two are one type;
                 // anything else is what the reservation holds one of.
                 let answer = if matches!(t.inner(), Ty::Sum(_)) && !t.is_opt() { Ty::Sum(index) } else { t };
@@ -4720,6 +4723,7 @@ impl<'a> Infer<'a> {
             .collect();
         members.sort();
         self.a.sums[i as usize].members = members;
+        self.note_sum(i);
         self.a.cell_sum = Some(i);
         i
     }
@@ -4745,11 +4749,30 @@ impl<'a> Infer<'a> {
         // this runs once per union the program spells, and formatting every
         // member to compare them was an allocation per member per union.
         members.sort();
+        if let Some(&i) = self.sum_index.get(&members)
+            && self.a.sums[i as usize].members == members
+        {
+            return i;
+        }
         if let Some(i) = self.a.sums.iter().position(|s| s.members == members) {
+            self.note_sum(i as u32);
             return i as u32;
         }
+        let i = self.a.sums.len() as u32;
         self.a.sums.push(crate::infer::SumInfo { members });
-        self.a.sums.len() as u32 - 1
+        self.note_sum(i);
+        i
+    }
+
+    /// `sum_index` told of sum `i`'s members, keeping the first sum that has
+    /// them, which is what a scan in order would have found.
+    pub(super) fn note_sum(&mut self, i: u32) {
+        let members = self.a.sums[i as usize].members.clone();
+        if members.is_empty() {
+            return;
+        }
+        let first = self.sum_index.entry(members).or_insert(i);
+        *first = (*first).min(i);
     }
 
     /// Whether class `key` is a class expression bound to a `const` declared

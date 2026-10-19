@@ -4349,6 +4349,16 @@ pub struct Infer<'a> {
     alias_unions: HashMap<(FileId, String), u32>,
     /// Stable tagged types for recursive container unions, including generic instances.
     alias_sums: HashMap<InstantiationKey, (Ty, Option<usize>)>,
+    /// The first sum holding each list of members, which `intern_sum` asks
+    /// for every union the program spells: scanning every sum for it was a
+    /// comparison of member lists per sum per union, and Effect's program
+    /// has thousands of both.
+    sum_index: HashMap<Vec<Ty>, u32>,
+    /// Per scope a generic function's instance is typed in, the function and
+    /// how many of its own instances stand behind this one: an instance whose
+    /// type arguments name a class an instance of the same function made is
+    /// one generation further.
+    instance_generation: HashMap<u32, (FileId, String, u32)>,
     type_container_depth: usize,
     shape_by_name: Vec<HashMap<String, u32>>,
     /// An interface whose whole body is a call signature, which is a function
@@ -4801,6 +4811,8 @@ fn typed<'a>(
         alias_depth: 0,
         alias_unions: HashMap::default(),
         alias_sums: HashMap::default(),
+        sum_index: HashMap::default(),
+        instance_generation: HashMap::default(),
         type_container_depth: 0,
         expanding: HashSet::default(),
         cells: 0,
