@@ -45,7 +45,25 @@ fn script_output(ctx: &Ctx, cmd: &mut std::process::Command, timeout: Duration) 
         let last = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").to_string();
         Outcome::Pass(last)
     } else {
-        let fails: Vec<&str> = text.lines().filter(|l| l.starts_with("FAIL")).take(6).collect();
+        // Each failure with the lines a script prints under it, which are
+        // its reason: a unit's first compiler errors, a diff's first lines.
+        let mut fails: Vec<&str> = Vec::new();
+        let (mut failures, mut under) = (0, 0);
+        for line in text.lines() {
+            if line.starts_with("FAIL") {
+                failures += 1;
+                if failures > 6 {
+                    break;
+                }
+                fails.push(line);
+                under = 0;
+            } else if failures > 0 && under < 3 && !line.starts_with("ok ") {
+                fails.push(line);
+                under += 1;
+            } else {
+                under = 3;
+            }
+        }
         let shown = if fails.is_empty() { tail(&text, 8) } else { fails.join("\n") };
         Outcome::Fail(format!("exit {}\n{shown}", out.shell_status()))
     }
@@ -140,7 +158,7 @@ pub fn raylib(ctx: &Ctx) -> Vec<Check> {
 pub fn linux(ctx: &Ctx) -> Vec<Check> {
     let _ = ctx;
     vec![Check::new(LINUX, "the runtime on linux in a container", |ctx| {
-        let plan = super::runtime::plan(&[]);
+        let plan = super::runtime::linux_plan(&[]);
         let root = plan.runtime_dir.to_string_lossy().into_owned();
         let relative = |s: &str| s.replace(&root, "runtime");
         let mut doc = String::new();

@@ -68,6 +68,11 @@ for f in $ASYNC; do
   rm -f "$stage/host-$c"
   CASES="$CASES $c"
 done
+# node names the platform in one message `url.ts` reaches, and so does the
+# runtime, so a Mac's answer is Linux's but for that word.
+for e in "$stage"/*.expected; do
+  sed -i.bak 's/or empty on darwin$/or empty on linux/' "$e" && rm -f "$e.bak"
+done
 
 # The translation units and the flags each takes, from the compiler's own
 # plan rather than a copy of its lists. Written by the gate's linux group,
@@ -169,28 +174,38 @@ done
 
 # What a test or a program links: the runtime's own units minus the graphics
 # ones, the vendored C minus raylib, and the C++, with BoringSSL and ICU as
-# archives the linker takes a member of at a time. The graphics units want
-# the display server's libraries, which no test here opens a window on.
+# archives the linker takes a member of at a time. The graphics, window and
+# audio device units want the display server's libraries and SDL, which no
+# test here opens a window or a device on; the host's tests leave out the
+# same ones.
 ar rcs /tmp/bssl.a /tmp/obj/vendor_boringssl_*.o 2>/dev/null
 clang -O2 "${INC[@]}" -c "runtime/$ICU_DATA" -o /tmp/obj/icudata.o 2>/tmp/obj/icudata.err \
   || { echo "FAIL  the ICU data unit"; head -4 /tmp/obj/icudata.err; fail=1; }
-ar rcs /tmp/icu.a /tmp/obj/vendor_icu_*.o /tmp/obj/icudata.o 2>/dev/null
-LINK=""
-TLINK=""
+ar rcs /tmp/icu.a /tmp/obj/vendor_icu_*.o 2>/dev/null
+# The rest as an archive too, as the compiler links a program: a unit is
+# taken only where something reaches it, so the canvas unit, which names the
+# WebGPU one, is not pulled into a test that draws nothing.
+OBJS=()
+TOBJS=()
 for o in /tmp/obj/*.o; do
   case "$(basename "$o")" in
-    vendor_boringssl_*|vendor_icu_*|icudata.o|gfx*.o|vendor_raylib_*|vendor_raygui_*) ;;
+    vendor_boringssl_*|vendor_icu_*|icudata.o|gfx*.o|window_*.o|webgpu*.o|audio_device.c.o|vendor_raylib_*|vendor_raygui_*) ;;
     *)
-      LINK="$LINK $o"
-      if [ -f "/tmp/objt/$(basename "$o")" ]; then TLINK="$TLINK /tmp/objt/$(basename "$o")"; else TLINK="$TLINK $o"; fi ;;
+      OBJS+=("$o")
+      if [ -f "/tmp/objt/$(basename "$o")" ]; then TOBJS+=("/tmp/objt/$(basename "$o")"); else TOBJS+=("$o"); fi ;;
   esac
 done
-LINK="$LINK /tmp/bssl.a /tmp/icu.a"
-TLINK="$TLINK /tmp/bssl.a /tmp/icu.a"
+ar rcs /tmp/rt.a "${OBJS[@]}"
+ar rcs /tmp/rtt.a "${TOBJS[@]}"
+# The data package ahead of the archives, as the compiler puts it: ICU's own
+# empty package is a member of `icu.a`, and an archive asked for
+# `icudt78_dat` first answers with that one, so `Intl` found no data.
+LINK="/tmp/obj/icudata.o /tmp/rt.a /tmp/bssl.a /tmp/icu.a"
+TLINK="/tmp/rtt.a /tmp/bssl.a /tmp/icu.a"
 # The flags the runtime's own units took, for a test file beside them.
 RT=()
 while IFS=$'\t' read -r -a f; do
-  if [ "${f[0]}" = unit ] && [ "${f[1]}" = runtime ]; then RT=("${f[@]:4}"); break; fi
+  if [ "${f[0]}" = unit ] && [ "${f[1]}" = runtime ]; then RT=("${f[@]:5}"); break; fi
 done < /src/runtime/tests/linux/stage/plan.tsv
 
 bash runtime/probes/readiness.sh >/tmp/probe 2>&1 \

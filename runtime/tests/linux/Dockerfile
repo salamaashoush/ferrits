@@ -24,9 +24,21 @@ FROM debian:trixie-slim
 # The X11 and GL headers, because `tsllvm:raylib` is raylib bound whole and its
 # units include them: they compile here as they do on the host and link
 # nowhere in this gate, no test opening a window.
+#
+# clang from apt.llvm.org's current stable rather than Debian's, for the same
+# reason: Trixie's is 19, which still calls a C23 enumerator past `int` a
+# pedantic error, and libva's and openh264's headers both have one. `llvm.sh`
+# with no version installs whichever release is stable, so this follows the
+# compiler the runtime is written against instead of dating the image again.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      clang lld ca-certificates g++ \
+      ca-certificates wget gnupg lsb-release g++ \
       libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libgl-dev \
- && rm -rf /var/lib/apt/lists/*
+ && wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh \
+ && bash /tmp/llvm.sh \
+ && v=$(ls /usr/bin/clang-[0-9]* | sed 's/.*clang-//' | sort -n | tail -1) \
+ && ln -sf /usr/bin/clang-$v /usr/local/bin/clang \
+ && ln -sf /usr/bin/clang++-$v /usr/local/bin/clang++ \
+ && ln -sf /usr/bin/ld.lld-$v /usr/local/bin/ld.lld \
+ && rm -rf /var/lib/apt/lists/* /tmp/llvm.sh
 WORKDIR /work

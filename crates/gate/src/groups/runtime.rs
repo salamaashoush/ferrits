@@ -94,7 +94,21 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
 /// The units the compiler would compile at `-O2` with the defines given,
 /// each with its flags, and what compiles them.
 pub fn plan(defines: &[&str]) -> Plan {
-    let tc = Toolchain::select(None);
+    plan_with(Toolchain::select(None), defines)
+}
+
+/// The same plan for a Linux machine of this one's architecture, which is
+/// what the container half compiles: the units' flags follow the target, and
+/// a Mac's would hand Linux the Darwin feature macros and dav1d's Mach-O
+/// symbol prefix. The container brings its own clang, so this names it
+/// rather than asking for zig.
+pub fn linux_plan(defines: &[&str]) -> Plan {
+    let target = format!("{}-linux-gnu", std::env::consts::ARCH);
+    let tc = Toolchain { cc: vec!["clang".into()], cxx: vec!["clang++".into()], ar: vec!["ar".into()], target: Some(target), wasm: None };
+    plan_with(tc, defines)
+}
+
+fn plan_with(tc: Toolchain, defines: &[&str]) -> Plan {
     let mut cflags = base_cflags("-O2");
     cflags.extend(defines.iter().map(|d| (*d).to_string()));
     let units = runtime_units(&cflags, "-O2", false, &[], false, false, &tc)
