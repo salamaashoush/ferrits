@@ -109,7 +109,7 @@ impl<'a> Checker<'a> {
         while n != container {
             let reaches = match nodes.kind(n) {
                 AstKind::BlockStatement(_) | AstKind::FunctionBody(_) | AstKind::StaticBlock(_) => true,
-                AstKind::TSConditionalType(c) => self.contains_type_parameter_reference(tp, declaration, container, oxc_span::GetSpan::span(&c.extends_type)),
+                AstKind::TSConditionalType(c) => self.contains_type_parameter_reference(tp, declaration, container, n, oxc_span::GetSpan::span(&c.extends_type)),
                 _ => false,
             };
             let parent = nodes.parent_id(n);
@@ -118,13 +118,20 @@ impl<'a> Checker<'a> {
             }
             n = parent;
         }
-        self.contains_type_parameter_reference(tp, declaration, container, oxc_span::GetSpan::span(&nodes.kind(node)))
+        self.contains_type_parameter_reference(tp, declaration, container, node, oxc_span::GetSpan::span(&nodes.kind(node)))
     }
 
-    /// `containsReference` over the syntax within `span`. A name is matched
-    /// by its text, which takes a shadowing one for the parameter and never
-    /// misses it.
-    fn contains_type_parameter_reference(&self, tp: TypeId, declaration: Decl, container: oxc_syntax::node::NodeId, span: oxc_span::Span) -> bool {
+    /// `containsReference` over the syntax within `span`, which is under
+    /// `root`. A name is matched by its text, which takes a shadowing one for
+    /// the parameter and never misses it.
+    fn contains_type_parameter_reference(
+        &self,
+        tp: TypeId,
+        declaration: Decl,
+        container: oxc_syntax::node::NodeId,
+        root: oxc_syntax::node::NodeId,
+        span: oxc_span::Span,
+    ) -> bool {
         let Some(sym) = self.ty(tp).symbol else { return true };
         let name = self.symbols.get(sym).name.as_str();
         let f = declaration.file;
@@ -138,7 +145,7 @@ impl<'a> Checker<'a> {
         } else {
             None
         };
-        nodes.iter().any(|n| {
+        nodes.subtree(root).any(|n| {
             let s = oxc_span::GetSpan::span(&n.kind());
             s.start >= span.start
                 && s.end <= span.end

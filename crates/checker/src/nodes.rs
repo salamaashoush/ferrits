@@ -52,6 +52,17 @@ impl<'a> Nodes<'a> {
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &'a AstNode<'a>> + 'a {
         self.inner.iter()
     }
+
+    /// `root` and every node under it. oxc numbers nodes as it walks, each
+    /// on the way in and under the node it is inside, so these are the ids
+    /// from `root` up to the first whose parent comes before it.
+    pub fn subtree(&self, root: NodeId) -> impl Iterator<Item = &'a AstNode<'a>> + 'a {
+        let nodes = *self;
+        self.inner
+            .iter()
+            .skip(self.local(root).index())
+            .take_while(move |n| n.id() == root || nodes.parent_id(n.id()) >= root)
+    }
 }
 
 /// A file's `Semantic`, its node ids in the program's numbering.
