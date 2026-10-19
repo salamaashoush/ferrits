@@ -12,6 +12,47 @@ struct PendingMember<'a> {
     body: MemberBody<'a>,
 }
 
+/// Whether a method's own body returns a value anywhere, nested functions and
+/// classes having returns of their own. One that does not answers `void`
+/// whatever any type turns out to be, so it is settled once read.
+fn returns_a_value(method: &MethodDefinition<'_>) -> bool {
+    use oxc_ast_visit::Visit;
+    struct Returns(bool);
+    impl<'a> Visit<'a> for Returns {
+        fn visit_return_statement(&mut self, statement: &ReturnStatement<'a>) {
+            self.0 |= statement.argument.is_some();
+        }
+        fn visit_function(&mut self, _: &Function<'a>, _: oxc_syntax::scope::ScopeFlags) {}
+        fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+        fn visit_class(&mut self, _: &Class<'a>) {}
+    }
+    let mut found = Returns(false);
+    if let Some(body) = &method.value.body {
+        found.visit_function_body(body);
+    }
+    found.0
+}
+
+/// The mark in a class's settled set that says every member is.
+const EVERY_MEMBER: &str = "\0every";
+
+/// What names a member across passes: a method by its symbol, which every
+/// view of it shares, and a field by its class and name.
+fn member_key(a: &Analysis, class: &str, name: &str, body: &MemberBody<'_>) -> String {
+    match body {
+        MemberBody::Method(method) => {
+            let info = a.classes.get(class);
+            let sig = info.and_then(|info| {
+                if method.kind == MethodDefinitionKind::Get { info.getters.get(name) } else { info.methods.get(name) }
+            });
+            sig.map_or_else(|| format!("{class}\0{name}"), |sig| sig.ll_name.clone())
+        }
+        MemberBody::Static(_, fkey) => format!("static\0{fkey}"),
+        MemberBody::Field(_) => format!("{class}\0{name}"),
+        MemberBody::StaticField(_) => format!("{class}\0static\0{name}"),
+    }
+}
+
 enum MemberBody<'a> {
     Method(&'a MethodDefinition<'a>),
     Field(&'a Expression<'a>),
@@ -273,10 +314,30 @@ impl<'a> Infer<'a> {
         ty
     }
 
+    /// A class made again from blank: whatever was settled about its members
+    /// was settled about the class it replaced.
+    pub(super) fn forget_members(&mut self, class: &str) {
+        self.settled_members.remove(class);
+        self.remade_classes.insert(class.to_string());
+    }
+
     /// Settle member types before layouts and representation inference consume
     /// them. Each successful step replaces an unresolved type, so termination
     /// depends on progress rather than a limit on dependency-chain length.
     pub(super) fn infer_members(&mut self) {
+        self.infer_members_of(None);
+    }
+
+    /// The same pass over one class just made, a local class or a generic
+    /// instance while bodies are being typed. Every other class had the
+    /// whole-program pass, and walking every one of them again for each class
+    /// a function body declares was most of the time Effect's programs took
+    /// to check: minutes, for the same unchanged members.
+    pub(super) fn infer_members_of_class(&mut self, class: &str) {
+        self.infer_members_of(Some(class));
+    }
+
+    fn infer_members_of(&mut self, only: Option<&str>) {
         if self.inferring_members { return; }
         self.inferring_members = true;
         let outer_pending = std::mem::take(&mut self.member_read_pending);
@@ -288,12 +349,18 @@ impl<'a> Infer<'a> {
         let mut aliases: HashMap<String, Vec<(String, String, bool)>> = HashMap::default();
         let mut field_aliases: HashMap<(String, String), Vec<(String, usize)>> = HashMap::default();
         let mut indexed = HashSet::default();
+        // Classes with a member that resolved and may resolve differently on
+        // a later pass, which keeps the class from counting as settled.
+        let mut retry: HashSet<String> = HashSet::default();
+        self.remade_classes.clear();
         loop {
             // Sources and instantiations are registered in one place for
             // ordinary, namespace, local and generic classes. New classes can
             // appear while an initializer is inferred; enqueue each once.
             let classes: Vec<_> = self.a.class_order.iter()
                 .filter(|key| !seen.contains(*key) && self.class_sources.contains_key(*key))
+                .filter(|key| only.is_none_or(|o| o == key.as_str()))
+                .filter(|key| !self.settled_members.get(*key).is_some_and(|set| set.contains(EVERY_MEMBER)))
                 .cloned().collect();
             let mut added = false;
             for key in classes {
@@ -341,6 +408,15 @@ impl<'a> Infer<'a> {
                         }
                         _ => continue,
                     };
+                    // Settled by an earlier pass. A method with no return
+                    // settles as `void`, which reads exactly like one not yet
+                    // inferred, so without this every such method was typed
+                    // again on every pass, and a pass runs for every class a
+                    // function body declares: Effect's programs spent minutes
+                    // and gigabytes typing the same bodies over.
+                    if self.settled_members.get(&key).is_some_and(|set| !set.is_empty() && set.contains(&member_key(&self.a, &key, &name, &body))) {
+                        continue;
+                    }
                     if let MemberBody::Method(method) = body {
                         let info = &self.a.classes[&key];
                         let table = if method.kind == MethodDefinitionKind::Get { &info.getters } else { &info.methods };
@@ -363,10 +439,10 @@ impl<'a> Infer<'a> {
             // Each flattened view names its implementation, including newly
             // registered generic instances.
             for (class, info) in &self.a.classes {
-                if indexed.contains(class) { continue; }
+                if indexed.contains(class) || only.is_some_and(|o| o != class) { continue; }
                 indexed.insert(class.clone());
                 for (index, field) in info.fields.iter().enumerate() {
-                    if field.ty == Ty::Error {
+                    if matches!(field.ty, Ty::Error) {
                         let owner = info.field_origins.get(&field.name).unwrap_or(class);
                         field_aliases.entry((owner.clone(), field.name.clone())).or_default()
                             .push((class.clone(), index));
@@ -387,27 +463,31 @@ impl<'a> Infer<'a> {
                 self.scope = member.scope;
                 self.type_params.clear();
                 if let Some(args) = self.class_args.get(&member.class) { self.type_params.push(args.clone()); }
-                let Some(info) = self.a.classes.get(&member.class) else { return false };
+                // Not there yet is not settled: a later pass tries it again.
+                let Some(info) = self.a.classes.get(&member.class) else {
+                    retry.insert(member.class.clone());
+                    return false;
+                };
                 let signature = match member.body {
                     MemberBody::Method(method) => {
                         let table = if method.kind == MethodDefinitionKind::Get { &info.getters } else { &info.methods };
-                        let Some(sig) = table.get(&member.name) else { return false };
+                        let Some(sig) = table.get(&member.name) else { retry.insert(member.class.clone()); return false };
                         if !matches!(sig.ret, Ty::Void | Ty::Error) { return false; }
                         Some(sig.clone())
                     }
                     MemberBody::Field(_) => {
-                        let Some((_, field)) = info.field(&member.name) else { return false };
-                        if field.ty != Ty::Error { return false; }
+                        let Some((_, field)) = info.field(&member.name) else { retry.insert(member.class.clone()); return false };
+                        if !matches!(field.ty, Ty::Error) { return false; }
                         None
                     }
                     MemberBody::Static(_, ref fkey) => {
-                        let Some(sig) = self.a.fns.get(fkey) else { return false };
+                        let Some(sig) = self.a.fns.get(fkey) else { retry.insert(member.class.clone()); return false };
                         if !matches!(sig.ret, Ty::Void | Ty::Error) { return false; }
                         Some(sig.clone())
                     }
                     MemberBody::StaticField(_) => {
-                        let Some(field) = info.r#static(&member.name) else { return false };
-                        if field.ty != Ty::Error { return false; }
+                        let Some(field) = info.r#static(&member.name) else { retry.insert(member.class.clone()); return false };
+                        if !matches!(field.ty, Ty::Error) { return false; }
                         None
                     }
                 };
@@ -446,11 +526,21 @@ impl<'a> Infer<'a> {
                     if let Some(sig) = &signature {
                         changed |= self.pending_member_returns.remove(&sig.ll_name);
                     }
+                    // Only where nothing could change it: a body that returns
+                    // no value. A join that came back empty is tried again.
+                    if let MemberBody::Method(method) | MemberBody::Static(method, _) = &member.body
+                        && !returns_a_value(method)
+                    {
+                        self.settled_members.entry(member.class.clone()).or_default().insert(member_key(&self.a, &member.class, &member.name, &member.body));
+                    } else {
+                        retry.insert(member.class.clone());
+                    }
                     return false;
                 };
                 if matches!(ty, Ty::Error | Ty::Never) || ty == PENDING {
                     return true;
                 }
+                let settled_void = ty == Ty::Void;
                 if let MemberBody::StaticField(_) = &member.body {
                     if let Some(field) = self
                         .a
@@ -483,10 +573,27 @@ impl<'a> Infer<'a> {
                         }
                     }
                 }
+                // A `void` read off returns may be a callee not yet inferred,
+                // `return f()`, and is read again; anything else is final.
+                if settled_void {
+                    retry.insert(member.class.clone());
+                } else {
+                    self.settled_members.entry(member.class.clone()).or_default().insert(member_key(&self.a, &member.class, &member.name, &member.body));
+                }
                 changed = true;
                 false
             });
             if !changed && !added { break; }
+        }
+        // A class nothing of which is left to infer is passed over whole from
+        // now on, until it is made again from blank.
+        for member in &pending {
+            retry.insert(member.class.clone());
+        }
+        for key in seen {
+            if !retry.contains(&key) && !self.remade_classes.contains(&key) {
+                self.settled_members.entry(key).or_default().insert(EVERY_MEMBER.to_string());
+            }
         }
         self.type_params = params;
         self.scope = scope;

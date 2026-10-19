@@ -50,6 +50,7 @@ impl<'a> Infer<'a> {
                 let class = self.unique(&ctor.name);
                 self.a.proto_parents.insert(class.clone(), proto);
                 self.a.class_order.push(class.clone());
+                self.forget_members(&class);
                 self.a.classes.insert(class.clone(), blank_class(class.clone()));
                 self.a.proto_ctors.insert(ctor.sym, (class.clone(), ctor.runs));
                 self.a.ctor_this.insert(ctor.function, class.clone());
@@ -172,6 +173,7 @@ impl<'a> Infer<'a> {
                 Some((.., class)) => class.clone(),
                 None => {
                     let class = self.unique(&format!("{}.object", site.proto.trim_end_matches(".prototype")));
+                    self.forget_members(&class);
                     let mut info = blank_class(class.clone());
                     info.fields = fields.clone();
                     // Which of them an object has is the object's to say, and
@@ -231,6 +233,7 @@ impl<'a> Infer<'a> {
         self.a.proto_objects.insert(declarator, class.clone());
         // Registered now so a class may name it before its slots are read.
         self.a.class_order.push(class.clone());
+        self.forget_members(&class);
         self.a.classes.insert(class.clone(), blank_class(class.clone()));
         self.proto_plan.protos.push((sym, class.clone(), file, binding, init));
         class

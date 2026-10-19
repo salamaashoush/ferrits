@@ -4399,6 +4399,13 @@ pub struct Infer<'a> {
     inferring_members: bool,
     /// Return types a member inference attempt must wait for.
     pending_member_returns: HashSet<String>,
+    /// The members `infer_members` has settled, by class, which a later pass
+    /// does not type again. A class made again from blank, as a local class
+    /// is when its factory is revisited, starts with none.
+    settled_members: HashMap<String, HashSet<String>>,
+    /// The classes made again from blank since the member pass running now
+    /// began, which that pass did not see as they are now.
+    remade_classes: HashSet<String>,
     /// The member whose return is being read off its body, by symbol.
     inferring_member: Option<String>,
     member_read_pending: bool,
@@ -4724,6 +4731,8 @@ fn typed<'a>(
         runs_elsewhere: false,
         inferring_members: false,
         pending_member_returns: HashSet::default(),
+        settled_members: HashMap::default(),
+        remade_classes: HashSet::default(),
         inferring_member: None,
         member_read_pending: false,
         pending_getters: Vec::new(),

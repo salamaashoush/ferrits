@@ -1783,6 +1783,7 @@ impl<'a> Infer<'a> {
         self.a.class_origin.insert(name.clone(), (g.name.clone(), key.clone()));
         self.a.class_declarations.insert(name.clone(), (g.file, g.decl.node_id(), key));
         self.a.class_order.push(name.clone());
+        self.forget_members(&name);
         self.a.classes.insert(name.clone(), super::decl::blank_class(name.clone()));
 
         let save_file = self.file;
@@ -1832,7 +1833,7 @@ impl<'a> Infer<'a> {
         });
         self.class_args.insert(name.clone(), args.clone());
         self.pending_classes.push((g.clone(), args, scope, name.clone()));
-        if self.initializers_ready { self.infer_members(); }
+        if self.initializers_ready { self.infer_members_of_class(&name); }
         Some(name)
     }
 

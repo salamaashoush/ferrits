@@ -8157,6 +8157,7 @@ impl<'a> Infer<'a> {
             self.a.class_declarations.insert(name.clone(), (self.file, class.node_id(), Vec::new()));
             self.a.class_scope[file].insert(local, name.clone());
             self.a.class_order.push(name.clone());
+            self.forget_members(&name);
             self.a.classes.insert(name.clone(), blank_class(name));
         }
 
@@ -8195,6 +8196,7 @@ impl<'a> Infer<'a> {
             });
         }
         let mut info = blank_class(key.clone());
+        self.forget_members(&key);
         // Return inference revisits factories after their subclasses have
         // registered. Their instances still need the base's vtable prefix.
         info.polymorphic = self.a.classes.get(&key).is_some_and(|class| class.polymorphic);
@@ -8240,7 +8242,7 @@ impl<'a> Infer<'a> {
         // whatever is still the recovery type. Reported here for the same
         // reason, the report after that pass having been and gone.
         if self.initializers_ready {
-            self.infer_members();
+            self.infer_members_of_class(&key);
             let held = std::mem::take(&mut self.pending_fields);
             for (class, field, is_static, file, span) in held {
                 if class != key {
