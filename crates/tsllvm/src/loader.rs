@@ -366,6 +366,15 @@ impl<'a> Graph<'a> {
         evaluation_order(&self.units, &self.cuts, root)
     }
 
+    /// Every file some thread evaluates. A file outside it is reached only
+    /// for its types, `export type { X } from "./client"`, which node erases
+    /// before the program runs, so nothing in it can be called.
+    pub fn evaluated(&self) -> HashSet<FileId> {
+        let mut out: HashSet<FileId> = self.evaluation_order(self.entry).into_iter().collect();
+        out.extend(self.per_thread.iter().copied());
+        out
+    }
+
     /// Every file an `audioWorklet.addModule(...)` names, with the key the
     /// running program looks it up by: the literal for the bare spelling,
     /// which the program passes as written, and the file's absolute path for

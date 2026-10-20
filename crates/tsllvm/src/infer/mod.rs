@@ -5120,7 +5120,17 @@ fn typed<'a>(
     // collected above; its values are an error at whichever import reaches
     // for one, which `bind_import` reports against the import rather than
     // here, where there is nothing to point at.
-    inf.code = graph.order.iter().copied().filter(|f| !graph.unit(*f).declaration).collect();
+    // A file reached only for its types has nothing a program can call, so its
+    // bodies are not typed: Hono's `index.ts` re-exports three types from its
+    // client, and typing the client's bodies was 32 refusals in code node
+    // never loads.
+    let evaluated = graph.evaluated();
+    inf.code = graph
+        .order
+        .iter()
+        .copied()
+        .filter(|f| !graph.unit(*f).declaration && evaluated.contains(f))
+        .collect();
     // Every member a program adds to a builtin surface, over the whole graph
     // rather than per file: an extension is in effect wherever the file
     // carrying it is reachable, so the file that declares one is rarely the
