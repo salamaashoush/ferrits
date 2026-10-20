@@ -212,7 +212,9 @@ impl<'a> Builder<'a> {
                 return Ok(());
             }
             Ty::Map(..) | Ty::Set(_) | Ty::Promise(_) | Ty::Regex | Ty::RegExp | Ty::Headers
-            | Ty::ArrayBuffer | Ty::SharedArrayBuffer | Ty::DataView | Ty::Blob | Ty::File => {
+            | Ty::ArrayBuffer | Ty::SharedArrayBuffer | Ty::DataView | Ty::Blob | Ty::File
+            | Ty::ReadableStream(_) | Ty::WritableStream(_) | Ty::TransformStream(..)
+            | Ty::FormData(_) | Ty::SearchParams => {
                 let open = self.rt_call("ts_json_obj_open", vec![w.clone()], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(open));
                 self.rt_call("ts_json_obj_close", vec![w.clone()], Ty::Void, Repr::Int)

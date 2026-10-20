@@ -933,7 +933,9 @@ impl<'a> Infer<'a> {
             | Ty::Map(..) | Ty::Set(_) | Ty::Promise(_) | Ty::Regex | Ty::RegExp | Ty::Headers | Ty::MatchResult => None,
             // Objects whose state is internal slots and none of it an own
             // enumerable property, and with no `toJSON`: `{}`.
-            Ty::ArrayBuffer | Ty::SharedArrayBuffer | Ty::DataView | Ty::Blob | Ty::File => None,
+            Ty::ArrayBuffer | Ty::SharedArrayBuffer | Ty::DataView | Ty::Blob | Ty::File
+            | Ty::ReadableStream(_) | Ty::WritableStream(_) | Ty::TransformStream(..)
+            | Ty::FormData(_) | Ty::SearchParams => None,
             // A view is written as the value it holds, by that value's own
             // writer, which the view's tables carry an entry for.
             Ty::Iface(_) => None,
