@@ -2368,6 +2368,53 @@ impl<'a> Builder<'a> {
             let keys = self.own_keys(&subject, &ot, s.span)?;
             return self.iterate_array(keys, Ty::Str, &d.id, &s.body, s.span, false);
         }
+        // A union of records and layouts: the names of whichever member the
+        // tag says is there, each read as that member's own are, then one loop.
+        if let Ty::Sum(u) = ot.inner() {
+            let of = ot.inner().clone();
+            let members = self.a.sums[*u as usize].members.clone();
+            let arr_ty = Ty::Array(Arc::new(Ty::Str));
+            let keys = self.temp(arr_ty.clone(), Repr::F64);
+            let join = self.fresh();
+            let tag = self.into_temp(RValue::SumTag(subject.clone()), Ty::Num, Repr::Int);
+            let mut arms: Vec<(Const, BlockId)> = Vec::new();
+            let mut plan: Vec<(BlockId, Ty)> = Vec::new();
+            for m in &members {
+                let Some((_, t)) = self.a.slot_of(&of, m) else { continue };
+                let b = self.fresh();
+                arms.push((Const::Int(i64::from(t)), b));
+                plan.push((b, m.clone()));
+            }
+            let default = self.fresh();
+            self.terminate(Term::Switch { scrutinee: tag, arms, default });
+            for (b, m) in plan {
+                self.start(b);
+                let read = self.sum_get(&of, &m, subject.clone());
+                let held = self.into_temp(read, m.clone(), Repr::F64);
+                let names = match &m {
+                    Ty::Dict(_) => {
+                        self.runtime_array(&Ty::Str, "for...in", s.span)?;
+                        let rv = self.rt_call("ts_record_keys", vec![held], arr_ty.clone(), Repr::F64);
+                        self.into_temp(rv, arr_ty.clone(), Repr::F64)
+                    }
+                    Ty::Shape(_) | Ty::Iface(_) => self.own_keys(&held, &m, s.span)?,
+                    _ => {
+                        let names = self.enum_names(&m, s.span)?;
+                        let items = names.iter().map(|n| Operand::Const(Const::Str(self.intern(n)))).collect();
+                        let rv = RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items, on_stack: false };
+                        self.into_temp(rv, arr_ty.clone(), Repr::F64)
+                    }
+                };
+                self.emit(StmtKind::Assign(Place::Local(keys), RValue::Use(names)));
+                self.terminate(Term::Goto(join));
+            }
+            self.start(default);
+            let invalid = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(invalid));
+            self.terminate(Term::Unreachable);
+            self.start(join);
+            return self.iterate_array(Operand::Copy(Place::Local(keys)), Ty::Str, &d.id, &s.body, s.span, false);
+        }
         let names = self.enum_names(ot.inner(), s.span)?;
         let arr_ty = Ty::Array(Arc::new(Ty::Str));
         let array = |b: &mut Self, names: &[String]| {

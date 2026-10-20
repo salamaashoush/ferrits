@@ -2339,6 +2339,9 @@ pub struct Analysis {
     /// the flag.
     pub sql_bigints: bool,
     /// Discriminated unions, indexed by `Ty::Union`.
+    /// Reads `o[k]` of a union of records and layouts, which the builder
+    /// makes a switch on the tag and a comparison of the key per layout.
+    pub keyed_unions: HashSet<NodeId>,
     pub unions: Vec<UnionInfo>,
     /// Every shape some union in `unions` has as a member. A union's members
     /// are only ever added or copied to another slot, so this only grows.

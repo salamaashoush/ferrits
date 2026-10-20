@@ -4482,6 +4482,41 @@ impl<'a> Infer<'a> {
         if matches!(ty, Ty::Error) { t } else { ty }
     }
 
+    /// The keys every member of a union of object types has: `None` for
+    /// every string, where each member is a record, and the sorted names
+    /// otherwise. `None` from the outer `Option` where a member is not an
+    /// object, whose keys are not a set of names.
+    pub(super) fn common_keys(&self, t: &Ty) -> Option<Option<Vec<String>>> {
+        let members: Vec<Ty> = match t {
+            Ty::Sum(i) => self.a.sums[*i as usize].members.clone(),
+            Ty::Union(u) => self.a.unions[*u as usize].members.iter().map(|(_, o)| self.a.member_ty(o)).collect(),
+            _ => return None,
+        };
+        let mut common: Option<Vec<String>> = None;
+        for m in &members {
+            let keys: Option<Vec<String>> = match m.inner() {
+                Ty::Dict(_) => None,
+                m if m.named_shape().is_some() || matches!(m, Ty::Class(_)) => {
+                    let mut names: Vec<String> = self
+                        .projection_members(m)?
+                        .into_iter()
+                        .map(|(name, _)| name.to_string())
+                        .collect();
+                    names.sort();
+                    names.dedup();
+                    Some(names)
+                }
+                _ => return None,
+            };
+            common = match (common, keys) {
+                (None, k) => k,
+                (c, None) => c,
+                (Some(c), Some(k)) => Some(c.into_iter().filter(|n| k.contains(n)).collect()),
+            };
+        }
+        Some(common)
+    }
+
     /// What a type parameter is where nothing says: its default, read in
     /// the declaring file over the arguments settled so far, an `any` default
     /// being the constraint, or `unknown` with none; else the constraint.
@@ -6762,6 +6797,20 @@ impl<'a> Infer<'a> {
                     Ty::Sum(i) if crate::ty::object_members() == self.a.sums[*i as usize].members => {
                         Ty::Never
                     }
+                    // `keyof (A | B)` is the keys every member has, which is
+                    // `tsc`'s `keyof A & keyof B`: a record's keys are every
+                    // string, so beside a layout it is the layout's names.
+                    // Hono's `HeaderRecord` is a record of one header, a
+                    // record of every named response header and a record of
+                    // any string, whose only common key is `Content-Type`.
+                    other @ (Ty::Sum(_) | Ty::Union(_)) if let Some(keys) = self.common_keys(other) => match keys {
+                        None => Ty::Str,
+                        Some(mut names) => match names.len() {
+                            0 => Ty::Never,
+                            1 => Ty::StrLit(names.remove(0)),
+                            _ => Ty::StrSet(names),
+                        },
+                    },
                     other => {
                         self.err(o.span, format!("`keyof` needs an object, got `{}`", self.a.show(other)));
                         Ty::Error

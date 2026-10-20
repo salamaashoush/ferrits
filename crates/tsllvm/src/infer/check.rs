@@ -2351,6 +2351,13 @@ impl<'a> Infer<'a> {
                 let obj = self.tc_expr(&s.right, None);
                 match obj.inner() {
                     Ty::Shape(_) | Ty::Class(_) | Ty::Array(_) | Ty::Dict(_) => {}
+                    // A union of records and layouts: each member's names,
+                    // which the builder reads by switching on the tag.
+                    Ty::Sum(u)
+                        if self.a.sums[*u as usize]
+                            .members
+                            .iter()
+                            .all(|m| matches!(m, Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) | Ty::Dict(_))) => {}
                     Ty::Map(..) | Ty::Set(_) => self.err(
                         s.right.span(),
                         format!("`for...in` enumerates properties, and `{}` keeps its entries elsewhere; iterate `keys()`", obj.inner()),

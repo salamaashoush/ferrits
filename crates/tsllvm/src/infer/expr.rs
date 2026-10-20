@@ -389,6 +389,14 @@ impl<'a> Infer<'a> {
         // `{ b: "s" }` in an `A | B` was typed against `A`'s layout, which
         // reads as a missing property rather than as the other member.
         if let Expression::ObjectExpression(o) = e {
+            // A spread brings keys the literal does not write, which only a
+            // record has room for whatever they are: the written keys do not
+            // say which layout `{ "Content-Type": t, ...headers }` is.
+            if o.properties.iter().any(|p| matches!(p, ObjectPropertyKind::SpreadProperty(_)))
+                && let Some(record) = members.iter().find(|m| matches!(m, Ty::Dict(_)))
+            {
+                return Some(record.clone());
+            }
             let keys: Vec<String> = o
                 .properties
                 .iter()
@@ -476,7 +484,7 @@ impl<'a> Infer<'a> {
             if let Some(Some(first)) = kinds.next()
                 && !vals.is_empty() && kinds.all(|k| k == Some(first))
             {
-                let fits = |v: &Ty| {
+                let kind_fits = |v: &Ty| {
                     matches!(
                         (first, v.inner()),
                         ("string", Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
@@ -485,6 +493,12 @@ impl<'a> Infer<'a> {
                             | ("array", Ty::Array(_) | Ty::Tuple(_))
                             | ("object", Ty::Dict(_) | Ty::Shape(_))
                     )
+                };
+                // A record of a union holds each of its members: one of
+                // `string | string[]` takes a string as well as an array.
+                let fits = |v: &Ty| {
+                    kind_fits(v)
+                        || self.a.tagged_members(v.inner()).is_some_and(|ms| ms.iter().any(kind_fits))
                 };
                 let hit =
                     members.iter().find(|m| matches!(m, Ty::Dict(v) if fits(v)));
@@ -2148,11 +2162,36 @@ impl<'a> Infer<'a> {
                         let mut values = UnionParts::default();
                         let mut any = false;
                         for t in &sources {
-                            if let Ty::Dict(v) = t.inner()
-                                && !names_layout
-                            {
-                                any = true;
-                                self.collect_member((**v).clone(), &mut values);
+                            if names_layout {
+                                break;
+                            }
+                            match t.inner() {
+                                Ty::Dict(v) => {
+                                    any = true;
+                                    self.collect_member((**v).clone(), &mut values);
+                                }
+                                // A union holding a record spreads into a
+                                // record too: whichever member the value is,
+                                // a record's entries or a layout's fields.
+                                Ty::Sum(u)
+                                    if self.a.sums[*u as usize].members.iter().any(|m| matches!(m, Ty::Dict(_)))
+                                        && self.a.sums[*u as usize].members.iter().all(|m| {
+                                            matches!(m, Ty::Dict(_) | Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) | Ty::Undef | Ty::Null)
+                                        }) =>
+                                {
+                                    any = true;
+                                    for m in self.a.sums[*u as usize].members.clone() {
+                                        match &m {
+                                            Ty::Dict(v) => self.collect_member((**v).clone(), &mut values),
+                                            other => {
+                                                for f in self.a.enumerable_fields(other).unwrap_or_default() {
+                                                    self.collect_member(f.ty.clone(), &mut values);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                         any.then(|| Ty::Dict(Arc::new(self.assemble_union(o.span, values))))
@@ -2179,6 +2218,27 @@ impl<'a> Infer<'a> {
                                 other if self.a.enumerable_fields(other).is_some() => {
                                     for f in self.a.enumerable_fields(other).expect("checked") {
                                         self.check(sp.span, &f.ty, &v);
+                                    }
+                                }
+                                // A union of records and layouts: whichever
+                                // member it is, each value it hands over.
+                                Ty::Sum(u)
+                                    if self.a.sums[*u as usize].members.iter().all(|m| {
+                                        matches!(m, Ty::Dict(_) | Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) | Ty::Undef | Ty::Null)
+                                    }) =>
+                                {
+                                    for m in self.a.sums[*u as usize].members.clone() {
+                                        match &m {
+                                            Ty::Dict(w) => {
+                                                let w = (**w).clone();
+                                                self.check(sp.span, &w, &v);
+                                            }
+                                            other => {
+                                                for f in self.a.enumerable_fields(other).unwrap_or_default() {
+                                                    self.check(sp.span, &f.ty, &v);
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                                 // An `object` and an `unknown` hand over
@@ -4924,6 +4984,48 @@ impl<'a> Infer<'a> {
                     Ty::Sum(self.intern_sum(vals))
                 };
                 return joined.opt();
+            }
+        }
+        // A union of records and layouts read at a key the type names: what
+        // each member holds there, joined. The key at run time is whatever
+        // the program has, a cast having said which names it may be, so the
+        // builder switches on the tag and compares the key against each
+        // layout's fields rather than loading one by name.
+        if let Ty::Sum(u) = obj.inner()
+            && self.a.sums[*u as usize].members.iter().all(|mem| matches!(mem, Ty::Dict(_) | Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_)))
+            && self.a.sums[*u as usize].members.iter().any(|mem| !matches!(mem, Ty::Dict(_)))
+        {
+            let members = self.a.sums[*u as usize].members.clone();
+            let (k, named) = self.keyed_name(&m.expression);
+            let names: Vec<String> = match (named, k.inner()) {
+                (Some(name), _) => vec![name],
+                (None, Ty::StrSet(names)) => names.clone(),
+                _ => Vec::new(),
+            };
+            if !names.is_empty() {
+                // Every field a layout has, and not only the names the type
+                // allows: the key is the program's at run time and may be any
+                // of them, so each is what the read may answer.
+                let mut parts = UnionParts::default();
+                for mem in &members {
+                    match mem {
+                        Ty::Dict(v) => self.collect_member((**v).clone().opt(), &mut parts),
+                        _ => {
+                            let owner = match mem {
+                                Ty::Class(c) => crate::mir::FieldOwner::Class(c.clone()),
+                                Ty::Shape(i) | Ty::Iface(i) => crate::mir::FieldOwner::Shape(*i),
+                                _ => unreachable!("every member is a record or a layout"),
+                            };
+                            let held: Vec<Ty> = self.a.member_fields(&owner).iter().map(|f| f.ty.clone()).collect();
+                            for t in held {
+                                self.collect_member(t, &mut parts);
+                            }
+                            self.collect_member(Ty::Undef, &mut parts);
+                        }
+                    }
+                }
+                self.a.keyed_unions.insert(m.node_id());
+                return self.assemble_union(m.span, parts);
             }
         }
         // `process[to]` with `to: "stdout" | "stderr"`: each member the key

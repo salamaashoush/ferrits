@@ -1664,6 +1664,78 @@ impl<'a> Builder<'a> {
                 return self.index_on((v, t, Repr::F64), index, node, span);
             }
         }
+        // A union of records and layouts read at a key the program holds: a
+        // switch on the tag, a record looked up and a layout's fields compared
+        // with the key one by one, absent where none is it. The key is the
+        // program's own at run time, so a layout is never read by the name a
+        // cast said it would be.
+        if self.a.keyed_unions.contains(&node)
+            && let Ty::Sum(u) = ot.inner()
+        {
+            let of = ot.inner().clone();
+            let members = self.a.sums[*u as usize].members.clone();
+            let key = self.record_key(index)?;
+            let out = self.temp(ty.clone(), repr);
+            let join = self.fresh();
+            let tag = self.into_temp(RValue::SumTag(o.clone()), Ty::Num, Repr::Int);
+            let mut arms: Vec<(Const, BlockId)> = Vec::new();
+            let mut plan: Vec<(BlockId, Ty)> = Vec::new();
+            for m in &members {
+                let Some((_, t)) = self.a.slot_of(&of, m) else { continue };
+                let b = self.fresh();
+                arms.push((Const::Int(i64::from(t)), b));
+                plan.push((b, m.clone()));
+            }
+            let default = self.fresh();
+            self.terminate(Term::Switch { scrutinee: tag, arms, default });
+            for (b, m) in plan {
+                self.start(b);
+                let read = self.sum_get(&of, &m, o.clone());
+                let held = self.into_temp(read, m.clone(), Repr::F64);
+                if let Ty::Dict(v) = &m {
+                    let v = (**v).clone();
+                    let want = v.clone().opt();
+                    let got = self.dict_get(held, key.clone(), &v, want.clone(), Repr::F64);
+                    let (rv, t, r) = self.convert(got, want, Repr::F64, &ty, repr);
+                    let value = self.materialise(rv, t, r);
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(value)));
+                    self.terminate(Term::Goto(join));
+                    continue;
+                }
+                let owner = match &m {
+                    Ty::Class(c) => FieldOwner::Class(c.clone()),
+                    Ty::Shape(i) | Ty::Iface(i) => FieldOwner::Shape(*i),
+                    _ => return err(self.file, span, format!("indexing {m} by a key is not built")),
+                };
+                let names: Vec<String> = self.a.member_fields(&owner).iter().map(|f| f.name.clone()).collect();
+                for name in names {
+                    let literal = self.intern(&name);
+                    let test = self.rt_call("ts_str_eq", vec![key.clone(), Operand::Const(Const::Str(literal))], Ty::Bool, Repr::Int);
+                    let cond = self.into_temp(test, Ty::Bool, Repr::Int);
+                    let found = self.fresh();
+                    let next = self.fresh();
+                    self.terminate(Term::If { cond, then: found, else_: next });
+                    self.start(found);
+                    let (rv, got, r) = self.member_on((held.clone(), m.clone(), Repr::F64), &name, node, span)?;
+                    let (rv, t, r) = self.convert(rv, got, r, &ty, repr);
+                    let value = self.materialise(rv, t, r);
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(value)));
+                    self.terminate(Term::Goto(join));
+                    self.start(next);
+                }
+                let (rv, t, r) = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &ty, repr);
+                let value = self.materialise(rv, t, r);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(value)));
+                self.terminate(Term::Goto(join));
+            }
+            // Every tag in the cell was written by a widening into this sum.
+            self.start(default);
+            let invalid = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(invalid));
+            self.terminate(Term::Unreachable);
+            self.start(join);
+            return Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr));
+        }
         // A union whose members are all records. Each is a map at run time so
         // the lookup is the same call, and what the tag decides is only the
         // type the value comes back at: that is why this is a switch where the
