@@ -4449,6 +4449,13 @@ pub struct Infer<'a> {
     /// lists are both resolved before any body is walked.
     runs_elsewhere: bool,
     cur_class: Option<String>,
+    /// The type arguments an unpinned `new` takes this reading, from the last.
+    rebound: HashMap<Site, Vec<Ty>>,
+    /// Each class an unpinned `new` made, and the sites that made it.
+    unpinned_sites: HashMap<String, Vec<Site>>,
+    /// The instance each unpinned site's value flowed into this reading, or
+    /// `None` where it flowed into two.
+    rebinds: HashMap<Site, Option<Vec<Ty>>>,
     defining_class: Option<String>,
     /// The interface whose members are being resolved, so `this` written in
     /// one has the answer a class member's does.
@@ -4720,14 +4727,43 @@ pub struct Options {
 ///
 /// Recording is independent of the member list: `boxable` is asked of the
 /// value's own type, so what the first pass finds is what the second will.
+///
+/// A `new` of a generic class that pinned none of its arguments, which `tsc`
+/// gives `any` and lets go anywhere an instance of the class is wanted, is
+/// the same kind of answer: the first reading records the instance it flows
+/// into, and the next builds that instance at the `new`.
 pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<Error>> {
     crate::rc::set_native_classes(HashMap::default());
-    let mut boxed = Vec::new();
-    let first = analyze_once(graph, opts, &[], &mut boxed);
-    if boxed.is_empty() {
-        return first;
+    let mut carry = Carry::default();
+    let mut found = Carry::default();
+    let mut result = analyze_once(graph, opts, &carry, &mut found);
+    for _ in 0..2 {
+        let described =
+            if carry.described.is_empty() { std::mem::take(&mut found.described) } else { carry.described.clone() };
+        let rebound_new = found.rebound.iter().any(|(site, args)| carry.rebound.get(site) != Some(args));
+        if described == carry.described && !rebound_new {
+            return result;
+        }
+        carry.described = described;
+        carry.rebound.extend(std::mem::take(&mut found.rebound));
+        found = Carry::default();
+        result = analyze_once(graph, opts, &carry, &mut found);
     }
-    analyze_once(graph, opts, &boxed, &mut Vec::new())
+    result
+}
+
+/// A `new` expression, and the class whose instance method it is read in:
+/// one site per instance of a generic class.
+pub(crate) type Site = (NodeId, Option<String>);
+
+/// What one reading of the program hands the next.
+#[derive(Default)]
+pub(crate) struct Carry {
+    /// The types the program boxes, which `unknown` describes.
+    described: Vec<Ty>,
+    /// The type arguments each unpinned `new` takes, those of the instance
+    /// its value flowed into.
+    rebound: HashMap<Site, Vec<Ty>>,
 }
 
 /// Every expression typed, every body checked, and nothing laid out: the
@@ -4739,8 +4775,9 @@ fn typed<'a>(
     graph: &'a Graph<'a>,
     opts: Options,
     described: &[Ty],
+    rebound: HashMap<Site, Vec<Ty>>,
     keep_going: bool,
-) -> Result<Infer<'a>, (Vec<Error>, Vec<Ty>)> {
+) -> Result<Infer<'a>, (Vec<Error>, Carry)> {
     let n = graph.units.len();
     let mut inf = Infer {
         graph,
@@ -4848,6 +4885,9 @@ fn typed<'a>(
         errors: Vec::new(),
         cur_fn: None,
         cur_class: None,
+        rebound,
+        unpinned_sites: HashMap::default(),
+        rebinds: HashMap::default(),
         defining_class: None,
         cur_shape: None,
         changed: false,
@@ -5180,8 +5220,8 @@ fn typed<'a>(
     // depend on; a body typed over a broken declaration reports about the
     // recovery type as often as about the program.
     if !inf.errors.is_empty() && !keep_going && std::env::var("TSLLVM_NO_CHECKPOINT").is_err() {
-        let boxed = inf.boxed_types();
-        return Err((inf.errors, boxed));
+        let carry = Carry { described: inf.boxed_types(), rebound: inf.rebinds_found() };
+        return Err((inf.errors, carry));
     }
 
     // Every statement the program writes out, prepared by sqlite against the
@@ -5249,12 +5289,12 @@ fn typed<'a>(
 /// compiler does not make.
 pub fn probe<'a>(graph: &'a Graph<'a>, opts: Options) -> (Analysis, Vec<Error>) {
     crate::rc::set_native_classes(HashMap::default());
-    let first = typed(graph, opts, &[], true);
+    let first = typed(graph, opts, &[], HashMap::default(), true);
     let boxed = match &first {
         Ok(inf) => inf.boxed_types(),
-        Err((_, boxed)) => boxed.clone(),
+        Err((_, carry)) => carry.described.clone(),
     };
-    let settled = if boxed.is_empty() { first } else { typed(graph, opts, &boxed, true) };
+    let settled = if boxed.is_empty() { first } else { typed(graph, opts, &boxed, HashMap::default(), true) };
     match settled {
         Ok(inf) => (inf.a, inf.errors),
         Err((errors, _)) => (Analysis::default(), errors),
@@ -5264,20 +5304,21 @@ pub fn probe<'a>(graph: &'a Graph<'a>, opts: Options) -> (Analysis, Vec<Error>) 
 fn analyze_once<'a>(
     graph: &'a Graph<'a>,
     opts: Options,
-    described: &[Ty],
-    boxed_out: &mut Vec<Ty>,
+    carry: &Carry,
+    out: &mut Carry,
 ) -> Result<Analysis, Vec<Error>> {
 
     let strict_f64 = opts.strict_f64;
-    let mut inf = match typed(graph, opts, described, false) {
+    let mut inf = match typed(graph, opts, &carry.described, carry.rebound.clone(), false) {
         Ok(inf) => inf,
-        Err((errors, boxed)) => {
-            *boxed_out = boxed;
+        Err((errors, carry)) => {
+            *out = carry;
             return Err(errors);
         }
     };
+    out.rebound = inf.rebinds_found();
     if !inf.errors.is_empty() {
-        *boxed_out = inf.boxed_types();
+        out.described = inf.boxed_types();
         return Err(inf.errors);
     }
 
@@ -5352,7 +5393,7 @@ fn analyze_once<'a>(
     // one handed out earlier would collide with a shape interned after it.
     inf.a.number_union_classes();
 
-    *boxed_out = inf.boxed_types();
+    out.described = inf.boxed_types();
     inf.a.layout_twins = inf.type_relation().layout_twins();
     inf.a.widened = inf.widened_closed();
     inf.admit_deletions();

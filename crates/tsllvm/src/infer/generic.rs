@@ -1942,8 +1942,76 @@ impl<'a> Infer<'a> {
             None,
         );
         self.file = save;
-        let Some(args) = args else { return Some(None) };
-        Some(self.instantiate_class(n.span, &g, args))
+        let Some(mut args) = args else { return Some(None) };
+        let site: super::Site = (n.node_id(), self.cur_class.clone());
+        if let Some(key) = self.rebound.get(&site) {
+            args = g.params.iter().map(|p| p.name.clone()).zip(key.iter().cloned()).collect();
+        }
+        let unpinned = written.is_empty() && self.unpinned(&g, &args);
+        let class = self.instantiate_class(n.span, &g, args);
+        if unpinned && let Some(k) = &class {
+            self.unpinned_sites.entry(k.clone()).or_default().push(site);
+        }
+        Some(class)
+    }
+
+    /// Whether every argument a `new` settled says nothing: `any`, `unknown`,
+    /// or the declared default where that is what nothing read gave, and one
+    /// at least is `any`. `tsc` holds such an instance as `Context<any, any>`
+    /// and lets it go wherever an instance of the class is wanted.
+    fn unpinned(&mut self, g: &GenericClass<'a>, args: &HashMap<String, Ty>) -> bool {
+        let mut any = false;
+        for p in &g.params {
+            let Some(t) = args.get(&p.name) else { return false };
+            if *t == Ty::Any {
+                any = true;
+                continue;
+            }
+            if *t == Ty::Unknown {
+                continue;
+            }
+            let Some(def) = p.default else { return false };
+            let save = self.file;
+            self.file = g.file;
+            let d = self.resolve(def);
+            self.file = save;
+            if d != *t {
+                return false;
+            }
+        }
+        any
+    }
+
+    /// An unpinned instance of a generic class into another instance of the
+    /// same class: the sites that made it take that instance's arguments in
+    /// the next reading, and this one goes on as if they had. A site whose
+    /// value flows into two instances keeps neither, and is refused.
+    pub(super) fn rebind_unpinned(&mut self, got: &Ty, want: &Ty) -> bool {
+        if self.quiet {
+            return false;
+        }
+        let (Ty::Class(from), Ty::Class(to)) = (got.inner(), want.inner()) else { return false };
+        let Some(sites) = self.unpinned_sites.get(from).cloned() else { return false };
+        let same_class = |k: &str| self.a.class_declarations.get(k).map(|(f, node, _)| (*f, *node));
+        if same_class(from).is_none() || same_class(from) != same_class(to) {
+            return false;
+        }
+        let Some((_, key)) = self.a.class_origin.get(to).cloned() else { return false };
+        let mut agreed = true;
+        for site in sites {
+            let entry = self.rebinds.entry(site).or_insert_with(|| Some(key.clone()));
+            if entry.as_ref() != Some(&key) {
+                *entry = None;
+                agreed = false;
+            }
+        }
+        agreed
+    }
+
+    /// The arguments each unpinned site takes next reading, leaving out the
+    /// sites whose value flowed into two instances.
+    pub(super) fn rebinds_found(&self) -> HashMap<super::Site, Vec<Ty>> {
+        self.rebinds.iter().filter_map(|(site, key)| Some((site.clone(), key.clone()?))).collect()
     }
 
     /// `C<A, B>` in a type position.

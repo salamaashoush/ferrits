@@ -1452,6 +1452,9 @@ impl<'a> Infer<'a> {
 
     pub(super) fn check_assign(&mut self, span: Span, got: &Ty, want: &Ty) {
         if !self.compatible(got, want) {
+            if self.rebind_unpinned(got, want) {
+                return;
+            }
             let (w, g) = (self.a.show(want).to_string(), self.a.show(got).to_string());
             // The same layout under a brand the value was not given, which is
             // what `tsc` says of it: the fields are not what is wrong.
