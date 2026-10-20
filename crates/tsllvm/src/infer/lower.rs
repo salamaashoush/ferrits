@@ -1614,7 +1614,11 @@ impl<'a> Infer<'a> {
             Ty::BigInt => intrinsic(c, "bigint")?,
             Ty::Symbol => intrinsic(c, "symbol")?,
             Ty::Null => intrinsic(c, "null")?,
-            Ty::Undef | Ty::Void => intrinsic(c, "undefined")?,
+            Ty::Undef => intrinsic(c, "undefined")?,
+            // `void` and not the `undefined` it holds: a `() => Promise<void>`
+            // raised as `Promise<undefined>` lowered back as a second type,
+            // and Hono's `Next` was then two handler unions no router held.
+            Ty::Void => intrinsic(c, "void")?,
             Ty::Unknown => intrinsic(c, "unknown")?,
             Ty::Any => intrinsic(c, "any")?,
             Ty::Never => intrinsic(c, "never")?,
