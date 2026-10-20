@@ -38,6 +38,7 @@
 //! bytes of `i64` where C wrote a `double`. Pinning it here is what keeps the
 //! layout a function of the field list alone.
 
+use std::sync::Arc;
 use super::*;
 use crate::infer::Field;
 use crate::ty::Repr;
@@ -559,20 +560,20 @@ fn map_records<E>(value: &Ty, resolve: &mut impl FnMut(&str) -> Result<Ty, E>) -
         | Ty::ReadableStream(inner)
         | Ty::StreamReader(inner) | Ty::StreamController(inner) | Ty::WritableStream(inner)
         | Ty::StreamWriter(inner) | Ty::TransformController(inner) | Ty::Awaitable(inner)
-        | Ty::Group(inner) => **inner = map_records(inner, resolve)?,
+        | Ty::Group(inner) => *Arc::make_mut(inner) = map_records(inner, resolve)?,
         Ty::Map(left, right) | Ty::Worker(left, right) | Ty::MessagePort(left, right)
         | Ty::MessageChannel(left, right) | Ty::TransformStream(left, right)
         | Ty::Indexed { object: left, value: right } => {
-            **left = map_records(left, resolve)?;
-            **right = map_records(right, resolve)?;
+            *Arc::make_mut(left) = map_records(left, resolve)?;
+            *Arc::make_mut(right) = map_records(right, resolve)?;
         }
         Ty::Tuple(items) => {
             for item in items.iter_mut() { *item = map_records(item, resolve)?; }
         }
         Ty::Fn(function) => {
-            for param in &mut function.params { *param = map_records(param, resolve)?; }
-            function.ret = map_records(&function.ret, resolve)?;
-            if let Some(this) = &mut function.this_param { **this = map_records(this, resolve)?; }
+            for param in &mut Arc::make_mut(function).params { *param = map_records(param, resolve)?; }
+            Arc::make_mut(function).ret = map_records(&function.ret, resolve)?;
+            if let Some(this) = &mut Arc::make_mut(function).this_param { *Arc::make_mut(this) = map_records(this, resolve)?; }
         }
         _ => {}
     }
@@ -806,8 +807,8 @@ mod tests {
             field
         }).collect();
         shapes.push(Shape { name: Some("@rec CpuInfo".into()), fields, ..Default::default() });
-        let source = Ty::Array(Box::new(marker("CpuInfo").opt_with(Nullish::NULL)));
-        let expected = Ty::Array(Box::new(Ty::Shape(2).opt_with(Nullish::NULL)));
+        let source = Ty::Array(Arc::new(marker("CpuInfo").opt_with(Nullish::NULL)));
+        let expected = Ty::Array(Arc::new(Ty::Shape(2).opt_with(Nullish::NULL)));
         assert_eq!(resolve_interned(&shapes, &source), Some(expected));
         assert!(shapes[1].fields.iter().all(|field| field.repr == Repr::F64));
         assert_eq!(shapes[2].fields.iter().find(|field| field.name == "times").unwrap().ty, Ty::Shape(1));
@@ -816,13 +817,13 @@ mod tests {
     #[test]
     fn mapping_preserves_tuple_optionality_and_function_metadata() {
         let mut tuple = TupleTy::required(vec![marker("CpuTimes")]);
-        tuple.push(Ty::Promise(Box::new(marker("CpuInfo"))), true);
+        tuple.push(Ty::Promise(Arc::new(marker("CpuInfo"))), true);
         let mut function = FnTy::with_rest(vec![Ty::Tuple(tuple)], marker("CpuUsage"), 0, true);
-        function.this_param = Some(Box::new(marker("Elu")));
+        function.this_param = Some(Arc::new(marker("Elu")));
         function.properties = Some(31);
         function.overloads = Some(41);
         function.any = true;
-        let mapped = map_records(&Ty::Fn(Box::new(function)), &mut |name| -> Result<Ty, ()> {
+        let mapped = map_records(&Ty::Fn(Arc::new(function)), &mut |name| -> Result<Ty, ()> {
             Ok(Ty::Shape(match name {
                 "CpuTimes" => 1, "CpuInfo" => 2, "CpuUsage" => 3, "Elu" => 4,
                 _ => return Err(()),
@@ -832,9 +833,9 @@ mod tests {
         let Ty::Tuple(tuple) = &function.params[0] else { panic!("expected a rest tuple") };
         assert_eq!(tuple.required_count(), 1);
         assert_eq!(tuple[0], Ty::Shape(1));
-        assert_eq!(tuple[1], Ty::Promise(Box::new(Ty::Shape(2))));
+        assert_eq!(tuple[1], Ty::Promise(Arc::new(Ty::Shape(2))));
         assert_eq!(function.ret, Ty::Shape(3));
-        assert_eq!(function.this_param, Some(Box::new(Ty::Shape(4))));
+        assert_eq!(function.this_param, Some(Arc::new(Ty::Shape(4))));
         assert!(function.rest && function.any);
         assert_eq!(function.min_args, 0);
         assert_eq!(function.properties, Some(31));
@@ -843,10 +844,10 @@ mod tests {
 
     #[test]
     fn missing_and_recursive_records_do_not_become_plain_classes() {
-        let missing = Ty::Array(Box::new(marker("MissingRecord")));
+        let missing = Ty::Array(Arc::new(marker("MissingRecord")));
         assert_eq!(resolve_interned(&[], &missing), None);
         assert_eq!(resolve_interned(&[], &marker("CpuTimes")), None);
-        let ordinary = Ty::Array(Box::new(Ty::Class("Salama".into())));
+        let ordinary = Ty::Array(Arc::new(Ty::Class("Salama".into())));
         assert_eq!(resolve_interned(&[], &ordinary), Some(ordinary));
         let mut active = vec!["CpuInfo".into()];
         assert_eq!(interned_active(&[], "CpuInfo", &mut active), None);

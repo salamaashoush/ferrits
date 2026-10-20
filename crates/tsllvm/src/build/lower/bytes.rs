@@ -1,5 +1,6 @@
 //! Typed arrays. Every method but `at` is a memset, a memcpy or a memchr.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -313,11 +314,11 @@ pub fn static_from<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)>
         let items = b.args_as(cx.call, &vec![Ty::Num; n], &vec![Repr::F64; n])?;
         b.into_temp(
             RValue::Array { elem: Ty::Num, elem_repr: Repr::F64, items, on_stack: false },
-            Ty::Array(Box::new(Ty::Num)),
+            Ty::Array(Arc::new(Ty::Num)),
             Repr::F64,
         )
     } else {
-        let numbers = Ty::Array(Box::new(Ty::Num));
+        let numbers = Ty::Array(Arc::new(Ty::Num));
         let (rv, t, r) = b.array_from(cx.call, numbers.clone(), Repr::F64, cx.span)?;
         let (rv, t, r) = b.convert(rv, t, r, &numbers, Repr::F64);
         b.materialise(rv, t, r)

@@ -9,6 +9,7 @@
 //! the value's order as well as its other properties. `plumb.rs` has the walk
 //! and the reads; this is the half that writes.
 
+use std::sync::Arc;
 use super::*;
 
 /// One thing a copy was made from, in the order the copy took them: what the
@@ -124,7 +125,7 @@ impl<'a> Builder<'a> {
                     self.start(walk);
                     let (given, _, _) = self.convert(RValue::Use(record.clone()), held.clone(), Repr::F64, &record_ty, Repr::F64);
                     let given = self.into_temp(given, record_ty.clone(), Repr::F64);
-                    let listed = Ty::Array(Box::new(Ty::Str));
+                    let listed = Ty::Array(Arc::new(Ty::Str));
                     let keys = self.rt_call("ts_record_keys", vec![given.clone()], listed.clone(), Repr::F64);
                     let keys = self.into_temp(keys, listed, Repr::F64);
                     let base = keys.local().expect("`into_temp` answers a local");
@@ -254,7 +255,7 @@ impl<'a> Builder<'a> {
             Err(_) => {
                 let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(refuse));
-                zero_of(&Ty::Array(Box::new(Ty::Str)), Repr::F64)
+                zero_of(&Ty::Array(Arc::new(Ty::Str)), Repr::F64)
             }
         };
         Ok(Came::View { source: source.clone(), view, keys })
@@ -289,7 +290,7 @@ impl<'a> Builder<'a> {
     /// differently, each converted on the way: a string is not the word an
     /// `unknown` holding one is.
     pub(in crate::build) fn record_into(&mut self, target: &Operand, value_ty: &Ty, source: &Operand, held: &Ty) -> R<()> {
-        let listed = Ty::Array(Box::new(Ty::Str));
+        let listed = Ty::Array(Arc::new(Ty::Str));
         let keys = self.rt_call("ts_record_keys", vec![source.clone()], listed.clone(), Repr::F64);
         let keys = self.into_temp(keys, listed, Repr::F64);
         let base = keys.local().expect("`into_temp` answers a local");
@@ -311,7 +312,7 @@ impl<'a> Builder<'a> {
     /// `undefined`, a number and a boolean spread nothing, as JavaScript
     /// has it, and any other value stops the program in `ts_spread_source`.
     pub(in crate::build) fn spread_record(&mut self, value: &Operand, out: LocalId) {
-        let record = Ty::Dict(Box::new(Ty::Unknown));
+        let record = Ty::Dict(Arc::new(Ty::Unknown));
         let held = crate::infer::rest_ty();
         let join = self.fresh();
         if self.a.described.iter().any(|t| matches!(t, Ty::Shape(_))) {

@@ -15,6 +15,7 @@
 //! emitter wrote for that layout, which the call names as a constant, and the
 //! runtime makes the memo that spans it.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -136,7 +137,7 @@ pub fn post<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         // copies nothing.
         args.push(match cx.call.arguments.get(1).and_then(|a| a.as_expression()) {
             Some(e) => {
-                let want = Ty::Array(Box::new(Ty::ArrayBuffer));
+                let want = Ty::Array(Arc::new(Ty::ArrayBuffer));
                 let (rv, ty, r) = b.expr_as(e, &want, Repr::F64)?;
                 b.materialise(rv, ty, r)
             }

@@ -21,6 +21,7 @@
 //! and no box. That is the property sqlite could only give on a `STRICT`
 //! table, and postgres gives it on every table there is.
 
+use std::sync::Arc;
 use super::*;
 
 /// What a column can hold where the compiler could not read its type.
@@ -42,7 +43,7 @@ pub fn row_of(r: &mut dyn Ret, sql: Option<&str>) -> Ty {
     }
     let cell = r.intern_sum(output_members());
     let Some(names) = sql.and_then(crate::api::sqlite::result_columns) else {
-        return Ty::Dict(Box::new(cell));
+        return Ty::Dict(Arc::new(cell));
     };
     let fields = names
         .into_iter()
@@ -346,7 +347,7 @@ mod tests {
 fn prepared(r: &mut dyn Ret) -> Result<Ty, String> {
     let sql = r.written_name(0);
     let row = row_of(r, sql.as_deref());
-    Ok(Ty::PgStatement(Box::new(row)))
+    Ok(Ty::PgStatement(Arc::new(row)))
 }
 
 fn one_row(r: &mut dyn Ret) -> Result<Ty, String> {
@@ -354,7 +355,7 @@ fn one_row(r: &mut dyn Ret) -> Result<Ty, String> {
 }
 
 fn many_rows(r: &mut dyn Ret) -> Result<Ty, String> {
-    Ok(Ty::Array(Box::new(row_ty(r.recv()))))
+    Ok(Ty::Array(Arc::new(row_ty(r.recv()))))
 }
 
 /// What `values` answers: each row as a tuple, in the order the statement
@@ -403,7 +404,7 @@ fn values_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     if parts.is_empty() {
         return Err("`values` needs a statement that answers columns".to_string());
     }
-    Ok(Ty::Array(Box::new(Ty::tuple(parts))))
+    Ok(Ty::Array(Arc::new(Ty::tuple(parts))))
 }
 
 /// What `run` answers, which is the count postgres puts in its

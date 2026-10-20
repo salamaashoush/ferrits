@@ -10,6 +10,7 @@
 //! assignment is in the same function body as the binding, so a property set
 //! from inside a callback is still one the type does not have.
 
+use std::sync::Arc;
 use super::*;
 use oxc_ast::AstKind;
 
@@ -92,7 +93,7 @@ impl<'a> Infer<'a> {
         if sig.properties.is_some() || !self.expandos.contains_key(&sym) {
             return Ty::Fn(sig);
         }
-        sig.properties = self.type_expando(sym);
+        Arc::make_mut(&mut sig).properties = self.type_expando(sym);
         Ty::Fn(sig)
     }
 
@@ -196,7 +197,7 @@ impl<'a> Infer<'a> {
         }
         let min = super::decl::required_args(params);
         let types = self.param_types(params);
-        let provisional = self.with_expando(sym, Ty::Fn(Box::new(crate::ty::FnTy::with_rest(types, Ty::Void, min, false))));
+        let provisional = self.with_expando(sym, Ty::Fn(Arc::new(crate::ty::FnTy::with_rest(types, Ty::Void, min, false))));
         self.set_var_ty(sym, provisional);
         let quiet = std::mem::replace(&mut self.quiet, true);
         let first = self.tc_expr(e, None);

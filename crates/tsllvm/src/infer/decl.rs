@@ -4,6 +4,7 @@
 //! Imports,
 //! enums, types, classes, functions and exports, in that order.
 
+use std::sync::Arc;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use oxc_syntax::number::ToJsString;
 use super::*;
@@ -34,7 +35,7 @@ impl ProjectionMember<'_> {
     fn type_and_repr(self) -> (Ty, Repr) {
         match self {
             Self::Field(field) => (field.ty.clone(), field.repr),
-            Self::Method(sig) => (Ty::Fn(Box::new(sig.as_value())), Repr::F64),
+            Self::Method(sig) => (Ty::Fn(Arc::new(sig.as_value())), Repr::F64),
             Self::Getter(sig) => (sig.ret.clone(), sig.ret_repr),
             Self::Setter(sig) => (sig.params.first().cloned().unwrap_or(Ty::Undef), Repr::F64),
         }
@@ -964,7 +965,7 @@ impl<'a> Infer<'a> {
                 }
                 if let Some(k) = &e.func {
                     let sig = self.a.fns[k].clone();
-                    return Ty::Fn(Box::new(sig.as_value()));
+                    return Ty::Fn(Arc::new(sig.as_value()));
                 }
                 // A generic one, which has no key in the export list: its
                 // value is the body compiled at the widest each of its
@@ -1077,7 +1078,7 @@ impl<'a> Infer<'a> {
                     }
                     _ => sig,
                 };
-                let ret = if sig.is_async { Ty::Promise(Box::new(sig.ret)) } else { sig.ret };
+                let ret = if sig.is_async { Ty::Promise(Arc::new(sig.ret)) } else { sig.ret };
                 (sig.params, ret, sig.min_args, false)
             }
         };
@@ -1177,7 +1178,7 @@ impl<'a> Infer<'a> {
                     }
                 }
                 let sig = self.a.fns.get(&func?)?;
-                Some(Ty::Fn(Box::new(sig.as_value())))
+                Some(Ty::Fn(Arc::new(sig.as_value())))
             }
             _ => None,
         }
@@ -1869,7 +1870,7 @@ impl<'a> Infer<'a> {
                 && !merged.contains(name)
                 && let Some(v) = self.index_value(&d.body.body)
             {
-                self.iface_alias[file].insert(name.to_string(), Ty::Dict(Box::new(v)));
+                self.iface_alias[file].insert(name.to_string(), Ty::Dict(Arc::new(v)));
                 continue;
             }
             let Some(&idx) = self.shape_by_name[file].get(name) else { continue };
@@ -2196,7 +2197,7 @@ impl<'a> Infer<'a> {
         let mut signatures = Vec::new();
         for clause in clauses {
             if let Ty::Fn(signature) = self.named_ty(clause.span, &clause.type_name, clause.type_arguments.as_deref()) {
-                signatures.push(*signature);
+                signatures.push(Arc::unwrap_or_clone(signature));
             }
         }
         let construct = signatures.first()?.construct;
@@ -2248,7 +2249,7 @@ impl<'a> Infer<'a> {
             // its own body may declare it again.
             Ty::Gen(..) => {
                 let entry = crate::ty::FnTy::new(Vec::new(), base.inner().clone());
-                let field = Field { optional: false, name: ITERATOR.into(), ty: Ty::Fn(Box::new(entry)), repr: Repr::Int };
+                let field = Field { optional: false, name: ITERATOR.into(), ty: Ty::Fn(Arc::new(entry)), repr: Repr::Int };
                 return Some(self.intern_shape(vec![field]));
             }
             // An index signature says the keys are not known, and a base
@@ -2777,7 +2778,7 @@ impl<'a> Infer<'a> {
     /// The class as `this` reads it in a static member, a static initialiser
     /// or a static block.
     pub(super) fn class_this(&mut self, key: &str) -> Ty {
-        Ty::Fn(Box::new(self.class_value_type(key)))
+        Ty::Fn(Arc::new(self.class_value_type(key)))
     }
 
     /// What a static member takes as its receiver, where it takes one: the
@@ -2797,7 +2798,7 @@ impl<'a> Infer<'a> {
         (reaches || super::closure::function_reads_receiver(f)).then(|| {
             let mut sig = crate::ty::FnTy::with_rest(Vec::new(), Ty::Class(key.to_string()), 0, false);
             sig.construct = true;
-            Ty::Fn(Box::new(sig))
+            Ty::Fn(Arc::new(sig))
         })
     }
 
@@ -2869,7 +2870,7 @@ impl<'a> Infer<'a> {
             let mut elems: Vec<Ty> = Vec::new();
             for s in &sigs {
                 if s.rest && let Some(Ty::Array(e)) = s.params.last().map(|t| t.inner().clone()) {
-                    elems.push(*e);
+                    elems.push(Arc::unwrap_or_clone(e));
                 }
             }
             // A tuple rest is a fixed arity wearing a rest's syntax and
@@ -2878,7 +2879,7 @@ impl<'a> Infer<'a> {
                 return None;
             }
             let elem = self.join_types(elems)?;
-            params.push(Ty::Array(Box::new(elem)));
+            params.push(Ty::Array(Arc::new(elem)));
         }
         let ret = self.join_types(sigs.iter().map(|s| s.ret.clone()).collect())?;
         let overloads: Vec<crate::infer::Overload> = sigs
@@ -3019,7 +3020,7 @@ impl<'a> Infer<'a> {
                     // `setup?: (ctx) => void` is. Dropping the mark made
                     // every literal that left one out miss a required
                     // property.
-                    let mut ty = Ty::Fn(Box::new(method_receiver(sig)));
+                    let mut ty = Ty::Fn(Arc::new(method_receiver(sig)));
                     if m2.optional {
                         ty = ty.opt_with(Nullish::UNDEF);
                     }
@@ -3088,8 +3089,8 @@ impl<'a> Infer<'a> {
         // it was a sum of its own that nothing `JSON.parse` answered fitted,
         // where the same type spelled as three aliases already was the cell.
         let mut document = crate::ty::unknown_members().into_iter().map(|m| match m {
-            Ty::Array(_) => Ty::Array(Box::new(reserved.clone())),
-            Ty::Dict(_) => Ty::Dict(Box::new(reserved.clone())),
+            Ty::Array(_) => Ty::Array(Arc::new(reserved.clone())),
+            Ty::Dict(_) => Ty::Dict(Arc::new(reserved.clone())),
             other => other,
         }).collect::<Vec<_>>();
         document.sort();
@@ -3130,8 +3131,8 @@ impl<'a> Infer<'a> {
         let held = Box::new(Ty::Sum(index));
         self.a.sums.push(SumInfo { members: Vec::new() });
         let container = match Self::cycle_shape(body) {
-            Ty::Array(_) => Ty::Array(held),
-            _ => Ty::Dict(held),
+            Ty::Array(_) => Ty::Array(Arc::from(held)),
+            _ => Ty::Dict(Arc::from(held)),
         };
         self.alias_sums.insert(key.clone(), (container.clone(), Some(self.type_container_depth)));
         if let Some(log) = &mut self.fresh_instances {
@@ -3301,8 +3302,8 @@ impl<'a> Infer<'a> {
         let widened = |t: &Ty| {
             let wide = |e: &Ty| matches!(e, Ty::StrLit(_) | Ty::StrSet(_)).then_some(Ty::Str);
             match t {
-                Ty::Dict(e) => wide(e).map(|e| Ty::Dict(Box::new(e))),
-                Ty::Array(e) => wide(e).map(|e| Ty::Array(Box::new(e))),
+                Ty::Dict(e) => wide(e).map(|e| Ty::Dict(Arc::new(e))),
+                Ty::Array(e) => wide(e).map(|e| Ty::Array(Arc::new(e))),
                 _ => None,
             }
         };
@@ -3419,7 +3420,7 @@ impl<'a> Infer<'a> {
             Ty::NumSet(vs) => u.nums.extend(vs),
             Ty::Opt(inner, m) => {
                 u.n = u.n.union(m);
-                self.collect_member(*inner, u);
+                self.collect_member(Arc::unwrap_or_clone(inner), u);
             }
             Ty::Sum(i) => {
                 for t in self.a.sums[i as usize].members.clone() {
@@ -3442,14 +3443,14 @@ impl<'a> Infer<'a> {
             // one is a member of the other. Kept as two they would be two
             // tags over one runtime object that `then`, `catch` and `await`
             // each had to ask about.
-            Ty::Promise(settles) if u.members.iter().any(|m| matches!(m, Ty::Promise(_)) && *m != Ty::Promise(settles.clone())) => {
+            Ty::Promise(settles) if u.members.iter().any(|m| matches!(m, Ty::Promise(_)) && *m != Ty::Promise(Arc::clone(&settles))) => {
                 let at = u.members.iter().position(|m| matches!(m, Ty::Promise(_))).expect("a promise member was found");
                 let Ty::Promise(held) = u.members[at].clone() else { unreachable!("the member is a promise") };
                 let mut either = UnionParts::default();
-                self.collect_member(*held, &mut either);
-                self.collect_member(*settles, &mut either);
+                self.collect_member(Arc::unwrap_or_clone(held), &mut either);
+                self.collect_member(Arc::unwrap_or_clone(settles), &mut either);
                 let joined = self.assemble_union(Span::default(), either);
-                u.members[at] = Ty::Promise(Box::new(joined));
+                u.members[at] = Ty::Promise(Arc::new(joined));
             }
             r => {
                 if !u.members.contains(&r) {
@@ -3541,7 +3542,7 @@ impl<'a> Infer<'a> {
         let pushed = scope.is_some();
         self.type_params.extend(scope);
         let mut sig = self.declared_signature(None, &f.params, ret);
-        sig.this_param = self.declared_receiver(f.this_param.as_deref()).map(Box::new);
+        sig.this_param = self.declared_receiver(f.this_param.as_deref()).map(Arc::new);
         if pushed {
             self.type_params.pop();
         }
@@ -3551,7 +3552,7 @@ impl<'a> Infer<'a> {
             self.attach_generic_signature(&mut sig, own, &f.params, ret);
         }
         self.file = save;
-        Ty::Fn(Box::new(sig))
+        Ty::Fn(Arc::new(sig))
     }
 
     fn query_value(&mut self, id: &IdentifierReference<'_>, span: Span, written: Vec<Ty>) -> Option<Ty> {
@@ -3589,10 +3590,10 @@ impl<'a> Infer<'a> {
             }
         }
         if let Some(key) = self.class_key(&name).cloned() {
-            return Some(Ty::Fn(Box::new(self.class_value_type(&key))));
+            return Some(Ty::Fn(Arc::new(self.class_value_type(&key))));
         }
         if let Some(sig) = self.fn_sig(&name) {
-            return Some(Ty::Fn(Box::new(sig.as_value())));
+            return Some(Ty::Fn(Arc::new(sig.as_value())));
         }
         // A generic function, declared here or bound here as a global a
         // library exports, which is what a worklet's `registerProcessor` is:
@@ -3765,7 +3766,7 @@ impl<'a> Infer<'a> {
                 // rather than of an instance.
                 Ty::Fn(sig) if sig.construct && let Ty::Class(class) = sig.ret.inner() => {
                     if let Some(method) = me.a.static_method(class, name) {
-                        Ty::Fn(Box::new(method.as_value()))
+                        Ty::Fn(Arc::new(method.as_value()))
                     } else if let Some(field) = me.a.classes.get(class).and_then(|c| c.r#static(name)) {
                         field.ty.clone()
                     } else {
@@ -3920,7 +3921,7 @@ impl<'a> Infer<'a> {
             let preserve_undefined = matches!(&source, Ty::Tuple(_)) && !source_optional;
             let value = self.mapped_value(m, preserve_undefined);
             self.type_params.pop();
-            if matches!(&source, Ty::Array(_)) { return Some(Ty::Array(Box::new(value))); }
+            if matches!(&source, Ty::Array(_)) { return Some(Ty::Array(Arc::new(value))); }
             result.push(if optional { value.opt() } else { value }, optional);
         }
         Some(Ty::Tuple(result))
@@ -4025,7 +4026,7 @@ impl<'a> Infer<'a> {
             }
         }
         if fields.is_empty() && let Some(value) = index_value {
-            return Ty::Dict(Box::new(value));
+            return Ty::Dict(Arc::new(value));
         }
         Ty::Shape(self.intern_layout(fields, LayoutOptions { index_value, spelled: true, ..Default::default() }))
     }
@@ -4102,7 +4103,7 @@ impl<'a> Infer<'a> {
                 self.file = g.file;
                 self.type_params.push(args);
                 let built = match self.index_value(&lit.members) {
-                    Some(v) => Some(Ty::Dict(Box::new(v))),
+                    Some(v) => Some(Ty::Dict(Arc::new(v))),
                     None => {
                         let outer = self.cur_shape.replace(idx);
                         let index_value = self.signature_index(&lit.members);
@@ -4298,7 +4299,7 @@ impl<'a> Infer<'a> {
             self.discard_provisional_instances(outer_instances);
             if let Some(signature) = &mut callable {
                 signature.properties = Some(idx);
-                self.instantiations.insert(id.clone(), Ty::Fn(Box::new(signature.clone())));
+                self.instantiations.insert(id.clone(), Ty::Fn(Arc::new(signature.clone())));
                 let fields = self.signature_fields_inner(&d.body.body, Some(signature));
                 signature.properties = if fields.is_empty() { None } else { Some(self.intern_shape(fields)) };
             }
@@ -4339,8 +4340,8 @@ impl<'a> Infer<'a> {
                 if provisional && let Some(log) = &mut self.fresh_instances {
                     log.push(id.clone());
                 }
-                self.instantiations.insert(id, Ty::Fn(Box::new(f.clone())));
-                return Ty::Fn(Box::new(f));
+                self.instantiations.insert(id, Ty::Fn(Arc::new(f.clone())));
+                return Ty::Fn(Arc::new(f));
             }
         }
         // The body names types in its own file's scope, which is not the
@@ -4358,7 +4359,7 @@ impl<'a> Infer<'a> {
         let (inherited, inherited_brands, inherited_index) = self.inherited_fields(&d.extends);
         let value = if inherited.is_empty() && inherited_index.is_none() { self.index_value(&d.body.body) } else { None };
         let built = match value {
-            Some(v) => Some(Ty::Dict(Box::new(v))),
+            Some(v) => Some(Ty::Dict(Arc::new(v))),
             None => {
                 let outer = self.cur_shape.replace(idx);
                 let own_index = self.signature_index(&d.body.body);
@@ -4562,10 +4563,10 @@ impl<'a> Infer<'a> {
         open: Option<(Ty, usize)>,
     ) -> Result<Ty, (String, crate::ty::TupleTy)> {
         let Some((elem, rest_minimum)) = open else { return Ok(Ty::Tuple(elems)) };
-        let array = Ty::Array(Box::new(elem.clone()));
+        let array = Ty::Array(Arc::new(elem.clone()));
         if elems.iter().all(|e| *e == elem) {
             let minimum = elems.required_count() + rest_minimum;
-            return Ok(if minimum == 0 { array } else { Ty::ArrayMin(Box::new(array), minimum) });
+            return Ok(if minimum == 0 { array } else { Ty::ArrayMin(Arc::new(array), minimum) });
         }
         let shown = self.a.show(&array).to_string();
         Err((
@@ -4631,15 +4632,15 @@ impl<'a> Infer<'a> {
     fn cycle_shape(body: &TSType<'a>) -> Ty {
         let cell = || Box::new(Ty::Unknown);
         match body {
-            TSType::TSArrayType(_) => Ty::Array(cell()),
+            TSType::TSArrayType(_) => Ty::Array(Arc::from(cell())),
             TSType::TSTypeLiteral(l)
                 if l.members.iter().any(|m| matches!(m, TSSignature::TSIndexSignature(_))) =>
             {
-                Ty::Dict(cell())
+                Ty::Dict(Arc::from(cell()))
             }
             TSType::TSTypeReference(r) => match &r.type_name {
-                TSTypeName::IdentifierReference(id) if id.name == "Array" => Ty::Array(cell()),
-                TSTypeName::IdentifierReference(id) if id.name == "Record" => Ty::Dict(cell()),
+                TSTypeName::IdentifierReference(id) if id.name == "Array" => Ty::Array(Arc::from(cell())),
+                TSTypeName::IdentifierReference(id) if id.name == "Record" => Ty::Dict(Arc::from(cell())),
                 _ => Ty::Unknown,
             },
             _ => Ty::Unknown,
@@ -4715,8 +4716,8 @@ impl<'a> Infer<'a> {
         let mut members: Vec<Ty> = crate::ty::unknown_members()
             .into_iter()
             .map(|m| match m {
-                Ty::Array(_) => Ty::Array(Box::new(me.clone())),
-                Ty::Dict(_) => Ty::Dict(Box::new(me.clone())),
+                Ty::Array(_) => Ty::Array(Arc::new(me.clone())),
+                Ty::Dict(_) => Ty::Dict(Arc::new(me.clone())),
                 other => other,
             })
             .collect();
@@ -5254,7 +5255,7 @@ impl<'a> Infer<'a> {
             "Dict" | "ReadOnlyDict" => match targs.and_then(|t| t.params.first()) {
                 Some(value) => {
                     let value = self.resolve(value);
-                    Ty::Dict(Box::new(value.opt()))
+                    Ty::Dict(Arc::new(value.opt()))
                 }
                 None => {
                     self.err(span, format!("`NodeJS.{name}` takes the type of its values"));
@@ -5522,7 +5523,7 @@ impl<'a> Infer<'a> {
     /// for the builder, which switches on the member the value holds.
     pub(super) fn object_rest_ty(&mut self, at: NodeId, ty: &Ty, named: &[String]) -> Option<Ty> {
         let members = match ty.inner() {
-            Ty::Dict(v) => return Some(Ty::Dict(v.clone())),
+            Ty::Dict(v) => return Some(Ty::Dict(Arc::clone(v))),
             t @ Ty::Sum(_) => self.a.tagged_members(t)?,
             Ty::Union(u) => {
                 let mut members: Vec<Ty> = Vec::new();
@@ -5828,7 +5829,7 @@ impl<'a> Infer<'a> {
                 return if mixed { Ty::Sum(self.intern_sum(vec![Ty::Num, Ty::Str])) } else { info.ty() };
             }
             if let Some(f) = self.call_ifaces[file].get(&n).cloned() {
-                return Ty::Fn(Box::new(f));
+                return Ty::Fn(Arc::new(f));
             }
             if let Some(t) = self.iface_alias[file].get(&n).cloned() {
                 return t;
@@ -5848,7 +5849,7 @@ impl<'a> Infer<'a> {
             }
             if let Some(&idx) = self.shape_by_name[file].get(&n) {
                 return match self.predeclare_interface_call(idx) {
-                    Some(signature) => Ty::Fn(Box::new(signature)),
+                    Some(signature) => Ty::Fn(Arc::new(signature)),
                     // A declared method-only interface already determines
                     // the witness representation, even before its members
                     // have been filled by the definition pass.
@@ -5970,10 +5971,10 @@ impl<'a> Infer<'a> {
                     return match t {
                         Ty::Unknown => Ty::Sum(cell),
                         Ty::Array(e) if *e == Ty::Unknown => {
-                            Ty::Array(Box::new(Ty::Sum(cell)))
+                            Ty::Array(Arc::new(Ty::Sum(cell)))
                         }
                         Ty::Dict(e) if *e == Ty::Unknown => {
-                            Ty::Dict(Box::new(Ty::Sum(cell)))
+                            Ty::Dict(Arc::new(Ty::Sum(cell)))
                         }
                         other => other,
                     };
@@ -6285,7 +6286,7 @@ impl<'a> Infer<'a> {
             TSType::TSUndefinedKeyword(_) => Ty::Undef,
             TSType::TSArrayType(a) => {
                 let e = self.in_type_container(|this| this.resolve(&a.element_type));
-                Ty::Array(Box::new(e))
+                Ty::Array(Arc::new(e))
             }
             TSType::TSParenthesizedType(p) => self.resolve(&p.type_annotation),
             TSType::TSTupleType(t) => {
@@ -6372,10 +6373,10 @@ impl<'a> Infer<'a> {
             }
             TSType::TSTypeLiteral(l) => {
                 if let Some(f) = self.call_signature(&l.members) {
-                    return Ty::Fn(Box::new(f));
+                    return Ty::Fn(Arc::new(f));
                 }
                 if let Some(v) = self.index_value(&l.members) {
-                    return Ty::Dict(Box::new(v));
+                    return Ty::Dict(Arc::new(v));
                 }
                 // `{}` is every value but `null` and `undefined`, as the
                 // checker's lowering of it says.
@@ -6408,7 +6409,7 @@ impl<'a> Infer<'a> {
                     &c.params,
                     Some(&c.return_type.type_annotation),
                 );
-                Ty::Fn(Box::new(sig))
+                Ty::Fn(Arc::new(sig))
             }
             TSType::TSFunctionType(f) => {
                 let mut sig = self.declared_signature(
@@ -6439,8 +6440,8 @@ impl<'a> Infer<'a> {
                 // the function written with one is. Without it the slot was
                 // a plain closure and the function stored there was called
                 // with no object at all.
-                sig.this_param = self.declared_receiver(f.this_param.as_deref()).map(Box::new);
-                Ty::Fn(Box::new(sig))
+                sig.this_param = self.declared_receiver(f.this_param.as_deref()).map(Arc::new);
+                Ty::Fn(Arc::new(sig))
             }
             // Every union goes through one place. `T | null`, a set of
             // string literals and a discriminated union of object types each
@@ -6995,7 +6996,7 @@ impl<'a> Infer<'a> {
                     Ty::Indexed { object, value } => {
                         objects.push((**object).clone());
                         object_syntax.push(*syntax);
-                        indexes.push(Ty::Dict(value.clone()));
+                        indexes.push(Ty::Dict(Arc::clone(value)));
                         index_syntax.push(*syntax);
                     }
                     Ty::Dict(_) => {
@@ -7010,7 +7011,7 @@ impl<'a> Infer<'a> {
             }
             let object = self.join_distributed(&objects, &object_syntax, span);
             let Ty::Dict(value) = self.join_shapes(&indexes, &index_syntax, span) else { return Ty::Error };
-            return Ty::Indexed { object: Box::new(object), value };
+            return Ty::Indexed { object: Arc::new(object), value };
         }
         // An intersection of the same type keeps that type's representation,
         // including class identity and private members. Apply this before
@@ -7258,7 +7259,7 @@ impl<'a> Infer<'a> {
                     return Ty::Error;
                 }
             }
-            return Ty::Dict(Box::new(value));
+            return Ty::Dict(Arc::new(value));
         }
         // A record of anything beside named members is an object read both
         // ways, by a name it declares and by whatever key the run has:
@@ -7297,7 +7298,7 @@ impl<'a> Infer<'a> {
             signature.construct = construct;
             signature.abstract_construct = abstract_construct;
             if !fields.is_empty() { signature.properties = Some(self.intern_shape(fields)); }
-            return Ty::Fn(Box::new(signature));
+            return Ty::Fn(Arc::new(signature));
         }
         let brands = merge_brands(brands, Vec::new());
         if fields.is_empty() {
@@ -7468,7 +7469,7 @@ impl<'a> Infer<'a> {
             Some(crate::ty::FnTy::with_rest(ps, ret, min, false))
         })?;
         self.attach_generic_signature(&mut sig, generic, params, Some(&ret.type_annotation));
-        Some(Ty::Fn(Box::new(sig)))
+        Some(Ty::Fn(Arc::new(sig)))
     }
 
     pub(super) fn param_types(&mut self, params: &'a FormalParameters<'a>) -> Vec<Ty> {
@@ -7478,7 +7479,7 @@ impl<'a> Infer<'a> {
             self.err(span, "parameter needs a type annotation");
             // What the parameter was before there was anywhere else to look.
             out[i] = match out[i].nullish() {
-                Some(n) => Ty::Opt(Box::new(Ty::Num), n),
+                Some(n) => Ty::Opt(Arc::new(Ty::Num), n),
                 None => Ty::Num,
             };
         }
@@ -7531,7 +7532,7 @@ impl<'a> Infer<'a> {
                 Some(a) => self.resolve(&a.type_annotation),
                 None => {
                     self.err(rest.span, "a rest parameter needs a type annotation");
-                    Ty::Array(Box::new(Ty::Num))
+                    Ty::Array(Arc::new(Ty::Num))
                 }
             };
             let t = self.rest_param_ty(rest, t);
@@ -7552,7 +7553,7 @@ impl<'a> Infer<'a> {
         if let Some(a) = &rest.type_annotation
             && matches!(a.type_annotation, TSType::TSAnyKeyword(_))
         {
-            return Ty::Array(Box::new(Ty::Any));
+            return Ty::Array(Arc::new(Ty::Any));
         }
         if !matches!(t, Ty::Array(_) | Ty::ArrayMin(..) | Ty::Tuple(_) | Ty::Error) {
             let shown = self.a.show(&t).to_string();
@@ -7768,7 +7769,7 @@ impl<'a> Infer<'a> {
                 fields: vec![Field {
                     optional: false,
                     name: "errors".into(),
-                    ty: Ty::Array(Box::new(Ty::Class("Error".into()))),
+                    ty: Ty::Array(Arc::new(Ty::Class("Error".into()))),
                     repr: Repr::F64,
                 }],
                 methods: HashMap::default(),
@@ -8225,7 +8226,7 @@ impl<'a> Infer<'a> {
         if let Some(sym) = binding {
             self.a.local_class_symbols.insert((self.scope, sym), key.clone());
             let sig = self.a.classes[&key].constructor_type();
-            self.set_var_ty(sym, Ty::Fn(Box::new(sig)));
+            self.set_var_ty(sym, Ty::Fn(Arc::new(sig)));
         }
         self.record_base(class, &key);
         let local = class.id.as_ref().map_or("", |id| id.name.as_str());
@@ -8247,7 +8248,7 @@ impl<'a> Infer<'a> {
         self.register_class_closure(&key, captures, binding, false);
         self.flattened.remove(&key);
         self.flatten_class(&key, &mut Vec::new());
-        let ty = Ty::Fn(Box::new(self.a.classes[&key].constructor_type()));
+        let ty = Ty::Fn(Arc::new(self.a.classes[&key].constructor_type()));
         let field_name = self.a.class_closures[&key].constructor_field.clone();
         if let Some(field) = self.a.classes.get_mut(&key).unwrap().fields.iter_mut()
             .find(|field| field.name == field_name)
@@ -8446,7 +8447,7 @@ impl<'a> Infer<'a> {
                             );
                             inst.construct = true;
                             inst.properties = sig.properties;
-                            Ty::Fn(Box::new(inst))
+                            Ty::Fn(Arc::new(inst))
                         });
                         self.type_params.truncate(depth);
                         instantiated.unwrap_or(ty)
@@ -8474,7 +8475,7 @@ impl<'a> Infer<'a> {
                     let mut sig = crate::ty::FnTy::new(vec![Ty::Never], ret);
                     sig.construct = true;
                     sig.properties = Some(idx);
-                    (Box::new(sig), Some(idx))
+                    (Arc::new(sig), Some(idx))
                 }
                 None => return (None, false),
             },
@@ -8722,7 +8723,7 @@ impl<'a> Infer<'a> {
     fn register_class_closure(&mut self, key: &str, captures: Vec<SymbolId>, binding: Option<SymbolId>, global: bool) {
         let (file, scope, class) = self.class_sources[key];
         let constructor_field = format!("#constructor${key}");
-        let ty = Ty::Fn(Box::new(self.a.classes[key].constructor_type()));
+        let ty = Ty::Fn(Arc::new(self.a.classes[key].constructor_type()));
         self.a.classes.get_mut(key).unwrap().fields.push(Field {
             optional: false,
             name: constructor_field.clone(), ty, repr: Repr::F64,
@@ -9422,7 +9423,7 @@ impl<'a> Infer<'a> {
             self.flatten_class(name, &mut Vec::new());
         }
         for (name, local) in &self.a.class_closures {
-            let ty = Ty::Fn(Box::new(self.a.classes[name].constructor_type()));
+            let ty = Ty::Fn(Arc::new(self.a.classes[name].constructor_type()));
             if let Some(field) = self.a.classes.get_mut(name).unwrap().fields.iter_mut()
                 .find(|field| field.name == local.constructor_field)
             {
@@ -10356,7 +10357,7 @@ impl<'a> Infer<'a> {
                     None => elem = Some(t),
                 }
             }
-            return elem.map(|t| Ty::Array(Box::new(t)));
+            return elem.map(|t| Ty::Array(Arc::new(t)));
         }
         literal_ty(e)
     }
@@ -11995,7 +11996,7 @@ impl Infer<'_> {
         let inst = self.wasm_at(w).clone();
         if inst.is_func(prop) {
             return match inst.func_sig(prop) {
-                Ok(s) => Ty::Fn(Box::new(crate::ty::FnTy::new(s.params, s.ret))),
+                Ok(s) => Ty::Fn(Arc::new(crate::ty::FnTy::new(s.params, s.ret))),
                 Err(e) => {
                     self.err(span, e);
                     Ty::Error
@@ -12065,14 +12066,14 @@ fn narrower(a: &Ty, b: &Ty) -> bool {
 /// name is its own layout and nothing to do with the boundary.
 pub fn addon_ty(t: &Ty, own: &HashMap<String, u32>) -> Ty {
     match t {
-        Ty::Opt(inner, n) => Ty::Opt(Box::new(addon_ty(inner, own)), *n),
-        Ty::Array(e) => Ty::Array(Box::new(addon_ty(e, own))),
+        Ty::Opt(inner, n) => Ty::Opt(Arc::new(addon_ty(inner, own)), *n),
+        Ty::Array(e) => Ty::Array(Arc::new(addon_ty(e, own))),
         // A promise and a record carry one the same way an array does, and the
         // first is why `oxc.parse` was refused: it answers
         // `Promise<ParseResult>`, and without this the class inside it stayed a
         // layout this side had never laid out.
-        Ty::Promise(e) => Ty::Promise(Box::new(addon_ty(e, own))),
-        Ty::Dict(e) => Ty::Dict(Box::new(addon_ty(e, own))),
+        Ty::Promise(e) => Ty::Promise(Arc::new(addon_ty(e, own))),
+        Ty::Dict(e) => Ty::Dict(Arc::new(addon_ty(e, own))),
         Ty::Class(k) if own.contains_key(k) => Ty::Addon(k.clone()),
         _ => t.clone(),
     }
@@ -12365,7 +12366,7 @@ impl ErrnoField {
         match self {
             ErrnoField::Number => Ty::Num.opt(),
             ErrnoField::Text => Ty::Str.opt(),
-            ErrnoField::Texts => Ty::Array(Box::new(Ty::Str)).opt(),
+            ErrnoField::Texts => Ty::Array(Arc::new(Ty::Str)).opt(),
         }
     }
 }
@@ -12499,22 +12500,22 @@ impl<'a> Infer<'a> {
         match n.as_str() {
             "Array" | "ReadonlyArray" => {
                 let e = self.in_type_container(|this| this.type_arg(span, &n, args, 0));
-                return Some(Ty::Array(Box::new(e)));
+                return Some(Ty::Array(Arc::new(e)));
             }
             // What a template tag is handed. `raw` is not carried, so
             // reaching for it is an error rather than a wrong answer.
-            "TemplateStringsArray" => return Some(Ty::Array(Box::new(Ty::Str))),
+            "TemplateStringsArray" => return Some(Ty::Array(Arc::new(Ty::Str))),
             "ErrorOptions" => return Some(Ty::Shape(self.error_options_shape())),
             // What `new Event(type, init)` takes, as a type a program's
             // own event init can extend.
             "EventInit" => return Some(Ty::Shape(self.event_init_shape())),
-            "Promise" => return Some(Ty::Promise(Box::new(self.type_arg(span, &n, args, 0)))),
+            "Promise" => return Some(Ty::Promise(Arc::new(self.type_arg(span, &n, args, 0)))),
             // Nothing here is a thenable that is not a promise: a promise
             // is the one value `await` takes and the one thing a `then`
             // is on, so the set `PromiseLike` names has one member. It
             // refuses a program `tsc` accepts only where that program had
             // a thenable of its own, which nothing here can make.
-            "PromiseLike" => return Some(Ty::Promise(Box::new(self.type_arg(span, &n, args, 0)))),
+            "PromiseLike" => return Some(Ty::Promise(Arc::new(self.type_arg(span, &n, args, 0)))),
             "IteratorYieldResult" | "IteratorReturnResult" => {
                 let value = self.type_arg(span, &n, args, 0);
                 return Some(self.iterator_result_variant(value, n == "IteratorReturnResult"));
@@ -12543,10 +12544,10 @@ impl<'a> Infer<'a> {
                 let loose = |t: Ty| if t == Ty::Any { Ty::Unknown } else { t };
                 let returned = loose(self.type_arg_or(args, 1, Ty::Unknown));
                 let sent = loose(self.type_arg_or(args, 2, Ty::Unknown));
-                return Some(Ty::Gen(Box::new(yields), Box::new(returned), Box::new(sent)));
+                return Some(Ty::Gen(Arc::new(yields), Arc::new(returned), Arc::new(sent)));
             }
             "AsyncGenerator" | "AsyncIterableIterator" | "AsyncIterable"
-            | "AsyncIterator" => return Some(Ty::AsyncGen(Box::new(self.type_arg(span, &n, args, 0)))),
+            | "AsyncIterator" => return Some(Ty::AsyncGen(Arc::new(self.type_arg(span, &n, args, 0)))),
             "AbortController" => return Some(Ty::Controller),
             "AbortSignal" => return Some(Ty::Signal),
             // Both come out of `stat` rather than a constructor, so
@@ -12584,25 +12585,25 @@ impl<'a> Infer<'a> {
             "Server" => return Some(Ty::Server),
             "Request" => return Some(Ty::Request),
             "Response" => return Some(Ty::Response),
-            "ReadableStream" => return Some(Ty::ReadableStream(Box::new(self.type_arg_or(args, 0, Ty::TypedArray(crate::ty::Prim::U8))))),
+            "ReadableStream" => return Some(Ty::ReadableStream(Arc::new(self.type_arg_or(args, 0, Ty::TypedArray(crate::ty::Prim::U8))))),
             "ReadableStreamDefaultReader" => {
-                return Some(Ty::StreamReader(Box::new(self.type_arg_or(args, 0, Ty::TypedArray(crate::ty::Prim::U8)))))
+                return Some(Ty::StreamReader(Arc::new(self.type_arg_or(args, 0, Ty::TypedArray(crate::ty::Prim::U8)))))
             }
             "ReadableStreamDefaultController" => {
-                return Some(Ty::StreamController(Box::new(self.type_arg_or(args, 0, Ty::TypedArray(crate::ty::Prim::U8)))))
+                return Some(Ty::StreamController(Arc::new(self.type_arg_or(args, 0, Ty::TypedArray(crate::ty::Prim::U8)))))
             }
-            "WritableStream" => return Some(Ty::WritableStream(Box::new(self.type_arg_or(args, 0, Ty::TypedArray(crate::ty::Prim::U8))))),
+            "WritableStream" => return Some(Ty::WritableStream(Arc::new(self.type_arg_or(args, 0, Ty::TypedArray(crate::ty::Prim::U8))))),
             "WritableStreamDefaultWriter" => {
-                return Some(Ty::StreamWriter(Box::new(self.type_arg_or(args, 0, Ty::TypedArray(crate::ty::Prim::U8)))))
+                return Some(Ty::StreamWriter(Arc::new(self.type_arg_or(args, 0, Ty::TypedArray(crate::ty::Prim::U8)))))
             }
             "WritableStreamDefaultController" => return Some(Ty::WritableController),
             "TransformStream" => {
                 let i = self.type_arg_or(args, 0, Ty::TypedArray(crate::ty::Prim::U8));
                 let o = self.type_arg_or(args, 1, Ty::TypedArray(crate::ty::Prim::U8));
-                return Some(Ty::TransformStream(Box::new(i), Box::new(o)));
+                return Some(Ty::TransformStream(Arc::new(i), Arc::new(o)));
             }
             "TransformStreamDefaultController" => {
-                return Some(Ty::TransformController(Box::new(self.type_arg_or(args, 0, Ty::TypedArray(crate::ty::Prim::U8)))))
+                return Some(Ty::TransformController(Arc::new(self.type_arg_or(args, 0, Ty::TypedArray(crate::ty::Prim::U8)))))
             }
             "TextDecoderStream" => return Some(Ty::TextDecoderStream),
             "TextEncoderStream" => return Some(Ty::TextEncoderStream),
@@ -12663,7 +12664,7 @@ impl<'a> Infer<'a> {
             // A port's carries what crossed, which is the one type
             // argument; a socket's is written bare.
             "MessageEvent" if args.count() > 0 => {
-                return Some(Ty::PortEvent(Box::new(self.type_arg(span, &n, args, 0))))
+                return Some(Ty::PortEvent(Arc::new(self.type_arg(span, &n, args, 0))))
             }
             "MessageEvent" => return Some(Ty::MessageEvent),
             "CloseEvent" => return Some(Ty::CloseEvent),
@@ -12677,11 +12678,11 @@ impl<'a> Infer<'a> {
             "StringDecoder" => return Some(Ty::StringDecoder),
             "AsyncResource" => return Some(Ty::AsyncResource),
             "AsyncLocalStorage" => {
-                return Some(Ty::AsyncLocalStorage(Box::new(self.type_arg(span, &n, args, 0))))
+                return Some(Ty::AsyncLocalStorage(Arc::new(self.type_arg(span, &n, args, 0))))
             }
-            "Channel" => return Some(Ty::Channel(Box::new(self.type_arg(span, &n, args, 0)))),
+            "Channel" => return Some(Ty::Channel(Arc::new(self.type_arg(span, &n, args, 0)))),
             "TracingChannel" => {
-                return Some(Ty::TracingChannel(Box::new(self.type_arg(span, &n, args, 0))))
+                return Some(Ty::TracingChannel(Arc::new(self.type_arg(span, &n, args, 0))))
             }
             "TextDecoder" => return Some(Ty::TextDecoder),
             "TextEncoder" => return Some(Ty::TextEncoder),
@@ -12756,22 +12757,22 @@ impl<'a> Infer<'a> {
             "Hmac" => return Some(Ty::Hmac),
             "Cipher" => return Some(Ty::Cipher),
             "Decipher" => return Some(Ty::Decipher),
-            "TaskGroup" => return Some(Ty::Group(Box::new(self.type_arg(span, &n, args, 0)))),
+            "TaskGroup" => return Some(Ty::Group(Arc::new(self.type_arg(span, &n, args, 0)))),
             // A weak table is a strong one here; `src/api/weak.rs`
             // carries why nothing a program can write tells them
             // apart, and what it costs.
             "Set" | "ReadonlySet" | "WeakSet" => {
-                return Some(Ty::Set(Box::new(self.type_arg(span, &n, args, 0))))
+                return Some(Ty::Set(Arc::new(self.type_arg(span, &n, args, 0))))
             }
             "WeakMap" => {
                 let k = self.type_arg(span, &n, args, 0);
                 let v = self.type_arg(span, &n, args, 1);
-                return Some(Ty::Map(Box::new(k), Box::new(v)));
+                return Some(Ty::Map(Arc::new(k), Arc::new(v)));
             }
             "Map" | "ReadonlyMap" => {
                 let k = self.type_arg(span, &n, args, 0);
                 let v = self.type_arg(span, &n, args, 1);
-                return Some(Ty::Map(Box::new(k), Box::new(v)));
+                return Some(Ty::Map(Arc::new(k), Arc::new(v)));
             }
             "Record" => {
                 let k = self.type_arg(span, &n, args, 0);
@@ -12804,7 +12805,7 @@ impl<'a> Infer<'a> {
                         .collect();
                     return Some(Ty::Shape(self.intern_spelled(fields)));
                 }
-                return Some(Ty::Dict(Box::new(v)));
+                return Some(Ty::Dict(Arc::new(v)));
             }
             // The mapped types the standard library ships. Each is a
             // rule over a layout the checker already has, so none of
@@ -12910,7 +12911,7 @@ impl<'a> Infer<'a> {
         // takes, never the other way round, and it is what the two
         // `Function`s in `pipe`'s own implementation need.
         if n == "Function" {
-            return Some(Ty::Fn(Box::new(crate::ty::FnTy::any_fn())));
+            return Some(Ty::Fn(Arc::new(crate::ty::FnTy::any_fn())));
         }
         // `arguments`'s own type, which is a `TsArray` of `unknown` here
         // and not an `unknown[]`: `tsc` takes neither for the other, so
@@ -12932,7 +12933,7 @@ impl<'a> Infer<'a> {
 /// builder.
 pub(super) fn method_receiver(mut sig: crate::ty::FnTy) -> crate::ty::FnTy {
     if !sig.construct && sig.this_param.is_none() {
-        sig.this_param = Some(Box::new(Ty::Unknown));
+        sig.this_param = Some(Arc::new(Ty::Unknown));
     }
     sig
 }

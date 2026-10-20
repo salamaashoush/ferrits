@@ -1,6 +1,7 @@
 //! The two members of a terminal's stream that are not a call with rearranged
 //! arguments.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -24,7 +25,7 @@ pub fn window_size<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)>
     }
     Ok((
         RValue::Array { elem: Ty::Num, elem_repr, items, on_stack: false },
-        Ty::Array(Box::new(Ty::Num)),
+        Ty::Array(Arc::new(Ty::Num)),
         Repr::F64,
     ))
 }

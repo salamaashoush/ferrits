@@ -11,6 +11,7 @@
 //! is what stops `{ name: "AES-CBC", tagLength: 128 }` compiling into a mode
 //! that has no tag.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -244,7 +245,7 @@ fn usages<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, at: usize) -> R<Operand> {
         let i = b.intern("");
         return Ok(Operand::Const(Const::Str(i)));
     };
-    let want = Ty::Array(Box::new(Ty::Str));
+    let want = Ty::Array(Arc::new(Ty::Str));
     let (rv, t, r) = b.expr_as(e, &want, Repr::F64)?;
     let list = b.materialise(rv, t, r);
     let sep = b.intern(",");
@@ -262,7 +263,7 @@ fn usages<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, at: usize) -> R<Operand> {
 }
 
 fn promise(inner: Ty) -> Ty {
-    Ty::Promise(Box::new(inner))
+    Ty::Promise(Arc::new(inner))
 }
 
 fn buffer() -> Ty {

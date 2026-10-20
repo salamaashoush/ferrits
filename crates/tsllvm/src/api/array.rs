@@ -14,6 +14,7 @@
 //! for a different reason: their first two parameters are numbers and the rest
 //! are elements, which one line here cannot say.
 
+use std::sync::Arc;
 use super::*;
 
 /// The members of `Array.prototype` the table leaves out, for the reasons
@@ -148,7 +149,7 @@ fn from_async_ty(r: &mut dyn Ret) -> Result<Ty, String> {
             }
         },
     };
-    Ok(Ty::Promise(Box::new(Ty::Array(Box::new(elem)))))
+    Ok(Ty::Promise(Arc::new(Ty::Array(Arc::new(elem)))))
 }
 
 /// What awaiting a value of this type answers with.
@@ -189,5 +190,5 @@ fn filter_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     if !(tagged || present) || proved == **elem {
         return Ok(recv);
     }
-    Ok(Ty::Array(Box::new(proved)))
+    Ok(Ty::Array(Arc::new(proved)))
 }

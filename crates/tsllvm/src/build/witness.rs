@@ -1,5 +1,6 @@
 //! Structural interface entries use the same MIR adapters as function values.
 
+use std::sync::Arc;
 use super::*;
 use super::lambda::AdapterInput;
 
@@ -171,7 +172,7 @@ impl<'a> Builder<'a> {
             let getter = crate::ty::FnTy::new(Vec::new(), field.ty.clone());
             self.start_adapter_body(&name, &getter, receiver, None);
             self.api_method_value(member, target, &ret).map(|closure| {
-                self.finish_adapter_body(closure, Ty::Fn(target.clone()), Repr::F64, &field.ty)
+                self.finish_adapter_body(closure, Ty::Fn(Arc::clone(target)), Repr::F64, &field.ty)
             })
         };
         self.swap_in(saved);
@@ -227,7 +228,7 @@ impl<'a> Builder<'a> {
             }
             _ => {
                 let (params, ret) = match access {
-                    PropertyAccess::Keys => (Vec::new(), Ty::Array(Box::new(Ty::Str))),
+                    PropertyAccess::Keys => (Vec::new(), Ty::Array(Arc::new(Ty::Str))),
                     PropertyAccess::Present => (Vec::new(), Ty::Bool),
                     PropertyAccess::Layout(target) => (Vec::new(), self.a.shape_ty(target)),
                     PropertyAccess::Read => (Vec::new(), Ty::Unknown),
@@ -435,7 +436,7 @@ impl<'a> Builder<'a> {
     /// The entry that writes or prints the value a witness carries, as the
     /// value's own type.
     fn witness_walk(&mut self, symbol: &str, receiver: &Ty, access: PropertyAccess) -> R<Body> {
-        let names = Ty::Array(Box::new(Ty::Str));
+        let names = Ty::Array(Arc::new(Ty::Str));
         let ret = if access == PropertyAccess::Keys { names.clone() } else { Ty::Void };
         let target = crate::ty::FnTy::new(Vec::new(), ret);
         let (data, _, _) = self.start_adapter_body(symbol, &target, receiver.clone(), None);
@@ -465,7 +466,7 @@ impl<'a> Builder<'a> {
     pub(in crate::build) fn view_keys(&mut self, recv: Operand, view: u32) -> RValue {
         let slot = self.view_property_slot(view, "", PropertyAccess::Keys);
         self.require_property_receiver(recv.clone());
-        self.closure_call(Callee::Bound { witness: recv, slot }, Vec::new(), 0, Ty::Array(Box::new(Ty::Str)), Repr::F64)
+        self.closure_call(Callee::Bound { witness: recv, slot }, Vec::new(), 0, Ty::Array(Arc::new(Ty::Str)), Repr::F64)
     }
 
     /// Writes or prints a view as the value it holds, through the entry each
@@ -767,8 +768,8 @@ impl<'a> Builder<'a> {
                 function_kind: crate::ty::FunctionKind::NonConstructor,
             };
             let mut value = sig.as_value();
-            value.this_param = Some(Box::new(Ty::Class(cls.to_string())));
-            return Ok((closure, Ty::Fn(Box::new(value)), Repr::F64));
+            value.this_param = Some(Arc::new(Ty::Class(cls.to_string())));
+            return Ok((closure, Ty::Fn(Arc::new(value)), Repr::F64));
         }
         let func = self.bound_thunk(cls, member, &sig, env_shape)?;
         self.record_fn_meta(&func, member, length, kind, None);
@@ -779,7 +780,7 @@ impl<'a> Builder<'a> {
             kind: ClosureKind::Fresh,
             function_kind: crate::ty::FunctionKind::NonConstructor,
         };
-        Ok((closure, Ty::Fn(Box::new(sig.as_value())), Repr::F64))
+        Ok((closure, Ty::Fn(Arc::new(sig.as_value())), Repr::F64))
     }
 
     /// The body behind a method read as a value whose body reads `this`: the
@@ -800,7 +801,7 @@ impl<'a> Builder<'a> {
     fn detachable_body(&mut self, func: &str, cls: &str, member: &str, sig: &crate::infer::FnSig, env_shape: u32) -> R<Body> {
         let class = Ty::Class(cls.to_string());
         let mut signature = sig.as_value();
-        signature.this_param = Some(Box::new(class.clone()));
+        signature.this_param = Some(Arc::new(class.clone()));
         let (env, this, taken, count) =
             self.start_adapter_body_with(func, &signature, Ty::Undef, Some(env_shape), Some(class.clone()));
         let Some(this) = this else {
@@ -1263,7 +1264,7 @@ impl<'a> Builder<'a> {
                 source.ret.clone(), Repr::F64)
         } else if let Some(held) = held {
             let (value, ty, repr) = self.member_value(recv.clone(), receiver, member, held)?;
-            let callable = Ty::Fn(Box::new(source.clone()));
+            let callable = Ty::Fn(Arc::new(source.clone()));
             let (value, ty, repr) = self.adapt_one(value, ty, &callable, repr);
             let callee = self.materialise(value, ty, repr);
             let mut args = self.adapter_arguments(&input, source, &[]);

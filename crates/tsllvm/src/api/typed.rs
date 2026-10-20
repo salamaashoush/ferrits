@@ -18,6 +18,7 @@
 //! would have made a layout or a union has an answer only a call can give,
 //! and says so.
 
+use std::sync::Arc;
 use super::*;
 use crate::infer::{Analysis, Field};
 
@@ -127,7 +128,7 @@ pub fn value(a: &Analysis, member: &'static Member) -> Option<crate::ty::FnTy> {
     let declared = record::resolve_interned(&a.shapes, &member.value_type()?)?;
     let Ty::Fn(mut signature) = a.viewed_ty(&declared) else { return None };
     if matches!(member.lower, Lower::Args(_)) {
-        signature.ret = answer(a, member, &signature.params).ok()?;
+        Arc::make_mut(&mut signature).ret = answer(a, member, &signature.params).ok()?;
     }
-    Some(*signature)
+    Some(Arc::unwrap_or_clone(signature))
 }

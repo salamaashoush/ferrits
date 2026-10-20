@@ -1,6 +1,7 @@
 //! Type compatibility shared by inference and representation adapters.
 //! Recursive comparisons reuse assumptions; inference also records boxed types.
 
+use std::sync::Arc;
 use crate::infer::check::sub_member;
 use crate::infer::{Analysis, Field, Infer, ValueProducer};
 use crate::mir::FieldOwner;
@@ -56,7 +57,7 @@ impl TypeRelation<'_> {
                 && !matches!(**held, Ty::Unknown | Ty::Any)
                 && (2..=8).contains(&crate::rt::any_kind(held.inner(), false))
                 && (*want == Ty::Unknown
-                    || self.a.tagged_members(want).is_some_and(|ms| ms.contains(&Ty::Array(Box::new(Ty::Unknown)))))
+                    || self.a.tagged_members(want).is_some_and(|ms| ms.contains(&Ty::Array(Arc::new(Ty::Unknown)))))
             {
                 self.a.arrays_widened.set(true);
             }
@@ -1017,7 +1018,7 @@ impl TypeRelation<'_> {
                     || (narrowing && self.compatible(&f.ty, &held));
             }
             match self.a.bound_method(got, &f.name) {
-                Some(sig) => self.compatible(&Ty::Fn(Box::new(sig)), f.ty.inner()),
+                Some(sig) => self.compatible(&Ty::Fn(Arc::new(sig)), f.ty.inner()),
                 // A member the interface declared optional need not be there,
                 // which is the whole of what `flush?(): void` says. What it
                 // does not say is that something else may stand under the
@@ -1402,6 +1403,6 @@ fn static_type(a: &Analysis, sig: &crate::ty::FnTy, name: &str) -> Option<Ty> {
     match a.static_member(&class, name)? {
         crate::infer::StaticMember::Field(_, f) => Some(f.ty),
         crate::infer::StaticMember::Getter(g) => Some(g.ret),
-        crate::infer::StaticMember::Method(key) => a.fns.get(&key).map(|s| Ty::Fn(Box::new(s.as_value()))),
+        crate::infer::StaticMember::Method(key) => a.fns.get(&key).map(|s| Ty::Fn(Arc::new(s.as_value()))),
     }
 }

@@ -1,6 +1,7 @@
 //! `Object`, the constructor's statics. There is no `Object.prototype` here:
 //! a structural object has no methods of its own in this subset.
 
+use std::sync::Arc;
 use super::*;
 
 fn same_value_result(r: &mut dyn Ret) -> Result<Ty, String> {
@@ -211,13 +212,13 @@ fn define_property_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         let plain = described.iter().all(|f| matches!(f.name.as_str(), "get" | "enumerable" | "configurable"));
         if let (Some(getter), true) = (getter, plain) {
             // What the table holds it as, which every read of the name calls.
-            r.compatible(&Ty::Fn(Box::new(crate::ty::FnTy::new(Vec::new(), Ty::Unknown))), &Ty::Unknown);
+            r.compatible(&Ty::Fn(Arc::new(crate::ty::FnTy::new(Vec::new(), Ty::Unknown))), &Ty::Unknown);
             let mut fields: Vec<crate::infer::Field> = signature.properties.map(|p| ordered(r, p)).unwrap_or_default();
             let name = crate::infer::accessor_field(true, &key);
             fields.retain(|f| f.name != name && f.name != key);
             fields.push(crate::infer::Field { optional: false, name, ty: getter, repr: crate::ty::Repr::F64 });
-            let mut signature = signature.clone();
-            signature.properties = Some(r.intern_shape(fields));
+            let mut signature = Arc::clone(signature);
+            Arc::make_mut(&mut signature).properties = Some(r.intern_shape(fields));
             return Ok(Ty::Fn(signature));
         }
     }
@@ -262,7 +263,7 @@ fn create_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     // record of `never`, which what fills it first decides.
     Ok(match r.wanted().as_ref().map(Ty::inner) {
         Some(t @ Ty::Dict(_)) => t.clone(),
-        _ => Ty::Dict(Box::new(Ty::Never)),
+        _ => Ty::Dict(Arc::new(Ty::Never)),
     })
 }
 
@@ -369,7 +370,7 @@ fn bind_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         f.rest,
     );
     out.this_param = None;
-    Ok(Ty::Fn(Box::new(out)))
+    Ok(Ty::Fn(Arc::new(out)))
 }
 
 /// An `unknown` narrowed to an object, or an `object`: a record, an array
@@ -401,7 +402,7 @@ fn union_of_objects(r: &dyn Ret) -> bool {
 
 fn keys_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     if open_arg(r) || union_of_objects(r) {
-        return Ok(Ty::Array(Box::new(Ty::Str)));
+        return Ok(Ty::Array(Arc::new(Ty::Str)));
     }
     let class = if let Some(Ty::Class(name)) = r.args().first().map(Ty::inner).cloned() {
         if r.has_class(&name) {
@@ -413,16 +414,16 @@ fn keys_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     if dict_value(r).is_none() && !class && !function {
         shape_of(r, "keys")?;
     }
-    Ok(Ty::Array(Box::new(Ty::Str)))
+    Ok(Ty::Array(Arc::new(Ty::Str)))
 }
 
 fn values_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    Ok(Ty::Array(Box::new(one_field_ty(r, "values")?)))
+    Ok(Ty::Array(Arc::new(one_field_ty(r, "values")?)))
 }
 
 fn entries_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     let ft = one_field_ty(r, "entries")?;
-    Ok(Ty::Array(Box::new(Ty::tuple(vec![Ty::Str, ft]))))
+    Ok(Ty::Array(Arc::new(Ty::tuple(vec![Ty::Str, ft]))))
 }
 
 /// `Object.assign(target, ...sources)`.
@@ -462,7 +463,7 @@ fn assign_ty(r: &mut dyn Ret) -> Result<Ty, String> {
                 _ => return Err(format!("`Object.assign` into an empty record takes records holding one type; got `{source}`")),
             }
         }
-        return Ok(Ty::Dict(Box::new(held.unwrap_or(Ty::Never))));
+        return Ok(Ty::Dict(Arc::new(held.unwrap_or(Ty::Never))));
     }
     if let Ty::Dict(value) = target.inner() {
         for source in &args[1..] {
@@ -528,8 +529,8 @@ fn assign_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     }
     let properties = r.intern_shape(fields);
     if let Ty::Fn(signature) = target.inner() {
-        let mut signature = signature.clone();
-        signature.properties = Some(properties);
+        let mut signature = Arc::clone(signature);
+        Arc::make_mut(&mut signature).properties = Some(properties);
         Ok(Ty::Fn(signature))
     } else {
         Ok(Ty::Shape(properties))
@@ -563,7 +564,7 @@ fn from_entries_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         if !matches!(k.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Unknown | Ty::Any) {
             return Err(format!("`Object.fromEntries` needs string keys, got `{k}`"));
         }
-        return Ok(Ty::Dict(v.clone()));
+        return Ok(Ty::Dict(Arc::clone(v)));
     }
     let Ty::Array(e) = t.inner() else {
         return Err(format!("`Object.fromEntries` needs an array of pairs, got `{}`", r.show(t)));
@@ -582,7 +583,7 @@ fn from_entries_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         if matches!(both.inner(), Ty::Sum(_)) {
             return Ok(Ty::Any);
         }
-        return Ok(Ty::Dict(both.clone()));
+        return Ok(Ty::Dict(Arc::clone(both)));
     }
     let Ty::Tuple(pair) = e.inner() else {
         return Err(format!("`Object.fromEntries` needs an array of pairs, got `{}`", r.show(t)));
@@ -593,5 +594,5 @@ fn from_entries_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     if !matches!(k.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
         return Err(format!("`Object.fromEntries` needs string keys, got `{k}`"));
     }
-    Ok(Ty::Dict(Box::new(v.clone())))
+    Ok(Ty::Dict(Arc::new(v.clone())))
 }

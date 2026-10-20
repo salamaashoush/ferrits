@@ -1,5 +1,6 @@
 //! `node:path`.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -42,7 +43,7 @@ pub fn segments<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     } else {
         vec![b.into_temp(
             RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items: args, on_stack: false },
-            Ty::Array(Box::new(Ty::Str)),
+            Ty::Array(Arc::new(Ty::Str)),
             Repr::F64,
         )]
     };

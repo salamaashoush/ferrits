@@ -1,12 +1,13 @@
 //! `next` on an iterator, a generator and an async generator.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 use crate::api::map::Walk;
 
 impl<'a> Builder<'a> {
     pub(in crate::build) fn boxed_iterator(&mut self, value: Operand) -> R<Operand> {
-        let result = Ty::Iter(Box::new(Ty::Any));
+        let result = Ty::Iter(Arc::new(Ty::Any));
         let name = if let Some(name) = self.boxed_iterators.get(&Ty::Unknown) { name.clone() } else {
             let name = "ts.iter.boxed.from".to_string();
             self.boxed_iterators.insert(Ty::Unknown, name.clone());
@@ -27,7 +28,7 @@ impl<'a> Builder<'a> {
     }
 
     fn boxed_iterator_body(&mut self, value: Operand) -> R<()> {
-        let mut types = vec![Ty::Str, Ty::Array(Box::new(Ty::Unknown))];
+        let mut types = vec![Ty::Str, Ty::Array(Arc::new(Ty::Unknown))];
         types.extend(self.a.described.iter().filter(|ty| matches!(ty,
             Ty::Tuple(_) | Ty::Gen(..) | Ty::Iter(_) | Ty::Map(..) | Ty::Set(_) | Ty::Class(_) | Ty::TypedArray(_)
         )).cloned());
@@ -54,7 +55,7 @@ impl<'a> Builder<'a> {
             let raw = self.into_temp(RValue::SumGet { value: value.clone(), ty: ty.clone(), slot }, ty.clone(), Repr::F64);
             let (raw, ty) = match ty {
                 Ty::Str => {
-                    let ty = Ty::Array(Box::new(Ty::Str));
+                    let ty = Ty::Array(Arc::new(Ty::Str));
                     let rv = self.rt_call("ts_str_chars", vec![raw], ty.clone(), Repr::F64);
                     (self.into_temp(rv, ty.clone(), Repr::F64), ty)
                 }
@@ -68,7 +69,7 @@ impl<'a> Builder<'a> {
             };
             if matches!(ty, Ty::Map(..) | Ty::Set(_)) {
                 let callback = self.boxed_map_callback(&ty)?;
-                let result = Ty::Iter(Box::new(Ty::Any));
+                let result = Ty::Iter(Arc::new(Ty::Any));
                 let rv = self.rt_call("ts_map_iter", vec![raw, Operand::Const(Const::FnRef(callback)),
                     Operand::Const(Const::ValueOps(Ty::Unknown))], result.clone(), Repr::F64);
                 let out = self.into_temp(rv, result, Repr::F64);
@@ -86,7 +87,7 @@ impl<'a> Builder<'a> {
                 self.used_rt.insert(close);
                 Operand::Const(Const::FnRef(close.into()))
             } else { Operand::Const(Const::Undef) };
-            let result = Ty::Iter(Box::new(Ty::Any));
+            let result = Ty::Iter(Arc::new(Ty::Any));
             let rv = self.rt_call("ts_iter_adapt", vec![raw, Operand::Const(Const::ValueOps(ty)),
                 Operand::Const(Const::FnRef(callback)), close, Operand::Const(Const::ValueOps(Ty::Unknown))], result.clone(), Repr::F64);
             let out = self.into_temp(rv, result, Repr::F64);
@@ -210,7 +211,7 @@ impl<'a> Builder<'a> {
             let rv = RValue::FromBits(Operand::Copy(Place::Local(bits)), value.clone());
             let (rv, _, _) = self.convert(rv, value, Repr::F64, &Ty::Unknown, Repr::F64);
             let value = self.into_temp(rv, Ty::Unknown, Repr::F64);
-            let arr = Ty::Array(Box::new(Ty::Unknown));
+            let arr = Ty::Array(Arc::new(Ty::Unknown));
             let rv = RValue::Array { elem: Ty::Unknown, elem_repr: Repr::F64, items: vec![key_value, value], on_stack: false };
             let (rv, _, _) = self.convert(rv, arr, Repr::F64, &Ty::Unknown, Repr::F64);
             self.into_temp(rv, Ty::Unknown, Repr::F64)
@@ -245,7 +246,7 @@ impl<'a> Builder<'a> {
         };
         let keys_only = is_set || walk == Walk::Keys;
         let callback = self.map_view_callback(cty, walk, &kty, &vty, is_set, span)?;
-        let out = Ty::Iter(Box::new(elem.clone()));
+        let out = Ty::Iter(Arc::new(elem.clone()));
         // Which halves the callback reads as an `unknown`, which the table
         // may not hold as one: `TsMapCursor::boxed` has the rest.
         let any = |t: &Ty| matches!(t.inner(), Ty::Unknown | Ty::Any);
@@ -489,8 +490,8 @@ impl<'a> Builder<'a> {
         let Ty::Promise(result) = ty.inner().clone() else {
             return err(self.file, span, "`next` on an async generator answers with a promise");
         };
-        let result = *result;
-        let step_ty = Ty::Promise(Box::new(elem.clone()));
+        let result = Arc::unwrap_or_clone(result);
+        let step_ty = Ty::Promise(Arc::new(elem.clone()));
         let next = self.rt_call(step.next, vec![recv], step_ty.clone(), Repr::F64);
         let next = self.materialise(next, step_ty.clone(), Repr::F64);
         self.used_rt.insert(step.next);
@@ -700,11 +701,11 @@ impl<'a> Builder<'a> {
                 ),
             );
         }
-        let arr = Ty::Array(Box::new(elem.clone()));
+        let arr = Ty::Array(Arc::new(elem.clone()));
         let rv = self.rt_call("ts_iter_rest", vec![recv], arr.clone(), Repr::F64);
         let items = self.materialise(rv, arr, Repr::F64);
         let out_elem = crate::api::elem_of(&ty);
-        let flat = Ty::Array(Box::new(out_elem));
+        let flat = Ty::Array(Arc::new(out_elem));
         let (rv, _, _) = self.array_method("flatMap", items, elem, c, flat.clone(), repr, span)?;
         let out = self.materialise(rv, flat, repr);
         let rv = self.rt_call("ts_iter_new", vec![out], ty.clone(), repr);
@@ -875,7 +876,7 @@ pub fn zip<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let mut bases: Vec<LocalId> = Vec::new();
     let mut shortest: Option<Operand> = None;
     for (e, part) in exprs.iter().zip(&parts) {
-        let arr = Ty::Array(Box::new(part.clone()));
+        let arr = Ty::Array(Arc::new(part.clone()));
         let src = b.as_source_array(e, &arr)?;
         let Some(base) = src.local() else {
             return err(b.file, cx.span, "this source is not supported yet in the MIR builder");
@@ -910,7 +911,7 @@ pub fn zip<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         return err(b.file, cx.span, "`Iterator.zip` with no sources has nothing to walk");
     };
 
-    let arr_ty = Ty::Array(Box::new(step.inner().clone()));
+    let arr_ty = Ty::Array(Arc::new(step.inner().clone()));
     b.runtime_array(step.inner(), "zipping", cx.span)?;
     let out = b.temp(arr_ty.clone(), Repr::F64);
     let (size, _) = step.inner().layout(Repr::F64, b.a.target);

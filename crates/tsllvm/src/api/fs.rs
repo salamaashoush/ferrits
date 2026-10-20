@@ -12,6 +12,7 @@
 //! sync surface is written against raw descriptors and its promise surface
 //! against handles, and mixing them is using two APIs rather than one.
 
+use std::sync::Arc;
 use super::*;
 
 members! {
@@ -565,7 +566,7 @@ pub(super) fn listed(r: &dyn Ret, what: &str) -> Result<Ty, String> {
 }
 
 fn readdir_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    Ok(Ty::Array(Box::new(listed(r, "readdirSync")?)))
+    Ok(Ty::Array(Arc::new(listed(r, "readdirSync")?)))
 }
 
 /// What a `mkdir` answers: nothing, or under `recursive` the first directory
@@ -602,7 +603,7 @@ fn statfs_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 /// that is one or the other as the program runs, which is node's own
 /// parameter and what a function passing its argument through declares.
 pub(super) fn glob_pattern(r: &dyn Ret, what: &str) -> Result<(), String> {
-    let strings = Ty::Array(Box::new(Ty::Str));
+    let strings = Ty::Array(Arc::new(Ty::Str));
     let one = |t: &Ty| {
         matches!(t.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
             || (!t.is_opt() && r.compatible(t, &strings))
@@ -653,7 +654,7 @@ pub(super) fn glob_elem(r: &dyn Ret, n: usize, what: &str) -> Result<Ty, String>
 /// for the types.
 fn glob_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     glob_pattern(r, "globSync")?;
-    Ok(Ty::Array(Box::new(glob_elem(r, 1, "globSync")?)))
+    Ok(Ty::Array(Arc::new(glob_elem(r, 1, "globSync")?)))
 }
 
 /// What `fs.glob`'s callback is typed against after the pattern alone:
@@ -661,10 +662,10 @@ fn glob_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 /// stage's to say, from the overload `tsc` picks, for the reason
 /// `dns::lookup_params` gives.
 fn glob_params(_: &[Ty], _: &[Ty]) -> Vec<Ty> {
-    let callback = Ty::Fn(Box::new(crate::ty::FnTy::new(
+    let callback = Ty::Fn(Arc::new(crate::ty::FnTy::new(
         vec![
             Ty::Class("Error".into()).opt_with(crate::ty::Nullish::NULL),
-            Ty::Array(Box::new(Ty::Str)),
+            Ty::Array(Arc::new(Ty::Str)),
         ],
         Ty::Never,
     )));
@@ -680,7 +681,7 @@ fn glob_callback_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     glob_pattern(r, "glob")?;
     let elem = if n > 2 { glob_elem(r, 1, "glob")? } else { Ty::Str };
     let handed =
-        [Ty::Class("Error".into()).opt_with(crate::ty::Nullish::NULL), Ty::Array(Box::new(elem))];
+        [Ty::Class("Error".into()).opt_with(crate::ty::Nullish::NULL), Ty::Array(Arc::new(elem))];
     if callback.rest || callback.params.len() > handed.len() {
         return Err("`glob` hands its callback `(err, matches)`, and this one takes more".into());
     }

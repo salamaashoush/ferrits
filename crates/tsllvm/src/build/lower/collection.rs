@@ -1,5 +1,6 @@
 //! `Map` and `Set`, and the pair sequence both walk as.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 pub(in crate::build) use crate::api::map::Walk;
@@ -391,7 +392,7 @@ impl<'a> Builder<'a> {
         // runtime makes rather than a second way to walk a string.
         let mut built = false;
         let (src, got) = if *got.inner() == Ty::Str {
-            let chars = Ty::Array(Box::new(Ty::Str));
+            let chars = Ty::Array(Arc::new(Ty::Str));
             let rv = self.rt_call("ts_str_chars", vec![src], chars.clone(), Repr::F64);
             (self.materialise(rv, chars.clone(), Repr::F64), chars)
         } else if let Some(iterator) = self.sync_iterator_of(&src, &got, span)? {
@@ -400,7 +401,7 @@ impl<'a> Builder<'a> {
             // drains it, and the array is read as any other.
             let elem = iterator.1.clone();
             let er = self.a.elem_repr(&elem);
-            let array = Ty::Array(Box::new(elem.clone()));
+            let array = Ty::Array(Arc::new(elem.clone()));
             let out = self.growing_array(&array, &elem, er);
             self.drain_iterator(out, iterator, &elem, er)?;
             built = true;
@@ -512,7 +513,7 @@ impl<'a> Builder<'a> {
     /// program decided.
     pub(in crate::build) fn map_entries(&mut self, map: Operand, k: &Ty, v: &Ty, span: Span) -> R<RValue> {
         let pair = Ty::tuple(vec![k.clone(), v.clone()]);
-        let arr_ty = Ty::Array(Box::new(pair.clone()));
+        let arr_ty = Ty::Array(Arc::new(pair.clone()));
         let out = self.temp(arr_ty.clone(), Repr::F64);
         let seed = self.rt_call(
             "ts_array_new",
@@ -569,9 +570,9 @@ impl<'a> Builder<'a> {
             return err(self.file, span, "this tuple type has no layout");
         };
         let pair = Ty::tuple(items);
-        let kt = Ty::Array(Box::new(k.clone()));
-        let vt = Ty::Array(Box::new(v.clone()));
-        let arr_ty = Ty::Array(Box::new(pair.clone()));
+        let kt = Ty::Array(Arc::new(k.clone()));
+        let vt = Ty::Array(Arc::new(v.clone()));
+        let arr_ty = Ty::Array(Arc::new(pair.clone()));
 
         self.runtime_array(k, "iterating a Map", span)?;
         self.runtime_array(v, "iterating a Map", span)?;
@@ -696,7 +697,7 @@ impl<'a> Builder<'a> {
             // type the source holds rather than read as the one it goes into.
             Ty::Array(from) => {
                 let from_repr = self.elem_r(&from);
-                self.convert(load, *from, from_repr, elem, elem_repr).0
+                self.convert(load, Arc::unwrap_or_clone(from), from_repr, elem, elem_repr).0
             }
             _ => load,
         };
@@ -1097,7 +1098,7 @@ impl<'a> Builder<'a> {
                 // wrote it rather than either half of the pair the table
                 // hashes on.
                 let want = if computed {
-                    Ty::Fn(Box::new(crate::ty::FnTy::new(vec![kty.clone()], vty.clone())))
+                    Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![kty.clone()], vty.clone())))
                 } else {
                     vty.clone()
                 };
@@ -1121,7 +1122,7 @@ impl<'a> Builder<'a> {
                 let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
                     return err(self.file, span, "`forEach` needs a function");
                 };
-                let want = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                let want = Ty::Fn(Arc::new(crate::ty::FnTy::new(
                     if is_set {
                         vec![kty.clone(), kty.clone()]
                     } else {
@@ -1399,7 +1400,7 @@ impl<'a> Builder<'a> {
                 }
                 let Some(key_expr) = c.arguments[0].as_expression() else { return Ok(None) };
                 let Ty::Map(k, v) = self.node_ty(m.object.node_id()).inner().clone() else { return Ok(None) };
-                (&m.object, key_expr, *k, *v)
+                (&m.object, key_expr, Arc::unwrap_or_clone(k), Arc::unwrap_or_clone(v))
             }
             Expression::ComputedMemberExpression(m) => {
                 if m.optional {
@@ -1411,7 +1412,7 @@ impl<'a> Builder<'a> {
                 if !matches!(self.node_ty(m.expression.node_id()), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
                     return Ok(None);
                 }
-                (&m.object, &m.expression, Ty::Str, *v)
+                (&m.object, &m.expression, Ty::Str, Arc::unwrap_or_clone(v))
             }
             _ => return Ok(None),
         };

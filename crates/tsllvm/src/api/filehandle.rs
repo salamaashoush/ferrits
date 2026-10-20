@@ -9,6 +9,7 @@
 //! do, and the operations that take a path there take a descriptor here, which
 //! is the whole difference.
 
+use std::sync::Arc;
 use super::*;
 
 members! {
@@ -94,16 +95,16 @@ members! {
 fn read_file_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     let named = super::fs::encoding_arg(r, 0, "readFile", true)?;
     let inner = if named { Ty::Str } else { Ty::TypedArray(crate::ty::Prim::U8B) };
-    Ok(Ty::Promise(Box::new(inner)))
+    Ok(Ty::Promise(Arc::new(inner)))
 }
 
 fn write_file_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     super::fs::write_data_at(r, 0, "writeFile")?;
-    Ok(Ty::Promise(Box::new(Ty::Void)))
+    Ok(Ty::Promise(Arc::new(Ty::Void)))
 }
 
 fn stat_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    Ok(Ty::Promise(Box::new(super::fs::stats_class(r, 0, "stat")?)))
+    Ok(Ty::Promise(Arc::new(super::fs::stats_class(r, 0, "stat")?)))
 }
 
 /// `{ bytesRead, buffer }` and its three siblings, in a promise.
@@ -133,5 +134,5 @@ fn write_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 }
 
 fn moved(r: &mut dyn Ret, name: &str) -> Result<Ty, String> {
-    Ok(Ty::Promise(Box::new(super::record::ty(r, name)?)))
+    Ok(Ty::Promise(Arc::new(super::record::ty(r, name)?)))
 }

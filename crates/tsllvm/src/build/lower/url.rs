@@ -1,5 +1,6 @@
 //! `url`.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -14,7 +15,7 @@ pub fn for_each<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
             };
             let (frv, fty, fr) = b.expr(arg)?;
             let cb = b.materialise(frv, fty, fr);
-            let arr_ty = Ty::Array(Box::new(Ty::Str));
+            let arr_ty = Ty::Array(Arc::new(Ty::Str));
             let krv =
                 b.rt_call("ts_params_keys", vec![recv.clone()], arr_ty.clone(), Repr::F64);
             let keys = b.materialise(krv, arr_ty.clone(), Repr::F64);
@@ -83,7 +84,7 @@ pub fn iterate<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let prop = cx.name();
         let arr = if prop == "entries" {
             let pair = Ty::tuple(vec![Ty::Str, Ty::Str]);
-            let arr_ty = Ty::Array(Box::new(pair));
+            let arr_ty = Ty::Array(Arc::new(pair));
             let rv = b.zip_entries(
                 recv,
                 "ts_params_keys",
@@ -96,7 +97,7 @@ pub fn iterate<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         } else {
             let helper =
                 if prop == "keys" { "ts_params_keys" } else { "ts_params_values" };
-            let arr_ty = Ty::Array(Box::new(Ty::Str));
+            let arr_ty = Ty::Array(Arc::new(Ty::Str));
             let rv = b.rt_call(helper, vec![recv], arr_ty.clone(), Repr::F64);
             b.materialise(rv, arr_ty, Repr::F64)
         };

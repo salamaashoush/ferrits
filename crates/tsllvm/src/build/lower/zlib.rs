@@ -6,6 +6,7 @@
 //! here is: a shape is interned per program and the table has no way to spell
 //! one.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -134,7 +135,7 @@ pub fn sync<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
 }
 
 pub fn asynchronous<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let out = Ty::Promise(Box::new(Ty::TypedArray(crate::ty::Prim::U8B)));
+    let out = Ty::Promise(Arc::new(Ty::TypedArray(crate::ty::Prim::U8B)));
     one_shot(b, &cx, "ts_zlib_async", out)
 }
 

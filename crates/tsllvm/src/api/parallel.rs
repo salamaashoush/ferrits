@@ -32,6 +32,7 @@
 //! question restricted to one closure's environment, which is far smaller than
 //! "which values are shared" and needs no whole-program field graph.
 
+use std::sync::Arc;
 use super::*;
 
 members! {
@@ -190,12 +191,12 @@ fn reduce_params(args: &[Ty], _: &[Ty]) -> Vec<Ty> {
     vec![
         Ty::Undef,
         Ty::Undef,
-        Ty::Fn(Box::new(crate::ty::FnTy::new(vec![e.clone(), e.clone()], e))),
+        Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![e.clone(), e.clone()], e))),
     ]
 }
 
 fn cb(param: Ty, ret: Ty) -> Ty {
-    Ty::Fn(Box::new(crate::ty::FnTy::new(vec![param], ret)))
+    Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![param], ret)))
 }
 
 /// What the array at argument zero holds, or a `number` where it is a width.
@@ -214,7 +215,7 @@ fn sort_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         // An ordinary array needs an order, there being none the runtime has
         // of its own: numeric is what a typed array's `sort` answers with no
         // comparator, and `["b", "a"]` is not a numeric question.
-        Some(Ty::Array(e)) if with_cmp => Ok(Ty::Array(Box::new((**e).clone()))),
+        Some(Ty::Array(e)) if with_cmp => Ok(Ty::Array(Arc::new((**e).clone()))),
         Some(Ty::Array(_)) => Err(
             "`parSort` with no comparator orders numerically, which is what a typed array's \
              own `sort` does and is the only order the runtime has. An ordinary array needs \
@@ -234,7 +235,7 @@ fn sort_params(args: &[Ty], _: &[Ty]) -> Vec<Ty> {
     let e = elem_of_arg(args);
     vec![
         Ty::Undef,
-        Ty::Fn(Box::new(crate::ty::FnTy::new(vec![e.clone(), e], Ty::Num))),
+        Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![e.clone(), e], Ty::Num))),
     ]
 }
 
@@ -244,7 +245,7 @@ fn sort_params(args: &[Ty], _: &[Ty]) -> Vec<Ty> {
 fn filter_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     match r.args().first().map(Ty::inner) {
         Some(Ty::TypedArray(p)) => Ok(Ty::TypedArray(*p)),
-        Some(Ty::Array(e)) => Ok(Ty::Array(Box::new((**e).clone()))),
+        Some(Ty::Array(e)) => Ok(Ty::Array(Arc::new((**e).clone()))),
         Some(other) => Err(format!(
             "`parFilter` needs an array, and this is a `{other}`: the slices are ranges of \
              one allocation, which is what lets several threads write it at once without \
@@ -309,7 +310,7 @@ fn map_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     if let (Some(Ty::Array(_)), Some(Ty::Fn(f))) =
         (r.args().first().map(Ty::inner), r.args().get(1).map(Ty::inner))
     {
-        return Ok(Ty::Array(Box::new(f.ret.clone())));
+        return Ok(Ty::Array(Arc::new(f.ret.clone())));
     }
     match r.args().first().map(Ty::inner) {
         Some(Ty::TypedArray(p)) => Ok(Ty::TypedArray(*p)),
@@ -323,7 +324,7 @@ fn map_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         // the shapes it reaches, which needs the whole analysis rather than
         // the arguments at one call. So the lowering is what refuses one, and
         // it names the element.
-        Some(Ty::Array(e)) => Ok(Ty::Array(Box::new((**e).clone()))),
+        Some(Ty::Array(e)) => Ok(Ty::Array(Arc::new((**e).clone()))),
         Some(other) => Err(format!(
             "`parMap` needs an array, and this is a `{other}`: the slices are ranges of \
              one allocation, which is what lets several threads write it at once without \

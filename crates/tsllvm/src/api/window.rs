@@ -1,19 +1,20 @@
+use std::sync::Arc;
 use super::*;
 
 fn event(r: &mut dyn Ret) -> Result<Ty, String> {
-    Ok(Ty::Opt(Box::new(record::ty(r, "WindowEvent")?), crate::ty::Nullish::NULL))
+    Ok(Ty::Opt(Arc::new(record::ty(r, "WindowEvent")?), crate::ty::Nullish::NULL))
 }
 
 fn next(r: &mut dyn Ret) -> Result<Ty, String> {
-    Ok(Ty::Promise(Box::new(event(r)?)))
+    Ok(Ty::Promise(Arc::new(event(r)?)))
 }
 
 fn frame(r: &mut dyn Ret) -> Result<Ty, String> {
-    Ok(Ty::Promise(Box::new(Ty::Opt(Box::new(record::ty(r, "WindowFrame")?), crate::ty::Nullish::NULL))))
+    Ok(Ty::Promise(Arc::new(Ty::Opt(Arc::new(record::ty(r, "WindowFrame")?), crate::ty::Nullish::NULL))))
 }
 
 fn monitors(r: &mut dyn Ret) -> Result<Ty, String> {
-    Ok(Ty::Array(Box::new(record::ty(r, "WindowMonitor")?)))
+    Ok(Ty::Array(Arc::new(record::ty(r, "WindowMonitor")?)))
 }
 
 members! {

@@ -1,6 +1,7 @@
 //! Chain fusion: `a.map(f).filter(g).reduce(h)` as one loop rather than three
 //! arrays. What decides whether a chain can fuse, and what a fused step becomes.
 
+use std::sync::Arc;
 use super::*;
 
 impl<'a> Builder<'a> {
@@ -42,7 +43,7 @@ impl<'a> Builder<'a> {
         let mut walked = None;
         let sty = if over_iter {
             let elem = crate::api::elem_of(&sty);
-            let arr = Ty::Array(Box::new(elem));
+            let arr = Ty::Array(Arc::new(elem));
             let it = recv.clone();
             let rv = self.rt_call("ts_iter_rest", vec![recv], arr.clone(), Repr::F64);
             recv = self.materialise(rv, arr.clone(), Repr::F64);
@@ -99,7 +100,7 @@ impl<'a> Builder<'a> {
         // another iterator, and that is the same array with a cursor in front
         // of it, wrapped once at the end rather than per element.
         let collect_ty = match &sink {
-            Sink::Collect => Ty::Array(Box::new(crate::api::elem_of(&ty))),
+            Sink::Collect => Ty::Array(Arc::new(crate::api::elem_of(&ty))),
             _ => ty.clone(),
         };
         let out = self.temp(collect_ty.clone(), repr);

@@ -1,5 +1,6 @@
 //! The task group `Promise.all` over spawned work lowers to.
 
+use std::sync::Arc;
 use super::super::*;
 
 impl<'a> Builder<'a> {
@@ -16,13 +17,13 @@ impl<'a> Builder<'a> {
         let Ty::Promise(results) = ty.inner().clone() else {
             return err(self.file, c.span, "`taskGroup` answers with a promise");
         };
-        let results = *results;
+        let results = Arc::unwrap_or_clone(results);
         let Ty::Array(elem) = results.inner().clone() else {
             return err(self.file, c.span, "`taskGroup` answers with an array of results");
         };
-        let cb_ty = Ty::Fn(Box::new(crate::ty::FnTy::new(
-            vec![Ty::Group(elem.clone())],
-            Ty::Promise(Box::new(results.clone())),
+        let cb_ty = Ty::Fn(Arc::new(crate::ty::FnTy::new(
+            vec![Ty::Group(Arc::clone(&elem))],
+            Ty::Promise(Arc::new(results.clone())),
         )));
         let Some(cb_e) = c.arguments.first().and_then(|a| a.as_expression()) else {
             return err(self.file, c.span, "`taskGroup` needs a body");
@@ -106,7 +107,7 @@ impl<'a> Builder<'a> {
             RValue::Load(Place::Field { base: fr, index: 0, owner: FieldOwner::Frame(frame) }),
         ));
 
-        let gty = Ty::Group(Box::new(elem.clone()));
+        let gty = Ty::Group(Arc::new(elem.clone()));
         let gnew = self.rt_call(
             "ts_group_new",
             vec![Operand::Const(Const::ElemOps(elem.clone()))],
@@ -123,7 +124,7 @@ impl<'a> Builder<'a> {
         self.body.blocks[pad as usize].catches = true;
         self.unwind.push(pad);
 
-        let pty = Ty::Promise(Box::new(results.clone()));
+        let pty = Ty::Promise(Arc::new(results.clone()));
         let ran = self.closure_call(
             Callee::Closure(Operand::Copy(Place::Local(cb))),
             vec![Operand::Copy(Place::Local(g))],

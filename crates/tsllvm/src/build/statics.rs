@@ -6,6 +6,7 @@
 //! is, by the entry its constructor carries, and that is a compare a class
 //! rather than a lookup by name.
 
+use std::sync::Arc;
 use super::*;
 use crate::infer::{StaticArm, StaticTarget};
 
@@ -103,7 +104,7 @@ impl<'a> Builder<'a> {
         let value = self.statics_value(of, span)?;
         let held = match value.local() {
             Some(local) => self.body.ty_of(local).clone(),
-            None => Ty::Fn(Box::new(self.a.classes[of.class()].constructor_type())),
+            None => Ty::Fn(Arc::new(self.a.classes[of.class()].constructor_type())),
         };
         let (rv, ty, repr) = self.convert(RValue::Use(value), held, Repr::F64, want, Repr::F64);
         Ok(Some(self.materialise(rv, ty, repr)))
@@ -117,7 +118,7 @@ impl<'a> Builder<'a> {
         let mut current = match of {
             Statics::Named(_) => value,
             Statics::Value(..) => {
-                let ty = Ty::Fn(Box::new(self.a.classes[from].constructor_type()));
+                let ty = Ty::Fn(Arc::new(self.a.classes[from].constructor_type()));
                 self.borrowed_constructor("ts_closure_identity", value, ty)
             }
         };
@@ -126,7 +127,7 @@ impl<'a> Builder<'a> {
             let Some(base) = self.a.classes[&class].base.clone() else {
                 return err(self.file, span, format!("`{class}` has no base constructor to read a static through"));
             };
-            let ty = Ty::Fn(Box::new(self.a.classes[&base].constructor_type()));
+            let ty = Ty::Fn(Arc::new(self.a.classes[&base].constructor_type()));
             current = self.borrowed_constructor("ts_class_base", current, ty);
             class = base;
         }
@@ -280,7 +281,7 @@ impl<'a> Builder<'a> {
                 }
                 StaticTarget::Getter(getter) => (getter.ret.clone(), Repr::F64),
                 StaticTarget::Method(key) => match self.a.fns.get(key) {
-                    Some(sig) => (Ty::Fn(Box::new(sig.as_value())), Repr::F64),
+                    Some(sig) => (Ty::Fn(Arc::new(sig.as_value())), Repr::F64),
                     None => return Ok(None),
                 },
                 StaticTarget::Setter(_) => return Ok(None),
@@ -686,7 +687,7 @@ impl<'a> Builder<'a> {
             [] => return err(self.file, span, format!("`{class}` has no constructor to read its captures through")),
             [(_, (from, hops))] => self.class_home(&through, from, *hops, span)?,
             _ => {
-                let ty = Ty::Fn(Box::new(self.a.classes[class].constructor_type()));
+                let ty = Ty::Fn(Arc::new(self.a.classes[class].constructor_type()));
                 let out = self.temp(ty, Repr::F64);
                 self.class_arms(&value, &arms, |b, (from, hops)| {
                     let home = b.class_home(&through, from, *hops, span)?;

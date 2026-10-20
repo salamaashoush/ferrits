@@ -18,6 +18,7 @@
 //! prediction that is wrong would otherwise put one column's value under
 //! another column's name.
 
+use std::sync::Arc;
 use super::*;
 
 /// What a column can hold, which is node's `SQLOutputValue`.
@@ -51,7 +52,7 @@ pub fn row_of(r: &mut dyn Ret, sql: Option<&str>) -> Ty {
     }
     let cell = r.intern_sum(output_members());
     let Some(names) = sql.and_then(result_columns) else {
-        return Ty::Dict(Box::new(cell));
+        return Ty::Dict(Arc::new(cell));
     };
     let fields = names
         .into_iter()
@@ -403,7 +404,7 @@ fn tokens(sql: &str) -> Option<Vec<Tok>> {
 fn prepared(r: &mut dyn Ret) -> Result<Ty, String> {
     let sql = r.written_name(0);
     let row = row_of(r, sql.as_deref());
-    Ok(Ty::Statement(Box::new(row)))
+    Ok(Ty::Statement(Arc::new(row)))
 }
 
 fn one_row(r: &mut dyn Ret) -> Result<Ty, String> {
@@ -411,14 +412,14 @@ fn one_row(r: &mut dyn Ret) -> Result<Ty, String> {
 }
 
 fn many_rows(r: &mut dyn Ret) -> Result<Ty, String> {
-    Ok(Ty::Array(Box::new(row_ty(r.recv()))))
+    Ok(Ty::Array(Arc::new(row_ty(r.recv()))))
 }
 
 fn row_iter(r: &mut dyn Ret) -> Result<Ty, String> {
     // The statement, walked, rather than an iterator over an array that has
     // already been built: the rows are not made until they are asked for,
     // which is the whole of what this member has over `all`.
-    Ok(Ty::RowIter(Box::new(row_ty(r.recv()))))
+    Ok(Ty::RowIter(Arc::new(row_ty(r.recv()))))
 }
 
 /// What `run` answers: `{ changes, lastInsertRowid }`, both numbers.
@@ -445,7 +446,7 @@ pub fn changes_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 fn column_meta(r: &mut dyn Ret) -> Result<Ty, String> {
     // A null-prototype record, which is what node hands back here and what
     // `console.log` prints the marker in front of.
-    Ok(Ty::Array(Box::new(record::row_ty(r, "StatementColumn")?)))
+    Ok(Ty::Array(Arc::new(record::row_ty(r, "StatementColumn")?)))
 }
 
 members! {

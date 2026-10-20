@@ -19,6 +19,7 @@
 //! comes from a callback, so they are typed after what decides them rather
 //! than from a line here.
 
+use std::sync::Arc;
 use super::*;
 
 /// The element of the first argument, as an iterator of it.
@@ -33,7 +34,7 @@ fn iter_of_elem(r: &mut dyn Ret) -> Result<Ty, String> {
         // `Iterator.concat<number>()` is the empty iterator, and the type
         // written at the call is the only thing that says of what.
         return match r.type_args().first() {
-            Some(t) => Ok(Ty::Iter(Box::new(t.clone()))),
+            Some(t) => Ok(Ty::Iter(Arc::new(t.clone()))),
             None => Err("this needs an iterable, or a type argument saying what it iterates".into()),
         };
     };
@@ -43,7 +44,7 @@ fn iter_of_elem(r: &mut dyn Ret) -> Result<Ty, String> {
             return Err(format!("`{other}` is not an iterable this compiler can concatenate"));
         }
     };
-    Ok(Ty::Iter(Box::new(elem)))
+    Ok(Ty::Iter(Arc::new(elem)))
 }
 
 members! {

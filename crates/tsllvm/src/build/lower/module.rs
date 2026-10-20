@@ -1,6 +1,7 @@
 //! `node:module`, whose two built members are questions about the module
 //! graph rather than about anything at run time.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -50,7 +51,7 @@ pub fn builtin_modules<'a>(
     _span: Span,
 ) -> R<(RValue, Ty, Repr)> {
     let list = list_of(b, &crate::api::builtin_module_names());
-    Ok((RValue::Use(list), Ty::Array(Box::new(Ty::Str)), Repr::F64))
+    Ok((RValue::Use(list), Ty::Array(Arc::new(Ty::Str)), Repr::F64))
 }
 
 /// The module names as an array of interned literals, in the order the caller
@@ -60,7 +61,7 @@ pub(super) fn list_of<'a>(b: &mut Builder<'a>, names: &[String]) -> Operand {
         names.iter().map(|n| Operand::Const(Const::Str(b.intern(n)))).collect();
     b.into_temp(
         RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items, on_stack: false },
-        Ty::Array(Box::new(Ty::Str)),
+        Ty::Array(Arc::new(Ty::Str)),
         Repr::F64,
     )
 }

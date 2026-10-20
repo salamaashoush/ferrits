@@ -1,6 +1,7 @@
 //! Statements. Control flow, loops and the iteration protocols behind `for..of`,
 //! including what a generator and an async generator hand over.
 
+use std::sync::Arc;
 use super::*;
 use crate::build::lower::collection::{Walk, WalkItem};
 
@@ -815,7 +816,7 @@ impl<'a> Builder<'a> {
             }
         }
         if let Some(rest) = &pattern.rest {
-            let ty = Ty::Array(Box::new(elem.clone()));
+            let ty = Ty::Array(Arc::new(elem.clone()));
             let repr = self.elem_r(elem);
             let out = self.into_temp(RValue::Array { elem: elem.clone(), elem_repr: repr, items: vec![], on_stack: false }, ty.clone(), Repr::F64);
             let head = self.fresh();
@@ -855,7 +856,7 @@ impl<'a> Builder<'a> {
         };
         // A match result is an array of its groups, each a string or missing.
         let src_ty = &match src_ty.inner() {
-            Ty::MatchResult => Ty::Array(Box::new(Ty::Str.opt())),
+            Ty::MatchResult => Ty::Array(Arc::new(Ty::Str.opt())),
             other => other.clone(),
         };
         match src_ty {
@@ -1698,8 +1699,8 @@ impl<'a> Builder<'a> {
             self.used_rt.insert(unlock);
         }
         if let Some(cancel) = step.cancel {
-            let rv = self.rt_call(cancel, vec![subject], Ty::Promise(Box::new(Ty::Void)), Repr::F64);
-            let _ = self.into_temp(rv, Ty::Promise(Box::new(Ty::Void)), Repr::F64);
+            let rv = self.rt_call(cancel, vec![subject], Ty::Promise(Arc::new(Ty::Void)), Repr::F64);
+            let _ = self.into_temp(rv, Ty::Promise(Arc::new(Ty::Void)), Repr::F64);
             self.used_rt.insert(cancel);
         }
         Ok(())
@@ -1717,7 +1718,7 @@ impl<'a> Builder<'a> {
         span: Span,
         next: &'static str,
     ) -> R<(Operand, Operand)> {
-        let pty = Ty::Promise(Box::new(elem.clone()));
+        let pty = Ty::Promise(Arc::new(elem.clone()));
         let rv = self.rt_call(next, vec![subject], pty.clone(), Repr::F64);
         let p = self.into_temp(rv, pty, Repr::F64);
         self.used_rt.insert(next);
@@ -1755,15 +1756,15 @@ impl<'a> Builder<'a> {
     fn delegate_to(&mut self, subject: Operand, ity: Ty, span: Span, result: Option<(Ty, Repr)>) -> R<Option<Operand>> {
         match ity.inner().clone() {
             Ty::Gen(e, returned, _) => {
-                self.delegate_sync(subject.clone(), *e, SyncIterator::Generator)?;
+                self.delegate_sync(subject.clone(), Arc::unwrap_or_clone(e), SyncIterator::Generator)?;
                 result.map(|(ty, repr)| self.generator_result(subject, &returned, &ty, repr)).transpose()
             }
             Ty::Iter(e) => {
-                self.delegate_sync(subject, *e, SyncIterator::Iterator)?;
+                self.delegate_sync(subject, Arc::unwrap_or_clone(e), SyncIterator::Iterator)?;
                 result.map(|(ty, repr)| self.undefined_as(&ty, repr)).transpose()
             }
             Ty::AsyncGen(e) => {
-                self.delegate_async_generator(subject, *e, span)?;
+                self.delegate_async_generator(subject, Arc::unwrap_or_clone(e), span)?;
                 result.map(|(ty, repr)| self.undefined_as(&ty, repr)).transpose()
             }
             Ty::Class(_) | Ty::Iface(_) | Ty::Shape(_) if self.a.iterator_of(&ity).is_some() => {
@@ -1964,15 +1965,15 @@ impl<'a> Builder<'a> {
     /// snapshot the runtime builds for the rest.
     fn delegate_snapshot(&mut self, subject: Operand, ity: Ty, span: Span) -> R<()> {
         let (subject, elem) = match ity.inner().clone() {
-            Ty::Array(e) => (subject, *e),
+            Ty::Array(e) => (subject, Arc::unwrap_or_clone(e)),
             Ty::Set(e) => {
                 self.runtime_array(&e, "iterating", span)?;
-                let arr = Ty::Array(e.clone());
+                let arr = Ty::Array(Arc::clone(&e));
                 let rv = self.rt_call(crate::build::lower::collection::set_snapshot(&e), vec![subject], arr.clone(), Repr::F64);
-                (self.materialise(rv, arr, Repr::F64), *e)
+                (self.materialise(rv, arr, Repr::F64), Arc::unwrap_or_clone(e))
             }
             Ty::Str => {
-                let arr = Ty::Array(Box::new(Ty::Str));
+                let arr = Ty::Array(Arc::new(Ty::Str));
                 let rv = self.rt_call("ts_str_chars", vec![subject], arr.clone(), Repr::F64);
                 (self.materialise(rv, arr, Repr::F64), Ty::Str)
             }
@@ -2181,8 +2182,8 @@ impl<'a> Builder<'a> {
         match subject_ty.inner().clone() {
             Ty::Set(_) if !s.r#await => return self.for_of_walk(s, d, subject, &subject_ty, Walk::Keys),
             Ty::Map(..) if !s.r#await => return self.for_of_walk(s, d, subject, &subject_ty, Walk::Entries),
-            Ty::Gen(e, ..) => return self.for_of_sync(s, d, subject, *e, SyncIterator::Generator),
-            Ty::Iter(e) => return self.for_of_sync(s, d, subject, *e, SyncIterator::Iterator),
+            Ty::Gen(e, ..) => return self.for_of_sync(s, d, subject, Arc::unwrap_or_clone(e), SyncIterator::Generator),
+            Ty::Iter(e) => return self.for_of_sync(s, d, subject, Arc::unwrap_or_clone(e), SyncIterator::Iterator),
             Ty::FormData(value) => {
                 let (rv, ty, repr) = self.formdata_iterator(subject, &Ty::Sum(value), 2, s.span)?;
                 let iterator = self.materialise(rv, ty, repr);
@@ -2199,7 +2200,7 @@ impl<'a> Builder<'a> {
         // too; what `iterate` buys over `all` is that a `break` leaves the
         // rest of the result unread.
         if let Ty::RowIter(row) = subject_ty.inner().clone() {
-            return self.for_of_rows(s, d, subject, *row);
+            return self.for_of_rows(s, d, subject, Arc::unwrap_or_clone(row));
         }
         // A class of the program's own, iterable because it declared an
         // iteration member. Calling that member answers the same state machine
@@ -2226,7 +2227,7 @@ impl<'a> Builder<'a> {
         }
         let (subject, subject_ty) = match subject_ty.inner().clone() {
             Ty::Str => {
-                let arr_ty = Ty::Array(Box::new(Ty::Str));
+                let arr_ty = Ty::Array(Arc::new(Ty::Str));
                 let rv = self.rt_call("ts_str_chars", vec![subject], arr_ty.clone(), Repr::F64);
                 let v = self.materialise(rv, arr_ty.clone(), Repr::F64);
                 (v, arr_ty)
@@ -2238,7 +2239,7 @@ impl<'a> Builder<'a> {
             Ty::Tuple(items) => {
                 let elem = items.first().cloned().unwrap_or(Ty::Void);
                 let array = self.tuple_array(&subject, &items, &elem)?;
-                (array, Ty::Array(Box::new(elem)))
+                (array, Ty::Array(Arc::new(elem)))
             }
             // Iterating a Set yields its elements and a Map its entries, which
             // is the same dense snapshot `values()` and `entries()` build.
@@ -2252,7 +2253,7 @@ impl<'a> Builder<'a> {
             }
             Ty::Map(k, v) => {
                 let pair = Ty::tuple(vec![(*k).clone(), (*v).clone()]);
-                let arr_ty = Ty::Array(Box::new(pair));
+                let arr_ty = Ty::Array(Arc::new(pair));
                 let rv = self.map_entries(subject, &k, &v, s.span)?;
                 let val = self.materialise(rv, arr_ty.clone(), Repr::F64);
                 (val, arr_ty)
@@ -2278,7 +2279,7 @@ impl<'a> Builder<'a> {
                 // as 32 bytes and freed as 24, which is what `--rc-check`
                 // trapped on.
                 let ops = crate::build::elem_ops_operand(&elem);
-                let arr_ty = Ty::Array(Box::new(elem));
+                let arr_ty = Ty::Array(Arc::new(elem));
                 let rv = self.rt_call(
                     "ts_intl_segments_all",
                     vec![subject, ops],
@@ -2292,7 +2293,7 @@ impl<'a> Builder<'a> {
             // over a different pair of helpers.
             Ty::SearchParams => {
                 let pair = Ty::tuple(vec![Ty::Str, Ty::Str]);
-                let arr_ty = Ty::Array(Box::new(pair));
+                let arr_ty = Ty::Array(Arc::new(pair));
                 let rv = self.zip_entries(
                     subject,
                     "ts_params_keys",
@@ -2308,7 +2309,7 @@ impl<'a> Builder<'a> {
             // sorted by name, joined, `set-cookie` a row at a time.
             Ty::Headers => {
                 let pair = Ty::tuple(vec![Ty::Str, Ty::Str]);
-                let arr_ty = Ty::Array(Box::new(pair));
+                let arr_ty = Ty::Array(Arc::new(pair));
                 let rv = self.zip_entries(
                     subject,
                     "ts_headers_keys",
@@ -2355,7 +2356,7 @@ impl<'a> Builder<'a> {
         // than a constant list: a layout knows its properties at compile time
         // and a record does not.
         if matches!(ot.inner(), Ty::Dict(_)) {
-            let arr_ty = Ty::Array(Box::new(Ty::Str));
+            let arr_ty = Ty::Array(Arc::new(Ty::Str));
             self.runtime_array(&Ty::Str, "for...in", s.span)?;
             let rv = self.rt_call("ts_record_keys", vec![subject], arr_ty.clone(), Repr::F64);
             let keys = self.into_temp(rv, arr_ty, Repr::F64);
@@ -2368,7 +2369,7 @@ impl<'a> Builder<'a> {
             return self.iterate_array(keys, Ty::Str, &d.id, &s.body, s.span, false);
         }
         let names = self.enum_names(ot.inner(), s.span)?;
-        let arr_ty = Ty::Array(Box::new(Ty::Str));
+        let arr_ty = Ty::Array(Arc::new(Ty::Str));
         let array = |b: &mut Self, names: &[String]| {
             let items = names.iter().map(|n| Operand::Const(Const::Str(b.intern(n)))).collect();
             RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items, on_stack: false }

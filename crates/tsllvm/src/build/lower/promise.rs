@@ -1,5 +1,6 @@
 //! `Promise`: its combinators, and the reaction a `then` or an `await` installs.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -27,7 +28,7 @@ struct SettledShapes {
 impl<'a> Builder<'a> {
     fn promise_all_finish(&mut self, name: &str, items: &crate::ty::TupleTy) -> R<Body> {
         let result = Ty::Tuple(items.clone());
-        let array = Ty::Array(Box::new(Ty::Unknown));
+        let array = Ty::Array(Arc::new(Ty::Unknown));
         self.body = Body::new(name.into(), (result.clone(), Repr::F64));
         let input = self.body.new_local(array.clone(), Repr::F64, None);
         self.body.params.push(input);
@@ -44,8 +45,8 @@ impl<'a> Builder<'a> {
             let (rv, got, repr) = if let Ty::Array(_) | Ty::Dict(_) = ty.inner() {
                 let held = self.materialise(rv, got, repr);
                 let slots = match ty.inner() {
-                    Ty::Array(_) => Ty::Array(Box::new(Ty::Unknown)),
-                    _ => Ty::Dict(Box::new(Ty::Unknown)),
+                    Ty::Array(_) => Ty::Array(Arc::new(Ty::Unknown)),
+                    _ => Ty::Dict(Arc::new(Ty::Unknown)),
                 };
                 let RValue::SumGet { value, slot, .. } = self.sum_get(&Ty::Unknown, &slots, held) else {
                     unreachable!("`sum_get` answers a `SumGet`");
@@ -65,8 +66,8 @@ impl<'a> Builder<'a> {
     }
 
     fn promise_tuple_inputs(&mut self, source: Operand, items: &crate::ty::TupleTy) -> R<Operand> {
-        let promise = Ty::Promise(Box::new(Ty::Unknown));
-        let array = Ty::Array(Box::new(promise.clone()));
+        let promise = Ty::Promise(Arc::new(Ty::Unknown));
+        let array = Ty::Array(Arc::new(promise.clone()));
         let output = self.into_temp(RValue::Array { elem: promise.clone(), elem_repr: Repr::F64, items: Vec::new(), on_stack: false }, array, Repr::F64);
         let length = self.tuple_length(&source, items);
         let source_ty = Ty::Tuple(items.clone());
@@ -93,8 +94,8 @@ impl<'a> Builder<'a> {
 
     fn promise_all_store(&mut self, name: &str, value: &Ty) -> R<Body> {
         self.body = Body::new(name.into(), (Ty::Void, Repr::Int));
-        let promise = self.body.new_local(Ty::Promise(Box::new(value.clone())), Repr::F64, None);
-        let array = self.body.new_local(Ty::Array(Box::new(value.clone())), Repr::F64, None);
+        let promise = self.body.new_local(Ty::Promise(Arc::new(value.clone())), Repr::F64, None);
+        let array = self.body.new_local(Ty::Array(Arc::new(value.clone())), Repr::F64, None);
         let index = self.body.new_local(Ty::Num, Repr::Int, None);
         self.body.params.extend([promise, array, index]);
         let entry = self.fresh();
@@ -150,7 +151,7 @@ impl<'a> Builder<'a> {
             "ts_resolve_f64"
         };
         self.used_rt.insert(thunk);
-        let fnty = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![inner.clone()], Ty::Void)));
+        let fnty = Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![inner.clone()], Ty::Void)));
         let rv = self.rt_call(
             "ts_promise_closure",
             vec![Operand::Const(Const::Global(thunk)), promise.clone()],
@@ -165,7 +166,7 @@ impl<'a> Builder<'a> {
     /// same shape `resolve` has, over a different thunk.
     pub(in crate::build) fn reject_closure(&mut self, promise: &Operand) -> Operand {
         self.used_rt.insert("ts_reject_unknown");
-        let fnty = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![Ty::Unknown], Ty::Void)));
+        let fnty = Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![Ty::Unknown], Ty::Void)));
         let rv = self.rt_call(
             "ts_promise_closure",
             vec![Operand::Const(Const::Global("ts_reject_unknown")), promise.clone()],
@@ -188,7 +189,7 @@ impl<'a> Builder<'a> {
         cb: &'a Expression<'a>,
         span: Span,
     ) -> R<()> {
-        let ty = Ty::Promise(Box::new(Ty::Void));
+        let ty = Ty::Promise(Arc::new(Ty::Void));
         let (rv, t, r) =
             self.promise_reaction(promise, value, cb, None, &ty, span, Reaction::Callback)?;
         // Into a local rather than evaluated and dropped, so the release pass
@@ -211,7 +212,7 @@ impl<'a> Builder<'a> {
         callback: (RValue, Ty, Repr),
         span: Span,
     ) -> R<()> {
-        let ty = Ty::Promise(Box::new(Ty::Void));
+        let ty = Ty::Promise(Arc::new(Ty::Void));
         let kind = if fields.is_empty() { Reaction::Callback } else { Reaction::CallbackFields(fields) };
         let (rv, t, r) = self.reaction_over(promise, value, callback, None, &ty, span, kind)?;
         self.into_temp(rv, t, r);
@@ -300,7 +301,7 @@ impl<'a> Builder<'a> {
         let Ty::Promise(result) = ty.inner().clone() else {
             return err(self.file, span, "`then` answers with a promise");
         };
-        let result = *result;
+        let result = Arc::unwrap_or_clone(result);
         // A handler's own answer, which is half of `catch`'s result where the
         // two differ: the reaction converts it into the union rather than
         // reading it as the union.
@@ -314,7 +315,7 @@ impl<'a> Builder<'a> {
             Ty::Fn(f) => f.params.first().cloned().unwrap_or(Ty::Unknown),
             _ => Ty::Class("Error".into()),
         };
-        let cb_ty = Ty::Fn(Box::new(match kind {
+        let cb_ty = Ty::Fn(Arc::new(match kind {
             Reaction::Then if rejected.is_some() => crate::ty::FnTy::new(vec![value.clone()], handler_ret),
             Reaction::Then => crate::ty::FnTy::new(vec![value.clone()], result.clone()),
             Reaction::Catch => crate::ty::FnTy::new(vec![reason.clone()], handler_ret),
@@ -328,16 +329,16 @@ impl<'a> Builder<'a> {
         // the body has to await what it gets back. The checker flattened the
         // type on its side and this is the other half of the same fact.
         let chained = matches!(kind, Reaction::Then | Reaction::Catch)
-            && matches!(ct.inner(), Ty::Fn(f) if f.ret.inner() == &Ty::Promise(Box::new(result.clone())));
+            && matches!(ct.inner(), Ty::Fn(f) if f.ret.inner() == &Ty::Promise(Arc::new(result.clone())));
         let cb_ty = if chained {
             let params = match kind {
                 Reaction::Catch => vec![reason],
                 _ if *value == Ty::Void => Vec::new(),
                 _ => vec![value.clone()],
             };
-            Ty::Fn(Box::new(crate::ty::FnTy::new(
+            Ty::Fn(Arc::new(crate::ty::FnTy::new(
                 params,
-                Ty::Promise(Box::new(result.clone())),
+                Ty::Promise(Arc::new(result.clone())),
             )))
         } else {
             cb_ty
@@ -369,7 +370,7 @@ impl<'a> Builder<'a> {
             Some(e2) => {
                 let (rv, t, r) = self.expr(e2)?;
                 let second_ty = match t.inner() {
-                    Ty::Fn(f) => Ty::Fn(Box::new(crate::ty::FnTy::new(
+                    Ty::Fn(f) => Ty::Fn(Arc::new(crate::ty::FnTy::new(
                         vec![f.params.first().cloned().unwrap_or(Ty::Unknown)],
                         f.ret.clone(),
                     ))),
@@ -385,7 +386,7 @@ impl<'a> Builder<'a> {
         // the callback to call. Both are counted, so the frame owns them and
         // its release is what lets them go.
         let frame_idx = self.frames.len() as u32;
-        let src_ty = Ty::Promise(Box::new(value.clone()));
+        let src_ty = Ty::Promise(Arc::new(value.clone()));
         let mut slots = vec![
             FrameSlot { ll: "ptr", ty: src_ty.clone(), cell: false, env: None },
             FrameSlot { ll: "ptr", ty: cb_ty.clone(), cell: false, env: None },
@@ -465,7 +466,7 @@ impl<'a> Builder<'a> {
     /// One turn of the microtask queue: an `await` of a promise already
     /// settled, which comes back behind everything queued before it.
     pub(in crate::build) fn await_turn(&mut self) {
-        let settled = Ty::Promise(Box::new(Ty::Void));
+        let settled = Ty::Promise(Arc::new(Ty::Void));
         let turn = self.rt_call(
             "ts_promise_resolved",
             vec![Operand::Const(Const::Int(0)), Operand::Const(Const::Undef)],
@@ -632,7 +633,7 @@ impl<'a> Builder<'a> {
             Ty::Fn(f) if !chained => f.ret.clone(),
             _ => result.clone(),
         };
-        let ret = if chained { Ty::Promise(Box::new(result.clone())) } else { own.clone() };
+        let ret = if chained { Ty::Promise(Arc::new(result.clone())) } else { own.clone() };
         let out = self.closure_call(Callee::Closure(callback), args, n, ret.clone(), Repr::F64);
         // A handler that answers a promise that never fulfils, an `async`
         // one that only throws, is adopted all the same: what it settles
@@ -880,7 +881,7 @@ impl<'a> Builder<'a> {
                         Place::Local(second),
                         RValue::Load(Place::Field { base: fr, index: 2, owner: FieldOwner::Frame(frame) }),
                     ));
-                    let chains = matches!(second_ty.inner(), Ty::Fn(f) if f.ret.inner() == &Ty::Promise(Box::new(result.clone())));
+                    let chains = matches!(second_ty.inner(), Ty::Fn(f) if f.ret.inner() == &Ty::Promise(Arc::new(result.clone())));
                     self.answer_with(Operand::Copy(Place::Local(second)), second_ty, vec![e], 1, result, chains)?;
                 }
                 // The reason in the first parameter and nothing in the
@@ -930,7 +931,7 @@ impl<'a> Builder<'a> {
         let Ty::Promise(value) = ty.inner().clone() else {
             return err(self.file, span, "`Promise.any` answers with a promise");
         };
-        let value = *value;
+        let value = Arc::unwrap_or_clone(value);
         let (arv, at, ar) = self.expr_as_array(arg)?;
         let ps_ty = at.clone();
         let ps = self.materialise(arv, at, ar);
@@ -939,7 +940,7 @@ impl<'a> Builder<'a> {
         // nested pump, and which carries the winning index across: which input
         // fulfilled *first* is a fact about time that only the group saw, and
         // a scan afterwards would answer the lowest index instead.
-        let gp_ty = Ty::Promise(Box::new(Ty::Num));
+        let gp_ty = Ty::Promise(Arc::new(Ty::Num));
         self.used_rt.insert("ts_group_first_ok");
         let gp_rv = self.rt_call("ts_group_first_ok", vec![ps.clone()], gp_ty.clone(), Repr::F64);
         let gp = self.materialise(gp_rv, gp_ty.clone(), Repr::F64);
@@ -1063,7 +1064,7 @@ impl<'a> Builder<'a> {
         self.start(ok_b);
         let winner = self.into_temp(
             RValue::Load(Place::Index { base: ps_l, index: Box::new(won) }),
-            Ty::Promise(Box::new(value.clone())),
+            Ty::Promise(Arc::new(value.clone())),
             Repr::F64,
         );
         let bits = self.into_temp(
@@ -1082,7 +1083,7 @@ impl<'a> Builder<'a> {
         // Every one rejected: collect the reasons and reject with an
         // `AggregateError` over them, which is what node does.
         self.start(none_b);
-        let errs_ty = Ty::Array(Box::new(Ty::Class("Error".into())));
+        let errs_ty = Ty::Array(Arc::new(Ty::Class("Error".into())));
         let n = self.into_temp(RValue::Len(ps), Ty::Num, Repr::Int);
         let errs_rv = self.rt_call(
             "ts_array_new",
@@ -1122,7 +1123,7 @@ impl<'a> Builder<'a> {
                 base: ps_l,
                 index: Box::new(Operand::Copy(Place::Local(i))),
             }),
-            Ty::Promise(Box::new(value)),
+            Ty::Promise(Arc::new(value)),
             Repr::F64,
         );
         // Read as an `unknown` and checked into the `Error` the array holds:
@@ -1227,7 +1228,7 @@ impl<'a> Builder<'a> {
         let Ty::Array(elem) = inner.inner().clone() else {
             return err(self.file, span, "`Promise.allSettled` answers with an array");
         };
-        let elem = *elem;
+        let elem = Arc::unwrap_or_clone(elem);
         let Ty::Union(u) = elem.inner().clone() else {
             return err(self.file, span, "`Promise.allSettled` answers with a union");
         };
@@ -1257,13 +1258,13 @@ impl<'a> Builder<'a> {
         let (arv, at, ar) = self.expr_as_array(arg)?;
         let ps_ty = at.clone();
         let ps = self.materialise(arv, at, ar);
-        let arr_ty = Ty::Array(Box::new(elem.clone()));
+        let arr_ty = Ty::Array(Arc::new(elem.clone()));
 
         // The wait, which is a registration on every input rather than a
         // nested pump: the loop keeps running everything else while this is
         // outstanding, which is what `Promise.all` already does and what node
         // does. It fulfils with nothing; the array is built below.
-        let gp_ty = Ty::Promise(Box::new(Ty::Void));
+        let gp_ty = Ty::Promise(Arc::new(Ty::Void));
         self.used_rt.insert("ts_group_settled");
         let gp_rv = self.rt_call("ts_group_settled", vec![ps.clone()], gp_ty.clone(), Repr::F64);
         let gp = self.materialise(gp_rv, gp_ty.clone(), Repr::F64);
@@ -1417,7 +1418,7 @@ impl<'a> Builder<'a> {
         // The output is as long as the input and its payload starts zeroed, so
         // the store into each slot releases nothing.
         let n = self.into_temp(RValue::Len(ps), Ty::Num, Repr::Int);
-        let arr_ty = Ty::Array(Box::new(elem.clone()));
+        let arr_ty = Ty::Array(Arc::new(elem.clone()));
         // `ts_array_new` takes the element size first, not a capacity. Every
         // element here is a pointer to a member layout.
         let out_rv = self.rt_call(
@@ -1470,7 +1471,7 @@ impl<'a> Builder<'a> {
                 base: ps_l,
                 index: Box::new(Operand::Copy(Place::Local(i))),
             }),
-            Ty::Promise(Box::new(ok_value_ty.clone())),
+            Ty::Promise(Arc::new(ok_value_ty.clone())),
             Repr::F64,
         );
         let state = self.into_temp(

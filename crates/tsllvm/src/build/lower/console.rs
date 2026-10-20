@@ -1,6 +1,7 @@
 //! `console` and the `util.inspect` behind it: what node prints for a value, and
 //! the format specifiers that change it.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -225,7 +226,7 @@ impl<'a> Builder<'a> {
                 let (o, t, _) = self.spread_source(spread)?;
                 values.push(match t.inner().clone() {
                     Ty::Tuple(items) => Logged::Tuple(o, items),
-                    Ty::Array(elem) => Logged::Each(o, *elem),
+                    Ty::Array(elem) => Logged::Each(o, Arc::unwrap_or_clone(elem)),
                     other => {
                         return err(self.file, spread.span, format!("a spread of `{other}` is not an array or a tuple"));
                     }
@@ -791,10 +792,10 @@ impl<'a> Builder<'a> {
                 // A match result is an array of the groups and prints as one,
                 // with the two properties node hangs off it after the elements.
                 let is_match = matches!(ty.inner(), Ty::MatchResult);
-                let elem: Box<Ty> = match ty.inner() {
-                    Ty::Array(e) => e.clone(),
-                    Ty::TypedArray(p) => Box::new(p.elem_ty()),
-                    _ => Box::new(Ty::Str.opt()),
+                let elem: Arc<Ty> = match ty.inner() {
+                    Ty::Array(e) => Arc::clone(e),
+                    Ty::TypedArray(p) => Arc::new(p.elem_ty()),
+                    _ => Arc::from(Box::new(Ty::Str.opt())),
                 };
                 let elem_repr = match prim {
                     Some(p) => p.repr(),
@@ -932,7 +933,7 @@ impl<'a> Builder<'a> {
                     // The named groups, which node writes with the prototype it
                     // made the object without, or `undefined` where the pattern
                     // declared none.
-                    let dict = Ty::Dict(Box::new(Ty::Str.opt()));
+                    let dict = Ty::Dict(Arc::new(Ty::Str.opt()));
                     let g = self.rt_call(
                         "ts_match_groups",
                         vec![o],
@@ -1142,7 +1143,7 @@ impl<'a> Builder<'a> {
         let str_const = |b: &mut Self, s: &str| Operand::Const(Const::Str(b.intern(s)));
         let header = self.rt_call("ts_fn_inspect", vec![o.clone()], Ty::Str, Repr::F64);
         let header = self.materialise(header, Ty::Str, Repr::F64);
-        let keys_ty = Ty::Array(Box::new(Ty::Str));
+        let keys_ty = Ty::Array(Arc::new(Ty::Str));
         let keys = self.rt_call("ts_function_property_keys", vec![o.clone()], keys_ty.clone(), Repr::F64);
         let keys = self.materialise(keys, keys_ty, Repr::F64);
         let count = self.into_temp(RValue::Len(keys.clone()), Ty::Num, Repr::Int);
@@ -1743,7 +1744,7 @@ impl<'a> Builder<'a> {
         elem: &Ty,
     ) -> R<Option<LocalId>> {
         self.runtime_array(elem, "printing", Span::default())?;
-        let ty = Ty::Array(Box::new(elem.clone()));
+        let ty = Ty::Array(Arc::new(elem.clone()));
         let rv = self.rt_call(helper, vec![recv], ty.clone(), Repr::F64);
         let arr = self.materialise(rv, ty, Repr::F64);
         Ok(arr.local())

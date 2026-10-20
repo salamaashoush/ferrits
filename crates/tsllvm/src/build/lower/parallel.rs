@@ -20,6 +20,7 @@
 //! why `init` has to be the combining step's identity, which is rayon's
 //! `reduce` contract and is why the name is not `reduce`.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -651,7 +652,7 @@ impl Elems {
     fn array(&self) -> Ty {
         match self {
             Elems::Width(p) => Ty::TypedArray(*p),
-            Elems::Held(t, _) => Ty::Array(Box::new(t.clone())),
+            Elems::Held(t, _) => Ty::Array(Arc::new(t.clone())),
         }
     }
 
@@ -918,7 +919,7 @@ fn map_counted<'a>(
     let er = b.a.elem_repr(&elem);
     let or = b.a.elem_repr(&out);
     let (size, _) = out.layout(or, b.a.target);
-    let arr_ty = Ty::Array(Box::new(out.clone()));
+    let arr_ty = Ty::Array(Arc::new(out.clone()));
     let dst = b.rt_call(
         "ts_array_new",
         vec![
@@ -970,8 +971,8 @@ fn counted_kernel<'a>(
     b.body = Body::new(name.to_string(), (Ty::Void, Repr::Int));
     b.vars.clear();
     let clo = b.body.new_local(Ty::Undef, Repr::F64, Some("closure".into()));
-    let src = b.body.new_local(Ty::Array(Box::new(elem.clone())), Repr::F64, Some("src".into()));
-    let dst = b.body.new_local(Ty::Array(Box::new(out.clone())), Repr::F64, Some("dst".into()));
+    let src = b.body.new_local(Ty::Array(Arc::new(elem.clone())), Repr::F64, Some("src".into()));
+    let dst = b.body.new_local(Ty::Array(Arc::new(out.clone())), Repr::F64, Some("dst".into()));
     let from = b.body.new_local(Ty::Num, Repr::Int, Some("from".into()));
     let to = b.body.new_local(Ty::Num, Repr::Int, Some("to".into()));
     let slot = b.body.new_local(Ty::Num, Repr::Int, Some("slot".into()));
@@ -2003,7 +2004,7 @@ pub fn scope<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     // and closed after it returns, which is what makes leaving the scope wait.
     let open = b.rt_call("ts_par_scope_open", vec![], Ty::ParScope, Repr::F64);
     let sc = b.materialise(open, Ty::ParScope, Repr::F64);
-    let want = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![Ty::ParScope], Ty::Void)));
+    let want = Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![Ty::ParScope], Ty::Void)));
     let (crv, ct, cr) = b.expr_as(body_e, &want, Repr::F64)?;
     let cb = b.materialise(crv, ct, cr);
     let call = b.closure_call(Callee::Closure(cb), vec![sc.clone()], 1, Ty::Void, Repr::Int);

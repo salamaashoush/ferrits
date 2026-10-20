@@ -1,6 +1,7 @@
 //! Pass A over expressions: what a call, a member, an operator or a literal
 //! answers, and the narrowing a test implies.
 
+use std::sync::Arc;
 use super::*;
 use super::decl::{is_import_meta, string_literal};
 
@@ -557,7 +558,7 @@ impl<'a> Infer<'a> {
         if let Some(class) = self.class_value(e)
             && self.a.classes.contains_key(&class)
         {
-            return Ty::Fn(Box::new(self.class_value_type(&class)));
+            return Ty::Fn(Arc::new(self.class_value_type(&class)));
         }
         match e {
             Expression::NullLiteral(_) => Ty::Null,
@@ -932,7 +933,7 @@ impl<'a> Infer<'a> {
                     match self.var_ty_of(s) {
                         Some(t) => t.clone(),
                         None => match self.fn_sig(id.name.as_str()) {
-                            Some(f) => Ty::Fn(Box::new(f.as_value())),
+                            Some(f) => Ty::Fn(Arc::new(f.as_value())),
                             // A generic one, whose value is the body compiled
                             // at the widest each of its parameters admits.
                             None => {
@@ -1057,7 +1058,7 @@ impl<'a> Infer<'a> {
                 let awaited = hint
                     .filter(|_| matches!(a.argument.without_parentheses(), Expression::NewExpression(_) | Expression::CallExpression(_)))
                     .filter(|h| !matches!(h.inner(), Ty::Void | Ty::Unknown | Ty::Any | Ty::Promise(_)))
-                    .map(|h| Ty::Promise(Box::new(h.clone())));
+                    .map(|h| Ty::Promise(Arc::new(h.clone())));
                 let t = self.tc_expr(&a.argument, awaited.as_ref());
                 if matches!(t.inner(), Ty::Unknown) {
                     self.awaits_unknown();
@@ -1080,7 +1081,7 @@ impl<'a> Infer<'a> {
                         u.n = u.n.union(n);
                     }
                     let settled = self.assemble_union(a.span, u);
-                    let promise = Ty::Promise(Box::new(settled.clone()));
+                    let promise = Ty::Promise(Arc::new(settled.clone()));
                     for m in &members {
                         if matches!(m, Ty::Promise(_)) {
                             self.compatible(m, &promise);
@@ -1097,8 +1098,8 @@ impl<'a> Infer<'a> {
                 {
                     return match &**inner {
                         Ty::Void | Ty::Undef => (**inner).clone(),
-                        Ty::Opt(value, more) => Ty::Opt(value.clone(), more.union(*absent)),
-                        other => Ty::Opt(Box::new(other.clone()), *absent),
+                        Ty::Opt(value, more) => Ty::Opt(Arc::clone(value), more.union(*absent)),
+                        other => Ty::Opt(Arc::new(other.clone()), *absent),
                     };
                 }
                 match t.inner() {
@@ -1772,7 +1773,7 @@ impl<'a> Infer<'a> {
             // it is that function's class, which is all it builds.
             Expression::CallExpression(c) if self.a.class_inits.contains_key(&c.node_id()) => {
                 let class = self.a.class_inits[&c.node_id()].clone();
-                Ty::Fn(Box::new(self.class_value_type(&class)))
+                Ty::Fn(Arc::new(self.class_value_type(&class)))
             }
             Expression::CallExpression(c) => {
                 let outer = std::mem::replace(&mut self.call_wanted, hint.cloned());
@@ -2009,9 +2010,9 @@ impl<'a> Infer<'a> {
                         if matches!(hint.map(Ty::peel_opt), Some(Ty::ArrayMin(..)))
                             && minimum > 0 =>
                     {
-                        Ty::ArrayMin(Box::new(Ty::Array(Box::new(t))), minimum)
+                        Ty::ArrayMin(Arc::new(Ty::Array(Arc::new(t))), minimum)
                     }
-                    Some(t) => Ty::Array(Box::new(t)),
+                    Some(t) => Ty::Array(Arc::new(t)),
                     // Nothing in it and nothing around it saying what it
                     // holds, so what does is what is put into it later.
                     None => match self.settled_container(a.node_id(), Empty::Array) {
@@ -2020,11 +2021,11 @@ impl<'a> Infer<'a> {
                         // `never[]`: a list that holds nothing, which beside
                         // another iterable adds nothing to walk.
                         None if self.checked_lowered(a.node_id(), a.span).is_some_and(|t| matches!(&t, Ty::Array(e) if **e == Ty::Never)) => {
-                            Ty::Array(Box::new(Ty::Never))
+                            Ty::Array(Arc::new(Ty::Never))
                         }
                         None => {
                             self.err(a.span, "empty array literal needs a type annotation");
-                            Ty::Array(Box::new(Ty::Num))
+                            Ty::Array(Arc::new(Ty::Num))
                         }
                     },
                 }
@@ -2073,7 +2074,7 @@ impl<'a> Infer<'a> {
                         Some(a) => self.resolve(&a.type_annotation),
                         None => Ty::Void,
                     };
-                    let t = Ty::Fn(Box::new(crate::ty::FnTy::new(params, ret)));
+                    let t = Ty::Fn(Arc::new(crate::ty::FnTy::new(params, ret)));
                     self.a.var_ty.insert(sym, t);
                 }
                 // A receiver the function declares, or the one the position
@@ -2154,7 +2155,7 @@ impl<'a> Infer<'a> {
                                 self.collect_member((**v).clone(), &mut values);
                             }
                         }
-                        any.then(|| Ty::Dict(Box::new(self.assemble_union(o.span, values))))
+                        any.then(|| Ty::Dict(Arc::new(self.assemble_union(o.span, values))))
                     }
                 };
                 let hint = spread_dict.as_ref().or(hint);
@@ -2163,7 +2164,7 @@ impl<'a> Infer<'a> {
                     for prop in &o.properties {
                         let ObjectPropertyKind::ObjectProperty(pr) = prop else {
                             let ObjectPropertyKind::SpreadProperty(sp) = prop else { continue };
-                            let from = self.tc_expr(&sp.argument, Some(&Ty::Dict(Box::new(v.clone()))));
+                            let from = self.tc_expr(&sp.argument, Some(&Ty::Dict(Arc::new(v.clone()))));
                             if let Ty::Class(name) = from.inner() {
                                 self.a.observed_class_properties.insert(name.clone());
                             }
@@ -2207,7 +2208,7 @@ impl<'a> Infer<'a> {
                         let got = self.tc_expr(&pr.value, Some(&v));
                         self.check(pr.value.span(), &got, &v);
                     }
-                    return Ty::Dict(Box::new(v));
+                    return Ty::Dict(Arc::new(v));
                 }
                 // Under a union hint the literal answers to one member, and
                 // which one is settled by the discriminant it writes. Without
@@ -2694,7 +2695,7 @@ impl<'a> Infer<'a> {
                 self.accessor_literal(o, literal, visible, &accessors)
             }
             Expression::ImportExpression(i) => match self.imported_module(i) {
-                Some(dep) => Ty::Promise(Box::new(Ty::Module(dep))),
+                Some(dep) => Ty::Promise(Arc::new(Ty::Module(dep))),
                 None => {
                     self.err(i.span, "this `import()` names a module that is not one a namespace can be held for");
                     Ty::Error
@@ -2915,7 +2916,7 @@ impl<'a> Infer<'a> {
                     };
                     crate::ty::FnTy::new(vec![taken], Ty::Void)
                 };
-                let ty = self.literal_method_ty(f, Some(&Ty::Fn(Box::new(hint))), &this_ty);
+                let ty = self.literal_method_ty(f, Some(&Ty::Fn(Arc::new(hint))), &this_ty);
                 if let (true, Ty::Fn(sig)) = (getter, &ty) {
                     self.check_assign(f.span, &sig.ret, &declared);
                 }
@@ -2987,8 +2988,8 @@ impl<'a> Infer<'a> {
         };
         let min = crate::infer::decl::required_args(&f.params);
         let mut sig = crate::ty::FnTy::with_rest(params, ret, min, f.params.rest.is_some());
-        sig.this_param = Some(Box::new(Ty::Unknown));
-        Ty::Fn(Box::new(sig))
+        sig.this_param = Some(Arc::new(Ty::Unknown));
+        Ty::Fn(Arc::new(sig))
     }
 
     /// A method in an object literal, typed with its receiver: what
@@ -3784,7 +3785,7 @@ impl<'a> Infer<'a> {
                 }
                 self.tc_expr(&m.expression, Some(&Ty::Num));
                 match obj {
-                    Ty::Array(e) => *e,
+                    Ty::Array(e) => Arc::unwrap_or_clone(e),
                     Ty::Tuple(parts) => match m.expression.without_parentheses() {
                         Expression::NumericLiteral(n)
                             if n.value >= 0.0 && n.value.fract() == 0.0
@@ -3817,7 +3818,7 @@ impl<'a> Infer<'a> {
     /// An `unknown` waited on may be any promise the program boxes, and the
     /// wait reads what that one settled with as an `unknown`.
     pub(super) fn awaits_unknown(&mut self) {
-        let promise = Ty::Promise(Box::new(Ty::Unknown));
+        let promise = Ty::Promise(Arc::new(Ty::Unknown));
         for source in &self.a.described {
             if matches!(source, Ty::Promise(_)) {
                 self.compatible(source, &promise);
@@ -4009,7 +4010,7 @@ impl<'a> Infer<'a> {
             self.err(t.span, format!("`{}` takes no arguments, so it cannot tag a template", id.name));
             return sig.ret;
         };
-        if *first != Ty::Array(Box::new(Ty::Str)) {
+        if *first != Ty::Array(Arc::new(Ty::Str)) {
             self.err(
                 t.span,
                 format!("a template tag takes `TemplateStringsArray` first, not `{first}`"),
@@ -4102,7 +4103,7 @@ impl<'a> Infer<'a> {
         if let Some(cols) = bound
             && let Some(row) = self.pg_row_of(&cols)
         {
-            return Ty::Array(Box::new(row));
+            return Ty::Array(Arc::new(row));
         }
         let cell = Ty::Sum(self.intern_sum(crate::api::pg::output_members()));
         let row = match crate::api::sqlite::result_columns(&sql) {
@@ -4113,9 +4114,9 @@ impl<'a> Infer<'a> {
                     .collect();
                 Ty::Shape(self.intern_row(fields))
             }
-            None => Ty::Dict(Box::new(cell)),
+            None => Ty::Dict(Arc::new(cell)),
         };
-        Ty::Array(Box::new(row))
+        Ty::Array(Arc::new(row))
     }
 
     /// One `${...}` of a query: an ordinary value, or one of bun's fragments.
@@ -4336,7 +4337,7 @@ impl<'a> Infer<'a> {
                             ),
                         );
                     }
-                    return Ty::Fn(Box::new(sg.as_value()));
+                    return Ty::Fn(Arc::new(sg.as_value()));
                 }
             }
             None => {}
@@ -5073,7 +5074,7 @@ impl<'a> Infer<'a> {
             && crate::ty::made_by_constructor(obj.inner())
             && self.a.data_member(&obj, prop).is_none()
         {
-            return Ty::Fn(Box::new(crate::ty::FnTy::any_fn()));
+            return Ty::Fn(Arc::new(crate::ty::FnTy::any_fn()));
         }
         // `"one".length` is `string`'s `length`.
         let obj = obj.widen_lits();
@@ -5347,10 +5348,10 @@ impl<'a> Infer<'a> {
                         };
                         let mut value = sig.as_value();
                         if !self.a.receiver_readers(c, prop).is_empty() {
-                            value.this_param = Some(Box::new(Ty::Class(c.clone())));
+                            value.this_param = Some(Arc::new(Ty::Class(c.clone())));
                             self.a.detached_reads.insert((c.clone(), prop.to_string()));
                         }
-                        Ty::Fn(Box::new(value))
+                        Ty::Fn(Arc::new(value))
                     }
                     // A prototype slot the program wrote after declaring the
                     // class, read where the instance has no member of the name.
@@ -5647,7 +5648,7 @@ impl<'a> Infer<'a> {
     /// `o.m?.()` needs the second half: the type is `(() => T) | undefined`,
     /// which matching `Ty::Fn` exactly does not see, so the property looked
     /// like it was not there at all.
-    pub(super) fn callable_field(&mut self, recv: &Ty, prop: &str) -> Option<(Box<crate::ty::FnTy>, bool)> {
+    pub(super) fn callable_field(&mut self, recv: &Ty, prop: &str) -> Option<(Arc<crate::ty::FnTy>, bool)> {
         // A field every member of a union declares at one type is readable
         // without narrowing, and one holding a function is callable for the
         // same reason: the read is the switch over the tag the object already
@@ -5670,7 +5671,7 @@ impl<'a> Infer<'a> {
             }
             let ty = self.inferred_field_type(common?);
             return match ty.inner() {
-                Ty::Fn(f) => Some((f.clone(), ty.is_opt())),
+                Ty::Fn(f) => Some((Arc::clone(f), ty.is_opt())),
                 _ => None,
             };
         }
@@ -5699,7 +5700,7 @@ impl<'a> Infer<'a> {
         };
         let ty = self.inferred_field_type(ty.clone());
         match ty.inner() {
-            Ty::Fn(f) => Some((f.clone(), ty.is_opt())),
+            Ty::Fn(f) => Some((Arc::clone(f), ty.is_opt())),
             _ => None,
         }
     }
@@ -5711,13 +5712,13 @@ impl<'a> Infer<'a> {
         &self,
         recv: &Ty,
         prop: &str,
-    ) -> Option<Box<crate::ty::ForeignSig>> {
+    ) -> Option<Arc<crate::ty::ForeignSig>> {
         let ty = match recv {
             Ty::Shape(i) => self.a.shapes.get(*i as usize)?.field(prop).map(|(_, f)| &f.ty),
             _ => None,
         }?;
         match ty.inner() {
-            Ty::Foreign(sig) => Some(sig.clone()),
+            Ty::Foreign(sig) => Some(Arc::clone(sig)),
             _ => None,
         }
     }
@@ -5788,7 +5789,7 @@ fn join_fns(a: &Ty, b: &Ty) -> Option<Ty> {
     let mut joined = (**x).clone();
     joined.ret = Ty::Void;
     joined.min_args = x.min_args.min(y.min_args);
-    Some(Ty::Fn(Box::new(joined)))
+    Some(Ty::Fn(Arc::new(joined)))
 }
 
 /// The class a construct signature's value builds, where it is a class's own

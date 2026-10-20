@@ -413,6 +413,7 @@ fn version(body: &mut Body, header: BlockId, blocks: &[BlockId], found: Masked) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn local(id: LocalId) -> Operand { Operand::Copy(Place::Local(id)) }
 
@@ -484,7 +485,7 @@ mod tests {
     /// builder writes around the read.
     fn masked_loop(mask: i64) -> Body {
         let mut body = Body::new("Salama".into(), (Ty::Num, Repr::Int));
-        let array = body.new_local(Ty::Array(Box::new(Ty::Num)), Repr::F64, None);
+        let array = body.new_local(Ty::Array(Arc::new(Ty::Num)), Repr::F64, None);
         let n = body.new_local(Ty::Num, Repr::Int, None);
         let i = body.new_local(Ty::Num, Repr::Int, None);
         let more = body.new_temp(Ty::Bool, Repr::Int);

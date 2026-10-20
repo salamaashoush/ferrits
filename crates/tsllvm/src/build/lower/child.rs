@@ -1,5 +1,6 @@
 //! `node:child_process`'s synchronous half.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -146,7 +147,7 @@ pub fn exec_file_sync<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Rep
 
 /// The argument list as written, or an empty one where none was.
 fn args_of<'a>(b: &mut Builder<'a>, listed: Option<&'a Expression<'a>>) -> R<Operand> {
-    let want = Ty::Array(Box::new(Ty::Str));
+    let want = Ty::Array(Arc::new(Ty::Str));
     Ok(match listed {
         Some(e) => {
             let (rv, t, r) = b.expr_as(e, &want, Repr::F64)?;
@@ -220,7 +221,7 @@ pub fn exec<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
 
 pub fn exec_file<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let file = arg_as(b, &cx, 0, &Ty::Str, "`execFile` needs a file to run")?;
-    let want = Ty::Array(Box::new(Ty::Str));
+    let want = Ty::Array(Arc::new(Ty::Str));
     let args = arg_as(b, &cx, 1, &want, "`execFile` needs its arguments")?;
     let opts = (cx.call.arguments.len() > 3)
         .then(|| cx.call.arguments.get(2).and_then(|a| a.as_expression()))
@@ -265,7 +266,7 @@ fn callback_of<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, i: usize) -> R<Operand> {
 /// what the child wrote.
 pub fn spawn<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let file = arg_as(b, &cx, 0, &Ty::Str, "`spawn` needs a file to run")?;
-    let want = Ty::Array(Box::new(Ty::Str));
+    let want = Ty::Array(Arc::new(Ty::Str));
     let args = arg_as(b, &cx, 1, &want, "`spawn` needs its arguments")?;
     let Some(options) = spawn_options(b, &cx)? else {
         let rv = b.rt_call("ts_spawn_child", vec![file, args], cx.ty.clone(), Repr::F64);
@@ -321,7 +322,7 @@ fn spawn_options<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<Option<SpawnOptions>
             }
             // `undefined` is the parent's environment, as an absent option is.
             "env" => {
-                let record = Ty::Dict(Box::new(Ty::Str.opt())).opt();
+                let record = Ty::Dict(Arc::new(Ty::Str.opt())).opt();
                 let (rv, t, r) = b.expr_as(&p.value, &record, Repr::F64)?;
                 out.env = b.materialise(rv, t, r);
                 continue;

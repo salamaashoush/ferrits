@@ -3,6 +3,7 @@
 //! Written out at the call they are read there, with nothing laid out; held
 //! in a value they are read off it a member at a time.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -111,7 +112,7 @@ impl<'a> Builder<'a> {
                 // An object of strings is its properties in the order it
                 // defined them, which a record of them is.
                 Ty::Shape(layout) => {
-                    let record = Ty::Dict(Box::new(Ty::Str));
+                    let record = Ty::Dict(Arc::new(Ty::Str));
                     let rv = b.dict_new(&Ty::Str, record.clone());
                     let entries = b.into_temp(rv, record, Repr::F64);
                     b.layout_into_record(&entries, &value, *layout, &Ty::Str, span)?;
@@ -481,7 +482,7 @@ pub fn create_server<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr
     let made = b.rt_call("ts_http_create_server", vec![], Ty::HttpServer, Repr::F64);
     let server = b.into_temp(made, Ty::HttpServer, Repr::F64);
     if let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) {
-        let want = Ty::Fn(Box::new(crate::ty::FnTy::new(
+        let want = Ty::Fn(Arc::new(crate::ty::FnTy::new(
             vec![Ty::IncomingMessage, Ty::ServerResponse],
             Ty::Void,
         )));
@@ -553,7 +554,7 @@ pub fn close<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     // The promise is `done`'s, which `Server.done()` already hands out; node
     // answers the server here, so the temporary holding it is released by
     // the counting pass as one nothing reads.
-    let promise = Ty::Promise(Box::new(Ty::Void));
+    let promise = Ty::Promise(Arc::new(Ty::Void));
     let rv = b.rt_call("ts_http_close_node", vec![recv.clone()], promise.clone(), Repr::F64);
     let _ = b.into_temp(rv, promise, Repr::F64);
     Ok((RValue::Use(recv), cx.recv_ty.clone(), cx.repr))
@@ -686,7 +687,7 @@ fn once_on<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, recv: &Operand, surface: &str, 
 /// bytes have gone and before `finish`. Nothing goes out here before `end`,
 /// so a `write`'s waits with the `end`'s.
 fn end_callback<'a>(b: &mut Builder<'a>, recv: &Operand, cbe: &'a Expression<'a>) -> R<()> {
-    let want = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![], Ty::Void)));
+    let want = Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![], Ty::Void)));
     let (crv, ct, cr) = b.expr_as(cbe, &want, Repr::F64)?;
     let cbv = b.materialise(crv, ct, cr);
     let call = b.rt_call("ts_res_end_callback", vec![recv.clone(), cbv], Ty::Void, Repr::Int);

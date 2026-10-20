@@ -4,6 +4,7 @@
 //! here; one the table marks `Custom` falls through to [`super::lower`], where
 //! the lowering is control flow rather than a call.
 
+use std::sync::Arc;
 use super::*;
 use crate::infer::VSlot;
 
@@ -140,7 +141,7 @@ impl<'s> ArgumentPack<'s> {
                 elem: elem.clone(), elem_repr: b.elem_r(elem),
                 items: std::mem::take(&mut self.items), on_stack: false
             },
-            Ty::Array(Box::new(elem.clone())), Repr::F64,
+            Ty::Array(Arc::new(elem.clone())), Repr::F64,
         );
         self.array = Some(array.clone());
         array
@@ -223,7 +224,7 @@ impl<'s> ArgumentPack<'s> {
                             elem: (**elem).clone(), elem_repr: b.elem_r(elem),
                             items: std::mem::take(&mut self.items), on_stack: true,
                         },
-                        Ty::Array(elem.clone()), Repr::F64,
+                        Ty::Array(Arc::clone(elem)), Repr::F64,
                     )
                 } else {
                     self.array(b, elem)
@@ -715,7 +716,7 @@ impl<'a> Builder<'a> {
     pub(in crate::build) fn rest_array(
         &mut self, c: &'a CallExpression<'a>, from: usize, elem: &Ty, elem_repr: Repr,
     ) -> R<Operand> {
-        let ty = Ty::Array(Box::new(elem.clone()));
+        let ty = Ty::Array(Arc::new(elem.clone()));
         let out = self.growing_array(&ty, elem, elem_repr);
         let array = Operand::Copy(Place::Local(out));
         for arg in c.arguments.iter().skip(from) {
@@ -830,7 +831,7 @@ impl<'a> Builder<'a> {
             let message = self.intern(&format!("Cannot access '{name}' before initialization"));
             let check = self.rt_call("ts_check_initialized", vec![value, Operand::Const(Const::Str(message))], Ty::Void, Repr::Int);
             self.emit(StmtKind::Eval(check));
-            let actual = if sig.is_async { Ty::Promise(Box::new(sig.ret.clone())) } else { sig.ret.clone() };
+            let actual = if sig.is_async { Ty::Promise(Arc::new(sig.ret.clone())) } else { sig.ret.clone() };
             let (value, got, rr) = self.call_free(&sig, c, actual, sig.ret_repr)?;
             return Ok(self.convert(value, got, rr, &ty, repr));
         }
@@ -999,7 +1000,7 @@ impl<'a> Builder<'a> {
                     } else {
                         Place::Local(l)
                     };
-                    let ty = Ty::Fn(f.clone());
+                    let ty = Ty::Fn(Arc::clone(&f));
                     let impure = self.rest_impure(c.arguments.iter().map(|a| a.as_expression()));
                     let held = self.snapshot(Operand::Copy(place), &ty, Repr::F64, impure);
                     let callee = Callee::Closure(held);
@@ -1081,7 +1082,7 @@ impl<'a> Builder<'a> {
             return self.fn_sum_call(c, held, &t);
         }
         let dynamic = callee == Ty::Any;
-        let signature = if dynamic { Ty::Fn(Box::new(crate::ty::FnTy::any_fn())) } else { callee };
+        let signature = if dynamic { Ty::Fn(Arc::new(crate::ty::FnTy::any_fn())) } else { callee };
         if let Ty::Fn(f) = signature.inner().clone() {
             let (rv, t, r) = match self.asserted_callee(&c.callee)? {
                 Some(value) => value,
@@ -1261,7 +1262,7 @@ impl<'a> Builder<'a> {
         let out = self.temp(input.ret.clone(), Repr::F64);
         let join = self.fresh();
         for source in sources {
-            let source_ty = Ty::Fn(Box::new(source.clone()));
+            let source_ty = Ty::Fn(Arc::new(source.clone()));
             let matches = self.into_temp(RValue::DescIs {
                 value: receiver.clone(), ask: crate::mir::DescAsk::Exact(source_ty.clone()),
                 tag: self.desc_tag(&Ty::Unknown),
@@ -1300,7 +1301,7 @@ impl<'a> Builder<'a> {
         let arguments = super::lambda::AdapterInput { sig: input, taken: &taken, count };
         let any = crate::ty::FnTy::any_fn();
         let (rv, ty, repr) = self.checked_narrow(RValue::Use(Operand::Copy(Place::Local(receiver))),
-            Ty::Unknown, Repr::F64, &Ty::Fn(Box::new(any.clone())))?;
+            Ty::Unknown, Repr::F64, &Ty::Fn(Arc::new(any.clone())))?;
         let callee = self.materialise(rv, ty, repr);
         let args = self.adapter_arguments(&arguments, &any, &[]);
         let rv = self.closure_call_n(Callee::Closure(callee), args,
@@ -1383,7 +1384,7 @@ impl<'a> Builder<'a> {
         let Ty::Array(out_elem) = ty.inner().clone() else {
             return err(self.file, span, "`Array.from` answers an array");
         };
-        let out_elem = *out_elem;
+        let out_elem = Arc::unwrap_or_clone(out_elem);
         let out_repr = self.elem_r(&out_elem);
         let (size, _) = out_elem.layout(out_repr, self.a.target);
         let (crv, ct, cr) = self.expr(cb)?;
@@ -1432,7 +1433,7 @@ impl<'a> Builder<'a> {
                 let Ty::Array(el) = arr_ty.inner().clone() else {
                     return err(self.file, span, "`Array.from` reads from an array");
                 };
-                let el = *el;
+                let el = Arc::unwrap_or_clone(el);
                 let er = self.elem_r(&el);
                 let Some(base) = arr.local() else {
                     return err(self.file, span, "`Array.from` needs its source in a local");
@@ -1702,7 +1703,7 @@ impl<'a> Builder<'a> {
             let i = self.intern(&text);
             items.push(Operand::Const(Const::Str(i)));
         }
-        let arr_ty = Ty::Array(Box::new(Ty::Str));
+        let arr_ty = Ty::Array(Arc::new(Ty::Str));
         let strings = self.into_temp(
             RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items, on_stack: false },
             arr_ty,
@@ -1734,7 +1735,7 @@ impl<'a> Builder<'a> {
         }
         if let Some(elem) = rest_elem {
             let elem_repr = self.elem_r(&elem);
-            let arr_ty = Ty::Array(Box::new(elem.clone()));
+            let arr_ty = Ty::Array(Arc::new(elem.clone()));
             let rest = self.into_temp(
                 RValue::Array { elem, elem_repr, items: packed, on_stack: false },
                 arr_ty,
@@ -2062,10 +2063,10 @@ impl<'a> Builder<'a> {
         // not the answer's.
         let src_ty = match at.inner() {
             Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) | Ty::Gen(x, ..) => {
-                Ty::Array(Box::new((**x).clone()))
+                Ty::Array(Arc::new((**x).clone()))
             }
-            Ty::Str => Ty::Array(Box::new(Ty::Str)),
-            Ty::TypedArray(p) => Ty::Array(Box::new(p.elem_ty())),
+            Ty::Str => Ty::Array(Arc::new(Ty::Str)),
+            Ty::TypedArray(p) => Ty::Array(Arc::new(p.elem_ty())),
             _ => ty.clone(),
         };
         let built = if mapper.is_some() { &src_ty } else { &ty };
@@ -2521,7 +2522,7 @@ impl<'a> Builder<'a> {
         let (rv, ty, repr) = self.expr(arg)?;
         let value = self.materialise(rv, ty, repr);
         let func = self.bound_thunk(&cls, &name, &sig, env_shape)?;
-        let out = Ty::Fn(Box::new(sig.as_value()));
+        let out = Ty::Fn(Arc::new(sig.as_value()));
         Ok(Some((
             RValue::Closure { func, env: vec![looked_up, value], env_shape, kind: ClosureKind::Fresh, function_kind: crate::ty::FunctionKind::NonConstructor },
             out,
@@ -2590,7 +2591,7 @@ impl<'a> Builder<'a> {
     /// eight-byte allocation and freed it by a size the allocator never saw.
     pub(in crate::build) fn fn_as_value(&mut self, key: &str, sig: &FnSig) -> (RValue, Ty, Repr) {
         self.fn_thunks.insert(key.to_string());
-        let ty = Ty::Fn(Box::new(sig.as_value()));
+        let ty = Ty::Fn(Arc::new(sig.as_value()));
         let value = self.static_closure(format!("ts.{key}.thunk"), sig.function_kind);
         (value, ty, Repr::F64)
     }
@@ -2655,7 +2656,7 @@ impl<'a> Builder<'a> {
             self.extra.push(body);
         }
         let value = self.static_closure(symbol, crate::ty::FunctionKind::NonConstructor);
-        Ok((value, Ty::Fn(signature), Repr::F64))
+        Ok((value, Ty::Fn(Arc::from(signature)), Repr::F64))
     }
 
     /// A table member called with values rather than where a program wrote
@@ -3014,7 +3015,7 @@ impl<'a> Builder<'a> {
                     let items: Vec<Operand> = supplied.iter().skip(*i).cloned().collect();
                     self.into_temp(
                         RValue::Array { elem: Ty::Num, elem_repr: Repr::F64, items, on_stack: false },
-                        Ty::Array(Box::new(Ty::Num)),
+                        Ty::Array(Arc::new(Ty::Num)),
                         Repr::F64,
                     )
                 }
@@ -3227,7 +3228,7 @@ impl<'a> Builder<'a> {
                         elem_repr: Repr::F64,
                         items: args, on_stack: false
                     },
-                    Ty::Array(Box::new(Ty::Str)),
+                    Ty::Array(Arc::new(Ty::Str)),
                     Repr::F64,
                 );
                 let rv = self.rt_call("ts_path_join", vec![arr], ret.clone(), ret_repr);
@@ -4083,9 +4084,9 @@ impl<'a> Builder<'a> {
                 let e = (**elem).clone();
                 match prop.as_str() {
                     "spawn" => {
-                        let want = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                        let want = Ty::Fn(Arc::new(crate::ty::FnTy::new(
                             vec![],
-                            Ty::Promise(Box::new(e.clone())),
+                            Ty::Promise(Arc::new(e.clone())),
                         )));
                         let args = self.args_as(c, std::slice::from_ref(&want), &[Repr::F64])?;
                         let Some(f) = args.into_iter().next() else {
@@ -4103,7 +4104,7 @@ impl<'a> Builder<'a> {
                             Repr::Int,
                         );
                         self.emit(StmtKind::Eval(arm));
-                        let pty = Ty::Promise(Box::new(e));
+                        let pty = Ty::Promise(Arc::new(e));
                         let call =
                             self.closure_call(Callee::Closure(f), Vec::new(), 0, pty.clone(), Repr::F64);
                         let p = self.materialise(call, pty, Repr::F64);
@@ -4111,14 +4112,14 @@ impl<'a> Builder<'a> {
                         return Ok((rv, Ty::Void, Repr::Int));
                     }
                     "collect" => {
-                        let arr = Ty::Array(Box::new(e));
+                        let arr = Ty::Array(Arc::new(e));
                         let got = self.rt_call("ts_group_collect", vec![recv], arr.clone(), Repr::F64);
                         let v = self.materialise(got, arr.clone(), Repr::F64);
                         // The results are in hand and the signature says a
                         // promise, so one is made around them. The promise
                         // takes a reference of its own and the local dies here,
                         // which is the ordinary shape rather than a hand-over.
-                        let pty = Ty::Promise(Box::new(arr.clone()));
+                        let pty = Ty::Promise(Arc::new(arr.clone()));
                         let rv = self.rt_call(
                             "ts_promise_resolved_obj",
                             vec![v, Operand::Const(Const::ElemOps(arr))],
@@ -4295,7 +4296,7 @@ impl<'a> Builder<'a> {
                 .get(*i as usize)
                 .and_then(|sh| sh.field(&prop))
                 .and_then(|(_, f)| match f.ty.inner() {
-                    Ty::Foreign(sig) => Some(sig.clone()),
+                    Ty::Foreign(sig) => Some(Arc::clone(sig)),
                     _ => None,
                 });
             if let Some(sig) = sig {
@@ -4366,7 +4367,7 @@ impl<'a> Builder<'a> {
                 }
             }
             let Some(Ty::Fn(sig)) = held else { return Ok(None) };
-            let fty = Ty::Fn(sig.clone());
+            let fty = Ty::Fn(Arc::clone(&sig));
             let value =
                 self.union_field(recv, *u, prop, &fty, Repr::F64, c.span)?;
             let held = self.into_temp(value, fty, Repr::F64);

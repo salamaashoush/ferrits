@@ -21,6 +21,7 @@
 //! the type system: `resolve4` and its neighbours answer strings, and what
 //! they need is the resolver itself.
 
+use std::sync::Arc;
 use super::*;
 
 /// What a `lookup` wrote after the host, checked, and whether it asked for
@@ -124,7 +125,7 @@ fn lookup_asks(r: &dyn Ret, upto: usize, callback: bool) -> Result<bool, String>
 /// which is the hint's way of saying the body decides.
 fn lookup_params(before: &[Ty], _: &[Ty]) -> Vec<Ty> {
     let callback = || {
-        Ty::Fn(Box::new(crate::ty::FnTy::new(
+        Ty::Fn(Arc::new(crate::ty::FnTy::new(
             vec![Ty::Class("Error".into()).opt_with(crate::ty::Nullish::NULL), Ty::Str, Ty::Num],
             Ty::Never,
         )))
@@ -138,7 +139,7 @@ fn lookup_params(before: &[Ty], _: &[Ty]) -> Vec<Ty> {
 fn lookup_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     let all = lookup_asks(r, r.args().len(), false)?;
     let address = record::ty(r, "LookupAddress")?;
-    Ok(Ty::Promise(Box::new(if all { Ty::Array(Box::new(address)) } else { address })))
+    Ok(Ty::Promise(Arc::new(if all { Ty::Array(Arc::new(address)) } else { address })))
 }
 
 /// `dns.lookup`, which answers nothing and hands its callback the outcome:
@@ -157,7 +158,7 @@ fn lookup_callback_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     let address = record::ty(r, "LookupAddress")?;
     let failure = Ty::Class("Error".into()).opt_with(crate::ty::Nullish::NULL);
     let handed = if all {
-        vec![failure, Ty::Array(Box::new(address))]
+        vec![failure, Ty::Array(Arc::new(address))]
     } else {
         vec![failure, Ty::Str, Ty::Num]
     };
@@ -180,21 +181,21 @@ fn lookup_callback_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 }
 
 fn mx_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    Ok(Ty::Promise(Box::new(Ty::Array(Box::new(record::ty(r, "Mx")?)))))
+    Ok(Ty::Promise(Arc::new(Ty::Array(Arc::new(record::ty(r, "Mx")?)))))
 }
 
 fn srv_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    Ok(Ty::Promise(Box::new(Ty::Array(Box::new(record::ty(r, "Srv")?)))))
+    Ok(Ty::Promise(Arc::new(Ty::Array(Arc::new(record::ty(r, "Srv")?)))))
 }
 
 fn service_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    Ok(Ty::Promise(Box::new(record::ty(r, "ServiceName")?)))
+    Ok(Ty::Promise(Arc::new(record::ty(r, "ServiceName")?)))
 }
 
 // One record rather than a list of one, which is what node answers and what
 // makes this the only member here whose promise carries the record itself.
 fn soa_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    Ok(Ty::Promise(Box::new(record::ty(r, "Soa")?)))
+    Ok(Ty::Promise(Arc::new(record::ty(r, "Soa")?)))
 }
 
 members! {

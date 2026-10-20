@@ -5,6 +5,7 @@
 //! array in argument zero" is not a type, it is a function of one. Each names
 //! that function with `from`, and the arity is still the table's.
 
+use std::sync::Arc;
 use super::*;
 
 members! {
@@ -53,7 +54,7 @@ fn try_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     };
     Ok(match f.ret.inner() {
         Ty::Promise(_) => f.ret.clone(),
-        other => Ty::Promise(Box::new(other.clone())),
+        other => Ty::Promise(Arc::new(other.clone())),
     })
 }
 
@@ -79,20 +80,20 @@ fn all_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         let mut values = crate::ty::TupleTy::default();
         for (index, item) in items.iter().enumerate() {
             let value = match item.inner() { Ty::Promise(value) => (**value).clone(), _ => item.clone() };
-            let promise = Ty::Promise(Box::new(value.clone()));
-            if !r.compatible(&promise, &Ty::Promise(Box::new(Ty::Unknown))) {
+            let promise = Ty::Promise(Arc::new(value.clone()));
+            if !r.compatible(&promise, &Ty::Promise(Arc::new(Ty::Unknown))) {
                 return Err(format!("`Promise.all` cannot retain a `{value}` result"));
             }
             values.push(if value == Ty::Void { Ty::Undef } else { value }, items.is_optional(index));
         }
-        return Ok(Ty::Promise(Box::new(Ty::Tuple(values))));
+        return Ok(Ty::Promise(Arc::new(Ty::Tuple(values))));
     }
     let e = element(r, "all")?;
-    Ok(Ty::Promise(Box::new(Ty::Array(Box::new(e)))))
+    Ok(Ty::Promise(Arc::new(Ty::Array(Arc::new(e)))))
 }
 
 fn race_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    Ok(Ty::Promise(Box::new(element(r, "race")?)))
+    Ok(Ty::Promise(Arc::new(element(r, "race")?)))
 }
 
 fn any_ty(r: &mut dyn Ret) -> Result<Ty, String> {
@@ -105,14 +106,14 @@ fn any_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     }
     // Each reason is read out of an `unknown` into the `errors` it collects.
     r.compatible(&Ty::Class("Error".into()), &Ty::Unknown);
-    Ok(Ty::Promise(Box::new(element(r, "any")?)))
+    Ok(Ty::Promise(Arc::new(element(r, "any")?)))
 }
 
 fn all_settled_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     r.compatible(&Ty::Class("Error".into()), &Ty::Unknown);
     let e = element(r, "allSettled")?;
     let u = r.settled_union(e);
-    Ok(Ty::Promise(Box::new(Ty::Array(Box::new(u)))))
+    Ok(Ty::Promise(Arc::new(Ty::Array(Arc::new(u)))))
 }
 
 /// `Promise.resolve<T>(x)` types `x` against the `T` written, which is what
@@ -129,9 +130,9 @@ fn resolve_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         {
             return Err(format!("`Promise.resolve<{t}>` was given a `{given}`"));
         }
-        return Ok(Ty::Promise(Box::new(t)));
+        return Ok(Ty::Promise(Arc::new(t)));
     }
-    Ok(Ty::Promise(Box::new(r.args().first().cloned().unwrap_or(Ty::Void))))
+    Ok(Ty::Promise(Arc::new(r.args().first().cloned().unwrap_or(Ty::Void))))
 }
 
 /// Nothing ever comes back out of a rejection, so there is no value type to
@@ -145,7 +146,7 @@ fn reject_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         r.compatible(&reason, &Ty::Unknown);
     }
     let value = r.type_args().first().cloned().unwrap_or(Ty::Never);
-    Ok(Ty::Promise(Box::new(value)))
+    Ok(Ty::Promise(Arc::new(value)))
 }
 
 fn with_resolvers_ty(r: &mut dyn Ret) -> Result<Ty, String> {
@@ -156,10 +157,10 @@ fn with_resolvers_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     };
     use crate::infer::Field;
     use crate::ty::{FnTy, Repr};
-    let resolve = Ty::Fn(Box::new(FnTy::new(vec![t.clone()], Ty::Void)));
-    let reject = Ty::Fn(Box::new(FnTy::new(vec![Ty::Unknown], Ty::Void)));
+    let resolve = Ty::Fn(Arc::new(FnTy::new(vec![t.clone()], Ty::Void)));
+    let reject = Ty::Fn(Arc::new(FnTy::new(vec![Ty::Unknown], Ty::Void)));
     let fields = vec![
-        Field { optional: false, name: "promise".into(), ty: Ty::Promise(Box::new(t)), repr: Repr::F64 },
+        Field { optional: false, name: "promise".into(), ty: Ty::Promise(Arc::new(t)), repr: Repr::F64 },
         Field { optional: false, name: "reject".into(), ty: reject, repr: Repr::F64 },
         Field { optional: false, name: "resolve".into(), ty: resolve, repr: Repr::F64 },
     ];

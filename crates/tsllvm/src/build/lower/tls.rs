@@ -7,6 +7,7 @@
 //! reason: a shape is interned per program and the table has no way to spell
 //! one.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -88,7 +89,7 @@ fn read_options<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, at: usize) -> R<Options> {
         // runtime: the wire format is one string and the join is a compile-time
         // operation wherever the list is written out.
         Some(e) if matches!(b.node_ty(e.node_id()).inner(), Ty::Array(_)) => {
-            let (rv, t, r) = b.expr_as(e, &Ty::Array(Box::new(Ty::Str)), Repr::F64)?;
+            let (rv, t, r) = b.expr_as(e, &Ty::Array(Arc::new(Ty::Str)), Repr::F64)?;
             let list = b.materialise(rv, t, r);
             let sep = b.intern(",");
             let rv = b.rt_call(
@@ -214,7 +215,7 @@ pub fn connect<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     }
     let servername = o.servername.clone();
     let ctx = context(b, o);
-    let out = Ty::Promise(Box::new(Ty::TlsSocket));
+    let out = Ty::Promise(Arc::new(Ty::TlsSocket));
     let rv = b.rt_call(
         "ts_tls_connect",
         vec![host, port, ctx, servername],
@@ -226,7 +227,7 @@ pub fn connect<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
 
 pub fn listen<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let (port, host) = port_host(b, &cx, "127.0.0.1")?;
-    let out = Ty::Promise(Box::new(Ty::TlsServer));
+    let out = Ty::Promise(Arc::new(Ty::TlsServer));
     let rv = b.rt_call("ts_listen_async", vec![host, port], out.clone(), Repr::F64);
     Ok((rv, out, Repr::F64))
 }
@@ -336,7 +337,7 @@ pub fn check_server_identity<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, 
              is what `getPeerCertificate()` answers",
         );
     };
-    let Some(subject) = read("subject", Ty::Dict(Box::new(Ty::Unknown)), b) else {
+    let Some(subject) = read("subject", Ty::Dict(Arc::new(Ty::Unknown)), b) else {
         return err(
             b.file,
             cx.span,
@@ -344,7 +345,7 @@ pub fn check_server_identity<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, 
              `getPeerCertificate()` answers",
         );
     };
-    let out = Ty::Opt(Box::new(Ty::Class("Error".into())), crate::ty::Nullish::UNDEF);
+    let out = Ty::Opt(Arc::new(Ty::Class("Error".into())), crate::ty::Nullish::UNDEF);
     let rv = b.rt_call("ts_tls_check_identity", vec![host, alt, subject], out.clone(), Repr::F64);
     Ok((rv, out, Repr::F64))
 }

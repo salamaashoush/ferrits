@@ -8,6 +8,7 @@
 //! never an `unknown`. A document the compiler can read, a literal or a
 //! `const` holding one, is read here instead and leaves nothing to run.
 
+use std::sync::Arc;
 use super::super::*;
 
 /// A document read while compiling. Numbers keep their text: `str::parse` is
@@ -585,7 +586,7 @@ impl<'a> Builder<'a> {
         let key = Operand::Const(Const::Str(self.intern("")));
         // The root has a holder too, which the specification makes for it: an
         // object whose one property, named by the empty string, is the root.
-        let table = Ty::Dict(Box::new(Ty::Unknown));
+        let table = Ty::Dict(Arc::new(Ty::Unknown));
         let wrapper = self.dict_new(&Ty::Unknown, table.clone());
         let wrapper = self.into_temp(wrapper, table.clone(), Repr::F64);
         self.dict_set(wrapper.clone(), key.clone(), root.clone());
@@ -618,8 +619,8 @@ impl<'a> Builder<'a> {
     fn json_reviver_body(&mut self, name: &str, value: LocalId, key: LocalId, reviver: LocalId, holder: LocalId) -> R<()> {
         let held = Operand::Copy(Place::Local(value));
         let reviver = Operand::Copy(Place::Local(reviver));
-        let slots = Ty::Array(Box::new(Ty::Unknown));
-        let table = Ty::Dict(Box::new(Ty::Unknown));
+        let slots = Ty::Array(Arc::new(Ty::Unknown));
+        let table = Ty::Dict(Arc::new(Ty::Unknown));
         let (array, other, record, call) = (self.fresh(), self.fresh(), self.fresh(), self.fresh());
         let Some(is_array) = self.narrow_test(&held, &Ty::Unknown, &slots) else {
             return err(self.file, self.span, "this program's `unknown` has no array for a reviver to walk");
@@ -650,7 +651,7 @@ impl<'a> Builder<'a> {
         self.start(record);
         let members = self.rt_call("ts_unknown_record", vec![held.clone()], table.clone(), Repr::F64);
         let members = self.into_temp(members, table, Repr::F64);
-        let names = Ty::Array(Box::new(Ty::Str));
+        let names = Ty::Array(Arc::new(Ty::Str));
         let keys = self.rt_call("ts_record_keys", vec![members.clone()], names.clone(), Repr::F64);
         let keys = self.into_temp(keys, names, Repr::F64);
         let key_base = keys.local().expect("`into_temp` answers a local");

@@ -23,6 +23,7 @@
 
 #![allow(dead_code)]
 
+use std::sync::Arc;
 use crate::ty::Ty;
 
 /// Properties outside a function's dynamic own-property store.
@@ -547,7 +548,7 @@ impl Member {
             }
             None => {}
         }
-        Some(Ty::Fn(Box::new(crate::ty::FnTy::with_rest(
+        Some(Ty::Fn(Arc::new(crate::ty::FnTy::with_rest(
             params, (self.ret)(&Ty::Void), self.min, false,
         ))))
     }
@@ -785,11 +786,11 @@ macro_rules! t {
     ($r:expr, Sent) => { crate::api::sent_to($r) };
     // The event a port's standard listener is handed, whose `data` is what
     // the other end sent.
-    ($r:expr, PortEvent) => { Ty::PortEvent(Box::new(crate::api::sent_to($r))) };
+    ($r:expr, PortEvent) => { Ty::PortEvent(Arc::new(crate::api::sent_to($r))) };
     // A `node:diagnostics_channel` channel of whatever the receiver carries,
     // which is what the five a tracing channel holds are: one line each rather
     // than a rule, the receiver being enough to say it.
-    ($r:expr, Channel<$inner:tt>) => { Ty::Channel(Box::new(t!($r, $inner))) };
+    ($r:expr, Channel<$inner:tt>) => { Ty::Channel(Arc::new(t!($r, $inner))) };
     ($r:expr, TextEncoder) => { Ty::TextEncoder };
     ($r:expr, Url) => { Ty::Url };
     ($r:expr, NumberFormat) => { Ty::NumberFormat };
@@ -852,20 +853,20 @@ macro_rules! t {
     // What a listener taking a failure is handed. The program's own `Error`,
     // which is the one the runtime lays out from `ts_set_error_layout`.
     ($r:expr, Error) => { Ty::Class("Error".into()) };
-    ($r:expr, Stream<$inner:tt>) => { Ty::ReadableStream(Box::new(t!($r, $inner))) };
+    ($r:expr, Stream<$inner:tt>) => { Ty::ReadableStream(Arc::new(t!($r, $inner))) };
     // Node's own shape over that stream, which carries its chunk type for the
     // same reason.
-    ($r:expr, Readable<$inner:tt>) => { Ty::Readable(Box::new(t!($r, $inner))) };
-    ($r:expr, Writable<$inner:tt>) => { Ty::Writable(Box::new(t!($r, $inner))) };
-    ($r:expr, Reader<$inner:tt>) => { Ty::StreamReader(Box::new(t!($r, $inner))) };
+    ($r:expr, Readable<$inner:tt>) => { Ty::Readable(Arc::new(t!($r, $inner))) };
+    ($r:expr, Writable<$inner:tt>) => { Ty::Writable(Arc::new(t!($r, $inner))) };
+    ($r:expr, Reader<$inner:tt>) => { Ty::StreamReader(Arc::new(t!($r, $inner))) };
     ($r:expr, Controller<$inner:tt>) => {
         Ty::StreamController(Box::new(t!($r, $inner)))
     };
-    ($r:expr, Sink<$inner:tt>) => { Ty::WritableStream(Box::new(t!($r, $inner))) };
-    ($r:expr, Writer<$inner:tt>) => { Ty::StreamWriter(Box::new(t!($r, $inner))) };
+    ($r:expr, Sink<$inner:tt>) => { Ty::WritableStream(Arc::new(t!($r, $inner))) };
+    ($r:expr, Writer<$inner:tt>) => { Ty::StreamWriter(Arc::new(t!($r, $inner))) };
     ($r:expr, SinkController) => { Ty::WritableController };
     ($r:expr, Transform<$i:tt, $o:tt>) => {
-        Ty::TransformStream(Box::new(t!($r, $i)), Box::new(t!($r, $o)))
+        Ty::TransformStream(Arc::new(t!($r, $i)), Arc::new(t!($r, $o)))
     };
     ($r:expr, TransformController<$inner:tt>) => {
         Ty::TransformController(Box::new(t!($r, $inner)))
@@ -877,7 +878,7 @@ macro_rules! t {
     ($r:expr, Out) => { out_of($r) };
     // The value or a promise of it. Only a callback's return position uses
     // this, and it is what lets one line accept a handler either way.
-    ($r:expr, Await<$inner:tt>) => { Ty::Awaitable(Box::new(t!($r, $inner))) };
+    ($r:expr, Await<$inner:tt>) => { Ty::Awaitable(Arc::new(t!($r, $inner))) };
     // `T | null`, which is not the same as `T | undefined`: `Headers.get`
     // answers the first and a missing property answers the second, and a
     // program can tell them apart.
@@ -931,27 +932,27 @@ macro_rules! t {
     ($r:expr, Elem) => { elem_of($r) };
     ($r:expr, Key) => { key_of($r) };
     ($r:expr, Val) => { val_of($r) };
-    ($r:expr, [$($inner:tt)+]) => { Ty::Array(Box::new(t!($r, $($inner)+))) };
+    ($r:expr, [$($inner:tt)+]) => { Ty::Array(Arc::new(t!($r, $($inner)+))) };
     // An object whose keys are not known, which is what node's own types call
     // a `Record`. Held as a map and offered as an object, so `process.env.HOME`
     // and `process.env[name]` are both the reads they look like.
-    ($r:expr, Record<$v:tt>) => { Ty::Dict(Box::new(t!($r, $v))) };
+    ($r:expr, Record<$v:tt>) => { Ty::Dict(Arc::new(t!($r, $v))) };
     ($r:expr, Map<$k:tt, $v:tt>) => {
-        Ty::Map(Box::new(t!($r, $k)), Box::new(t!($r, $v)))
+        Ty::Map(Arc::new(t!($r, $k)), Arc::new(t!($r, $v)))
     };
-    ($r:expr, Set<$inner:tt>) => { Ty::Set(Box::new(t!($r, $inner))) };
-    ($r:expr, Iter<$inner:tt>) => { Ty::Iter(Box::new(t!($r, $inner))) };
+    ($r:expr, Set<$inner:tt>) => { Ty::Set(Arc::new(t!($r, $inner))) };
+    ($r:expr, Iter<$inner:tt>) => { Ty::Iter(Arc::new(t!($r, $inner))) };
     // A callback, which every array method that takes one needs.
     ($r:expr, Fn($($p:tt),*) -> $fr:tt) => {
-        Ty::Fn(Box::new(crate::ty::FnTy::new(vec![$(t!($r, $p)),*], t!($r, $fr))))
+        Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![$(t!($r, $p)),*], t!($r, $fr))))
     };
     ($r:expr, Tuple<$a:tt, $b:tt>) => { Ty::tuple(vec![t!($r, $a), t!($r, $b)]) };
-    ($r:expr, Promise<$inner:tt>) => { Ty::Promise(Box::new(t!($r, $inner))) };
+    ($r:expr, Promise<$inner:tt>) => { Ty::Promise(Arc::new(t!($r, $inner))) };
     ($r:expr, Opt<$inner:tt>) => { t!($r, $inner).opt() };
     // What `.groups` answers: the named groups, or `undefined` where the
     // pattern declared none. Named here because `Opt<Record<Opt<Str>>>` is
     // three nested arguments and this takes one token tree.
-    ($r:expr, Groups) => { Ty::Dict(Box::new(Ty::Str.opt())).opt() };
+    ($r:expr, Groups) => { Ty::Dict(Arc::new(Ty::Str.opt())).opt() };
     // A type spelled with angle brackets is more than one token, so the table
     // writes it parenthesised to keep it a single tree.
     ($r:expr, ($($inner:tt)+)) => { t!($r, $($inner)+) };
@@ -1906,7 +1907,7 @@ fn on_surface(recv: &Ty, name: &str, half: Half) -> Option<&'static Member> {
 
 pub fn method(recv: &Ty, name: &str) -> Option<&'static Member> {
     if matches!(recv.inner(), Ty::Tuple(_)) && name == "join" {
-        return on_surface(&Ty::Array(Box::new(Ty::Unknown)), name, Half::Callable);
+        return on_surface(&Ty::Array(Arc::new(Ty::Unknown)), name, Half::Callable);
     }
     on_surface(recv, name, Half::Callable)
 }

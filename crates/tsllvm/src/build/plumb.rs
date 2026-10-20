@@ -1,6 +1,7 @@
 //! Blocks, temporaries, locals and the lookups into `Analysis`: what every
 //! lowering below needs and none of it is about any particular syntax.
 
+use std::sync::Arc;
 use super::*;
 
 impl<'a> Builder<'a> {
@@ -825,7 +826,7 @@ impl<'a> Builder<'a> {
             Repr::F64,
             base,
         );
-        let listed = Ty::Array(Box::new(Ty::Str));
+        let listed = Ty::Array(Arc::new(Ty::Str));
         let keys = self.temp(listed.clone().opt(), Repr::F64);
         self.emit(StmtKind::Assign(Place::Local(keys), RValue::Use(Operand::Const(Const::Undef))));
         let at = self.temp(Ty::Num, Repr::Int);

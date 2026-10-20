@@ -19,6 +19,7 @@
 //! toolchain does. It is a divergence, it is named in `ROADMAP.md`, and a
 //! program that wants an exact set passes `ca`.
 
+use std::sync::Arc;
 use super::*;
 
 members! {
@@ -227,7 +228,7 @@ fn connect_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         return Err(format!("`connect`'s host is a string, and this is a `{host}`"));
     }
     check_options(r, 2, "connect")?;
-    Ok(Ty::Promise(Box::new(Ty::TlsSocket)))
+    Ok(Ty::Promise(Arc::new(Ty::TlsSocket)))
 }
 
 /// The nineteen fields node's `getPeerCertificate()` answers, in node's own
@@ -285,13 +286,13 @@ impl CertField {
     pub fn ty(self) -> Ty {
         match self {
             CertField::Str => Ty::Str,
-            CertField::OptStr => Ty::Opt(Box::new(Ty::Str), crate::ty::Nullish::UNDEF),
+            CertField::OptStr => Ty::Opt(Arc::new(Ty::Str), crate::ty::Nullish::UNDEF),
             CertField::Num => Ty::Num,
             CertField::Bool => Ty::Bool,
             CertField::Bytes => Ty::TypedArray(crate::ty::Prim::U8B),
-            CertField::Strs => Ty::Array(Box::new(Ty::Str)),
-            CertField::Name => Ty::Dict(Box::new(Ty::Unknown)),
-            CertField::Access => Ty::Dict(Box::new(Ty::Array(Box::new(Ty::Str)))),
+            CertField::Strs => Ty::Array(Arc::new(Ty::Str)),
+            CertField::Name => Ty::Dict(Arc::new(Ty::Unknown)),
+            CertField::Access => Ty::Dict(Arc::new(Ty::Array(Arc::new(Ty::Str)))),
         }
     }
 
@@ -395,5 +396,5 @@ fn identity_ty(r: &mut dyn Ret) -> Result<Ty, String> {
             ));
         }
     }
-    Ok(Ty::Opt(Box::new(Ty::Class("Error".into())), crate::ty::Nullish::UNDEF))
+    Ok(Ty::Opt(Arc::new(Ty::Class("Error".into())), crate::ty::Nullish::UNDEF))
 }

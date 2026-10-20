@@ -1,6 +1,7 @@
 //! Expressions: operators, conversions between representations, and the
 //! ownership rules that decide when a value is copied and when it is borrowed.
 
+use std::sync::Arc;
 use super::*;
 
 impl<'a> Builder<'a> {
@@ -933,7 +934,7 @@ impl<'a> Builder<'a> {
             let value = self.materialise(rv, ty.clone(), repr);
             return match self.tuple_array(&value, &items, &elem) {
                 Ok(array) => {
-                    let array_ty = Ty::Array(Box::new(elem));
+                    let array_ty = Ty::Array(Arc::new(elem));
                     self.convert(RValue::Use(array), array_ty, Repr::F64, want, wr)
                 }
                 Err(e) => {
@@ -953,7 +954,7 @@ impl<'a> Builder<'a> {
             let from = (**elem).clone();
             let value = self.materialise(rv, ty.clone(), repr);
             return match self.array_widened(&value, &from) {
-                Ok(array) => self.convert(RValue::Use(array), Ty::Array(Box::new(Ty::Unknown)), Repr::F64, want, wr),
+                Ok(array) => self.convert(RValue::Use(array), Ty::Array(Arc::new(Ty::Unknown)), Repr::F64, want, wr),
                 Err(e) => {
                     self.record(e);
                     (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
@@ -1897,7 +1898,7 @@ impl<'a> Builder<'a> {
     /// is adapted, one the position's type does not take stops the program,
     /// and what is left has the entry asked for and is read as it is.
     fn unbox_function(&mut self, value: Operand, of: &Ty, target: &crate::ty::FnTy, repr: Repr) -> (RValue, Ty, Repr) {
-        let want = Ty::Fn(Box::new(target.clone()));
+        let want = Ty::Fn(Arc::new(target.clone()));
         let (sources, foreign): (Vec<Ty>, Vec<Ty>) = {
             let boxed = std::cell::RefCell::default();
             let assuming = std::cell::RefCell::default();
@@ -2191,7 +2192,7 @@ impl<'a> Builder<'a> {
             let plain = match want {
                 Ty::Indexed { object, .. } => (**object).clone(),
                 Ty::Opt(inner, absent) => match &**inner {
-                    Ty::Indexed { object, .. } => Ty::Opt(object.clone(), *absent),
+                    Ty::Indexed { object, .. } => Ty::Opt(Arc::clone(object), *absent),
                     _ => want.clone(),
                 },
                 _ => want.clone(),
@@ -2715,7 +2716,7 @@ impl<'a> Builder<'a> {
             let ir = self.elem_r(&inner);
             return self.await_value(v, inner, ir);
         }
-        let held = Ty::Promise(Box::new(ty.clone()));
+        let held = Ty::Promise(Arc::new(ty.clone()));
         let rv = self.resolved_promise(v, ty.clone(), repr, held.clone(), Repr::F64);
         let p = self.materialise(rv, held, Repr::F64);
         self.await_value(p, ty, repr)
@@ -2748,7 +2749,7 @@ impl<'a> Builder<'a> {
         &mut self, p: Operand, pt: Ty, pr: Repr, ty: Ty, repr: Repr, span: Span,
     ) -> R<(RValue, Ty, Repr)> {
         if matches!(pt.inner(), Ty::Unknown) {
-            let promise = Ty::Promise(Box::new(Ty::Unknown));
+            let promise = Ty::Promise(Arc::new(Ty::Unknown));
             let output = self.temp(promise.clone(), Repr::F64);
             let (test, tt, tr) = self.instance_value_test(p.clone(), &pt, &promise)?;
             let cond = self.materialise(test, tt, tr);
@@ -2774,7 +2775,7 @@ impl<'a> Builder<'a> {
         if let Some(members) = self.a.tagged_members(pt.inner())
             && members.iter().any(|m| matches!(m, Ty::Promise(_)))
         {
-            let promise = Ty::Promise(Box::new(ty.clone()));
+            let promise = Ty::Promise(Arc::new(ty.clone()));
             let source = pt.inner().clone();
             let held = if pt.is_opt() {
                 let out = self.temp(promise.clone(), Repr::F64);
@@ -2860,7 +2861,7 @@ impl<'a> Builder<'a> {
         let p = if matches!(pt.inner(), Ty::Promise(_)) {
             p
         } else {
-            let held = Ty::Promise(Box::new(pt.clone()));
+            let held = Ty::Promise(Arc::new(pt.clone()));
             let rv =
                 self.resolved_promise(p, pt, pr, held.clone(), Repr::F64);
             self.materialise(rv, held, Repr::F64)

@@ -43,6 +43,7 @@
 //! out of node could not have reached: the boundaries are the rules, and node
 //! exposes only their answers.
 
+use std::sync::Arc;
 use super::*;
 
 /// What `segment(s)` answers, which carries the granularity the segmenter was
@@ -57,7 +58,7 @@ fn segments_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 /// What every `formatToParts` here answers: node's own `{ type, value }`, one
 /// per piece, in the order they were written.
 fn parts_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    Ok(Ty::Array(Box::new(crate::api::record::ty(r, "IntlPart")?)))
+    Ok(Ty::Array(Arc::new(crate::api::record::ty(r, "IntlPart")?)))
 }
 
 /// What `resolvedOptions` answers, which is a layout rather than a record.
@@ -76,14 +77,14 @@ fn resolved_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 /// other one answers with a third key saying which half of the range the piece
 /// came from.
 fn range_parts_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    Ok(Ty::Array(Box::new(crate::api::record::ty(r, "IntlRangePart")?)))
+    Ok(Ty::Array(Arc::new(crate::api::record::ty(r, "IntlRangePart")?)))
 }
 
 /// What `Intl.RelativeTimeFormat.prototype.formatToParts` answers, which is
 /// the `{ type, value }` every other one answers with a `unit` on the pieces
 /// the number covered and no such key on the rest.
 fn relative_parts_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    Ok(Ty::Array(Box::new(crate::api::record::ty(r, "IntlRelativePart")?)))
+    Ok(Ty::Array(Arc::new(crate::api::record::ty(r, "IntlRelativePart")?)))
 }
 
 /// One segment, or nothing where the index is outside the input.

@@ -1,9 +1,10 @@
+use std::sync::Arc;
 use super::*;
 
 fn fixture() -> (Body, LocalId, LocalId, LocalId) {
     let mut body = Body::new("borrow".into(), (Ty::Num, Repr::Int));
     body.new_block();
-    let array = body.new_local(Ty::Array(Box::new(Ty::Str)), Repr::F64, None);
+    let array = body.new_local(Ty::Array(Arc::new(Ty::Str)), Repr::F64, None);
     body.params.push(array);
     let value = body.new_local(Ty::Str, Repr::F64, None);
     let result = body.new_local(Ty::Num, Repr::Int, None);

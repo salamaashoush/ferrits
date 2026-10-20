@@ -5,6 +5,7 @@
 //! direct. What is left is the entry point, and naming it means naming the
 //! module the `import` brought in rather than a value.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -75,5 +76,5 @@ pub fn handle<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let install = b.rt_call("ts_wasi_install", vec![recv], Ty::Void, Repr::F64);
     b.emit(StmtKind::Eval(install));
     let rv = RValue::Call { func: Callee::Static(inst.handle_symbol()), args: vec![req] };
-    Ok((rv, Ty::Promise(Box::new(Ty::Response)), Repr::F64))
+    Ok((rv, Ty::Promise(Arc::new(Ty::Response)), Repr::F64))
 }

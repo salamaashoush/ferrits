@@ -2,6 +2,7 @@
 //!
 //! Statements and declarations. The expression half is [`super::expr`].
 
+use std::sync::Arc;
 use super::*;
 
 struct PendingMember<'a> {
@@ -718,7 +719,7 @@ impl<'a> Infer<'a> {
                     // `x?` was `T | undefined` before anything said what `T`
                     // was, and it still is.
                     sig.params[s.at] = match sig.params[s.at].nullish() {
-                        Some(n) => Ty::Opt(Box::new(t), n),
+                        Some(n) => Ty::Opt(Arc::new(t), n),
                         None => t,
                     };
                 }
@@ -1659,7 +1660,7 @@ impl<'a> Infer<'a> {
                                 Some(crate::infer::StaticMember::Field(_, sf)) => Some(sf.ty),
                                 Some(crate::infer::StaticMember::Getter(g)) => Some(g.ret),
                                 Some(crate::infer::StaticMember::Method(key)) => {
-                                    self.a.fns.get(&key).map(|s| Ty::Fn(Box::new(s.as_value())))
+                                    self.a.fns.get(&key).map(|s| Ty::Fn(Arc::new(s.as_value())))
                                 }
                                 None => None,
                             };
@@ -2522,7 +2523,7 @@ impl<'a> Infer<'a> {
                 };
                 (params, ret)
             });
-            let t = self.with_expando(sym, Ty::Fn(Box::new(crate::ty::FnTy::new(params, ret))));
+            let t = self.with_expando(sym, Ty::Fn(Arc::new(crate::ty::FnTy::new(params, ret))));
             self.a.var_ty.insert(sym, t);
         }
         let family = self.family_of(sym);
@@ -2712,10 +2713,10 @@ impl<'a> Infer<'a> {
             let params = self.param_types(&f.params);
             let ret = f.return_type.as_ref().map_or(Ty::Void, |a| self.resolve(&a.type_annotation));
             let ret = match (f.r#async, f.generator) {
-                (true, false) if !matches!(ret, Ty::Promise(_)) => Ty::Promise(Box::new(ret)),
+                (true, false) if !matches!(ret, Ty::Promise(_)) => Ty::Promise(Arc::new(ret)),
                 _ => ret,
             };
-            let t = Ty::Fn(Box::new(crate::ty::FnTy::new(params, ret)));
+            let t = Ty::Fn(Arc::new(crate::ty::FnTy::new(params, ret)));
             self.a.var_ty.insert(sym, t.clone());
             self.local_plain.insert(sym, (self.file, f));
             return Some(t);
@@ -2845,7 +2846,7 @@ impl<'a> Infer<'a> {
                 if ty == Ty::Any {
                     for binding in ap.elements.iter().flatten() { self.bind_pattern(binding, Ty::Any, mutable); }
                     if let Some(rest) = &ap.rest {
-                        self.bind_pattern(&rest.argument, Ty::Array(Box::new(Ty::Any)), mutable);
+                        self.bind_pattern(&rest.argument, Ty::Array(Arc::new(Ty::Any)), mutable);
                     }
                     return;
                 }
@@ -2968,7 +2969,7 @@ impl<'a> Infer<'a> {
         let min = super::decl::required_args(params);
         let types = self.param_types(params);
         let ret = self.resolve(&ret.type_annotation);
-        Some(Ty::Fn(Box::new(crate::ty::FnTy::with_rest(types, ret, min, false))))
+        Some(Ty::Fn(Arc::new(crate::ty::FnTy::with_rest(types, ret, min, false))))
     }
 
     fn tc_var_decl(&mut self, decl: &'a VariableDeclaration<'a>) {

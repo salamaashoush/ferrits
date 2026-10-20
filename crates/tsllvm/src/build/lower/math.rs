@@ -1,5 +1,6 @@
 //! The `Math` members that are not one intrinsic.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -88,7 +89,7 @@ impl<'a> Builder<'a> {
                                 elem_repr: Repr::F64,
                                 items: args, on_stack: false
                             },
-                            Ty::Array(Box::new(Ty::Num)),
+                            Ty::Array(Arc::new(Ty::Num)),
                             Repr::F64,
                         );
                         self.rt_call("ts_math_hypot", vec![arr], Ty::Num, Repr::F64)

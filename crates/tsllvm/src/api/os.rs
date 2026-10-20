@@ -7,6 +7,7 @@
 //! and those name a record in `src/api/record.rs` so that both sides describe
 //! the same bytes.
 
+use std::sync::Arc;
 use super::*;
 
 members! {
@@ -400,7 +401,7 @@ members! {
 
 /// What `os.cpus()` answers an array of.
 fn cpus_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    Ok(Ty::Array(Box::new(record::ty(r, "CpuInfo")?)))
+    Ok(Ty::Array(Arc::new(record::ty(r, "CpuInfo")?)))
 }
 
 fn user_info_ty(r: &mut dyn Ret) -> Result<Ty, String> {

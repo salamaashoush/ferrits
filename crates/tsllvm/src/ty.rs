@@ -1,7 +1,8 @@
+use std::sync::Arc;
 /// Tuple positions retain optionality separately from their value types.
 /// `[number | undefined]` requires one element; `[number?]` also admits none.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Hash, Default)]
-pub struct TupleTy(Box<TupleData>);
+pub struct TupleTy(Arc<TupleData>);
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Hash, Default)]
 struct TupleData {
@@ -11,14 +12,15 @@ struct TupleData {
 
 impl TupleTy {
     pub fn required(elements: Vec<Ty>) -> Self {
-        Self(Box::new(TupleData { required: elements.len(), elements }))
+        Self(Arc::new(TupleData { required: elements.len(), elements }))
     }
 
     pub fn push(&mut self, ty: Ty, optional: bool) {
-        self.0.elements.push(ty);
+        let data = Arc::make_mut(&mut self.0);
+        data.elements.push(ty);
         // A required position after a spread makes preceding optional
         // positions required values which may still contain undefined.
-        if !optional { self.0.required = self.0.elements.len(); }
+        if !optional { data.required = data.elements.len(); }
     }
 
     pub fn is_optional(&self, index: usize) -> bool { index >= self.0.required }
@@ -26,15 +28,17 @@ impl TupleTy {
     pub fn required_count(&self) -> usize { self.0.required }
 
     pub fn slice(&self, range: std::ops::Range<usize>) -> Self {
-        Self(Box::new(TupleData {
+        Self(Arc::new(TupleData {
             required: self.0.required.min(range.end).saturating_sub(range.start),
             elements: self.0.elements[range].to_vec(),
         }))
     }
 
     pub fn extend(&mut self, other: &Self) {
-        if other.0.required > 0 { self.0.required = self.len() + other.0.required; }
-        self.0.elements.extend_from_slice(&other.0.elements);
+        let len = self.len();
+        let data = Arc::make_mut(&mut self.0);
+        if other.0.required > 0 { data.required = len + other.0.required; }
+        data.elements.extend_from_slice(&other.0.elements);
     }
 
     pub fn fmt_with(
@@ -55,7 +59,7 @@ impl TupleTy {
 
     pub fn as_slice(&self) -> &[Ty] { &self.0.elements }
 
-    pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, Ty> { self.0.elements.iter_mut() }
+    pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, Ty> { Arc::make_mut(&mut self.0).elements.iter_mut() }
 }
 
 impl std::ops::Deref for TupleTy {
@@ -72,7 +76,7 @@ impl<'a> IntoIterator for &'a TupleTy {
 impl IntoIterator for TupleTy {
     type Item = Ty;
     type IntoIter = std::vec::IntoIter<Ty>;
-    fn into_iter(self) -> Self::IntoIter { self.0.elements.into_iter() }
+    fn into_iter(self) -> Self::IntoIter { Arc::unwrap_or_clone(self.0).elements.into_iter() }
 }
 
 impl FromIterator<Ty> for TupleTy {
@@ -110,7 +114,7 @@ pub enum Ty {
     Undef,
     /// The type of a `throw`, and of a function that never returns.
     Never,
-    Array(Box<Ty>),
+    Array(Arc<Ty>),
     /// A typed array: a fixed-width view over bytes, and the only container
     /// whose elements are never counted. It is a `TsArray` like any other,
     /// with `elem_size` set from `Prim` and no element operations, so the
@@ -160,7 +164,7 @@ pub enum Ty {
     /// type, or the type of an object literal. The index is into
     /// `Analysis::shapes`, and shapes with identical field lists are shared.
     Shape(u32),
-    Fn(Box<FnTy>),
+    Fn(Arc<FnTy>),
     /// A structural type whose members are all methods: what a program writes
     /// to say "anything I can write to" without naming what it is.
     ///
@@ -182,8 +186,8 @@ pub enum Ty {
     /// `x === undefined` give the answers JavaScript gives. Pointer-shaped `T`
     /// costs nothing; `number | null` is boxed, there being no spare bit
     /// pattern in a double.
-    Opt(Box<Ty>, Nullish),
-    Map(Box<Ty>, Box<Ty>),
+    Opt(Arc<Ty>, Nullish),
+    Map(Arc<Ty>, Arc<Ty>),
     /// An object whose keys are not known: `{ [k: string]: T }`, and the
     /// `Record<string, T>` that spells the same thing.
     ///
@@ -197,20 +201,20 @@ pub enum Ty {
     /// literals monomorphic: a layout is a fixed set of fields at fixed
     /// offsets, and a type whose keys are only known at run time cannot be
     /// one without every field access becoming a search.
-    Dict(Box<Ty>),
-    Set(Box<Ty>),
-    Promise(Box<Ty>),
+    Dict(Arc<Ty>),
+    Set(Arc<Ty>),
+    Promise(Arc<Ty>),
     /// What `Map.keys()`, `Set.values()` and friends return. It is iterable
     /// and has `next()`, but deliberately has no array methods, because in
     /// JavaScript calling `.join()` on one is a TypeError.
-    Iter(Box<Ty>),
+    Iter(Arc<Ty>),
     /// A fixed-length heterogeneous list, e.g. `[string, number]`.
     Tuple(TupleTy),
     /// A homogeneous open tuple's minimum length. The wrapped type is an
     /// array, shared with ordinary array operations and runtime storage.
     /// The minimum constrains assignments without changing object identity.
-    ArrayMin(Box<Ty>, usize),
-    Indexed { object: Box<Ty>, value: Box<Ty> },
+    ArrayMin(Arc<Ty>, usize),
+    Indexed { object: Arc<Ty>, value: Arc<Ty> },
     /// A string literal type: `"fulfilled"`. Held exactly as a `string` is, so
     /// it costs nothing at run time; what it buys is that the set of values is
     /// known, which is what makes a discriminated union decidable.
@@ -414,7 +418,7 @@ pub enum Ty {
     /// through a computed key, is a compile error naming it. That refusal is
     /// what makes the rest of this safe; the alternative would be a cif built
     /// at run time, which is what was measured and rejected.
-    Foreign(Box<ForeignSig>),
+    Foreign(Arc<ForeignSig>),
     /// A module's namespace held as a value: `globalThis.process`,
     /// `typeof import("node:fs")`, `import("./m.ts")` resolved, a field of an
     /// object of them. Each module is one value, so the type says everything
@@ -434,7 +438,7 @@ pub enum Ty {
     /// built. The whole point of `iterate` over `all` is that the rows are not
     /// built until they are asked for, so a `for...of` over one steps sqlite
     /// and a `break` leaves the rest unread.
-    RowIter(Box<Ty>),
+    RowIter(Arc<Ty>),
     /// `SQL`: the postgres connections a program's queries share, over the
     /// protocol rather than over libpq. What decides that is in
     /// `NEXT-POSTGRES.md` and it is not speed: libpq reads a row for nothing,
@@ -460,7 +464,7 @@ pub enum Ty {
     SqlConn,
     /// A postgres statement, carrying the type of the row it answers, which is
     /// what `Statement` is for sqlite and for the same reason.
-    PgStatement(Box<Ty>),
+    PgStatement(Arc<Ty>),
     /// `StatementSync`, carrying the type of the row it answers.
     ///
     /// That parameter is the whole reason this is not one row in `BUILTINS`.
@@ -470,7 +474,7 @@ pub enum Ty {
     /// text the compiler cannot read answers node's own
     /// `Record<string, SQLOutputValue>` instead, and the same members serve
     /// both.
-    Statement(Box<Ty>),
+    Statement(Arc<Ty>),
     /// A Web Crypto key: the bytes of a secret one or the `EVP_PKEY` of an
     /// asymmetric one, plus what it is for.
     ///
@@ -502,11 +506,11 @@ pub enum Ty {
     /// body's `return` hands back once, and what `next(v)` sends in to the
     /// `yield` it resumes. Each crosses as bits tagged with its own type's
     /// operations, so a reader holding another type converts where it reads.
-    Gen(Box<Ty>, Box<Ty>, Box<Ty>),
+    Gen(Arc<Ty>, Arc<Ty>, Arc<Ty>),
     /// What an `async function*` returns. The same state machine, suspending
     /// at `await` as well as at `yield`, so a step is a promise rather than a
     /// value and the scheduler drives the gaps between yields.
-    AsyncGen(Box<Ty>),
+    AsyncGen(Arc<Ty>),
     /// A console: the pair of streams it writes to, and the group depth it
     /// keeps. The global `console` is one of these over descriptors 1 and 2,
     /// and `new Console(out, err)` is another; both run the same code, which
@@ -594,12 +598,12 @@ pub enum Ty {
     /// the two shapes; underneath they are the same queue over the same
     /// source. It carries its chunk type for the reason the web one does: a
     /// file's chunks are `Buffer`s and a program's own may not be.
-    Readable(Box<Ty>),
+    Readable(Arc<Ty>),
     /// `node:stream`'s own `Writable`, which is a `WritableStream` and a set
     /// of listeners. The web one is asked for one chunk at a time and this one
     /// says so through `write`'s answer and a `drain` event, which is the
     /// whole difference between the two shapes.
-    Writable(Box<Ty>),
+    Writable(Arc<Ty>),
     /// An open descriptor with an owner. `open` answers one, `close` gives the
     /// descriptor back, and dropping the last reference closes it too, so a
     /// handle cannot outlive its file the way a bare number can.
@@ -675,7 +679,7 @@ pub enum Ty {
     /// by name where the constructor is written: a frame holds the value
     /// through the counting operations for its type, and a bare double has
     /// none.
-    AsyncLocalStorage(Box<Ty>),
+    AsyncLocalStorage(Arc<Ty>),
     /// `AsyncResource`, which is the same context chain under node's other
     /// name: what it holds is the context in force where it was made.
     AsyncResource,
@@ -704,7 +708,7 @@ pub enum Ty {
     /// be in the type; `Worker<In, Out>` is `TS2558` under `tsc --strict`,
     /// which the same program has to pass. That is why this holds two types
     /// rather than taking two arguments.
-    Worker(Box<Ty>, Box<Ty>),
+    Worker(Arc<Ty>, Arc<Ty>),
     /// The other end of that conversation, which is what a worker's own file
     /// reaches through `parentPort`.
     ///
@@ -714,12 +718,12 @@ pub enum Ty {
     ///
     /// The pair is this end's, so it is the `Worker`'s swapped: what the
     /// worker sends is what its parent's listener is handed.
-    MessagePort(Box<Ty>, Box<Ty>),
+    MessagePort(Arc<Ty>, Arc<Ty>),
     /// A port's `MessageEvent<T>`, whose `data` is what crossed. A socket's
     /// `MessageEvent` is the other one, its `data` being text or bytes by the
     /// socket's `binaryType`; one `TsEvent` holds either, so the two share
     /// the surface and differ in what `data` answers.
-    PortEvent(Box<Ty>),
+    PortEvent(Arc<Ty>),
     /// `new MessageChannel()`: two ports joined to each other with no thread
     /// between them.
     ///
@@ -729,7 +733,7 @@ pub enum Ty {
     /// annotation on the `message` listener at each end, exactly as a worker's
     /// is; the difference is that a channel has no file to key it by, so it is
     /// keyed by the `new` expression that made it.
-    MessageChannel(Box<Ty>, Box<Ty>),
+    MessageChannel(Arc<Ty>, Arc<Ty>),
     /// A value the page holds, which is what every `tsllvm:dom` call takes
     /// and answers ([../../../docs/design/wasm.md](../../../docs/design/wasm.md)).
     ///
@@ -824,10 +828,10 @@ pub enum Ty {
     /// it publishes: node's own declarations are generic in exactly that, and
     /// a subscriber that is handed an `unknown` would have to narrow a value
     /// the publisher wrote out three lines earlier.
-    Channel(Box<Ty>),
+    Channel(Arc<Ty>),
     /// The five channels a `tracingChannel` is, carrying the same message type
     /// so that `channels.start` answers a `Channel` of it.
-    TracingChannel(Box<Ty>),
+    TracingChannel(Arc<Ty>),
     /// A `ReadableStream<T>`, which WinterTC requires and which four surfaces
     /// are defined in terms of: `Request.body` and `Response.body`, the
     /// encoding streams, `fetch`, and TC55's `Socket`.
@@ -839,18 +843,18 @@ pub enum Ty {
     /// `for await` lowers to, a promise per step and a question about whether
     /// it was the last, so the loop is an arm in a match rather than a second
     /// lowering.
-    ReadableStream(Box<Ty>),
+    ReadableStream(Arc<Ty>),
     /// The reader a stream is locked to. An object of its own rather than the
     /// stream under a second type, which is what `Socket` and `Listener` are:
     /// what the second object buys is that a reader which has given its lock
     /// back is finished, and using it again is a `TypeError` rather than a read
     /// that happens to work because the stream never stopped being itself.
-    StreamReader(Box<Ty>),
+    StreamReader(Arc<Ty>),
     /// The controller a program's own stream is filled through, which is the
     /// stream under a second type the way `Socket` and `Listener` are: nothing
     /// at run time tells them apart, and what the split buys is that
     /// `controller.getReader()` does not compile.
-    StreamController(Box<Ty>),
+    StreamController(Arc<Ty>),
     /// A `WritableStream<T>`, and the writer that holds its lock. The same
     /// argument from the other end of a pipe: a sink is asked for one chunk at
     /// a time and `desiredSize` is what says whether it wants another.
@@ -858,8 +862,8 @@ pub enum Ty {
     /// The writer is an object of its own for the reason the reader is: one
     /// that has given its lock back is finished with, and using it again is a
     /// `TypeError` rather than a write that happens to work.
-    WritableStream(Box<Ty>),
-    StreamWriter(Box<Ty>),
+    WritableStream(Arc<Ty>),
+    StreamWriter(Arc<Ty>),
     /// The controller a sink is handed, which is the writable under a second
     /// type exactly as a readable's controller is the readable.
     ///
@@ -873,11 +877,11 @@ pub enum Ty {
     /// `ReadableStream<In>` piped through one answers a `ReadableStream<Out>`,
     /// which is a return type that depends on an argument and so is the one
     /// stream member the table cannot spell.
-    TransformStream(Box<Ty>, Box<Ty>),
+    TransformStream(Arc<Ty>, Arc<Ty>),
     /// What a transformer enqueues through, which is the readable half under a
     /// second type. `terminate` is that half's `close` and the other three
     /// members are its controller's, so there is no object here of its own.
-    TransformController(Box<Ty>),
+    TransformController(Arc<Ty>),
     /// The Encoding Standard's two streams, which are a `TransformStream` at
     /// run time and not one by name: `TextDecoderStream` also answers
     /// `encoding`, `fatal` and `ignoreBOM`, which are the decoder's own.
@@ -974,7 +978,7 @@ pub enum Ty {
     ///
     /// A general `A | B` would subsume it and is a much larger thing. This is
     /// the same kind of special-cased union `Opt` and `StrSet` already are.
-    Awaitable(Box<Ty>),
+    Awaitable(Arc<Ty>),
     /// `AbortController` and the `AbortSignal` it owns. Two types and one
     /// object: `.signal` is the identity, and nothing at run time tells them
     /// apart, so the distinction is entirely the type checker's.
@@ -983,7 +987,7 @@ pub enum Ty {
     /// A scope that owns the tasks started inside it. Leaving the scope waits
     /// for them, and an error in one cancels the rest, so no task outlives the
     /// `taskGroup` that started it.
-    Group(Box<Ty>),
+    Group(Arc<Ty>),
     /// The scope `tsllvm:parallel`'s `scope` hands its body, which owns the
     /// tasks `spawn` starts on the pool.
     ///
@@ -1300,7 +1304,7 @@ pub struct FnTy {
     /// it is, is not: it is the view the body reads `this` through, which
     /// names the same members whichever layout the object is, and a type
     /// naming itself in a member would have no key otherwise.
-    pub this_param: Option<Box<Ty>>,
+    pub this_param: Option<Arc<Ty>>,
 }
 
 /// Parameter positions shared by call checking, overload selection and
@@ -1420,7 +1424,7 @@ impl FnTy {
     /// checked against nothing, which is what the name means in TypeScript.
     pub fn any_fn() -> FnTy {
         FnTy {
-            params: vec![Ty::Array(Box::new(Ty::Unknown))],
+            params: vec![Ty::Array(Arc::new(Ty::Unknown))],
             ret: Ty::Unknown,
             properties: None,
             construct: false, callable_constructor: false, abstract_construct: false,
@@ -1725,7 +1729,7 @@ impl Ty {
     /// The element type of an array, if this is one.
     pub fn into_elem(self) -> Option<Ty> {
         match self {
-            Ty::Array(e) => Some(*e),
+            Ty::Array(e) => Some(Arc::unwrap_or_clone(e)),
             // `arguments` is a `TsArray` of `unknown` under its own name, so a
             // spread of one walks the same payload: `body(self, ...arguments)`
             // in `dual` is the shape that needs it.
@@ -1766,7 +1770,7 @@ impl Ty {
             Ty::NumSet(_) => Ty::Num,
             Ty::BoolLit(_) => Ty::Bool,
             Ty::UniqueSym(_) => Ty::Symbol,
-            Ty::Opt(t, n) => Ty::Opt(Box::new(t.widen_lits()), *n),
+            Ty::Opt(t, n) => Ty::Opt(Arc::new(t.widen_lits()), *n),
             other => other.clone(),
         }
     }
@@ -1813,22 +1817,22 @@ impl Ty {
 
     pub fn opt_with(self, n: Nullish) -> Ty {
         match self {
-            Ty::Null if n.undef => Ty::Opt(Box::new(Ty::Null), Nullish { null: true, undef: true }),
-            Ty::Undef if n.null => Ty::Opt(Box::new(Ty::Null), Nullish { null: true, undef: true }),
+            Ty::Null if n.undef => Ty::Opt(Arc::new(Ty::Null), Nullish { null: true, undef: true }),
+            Ty::Undef if n.null => Ty::Opt(Arc::new(Ty::Null), Nullish { null: true, undef: true }),
             Ty::Null | Ty::Undef => self,
             // `unknown` already admits both: `undefined` is the null pointer
             // it may be and `null` is one of the six shapes. Wrapping it would
             // give one set of values two spellings that compare unequal.
             Ty::Unknown | Ty::Any => self,
             Ty::Opt(t, m) => Ty::Opt(t, m.union(n)),
-            other => Ty::Opt(Box::new(other), n),
+            other => Ty::Opt(Arc::new(other), n),
         }
     }
 
     /// A generator of `elem` whose body returns nothing and reads nothing it
     /// is sent, which is every generator whose type said only what it yields.
     pub fn generator(elem: Ty) -> Ty {
-        Ty::Gen(Box::new(elem), Box::new(Ty::Void), Box::new(Ty::Unknown))
+        Ty::Gen(Arc::new(elem), Arc::new(Ty::Void), Arc::new(Ty::Unknown))
     }
 
     /// The `value` of the step a generator returning this ends on: what its
@@ -1860,7 +1864,7 @@ impl Ty {
         match self {
             Ty::Undef => Ty::Never,
             Ty::Opt(t, n) if n.undef => {
-                if n.null { Ty::Opt(t, Nullish::NULL) } else { *t }
+                if n.null { Ty::Opt(t, Nullish::NULL) } else { Arc::unwrap_or_clone(t) }
             }
             other => other,
         }
@@ -2846,18 +2850,18 @@ impl Ty {
     /// A worker carrying what crosses each way: what `postMessage` on this
     /// handle takes, and what its `message` listener is handed.
     pub fn worker(to: Ty, from: Ty) -> Ty {
-        Ty::Worker(Box::new(to), Box::new(from))
+        Ty::Worker(Arc::new(to), Arc::new(from))
     }
 
     /// The same pair from the worker's own side, which is the parent's
     /// swapped: what the worker sends is what the parent's listener is handed.
     pub fn message_port(to: Ty, from: Ty) -> Ty {
-        Ty::MessagePort(Box::new(to), Box::new(from))
+        Ty::MessagePort(Arc::new(to), Arc::new(from))
     }
 
     /// A channel carrying the pair its two ends read opposite ways round.
     pub fn message_channel(a: Ty, b: Ty) -> Ty {
-        Ty::MessageChannel(Box::new(a), Box::new(b))
+        Ty::MessageChannel(Arc::new(a), Arc::new(b))
     }
 }
 
@@ -2896,13 +2900,13 @@ pub fn builtin_named(name: &str) -> Option<Ty> {
     // the narrowing keeps the member rather than this, so
     // `string | Promise<string>` narrows to `Promise<string>`.
     if name == "Promise" {
-        return Some(Ty::Promise(Box::new(Ty::Unknown)));
+        return Some(Ty::Promise(Arc::new(Ty::Unknown)));
     }
     if name == "Map" {
-        return Some(Ty::Map(Box::new(Ty::Any), Box::new(Ty::Any)));
+        return Some(Ty::Map(Arc::new(Ty::Any), Arc::new(Ty::Any)));
     }
     if name == "Set" {
-        return Some(Ty::Set(Box::new(Ty::Any)));
+        return Some(Ty::Set(Arc::new(Ty::Any)));
     }
     // The same, for the two that carry what crosses a port: a worker is a
     // worker whatever it sends, and the pair is the checker's rather than
@@ -3080,8 +3084,8 @@ pub fn unknown_members() -> Vec<Ty> {
         Ty::Num,
         Ty::Bool,
         Ty::Null,
-        Ty::Array(Box::new(Ty::Unknown)),
-        Ty::Dict(Box::new(Ty::Unknown)),
+        Ty::Array(Arc::new(Ty::Unknown)),
+        Ty::Dict(Arc::new(Ty::Unknown)),
     ]
 }
 
@@ -3143,9 +3147,9 @@ pub fn unknown_member_for(t: &Ty) -> Option<Ty> {
         Ty::Num => Some(Ty::Num),
         Ty::Bool => Some(Ty::Bool),
         Ty::Null => Some(Ty::Null),
-        Ty::Array(e) if describable(e) => Some(Ty::Array(Box::new(Ty::Unknown))),
-        Ty::Tuple(items) if items.iter().all(describable) => Some(Ty::Array(Box::new(Ty::Unknown))),
-        Ty::Dict(_) => Some(Ty::Dict(Box::new(Ty::Unknown))),
+        Ty::Array(e) if describable(e) => Some(Ty::Array(Arc::new(Ty::Unknown))),
+        Ty::Tuple(items) if items.iter().all(describable) => Some(Ty::Array(Arc::new(Ty::Unknown))),
+        Ty::Dict(_) => Some(Ty::Dict(Arc::new(Ty::Unknown))),
         other if boxable(other) => Some(Ty::Described),
         _ => None,
     }
@@ -3597,15 +3601,16 @@ mod tests {
     }
 
     use super::{FnTy, Ty};
+    use std::sync::Arc;
     use std::collections::{BTreeSet, HashSet};
 
     #[test]
     fn function_keys_preserve_receiver_slots() {
         let plain = FnTy::new(vec![Ty::Num], Ty::Str);
         let mut method = plain.clone();
-        method.this_param = Some(Box::new(Ty::Unknown));
+        method.this_param = Some(Arc::new(Ty::Unknown));
         let mut viewed = method.clone();
-        viewed.this_param = Some(Box::new(Ty::Str));
+        viewed.this_param = Some(Arc::new(Ty::Str));
         let signatures = [plain, method, viewed];
         let hashed: HashSet<_> = signatures.iter().cloned().collect();
         let ordered: BTreeSet<_> = signatures.into_iter().collect();

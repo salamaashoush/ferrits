@@ -21,6 +21,7 @@
 //! expression, or a `const` bound to one. That is the same pair `src/regex/`
 //! uses and for the same reason, and anything else is refused by name.
 
+use std::sync::Arc;
 use oxc_ast::ast::{Expression, NewExpression, ObjectPropertyKind};
 
 use crate::ty::Ty;
@@ -68,7 +69,7 @@ impl Value {
             Kind::Str => Ty::Str,
             Kind::Num => Ty::Num,
             Kind::Bool => Ty::Bool,
-            Kind::StrList => Ty::Array(Box::new(Ty::Str)),
+            Kind::StrList => Ty::Array(Arc::new(Ty::Str)),
         }
     }
 }

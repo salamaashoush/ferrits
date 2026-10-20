@@ -7,6 +7,7 @@
 //! for themselves and disagreed, a match result destructuring in one and
 //! not another and `[A, A, ...A[]]` covering its first two in none.
 
+use std::sync::Arc;
 use super::*;
 
 /// Which position is read.
@@ -82,11 +83,11 @@ impl<'a> Infer<'a> {
     /// What a rest element after `from` named positions binds.
     pub(super) fn element_rest(&mut self, obj: &Ty, from: usize) -> Result<Ty, String> {
         Ok(match indexable(obj) {
-            Ty::Any => Ty::Array(Box::new(Ty::Any)),
+            Ty::Any => Ty::Array(Arc::new(Ty::Any)),
             Ty::Error => Ty::Error,
-            Ty::Array(e) | Ty::Gen(e, ..) | Ty::Iter(e) => Ty::Array(e.clone()),
+            Ty::Array(e) | Ty::Gen(e, ..) | Ty::Iter(e) => Ty::Array(Arc::clone(e)),
             Ty::ArrayMin(array, _) => (**array).clone(),
-            Ty::MatchResult => Ty::Array(Box::new(Ty::Str.opt())),
+            Ty::MatchResult => Ty::Array(Arc::new(Ty::Str.opt())),
             // The elements it did not name, which is a tuple of its own and
             // has somewhere to put each type.
             Ty::Tuple(items) => {

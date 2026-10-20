@@ -13,6 +13,7 @@
 //! A third walk marks array accesses whose bounds check is provably redundant
 //! and records the loop shape that proves it.
 
+use std::sync::Arc;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use oxc_ast::ast::*;
@@ -160,13 +161,13 @@ impl FnSig {
     pub fn call_result(&self) -> Ty {
         if self.is_generator {
             return if self.is_async {
-                Ty::AsyncGen(Box::new(self.yields.clone()))
+                Ty::AsyncGen(Arc::new(self.yields.clone()))
             } else {
-                Ty::Gen(Box::new(self.yields.clone()), Box::new(self.ret.clone()), Box::new(self.sent.clone()))
+                Ty::Gen(Arc::new(self.yields.clone()), Arc::new(self.ret.clone()), Arc::new(self.sent.clone()))
             };
         }
         if self.is_async {
-            return Ty::Promise(Box::new(self.ret.clone()));
+            return Ty::Promise(Arc::new(self.ret.clone()));
         }
         self.ret.clone()
     }
@@ -193,7 +194,7 @@ impl FnSig {
             self.rest,
         );
         value.properties = self.properties;
-        value.this_param = self.receiver.clone().map(Box::new);
+        value.this_param = self.receiver.clone().map(Arc::new);
         value
     }
 }
@@ -206,7 +207,7 @@ pub enum IndexKey {
 
 pub(super) fn argument_tail(params: &mut Vec<Ty>, rest: bool, reads_arguments: bool) -> bool {
     if reads_arguments && !rest {
-        params.push(Ty::Array(Box::new(Ty::Any)));
+        params.push(Ty::Array(Arc::new(Ty::Any)));
     }
     rest || reads_arguments
 }
@@ -358,7 +359,7 @@ pub fn shape_rest_slot(a: &Analysis, i: u32) -> Option<u32> {
 
 /// What the slot `shape_rest_slot` names holds.
 pub fn rest_ty() -> Ty {
-    Ty::Dict(Box::new(Ty::Unknown)).opt()
+    Ty::Dict(Arc::new(Ty::Unknown)).opt()
 }
 
 /// The same for a layout this analysis holds, with `shape_tracks_presence`'s
@@ -1526,7 +1527,7 @@ impl Analysis {
     /// a set of offsets and pays nothing.
     pub fn shape_ty(&self, i: u32) -> Ty {
         if let Some(value) = &self.shapes[i as usize].index_value {
-            return Ty::Indexed { object: Box::new(Ty::Iface(i)), value: Box::new(value.clone()) };
+            return Ty::Indexed { object: Arc::new(Ty::Iface(i)), value: Arc::new(value.clone()) };
         }
         if self.is_method_shape(i) || self.viewed.contains(&i) { Ty::Iface(i) } else { Ty::Shape(i) }
     }
@@ -1541,19 +1542,19 @@ impl Analysis {
         }
         match t {
             Ty::Shape(i) if self.viewed.contains(i) => Ty::Iface(*i),
-            Ty::Opt(inner, n) => Ty::Opt(Box::new(self.viewed_ty(inner)), *n),
-            Ty::Array(e) => Ty::Array(Box::new(self.viewed_ty(e))),
-            Ty::ArrayMin(e, minimum) => Ty::ArrayMin(Box::new(self.viewed_ty(e)), *minimum),
+            Ty::Opt(inner, n) => Ty::Opt(Arc::new(self.viewed_ty(inner)), *n),
+            Ty::Array(e) => Ty::Array(Arc::new(self.viewed_ty(e))),
+            Ty::ArrayMin(e, minimum) => Ty::ArrayMin(Arc::new(self.viewed_ty(e)), *minimum),
             Ty::Indexed { object, value } => Ty::Indexed {
-                object: Box::new(self.viewed_ty(object)), value: Box::new(self.viewed_ty(value)),
+                object: Arc::new(self.viewed_ty(object)), value: Arc::new(self.viewed_ty(value)),
             },
-            Ty::Dict(e) => Ty::Dict(Box::new(self.viewed_ty(e))),
-            Ty::Set(e) => Ty::Set(Box::new(self.viewed_ty(e))),
-            Ty::Promise(e) => Ty::Promise(Box::new(self.viewed_ty(e))),
-            Ty::Iter(e) => Ty::Iter(Box::new(self.viewed_ty(e))),
-            Ty::Gen(e, r, n) => Ty::Gen(Box::new(self.viewed_ty(e)), Box::new(self.viewed_ty(r)), Box::new(self.viewed_ty(n))),
-            Ty::AsyncGen(e) => Ty::AsyncGen(Box::new(self.viewed_ty(e))),
-            Ty::Map(k, v) => Ty::Map(Box::new(self.viewed_ty(k)), Box::new(self.viewed_ty(v))),
+            Ty::Dict(e) => Ty::Dict(Arc::new(self.viewed_ty(e))),
+            Ty::Set(e) => Ty::Set(Arc::new(self.viewed_ty(e))),
+            Ty::Promise(e) => Ty::Promise(Arc::new(self.viewed_ty(e))),
+            Ty::Iter(e) => Ty::Iter(Arc::new(self.viewed_ty(e))),
+            Ty::Gen(e, r, n) => Ty::Gen(Arc::new(self.viewed_ty(e)), Arc::new(self.viewed_ty(r)), Arc::new(self.viewed_ty(n))),
+            Ty::AsyncGen(e) => Ty::AsyncGen(Arc::new(self.viewed_ty(e))),
+            Ty::Map(k, v) => Ty::Map(Arc::new(self.viewed_ty(k)), Arc::new(self.viewed_ty(v))),
             Ty::Tuple(items) => {
                 let mut out = crate::ty::TupleTy::default();
                 let required = items.required_count();
@@ -1566,8 +1567,8 @@ impl Analysis {
                 let mut g = (**f).clone();
                 g.params = g.params.iter().map(|p| self.viewed_ty(p)).collect();
                 g.ret = self.viewed_ty(&g.ret);
-                g.this_param = g.this_param.as_ref().map(|t| Box::new(self.viewed_ty(t)));
-                Ty::Fn(Box::new(g))
+                g.this_param = g.this_param.as_ref().map(|t| Arc::new(self.viewed_ty(t)));
+                Ty::Fn(Arc::new(g))
             }
             other => other.clone(),
         }
@@ -1630,9 +1631,9 @@ impl Analysis {
                 *ctor = ctor.iter().map(&map).collect();
             }
             if let Some(surface) = &mut c.constructor_surface
-                && let Ty::Fn(f) = map(&Ty::Fn(Box::new(surface.clone())))
+                && let Ty::Fn(f) = map(&Ty::Fn(Arc::new(surface.clone())))
             {
-                *surface = *f;
+                *surface = Arc::unwrap_or_clone(f);
             }
         }
         for sh in &mut a.shapes {
@@ -1691,8 +1692,8 @@ impl Analysis {
             e.margs = e.margs.iter().map(&map).collect();
         }
         for s in a.class_base_signatures.values_mut() {
-            if let Ty::Fn(f) = map(&Ty::Fn(Box::new(s.clone()))) {
-                *s = *f;
+            if let Ty::Fn(f) = map(&Ty::Fn(Arc::new(s.clone()))) {
+                *s = Arc::unwrap_or_clone(f);
             }
         }
         a.tuple_shape = a
@@ -3727,9 +3728,9 @@ impl Lambda {
     /// generator a coroutine body is driven through.
     pub fn call_result(&self) -> Ty {
         match (self.is_generator, self.is_async) {
-            (true, false) => Ty::Gen(Box::new(self.yields.clone()), Box::new(self.ret.clone()), Box::new(self.sent.clone())),
-            (true, true) => Ty::AsyncGen(Box::new(self.yields.clone())),
-            (false, true) => Ty::Promise(Box::new(self.ret.clone())),
+            (true, false) => Ty::Gen(Arc::new(self.yields.clone()), Arc::new(self.ret.clone()), Arc::new(self.sent.clone())),
+            (true, true) => Ty::AsyncGen(Arc::new(self.yields.clone())),
+            (false, true) => Ty::Promise(Arc::new(self.ret.clone())),
             (false, false) => self.ret.clone(),
         }
     }
@@ -5406,23 +5407,23 @@ fn erase_ty(t: &mut Ty) {
         | Ty::Promise(e)
         | Ty::Iter(e)
         | Ty::AsyncGen(e)
-        | Ty::Group(e) => erase_ty(e),
+        | Ty::Group(e) => erase_ty(Arc::make_mut(e)),
         Ty::Gen(e, r, n) => {
-            erase_ty(e);
-            erase_ty(r);
-            erase_ty(n);
+            erase_ty(Arc::make_mut(e));
+            erase_ty(Arc::make_mut(r));
+            erase_ty(Arc::make_mut(n));
         }
-        Ty::Opt(e, _) => erase_ty(e),
+        Ty::Opt(e, _) => erase_ty(Arc::make_mut(e)),
         Ty::Map(k, v) => {
-            erase_ty(k);
-            erase_ty(v);
+            erase_ty(Arc::make_mut(k));
+            erase_ty(Arc::make_mut(v));
         }
-        Ty::Dict(v) => erase_ty(v),
-        Ty::Indexed { object, value } => { erase_ty(object); erase_ty(value); }
+        Ty::Dict(v) => erase_ty(Arc::make_mut(v)),
+        Ty::Indexed { object, value } => { erase_ty(Arc::make_mut(object)); erase_ty(Arc::make_mut(value)); }
         Ty::Tuple(ts) => ts.iter_mut().for_each(erase_ty),
         Ty::Fn(f) => {
-            f.params.iter_mut().for_each(erase_ty);
-            erase_ty(&mut f.ret);
+            Arc::make_mut(f).params.iter_mut().for_each(erase_ty);
+            erase_ty(&mut Arc::make_mut(f).ret);
         }
         _ => {}
     }

@@ -16,6 +16,7 @@
 //! significant digits and a percent's zero are all ICU's to decide. A table of
 //! them on this side would be a second place to be wrong.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -181,7 +182,7 @@ fn locale_list<'a>(
     one: &'static str,
     many: &'static str,
 ) -> R<(RValue, Ty, Repr)> {
-    let out = Ty::Array(Box::new(Ty::Str));
+    let out = Ty::Array(Arc::new(Ty::Str));
     let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
         let rv = b.rt_call(many, vec![Operand::Const(Const::Undef)], out.clone(), Repr::F64);
         return Ok((rv, out, Repr::F64));

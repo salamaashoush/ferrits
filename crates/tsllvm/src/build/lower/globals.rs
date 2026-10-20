@@ -1,6 +1,7 @@
 //! The global functions: `parseInt`, `isNaN`, `String`, `setTimeout` and the
 //! rest of what is callable without naming an object.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -113,7 +114,7 @@ pub fn structured_clone<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, R
     // wherever the value reaches it the walk finds the moved buffer and copies
     // nothing.
     let opts = cx.call.arguments.get(1).and_then(|a| a.as_expression());
-    let want = Ty::Array(Box::new(Ty::ArrayBuffer));
+    let want = Ty::Array(Arc::new(Ty::ArrayBuffer));
     let transfers = b
         .option_as(opts, "transfer", &want, Repr::F64, cx.span)?
         .unwrap_or(Operand::Const(Const::Undef));

@@ -1,12 +1,13 @@
 //! Member access: `a.b`, `a[i]`, and the optional chain that stops at the first
 //! `null` rather than reading through it.
 
+use std::sync::Arc;
 use super::*;
 
 /// The type a getter defined on a function is held at: no parameters, and
 /// an `unknown` answered, whatever it was written to answer.
 pub(in crate::build) fn function_getter() -> Ty {
-    Ty::Fn(Box::new(crate::ty::FnTy::new(Vec::new(), Ty::Unknown)))
+    Ty::Fn(Arc::new(crate::ty::FnTy::new(Vec::new(), Ty::Unknown)))
 }
 
 impl<'a> Builder<'a> {
@@ -1494,7 +1495,7 @@ impl<'a> Builder<'a> {
         let Ty::Array(elem) = ty.inner().clone() else {
             return err(self.file, Span::default(), "an enum's keys and values are arrays");
         };
-        let elem = *elem;
+        let elem = Arc::unwrap_or_clone(elem);
         let elem_repr = self.elem_r(&elem);
         let entries = self.a.enums[of].object_entries();
         let mut items = Vec::new();
@@ -1548,7 +1549,7 @@ impl<'a> Builder<'a> {
                     Operand::Const(Const::Str(i))
                 })
                 .collect();
-            let arr_ty = Ty::Array(Box::new(Ty::Str));
+            let arr_ty = Ty::Array(Arc::new(Ty::Str));
             let table = self.into_temp(
                 RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items, on_stack: false },
                 arr_ty.clone(),

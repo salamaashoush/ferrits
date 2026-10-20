@@ -22,6 +22,7 @@
 //! listener signature, so it is refused by name. That is the same rule the
 //! rest of this compiler follows and it is what makes the table usable at all.
 
+use std::sync::Arc;
 use super::*;
 
 pub struct Event {
@@ -82,7 +83,7 @@ macro_rules! ev_ty {
     // `void` receiver, so a parameter that is a function of the real one needs
     // an arm here.
     ($r:expr, Sent) => { crate::api::sent_to($r.recv()) };
-    ($r:expr, PortEvent) => { Ty::PortEvent(Box::new(crate::api::sent_to($r.recv()))) };
+    ($r:expr, PortEvent) => { Ty::PortEvent(Arc::new(crate::api::sent_to($r.recv()))) };
     // Every remaining shape, handed to `t!` whole. Many tokens rather than one
     // tree, because a type spelled with angle brackets is several and `t!` is
     // the half that knows them: `Null<Num>` reaches here as four.
@@ -456,7 +457,7 @@ pub fn is_dom_method(name: &str) -> bool {
 /// The listener type for an event, which is what a lambda at the call is
 /// checked against.
 pub fn listener_ty(r: &mut dyn Ret, e: &Event) -> Ty {
-    Ty::Fn(Box::new(crate::ty::FnTy::new((e.params)(r), Ty::Void)))
+    Ty::Fn(Arc::new(crate::ty::FnTy::new((e.params)(r), Ty::Void)))
 }
 
 /// The same, for the builder, which cannot intern: the checker has already
@@ -520,7 +521,7 @@ pub fn listener_ty_built(a: &crate::infer::Analysis, e: &Event, recv: &Ty) -> Ty
         fn proves(&self, _: usize) -> Option<Ty> { None }
     }
     let mut r = Built(a, recv);
-    Ty::Fn(Box::new(crate::ty::FnTy::new((e.params)(&mut r), Ty::Void)))
+    Ty::Fn(Arc::new(crate::ty::FnTy::new((e.params)(&mut r), Ty::Void)))
 }
 
 pub fn count() -> usize {

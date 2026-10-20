@@ -1,6 +1,7 @@
 //! Pass A over a call: what `f(x)`, `new C(x)` and a builtin's static answer,
 //! and the shape an options argument has to have.
 
+use std::sync::Arc;
 use super::*;
 
 use crate::ty::ArgumentTypes;
@@ -408,7 +409,7 @@ impl<'a> Infer<'a> {
             return Ty::Void;
         }
         let cell = Ty::Sum(self.intern_sum(crate::api::sqlite::output_members()));
-        let want = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![cell.clone(); n], cell.clone())));
+        let want = Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![cell.clone(); n], cell.clone())));
         // The expectation types the parameters, and what comes back is checked
         // on its return rather than as a whole function type. A body answering
         // `number | null` is a perfectly good column value and is not the
@@ -488,7 +489,7 @@ impl<'a> Infer<'a> {
                 return Ty::Error;
             };
             return match crate::api::ffi::one_signature(sym.value.as_str(), defs) {
-                Ok(sig) => Ty::Foreign(Box::new(sig)),
+                Ok(sig) => Ty::Foreign(Arc::new(sig)),
                 Err(why) => {
                     self.err(defs.span(), why);
                     Ty::Error
@@ -511,7 +512,7 @@ impl<'a> Infer<'a> {
             .map(|s| Field {
                 optional: false,
                 name: s.symbol.clone(),
-                ty: Ty::Foreign(Box::new(s)),
+                ty: Ty::Foreign(Arc::new(s)),
                 repr: Repr::F64,
             })
             .collect();
@@ -554,7 +555,7 @@ impl<'a> Infer<'a> {
             self.err(span, "`registerCallback` takes a function and its signature");
         }
         let params: Vec<Ty> = sig.params.iter().map(|c| c.ts()).collect();
-        let want = Ty::Fn(Box::new(crate::ty::FnTy::new(params, sig.ret.ts())));
+        let want = Ty::Fn(Arc::new(crate::ty::FnTy::new(params, sig.ret.ts())));
         let got = self.tc_expr(fnexpr, Some(&want));
         if let Ty::Fn(f) = got.inner() {
             if f.params.len() != sig.params.len() {
@@ -705,7 +706,7 @@ impl<'a> Infer<'a> {
         let cell = Ty::Sum(self.intern_sum(crate::api::sqlite::output_members()));
         let mut params = vec![acc.clone()];
         params.extend(std::iter::repeat_n(cell.clone(), n - 1));
-        let want = Ty::Fn(Box::new(crate::ty::FnTy::new(params, acc.clone())));
+        let want = Ty::Fn(Arc::new(crate::ty::FnTy::new(params, acc.clone())));
         let got = self.tc_expr(step, Some(&want));
         if let Ty::Fn(f) = got.inner()
             && !f.ret.assignable_to(&acc)
@@ -722,7 +723,7 @@ impl<'a> Infer<'a> {
         }
         if let Some(result) = find("result") {
             let want =
-                Ty::Fn(Box::new(crate::ty::FnTy::new(vec![acc], cell.clone())));
+                Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![acc], cell.clone())));
             let got = self.tc_expr(result, Some(&want));
             if let Ty::Fn(f) = got.inner()
                 && !f.ret.assignable_to(&cell)
@@ -823,7 +824,7 @@ impl<'a> Infer<'a> {
             .map(|s| Field {
                 optional: false,
                 name: s.symbol.clone(),
-                ty: Ty::Foreign(Box::new(s)),
+                ty: Ty::Foreign(Arc::new(s)),
                 repr: Repr::F64,
             })
             .collect();
@@ -841,7 +842,7 @@ impl<'a> Infer<'a> {
         };
         // `[]` with nothing to say what it holds is still `[]` as a document:
         // what an empty list's elements would have been writes nothing.
-        let empty = Ty::Array(Box::new(Ty::Unknown));
+        let empty = Ty::Array(Arc::new(Ty::Unknown));
         let hint = matches!(e.without_parentheses(), Expression::ArrayExpression(a) if a.elements.is_empty()).then_some(&empty);
         let got = self.tc_expr(e, hint);
         // Only undefined suppresses the top-level document. Null has its own
@@ -1038,8 +1039,8 @@ impl<'a> Infer<'a> {
     /// rather than against nothing.
     fn init_hint(t: &Ty) -> Ty {
         match t {
-            Ty::Set(e) => Ty::Array(e.clone()),
-            Ty::Map(k, v) => Ty::Array(Box::new(Ty::tuple(vec![(**k).clone(), (**v).clone()]))),
+            Ty::Set(e) => Ty::Array(Arc::clone(e)),
+            Ty::Map(k, v) => Ty::Array(Arc::new(Ty::tuple(vec![(**k).clone(), (**v).clone()]))),
             other => other.clone(),
         }
     }
@@ -1169,17 +1170,17 @@ impl<'a> Infer<'a> {
     /// A function of no arguments answering nothing, which is what `cancel`,
     /// `close` and `abort` all are here.
     fn takes_nothing(&self) -> Ty {
-        Ty::Fn(Box::new(crate::ty::FnTy::new(Vec::new(), Ty::Void)))
+        Ty::Fn(Arc::new(crate::ty::FnTy::new(Vec::new(), Ty::Void)))
     }
 
     fn takes(&self, params: Vec<Ty>) -> Ty {
-        Ty::Fn(Box::new(crate::ty::FnTy::new(params, Ty::Void)))
+        Ty::Fn(Arc::new(crate::ty::FnTy::new(params, Ty::Void)))
     }
 
     /// The same for a callback the stream waits on, which may answer nothing
     /// or a promise of nothing.
     fn takes_awaited(&self, params: Vec<Ty>) -> Ty {
-        Ty::Fn(Box::new(crate::ty::FnTy::new(params, Ty::Awaitable(Box::new(Ty::Void)))))
+        Ty::Fn(Arc::new(crate::ty::FnTy::new(params, Ty::Awaitable(Arc::new(Ty::Void)))))
     }
 
     /// What a stream carries, off the type argument where one is written.
@@ -1424,10 +1425,10 @@ impl<'a> Infer<'a> {
     /// computed name is a record, which is what holds names known late.
     pub(super) fn headers_init_value(&mut self, e: &'a Expression<'a>, what: &str) {
         let hint = match e.without_parentheses() {
-            Expression::ObjectExpression(_) => Some(Ty::Dict(Box::new(Ty::Str))),
+            Expression::ObjectExpression(_) => Some(Ty::Dict(Arc::new(Ty::Str))),
             Expression::ArrayExpression(_) => {
                 let pair = Ty::Tuple(crate::ty::TupleTy::required(vec![Ty::Str, Ty::Str]));
-                Some(Ty::Array(Box::new(pair)))
+                Some(Ty::Array(Arc::new(pair)))
             }
             _ => self.platform_type("HeadersInit", e.span()),
         };
@@ -1901,7 +1902,7 @@ impl<'a> Infer<'a> {
             );
             return;
         }
-        let cb_ty = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![], Ty::Void)));
+        let cb_ty = Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![], Ty::Void)));
         // Node's other spelling, `{ port, host }` written out, which the
         // lowering reads field by field: what it takes is checked here.
         let options = matches!(
@@ -2008,8 +2009,8 @@ impl<'a> Infer<'a> {
             self.err(n.span, "the options for `new WASI` have to be written out at the call");
             return;
         };
-        let strings = Ty::Array(Box::new(Ty::Str));
-        let record = Ty::Dict(Box::new(Ty::Str));
+        let strings = Ty::Array(Arc::new(Ty::Str));
+        let record = Ty::Dict(Arc::new(Ty::Str));
         for p in &o.properties {
             let ObjectPropertyKind::ObjectProperty(p) = p else {
                 self.err(o.span, "a spread cannot name a `WASI` option");
@@ -2188,7 +2189,7 @@ impl<'a> Infer<'a> {
         // The synthesised `AggregateError` takes the errors first and then
         // what `Error` takes, which its inherited constructor does not say.
         if cname == "AggregateError" && self.a.builtin_error {
-            let errors = Ty::Array(Box::new(Ty::Class("Error".into())));
+            let errors = Ty::Array(Arc::new(Ty::Class("Error".into())));
             let tail = self.a.classes.get("Error").and_then(|c| c.ctor.clone()).unwrap_or_default();
             let mut wants = vec![errors];
             wants.extend(tail);
@@ -2288,7 +2289,7 @@ impl<'a> Infer<'a> {
                 _ => match hint.map(Ty::inner) {
                     Some(Ty::Array(t)) => (**t).clone(),
                     _ => match self.filled_with(super::fill::Empty::Array) {
-                        Some(Ty::Array(t)) => *t,
+                        Some(Ty::Array(t)) => Arc::unwrap_or_clone(t),
                         _ => {
                             self.err(
                                 n.span,
@@ -2319,7 +2320,7 @@ impl<'a> Infer<'a> {
                      `[a, b, c]` is how an array of those elements is written",
                 );
             }
-            return Ty::Array(Box::new(elem));
+            return Ty::Array(Arc::new(elem));
         }
         // `new tty.WriteStream(fd)` and `new tty.ReadStream(fd)`.
         //
@@ -2392,14 +2393,14 @@ impl<'a> Infer<'a> {
             // callback takes:
             // `new Promise<void>((done) => rs.on("end", () => done(undefined)))`.
             let resolve = if t == Ty::Void {
-                Ty::Fn(Box::new(crate::ty::FnTy::with_rest(
+                Ty::Fn(Arc::new(crate::ty::FnTy::with_rest(
                     vec![Ty::Void],
                     Ty::Void,
                     0,
                     false,
                 )))
             } else {
-                Ty::Fn(Box::new(crate::ty::FnTy::new(vec![t.clone()], Ty::Void)))
+                Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![t.clone()], Ty::Void)))
             };
             // An executor may take `reject` as well. A lambda that only names
             // `resolve` still satisfies this, because a function of fewer
@@ -2409,8 +2410,8 @@ impl<'a> Infer<'a> {
             // it takes is undefined.
             // `reject` takes any reason, which node's does, and a handler
             // reads it back out of the `unknown` it travels as.
-            let reject = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![Ty::Unknown], Ty::Void)));
-            let exec = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![resolve, reject], Ty::Void)));
+            let reject = Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![Ty::Unknown], Ty::Void)));
+            let exec = Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![resolve, reject], Ty::Void)));
             match n.arguments.first().and_then(|a| a.as_expression()) {
                 Some(e) => {
                     let got = self.tc_expr(e, Some(&exec));
@@ -2418,7 +2419,7 @@ impl<'a> Infer<'a> {
                 }
                 None => self.err(n.span, "`new Promise` needs an executor"),
             }
-            return Ty::Promise(Box::new(t));
+            return Ty::Promise(Arc::new(t));
         }
         // `new Worker("./work.ts")`, which names an entry point this binary
         // already has rather than a file something goes and loads.
@@ -2621,7 +2622,7 @@ impl<'a> Infer<'a> {
                     ),
                 );
             }
-            return Ty::AsyncLocalStorage(Box::new(store));
+            return Ty::AsyncLocalStorage(Arc::new(store));
         }
         // `new AsyncResource(name)`, whose name is a label node reports to its
         // hooks. There are no hooks here, so it is checked and dropped: what
@@ -2771,7 +2772,7 @@ impl<'a> Infer<'a> {
                 self.err(n.span, format!("`new {cname}` takes a format and nothing else"));
             }
             let bytes = Ty::TypedArray(crate::ty::Prim::U8);
-            return Ty::TransformStream(Box::new(bytes.clone()), Box::new(bytes));
+            return Ty::TransformStream(Arc::new(bytes.clone()), Arc::new(bytes));
         }
         // `new EventTarget()`, `new Event(type, { bubbles, cancelable })` and
         // `new CustomEvent(type, { detail, ... })`.
@@ -3008,8 +3009,8 @@ impl<'a> Infer<'a> {
                             // program iterates either way, and the empty
                             // string is what `false` means: no
                             // `Sec-WebSocket-Protocol` field at all.
-                            "handleProtocols" => Ty::Fn(Box::new(crate::ty::FnTy::new(
-                                vec![Ty::Array(Box::new(Ty::Str)), Ty::IncomingMessage],
+                            "handleProtocols" => Ty::Fn(Arc::new(crate::ty::FnTy::new(
+                                vec![Ty::Array(Arc::new(Ty::Str)), Ty::IncomingMessage],
                                 Ty::Str,
                             ))),
                             // The gate a handshake passes, which is where
@@ -3018,7 +3019,7 @@ impl<'a> Infer<'a> {
                             // a callback; the request is where the other two
                             // are read from, and a callback that may answer
                             // later is a second shape.
-                            "verifyClient" => Ty::Fn(Box::new(crate::ty::FnTy::new(
+                            "verifyClient" => Ty::Fn(Arc::new(crate::ty::FnTy::new(
                                 vec![Ty::IncomingMessage],
                                 Ty::Bool,
                             ))),
@@ -3165,7 +3166,7 @@ impl<'a> Infer<'a> {
         // source, which is a different question and not one anything asks yet.
         if cname == "ReadableStream" {
             let elem = self.chunk_arg(n, 0, "ReadableStream");
-            let ctl = Ty::StreamController(Box::new(elem.clone()));
+            let ctl = Ty::StreamController(Arc::new(elem.clone()));
             match n.arguments.first().and_then(|a| a.as_expression()) {
                 Some(e) => self.stream_source(e, &ctl),
                 None => self.err(
@@ -3179,7 +3180,7 @@ impl<'a> Infer<'a> {
             if n.arguments.len() > 2 {
                 self.err(n.span, "`new ReadableStream` takes a source and a strategy, and nothing after them");
             }
-            return Ty::ReadableStream(Box::new(elem));
+            return Ty::ReadableStream(Arc::new(elem));
         }
         // The writable half, and the same shape: a literal of callbacks read at
         // the call, and a strategy whose high-water mark is what `desiredSize`
@@ -3200,7 +3201,7 @@ impl<'a> Infer<'a> {
             if n.arguments.len() > 2 {
                 self.err(n.span, "`new WritableStream` takes a sink and a strategy, and nothing after them");
             }
-            return Ty::WritableStream(Box::new(elem));
+            return Ty::WritableStream(Arc::new(elem));
         }
         // Bytes in and bytes out, for the same reason a `ReadableStream` is
         // bytes: a transform of anything else would have to infer both halves
@@ -3210,7 +3211,7 @@ impl<'a> Infer<'a> {
         if cname == "TransformStream" {
             let takes = self.chunk_arg(n, 0, "TransformStream");
             let gives = self.chunk_arg(n, 1, "TransformStream");
-            let ctl = Ty::TransformController(Box::new(gives.clone()));
+            let ctl = Ty::TransformController(Arc::new(gives.clone()));
             match n.arguments.first().and_then(|a| a.as_expression()) {
                 Some(e) => self.stream_transformer(e, &takes, &ctl),
                 None => self.err(
@@ -3226,7 +3227,7 @@ impl<'a> Infer<'a> {
             if n.arguments.len() > 3 {
                 self.err(n.span, "`new TransformStream` takes a transformer and two strategies, and nothing after them");
             }
-            return Ty::TransformStream(Box::new(takes), Box::new(gives));
+            return Ty::TransformStream(Arc::new(takes), Arc::new(gives));
         }
         // The decoder already in `runtime/encoding.c` with the chunked path
         // turned on, so the label and the two flags are checked exactly as
@@ -3258,9 +3259,9 @@ impl<'a> Infer<'a> {
                 self.err(n.span, format!("`new {cname}` takes a stream and nothing else"));
             }
             return if readable {
-                Ty::StreamReader(Box::new(elem))
+                Ty::StreamReader(Arc::new(elem))
             } else {
-                Ty::StreamWriter(Box::new(elem))
+                Ty::StreamWriter(Arc::new(elem))
             };
         }
         if cname == "TextDecoderStream" {
@@ -3785,9 +3786,9 @@ impl<'a> Infer<'a> {
             // them the initialiser is the only thing that can say, and node's
             // own types infer from it the same way.
             let want = if cname == "Set" {
-                args.first().map(|t| Ty::Set(Box::new(t.clone())))
+                args.first().map(|t| Ty::Set(Arc::new(t.clone())))
             } else if args.len() >= 2 {
-                Some(Ty::Map(Box::new(args[0].clone()), Box::new(args[1].clone())))
+                Some(Ty::Map(Arc::new(args[0].clone()), Arc::new(args[1].clone())))
             } else {
                 None
             };
@@ -3849,51 +3850,51 @@ impl<'a> Infer<'a> {
                 };
                 self.err(n.span, which.to_string());
                 return if cname == "Set" {
-                    Ty::Set(Box::new(Ty::Num))
+                    Ty::Set(Arc::new(Ty::Num))
                 } else {
-                    Ty::Map(Box::new(Ty::Str), Box::new(Ty::Num))
+                    Ty::Map(Arc::new(Ty::Str), Arc::new(Ty::Num))
                 };
             };
             if cname == "Set" {
                 return match got.inner() {
-                    Ty::Array(e) | Ty::Iter(e) | Ty::Gen(e, ..) => Ty::Set(e.clone()),
-                    Ty::Set(e) => Ty::Set(e.clone()),
-                    Ty::Class(_) if let Some(e) = self.iterable_elem(&got) => Ty::Set(Box::new(e)),
+                    Ty::Array(e) | Ty::Iter(e) | Ty::Gen(e, ..) => Ty::Set(Arc::clone(e)),
+                    Ty::Set(e) => Ty::Set(Arc::clone(e)),
+                    Ty::Class(_) if let Some(e) = self.iterable_elem(&got) => Ty::Set(Arc::new(e)),
                     // A string is iterable and iterates by code point, so
                     // `new Set(".\\+*")` is the set of its characters. That is
                     // what node does and what the builder walks with
                     // `ts_str_chars`, the array `for...of` over a string
                     // already answers with.
-                    Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => Ty::Set(Box::new(Ty::Str)),
+                    Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => Ty::Set(Arc::new(Ty::Str)),
                     other => {
                         self.err(
                             span,
                             format!("`new Set` reads its entries from an array, a string or another `Set`, not from `{}`", self.a.show(other)),
                         );
-                        Ty::Set(Box::new(Ty::Num))
+                        Ty::Set(Arc::new(Ty::Num))
                     }
                 };
             }
             return match got.inner() {
                 Ty::Array(e) | Ty::Iter(e) | Ty::Gen(e, ..) => match e.inner() {
                     Ty::Tuple(items) if items.len() == 2 => {
-                        Ty::Map(Box::new(items[0].clone()), Box::new(items[1].clone()))
+                        Ty::Map(Arc::new(items[0].clone()), Arc::new(items[1].clone()))
                     }
                     other => {
                         self.err(
                             span,
                             format!("`new Map` reads its entries from an array of `[key, value]` pairs, and this is an array of `{}`", self.a.show(other)),
                         );
-                        Ty::Map(Box::new(Ty::Str), Box::new(Ty::Num))
+                        Ty::Map(Arc::new(Ty::Str), Arc::new(Ty::Num))
                     }
                 },
-                Ty::Map(k, v) => Ty::Map(k.clone(), v.clone()),
+                Ty::Map(k, v) => Ty::Map(Arc::clone(k), Arc::clone(v)),
                 other => {
                     self.err(
                         span,
                         format!("`new Map` reads its entries from an array of pairs or another `Map`, not from `{}`", self.a.show(other)),
                     );
-                    Ty::Map(Box::new(Ty::Str), Box::new(Ty::Num))
+                    Ty::Map(Arc::new(Ty::Str), Arc::new(Ty::Num))
                 }
             };
         }
@@ -3907,7 +3908,7 @@ impl<'a> Infer<'a> {
                     self.tc_expr(e, Some(&Ty::Num));
                 }
             }
-            return Ty::Array(Box::new(elem));
+            return Ty::Array(Arc::new(elem));
         }
         // The rest of the Streams Standard, named rather than unknown. A
         // program reaching for one is told what it is waiting on, which is the
@@ -4108,7 +4109,7 @@ impl<'a> Infer<'a> {
                             );
                             return Ty::Error;
                         };
-                        return Ty::Iter(Box::new(Ty::Array(Box::new(x))));
+                        return Ty::Iter(Arc::new(Ty::Array(Arc::new(x))));
                     }
                     _ => {
                         let shown = self.a.show(&t).to_string();
@@ -4139,7 +4140,7 @@ impl<'a> Infer<'a> {
                 return Ty::Error;
             }
             self.tuple_shape(&items);
-            return Ty::Iter(Box::new(Ty::tuple(items)));
+            return Ty::Iter(Arc::new(Ty::tuple(items)));
         }
         if named.is_empty() {
             self.err(span, "`Iterator.zipKeyed` with no sources has nothing to walk");
@@ -4149,7 +4150,7 @@ impl<'a> Infer<'a> {
             .into_iter()
             .map(|(name, ty)| Field { optional: false, name, ty, repr: Repr::Int })
             .collect();
-        Ty::Iter(Box::new(Ty::Shape(self.intern_shape(fields))))
+        Ty::Iter(Arc::new(Ty::Shape(self.intern_shape(fields))))
     }
 
     pub(super) fn tc_surface_call(
@@ -4324,9 +4325,9 @@ impl<'a> Infer<'a> {
                 self.err(span, format!("`typeof {}.{}` needs a declared rest parameter type", member.surface, member.name));
                 return Ty::Error;
             }
-            params[0] = Ty::Array(Box::new(params[0].clone()));
+            params[0] = Ty::Array(Arc::new(params[0].clone()));
         }
-        Ty::Fn(Box::new(crate::ty::FnTy::with_rest(params, ret, min, member.is_rest)))
+        Ty::Fn(Arc::new(crate::ty::FnTy::with_rest(params, ret, min, member.is_rest)))
     }
 
     /// The same, for a method, whose rule may need what it was called on.
@@ -4459,7 +4460,7 @@ impl<'a> Infer<'a> {
             // so an empty one is an empty list of what it takes.
             let hint = match (drops_this && m.name == "apply" && args.len() == 1, recv.inner(), e) {
                 (true, Ty::Fn(f), Expression::ArrayExpression(a)) if a.elements.is_empty() => {
-                    Some(Ty::Array(Box::new(f.params.first().cloned().unwrap_or(Ty::Unknown))))
+                    Some(Ty::Array(Arc::new(f.params.first().cloned().unwrap_or(Ty::Unknown))))
                 }
                 _ => hint,
             };
@@ -4547,7 +4548,7 @@ impl<'a> Infer<'a> {
         let checked = self.checked_type(c.node_id()).or_else(|| self.checked_chain_type(c.node_id()));
         // The receiver read as `any` there and as a promise here: what the
         // paths answer decides it, below.
-        let settled = match checked.map(|t| if self.checked_is_any(t) { Ok(Ty::Promise(Box::new(Ty::Any))) } else { self.lower(c.span, t) }) {
+        let settled = match checked.map(|t| if self.checked_is_any(t) { Ok(Ty::Promise(Arc::new(Ty::Any))) } else { self.lower(c.span, t) }) {
             Some(Ok(t)) => match t.inner() {
                 Ty::Promise(v) => Ok((**v).clone()),
                 other => Err(format!("it is a `{}`", self.a.show(other))),
@@ -4555,7 +4556,7 @@ impl<'a> Infer<'a> {
             Some(Err(why)) => Err(why),
             None => Err("the check stage has no type for it".to_string()),
         };
-        let context = settled.clone().map_or(Ty::Never, |v| Ty::Awaitable(Box::new(v)));
+        let context = settled.clone().map_or(Ty::Never, |v| Ty::Awaitable(Arc::new(v)));
         let mut answers: Vec<(Span, Ty, Option<&'a Expression<'a>>)> = Vec::new();
         let (fulfilled, rejected) = match prop {
             "then" => (c.arguments.first().and_then(|a| a.as_expression()), c.arguments.get(1).and_then(|a| a.as_expression())),
@@ -4572,7 +4573,7 @@ impl<'a> Infer<'a> {
             // A promise that settles with nothing hands its callback nothing:
             // a `void` parameter is not a value and not a parameter LLVM has.
             let params = if *value == Ty::Void { Vec::new() } else { vec![value.clone()] };
-            let cb = Ty::Fn(Box::new(crate::ty::FnTy::new(params, context.clone())));
+            let cb = Ty::Fn(Arc::new(crate::ty::FnTy::new(params, context.clone())));
             let got = self.tc_expr(e, Some(&cb));
             let Ty::Fn(f) = got.inner() else {
                 self.err(e.span(), format!("`then` takes a function, found `{}`", self.a.show(&got)));
@@ -4595,7 +4596,7 @@ impl<'a> Infer<'a> {
         }
         if let Some(e) = rejected {
             let reason = self.catch_reason(e);
-            let cb = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![reason], context)));
+            let cb = Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![reason], context)));
             // The reaction reads the reason out of an `unknown`, whatever the
             // handler reads it as.
             self.throwable(&Ty::Class("Error".into()));
@@ -4623,7 +4624,7 @@ impl<'a> Infer<'a> {
             .into_iter()
             .map(|(span, answer, handler)| {
                 let answer = match answer {
-                    Ty::Promise(r) => *r,
+                    Ty::Promise(r) => Arc::unwrap_or_clone(r),
                     t if t.inner() == &Ty::Void && settled != Ty::Void => Ty::Undef,
                     // A handler answering a value on one path and a promise
                     // of one on another, `(v) => (ok ? v : again())`: the
@@ -4654,7 +4655,7 @@ impl<'a> Infer<'a> {
                 self.err(span, format!("this answers `{}`, but the promise `{prop}` makes settles with `{}`", self.a.show(&answer), self.a.show(&settled)));
             }
         }
-        Ty::Promise(Box::new(settled))
+        Ty::Promise(Arc::new(settled))
     }
 
     /// A handler written at a `then` whose paths answer `settled` or a
@@ -4680,7 +4681,7 @@ impl<'a> Infer<'a> {
         if lam.is_async || lam.is_generator {
             return None;
         }
-        lam.ret = Ty::Promise(Box::new(settled.clone()));
+        lam.ret = Ty::Promise(Arc::new(settled.clone()));
         lam.ret_repr = Repr::F64;
         Some(())
     }
@@ -4707,7 +4708,7 @@ impl<'a> Infer<'a> {
         }
         let quiet = std::mem::replace(&mut self.quiet, true);
         let before = self.quiet_errors;
-        let probe = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![Ty::Unknown], Ty::Never)));
+        let probe = Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![Ty::Unknown], Ty::Never)));
         let probing = std::mem::replace(&mut self.reason_probe, true);
         self.tc_expr(handler, Some(&probe));
         self.reason_probe = probing;
@@ -4787,7 +4788,7 @@ impl<'a> Infer<'a> {
             return Some(resolved);
         };
         match crate::api::typed::answer(&self.a, member, &signature.params) {
-            Ok(ret) => signature.ret = ret,
+            Ok(ret) => Arc::make_mut(&mut signature).ret = ret,
             Err(message) => {
                 self.err(span, message);
                 return Some(Ty::Error);
@@ -4872,7 +4873,7 @@ impl<'a> Infer<'a> {
                 ),
             );
         }
-        Some(Ty::Fn(Box::new(sig.as_value())))
+        Some(Ty::Fn(Arc::new(sig.as_value())))
     }
 
     /// A call through a member, `o.m(...)`: `m` is the member, which is the
@@ -5331,13 +5332,13 @@ impl<'a> Infer<'a> {
                     let of = c.arguments[0].as_expression().and_then(|e| self.enum_value(e)).expect("tested by the guard");
                     let held = self.enum_object_value(&of);
                     return match prop.as_str() {
-                        "keys" => Ty::Array(Box::new(Ty::Str)),
-                        "values" => Ty::Array(Box::new(held)),
+                        "keys" => Ty::Array(Arc::new(Ty::Str)),
+                        "values" => Ty::Array(Arc::new(held)),
                         _ => {
                             let parts = vec![Ty::Str, held];
                             let shape = self.tuple_shape(&parts);
                             self.a.tuple_shape.insert(parts.clone(), shape);
-                            Ty::Array(Box::new(Ty::Tuple(crate::ty::TupleTy::required(parts))))
+                            Ty::Array(Arc::new(Ty::Tuple(crate::ty::TupleTy::required(parts))))
                         }
                     };
                 }
@@ -5389,9 +5390,9 @@ impl<'a> Infer<'a> {
                     }
                     let Some(t) = inferred else {
                         self.err(c.span, "`Array.of` with no arguments needs a type annotation");
-                        return Ty::Array(Box::new(Ty::Num));
+                        return Ty::Array(Arc::new(Ty::Num));
                     };
-                    return Ty::Array(Box::new(t));
+                    return Ty::Array(Arc::new(t));
                 }
                 "Array" if prop == "from" => return self.tc_array_from(c, hint),
                 // A typed array's `from` is `Array.from` into its width: the
@@ -5401,7 +5402,7 @@ impl<'a> Infer<'a> {
                     && p != crate::ty::Prim::U8B
                     && p.elem_ty() != Ty::BigInt =>
                 {
-                    let got = self.tc_array_from(c, Some(&Ty::Array(Box::new(Ty::Num))));
+                    let got = self.tc_array_from(c, Some(&Ty::Array(Arc::new(Ty::Num))));
                     if let Ty::Array(e) = got.inner()
                         && !self.compatible(e, &Ty::Num)
                     {
@@ -5418,7 +5419,7 @@ impl<'a> Infer<'a> {
                         m.span,
                         "`ReadableStream.from` is not built yet; `new ReadableStream({ start(c) { ... } })` is what enqueues a known sequence",
                     );
-                    return Ty::ReadableStream(Box::new(Ty::TypedArray(crate::ty::Prim::U8)));
+                    return Ty::ReadableStream(Arc::new(Ty::TypedArray(crate::ty::Prim::U8)));
                 }
                 // `URL.canParse` and `URL.parse`, which are the two ways
                 // to ask without a `try`. The second answers `null` rather
@@ -5620,7 +5621,7 @@ impl<'a> Infer<'a> {
                     // one reads. The loop passes it only where the
                     // callback declared it, so nothing costs an argument
                     // for a parameter it does not have.
-                    let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                    let hint = Ty::Fn(Arc::new(crate::ty::FnTy::new(
                         vec![e, Ty::Num, recv.clone()],
                         want,
                     )));
@@ -5633,7 +5634,7 @@ impl<'a> Infer<'a> {
                         self.err(cb.span(), "`map` needs a function");
                         return Ty::Error;
                     };
-                    return Ty::Array(Box::new(f.ret.clone()));
+                    return Ty::Array(Arc::new(f.ret.clone()));
                 }
                 "reduce" => {
                     let Some(init) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
@@ -5641,7 +5642,7 @@ impl<'a> Infer<'a> {
                         return Ty::Error;
                     };
                     let acc = self.tc_expr(init, None);
-                    let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                    let hint = Ty::Fn(Arc::new(crate::ty::FnTy::new(
                         vec![acc.clone(), e, Ty::Num, recv.clone()],
                         acc.clone(),
                     )));
@@ -5657,7 +5658,7 @@ impl<'a> Infer<'a> {
                         return Ty::Error;
                     };
                     let acc = self.tc_expr(init, None);
-                    let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                    let hint = Ty::Fn(Arc::new(crate::ty::FnTy::new(
                         vec![acc.clone(), e, Ty::Num, recv.clone()],
                         acc.clone(),
                     )));
@@ -5668,7 +5669,7 @@ impl<'a> Infer<'a> {
                     return acc;
                 }
                 "find" | "findLast" => {
-                    let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                    let hint = Ty::Fn(Arc::new(crate::ty::FnTy::new(
                         vec![e.clone(), Ty::Num, recv.clone()],
                         Ty::Bool,
                     )));
@@ -5690,7 +5691,7 @@ impl<'a> Infer<'a> {
                         return Ty::Error;
                     };
                     let want = hint.and_then(|h| h.inner().clone().into_elem());
-                    let cbh = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                    let cbh = Ty::Fn(Arc::new(crate::ty::FnTy::new(
                         vec![e, Ty::Num, recv.clone()],
                         flat_map_answer(cb, want),
                     )));
@@ -5700,8 +5701,8 @@ impl<'a> Infer<'a> {
                         return Ty::Error;
                     };
                     return match f.ret.inner() {
-                        Ty::Array(inner) => Ty::Array(inner.clone()),
-                        other => Ty::Array(Box::new(other.clone())),
+                        Ty::Array(inner) => Ty::Array(Arc::clone(inner)),
+                        other => Ty::Array(Arc::new(other.clone())),
                     };
                 }
                 // The depth has to be written out, because it is what the
@@ -5727,7 +5728,7 @@ impl<'a> Infer<'a> {
                             1
                         }
                     };
-                    let mut out = Ty::Array(Box::new(e));
+                    let mut out = Ty::Array(Arc::new(e));
                     for _ in 0..depth {
                         match out.inner().clone().into_elem() {
                             Some(inner @ Ty::Array(_)) => out = inner,
@@ -5740,7 +5741,7 @@ impl<'a> Infer<'a> {
                                 for item in items.iter() {
                                     self.collect_member(item.clone(), &mut held);
                                 }
-                                out = Ty::Array(Box::new(self.assemble_union(c.span, held)));
+                                out = Ty::Array(Arc::new(self.assemble_union(c.span, held)));
                                 break;
                             }
                             Some(_) | None => break,
@@ -5769,7 +5770,7 @@ impl<'a> Infer<'a> {
                     }
                     // `splice` answers what it took out and `toSpliced`
                     // answers the array it did not change.
-                    return Ty::Array(Box::new(e));
+                    return Ty::Array(Arc::new(e));
                 }
                 _ => {}
             }
@@ -5788,7 +5789,7 @@ impl<'a> Infer<'a> {
                         Some(t) if t != Ty::Num => t,
                         _ => Ty::Never,
                     };
-                    let cbh = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![e, Ty::Num], want)));
+                    let cbh = Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![e, Ty::Num], want)));
                     let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) else {
                         self.err(c.span, "`map` needs a callback");
                         return Ty::Error;
@@ -5798,7 +5799,7 @@ impl<'a> Infer<'a> {
                         self.err(cb.span(), "`map` needs a function");
                         return Ty::Error;
                     };
-                    return Ty::Iter(Box::new(f.ret.clone()));
+                    return Ty::Iter(Arc::new(f.ret.clone()));
                 }
                 // One level, exactly as the array one flattens: a callback
                 // answering `U[]` is flattened and one answering `U` is
@@ -5812,15 +5813,15 @@ impl<'a> Infer<'a> {
                         Some(t) if t != Ty::Num => Some(t),
                         _ => None,
                     };
-                    let cbh = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![e, Ty::Num], flat_map_answer(cb, want))));
+                    let cbh = Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![e, Ty::Num], flat_map_answer(cb, want))));
                     let got = self.tc_expr(cb, Some(&cbh));
                     let Ty::Fn(f) = got.inner() else {
                         self.err(cb.span(), "`flatMap` needs a function");
                         return Ty::Error;
                     };
                     return match f.ret.inner() {
-                        Ty::Array(inner) => Ty::Iter(inner.clone()),
-                        other => Ty::Iter(Box::new(other.clone())),
+                        Ty::Array(inner) => Ty::Iter(Arc::clone(inner)),
+                        other => Ty::Iter(Arc::new(other.clone())),
                     };
                 }
                 "reduce" => {
@@ -5829,7 +5830,7 @@ impl<'a> Infer<'a> {
                         return Ty::Error;
                     };
                     let acc = self.tc_expr(init, None);
-                    let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                    let hint = Ty::Fn(Arc::new(crate::ty::FnTy::new(
                         vec![acc.clone(), e, Ty::Num],
                         acc.clone(),
                     )));
@@ -5840,7 +5841,7 @@ impl<'a> Infer<'a> {
                     return acc;
                 }
                 "find" => {
-                    let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                    let hint = Ty::Fn(Arc::new(crate::ty::FnTy::new(
                         vec![e.clone(), Ty::Num],
                         Ty::Bool,
                     )));
@@ -5867,7 +5868,7 @@ impl<'a> Infer<'a> {
                 return Ty::Error;
             };
             let acc = self.tc_expr(init, None);
-            let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
+            let hint = Ty::Fn(Arc::new(crate::ty::FnTy::new(
                 vec![acc.clone(), e, Ty::Num],
                 acc.clone(),
             )));
@@ -5890,7 +5891,7 @@ impl<'a> Infer<'a> {
                 // `Never` leaves what the callback answers to its body, which
                 // decides what the reaction does with it: a promise is waited
                 // on before the chain settles and anything else is let go.
-                let cb = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![], Ty::Never)));
+                let cb = Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![], Ty::Never)));
                 let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
                     self.err(m.span, "`finally` takes a callback");
                     return Ty::Error;
@@ -5906,7 +5907,7 @@ impl<'a> Infer<'a> {
                 if matches!(f.ret.inner(), Ty::Unknown | Ty::Any) {
                     self.awaits_unknown();
                 }
-                return Ty::Promise(Box::new(value));
+                return Ty::Promise(Arc::new(value));
             }
         }
 
@@ -5929,9 +5930,9 @@ impl<'a> Infer<'a> {
                     // because calling an async function runs it to its
                     // first suspension point and that is what everything
                     // else here does.
-                    let want = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                    let want = Ty::Fn(Arc::new(crate::ty::FnTy::new(
                         vec![],
-                        Ty::Promise(Box::new(elem)),
+                        Ty::Promise(Arc::new(elem)),
                     )));
                     match c.arguments.first().and_then(|a| a.as_expression()) {
                         Some(e) => {
@@ -5946,7 +5947,7 @@ impl<'a> Infer<'a> {
                     if !c.arguments.is_empty() {
                         self.err(m.span, "`collect` takes no arguments");
                     }
-                    return Ty::Promise(Box::new(Ty::Array(Box::new(elem))));
+                    return Ty::Promise(Arc::new(Ty::Array(Arc::new(elem))));
                 }
                 _ => {
                     self.err(m.span, crate::api::receiver_refusal(&recv, &prop).unwrap_or_else(
@@ -5968,7 +5969,7 @@ impl<'a> Infer<'a> {
                 );
             }
             let step = self.native_step_type(t, Ty::Undef);
-            return Ty::Promise(Box::new(step));
+            return Ty::Promise(Arc::new(step));
         }
 
         if let Ty::ReadableStream(t) = &recv
@@ -5978,7 +5979,7 @@ impl<'a> Infer<'a> {
                 m.span,
                 "`getReader({ mode: \"byob\" })` is the BYOB reader, which is not built yet: `read(view)` answers a view over the caller's own buffer, and that is the aliasing question `subarray` also waits on",
             );
-            return Ty::StreamReader(t.clone());
+            return Ty::StreamReader(Arc::clone(t));
         }
 
         // `pipeThrough` is the one member of a stream whose answer depends
@@ -5992,7 +5993,7 @@ impl<'a> Infer<'a> {
             let elem = (**t).clone();
             let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
                 self.err(m.span, "`pipeThrough` needs a transform to pipe through");
-                return Ty::ReadableStream(Box::new(elem));
+                return Ty::ReadableStream(Arc::new(elem));
             };
             let got = self.tc_expr(e, None);
             let (takes, gives) = match got.inner() {
@@ -6013,7 +6014,7 @@ impl<'a> Infer<'a> {
                             e.span(),
                             format!("`pipeThrough` takes a `readable` and a `writable` to pipe through; this is a {}", self.a.show(other)),
                         );
-                        return Ty::ReadableStream(Box::new(elem));
+                        return Ty::ReadableStream(Arc::new(elem));
                     }
                 },
             };
@@ -6026,7 +6027,7 @@ impl<'a> Infer<'a> {
             if c.arguments.len() > 1 {
                 self.err(m.span, "`pipeThrough` takes a transform and its options, and the options are not built yet");
             }
-            return Ty::ReadableStream(Box::new(gives));
+            return Ty::ReadableStream(Arc::new(gives));
         }
 
         // `decode(bytes, { stream: true })`. The option is read off the
@@ -6087,7 +6088,7 @@ impl<'a> Infer<'a> {
                 };
                 let step = self.native_step_type(t, returned);
                 return if matches!(recv, Ty::AsyncGen(_)) {
-                    Ty::Promise(Box::new(step))
+                    Ty::Promise(Arc::new(step))
                 } else {
                     step
                 };
@@ -6193,7 +6194,7 @@ impl<'a> Infer<'a> {
                 }
                 None => self.err(c.span, "`handle` needs the request to hand the component"),
             }
-            return Ty::Promise(Box::new(Ty::Response));
+            return Ty::Promise(Arc::new(Ty::Response));
         }
         // Every receiver surface is in the table now, so this is the only
         // place a method's signature comes from. A type the table does not
@@ -6241,7 +6242,7 @@ impl<'a> Infer<'a> {
             .as_ref()
             .and_then(|d| self.flow_ty(&c.callee, d).filter(|t| t != d));
         let proved = narrowed.clone().and_then(|t| match t.inner() {
-            Ty::Fn(f) => Some((f.clone(), t.is_opt())),
+            Ty::Fn(f) => Some((Arc::clone(f), t.is_opt())),
             _ => None,
         });
         if let Some((ft, declared_opt)) = proved.or_else(|| self.callable_field(&recv, &prop)) {
@@ -6260,7 +6261,7 @@ impl<'a> Infer<'a> {
             let optional = match &narrowed {
                 Some(t) => t.nullish().is_some_and(|n| n.undef),
                 None if declared_opt => {
-                    let member = Ty::Fn(ft.clone()).opt();
+                    let member = Ty::Fn(Arc::clone(&ft)).opt();
                     self.flow_ty(&c.callee, &member).is_none_or(|t| t.is_opt())
                 }
                 None => false,
@@ -6610,7 +6611,7 @@ impl<'a> Infer<'a> {
                 Some(Ty::Array(x)) => (**x).clone(),
                 _ => Ty::Never,
             };
-            let want = Ty::Fn(Box::new(crate::ty::FnTy::new(
+            let want = Ty::Fn(Arc::new(crate::ty::FnTy::new(
                 vec![value, Ty::Num],
                 answer,
             )));
@@ -6629,15 +6630,15 @@ impl<'a> Infer<'a> {
             if f.params.len() > 2 {
                 self.err(cb.span(), "`Array.from`'s map takes a value and an index");
             }
-            return Ty::Array(Box::new(f.ret.clone()));
+            return Ty::Array(Arc::new(f.ret.clone()));
         }
         match t.inner() {
-            Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) | Ty::Gen(x, ..) => Ty::Array(x.clone()),
-            Ty::Str => Ty::Array(Box::new(Ty::Str)),
+            Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) | Ty::Gen(x, ..) => Ty::Array(Arc::clone(x)),
+            Ty::Str => Ty::Array(Arc::new(Ty::Str)),
             // A typed array is an iterable of its element,
             // which for every width but the `BigInt64Array`
             // pair is a `number`.
-            Ty::TypedArray(p) => Ty::Array(Box::new(p.elem_ty())),
+            Ty::TypedArray(p) => Ty::Array(Arc::new(p.elem_ty())),
             // `Array.from({ length: n })`, which is node's
             // array-like form and the one a program writes to
             // make a row of a fixed size. What it holds is
@@ -6652,7 +6653,7 @@ impl<'a> Infer<'a> {
                     Some(Ty::Array(x)) => (**x).clone(),
                     _ => Ty::Num,
                 };
-                Ty::Array(Box::new(elem))
+                Ty::Array(Arc::new(elem))
             }
             // A source that never arrives, a branch the narrowing
             // ruled out, makes no array either.
@@ -8052,10 +8053,10 @@ impl<'a> Infer<'a> {
                 Ty::Error
             }
         };
-        let results = Ty::Array(Box::new(elem.clone()));
-        let want = Ty::Fn(Box::new(crate::ty::FnTy::new(
-            vec![Ty::Group(Box::new(elem))],
-            Ty::Promise(Box::new(results.clone())),
+        let results = Ty::Array(Arc::new(elem.clone()));
+        let want = Ty::Fn(Arc::new(crate::ty::FnTy::new(
+            vec![Ty::Group(Arc::new(elem))],
+            Ty::Promise(Arc::new(results.clone())),
         )));
         match c.arguments.first().and_then(|a| a.as_expression()) {
             Some(e) => {
@@ -8067,7 +8068,7 @@ impl<'a> Infer<'a> {
         if c.arguments.len() > 1 {
             self.err(c.span, "`taskGroup` takes one argument");
         }
-        Ty::Promise(Box::new(results))
+        Ty::Promise(Arc::new(results))
     }
 
     /// A spread argument to a table member or a module function: it stands for
@@ -8122,7 +8123,7 @@ impl<'a> Infer<'a> {
             self.err(m.span, format!("the positions of this tuple have no one type `{prop}` can read them as"));
             return None;
         };
-        let array = Ty::Array(Box::new(elem));
+        let array = Ty::Array(Arc::new(elem));
         self.a.tuple_receivers.insert(c.node_id(), array.clone());
         Some(array)
     }
@@ -8388,7 +8389,7 @@ fn unparen<'a>(mut e: &'a Expression<'a>) -> &'a Expression<'a> {
 /// the promise, and an `await` on it waits.
 fn overload_result(sig: &FnSig, picked: &Overload) -> Ty {
     if sig.is_async && !sig.is_generator && !matches!(picked.ret, Ty::Promise(_)) {
-        Ty::Promise(Box::new(picked.ret.clone()))
+        Ty::Promise(Arc::new(picked.ret.clone()))
     } else {
         picked.ret.clone()
     }
@@ -8472,7 +8473,7 @@ fn flat_map_answer(cb: &Expression<'_>, want: Option<Ty>) -> Ty {
         Expression::FunctionExpression(f) => f.body.as_ref().is_some_and(|b| returns_list(&b.statements)),
         _ => false,
     };
-    if answers_list { Ty::Array(Box::new(want)) } else { Ty::Never }
+    if answers_list { Ty::Array(Arc::new(want)) } else { Ty::Never }
 }
 
 fn returns_list(stmts: &[Statement<'_>]) -> bool {

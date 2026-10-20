@@ -15,6 +15,7 @@
 //! quietly, `dual`'s `body.apply(this, arguments)` passing the `this` of a
 //! function that has none.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -27,7 +28,7 @@ impl<'a> Builder<'a> {
         let Some(recv) = cx.recv.clone() else {
             return err(self.file, cx.span, "`call` and `apply` need the function itself");
         };
-        Ok((recv, *sig))
+        Ok((recv, Arc::unwrap_or_clone(sig)))
     }
 
     /// The `this` written at argument zero, evaluated and dropped.
@@ -93,7 +94,7 @@ impl<'a> Builder<'a> {
         };
         let partial = cx.call.arguments.len().saturating_sub(1);
         let mut values = vec![callee];
-        let mut slots = vec![crate::mir::EnvSlot { ll: "ptr", ty: Ty::Fn(Box::new(sig.clone())), cell: false }];
+        let mut slots = vec![crate::mir::EnvSlot { ll: "ptr", ty: Ty::Fn(Arc::new(sig.clone())), cell: false }];
         if let (Some(r), Some(this)) = (receiver, &sig.this_param) {
             values.push(r);
             slots.push(crate::mir::EnvSlot { ll: "ptr", ty: (**this).clone(), cell: false });

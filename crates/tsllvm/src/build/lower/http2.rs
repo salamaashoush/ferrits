@@ -7,6 +7,7 @@
 //! caller gets to choose. `runtime/http2.c` checks what was chosen and refuses
 //! the rest by name.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -83,7 +84,7 @@ pub fn connect<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         Repr::F64,
     );
     let ctx = b.into_temp(ctx, Ty::SecureContext, Repr::F64);
-    let socket = Ty::Promise(Box::new(Ty::TlsSocket));
+    let socket = Ty::Promise(Arc::new(Ty::TlsSocket));
     let rv = b.rt_call(
         "ts_tls_connect",
         vec![host, port, ctx, Operand::Const(Const::Str(empty))],
@@ -93,7 +94,7 @@ pub fn connect<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let handshake = b.into_temp(rv, socket, Repr::F64);
     // The session is made once the handshake has finished, so what the program
     // awaits is one promise rather than two.
-    let out = Ty::Promise(Box::new(Ty::Http2Session));
+    let out = Ty::Promise(Arc::new(Ty::Http2Session));
     let rv = b.rt_call(
         "ts_http2_session_of",
         vec![handshake, authority],

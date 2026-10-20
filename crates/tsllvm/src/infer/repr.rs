@@ -1,6 +1,7 @@
 //! Pass B: the representation fixpoint, which decides whether a `number` is
 //! carried as an integer or a double. Demotion only, so it converges.
 
+use std::sync::Arc;
 use super::*;
 use oxc_ast::AstKind;
 
@@ -178,9 +179,9 @@ impl<'a> Infer<'a> {
         self.demote_for_snapshot(t);
         match t.inner() {
             Ty::Array(e) | Ty::Promise(e) | Ty::Set(e) | Ty::Iter(e) => {
-                self.demote_for_written(&e.clone(), seen)
+                self.demote_for_written(&Arc::clone(e), seen)
             }
-            Ty::Map(_, v) | Ty::Dict(v) => self.demote_for_written(&v.clone(), seen),
+            Ty::Map(_, v) | Ty::Dict(v) => self.demote_for_written(&Arc::clone(v), seen),
             Ty::Tuple(parts) => {
                 for p in parts.clone() {
                     self.demote_for_written(&p, seen);
@@ -238,7 +239,7 @@ impl<'a> Infer<'a> {
                 if e.inner().is_num() {
                     self.demote_elem();
                 }
-                self.demote_for_read(&e.clone(), seen);
+                self.demote_for_read(&Arc::clone(e), seen);
             }
             Ty::Shape(i) => {
                 if seen.contains(i) {
@@ -264,9 +265,9 @@ impl<'a> Infer<'a> {
                 if to.is_num() && !from.is_num() {
                     self.demote_elem();
                 }
-                self.demote_for_assertion(&from.clone(), &to.clone());
+                self.demote_for_assertion(&Arc::clone(from), &Arc::clone(to));
             }
-            (Ty::Promise(from), Ty::Promise(to)) => self.demote_for_assertion(&from.clone(), &to.clone()),
+            (Ty::Promise(from), Ty::Promise(to)) => self.demote_for_assertion(&Arc::clone(from), &Arc::clone(to)),
             _ => {}
         }
     }
@@ -2500,7 +2501,7 @@ impl<'a> Infer<'a> {
                     .get(i as usize)
                     .and_then(|sh| sh.field(&prop))
                     .and_then(|(_, f)| match f.ty.inner() {
-                        Ty::Foreign(sig) => Some(sig.clone()),
+                        Ty::Foreign(sig) => Some(Arc::clone(sig)),
                         _ => None,
                     });
                 if let Some(sig) = sig {
@@ -2669,7 +2670,7 @@ impl<'a> Infer<'a> {
                 return self.rp_named_call(&key, c);
             }
             if let Some(Ty::Array(el)) = &obj_ty {
-                let el = el.clone();
+                let el = Arc::clone(el);
                 // The loop that runs a callback is one the compiler wrote, and
                 // it feeds the element and a counter. Marking happens before
                 // the arguments are walked, because walking the lambda is what

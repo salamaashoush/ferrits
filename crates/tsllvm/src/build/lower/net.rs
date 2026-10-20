@@ -5,6 +5,7 @@
 //! lookup on every surface that has events, so they live in
 //! `src/build/lower/event.rs` and this file adds nothing to them.
 
+use std::sync::Arc;
 use super::*;
 use super::Cx;
 
@@ -18,7 +19,7 @@ pub fn create_server<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr
     let made = b.rt_call("ts_net_create_server", vec![], Ty::NetServer, Repr::F64);
     let server = b.into_temp(made, Ty::NetServer, Repr::F64);
     if let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) {
-        let want = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![Ty::NetSocket], Ty::Void)));
+        let want = Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![Ty::NetSocket], Ty::Void)));
         let (crv, ct, cr) = b.expr_as(e, &want, Repr::F64)?;
         let cb = b.materialise(crv, ct, cr);
         let call = b.rt_call(
@@ -213,7 +214,7 @@ impl<'a> Builder<'a> {
         };
         let cb = match cb_e {
             Some(e) => {
-                let want = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![], Ty::Void)));
+                let want = Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![], Ty::Void)));
                 let (crv, ct, cr) = self.expr_as(e, &want, Repr::F64)?;
                 Some(self.materialise(crv, ct, cr))
             }
@@ -280,7 +281,7 @@ pub fn write<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     };
     let went = socket_chunk(b, &recv, e)?;
     if let Some(cbe) = cx.call.arguments.get(1).and_then(|a| a.as_expression()) {
-        let want = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![], Ty::Void)));
+        let want = Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![], Ty::Void)));
         let (crv, ct, cr) = b.expr_as(cbe, &want, Repr::F64)?;
         let cb = b.materialise(crv, ct, cr);
         let call = b.rt_call("ts_socket_write_callback", vec![recv, went.clone(), cb], Ty::Void, Repr::Int);

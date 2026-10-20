@@ -1,5 +1,6 @@
 //! The `process` members whose lowering is not a call.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -37,7 +38,7 @@ pub fn on<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let (rv, t, r) = b.expr_as(ne, &Ty::Str, Repr::F64)?;
     let name = b.materialise(rv, t, r);
     let takes = if exit { Ty::Num } else { Ty::Str };
-    let want = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![takes], Ty::Void)));
+    let want = Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![takes], Ty::Void)));
     let (rv, t, r) = b.expr_as(le, &want, Repr::F64)?;
     let cb = b.materialise(rv, t, r);
     let mode = Operand::Const(Const::F64(f64::to_bits(mode)));

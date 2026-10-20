@@ -13,6 +13,7 @@
 //! Five arms, emitted, and the value goes into the union under the tag the
 //! compiler chose rather than into a box that carries its own type for ever.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 use crate::infer::Cell;
@@ -67,7 +68,7 @@ pub fn prepare<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         names.iter().map(|n| Operand::Const(Const::Str(b.intern(n)))).collect();
     let list = b.into_temp(
         RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items, on_stack: false },
-        Ty::Array(Box::new(Ty::Str)),
+        Ty::Array(Arc::new(Ty::Str)),
         Repr::F64,
     );
     let pin =
@@ -638,7 +639,7 @@ pub fn iterate<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let (stmt, row) = stmt_of(b, &cx)?;
     begin(b, &cx, &stmt);
     bind_all(b, &cx, &stmt)?;
-    let ty = Ty::RowIter(Box::new(row));
+    let ty = Ty::RowIter(Arc::new(row));
     Ok((RValue::Use(stmt), ty, Repr::F64))
 }
 
@@ -1090,7 +1091,7 @@ pub fn backup<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
             }
         }
     }
-    let ty = Ty::Promise(Box::new(Ty::Num));
+    let ty = Ty::Promise(Arc::new(Ty::Num));
     let rv = b.rt_call(
         "ts_sqlite_backup",
         vec![db, path, source, target, rate],

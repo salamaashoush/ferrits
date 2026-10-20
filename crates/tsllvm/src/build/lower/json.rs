@@ -3,6 +3,7 @@
 //! The layout is known here, so there is no document to build first and no
 //! dispatch per value: the walk is emitted where the call is.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -146,7 +147,7 @@ impl<'a> Builder<'a> {
     ) -> R<()> {
         // `[A, ...A[]]` is written as the array it wraps.
         if let Ty::ArrayMin(array, _) = ty {
-            return self.json_write(w, v, &array.clone(), repr, span);
+            return self.json_write(w, v, &Arc::clone(array), repr, span);
         }
         // Nullish is one answer whichever of the two it is: JSON writes `null`
         // for both in a value position, and the difference only matters for a
@@ -664,7 +665,7 @@ impl<'a> Builder<'a> {
         elem: &Ty,
         span: Span,
     ) -> R<LocalId> {
-        let arr = Ty::Array(Box::new(elem.clone()));
+        let arr = Ty::Array(Arc::new(elem.clone()));
         self.runtime_array(elem, "JSON.stringify", span)?;
         let rv = self.rt_call(helper, vec![recv], arr.clone(), Repr::F64);
         let o = self.into_temp(rv, arr, Repr::F64);

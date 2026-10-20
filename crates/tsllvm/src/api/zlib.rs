@@ -25,6 +25,7 @@
 //! on 4 MB of HTTP-shaped text at level 6, 84.4 MB/s deflating against 64.2 and
 //! 2,537 MB/s inflating against 1,155, at the same ratio.
 
+use std::sync::Arc;
 use super::*;
 use super::nodestream::pipe_ty;
 
@@ -282,7 +283,7 @@ fn buffer_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 
 fn promise_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     check_options(r, 1)?;
-    Ok(Ty::Promise(Box::new(Ty::TypedArray(crate::ty::Prim::U8B))))
+    Ok(Ty::Promise(Arc::new(Ty::TypedArray(crate::ty::Prim::U8B))))
 }
 
 fn stream_ty(r: &mut dyn Ret) -> Result<Ty, String> {

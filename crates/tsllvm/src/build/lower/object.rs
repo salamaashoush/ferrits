@@ -1,5 +1,6 @@
 //! The `Object` statics.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -15,7 +16,7 @@ pub fn set_prototype<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr
         target.clone()
     } else {
         let (rv, from, r) = b.convert(RValue::Use(target.clone()), ty.clone(), repr, &Ty::Unknown, Repr::F64);
-        let (rv, from, r) = b.checked_narrow(rv, from, r, &Ty::Fn(Box::new(crate::ty::FnTy::any_fn())))?;
+        let (rv, from, r) = b.checked_narrow(rv, from, r, &Ty::Fn(Arc::new(crate::ty::FnTy::any_fn())))?;
         b.materialise(rv, from, r)
     };
     b.set_function_prototype(function, parent, &parent_ty)?;
@@ -158,14 +159,14 @@ impl<'a> Builder<'a> {
         self.prototype_setter = Some(name.clone());
         let saved = self.swap_out();
         self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
-        let function = self.body.new_local(Ty::Fn(Box::new(crate::ty::FnTy::any_fn())), Repr::F64, None);
+        let function = self.body.new_local(Ty::Fn(Arc::new(crate::ty::FnTy::any_fn())), Repr::F64, None);
         let parent = self.body.new_local(Ty::Unknown, Repr::F64, None);
         self.body.params.extend([function, parent]);
         let entry = self.fresh();
         self.start_entry(entry);
         let function = Operand::Copy(Place::Local(function));
         let parent = Operand::Copy(Place::Local(parent));
-        let mut types = vec![Ty::Null, Ty::Dict(Box::new(Ty::Unknown))];
+        let mut types = vec![Ty::Null, Ty::Dict(Arc::new(Ty::Unknown))];
         types.extend(self.a.described.iter().filter(|ty| matches!(ty, Ty::Shape(_) | Ty::Fn(_))).cloned());
         let built = (|| -> R<()> {
             for ty in types {
@@ -482,7 +483,7 @@ impl<'a> Builder<'a> {
         let (o, at) = match at.inner() {
             Ty::Sum(_) if self.a.tagged_members(at.inner()).is_some_and(|ms| crate::api::object::open_object(&ms)) => {
                 let of = at.inner().clone();
-                (self.open_record(o, &of, c.span)?, Ty::Dict(Box::new(Ty::Unknown)))
+                (self.open_record(o, &of, c.span)?, Ty::Dict(Arc::new(Ty::Unknown)))
             }
             _ => (o, at),
         };
@@ -560,7 +561,7 @@ impl<'a> Builder<'a> {
         if prop == "keys" && !own_names && matches!(at.inner(), Ty::Sum(_) | Ty::Union(_)) {
             return self.dispatch_members(o, at.inner(), ty, repr, c.span, |b, member, mt| {
                 let keys = b.own_keys(&member, &mt, c.span)?;
-                Ok((RValue::Use(keys), Ty::Array(Box::new(Ty::Str)), Repr::F64))
+                Ok((RValue::Use(keys), Ty::Array(Arc::new(Ty::Str)), Repr::F64))
             });
         }
         if let Ty::Class(class) = at.inner()
@@ -651,7 +652,7 @@ impl<'a> Builder<'a> {
     /// instance's, a function's, a record's, and a view's, which are those of
     /// the value it holds.
     pub(in crate::build) fn own_keys(&mut self, o: &Operand, ty: &Ty, span: Span) -> R<Operand> {
-        let names = Ty::Array(Box::new(Ty::Str));
+        let names = Ty::Array(Arc::new(Ty::Str));
         let rv = match ty.inner() {
             Ty::Shape(idx) => return self.shape_keys(o, *idx, span),
             Ty::Class(class) => {
@@ -677,11 +678,11 @@ impl<'a> Builder<'a> {
                         let (rv, t, r) = b.convert(RValue::Use(whole.clone()), of.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
                         let cell = b.materialise(rv, t, r);
                         let fields = b.boxed_fields(&cell);
-                        let keys = b.rt_call("ts_record_keys", vec![fields], Ty::Array(Box::new(Ty::Str)), Repr::F64);
-                        return Ok((keys, Ty::Array(Box::new(Ty::Str)), Repr::F64));
+                        let keys = b.rt_call("ts_record_keys", vec![fields], Ty::Array(Arc::new(Ty::Str)), Repr::F64);
+                        return Ok((keys, Ty::Array(Arc::new(Ty::Str)), Repr::F64));
                     }
                     let keys = b.own_keys(&member, &mt, span)?;
-                    Ok((RValue::Use(keys), Ty::Array(Box::new(Ty::Str)), Repr::F64))
+                    Ok((RValue::Use(keys), Ty::Array(Arc::new(Ty::Str)), Repr::F64))
                 })?;
                 rv
             }
@@ -704,7 +705,7 @@ impl<'a> Builder<'a> {
     /// whichever of its orders and with whichever of its properties it has,
     /// which is what `for...in` walks as well.
     pub(in crate::build) fn shape_keys(&mut self, o: &Operand, idx: u32, span: Span) -> R<Operand> {
-        let ty = Ty::Array(Box::new(Ty::Str));
+        let ty = Ty::Array(Arc::new(Ty::Str));
         let out = self.temp(ty.clone(), Repr::F64);
         self.each_widened(o, idx, |b, value, layout| {
             let (rv, _, _) = b.shape_enumeration("keys", &value, layout, ty.clone(), span)?;
@@ -731,7 +732,7 @@ impl<'a> Builder<'a> {
         };
         let want = pair.as_ref().map_or(&elem, |(_, v)| v).clone();
         let names = self.view_keys(o.clone(), view);
-        let names = self.into_temp(names, Ty::Array(Box::new(Ty::Str)), Repr::F64);
+        let names = self.into_temp(names, Ty::Array(Arc::new(Ty::Str)), Repr::F64);
         let base = names.local().expect("a temporary is a local");
         let arr = self.into_temp(
             RValue::Array { elem: elem.clone(), elem_repr: Repr::F64, items: vec![], on_stack: false },
@@ -1205,7 +1206,7 @@ impl<'a> Builder<'a> {
             }
             // Node's `TypeError`, in node's words.
             Ty::Null | Ty::Undef | Ty::Void => {
-                let throws = self.rt_call("ts_keys_of_nothing", vec![], Ty::Array(Box::new(Ty::Str)), Repr::F64);
+                let throws = self.rt_call("ts_keys_of_nothing", vec![], Ty::Array(Arc::new(Ty::Str)), Repr::F64);
                 self.emit(StmtKind::Eval(throws));
                 self.terminate(Term::Goto(fallback));
                 self.start(fallback);
@@ -1753,7 +1754,7 @@ impl<'a> Builder<'a> {
     /// A layout's own properties set on a record, in the order the layout's
     /// value was made in, a property it records as absent left out.
     pub(in crate::build) fn layout_into_record(&mut self, target: &Operand, source: &Operand, slot: u32, value_ty: &Ty, span: Span) -> R<()> {
-        let record = Ty::Dict(Box::new(value_ty.clone()));
+        let record = Ty::Dict(Arc::new(value_ty.clone()));
         self.each_widened(source, slot, |b, value, layout| {
             if let Some((name, got)) = b.wider_misfit(slot, layout, value_ty) {
                 return err(b.file, span, widened_misfit("copying", b.a, slot, layout, &name, &got, &record));
@@ -2033,7 +2034,7 @@ impl<'a> Builder<'a> {
     /// record as itself, a described box as the record of its layout's
     /// fields, through the box's type id the way the JSON writer reads one.
     fn open_record(&mut self, o: Operand, of: &Ty, span: Span) -> R<Operand> {
-        let record = Ty::Dict(Box::new(Ty::Unknown));
+        let record = Ty::Dict(Arc::new(Ty::Unknown));
         let out = self.temp(record.clone(), Repr::F64);
         let done = self.fresh();
         let members = self.a.tagged_members(of).unwrap_or_default();
@@ -2119,7 +2120,7 @@ pub fn from_entries<'a>(b: &mut Builder<'a>, mut cx: Cx<'a>) -> R<(RValue, Ty, R
     if !matches!(cx.ty.inner(), Ty::Unknown) {
         return from_entries_record(b, cx);
     }
-    let answered = std::mem::replace(&mut cx.ty, Ty::Dict(Box::new(Ty::Unknown)));
+    let answered = std::mem::replace(&mut cx.ty, Ty::Dict(Arc::new(Ty::Unknown)));
     let (rv, t, r) = from_entries_record(b, cx)?;
     Ok(b.convert(rv, t, r, &answered, Repr::F64))
 }
@@ -2131,7 +2132,7 @@ fn from_entries_record<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Re
     let Ty::Dict(vty) = cx.ty.inner().clone() else {
         return err(b.file, cx.span, "`Object.fromEntries` should answer a record");
     };
-    let vty = *vty;
+    let vty = Arc::unwrap_or_clone(vty);
     let (rv, at, ar) = b.expr(e)?;
     // A `Map<string, V>` is the same runtime object a `Dict` is, so this is
     // the table's own shape copied with a reference taken on every key and
@@ -2153,7 +2154,7 @@ fn from_entries_record<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Re
             return err(b.file, cx.span, "this pair has no layout");
         };
         let entries = b.map_entries(m, &k, &v, cx.span)?;
-        let pairs = b.into_temp(entries, Ty::Array(Box::new(pair.clone())), Repr::F64);
+        let pairs = b.into_temp(entries, Ty::Array(Arc::new(pair.clone())), Repr::F64);
         let Some(base) = pairs.local() else {
             return err(b.file, cx.span, "an `Object.fromEntries` argument has to be in a local");
         };
@@ -2182,7 +2183,7 @@ fn from_entries_record<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Re
         };
         let rv = b.dict_new(&vty, cx.ty.clone());
         let d = b.into_temp(rv, cx.ty.clone(), Repr::F64);
-        let held = Ty::Array(both.clone());
+        let held = Ty::Array(Arc::clone(&both));
         let er = b.elem_r(&both);
         b.each_index(&pairs, |b, index| {
             let item = b.into_temp(RValue::Load(Place::Index { base, index: Box::new(index) }), held.clone(), Repr::F64);

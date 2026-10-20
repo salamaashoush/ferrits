@@ -11,6 +11,7 @@
 //! from C takes 105: the difference is an object per digest and a Buffer
 //! around the answer. Nothing here allocates a context per call.
 
+use std::sync::Arc;
 use super::*;
 
 members! {
@@ -293,7 +294,7 @@ fn named(r: &dyn Ret, at: usize, member: &str) -> Result<String, String> {
 const DIGESTS: &[&str] = &["SHA-1", "SHA-256", "SHA-384", "SHA-512"];
 
 fn buffer() -> Ty {
-    Ty::Promise(Box::new(Ty::ArrayBuffer))
+    Ty::Promise(Arc::new(Ty::ArrayBuffer))
 }
 
 fn bytes_ty(_r: &mut dyn Ret) -> Result<Ty, String> {
@@ -315,7 +316,7 @@ fn sign_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 
 fn verify_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     signs(r)?;
-    Ok(Ty::Promise(Box::new(Ty::Bool)))
+    Ok(Ty::Promise(Arc::new(Ty::Bool)))
 }
 
 fn signs(r: &mut dyn Ret) -> Result<(), String> {
@@ -344,7 +345,7 @@ fn derives(r: &mut dyn Ret) -> Result<(), String> {
 
 /// `deriveKey` and `importKey`, both of which answer one key.
 fn key_ty(_r: &mut dyn Ret) -> Result<Ty, String> {
-    Ok(Ty::Promise(Box::new(Ty::CryptoKey)))
+    Ok(Ty::Promise(Arc::new(Ty::CryptoKey)))
 }
 
 /// Whether a key of this algorithm is a run of bytes rather than an `EVP_PKEY`.
@@ -367,10 +368,10 @@ fn generate_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         ));
     }
     if is_secret(&name) {
-        return Ok(Ty::Promise(Box::new(Ty::CryptoKey)));
+        return Ok(Ty::Promise(Arc::new(Ty::CryptoKey)));
     }
     let pair = record::ty(r, "CryptoKeyPair")?;
-    Ok(Ty::Promise(Box::new(pair)))
+    Ok(Ty::Promise(Arc::new(pair)))
 }
 
 /// What `update` takes: the bytes, or a string this hashes as UTF-8.

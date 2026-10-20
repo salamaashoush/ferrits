@@ -11,6 +11,7 @@
 //! `tsc` leaves 53 of these in `clap-ts`'s published `dist`, which is what it
 //! emits for `const errors: string[] = []` once the annotation is gone.
 
+use std::sync::Arc;
 use oxc_ast::AstKind;
 
 use super::*;
@@ -106,9 +107,9 @@ impl<'a> Infer<'a> {
         }
         let one = self.agreed(&args)?;
         Some(match kind {
-            Empty::Array => Ty::Array(Box::new(one)),
-            Empty::Set => Ty::Set(Box::new(one)),
-            Empty::Map => Ty::Map(Box::new(one), Box::new(self.agreed(&vals)?)),
+            Empty::Array => Ty::Array(Arc::new(one)),
+            Empty::Set => Ty::Set(Arc::new(one)),
+            Empty::Map => Ty::Map(Arc::new(one), Arc::new(self.agreed(&vals)?)),
         })
     }
 

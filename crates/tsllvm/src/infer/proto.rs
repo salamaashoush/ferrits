@@ -17,6 +17,7 @@
 //! condition or at only some of the places `P` is created, is absent until
 //! written, which is what it is in node.
 
+use std::sync::Arc;
 use super::*;
 use super::decl::{blank_class, method_receiver};
 use oxc_ast::AstKind;
@@ -208,7 +209,7 @@ impl<'a> Infer<'a> {
             let info = self.a.classes.get_mut(&class).expect("registered");
             for (name, ty) in slots {
                 let ty = match ty {
-                    Ty::Fn(sig) => Ty::Fn(Box::new(method_receiver(*sig))),
+                    Ty::Fn(sig) => Ty::Fn(Arc::new(method_receiver(Arc::unwrap_or_clone(sig)))),
                     ty => ty,
                 };
                 info.proto.push(Field { optional: false, name, ty, repr: Repr::F64 });

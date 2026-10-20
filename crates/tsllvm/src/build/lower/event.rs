@@ -10,6 +10,7 @@
 //! program ran, and what reaches the runtime is a store into a known field
 //! rather than a name to hash and an arguments array to build.
 
+use std::sync::Arc;
 use super::*;
 use super::Cx;
 
@@ -67,7 +68,7 @@ pub fn on<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     if ev.carries_message()
         && let Ty::Fn(f) = &mut want
     {
-        f.params.iter_mut().for_each(|p| *p = Ty::Any);
+        Arc::make_mut(f).params.iter_mut().for_each(|p| *p = Ty::Any);
     }
     let Some(cbe) = cx.call.arguments.get(1).and_then(|a| a.as_expression()) else {
         return err(b.file, cx.span, "`on` needs a listener".to_string());

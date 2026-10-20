@@ -1,4 +1,5 @@
 //! FormData shares tagged values, tuple layouts, and the live iterator driver.
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -127,7 +128,7 @@ impl<'a> Builder<'a> {
             }
             Operand::Const(Const::FnRef(name))
         } else { Operand::Const(Const::Undef) };
-        let ty = Ty::Iter(Box::new(elem.clone()));
+        let ty = Ty::Iter(Arc::new(elem.clone()));
         let rv = self.rt_call("ts_formdata_iter", vec![receiver,
             Operand::Const(Const::Int(mode)), materializer, Operand::Const(Const::ElemOps(elem))], ty.clone(), Repr::F64);
         Ok((rv, ty, Repr::F64))
@@ -140,7 +141,7 @@ pub fn for_each<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let receiver = b.snapshot(receiver, &cx.recv_ty, cx.recv_repr, impure);
     let Ty::FormData(value) = cx.recv_ty.inner() else { return err(b.file, cx.span, "FormData needs its entry type"); };
     let Some(callback) = argument(&cx, 0) else { return err(b.file, cx.span, "forEach needs a callback"); };
-    let callback_ty = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![Ty::Sum(*value), Ty::Str, cx.recv_ty.clone()], Ty::Void)));
+    let callback_ty = Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![Ty::Sum(*value), Ty::Str, cx.recv_ty.clone()], Ty::Void)));
     let (rv, ty, repr) = b.expr_as(callback, &callback_ty, Repr::F64)?;
     let callback = b.materialise(rv, ty, repr);
     let (rv, ty, repr) = b.formdata_iterator(receiver.clone(), &Ty::Sum(*value), 2, cx.span)?;

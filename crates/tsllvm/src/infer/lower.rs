@@ -7,6 +7,7 @@
 //! annotation are one layout. A type with no representation is refused here,
 //! by name.
 
+use std::sync::Arc;
 use oxc_span::Span;
 use oxc_syntax::node::NodeId;
 
@@ -149,7 +150,7 @@ impl<'a> Infer<'a> {
                     let sig = member.sig(&Ty::Void);
                     let ret = if member.ret_from.is_some() || member.return_inferred { Ty::Any } else { sig.ret };
                     let params = if member.params_from.is_some() { vec![Ty::Any; sig.params.len()] } else { sig.params };
-                    Ty::Fn(Box::new(FnTy::with_rest(params, ret, sig.min, sig.variadic)))
+                    Ty::Fn(Arc::new(FnTy::with_rest(params, ret, sig.min, sig.variadic)))
                 });
                 // A record the table names is laid out first, so the check
                 // stage sees its fields rather than an open object.
@@ -397,7 +398,7 @@ impl<'a> Infer<'a> {
             let widened = self.checked().checker.get_widened_literal_type(p.t);
             if let Ok(ty) = self.lower(span, widened) {
                 let ty = match ty {
-                    Ty::Fn(sig) if p.method => Ty::Fn(Box::new(super::decl::method_receiver(*sig))),
+                    Ty::Fn(sig) if p.method => Ty::Fn(Arc::new(super::decl::method_receiver(Arc::unwrap_or_clone(sig)))),
                     ty => ty,
                 };
                 out.push((p.name, ty));
@@ -570,7 +571,7 @@ impl<'a> Infer<'a> {
                 }
                 self.assemble_union(span, u)
             }
-            V::Array { element, .. } => Ty::Array(Box::new(self.lower(span, element)?)),
+            V::Array { element, .. } => Ty::Array(Arc::new(self.lower(span, element)?)),
             // Read as a written tuple is: `close_tuple` and `spread_into_tuple`
             // are the one rule for a rest, a spread and the array a rest
             // last leaves.
@@ -581,7 +582,7 @@ impl<'a> Infer<'a> {
                 for (i, e) in elements.iter().enumerate() {
                     let lowered = self.lower(span, e.t)?;
                     if e.rest || e.variadic {
-                        let spread = if e.rest { Ty::Array(Box::new(lowered)) } else { lowered };
+                        let spread = if e.rest { Ty::Array(Arc::new(lowered)) } else { lowered };
                         self.spread_into_tuple(&mut tuple, &mut open, &spread, i == last)?;
                     } else {
                         tuple.push(if e.optional { lowered.opt() } else { lowered }, e.optional);
@@ -661,7 +662,7 @@ impl<'a> Infer<'a> {
             V::ClassStatic { name, declaration } => {
                 let key = self.checked().unit_of.get(declaration.file as usize).copied().flatten().and_then(|u| self.class_key_in(&name, u).cloned());
                 match key {
-                    Some(k) => Ty::Fn(Box::new(self.class_value_type(&k))),
+                    Some(k) => Ty::Fn(Arc::new(self.class_value_type(&k))),
                     None => return Err(format!("`typeof {name}` names a class this compiler has not laid out")),
                 }
             }
@@ -733,12 +734,12 @@ impl<'a> Infer<'a> {
                 let fields = self.lower_fields(span, &o.properties)?;
                 f.properties = Some(self.intern_shape(fields));
             }
-            return Ok(Ty::Fn(Box::new(f)));
+            return Ok(Ty::Fn(Arc::new(f)));
         }
         if o.properties.is_empty()
             && let Some(v) = o.string_index
         {
-            return Ok(Ty::Dict(Box::new(self.lower(span, v)?)));
+            return Ok(Ty::Dict(Arc::new(self.lower(span, v)?)));
         }
         // `{}` is every value but `null` and `undefined`, which is what
         // `NonNullable<unknown>` is: a string or a number is one. Held as an
@@ -763,7 +764,7 @@ impl<'a> Infer<'a> {
             let mut ty = self.lower(span, p.t)?;
             if p.method {
                 ty = match ty {
-                    Ty::Fn(sig) => Ty::Fn(Box::new(super::decl::method_receiver(*sig))),
+                    Ty::Fn(sig) => Ty::Fn(Arc::new(super::decl::method_receiver(Arc::unwrap_or_clone(sig)))),
                     other => other,
                 };
             }
@@ -1024,9 +1025,9 @@ impl<'a> Infer<'a> {
                 V::Null => position(&Ty::Null),
                 // A test on the box's own `object` answers in the test's
                 // terms: `any[]` for `Array.isArray`, the guard's record.
-                V::Array { .. } | V::Tuple { .. } => position(&Ty::Array(Box::new(Ty::Unknown))),
-                V::Object(o) if o.properties.is_empty() && o.calls.is_empty() && o.string_index.is_some() => position(&Ty::Dict(Box::new(Ty::Unknown))),
-                V::Reference { name, from_lib: true, .. } if name == "Record" => position(&Ty::Dict(Box::new(Ty::Unknown))),
+                V::Array { .. } | V::Tuple { .. } => position(&Ty::Array(Arc::new(Ty::Unknown))),
+                V::Object(o) if o.properties.is_empty() && o.calls.is_empty() && o.string_index.is_some() => position(&Ty::Dict(Arc::new(Ty::Unknown))),
+                V::Reference { name, from_lib: true, .. } if name == "Record" => position(&Ty::Dict(Arc::new(Ty::Unknown))),
                 _ => None,
             };
             kept[by_kind?] = true;
@@ -1162,7 +1163,7 @@ impl<'a> Infer<'a> {
                 // BunTuple`, is read as what it said: its cells answer any
                 // type, tested where they are read.
                 if array
-                    && objects.iter().any(|m| *m.inner() == Ty::Array(Box::new(Ty::Unknown)))
+                    && objects.iter().any(|m| *m.inner() == Ty::Array(Arc::new(Ty::Unknown)))
                     && let Ok(t) = self.lower(span, o)
                     && matches!(t.inner(), Ty::Tuple(_) | Ty::Array(_))
                     && !objects.contains(&t)
@@ -1635,7 +1636,7 @@ impl<'a> Infer<'a> {
                 self.checked().checker.union_of(&parts)
             }
             Ty::Fn(f) => {
-                let f = f.clone();
+                let f = Arc::clone(f);
                 let mut params = Vec::with_capacity(f.params.len());
                 for p in &f.params {
                     let t = match self.raise(p) {

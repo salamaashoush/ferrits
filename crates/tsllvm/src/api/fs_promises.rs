@@ -13,6 +13,7 @@
 //! directory. Those are the arguments the table passes that the source never
 //! wrote.
 
+use std::sync::Arc;
 use super::*;
 
 // Which error a failure is reported as, for the two calls that do not simply
@@ -143,29 +144,29 @@ members! {
 fn read_file_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     let named = super::fs::encoding_arg(r, 1, "readFile", true)?;
     let inner = if named { Ty::Str } else { Ty::TypedArray(crate::ty::Prim::U8B) };
-    Ok(Ty::Promise(Box::new(inner)))
+    Ok(Ty::Promise(Arc::new(inner)))
 }
 
 fn write_file_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     super::fs::write_data(r, "writeFile")?;
-    Ok(Ty::Promise(Box::new(Ty::Void)))
+    Ok(Ty::Promise(Arc::new(Ty::Void)))
 }
 
 /// What `glob` answers: an async iterator over the paths, or over a `Dirent`
 /// each where the call asked for the types.
 fn glob_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     super::fs::glob_pattern(r, "glob")?;
-    Ok(Ty::AsyncGen(Box::new(super::fs::glob_elem(r, 1, "glob")?)))
+    Ok(Ty::AsyncGen(Arc::new(super::fs::glob_elem(r, 1, "glob")?)))
 }
 
 /// What `readdir` answers, which is `readdirSync`'s answer in a promise.
 fn readdir_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    Ok(Ty::Promise(Box::new(Ty::Array(Box::new(super::fs::listed(r, "readdir")?)))))
+    Ok(Ty::Promise(Arc::new(Ty::Array(Arc::new(super::fs::listed(r, "readdir")?)))))
 }
 
 /// What `mkdir` answers, which is `mkdirSync`'s answer in a promise.
 fn mkdir_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    Ok(Ty::Promise(Box::new(super::fs::made(r, "mkdir")?)))
+    Ok(Ty::Promise(Arc::new(super::fs::made(r, "mkdir")?)))
 }
 
 /// What `stat` and `lstat` answer, which is the sync half's class in a
@@ -174,7 +175,7 @@ fn stat_promise_ty(r: &dyn Ret, what: &str) -> Result<Ty, String> {
     if r.args().is_empty() {
         return Err(format!("`{what}` needs a path"));
     }
-    Ok(Ty::Promise(Box::new(super::fs::stats_class(r, 1, what)?)))
+    Ok(Ty::Promise(Arc::new(super::fs::stats_class(r, 1, what)?)))
 }
 
 fn stat_ty(r: &mut dyn Ret) -> Result<Ty, String> {
@@ -187,10 +188,10 @@ fn lstat_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 
 /// What `statfs` answers, which is `statfsSync`'s answer in a promise.
 fn statfs_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    Ok(Ty::Promise(Box::new(record::ty(r, "StatFs")?)))
+    Ok(Ty::Promise(Arc::new(record::ty(r, "StatFs")?)))
 }
 
 fn utimes_promise_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     super::fs::utimes_ty(r)?;
-    Ok(Ty::Promise(Box::new(Ty::Void)))
+    Ok(Ty::Promise(Arc::new(Ty::Void)))
 }

@@ -10,6 +10,7 @@
 //! throwing. It is the same function on purpose: `crypto::is_secret` is what
 //! the project has to remember about writing one list twice.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -1448,10 +1449,10 @@ pub fn rejects<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         Operand::Const(Const::Undef),
         Ty::Undef,
         Repr::F64,
-        Ty::Promise(Box::new(Ty::Void)),
+        Ty::Promise(Arc::new(Ty::Void)),
         Repr::F64,
     );
-    Ok((rv, Ty::Promise(Box::new(Ty::Void)), Repr::F64))
+    Ok((rv, Ty::Promise(Arc::new(Ty::Void)), Repr::F64))
 }
 
 /// The text a span covers, on one line. Node's `ok` message quotes the source

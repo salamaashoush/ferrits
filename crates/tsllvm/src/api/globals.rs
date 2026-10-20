@@ -4,6 +4,7 @@
 //! they also are: `String(x)` converts and `new String(x)` is a boxed object
 //! nothing here builds.
 
+use std::sync::Arc;
 use super::*;
 
 /// What `fetch` answers, and the check on what it takes.
@@ -46,7 +47,7 @@ fn fetch_ty(r: &mut dyn Ret) -> Result<Ty, String> {
             r.show(arg)
         ));
     }
-    Ok(Ty::Promise(Box::new(Ty::Response)))
+    Ok(Ty::Promise(Arc::new(Ty::Response)))
 }
 
 /// `structuredClone`, whose result is what it was given.

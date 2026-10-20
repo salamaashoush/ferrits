@@ -1,5 +1,6 @@
 //! `Array.prototype`, and the iteration its methods share.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -31,7 +32,7 @@ impl<'a> Builder<'a> {
             let Ty::Array(_) = inner.inner() else {
                 return self.array_iter("map", recv, elem, c, ty, repr, span);
             };
-            let mapped_ty = Ty::Array(Box::new(inner));
+            let mapped_ty = Ty::Array(Arc::new(inner));
             let (mrv, _, _) = self.array_iter("map", recv, elem, c, mapped_ty.clone(), repr, span)?;
             let mapped = self.materialise(mrv, mapped_ty, repr);
             let out_elem = ty.inner().clone().into_elem().unwrap_or(Ty::Num);
@@ -387,7 +388,7 @@ impl<'a> Builder<'a> {
                 let zero = Operand::Const(Const::F64(0f64.to_bits()));
                 let start = args.first().cloned().unwrap_or(zero.clone());
                 let count = args.get(1).cloned().unwrap_or(zero);
-                let removed_ty = Ty::Array(Box::new(elem.clone()));
+                let removed_ty = Ty::Array(Arc::new(elem.clone()));
                 let unread = !copying && self.discarded_calls.contains(&c.node_id());
                 let has_count = Operand::Const(Const::Bool(c.arguments.len() > 1));
                 let removed = if unread {
@@ -451,7 +452,7 @@ impl<'a> Builder<'a> {
             }
             "keys" => {
                 let num_repr = self.elem_r(&Ty::Num);
-                let idx_ty = Ty::Array(Box::new(Ty::Num));
+                let idx_ty = Ty::Array(Arc::new(Ty::Num));
                 let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
                 let (size, _) = Ty::Num.layout(num_repr, self.a.target);
                 let seed = self.rt_call(
@@ -511,7 +512,7 @@ impl<'a> Builder<'a> {
                 let Some(&shape) = self.a.tuple_shape.get(&vec![Ty::Num, elem.clone()]) else {
                     return err(self.file, span, "`entries` here has no tuple layout");
                 };
-                let arr_ty = Ty::Array(Box::new(pair.clone()));
+                let arr_ty = Ty::Array(Arc::new(pair.clone()));
                 let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
                 let seed = self.rt_call(
                     "ts_array_new",
@@ -840,7 +841,7 @@ impl<'a> Builder<'a> {
                 // here, one an element, and the helper orders the array by
                 // them.
                 if let (Ty::Tuple(_), true) = (elem.inner(), c.arguments.is_empty()) {
-                    let keys_ty = Ty::Array(Box::new(Ty::Str));
+                    let keys_ty = Ty::Array(Arc::new(Ty::Str));
                     let keys = self.growing_array(&keys_ty, &Ty::Str, Repr::F64);
                     let Some(base) = recv.local() else {
                         return err(self.file, span, "`sort` on this expression is not supported yet");
@@ -1587,7 +1588,7 @@ pub fn method<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         };
         let texts = b.into_temp(RValue::Array {
             elem: Ty::Str, elem_repr: Repr::F64, items: Vec::new(), on_stack: false
-        }, Ty::Array(Box::new(Ty::Str)), Repr::F64);
+        }, Ty::Array(Arc::new(Ty::Str)), Repr::F64);
         b.walk_tuple(&recv, items, |b, _, ty, load| {
             let value = b.materialise(load, ty.clone(), Repr::F64);
             let text = b.join_element(value, ty, Repr::F64, cx.span)?;
@@ -1617,7 +1618,7 @@ impl<'a> Builder<'a> {
         let Ty::Promise(out_ty) = cx.ty.inner().clone() else {
             return err(self.file, cx.span, "`Array.fromAsync` answers with a promise");
         };
-        let out_ty = *out_ty;
+        let out_ty = Arc::unwrap_or_clone(out_ty);
         if !matches!(out_ty.inner(), Ty::Array(_)) {
             return err(self.file, cx.span, "`Array.fromAsync` answers with an array");
         }

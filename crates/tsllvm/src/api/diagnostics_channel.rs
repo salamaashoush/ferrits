@@ -19,6 +19,7 @@
 //! variadic argument list. Both are shapes this compiler does not build rather
 //! than members that are merely missing.
 
+use std::sync::Arc;
 use super::*;
 
 /// The message type a channel carries, written as a type argument.
@@ -27,12 +28,12 @@ use super::*;
 /// program subscribing to somebody else's channel has.
 fn channel_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     let msg = r.type_args().first().cloned().unwrap_or(Ty::Unknown);
-    Ok(Ty::Channel(Box::new(msg)))
+    Ok(Ty::Channel(Arc::new(msg)))
 }
 
 fn tracing_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     let msg = r.type_args().first().cloned().unwrap_or(Ty::Unknown);
-    Ok(Ty::TracingChannel(Box::new(msg)))
+    Ok(Ty::TracingChannel(Arc::new(msg)))
 }
 
 members! {

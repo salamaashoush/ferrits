@@ -17,6 +17,7 @@
 //! input and each member applied to it, which is `new Request(input, init)`
 //! and the first step of `fetch(input, init)` alike.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -36,7 +37,7 @@ pub fn fetch<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     if matches!(ty.inner(), Ty::Sum(_)) || init.is_some_and(read_as_value) {
         let input = b.materialise(rv, ty.clone(), repr);
         let req = request_made(b, input, &ty, init, cx.span, "fetch")?;
-        let out = Ty::Promise(Box::new(Ty::Response));
+        let out = Ty::Promise(Arc::new(Ty::Response));
         let rv = b.rt_call(
             "ts_fetch_request",
             vec![req, Operand::Const(Const::Int(-1)), Operand::Const(Const::Undef)],
@@ -59,7 +60,7 @@ pub fn fetch<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
                  init beside one may only name `redirect` and `signal`",
             );
         }
-        let out = Ty::Promise(Box::new(Ty::Response));
+        let out = Ty::Promise(Arc::new(Ty::Response));
         // The request's own `redirect` and `signal` where the init gave
         // neither, which the runtime reads off it for a `-1` and a null.
         let follow = if init.redirect_given { init.follow } else { Operand::Const(Const::Int(-1)) };
@@ -85,7 +86,7 @@ pub fn fetch<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
 
     let init = read_init(b, cx.span, init, "fetch")?;
 
-    let out = Ty::Promise(Box::new(Ty::Response));
+    let out = Ty::Promise(Arc::new(Ty::Response));
     let rv = b.rt_call(
         "ts_fetch",
         vec![

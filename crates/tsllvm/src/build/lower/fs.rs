@@ -12,6 +12,7 @@
 //! value, and the member may be called where a program writes the call, held
 //! as a function, or reached through an interface a module stands behind.
 
+use std::sync::Arc;
 use super::super::options::{Options, Text};
 use super::super::*;
 use super::{Args, Cx, Passed};
@@ -497,10 +498,10 @@ fn glob_options<'a>(
             }
             "cwd" => cwd = glob_option(b, &p.value, Ty::Str)?,
             "exclude" if matches!(b.node_ty(p.value.node_id()).inner(), Ty::Fn(_)) => {
-                let asked = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![elem.clone()], Ty::Bool)));
+                let asked = Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![elem.clone()], Ty::Bool)));
                 function = glob_option(b, &p.value, asked)?;
             }
-            "exclude" => patterns = glob_option(b, &p.value, Ty::Array(Box::new(Ty::Str)))?,
+            "exclude" => patterns = glob_option(b, &p.value, Ty::Array(Arc::new(Ty::Str)))?,
             // Read by the rule beside the member, which is what `elem` is.
             "withFileTypes" => {
                 if !matches!(p.value.without_parentheses(), Expression::BooleanLiteral(_)) {
@@ -571,7 +572,7 @@ fn glob_args<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, elem: &Ty) -> R<GlobArgs> {
     let (rv, held, r) = if either {
         b.expr(pe)?
     } else {
-        let want = if one_pattern(&held) { Ty::Str } else { Ty::Array(Box::new(Ty::Str)) };
+        let want = if one_pattern(&held) { Ty::Str } else { Ty::Array(Arc::new(Ty::Str)) };
         b.expr_as(pe, &want, Repr::F64)?
     };
     let pattern = b.materialise(rv, held.clone(), r);
@@ -611,7 +612,7 @@ fn glob_call<'a>(
     }
     b.dispatch_members(pattern, held.inner(), out.clone(), Repr::F64, span, |b, value, member| {
         let many = !one_pattern(&member);
-        let want = if many { Ty::Array(Box::new(Ty::Str)) } else { Ty::Str };
+        let want = if many { Ty::Array(Arc::new(Ty::Str)) } else { Ty::Str };
         let (rv, t, r) = b.convert(RValue::Use(value), member, Repr::F64, &want, Repr::F64);
         let pattern = b.materialise(rv, t, r);
         Ok((call(b, pattern, many), out.clone(), Repr::F64))
@@ -653,12 +654,12 @@ pub fn glob_callback<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr
     let before = cx.upto(last);
     let typed = b.literal_flag(arg_at(&before, 1), "withFileTypes", cx.span)?;
     let elem = if typed { Ty::Dirent } else { Ty::Str };
-    let value = Ty::Array(Box::new(elem.clone()));
+    let value = Ty::Array(Arc::new(elem.clone()));
     let args = glob_args(b, &before, &elem)?;
-    let slot = Ty::Fn(Box::new(b.callback_shape(&value, &[], cx.span)?));
+    let slot = Ty::Fn(Arc::new(b.callback_shape(&value, &[], cx.span)?));
     let (rv, t, r) = b.expr_as(cb, &slot, Repr::F64)?;
     let callback = b.materialise(rv, t.clone(), r);
-    let ty = Ty::Promise(Box::new(value.clone()));
+    let ty = Ty::Promise(Arc::new(value.clone()));
     let (rv, ty, pr) = glob_call(b, args, "ts_glob_all", ty, cx.span)?;
     let promise = b.materialise(rv, ty, pr);
     b.callback_reaction_over(promise, &value, &[], (RValue::Use(callback), t, r), cx.span)?;
@@ -698,7 +699,7 @@ pub fn cp<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
 /// node's own errors a directory raises, the syscall having none to give.
 pub fn cp_async<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
     let [from, to, recursive, force, exists] = cp_args(b, &cx)?;
-    let out = Ty::Promise(Box::new(Ty::Void));
+    let out = Ty::Promise(Arc::new(Ty::Void));
     let rv = b.rt_call(
         "ts_cp_async",
         vec![from, to, Operand::Const(Const::Int(2)), recursive, force, exists],
@@ -747,7 +748,7 @@ pub fn mkdir_async<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr
         let rv = b.rt_call("ts_mkdir_made_async", vec![path, recursive, mode, ops], out.clone(), Repr::F64);
         return Ok((rv, out, Repr::F64));
     }
-    let out = Ty::Promise(Box::new(Ty::Void));
+    let out = Ty::Promise(Arc::new(Ty::Void));
     let rv = b.rt_call("ts_mkdir_async", vec![path, recursive, mode], out.clone(), Repr::F64);
     Ok((rv, out, Repr::F64))
 }
@@ -757,7 +758,7 @@ pub fn rm_async<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> 
     let opts = b.open(&cx, 1)?;
     let recursive = b.flag_or(&opts, "recursive", false)?;
     let force = b.flag_or(&opts, "force", false)?;
-    let out = Ty::Promise(Box::new(Ty::Void));
+    let out = Ty::Promise(Arc::new(Ty::Void));
     // The `1` is `RM_DIR` in `src/api/fs_promises.rs`: which of node's own
     // errors a directory raises, the syscall having none to give.
     let rv = b.rt_call(
@@ -812,7 +813,7 @@ pub fn read_file_async<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, 
         Reads::Utf8 => ("ts_read_file_async", vec![path], Ty::Str),
         Reads::Encoded(name) => ("ts_read_file_enc_async", vec![path, name], Ty::Str),
     };
-    let out = Ty::Promise(Box::new(inner));
+    let out = Ty::Promise(Arc::new(inner));
     let rv = b.rt_call(helper, args, out.clone(), Repr::F64);
     Ok((rv, out, Repr::F64))
 }
@@ -833,7 +834,7 @@ fn write_bytes_async<'a>(
     opens: Option<Opens>,
     append: Operand,
 ) -> (RValue, Ty, Repr) {
-    let out = Ty::Promise(Box::new(Ty::Void));
+    let out = Ty::Promise(Arc::new(Ty::Void));
     let rv = match opens {
         None => b.rt_call("ts_write_file_bytes_async", vec![path, bytes, append], out.clone(), Repr::F64),
         Some(Opens { flag, mode }) => b.rt_call(
@@ -856,7 +857,7 @@ fn write_or_append_async<'a>(
         return err(b.file, cx.span, format!("`{}` needs something to write", cx.name()));
     };
     let flag = Operand::Const(Const::Bool(append));
-    let out = Ty::Promise(Box::new(Ty::Void));
+    let out = Ty::Promise(Arc::new(Ty::Void));
     if !writes_text(b, &cx, data)? {
         let bytes = b.passed_as(data, &Ty::TypedArray(crate::ty::Prim::U8), Repr::F64)?;
         let opts = b.open_or(&cx, 2, "encoding")?;
@@ -905,7 +906,7 @@ pub fn fh_read_file<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Rep
         Reads::Utf8 => ("ts_fh_read_file", vec![recv], Ty::Str),
         Reads::Encoded(name) => ("ts_fh_read_file_enc", vec![recv, name], Ty::Str),
     };
-    let out = Ty::Promise(Box::new(inner));
+    let out = Ty::Promise(Arc::new(inner));
     let rv = b.rt_call(helper, args, out.clone(), Repr::F64);
     Ok((rv, out, Repr::F64))
 }
@@ -928,7 +929,7 @@ fn fh_write_or_append<'a>(
         return err(b.file, cx.span, format!("`{}` needs something to write", cx.name()));
     };
     let flag = Operand::Const(Const::Bool(append));
-    let out = Ty::Promise(Box::new(Ty::Void));
+    let out = Ty::Promise(Arc::new(Ty::Void));
     if !writes_text(b, &cx, data)? {
         let bytes = b.passed_as(data, &Ty::TypedArray(crate::ty::Prim::U8), Repr::F64)?;
         let rv = b.rt_call("ts_fh_write_file_bytes", vec![recv, bytes, flag], out.clone(), Repr::F64);
@@ -977,7 +978,7 @@ pub fn fh_moved<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     };
     let vector = matches!(cx.name(), "readv" | "writev");
     if vector {
-        let want = Ty::Array(Box::new(Ty::TypedArray(crate::ty::Prim::U8B)));
+        let want = Ty::Array(Arc::new(Ty::TypedArray(crate::ty::Prim::U8B)));
         let (rv, t, r) = b.expr_as(data, &want, Repr::F64)?;
         let bufs = b.materialise(rv, t, r);
         let at = position_at(b, &cx, 1)?;
@@ -1072,7 +1073,7 @@ pub fn opendir<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
 pub fn opendir_async<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
     let path = path(b, &cx)?;
     no_dir_options(b, &cx)?;
-    let out = Ty::Promise(Box::new(Ty::Dir));
+    let out = Ty::Promise(Arc::new(Ty::Dir));
     let rv = b.rt_call("ts_opendir_async", vec![path], out.clone(), Repr::F64);
     Ok((rv, out, Repr::F64))
 }
@@ -1170,11 +1171,11 @@ pub fn fh_write_stream<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Re
 }
 
 fn read_stream_ty() -> Ty {
-    Ty::Readable(Box::new(Ty::TypedArray(crate::ty::Prim::U8B)))
+    Ty::Readable(Arc::new(Ty::TypedArray(crate::ty::Prim::U8B)))
 }
 
 fn write_stream_ty() -> Ty {
-    Ty::Writable(Box::new(Ty::TypedArray(crate::ty::Prim::U8B)))
+    Ty::Writable(Arc::new(Ty::TypedArray(crate::ty::Prim::U8B)))
 }
 
 /// The options node's four stream constructors take, each refused with its own
@@ -1258,7 +1259,7 @@ pub fn callback<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         return err(b.file, cx.span, format!("`{name}`'s last parameter is not a callback"));
     };
     let value = shape.params.get(1).cloned().unwrap_or(Ty::Void);
-    let out = Ty::Promise(Box::new(value.clone()));
+    let out = Ty::Promise(Arc::new(value.clone()));
 
     let Some(m) = crate::api::find("fs/promises", name) else {
         return err(b.file, cx.span, format!("`fs/promises` has no `{name}` to run"));
@@ -1359,7 +1360,7 @@ fn no_bigint_stats<'a>(
 
 /// The listener both of these take, which is the same pair either way.
 fn stats_listener() -> Ty {
-    Ty::Fn(Box::new(crate::ty::FnTy::new(vec![Ty::Stats, Ty::Stats], Ty::Void)))
+    Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![Ty::Stats, Ty::Stats], Ty::Void)))
 }
 
 /// `fs.watchFile(path[, options], listener)`.
@@ -1574,7 +1575,7 @@ pub fn futimes_sync<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Rep
 fn utimes_promise<'a>(b: &mut Builder<'a>, cx: Args<'a>, follow_not: bool) -> R<(RValue, Ty, Repr)> {
     let mut args = utimes_args(b, &cx, &Ty::Str)?;
     args.push(Operand::Const(Const::Bool(follow_not)));
-    let out = Ty::Promise(Box::new(Ty::Void));
+    let out = Ty::Promise(Arc::new(Ty::Void));
     let rv = b.rt_call("ts_utimes_async", args, out.clone(), Repr::F64);
     Ok((rv, out, Repr::F64))
 }

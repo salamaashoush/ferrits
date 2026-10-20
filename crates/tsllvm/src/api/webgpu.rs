@@ -1,19 +1,20 @@
+use std::sync::Arc;
 use super::*;
 
 fn error_result(r: &mut dyn Ret) -> Result<Ty, String> {
-    Ok(Ty::Promise(Box::new(Ty::Opt(Box::new(record::ty(r, "GPUErrorResult")?), crate::ty::Nullish::NULL))))
+    Ok(Ty::Promise(Arc::new(Ty::Opt(Arc::new(record::ty(r, "GPUErrorResult")?), crate::ty::Nullish::NULL))))
 }
 
 fn device_lost(r: &mut dyn Ret) -> Result<Ty, String> {
-    Ok(Ty::Promise(Box::new(record::ty(r, "GPUDeviceLostRaw")?)))
+    Ok(Ty::Promise(Arc::new(record::ty(r, "GPUDeviceLostRaw")?)))
 }
 
 fn compilation_messages(r: &mut dyn Ret) -> Result<Ty, String> {
-    Ok(Ty::Promise(Box::new(Ty::Array(Box::new(record::ty(r, "GPUCompilationMessageRaw")?)))))
+    Ok(Ty::Promise(Arc::new(Ty::Array(Arc::new(record::ty(r, "GPUCompilationMessageRaw")?)))))
 }
 
 fn pipeline_result(r: &mut dyn Ret) -> Result<Ty, String> {
-    Ok(Ty::Promise(Box::new(record::ty(r, "GPUPipelineResultRaw")?)))
+    Ok(Ty::Promise(Arc::new(record::ty(r, "GPUPipelineResultRaw")?)))
 }
 
 members! {

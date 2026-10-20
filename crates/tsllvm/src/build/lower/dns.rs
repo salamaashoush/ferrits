@@ -1,5 +1,6 @@
 //! `node:dns`'s `lookup`, in both of node's forms.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -99,7 +100,7 @@ fn start<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, form: i64) -> R<(Vec<Operand>, Ty
     let Some(address) = crate::api::record::interned(&b.a.shapes, "LookupAddress") else {
         return err(b.file, cx.span, "`lookup` answers a record this program has interned no shape for");
     };
-    let value = if flags & ALL != 0 { Ty::Array(Box::new(address.clone())) } else { address.clone() };
+    let value = if flags & ALL != 0 { Ty::Array(Arc::new(address.clone())) } else { address.clone() };
     let args = vec![
         host,
         family,
@@ -113,7 +114,7 @@ fn start<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, form: i64) -> R<(Vec<Operand>, Ty
 /// `dns/promises`' `lookup(hostname[, family | options])`.
 pub fn lookup<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let (args, value) = start(b, &cx, 0)?;
-    let ty = Ty::Promise(Box::new(value));
+    let ty = Ty::Promise(Arc::new(value));
     let rv = b.rt_call("ts_dns_lookup", args, ty.clone(), Repr::F64);
     Ok((rv, ty, Repr::F64))
 }
@@ -135,10 +136,10 @@ pub fn lookup_callback<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Re
         if matches!(value, Ty::Array(_)) { &[] } else { &["address", "family"] };
     // As the shape it is called at, so a callback declaring fewer parameters
     // than it is handed is one the call may make on every target.
-    let slot = Ty::Fn(Box::new(b.callback_shape(&value, fields, cx.span)?));
+    let slot = Ty::Fn(Arc::new(b.callback_shape(&value, fields, cx.span)?));
     let (rv, t, r) = b.expr_as(cb, &slot, Repr::F64)?;
     let callback = b.materialise(rv, t.clone(), r);
-    let ty = Ty::Promise(Box::new(value.clone()));
+    let ty = Ty::Promise(Arc::new(value.clone()));
     let rv = b.rt_call("ts_dns_lookup", args, ty.clone(), Repr::F64);
     let promise = b.materialise(rv, ty, Repr::F64);
     b.callback_reaction_over(promise, &value, fields, (RValue::Use(callback), t, r), cx.span)?;

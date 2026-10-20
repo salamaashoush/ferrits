@@ -1,6 +1,7 @@
 //! `new C(...)`, for both the program's own classes and the builtin types that
 //! have a constructor.
 
+use std::sync::Arc;
 use super::*;
 
 impl<'a> Builder<'a> {
@@ -51,7 +52,7 @@ impl<'a> Builder<'a> {
         self.scope = saved_scope;
         let info = &self.a.classes[class];
         if let Some(base) = &info.base {
-            let ty = Ty::Fn(Box::new(self.a.classes[base].constructor_type()));
+            let ty = Ty::Fn(Arc::new(self.a.classes[base].constructor_type()));
             self.envs[shape as usize].insert(CLASS_BASE_SLOT as usize, crate::mir::EnvSlot { ll: "ptr", ty, cell: false });
         }
         if self.a.statics_on_value(class) {
@@ -71,7 +72,7 @@ impl<'a> Builder<'a> {
         let mut current = class.to_string();
         while let Some(base) = self.a.classes[&current].base.clone() {
             let Some(base_local) = self.a.class_closures.get(&base).cloned() else { break };
-            let ty = Ty::Fn(Box::new(self.a.classes[&base].constructor_type()));
+            let ty = Ty::Fn(Arc::new(self.a.classes[&base].constructor_type()));
             let ctor = self.into_temp(RValue::Load(Place::Field {
                 base: env, index: CLASS_BASE_SLOT, owner: FieldOwner::Env(shape),
             }), ty, Repr::F64);
@@ -110,7 +111,7 @@ impl<'a> Builder<'a> {
     /// identity; its entry allocates an instance and invokes the constructor.
     pub(in crate::build) fn constructor_value(&mut self, class: &str, span: Span) -> R<(RValue, Ty, Repr)> {
         if self.a.class_closures.get(class).is_some_and(|local| local.global) {
-            let ty = Ty::Fn(Box::new(self.a.classes[class].constructor_type()));
+            let ty = Ty::Fn(Arc::new(self.a.classes[class].constructor_type()));
             return Ok((RValue::Load(Place::Global(Self::constructor_global(class))), ty, Repr::F64));
         }
         self.constructor_definition(class, span)
@@ -139,7 +140,7 @@ impl<'a> Builder<'a> {
             let value = self.materialise(value, ty, repr);
             let parent = value.local();
             let base = info.base.as_ref().unwrap();
-            let ty = Ty::Fn(Box::new(self.a.classes[base].constructor_type()));
+            let ty = Ty::Fn(Arc::new(self.a.classes[base].constructor_type()));
             let original = self.rt_call("ts_closure_identity", vec![value], Ty::Undef, Repr::F64);
             let original = self.into_temp(original, Ty::Undef, Repr::F64);
             let local = original.local().unwrap();
@@ -159,7 +160,7 @@ impl<'a> Builder<'a> {
         self.constructor_entry(class, &info, &sig, env_shape);
         let kind = if local.is_some() { ClosureKind::Class } else { ClosureKind::Static };
         Ok((RValue::Closure { func, env: env_values, env_shape: env_shape.unwrap_or(0), kind, function_kind: crate::ty::FunctionKind::NonConstructor },
-            Ty::Fn(Box::new(sig)), Repr::F64))
+            Ty::Fn(Arc::new(sig)), Repr::F64))
     }
 
     /// The entry a class's constructor value carries, built once: it
@@ -209,7 +210,7 @@ impl<'a> Builder<'a> {
             if let (Some(local), Some(shape)) = (&local, env_shape) {
                 let ctor = self.into_temp(RValue::Load(Place::Field {
                     base: env, index: 0, owner: FieldOwner::Env(shape),
-                }), Ty::Fn(Box::new(sig.clone())), Repr::F64);
+                }), Ty::Fn(Arc::new(sig.clone())), Repr::F64);
                 let (index, _) = info.field(&local.constructor_field).unwrap();
                 self.emit(StmtKind::Assign(Place::Field {
                     base: obj.local().unwrap(), index: index as u32,
@@ -464,7 +465,7 @@ impl<'a> Builder<'a> {
     fn new_aggregate_error(&mut self, n: &'a NewExpression<'a>) -> R<(RValue, Ty, Repr)> {
         let class = Ty::Class("AggregateError".into());
         let error = Ty::Class("Error".into());
-        let errors_ty = Ty::Array(Box::new(error.clone()));
+        let errors_ty = Ty::Array(Arc::new(error.clone()));
         let Some(first) = n.arguments.first().and_then(|a| a.as_expression()) else {
             return err(self.file, n.span, "`AggregateError` takes the errors first");
         };
@@ -788,9 +789,9 @@ impl<'a> Builder<'a> {
         // sandbox and nothing else decides it.
         if cname == "WASI" {
             let opts = n.arguments.first().and_then(|a| a.as_expression());
-            let args = self.wasi_option(opts, "args", &Ty::Array(Box::new(Ty::Str)))?;
-            let env = self.wasi_option(opts, "env", &Ty::Dict(Box::new(Ty::Str)))?;
-            let pre = self.wasi_option(opts, "preopens", &Ty::Dict(Box::new(Ty::Str)))?;
+            let args = self.wasi_option(opts, "args", &Ty::Array(Arc::new(Ty::Str)))?;
+            let env = self.wasi_option(opts, "env", &Ty::Dict(Arc::new(Ty::Str)))?;
+            let pre = self.wasi_option(opts, "preopens", &Ty::Dict(Arc::new(Ty::Str)))?;
             let ret = self.literal_flag(opts, "returnOnExit", n.span)?;
             let rv = self.rt_call(
                 "ts_wasi_new",
@@ -1111,13 +1112,13 @@ impl<'a> Builder<'a> {
             let verify = self.hook_option(
                 opts,
                 "verifyClient",
-                Ty::Fn(Box::new(crate::ty::FnTy::new(vec![Ty::IncomingMessage], Ty::Bool))),
+                Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![Ty::IncomingMessage], Ty::Bool))),
             )?;
             let protocols = self.hook_option(
                 opts,
                 "handleProtocols",
-                Ty::Fn(Box::new(crate::ty::FnTy::new(
-                    vec![Ty::Array(Box::new(Ty::Str)), Ty::IncomingMessage],
+                Ty::Fn(Arc::new(crate::ty::FnTy::new(
+                    vec![Ty::Array(Arc::new(Ty::Str)), Ty::IncomingMessage],
                     Ty::Str,
                 ))),
             )?;
@@ -1368,7 +1369,7 @@ impl<'a> Builder<'a> {
                 );
             };
             let bytes = Ty::TypedArray(crate::ty::Prim::U8);
-            let out = Ty::TransformStream(Box::new(bytes.clone()), Box::new(bytes));
+            let out = Ty::TransformStream(Arc::new(bytes.clone()), Arc::new(bytes));
             let rv = self.rt_call(
                 "ts_compression_stream_new",
                 vec![
@@ -1828,7 +1829,7 @@ impl<'a> Builder<'a> {
             );
             let p = self.materialise(rv, ty.clone(), Repr::F64);
             let resolve = self.resolve_closure(&p, &inner);
-            let fnty = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![inner], Ty::Void)));
+            let fnty = Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![inner], Ty::Void)));
             let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) else {
                 return err(self.file, n.span, "`new Promise` takes an executor");
             };
@@ -1857,7 +1858,7 @@ impl<'a> Builder<'a> {
             let mut args = vec![handed(self, resolve, fnty, 0)];
             if declared.len() >= 2 {
                 let reject = self.reject_closure(&p);
-                let reject_ty = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![Ty::Unknown], Ty::Void)));
+                let reject_ty = Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![Ty::Unknown], Ty::Void)));
                 args.push(handed(self, reject, reject_ty, 1));
             }
             let call =

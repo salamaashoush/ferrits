@@ -4,6 +4,7 @@
 //! pattern's `test` lowers to the matcher emitted for that pattern, and
 //! `replace` means one thing given a string and another given a pattern.
 
+use std::sync::Arc;
 use super::*;
 
 impl<'a> Infer<'a> {
@@ -71,7 +72,7 @@ impl<'a> Infer<'a> {
         if *at.inner() == Ty::RegExp && !known {
             return Some(match prop {
                 "search" => Ty::Num,
-                "split" => Ty::Array(Box::new(Ty::Str)),
+                "split" => Ty::Array(Arc::new(Ty::Str)),
                 "replace" | "replaceAll" => {
                     let Some(rep) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
                         self.err(span, format!("`{prop}` needs a replacement"));
@@ -101,7 +102,7 @@ impl<'a> Infer<'a> {
                     }
                     Ty::Str
                 }
-                "matchAll" => Ty::Iter(Box::new(Ty::MatchResult)),
+                "matchAll" => Ty::Iter(Arc::new(Ty::MatchResult)),
                 other => {
                     self.err(
                         span,
@@ -138,7 +139,7 @@ impl<'a> Infer<'a> {
                 // groups, and a callback may take them.
                 params.push(Ty::Num);
                 params.push(Ty::Str);
-                let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(params, Ty::Str)));
+                let hint = Ty::Fn(Arc::new(crate::ty::FnTy::new(params, Ty::Str)));
                 let rt = self.tc_expr(rep, Some(&hint));
                 if !matches!(rt.inner(), Ty::Fn(_)) {
                     self.check_assign(rep.span(), &rt, &Ty::Str);
@@ -152,19 +153,19 @@ impl<'a> Infer<'a> {
                 }
                 Ty::Str
             }
-            "split" => Ty::Array(Box::new(Ty::Str)),
+            "split" => Ty::Array(Arc::new(Ty::Str)),
             // With `g` it is every match, which is a plain array. Without, it
             // is what `exec` answers, and that carries properties an array
             // cannot have here.
             // Every element is a match, so none of them is missing. Typing
             // them `string | undefined` made `join` format each as an object,
             // the element kind being what the runtime joins by.
-            "match" if global => Ty::Array(Box::new(Ty::Str)).opt_with(Nullish::NULL),
+            "match" if global => Ty::Array(Arc::new(Ty::Str)).opt_with(Nullish::NULL),
             // Without `g` it is what `exec` answers.
             "match" => Ty::MatchResult.opt_with(Nullish::NULL),
             // Every match, as the results rather than the strings, which is
             // what makes a group readable per match.
-            "matchAll" => Ty::Iter(Box::new(Ty::MatchResult)),
+            "matchAll" => Ty::Iter(Arc::new(Ty::MatchResult)),
             "search" => Ty::Num,
             _ => unreachable!("the list above"),
         })

@@ -1,6 +1,7 @@
 //! Node's `Buffer`, whose one lowering is the question the runtime cannot
 //! answer.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -152,7 +153,7 @@ pub fn from<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         // A list of numbers, each stored the way a `Uint8Array` stores one:
         // `Buffer.from([300, -1])` is `<Buffer 2c ff>`.
         Ty::Array(_) => {
-            let want = Ty::Array(Box::new(Ty::Num));
+            let want = Ty::Array(Arc::new(Ty::Num));
             let (rv, t, r) = b.expr_as(e, &want, Repr::F64)?;
             let src = b.materialise(rv, t, r);
             let src_int = b.a.elem_repr(&Ty::Num) == Repr::Int;

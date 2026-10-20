@@ -9,6 +9,7 @@
 //! `src/api/ffi.rs::definitions` is the one reading of the literal, and
 //! `src/infer/call.rs` is the other half that goes through it.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -214,7 +215,7 @@ pub fn call<'a>(
             v
         });
     }
-    let func = Callee::Foreign { ptr, sig: Box::new(sig.clone()) };
+    let func = Callee::Foreign { ptr, sig: Arc::new(sig.clone()) };
     // The raw answer, at the width and representation the C type crosses as,
     // and then whatever this compiler holds it in. Only the 64-bit widths
     // differ: they arrive as a machine word and a `bigint` here is a limb
@@ -422,8 +423,8 @@ pub fn register_callback<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, 
     b.emit(StmtKind::Eval(dup));
     // Typed as the signature it is the pool for: an address, pointer-shaped
     // and not counted, and the one type that says which thunks these are.
-    let pool_ty = Ty::Foreign(Box::new(sig.clone()));
-    let pool = b.into_temp(RValue::FfiPool(Box::new(sig)), pool_ty, Repr::F64);
+    let pool_ty = Ty::Foreign(Arc::new(sig.clone()));
+    let pool = b.into_temp(RValue::FfiPool(Arc::new(sig)), pool_ty, Repr::F64);
     let raw = b.rt_call("ts_ffi_register", vec![pool, closure], Ty::Num, Repr::Int);
     let raw = b.into_temp(raw, Ty::Num, Repr::Int);
     let rv = b.rt_call("ts_bigint_from_i64", vec![raw], Ty::BigInt, Repr::F64);
@@ -452,8 +453,8 @@ pub fn unregister_callback<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty
         ret: crate::ty::CType::Void,
         symbol: "callback".into(),
     };
-    let pool_ty = Ty::Foreign(Box::new(sig.clone()));
-    let pool = b.into_temp(RValue::FfiPool(Box::new(sig)), pool_ty, Repr::F64);
+    let pool_ty = Ty::Foreign(Arc::new(sig.clone()));
+    let pool = b.into_temp(RValue::FfiPool(Arc::new(sig)), pool_ty, Repr::F64);
     let rv = b.rt_call("ts_ffi_unregister", vec![pool, addr], Ty::Void, Repr::Int);
     Ok((rv, Ty::Void, Repr::Int))
 }

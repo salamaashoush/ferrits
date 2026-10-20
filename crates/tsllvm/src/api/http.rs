@@ -23,6 +23,7 @@
 //! the gap between `Bun.serve` and the uWebSockets under it: the Web objects
 //! get built whether or not anything reads them.
 
+use std::sync::Arc;
 use super::*;
 
 /// What `server.address()` answers, which is the record `net` uses too.
@@ -36,7 +37,7 @@ fn form_data_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     let Ty::Sum(value) = r.intern_sum(vec![Ty::Str, Ty::File]) else {
         return Err("a FormData's entry union could not be made".into());
     };
-    Ok(Ty::Promise(Box::new(Ty::FormData(value))))
+    Ok(Ty::Promise(Arc::new(Ty::FormData(value))))
 }
 
 /// What `request` and `get` type a callback against.
@@ -50,7 +51,7 @@ fn form_data_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 /// a hint answering `void` is filtered out as the table saying nothing.
 pub fn client_request_params(_: &[Ty], _: &[Ty]) -> Vec<Ty> {
     let callback = || {
-        Ty::Fn(Box::new(crate::ty::FnTy::new(vec![Ty::IncomingMessage], Ty::Never)))
+        Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![Ty::IncomingMessage], Ty::Never)))
     };
     vec![Ty::Void, callback(), callback()]
 }

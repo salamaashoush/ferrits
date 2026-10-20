@@ -18,6 +18,7 @@
 //! not an option, which is the same refusal `readFileSync` makes about an
 //! encoding that was not written at the call.
 
+use std::sync::Arc;
 use super::*;
 
 members! {
@@ -186,7 +187,7 @@ fn from_ty(r: &mut dyn Ret) -> Result<Ty, String> {
              of these is an object mode this compiler has no representation for"
         ));
     }
-    Ok(Ty::Readable(Box::new(el)))
+    Ok(Ty::Readable(Arc::new(el)))
 }
 
 /// `Readable.toWeb(rs)`. The chunks are the same bytes and node hands them
@@ -194,7 +195,7 @@ fn from_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 /// element is mapped rather than carried across.
 fn readable_to_web_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     match r.args().first().map(|t| t.inner().clone()) {
-        Some(Ty::Readable(e)) => Ok(Ty::ReadableStream(Box::new(as_web_chunk(*e)))),
+        Some(Ty::Readable(e)) => Ok(Ty::ReadableStream(Arc::new(as_web_chunk(Arc::unwrap_or_clone(e))))),
         Some(other) => Err(format!("`Readable.toWeb` needs a `Readable`, got `{other}`")),
         None => Err("`Readable.toWeb` needs a stream".into()),
     }
@@ -202,7 +203,7 @@ fn readable_to_web_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 
 fn writable_to_web_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     match r.args().first().map(|t| t.inner().clone()) {
-        Some(Ty::Writable(e)) => Ok(Ty::WritableStream(Box::new(as_web_chunk(*e)))),
+        Some(Ty::Writable(e)) => Ok(Ty::WritableStream(Arc::new(as_web_chunk(Arc::unwrap_or_clone(e))))),
         Some(other) => Err(format!("`Writable.toWeb` needs a `Writable`, got `{other}`")),
         None => Err("`Writable.toWeb` needs a stream".into()),
     }

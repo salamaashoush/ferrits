@@ -6,6 +6,7 @@
 //! nested. `process.report` is the same with no member at the name: an object
 //! in node, and here a namespace that reads as one.
 
+use std::sync::Arc;
 use super::*;
 
 members! {
@@ -260,7 +261,7 @@ members! {
 fn process_listener(before: &[Ty], _: &[Ty]) -> Vec<Ty> {
     let exit = matches!(before.first(), Some(Ty::StrLit(n)) if n == "exit");
     let takes = if exit { Ty::Num } else { Ty::Str };
-    vec![Ty::Void, Ty::Fn(Box::new(crate::ty::FnTy::new(vec![takes], Ty::Never)))]
+    vec![Ty::Void, Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![takes], Ty::Never)))]
 }
 
 /// The listener `process.on` was handed, against the event it named, and

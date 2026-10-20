@@ -1,6 +1,7 @@
 //! What a lambda captures and what it answers, which needs the free variables
 //! of its body and the type of its first `return`.
 
+use std::sync::Arc;
 use rustc_hash::FxHashSet as HashSet;
 use super::*;
 use super::check::{always_returns};
@@ -725,10 +726,10 @@ impl<'a> Infer<'a> {
                         Ty::Tuple(crate::ty::TupleTy::required(parts))
                     }
                     _ => match forwarded(params, &body) {
-                        Some(declared) => Ty::Array(Box::new(declared.first().cloned().unwrap_or(Ty::Unknown))),
+                        Some(declared) => Ty::Array(Arc::new(declared.first().cloned().unwrap_or(Ty::Unknown))),
                         None => {
                             self.err(rest.span, "a rest parameter needs a type annotation");
-                            Ty::Array(Box::new(Ty::Error))
+                            Ty::Array(Arc::new(Ty::Error))
                         }
                     },
                 },
@@ -869,9 +870,9 @@ impl<'a> Infer<'a> {
         // An `async` function's declared return type is what it resolves to,
         // and a generator's is the generator.
         let outer_ret = match (is_generator, is_async) {
-            (true, false) => Ty::Gen(Box::new(yields.clone()), Box::new(inner_ret.clone()), Box::new(sent.clone())),
-            (true, true) => Ty::AsyncGen(Box::new(yields.clone())),
-            (false, true) => Ty::Promise(Box::new(inner_ret.clone())),
+            (true, false) => Ty::Gen(Arc::new(yields.clone()), Arc::new(inner_ret.clone()), Arc::new(sent.clone())),
+            (true, true) => Ty::AsyncGen(Arc::new(yields.clone())),
+            (false, true) => Ty::Promise(Arc::new(inner_ret.clone())),
             (false, false) => inner_ret.clone(),
         };
         // The same check a named function gets. Without it a lambda whose
@@ -1049,8 +1050,8 @@ impl<'a> Infer<'a> {
         // answered `params.len()`, so `f()` on `(n: number = 5) => n * 2` was
         // refused for taking too few.
         let mut fty = crate::ty::FnTy::with_rest(ptys, outer_ret, min, rest);
-        fty.this_param = this_param.map(Box::new);
-        Ty::Fn(Box::new(fty))
+        fty.this_param = this_param.map(Arc::new);
+        Ty::Fn(Arc::new(fty))
     }
 }
 
@@ -1111,7 +1112,7 @@ impl<'a> Infer<'a> {
                 self.forced_params = None;
                 self.scope = outer;
                 let Ty::Fn(ft) = t else { return Some(Ty::Error) };
-                let ft = *ft;
+                let ft = Arc::unwrap_or_clone(ft);
                 self.local_generic_instances.insert(at, (scope, ft.clone()));
                 self.a.local_instances.entry((owner, sym)).or_default().push(scope);
                 self.local_instance_fns.push((self.file, scope, f));
@@ -1205,7 +1206,7 @@ impl<'a> Infer<'a> {
                 self.type_params.pop();
                 self.scope = outer;
                 let Ty::Fn(ft) = t else { return Ty::Error };
-                let ft = *ft;
+                let ft = Arc::unwrap_or_clone(ft);
                 self.local_generic_instances.insert(at, (scope, ft.clone()));
                 self.a.local_instances.entry((declared_in, sym)).or_default().push(scope);
                 self.local_instance_fns.push((self.file, scope, f));

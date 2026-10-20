@@ -1,6 +1,7 @@
 //! `node:diagnostics_channel`'s tracing channel, whose two registrations take
 //! a handler per named sub-channel rather than one function.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -40,7 +41,7 @@ pub fn subscribe<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
 /// The type a handler has, which is the plain channel's: a subscriber is
 /// handed the message and the channel's name, in that order.
 fn handler_ty(cx: &Cx<'_>) -> Ty {
-    Ty::Fn(Box::new(crate::ty::FnTy::new(
+    Ty::Fn(Arc::new(crate::ty::FnTy::new(
         vec![crate::api::val_of(&cx.recv_ty), Ty::Str],
         Ty::Void,
     )))

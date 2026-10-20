@@ -6,6 +6,7 @@
 //! tested in place, so a write through either name reaches the other as it
 //! does in node. One whose slots hold something else is read into a new one.
 
+use std::sync::Arc;
 use super::*;
 use crate::relation::{Asserted, TypeRelation};
 
@@ -217,7 +218,7 @@ impl<'a> Builder<'a> {
                     let made = self.dict_new(to, want.clone());
                     Some(self.into_temp(made, want.clone(), Repr::F64))
                 };
-                let names = Ty::Array(Box::new(Ty::Str));
+                let names = Ty::Array(Arc::new(Ty::Str));
                 let keys = self.rt_call("ts_record_keys", vec![source.clone()], names.clone(), Repr::F64);
                 let keys = self.into_temp(keys, names, Repr::F64);
                 let listed = keys.local().expect("`into_temp` answers a local");

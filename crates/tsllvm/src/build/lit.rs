@@ -1,6 +1,7 @@
 //! Object, array and template literals, and the string concatenation a `+`
 //! chain lowers to.
 
+use std::sync::Arc;
 use super::*;
 use crate::build::lower::collection::Walk;
 use super::stmt::SyncIterator;
@@ -225,11 +226,11 @@ impl<'a> Builder<'a> {
     /// The container under the tag, read a slot at a time into one of the
     /// element the program named.
     fn unknown_array_as(&mut self, value: &Operand, elem: &Ty) -> R<Operand> {
-        let slots = Ty::Array(Box::new(Ty::Unknown));
+        let slots = Ty::Array(Arc::new(Ty::Unknown));
         // A match is an array, boxed as the type it is: its groups are read
         // out of it as an array's slots are.
         if self.a.described.contains(&Ty::MatchResult) {
-            let wanted = Ty::Array(Box::new(elem.clone()));
+            let wanted = Ty::Array(Arc::new(elem.clone()));
             let out = self.temp(wanted, Repr::F64);
             let (is, other, join) = (self.fresh(), self.fresh(), self.fresh());
             let test = RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(Ty::MatchResult), tag: self.desc_tag(&Ty::Unknown) };
@@ -268,12 +269,12 @@ impl<'a> Builder<'a> {
     }
 
     fn unknown_record_as(&mut self, value: &Operand, elem: &Ty) -> R<Operand> {
-        let slots = Ty::Dict(Box::new(Ty::Unknown));
+        let slots = Ty::Dict(Arc::new(Ty::Unknown));
         // The global object, boxed where a program wrote `globalThis as
         // unknown`, is read as the record of the names it has.
         let global = Ty::Module(Dep::Builtin("globalThis"));
         if self.a.described.contains(&global) {
-            let wanted = Ty::Dict(Box::new(elem.clone()));
+            let wanted = Ty::Dict(Arc::new(elem.clone()));
             let out = self.temp(wanted, Repr::F64);
             let (is, other, join) = (self.fresh(), self.fresh(), self.fresh());
             let test = RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(global), tag: self.desc_tag(&Ty::Unknown) };
@@ -302,7 +303,7 @@ impl<'a> Builder<'a> {
         if !boxed.is_empty()
             && let Some(is_record) = self.narrow_test(value, &Ty::Unknown, &slots)
         {
-            let wanted = Ty::Dict(Box::new(elem.clone()));
+            let wanted = Ty::Dict(Arc::new(elem.clone()));
             let out = self.temp(wanted, Repr::F64);
             let (record, other, join) = (self.fresh(), self.fresh(), self.fresh());
             self.terminate(Term::If { cond: is_record, then: record, else_: other });
@@ -375,7 +376,7 @@ impl<'a> Builder<'a> {
                 let entry = self.fresh();
                 self.start_entry(entry);
                 let input = Operand::Copy(Place::Local(input));
-                let record = Ty::Dict(Box::new(Ty::Unknown));
+                let record = Ty::Dict(Arc::new(Ty::Unknown));
                 let classes: Vec<Ty> = self.a.described.iter()
                     .filter(|t| matches!(t, Ty::Class(c) if crate::infer::Infer::native_of(self.a, c).is_none()))
                     .cloned()
@@ -443,7 +444,7 @@ impl<'a> Builder<'a> {
                 let entry = self.fresh();
                 self.start_entry(entry);
                 let input = Operand::Copy(Place::Local(input));
-                let record = Ty::Dict(Box::new(Ty::Unknown));
+                let record = Ty::Dict(Arc::new(Ty::Unknown));
                 let out = self.temp(held.clone(), Repr::F64);
                 let join = self.fresh();
                 if instances {
@@ -496,7 +497,7 @@ impl<'a> Builder<'a> {
                 self.a.show(elem)));
         }
         let resolver = self.global_resolver(elem)?;
-        let record = Ty::Dict(Box::new(elem.clone()));
+        let record = Ty::Dict(Arc::new(elem.clone()));
         let rv = self.rt_call(
             "ts_global_record",
             vec![Operand::Const(Const::FnRef(resolver)), Operand::Const(Const::ValueOps(elem.clone()))],
@@ -517,7 +518,7 @@ impl<'a> Builder<'a> {
         let saved = self.swap_out();
         self.body = Body::new(name.clone(), (elem.clone(), Repr::F64));
         self.body.small = true;
-        let receiver = self.body.new_local(Ty::Dict(Box::new(elem.clone())), Repr::F64, None);
+        let receiver = self.body.new_local(Ty::Dict(Arc::new(elem.clone())), Repr::F64, None);
         let key = self.body.new_local(Ty::Str, Repr::F64, None);
         let count = self.body.new_local(Ty::Num, Repr::Int, None);
         self.body.params.extend([receiver, key, count]);
@@ -660,7 +661,7 @@ impl<'a> Builder<'a> {
     }
 
     fn unknown_shape_read(&mut self, value: &Operand, shape: u32, want: &Ty) -> R<()> {
-        let slots = Ty::Dict(Box::new(Ty::Unknown));
+        let slots = Ty::Dict(Arc::new(Ty::Unknown));
         let (record, boxed) = (self.fresh(), self.fresh());
         let Some(is_record) = self.narrow_test(value, &Ty::Unknown, &slots) else {
             return err(self.file, self.span, "this program's `unknown` has no record to read an object out of");
@@ -712,7 +713,7 @@ impl<'a> Builder<'a> {
             let (found, next) = (self.fresh(), self.fresh());
             self.terminate(Term::If { cond: is, then: found, else_: next });
             self.start(found);
-            let any = Ty::Fn(Box::new(crate::ty::FnTy::any_fn()));
+            let any = Ty::Fn(Arc::new(crate::ty::FnTy::any_fn()));
             let raw = RValue::SumGet { value: value.clone(), ty: any.clone(), slot: crate::ty::SumSlot::Desc };
             let function = self.into_temp(raw, any, Repr::F64);
             let names = self.layout_names(shape);
@@ -919,7 +920,7 @@ impl<'a> Builder<'a> {
                 self.start(next);
             }
         }
-        let slots = Ty::Dict(Box::new(Ty::Unknown));
+        let slots = Ty::Dict(Arc::new(Ty::Unknown));
         if let Some(is_record) = self.narrow_test(value, &Ty::Unknown, &slots) {
             let (record, next) = (self.fresh(), self.fresh());
             self.terminate(Term::If { cond: is_record, then: record, else_: next });
@@ -1055,7 +1056,7 @@ impl<'a> Builder<'a> {
             .iter()
             .filter(|m| matches!(m.inner(), Ty::Dict(_)) || matches!(m.inner(), Ty::Shape(i) if !self.a.shapes[*i as usize].iface))
             .collect();
-        for (shape, member) in [(Ty::Array(Box::new(Ty::Unknown)), arrays.as_slice()), (Ty::Dict(Box::new(Ty::Unknown)), records.as_slice())] {
+        for (shape, member) in [(Ty::Array(Arc::new(Ty::Unknown)), arrays.as_slice()), (Ty::Dict(Arc::new(Ty::Unknown)), records.as_slice())] {
             let [member] = member else { continue };
             let Some(is) = self.narrow_test(value, &Ty::Unknown, &shape) else { continue };
             let (yes, next) = (self.fresh(), self.fresh());
@@ -1148,7 +1149,7 @@ impl<'a> Builder<'a> {
     ) -> R<Operand> {
         let repr = self.elem_r(elem);
         let out = self.into_temp(RValue::Array { elem: elem.clone(), elem_repr: repr, items: Vec::new(), on_stack: false },
-            Ty::Array(Box::new(elem.clone())), Repr::F64);
+            Ty::Array(Arc::new(elem.clone())), Repr::F64);
         self.each_index(array, |b, index| {
             let load = read(b, index);
             let value = b.narrowed_slot(load, elem, repr)?;
@@ -1165,7 +1166,7 @@ impl<'a> Builder<'a> {
         };
         let repr = self.elem_r(elem);
         let out = self.into_temp(RValue::Array { elem: Ty::Unknown, elem_repr: Repr::F64, items: Vec::new(), on_stack: false },
-            Ty::Array(Box::new(Ty::Unknown)), Repr::F64);
+            Ty::Array(Arc::new(Ty::Unknown)), Repr::F64);
         self.each_index(array, |b, index| {
             let held = b.into_temp(RValue::Load(Place::Index { base, index: Box::new(index) }), elem.clone(), repr);
             let (rv, t, r) = b.convert(RValue::Use(held), elem.clone(), repr, &Ty::Unknown, Repr::F64);
@@ -1177,7 +1178,7 @@ impl<'a> Builder<'a> {
     }
 
     pub(in crate::build) fn record_typed(&mut self, record: &Operand, elem: &Ty) -> R<Operand> {
-        let want = Ty::Dict(Box::new(elem.clone()));
+        let want = Ty::Dict(Arc::new(elem.clone()));
         // Where every record of `unknown`s is read by asking the table what
         // it holds, the table itself is narrowed rather than copied, so a
         // write or a `delete` through the typed name reaches every other.
@@ -1201,10 +1202,10 @@ impl<'a> Builder<'a> {
     }
 
     fn record_copy(&mut self, record: &Operand, elem: &Ty) -> R<Operand> {
-        let want = Ty::Dict(Box::new(elem.clone()));
+        let want = Ty::Dict(Arc::new(elem.clone()));
         let out = self.dict_new(elem, want.clone());
         let out = self.into_temp(out, want, Repr::F64);
-        let names = Ty::Array(Box::new(Ty::Str));
+        let names = Ty::Array(Arc::new(Ty::Str));
         let keys = self.rt_call("ts_record_keys", vec![record.clone()], names.clone(), Repr::F64);
         let keys = self.into_temp(keys, names, Repr::F64);
         let base = keys.local().expect("`into_temp` answers a local");
@@ -1247,8 +1248,8 @@ impl<'a> Builder<'a> {
         let mut kinds: Vec<Ty> = Vec::new();
         for member in &members {
             let kind = match member {
-                Ty::Dict(_) | Ty::Shape(_) | Ty::Iface(_) | Ty::Union(_) => Ty::Dict(Box::new(Ty::Unknown)),
-                Ty::Array(_) | Ty::Tuple(_) => Ty::Array(Box::new(Ty::Unknown)),
+                Ty::Dict(_) | Ty::Shape(_) | Ty::Iface(_) | Ty::Union(_) => Ty::Dict(Arc::new(Ty::Unknown)),
+                Ty::Array(_) | Ty::Tuple(_) => Ty::Array(Arc::new(Ty::Unknown)),
                 Ty::StrLit(_) | Ty::StrSet(_) => Ty::Str,
                 Ty::NumSet(_) => Ty::Num,
                 Ty::BoolLit(_) => Ty::Bool,
@@ -1297,7 +1298,7 @@ impl<'a> Builder<'a> {
             Some((_, words)) => {
                 let names = self.layout_names(shape);
                 let log = self.log_registers(words);
-                let listed = Ty::Array(Box::new(Ty::Str));
+                let listed = Ty::Array(Arc::new(Ty::Str));
                 let keys = self.rt_call("ts_record_keys", vec![record.clone()], listed.clone(), Repr::F64);
                 let keys = self.into_temp(keys, listed, Repr::F64);
                 let base = keys.local().expect("`into_temp` answers a local");
@@ -1516,7 +1517,7 @@ impl<'a> Builder<'a> {
                     let value = b.materialise(rv, t.clone(), r);
                     let read = match field.ty.inner().clone() {
                         Ty::Dict(elem) => {
-                            let cells = Ty::Dict(Box::new(Ty::Unknown));
+                            let cells = Ty::Dict(Arc::new(Ty::Unknown));
                             let (rv, ct, cr) = b.convert(RValue::Use(value), t, r, &cells, Repr::F64);
                             let record = b.materialise(rv, ct, cr);
                             b.record_typed(&record, &elem)?
@@ -1679,7 +1680,7 @@ impl<'a> Builder<'a> {
     pub(in crate::build) fn tuple_array(&mut self, value: &Operand, items: &crate::ty::TupleTy, elem: &Ty) -> R<Operand> {
         let repr = self.elem_r(elem);
         let array = self.into_temp(RValue::Array { elem: elem.clone(), elem_repr: repr, items: Vec::new(), on_stack: false },
-            Ty::Array(Box::new(elem.clone())), Repr::F64);
+            Ty::Array(Arc::new(elem.clone())), Repr::F64);
         self.walk_tuple(value, items, |b, _, ty, load| {
             let (rv, ty, repr) = b.convert(load, ty.clone(), Repr::F64, elem, repr);
             let value = b.materialise(rv, ty, repr);
@@ -2811,7 +2812,7 @@ impl<'a> Builder<'a> {
         })
         .take(shape.fields.len().div_ceil(32))
         .collect();
-        let slots = Ty::Dict(Box::new(Ty::Unknown));
+        let slots = Ty::Dict(Arc::new(Ty::Unknown));
         let (there, done) = (self.fresh(), self.fresh());
         let record = match given {
             Some(given) => {
@@ -3052,7 +3053,7 @@ impl<'a> Builder<'a> {
         elem: &Ty,
         elem_repr: Repr,
     ) -> R<Operand> {
-        let ty = Ty::Array(Box::new(elem.clone()));
+        let ty = Ty::Array(Arc::new(elem.clone()));
         let out = self.growing_array(&ty, elem, elem_repr);
         for arg in &c.arguments {
             match arg {
@@ -3149,8 +3150,8 @@ impl<'a> Builder<'a> {
         // iterator protocol does; splitting on "" would give UTF-16 code units
         // instead and break outside the BMP.
         let src = if st.inner() == &Ty::Str {
-            let chars = self.rt_call("ts_str_chars", vec![src], Ty::Array(Box::new(Ty::Str)), Repr::F64);
-            self.materialise(chars, Ty::Array(Box::new(Ty::Str)), Repr::F64)
+            let chars = self.rt_call("ts_str_chars", vec![src], Ty::Array(Arc::new(Ty::Str)), Repr::F64);
+            self.materialise(chars, Ty::Array(Arc::new(Ty::Str)), Repr::F64)
         } else if matches!(st.inner(), Ty::Array(_) | Ty::TypedArray(_)) {
             // A typed array is walked by index like any other, and the load
             // out of its payload is what widens a byte into the `number` the
@@ -3164,10 +3165,10 @@ impl<'a> Builder<'a> {
             let arr = self.rt_call(
                 "ts_intl_segments_all",
                 vec![src, ops],
-                Ty::Array(Box::new(elem.clone())),
+                Ty::Array(Arc::new(elem.clone())),
                 Repr::F64,
             );
-            self.materialise(arr, Ty::Array(Box::new(elem.clone())), Repr::F64)
+            self.materialise(arr, Ty::Array(Arc::new(elem.clone())), Repr::F64)
         } else if let Ty::Tuple(items) = st.inner().clone() {
             let array = Operand::Copy(Place::Local(out));
             return self.walk_tuple(&src, &items, |b, _, ty, load| {
@@ -3190,7 +3191,7 @@ impl<'a> Builder<'a> {
             let (rv, ty, repr) = self.expr(&sp.argument)?;
             return Ok((self.materialise(rv, ty.clone(), repr), ty, repr));
         };
-        let ty = Ty::Array(Box::new(elem.clone()));
+        let ty = Ty::Array(Arc::new(elem.clone()));
         let elem_repr = self.elem_r(&elem);
         let out = self.growing_array(&ty, &elem, elem_repr);
         self.spread_into(out, sp, &elem, elem_repr)?;
@@ -3235,7 +3236,7 @@ impl<'a> Builder<'a> {
         };
         let src = self.materialise(rv, t.clone(), r);
         let er = self.a.elem_repr(&elem);
-        let array = Ty::Array(Box::new(elem.clone()));
+        let array = Ty::Array(Arc::new(elem.clone()));
         let out = self.growing_array(&array, &elem, er);
         match walk {
             Some(walk) => self.spread_table(out, src, &t, walk, &elem, er, e.span())?,
@@ -3501,7 +3502,7 @@ impl<'a> Builder<'a> {
         sep: Operand,
         span: Span,
     ) -> R<Operand> {
-        let strs = Ty::Array(Box::new(Ty::Str));
+        let strs = Ty::Array(Arc::new(Ty::Str));
         let kind = crate::rt::elem_kind(elem.inner(), elem_repr == Repr::Int);
         // 2 is `K_PTR`, which is every element the runtime cannot spell.
         if kind != 2 && elem.nullish().is_none() {

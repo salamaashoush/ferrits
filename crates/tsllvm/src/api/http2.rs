@@ -23,6 +23,7 @@
 //! What is not built is node's *event-shaped* server, whose `stream` event
 //! carries a duplex. `createSecureServer` is declared and says so by name.
 
+use std::sync::Arc;
 use super::*;
 
 /// The eight settings node names, in its enumeration order, which is what
@@ -277,7 +278,7 @@ fn session_ty(r: &mut dyn Ret) -> Result<Ty, String> {
             }
         }
     }
-    Ok(Ty::Promise(Box::new(Ty::Http2Session)))
+    Ok(Ty::Promise(Arc::new(Ty::Http2Session)))
 }
 
 /// What `getPackedSettings` takes, which is an object writing any of the eight

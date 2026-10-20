@@ -9,6 +9,7 @@
 //! asks the replacer before each property and each element as the standard's
 //! `SerializeJSONProperty` does.
 
+use std::sync::Arc;
 use super::super::*;
 use super::json::JsonKey;
 
@@ -16,8 +17,8 @@ impl<'a> Builder<'a> {
     /// The plain value a typed one is to a replacer: a record for an object,
     /// an array of them for a list, and `undefined` for what has no document.
     pub(in crate::build) fn json_plain(&mut self, w: &Operand, v: Operand, ty: &Ty, repr: Repr, span: Span) -> R<Operand> {
-        let slots = Ty::Array(Box::new(Ty::Unknown));
-        let table = Ty::Dict(Box::new(Ty::Unknown));
+        let slots = Ty::Array(Arc::new(Ty::Unknown));
+        let table = Ty::Dict(Arc::new(Ty::Unknown));
         if let Ty::Opt(inner, nullish) = ty {
             let out = self.temp(Ty::Unknown, Repr::F64);
             let join = self.fresh();
@@ -137,7 +138,7 @@ impl<'a> Builder<'a> {
                 let elem = (**elem).clone();
                 let record = self.dict_new(&Ty::Unknown, table.clone());
                 let record = self.into_temp(record, table.clone(), Repr::F64);
-                let names = Ty::Array(Box::new(Ty::Str));
+                let names = Ty::Array(Arc::new(Ty::Str));
                 let keys = self.rt_call("ts_record_keys", vec![v.clone()], names.clone(), Repr::F64);
                 let keys = self.into_temp(keys, names, Repr::F64);
                 let key_base = keys.local().expect("`into_temp` answers a local");
@@ -335,7 +336,7 @@ impl<'a> Builder<'a> {
         // The value's holder, which the specification makes for the root: an
         // object whose one property, named by the empty string, is the value.
         // It is what a `function` replacer reads as `this` on the first call.
-        let table = Ty::Dict(Box::new(Ty::Unknown));
+        let table = Ty::Dict(Arc::new(Ty::Unknown));
         let wrapper = self.dict_new(&Ty::Unknown, table.clone());
         let wrapper = self.into_temp(wrapper, table.clone(), Repr::F64);
         self.dict_set(wrapper.clone(), root.clone(), plain.clone());
@@ -360,14 +361,14 @@ impl<'a> Builder<'a> {
     /// The names an allowlist keeps, as strings: a number in one names the
     /// property its digits spell.
     fn json_allowlist(&mut self, list: &'a Expression<'a>) -> R<Operand> {
-        let names = Ty::Array(Box::new(Ty::Str));
+        let names = Ty::Array(Arc::new(Ty::Str));
         let (rv, ty, repr) = self.expr(list)?;
         let held = self.materialise(rv, ty.clone(), repr);
         let (rv, ty, repr) = match ty.inner() {
             Ty::Tuple(items) => {
                 let elem = Ty::Unknown;
                 let array = self.tuple_array(&held, &items.clone(), &elem)?;
-                (RValue::Use(array), Ty::Array(Box::new(elem)), Repr::F64)
+                (RValue::Use(array), Ty::Array(Arc::new(elem)), Repr::F64)
             }
             _ => (RValue::Use(held), ty, repr),
         };
@@ -395,7 +396,7 @@ impl<'a> Builder<'a> {
         if self.json_walks[usize::from(listed)] { return Ok(name); }
         self.json_walks[usize::from(listed)] = true;
         let signature = crate::api::json::holder_callback();
-        let third = if listed { Ty::Array(Box::new(Ty::Str)) } else { signature };
+        let third = if listed { Ty::Array(Arc::new(Ty::Str)) } else { signature };
         let saved = self.swap_out();
         self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
         let w = self.body.new_local(Ty::Undef, Repr::F64, None);
@@ -416,8 +417,8 @@ impl<'a> Builder<'a> {
         let w = Operand::Copy(Place::Local(w));
         let held = Operand::Copy(Place::Local(value));
         let with = Operand::Copy(Place::Local(with));
-        let slots = Ty::Array(Box::new(Ty::Unknown));
-        let table = Ty::Dict(Box::new(Ty::Unknown));
+        let slots = Ty::Array(Arc::new(Ty::Unknown));
+        let table = Ty::Dict(Arc::new(Ty::Unknown));
         let (array, other, record, scalar, done) = (self.fresh(), self.fresh(), self.fresh(), self.fresh(), self.fresh());
         let Some(is_array) = self.narrow_test(&held, &Ty::Unknown, &slots) else {
             return err(self.file, self.span, "this program's `unknown` has no array for a replacer to walk");
@@ -461,7 +462,7 @@ impl<'a> Builder<'a> {
         let members = self.rt_call("ts_unknown_record", vec![held.clone()], table.clone(), Repr::F64);
         let members = self.into_temp(members, table, Repr::F64);
         let keys = if listed { with.clone() } else {
-            let names = Ty::Array(Box::new(Ty::Str));
+            let names = Ty::Array(Arc::new(Ty::Str));
             let keys = self.rt_call("ts_record_keys", vec![members.clone()], names.clone(), Repr::F64);
             self.into_temp(keys, names, Repr::F64)
         };

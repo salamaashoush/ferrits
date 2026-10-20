@@ -1,5 +1,6 @@
 //! `stream`.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -13,8 +14,8 @@ pub fn tee<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let recv = cx.receiver(b)?;
     let (_, _, _, m_span) = (cx.call, cx.ty.clone(), cx.repr, cx.span);
     let elem = Box::new(crate::api::elem_of(&cx.recv_ty));
-            let branch = Ty::ReadableStream(elem);
-            let arr_ty = Ty::Array(Box::new(branch.clone()));
+            let branch = Ty::ReadableStream(Arc::from(elem));
+            let arr_ty = Ty::Array(Arc::new(branch.clone()));
             let rv = b.rt_call("ts_stream_tee", vec![recv], arr_ty.clone(), Repr::F64);
             let arr = b.into_temp(rv, arr_ty, Repr::F64);
             let Some(base) = arr.local() else {
@@ -79,8 +80,8 @@ pub fn node_pipe<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     // A duplex is piped out of by its read half and into by its write half,
     // each of which is the stream this pipe already takes.
     if matches!(cx.recv_ty.inner(), Ty::Zlib) {
-        let half = b.rt_call("ts_duplex_readable", vec![source], Ty::Readable(bytes()), Repr::F64);
-        source = b.materialise(half, Ty::Readable(bytes()), Repr::F64);
+        let half = b.rt_call("ts_duplex_readable", vec![source], Ty::Readable(Arc::from(bytes())), Repr::F64);
+        source = b.materialise(half, Ty::Readable(Arc::from(bytes())), Repr::F64);
     }
     let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
         return err(b.file, cx.span, "`pipe` needs somewhere to write");
@@ -89,8 +90,8 @@ pub fn node_pipe<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let whole = matches!(t.inner(), Ty::Zlib);
     let dest = b.materialise(rv, t, r);
     let into = if whole {
-        let half = b.rt_call("ts_duplex_writable", vec![dest.clone()], Ty::Writable(bytes()), Repr::F64);
-        b.materialise(half, Ty::Writable(bytes()), Repr::F64)
+        let half = b.rt_call("ts_duplex_writable", vec![dest.clone()], Ty::Writable(Arc::from(bytes())), Repr::F64);
+        b.materialise(half, Ty::Writable(Arc::from(bytes())), Repr::F64)
     } else {
         dest.clone()
     };
@@ -216,9 +217,9 @@ fn one_arg<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, missing: &str) -> R<Operand> {
 pub fn pipeline<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let mut args = Vec::new();
     for (i, want) in [
-        Ty::Readable(Box::new(Ty::TypedArray(crate::ty::Prim::U8B))),
-        Ty::Writable(Box::new(Ty::TypedArray(crate::ty::Prim::U8B))),
-        Ty::Fn(Box::new(crate::ty::FnTy::new(
+        Ty::Readable(Arc::new(Ty::TypedArray(crate::ty::Prim::U8B))),
+        Ty::Writable(Arc::new(Ty::TypedArray(crate::ty::Prim::U8B))),
+        Ty::Fn(Arc::new(crate::ty::FnTy::new(
             vec![Ty::Class("Error".into()).opt()],
             Ty::Void,
         ))),
@@ -245,7 +246,7 @@ pub fn pipeline<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
 /// line: the same shape `Intl`'s locale lists have, and for the same reason.
 /// Anything else is an error naming what the two are.
 pub fn finished<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let out = Ty::Promise(Box::new(Ty::Void));
+    let out = Ty::Promise(Arc::new(Ty::Void));
     let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
         return err(b.file, cx.span, "`finished` needs a stream");
     };

@@ -21,6 +21,7 @@
 // The consumers land in the commits that follow this one.
 #![allow(dead_code)]
 
+use std::sync::Arc;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::fmt::Write as _;
 
@@ -1476,7 +1477,7 @@ pub enum RValue {
     /// signature, each knowing its own index, and registering takes the next
     /// free one. libffi builds one at run time instead and needs memory that
     /// is both writable and executable to do it.
-    FfiPool(Box<crate::ty::ForeignSig>),
+    FfiPool(Arc<crate::ty::ForeignSig>),
     /// A handle from a Node-API addon, as the type the declaration gave it.
     ///
     /// The conversion is a walk over that type and is written by `emit`, the
@@ -1665,7 +1666,7 @@ pub enum Callee {
     /// and the two are not the same instruction. That is the whole of what
     /// `node:ffi` costs: node builds this through libffi at every call and
     /// measures 15.19 ns against a C `dlsym` loop's 1.28.
-    Foreign { ptr: Operand, sig: Box<crate::ty::ForeignSig> },
+    Foreign { ptr: Operand, sig: Arc<crate::ty::ForeignSig> },
 }
 
 #[derive(Debug, Clone)]

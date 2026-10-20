@@ -1,6 +1,7 @@
 //! Lambdas, the frames they capture into, and the coroutines an async body
 //! becomes. A spawner is the entry a task starts at.
 
+use std::sync::Arc;
 use super::*;
 
 /// The arguments an adapter received, before repacking them for its source.
@@ -20,7 +21,7 @@ impl<'a> Builder<'a> {
     ) -> R<()> {
         let made = self.into_temp(
             RValue::Array { elem: Ty::Unknown, elem_repr: Repr::F64, items: Vec::new(), on_stack: false },
-            Ty::Array(Box::new(Ty::Unknown)), Repr::F64,
+            Ty::Array(Arc::new(Ty::Unknown)), Repr::F64,
         );
         let arr = self.body.new_local(Ty::Arguments, Repr::F64, Some("arguments".into()));
         self.emit(StmtKind::Assign(Place::Local(arr), RValue::Use(made)));
@@ -265,8 +266,8 @@ impl<'a> Builder<'a> {
         let ret = lam.call_result();
 
         let mut sig = crate::ty::FnTy::with_rest(lam.params.clone(), ret, lam.min_args, lam.rest);
-        sig.this_param = lam.this_param.clone().map(Box::new);
-        let ty = Ty::Fn(Box::new(sig));
+        sig.this_param = lam.this_param.clone().map(Arc::new);
+        let ty = Ty::Fn(Arc::new(sig));
         Ok((
             RValue::Closure {
                 func: lam.ll_name.trim_start_matches('@').to_string(),
@@ -1821,7 +1822,7 @@ impl<'a> Builder<'a> {
         want: &Ty,
         wr: Repr,
     ) -> (RValue, Ty, Repr) {
-        let inner = self.materialise(rv, Ty::Fn(Box::new(src.clone())), Repr::F64);
+        let inner = self.materialise(rv, Ty::Fn(Arc::new(src.clone())), Repr::F64);
         // Minimum arity changes the missing-argument path even when the
         // parameter types (which FnTy equality compares) are identical.
         let key = (src.clone(), dst.clone(), src.min_args, dst.min_args);
@@ -1831,7 +1832,7 @@ impl<'a> Builder<'a> {
                 let env_shape = self.envs.len() as u32;
                 self.envs.push(vec![crate::mir::EnvSlot {
                     ll: "ptr",
-                    ty: Ty::Fn(Box::new(src.clone())),
+                    ty: Ty::Fn(Arc::new(src.clone())),
                     cell: false,
                 }]);
                 let func = format!("ts.fnadapt.{}", self.fn_adapters.len());
@@ -2152,7 +2153,7 @@ impl<'a> Builder<'a> {
             self.start_adapter_body_with(func, dst, Ty::Undef, Some(env_shape), this);
         let callee = self.into_temp(
             RValue::Load(Place::Field { base: env, index: 0, owner: FieldOwner::Env(env_shape) }),
-            Ty::Fn(Box::new(src.clone())), Repr::F64,
+            Ty::Fn(Arc::new(src.clone())), Repr::F64,
         );
         let input = AdapterInput { sig: dst, taken: &taken, count };
         let mut given = self.adapter_arguments(&input, src, &[]);

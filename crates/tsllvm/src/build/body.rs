@@ -1,6 +1,7 @@
 //! The bodies a program compiles to: its top level, its functions, its classes
 //! and the constructors and methods on them.
 
+use std::sync::Arc;
 use super::*;
 
 /// One pass over the program that answers the bodies it built.
@@ -91,7 +92,7 @@ impl<'a> Builder<'a> {
             {
                 let global = Self::constructor_global(name);
                 if self.graph.per_thread.contains(&local.file) {
-                    let ty = Ty::Fn(Box::new(ci.constructor_type()));
+                    let ty = Ty::Fn(Arc::new(ci.constructor_type()));
                     self.worker_globals.insert(global.clone(), (ty, Repr::F64));
                 }
                 self.static_globals.insert(global, "ptr");
@@ -301,10 +302,10 @@ impl<'a> Builder<'a> {
                     Operand::Const(Const::FnRef(format!("ts.drop.Frame.{frame}"))),
                     Operand::Const(Const::ValueOps(Ty::Void)),
                 ],
-                Ty::Promise(Box::new(Ty::Void)),
+                Ty::Promise(Arc::new(Ty::Void)),
                 Repr::F64,
             );
-            let _promise = self.into_temp(call, Ty::Promise(Box::new(Ty::Void)), Repr::F64);
+            let _promise = self.into_temp(call, Ty::Promise(Arc::new(Ty::Void)), Repr::F64);
             self.terminate(Term::Return(None));
             return Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))));
         }

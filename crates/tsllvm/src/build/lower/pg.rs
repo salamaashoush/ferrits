@@ -13,6 +13,7 @@
 //! on a `STRICT` table and the cell is a five-member union everywhere else;
 //! postgres types every column and always has.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -102,7 +103,7 @@ fn wait_for_conn<'a>(
     b.terminate(Term::If { cond: ok, then: go, else_: hold });
 
     b.start(hold);
-    let held = Ty::Promise(Box::new(Ty::Void));
+    let held = Ty::Promise(Arc::new(Ty::Void));
     let rv = b.rt_call(wait, vec![on.clone()], held.clone(), Repr::F64);
     let p = b.into_temp(rv, held, Repr::F64);
     b.await_one(p, &Ty::Void, Repr::F64, span)?;
@@ -201,7 +202,7 @@ pub fn template<'a>(
     let Ty::Array(row) = rows_ty.inner().clone() else {
         return err(b.file, t.span, "a query answers rows");
     };
-    let stmt_ty = Ty::PgStatement(Box::new((*row).clone()));
+    let stmt_ty = Ty::PgStatement(Arc::new((*row).clone()));
     if pool {
         wait_for_conn(b, "ts_pg_pool_ready", "ts_pg_pool_wait", &conn, t.span)?;
     }
@@ -934,7 +935,7 @@ fn execute<'a>(b: &mut Builder<'a>, stmt: &Operand, span: Span) -> R<()> {
     // between. A statement that is a connection's own answers ready always,
     // which is what a template does: it has already borrowed.
     wait_for_conn(b, "ts_pg_stmt_ready", "ts_pg_stmt_wait", stmt, span)?;
-    let held = Ty::Promise(Box::new(Ty::Void));
+    let held = Ty::Promise(Arc::new(Ty::Void));
     let rv = b.rt_call("ts_pg_execute_async", vec![stmt.clone()], held.clone(), Repr::F64);
     let p = b.into_temp(rv, held, Repr::F64);
     b.await_one(p, &Ty::Void, Repr::F64, span)?;
@@ -1108,12 +1109,12 @@ fn pin_columns<'a>(b: &mut Builder<'a>, stmt: &Operand, row: &Ty) -> R<()> {
     }
     let names = b.into_temp(
         RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items: names, on_stack: false },
-        Ty::Array(Box::new(Ty::Str)),
+        Ty::Array(Arc::new(Ty::Str)),
         Repr::F64,
     );
     let kinds = b.into_temp(
         RValue::Array { elem: Ty::Num, elem_repr: Repr::F64, items: kinds, on_stack: false },
-        Ty::Array(Box::new(Ty::Num)),
+        Ty::Array(Arc::new(Ty::Num)),
         Repr::F64,
     );
     let pin = b.rt_call("ts_pg_pin_columns", vec![stmt.clone(), names, kinds], Ty::Void, Repr::Int);

@@ -28,6 +28,7 @@
 //! `runtime/json.c`, beside the writer, building the same tagged pointer the
 //! emitter builds for a sum.
 
+use std::sync::Arc;
 use super::*;
 
 /// What `JSON` calls a reviver or a replacer as: the key and the value, on the
@@ -35,8 +36,8 @@ use super::*;
 /// so this is where the two callbacks get theirs.
 pub fn holder_callback() -> Ty {
     let mut f = crate::ty::FnTy::new(vec![Ty::Str, Ty::Unknown], Ty::Unknown);
-    f.this_param = Some(Box::new(Ty::Unknown));
-    Ty::Fn(Box::new(f))
+    f.this_param = Some(Arc::new(Ty::Unknown));
+    Ty::Fn(Arc::new(f))
 }
 
 fn reviver_params(_: &[Ty], _: &[Ty]) -> Vec<Ty> {

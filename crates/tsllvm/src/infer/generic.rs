@@ -7,6 +7,7 @@
 //! each, so nothing is dispatched at run time and nothing is boxed to fit a
 //! shape it does not have.
 
+use std::sync::Arc;
 use super::*;
 use crate::infer::decl::type_params_of;
 
@@ -578,10 +579,10 @@ impl<'a> Infer<'a> {
             // carrying its number handed to what answers the question.
             (Ty::Union(wu), Ty::Union(gu)) if self.contains_union(*gu, *wu) => g.clone(),
             (Ty::Unknown, _) if depth > 0 && !g.is_opt() => g.clone(),
-            (Ty::Array(we), Ty::Array(ge)) => Ty::Array(Box::new(self.element_override(we, ge, depth)?)),
-            (Ty::Set(we), Ty::Set(ge)) => Ty::Set(Box::new(self.element_override(we, ge, depth)?)),
+            (Ty::Array(we), Ty::Array(ge)) => Ty::Array(Arc::new(self.element_override(we, ge, depth)?)),
+            (Ty::Set(we), Ty::Set(ge)) => Ty::Set(Arc::new(self.element_override(we, ge, depth)?)),
             (Ty::Map(wk, wv), Ty::Map(gk, gv)) if wk == gk => {
-                Ty::Map(gk.clone(), Box::new(self.element_override(wv, gv, depth)?))
+                Ty::Map(Arc::clone(gk), Arc::new(self.element_override(wv, gv, depth)?))
             }
             (Ty::Tuple(ws), Ty::Tuple(gs)) if ws.len() == gs.len() => {
                 let mut items = Vec::with_capacity(ws.len());
@@ -602,7 +603,7 @@ impl<'a> Infer<'a> {
             _ => return None,
         };
         Some(match want.nullish() {
-            Some(n) if !present.is_opt() => Ty::Opt(Box::new(present), n),
+            Some(n) if !present.is_opt() => Ty::Opt(Arc::new(present), n),
             _ => present,
         })
     }
@@ -928,7 +929,7 @@ impl<'a> Infer<'a> {
             {
                 let mut with = (**g).clone();
                 with.properties = w.properties;
-                out.insert(p.name.clone(), Ty::Fn(Box::new(with)));
+                out.insert(p.name.clone(), Ty::Fn(Arc::new(with)));
             }
         }
         Some(out)
@@ -1131,7 +1132,7 @@ impl<'a> Infer<'a> {
                     // decides: taking a return from the position would give an
                     // unannotated lambda a type no expression of it can have,
                     // and here the return is the whole question.
-                    let want_ty = Ty::Fn(Box::new(crate::ty::FnTy::new(ps, Ty::Never)));
+                    let want_ty = Ty::Fn(Arc::new(crate::ty::FnTy::new(ps, Ty::Never)));
                     let got = self.tc_expr(arg, Some(&want_ty));
                     self.unify_decl_ty(decl_file, want, &got, names, out);
                     return;
@@ -1290,7 +1291,7 @@ impl<'a> Infer<'a> {
                     for m in &t.element_types {
                         match m {
                             TSTupleElement::TSRestType(r) => {
-                                let rest = Ty::Array(Box::new(e.clone()));
+                                let rest = Ty::Array(Arc::new(e.clone()));
                                 self.unify_ty(&r.type_annotation, &rest, names, out);
                             }
                             other => {
@@ -1749,7 +1750,7 @@ impl<'a> Infer<'a> {
         let key = self.instantiate_fn(g, args, &[])?;
         let sig = self.a.fns.get(&key)?.clone();
         self.a.fn_value.insert((self.scope, node), key);
-        Some(Ty::Fn(Box::new(sig.as_value())))
+        Some(Ty::Fn(Arc::new(sig.as_value())))
     }
 
     /// A scope number nothing else is using, for a body whose types cannot
