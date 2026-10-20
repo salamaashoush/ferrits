@@ -488,6 +488,19 @@ impl<'a> Infer<'a> {
         if let Some(stood) = self.checked().standing_for.get(&t) {
             return Ok(stood.clone());
         }
+        // An alias of the program's that holds itself through a container is
+        // the sum infer gives every mention of it, `JSONArray` reached through
+        // a conditional type and `JSONArray` written being one type. Lowered
+        // structurally it was a second representation, or a refusal for
+        // holding itself.
+        if let Some((name, file)) = self.checked().checker.plain_alias(t)
+            && let Some(unit) = self.checked().unit_of.get(file as usize).copied().flatten()
+            && let Some((from, body)) = self.aliases[unit as usize].get(&name).copied()
+            && from == unit
+            && let Some(ty) = self.recursive_alias(from, &name, body, span)
+        {
+            return Ok(ty);
+        }
         if self.checked().lowering.contains(&t) {
             let shown = self.checked().checker.type_to_string(t);
             return Err(format!("`{shown}` holds itself, and a layout cannot"));

@@ -120,6 +120,17 @@ impl Checker<'_> {
     }
 
     /// What `t` is, one level deep.
+    /// The alias a type was written through and the file declaring it,
+    /// where the alias takes no arguments.
+    pub fn plain_alias(&self, t: TypeId) -> Option<(String, crate::symbol::FileId)> {
+        let alias = self.ty(t).alias.as_ref()?;
+        if !alias.args.is_empty() {
+            return None;
+        }
+        let sym = self.symbols.get(alias.symbol);
+        Some((sym.name.clone(), sym.declarations.first()?.file))
+    }
+
     pub fn view(&mut self, t: TypeId) -> TypeView {
         // `NoInfer<T>` and a conditional's substitution hold what their base
         // holds; only inference reads them apart.

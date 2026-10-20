@@ -234,7 +234,7 @@ under `~/Workspace` on the Linux machine; clone the same commits on another.
 |---|---|---|---|
 | upm | `vendor/upm` (github.com/unjs/upm) | `5efd6ba` (v1.4.0) | `tsllvm check src/upm.ts`, distinct `file:line` errors; then a run against node |
 | Effect | `vendor/effect` | `effect@4.0.5` (`7f524e25c`) | `just refusals tests/corpus/effect/*.ts` |
-| Hono | `vendor/hono`, entry `vendor/hono-app/hello.ts` | `e2740d5` | `just refusals` |
+| Hono | `vendor/hono`, entry `vendor/hono-app/hello.ts` beside a `tsconfig.json` of `strict` alone, Hono's own setting | `e2740d5` | `just refusals` |
 | clap-ts | `clap-ts` (github.com/salamaashoush/clap-ts) | `3a779ed` | `examples/todo.ts`, output against bun |
 | std-env | `vendor/std-env` | `50dc652` | `src/index.ts`, every export against node |
 | itty-router | `vendor/itty-router` | `ec4264f` | `examples/custom-router-props.ts` |
@@ -318,8 +318,10 @@ Each line is as last recorded; re-measure before building on it.
   overloaded `pipe` dual and `expected/found`. The next prototype gap is
   objects created inside generic factories, which need a class per
   instantiation.
-- **Hono**: past every declaration; bodies read about 180 lines, led by an
-  overloaded `HandlerInterface` field assigned a lambda.
+- **Hono**: past every declaration again on 2026-10-20 once a recursive alias
+  reached through a conditional type lowered as infer's own sum; bodies read
+  152 lines over 36 rules, led by `expected/found` between instances of the
+  generic `Context` and by indexing a union of the router's result tuples.
 - **tsc-ts**: compiles and runs with identical output; the performance work
   against its scriptc build is `docs/plans/tsc-ts-performance.md`.
 - clap-ts `todo` and std-env compile and match bun and node.

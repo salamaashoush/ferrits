@@ -4766,6 +4766,28 @@ impl<'a> Infer<'a> {
 
     /// `sum_index` told of sum `i`'s members, keeping the first sum that has
     /// them, which is what a scan in order would have found.
+    /// An alias that holds itself through a container, resolved in the file
+    /// that declares it to the one sum every mention of it shares; `None`
+    /// for any other alias.
+    pub(super) fn recursive_alias(&mut self, from: FileId, n: &str, body: &'a TSType<'a>, span: Span) -> Option<Ty> {
+        let union = recursive_container_body(body, n);
+        if !union && !recursive_container_itself(body, n) {
+            return None;
+        }
+        let save = self.file;
+        self.file = from;
+        let outer = std::mem::replace(&mut self.ns_scope, ns_prefix(n));
+        let key = (from, n.to_string(), Vec::new());
+        let ty = if union {
+            self.recursive_container_union(key, body, span)
+        } else {
+            self.recursive_container_alias(key, body, span)
+        };
+        self.ns_scope = outer;
+        self.file = save;
+        Some(ty)
+    }
+
     pub(super) fn note_sum(&mut self, i: u32) {
         let members = self.a.sums[i as usize].members.clone();
         if members.is_empty() {
@@ -5873,18 +5895,7 @@ impl<'a> Infer<'a> {
             // An alias written in another file names types in that file's
             // scope, so it is resolved there rather than here.
             if let Some((from, body)) = self.aliases[file].get(&n).copied() {
-                if recursive_container_body(body, &n) || recursive_container_itself(body, &n) {
-                    let save = self.file;
-                    self.file = from;
-                    let outer = std::mem::replace(&mut self.ns_scope, ns_prefix(&n));
-                    let key = (from, n.clone(), Vec::new());
-                    let ty = if recursive_container_body(body, &n) {
-                        self.recursive_container_union(key, body, span)
-                    } else {
-                        self.recursive_container_alias(key, body, span)
-                    };
-                    self.ns_scope = outer;
-                    self.file = save;
+                if let Some(ty) = self.recursive_alias(from, &n, body, span) {
                     return ty;
                 }
                 // An alias is a rewrite, so one that rewrites into itself
