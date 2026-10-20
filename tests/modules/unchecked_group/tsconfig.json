@@ -1,0 +1,14 @@
+{
+  // TypeScript's own indexing, which leaves `noUncheckedIndexedAccess` out:
+  // a regex group is a `string` here, as Hono's `tsconfig` reads it.
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true,
+    "target": "es2024",
+    "lib": ["es2025", "dom"],
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true
+  },
+  "include": ["main.ts"]
+}

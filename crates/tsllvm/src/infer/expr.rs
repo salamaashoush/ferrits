@@ -344,7 +344,54 @@ impl<'a> Infer<'a> {
         // came out a `string[]` and then did not fit.
         let refined = hint.and_then(|h| self.member_hint(e, h));
         let t = self.tc_expr_inner(e, refined.as_ref().or(hint));
-        self.set_ty(id, t)
+        let t = self.set_ty(id, t);
+        // A value held as possibly absent where its present type is wanted,
+        // and which the check stage types as present: `const name: string =
+        // match[1]` under TypeScript's own unchecked indexing. It is asserted
+        // where it is used, as a read through one is (`read_through`), so a
+        // test of it, `match[2] ? a : b`, still sees the absence.
+        if let Some(h) = hint
+            && t.is_opt()
+            && !h.is_opt()
+            && !matches!(h.inner(), Ty::Unknown | Ty::Any | Ty::Void | Ty::Never)
+            && !matches!(t.inner(), Ty::Null | Ty::Undef)
+            && self.consumed_as_value(id)
+            && self.checked_known_present(id)
+            && self.compatible(t.inner(), h)
+        {
+            self.a.implied_present.insert(id);
+            return t.inner().clone();
+        }
+        t
+    }
+
+    /// Whether the expression is handed on as the value it is: a
+    /// declaration's initialiser, an assignment's right side, an argument, a
+    /// returned value or a property's value. An operand of `??`, `||`, a test
+    /// or a template is not, its absence being something the program asks
+    /// about or prints.
+    fn consumed_as_value(&self, id: NodeId) -> bool {
+        let unit = self.graph.unit(self.file);
+        let Some(mut at) = unit.local_node_id(id) else { return false };
+        let nodes = unit.semantic.nodes();
+        loop {
+            let parent = nodes.parent_id(at);
+            if parent == at {
+                return false;
+            }
+            match nodes.kind(parent) {
+                oxc_ast::AstKind::ParenthesizedExpression(_) => at = parent,
+                oxc_ast::AstKind::VariableDeclarator(d) => {
+                    return d.init.as_ref().is_some_and(|e| e.without_parentheses().node_id() == nodes.kind(at).node_id());
+                }
+                oxc_ast::AstKind::AssignmentExpression(a) => return a.right.node_id() == nodes.kind(at).node_id(),
+                oxc_ast::AstKind::ReturnStatement(_) => return true,
+                oxc_ast::AstKind::CallExpression(c) => return c.callee.node_id() != nodes.kind(at).node_id(),
+                oxc_ast::AstKind::NewExpression(n) => return n.callee.node_id() != nodes.kind(at).node_id(),
+                oxc_ast::AstKind::ObjectProperty(p) => return p.value.node_id() == nodes.kind(at).node_id(),
+                _ => return false,
+            }
+        }
     }
 
     /// Whether an optional link on this chain can stop it before the end.

@@ -229,6 +229,22 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// Whether the check stage types the node as a value that is there:
+    /// its type, with no error at it, is its own non-nullable type.
+    pub(super) fn checked_present(&mut self, node: NodeId) -> bool {
+        !self.checked_is_error(node)
+            && self.checked_type(node).is_some_and(|t| self.checked().checker.get_non_nullable_type(t) == t)
+    }
+
+    /// The same, of a type that says what the value is: `any` and `unknown`
+    /// are their own non-nullable types and still hold `undefined`.
+    pub(super) fn checked_known_present(&mut self, node: NodeId) -> bool {
+        self.checked_present(node)
+            && self.checked_type(node).is_some_and(|t| {
+                !matches!(self.checked().checker.view(t), checker::TypeView::Any | checker::TypeView::Unknown)
+            })
+    }
+
     /// The object of a read, as the read sees it. One held as possibly absent
     /// is refused unless the check stage types it as present, which is what
     /// `tsc` accepted; then the read asserts it, as `!` would, and node's
@@ -245,9 +261,7 @@ impl<'a> Infer<'a> {
             return obj;
         }
         let node = object.node_id();
-        let present = !matches!(obj, Ty::Null | Ty::Undef)
-            && !self.checked_is_error(node)
-            && self.checked_type(node).is_some_and(|t| self.checked().checker.get_non_nullable_type(t) == t);
+        let present = !matches!(obj, Ty::Null | Ty::Undef) && self.checked_present(node);
         if !present {
             self.err(span, format!("`{}` may be null; use {advice}", self.a.show(&obj)));
             return obj;
