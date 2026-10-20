@@ -1188,7 +1188,11 @@ impl TypeRelation<'_> {
             || ca.fields.len() != cb.fields.len()
             || ca.presence_words != cb.presence_words
             || ca.polymorphic != cb.polymorphic
-            || ca.vslots != cb.vslots
+            // Two instances of one declaration with no base have the slots
+            // that declaration names, whichever of them has been flattened
+            // yet: an instance not yet flattened has none, and a twin asked
+            // before then was refused for it.
+            || (ca.base.is_some() && ca.vslots != cb.vslots)
         {
             return false;
         }
