@@ -369,6 +369,27 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// What a union holding a promise settles with, `Awaited<T>`: each
+    /// promise for what it fulfils with and every other member as it is, and
+    /// `None` for a union with no promise in it.
+    pub(super) fn awaited_union(&mut self, t: &Ty, span: Span) -> Option<Ty> {
+        let members = self.a.tagged_members(t.inner())?;
+        if !members.iter().any(|m| matches!(m, Ty::Promise(_))) {
+            return None;
+        }
+        let mut u = UnionParts::default();
+        for m in members {
+            match m {
+                Ty::Promise(inner) => self.collect_member(Arc::unwrap_or_clone(inner), &mut u),
+                other => self.collect_member(other, &mut u),
+            }
+        }
+        if let Some(n) = t.nullish() {
+            u.n = u.n.union(n);
+        }
+        Some(self.assemble_union(span, u))
+    }
+
     /// The member of a tagged type a literal is going to be.
     ///
     /// The expression is checked before the type: this runs for every
@@ -1082,19 +1103,8 @@ impl<'a> Infer<'a> {
                 // the promise settles, and anything else is its own value,
                 // `await (cached ?? read())` over `string | Promise<string>`.
                 if let Some(members) = self.a.tagged_members(t.inner())
-                    && members.iter().any(|m| matches!(m, Ty::Promise(_)))
+                    && let Some(settled) = self.awaited_union(&t, a.span)
                 {
-                    let mut u = UnionParts::default();
-                    for m in &members {
-                        match m {
-                            Ty::Promise(inner) => self.collect_member((**inner).clone(), &mut u),
-                            other => self.collect_member(other.clone(), &mut u),
-                        }
-                    }
-                    if let Some(n) = t.nullish() {
-                        u.n = u.n.union(n);
-                    }
-                    let settled = self.assemble_union(a.span, u);
                     let promise = Ty::Promise(Arc::new(settled.clone()));
                     for m in &members {
                         if matches!(m, Ty::Promise(_)) {

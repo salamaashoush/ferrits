@@ -863,8 +863,13 @@ impl<'a> Infer<'a> {
         // that position answers `void`. Taking the union literally gave the
         // body a return type of `Promise<Promise<void> | undefined>`, which
         // fits neither signature it was written for.
+        // `Promise<string> | string` is what a handler may answer, and an
+        // `async` one written there resolves to the `string` either stands
+        // for, which is `Awaited<R>`: each promise for what it settles with
+        // and every other member as it is.
         let inner_ret = match (is_async, ret.inner()) {
             (true, Ty::Promise(t)) => (**t).clone(),
+            (true, Ty::Sum(_)) => self.awaited_union(&ret, Span::default()).unwrap_or(ret),
             _ => ret,
         };
         // An `async` function's declared return type is what it resolves to,
