@@ -698,6 +698,42 @@ macro_rules! t {
             "truecolor".into(),
         ])
     };
+    // A `Request`'s policy words, each the set `lib.dom.d.ts` names, so a
+    // program building a `RequestInit` out of another request's fields hands
+    // over the type `tsc` checked rather than a wider `string`. Sorted,
+    // because `StrSet` holds its members that way.
+    ($r:expr, RequestCache) => {
+        Ty::StrSet(vec![
+            "default".into(),
+            "force-cache".into(),
+            "no-cache".into(),
+            "no-store".into(),
+            "only-if-cached".into(),
+            "reload".into(),
+        ])
+    };
+    ($r:expr, RequestCredentials) => {
+        Ty::StrSet(vec!["include".into(), "omit".into(), "same-origin".into()])
+    };
+    ($r:expr, RequestMode) => {
+        Ty::StrSet(vec!["cors".into(), "navigate".into(), "no-cors".into(), "same-origin".into()])
+    };
+    ($r:expr, RequestRedirect) => {
+        Ty::StrSet(vec!["error".into(), "follow".into(), "manual".into()])
+    };
+    ($r:expr, ReferrerPolicy) => {
+        Ty::StrSet(vec![
+            "".into(),
+            "no-referrer".into(),
+            "no-referrer-when-downgrade".into(),
+            "origin".into(),
+            "origin-when-cross-origin".into(),
+            "same-origin".into(),
+            "strict-origin".into(),
+            "strict-origin-when-cross-origin".into(),
+            "unsafe-url".into(),
+        ])
+    };
     // Whether a lone escape is a key of its own or a modifier on the next one.
     ($r:expr, InputMode) => { Ty::StrSet(vec!["alt".into(), "esc".into()]) };
     // `DECSCUSR`. Sorted, because `StrSet` holds its members that way.

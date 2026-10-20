@@ -735,12 +735,12 @@ members! {
         // `cache`, `credentials`, `mode` and `referrerPolicy` are a
         // browser's policies with no meaning outside one, kept as node keeps
         // them; `keepalive` and `integrity` likewise.
-        prop redirect() -> Str = Lower::Rt("ts_request_redirect", &[Recv]);
+        prop redirect() -> RequestRedirect = Lower::Rt("ts_request_redirect", &[Recv]);
         prop signal() -> Signal = Lower::Rt("ts_request_signal", &[Recv]);
-        prop cache() -> Str = Lower::Rt("ts_request_word", &[Recv, Const(I(0))]);
-        prop credentials() -> Str = Lower::Rt("ts_request_word", &[Recv, Const(I(1))]);
-        prop mode() -> Str = Lower::Rt("ts_request_word", &[Recv, Const(I(2))]);
-        prop referrerPolicy() -> Str = Lower::Rt("ts_request_word", &[Recv, Const(I(3))]);
+        prop cache() -> RequestCache = Lower::Rt("ts_request_word", &[Recv, Const(I(0))]);
+        prop credentials() -> RequestCredentials = Lower::Rt("ts_request_word", &[Recv, Const(I(1))]);
+        prop mode() -> RequestMode = Lower::Rt("ts_request_word", &[Recv, Const(I(2))]);
+        prop referrerPolicy() -> ReferrerPolicy = Lower::Rt("ts_request_word", &[Recv, Const(I(3))]);
         prop keepalive() -> Bool = Lower::Rt("ts_request_keepalive", &[Recv]);
         prop referrer() -> Str = Lower::Rt("ts_request_referrer", &[Recv]);
         prop integrity() -> Str = Lower::Rt("ts_request_integrity", &[Recv]);
