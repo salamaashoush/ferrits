@@ -840,10 +840,12 @@ impl<'a> Infer<'a> {
             self.unify_decl_ty(g_file, ret, &want, &names, &mut out);
             self.quiet = quiet;
         }
+        self.defaulted_args.clear();
         for p in g_params {
             if out.contains_key(&p.name) {
                 continue;
             }
+            self.defaulted_args.push(p.name.clone());
             // Nothing to read it from, so what the declaration says a use
             // that says nothing means. `TypeParam` has carried this since it
             // was written and no caller asked for it, so
@@ -854,11 +856,9 @@ impl<'a> Infer<'a> {
             //
             // Ahead of the constraint, which is a bound and not an answer:
             // `<T extends string = "a">` is `"a"` where nothing says otherwise.
-            if let Some(def) = p.default {
-                let save = self.file;
-                self.file = g_file;
-                let t = self.resolve(def);
-                self.file = save;
+            if p.default.is_some() {
+                let settled = out.clone();
+                let t = self.declared_default(p, g_file, &settled).expect("a default");
                 out.insert(p.name.clone(), t);
                 continue;
             }
@@ -1768,7 +1768,34 @@ impl<'a> Infer<'a> {
     /// every method over them. Nothing is shared and nothing is boxed to fit a
     /// shape it does not have, which is the whole reason a type parameter is
     /// resolved here rather than erased.
+    /// An open instance, one a `new` made without pinning an argument but to
+    /// `any`, read in a class instance where it met one specific instance
+    /// last reading is that instance; one it has not met is filed against the
+    /// context it was read in, so a meeting can be recorded.
     pub(super) fn instantiate_class(
+        &mut self,
+        span: Span,
+        g: &GenericClass<'a>,
+        mut args: HashMap<String, Ty>,
+        open: bool,
+    ) -> Option<String> {
+        if !open {
+            return self.instantiate_class_at(span, g, args);
+        }
+        let site: super::Site = ((g.file, g.decl.node_id()), self.instance_context());
+        if let Some(key) = self.rebound.get(&site) {
+            args = g.params.iter().map(|p| p.name.clone()).zip(key.iter().cloned()).collect();
+            return self.instantiate_class_at(span, g, args);
+        }
+        let name = self.instantiate_class_at(span, g, args)?;
+        let sites = self.open_sites.entry(name.clone()).or_default();
+        if !sites.contains(&site) {
+            sites.push(site);
+        }
+        Some(name)
+    }
+
+    fn instantiate_class_at(
         &mut self,
         span: Span,
         g: &GenericClass<'a>,
@@ -1942,73 +1969,75 @@ impl<'a> Infer<'a> {
             None,
         );
         self.file = save;
-        let Some(mut args) = args else { return Some(None) };
-        let site: super::Site = (n.node_id(), self.cur_class.clone());
-        if let Some(key) = self.rebound.get(&site) {
-            args = g.params.iter().map(|p| p.name.clone()).zip(key.iter().cloned()).collect();
-        }
-        let unpinned = written.is_empty() && self.unpinned(&g, &args);
-        let class = self.instantiate_class(n.span, &g, args);
-        if unpinned && let Some(k) = &class {
-            self.unpinned_sites.entry(k.clone()).or_default().push(site);
-        }
-        Some(class)
-    }
-
-    /// Whether every argument a `new` settled says nothing: `any`, `unknown`,
-    /// or the declared default where that is what nothing read gave, and one
-    /// at least is `any`. `tsc` holds such an instance as `Context<any, any>`
-    /// and lets it go wherever an instance of the class is wanted.
-    fn unpinned(&mut self, g: &GenericClass<'a>, args: &HashMap<String, Ty>) -> bool {
+        let Some(args) = args else { return Some(None) };
+        // Open where what was read says nothing: each argument `any`, written,
+        // inferred or the default, or a default that is not, and one at
+        // least `any`. `new Context(req, { notFoundHandler })` with a handler
+        // of `NotFoundHandler<any>` is one.
         let mut any = false;
-        for p in &g.params {
-            let Some(t) = args.get(&p.name) else { return false };
-            if *t == Ty::Any {
-                any = true;
-                continue;
-            }
-            if *t == Ty::Unknown {
-                continue;
-            }
-            let Some(def) = p.default else { return false };
-            let save = self.file;
-            self.file = g.file;
-            let d = self.resolve(def);
-            self.file = save;
-            if d != *t {
-                return false;
+        let mut pinned = false;
+        for (i, p) in g.params.iter().enumerate() {
+            match written.get(i) {
+                Some(TSType::TSAnyKeyword(_)) => any = true,
+                Some(_) => pinned = true,
+                None if self.defaulted_args.contains(&p.name) => {
+                    any |= matches!(p.default, Some(TSType::TSAnyKeyword(_)));
+                }
+                None if args.get(&p.name) == Some(&Ty::Any) => any = true,
+                None => pinned = true,
             }
         }
-        any
+        Some(self.instantiate_class(n.span, &g, args, any && !pinned))
     }
 
-    /// An unpinned instance of a generic class into another instance of the
-    /// same class: the sites that made it take that instance's arguments in
-    /// the next reading, and this one goes on as if they had. A site whose
-    /// value flows into two instances keeps neither, and is refused.
+    /// The class instance an open instance is read in: the one being
+    /// defined, or the one whose body is being typed.
+    fn instance_context(&self) -> Option<String> {
+        self.defining_class.clone().or_else(|| self.cur_class.clone())
+    }
+
+    /// An open instance of a generic class meeting a specific instance of the
+    /// same class, anywhere in the two types: in the context the meeting
+    /// happens in, the open one is that instance next reading, and this one
+    /// goes on as if it were. A context whose open instance meets two
+    /// specific ones keeps neither, and the meeting is refused.
     pub(super) fn rebind_unpinned(&mut self, got: &Ty, want: &Ty) -> bool {
         if self.quiet {
             return false;
         }
-        let (Ty::Class(from), Ty::Class(to)) = (got.inner(), want.inner()) else { return false };
-        let Some(sites) = self.unpinned_sites.get(from).cloned() else { return false };
-        let same_class = |k: &str| self.a.class_declarations.get(k).map(|(f, node, _)| (*f, *node));
-        if same_class(from).is_none() || same_class(from) != same_class(to) {
-            return false;
-        }
-        let Some((_, key)) = self.a.class_origin.get(to).cloned() else { return false };
-        let mut agreed = true;
-        for site in sites {
-            let entry = self.rebinds.entry(site).or_insert_with(|| Some(key.clone()));
-            if entry.as_ref() != Some(&key) {
-                *entry = None;
-                agreed = false;
+        let mut pairs = Vec::new();
+        class_pairs(got, want, &mut pairs, 0);
+        let here = self.instance_context();
+        let mut met = false;
+        for (a, b) in pairs {
+            let same_class = |k: &str| self.a.class_declarations.get(k).map(|(f, node, _)| (*f, *node));
+            if same_class(&a).is_none() || same_class(&a) != same_class(&b) {
+                continue;
             }
+            let (open, specific) = match (self.open_sites.contains_key(&a), self.open_sites.contains_key(&b)) {
+                (true, false) => (a, b),
+                (false, true) => (b, a),
+                _ => continue,
+            };
+            let Some((_, key)) = self.a.class_origin.get(&specific).cloned() else { continue };
+            let all = self.open_sites.get(&open).cloned().unwrap_or_default();
+            let sites: Vec<super::Site> = all.iter().filter(|(_, ctx)| *ctx == here).cloned().collect();
+            if sites.is_empty() {
+                continue;
+            }
+            for site in sites {
+                let entry = self.rebinds.entry(site).or_insert_with(|| Some(key.clone()));
+                if entry.as_ref() != Some(&key) {
+                    *entry = None;
+                    return false;
+                }
+            }
+            met = true;
         }
-        agreed
+        met
     }
 
-    /// The arguments each unpinned site takes next reading, leaving out the
+    /// The arguments each open site takes next reading, leaving out the
     /// sites whose value flowed into two instances.
     pub(super) fn rebinds_found(&self) -> HashMap<super::Site, Vec<Ty>> {
         self.rebinds.iter().filter_map(|(site, key)| Some((site.clone(), key.clone()?))).collect()
@@ -2024,7 +2053,7 @@ impl<'a> Infer<'a> {
     ) -> Option<Ty> {
         let g = self.generic_class_in(name, home)?;
         let args = self.bind_type_args(span, name, g.file, &g.params, written)?;
-        Some(Ty::Class(self.instantiate_class(span, &g, args)?))
+        Some(Ty::Class(self.instantiate_class(span, &g, args, false)?))
     }
 
     /// Types every class body an instantiation asked for, and every body those
@@ -2224,4 +2253,31 @@ fn holds_layout(t: &Ty) -> bool {
 pub(super) struct CallSite {
     pub span: Span,
     pub node: Option<NodeId>,
+}
+
+/// The pairs of class instances two types hold in the same position: the
+/// types themselves, a function's parameters and result, an element.
+fn class_pairs(got: &Ty, want: &Ty, out: &mut Vec<(String, String)>, depth: usize) {
+    if depth > 8 {
+        return;
+    }
+    match (got.inner(), want.inner()) {
+        (Ty::Class(a), Ty::Class(b)) if a != b => out.push((a.clone(), b.clone())),
+        (Ty::Fn(f), Ty::Fn(g)) => {
+            for (x, y) in f.params.iter().zip(&g.params) {
+                class_pairs(x, y, out, depth + 1);
+            }
+            class_pairs(&f.ret, &g.ret, out, depth + 1);
+        }
+        (Ty::Array(x), Ty::Array(y))
+        | (Ty::Promise(x), Ty::Promise(y))
+        | (Ty::Set(x), Ty::Set(y))
+        | (Ty::Dict(x), Ty::Dict(y)) => class_pairs(x, y, out, depth + 1),
+        (Ty::Tuple(xs), Ty::Tuple(ys)) => {
+            for (x, y) in xs.iter().zip(ys.iter()) {
+                class_pairs(x, y, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
 }

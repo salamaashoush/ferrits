@@ -4449,12 +4449,14 @@ pub struct Infer<'a> {
     /// lists are both resolved before any body is walked.
     runs_elsewhere: bool,
     cur_class: Option<String>,
-    /// The type arguments an unpinned `new` takes this reading, from the last.
+    /// The arguments an open instance takes this reading, from the last.
     rebound: HashMap<Site, Vec<Ty>>,
-    /// Each class an unpinned `new` made, and the sites that made it.
-    unpinned_sites: HashMap<String, Vec<Site>>,
-    /// The instance each unpinned site's value flowed into this reading, or
-    /// `None` where it flowed into two.
+    /// Each open instance made, and the contexts it was read in.
+    open_sites: HashMap<String, Vec<Site>>,
+    /// The parameters `read_type_args` last fell back to a default for.
+    defaulted_args: Vec<String>,
+    /// The instance each open site met this reading, or `None` where it met
+    /// two.
     rebinds: HashMap<Site, Option<Vec<Ty>>>,
     defining_class: Option<String>,
     /// The interface whose members are being resolved, so `this` written in
@@ -4728,10 +4730,14 @@ pub struct Options {
 /// Recording is independent of the member list: `boxable` is asked of the
 /// value's own type, so what the first pass finds is what the second will.
 ///
-/// A `new` of a generic class that pinned none of its arguments, which `tsc`
-/// gives `any` and lets go anywhere an instance of the class is wanted, is
-/// the same kind of answer: the first reading records the instance it flows
-/// into, and the next builds that instance at the `new`.
+/// An open instance of a generic class, made by a `new` that pinned no
+/// argument but to `any`, which `tsc` lets go anywhere an instance is wanted,
+/// is the same kind of answer: the first reading records the instance it
+/// meets in each class instance, and the next makes that one at the `new`.
+///
+/// Only a `new`'s: a class's field written with the class bare is part of
+/// that class's layout, and rebinding it made two instances that were one
+/// layout two layouts, which refused more of Effect than it allowed.
 pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<Error>> {
     crate::rc::set_native_classes(HashMap::default());
     let mut carry = Carry::default();
@@ -4752,17 +4758,17 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
     result
 }
 
-/// A `new` expression, and the class whose instance method it is read in:
-/// one site per instance of a generic class.
-pub(crate) type Site = (NodeId, Option<String>);
+/// A generic class, by its declaration, and the class instance an open
+/// instance of it is read in.
+pub(crate) type Site = ((FileId, NodeId), Option<String>);
 
 /// What one reading of the program hands the next.
 #[derive(Default)]
 pub(crate) struct Carry {
     /// The types the program boxes, which `unknown` describes.
     described: Vec<Ty>,
-    /// The type arguments each unpinned `new` takes, those of the instance
-    /// its value flowed into.
+    /// The arguments each open instance takes in a context, those of the
+    /// instance it met there.
     rebound: HashMap<Site, Vec<Ty>>,
 }
 
@@ -4886,7 +4892,8 @@ fn typed<'a>(
         cur_fn: None,
         cur_class: None,
         rebound,
-        unpinned_sites: HashMap::default(),
+        open_sites: HashMap::default(),
+        defaulted_args: Vec::new(),
         rebinds: HashMap::default(),
         defining_class: None,
         cur_shape: None,

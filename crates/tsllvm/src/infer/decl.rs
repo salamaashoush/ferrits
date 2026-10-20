@@ -4450,6 +4450,32 @@ impl<'a> Infer<'a> {
 
     /// The arguments a use gives a generic declaration, filled out with the
     /// defaults it declared.
+    /// What a type parameter is where nothing says: its default, read in
+    /// the declaring file over the arguments settled so far, an `any` default
+    /// being the constraint, or `unknown` with none; else the constraint.
+    /// `None` where the declaration has neither.
+    pub(super) fn declared_default(
+        &mut self,
+        p: &crate::infer::TypeParam<'a>,
+        home: FileId,
+        settled: &HashMap<String, Ty>,
+    ) -> Option<Ty> {
+        let t = match (p.default, p.constraint) {
+            (Some(TSType::TSAnyKeyword(_)), Some(c)) => c,
+            (Some(TSType::TSAnyKeyword(_)), None) => return Some(Ty::Unknown),
+            (Some(d), _) => d,
+            (None, Some(c)) => c,
+            (None, None) => return None,
+        };
+        let save = self.file;
+        self.file = home;
+        self.type_params.push(settled.clone());
+        let ty = self.resolve(t);
+        self.type_params.pop();
+        self.file = save;
+        Some(ty)
+    }
+
     pub(super) fn bind_type_args(
         &mut self,
         span: Span,
@@ -4511,10 +4537,9 @@ impl<'a> Infer<'a> {
                 // lets `any` past every test, so it cannot accept a program
                 // `tsc` rejects. 57 of the 58 such defaults Hono reaches are
                 // this shape.
-                (false, Some(TSType::TSAnyKeyword(_)), Some(c)) => in_scope(self, c, &out),
-                (false, Some(TSType::TSAnyKeyword(_)), None) => Ty::Unknown,
-                (false, Some(d), _) => in_scope(self, d, &out),
-                (false, None, Some(c)) => in_scope(self, c, &out),
+                (false, Some(_), _) | (false, None, Some(_)) => {
+                    self.declared_default(p, home, &out).expect("a default or a constraint")
+                }
                 (false, None, None) => {
                     self.err(
                         span,
@@ -8382,7 +8407,7 @@ impl<'a> Infer<'a> {
                 else {
                     return;
                 };
-                let Some(k) = self.instantiate_class(class.span, &g, args) else { return };
+                let Some(k) = self.instantiate_class(class.span, &g, args, false) else { return };
                 k
             }
         };
