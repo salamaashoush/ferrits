@@ -1803,6 +1803,14 @@ impl<'a> Infer<'a> {
     ) -> Option<String> {
         let key: Vec<Ty> =
             g.params.iter().filter_map(|p| args.get(&p.name).cloned()).collect();
+        let mut args = args;
+        for p in &g.params {
+            if let Some(t) = args.get(&p.name).cloned() {
+                let settled = args.clone();
+                let t = self.unknown_at_constraint(p, g.file, &settled, t);
+                args.insert(p.name.clone(), t);
+            }
+        }
         if key.len() != g.params.len() {
             self.err(span, format!("`{}` needs every type argument here", g.name));
             return None;

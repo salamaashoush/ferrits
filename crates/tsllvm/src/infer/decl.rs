@@ -4450,6 +4450,38 @@ impl<'a> Infer<'a> {
 
     /// The arguments a use gives a generic declaration, filled out with the
     /// defaults it declared.
+    /// An argument held as `unknown` for a constrained parameter, read inside
+    /// the class as the constraint, as `any` is: it says nothing more about
+    /// the value than the constraint does. `{}` is held as `unknown`, so
+    /// `Hono<BlankEnv>` then lays its fields out as `Hono<Env>` does, and the
+    /// two are twins rather than two layouts whose `env` fields differ and
+    /// which no value can be both of. The instance is still keyed by the
+    /// `unknown`, which relates to any argument the other is at.
+    pub(super) fn unknown_at_constraint(
+        &mut self,
+        p: &crate::infer::TypeParam<'a>,
+        home: FileId,
+        settled: &HashMap<String, Ty>,
+        t: Ty,
+    ) -> Ty {
+        if t != Ty::Unknown {
+            return t;
+        }
+        let Some(c) = p.constraint else { return t };
+        if matches!(c, TSType::TSAnyKeyword(_) | TSType::TSUnknownKeyword(_)) {
+            return t;
+        }
+        let save = self.file;
+        self.file = home;
+        self.type_params.push(settled.clone());
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let ty = self.resolve(c);
+        self.quiet = quiet;
+        self.type_params.pop();
+        self.file = save;
+        if matches!(ty, Ty::Error) { t } else { ty }
+    }
+
     /// What a type parameter is where nothing says: its default, read in
     /// the declaring file over the arguments settled so far, an `any` default
     /// being the constraint, or `unknown` with none; else the constraint.
