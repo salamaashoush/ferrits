@@ -543,8 +543,10 @@ impl<'a> Infer<'a> {
                 _ => None,
             };
             let mut kinds = a.elements.iter().filter_map(|el| el.as_expression()).map(kind);
-            if let Some(Some(first)) = kinds.next() {
-                if kinds.all(|k| k == Some(first)) {
+            if let Some(Some(first)) = kinds.next()
+                && kinds.all(|k| k == Some(first))
+            {
+                {
                     let fits = |el: &Ty| {
                         matches!(
                             (first, el),
@@ -560,30 +562,45 @@ impl<'a> Infer<'a> {
                         return Some(m.clone());
                     }
                 }
-                // A tuple member is picked by its length as well: two of them
-                // in one sum differ by how many elements they hold, which is
-                // exactly what the literal wrote.
-                let n = a.elements.len();
-                let kinds: Vec<Option<&str>> =
-                    a.elements.iter().filter_map(|el| el.as_expression()).map(kind).collect();
-                let tuple = members.iter().find(|m| match m {
-                    Ty::Tuple(items) => {
-                        items.len() == n
-                            && items.iter().zip(&kinds).all(|(want, got)| {
-                                matches!(
-                                    (got, want),
-                                    (Some("string"), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
-                                        | (Some("number"), Ty::Num | Ty::NumSet(_))
-                                        | (Some("boolean"), Ty::Bool | Ty::BoolLit(_))
-                                        | (None, _)
-                                )
-                            })
-                    }
-                    _ => false,
-                });
-                if let Some(m) = tuple {
-                    return Some(m.clone());
+            }
+        }
+        if let Expression::ArrayExpression(a) = e
+            && a.elements.iter().all(|el| el.as_expression().is_some())
+        {
+            let kind = |x: &Expression<'a>| match x {
+                Expression::StringLiteral(_) | Expression::TemplateLiteral(_) => Some("string"),
+                Expression::NumericLiteral(_) => Some("number"),
+                Expression::BooleanLiteral(_) => Some("boolean"),
+                _ => None,
+            };
+            // A tuple member is picked by its length as well: two of them
+            // in one sum differ by how many elements they hold, which is
+            // exactly what the literal wrote. Whatever its first element is:
+            // `[[], emptyParam]` against a router's two result tuples is the
+            // one of two.
+            let n = a.elements.len();
+            let kinds: Vec<Option<&str>> =
+                a.elements.iter().filter_map(|el| el.as_expression()).map(kind).collect();
+            let fitting: Vec<&Ty> = members.iter().filter(|m| match m {
+                Ty::Tuple(items) => {
+                    items.len() == n
+                        && items.iter().zip(&kinds).all(|(want, got)| {
+                            matches!(
+                                (got, want),
+                                (Some("string"), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
+                                    | (Some("number"), Ty::Num | Ty::NumSet(_))
+                                    | (Some("boolean"), Ty::Bool | Ty::BoolLit(_))
+                                    | (None, _)
+                            )
+                        })
                 }
+                _ => false,
+            }).collect();
+            // Only where one member is the literal's: two of the same length,
+            // `[key, { _tag: "String", value }]` beside the `"File"` one, are
+            // told apart by what the elements are, which typing them decides.
+            if let [m] = fitting.as_slice() {
+                return Some((*m).clone());
             }
         }
         members.into_iter().find(want)
