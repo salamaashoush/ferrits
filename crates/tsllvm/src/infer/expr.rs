@@ -5030,6 +5030,28 @@ impl<'a> Infer<'a> {
             // `TsArray`, so the tag says nothing the load has to know. A union
             // of records is the same question with a switch behind it and is
             // refused by name until it has one.
+            //
+            // A union of sequences that disagree about the element, read at a
+            // name or a number, is that switch: each member answers its own
+            // element and the read is their union. A router's result is two
+            // tuple shapes, and `result[0]` is what every dispatch reads.
+            Ty::Sum(u)
+                if crate::ty::plain_index(&m.expression)
+                    && crate::ty::sequence_union(&self.a.sums[*u as usize].members) =>
+            {
+                let members = self.a.sums[*u as usize].members.clone();
+                let mut parts = UnionParts::default();
+                for member in &members {
+                    match self.element_type(member, at, proven) {
+                        Ok(t) => self.collect_member(t, &mut parts),
+                        Err(msg) => {
+                            self.err(m.span, msg);
+                            return Ty::Error;
+                        }
+                    }
+                }
+                self.assemble_union(m.span, parts)
+            }
             Ty::Sum(u) => {
                 let members = self.a.sums[*u as usize].members.clone();
                 let elems: Vec<Ty> = members

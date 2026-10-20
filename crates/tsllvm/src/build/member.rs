@@ -1602,6 +1602,46 @@ impl<'a> Builder<'a> {
                 return Ok(self.convert(rv, Ty::Unknown, Repr::F64, &ty, repr));
             }
         }
+        // A union of sequences that disagree about the element: a switch over
+        // the tag, each arm reading its member at that member's own type and
+        // converting to the union the read was typed as.
+        if let Ty::Sum(u) = ot.inner()
+            && crate::ty::plain_index(index)
+            && crate::ty::sequence_union(&self.a.sums[*u as usize].members)
+        {
+            let of = ot.inner().clone();
+            let members = self.a.sums[*u as usize].members.clone();
+            let out = self.temp(ty.clone(), repr);
+            let join = self.fresh();
+            let tag = self.into_temp(RValue::SumTag(o.clone()), Ty::Num, Repr::Int);
+            let mut arms: Vec<(Const, BlockId)> = Vec::new();
+            let mut plan: Vec<(BlockId, Ty)> = Vec::new();
+            for m in &members {
+                let Some((_, t)) = self.a.slot_of(&of, m) else { continue };
+                let b = self.fresh();
+                arms.push((Const::Int(i64::from(t)), b));
+                plan.push((b, m.clone()));
+            }
+            let default = self.fresh();
+            self.terminate(Term::Switch { scrutinee: tag, arms, default });
+            for (b, m) in plan {
+                self.start(b);
+                let read = self.sum_get(&of, &m, o.clone());
+                let held = self.into_temp(read, m.clone(), Repr::F64);
+                let (rv, t, r) = self.index_on((held, m, Repr::F64), index, node, span)?;
+                let (rv, t, r) = self.convert(rv, t, r, &ty, repr);
+                let v = self.materialise(rv, t, r);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(v)));
+                self.terminate(Term::Goto(join));
+            }
+            // Every tag in the cell was written by a widening into this sum.
+            self.start(default);
+            let invalid = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(invalid));
+            self.terminate(Term::Unreachable);
+            self.start(join);
+            return Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr));
+        }
         // A union whose members are all arrays, which the checker types as the
         // element they agree on. Which member the cell holds does not change
         // the read: an array and a `RegExpMatchArray` are the same `TsArray`,

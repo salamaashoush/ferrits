@@ -45,6 +45,8 @@ impl<'a> Infer<'a> {
                 At::Literal(i) | At::Pattern(i) if i < ts.len() => ts[i].clone(),
                 At::Pattern(_) => Ty::Undef,
                 At::Literal(_) => return Err("a tuple index must be a literal in range".into()),
+                // `[]` has no position to read, so every read is `undefined`.
+                At::Computed if ts.is_empty() => Ty::Undef,
                 At::Computed => match self.join_types(ts.iter().cloned().collect()) {
                     Some(t) => maybe(t),
                     None => {

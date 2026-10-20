@@ -3109,6 +3109,35 @@ pub fn object_members() -> Vec<Ty> {
         .collect()
 }
 
+/// Members all read by position that disagree about the element.
+///
+/// A read over these switches on the tag, each member answering its own.
+/// Arrays that agree, a `RegExpMatchArray` being an array of strings, are one
+/// load and no switch.
+pub fn sequence_union(members: &[Ty]) -> bool {
+    let element = |m: &Ty| match m {
+        Ty::Array(e) => Some((**e).clone()),
+        Ty::MatchResult => Some(Ty::Str),
+        _ => None,
+    };
+    let agree = match members.first().and_then(element) {
+        Some(first) => members.iter().all(|m| element(m).as_ref() == Some(&first)),
+        None => false,
+    };
+    !members.is_empty()
+        && !agree
+        && members.iter().all(|m| matches!(m, Ty::Tuple(_) | Ty::Array(_) | Ty::MatchResult))
+}
+
+/// An index a switch may read once per arm: a name or a number, neither of
+/// which runs anything.
+pub fn plain_index(e: &oxc_ast::ast::Expression<'_>) -> bool {
+    matches!(
+        e.without_parentheses(),
+        oxc_ast::ast::Expression::NumericLiteral(_) | oxc_ast::ast::Expression::Identifier(_)
+    )
+}
+
 /// All non-nullish values, the domain of `NonNullable<unknown>` and `{}`.
 pub fn non_nullish_members() -> Vec<Ty> {
     unknown_members().into_iter().filter(|m| !matches!(m, Ty::Null))
