@@ -1,7 +1,7 @@
 //! `String.prototype`, the number formatting behind it, and the two `util`
 //! helpers that work on a string.
 
-use super::{Flag, Rt, f, rt};
+use super::{Flag, Rt, f, f3, rt};
 
 pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_str_require_implicit", "void", &["i32"], Flag::NONE),
@@ -67,6 +67,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_str_u16_len", "i64", &["ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_str_chars", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_str_to_num", "double", &["ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
+    rt("ts_array_key_index", "i64", &["ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
+    rt("ts_array_key_property", "void", &["ptr"], f3(Flag::NORETURN, Flag::COLD, Flag::NOUNWIND)),
     rt("ts_parse_int", "double", &["ptr", "double"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_parse_float", "double", &["ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_str_split", "ptr", &["ptr", "ptr", "double"], Flag::NOUNWIND),

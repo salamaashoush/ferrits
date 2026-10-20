@@ -1626,6 +1626,15 @@ impl<'a> Builder<'a> {
             self.terminate(Term::Switch { scrutinee: tag, arms, default });
             for (b, m) in plan {
                 self.start(b);
+                if let (Ty::Tuple(items), Expression::NumericLiteral(n)) = (&m, index.without_parentheses())
+                    && n.value as usize >= items.len()
+                {
+                    let (rv, t, r) = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &ty, repr);
+                    let v = self.materialise(rv, t, r);
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(v)));
+                    self.terminate(Term::Goto(join));
+                    continue;
+                }
                 let read = self.sum_get(&of, &m, o.clone());
                 let held = self.into_temp(read, m.clone(), Repr::F64);
                 let (rv, t, r) = self.index_on((held, m, Repr::F64), index, node, span)?;
@@ -1890,7 +1899,31 @@ impl<'a> Builder<'a> {
         }
         let (irv, it, ir) = self.expr(index)?;
         let num = it.is_num();
-        let idx = self.materialise(irv, it, ir);
+        let idx = self.materialise(irv, it.clone(), ir);
+        // A key held as `any` is a property key: the element its canonical
+        // index names, and none where it names no element, which is -1 and
+        // out of range for the read below.
+        let (idx, ir, num) = if matches!(it.inner(), Ty::Any | Ty::Unknown) && matches!(ot.inner(), Ty::Array(_)) {
+            let key = self.to_string_op(idx, &it, ir, index.span())?;
+            let at = self.rt_call("ts_array_key_index", vec![key.clone()], Ty::Num, Repr::Int);
+            let at = self.into_temp(at, Ty::Num, Repr::Int);
+            let names = self.into_temp(
+                RValue::Binary(BinOp::Eq, at.clone(), Operand::Const(Const::Int(-2))),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let property = self.fresh();
+            let element = self.fresh();
+            self.terminate(Term::If { cond: names, then: property, else_: element });
+            self.start(property);
+            let trap = self.rt_call("ts_array_key_property", vec![key], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(trap));
+            self.terminate(Term::Unreachable);
+            self.start(element);
+            (at, Repr::Int, true)
+        } else {
+            (idx, ir, num)
+        };
         let Some(l) = o.local() else {
             return err(self.file, span, "this index expression is not supported yet in the MIR builder");
         };

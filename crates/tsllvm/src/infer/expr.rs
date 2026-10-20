@@ -5176,7 +5176,13 @@ impl<'a> Infer<'a> {
             return if self.unchecked_index { Ty::Str } else { Ty::Str.opt() };
         }
         let idx = self.tc_expr(&m.expression, Some(&Ty::Num));
-        if !idx.is_num() {
+        // A key the program holds as `any` is a property key at run time,
+        // which names an element where it is an index's canonical form and
+        // nothing otherwise: `stash[key as any]` with the key a number or a
+        // string. The builder reads which.
+        let keyed = matches!(idx.inner(), Ty::Any | Ty::Unknown)
+            && matches!(obj.inner(), Ty::Array(_));
+        if !idx.is_num() && !keyed {
             self.err(
                 m.expression.span(),
                 format!("array index must be a number, found `{idx}`"),
@@ -5218,6 +5224,15 @@ impl<'a> Infer<'a> {
                 let members = self.a.sums[*u as usize].members.clone();
                 let mut parts = UnionParts::default();
                 for member in &members {
+                    // A tuple too short for the position has nothing there,
+                    // which in a union is `undefined` rather than a refusal:
+                    // `[A, B] | [A]` read at `1` is `B | undefined`.
+                    if let (Ty::Tuple(items), super::element::At::Literal(i)) = (member, at)
+                        && i >= items.len()
+                    {
+                        self.collect_member(Ty::Undef, &mut parts);
+                        continue;
+                    }
                     match self.element_type(member, at, proven) {
                         Ok(t) => self.collect_member(t, &mut parts),
                         Err(msg) => {

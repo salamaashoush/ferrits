@@ -3129,13 +3129,30 @@ pub fn sequence_union(members: &[Ty]) -> bool {
         && members.iter().all(|m| matches!(m, Ty::Tuple(_) | Ty::Array(_) | Ty::MatchResult))
 }
 
-/// An index a switch may read once per arm: a name or a number, neither of
-/// which runs anything.
+/// An index a switch may write once per arm. Only one arm runs, so the
+/// index is evaluated once whatever it is; what it may not hold is a function
+/// or a class, whose body would be built once for each arm.
 pub fn plain_index(e: &oxc_ast::ast::Expression<'_>) -> bool {
-    matches!(
-        e.without_parentheses(),
-        oxc_ast::ast::Expression::NumericLiteral(_) | oxc_ast::ast::Expression::Identifier(_)
-    )
+    use oxc_ast::ast::Expression as E;
+    match e.without_parentheses() {
+        E::NumericLiteral(_)
+        | E::StringLiteral(_)
+        | E::BooleanLiteral(_)
+        | E::NullLiteral(_)
+        | E::Identifier(_)
+        | E::ThisExpression(_) => true,
+        E::StaticMemberExpression(m) => plain_index(&m.object),
+        E::PrivateFieldExpression(m) => plain_index(&m.object),
+        E::ComputedMemberExpression(m) => plain_index(&m.object) && plain_index(&m.expression),
+        E::BinaryExpression(b) => plain_index(&b.left) && plain_index(&b.right),
+        E::LogicalExpression(l) => plain_index(&l.left) && plain_index(&l.right),
+        E::UnaryExpression(u) => plain_index(&u.argument),
+        E::ConditionalExpression(c) => plain_index(&c.test) && plain_index(&c.consequent) && plain_index(&c.alternate),
+        E::TSAsExpression(a) => plain_index(&a.expression),
+        E::TSNonNullExpression(a) => plain_index(&a.expression),
+        E::TSSatisfiesExpression(a) => plain_index(&a.expression),
+        _ => false,
+    }
 }
 
 /// All non-nullish values, the domain of `NonNullable<unknown>` and `{}`.

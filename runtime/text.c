@@ -2635,6 +2635,52 @@ int tsi_dec_to_double(uint64_t sig, int64_t exp10, int truncated, double *out) {
   return 1;
 }
 
+// The properties an array has that are not elements: its `length` and what
+// `Array.prototype` and `Object.prototype` hold, sorted for the search below.
+static const char *const array_properties[] = {
+    "__defineGetter__", "__defineSetter__", "__lookupGetter__", "__lookupSetter__", "__proto__",
+    "at", "concat", "constructor", "copyWithin", "entries", "every", "fill", "filter", "find",
+    "findIndex", "findLast", "findLastIndex", "flat", "flatMap", "forEach", "hasOwnProperty",
+    "includes", "indexOf", "isPrototypeOf", "join", "keys", "lastIndexOf", "length", "map", "pop",
+    "propertyIsEnumerable", "push", "reduce", "reduceRight", "reverse", "shift", "slice", "some",
+    "sort", "splice", "toLocaleString", "toReversed", "toSorted", "toSpliced", "toString",
+    "unshift", "valueOf", "values", "with",
+};
+
+/// The array index a property key names: the element where the key is the
+/// canonical decimal form of an integer below 2^32 - 1, `"0"` and `"17"` and
+/// not `"01"`, `"1.0"` or `"-0"`; -2 where it names a property of the array
+/// that is no element, `"length"` or a method; and -1 where it names nothing.
+int64_t ts_array_key_index(TsString *s) {
+  const char *d = tsi_cstr(s);
+  int64_t n = s->len;
+  int digits = n > 0 && n <= 10;
+  for (int64_t i = 0; digits && i < n; i++) digits = d[i] >= '0' && d[i] <= '9';
+  if (digits) {
+    if (d[0] == '0') return n == 1 ? 0 : -1;
+    uint64_t v = 0;
+    for (int64_t i = 0; i < n; i++) v = v * 10 + (uint64_t)(d[i] - '0');
+    return v < 4294967295ULL ? (int64_t)v : -1;
+  }
+  size_t lo = 0, hi = sizeof array_properties / sizeof array_properties[0];
+  while (lo < hi) {
+    size_t mid = (lo + hi) / 2;
+    int c = strcmp(d, array_properties[mid]);
+    if (c == 0 && (int64_t)strlen(array_properties[mid]) == n) return -2;
+    if (c < 0) hi = mid; else lo = mid + 1;
+  }
+  return -1;
+}
+
+[[noreturn]] void ts_array_key_property(TsString *key) {
+  fprintf(stderr,
+          "tsllvm: an array was read at the key `%s`, which names a property of the array "
+          "rather than an element; JavaScript answers that property, which the element type "
+          "the read is typed as cannot hold\n",
+          tsi_cstr(key));
+  exit(1);
+}
+
 double ts_str_to_num(TsString *s) {
   const char *d = tsi_cstr(s);
   char *end = NULL;
