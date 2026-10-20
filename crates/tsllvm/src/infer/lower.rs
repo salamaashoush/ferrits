@@ -95,7 +95,7 @@ impl<'a> Checked<'a> {
 impl<'a> Infer<'a> {
     fn checked(&mut self) -> &mut Checked<'a> {
         if self.checked.is_none() {
-            self.checked = Some(Box::new(Checked::new(self.graph, self.a.unchecked_index)));
+            self.checked = Some(Box::new(Checked::new(self.graph, self.unchecked_index)));
             self.declare_host();
         }
         self.checked.as_mut().expect("made above")
