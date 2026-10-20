@@ -998,7 +998,7 @@ impl<'a> Checker<'a> {
         {
             return p;
         }
-        let sigs = self.resolve_structured_type_members(constructor).construct_signatures;
+        let sigs = self.resolve_structured_type_members(constructor).construct_signatures.clone();
         if !sigs.is_empty() {
             let returns: Vec<TypeId> = sigs
                 .into_iter()
@@ -3016,7 +3016,7 @@ impl<'a> Checker<'a> {
             None => self.unknown,
         };
         let sigs = if self.flags(apparent).intersects(TypeFlags::OBJECT | TypeFlags::INTERSECTION | TypeFlags::UNION) {
-            self.resolve_structured_type_members(apparent).call_signatures
+            self.resolve_structured_type_members(apparent).call_signatures.clone()
         } else {
             Vec::new()
         };

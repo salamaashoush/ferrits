@@ -9,6 +9,7 @@
 //! type parameter has inferred at the moment they are asked, and the fixing
 //! one closes it to further inference, as `newInferenceTypeMapper` does.
 
+use std::rc::Rc;
 use rustc_hash::FxHashMap;
 
 use crate::arrays::end_element_count;
@@ -1407,7 +1408,7 @@ impl Checker<'_> {
             Vec::new()
         };
         let result = self.create_anonymous_type(None, None);
-        self.resolved.insert(result, Resolved { properties, call_signatures: Vec::new(), construct_signatures: Vec::new(), index_infos });
+        self.resolved.insert(result, Rc::new(Resolved { properties, call_signatures: Vec::new(), construct_signatures: Vec::new(), index_infos }));
         result
     }
 

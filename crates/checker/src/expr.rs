@@ -2,6 +2,7 @@
 //! form `checkExpressionWorker` dispatches, each answer kept per node as
 //! `tsc` keeps it in node links.
 
+use std::rc::Rc;
 use std::fmt::Write as _;
 
 use oxc_ast::AstKind;
@@ -1380,7 +1381,7 @@ impl<'a> Checker<'a> {
                     let symbol = self.symbols.declared.get(&d).copied();
                     let t = self.create_anonymous_type(symbol, None);
                     self.types[t.0 as usize].object_flags |= ObjectFlags::NON_INFERRABLE_TYPE;
-                    self.resolved.insert(t, Resolved { call_signatures: vec![sig], ..Resolved::default() });
+                    self.resolved.insert(t, Rc::new(Resolved { call_signatures: vec![sig], ..Resolved::default() }));
                     self.context_free_types.insert(d, t);
                     return t;
                 }

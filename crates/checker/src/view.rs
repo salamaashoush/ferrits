@@ -235,8 +235,20 @@ impl Checker<'_> {
             return TypeView::Namespace(file);
         }
         let declaration = |c: &Self, s| c.symbols.get(s).declarations.first().copied();
-        match self.ty(t).data.clone() {
-            TypeData::Object(ObjectKind::Reference { target, .. }) => {
+        enum Kind {
+            Reference(TypeId),
+            Anonymous,
+            Interface,
+            Other,
+        }
+        let kind = match &self.ty(t).data {
+            TypeData::Object(ObjectKind::Reference { target, .. }) => Kind::Reference(*target),
+            TypeData::Object(ObjectKind::Anonymous { .. }) => Kind::Anonymous,
+            TypeData::Object(ObjectKind::Interface { .. }) => Kind::Interface,
+            _ => Kind::Other,
+        };
+        match kind {
+            Kind::Reference(target) => {
                 let args = self.type_arguments(t);
                 if let Some(s) = self.ty(target).symbol {
                     let sym = self.symbols.get(s);
@@ -253,14 +265,14 @@ impl Checker<'_> {
             }
             // `typeof A`: the type of the class symbol, which is its static
             // side rather than an instance.
-            TypeData::Object(ObjectKind::Anonymous { .. })
+            Kind::Anonymous
                 if let Some(s) = symbol
                     && self.symbols.get(s).flags.intersects(SymbolFlags::CLASS)
                     && let Some(d) = declaration(self, s) =>
             {
                 return TypeView::ClassStatic { name: self.symbols.get(s).name.clone(), declaration: d };
             }
-            TypeData::Object(ObjectKind::Interface { .. }) => {
+            Kind::Interface => {
                 if let Some(s) = symbol {
                     let sym = self.symbols.get(s);
                     let name = sym.name.clone();
@@ -284,13 +296,14 @@ impl Checker<'_> {
         let r = self.resolve_structured_type_members(t);
         let mut out = ObjectView::default();
         for p in r.properties.clone() {
-            let sym = self.symbols.get(p).clone();
-            let pt = self.get_type_of_symbol(p);
+            let t = self.get_type_of_symbol(p);
+            let readonly = self.is_readonly_symbol(p);
+            let sym = self.symbols.get(p);
             out.properties.push(PropertyView {
                 name: sym.name.clone(),
-                t: pt,
+                t,
                 optional: sym.flags.intersects(SymbolFlags::OPTIONAL),
-                readonly: self.is_readonly_symbol(p),
+                readonly,
                 method: sym.flags.intersects(SymbolFlags::METHOD),
             });
         }
@@ -310,18 +323,20 @@ impl Checker<'_> {
     }
 
     fn signature_view_of(&mut self, s: crate::types::SignatureId) -> SignatureView {
-        let sig = self.signature(s).clone();
-        let params = sig.parameters.iter().map(|p| self.get_type_of_symbol(*p)).collect();
+        let (parameters, min_args, rest, type_parameters) = {
+            let sig = self.signature(s);
+            (sig.parameters.clone(), sig.min_argument_count, sig.has_rest, sig.type_parameters.clone())
+        };
+        let params = parameters.iter().map(|p| self.get_type_of_symbol(*p)).collect();
         let ret = self.return_type_of_signature(s);
-        let type_parameters = sig
-            .type_parameters
+        let type_parameters = type_parameters
             .iter()
             .map(|tp| {
                 let name = self.ty(*tp).symbol.map(|s| self.symbols.get(s).name.clone()).unwrap_or_default();
                 (name, self.constraint_of_type_parameter(*tp))
             })
             .collect();
-        SignatureView { params, min_args: sig.min_argument_count, rest: sig.has_rest, ret, type_parameters }
+        SignatureView { params, min_args, rest, ret, type_parameters }
     }
 
     /// The call signatures of a type, as the compiler reads them.

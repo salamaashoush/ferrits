@@ -41,7 +41,7 @@ impl Checker<'_> {
     }
 
     pub(crate) fn get_properties_of_object_type(&mut self, t: TypeId) -> Vec<SymbolId> {
-        if self.flags(t).intersects(TypeFlags::OBJECT) { self.resolve_structured_type_members(t).properties } else { Vec::new() }
+        if self.flags(t).intersects(TypeFlags::OBJECT) { self.resolve_structured_type_members(t).properties.clone() } else { Vec::new() }
     }
 
     /// `getPropertiesOfUnionOrIntersectionType`.
@@ -125,7 +125,7 @@ impl Checker<'_> {
             return None;
         }
         let r = self.resolve_structured_type_members(t);
-        r.properties.into_iter().find(|p| self.symbols.get(*p).name == name)
+        r.properties.iter().copied().find(|p| self.symbols.get(*p).name == name)
     }
 
     /// `getPropertyOfUnionOrIntersectionType`: a partial property of a
@@ -434,7 +434,7 @@ impl Checker<'_> {
         if !self.flags(a).intersects(TypeFlags::STRUCTURED_TYPE) {
             return Vec::new();
         }
-        self.resolve_structured_type_members(a).index_infos
+        self.resolve_structured_type_members(a).index_infos.clone()
     }
 
     /// `getIndexInfoOfType`: the signature whose key is exactly `key`.
@@ -525,7 +525,7 @@ impl Checker<'_> {
             return Vec::new();
         }
         let r = self.resolve_structured_type_members(t);
-        if construct { r.construct_signatures } else { r.call_signatures }
+        if construct { r.construct_signatures.clone() } else { r.call_signatures.clone() }
     }
 
     /// `typeHasCallOrConstructSignatures`.

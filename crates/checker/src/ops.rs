@@ -106,7 +106,7 @@ impl Checker<'_> {
             // (`enumNumberIndexInfo`, left out by identity).
             let enum_object = matches!(self.ty(apparent).data, TypeData::Object(ObjectKind::Anonymous { .. }))
                 && self.ty(apparent).symbol.is_some_and(|s| self.symbols.get(s).flags.intersects(crate::symbol::SymbolFlags::ENUM));
-            for info in self.resolve_structured_type_members(apparent).index_infos {
+            for info in self.resolve_structured_type_members(apparent).index_infos.clone() {
                 if enum_object && info.key == self.number && info.value == self.string && info.readonly && info.declaration.is_none() {
                     continue;
                 }
@@ -340,7 +340,7 @@ impl Checker<'_> {
                         return Some(self.undefined);
                     }
                     if self.flags(index).intersects(TypeFlags::NUMBER | TypeFlags::STRING) {
-                        let props = self.resolve_structured_type_members(object).properties;
+                        let props = self.resolve_structured_type_members(object).properties.clone();
                         let mut types: Vec<TypeId> = props.into_iter().map(|p| self.get_type_of_symbol(p)).collect();
                         types.push(self.undefined);
                         return Some(self.get_union_type(&types));

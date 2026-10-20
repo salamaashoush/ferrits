@@ -2,6 +2,7 @@
 //! (`resolveMappedTypeMembers`), its instantiation, homomorphic over a union,
 //! an array or a tuple (`instantiateMappedType`), and its keys.
 
+use std::rc::Rc;
 use oxc_ast::AstKind;
 use oxc_ast::ast::*;
 
@@ -242,7 +243,7 @@ impl<'a> Checker<'a> {
 
     /// `resolveMappedTypeMembers`.
     pub(crate) fn resolve_mapped_type_members(&mut self, t: TypeId) -> Resolved {
-        self.resolved.insert(t, Resolved::default());
+        self.resolved.insert(t, Rc::new(Resolved::default()));
         let tp = self.type_parameter_from_mapped_type(t);
         let constraint = self.constraint_type_from_mapped_type(t);
         let (_, mapper, target) = self.mapped_parts(t);
@@ -382,7 +383,7 @@ impl<'a> Checker<'a> {
         if self.flags(t).intersects(TypeFlags::ANY) {
             out.push(self.string);
         } else if self.flags(t).intersects(TypeFlags::STRUCTURED_TYPE) {
-            for info in self.resolve_structured_type_members(t).index_infos {
+            for info in self.resolve_structured_type_members(t).index_infos.clone() {
                 if !strings_only || self.flags(info.key).intersects(TypeFlags::STRING | TypeFlags::TEMPLATE_LITERAL) {
                     out.push(info.key);
                 }

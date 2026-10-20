@@ -845,10 +845,10 @@ impl Checker<'_> {
 
     /// `getReturnTypeOfSignature`.
     pub fn return_type_of_signature(&mut self, s: SignatureId) -> TypeId {
-        let sig = self.signature(s).clone();
-        if let Some(r) = sig.resolved_return {
+        if let Some(r) = self.signature(s).resolved_return {
             return r;
         }
+        let sig = self.signature(s).clone();
         if !self.push_resolution(crate::checker::Resolving::Return(s)) {
             return self.error;
         }

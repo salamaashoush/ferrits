@@ -1133,7 +1133,7 @@ impl<'a> Checker<'a> {
     pub(crate) fn instantiate_type_with_type_arguments(&mut self, t: TypeId, args: &[TypeId]) -> TypeId {
         let r = self.resolve_structured_type_members(t);
         let mut calls = Vec::new();
-        for s in r.call_signatures {
+        for s in r.call_signatures.clone() {
             let params = self.signature(s).type_parameters.clone();
             if params.len() != args.len() {
                 continue;

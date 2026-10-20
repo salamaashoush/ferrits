@@ -3,6 +3,7 @@
 //! as `tsc` checks it, and every expression's type is read from where the
 //! check left it; a name reads its symbol's.
 
+use std::rc::Rc;
 use oxc_ast::AstKind;
 use oxc_syntax::node::NodeId;
 
@@ -96,7 +97,7 @@ impl Checker<'_> {
     /// hold itself.
     pub fn new_object(&mut self) -> TypeId {
         let t = self.create_anonymous_type(None, None);
-        self.resolved.insert(t, crate::types::Resolved::default());
+        self.resolved.insert(t, Rc::new(crate::types::Resolved::default()));
         t
     }
 
@@ -109,7 +110,7 @@ impl Checker<'_> {
             self.links(id).ty = Some(*pt);
             ids.push(id);
         }
-        self.resolved.insert(t, crate::types::Resolved { properties: ids, ..Default::default() });
+        self.resolved.insert(t, Rc::new(crate::types::Resolved { properties: ids, ..Default::default() }));
     }
 
     /// A function type a host declares: its parameters' types, how many a
@@ -288,7 +289,7 @@ impl Checker<'_> {
     pub fn string_record_of(&mut self, value: TypeId) -> TypeId {
         let t = self.create_anonymous_type(None, None);
         let index_infos = vec![crate::types::IndexInfo { key: self.string, value, readonly: false, declaration: None }];
-        self.resolved.insert(t, crate::types::Resolved { index_infos, ..Default::default() });
+        self.resolved.insert(t, Rc::new(crate::types::Resolved { index_infos, ..Default::default() }));
         t
     }
 

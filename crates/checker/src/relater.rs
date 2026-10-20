@@ -9,6 +9,7 @@
 //! Diagnostics are not elaborated: every comparison runs as `tsc` runs one
 //! with `reportErrors` false.
 
+use std::rc::Rc;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::arrays::{end_element_count, start_element_count};
@@ -828,7 +829,7 @@ impl Checker<'_> {
             return *r;
         }
         let mut resolved = self.resolve_structured_type_members(t);
-        for p in &mut resolved.properties {
+        for p in &mut Rc::make_mut(&mut resolved).properties {
             let pt = self.get_type_of_symbol(*p);
             let regular = self.regular_object_literal(pt);
             if regular != pt {

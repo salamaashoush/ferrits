@@ -304,7 +304,22 @@ impl Checker<'_> {
     /// recursion through them can be seen.
     pub(crate) fn recursion_identity(&mut self, t: TypeId) -> u64 {
         let t = self.recursion_identity_target(t);
-        let ty = self.ty(t).clone();
+        let (flags, object_flags, symbol) = {
+            let ty = self.ty(t);
+            (ty.flags, ty.object_flags, ty.symbol)
+        };
+        let mapped_decl = match &self.ty(t).data {
+            TypeData::Object(ObjectKind::Mapped { decl, .. }) => Some(*decl),
+            _ => None,
+        };
+        let reference_target = match &self.ty(t).data {
+            TypeData::Object(ObjectKind::Reference { target, .. }) => Some(*target),
+            _ => None,
+        };
+        let conditional_root = match &self.ty(t).data {
+            TypeData::Conditional { root, .. } => Some(*root),
+            _ => None,
+        };
         const SYMBOL: u64 = 0;
         const TUPLE: u64 = 1;
         const ROOT: u64 = 2;
@@ -312,36 +327,36 @@ impl Checker<'_> {
         const MAPPED: u64 = 4;
         const NODE: u64 = 5;
         let tag = |kind: u64, id: u32| (u64::from(id) << 3) | kind;
-        if ty.flags.intersects(TypeFlags::OBJECT) && !ty.object_flags.intersects(ObjectFlags::OBJECT_LITERAL | ObjectFlags::ARRAY_LITERAL) {
+        if flags.intersects(TypeFlags::OBJECT) && !object_flags.intersects(ObjectFlags::OBJECT_LITERAL | ObjectFlags::ARRAY_LITERAL) {
             // A deferred reference is tracked by its node, which is finer
             // than its target: each one written has a node of its own.
             if let Some(node) = self.deferred_reference_node(t) {
                 return (((u64::from(node.file) << 32) | u64::from(node.node.index() as u32)) << 3) | NODE;
             }
-            let class_static = ty.object_flags.intersects(ObjectFlags::ANONYMOUS)
-                && ty.symbol.is_some_and(|s| self.symbols.get(s).flags.intersects(crate::symbol::SymbolFlags::CLASS));
-            if let Some(s) = ty.symbol
+            let class_static = object_flags.intersects(ObjectFlags::ANONYMOUS)
+                && symbol.is_some_and(|s| self.symbols.get(s).flags.intersects(crate::symbol::SymbolFlags::CLASS));
+            if let Some(s) = symbol
                 && !class_static
             {
                 return tag(SYMBOL, s.0);
             }
             // A mapped type is named by the symbol of its declaration in
             // `tsc`, which is one per declaration.
-            if let TypeData::Object(ObjectKind::Mapped { decl, .. }) = ty.data {
+            if let Some(decl) = mapped_decl {
                 return (((u64::from(decl.file) << 32) | u64::from(decl.node.index() as u32)) << 3) | MAPPED;
             }
-            if let TypeData::Object(ObjectKind::Reference { target, .. }) = ty.data
+            if let Some(target) = reference_target
                 && self.is_tuple_type(t)
             {
                 return tag(TUPLE, target.0);
             }
         }
-        if ty.flags.intersects(TypeFlags::TYPE_PARAMETER)
-            && let Some(s) = ty.symbol
+        if flags.intersects(TypeFlags::TYPE_PARAMETER)
+            && let Some(s) = symbol
         {
             return tag(SYMBOL, s.0);
         }
-        if let TypeData::Conditional { root, .. } = ty.data {
+        if let Some(root) = conditional_root {
             return tag(ROOT, root);
         }
         tag(TYPE, t.0)

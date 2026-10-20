@@ -2,6 +2,7 @@
 //! classes, interfaces, type aliases and type parameters, and references to
 //! generic ones (`createTypeReference`, `getTypeAliasInstantiation`).
 
+use std::rc::Rc;
 use oxc_ast::AstKind;
 use oxc_ast::ast::*;
 
@@ -1579,7 +1580,7 @@ impl<'a> Checker<'a> {
         {
             let properties = self.members_of_symbol(sym, true).properties;
             if let Some(r) = self.resolved.get_mut(&id) {
-                r.properties = properties;
+                Rc::make_mut(r).properties = properties;
             }
         }
         self.anonymous_by_decl.insert(key, id);
@@ -1589,7 +1590,7 @@ impl<'a> Checker<'a> {
     /// An anonymous type whose members are known here, a function type's.
     pub fn anonymous_with_signatures(&mut self, calls: Vec<SignatureId>, constructs: Vec<SignatureId>) -> TypeId {
         let id = self.create_anonymous_type(None, None);
-        self.resolved.insert(id, Resolved { call_signatures: calls, construct_signatures: constructs, ..Resolved::default() });
+        self.resolved.insert(id, Rc::new(Resolved { call_signatures: calls, construct_signatures: constructs, ..Resolved::default() }));
         id
     }
 

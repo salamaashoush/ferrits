@@ -2,6 +2,7 @@
 //! the properties and signatures an object type has, from its declarations,
 //! its base types and the mapper it was instantiated under.
 
+use std::rc::Rc;
 use oxc_ast::AstKind;
 use oxc_ast::ast::*;
 
@@ -14,9 +15,9 @@ use crate::types::*;
 impl<'a> Checker<'a> {
     // ---------------------------------------------------------- members
 
-    pub fn resolve_structured_type_members(&mut self, t: TypeId) -> Resolved {
+    pub fn resolve_structured_type_members(&mut self, t: TypeId) -> Rc<Resolved> {
         if let Some(r) = self.resolved.get(&t) {
-            return r.clone();
+            return Rc::clone(r);
         }
         if self.resolving_members.contains(&t) {
             // A deferred reference whose arguments are still being read
@@ -25,12 +26,12 @@ impl<'a> Checker<'a> {
             if self.deferred_reference_node(t).is_some() {
                 self.type_arguments(t);
             }
-            return Resolved::default();
+            return Rc::default();
         }
         self.resolving_members.push(t);
-        let r = self.resolve_members_worker(t);
+        let r = Rc::new(self.resolve_members_worker(t));
         self.resolving_members.pop();
-        self.resolved.insert(t, r.clone());
+        self.resolved.insert(t, Rc::clone(&r));
         r
     }
 
@@ -144,7 +145,7 @@ impl<'a> Checker<'a> {
             targets.push(this);
         }
         if sources.is_empty() {
-            return declared;
+            return Rc::unwrap_or_clone(declared);
         }
         let m = self.mapper(Mapper::Array { sources, targets });
         self.instantiate_resolved(&declared, m)
@@ -467,10 +468,10 @@ impl<'a> Checker<'a> {
             id
         };
         props.push(length);
-        r.properties.retain(|p| self.symbols.get(*p).name != "length");
-        props.extend(r.properties);
-        r.properties = props;
-        r
+        Rc::make_mut(&mut r).properties.retain(|p| self.symbols.get(*p).name != "length");
+        props.extend(r.properties.clone());
+        Rc::make_mut(&mut r).properties = props;
+        Rc::unwrap_or_clone(r)
     }
 
     /// `getBaseTypes`: what a class or interface extends.

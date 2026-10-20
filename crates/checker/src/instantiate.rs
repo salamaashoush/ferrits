@@ -270,6 +270,24 @@ impl Checker<'_> {
     }
 
     fn instantiate_worker_ex(&mut self, t: TypeId, m: MapperId, alias: Option<Alias>) -> TypeId {
+        // The arms that read nothing out of the data are answered before it
+        // is copied: an object type's data holds its whole declaration.
+        match &self.ty(t).data {
+            TypeData::TypeParameter { .. } => return self.map_through(m, t),
+            TypeData::Object(ObjectKind::Reference { node: None, resolved_type_arguments: Some(_), .. }) => {}
+            TypeData::Object(ObjectKind::Anonymous { .. } | ObjectKind::Reference { .. } | ObjectKind::Mapped { .. }) => {
+                return self.object_type_instantiation(t, m, alias);
+            }
+            TypeData::Union { .. }
+            | TypeData::Intersection { .. }
+            | TypeData::Index { .. }
+            | TypeData::IndexedAccess { .. }
+            | TypeData::Conditional { .. }
+            | TypeData::TemplateLiteral { .. }
+            | TypeData::StringMapping { .. }
+            | TypeData::Substitution { .. } => {}
+            _ => return t,
+        }
         match self.ty(t).data.clone() {
             TypeData::TypeParameter { .. } => self.map_through(m, t),
             TypeData::Union { types, .. } => {
@@ -419,20 +437,28 @@ impl Checker<'_> {
 
     /// A transient copy of a symbol whose type is the original's under `m`.
     pub fn instantiate_symbol(&mut self, s: SymbolId, m: MapperId) -> SymbolId {
-        let original = self.symbols.get(s).clone();
+        let original = self.symbols.get(s);
+        let (flags, name, declarations, value_declaration, parent, check_flags) = (
+            original.flags,
+            original.name.clone(),
+            original.declarations.clone(),
+            original.value_declaration,
+            original.parent,
+            original.check_flags,
+        );
         // Unwrap one already instantiated so the chain stays one deep.
         let (target, mapper) = match self.links.get(&s) {
-            Some(l) if original.check_flags.intersects(CheckFlags::INSTANTIATED) => {
+            Some(l) if check_flags.intersects(CheckFlags::INSTANTIATED) => {
                 let (t, inner) = (l.target.unwrap_or(s), l.mapper);
                 (t, self.combine_mappers(inner, m))
             }
             _ => (s, m),
         };
-        let mut copy = Symbol::new(original.flags | SymbolFlags::TRANSIENT, original.name.clone());
-        copy.declarations = original.declarations.clone();
-        copy.value_declaration = original.value_declaration;
-        copy.parent = original.parent;
-        copy.check_flags = original.check_flags | CheckFlags::INSTANTIATED;
+        let mut copy = Symbol::new(flags | SymbolFlags::TRANSIENT, name);
+        copy.declarations = declarations;
+        copy.value_declaration = value_declaration;
+        copy.parent = parent;
+        copy.check_flags = check_flags | CheckFlags::INSTANTIATED;
         let name_type = self.links.get(&s).and_then(|l| l.name_type);
         let id = self.symbols.add(copy);
         let links = self.links(id);

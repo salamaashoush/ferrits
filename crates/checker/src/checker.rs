@@ -2,6 +2,7 @@
 //! the intrinsic types, literal types and `getUnionType`, ported from
 //! `checker.go` with their interning.
 
+use std::rc::Rc;
 use std::cmp::Ordering;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -119,7 +120,7 @@ pub struct Checker<'a> {
     pub(crate) could_contain: FxHashMap<TypeId, bool>,
     pub links: FxHashMap<SymbolId, SymbolLinks>,
     pub diagnostics: Vec<Diagnostic>,
-    pub(crate) resolved: FxHashMap<TypeId, Resolved>,
+    pub(crate) resolved: FxHashMap<TypeId, Rc<Resolved>>,
     /// `resolvedBaseTypes` of classes and interfaces, and the bases found so
     /// far for one being resolved.
     pub(crate) base_types: FxHashMap<TypeId, Vec<TypeId>>,
@@ -436,7 +437,7 @@ impl<'a> Checker<'a> {
         c.non_primitive = c.intrinsic(TypeFlags::NON_PRIMITIVE, "object");
         c.empty_object = c.add(Type::new(TypeFlags::OBJECT, TypeData::Object(ObjectKind::Anonymous { mapper: None, decl: None, target: None })));
         c.types[c.empty_object.0 as usize].object_flags = ObjectFlags::ANONYMOUS;
-        c.resolved.insert(c.empty_object, Resolved::default());
+        c.resolved.insert(c.empty_object, Rc::new(Resolved::default()));
         c.auto_type = c.intrinsic(TypeFlags::ANY, "any");
         c.types[c.auto_type.0 as usize].object_flags = ObjectFlags::NON_INFERRABLE_TYPE;
         c.silent_never = c.intrinsic(TypeFlags::NEVER, "never");
@@ -461,7 +462,7 @@ impl<'a> Checker<'a> {
         c.optional_type = c.intrinsic(TypeFlags::UNDEFINED, "undefined");
         c.any_function_type = c.add(Type::new(TypeFlags::OBJECT, TypeData::Object(ObjectKind::Anonymous { mapper: None, decl: None, target: None })));
         c.types[c.any_function_type.0 as usize].object_flags = ObjectFlags::ANONYMOUS | ObjectFlags::NON_INFERRABLE_TYPE;
-        c.resolved.insert(c.any_function_type, Resolved::default());
+        c.resolved.insert(c.any_function_type, Rc::new(Resolved::default()));
         c.merge_export_stars();
         c
     }

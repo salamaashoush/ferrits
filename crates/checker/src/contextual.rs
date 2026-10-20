@@ -729,7 +729,7 @@ impl<'a> Checker<'a> {
 
     /// `getIndexInfosOfStructuredType`.
     fn index_infos_of_structured_type(&mut self, t: TypeId) -> Vec<IndexInfo> {
-        if self.flags(t).intersects(TypeFlags::STRUCTURED_TYPE) { self.resolve_structured_type_members(t).index_infos } else { Vec::new() }
+        if self.flags(t).intersects(TypeFlags::STRUCTURED_TYPE) { self.resolve_structured_type_members(t).index_infos.clone() } else { Vec::new() }
     }
 
     /// `getContextualTypeForElementExpression`.
