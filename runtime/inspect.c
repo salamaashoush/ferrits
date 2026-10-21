@@ -251,7 +251,35 @@ static size_t quote_into(char *out, const char *d, size_t n) {
   return (size_t)(o - out);
 }
 
+TsString *ts_ins_take(void);
+
+// A `String` object, which node prints as the string it wraps in brackets and
+// then, where a program hung properties on it, those as an object's are.
+static void ins_string_object(TsString *s) {
+  const char *d = ts_str_flatten(s);
+  size_t n = (size_t)s->len;
+  char *buf = scratch_for(n * 6 + 16);
+  memcpy(buf, "[String: ", 9);
+  size_t k = 9 + quote_into(buf + 9, d, n);
+  buf[k++] = ']';
+  void (*print)(void *) = NULL;
+  void *props = tsi_string_props_printer(s, &print);
+  if (!props || !print) {
+    emit_entry(buf, k);
+    return;
+  }
+  buf[k++] = ' ';
+  brace_off = arena_put(buf, k);
+  brace_len = k;
+  has_brace = 1;
+  print(props);
+}
+
 void ts_ins_str(TsString *s) {
+  if (ts_string_is_object(s)) {
+    ins_string_object(s);
+    return;
+  }
   const char *d = ts_str_flatten(s);
   size_t n = (size_t)s->len;
   char *buf = scratch_for(n * 6 + 3);
@@ -260,6 +288,10 @@ void ts_ins_str(TsString *s) {
 }
 
 TsString *tsi_inspect_str(TsString *s) {
+  if (ts_string_is_object(s)) {
+    ins_string_object(s);
+    return ts_ins_take();
+  }
   const char *d = ts_str_flatten(s);
   size_t n = (size_t)s->len;
   char *buf = scratch_for(n * 6 + 3);

@@ -455,8 +455,11 @@ typedef struct TsString {
   //
   // Zero means "not known": `hash_bytes` never answers zero.
   int32_t hash;
+  // `TS_STR_OBJECT` where `new String(v)` made this, and zero otherwise.
   int32_t pad_;
 } TsString;
+
+#define TS_STR_OBJECT 1
 
 // What an optional number holds when there is no number.
 //

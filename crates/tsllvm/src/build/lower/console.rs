@@ -1610,6 +1610,15 @@ impl<'a> Builder<'a> {
     /// A layout's value printed by the one function that prints it at this
     /// depth, whichever wider layout it was made at.
     fn ins_layout_called(&mut self, value: Operand, shape: u32) -> R<()> {
+        let name = self.layout_inspector(shape)?;
+        self.emit(StmtKind::Eval(RValue::Call { func: Callee::Static(name), args: vec![value] }));
+        Ok(())
+    }
+
+    /// The function that prints a layout's value, written the first time it
+    /// is asked for: what a `String` object's record is printed by, from the
+    /// runtime's inspector, as well as every print of the layout here.
+    pub(in crate::build) fn layout_inspector(&mut self, shape: u32) -> R<String> {
         let key = shape;
         let name = if let Some(name) = self.layout_inspectors.get(&key) { name.clone() } else {
             let name = format!("ts.inspect.layout.{}", self.layout_inspectors.len());
@@ -1630,8 +1639,7 @@ impl<'a> Builder<'a> {
             self.extra.push(body);
             name
         };
-        self.emit(StmtKind::Eval(RValue::Call { func: Callee::Static(name), args: vec![value] }));
-        Ok(())
+        Ok(name)
     }
 
     fn ins_called(&mut self, value: Operand, class: &str, own: bool) -> R<()> {

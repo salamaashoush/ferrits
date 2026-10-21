@@ -148,6 +148,10 @@ impl Checker<'_> {
         if flags.intersects(TypeFlags::INTERSECTION) {
             let members = self.ty(t).types().to_vec();
             let ignore_objects = members.iter().any(|m| self.flags(*m).intersects(TypeFlags::PRIMITIVE));
+            let wrapped = ignore_objects
+                && self.options.string_objects
+                && members.iter().any(|m| self.flags(*m).intersects(TypeFlags::STRING_LIKE))
+                && members.iter().any(|m| self.flags(*m).intersects(TypeFlags::OBJECT) && !self.is_empty_object_type(*m));
             let mut ored = TypeFacts::NONE;
             let mut anded = TypeFacts::ALL;
             for m in members {
@@ -158,7 +162,9 @@ impl Checker<'_> {
                 ored |= x;
                 anded = anded & x;
             }
-            return (ored & OR_FACTS_MASK) | (anded & !OR_FACTS_MASK);
+            let facts = (ored & OR_FACTS_MASK) | (anded & !OR_FACTS_MASK);
+            // A `String` object under `string & L` is either value.
+            return if wrapped { facts | OBJECT_STRICT } else { facts };
         }
         UNKNOWN_FACTS
     }

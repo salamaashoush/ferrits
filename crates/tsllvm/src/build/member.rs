@@ -1086,6 +1086,42 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// The record a `String` object's properties live in, where it holds
+    /// `prop` and the string surface does not.
+    pub(in crate::build) fn string_props_with(&self, prop: &str) -> Option<u32> {
+        let layout = self.a.string_props?;
+        (prop != "length"
+            && crate::api::method(&Ty::Str, prop).is_none()
+            && self.a.shapes[layout as usize].field(prop).is_some())
+        .then_some(layout)
+    }
+
+    /// A property a `string & L` declares, off the record a `String` object
+    /// keeps beside its header: absent on a primitive and on an object
+    /// nothing was written to.
+    fn string_prop_read(&mut self, s: Operand, layout: u32, prop: &str, node: NodeId, span: Span) -> R<(RValue, Ty, Repr)> {
+        let ty = self.node_ty(node);
+        let repr = self.node_repr(node);
+        let record = Ty::Shape(layout).opt();
+        let held = self.rt_call("ts_string_props", vec![s], record.clone(), Repr::F64);
+        let held = self.into_temp(held, record.clone(), Repr::F64);
+        let out = self.temp(ty.clone(), repr);
+        let (absent, present, join) = (self.fresh(), self.fresh(), self.fresh());
+        let none = self.is_nullish(held.clone(), &record);
+        self.terminate(Term::If { cond: none, then: absent, else_: present });
+        self.start(absent);
+        let (rv, _, _) = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &ty, repr);
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(join));
+        self.start(present);
+        let (rv, t, r) = self.member_on((held, Ty::Shape(layout), Repr::F64), prop, node, span)?;
+        let (rv, _, _) = self.convert(rv, t, r, &ty, repr);
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
+    }
+
     pub(in crate::build) fn member_on(
         &mut self,
         recv: (Operand, Ty, Repr),
@@ -1117,6 +1153,11 @@ impl<'a> Builder<'a> {
         // A class over a runtime value leaves what it does not declare to the
         // value, which is this same pointer.
         let base = crate::infer::Infer::member_receiver(self.a, base, prop);
+        if base == Ty::Str
+            && let Some(layout) = self.string_props_with(prop)
+        {
+            return self.string_prop_read(o, layout, prop, node, span);
+        }
         if let Ty::Fn(signature) = &base
             && !self.a.cast_reads.contains(&node)
             && let Some(class) = crate::infer::class_constructed(signature)

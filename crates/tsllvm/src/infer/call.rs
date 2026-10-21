@@ -2285,6 +2285,19 @@ impl<'a> Infer<'a> {
         // array already answers 0 for `a[0]`, and
         // `tests/divergent/array_holes.ts` says why a number has no bit
         // pattern left to mean "no value".
+        // `new String(v)`, a `String` object: the string `v` converts to,
+        // under a header that says it is an object. It is a `string` to every
+        // string operation, which is what `tsc` lets it be used as.
+        if cname == "String" {
+            if let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) {
+                self.tc_expr(e, None);
+            }
+            if !self.a.string_objects {
+                self.err(n.span, "`new String` is in a file the scan for it did not read");
+                return Ty::Error;
+            }
+            return Ty::Str;
+        }
         if cname == "Array" {
             let elem = match &n.type_arguments {
                 Some(a) if !a.params.is_empty() => self.resolve(&a.params[0]),

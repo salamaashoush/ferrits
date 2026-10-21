@@ -10,7 +10,13 @@ use super::Cx;
 pub fn identity<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let recv = cx.receiver(b)?;
     let (_, ty, repr, _) = (cx.call, cx.ty.clone(), cx.repr, cx.span);
-            Ok(b.convert(RValue::Use(recv), Ty::Str, Repr::F64, &ty, repr))
+    // A `String` object answers the primitive it wraps, which is a string
+    // `typeof` and `===` read as one. The rest of the time this is the value.
+    if b.a.string_objects {
+        let rv = b.rt_call("ts_string_primitive", vec![recv], Ty::Str, Repr::F64);
+        return Ok(b.convert(rv, Ty::Str, Repr::F64, &ty, repr));
+    }
+    Ok(b.convert(RValue::Use(recv), Ty::Str, Repr::F64, &ty, repr))
 }
 
 /// `normalize`, with a canonical form written at the call taken apart.

@@ -743,6 +743,51 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// `s.isEscaped = true` where `s` is a string: a property a `string & L`
+    /// declares, written into the record a `String` object keeps beside its
+    /// header, which the first write makes. In node's order: the object, the
+    /// value, and then the `TypeError` a primitive takes for it.
+    fn assign_string_property(&mut self, a: &'a AssignmentExpression<'a>) -> R<Option<(RValue, Ty, Repr)>> {
+        if a.operator != AssignmentOperator::Assign {
+            return Ok(None);
+        }
+        let Some(m) = static_target(&a.left) else { return Ok(None) };
+        let prop = m.property.name.as_str();
+        if self.node_ty_opt(m.object.node_id()).map(|t| t.inner().widen_lits()) != Some(Ty::Str) {
+            return Ok(None);
+        }
+        let Some(layout) = self.string_props_with(prop) else { return Ok(None) };
+        let (orv, ot, or_) = self.expr(&m.object)?;
+        let s = self.materialise(orv, ot, or_);
+        let field = self.a.shapes[layout as usize].field(prop).map(|(_, f)| f.ty.clone()).expect("checked above");
+        let (vrv, vt, vr) = self.expr_as(&a.right, &field, Repr::F64)?;
+        let v = self.materialise(vrv, vt, vr);
+        let key = Operand::Const(Const::Str(self.intern(prop)));
+        let record = Ty::Shape(layout).opt();
+        let held = self.rt_call("ts_string_props_for", vec![s.clone(), key], record.clone(), Repr::F64);
+        let rec = self.temp(record.clone(), Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(rec), held));
+        let (make, write) = (self.fresh(), self.fresh());
+        let none = self.is_nullish(Operand::Copy(Place::Local(rec)), &record);
+        self.terminate(Term::If { cond: none, then: make, else_: write });
+        self.start(make);
+        let fields = self.a.shapes[layout as usize].fields.iter().map(|f| zero_of(&f.ty, f.repr)).collect();
+        let made = RValue::Object { shape: layout, fields, present: crate::mir::Presence::default(), spread: Vec::new(), on_stack: false };
+        self.emit(StmtKind::Assign(Place::Local(rec), made));
+        let ops = Operand::Const(Const::ElemOps(Ty::Shape(layout)));
+        let print = Operand::Const(Const::FnRef(self.layout_inspector(layout)?));
+        let attach = self.rt_call("ts_string_props_attach", vec![s, Operand::Copy(Place::Local(rec)), ops, print], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(attach));
+        self.terminate(Term::Goto(write));
+        self.start(write);
+        let (place, slot, slot_repr) = self.field_place(rec, &Ty::Shape(layout), prop, m.span)?;
+        let (stored, _, _) = self.convert(RValue::Use(v.clone()), field.clone(), Repr::F64, &slot, slot_repr);
+        self.store_into(&place, stored, &slot, slot_repr);
+        let want = self.node_ty(a.node_id());
+        let wr = self.node_repr(a.node_id());
+        Ok(Some(self.convert(RValue::Use(v), field, Repr::F64, &want, wr)))
+    }
+
     fn assign_property_operation(&mut self, a: &'a AssignmentExpression<'a>) -> R<Option<(RValue, Ty, Repr)>> {
         let (object, node, name, key) = if let Some(m) = static_target(&a.left) {
             (&m.object, m.node_id(), Some(m.property.name.to_string()), None)
@@ -993,6 +1038,7 @@ impl<'a> Builder<'a> {
             return if discard { Ok(discarded()) } else { Ok((RValue::Use(src), ty, repr)) };
         }
         if let Some(result) = self.detached_write(a)? { return Ok(result); }
+        if let Some(result) = self.assign_string_property(a)? { return Ok(result); }
         if let Some(result) = self.assign_property_operation(a)? { return Ok(result); }
         if let Some(result) = self.assign_keyed_set(a)? { return Ok(result); }
         // A property backed by a setter is a call, not a store, so the target

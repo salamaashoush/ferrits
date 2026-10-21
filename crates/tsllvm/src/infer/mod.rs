@@ -2571,6 +2571,13 @@ pub struct Analysis {
     /// typed against the array of the members' elements, and made by a
     /// switch on the member.
     pub array_union_calls: HashSet<(u32, NodeId)>,
+    /// Whether the program makes `String` objects, so that a `string` may be
+    /// one: `typeof`, `===` and `instanceof String` ask the value then.
+    pub string_objects: bool,
+    /// The layout every property a `string & L` declares lives in, the record
+    /// a `String` object's properties are written to. Fixed where it is first
+    /// read or written.
+    pub string_props: Option<u32>,
     /// What a position of a union of tuples and arrays holds, by the union
     /// and the position: each member's element there, joined.
     pub sequence_elements: HashMap<(Ty, usize), Ty>,
@@ -4411,6 +4418,9 @@ pub struct Infer<'a> {
     held_past: Widened,
     /// The same, found this reading.
     held_found: Widened,
+    /// Every property a `string & L` declares, which the record a `String`
+    /// object's properties live in is laid out from.
+    string_prop_fields: Vec<Field>,
     lambda_n: u32,
     /// The declarators whose initializers are being typed, innermost last.
     ///
@@ -4938,6 +4948,7 @@ fn typed<'a>(
         shape_intern: HashMap::default(),
         held_past: carry.widened.clone(),
         held_found: Widened::default(),
+        string_prop_fields: Vec::new(),
         lambda_n: 0,
         initializing: Vec::new(),
         member_decl: None,
@@ -5011,6 +5022,7 @@ fn typed<'a>(
         json_kinds: None,
     };
     inf.a.described = described.to_vec();
+    inf.a.string_objects = graph.makes_string_objects();
     inf.a.global_aliases = global_aliases(graph);
     inf.a.fn_scope = vec![HashMap::default(); n];
     inf.a.class_scope = vec![HashMap::default(); n];

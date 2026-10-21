@@ -369,6 +369,14 @@ impl<'a> Graph<'a> {
     /// Every file some thread evaluates. A file outside it is reached only
     /// for its types, `export type { X } from "./client"`, which node erases
     /// before the program runs, so nothing in it can be called.
+    /// Whether a file some thread evaluates writes `new String(`, which is
+    /// what lets a `string` be an object here. Read off the source, so a
+    /// mention in a comment answers yes, and costs only the checks the
+    /// answer turns on.
+    pub fn makes_string_objects(&self) -> bool {
+        self.evaluated().iter().any(|f| self.unit(*f).source.contains("new String("))
+    }
+
     pub fn evaluated(&self) -> HashSet<FileId> {
         let mut out: HashSet<FileId> = self.evaluation_order(self.entry).into_iter().collect();
         out.extend(self.per_thread.iter().copied());

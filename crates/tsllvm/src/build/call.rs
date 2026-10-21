@@ -1555,6 +1555,10 @@ impl<'a> Builder<'a> {
                 let (rv, t, r) = self.expr(e)?;
                 let o = self.materialise(rv, t.clone(), r);
                 let out = self.to_string_op(o, &t, r, e.span())?;
+                // `String(o)` of a `String` object is the primitive it wraps.
+                if self.a.string_objects && matches!(t.inner().widen_lits(), Ty::Str) {
+                    return Ok(Some((self.rt_call("ts_string_primitive", vec![out], Ty::Str, Repr::F64), Ty::Str, Repr::F64)));
+                }
                 Ok(Some((RValue::Use(out), Ty::Str, Repr::F64)))
             }
             "Number" => {

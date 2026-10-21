@@ -3362,7 +3362,13 @@ impl<'a> Builder<'a> {
                 let s = self.intern("");
                 (RValue::Use(Operand::Const(Const::Str(s))), Ty::Str, Repr::F64)
             }
-            1 => (RValue::Use(parts.pop().expect("one part")), Ty::Str, Repr::F64),
+            // A string is its own conversion, except a `String` object, whose
+            // conversion is the primitive it wraps.
+            1 => match parts.pop().expect("one part") {
+                part @ Operand::Const(_) => (RValue::Use(part), Ty::Str, Repr::F64),
+                part if self.a.string_objects => (self.rt_call("ts_string_primitive", vec![part], Ty::Str, Repr::F64), Ty::Str, Repr::F64),
+                part => (RValue::Use(part), Ty::Str, Repr::F64),
+            },
             2 => {
                 let r = parts.pop().expect("two parts");
                 let l = parts.pop().expect("two parts");

@@ -19,6 +19,7 @@ static_assert(TS_NUM_BUF >= 32, "an inline block has to hold the longest number"
 
 TsString *tsi_str_alloc(char *data, int64_t len) {
   TsString *s = tsi_bump_k(sizeof(TsString), TS_K_STR_HDR);
+  s->pad_ = 0;
   s->rc = 1;
   s->kind = TS_STR_FLAT;
   s->len = len;
@@ -84,6 +85,7 @@ int64_t tsi_wtf8_canon(char *d, int64_t n) {
 
 TsString *tsi_str_known(char *data, int64_t len, int64_t u16len) {
   TsString *s = tsi_bump_k(sizeof(TsString), TS_K_STR_HDR);
+  s->pad_ = 0;
   s->rc = 1;
   s->kind = TS_STR_FLAT;
   s->len = len;
@@ -102,6 +104,7 @@ TsString *tsi_str_known(char *data, int64_t len, int64_t u16len) {
 // caller write into it before it knows how much it is about to write.
 TsString *tsi_str_inline(char **bytes) {
   TsString *s = tsi_bump_k(TS_STR_INLINE_BLOCK, TS_K_STR_HDR);
+  s->pad_ = 0;
   s->rc = 1;
   s->kind = TS_STR_INLINE;
   s->left = NULL;
@@ -116,6 +119,7 @@ TsString *tsi_str_inline(char **bytes) {
 // still answers for a string whose buffer the bump allocator never saw.
 TsString *tsi_str_own(char *data, int64_t len, int64_t u16len) {
   TsString *s = tsi_bump_k(sizeof(TsString), TS_K_STR_HDR);
+  s->pad_ = 0;
   s->rc = 1;
   s->kind = TS_STR_OWNED;
   s->len = len;
@@ -560,6 +564,8 @@ void ts_str_drop(TsString *s) {
 // `parMap`'s array, which is short and so is flattened where it is built;
 // `parReduce(words, "", (a, b) => a + b)` builds a rope whose right child is
 // one, and it freed the source array's elements out from under it.
+static void str_object_free(TsString *s);
+
 __attribute__((noinline)) static void str_free(TsString *s) {
   while (s) {
 #ifdef TS_RC_CHECK
@@ -575,6 +581,7 @@ __attribute__((noinline)) static void str_free(TsString *s) {
     // The UTF-8 copy `tsi_utf8` keeps beside a string that has a lone
     // surrogate in it, in the slot only a rope uses otherwise.
     if (s->kind != TS_STR_ROPE && s->right) ts_str_drop(s->right);
+    if (s->pad_ & TS_STR_OBJECT) str_object_free(s);
     TsString *next = NULL;
     size_t block = sizeof(TsString);
     switch (s->kind) {
@@ -722,6 +729,7 @@ static_assert(TS_ROPE_MIN <= TS_NUM_BUF,
 // A rope node over two strings the caller has already taken a reference to.
 static TsString *tsi_rope(TsString *a, TsString *b) {
   TsString *s = tsi_bump_k(sizeof(TsString), TS_K_STR_HDR);
+  s->pad_ = 0;
   s->rc = 1;
   s->kind = TS_STR_ROPE;
   s->len = a->len + b->len;
@@ -773,6 +781,7 @@ static TsString *tsi_str_flat_of(TsString **parts, int64_t n, int64_t total) {
   } else {
     buf = tsi_bump_k((size_t)total + 1, TS_K_STR_DATA);
     s = tsi_bump_k(sizeof(TsString), TS_K_STR_HDR);
+    s->pad_ = 0;
     s->rc = 1;
     s->kind = TS_STR_FLAT;
     s->data = buf;
@@ -801,15 +810,25 @@ static TsString *tsi_str_flat_of(TsString **parts, int64_t n, int64_t total) {
   return s;
 }
 
+// What a concatenation answers is a primitive, so a `String` object handed
+// back whole, `"" + s` or `s += ""`, is unwrapped. Takes the reference the
+// caller was handed.
+static TsString *str_unwrapped(TsString *s) {
+  if (!(s->pad_ & TS_STR_OBJECT)) return s;
+  TsString *v = tsi_str_sub(s, 0, s->len);
+  ts_str_drop(s);
+  return v;
+}
+
 TsString *ts_str_concat(TsString *a, TsString *b) {
   int64_t n = a->len + b->len;
   if (n == a->len) {
     ts_str_dup(a);
-    return a;
+    return str_unwrapped(a);
   }
   if (n == b->len) {
     ts_str_dup(b);
-    return b;
+    return str_unwrapped(b);
   }
   // A short result is one block with its bytes inside it, and its UTF-16
   // length is the sum of the two it came from. `tsi_str_alloc` would scan the
@@ -859,6 +878,7 @@ TsString *tsi_str_grow(int64_t cap, char **bytes) {
   memcpy(base, &cap, sizeof cap);
   *bytes = base + 8;
   TsString *s = tsi_bump_k(sizeof(TsString), TS_K_STR_HDR);
+  s->pad_ = 0;
   s->rc = 1;
   s->kind = TS_STR_BUILD;
   s->len = 0;
@@ -883,7 +903,7 @@ TsString *ts_str_append_n(TsString **parts, int64_t n) {
   }
   if (add == 0) {
     ts_str_dup(acc);
-    return acc;
+    return str_unwrapped(acc);
   }
 
   if (acc->kind == TS_STR_BUILD && acc->rc == 1 && !aliased &&
@@ -978,7 +998,7 @@ TsString *ts_str_concat_n(TsString **parts, int64_t n) {
     acc = acc ? tsi_join(acc, piece) : piece;
     i++;
   }
-  if (acc) return acc;
+  if (acc) return str_unwrapped(acc);
   char *buf;
   TsString *s = tsi_str_inline(&buf);
   *buf = 0;
@@ -991,6 +1011,10 @@ TsString *ts_str_concat_n(TsString **parts, int64_t n) {
 // The bytes of two strings of one length, out of line so that what is left of
 // `ts_str_eq` is small enough for the link-time pass to put at every call.
 __attribute__((noinline)) static int32_t str_eq_bytes(TsString *a, TsString *b) {
+  // A `String` object is an object, equal to nothing but itself, whatever it
+  // spells. Asked only once the lengths agree, so a comparison that already
+  // differs pays nothing for it.
+  if ((a->pad_ | b->pad_) & TS_STR_OBJECT) return 0;
   const char *x = ts_str_flatten(a);
   return tsi_bytes_eq(x, ts_str_flatten(b), (size_t)a->len);
 }
@@ -1007,6 +1031,174 @@ int32_t ts_str_eq(TsString *a, TsString *b) {
   if (!a || !b) return 0;
   if (a->len != b->len) return 0;
   return str_eq_bytes(a, b);
+}
+
+// `new String(v)`: a view of the primitive whose header says it is an object.
+// Every string operation reads it as the string it wraps, which is what a
+// `String` object is everywhere but `typeof`, `===` and `instanceof`, and
+// those three ask the flag. The properties a program hangs on one live in a
+// table beside it, keyed by the header, since every field of the header
+// already has a use and a view may become flat under `tsi_cstr`.
+typedef struct {
+  TsString *s;
+  void *props;
+  const TsElemOps *ops;
+  // The program's printer for the record's layout, which `console.log`
+  // writes after the string: `[String: 'a'] { x: 1 }`.
+  void (*print)(void *);
+} StrProps;
+
+static _Thread_local StrProps *str_props;
+static _Thread_local size_t str_props_cap;
+static _Thread_local size_t str_props_n;
+
+static size_t str_props_slot(const TsString *s) {
+  uintptr_t h = (uintptr_t)s;
+  h ^= h >> 17;
+  h *= 0x9E3779B97F4A7C15ull;
+  return (size_t)(h >> 7) & (str_props_cap - 1);
+}
+
+static StrProps *str_props_find(const TsString *s) {
+  if (!str_props_cap) return NULL;
+  for (size_t i = str_props_slot(s);; i = (i + 1) & (str_props_cap - 1)) {
+    if (str_props[i].s == s) return &str_props[i];
+    if (!str_props[i].s) return NULL;
+  }
+}
+
+static void str_props_put(TsString *s, void *props, const TsElemOps *ops, void (*print)(void *)) {
+  if ((str_props_n + 1) * 2 > str_props_cap) {
+    size_t cap = str_props_cap ? str_props_cap * 2 : 16;
+    StrProps *old = str_props;
+    size_t old_cap = str_props_cap;
+    str_props = calloc(cap, sizeof(StrProps));
+    if (!str_props) {
+      fputs("tsllvm: out of memory\n", stderr);
+      exit(1);
+    }
+    str_props_cap = cap;
+    for (size_t i = 0; i < old_cap; i++) {
+      if (!old[i].s) continue;
+      size_t j = str_props_slot(old[i].s);
+      while (str_props[j].s) j = (j + 1) & (cap - 1);
+      str_props[j] = old[i];
+    }
+    free(old);
+  }
+  size_t i = str_props_slot(s);
+  while (str_props[i].s) i = (i + 1) & (str_props_cap - 1);
+  str_props[i] = (StrProps){s, props, ops, print};
+  str_props_n++;
+}
+
+// Linear probing deleted by shifting back what follows, so a lookup never
+// meets a hole that a later entry was placed past.
+static void str_props_remove(StrProps *at) {
+  size_t i = (size_t)(at - str_props);
+  str_props[i].s = NULL;
+  str_props_n--;
+  for (size_t j = (i + 1) & (str_props_cap - 1); str_props[j].s; j = (j + 1) & (str_props_cap - 1)) {
+    size_t home = str_props_slot(str_props[j].s);
+    if ((j > i && (home <= i || home > j)) || (j < i && home <= i && home > j)) {
+      str_props[i] = str_props[j];
+      str_props[j].s = NULL;
+      i = j;
+    }
+  }
+}
+
+TsString *ts_string_object(TsString *s) {
+  TsString *v = tsi_str_sub(s, 0, s->len);
+  v->pad_ |= TS_STR_OBJECT;
+  return v;
+}
+
+int32_t ts_string_is_object(TsString *s) { return s && (s->pad_ & TS_STR_OBJECT); }
+
+// `==` between two strings: a `String` object beside a primitive is read as
+// the string it wraps, and only two objects compare as values.
+int32_t ts_str_loose_eq(TsString *a, TsString *b) {
+  if (a == b) return 1;
+  if (!a || !b) return 0;
+  if (ts_string_is_object(a) && ts_string_is_object(b)) return 0;
+  if (a->len != b->len) return 0;
+  return tsi_bytes_eq(ts_str_flatten(a), ts_str_flatten(b), (size_t)a->len);
+}
+
+// The primitive a `String` object wraps, which `toString` and `valueOf`
+// answer: the same characters under a header that is not an object.
+TsString *ts_string_primitive(TsString *s) {
+  if (!ts_string_is_object(s)) {
+    ts_str_dup(s);
+    return s;
+  }
+  return tsi_str_sub(s, 0, s->len);
+}
+
+// The record, counted for the caller, or null.
+void *ts_string_props(TsString *s) {
+  if (!ts_string_is_object(s)) return NULL;
+  StrProps *at = str_props_find(s);
+  if (!at) return NULL;
+  if (at->ops && at->ops->dup) at->ops->dup(at->props);
+  return at->props;
+}
+
+// The record a write goes into, counted for the caller, or null where the
+// object has none yet and the caller makes one. A primitive takes no property in a module, which is
+// strict code: node's `TypeError`, naming the property and the string.
+void *ts_string_props_for(TsString *s, TsString *key) {
+  if (!ts_string_is_object(s)) {
+    // In a buffer the thread keeps, as a null read's message is: nothing
+    // after the throw could free one made here.
+    static _Thread_local char *text = NULL;
+    static _Thread_local size_t room = 0;
+    const char *k = tsi_cstr(key);
+    const char *v = s ? tsi_cstr(s) : "";
+    size_t need = strlen(k) + strlen(v) + 48;
+    if (need > room) {
+      char *grown = realloc(text, need);
+      if (!grown) {
+        fputs("tsllvm: out of memory\n", stderr);
+        exit(1);
+      }
+      text = grown;
+      room = need;
+    }
+    snprintf(text, room, "Cannot create property '%s' on string '%s'", k, v);
+    tsi_throw_named("TypeError", text);
+  }
+  StrProps *at = str_props_find(s);
+  if (!at) return NULL;
+  if (at->ops && at->ops->dup) at->ops->dup(at->props);
+  return at->props;
+}
+
+// The table keeps a count of its own on the record, released with the object.
+void ts_string_props_attach(TsString *s, void *props, const TsElemOps *ops, void (*print)(void *)) {
+  if (ops && ops->dup) ops->dup(props);
+  str_props_put(s, props, ops, print);
+}
+
+// The record a `String` object carries and its printer, for the inspector,
+// borrowed. Null where it has none.
+void *tsi_string_props_printer(TsString *s, void (**print)(void *)) {
+  *print = NULL;
+  if (!ts_string_is_object(s)) return NULL;
+  StrProps *at = str_props_find(s);
+  if (!at) return NULL;
+  *print = at->print;
+  return at->props;
+}
+
+static void str_object_free(TsString *s) {
+  StrProps *at = str_props_find(s);
+  if (!at) return;
+  void *props = at->props;
+  const TsElemOps *ops = at->ops;
+  str_props_remove(at);
+  if (ops && ops->drop) ops->drop(props);
 }
 
 // `Number.prototype.toString(radix)`, which for any radix but ten is not a
@@ -1344,6 +1536,7 @@ TsString *tsi_str_sub(TsString *s, int64_t from, int64_t to) {
   const char *base = ts_str_flatten(s);
   int64_t n = to - from;
   TsString *v = tsi_bump_k(sizeof(TsString), TS_K_STR_HDR);
+  v->pad_ = 0;
   v->rc = 1;
   v->kind = TS_STR_VIEW;
   v->len = n;

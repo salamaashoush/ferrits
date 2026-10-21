@@ -91,6 +91,7 @@ fn run(repo: &Path, rest: &[String]) -> bool {
                     strict_property_initialization: strict_option("strictpropertyinitialization"),
                     assertions_keep_impossible: false,
                     brand_tests_keep_lookalikes: false,
+                    string_objects: false,
                 };
                 let lib_files = libs.for_case(&opts);
                 run_case(&lib_files, &name, &text, &expected, checker_options, &mut tally, &mut report);

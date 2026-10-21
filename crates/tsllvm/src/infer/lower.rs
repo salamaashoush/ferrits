@@ -75,6 +75,7 @@ impl<'a> Checked<'a> {
             strict_property_initialization: true,
             assertions_keep_impossible: true,
             brand_tests_keep_lookalikes: true,
+            string_objects: graph.makes_string_objects(),
         };
         let mut resolutions = rustc_hash::FxHashMap::default();
         for (unit, from) in graph.units.iter().zip(&file_of) {

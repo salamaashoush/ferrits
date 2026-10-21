@@ -15,6 +15,16 @@ pub(super) static MEMBERS: &[Rt] = &[
     // borrow of the string stays open across it: `k.length` on a key read
     // out of a table is the case that made every turn count.
     rt("ts_str_eq", "i32", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
+    // `new String(v)` and what reads one: a view of the primitive with a flag
+    // in its header, and the record of the properties a program hangs on it,
+    // which the write half makes when it has none and throws for a primitive.
+    rt("ts_string_object", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_string_is_object", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
+    rt("ts_str_loose_eq", "i32", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
+    rt("ts_string_primitive", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_string_props", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
+    rt("ts_string_props_for", "ptr", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_string_props_attach", "void", &["ptr", "ptr", "ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_num_to_str", "ptr", &["double"], Flag::NOUNWIND),
     // Throws a RangeError for a radix outside 2..36, exactly as node does, so
     // it is the one string helper that unwinds.

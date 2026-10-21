@@ -125,6 +125,14 @@ void ts_str_drop(TsString *s);
 void ts_share_str(void *p);
 void ts_str_require_implicit(int32_t symbol);
 int32_t ts_str_eq(TsString *a, TsString *b);
+TsString *ts_string_object(TsString *s);
+int32_t ts_string_is_object(TsString *s);
+int32_t ts_str_loose_eq(TsString *a, TsString *b);
+TsString *ts_string_primitive(TsString *s);
+void *ts_string_props(TsString *s);
+void *ts_string_props_for(TsString *s, TsString *key);
+void ts_string_props_attach(TsString *s, void *props, const TsElemOps *ops, void (*print)(void *));
+void *tsi_string_props_printer(TsString *s, void (**print)(void *));
 int32_t ts_str_cmp(TsString *a, TsString *b);
 int64_t tsi_clamp_index(double v, int64_t len);
 int64_t tsi_find_sub(const char *h, int64_t hn, const char *n, int64_t nn,

@@ -30,6 +30,9 @@ impl<'a> Infer<'a> {
             types.entry(*node).or_default().push(t.clone());
         }
         let mut marks: Vec<u32> = std::mem::take(&mut self.removable);
+        // The record a `String` object's properties live in is made empty
+        // and written one property at a time, which is the order node keeps.
+        marks.extend(self.a.string_props);
         // The layouts a value may come into with more than its type
         // declares, which are the ones that keep it: what a read builds,
         // and what a value of no declared properties is spread into.

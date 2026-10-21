@@ -2171,6 +2171,52 @@ impl<'a> Builder<'a> {
     /// the test, because nothing proved this one. `ts_unknown_opaque` is the
     /// refusal, so the program stops naming what happened rather than reading
     /// a box as whatever the assertion said.
+    /// `"object"` for a `String` object and `"string"` for a primitive.
+    fn string_type_word(&mut self, s: Operand) -> Operand {
+        let is = self.rt_call("ts_string_is_object", vec![s], Ty::Bool, Repr::Int);
+        let is = self.into_temp(is, Ty::Bool, Repr::Int);
+        let out = self.temp(Ty::Str, Repr::F64);
+        let (yes, no, join) = (self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: is, then: yes, else_: no });
+        for (block, word) in [(yes, "object"), (no, "string")] {
+            self.start(block);
+            let i = self.intern(word);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Str(i)))));
+            self.terminate(Term::Goto(join));
+        }
+        self.start(join);
+        Operand::Copy(Place::Local(out))
+    }
+
+    /// `x instanceof String`: a string asks its header whether `new String`
+    /// made it, and every other value is not one. Read at the declared type,
+    /// as a class test is.
+    fn string_instance_test(&mut self, left: &'a Expression<'a>) -> R<(RValue, Ty, Repr)> {
+        let raw = matches!(left, Expression::Identifier(_));
+        let keep = raw || self.no_narrow;
+        let prev = std::mem::replace(&mut self.no_narrow, keep);
+        let read = self.expr(left);
+        self.no_narrow = prev;
+        let (rv, lt, lr) = read?;
+        let v = self.materialise(rv, lt.clone(), lr);
+        let ask = |b: &mut Self, value: Operand, member: &Ty| -> R<(RValue, Ty, Repr)> {
+            Ok(match member.inner().widen_lits() {
+                Ty::Str => (b.rt_call("ts_string_is_object", vec![value], Ty::Bool, Repr::Int), Ty::Bool, Repr::Int),
+                _ => (RValue::Use(Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int),
+            })
+        };
+        match lt.inner() {
+            Ty::Sum(_) | Ty::Unknown if self.a.tagged_members(lt.inner()).is_some_and(|ms| ms.contains(&Ty::Str)) => {
+                let source = lt.inner().clone();
+                self.dispatch_members(v, &source, Ty::Bool, Repr::Int, self.span, |b, value, member| ask(b, value, &member))
+            }
+            other => {
+                let other = other.clone();
+                ask(self, v, &other)
+            }
+        }
+    }
+
     pub(in crate::build) fn checked_narrow(
         &mut self,
         rv: RValue,
@@ -3443,8 +3489,12 @@ impl<'a> Builder<'a> {
                 .or_else(|| typeof_literal(&b.right, &b.left));
             if let Some((arg, word)) = pair {
                 let at = self.node_ty_opt(arg.node_id());
+                // A string's tag cannot say whether `new String` made it, so
+                // where the program makes them the word is built and compared.
                 if let Some(at) = at
                     && matches!(at.inner(), Ty::Sum(_) | Ty::Unknown)
+                    && !(self.a.string_objects
+                        && self.a.tagged_members(at.inner()).is_some_and(|ms| ms.contains(&Ty::Str)))
                 {
                     return self.typeof_tag_test(arg, &at, &word, eq);
                 }
@@ -3455,6 +3505,12 @@ impl<'a> Builder<'a> {
         // value already typed as a `C` is one, and a value of an unrelated
         // class can never become one.
         if b.operator == BinaryOperator::Instanceof {
+            if let Expression::Identifier(id) = b.right.without_parentheses()
+                && id.name == "String"
+                && self.sym_of_ref(id).is_none()
+            {
+                return self.string_instance_test(&b.left);
+            }
             if let Some(named) = self.builtin_value(&b.right) {
                 return self.instance_tag_test(&b.left, &named);
             }
@@ -3892,7 +3948,12 @@ impl<'a> Builder<'a> {
                 ));
             }
             if matches!(op, BinOp::Eq | BinOp::Ne) {
-                let e = self.rt_call("ts_str_eq", vec![l, r], Ty::Bool, Repr::Int);
+                // `==` converts a `String` object beside a primitive to the
+                // string it wraps, where `===` compares the two values.
+                let loose = self.a.string_objects
+                    && matches!(b.operator, BinaryOperator::Equality | BinaryOperator::Inequality);
+                let helper = if loose { "ts_str_loose_eq" } else { "ts_str_eq" };
+                let e = self.rt_call(helper, vec![l, r], Ty::Bool, Repr::Int);
                 return Ok(match op {
                     BinOp::Eq => (e, Ty::Bool, Repr::Int),
                     _ => {
@@ -4369,6 +4430,25 @@ impl<'a> Builder<'a> {
         if matches!(t.inner(), Ty::Null | Ty::Undef) {
             return Ok((RValue::Use(self.nullish_word(v, "object")), Ty::Str, Repr::F64));
         }
+        if self.a.string_objects && base == "string" {
+            let out = self.temp(Ty::Str, Repr::F64);
+            let join = self.fresh();
+            if test_undef {
+                let gone = self.is_undefined(v.clone(), &t);
+                let (yes, no) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: gone, then: yes, else_: no });
+                self.start(yes);
+                let i = self.intern("undefined");
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Str(i)))));
+                self.terminate(Term::Goto(join));
+                self.start(no);
+            }
+            let word = self.string_type_word(v);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(word)));
+            self.terminate(Term::Goto(join));
+            self.start(join);
+            return Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Str, Repr::F64));
+        }
         // A sum is the one type whose answer is not decidable here: which
         // member is in the cell is what the tag says, so this is a switch over
         // the members rather than a constant. Members that answer the same
@@ -4760,12 +4840,17 @@ impl<'a> Builder<'a> {
         // One tag stands for every type outside the other six, so its word is
         // read out of the box rather than written here.
         let mut described: Option<BlockId> = None;
+        // A string where the program makes `String` objects, whose word its
+        // header decides.
+        let mut wrapped: Option<BlockId> = None;
         for m in &members {
             let Some((_, t)) = self.a.slot_of(of, m) else { continue };
             let b = self.fresh();
             arms.push((Const::Int(i64::from(t)), b));
             if *m == Ty::Described {
                 described = Some(b);
+            } else if *m == Ty::Str && self.a.string_objects {
+                wrapped = Some(b);
             } else {
                 blocks.push((b, type_of_name(m)));
             }
@@ -4783,6 +4868,14 @@ impl<'a> Builder<'a> {
                 Place::Local(out),
                 RValue::Use(Operand::Const(Const::Str(i))),
             ));
+            self.terminate(Term::Goto(join));
+        }
+        if let Some(b) = wrapped {
+            self.start(b);
+            let s = self.sum_get(of, &Ty::Str, v.clone());
+            let s = self.into_temp(s, Ty::Str, Repr::F64);
+            let word = self.string_type_word(s);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(word)));
             self.terminate(Term::Goto(join));
         }
         if let Some(b) = described {

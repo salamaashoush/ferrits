@@ -349,6 +349,14 @@ static void sep(void) {
 // A line leaves as UTF-8, and a format being captured stays the string it is
 // becoming, lone surrogates and all.
 void ts_log_str(TsString *s) {
+  // A `String` object prints as the inspector writes one, at any depth.
+  if (ts_string_is_object(s)) {
+    TsString *shown = tsi_inspect_str(s);
+    sep();
+    out_put(capturing ? ts_str_flatten(shown) : tsi_utf8(shown), (size_t)shown->len);
+    ts_str_drop(shown);
+    return;
+  }
   sep();
   out_put(capturing ? ts_str_flatten(s) : tsi_utf8(s), (size_t)s->len);
 }
@@ -512,7 +520,9 @@ double ts_fmt_next(void) {
 // is, `%%` and all, as node answers a lone string.
 double ts_fmt_next_str(TsString *s) {
   FmtCursor *c = &fmt_stack[fmt_depth - 1];
-  if (c->state != FMT_FIRST) return ts_fmt_next();
+  // A `String` object first is an object, which node prints rather than
+  // reading as the format.
+  if (c->state != FMT_FIRST || ts_string_is_object(s)) return ts_fmt_next();
   c->left--;
   ts_str_dup(s);
   c->fmt = s;

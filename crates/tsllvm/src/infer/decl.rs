@@ -7143,6 +7143,19 @@ impl<'a> Infer<'a> {
             // no way to hang a property on one here: `Response &
             // TypedResponse<T>` is how Hono says what a response carries,
             // to the types alone, and no response holds those fields.
+            //
+            // A string is the exception where the program makes `String`
+            // objects: one of those holds the fields, so what they are is
+            // the record such an object's properties are written to.
+            if self.a.string_objects && matches!(one.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
+                let layouts: Vec<u32> = parts.iter().filter_map(|p| match p.inner() {
+                    Ty::Shape(i) => Some(*i),
+                    _ => None,
+                }).collect();
+                for layout in layouts {
+                    self.note_string_props(layout, span);
+                }
+            }
             if matches!(
                 one.inner(),
                 Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Num | Ty::NumSet(_)
@@ -7159,6 +7172,60 @@ impl<'a> Infer<'a> {
         // union is refused for not being a layout, which is true of
         // the union and false of every member of it.
         self.join_distributed(&parts, &written, span)
+    }
+
+    /// The fields of a layout a `string & L` names, added to the record every
+    /// `String` object's properties live in: each optional, since a primitive
+    /// and an object nothing was written to hold none. A name declared again
+    /// at another type takes both, until the record is fixed by a read or a
+    /// write, after which it is refused by name.
+    fn note_string_props(&mut self, layout: u32, span: Span) {
+        let fields = self.a.shapes[layout as usize].fields.clone();
+        for f in fields {
+            let ty = f.ty.clone().opt_with(Nullish::UNDEF);
+            match self.string_prop_fields.iter().position(|g| g.name == f.name) {
+                Some(at) if self.string_prop_fields[at].ty == ty => {}
+                Some(at) if self.a.string_props.is_none() => {
+                    let mut parts = UnionParts::default();
+                    self.collect_member(self.string_prop_fields[at].ty.clone(), &mut parts);
+                    self.collect_member(ty, &mut parts);
+                    self.string_prop_fields[at].ty = self.assemble_union(span, parts);
+                }
+                None if self.a.string_props.is_none() => {
+                    self.string_prop_fields.push(Field { optional: true, name: f.name, ty, repr: Repr::F64 });
+                }
+                _ => self.err(
+                    span,
+                    format!(
+                        "`{}` is a property of a `string & ...` declared after one was read or written, \
+                         and the record a `String` object's properties live in is already laid out",
+                        f.name
+                    ),
+                ),
+            }
+        }
+    }
+
+    /// What a property a `string & L` declares holds, read off the record,
+    /// which this fixes.
+    pub(super) fn string_prop(&mut self, name: &str) -> Option<Ty> {
+        if !self.a.string_objects {
+            return None;
+        }
+        let field = self.string_prop_fields.iter().find(|f| f.name == name)?.clone();
+        self.string_props_layout();
+        Some(field.ty)
+    }
+
+    pub(super) fn string_props_layout(&mut self) -> u32 {
+        if let Some(i) = self.a.string_props {
+            return i;
+        }
+        // Spelled, so it prints in the order the brands declare their fields,
+        // which is the order a program writes them in.
+        let i = self.intern_spelled(self.string_prop_fields.clone());
+        self.a.string_props = Some(i);
+        i
     }
 
     /// `&` over parts one of which may be a union, distributed: `{ a } & (B

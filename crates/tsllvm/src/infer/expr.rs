@@ -3245,6 +3245,15 @@ impl<'a> Infer<'a> {
             if matches!(l.inner(), Ty::Shape(_) | Ty::Iface(_)) {
                 self.compatible(&l, &Ty::Unknown);
             }
+            // `x instanceof String`, which only a `String` object passes, and
+            // which the builder asks of a string's header: a primitive is not
+            // an instance of anything.
+            if let Expression::Identifier(id) = b.right.without_parentheses()
+                && id.name == "String"
+                && self.sym_of(id).is_none()
+            {
+                return Ty::Bool;
+            }
             // The right may name a builtin type rather than a class, which is
             // the only test that tells two object members of a sum apart:
             // `typeof` answers "object" for both, so a `string | ArrayBuffer |
@@ -5690,6 +5699,9 @@ impl<'a> Infer<'a> {
             // that a declaration nobody could resolve reports once rather than
             // at every read of the name it bound.
             (Ty::Error, _) => Ty::Error,
+            // A property a `string & L` declares, which a `String` object
+            // holds in its record and a primitive does not hold at all.
+            (Ty::Str | Ty::StrLit(_) | Ty::StrSet(_), _) if let Some(t) = self.string_prop(prop) => t,
             (t, _) => {
                 self.err(m_span, crate::api::receiver_refusal(t, prop).unwrap_or_else(
                     || format!("`{}` has no property `{prop}`", self.a.show(t))));

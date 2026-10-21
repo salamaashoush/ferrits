@@ -1762,6 +1762,20 @@ impl<'a> Builder<'a> {
             );
             return Ok((rv, ty, Repr::F64));
         }
+        // `new String(v)`: the string `v` converts to, as `String(v)` would
+        // answer it, wrapped in a header that says it is an object.
+        if cname == "String" {
+            let s = match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let (rv, t, r) = self.expr(e)?;
+                    let o = self.materialise(rv, t.clone(), r);
+                    self.to_string_op(o, &t, r, e.span())?
+                }
+                None => Operand::Const(Const::Str(self.intern(""))),
+            };
+            let rv = self.rt_call("ts_string_object", vec![s], Ty::Str, Repr::F64);
+            return Ok((rv, Ty::Str, Repr::F64));
+        }
         // `new Array<T>(n)`: one call, and the payload arrives zeroed because
         // `ts_array_new` has to zero it anyway for the counted element types.
         if cname == "Array" {

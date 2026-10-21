@@ -29,6 +29,11 @@ pub struct Options {
     /// look like it and which `tsc` removes; `Array.isArray` removes every
     /// array, a `readonly` one included, which `tsc` keeps.
     pub brand_tests_keep_lookalikes: bool,
+    /// The program makes `String` objects, so a `string & L` may be one: its
+    /// object half is the value's own properties rather than a tag, and a
+    /// `typeof` test keeps it in the object branch as well as the string one,
+    /// where `tsc` treats the half as a tag and keeps it in the second alone.
+    pub string_objects: bool,
 }
 
 /// `getTupleKey`: a tuple target's element kinds, whether it is readonly

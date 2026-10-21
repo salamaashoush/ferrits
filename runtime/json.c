@@ -1331,6 +1331,7 @@ static double json_number(JsonR *r) {
 // out of it.
 static TsString *json_view(JsonR *r, const char *from, int64_t n, int ascii) {
   TsString *v = tsi_bump_k(sizeof(TsString), TS_K_STR_HDR);
+  v->pad_ = 0;
   v->rc = 1;
   v->kind = TS_STR_VIEW;
   v->len = n;
@@ -1517,6 +1518,7 @@ static TsString *json_intern(const char *p, int64_t n, uint32_t h) {
   memcpy(bytes, p, (size_t)n);
   bytes[n] = '\0';
   TsString *s = tsi_xalloc_k(sizeof(TsString), TS_K_STR_HDR);
+  s->pad_ = 0;
   s->rc = TS_RC_PERSISTENT;
   s->kind = TS_STR_FLAT;
   s->len = n;
