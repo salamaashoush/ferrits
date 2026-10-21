@@ -14,4 +14,17 @@ try {
 } catch (error) {
   console.log((error as Error).name, (error as Error).message);
 }
+// The name inside the dictionary the standard reads it out of, in any case,
+// as Hono's `createHash` writes it.
+type Named = { name: string; alias: string };
+async function hashed(algorithm: Named): Promise<string> {
+  const buffer = await crypto.subtle.digest({ name: algorithm.name }, data as Source);
+  return Buffer.from(buffer).toString("hex").slice(0, 16);
+}
+console.log(await hashed({ name: "sha-256", alias: "sha256" }), await hashed({ name: "SHA-1", alias: "sha1" }));
+try {
+  await hashed({ name: "MD5", alias: "md5" });
+} catch (error) {
+  console.log((error as Error).name, (error as Error).message);
+}
 export {};

@@ -121,12 +121,24 @@ static const char *alg_name(int a) {
 
 // WebCrypto spells the digests with the hyphen node's `createHash` leaves out,
 // and only these four are in the specification: no MD5 and no SHA-224.
+// A name the standard registered matches whatever its letters' case:
+// `digest("sha-256", ...)` is SHA-256.
+static int ascii_same(const char *a, const char *b, int64_t len) {
+  for (int64_t i = 0; i < len; i++) {
+    char x = a[i], y = b[i];
+    if (x >= 'a' && x <= 'z') x = (char)(x - 'a' + 'A');
+    if (y >= 'a' && y <= 'z') y = (char)(y - 'a' + 'A');
+    if (x != y) return 0;
+  }
+  return 1;
+}
+
 static const EVP_MD *md_of(TsString *s) {
   if (!s) return NULL;
   const char *n = ts_str_flatten(s);
   int64_t len = s->len;
 #define H(lit, md)                                                  \
-  if (len == (int64_t)(sizeof(lit) - 1) && memcmp(n, lit, sizeof(lit) - 1) == 0) return md
+  if (len == (int64_t)(sizeof(lit) - 1) && ascii_same(n, lit, len)) return md
   H("SHA-256", EVP_sha256());
   H("SHA-384", EVP_sha384());
   H("SHA-512", EVP_sha512());

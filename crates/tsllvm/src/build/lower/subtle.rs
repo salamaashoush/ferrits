@@ -276,9 +276,21 @@ pub fn digest<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     // for the digest of that name and rejects one it has not got, in the
     // standard's words. Every other member's algorithm decides what else it
     // reads, which is why those are written out.
-    let computed = cx.call.arguments.first().and_then(|a| a.as_expression()).filter(|e| {
-        !matches!(e.without_parentheses(), Expression::StringLiteral(_) | Expression::ObjectExpression(_))
-            && b.node_ty(e.node_id()).is_str()
+    // `{ name: algorithm.name }` is the same name written inside the
+    // dictionary the standard reads it out of.
+    let computed = cx.call.arguments.first().and_then(|a| a.as_expression()).and_then(|e| match e.without_parentheses() {
+        Expression::StringLiteral(_) => None,
+        Expression::ObjectExpression(o) => match o.properties.as_slice() {
+            [ObjectPropertyKind::ObjectProperty(p)]
+                if p.key.static_name().as_deref() == Some("name")
+                    && !matches!(p.value.without_parentheses(), Expression::StringLiteral(_))
+                    && b.node_ty(p.value.node_id()).is_str() =>
+            {
+                Some(&p.value)
+            }
+            _ => None,
+        },
+        _ => b.node_ty(e.node_id()).is_str().then_some(e),
     });
     let name = match computed {
         Some(e) => {
