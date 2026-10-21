@@ -50,32 +50,62 @@ shrinking.
   source, `Object.create(null)` is an empty layout without a prototype, and
   `globalThis.X` in a type names the global past a module's own `X`.
 
-## What is left, largest first
+Then 35 lines went to 8 over 3 rules, and Effect's census from 5551 lines to
+5506.
 
-**Assignability of nearly equal types**, `check.rs:1535`'s 26 lines. They
-split into two instances of one generic that differ only in an argument the
-monomorphised class does not hold, a `ReadableStream<Uint8Array>` into a
-`ReadableStream<any>`, a `number` into Hono's `StatusCode` union, and flow
-answers infer gives where the check stage has already narrowed. Each is
-triaged against `tsc`'s rule; none is closed by widening the relation.
+- `match` over a pattern built at run time asks the object's `g` flag; the
+  result is a `RegExpMatchArray` that is a `string[]` to assignment and to
+  every array member, and whose `index` and `input` read `undefined` on the
+  plain array of matches.
+- A store at a position of a union of tuples switches on the member; `[]` is
+  built per member at its own element, and a member too short stops.
+- A generic class expression in a body that reads nothing of the body, sits
+  in a `const` and is only constructed is a module's generic class.
+- A program generic alias the check stage instantiated lowers through
+  `instantiate`, so `Handler`'s `= any` defaults read as their constraints
+  whichever path typed them.
+- A rest argument of a generic overload is held to the rest's element. A
+  class instance named while a callable interface's signatures are read is
+  laid out once the interface has its function type, and an instance is
+  found by the arguments its body is typed under.
+- `a = b = undefined` is worth `undefined`. A `reduce` seed and a `then`
+  callback the check stage types `any` take the call's hint. A union with a
+  boxed member reads out of an `unknown`, and a promise read out of an `any`
+  records the views it settles through. `FormData`'s entry union is interned
+  first in every reading, so a layout holding one widens like any other.
 
-**Narrowing a union of tuples by its length**, `args.length === 1`, which
-Effect's `fromIterator` and Hono's router results both want.
+## What is left
 
-**Handler interfaces**, `hono-base.ts` 131 to 158, lambdas assigned to fields
-typed as Hono's overloaded handler interfaces. The lambda is typed against the
-implementation signature, and each overload is a view of it.
+**Covariance into a representation that differs**, four lines. A
+`Result<[H, RouterRoute]>` handed to `HonoRequest`'s
+`Result<[unknown, RouterRoute]>` (`context.ts:367`), the same results handed
+to `compose`'s `[[Function, unknown], unknown][]` (`hono-base.ts:451`), a
+`MatcherMap<string>` returned as `MatcherMap<unknown>`
+(`prepared-router.ts:153`), and a `string[]` handed to `escapeToBuffer`'s
+`(string | Promise<string>)[]` (`html.ts:82`). `tsc` takes each by
+covariance; here each pair is two representations of one value, so a copy
+breaks identity (`escapeToBuffer` writes `buffer[0]` and the caller reads it
+back) and a reinterpretation reads a handler as a cell. The static answer is
+specialisation: a function or constructor whose parameter is wider than what
+every call hands it is, in the closed world, one body per argument type, as
+a generic one is, with a field assigned only from such a parameter taking its
+type. The fallback, for a value that genuinely crosses at both types, is a
+view that converts each element as it is read, which is what a promise's
+value view already is.
 
-**A record written through `any` with a value its type does not admit**,
-`body.ts` 173 and 254: `Record<string, string | File>` handed a nested
-null-prototype object. A record type is structural, so there is no
-declaration to key the widening a layout's field gets, and the design is
-open.
+**A record written wider than it is declared**, `body.ts` 173 and 254. A
+`BodyData` record is created as `Record<string, string | File>` and handed to
+helpers declaring `BodyData<{ all: true }>` and `BodyData<{ dot: true }>`,
+which store arrays and nested null-prototype records into it. A record type
+is structural, so there is no declaration to key the widening a layout's
+field gets: the binding that allocates it has to be held as the union of what
+is stored through every alias, which is a flow question across calls.
 
-**A union holding `object` beside arrays or records of its own**, a miscompile
-found on the way and older than this work. `{ [k: string]: P | A | O | object
-}` is a sum with two arrays, the alias's `A` and `object`'s `unknown[]`, and
-two records the same way, so a store of `[1, "x"]` reads back as `undefined`:
+**A union holding `object` beside arrays or records of its own**,
+`crypto.ts:40`, a miscompile older than this work.
+`{ [k: string]: P | A | O | object }` is a sum with two arrays, the alias's
+`A` and `object`'s `unknown[]`, and two records the same way, so a store of
+`[1, "x"]` reads back as `undefined`:
 
 ```ts
 type P = string | boolean | number | null;
@@ -87,13 +117,14 @@ console.log(a); // node: { a: [ 1, 'x' ] }, here: { a: undefined }
 
 Hono's `JSONObject` is that type, and `JSON.stringify` of one is refused by
 name until a union with `object` in it holds every other object member as an
-`object` does, under one tag and the box. The same family refuses
-`const x: string[] | object = ["a"]` with an internal error about the element
-representation fixpoint, which is the louder half of the one design.
+`object` does, under one tag and the box.
 
-**The rest, one or two lines each.** A generic class declared inside a
-function body. `new Request(input, init)` with the init held in a `Request`.
-`match` with a pattern built at run time. `addEventListener` behind a
-`typeof` test. Spread arguments, `JSON.stringify` of a recursive sum, and an
-array with a property of its own (`StringBuffer & { callbacks }`), which
-takes the record a `String` object has, keyed by the array.
+**An array with a property of its own**, `html.ts:38`:
+`StringBuffer & { callbacks }`, which takes the record a `String` object has,
+keyed by the array.
+
+**Known stops.** `cloneRawRequest` after `c.req.json()` instantiates
+`json<BodyInit>`, whose parsed object is not a `BodyInit`, so the read stops
+where node carries the object on to `JSON.stringify`. Only the cache
+middleware calls it. Holding `body` as what it is stored rather than as its
+annotation is the fix, and it is the same flow question as `BodyData`.
