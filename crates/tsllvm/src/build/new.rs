@@ -629,7 +629,18 @@ impl<'a> Builder<'a> {
         // A generic class has no name of its own: `Box<string>` and
         // `Box<number>` are two classes and the syntax names neither, so which
         // one this `new` builds is what the checker wrote down here.
-        let cname = match named {
+        // A bare name with no class of this file's behind it is a builtin's,
+        // or a generic of this file's that the checker instantiated: what it
+        // typed the `new` as decides before the name, which may be another
+        // file's class that merely shares it.
+        let checked = match n.callee.without_parentheses() {
+            Expression::Identifier(id) if self.class_key(id.name.as_str()).is_none() => match self.node_ty(n.node_id()) {
+                Ty::Class(k) if self.a.classes.contains_key(&k) => Some(k),
+                _ => None,
+            },
+            _ => None,
+        };
+        let cname = match checked.or(named) {
             Some(k) if self.a.classes.contains_key(&k) => k,
             other => match self.node_ty(n.node_id()) {
                 Ty::Class(k) => k,
