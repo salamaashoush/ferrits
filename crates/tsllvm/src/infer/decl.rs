@@ -1779,7 +1779,9 @@ impl<'a> Infer<'a> {
             if from != file {
                 continue;
             }
+            let held = std::mem::replace(&mut self.reading_unused_alias, true);
             let _ = self.resolve(&d.type_annotation);
+            self.reading_unused_alias = held;
         }
     }
 
@@ -3371,6 +3373,27 @@ impl<'a> Infer<'a> {
             // representation of the same set.
             self.cells += 1;
             return Ty::Sum(self.cell_sum());
+        }
+        // `object` beside an array or a record of its own holds them as its
+        // own: an `unknown[]` and a record of `unknown`s are how the cell
+        // holds any array and any record, read through the element operations
+        // each carries, so a second array member would be a second tag for one
+        // kind of value. Hono's `JSONObject` is `{ [k]: ... | JSONArray |
+        // JSONObject | object }`, and a store of `[1, "x"]` into it read back
+        // as `undefined` while the two tags disagreed.
+        let object = members.contains(&Ty::Described);
+        for (kind, cell) in [(0, Ty::Array(Arc::new(Ty::Unknown))), (1, Ty::Dict(Arc::new(Ty::Unknown)))] {
+            if !object || !members.contains(&cell) {
+                continue;
+            }
+            let own = |m: &Ty| match (kind, m) {
+                (0, Ty::Array(e)) | (1, Ty::Dict(e)) => !matches!(**e, Ty::Unknown | Ty::Any),
+                _ => false,
+            };
+            for m in members.clone().iter().filter(|m| own(m)) {
+                self.compatible(m, &Ty::Unknown);
+            }
+            members.retain(|m| !own(m));
         }
         // Two records of different values have the record of either beside
         // them. A record is a table, and that every value in one is a string
@@ -7642,6 +7665,11 @@ impl<'a> Infer<'a> {
                     self.err(*t, format!("`&` joins object types; `{joined}` needs an intersection view that preserves class `{class}`"));
                     return Ty::Error;
                 }
+                // What has no representation is refused where a value would
+                // need one, and an alias read only to check it holds none:
+                // Hono's `StringBuffer & { callbacks }` is declared beside
+                // code that never builds one.
+                _ if self.reading_unused_alias => return Ty::Error,
                 _ => {
                     self.err(*t, format!("`&` joins object types, and `{p}` is not one"));
                     return Ty::Error;

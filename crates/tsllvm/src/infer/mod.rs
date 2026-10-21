@@ -4241,6 +4241,9 @@ pub struct Infer<'a> {
     /// How many callable interfaces' signatures are being read, during
     /// which a class instance they name is laid out later, and those.
     reading_callables: u32,
+    /// Whether an alias is being read only to check it, nothing having used
+    /// it, where a refusal about a value's representation is not one yet.
+    reading_unused_alias: bool,
     deferred_layouts: Vec<(GenericClass<'a>, HashMap<String, Ty>, String)>,
     /// The class each `(file, name, arguments)` already produced, so a second
     /// use with the same arguments names the first one.
@@ -4964,6 +4967,7 @@ fn typed<'a>(
         generic_classes: vec![HashMap::default(); n],
         local_generic_classes: HashMap::default(),
         reading_callables: 0,
+        reading_unused_alias: false,
         deferred_layouts: Vec::new(),
         class_instances: HashMap::default(),
         shape_classes: HashMap::default(),
