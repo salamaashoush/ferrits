@@ -90,4 +90,5 @@ pub(super) static MEMBERS: &[Rt] = &[
     // The third is the writer the builder emits for a described box, which
     // runs the program's own code and so may throw.
     rt("ts_json_unknown", "void", &["ptr", "ptr", "ptr"], Flag::UNKNOWN),
+    rt("ts_json_unwritten", "i32", &["ptr", "ptr"], Flag::UNKNOWN),
 ];

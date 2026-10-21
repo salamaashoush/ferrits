@@ -461,9 +461,6 @@ impl<'a> Builder<'a> {
                     Repr::F64,
                 );
                 let kv_name = kv.clone();
-                let call =
-                    self.rt_call("ts_json_key_str", vec![w.clone(), kv], Ty::Void, Repr::Int);
-                self.emit(StmtKind::Eval(call));
                 let vv = self.into_temp(
                     RValue::Load(Place::Index {
                         base: va,
@@ -472,10 +469,23 @@ impl<'a> Builder<'a> {
                     vt.clone(),
                     vr,
                 );
+                // An entry whose value has no document is left out, key and
+                // all, which has to be known before the key is written.
+                let next = self.fresh();
+                if let Some(absent) = self.json_value_absent(&vv, &vt, vr, span)? {
+                    let write = self.fresh();
+                    self.terminate(Term::If { cond: absent, then: next, else_: write });
+                    self.start(write);
+                }
+                let call =
+                    self.rt_call("ts_json_key_str", vec![w.clone(), kv], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(call));
                 let outer = std::mem::replace(&mut self.json_key, JsonKey::Held(kv_name));
                 let written = self.json_write(w, vv, &vt, vr, span);
                 self.json_key = outer;
                 written?;
+                self.terminate(Term::Goto(next));
+                self.start(next);
                 self.emit(StmtKind::Assign(
                     Place::Local(idx),
                     RValue::Binary(
@@ -1028,7 +1038,7 @@ impl<'a> Builder<'a> {
     /// program by name as it always did.
     pub(in crate::build) fn json_described_writer(&mut self, span: Span) -> R<Operand> {
         let types = self.a.json_described.clone();
-        if types.is_empty() {
+        if types.is_empty() && !self.a.described.iter().any(json_field_unwritten) {
             return Ok(Operand::Const(Const::Null));
         }
         if let Some(name) = &self.json_described {
@@ -1037,7 +1047,11 @@ impl<'a> Builder<'a> {
         let name = "ts.json.described".to_string();
         self.json_described = Some(name.clone());
         let saved = self.swap_out();
-        self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
+        // Asked with no writer, it answers whether the box has a document at
+        // all, before the walk writes the key a property would sit under: a
+        // function and a symbol have none, and the standard leaves the
+        // property out. In an array's slot the same box is `null`.
+        self.body = Body::new(name.clone(), (Ty::Bool, Repr::Int));
         let w = self.body.new_local(Ty::Undef, Repr::F64, None);
         self.body.params.push(w);
         let value = self.body.new_local(Ty::Unknown, Repr::F64, None);
@@ -1049,9 +1063,19 @@ impl<'a> Builder<'a> {
         let compact = std::mem::replace(&mut self.json_compact, false);
         let built = (|| -> R<()> {
             let (w, value) = (Operand::Copy(Place::Local(w)), Operand::Copy(Place::Local(value)));
+            let probe = self.into_temp(RValue::Binary(BinOp::Eq, w.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+            let (asked, write) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: probe, then: asked, else_: write });
+            self.start(asked);
+            let unwritten = self.fresh();
+            self.desc_switch(&value, None, unwritten, |_, ty| json_field_unwritten(ty), |_, _, _| Ok(()))?;
+            self.terminate(Term::Return(Some(Operand::Const(Const::Bool(true)))));
+            self.start(unwritten);
+            self.terminate(Term::Return(Some(Operand::Const(Const::Bool(false)))));
+            self.start(write);
             let join = self.fresh();
             let written = crate::infer::with_descendants(self.a, types);
-            self.desc_switch(&value, None, join, |_, ty| written.contains(ty), |b, raw, ty| b.json_write(&w, raw, ty, Repr::F64, span))?;
+            self.desc_switch(&value, None, join, |_, ty| written.contains(ty) || json_field_unwritten(ty), |b, raw, ty| b.json_write(&w, raw, ty, Repr::F64, span))?;
             let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
             self.emit(StmtKind::Eval(refuse));
             self.terminate(Term::Goto(join));
@@ -1059,12 +1083,37 @@ impl<'a> Builder<'a> {
             Ok(())
         })();
         self.json_compact = compact;
-        self.terminate(Term::Return(None));
+        self.terminate(Term::Return(Some(Operand::Const(Const::Bool(true)))));
         let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
         self.swap_in(saved);
         built?;
         self.extra.push(body);
         Ok(Operand::Const(Const::FnRef(name)))
+    }
+
+    /// Whether a record's value has no document, which leaves its entry out:
+    /// `undefined`, a function and a symbol, and a box holding either of the
+    /// last two, which the program's writer for boxes is asked about.
+    fn json_value_absent(&mut self, v: &Operand, vt: &Ty, vr: Repr, span: Span) -> R<Option<Operand>> {
+        if json_field_unwritten(vt) {
+            return Ok(Some(Operand::Const(Const::Bool(true))));
+        }
+        let boxes = |b: &Self, t: &Ty| match t.inner() {
+            Ty::Unknown => true,
+            Ty::Sum(i) => b.a.sums[*i as usize].members.contains(&Ty::Described),
+            _ => false,
+        };
+        if boxes(self, vt) {
+            let (rv, t, r) = self.convert(RValue::Use(v.clone()), vt.clone(), vr, &Ty::Unknown, Repr::F64);
+            let value = self.materialise(rv, t, r);
+            let described = self.json_described_writer(span)?;
+            let rv = self.rt_call("ts_json_unwritten", vec![value, described], Ty::Bool, Repr::Int);
+            return Ok(Some(self.into_temp(rv, Ty::Bool, Repr::Int)));
+        }
+        if vt.nullish().is_some_and(|n| n.undef) {
+            return Ok(Some(self.is_undefined(v.clone(), vt)));
+        }
+        Ok(None)
     }
 }
 

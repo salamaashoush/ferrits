@@ -2464,7 +2464,33 @@ typedef struct {
 // number, which is how a runtime-built array of doubles says so.
 static int32_t slots_hold(const TsElemOps *ops) { return ops ? ops->any : TSI_ANY_F64; }
 
-void ts_json_unknown(void *w, void *v, void (*described)(void *w, void *v)) {
+// Whether a property's value has no document, which the standard leaves the
+// property out for: `undefined`, and a box the program's writer says holds a
+// function or a symbol when asked with no writer.
+static int json_w_absent(int32_t any, void *v, uint64_t word, int32_t (*described)(void *w, void *v)) {
+  switch (any) {
+    case TSI_ANY_UNKNOWN: {
+      if (!v) return 1;
+      uintptr_t bits = (uintptr_t)v;
+      // The writer is compiled code answering a `boolean`, whose bits above
+      // the lowest no calling convention promises.
+      return tsi_unknown_slot[bits & 7] == TSI_UNK_DESC && described && !(described(NULL, v) & 1);
+    }
+    case TSI_ANY_STR:
+    case TSI_ANY_ARR:
+    case TSI_ANY_REC: return word == 0;
+    case TSI_ANY_OPT_NUM: return word == TS_OPT_NUM_UNDEF;
+    default: return 0;
+  }
+}
+
+// The same question of one `unknown`, for a record whose values the compiler
+// walks itself.
+int32_t ts_json_unwritten(void *v, int32_t (*described)(void *w, void *v)) {
+  return json_w_absent(TSI_ANY_UNKNOWN, v, 0, described);
+}
+
+void ts_json_unknown(void *w, void *v, int32_t (*described)(void *w, void *v)) {
   if (!tsi_unknown_ready()) {
     trap("the `unknown` encoding was never handed over: `ts_json_unknown` needs "
          "`Flag::UNKNOWN` in `crates/tsllvm/src/rt/json.rs`");
@@ -2524,7 +2550,7 @@ void ts_json_unknown(void *w, void *v, void (*described)(void *w, void *v)) {
     } else if (slot == TSI_UNK_BOOL) {
       ts_json_bool(w, any == TSI_ANY_UNKNOWN ? bare == tsi_unknown_true : word != 0);
     } else if (slot == TSI_UNK_DESC && described) {
-      described(w, v);
+      (void)described(w, v);
     } else if (slot == TSI_UNK_DESC) {
       if (held) tsi_unknown_ops->drop(held);
       if (st != small) free(st);
@@ -2569,7 +2595,9 @@ void ts_json_unknown(void *w, void *v, void (*described)(void *w, void *v)) {
         TsString *key = NULL;
         void *val = NULL;
         int64_t slots = tsi_map_slots(f->box);
-        while (f->i < slots && !tsi_map_at(f->box, f->i, &key, &val)) f->i++;
+        while (f->i < slots && (!tsi_map_at(f->box, f->i, &key, &val) ||
+                                json_w_absent(f->any, val, tsi_map_word(f->box, f->i), described)))
+          f->i++;
         if (f->i == slots) {
           ts_json_obj_close(w);
           n--;
@@ -2588,7 +2616,10 @@ void ts_json_unknown(void *w, void *v, void (*described)(void *w, void *v)) {
         TsString *key = NULL;
         void *val = NULL;
         int64_t slots = f->order->len;
-        while (f->i < slots && !tsi_map_at(f->box, tsi_record_position(f->order, f->i), &key, &val)) f->i++;
+        while (f->i < slots &&
+               (!tsi_map_at(f->box, tsi_record_position(f->order, f->i), &key, &val) ||
+                json_w_absent(f->any, val, tsi_map_word(f->box, tsi_record_position(f->order, f->i)), described)))
+          f->i++;
         if (f->i == slots) {
           ts_json_obj_close(w);
           ts_array_drop(f->order);
