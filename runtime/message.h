@@ -24,12 +24,15 @@ typedef struct {
 typedef struct TsHeaders {
   int32_t rc;
   int32_t kind;
-  // Whether each row's bytes came from `malloc` or point into the loop's read
-  // buffer. A request's are borrowed until something keeps them.
+  // Whether each row's bytes are this list's own or point into the loop's
+  // read buffer. A request's are borrowed until something keeps them.
   int32_t owned;
   int32_t n;
   int32_t cap;
   HeaderRow *rows;
+  // The first rows, in the list itself: most messages carry a handful, and a
+  // block of rows of their own was an allocation and a release apiece.
+  HeaderRow inline_rows[4];
 } TsHeaders;
 
 // --------------------------------------------------------------- a message

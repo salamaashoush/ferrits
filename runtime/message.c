@@ -47,20 +47,41 @@
 
 // ----------------------------------------------------------------- headers
 
+// A request line's method and target, which every request has and which
+// last as long as it does: from the arena, sized by the length kept beside
+// the pointer, where `malloc` and `free` were a fifth of a request's
+// allocator time.
+static char *line_dup(const char *p, size_t n) {
+  char *out = tsi_bump_k(n + 1, TS_K_STR_DATA);
+  memcpy(out, p, n);
+  out[n] = '\0';
+  return out;
+}
+
+// A header row's name or value, from the arena for the same reason, and
+// given back by the length the row keeps.
+static char *hdr_dup(const char *p, size_t n) { return line_dup(p, n); }
+static void hdr_free(const char *p, int32_t n) {
+  if (p) tsi_bump_free((void *)(uintptr_t)p, (size_t)n + 1);
+}
+
+
 
 TsHeaders *tsi_headers_new(int32_t owned) {
   TsHeaders *h = ts_alloc((int64_t)sizeof(TsHeaders));
   h->rc = 1;
   h->kind = TS_OBJ_HEADERS;
   h->owned = owned;
+  h->rows = h->inline_rows;
+  h->cap = (int32_t)(sizeof h->inline_rows / sizeof h->inline_rows[0]);
   return h;
 }
 
 void tsi_headers_clear(TsHeaders *h) {
   if (h->owned) {
     for (int32_t i = 0; i < h->n; i++) {
-      free((void *)(uintptr_t)h->rows[i].name);
-      free((void *)(uintptr_t)h->rows[i].value);
+      hdr_free(h->rows[i].name, h->rows[i].name_len);
+      hdr_free(h->rows[i].value, h->rows[i].value_len);
     }
   }
   h->n = 0;
@@ -87,7 +108,7 @@ void ts_headers_drop(void *p) {
 #endif
   if (--h->rc > 0) return;
   tsi_headers_clear(h);
-  free(h->rows);
+  if (h->rows != h->inline_rows) free(h->rows);
   ts_free(h, (int64_t)sizeof(TsHeaders));
 }
 
@@ -96,8 +117,15 @@ TS_ELEM_OPS(ts_elem_headers, void, ts_headers_dup, ts_headers_drop);
 static int headers_room(TsHeaders *h) {
   if (h->n < h->cap) return 1;
   int32_t cap = h->cap ? h->cap * 2 : 8;
-  HeaderRow *rows = realloc(h->rows, sizeof(HeaderRow) * (size_t)cap);
-  if (!rows) return 0;
+  HeaderRow *rows;
+  if (h->rows == h->inline_rows) {
+    rows = malloc(sizeof(HeaderRow) * (size_t)cap);
+    if (!rows) return 0;
+    memcpy(rows, h->inline_rows, sizeof(HeaderRow) * (size_t)h->n);
+  } else {
+    rows = realloc(h->rows, sizeof(HeaderRow) * (size_t)cap);
+    if (!rows) return 0;
+  }
   h->rows = rows;
   h->cap = cap;
   return 1;
@@ -111,17 +139,6 @@ void tsi_headers_borrow(TsHeaders *h, const char *n, size_t nn, const char *v,
   h->rows[h->n].value = v;
   h->rows[h->n].value_len = (int32_t)vn;
   h->n++;
-}
-
-// A request line's method and target, which every request has and which
-// last as long as it does: from the arena, sized by the length kept beside
-// the pointer, where `malloc` and `free` were a fifth of a request's
-// allocator time.
-static char *line_dup(const char *p, size_t n) {
-  char *out = tsi_bump_k(n + 1, TS_K_STR_DATA);
-  memcpy(out, p, n);
-  out[n] = '\0';
-  return out;
 }
 
 void tsi_msg_line_free(TsMessage *m) {
@@ -147,14 +164,8 @@ static char *dup_slice(const char *p, size_t n) {
 static void headers_detach(TsHeaders *h) {
   if (h->owned) return;
   for (int32_t i = 0; i < h->n; i++) {
-    char *n = dup_slice(h->rows[i].name, (size_t)h->rows[i].name_len);
-    char *v = dup_slice(h->rows[i].value, (size_t)h->rows[i].value_len);
-    if (!n || !v) {
-      free(n);
-      free(v);
-      h->n = i;
-      break;
-    }
+    char *n = hdr_dup(h->rows[i].name, (size_t)h->rows[i].name_len);
+    char *v = hdr_dup(h->rows[i].value, (size_t)h->rows[i].value_len);
     h->rows[i].name = n;
     h->rows[i].value = v;
   }
@@ -280,13 +291,9 @@ void *ts_headers_get(TsHeaders *h, TsString *name) {
 // One row added, whatever is already there.
 static void headers_push(TsHeaders *h, const char *n, size_t nn, const char *v,
                          size_t vn) {
-  char *nc = dup_slice(n, nn);
-  char *vc = dup_slice(v, vn);
-  if (!nc || !vc || !headers_room(h)) {
-    free(nc);
-    free(vc);
-    return;
-  }
+  if (!headers_room(h)) return;
+  char *nc = hdr_dup(n, nn);
+  char *vc = hdr_dup(v, vn);
   h->rows[h->n].name = nc;
   h->rows[h->n].name_len = (int32_t)nn;
   h->rows[h->n].value = vc;
@@ -306,14 +313,13 @@ static void headers_append_slice(TsHeaders *h, const char *n, size_t nn,
   // Joined into the row that is there, so `get` reads one value and the
   // rendering writes one field, which is what the grammar means.
   size_t old = (size_t)h->rows[at].value_len;
-  char *both = malloc(old + 2 + vn + 1);
-  if (!both) return;
+  char *both = tsi_bump_k(old + 2 + vn + 1, TS_K_STR_DATA);
   memcpy(both, h->rows[at].value, old);
   both[old] = ',';
   both[old + 1] = ' ';
   memcpy(both + old + 2, v, vn);
   both[old + 2 + vn] = '\0';
-  free((void *)(uintptr_t)h->rows[at].value);
+  hdr_free(h->rows[at].value, h->rows[at].value_len);
   h->rows[at].value = both;
   h->rows[at].value_len = (int32_t)(old + 2 + vn);
 }
@@ -464,19 +470,19 @@ void ts_headers_set(TsHeaders *h, TsString *name, TsString *value) {
   const char *v = tsi_cstr(value);
   size_t nn = strlen(n);
   int32_t at = tsi_headers_find(h, n, nn);
-  char *vc = dup_slice(v, strlen(v));
-  if (!vc) return;
+  size_t vn = strlen(v);
+  char *vc = hdr_dup(v, vn);
   if (at >= 0) {
-    free((void *)(uintptr_t)h->rows[at].value);
+    hdr_free(h->rows[at].value, h->rows[at].value_len);
     h->rows[at].value = vc;
-    h->rows[at].value_len = (int32_t)strlen(vc);
+    h->rows[at].value_len = (int32_t)vn;
     // Any further row with the same name goes: `set` replaces the field, and
     // only `Set-Cookie` can have been more than one to begin with.
     int32_t out = at + 1;
     for (int32_t i = at + 1; i < h->n; i++) {
       if (tsi_header_name_is(&h->rows[i], n, nn)) {
-        free((void *)(uintptr_t)h->rows[i].name);
-        free((void *)(uintptr_t)h->rows[i].value);
+        hdr_free(h->rows[i].name, h->rows[i].name_len);
+        hdr_free(h->rows[i].value, h->rows[i].value_len);
         continue;
       }
       h->rows[out++] = h->rows[i];
@@ -484,16 +490,15 @@ void ts_headers_set(TsHeaders *h, TsString *name, TsString *value) {
     h->n = out;
     return;
   }
-  char *nc = dup_slice(n, nn);
-  if (!nc || !headers_room(h)) {
-    free(nc);
-    free(vc);
+  if (!headers_room(h)) {
+    hdr_free(vc, (int32_t)vn);
     return;
   }
+  char *nc = hdr_dup(n, nn);
   h->rows[h->n].name = nc;
   h->rows[h->n].name_len = (int32_t)nn;
   h->rows[h->n].value = vc;
-  h->rows[h->n].value_len = (int32_t)strlen(vc);
+  h->rows[h->n].value_len = (int32_t)vn;
   h->n++;
 }
 
@@ -506,8 +511,8 @@ void ts_headers_delete(TsHeaders *h, TsString *name) {
   for (int32_t i = 0; i < h->n; i++) {
     if (tsi_header_name_is(&h->rows[i], n, nn)) {
       if (h->owned) {
-        free((void *)(uintptr_t)h->rows[i].name);
-        free((void *)(uintptr_t)h->rows[i].value);
+        hdr_free(h->rows[i].name, h->rows[i].name_len);
+        hdr_free(h->rows[i].value, h->rows[i].value_len);
       }
       continue;
     }
@@ -621,8 +626,8 @@ static void headers_remove(TsHeaders *h, const char *n, size_t nn) {
   int32_t out = 0;
   for (int32_t i = 0; i < h->n; i++) {
     if (tsi_header_name_is(&h->rows[i], n, nn)) {
-      free((void *)(uintptr_t)h->rows[i].name);
-      free((void *)(uintptr_t)h->rows[i].value);
+      hdr_free(h->rows[i].name, h->rows[i].name_len);
+      hdr_free(h->rows[i].value, h->rows[i].value_len);
       continue;
     }
     h->rows[out++] = h->rows[i];
@@ -2111,13 +2116,9 @@ TsMessage *tsi_msg_new_response(int32_t status) {
 void tsi_msg_set_header(TsMessage *m, const char *name, size_t nlen,
                         const char *value, size_t vlen) {
   if (!m->headers) m->headers = tsi_headers_new(1);
-  char *n = dup_slice(name, nlen);
-  char *v = dup_slice(value, vlen);
-  if (!n || !v || !headers_room(m->headers)) {
-    free(n);
-    free(v);
-    return;
-  }
+  if (!headers_room(m->headers)) return;
+  char *n = hdr_dup(name, nlen);
+  char *v = hdr_dup(value, vlen);
   TsHeaders *h = m->headers;
   h->rows[h->n].name = n;
   h->rows[h->n].name_len = (int32_t)nlen;
