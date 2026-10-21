@@ -7561,6 +7561,29 @@ impl<'a> Infer<'a> {
     /// arguments have to suit every member and the answer is any of theirs.
     fn tc_fn_sum_call(&mut self, c: &'a CallExpression<'a>, members: &[crate::ty::FnTy]) -> Ty {
         let what = "this function";
+        // A `Function` among them makes the call `tsc`'s untyped one: no
+        // signature says what the arguments are, so each is typed for what
+        // it is and every member is called with them, a member that takes
+        // fewer dropping the rest as a JavaScript function does.
+        if members.iter().any(|m| m.any) {
+            for a in &c.arguments {
+                match a {
+                    Argument::SpreadElement(sp) => {
+                        self.tc_expr(&sp.argument, None);
+                    }
+                    _ => {
+                        if let Some(e) = a.as_expression() {
+                            self.tc_expr(e, None);
+                        }
+                    }
+                }
+            }
+            let mut returns = UnionParts::default();
+            for m in members {
+                self.collect_member(m.ret.clone(), &mut returns);
+            }
+            return self.assemble_union(c.span, returns);
+        }
         let first = &members[0];
         self.tc_call_args_rest(c, &first.params, first.min_args, first.rest, what);
         let n = c.arguments.len();

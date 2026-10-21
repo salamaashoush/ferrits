@@ -365,6 +365,42 @@ impl<'a> Infer<'a> {
         t
     }
 
+    /// Whether what consumes the expression is a test of whether it is
+    /// there: a condition, a `!`, the left of `&&`, `||` or `??`, or one side
+    /// of a comparison with `undefined` or `null`.
+    fn tests_presence(&self, id: NodeId) -> bool {
+        use oxc_ast::AstKind as K;
+        let unit = self.graph.unit(self.file);
+        let Some(mut at) = unit.local_node_id(id) else { return false };
+        let nodes = unit.semantic.nodes();
+        loop {
+            let parent = nodes.parent_id(at);
+            if parent == at {
+                return false;
+            }
+            let me = nodes.kind(at).node_id();
+            let nullish = |e: &Expression<'_>| matches!(e.without_parentheses(), Expression::NullLiteral(_))
+                || matches!(e.without_parentheses(), Expression::Identifier(i) if i.name == "undefined");
+            return match nodes.kind(parent) {
+                K::ParenthesizedExpression(_) => {
+                    at = parent;
+                    continue;
+                }
+                K::IfStatement(s) => s.test.node_id() == me,
+                K::WhileStatement(s) => s.test.node_id() == me,
+                K::DoWhileStatement(s) => s.test.node_id() == me,
+                K::ForStatement(s) => s.test.as_ref().is_some_and(|t| t.node_id() == me),
+                K::ConditionalExpression(c) => c.test.node_id() == me,
+                K::UnaryExpression(u) => u.operator == UnaryOperator::LogicalNot,
+                K::LogicalExpression(l) => l.left.node_id() == me,
+                K::BinaryExpression(b) if b.operator.is_equality() => {
+                    (b.left.node_id() == me && nullish(&b.right)) || (b.right.node_id() == me && nullish(&b.left))
+                }
+                _ => false,
+            };
+        }
+    }
+
     /// Whether the expression is handed on as the value it is: a
     /// declaration's initialiser, an assignment's right side, an argument, a
     /// returned value, a property's value or an element. An operand of `??`, `||`, a test
@@ -5299,7 +5335,11 @@ impl<'a> Infer<'a> {
             }
             _ => super::element::At::Computed,
         };
-        let proven = self.unchecked_index || self.a.unchecked.contains(&node);
+        // Without `noUncheckedIndexedAccess` a read is typed present, which a
+        // read past the end is not: node answers `undefined` for it. Where
+        // what consumes the read is a test of whether it is there,
+        // `if (middleware[i])`, the read is held as what it is at run time.
+        let proven = (self.unchecked_index && !self.tests_presence(node)) || self.a.unchecked.contains(&node);
         match obj.inner() {
             Ty::Tuple(_) | Ty::MatchResult | Ty::Arguments | Ty::Array(_) | Ty::TypedArray(_) => {
                 match self.element_type(&obj, at, proven) {

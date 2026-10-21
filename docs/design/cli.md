@@ -100,7 +100,9 @@ another platform and is its own section below.
 an `f64` with no integer representation selection, which
 [the optimisations](optimisations.md) describe. `--unchecked-index` types `a[i]`
 as `T` rather than `T | undefined`, which is TypeScript's own default without
-`noUncheckedIndexedAccess`; an out-of-range read then traps. `--icu` says which
+`noUncheckedIndexedAccess`; an out-of-range read then traps, except one a test
+consumes, a condition, a `!`, the left of `&&`, `||` or `??`, or a comparison
+with `undefined` or `null`, which reads `undefined` as node's does. `--icu` says which
 locales `Intl` carries data for, as tags or `full`: the default is the tags the
 program writes, which is what makes a formatting program 2 MB rather than 33,
 and a program that reads its tag out of a request header says `full`
