@@ -2753,6 +2753,14 @@ fn mark_frame_locals(body: &mut Body) {
             }
         }
     }
+    // Nor a discriminated union's member: a local of the union has no field
+    // layout of its own for a frame to hold, and what it holds is released as
+    // the union.
+    for (i, d) in body.locals.iter().enumerate() {
+        if matches!(d.ty.inner(), Ty::Union(_)) && (owns[i] || !copies[i].is_empty()) {
+            boxed.push(i as LocalId);
+        }
+    }
     while let Some(l) = boxed.pop() {
         let i = l as usize;
         if heap[i] {

@@ -593,6 +593,18 @@ impl<'a> Infer<'a> {
                 scope: inst.scope,
             });
         }
+        // An instance of a generic class is the declaration's members under
+        // the instance's scope, filed under the instance's keys, which is
+        // what a call through a value of it resolves to.
+        for inst in &self.a.class_instances {
+            if inst.file != self.file {
+                continue;
+            }
+            let (Some(c), Some(info)) = (self.graph.unit(self.file).class_at(inst.node), self.a.classes.get(&inst.key)) else {
+                continue;
+            };
+            self.class_callables(c, info, inst.scope, out);
+        }
         for stmt in top {
             match stmt {
                 crate::loader::Top::Fn(f) => {
@@ -620,69 +632,75 @@ impl<'a> Infer<'a> {
                     else {
                         continue;
                     };
-                    for el in &c.body.body {
-                        let ClassElement::MethodDefinition(m) = el else { continue };
-                        if m.value.body.is_none() {
-                            continue;
-                        }
-                        let PropertyKey::StaticIdentifier(id) = &m.key else { continue };
-                        // A method with type parameters of its own is one
-                        // member per set of arguments, under a mangled name.
-                        // A summary filed under the written one would be read
-                        // by a call that runs a different body.
-                        if m.value.type_parameters.is_some() {
-                            continue;
-                        }
-                        if m.r#static {
-                            // A static has no receiver, so `keeps_this` never
-                            // comes up and its parameters are its own.
-                            let Some(sig) = self.a.static_method(&info.name, id.name.as_str())
-                            else {
-                                continue;
-                            };
-                            out.push(Callable {
-                                key: sig.ll_name.clone(),
-                                file: self.file,
-                                func: &m.value,
-                                ret: sig.ret.clone(),
-                                scope: self.scope,
-                            });
-                            continue;
-                        }
-                        let table = match m.kind {
-                            MethodDefinitionKind::Method => &info.methods,
-                            MethodDefinitionKind::Get => &info.getters,
-                            MethodDefinitionKind::Set => &info.setters,
-                            // Read for whether it lets `this` out, under a key
-                            // no call names: `new` is where it is asked.
-                            MethodDefinitionKind::Constructor => {
-                                out.push(Callable {
-                                    key: ctor_key(&info.name),
-                                    file: self.file,
-                                    func: &m.value,
-                                    ret: Ty::Void,
-                                    scope: self.scope,
-                                });
-                                continue;
-                            }
-                        };
-                        let Some(sig) = table.get(id.name.as_str()) else { continue };
-                        // An inherited member's signature belongs to the class
-                        // that declared it, and so does its body.
-                        if !sig.ll_name.starts_with(&format!("@ts.{}.", info.name)) {
-                            continue;
-                        }
-                        out.push(Callable {
-                            key: sig.ll_name.clone(),
-                            file: self.file,
-                            func: &m.value,
-                            ret: sig.ret.clone(),
-                            scope: self.scope,
-                        });
-                    }
+                    self.class_callables(c, info, self.scope, out);
                 }
                 crate::loader::Top::Stmt(_) => {}
             }
+        }
+    }
+
+    /// One class's bodies, read under `scope`: the scope it was typed in,
+    /// which for an instance of a generic class is the instance's own.
+    fn class_callables(&self, c: &'a Class<'a>, info: &ClassInfo, scope: u32, out: &mut Vec<Callable<'a>>) {
+        for el in &c.body.body {
+            let ClassElement::MethodDefinition(m) = el else { continue };
+            if m.value.body.is_none() {
+                continue;
+            }
+            let PropertyKey::StaticIdentifier(id) = &m.key else { continue };
+            // A method with type parameters of its own is one
+            // member per set of arguments, under a mangled name.
+            // A summary filed under the written one would be read
+            // by a call that runs a different body.
+            if m.value.type_parameters.is_some() {
+                continue;
+            }
+            if m.r#static {
+                // A static has no receiver, so `keeps_this` never
+                // comes up and its parameters are its own.
+                let Some(sig) = self.a.static_method(&info.name, id.name.as_str())
+                else {
+                    continue;
+                };
+                out.push(Callable {
+                    key: sig.ll_name.clone(),
+                    file: self.file,
+                    func: &m.value,
+                    ret: sig.ret.clone(),
+                    scope,
+                });
+                continue;
+            }
+            let table = match m.kind {
+                MethodDefinitionKind::Method => &info.methods,
+                MethodDefinitionKind::Get => &info.getters,
+                MethodDefinitionKind::Set => &info.setters,
+                // Read for whether it lets `this` out, under a key
+                // no call names: `new` is where it is asked.
+                MethodDefinitionKind::Constructor => {
+                    out.push(Callable {
+                        key: ctor_key(&info.name),
+                        file: self.file,
+                        func: &m.value,
+                        ret: Ty::Void,
+                        scope,
+                    });
+                    continue;
+                }
+            };
+            let Some(sig) = table.get(id.name.as_str()) else { continue };
+            // An inherited member's signature belongs to the class
+            // that declared it, and so does its body.
+            if !sig.ll_name.starts_with(&format!("@ts.{}.", info.name)) {
+                continue;
+            }
+            out.push(Callable {
+                key: sig.ll_name.clone(),
+                file: self.file,
+                func: &m.value,
+                ret: sig.ret.clone(),
+                scope,
+            });
         }
     }
 
@@ -774,6 +792,9 @@ impl<'a> Infer<'a> {
         let mut slots: Vec<Option<SymbolId>> = Vec::new();
         for p in &f.params.items {
             let sym = match &p.pattern {
+                // A parameter property is stored into the instance before
+                // the body runs, with no statement for this walk to read.
+                _ if super::decl::is_param_property(p) => None,
                 BindingPattern::BindingIdentifier(id) => self.binding_sym(id),
                 // A pattern binds pieces of the argument rather than the
                 // argument, and following which piece is which is not what
@@ -1137,15 +1158,41 @@ impl<'a> Infer<'a> {
             // answer: `a.add(new Vector2(2, 3))` builds one for a callee that
             // does not keep it, and the frame is where it belongs.
             Expression::NewExpression(n) => {
-                for a in &n.arguments {
+                // An argument the constructor does not keep is the caller's
+                // still once it returns, which an options object is.
+                let ctor = self.new_class_name(n).or_else(|| match self.ty_at(e.node_id()).inner() {
+                    Ty::Class(c) => Some(c.clone()),
+                    _ => None,
+                }).and_then(|class| sc.sums.get(&ctor_key(&class)).cloned());
+                for (i, a) in n.arguments.iter().enumerate() {
                     if let Some(x) = a.as_expression() {
-                        self.esc_expr(x, sc, true);
+                        self.esc_expr(x, sc, ctor.as_ref().is_none_or(|s| s.keeps(i)));
                     }
                 }
                 if !out
                     && self.new_class_name(n).is_some_and(|class| !self.ctor_keeps_this(&class, sc.sums))
                     && let Some(u) = &mut sc.unnamed
                 {
+                    u.push(Site::New(e.node_id()));
+                }
+            }
+            // A literal nothing binds, written out a name and a value at a
+            // time, handed where it is not kept: `getPath(request, { env })`.
+            // Its values are stored into it, so each has left as far as this
+            // walk can say.
+            Expression::ObjectExpression(o)
+                if matches!(self.ty_at(e.node_id()).inner(), Ty::Shape(_))
+                    && o.properties.iter().all(|p| match p {
+                        ObjectPropertyKind::ObjectProperty(p) => !p.computed && !p.method && p.kind == PropertyKind::Init,
+                        ObjectPropertyKind::SpreadProperty(_) => false,
+                    }) =>
+            {
+                for p in &o.properties {
+                    if let ObjectPropertyKind::ObjectProperty(p) = p {
+                        self.esc_expr(&p.value, sc, true);
+                    }
+                }
+                if !out && let Some(u) = &mut sc.unnamed {
                     u.push(Site::New(e.node_id()));
                 }
             }

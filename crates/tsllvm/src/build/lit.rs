@@ -2034,7 +2034,11 @@ impl<'a> Builder<'a> {
         if shape.ordered {
             written.log = Some(steps);
         }
-        let object = RValue::Object { shape: idx, fields, present: written, spread, on_stack: false };
+        let on_stack = spread.is_empty()
+            && matches!(ty, Ty::Shape(_))
+            && !(keeps && self.brings_rest(&came))
+            && self.a.stack_new.contains(&o.node_id());
+        let object = RValue::Object { shape: idx, fields, present: written, spread, on_stack };
         if keeps && self.brings_rest(&came) {
             let made = self.into_temp(object, ty.clone(), Repr::F64);
             self.carry_rest(&made, idx, &came)?;
