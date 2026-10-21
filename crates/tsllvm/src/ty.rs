@@ -2129,6 +2129,10 @@ impl Ty {
             // `const c: string | Uint8Array = Buffer.from("hello world")`
             // answered 0 for `c.length` and leaked the buffer.
             (Ty::TypedArray(Prim::U8B), Ty::TypedArray(Prim::U8)) => true,
+            // A `RegExpMatchArray` is an `Array<string>`, and is one here word
+            // for word: the array is its first field, and releasing one as an
+            // array reaches the rest through `TS_ARRAY_MATCH`.
+            (Ty::MatchResult, Ty::Array(e)) if **e == Ty::Str => true,
             // And a list of them is a list of `Uint8Array`s, which is what
             // `Buffer.concat` and node's `readonly Uint8Array[]` parameters
             // take. Sound where array covariance in general is not, because

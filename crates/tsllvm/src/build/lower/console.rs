@@ -902,6 +902,14 @@ impl<'a> Builder<'a> {
                 self.terminate(Term::Goto(after));
                 self.start(after);
                 if is_match {
+                    // The plain array of every match, which a `g` match over a
+                    // pattern built at run time answers, prints as an array.
+                    let carries = self.rt_call("ts_match_carries", vec![o.clone()], Ty::Bool, Repr::Int);
+                    let carries = self.into_temp(carries, Ty::Bool, Repr::Int);
+                    let props = self.fresh();
+                    let done = self.fresh();
+                    self.terminate(Term::If { cond: carries, then: props, else_: done });
+                    self.start(props);
                     for (key, helper) in
                         [("index", "ts_match_index"), ("input", "ts_match_input")]
                     {
@@ -965,6 +973,8 @@ impl<'a> Builder<'a> {
                     self.ins_one(g, &dict, Repr::F64)?;
                     self.terminate(Term::Goto(join));
                     self.start(join);
+                    self.terminate(Term::Goto(done));
+                    self.start(done);
                 }
                 call0(self, "ts_ins_end");
             }

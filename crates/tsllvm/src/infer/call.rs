@@ -5665,6 +5665,7 @@ impl<'a> Infer<'a> {
         // converted to that. The builder switches on the member, and the
         // array a callback takes third is the union it was read as.
         let mut whole: Option<Ty> = None;
+        let recv = crate::api::inherited_receiver(&recv, &prop).unwrap_or(recv);
         let recv = match self.array_union_elem(&recv, &prop, c) {
             Some(elem) => {
                 whole = Some(recv);

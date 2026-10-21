@@ -389,9 +389,15 @@ static TsArray *build_match(TsString *s, const int64_t *caps, int32_t ngroups,
   return &m->a;
 }
 
+// Whether a result is one `exec` built rather than the plain array of every
+// match, which `match` answers with `g` and which carries none of the three
+// properties: node reads each of them as `undefined` there.
+int32_t ts_match_carries(TsArray *a) { return ((uint32_t)a->kind & TS_ARRAY_MATCH) != 0; }
+
 // `.groups`: the named groups as a record, or `undefined` where the pattern
 // declared none.
 void *ts_match_groups(TsArray *a) {
+  if (!ts_match_carries(a)) return NULL;
   TsMatch *m = (TsMatch *)(void *)a;
   if (!m->names) return NULL;
   TsMap *g = ts_map_new(1, &ts_elem_str, &ts_elem_str);
@@ -463,14 +469,32 @@ TsIter *ts_re_match_iter(TsString *s, void *fn, TsRegExp *rx, int32_t ngroups,
 }
 
 // The index is where the match began, in the units a program counts in.
-double ts_match_index(TsArray *a) { return (double)((TsMatch *)(void *)a)->index; }
+double ts_match_index(TsArray *a) {
+  if (!ts_match_carries(a)) return tsi_opt_num_absent();
+  return (double)((TsMatch *)(void *)a)->index;
+}
 
 // The subject, which the result goes on holding, so the caller gets a
 // reference of its own rather than the one the object keeps.
 TsString *ts_match_input(TsArray *a) {
+  if (!ts_match_carries(a)) return NULL;
   TsString *in = ((TsMatch *)(void *)a)->input;
   ts_str_dup(in);
   return in;
+}
+
+TsArray *ts_re_match_all(TsString *s, void *fn, TsRegExp *rx);
+
+// `match` over a pattern built at run time, which is `exec` without `g` and
+// every match with it. Which one is the object's own flag, so it is asked
+// here rather than where the call was compiled. A global match starts from
+// the beginning and leaves `lastIndex` at zero, as node's does.
+TsArray *ts_re_match_dyn(TsString *s, TsRegExp *rx) {
+  if (!ts_regexp_global(rx)) return ts_re_exec(s, NULL, rx, 0, NULL);
+  tsi_regexp_reset(rx);
+  TsArray *out = ts_re_match_all(s, NULL, rx);
+  tsi_regexp_reset(rx);
+  return out;
 }
 
 // The array's own release, plus the subject and the two extra fields. A match

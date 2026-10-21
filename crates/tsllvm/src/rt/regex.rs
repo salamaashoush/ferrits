@@ -41,6 +41,8 @@ pub static MEMBERS: &[Rt] = &[
     rt("ts_match_groups", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_match_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_re_match_all", "ptr", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_re_match_dyn", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_match_carries", "i32", &["ptr"], Flag::NOUNWIND),
     // The replacer is called through this, so it can unwind: a `throw` inside
     // one has to pass through the helper the way it would through any frame.
     rt("ts_re_replace_fn", "ptr", &["ptr", "ptr", "ptr", "i32", "ptr", "i32"], Flag::NONE),

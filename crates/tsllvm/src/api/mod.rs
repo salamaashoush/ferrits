@@ -583,6 +583,7 @@ pub fn elem_of(t: &Ty) -> Ty {
         | Ty::WritableStream(e)
         | Ty::StreamWriter(e)
         | Ty::TransformController(e) => (**e).clone(),
+        Ty::MatchResult => Ty::Str,
         // A zlib stream's chunks, either way round, which node hands over as
         // `Buffer`s.
         Ty::Zlib => Ty::TypedArray(crate::ty::Prim::U8B),
@@ -1896,6 +1897,7 @@ fn own_surfaces_of(t: &Ty) -> &'static [&'static str] {
         Ty::CloseEvent => &["CloseEvent.prototype"],
         Ty::ErrorEvent => &["ErrorEvent.prototype"],
         Ty::CustomEvent => &["CustomEvent.prototype"],
+        Ty::MatchResult => &["RegExpMatchArray.prototype"],
         // A function value's own surface. `surface_of` has no arm for one, a
         // closure carrying no builtin row, so `prototype_surface` is where it
         // was said and only a property read went through that: `f.call` and
@@ -1911,7 +1913,8 @@ fn own_surfaces_of(t: &Ty) -> &'static [&'static str] {
 /// Node's `Buffer` inherits from `Uint8Array`, which inherits from
 /// `%TypedArray%`, and each level has members the one below does not:
 /// `readUInt32BE` is a `Buffer`'s, `toBase64` is a `Uint8Array`'s, and
-/// `subarray` is shared. The four event subclasses are the same structure.
+/// `subarray` is shared. The four event subclasses are the same structure, and
+/// so is a `RegExpMatchArray`, an array of strings with three properties more.
 ///
 /// A receiver's type used to carry the chain and a surface's name used to
 /// carry one level of it, so the two answered different questions: `buf.fill`
@@ -1926,6 +1929,7 @@ fn inherited(surface: &str) -> &'static [&'static str] {
         "Uint8Array.prototype" => &["TypedArray.prototype"],
         "MessageEvent.prototype" | "CloseEvent.prototype" | "ErrorEvent.prototype"
         | "CustomEvent.prototype" => &["Event.prototype"],
+        "RegExpMatchArray.prototype" => &["Array.prototype"],
         _ => &[],
     }
 }
@@ -1941,6 +1945,17 @@ fn on_surface(recv: &Ty, name: &str, half: Half) -> Option<&'static Member> {
     }
     let s = surface_of(recv)?;
     index().get(&(s, name, half)).copied()
+}
+
+/// The type an inherited member is called on, where that is another type.
+///
+/// A `RegExpMatchArray` is called as the `string[]` it is, word for word, for
+/// every member that is an array's, so `slice` answers an array and `map` is
+/// the array's own loop.
+pub fn inherited_receiver(recv: &Ty, name: &str) -> Option<Ty> {
+    let own = |half| index().contains_key(&("RegExpMatchArray.prototype", name, half));
+    (*recv.inner() == Ty::MatchResult && !own(Half::Callable) && !own(Half::Property))
+        .then(|| Ty::Array(Arc::new(Ty::Str)))
 }
 
 pub fn method(recv: &Ty, name: &str) -> Option<&'static Member> {

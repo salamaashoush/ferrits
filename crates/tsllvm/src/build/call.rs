@@ -3919,6 +3919,11 @@ impl<'a> Builder<'a> {
             return Ok(r);
         }
         let (orv, ot, or_) = self.expr(&m.object)?;
+        if let Some(array) = crate::api::inherited_receiver(&ot, &prop) {
+            let (rv, at, ar) = self.convert(orv, ot, or_, &array, Repr::F64);
+            let recv = self.materialise(rv, at, ar);
+            return self.method_on((recv, array, ar), &prop, c, ty, repr, m.span);
+        }
         if let Some(array) = self.a.tuple_receivers.get(&c.node_id()).cloned() {
             self.tuple_callback_array(&prop, c, m.span)?;
             let (rv, at, ar) = self.convert(orv, ot, or_, &array, Repr::F64);

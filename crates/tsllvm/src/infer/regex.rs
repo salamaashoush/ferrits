@@ -61,8 +61,8 @@ impl<'a> Infer<'a> {
             return None;
         }
         // A pattern that arrived as a string has no group count and no flags
-        // until it is built, and two of these answer a different type depending
-        // on them. Those say so; the rest are the same either way.
+        // until it is built. A replacement function is typed from the group
+        // count, so that one says so; the rest answer one type either way.
         // An object over a pattern written down has the pattern's group count
         // and flags, so it is asked what the pattern itself would be. A
         // sticky one is the exception: where it matches is its `lastIndex`.
@@ -103,18 +103,11 @@ impl<'a> Infer<'a> {
                     Ty::Str
                 }
                 "matchAll" => Ty::Iter(Arc::new(Ty::MatchResult)),
-                other => {
-                    self.err(
-                        span,
-                        format!(
-                            "`{other}` answers an array of the matches when the pattern has \
-                             `g` and one match with its groups when it does not, and which \
-                             cannot be known before a pattern built at run time is built; \
-                             `exec` and `matchAll` answer the same thing either way"
-                        ),
-                    );
-                    Ty::Num
-                }
+                // Every match under `g` and what `exec` answers without it,
+                // which `tsc` types as one `RegExpMatchArray` whose `index`
+                // and `input` may be absent; the runtime asks the flag.
+                "match" => Ty::MatchResult.opt_with(Nullish::NULL),
+                _ => unreachable!("the list above"),
             });
         }
         let global = self.known_pattern(first).is_some_and(|i| self.a.regexes[i as usize].flags.global);

@@ -57,9 +57,12 @@ members! {
     // other receiver.
     // What `exec` answers. The groups are the array's own elements; these two
     // are what node hangs off the same object and a plain array cannot carry.
+    // Both may be absent, as `tsc` declares them: `match` over a pattern built
+    // at run time answers the plain array of every match under `g`, which has
+    // neither.
     "RegExpMatchArray.prototype" {
-        prop index() -> Num = Lower::Rt("ts_match_index", &[Arg::Recv]);
-        prop input() -> Str = Lower::Rt("ts_match_input", &[Arg::Recv]);
+        prop index() -> (Opt<Num>) = Lower::Rt("ts_match_index", &[Arg::Recv]);
+        prop input() -> (Opt<Str>) = Lower::Rt("ts_match_input", &[Arg::Recv]);
         // The named groups, or `undefined` where the pattern declared none,
         // which is what node answers rather than an empty object.
         prop groups() -> Groups = Lower::Rt("ts_match_groups", &[Arg::Recv]);

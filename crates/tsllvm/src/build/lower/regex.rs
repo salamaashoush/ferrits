@@ -118,15 +118,12 @@ impl<'a> Builder<'a> {
                 );
                 Ok(Some((rv, Ty::Str, Repr::F64)))
             }
-            _ => err(
-                self.file,
-                span,
-                format!(
-                    "`{prop}` over a pattern built at run time answers a different type \
-                     depending on the pattern's `g` flag, which is not known here; write the \
-                     pattern down, or use `test`, `search`, `split` or `replace`"
-                ),
-            ),
+            "match" => {
+                self.runtime_array(&Ty::Str, "match", span)?;
+                let rv = self.rt_call("ts_re_match_dyn", vec![recv.clone(), rx], ty.clone(), repr);
+                Ok(Some((rv, ty, repr)))
+            }
+            _ => unreachable!("the string members a pattern is handed to"),
         }
     }
 
