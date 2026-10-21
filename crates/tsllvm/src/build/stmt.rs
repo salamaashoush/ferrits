@@ -859,6 +859,18 @@ impl<'a> Builder<'a> {
             Ty::MatchResult => Ty::Array(Arc::new(Ty::Str.opt())),
             other => other.clone(),
         };
+        // A union of tuples and arrays reads the position off whichever
+        // member it holds, at the joined type checking recorded.
+        if matches!(src_ty, Ty::Sum(_) | Ty::Union(_))
+            && let Some(want) = self.a.sequence_elements.get(&(src_ty.clone(), at)).cloned()
+        {
+            let target = want.clone();
+            return self.dispatch_members(src, src_ty, want, Repr::F64, span, move |b, value, member| {
+                let held = b.into_temp(RValue::Use(value), member.clone(), Repr::F64);
+                let (rv, t, r) = b.element_of(held, &member, at, span)?;
+                Ok(b.convert(rv, t, r, &target, Repr::F64))
+            });
+        }
         match src_ty {
             // A tuple has a fixed layout, so each position is a field. One
             // past its end is `undefined`, which is what the pattern was

@@ -2557,6 +2557,23 @@ pub struct Analysis {
     /// A table method called on a union every member of which has it, by
     /// the call: each member and what its call answers.
     pub union_calls: HashMap<NodeId, Vec<(Ty, Ty)>>,
+    /// A method called through a key that may be one of several names,
+    /// `raw[key]()` with `key: "json" | "text"`, by the call: each name the
+    /// builder compares the key against, the member it calls, which for a
+    /// method with type parameters of its own is an instance's name, and
+    /// what that call answers.
+    pub keyed_calls: HashMap<(u32, NodeId), Vec<KeyedCall>>,
+    /// A method called on an `unknown`, by the call: each type the program
+    /// boxes that has the method, and what its call answers, `None` where
+    /// the arguments do not fit it and a box holding it stops the call.
+    pub described_calls: HashMap<(u32, NodeId), Vec<DescribedArm>>,
+    /// A method calling back per element on a union of arrays, by the call:
+    /// typed against the array of the members' elements, and made by a
+    /// switch on the member.
+    pub array_union_calls: HashSet<(u32, NodeId)>,
+    /// What a position of a union of tuples and arrays holds, by the union
+    /// and the position: each member's element there, joined.
+    pub sequence_elements: HashMap<(Ty, usize), Ty>,
     /// Class methods whose bodies read `this` or `super`, by symbol: a
     /// method read off an object as a value is called with no receiver, and
     /// one of these throws in node where it reads it.
@@ -4387,7 +4404,13 @@ pub struct Infer<'a> {
     /// Every global key handed out, so a second `Point` gets a second key
     /// rather than overwriting the first.
     taken: HashSet<String>,
-    shape_intern: HashMap<Vec<(String, Ty, bool)>, u32>,
+    shape_intern: HashMap<LayoutKey, u32>,
+    /// What each field written through a key `tsc` types as `any` holds past
+    /// its declared type, from the last reading, by the layout's key and the
+    /// field's name.
+    held_past: Widened,
+    /// The same, found this reading.
+    held_found: Widened,
     lambda_n: u32,
     /// The declarators whose initializers are being typed, innermost last.
     ///
@@ -4732,6 +4755,9 @@ pub struct Options {
 ///
 /// Recording is independent of the member list: `boxable` is asked of the
 /// value's own type, so what the first pass finds is what the second will.
+/// The exception is a pass that lays a field out wider than the pass that
+/// decided the list did: it boxes what that field now holds, which no earlier
+/// pass could, so the list it finds is the one the next pass takes.
 ///
 /// An open instance of a generic class, made by a `new` that pinned no
 /// argument but to `any`, which `tsc` lets go anywhere an instance is wanted,
@@ -4745,16 +4771,24 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
     crate::rc::set_native_classes(HashMap::default());
     let mut carry = Carry::default();
     let mut found = Carry::default();
+    let mut decided_under: Option<Widened> = None;
     let mut result = analyze_once(graph, opts, &carry, &mut found);
-    for _ in 0..2 {
-        let described =
-            if carry.described.is_empty() { std::mem::take(&mut found.described) } else { carry.described.clone() };
+    for _ in 0..3 {
+        let fresh = decided_under.as_ref() != Some(&carry.widened) && !found.described.is_empty();
+        let described = if carry.described.is_empty() || fresh {
+            decided_under = Some(carry.widened.clone());
+            std::mem::take(&mut found.described)
+        } else {
+            carry.described.clone()
+        };
         let rebound_new = found.rebound.iter().any(|(site, args)| carry.rebound.get(site) != Some(args));
-        if described == carry.described && !rebound_new {
+        let widened_new = found.widened.iter().any(|(at, held)| carry.widened.get(at) != Some(held));
+        if described == carry.described && !rebound_new && !widened_new {
             return result;
         }
         carry.described = described;
         carry.rebound.extend(std::mem::take(&mut found.rebound));
+        carry.widened.extend(std::mem::take(&mut found.widened));
         found = Carry::default();
         result = analyze_once(graph, opts, &carry, &mut found);
     }
@@ -4765,6 +4799,22 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
 /// instance of it is read in.
 pub(crate) type Site = ((FileId, NodeId), Option<String>);
 
+/// One name a keyed call may reach: the name, the member it calls and what
+/// that call answers.
+pub type KeyedCall = (String, String, Ty);
+
+/// One type a box may hold where a method is called on it, and what the
+/// call answers there, `None` where the box stops the call instead.
+pub type DescribedArm = (Ty, Option<Ty>);
+
+/// A layout as `intern_layout` keys it: each field's name, type and whether
+/// it may be left out.
+pub(crate) type LayoutKey = Vec<(String, Ty, bool)>;
+
+/// The types a layout's field holds past the one it declares, by the
+/// layout's key as declared and the field's name.
+pub(crate) type Widened = HashMap<(LayoutKey, String), Vec<Ty>>;
+
 /// What one reading of the program hands the next.
 #[derive(Default)]
 pub(crate) struct Carry {
@@ -4773,6 +4823,8 @@ pub(crate) struct Carry {
     /// The arguments each open instance takes in a context, those of the
     /// instance it met there.
     rebound: HashMap<Site, Vec<Ty>>,
+    /// What a field stored through a key `tsc` types as `any` holds.
+    widened: Widened,
 }
 
 /// Every expression typed, every body checked, and nothing laid out: the
@@ -4783,10 +4835,10 @@ pub(crate) struct Carry {
 fn typed<'a>(
     graph: &'a Graph<'a>,
     opts: Options,
-    described: &[Ty],
-    rebound: HashMap<Site, Vec<Ty>>,
+    carry: &Carry,
     keep_going: bool,
 ) -> Result<Infer<'a>, (Vec<Error>, Carry)> {
+    let (described, rebound) = (&carry.described, carry.rebound.clone());
     let n = graph.units.len();
     let mut inf = Infer {
         graph,
@@ -4884,6 +4936,8 @@ fn typed<'a>(
         imported_type_origins: vec![HashMap::default(); n],
         taken: HashSet::default(),
         shape_intern: HashMap::default(),
+        held_past: carry.widened.clone(),
+        held_found: Widened::default(),
         lambda_n: 0,
         initializing: Vec::new(),
         member_decl: None,
@@ -5240,7 +5294,7 @@ fn typed<'a>(
     // depend on; a body typed over a broken declaration reports about the
     // recovery type as often as about the program.
     if !inf.errors.is_empty() && !keep_going && std::env::var("TSLLVM_NO_CHECKPOINT").is_err() {
-        let carry = Carry { described: inf.boxed_types(), rebound: inf.rebinds_found() };
+        let carry = Carry { described: inf.boxed_types(), rebound: inf.rebinds_found(), widened: inf.widenings_found() };
         return Err((inf.errors, carry));
     }
 
@@ -5309,12 +5363,12 @@ fn typed<'a>(
 /// compiler does not make.
 pub fn probe<'a>(graph: &'a Graph<'a>, opts: Options) -> (Analysis, Vec<Error>) {
     crate::rc::set_native_classes(HashMap::default());
-    let first = typed(graph, opts, &[], HashMap::default(), true);
-    let boxed = match &first {
-        Ok(inf) => inf.boxed_types(),
-        Err((_, carry)) => carry.described.clone(),
+    let first = typed(graph, opts, &Carry::default(), true);
+    let carry = match &first {
+        Ok(inf) => Carry { described: inf.boxed_types(), rebound: HashMap::default(), widened: inf.widenings_found() },
+        Err((_, carry)) => Carry { described: carry.described.clone(), rebound: HashMap::default(), widened: carry.widened.clone() },
     };
-    let settled = if boxed.is_empty() { first } else { typed(graph, opts, &boxed, HashMap::default(), true) };
+    let settled = if carry.described.is_empty() && carry.widened.is_empty() { first } else { typed(graph, opts, &carry, true) };
     match settled {
         Ok(inf) => (inf.a, inf.errors),
         Err((errors, _)) => (Analysis::default(), errors),
@@ -5329,7 +5383,7 @@ fn analyze_once<'a>(
 ) -> Result<Analysis, Vec<Error>> {
 
     let strict_f64 = opts.strict_f64;
-    let mut inf = match typed(graph, opts, &carry.described, carry.rebound.clone(), false) {
+    let mut inf = match typed(graph, opts, carry, false) {
         Ok(inf) => inf,
         Err((errors, carry)) => {
             *out = carry;
@@ -5337,6 +5391,7 @@ fn analyze_once<'a>(
         }
     };
     out.rebound = inf.rebinds_found();
+    out.widened = inf.widenings_found();
     if !inf.errors.is_empty() {
         out.described = inf.boxed_types();
         return Err(inf.errors);
@@ -5529,6 +5584,20 @@ fn erase_literal_types(a: &mut Analysis) {
     }
     for t in a.var_ty.values_mut() {
         erase_ty(t);
+    }
+    for (_, _, t) in a.keyed_calls.values_mut().flatten() {
+        erase_ty(t);
+    }
+    a.sequence_elements = std::mem::take(&mut a.sequence_elements).into_iter()
+        .map(|((mut held, at), mut t)| {
+            erase_ty(&mut held);
+            erase_ty(&mut t);
+            ((held, at), t)
+        })
+        .collect();
+    for (holder, t) in a.described_calls.values_mut().flatten() {
+        erase_ty(holder);
+        t.iter_mut().for_each(erase_ty);
     }
     for s in a.fns.values_mut() {
         erase_sig(s);

@@ -1505,6 +1505,35 @@ impl Repr {
 }
 
 impl Ty {
+    /// Whether this type names an entry of a table one reading of the program
+    /// numbers as it goes: a layout, a sum or a discriminated union. The next
+    /// reading may number the same type differently, so only a type that
+    /// names none of them means the same thing to both.
+    pub fn numbered_by_reading(&self) -> bool {
+        self.any_part(&mut |t| matches!(t, Ty::Shape(_) | Ty::Iface(_) | Ty::Sum(_) | Ty::Union(_) | Ty::FormData(_)))
+    }
+
+    /// Whether `f` holds of this type or of any type it is made of.
+    pub fn any_part(&self, f: &mut impl FnMut(&Ty) -> bool) -> bool {
+        if f(self) {
+            return true;
+        }
+        match self {
+            Ty::Array(t) | Ty::Opt(t, _) | Ty::Dict(t) | Ty::Set(t) | Ty::Promise(t) | Ty::Iter(t)
+            | Ty::ArrayMin(t, _) | Ty::RowIter(t) | Ty::PgStatement(t) | Ty::Statement(t)
+            | Ty::AsyncGen(t) | Ty::Readable(t) | Ty::Writable(t) | Ty::AsyncLocalStorage(t)
+            | Ty::PortEvent(t) | Ty::Channel(t) | Ty::TracingChannel(t) | Ty::ReadableStream(t)
+            | Ty::StreamReader(t) | Ty::StreamController(t) | Ty::WritableStream(t)
+            | Ty::StreamWriter(t) | Ty::TransformController(t) | Ty::Awaitable(t) | Ty::Group(t) => t.any_part(f),
+            Ty::Map(a, b) | Ty::Worker(a, b) | Ty::MessagePort(a, b) | Ty::MessageChannel(a, b)
+            | Ty::TransformStream(a, b) | Ty::Indexed { object: a, value: b } => a.any_part(f) || b.any_part(f),
+            Ty::Gen(a, b, c) => a.any_part(f) || b.any_part(f) || c.any_part(f),
+            Ty::Tuple(ts) => ts.iter().any(|t| t.any_part(f)),
+            Ty::Fn(sig) => sig.params.iter().any(|t| t.any_part(f)) || sig.ret.any_part(f),
+            _ => false,
+        }
+    }
+
     /// Exact intersections for primitive types and their finite literal sets.
     /// Object intersections require declaration/layout metadata instead.
     pub fn intersect_primitive(&self, other: &Self) -> Option<Self> {

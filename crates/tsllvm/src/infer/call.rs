@@ -4881,7 +4881,7 @@ impl<'a> Infer<'a> {
     /// A call through a member, `o.m(...)`: `m` is the member, which is the
     /// callee as written or the one under a `!` or an `as` around it.
     /// The members a union value may be, one entry for each.
-    fn union_members_of(&self, t: &Ty) -> Option<Vec<Ty>> {
+    pub(super) fn union_members_of(&self, t: &Ty) -> Option<Vec<Ty>> {
         match t.inner() {
             Ty::Sum(_) => self.a.tagged_members(t.inner()),
             Ty::Union(u) => {
@@ -4896,6 +4896,49 @@ impl<'a> Infer<'a> {
             }
             _ => None,
         }
+    }
+
+    /// The element a union of arrays is read at by a method that calls back
+    /// per element: the union of its members' elements. A tabled method's
+    /// callback is typed against the array as the table spells it, so one
+    /// that takes the array as well is refused rather than handed a copy.
+    fn array_union_elem(&mut self, recv: &Ty, prop: &str, c: &'a CallExpression<'a>) -> Option<Ty> {
+        const UNTABLED: &[&str] = &["map", "flatMap", "reduce", "reduceRight", "find", "findLast"];
+        const TABLED: &[&str] = &["forEach", "filter", "some", "every", "findIndex", "findLastIndex"];
+        if !UNTABLED.contains(&prop) && !TABLED.contains(&prop) {
+            return None;
+        }
+        let members = self.union_members_of(recv)?;
+        let elems: Vec<Ty> = members.iter()
+            .map(|m| match m { Ty::Array(e) => Some((**e).clone()), _ => None })
+            .collect::<Option<_>>()?;
+        if elems.len() < 2 {
+            return None;
+        }
+        if TABLED.contains(&prop) {
+            let at = 2;
+            let takes = c.arguments.first().and_then(|a| a.as_expression()).is_some_and(|e| match e.without_parentheses() {
+                Expression::ArrowFunctionExpression(f) => f.params.items.len() > at || f.params.rest.is_some(),
+                Expression::FunctionExpression(f) => f.params.items.len() > at || f.params.rest.is_some(),
+                _ => false,
+            });
+            if takes {
+                self.err(
+                    c.span,
+                    format!("`{prop}` on a union of arrays hands its callback the array, which is one of several types here; read it from the outer binding instead"),
+                );
+                return None;
+            }
+        }
+        let mut parts = UnionParts::default();
+        for e in &elems {
+            self.collect_member(e.clone(), &mut parts);
+        }
+        let elem = self.assemble_union(c.span, parts);
+        for e in &elems {
+            self.compatible(e, &elem);
+        }
+        Some(elem)
     }
 
     /// A call of a table member on a receiver of type `recv`.
@@ -5592,6 +5635,19 @@ impl<'a> Infer<'a> {
                 return answered;
             }
         }
+        // `matched[0].map(f)` over `A[] | B[]`: the callback is one closure,
+        // typed against `A | B`, and each member's loop hands it its element
+        // converted to that. The builder switches on the member, and the
+        // array a callback takes third is the union it was read as.
+        let mut whole: Option<Ty> = None;
+        let recv = match self.array_union_elem(&recv, &prop, c) {
+            Some(elem) => {
+                whole = Some(recv);
+                self.a.array_union_calls.insert((self.scope, c.node_id()));
+                Ty::Array(Arc::new(elem))
+            }
+            None => recv,
+        };
         let in_table = crate::api::method(&recv, &prop).is_some();
         let recv = match recv {
             Ty::Tuple(items) if !in_table => match self.tuple_receiver(c, m, &items, &prop) {
@@ -5603,6 +5659,7 @@ impl<'a> Infer<'a> {
 
         // Methods whose result type comes from a callback have to type the
         // callback first, so they are not in the signature table.
+        let third = whole.unwrap_or_else(|| recv.clone());
         if let Ty::Array(elem) = &recv {
             let e = (**elem).clone();
             match prop.as_str() {
@@ -5624,7 +5681,7 @@ impl<'a> Infer<'a> {
                     // callback declared it, so nothing costs an argument
                     // for a parameter it does not have.
                     let hint = Ty::Fn(Arc::new(crate::ty::FnTy::new(
-                        vec![e, Ty::Num, recv.clone()],
+                        vec![e, Ty::Num, third],
                         want,
                     )));
                     let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) else {
@@ -5645,7 +5702,7 @@ impl<'a> Infer<'a> {
                     };
                     let acc = self.tc_expr(init, None);
                     let hint = Ty::Fn(Arc::new(crate::ty::FnTy::new(
-                        vec![acc.clone(), e, Ty::Num, recv.clone()],
+                        vec![acc.clone(), e, Ty::Num, third],
                         acc.clone(),
                     )));
                     if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
@@ -5661,7 +5718,7 @@ impl<'a> Infer<'a> {
                     };
                     let acc = self.tc_expr(init, None);
                     let hint = Ty::Fn(Arc::new(crate::ty::FnTy::new(
-                        vec![acc.clone(), e, Ty::Num, recv.clone()],
+                        vec![acc.clone(), e, Ty::Num, third],
                         acc.clone(),
                     )));
                     if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
@@ -5672,7 +5729,7 @@ impl<'a> Infer<'a> {
                 }
                 "find" | "findLast" => {
                     let hint = Ty::Fn(Arc::new(crate::ty::FnTy::new(
-                        vec![e.clone(), Ty::Num, recv.clone()],
+                        vec![e.clone(), Ty::Num, third],
                         Ty::Bool,
                     )));
                     if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
@@ -5694,7 +5751,7 @@ impl<'a> Infer<'a> {
                     };
                     let want = hint.and_then(|h| h.inner().clone().into_elem());
                     let cbh = Ty::Fn(Arc::new(crate::ty::FnTy::new(
-                        vec![e, Ty::Num, recv.clone()],
+                        vec![e, Ty::Num, third],
                         flat_map_answer(cb, want),
                     )));
                     let got = self.tc_expr(cb, Some(&cbh));
@@ -6360,6 +6417,11 @@ impl<'a> Infer<'a> {
             let out = self.assemble_union(c.span, returns);
             return out;
         }
+        if matches!(recv.inner(), Ty::Unknown | Ty::Any)
+            && let Some(t) = self.tc_described_call(c, m, &prop)
+        {
+            return t;
+        }
         let Ty::Class(cname) = &recv else {
             self.err(m.span, crate::api::receiver_refusal(&recv, &prop).unwrap_or_else(
                 || format!("`{}` has no method `{prop}`", self.a.show(&recv))));
@@ -6717,6 +6779,217 @@ impl<'a> Infer<'a> {
         self.tc_call_args_min(c, &sig.params, sig.min_args, out, &what)
     }
 
+    /// `raw[key]()` with `key: "json" | "text"`: a method under each name
+    /// the key may hold, each typed as the call it is, and the answer
+    /// whichever ran. Only where every name is a method of the receiver's
+    /// surface, a class's or the table's, so a key that may name a field
+    /// keeps the ordinary path.
+    fn tc_keyed_method_call(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        m: &'a ComputedMemberExpression<'a>,
+    ) -> Option<Ty> {
+        if self.module_of(&m.object).is_some() || self.class_value(&m.object).is_some() {
+            return None;
+        }
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let names = self.literal_key_names(&m.expression);
+        let recv = self.tc_expr(&m.object, None);
+        self.quiet = quiet;
+        let names = names?;
+        let recv = recv.inner().widen_lits();
+        if names.len() == 1 && matches!(recv, Ty::Class(_)) {
+            return None;
+        }
+        let method = |inf: &Self, name: &str| match &recv {
+            Ty::Class(cls) => inf.a.classes.get(cls).is_some_and(|ci| {
+                (ci.methods.contains_key(name)
+                    || inf.generic_methods.contains_key(&(cls.clone(), name.to_string())))
+                    && ci.field(name).is_none()
+            }),
+            _ => crate::api::method(&recv, name).is_some(),
+        };
+        if !names.iter().all(|n| method(self, n)) {
+            return None;
+        }
+        self.tc_expr(&m.object, None);
+        let mut results = Vec::new();
+        let mut parts = UnionParts::default();
+        for name in &names {
+            let mut member = name.clone();
+            let t = match &recv {
+                // A method with type parameters of its own is one member per
+                // set of arguments, and `call_target` holds one per call, so
+                // the member this name reaches is kept beside it instead.
+                Ty::Class(cls) if !self.a.classes[cls].methods.contains_key(name) => {
+                    let t = self.tc_generic_method_call(c, cls, name, None).unwrap_or(Ty::Error);
+                    if let Some(target) = self.a.call_target.remove(&(self.scope, c.node_id())) {
+                        member = target;
+                    }
+                    t
+                }
+                Ty::Class(cls) => {
+                    let sig = self.a.classes[cls].methods[name].clone();
+                    let what = format!("`{cls}[{}]`", shown_key(name));
+                    let out = self.inferred_call_result(&sig);
+                    self.tc_call_args_min(c, &sig.params, sig.min_args, out, &what)
+                }
+                _ => {
+                    let member = crate::api::method(&recv, name).expect("checked above");
+                    self.tc_table_method(c, member, &recv, name)
+                }
+            };
+            results.push((name.clone(), member, t.clone()));
+            self.collect_member(t, &mut parts);
+        }
+        if let [name] = names.as_slice() {
+            self.a.key_names.insert(m.expression.node_id(), name.clone());
+            return results.pop().map(|(_, _, t)| t);
+        }
+        let out = self.assemble_union(c.span, parts);
+        // Each answer is read into the union, which for a promise is the view
+        // that converts what it settles with.
+        for (_, _, t) in &results {
+            self.compatible(t, &out);
+        }
+        self.record_index_key(m.expression.node_id(), IndexKey::Set(names));
+        self.a.keyed_calls.insert((self.scope, c.node_id()), results);
+        Some(out)
+    }
+
+    /// `body.then(f)` on what `tsc` types as `any`, which is a method of
+    /// whatever the box holds: each type the program boxes that has the
+    /// method is a call of its own, typed as the call it is, and the builder
+    /// makes the one the box's id names. Nothing is looked up at run time;
+    /// the closed world already knows every type a box can hold.
+    fn tc_described_call(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        m: &'a StaticMemberExpression<'a>,
+        prop: &str,
+    ) -> Option<Ty> {
+        let reaction = matches!(prop, "then" | "catch");
+        let holders: Vec<Ty> = self.a.described.iter()
+            .filter(|t| match t {
+                Ty::Class(cls) => self.a.class_member_visible(cls, prop)
+                    && self.a.classes.get(cls).is_some_and(|ci| ci.methods.contains_key(prop) && ci.field(prop).is_none()),
+                Ty::Promise(_) => reaction,
+                _ => crate::api::method(t, prop).is_some(),
+            })
+            .cloned()
+            .collect();
+        if holders.is_empty() {
+            return None;
+        }
+        let mut results = Vec::new();
+        let mut parts = UnionParts::default();
+        // A holder the arguments do not fit is a box the call stops on, as
+        // an argument whose tag disagrees with its parameter stops: node
+        // would hand the callback a value its body was not compiled for.
+        //
+        // A callback is built once, so one whose parameters take their types
+        // from the holder has to take the same ones from each. One whose
+        // parameters are all written has one body whatever the holder, and
+        // the adapter carries it into each holder's slot.
+        let contextual = |params: &FormalParameters<'a>| {
+            params.items.iter().any(|p| p.type_annotation.is_none()) || params.rest.is_some()
+        };
+        let callbacks: Vec<NodeId> = c.arguments.iter()
+            .filter_map(|a| a.as_expression())
+            .filter(|e| match e.without_parentheses() {
+                Expression::ArrowFunctionExpression(f) => contextual(&f.params),
+                Expression::FunctionExpression(f) => contextual(&f.params),
+                _ => false,
+            })
+            .map(|e| e.without_parentheses().node_id())
+            .collect();
+        let mut typed_as: Option<Vec<Option<Ty>>> = None;
+        let mut fitting = None;
+        let mut refused = None;
+        for holder in holders {
+            // The list is the last reading's, so a type it names may be one
+            // this reading has not reached yet, and a call cannot be typed
+            // against it: a box of it stops, as one the arguments do not fit.
+            let (shapes, sums, unions) = (self.a.shapes.len() as u32, self.a.sums.len() as u32, self.a.unions.len() as u32);
+            let reached = !holder.any_part(&mut |t| match t {
+                Ty::Shape(i) | Ty::Iface(i) => *i >= shapes,
+                Ty::Sum(i) | Ty::FormData(i) => *i >= sums,
+                Ty::Union(i) => *i >= unions,
+                _ => false,
+            });
+            if !reached {
+                results.push((holder, None));
+                continue;
+            }
+            let quiet = std::mem::replace(&mut self.quiet, true);
+            let before = self.quiet_errors;
+            let t = self.tc_described_arm(c, m, prop, &holder);
+            let fits = self.quiet_errors == before;
+            self.quiet = quiet;
+            if !fits {
+                refused.get_or_insert_with(|| holder.clone());
+                results.push((holder, None));
+                continue;
+            }
+            let callbacks_now: Vec<Option<Ty>> = callbacks.iter().map(|n| self.ty_at_opt(*n)).collect();
+            match &typed_as {
+                Some(first) if *first != callbacks_now => {
+                    self.err(
+                        c.span,
+                        format!(
+                            "`{prop}` is called on what `tsc` types as `any`, and its callback is typed \
+                             differently for each type the value may hold; annotate the callback's parameters"
+                        ),
+                    );
+                    return Some(Ty::Error);
+                }
+                Some(_) => {}
+                None => typed_as = Some(callbacks_now),
+            }
+            fitting.get_or_insert_with(|| holder.clone());
+            self.collect_member(t.clone(), &mut parts);
+            results.push((holder, Some(t)));
+        }
+        // None fits: the first one's refusal is the call's.
+        let Some(fitting) = fitting else {
+            let holder = refused?;
+            return Some(self.tc_described_arm(c, m, prop, &holder));
+        };
+        // Typed once more under a holder that fits, so what the arguments'
+        // nodes hold is a typing the builder can build.
+        self.tc_described_arm(c, m, prop, &fitting);
+        let out = self.assemble_union(c.span, parts);
+        for (_, t) in results.iter().filter_map(|(h, t)| Some((h, t.as_ref()?))) {
+            self.compatible(t, &out);
+        }
+        self.a.described_calls.insert((self.scope, c.node_id()), results);
+        Some(out)
+    }
+
+    fn tc_described_arm(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        m: &'a StaticMemberExpression<'a>,
+        prop: &str,
+        holder: &Ty,
+    ) -> Ty {
+        match holder {
+            Ty::Class(cls) => {
+                let sig = self.a.classes[cls].methods[prop].clone();
+                let what = format!("`{cls}.{prop}`");
+                self.tc_sig_call(c, &sig, &what)
+            }
+            Ty::Promise(value) => {
+                let value = (**value).clone();
+                self.promise_reaction_ty(c, m, prop, &value)
+            }
+            _ => {
+                let member = crate::api::method(holder, prop).expect("a holder has the method");
+                self.tc_table_method(c, member, holder, prop)
+            }
+        }
+    }
+
     pub(super) fn tc_call(&mut self, c: &'a CallExpression<'a>, hint: Option<&Ty>) -> Ty {
         self.call_predicates.remove(&(self.scope, c.node_id()));
         self.note_guarded_argument(c);
@@ -6804,6 +7077,11 @@ impl<'a> Infer<'a> {
                 self.collect_member(t, &mut parts);
             }
             return self.assemble_union(c.span, parts);
+        }
+        if let Expression::ComputedMemberExpression(m) = &c.callee
+            && let Some(t) = self.tc_keyed_method_call(c, m)
+        {
+            return t;
         }
         // `o[k](...)` where `k` is a name the program wrote, which is the same
         // member `[k]() { ... }` declares. The index is read rather than

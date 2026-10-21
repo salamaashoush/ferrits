@@ -1245,7 +1245,17 @@ impl<'a> Builder<'a> {
         let call_args = match takes_recv {
             true => {
                 let mut a = call_args;
-                a.push(recv);
+                // A callback typed against a union of arrays takes the union,
+                // which this array is one member of.
+                let held = self.body.locals[base as usize].ty.clone();
+                let whole = match params.get(fixed) {
+                    Some(p) if recv_prim.is_none() && !crate::ty::abi_same(&held, p, self.a.target) => {
+                        let (rv, t, r) = self.convert(RValue::Use(recv), held, Repr::F64, p, Repr::F64);
+                        self.materialise(rv, t, r)
+                    }
+                    _ => recv,
+                };
+                a.push(whole);
                 a
             }
             false => call_args,

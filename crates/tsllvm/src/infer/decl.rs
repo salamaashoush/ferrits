@@ -5541,6 +5541,7 @@ impl<'a> Infer<'a> {
             record_key_order(&mut self.a.shapes[*i as usize], keys, !spelled);
             return *i;
         }
+        let fields = self.widen_fields(&key, fields);
         let idx = self.a.shapes.len() as u32;
         self.a.shapes.push(Shape {
             name: None,
@@ -5564,6 +5565,79 @@ impl<'a> Infer<'a> {
             self.a.sql_cells.insert(idx, cells);
         }
         idx
+    }
+
+    /// A layout's fields, each holding what the last reading found stored
+    /// into it past its declared type. The key stays the declared one, so
+    /// every spelling of the type is still this layout.
+    fn widen_fields(&mut self, key: &[(String, Ty, bool)], mut fields: Vec<Field>) -> Vec<Field> {
+        if self.held_past.is_empty() {
+            return fields;
+        }
+        for (field, (name, ..)) in fields.iter_mut().zip(key) {
+            let Some(held) = self.held_past.get(&(key.to_vec(), name.clone())).cloned() else { continue };
+            let mut parts = UnionParts::default();
+            self.collect_member(field.ty.clone(), &mut parts);
+            for t in held {
+                self.collect_member(t, &mut parts);
+            }
+            field.ty = self.assemble_union(Span::default(), parts);
+        }
+        fields
+    }
+
+    /// `cache[key] = value` where `key` names several of a layout's fields
+    /// and `tsc` types the write as `any`, the intersection of fields one of
+    /// which is `any`: each field named holds the value whatever it declares,
+    /// so the next reading lays it out holding both. This reading is refused,
+    /// and the refusal stands only where that reading still disagrees.
+    pub(super) fn widen_keyed_store(&mut self, target: &'a ComputedMemberExpression<'a>, got: &Ty) {
+        let Some(t) = self.checked_type(target.node_id()) else { return };
+        if !self.checked_is_any(t) {
+            return;
+        }
+        let Some(Ty::Shape(shape)) = self.ty_at_opt(target.object.node_id()).map(|t| t.inner().clone()) else { return };
+        let Some(names) = self.literal_key_names(&target.expression).filter(|n| n.len() > 1) else { return };
+        let Some(key) = self.shape_intern.iter().find(|(_, i)| **i == shape).map(|(k, _)| k.clone()) else { return };
+        let members = match got.inner() {
+            Ty::Sum(i) => self.a.sums[*i as usize].members.clone(),
+            other => vec![other.clone()],
+        };
+        // What crosses to the next reading has to mean the same there, so a
+        // layout or a value whose type names this reading's own tables is
+        // not carried, and the store stays refused by the ordinary check.
+        if key.iter().any(|(_, t, _)| t.numbered_by_reading()) || members.iter().any(Ty::numbered_by_reading) {
+            return;
+        }
+        for name in names {
+            // The layout's fields are in its key's order, so the field's
+            // position is its entry there.
+            let Some((at, field)) = self.a.shapes[shape as usize].field(&name).map(|(k, f)| (k, f.clone())) else { continue };
+            if self.compatible(got, &field.ty) {
+                continue;
+            }
+            let Some((spelled, ..)) = key.get(at) else { continue };
+            let at = (key.clone(), spelled.clone());
+            let mut held = self.held_past.get(&at).cloned().unwrap_or_default();
+            for m in &members {
+                if !held.contains(m) {
+                    held.push(m.clone());
+                }
+            }
+            self.held_found.insert(at, held);
+            self.err(
+                target.span,
+                format!(
+                    "`{name}` is declared `{}` and is stored a `{}` here, through a key `tsc` types as `any`",
+                    self.a.show(&field.ty),
+                    self.a.show(got)
+                ),
+            );
+        }
+    }
+
+    pub(super) fn widenings_found(&self) -> super::Widened {
+        self.held_found.clone()
     }
 
     /// Records that a literal spelled this layout's keys in a given order, so
@@ -9186,6 +9260,41 @@ impl<'a> Infer<'a> {
                         // one signature for it, and a name in the table is a
                         // member a call may reach.
                         if f.type_parameters.is_some() {
+                            // An overload with type parameters is a signature
+                            // a call is checked against, not a body: what runs
+                            // is the implementation under the same name, and
+                            // the overload the call matched narrows what it
+                            // answers, as it does for any overload set. Its
+                            // type parameters are read at the widest they
+                            // admit, as a function's overload's are.
+                            if f.body.is_none()
+                                && let Some(mname) = self.key_name(&m.key)
+                                && implemented.contains(&mname)
+                            {
+                                let own = f.type_parameters.as_ref().map(|ps| self.own_type_params(ps));
+                                let pushed = own.is_some();
+                                if let Some(sc) = own {
+                                    self.type_params.push(sc);
+                                }
+                                let params = self.param_types(&f.params);
+                                let ret = match &f.return_type {
+                                    Some(a) => unwrap_async(self.resolve(&a.type_annotation), f.r#async),
+                                    None => Ty::Void,
+                                };
+                                let predicate = self.predicate_of(f.return_type.as_deref(), &f.params);
+                                if pushed {
+                                    self.type_params.pop();
+                                }
+                                let over = Overload {
+                                    params,
+                                    min_args: required_args(&f.params),
+                                    rest: f.params.rest.is_some(),
+                                    ret,
+                                    predicate,
+                                };
+                                self.a.overloads.entry(format!("{name}.{mname}")).or_default().push(over);
+                                continue;
+                            }
                             if let Some(mname) = self.key_name(&m.key) {
                                 self.generic_methods.insert(
                                     (name.to_string(), mname),

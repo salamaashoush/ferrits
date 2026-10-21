@@ -890,6 +890,11 @@ impl<'a> Builder<'a> {
         // or any other index it could settle. `key_names` is that answer, so
         // the two halves cannot spell the slot differently.
         if let Expression::ComputedMemberExpression(m) = &c.callee
+            && let Some(results) = self.a.keyed_calls.get(&(self.scope, c.node_id())).cloned()
+        {
+            return self.keyed_method_switch(c, m, results, ty, repr);
+        }
+        if let Expression::ComputedMemberExpression(m) = &c.callee
             && let Some(done) = self.keyed_call(c, m, &ty, repr)?
         {
             return Ok(done);
@@ -1135,9 +1140,7 @@ impl<'a> Builder<'a> {
         let absent = self.fresh();
         self.terminate(Term::If { cond: missing, then: absent, else_: present });
         self.start(absent);
-        let span = inner.span();
-        let text = &self.graph.unit(self.file).source[span.start as usize..span.end as usize];
-        let message = self.intern(&format!("{text} is not a function"));
+        let message = self.intern(&format!("{} is not a function", call_site_text(inner)));
         let throw = self.rt_call("ts_not_a_function", vec![Operand::Const(Const::Str(message))], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(throw));
         self.terminate(Term::Unreachable);
@@ -1907,6 +1910,43 @@ impl<'a> Builder<'a> {
         };
         let rv = self.call_with(func, args, ty.clone(), repr);
         Ok(Some((rv, ty.clone(), repr)))
+    }
+
+    /// `raw[key]()` with the key one of several names: the receiver and the
+    /// key evaluated once, the key compared against each name, and the call
+    /// that name makes, read into the union the call answers.
+    fn keyed_method_switch(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        m: &'a ComputedMemberExpression<'a>,
+        results: Vec<crate::infer::KeyedCall>,
+        ty: Ty,
+        repr: Repr,
+    ) -> R<(RValue, Ty, Repr)> {
+        let (rv, rt, rr) = self.expr(&m.object)?;
+        let recv = self.materialise(rv, rt.clone(), rr);
+        let (kv, kt, kr) = self.expr(&m.expression)?;
+        let key = self.materialise(kv, kt, kr);
+        let output = self.temp(ty.clone(), repr);
+        let join = self.fresh();
+        for (name, member, result) in results {
+            let literal = self.intern(&name);
+            let test = self.rt_call("ts_str_eq", vec![key.clone(), Operand::Const(Const::Str(literal))], Ty::Bool, Repr::Int);
+            let cond = self.into_temp(test, Ty::Bool, Repr::Int);
+            let (found, next) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond, then: found, else_: next });
+            self.start(found);
+            let (rv, got, r) = self.method_on((recv.clone(), rt.clone(), rr), &member, c, result, Repr::F64, m.span)?;
+            let (rv, _, _) = self.convert(rv, got, r, &ty, repr);
+            self.emit(StmtKind::Assign(Place::Local(output), rv));
+            self.terminate(Term::Goto(join));
+            self.start(next);
+        }
+        let invalid = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(invalid));
+        self.terminate(Term::Unreachable);
+        self.start(join);
+        Ok((RValue::Use(Operand::Copy(Place::Local(output))), ty, repr))
     }
 
     /// `o[k](...)` where the checker settled the name `k` spells, as a
@@ -3927,6 +3967,72 @@ impl<'a> Builder<'a> {
         self.used_rt.insert(helper);
     }
 
+    /// A method of whatever an `unknown` holds: the box's id compared against
+    /// each type the program boxes that has it, and the call that type makes.
+    /// A box holding anything else is node's `TypeError` for the call.
+    fn described_call(
+        &mut self,
+        (recv, of): (Operand, &Ty),
+        prop: &str,
+        c: &'a CallExpression<'a>,
+        results: Vec<crate::infer::DescribedArm>,
+        ty: Ty,
+        repr: Repr,
+    ) -> R<(RValue, Ty, Repr)> {
+        let out = self.temp(ty.clone(), repr);
+        let join = self.fresh();
+        let tag = self.desc_tag(of);
+        for (holder, result) in results {
+            let ask = match &holder {
+                Ty::Class(cls) => crate::mir::DescAsk::Class(cls.clone()),
+                other => crate::mir::DescAsk::Exact(other.clone()),
+            };
+            let is = self.into_temp(RValue::DescIs { value: recv.clone(), ask, tag }, Ty::Bool, Repr::Int);
+            let (yes, next) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: is, then: yes, else_: next });
+            self.start(yes);
+            // A holder the arguments do not fit, which stops as an argument
+            // read at a type it is not does.
+            let Some(result) = result else {
+                let invalid = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(invalid));
+                self.terminate(Term::Unreachable);
+                self.start(next);
+                continue;
+            };
+            let raw = RValue::SumGet { value: recv.clone(), ty: holder.clone(), slot: crate::ty::SumSlot::Desc };
+            let object = self.into_temp(raw, holder.clone(), Repr::F64);
+            let (rv, got, r) = self.method_on((object, holder, Repr::F64), prop, c, result, Repr::F64, c.span)?;
+            let (rv, _, _) = self.convert(rv, got, r, &ty, repr);
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(join));
+            self.start(next);
+        }
+        let key = Operand::Const(Const::Str(self.intern(prop)));
+        let undef = self.is_undefined(recv.clone(), of);
+        let nullish = self.is_nullish(recv, of);
+        let (absent, present, null) = (self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: undef, then: absent, else_: present });
+        self.start(absent);
+        let call = self.rt_call("ts_null_read", vec![Operand::Const(Const::Int(0)), key.clone()], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(call));
+        self.terminate(Term::Unreachable);
+        self.start(present);
+        let other = self.fresh();
+        self.terminate(Term::If { cond: nullish, then: null, else_: other });
+        self.start(null);
+        let call = self.rt_call("ts_null_read", vec![Operand::Const(Const::Int(1)), key], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(call));
+        self.terminate(Term::Unreachable);
+        self.start(other);
+        let message = self.intern(&format!("{} is not a function", call_site_text(&c.callee)));
+        let throw = self.rt_call("ts_not_a_function", vec![Operand::Const(Const::Str(message))], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(throw));
+        self.terminate(Term::Unreachable);
+        self.start(join);
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
+    }
+
     /// Call a method on a receiver that has already been evaluated.
     pub(in crate::build) fn method_on(
         &mut self,
@@ -3952,6 +4058,19 @@ impl<'a> Builder<'a> {
             self.publish_guard_mutator(recv.clone(), &base, &prop);
         }
 
+        if matches!(base, Ty::Unknown | Ty::Any)
+            && let Some(results) = self.a.described_calls.get(&(self.scope, c.node_id())).cloned()
+        {
+            return self.described_call((recv, &base), &prop, c, results, ty, repr);
+        }
+        if matches!(base, Ty::Sum(_) | Ty::Union(_))
+            && self.a.array_union_calls.contains(&(self.scope, c.node_id()))
+        {
+            let answer = ty.clone();
+            return self.dispatch_members(recv, &base, ty, repr, span, |b, value, member| {
+                b.method_on((value, member, Repr::F64), &prop, c, answer.clone(), repr, span)
+            });
+        }
         if matches!(base, Ty::Sum(_) | Ty::Union(_))
             && let Some(results) = self.a.union_calls.get(&c.node_id()).cloned()
         {
@@ -4251,9 +4370,7 @@ impl<'a> Builder<'a> {
                     let absent = self.fresh();
                     self.terminate(Term::If { cond: here, then: present, else_: absent });
                     self.start(absent);
-                    let span = c.callee.span();
-                    let text = &self.graph.unit(self.file).source[span.start as usize..span.end as usize];
-                    let message = self.intern(&format!("{text} is not a function"));
+                    let message = self.intern(&format!("{} is not a function", call_site_text(&c.callee)));
                     let throw = self.rt_call("ts_not_a_function", vec![Operand::Const(Const::Str(message))], Ty::Void, Repr::Int);
                     self.emit(StmtKind::Eval(throw));
                     self.terminate(Term::Unreachable);
@@ -4514,5 +4631,37 @@ impl<'a> Builder<'a> {
 fn with_rest(spec: &[crate::api::Arg], args: &mut [Operand], rest: Option<Operand>) {
     if let (Some(rest), Some(at)) = (rest, spec.iter().position(|a| matches!(a, crate::api::Arg::RestFrom(_)))) {
         args[at] = rest;
+    }
+}
+
+/// A callee as V8's `TypeError` prints it: names and member reads as written,
+/// a call's arguments as `(...)`, and anything else as `(intermediate value)`.
+/// The types are gone by then, so `f!` and `f as F` are `f`.
+pub(in crate::build) fn call_site_text(e: &Expression<'_>) -> String {
+    match e {
+        Expression::Identifier(id) => id.name.to_string(),
+        Expression::ThisExpression(_) => "this".to_string(),
+        Expression::Super(_) => "super".to_string(),
+        Expression::ParenthesizedExpression(p) => call_site_text(&p.expression),
+        Expression::TSNonNullExpression(n) => call_site_text(&n.expression),
+        Expression::TSAsExpression(a) => call_site_text(&a.expression),
+        Expression::TSSatisfiesExpression(a) => call_site_text(&a.expression),
+        Expression::TSTypeAssertion(a) => call_site_text(&a.expression),
+        Expression::NumericLiteral(n) => n.value.to_string(),
+        Expression::StringLiteral(l) => format!("\"{}\"", l.value),
+        Expression::StaticMemberExpression(m) => {
+            let dot = if m.optional { "?." } else { "." };
+            format!("{}{dot}{}", call_site_text(&m.object), m.property.name)
+        }
+        Expression::PrivateFieldExpression(p) => format!("{}.#{}", call_site_text(&p.object), p.field.name),
+        Expression::ComputedMemberExpression(m) => match m.expression.without_parentheses() {
+            Expression::StringLiteral(l) => format!("{}.{}", call_site_text(&m.object), l.value),
+            key => format!("{}[{}]", call_site_text(&m.object), call_site_text(key)),
+        },
+        Expression::CallExpression(c) => format!("{}(...)", call_site_text(&c.callee)),
+        Expression::BinaryExpression(b) => {
+            format!("({} {} {})", call_site_text(&b.left), b.operator.as_str(), call_site_text(&b.right))
+        }
+        _ => "(intermediate value)".to_string(),
     }
 }

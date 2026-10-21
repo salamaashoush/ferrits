@@ -78,6 +78,30 @@ impl<'a> Infer<'a> {
             Ty::TypedArray(p) => maybe(p.elem_ty()),
             // `s[i]` is the character there, or nothing.
             Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) if !matches!(at, At::Pattern(_)) => maybe(Ty::Str),
+            // A union of tuples and arrays, the router's two result shapes:
+            // what each member holds there, joined, which the builder reads
+            // by switching on the member.
+            held @ (Ty::Sum(_) | Ty::Union(_))
+                if let Some(members) = self.union_members_of(held)
+                    && crate::ty::sequence_union(&members) =>
+            {
+                let held = held.clone();
+                let mut parts = UnionParts::default();
+                let mut each = Vec::new();
+                for member in &members {
+                    let t = self.element_type(member, at, proven)?;
+                    self.collect_member(t.clone(), &mut parts);
+                    each.push(t);
+                }
+                let out = self.assemble_union(oxc_span::Span::default(), parts);
+                for t in &each {
+                    self.compatible(t, &out);
+                }
+                if let Some(i) = at.position() {
+                    self.a.sequence_elements.insert((held, i), out.clone());
+                }
+                out
+            }
             other => return Err(format!("cannot destructure a `{}` as an array", self.a.show(other))),
         })
     }

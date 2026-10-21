@@ -650,7 +650,67 @@ impl<'a> Infer<'a> {
                 return Some((*m).clone());
             }
         }
+        // Failing those, the one member a literal written out could be by
+        // what its nested literals wrote: `[[["h", r], { name: "s" }]]`
+        // against the router's two result arrays is the one whose record
+        // holds strings.
+        let deep: Vec<&Ty> = members.iter()
+            .filter(|m| (want(m) || matches!(m, Ty::Tuple(_))) && self.literal_fits(e, m))
+            .collect();
+        if let [m] = deep.as_slice() {
+            return Some((*m).clone());
+        }
         members.into_iter().find(want)
+    }
+
+    /// Whether a literal could be a value of `t` by what it wrote, read from
+    /// the syntax: a string, number or boolean written out is that, and an
+    /// array or object literal is its parts. Anything else could be anything.
+    fn literal_fits(&self, e: &Expression<'a>, t: &Ty) -> bool {
+        let t = t.inner();
+        if matches!(t, Ty::Unknown | Ty::Any) {
+            return true;
+        }
+        if let Some(members) = self.a.tagged_members(t)
+            && matches!(t, Ty::Sum(_))
+        {
+            return members.iter().any(|m| self.literal_fits(e, m));
+        }
+        match e.without_parentheses() {
+            Expression::StringLiteral(l) => self.compatible(&Ty::StrLit(l.value.to_string()), t),
+            Expression::TemplateLiteral(_) => self.compatible(&Ty::Str, t),
+            Expression::NumericLiteral(n) => {
+                let lit = crate::infer::decl::whole(n.value).map_or(Ty::Num, |v| Ty::NumSet(vec![v]));
+                self.compatible(&lit, t)
+            }
+            Expression::BooleanLiteral(b) => self.compatible(&Ty::BoolLit(b.value), t),
+            Expression::ArrayExpression(a) => {
+                let els: Vec<&Expression<'a>> = a.elements.iter().filter_map(|el| el.as_expression()).collect();
+                if els.len() != a.elements.len() {
+                    return true;
+                }
+                match t {
+                    Ty::Array(el) => els.iter().all(|x| self.literal_fits(x, el)),
+                    Ty::Tuple(items) => items.len() == els.len() && els.iter().zip(items.iter()).all(|(x, i)| self.literal_fits(x, i)),
+                    _ => false,
+                }
+            }
+            Expression::ObjectExpression(o) => {
+                let props: Option<Vec<(String, &Expression<'a>)>> = o.properties.iter().map(|p| match p {
+                    ObjectPropertyKind::ObjectProperty(p) => crate::infer::decl::prop_name(&p.key).map(|k| (k, &p.value)),
+                    ObjectPropertyKind::SpreadProperty(_) => None,
+                }).collect();
+                let Some(props) = props else { return true };
+                match t {
+                    Ty::Dict(v) => props.iter().all(|(_, x)| self.literal_fits(x, v)),
+                    Ty::Shape(i) => self.a.shapes.get(*i as usize).is_some_and(|shape| {
+                        props.iter().all(|(k, x)| shape.field(k).is_some_and(|(_, f)| self.literal_fits(x, &f.ty)))
+                    }),
+                    _ => false,
+                }
+            }
+            _ => true,
+        }
     }
 
     fn tc_expr_inner(&mut self, e: &'a Expression<'a>, hint: Option<&Ty>) -> Ty {
@@ -1724,6 +1784,9 @@ impl<'a> Infer<'a> {
                                 ),
                             );
                             return target;
+                        }
+                        if let AssignmentTarget::ComputedMemberExpression(cm) = &a.left {
+                            self.widen_keyed_store(cm, &got);
                         }
                         self.check(a.right.span(), &got, &target);
                         if let AssignmentTarget::StaticMemberExpression(member) = &a.left
@@ -5156,11 +5219,19 @@ impl<'a> Infer<'a> {
             if let Ty::StrSet(names) = k.inner().clone() {
                 self.record_index_key(m.expression.node_id(), IndexKey::Set(names.clone()));
                 let mut members = UnionParts::default();
+                let mut fields = Vec::new();
                 for name in names {
                     let ty = self.tc_member_of(obj.inner().clone(), &name, m.span);
+                    fields.push(ty.clone());
                     self.collect_member(ty, &mut members);
                 }
-                return self.assemble_union(m.span, members);
+                // Each field is read into the union, which boxes it where the
+                // union is an `unknown`.
+                let out = self.assemble_union(m.span, members);
+                for t in &fields {
+                    self.compatible(t, &out);
+                }
+                return out;
             }
         }
         // `s[i]` is the character there, or nothing. Not `at`, which counts a

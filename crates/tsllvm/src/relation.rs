@@ -45,21 +45,29 @@ impl TypeRelation<'_> {
             // slots under the tag, so every reader of a record of `unknown`s
             // asks the table what they are from then on, as it does where
             // the record is widened to one directly.
-            if let (Ty::Dict(held), Ty::Unknown) = (got.inner(), want)
-                && !matches!(**held, Ty::Unknown | Ty::Any)
-                && (2..=8).contains(&crate::rt::any_kind(held.inner(), false))
-            {
-                self.a.records_widened.set(true);
-            }
-            // An array the same way, into an `unknown` or into the `object`
-            // that is one with its primitives left out.
-            if let Ty::Array(held) = got.inner()
-                && !matches!(**held, Ty::Unknown | Ty::Any)
-                && (2..=8).contains(&crate::rt::any_kind(held.inner(), false))
-                && (*want == Ty::Unknown
-                    || self.a.tagged_members(want).is_some_and(|ms| ms.contains(&Ty::Array(Arc::new(Ty::Unknown)))))
-            {
-                self.a.arrays_widened.set(true);
+            // A sum crossing in carries its members across with it, so a
+            // record or an array among them is widened as one alone is.
+            let crossing: Vec<Ty> = match got.inner() {
+                Ty::Sum(_) if *want == Ty::Unknown => self.a.tagged_members(got.inner()).unwrap_or_default(),
+                other => vec![other.clone()],
+            };
+            for got in &crossing {
+                if let (Ty::Dict(held), Ty::Unknown) = (got, want)
+                    && !matches!(**held, Ty::Unknown | Ty::Any)
+                    && (2..=8).contains(&crate::rt::any_kind(held.inner(), false))
+                {
+                    self.a.records_widened.set(true);
+                }
+                // An array the same way, into an `unknown` or into the `object`
+                // that is one with its primitives left out.
+                if let Ty::Array(held) = got
+                    && !matches!(**held, Ty::Unknown | Ty::Any)
+                    && (2..=8).contains(&crate::rt::any_kind(held.inner(), false))
+                    && (*want == Ty::Unknown
+                        || self.a.tagged_members(want).is_some_and(|ms| ms.contains(&Ty::Array(Arc::new(Ty::Unknown)))))
+                {
+                    self.a.arrays_widened.set(true);
+                }
             }
             if matches!(want.inner(), Ty::Iface(_)) && !matches!(got.inner(), Ty::Iface(_)) {
                 // Erasing a witness boxes its original receiver, not the interface.
@@ -840,6 +848,23 @@ impl TypeRelation<'_> {
         }
         if literal_narrowing(got, want) {
             return Some(Asserted::Renamed);
+        }
+        // A box read at a promise is any promise the program boxes, each of
+        // which settles through the view to what the assertion names, as a
+        // promise asserted to another does. A promise of `unknown` settles
+        // with whatever was viewed into it, so its view is made whether or
+        // not an `unknown` has a reading at the asserted type: the read asks
+        // which type wrote the value, and converts from that one.
+        if matches!(got, Ty::Unknown | Ty::Any) && let Ty::Promise(w) = want.inner() && !self.type_level {
+            for boxed in &self.a.described {
+                let Ty::Promise(g) = boxed else { continue };
+                if g == w {
+                    continue;
+                }
+                if matches!(**g, Ty::Unknown | Ty::Any) || self.asserted(g, w).is_some() {
+                    self.a.value_views.borrow_mut().insert((ValueProducer::Promise, (**g).clone(), (**w).clone()));
+                }
+            }
         }
         if self.tag_names(got, want) {
             return Some(Asserted::Tagged);
