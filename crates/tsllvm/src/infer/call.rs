@@ -4564,7 +4564,7 @@ impl<'a> Infer<'a> {
     /// answering a promise adds what that settles with. Each callback's
     /// return is typed against that value without being held to it, so
     /// `readdir(d).catch(() => [])` is an array of entries.
-    fn promise_reaction_ty(&mut self, c: &'a CallExpression<'a>, m: &'a StaticMemberExpression<'a>, prop: &str, value: &Ty) -> Ty {
+    fn promise_reaction_ty(&mut self, c: &'a CallExpression<'a>, m: &'a StaticMemberExpression<'a>, prop: &str, value: &Ty, hint: Option<&Ty>) -> Ty {
         // A call in an optional chain is typed as the chain is, absent where
         // the chain stopped; what it settles with is the promise's either way.
         let checked = self.checked_type(c.node_id()).or_else(|| self.checked_chain_type(c.node_id()));
@@ -4577,6 +4577,15 @@ impl<'a> Infer<'a> {
             },
             Some(Err(why)) => Err(why),
             None => Err("the check stage has no type for it".to_string()),
+        };
+        // A chain `tsc` settles with `any`, read where a promise of one type
+        // is wanted: `text().then((t) => JSON.parse(t))` returned as a
+        // `Promise<T>`. The callbacks answer that type, so what they make is
+        // made as it, a parse decoding to it rather than to a value read
+        // back out of an `unknown`.
+        let settled = match (settled, hint.map(Ty::inner)) {
+            (Ok(Ty::Any), Some(Ty::Promise(want))) if !matches!(**want, Ty::Any | Ty::Unknown) => Ok((**want).clone()),
+            (settled, _) => settled,
         };
         let context = settled.clone().map_or(Ty::Never, |v| Ty::Awaitable(Arc::new(v)));
         let mut answers: Vec<(Span, Ty, Option<&'a Expression<'a>>)> = Vec::new();
@@ -5726,7 +5735,7 @@ impl<'a> Infer<'a> {
                         self.err(c.span, "`reduce` needs an initial value here");
                         return Ty::Error;
                     };
-                    let acc = self.tc_expr(init, None);
+                    let acc = self.accumulator(init, hint);
                     let hint = Ty::Fn(Arc::new(crate::ty::FnTy::new(
                         vec![acc.clone(), e, Ty::Num, third],
                         acc.clone(),
@@ -5742,7 +5751,7 @@ impl<'a> Infer<'a> {
                         self.err(c.span, "`reduceRight` needs an initial value here");
                         return Ty::Error;
                     };
-                    let acc = self.tc_expr(init, None);
+                    let acc = self.accumulator(init, hint);
                     let hint = Ty::Fn(Arc::new(crate::ty::FnTy::new(
                         vec![acc.clone(), e, Ty::Num, third],
                         acc.clone(),
@@ -5970,7 +5979,7 @@ impl<'a> Infer<'a> {
         if let Ty::Promise(v) = &recv {
             let value = (**v).clone();
             if prop == "then" || prop == "catch" {
-                return self.promise_reaction_ty(c, m, &prop, &value);
+                return self.promise_reaction_ty(c, m, &prop, &value, hint);
             }
             if prop == "finally" {
                 // `Never` leaves what the callback answers to its body, which
@@ -6872,6 +6881,13 @@ impl<'a> Infer<'a> {
                     self.tc_table_method(c, member, &recv, name)
                 }
             };
+            // A member whose answer is not known yet, an instance whose body
+            // is still to be read, makes the whole call one: a union holding
+            // the refusal would be reported as a mismatch rather than read
+            // again.
+            if t.refused() {
+                return Some(Ty::Error);
+            }
             results.push((name.clone(), member, t.clone()));
             self.collect_member(t, &mut parts);
         }
@@ -7014,7 +7030,7 @@ impl<'a> Infer<'a> {
             }
             Ty::Promise(value) => {
                 let value = (**value).clone();
-                self.promise_reaction_ty(c, m, prop, &value)
+                self.promise_reaction_ty(c, m, prop, &value, None)
             }
             _ => {
                 let member = crate::api::method(holder, prop).expect("a holder has the method");
@@ -8285,6 +8301,25 @@ impl<'a> Infer<'a> {
             )
         });
         Err(())
+    }
+
+    /// What `reduce`'s accumulator is: its seed's type, or where the check
+    /// stage types the seed `any`, what the call is read as, which is where
+    /// `tsc` takes `U` from when the seed says nothing. Hono seeds a map of
+    /// parameter positions with `Object.create(null)` this way.
+    fn accumulator(&mut self, init: &'a Expression<'a>, hint: Option<&Ty>) -> Ty {
+        let seed = self.tc_expr(init, hint);
+        match hint {
+            Some(want)
+                if seed != *want
+                    && !matches!(want.inner(), Ty::Unknown | Ty::Any)
+                    && self.checked_type(init.node_id()).is_some_and(|t| self.checked_is_any(t))
+                    && self.compatible(&seed, want) =>
+            {
+                want.clone()
+            }
+            _ => seed,
+        }
     }
 
     /// A pending return is a dependency, never a final `void` answer.

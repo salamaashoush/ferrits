@@ -304,7 +304,8 @@ impl<'a> Builder<'a> {
         let result = Arc::unwrap_or_clone(result);
         // A handler's own answer, which is half of `catch`'s result where the
         // two differ: the reaction converts it into the union rather than
-        // reading it as the union.
+        // reading it as the union. A `then` handler answering an `unknown`
+        // where the chain settles with a type is converted the same way.
         let handler_ret = match ct.inner() {
             Ty::Fn(f) => f.ret.clone(),
             _ => result.clone(),
@@ -316,8 +317,7 @@ impl<'a> Builder<'a> {
             _ => Ty::Class("Error".into()),
         };
         let cb_ty = Ty::Fn(Arc::new(match kind {
-            Reaction::Then if rejected.is_some() => crate::ty::FnTy::new(vec![value.clone()], handler_ret),
-            Reaction::Then => crate::ty::FnTy::new(vec![value.clone()], result.clone()),
+            Reaction::Then => crate::ty::FnTy::new(vec![value.clone()], handler_ret),
             Reaction::Catch => crate::ty::FnTy::new(vec![reason.clone()], handler_ret),
             Reaction::Finally => crate::ty::FnTy::new(vec![], handler_ret),
             Reaction::Callback => self.callback_shape(value, &[], span)?,
