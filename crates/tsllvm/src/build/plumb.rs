@@ -576,13 +576,16 @@ impl<'a> Builder<'a> {
     }
 
     /// The files with code in them, in the order their bodies run. A `.d.ts`
-    /// has no code, only signatures, so nothing here visits one.
+    /// has no code, only signatures, so nothing here visits one, and neither
+    /// is a file reached only for its types, which node erases before the
+    /// program runs and infer typed no body of.
     pub(in crate::build) fn code_files(&self) -> Vec<FileId> {
+        let evaluated = self.graph.evaluated();
         self.graph
             .order
             .iter()
             .copied()
-            .filter(|f| !self.graph.unit(*f).declaration)
+            .filter(|f| !self.graph.unit(*f).declaration && evaluated.contains(f))
             .collect()
     }
 
