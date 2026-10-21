@@ -6333,8 +6333,21 @@ impl<'a> Emitter<'a> {
 
     fn emit_release(&mut self, v: &str, ty: &Ty) {
         if let Some((_, drop)) = crate::rc::counting_ops(ty) {
+            // An empty slot is the null pointer, and every one of these takes
+            // it and does nothing. Asked here instead: a constructor storing
+            // into fields its allocation left empty, and a release of an
+            // object whose function fields were never filled, made fifteen
+            // calls apiece that did nothing.
             self.rt_used(drop);
+            let n = self.tmp;
+            let (call, done) = (format!("rn{n}"), format!("rz{n}"));
+            let null = self.t();
+            self.line(format!("{null} = icmp eq ptr {v}, null"));
+            self.line(format!("br i1 {null}, label %{done}, label %{call}"));
+            let _ = writeln!(self.body, "{call}:");
             self.line(format!("call void @{drop}(ptr {v})"));
+            self.line(format!("br label %{done}"));
+            let _ = writeln!(self.body, "{done}:");
             return;
         }
         let Some(owner) = self.layout_of(ty) else { return };
