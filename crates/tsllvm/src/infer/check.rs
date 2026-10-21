@@ -966,7 +966,7 @@ impl<'a> Infer<'a> {
                     continue;
                 }
                 let want =
-                    name.and_then(|n| self.a.classes[&cname].field(&n).map(|(_, f)| f.ty.clone()));
+                    name.as_ref().and_then(|n| self.a.classes[&cname].field(n).map(|(_, f)| f.ty.clone()));
                 self.this_sym.push(Ty::Class(cname.clone()));
                 // A field initialiser is written here and runs in the
                 // constructor, the way a parameter's default runs in the
@@ -977,6 +977,9 @@ impl<'a> Infer<'a> {
                 self.this_sym.pop();
                 if let Some(w) = want {
                     self.check(v.span(), &got, &w);
+                }
+                if let Some(n) = name {
+                    self.receiver_field(&cname, &n, v);
                 }
             }
         }
@@ -995,6 +998,27 @@ impl<'a> Infer<'a> {
             let ClassElement::MethodDefinition(m) = el else { continue };
             self.tc_class_member(m, &cname);
         }
+    }
+
+    /// An arrow a field holds that closes over nothing but the instance, in a
+    /// class nothing extends, takes the instance as its receiver rather than
+    /// capturing it. Every instance capturing itself was a cycle, Hono's
+    /// `Context` fifteen of them a request, and a call through the field
+    /// needs no closure while the field holds nothing else. The closure is
+    /// made, bound to the instance, where the field is read as a value
+    /// (`Analysis::receiver_fields`).
+    fn receiver_field(&mut self, cname: &str, name: &str, value: &'a Expression<'a>) {
+        let Expression::ArrowFunctionExpression(arrow) = value.without_parentheses() else { return };
+        if arrow.r#async || self.a.classes.get(cname).is_none_or(|ci| ci.polymorphic) {
+            return;
+        }
+        let Some(lam) = self.a.lambdas.get_mut(&(self.scope, arrow.node_id())) else { return };
+        if !lam.captures.is_empty() || lam.captures_arguments || lam.this_param.is_some() {
+            return;
+        }
+        let Some(this) = lam.captures_this.take() else { return };
+        lam.this_param = Some(this);
+        self.a.receiver_fields.insert((cname.to_string(), name.to_string()), (self.scope, arrow.node_id()));
     }
 
     fn tc_class_member(&mut self, m: &'a MethodDefinition<'a>, cname: &str) {

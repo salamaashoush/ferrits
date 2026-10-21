@@ -2669,7 +2669,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn static_closure(&mut self, func: String, function_kind: crate::ty::FunctionKind) -> RValue {
+    pub(in crate::build) fn static_closure(&mut self, func: String, function_kind: crate::ty::FunctionKind) -> RValue {
         let env_shape = self.empty_environment();
         RValue::Closure { func, env: Vec::new(), env_shape, kind: ClosureKind::Static, function_kind }
     }
@@ -4330,6 +4330,45 @@ impl<'a> Builder<'a> {
                 return self.agen_next(recv, e, ty, repr, m_span, StepPair::AGEN);
             }
             Ty::Class(name) => {
+                // An arrow field taking the instance as its receiver is its
+                // body called with this object, whatever the field holds.
+                if let Some(at) = self.a.receiver_fields.get(&(name.clone(), prop.clone())).copied()
+                    && let Some(lam) = self.a.lambdas.get(&at).cloned()
+                    && let Some(index) = self.a.classes.get(name).and_then(|ci| ci.field(&prop)).map(|(i, f)| (i as u32, f.ty.clone()))
+                    && let Some(object) = recv.local()
+                {
+                    let (index, held) = index;
+                    let sig = lam.signature();
+                    // Whatever the field was given since, a function stored
+                    // into it or the bound one a read made, is what is called.
+                    let place = Place::Field { base: object, index, owner: FieldOwner::Class(name.clone()) };
+                    let current = self.into_temp(RValue::Load(place), held.clone(), Repr::F64);
+                    let empty = self.into_temp(RValue::Binary(BinOp::Eq, current.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+                    let out = self.temp(ty.clone(), repr);
+                    let (direct, given, join) = (self.fresh(), self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: empty, then: direct, else_: given });
+                    self.start(direct);
+                    let (mut args, count) = self.closure_args(c, &sig)?;
+                    args[0] = recv.clone();
+                    let func = lam.ll_name.trim_start_matches('@').to_string();
+                    let closure = self.static_closure(func.clone(), lam.function_kind);
+                    let closure = self.into_temp(closure, Ty::Fn(Arc::new(sig.clone())), Repr::F64);
+                    let rv = self.closure_call_n(Callee::Lambda { func, closure }, args, count, sig.ret.clone(), Repr::F64);
+                    let (rv, _, _) = self.convert(rv, sig.ret.clone(), Repr::F64, &ty, repr);
+                    self.emit(StmtKind::Assign(Place::Local(out), rv));
+                    self.terminate(Term::Goto(join));
+                    self.start(given);
+                    let Ty::Fn(f) = held.inner().clone() else {
+                        return err(self.file, m_span, format!("`{prop}` holds no function"));
+                    };
+                    let (args, count) = self.closure_args(c, &f)?;
+                    let rv = self.closure_call_n(Callee::Closure(current), args, count, f.ret.clone(), Repr::F64);
+                    let (rv, _, _) = self.convert(rv, f.ret.clone(), Repr::F64, &ty, repr);
+                    self.emit(StmtKind::Assign(Place::Local(out), rv));
+                    self.terminate(Term::Goto(join));
+                    self.start(join);
+                    return Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr));
+                }
                 // A field holding a function is reached through the property
                 // and called through the closure it holds, with no receiver.
                 if let Some(rv) = self.call_field(&recv, base.clone(), &prop, c, &ty, repr)? {

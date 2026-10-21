@@ -1440,6 +1440,16 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Eval(rv));
         let ty = Ty::Class(class.to_string());
         let owner = FieldOwner::Class(class.to_string());
+        // A field whose arrow takes the instance as its receiver holds its
+        // function once something reads it, which printing it does.
+        if let Some(base) = o.local() {
+            for (index, field) in info.fields.iter().enumerate() {
+                if let Some(at) = self.a.receiver_fields.get(&(class.to_string(), field.name.clone())).copied() {
+                    let place = Place::Field { base, index: index as u32, owner: owner.clone() };
+                    self.receiver_field_value(base, place, &field.ty, at, &field.name)?;
+                }
+            }
+        }
         for (index, field) in info.fields.iter().enumerate().filter(|(_, f)| !f.name.starts_with('#') && !info.hidden.contains(&f.name)) {
             // A property the object may not have is printed where it has it.
             let present = match o.local() {

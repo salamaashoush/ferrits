@@ -1013,7 +1013,13 @@ impl<'a> Builder<'a> {
         }
         let Some((index, owner, field)) = field else { return Ok(None) };
         let Some(base) = recv.local() else { return err(self.file, span, "a field read needs its receiver in a local") };
-        Ok(Some((RValue::Load(Place::Field { base, index: index as u32, owner }), field.ty, field.repr)))
+        let place = Place::Field { base, index: index as u32, owner: owner.clone() };
+        if let FieldOwner::Class(class) = &owner
+            && let Some(at) = self.a.receiver_fields.get(&(class.clone(), name.to_string())).copied()
+        {
+            self.receiver_field_value(base, place.clone(), &field.ty, at, name)?;
+        }
+        Ok(Some((RValue::Load(place), field.ty, field.repr)))
     }
 
     /// The `length` a type has built in, as the integer it is, and `None`
@@ -1452,6 +1458,9 @@ impl<'a> Builder<'a> {
                 owner: FieldOwner::Class(name.clone()),
             };
             let f = info.fields[index].clone();
+            if let Some(at) = self.a.receiver_fields.get(&(name.clone(), prop.to_string())).copied() {
+                self.receiver_field_value(l, place.clone(), &f.ty, at, prop)?;
+            }
             return Ok(self.convert(RValue::Load(place), f.ty, f.repr, &ty, repr));
         }
         // `d.name` on a record is `d["name"]`, reached here through a

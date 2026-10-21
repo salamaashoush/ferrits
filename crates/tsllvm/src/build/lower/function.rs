@@ -151,6 +151,62 @@ impl<'a> Builder<'a> {
         Ok((closure, Ty::Fn(out), Repr::F64))
     }
 
+    /// The closure an arrow field taking its instance as the receiver holds,
+    /// made the first time the field is read as a value and kept there, so
+    /// the instance has one function under the name as node's does. Until
+    /// then the field holds nothing and a call through it goes to the body.
+    pub(in crate::build) fn receiver_field_value(
+        &mut self, object: crate::mir::LocalId, place: Place, held: &Ty, at: (u32, NodeId), name: &str,
+    ) -> R<()> {
+        let Some(lam) = self.a.lambdas.get(&at).cloned() else {
+            return err(self.file, self.span, "an arrow field with no body");
+        };
+        let sig = lam.signature();
+        let Some(this) = sig.this_param.clone() else {
+            return err(self.file, self.span, "an arrow field with no receiver");
+        };
+        let current = self.into_temp(RValue::Load(place.clone()), held.clone(), Repr::F64);
+        let empty = self.into_temp(RValue::Binary(BinOp::Eq, current, Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+        let (make, done) = (self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: empty, then: make, else_: done });
+        self.start(make);
+        let func = lam.ll_name.trim_start_matches('@').to_string();
+        let callee = self.static_closure(func.clone(), lam.function_kind);
+        let callee = self.into_temp(callee, Ty::Fn(Arc::new(sig.clone())), Repr::F64);
+        let mut out = sig.clone();
+        out.this_param = None;
+        let slots = vec![
+            crate::mir::EnvSlot { ll: "ptr", ty: Ty::Fn(Arc::new(sig.clone())), cell: false },
+            crate::mir::EnvSlot { ll: "ptr", ty: (*this).clone(), cell: false },
+        ];
+        let env_shape = self.envs.len() as u32;
+        self.envs.push(slots);
+        let thunk = format!("{func}.bound");
+        // The arrow's own name and `length`, the field's, as node reads them
+        // off the function the field holds.
+        let length = self.fn_meta.get(&func).map_or(lam.min_args as u32, |m| m.length);
+        self.record_fn_meta(&thunk, name, length, crate::build::FnKind::Plain, None);
+        if self.bound_thunks.insert(thunk.clone()) {
+            let saved = self.swap_out();
+            let built = self.bind_body(&thunk, &sig, &out, env_shape, 0);
+            self.swap_in(saved);
+            self.extra.push(built?);
+        }
+        let closure = RValue::Closure {
+            func: thunk,
+            env: vec![callee, Operand::Copy(Place::Local(object))],
+            env_shape,
+            kind: ClosureKind::Fresh,
+            function_kind: crate::ty::FunctionKind::Arrow,
+        };
+        let made = self.into_temp(closure, Ty::Fn(Arc::new(out)), Repr::F64);
+        let (rv, _, _) = self.convert(RValue::Use(made), held.clone(), Repr::F64, held, Repr::F64);
+        self.emit(StmtKind::Assign(place, rv));
+        self.terminate(Term::Goto(done));
+        self.start(done);
+        Ok(())
+    }
+
     fn bind_body(&mut self, func: &str, sig: &crate::ty::FnTy, out: &crate::ty::FnTy, env_shape: u32, partial: usize) -> R<Body> {
         let (env, taken, count) = self.start_adapter_body(func, out, Ty::Undef, Some(env_shape));
         let slots = self.envs[env_shape as usize].clone();

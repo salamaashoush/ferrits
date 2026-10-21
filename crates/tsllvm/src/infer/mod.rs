@@ -2458,6 +2458,12 @@ pub struct Analysis {
     /// lifted functions and the emitter would define the second over the
     /// first. Scope zero is the program's own.
     pub lambdas: HashMap<(u32, NodeId), Lambda>,
+    /// The fields of a class that hold an arrow taking the instance as its
+    /// receiver, by class and name, with the scope and node of the arrow's
+    /// lambda: a call through one
+    /// is a call to the arrow's body, and the field holds the closure bound to
+    /// the instance only once something reads it as a value.
+    pub receiver_fields: HashMap<(String, String), (u32, NodeId)>,
     /// Captured variables that are also assigned, so they live in a heap cell
     /// shared between the closure and the frame that declared them.
     pub boxed: HashSet<SymbolId>,
@@ -3791,6 +3797,13 @@ pub struct Lambda {
 }
 
 impl Lambda {
+    /// The signature a call through the closure sees, receiver included.
+    pub fn signature(&self) -> crate::ty::FnTy {
+        let mut sig = crate::ty::FnTy::with_rest(self.params.clone(), self.call_result(), self.min_args, self.rest);
+        sig.this_param = self.this_param.clone().map(Arc::new);
+        sig
+    }
+
     /// What calling it answers: the body's `ret`, or the promise or the
     /// generator a coroutine body is driven through.
     pub fn call_result(&self) -> Ty {
