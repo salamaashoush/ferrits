@@ -92,6 +92,20 @@ impl Cyclic {
     /// counted as an edge and the trace does not follow is a reference the
     /// trial decrement expected to take back and did not.
     pub fn traced_child(&self, ty: &Ty) -> Option<u32> {
+        self.traced_child_at(ty, 0)
+    }
+
+    /// The same, `depth` containers in. A type that holds itself, a JSON
+    /// document's record of its own union, would recurse without end, so past
+    /// a bound the answer is the conservative one: traced.
+    fn traced_child_at(&self, ty: &Ty, depth: u32) -> Option<u32> {
+        if depth > 16 {
+            return Some(match ty.inner() {
+                Ty::Array(_) | Ty::Dict(_) | Ty::Map(..) | Ty::Set(_) => CHILD_HEAD,
+                _ => CHILD_OBJECT,
+            });
+        }
+        let traced_child = |t: &Ty| self.traced_child_at(t, depth + 1);
         match ty.inner() {
             Ty::Unknown | Ty::Sum(_) => {
                 let slots = self.tagged.get(ty.inner())?;
@@ -99,12 +113,7 @@ impl Cyclic {
                 for (member, slot, tag) in slots {
                     let child = match slot {
                         crate::ty::SumSlot::Desc => Some(CHILD_OBJECT),
-                        crate::ty::SumSlot::Ptr => match member.inner() {
-                            Ty::Array(_) | Ty::Dict(_) | Ty::Map(..) | Ty::Set(_) => {
-                                Some(CHILD_HEAD)
-                            }
-                            _ => self.traced_child(member),
-                        },
+                        crate::ty::SumSlot::Ptr => traced_child(member),
                         _ => None,
                     };
                     if let Some(child) = child {
@@ -137,8 +146,13 @@ impl Cyclic {
                 // at run time. Traced when every layout they may be is.
                 self.tagged_all_traced(ty).then_some(CHILD_OBJECT)
             }
-            Ty::Array(e) => self.traced_child(e).map(|_| CHILD_HEAD),
-            Ty::Map(_, _) | Ty::Dict(_) | Ty::Set(_) => Some(CHILD_HEAD),
+            Ty::Array(e) => traced_child(e).map(|_| CHILD_HEAD),
+            // A container is walked through only where what it holds can be:
+            // a record of strings reaches no layout, so no cycle passes
+            // through it, and a table of `string | string[]` buffered on every
+            // release was a collection a request for nothing.
+            Ty::Dict(e) | Ty::Set(e) => traced_child(e).map(|_| CHILD_HEAD),
+            Ty::Map(k, v) => (traced_child(k).is_some() || traced_child(v).is_some()).then_some(CHILD_HEAD),
             // A closure is a block the compiler laid out too, and the walk
             // goes through it to the environment behind it. Which closure a
             // slot of function type holds is not a type question, so this is
