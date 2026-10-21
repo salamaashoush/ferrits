@@ -648,6 +648,7 @@ void ts_msg_drop(void *p) {
     rc_fail("drop of a Request or Response with a corrupt kind", m);
 #endif
   if (--m->rc > 0) return;
+  tsi_msg_forget_line(m);
   if (m->owned) {
     free((void *)(uintptr_t)m->method);
     free((void *)(uintptr_t)m->url);
@@ -723,11 +724,23 @@ void tsi_msg_detach(TsMessage *m) {
 }
 
 TsString *ts_msg_method(TsMessage *m) {
-  return tsi_msg_str_of(m->method ? m->method : "", (size_t)m->method_len);
+  if (!m->method_str) m->method_str = tsi_msg_str_of(m->method ? m->method : "", (size_t)m->method_len);
+  ts_str_dup(m->method_str);
+  return m->method_str;
 }
 
 TsString *ts_msg_url(TsMessage *m) {
-  return tsi_msg_str_of(m->url ? m->url : "", (size_t)m->url_len);
+  if (!m->url_str) m->url_str = tsi_msg_str_of(m->url ? m->url : "", (size_t)m->url_len);
+  ts_str_dup(m->url_str);
+  return m->url_str;
+}
+
+// What the line was read as last, let go of where the line changes.
+void tsi_msg_forget_line(TsMessage *m) {
+  if (m->method_str) ts_str_drop(m->method_str);
+  if (m->url_str) ts_str_drop(m->url_str);
+  m->method_str = NULL;
+  m->url_str = NULL;
 }
 
 double ts_msg_status(TsMessage *m) { return (double)m->status; }
@@ -2133,6 +2146,7 @@ TsMessage *tsi_msg_new_request(const char *method, size_t mlen, const char *url,
 }
 
 void tsi_msg_set_line(TsMessage *m, const char *method, const char *url) {
+  tsi_msg_forget_line(m);
   if (m->owned) {
     free((void *)(uintptr_t)m->method);
     free((void *)(uintptr_t)m->url);

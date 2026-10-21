@@ -1445,6 +1445,7 @@ static TsMessage *take_req(TsHttp *c) {
     conn_link(c, req);
     return req;
   }
+  tsi_msg_forget_line(req);
   if (req->owned) {
     free((void *)(uintptr_t)req->method);
     free((void *)(uintptr_t)req->url);

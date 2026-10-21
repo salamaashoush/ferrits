@@ -49,6 +49,10 @@ typedef struct TsMessage {
   const char *url;
   int32_t method_len;
   int32_t url_len;
+  // The strings `method` and `url` were last read as, kept so each read is
+  // a count rather than a copy: a router reads both on every request.
+  struct TsString *method_str;
+  struct TsString *url_str;
   // A body, in whichever of its two forms. A response built from a string
   // holds the string; a request holds the bytes that arrived, borrowed from
   // wherever they are sitting until something keeps the request. That is a
@@ -171,6 +175,10 @@ typedef struct TsMessage {
   // body carried none or was not chunked.
   TsHeaders *trailers;
 } TsMessage;
+
+// Lets go of the strings `method` and `url` were read as, where the line is
+// about to change.
+void tsi_msg_forget_line(TsMessage *m);
 
 // What a message asks of the connection it arrived on. `socket` answers the
 // view `req.socket` is, one reference; `forget` unlinks a message that is
