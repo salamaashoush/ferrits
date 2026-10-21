@@ -524,6 +524,31 @@ impl<'a> Infer<'a> {
         {
             return Ok(ty);
         }
+        // An instance of one of the program's generic aliases is what the
+        // alias written with those arguments is, so an `any` argument reads
+        // as `bind_type_args` reads one, its parameter's constraint. Lowered
+        // structurally, `Handler`'s `R = any` answered `any` here and its
+        // constraint where it was written, two function types for one.
+        if let Some((name, file, args)) = self.checked().checker.generic_alias(t)
+            && let Some(unit) = self.checked().unit_of.get(file as usize).copied().flatten()
+            && self.generic_aliases[unit as usize].contains_key(&name)
+            && !self.checked().lowering.contains(&t)
+        {
+            self.checked().lowering.push(t);
+            let lowered = self.lower_all(span, &args);
+            let r = lowered.map(|lowered| {
+                let quiet = std::mem::replace(&mut self.quiet, true);
+                let r = self.instantiate(&name, span, super::decl::TypeArgs::Lowered(&lowered), unit);
+                self.quiet = quiet;
+                r
+            });
+            self.checked().lowering.pop();
+            if let Ok(r) = r
+                && r != Ty::Error
+            {
+                return Ok(r);
+            }
+        }
         if self.checked().lowering.contains(&t) {
             let shown = self.checked().checker.type_to_string(t);
             return Err(format!("`{shown}` holds itself, and a layout cannot"));

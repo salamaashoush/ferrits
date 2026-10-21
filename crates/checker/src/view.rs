@@ -131,6 +131,17 @@ impl Checker<'_> {
         Some((sym.name.clone(), sym.declarations.first()?.file))
     }
 
+    /// The alias a type is an instantiation of, with the arguments it was
+    /// instantiated with, where it has any.
+    pub fn generic_alias(&self, t: TypeId) -> Option<(String, crate::symbol::FileId, Vec<TypeId>)> {
+        let alias = self.ty(t).alias.as_ref()?;
+        if alias.args.is_empty() {
+            return None;
+        }
+        let sym = self.symbols.get(alias.symbol);
+        Some((sym.name.clone(), sym.declarations.first()?.file, alias.args.clone()))
+    }
+
     pub fn view(&mut self, t: TypeId) -> TypeView {
         // `NoInfer<T>` and a conditional's substitution hold what their base
         // holds; only inference reads them apart.
