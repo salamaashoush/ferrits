@@ -212,6 +212,13 @@ impl<'a> Builder<'a> {
             if self.module_binding(d) {
                 continue;
             }
+            // A generic class in a body is one class per set of type arguments,
+            // each built where a `new` names it, and the binding holds none.
+            if matches!(d.init.as_ref().map(Expression::without_parentheses),
+                Some(Expression::ClassExpression(class)) if class.type_parameters.is_some())
+            {
+                continue;
+            }
             let BindingPattern::BindingIdentifier(id) = &d.id else {
                 // A destructuring binding evaluates its source once and then
                 // pulls each name out of it.

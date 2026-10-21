@@ -3027,6 +3027,14 @@ impl<'a> Infer<'a> {
                 }
                 continue;
             }
+            if let BindingPattern::BindingIdentifier(id) = &d.id
+                && let Some(Expression::ClassExpression(class)) = d.init.as_ref().map(Expression::without_parentheses)
+                && class.type_parameters.is_some()
+                && let Some(sym) = self.binding_sym(id)
+            {
+                self.local_generic_class(class, id.name.as_str(), sym, decl.kind == VariableDeclarationKind::Const);
+                continue;
+            }
             let mutable = decl.kind != VariableDeclarationKind::Const;
             if !mutable
                 && let BindingPattern::BindingIdentifier(id) = &d.id

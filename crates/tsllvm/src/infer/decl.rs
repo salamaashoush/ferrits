@@ -8424,34 +8424,7 @@ impl<'a> Infer<'a> {
             // program gets is one class per set of arguments it writes, so
             // the declaration is kept whole and nothing is filed under `C`.
             if let Some(ps) = &class.type_parameters {
-                // A static is one variable the class owns, and in JavaScript
-                // there is one class however many type arguments a program
-                // writes. Monomorphising gives each instantiation its own, so
-                // `Counter.made` would count one instantiation's objects
-                // rather than all of them: that is a divergence, so it is
-                // refused by name instead.
-                for el in &class.body.body {
-                    let what = match el {
-                        ClassElement::StaticBlock(_) => Some("a static block".to_string()),
-                        ClassElement::PropertyDefinition(p) if p.r#static => {
-                            Some(format!("`{}`", field_name(&p.key).unwrap_or_default()))
-                        }
-                        ClassElement::MethodDefinition(m) if m.r#static => {
-                            Some(format!("`{}`", prop_name(&m.key).unwrap_or_default()))
-                        }
-                        _ => None,
-                    };
-                    if let Some(what) = what {
-                        self.err(
-                            el.span(),
-                            format!(
-                                "{what} is a static on the generic class `{local}`, which is \
-                                 one class per set of type arguments here and one class in \
-                                 JavaScript: a static would not be shared the way node's is"
-                            ),
-                        );
-                    }
-                }
+                self.refuse_generic_statics(class, &local);
                 self.generic_classes[file].insert(
                     local.clone(),
                     crate::infer::GenericClass {
@@ -8488,6 +8461,102 @@ impl<'a> Infer<'a> {
             self.define_class(class, local, &name);
         }
         self.defer_done();
+    }
+
+    /// A static is one variable the class owns, and in JavaScript there is
+    /// one class however many type arguments a program writes.
+    /// Monomorphising gives each instantiation its own, so `Counter.made`
+    /// would count one instantiation's objects rather than all of them: that
+    /// is a divergence, so it is refused by name instead.
+    fn refuse_generic_statics(&mut self, class: &'a Class<'a>, local: &str) {
+        for el in &class.body.body {
+            let what = match el {
+                ClassElement::StaticBlock(_) => Some("a static block".to_string()),
+                ClassElement::PropertyDefinition(p) if p.r#static => {
+                    Some(format!("`{}`", field_name(&p.key).unwrap_or_default()))
+                }
+                ClassElement::MethodDefinition(m) if m.r#static => {
+                    Some(format!("`{}`", prop_name(&m.key).unwrap_or_default()))
+                }
+                _ => None,
+            };
+            if let Some(what) = what {
+                self.err(
+                    el.span(),
+                    format!(
+                        "{what} is a static on the generic class `{local}`, which is \
+                         one class per set of type arguments here and one class in \
+                         JavaScript: a static would not be shared the way node's is"
+                    ),
+                );
+            }
+        }
+    }
+
+    /// `const C = class<T> extends B<T> { ... }` inside a body.
+    ///
+    /// Here it is one class per set of type arguments, as a module's own
+    /// generic class is, and in JavaScript it is one class per evaluation of
+    /// the body. The two agree where nothing can tell evaluations apart: the
+    /// class reads nothing the body declares, so every evaluation is the same
+    /// class, and the binding is only ever constructed, so no class value
+    /// reaches an `instanceof` or a comparison that would know. Anything else
+    /// is refused by name rather than built as a class a program could see
+    /// is shared.
+    pub(super) fn local_generic_class(&mut self, class: &'a Class<'a>, local: &str, sym: SymbolId, constant: bool) {
+        let Some(ps) = &class.type_parameters else { return };
+        if !constant {
+            self.err(class.span, format!("the generic class `{local}` is held in a binding that may be reassigned; declare it with `const`"));
+            return;
+        }
+        self.refuse_generic_statics(class, local);
+        let mut captures = self.class_free_vars(class);
+        if let Some(Expression::Identifier(base)) = class.heritage.as_ref().map(|h| h.expression.without_parentheses())
+            && let Some(s) = self.sym_of(base)
+            && !self.a.is_global.contains(&s)
+            && self.var_ty_of(s).is_some()
+        {
+            captures.push(s);
+        }
+        if let Some(read) = captures.first() {
+            let name = self.sem().scoping().symbol_name(SymbolId::from_usize(read.index() - self.graph.unit(self.file).sym_base)).to_string();
+            self.err(
+                class.span,
+                format!(
+                    "the generic class `{local}` reads `{name}` from the body it is declared in, so \
+                     each evaluation of that body is a class of its own in JavaScript, and here it is \
+                     one class per set of type arguments; declare it at the module's top level"
+                ),
+            );
+        }
+        let scoping = self.sem().scoping();
+        let nodes = self.sem().nodes();
+        let base = self.graph.unit(self.file).sym_base;
+        let own = SymbolId::from_usize(sym.index() - base);
+        let mut uses = Vec::new();
+        for reference in scoping.get_resolved_references(own) {
+            let at = reference.node_id();
+            let constructed = matches!(nodes.parent_kind(at), oxc_ast::AstKind::NewExpression(n)
+                if n.callee.without_parentheses().span() == nodes.kind(at).span());
+            if !constructed {
+                uses.push(nodes.kind(at).span());
+            }
+        }
+        for span in uses {
+            self.err(
+                span,
+                format!(
+                    "`{local}` is a generic class declared in a body, which is one class per set of \
+                     type arguments here and one per evaluation of the body in JavaScript; only \
+                     `new {local}<...>(...)` reaches one, and the class as a value is not built"
+                ),
+            );
+        }
+        let name = self.unique(local);
+        self.local_generic_classes.insert(
+            sym,
+            crate::infer::GenericClass { file: self.file, name, params: type_params_of(ps), decl: class },
+        );
     }
 
     pub(super) fn local_class(&mut self, class: &'a Class<'a>) -> Ty {

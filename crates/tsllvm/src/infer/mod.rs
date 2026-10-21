@@ -4235,6 +4235,9 @@ pub struct Infer<'a> {
     /// A `class C<T> { ... }`, by name. There is no layout until something
     /// writes `C<string>`, so what is kept is the declaration.
     generic_classes: Vec<HashMap<String, GenericClass<'a>>>,
+    /// A `const C = class<T> { ... }` inside a body, by its binding, which is
+    /// one of those whose only use is `new C<...>()`.
+    local_generic_classes: HashMap<SymbolId, GenericClass<'a>>,
     /// The class each `(file, name, arguments)` already produced, so a second
     /// use with the same arguments names the first one.
     class_instances: HashMap<InstantiationKey, String>,
@@ -4918,6 +4921,7 @@ fn typed<'a>(
         generic_fns: vec![HashMap::default(); n],
         generic_statics: HashMap::default(),
         generic_classes: vec![HashMap::default(); n],
+        local_generic_classes: HashMap::default(),
         class_instances: HashMap::default(),
         shape_classes: HashMap::default(),
         generic_methods: HashMap::default(),

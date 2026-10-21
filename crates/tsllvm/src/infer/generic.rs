@@ -1925,6 +1925,9 @@ impl<'a> Infer<'a> {
     pub(super) fn generic_class_value(&self, callee: &Expression<'a>) -> Option<GenericClass<'a>> {
         match callee.without_parentheses() {
             Expression::Identifier(id) => {
+                if let Some(g) = self.sym_of(id).and_then(|s| self.local_generic_classes.get(&s)) {
+                    return Some(g.clone());
+                }
                 let local = id.name.as_str();
                 if self.class_key(local).is_some() {
                     return None;
