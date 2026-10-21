@@ -15,6 +15,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_map_has_str", "i32", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_map_is_null_proto", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_map_set_null_proto", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_map_adopt_values", "void", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_map_slot_sum_int", "ptr", &["ptr", "i64", "i64"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_map_slot_sum_f64", "ptr", &["ptr", "double", "i64"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_map_slot_sum_str", "ptr", &["ptr", "ptr", "i64"], f(Flag::NOUNWIND, Flag::READONLY)),

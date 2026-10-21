@@ -773,6 +773,19 @@ impl<'a> Builder<'a> {
             }
             _ => rv,
         };
+        // A record of `never` is one nothing has filled, `Object.create(null)`
+        // where no place said what it holds, and the first place it goes
+        // says: the table takes that type's operations, or what is stored in
+        // it next would be released by the operations of nothing.
+        let rv = match (ty.inner(), want.inner()) {
+            (Ty::Dict(held), Ty::Dict(read)) if **held == Ty::Never && **read != Ty::Never => {
+                let value = self.materialise(rv, ty.clone(), repr);
+                let adopt = self.rt_call("ts_map_adopt_values", vec![value.clone(), super::elem_ops_operand(read)], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(adopt));
+                RValue::Use(value)
+            }
+            _ => rv,
+        };
         let widened_record = matches!((ty.inner(), want.inner()),
             (Ty::Dict(held), Ty::Dict(read)) if **read == Ty::Unknown && !matches!(**held, Ty::Unknown | Ty::Any));
         let rv = if matches!(ty.inner(), Ty::Dict(_)) && (*want == Ty::Unknown || widened_record) {

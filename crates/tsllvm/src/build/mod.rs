@@ -878,7 +878,7 @@ pub(crate) fn json_key_order(sh: &crate::infer::Shape) -> Vec<String> {
     sh.keys.clone()
 }
 
-fn elem_ops_operand(elem: &Ty) -> Operand {
+pub(in crate::build) fn elem_ops_operand(elem: &Ty) -> Operand {
     Operand::Const(Const::AnyOps(elem.clone()))
 }
 

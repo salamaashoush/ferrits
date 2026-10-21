@@ -1292,6 +1292,16 @@ void tsi_map_null_proto(TsMap *m) { __atomic_fetch_or(&m->flags, 1u, __ATOMIC_RE
 void ts_map_set_null_proto(TsMap *m) { tsi_map_null_proto(m); }
 int32_t ts_map_is_null_proto(const TsMap *m) { return (int32_t)(__atomic_load_n(&m->flags, __ATOMIC_RELAXED) & 1u); }
 
+// A table made to hold nothing, a record of `never`, taking the operations
+// of what the place it first goes to holds. It is empty, nothing being a
+// value of `never`, so no slot is read under the operations it had.
+void ts_map_adopt_values(TsMap *m, const TsElemOps *vops) {
+  if (m->vops == vops) return;
+  if (m->len != 0) trap("a record of nothing holds something");
+  m->vops = vops;
+  m->kind = map_kind(m->key_kind, m->kops, vops);
+}
+
 TsMap *ts_map_new(int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops) {
   // Only the index has to arrive zeroed, a zero there meaning an empty slot.
   // The entries are bounded by `used` and every field below is assigned, so
