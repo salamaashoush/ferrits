@@ -148,6 +148,11 @@ the answer.
 - The check behind `x!` is where the assertion is written; node returns
   `undefined` from the read and throws off the next use.
   `tests/divergent/null_assertion_unused.ts`.
+- A method a class's own body writes over on `this` is held in a slot of the
+  instance that no walk over its fields lists: `Object.keys`, a spread and
+  the printer leave out the property node lists once it is written. Every
+  lookup of the name, a call, a read as a value and a call through an
+  interface, finds it. `tests/conformance/instance_replaces_method.ts`.
 - A class downcast, `base as Derived`, is checked where it is written, the
   test `instanceof` makes: a value of another class would be read at the
   wrong offsets. Calling a method the value lacks throws in node too, one step

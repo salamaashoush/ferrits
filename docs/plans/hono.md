@@ -74,57 +74,49 @@ Then 35 lines went to 8 over 3 rules, and Effect's census from 5551 lines to
   records the views it settles through. `FormData`'s entry union is interned
   first in every reading, so a layout holding one widens like any other.
 
+## What landed after
+
+The last 8 lines went, and `hello.ts` builds and prints what bun prints for
+all four requests, through `SmartRouter` settling on `RegExpRouter`, and
+through `TrieRouter` when the app names it. Effect's census stayed at 3014
+locations.
+
+- A method the class's own body writes over on `this` is a slot of the
+  instance, out of reach of every lookup by the method's name. A lookup, a
+  call written out or one through an interface's table, goes through an
+  entry that asks the slot first; a read as a value takes the slot where it
+  is set; the body itself is the prototype's, so `this.m =
+  this.m.bind(this)` does not ask itself again.
+- A method read off an interface and bound, called or applied takes the
+  object behind the view as its receiver, which is what a call written out
+  hands it.
+- `digest({ name })` takes a name computed at run time, in any case.
+- A union beside `object` with more members than a cell has tags holds the
+  function and the symbol in the box `object` is. `JSON.stringify` leaves out
+  a record entry whose value has no document: `undefined`, a function, a
+  symbol, or a box holding either.
+- Under unchecked indexing, a read stored into a binding the program tests
+  is held as possibly absent, and so is a binding declared present that is
+  handed such a read; a union of arrays read under a test keeps its
+  `undefined` past the check stage's own reading.
+- A record of `never`, `Object.create(null)` where nothing said what it
+  holds, takes the operations of the first record type it goes to.
+- `new Node()` inside a generic `Node<T>` is that class, not another file's
+  `Node`. A generic instance a types-only file asked for is not built. A
+  tuple returned as written is made at the declared result's types. A
+  private field is a link of an optional chain.
+
 ## What is left
 
-**Covariance into a representation that differs**, four lines. A
-`Result<[H, RouterRoute]>` handed to `HonoRequest`'s
-`Result<[unknown, RouterRoute]>` (`context.ts:367`), the same results handed
-to `compose`'s `[[Function, unknown], unknown][]` (`hono-base.ts:451`), a
-`MatcherMap<string>` returned as `MatcherMap<unknown>`
-(`prepared-router.ts:153`), and a `string[]` handed to `escapeToBuffer`'s
-`(string | Promise<string>)[]` (`html.ts:82`). `tsc` takes each by
-covariance; here each pair is two representations of one value, so a copy
-breaks identity (`escapeToBuffer` writes `buffer[0]` and the caller reads it
-back) and a reinterpretation reads a handler as a cell. The static answer is
-specialisation: a function or constructor whose parameter is wider than what
-every call hands it is, in the closed world, one body per argument type, as
-a generic one is, with a field assigned only from such a parameter taking its
-type. The fallback, for a value that genuinely crosses at both types, is a
-view that converts each element as it is read, which is what a promise's
-value view already is.
-
-**A record written wider than it is declared**, `body.ts` 173 and 254. A
-`BodyData` record is created as `Record<string, string | File>` and handed to
-helpers declaring `BodyData<{ all: true }>` and `BodyData<{ dot: true }>`,
-which store arrays and nested null-prototype records into it. A record type
-is structural, so there is no declaration to key the widening a layout's
-field gets: the binding that allocates it has to be held as the union of what
-is stored through every alias, which is a flow question across calls.
-
-**A union holding `object` beside arrays or records of its own**,
-`crypto.ts:40`, a miscompile older than this work.
-`{ [k: string]: P | A | O | object }` is a sum with two arrays, the alias's
-`A` and `object`'s `unknown[]`, and two records the same way, so a store of
-`[1, "x"]` reads back as `undefined`:
-
-```ts
-type P = string | boolean | number | null;
-type A = (P | O | A)[];
-type O = { [key: string]: P | A | O | object };
-const a: O | A | P = { a: [1, "x"] };
-console.log(a); // node: { a: [ 1, 'x' ] }, here: { a: undefined }
-```
-
-Hono's `JSONObject` is that type, and `JSON.stringify` of one is refused by
-name until a union with `object` in it holds every other object member as an
-`object` does, under one tag and the box.
-
-**An array with a property of its own**, `html.ts:38`:
-`StringBuffer & { callbacks }`, which takes the record a `String` object has,
-keyed by the array.
+**An instance's own method is not enumerated.** The slot is hidden, so
+`Object.keys`, a spread and `console.log` of an instance whose method was
+written over leave out the property node lists. Nothing in Hono's path
+enumerates a router. The slot needs its name back in the walks that list
+fields without giving it back to the lookups that find methods. A method
+written over in a class hierarchy, or one that is `async` or a generator, is
+refused by name.
 
 **Known stops.** `cloneRawRequest` after `c.req.json()` instantiates
 `json<BodyInit>`, whose parsed object is not a `BodyInit`, so the read stops
 where node carries the object on to `JSON.stringify`. Only the cache
-middleware calls it. Holding `body` as what it is stored rather than as its
-annotation is the fix, and it is the same flow question as `BodyData`.
+middleware calls it.
