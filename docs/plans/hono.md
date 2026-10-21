@@ -72,6 +72,25 @@ null-prototype object. A record type is structural, so there is no
 declaration to key the widening a layout's field gets, and the design is
 open.
 
+**A union holding `object` beside arrays or records of its own**, a miscompile
+found on the way and older than this work. `{ [k: string]: P | A | O | object
+}` is a sum with two arrays, the alias's `A` and `object`'s `unknown[]`, and
+two records the same way, so a store of `[1, "x"]` reads back as `undefined`:
+
+```ts
+type P = string | boolean | number | null;
+type A = (P | O | A)[];
+type O = { [key: string]: P | A | O | object };
+const a: O | A | P = { a: [1, "x"] };
+console.log(a); // node: { a: [ 1, 'x' ] }, here: { a: undefined }
+```
+
+Hono's `JSONObject` is that type, and `JSON.stringify` of one is refused by
+name until a union with `object` in it holds every other object member as an
+`object` does, under one tag and the box. The same family refuses
+`const x: string[] | object = ["a"]` with an internal error about the element
+representation fixpoint, which is the louder half of the one design.
+
 **The rest, one or two lines each.** A generic class declared inside a
 function body. `new Request(input, init)` with the init held in a `Request`.
 `match` with a pattern built at run time. `addEventListener` behind a

@@ -30,4 +30,22 @@ const fresh: Record<string, string> | Record<string, string[]> = {};
 fresh["k"] = ["v"];
 fresh["j"] = "w";
 console.log(fresh);
+
+// A read through one answers what any of its tables holds, the record of
+// either's values among them.
+type Result = [[string, Record<string, number>][], string[]] | [[string, Record<string, string>][]];
+function shown(v: any): string | undefined {
+  return typeof v === "number" ? `#${v}` : v;
+}
+function all(r: Result, i: number): string[] {
+  const out: string[] = [];
+  const entry = r[0][i];
+  if (!entry) return out;
+  for (const key of Object.keys(entry[1])) {
+    const got = shown(entry[1][key]);
+    if (got !== undefined) out.push(got);
+  }
+  return out;
+}
+console.log(all([[["h", { id: 0 }]], ["x"]], 0), all([[["h", { name: "s" }]]], 0));
 export {};

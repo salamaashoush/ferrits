@@ -5146,7 +5146,13 @@ impl<'a> Infer<'a> {
                 let joined = if vals.iter().all(|v| *v == first) {
                     first
                 } else {
-                    Ty::Sum(self.intern_sum(vals))
+                    // Joined as a union is, so a member that is itself a
+                    // union, the record of either's, gives its members.
+                    let mut parts = UnionParts::default();
+                    for v in vals {
+                        self.collect_member(v, &mut parts);
+                    }
+                    self.assemble_union(m.span, parts)
                 };
                 return joined.opt();
             }
