@@ -24,7 +24,7 @@ shrinking.
 
 ## What landed (2026-10-21)
 
-152 lines over 36 rules went to 56 over 21.
+152 lines over 36 rules went to 46 over 18.
 
 - A method called through a key that is a union of names, `raw[key]()`:
   typed once per name, the builder comparing the key. A generic method under
@@ -42,6 +42,8 @@ shrinking.
   each member's loop converts the element into it. An array literal under such
   a union takes the one member its nested literals fit.
 - A generic overload signature is a call shape, not a body.
+- A `String` object is a string with a flag and a property record, which is
+  what Hono's `HtmlEscapedString` is; `types.md` has the design.
 
 ## What is left, largest first
 
@@ -51,17 +53,6 @@ monomorphised class does not hold, a `ReadableStream<Uint8Array>` into a
 `ReadableStream<any>`, a `number` into Hono's `StatusCode` union, and flow
 answers infer gives where the check stage has already narrowed. Each is
 triaged against `tsc`'s rule; none is closed by widening the relation.
-
-**A branded string**, `utils/html.ts`, ten lines. `HtmlEscapedString` is
-`string & { isEscaped: true; callbacks?: ... }`, made by `new String(str)`
-with the two fields set on it, and read through `as` off values that are
-often primitives. The design: a `String` object is a `TS_STR_VIEW` string
-over its primitive, `pad_` carrying an object flag and `right` its property
-record, so every string operation keeps working on it. `string & L` stays a
-`string`. A property `L` declares is read off the record, `undefined` on a
-primitive, and a write to a primitive is node's `TypeError`. `typeof`,
-`instanceof String`, `===` identity and the printer ask the flag, and only in
-a program a scan finds `new String` in.
 
 **Narrowing a union of tuples by its length**, `args.length === 1`, which
 Effect's `fromIterator` and Hono's router results both want.
@@ -74,4 +65,5 @@ implementation signature, and each overload is a view of it.
 function body. `new Request(input, init)` with the init held in a `Request`.
 `match` with a pattern built at run time. `addEventListener` behind a
 `typeof` test. Spread arguments, `JSON.stringify` of a recursive sum, and an
-array with a property of its own (`StringBuffer & { callbacks }`).
+array with a property of its own (`StringBuffer & { callbacks }`), which
+takes the record a `String` object has, keyed by the array.

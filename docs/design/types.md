@@ -729,6 +729,35 @@ captures because it is a value the lambda records where this is built on entry
 by the body that owns it. An arrow that names it is refused where it is
 written.
 
+## A `String` object is a string with a flag
+
+`new String(v)` is an object everywhere `typeof`, `===`, `instanceof` and
+the printer look, and the string it wraps everywhere else. Hono builds every
+escaped fragment that way, `string & { isEscaped: true; callbacks?: ... }`,
+and hangs the two properties on it. A box would have cost every string
+operation a test for one, so the object is a `TS_STR_VIEW` of the primitive
+with `TS_STR_OBJECT` in the header's spare `pad_`. Every string operation
+reads it unchanged; the five that must tell it apart ask the flag, and only in
+a program a scan of its source finds `new String(` in
+(`Analysis::string_objects`). `ts_str_eq` asks it once the lengths agree, so
+`===` is identity for an object, and `==` takes `ts_str_loose_eq`, which
+compares contents unless both sides are objects. A conversion, `toString`,
+`String(o)`, a one-part template or a concatenation that would hand an operand
+back whole, answers the primitive.
+
+The properties live in one layout for the whole program, every field any
+`string & L` declares, each optional, collected where the intersection is
+lowered and fixed at the first read or write
+(`Analysis::string_props`). A `String` object's record is found through a
+thread-local table keyed by its header, made at the first write, released
+with the string, and printed through the layout's own inspector after
+`[String: '...']`. It keeps its insertion order as a layout written after its
+literal does. A read off a primitive is `undefined`, and a write to one is
+node's `TypeError`, `Cannot create property 'k' on string 'v'`. The check
+stage is told the same thing: with `string_objects` set, the `typeof` facts
+of a `string & L` with a non-empty `L` are a string's and an object's, where
+`tsc` drops the object half as a tag (`tests/conformance/string_object.ts`).
+
 ## What a sound answer is
 
 The three answers a checker can give for a construct it cannot lay out are a
