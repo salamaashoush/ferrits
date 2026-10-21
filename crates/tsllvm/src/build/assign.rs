@@ -1178,6 +1178,24 @@ impl<'a> Builder<'a> {
     }
 
     pub(in crate::build) fn assign(&mut self, a: &'a AssignmentExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        // `a = b = undefined` is worth `undefined` whatever `b` holds, which
+        // is what infer typed it, and a load of `b` would be `b`'s type.
+        let constant = match self.node_ty(a.node_id()) {
+            Ty::Undef if a.operator == AssignmentOperator::Assign => Some(Const::Undef),
+            Ty::Null if a.operator == AssignmentOperator::Assign => Some(Const::Null),
+            _ => None,
+        };
+        let stored = self.assign_value(a)?;
+        Ok(match constant {
+            Some(c) => {
+                self.emit(StmtKind::Eval(stored.0));
+                (RValue::Use(Operand::Const(c)), self.node_ty(a.node_id()), Repr::F64)
+            }
+            None => stored,
+        })
+    }
+
+    fn assign_value(&mut self, a: &'a AssignmentExpression<'a>) -> R<(RValue, Ty, Repr)> {
         // Taken rather than read, because the right hand side is built from
         // here and an assignment inside it answers for itself.
         let discard = std::mem::take(&mut self.discard);

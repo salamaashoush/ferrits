@@ -1868,6 +1868,11 @@ impl<'a> Infer<'a> {
                         // `heads.set(k, (head = read(k)))` hands over the
                         // promise where `head` may also be a string.
                         let widened = got.widen_lits();
+                        // Any target, since the value is the constant whatever
+                        // the place holds.
+                        if matches!(widened, Ty::Undef | Ty::Null) && self.compatible(&widened, &target) {
+                            return widened;
+                        }
                         if matches!(&a.left, AssignmentTarget::AssignmentTargetIdentifier(_))
                             && widened != target
                             && !matches!(widened.inner(), Ty::Never | Ty::Error | Ty::Any | Ty::Unknown)
