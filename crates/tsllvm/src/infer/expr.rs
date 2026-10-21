@@ -576,6 +576,12 @@ impl<'a> Infer<'a> {
                     return Some(m.clone());
                 }
             }
+            // Nothing written says which kind of record it is, an empty one or
+            // one holding values of more than one: the record of either, which
+            // is the table any of them may be stored into.
+            if let Some(either) = self.a.record_of_either(&members) {
+                return Some(either);
+            }
         }
         // The same question for an array literal: several array members and
         // one literal, and what it wrote is what says which. Taking the first
@@ -3974,6 +3980,17 @@ impl<'a> Infer<'a> {
                     let v = (**v).clone();
                     self.tc_expr(&m.expression, Some(&Ty::Str));
                     return v;
+                }
+                // A store through a union of records, which `tsc` checks
+                // against what any of them holds. The builder stores into the
+                // table the value is, and a table of the other kind stops.
+                if let Ty::Sum(_) = obj.inner()
+                    && let Some(members) = self.a.tagged_members(obj.inner())
+                    && members.iter().all(|m| matches!(m, Ty::Dict(_)))
+                    && let Some(Ty::Dict(either)) = self.a.record_of_either(&members)
+                {
+                    self.tc_expr(&m.expression, Some(&Ty::Str));
+                    return (*either).clone();
                 }
                 // `o[k] = v` where the key is known is the store `o.k = v`
                 // is, which is the read's rule written the other way round:

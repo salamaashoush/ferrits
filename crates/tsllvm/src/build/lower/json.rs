@@ -183,7 +183,7 @@ impl<'a> Builder<'a> {
         // rather than where the call is, the walk written out in place having
         // nowhere to stop. The one occurrence that is the function's own body
         // is the exception, which `json_defining` marks.
-        if matches!(ty, Ty::Shape(_) | Ty::Class(_)) && self.json_recursive(ty) {
+        if matches!(ty, Ty::Shape(_) | Ty::Class(_) | Ty::Sum(_)) && self.json_recursive(ty) {
             if self.json_defining.as_ref() == Some(ty) {
                 self.json_defining = None;
             } else {
@@ -338,8 +338,12 @@ impl<'a> Builder<'a> {
                 self.emit(StmtKind::Eval(call));
                 return Ok(());
             }
+            // The cell holds no box of its own, but what it holds may: an array
+            // of another union's values is handed to the walk as boxes, which
+            // the program's writer for them writes.
             Ty::Sum(i) if self.a.cell_sum == Some(*i) => {
-                let call = self.rt_call("ts_json_unknown", vec![w.clone(), v, Operand::Const(Const::Null)], Ty::Void, Repr::Int);
+                let described = self.json_described_writer(span)?;
+                let call = self.rt_call("ts_json_unknown", vec![w.clone(), v, described], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(call));
                 return Ok(());
             }
@@ -769,7 +773,10 @@ impl<'a> Builder<'a> {
             match from {
                 Ty::Array(e) | Ty::Dict(e) | Ty::Set(e) | Ty::Promise(e) => reaches(b, e, target, seen),
                 Ty::Tuple(items) => items.iter().any(|i| reaches(b, i, target, seen)),
-                Ty::Sum(u) => b.a.sums[*u as usize].members.clone().iter().any(|m| reaches(b, m, target, seen)),
+                Ty::Sum(u) => {
+                    seen.push(from.clone());
+                    b.a.sums[*u as usize].members.clone().iter().any(|m| reaches(b, m, target, seen))
+                }
                 Ty::Union(u) => b.a.unions[*u as usize].members.clone().iter().any(|(_, owner)| reaches(b, &b.a.member_ty(owner), target, seen)),
                 Ty::Shape(_) | Ty::Class(_) => {
                     seen.push(from.clone());
@@ -785,6 +792,7 @@ impl<'a> Builder<'a> {
     /// `toJSON` answers where it has one.
     fn json_members(&self, ty: &Ty) -> Vec<Ty> {
         match ty {
+            Ty::Sum(u) => self.a.sums.get(*u as usize).map(|s| s.members.clone()).unwrap_or_default(),
             Ty::Shape(i) => self.a.shapes.get(*i as usize).map(|s| s.fields.iter().map(|f| f.ty.clone()).collect()).unwrap_or_default(),
             Ty::Class(c) => {
                 let Some(ci) = self.a.classes.get(c) else { return Vec::new() };
@@ -845,11 +853,19 @@ impl<'a> Builder<'a> {
             _ => "Object".to_string(),
         };
         let ctor = Operand::Const(Const::Str(self.intern(&ctor)));
-        let enter = self.rt_call("ts_json_enter", vec![w.clone(), v.clone(), ctor], Ty::Void, Repr::Int);
-        self.emit(StmtKind::Eval(enter));
+        // A sum is no object of its own: what it holds is, and an array or a
+        // record among its members opens itself where it is written, so only
+        // a layout or a class is entered here.
+        let object = !matches!(ty, Ty::Sum(_));
+        if object {
+            let enter = self.rt_call("ts_json_enter", vec![w.clone(), v.clone(), ctor], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(enter));
+        }
         let built = self.json_write(&w, v, ty, Repr::F64, span);
-        let leave = self.rt_call("ts_json_leave", vec![w], Ty::Void, Repr::Int);
-        self.emit(StmtKind::Eval(leave));
+        if object {
+            let leave = self.rt_call("ts_json_leave", vec![w], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(leave));
+        }
         self.terminate(Term::Return(None));
         (self.json_compact, self.json_tracking, self.json_key, self.json_defining) = outer;
         let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));

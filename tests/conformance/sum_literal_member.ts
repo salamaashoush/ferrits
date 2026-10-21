@@ -92,10 +92,11 @@ function inline(multi: boolean, k: string): string {
 
 console.log(inline(false, "a"), inline(true, "a"), inline(true, "zz"));
 
-// Writing through one is refused. `tsc` takes `results[name] = []` on this
-// type, the write being checked against the union rather than against what the
-// cell turns out to hold, and there is no store to emit for the half where the
-// value does not fit: a `string[]` into the map of strings is a wrong store
-// rather than a wrong type.
+// Writing through one goes into the table the value is. `tsc` takes
+// `results[name] = []` on this type, the write checked against the union, so
+// the union has a third member, the record of either, which a table made where
+// the union is wanted is and which takes any of them. A table of one kind given
+// a value of the other stops rather than storing a word its slots do not hold:
+// `tests/conformance/record_union_store.ts`.
 
 export {};

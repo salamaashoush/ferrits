@@ -273,6 +273,8 @@ pub trait Ret {
     /// The members of a tagged value, which `Object.keys` over an `unknown`
     /// narrowed to an object reads to know it holds a record or a box.
     fn tagged_members(&self, _t: &Ty) -> Option<Vec<Ty>> { None }
+    /// The record of either in a union of records, `Analysis::record_of_either`.
+    fn record_of_either(&self, _t: &Ty) -> Option<Ty> { None }
     /// A type as a message names it, with the program's own names for its
     /// layouts and unions rather than their numbers.
     fn show(&self, t: &Ty) -> String { t.to_string() }

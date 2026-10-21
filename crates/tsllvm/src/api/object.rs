@@ -263,6 +263,8 @@ fn create_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     // record of `never`, which what fills it first decides.
     Ok(match r.wanted().as_ref().map(Ty::inner) {
         Some(t @ Ty::Dict(_)) => t.clone(),
+        // A union of records, of which an empty table is the record of either.
+        Some(t @ Ty::Sum(_)) if let Some(either) = r.record_of_either(t) => either,
         // A layout every field of which may be absent, which an empty object
         // is one of: the same fields made without a prototype, which is the
         // layout's twin interned apart from it.

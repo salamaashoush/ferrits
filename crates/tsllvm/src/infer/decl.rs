@@ -3372,6 +3372,27 @@ impl<'a> Infer<'a> {
             self.cells += 1;
             return Ty::Sum(self.cell_sum());
         }
+        // Two records of different values have the record of either beside
+        // them. A record is a table, and that every value in one is a string
+        // or every value an array is a fact about what the program put there,
+        // which no table carries: Hono's query parser is one `Record<string,
+        // string> | Record<string, string[]>` made empty and filled one way or
+        // the other. A table made where the union is wanted is the third, so a
+        // store of either value has somewhere to go.
+        let records: Vec<Ty> = members.iter().filter_map(|m| match m {
+            Ty::Dict(v) if !matches!(**v, Ty::Unknown | Ty::Any) => Some((**v).clone()),
+            _ => None,
+        }).collect();
+        if records.len() >= 2 {
+            let mut parts = UnionParts::default();
+            for v in records {
+                self.collect_member(v, &mut parts);
+            }
+            let either = Ty::Dict(Arc::new(self.assemble_union(span, parts)));
+            if !members.contains(&either) {
+                members.push(either);
+            }
+        }
         match members.len() {
             0 => match (n.null, n.undef) {
                 (false, false) => Ty::Never,

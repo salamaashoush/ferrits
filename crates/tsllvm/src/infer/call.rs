@@ -174,6 +174,9 @@ impl crate::api::Ret for RetCtx<'_, '_> {
         self.inf.a.shapes[shape as usize].fields.clone()
     }
     fn tagged_members(&self, t: &Ty) -> Option<Vec<Ty>> { self.inf.a.tagged_members(t) }
+    fn record_of_either(&self, t: &Ty) -> Option<Ty> {
+        self.inf.a.record_of_either(&self.inf.a.tagged_members(t)?)
+    }
     fn show(&self, t: &Ty) -> String { self.inf.a.show(t).to_string() }
     fn keys_of(&self, shape: u32) -> Vec<String> {
         self.inf.a.shapes[shape as usize].keys.clone()
@@ -900,21 +903,6 @@ impl<'a> Infer<'a> {
         if absent { Ty::Str.opt() } else { Ty::Str }
     }
 
-    /// Whether a type is built out of another, which is how a recursive one
-    /// is recognised without descending into it.
-    fn mentions(t: &Ty, of: &Ty) -> bool {
-        if t == of {
-            return true;
-        }
-        match t {
-            Ty::Array(e) | Ty::Dict(e) | Ty::Set(e) | Ty::Promise(e) | Ty::Opt(e, _) => {
-                Self::mentions(e, of)
-            }
-            Ty::Map(k, v) => Self::mentions(k, of) || Self::mentions(v, of),
-            Ty::Tuple(es) => es.iter().any(|e| Self::mentions(e, of)),
-            _ => false,
-        }
-    }
 
     /// Why this type cannot be written as JSON, or `None`.
     ///
@@ -1007,17 +995,26 @@ impl<'a> Infer<'a> {
                 if inner == Ty::Unknown || Some(&inner) == self.a.cell_sum.map(Ty::Sum).as_ref() {
                     return None;
                 }
-                // A sum reached again through another is made of itself as
-                // surely as one naming itself, and the walk has no end either.
+                // A sum made of itself is written by a function of its own,
+                // which calls itself where the sum holds another: what is
+                // asked here is only whether each shape it holds is writable,
+                // and meeting the sum again is meeting what is being asked.
                 let mark = match inner {
                     Ty::Sum(i) => u32::MAX / 2 - i,
                     _ => u32::MAX / 2,
                 };
-                if members.iter().any(|m| Self::mentions(m, &inner)) || seen.contains(&mark) {
-                    return Some(format!(
-                        "`JSON.stringify` of a `{inner}` needs a writer that calls itself, \
-                         because a `{inner}` may hold another one; narrow it first"
-                    ));
+                if seen.contains(&mark) {
+                    // Except one that also holds the described box: `object`
+                    // in a recursive alias leaves the alias's own arrays under
+                    // the tags of `unknown`'s cell, which the walk that writes
+                    // a box cannot read back.
+                    if members.contains(&Ty::Described) {
+                        return Some(format!(
+                            "`JSON.stringify` of a `{inner}`, which holds itself and `object` beside it, \
+                             is not built: narrow it to one of its shapes first"
+                        ));
+                    }
+                    return None;
                 }
                 seen.push(mark);
                 let found = members.iter().find_map(|m| self.json_unwritable(m, seen));
@@ -7028,6 +7025,31 @@ impl<'a> Infer<'a> {
             self.a.identity_calls.insert((self.scope, c.node_id()));
             return self.tc_expr(arg, hint);
         }
+        // `Array.prototype.map.call(bytes, f)`, the method lent to a value that
+        // is not an array: node makes a new array of what `f` answers for each
+        // element in order, which is `Array.from(bytes, f)` with the same two
+        // arguments. A callback that takes the receiver third is handed the
+        // value itself there, which no copy is.
+        if let Some((method, array)) = array_prototype_call(&c.callee)
+            && self.sym_of(array).is_none()
+        {
+            if method != "map" {
+                self.err(c.span, format!("`Array.prototype.{method}.call` is not built; `Array.from` and the method are"));
+                return Ty::Error;
+            }
+            if let Some(cb) = c.arguments.get(1).and_then(|a| a.as_expression())
+                && match cb.without_parentheses() {
+                    Expression::ArrowFunctionExpression(f) => f.params.items.len() > 2 || f.params.rest.is_some(),
+                    Expression::FunctionExpression(f) => f.params.items.len() > 2 || f.params.rest.is_some(),
+                    _ => false,
+                }
+            {
+                self.err(cb.span(), "`Array.prototype.map.call` hands its callback the value it was lent to as the third argument, which is not built; read it from the outer binding instead");
+                return Ty::Error;
+            }
+            self.a.array_prototype_maps.insert((self.scope, c.node_id()));
+            return self.tc_array_from(c, hint);
+        }
         if let Some((generic, public)) = self.generic_alias(&c.callee) {
             if let Some(symbol) = self.value_symbol(&c.callee) { self.a.captured.insert(symbol); }
             if self.cur_fn.is_none()
@@ -8789,4 +8811,16 @@ fn flat_map_answer(cb: &Expression<'_>, want: Option<Ty>) -> Ty {
 fn returns_list(stmts: &[Statement<'_>]) -> bool {
     stmts.iter().any(|s| matches!(s, Statement::ReturnStatement(r)
         if r.argument.as_ref().is_some_and(|e| matches!(e.without_parentheses(), Expression::ArrayExpression(_)))))
+}
+
+/// The method of `Array.prototype.M.call(...)`, where the callee is written so.
+pub(crate) fn array_prototype_call<'x, 'a>(callee: &'x Expression<'a>) -> Option<(&'x str, &'x IdentifierReference<'a>)> {
+    let Expression::StaticMemberExpression(call) = callee else { return None };
+    if call.property.name != "call" {
+        return None;
+    }
+    let Expression::StaticMemberExpression(method) = &call.object else { return None };
+    let Expression::StaticMemberExpression(proto) = &method.object else { return None };
+    let Expression::Identifier(array) = &proto.object else { return None };
+    (array.name == "Array" && proto.property.name == "prototype").then_some((method.property.name.as_str(), &**array))
 }

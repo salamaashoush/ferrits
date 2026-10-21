@@ -932,6 +932,19 @@ impl TypeRelation<'_> {
             {
                 self.asserted(&Ty::Unknown, want).map(|read| Asserted::Erased(Box::new(read)))
             }
+            // A function asserted to another signature, `f as (url: string) =>
+            // R` over one that takes a flag as well and answers more. The
+            // adapter between the two reads each argument and the answer as an
+            // assertion reads them, and hands a parameter the call left off
+            // `undefined`, so what is asserted is tested where each is read.
+            (Ty::Fn(g), Ty::Fn(w))
+                if !g.construct && !w.construct && !g.any && !w.any
+                    && g.min_args <= w.params.len()
+                    && w.params.iter().zip(g.params.iter()).all(|(to, from)| self.compatible(to, from) || self.asserted(to, from).is_some())
+                    && (self.compatible(&g.ret, &w.ret) || self.asserted(&g.ret, &w.ret).is_some()) =>
+            {
+                Some(Asserted::Widened)
+            }
             (Ty::Sum(_) | Ty::Union(_), _) => {
                 let members: Vec<(Ty, Asserted)> = self.members_of(got).into_iter()
                     .filter(|member| !matches!(member, Ty::Described | Ty::Null | Ty::Undef))

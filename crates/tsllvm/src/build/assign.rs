@@ -919,6 +919,62 @@ impl<'a> Builder<'a> {
     /// property for each: a switch on the key, a branch a property, each the
     /// store or the read `o.name` would be. What the checker allowed is one
     /// type across the set, so every branch converts to the same value.
+    /// `results[name] = v` through a union of records: the table the value is
+    /// takes the store at its own value type. The record of either takes any
+    /// of them, and a record of one kind given a value of another stops, as a
+    /// value read at a type it is not does, rather than storing a word its
+    /// slots do not hold.
+    fn assign_record_union(&mut self, a: &'a AssignmentExpression<'a>) -> R<Option<(RValue, Ty, Repr)>> {
+        let Some(m) = computed_target(&a.left) else { return Ok(None) };
+        let Some(held) = self.node_ty_opt(m.object.node_id()).map(|t| t.inner().clone()) else { return Ok(None) };
+        if !matches!(held, Ty::Sum(_)) {
+            return Ok(None);
+        }
+        let Some(members) = self.a.tagged_members(&held) else { return Ok(None) };
+        if !members.iter().all(|m| matches!(m, Ty::Dict(_))) {
+            return Ok(None);
+        }
+        let Some(Ty::Dict(either)) = self.a.record_of_either(&members) else { return Ok(None) };
+        let want = (*either).clone().opt();
+        let span = m.span;
+        let (orv, ot, or_) = self.expr(&m.object)?;
+        let recv = self.materialise(orv, ot, or_);
+        let (krv, kt, kr) = self.expr(&m.expression)?;
+        let key = self.materialise(krv, kt.clone(), kr);
+        let key = self.to_string_op(key, &kt, kr, m.expression.span())?;
+        let read_ty = want.clone();
+        let read = &mut |b: &mut Self| -> R<(RValue, Ty, Repr)> {
+            let k = key.clone();
+            b.dispatch_members(recv.clone(), &held, read_ty.clone(), Repr::F64, span, |b, table, member| {
+                let Ty::Dict(v) = member else { unreachable!("every member is a record") };
+                let got = (*v).clone().opt();
+                Ok((b.dict_get(table, k.clone(), &v, got.clone(), Repr::F64), got, Repr::F64))
+            })
+        };
+        let stored = want.clone();
+        let write = &mut |b: &mut Self, v: Operand| -> R<()> {
+            let k = key.clone();
+            let (rv, _, _) = b.dispatch_members(recv.clone(), &held, Ty::Void, Repr::Int, span, |b, table, member| {
+                let Ty::Dict(slot) = member else { unreachable!("every member is a record") };
+                match b.asserted(&stored, &slot) {
+                    Some(plan) => {
+                        let value = b.read_asserted(&plan, v.clone(), &stored, Repr::F64, &slot, Repr::F64)?;
+                        b.dict_set_at(table, k.clone(), value, &slot);
+                    }
+                    None => {
+                        b.stop_asserting();
+                        let after = b.fresh();
+                        b.start(after);
+                    }
+                }
+                Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+            })?;
+            b.emit(StmtKind::Eval(rv));
+            Ok(())
+        };
+        self.through_accessor(a, (want, Repr::F64), read, write).map(Some)
+    }
+
     fn assign_keyed_set(&mut self, a: &'a AssignmentExpression<'a>) -> R<Option<(RValue, Ty, Repr)>> {
         let Some(m) = computed_target(&a.left) else { return Ok(None) };
         let Some(crate::infer::IndexKey::Set(names)) = self.a.index_plan(self.scope, m.expression.node_id()).cloned()
@@ -1040,6 +1096,7 @@ impl<'a> Builder<'a> {
         if let Some(result) = self.detached_write(a)? { return Ok(result); }
         if let Some(result) = self.assign_string_property(a)? { return Ok(result); }
         if let Some(result) = self.assign_property_operation(a)? { return Ok(result); }
+        if let Some(result) = self.assign_record_union(a)? { return Ok(result); }
         if let Some(result) = self.assign_keyed_set(a)? { return Ok(result); }
         // A property backed by a setter is a call, not a store, so the target
         // is resolved before anything asks for a place it does not have.

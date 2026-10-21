@@ -1187,6 +1187,25 @@ impl Analysis {
         }
     }
 
+    /// Among a union's members, the record of either: the one record whose
+    /// values hold what every other record's do. A table made where the union
+    /// is wanted is that one, since nothing yet says which kind it will hold,
+    /// and it is the one a store of any of them goes into.
+    pub fn record_of_either(&self, members: &[Ty]) -> Option<Ty> {
+        let records: Vec<&Arc<Ty>> = members.iter().filter_map(|m| match m {
+            Ty::Dict(v) if !matches!(**v, Ty::Unknown | Ty::Any) => Some(v),
+            _ => None,
+        }).collect();
+        if records.len() < 2 {
+            return None;
+        }
+        let parts = |v: &Ty| self.tagged_members(v.inner()).unwrap_or_else(|| vec![v.inner().clone()]);
+        records.iter().find(|cand| {
+            let held = parts(cand);
+            records.iter().all(|r| r == *cand || parts(r).iter().all(|p| held.contains(p)))
+        }).map(|v| Ty::Dict(Arc::clone(v)))
+    }
+
     /// Whether a layout is `ArrayBufferView` as the platform declares it: the
     /// buffer, and where in it the view starts and how far it runs.
     pub fn is_buffer_view(&self, shape: u32) -> bool {
@@ -2571,6 +2590,9 @@ pub struct Analysis {
     /// typed against the array of the members' elements, and made by a
     /// switch on the member.
     pub array_union_calls: HashSet<(u32, NodeId)>,
+    /// `Array.prototype.map.call(source, f)`, by the call, which is
+    /// `Array.from(source, f)` with the same arguments.
+    pub array_prototype_maps: HashSet<(u32, NodeId)>,
     /// Whether the program makes `String` objects, so that a `string` may be
     /// one: `typeof`, `===` and `instanceof String` ask the value then.
     pub string_objects: bool,

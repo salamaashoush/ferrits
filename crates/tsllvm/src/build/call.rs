@@ -804,6 +804,10 @@ impl<'a> Builder<'a> {
             return Ok(self.convert(rv, t, r, &ty, repr));
         }
 
+        if self.a.array_prototype_maps.contains(&(self.scope, node)) {
+            return self.array_from(c, ty, repr, c.span);
+        }
+
         // One instance of a generic function declared in a body: its own
         // body, with the environment of the closure the declaration made.
         if let Some(call) = self.a.local_calls.get(&(self.scope, node)).cloned()
