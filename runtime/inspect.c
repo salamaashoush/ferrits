@@ -93,6 +93,11 @@ typedef struct {
   // An error, whose base is its stack: with no property after it the stack is
   // all node writes, where any other empty object still writes its braces.
   int bare;
+  // Formatted as a class's own `inspect` formats its fields, a fresh object
+  // whose result is then placed here: undici's `Headers`, `ReadableStream` and
+  // `Response` do this, so whether one fits on a line is asked at indentation
+  // zero and without the class's name in front of the brace.
+  int fresh;
 } Frame;
 
 static _Thread_local Frame stack[32];
@@ -147,6 +152,24 @@ static void emit_entry(const char *body, size_t n) {
     return;
   }
   ents_push(arena_put(body, n), n);
+}
+
+// The same for a value already in the arena, by its offset: reserving room
+// for the key may move the arena, and a pointer into it taken before would
+// then copy from freed memory. A nested object long enough to grow the arena
+// as it was attached printed as NUL bytes.
+static void emit_arena_entry(size_t body_off, size_t n) {
+  if (has_pending) {
+    arena_reserve(pending_len + n);
+    size_t off = arena.len;
+    memcpy(arena.data + off, arena.data + pending_off, pending_len);
+    memcpy(arena.data + off + pending_len, arena.data + body_off, n);
+    arena.len += pending_len + n;
+    has_pending = 0;
+    ents_push(off, pending_len + n);
+    return;
+  }
+  ents_push(body_off, n);
 }
 
 void ts_ins_word(TsString *s) {
@@ -475,6 +498,7 @@ void ts_ins_begin(int32_t kind) {
   f->more = 0;
   f->depth = 0;
   f->bare = 0;
+  f->fresh = 0;
   f->key_off = pending_off;
   f->key_len = pending_len;
   f->has_key = has_pending;
@@ -511,6 +535,18 @@ void ts_ins_stack(TsString *text) {
 }
 
 void ts_ins_more(int64_t n) { stack[top].more = n; }
+
+void tsi_ins_fresh(void) { stack[top].fresh = 1; }
+
+// A class's own `inspect` is called whatever depth it is reached at and
+// formats its fields with the whole of `depth` again, so its printer moves the
+// limit to start where it opens and puts it back after: node prints a
+// `Response` three objects deep in full rather than as `[Response]`.
+int32_t tsi_ins_restart_depth(void) {
+  int32_t was = depth_limit;
+  depth_limit = top + 1 + was;
+  return was;
+}
 
 static int has_newline(size_t first, size_t n);
 
@@ -741,7 +777,7 @@ static size_t render(Frame *f, size_t indent, char **out) {
   // merely wide. `compact: false` is not a number, so under it node never
   // reaches this at all and every frame takes the form below.
   if (!expand_mode && f->depth < INS_COMPACT && !grouped) {
-    size_t start = n + indent + 1 + f->pre_len + f->base_len + 10;
+    size_t start = f->fresh ? n + 1 + f->base_len + 10 : n + indent + 1 + f->pre_len + f->base_len + 10;
     // `isBelowBreakLength` refuses a base with a line break in it, which is
     // an error whose stack runs over several lines.
     int base_breaks = f->base_len && memchr(arena.data + f->base_off, '\n', f->base_len);
@@ -833,7 +869,7 @@ void ts_ins_end(void) {
     ents_push(off, len);
     return;
   }
-  emit_entry(arena.data + off, len);
+  emit_arena_entry(off, len);
 }
 
 // One line of a stack's frames.

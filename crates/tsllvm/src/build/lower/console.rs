@@ -1130,6 +1130,18 @@ impl<'a> Builder<'a> {
             }
             Ty::Class(class) => self.ins_class_called(o, &class)?,
             Ty::Fn(_) => self.ins_function(o)?,
+            // node's own classes, printed by the runtime that holds what each
+            // field reads: a body is described rather than made, so printing
+            // a response leaves it to be read.
+            Ty::Response | Ty::Headers | Ty::ReadableStream(_) => {
+                let helper = match ty.inner() {
+                    Ty::Response => "ts_ins_response",
+                    Ty::Headers => "ts_ins_headers",
+                    _ => "ts_ins_stream",
+                };
+                let rv = self.rt_call(helper, vec![o], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+            }
             // A view prints as the value it holds, which is the value's own
             // type and every property it has.
             Ty::Iface(view) => self.view_walk(o, view, crate::build::witness::PropertyAccess::Inspect),

@@ -2337,3 +2337,48 @@ TsStream *ts_stream_pipe_through(TsStream *s, TsTransform *t) {
   pipe_start(s, w, 0);
   return ts_transform_readable(t);
 }
+
+// ------------------------------------------------------------ inspection
+//
+// How node's `util.inspect` prints a stream: its lock, its state and whether
+// it is a byte stream, which a body always is and a stream a program made is
+// not. A cancelled stream reads as closed there, nothing being left to read.
+void ts_ins_brace(TsString *name);
+void ts_ins_begin(int32_t kind);
+void ts_ins_key(TsString *s);
+void ts_ins_bool(int32_t b);
+void ts_ins_str(TsString *s);
+void ts_ins_word(TsString *s);
+void ts_ins_end(void);
+void tsi_ins_fresh(void);
+int32_t ts_ins_limit(int32_t limit);
+int32_t tsi_ins_restart_depth(void);
+
+static void ins_lit(void (*put)(TsString *), const char *text) {
+  TsString *s = ts_str_new_lit(text);
+  put(s);
+  ts_str_drop(s);
+}
+
+// The fields of a stream that is there, or of the one a body that has not
+// been asked for yet would be: unlocked and readable, or where the body was
+// read some other way, locked by that reader and closed; bytes either way.
+void tsi_ins_stream_parts(const TsStream *s, int32_t bytes, int32_t read) {
+  int32_t limit = tsi_ins_restart_depth();
+  ins_lit(ts_ins_brace, "ReadableStream ");
+  ts_ins_begin(0);
+  tsi_ins_fresh();
+  ins_lit(ts_ins_key, "locked");
+  ts_ins_bool(s ? s->locked : read);
+  ins_lit(ts_ins_key, "state");
+  const char *state = read ? "closed" : "readable";
+  if (s && s->state == STREAM_ERRORED) state = "errored";
+  else if (s && (s->state == STREAM_CLOSED || s->state == STREAM_CANCELLED)) state = "closed";
+  ins_lit(ts_ins_str, state);
+  ins_lit(ts_ins_key, "supportsBYOB");
+  ts_ins_bool(s ? s->count_bytes : bytes);
+  ts_ins_end();
+  ts_ins_limit(limit);
+}
+
+void ts_ins_stream(TsStream *s) { tsi_ins_stream_parts(s, 0, 0); }

@@ -43,6 +43,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_ins_int", "void", &["i64"], Flag::NOUNWIND),
     rt("ts_ins_bool", "void", &["i32"], Flag::NOUNWIND),
     rt("ts_ins_end", "void", &[], Flag::NOUNWIND),
+    rt("ts_ins_response", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_ins_headers", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_ins_stream", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_ins_take", "ptr", &[], Flag::NOUNWIND),
     // `console.table` inspects each cell with no line-break budget, which is
     // node's `breakLength: Infinity` for that call.

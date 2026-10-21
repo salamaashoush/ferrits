@@ -2461,3 +2461,83 @@ TsMessage *ts_msg_destroy(TsMessage *m) {
   }
   return m;
 }
+
+// ------------------------------------------------------------ inspection
+//
+// `Headers { 'content-type': 'text/plain' }`, `Response { status, ... }` and
+// `Request { method, url, ... }` in the order node's own classes list them.
+void ts_ins_brace(TsString *name);
+void ts_ins_begin(int32_t kind);
+void ts_ins_key(TsString *s);
+void ts_ins_bool(int32_t b);
+void ts_ins_num(double x);
+void ts_ins_str(TsString *s);
+void ts_ins_word(TsString *s);
+void ts_ins_end(void);
+void tsi_ins_fresh(void);
+int32_t ts_ins_limit(int32_t limit);
+int32_t tsi_ins_restart_depth(void);
+void tsi_ins_stream_parts(const TsStream *s, int32_t bytes, int32_t read);
+
+static void ins_text(void (*put)(TsString *), const char *text) {
+  TsString *s = ts_str_new_lit(text);
+  put(s);
+  ts_str_drop(s);
+}
+
+static void ins_owned(void (*put)(TsString *), TsString *s) {
+  put(s);
+  ts_str_drop(s);
+}
+
+void ts_ins_headers(TsHeaders *h) {
+  int32_t limit = tsi_ins_restart_depth();
+  ins_text(ts_ins_brace, "Headers ");
+  ts_ins_begin(0);
+  tsi_ins_fresh();
+  TsArray *rows = h ? ts_headers_entries(h) : NULL;
+  for (int64_t i = 0; rows && i < rows->len; i++) {
+    TsArray *pair = ts_load_ptr(rows->data + i * TS_PTR);
+    ts_ins_key(ts_load_ptr(pair->data));
+    ts_ins_str(ts_load_ptr(pair->data + TS_PTR));
+  }
+  if (rows) ts_array_drop(rows);
+  ts_ins_end();
+  ts_ins_limit(limit);
+}
+
+// The body is described rather than asked for: asking makes the stream, and
+// node's inspection reads the getter without disturbing anything, so a body
+// printed before it is read is still there to read.
+void ts_ins_response(TsMessage *m) {
+  int32_t limit = tsi_ins_restart_depth();
+  ins_text(ts_ins_brace, "Response ");
+  ts_ins_begin(0);
+  tsi_ins_fresh();
+  ins_text(ts_ins_key, "status");
+  ts_ins_num((double)m->status);
+  ins_text(ts_ins_key, "statusText");
+  ins_owned(ts_ins_str, ts_msg_status_text(m));
+  ins_text(ts_ins_key, "headers");
+  ts_ins_headers(m->headers);
+  ins_text(ts_ins_key, "body");
+  if (m->stream || m->filler) {
+    tsi_ins_stream_parts(m->stream, 1, 0);
+  } else if (m->body || m->raw) {
+    tsi_ins_stream_parts(NULL, 1, body_disturbed(m));
+  } else {
+    ins_text(ts_ins_word, "null");
+  }
+  ins_text(ts_ins_key, "bodyUsed");
+  ts_ins_bool(body_disturbed(m));
+  ins_text(ts_ins_key, "ok");
+  ts_ins_bool(ts_msg_ok(m));
+  ins_text(ts_ins_key, "redirected");
+  ts_ins_bool(m->redirected);
+  ins_text(ts_ins_key, "type");
+  ins_owned(ts_ins_str, ts_msg_type(m));
+  ins_text(ts_ins_key, "url");
+  ins_owned(ts_ins_str, ts_msg_url(m));
+  ts_ins_end();
+  ts_ins_limit(limit);
+}
