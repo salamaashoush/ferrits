@@ -2773,7 +2773,15 @@ impl<'a> Builder<'a> {
         self.body.is_async
             && !self.body.is_generator
             && !matches!(self.body.ret.0.inner(), Ty::Promise(_))
-            && matches!(self.node_ty_opt(e.node_id()), Some(Ty::Promise(_)))
+            && match self.node_ty_opt(e.node_id()) {
+                Some(Ty::Promise(_)) => true,
+                // A promise or a value, `Response | Promise<Response>`, which
+                // the tag says which of when it is returned.
+                Some(t @ Ty::Sum(_)) => {
+                    self.a.tagged_members(&t).is_some_and(|ms| ms.iter().any(|m| matches!(m, Ty::Promise(_))))
+                }
+                _ => false,
+            }
     }
 
     /// `return promise` out of an `async` body.
@@ -2787,6 +2795,9 @@ impl<'a> Builder<'a> {
     pub(in crate::build) fn return_adopting(&mut self, e: &'a Expression<'a>) -> R<()> {
         let (ty, repr) = self.body.ret.clone();
         let (rv, held, r) = self.expr(e)?;
+        if let Ty::Sum(_) = held.inner() {
+            return self.return_adopting_member(rv, held, r, e.span());
+        }
         let Ty::Promise(settles) = held.clone() else {
             return err(self.file, e.span(), "this `return` adopts a promise, and its value is not one");
         };
@@ -2816,6 +2827,53 @@ impl<'a> Builder<'a> {
         };
         self.unwind = handlers;
         self.terminate(Term::Return(answer));
+        self.stop();
+        Ok(())
+    }
+
+    /// `return x` out of an `async` body where `x` may be a promise or a
+    /// value: a promise is waited on after the body has left, as one returned
+    /// alone is, and anything else is the answer as it stands.
+    fn return_adopting_member(&mut self, rv: RValue, held: Ty, r: Repr, span: Span) -> R<()> {
+        let (ty, repr) = self.body.ret.clone();
+        let value = self.owned(rv, held.clone(), r);
+        self.run_cleanups(0)?;
+        let handlers = std::mem::take(&mut self.unwind);
+        let of = held.inner().clone();
+        let built = self.dispatch_members(value, &of, Ty::Void, Repr::Int, span, |b, member_value, member| {
+            let answer = match &member {
+                Ty::Promise(settles) => {
+                    b.await_turn();
+                    let bits = b.body.new_temp(Ty::Num, Repr::Int);
+                    let joined = b.fresh();
+                    let unwind = b.unwind_target();
+                    b.terminate(Term::Await { promise: member_value.clone(), dest: Some(Place::Local(bits)), ret: joined, unwind });
+                    b.start(joined);
+                    if ty == Ty::Void {
+                        None
+                    } else {
+                        let settled = b.unpack_promise_value(member_value, Operand::Copy(Place::Local(bits)), settles, Repr::F64)?;
+                        let (rv, t, r) = b.convert(RValue::Use(settled), (**settles).clone(), Repr::F64, &ty, repr);
+                        Some(b.materialise(rv, t, r))
+                    }
+                }
+                other if ty == Ty::Void => {
+                    let _ = other;
+                    None
+                }
+                other => {
+                    let (rv, t, r) = b.convert(RValue::Use(member_value), other.clone(), Repr::F64, &ty, repr);
+                    Some(b.materialise(rv, t, r))
+                }
+            };
+            b.terminate(Term::Return(answer));
+            let after = b.fresh();
+            b.start(after);
+            Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+        });
+        self.unwind = handlers;
+        built?;
+        self.terminate(Term::Unreachable);
         self.stop();
         Ok(())
     }

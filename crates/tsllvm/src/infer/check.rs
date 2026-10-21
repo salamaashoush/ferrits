@@ -794,7 +794,15 @@ impl<'a> Infer<'a> {
     /// Whether an `async` body answering `got` where it declares `want`
     /// hands its promise a promise to adopt: one of what it declares.
     pub(super) fn adopted_return(&mut self, got: &Ty, want: &Ty) -> bool {
-        matches!(got, Ty::Promise(settles) if **settles == *want || self.compatible(settles, want))
+        if matches!(got, Ty::Promise(settles) if **settles == *want || self.compatible(settles, want)) {
+            return true;
+        }
+        // A promise or a value, each of which the body answers with what it
+        // settles to.
+        matches!(got.inner(), Ty::Sum(_))
+            && self.a.tagged_members(got.inner()).is_some_and(|ms| ms.iter().any(|m| matches!(m, Ty::Promise(_))))
+            && !got.is_opt()
+            && self.awaited_union(got, oxc_span::Span::default()).is_some_and(|settled| self.compatible(&settled, want))
     }
 
     fn tc_function(&mut self, f: &'a Function<'a>) {
