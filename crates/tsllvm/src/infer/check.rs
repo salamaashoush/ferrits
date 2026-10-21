@@ -1260,6 +1260,12 @@ impl<'a> Infer<'a> {
         if matches!(w, Ty::Sum(_)) && self.type_relation().asserted(got, w).is_some() {
             return true;
         }
+        // A promise is the read `x as Promise<T>` makes, which is what records
+        // the view each boxed promise settles through: one the program boxed
+        // as a `Promise<unknown>` settles with a cell, read here as a `T`.
+        if let Ty::Promise(_) = w {
+            return self.type_relation().asserted(got, w).is_some();
+        }
         let reads = !matches!(w, Ty::Sum(_) | Ty::Unknown | Ty::Never | Ty::Void | Ty::Described)
             && crate::ty::unknown_member_for(w).is_some();
         // Every layout the read builds keeps the order the value it is read

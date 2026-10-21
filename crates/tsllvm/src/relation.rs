@@ -134,7 +134,14 @@ impl TypeRelation<'_> {
             return true;
         }
         if *want == Ty::Any { return self.compatible(got, &Ty::Unknown); }
-        if *got == Ty::Any { return *want != Ty::Never; }
+        if *got == Ty::Any {
+            // A promise read out of an `any` settles through the view each
+            // boxed promise has to it, as one read out of an `unknown` does.
+            if !self.type_level && matches!(want.inner(), Ty::Promise(_)) {
+                self.asserted(&Ty::Unknown, want.inner());
+            }
+            return *want != Ty::Never;
+        }
         match (got, want) {
             (Ty::Indexed { object: from, value: fv }, Ty::Indexed { object: to, value: tv }) => {
                 return self.compatible(from, to) && self.compatible(fv, tv);
@@ -1004,6 +1011,20 @@ impl TypeRelation<'_> {
                 && self.a.tagged_members(want.inner()).is_some_and(|members| {
                     let within = self.a.tagged_members(&Ty::Unknown).unwrap_or_default();
                     members.iter().all(|member| *member == Ty::Described || within.contains(member))
+                }))
+            // And a sum with a member the box holds, `string | ArrayBuffer`:
+            // each is tested for and read out as itself, which is
+            // `unknown_as_sum`, a member the program never boxes is one no
+            // value is, and a member no `unknown` holds, a layout of an
+            // `ArrayBuffer` and two numbers, has no test and is passed over.
+            // A value that is none of them stops the read.
+            || (*held == Ty::Unknown
+                && self.a.tagged_members(want.inner()).is_some_and(|members| {
+                    let boxed: Vec<&Ty> = members.iter().filter(|member| crate::ty::boxable(member)).collect();
+                    for member in &boxed {
+                        self.compatible(member, &Ty::Unknown);
+                    }
+                    !boxed.is_empty()
                 }))
     }
 
