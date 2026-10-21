@@ -198,6 +198,30 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// The bodies a module's `const` arrow was compiled again as, each for
+    /// a call that handed it containers it holds differently. Each is called
+    /// with the environment of the closure just made, as a body-local
+    /// function's instances are.
+    fn const_arrow_instances(&mut self, sym: SymbolId, init: &'a Expression<'a>) -> R<()> {
+        let Expression::ArrowFunctionExpression(arrow) = init else { return Ok(()) };
+        let instances = self.a.local_instances.get(&(0, sym)).cloned().unwrap_or_default();
+        if instances.is_empty() {
+            return Ok(());
+        }
+        let declared = self.a.lambdas.get(&(self.scope, arrow.node_id())).map(|l| l.captures.clone());
+        for s in instances {
+            if self.a.lambdas.get(&(s, arrow.node_id())).map(|l| l.captures.clone()) != declared {
+                return err(self.file, arrow.span, "an instance of this arrow captures what its declaration does not, so it cannot share its environment");
+            }
+            let Some(body) = crate::infer::GenericSyntax::Arrow(arrow).body() else { return Ok(()) };
+            let outer = std::mem::replace(&mut self.scope, s);
+            let built = self.lambda(arrow.node_id(), &arrow.params, body, arrow.span);
+            self.scope = outer;
+            built?;
+        }
+        Ok(())
+    }
+
     fn var_decl(&mut self, decl: &'a VariableDeclaration<'a>) -> R<()> {
         self.var_decl_boxed(decl)?;
         Ok(())
@@ -243,6 +267,7 @@ impl<'a> Builder<'a> {
                 if let Some(init) = &d.init {
                     let (rv, _, _) = self.expr_as(init, &ty, repr)?;
                     self.emit(StmtKind::Assign(Place::Global(name.clone()), rv));
+                    self.const_arrow_instances(sym, init)?;
                 }
                 // A prototype `Object.create` makes objects out of: its
                 // properties are the slots of the class holding them, here
@@ -291,6 +316,9 @@ impl<'a> Builder<'a> {
             if let Some(v) = init_val {
                 let dest = if boxed { Place::Cell(l) } else { Place::Local(l) };
                 self.emit(StmtKind::Assign(dest.clone(), RValue::Use(v)));
+                if let Some(init) = &d.init {
+                    self.const_arrow_instances(sym, init)?;
+                }
                 if let Some(class) = self.a.proto_objects.get(&d.node_id()).cloned() {
                     let value = self.into_temp(RValue::Use(Operand::Copy(dest)), ty.clone(), repr);
                     self.store_proto_slots(&class, &value, &ty, None, d.span)?;

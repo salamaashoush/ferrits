@@ -3991,10 +3991,15 @@ impl<'a> Infer<'a> {
                 ),
             );
         }
-        for (arg, want) in flat.iter().zip(&params) {
+        for (i, (arg, want)) in flat.iter().zip(&params).enumerate() {
             match arg {
                 Flat::Expr(e) => {
                     let got = self.tc_expr(e, Some(want));
+                    if !self.compatible(&got, want)
+                        && let Some(annotation) = self.ctor_param_annotation(&cname, i)
+                    {
+                        self.refine_declared(annotation, e, &got, want);
+                    }
                     self.check(e.span(), &got, want);
                 }
                 Flat::Spread(span, t) => self.check(*span, t, want),
@@ -7380,6 +7385,11 @@ impl<'a> Infer<'a> {
             if let Some(sym) = self.sym_of(id)
                 && let Some((_, f)) = self.local_plain.get(&sym).copied()
                 && let Some(t) = self.tc_local_specialised_call(c, sym, f)
+            {
+                return t;
+            }
+            if let Some(sym) = self.sym_of(id)
+                && let Some(t) = self.tc_const_arrow_specialised_call(c, sym)
             {
                 return t;
             }

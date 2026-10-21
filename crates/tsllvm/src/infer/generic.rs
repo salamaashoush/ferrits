@@ -558,7 +558,7 @@ impl<'a> Infer<'a> {
     /// `got` where it holds `want`'s layouts at different ones, at any depth
     /// of array, tuple, set and map, or `None` where it does not. An element
     /// declared `unknown` takes whatever the argument holds.
-    fn layout_override(&mut self, want: &Ty, got: &Ty, depth: u32) -> Option<Ty> {
+    pub(super) fn layout_override(&mut self, want: &Ty, got: &Ty, depth: u32) -> Option<Ty> {
         if depth > 8 {
             return None;
         }
@@ -579,8 +579,25 @@ impl<'a> Infer<'a> {
             // carrying its number handed to what answers the question.
             (Ty::Union(wu), Ty::Union(gu)) if self.contains_union(*gu, *wu) => g.clone(),
             (Ty::Unknown, _) if depth > 0 && !g.is_opt() => g.clone(),
+            // A `Function` element takes the closure, or the union of them,
+            // it holds: what the body calls is then the function it was
+            // handed, where a `Function` would have been one the call can
+            // only check its arguments against at run time.
+            (Ty::Fn(f), Ty::Fn(_) | Ty::Sum(_))
+                if depth > 0
+                    && **f == crate::ty::FnTy::any_fn()
+                    && self.a.tagged_members(g).unwrap_or_else(|| vec![g.clone()]).iter().all(|m| matches!(m, Ty::Fn(_))) =>
+            {
+                g.clone()
+            }
+            // A union of containers handed one or several of them, each
+            // member of the argument's taken by one of the declared ones. A
+            // plain value is converted into a union where it is handed over,
+            // so at the top only containers ask for a body of their own.
+            (Ty::Sum(_), _) => self.union_override(w, g, depth)?,
             (Ty::Array(we), Ty::Array(ge)) => Ty::Array(Arc::new(self.element_override(we, ge, depth)?)),
             (Ty::Set(we), Ty::Set(ge)) => Ty::Set(Arc::new(self.element_override(we, ge, depth)?)),
+            (Ty::Dict(we), Ty::Dict(ge)) => Ty::Dict(Arc::new(self.element_override(we, ge, depth)?)),
             (Ty::Map(wk, wv), Ty::Map(gk, gv)) if wk == gk => {
                 Ty::Map(Arc::clone(gk), Arc::new(self.element_override(wv, gv, depth)?))
             }
@@ -606,6 +623,37 @@ impl<'a> Infer<'a> {
             Some(n) if !present.is_opt() => Ty::Opt(Arc::new(present), n),
             _ => present,
         })
+    }
+
+    /// The argument's union, where each of its members is one of the
+    /// declared union's, or holds one's layouts at different ones.
+    fn union_override(&mut self, want: &Ty, got: &Ty, depth: u32) -> Option<Ty> {
+        let declared = self.a.tagged_members(want)?;
+        let held = match got {
+            Ty::Sum(_) => self.a.tagged_members(got)?,
+            other => vec![other.clone()],
+        };
+        let container = |t: &Ty| matches!(t, Ty::Array(_) | Ty::Tuple(_) | Ty::Set(_) | Ty::Map(..));
+        if depth == 0 && !held.iter().any(container) {
+            return None;
+        }
+        let mut changed = false;
+        for member in &held {
+            if declared.contains(member) {
+                continue;
+            }
+            // An element held as `unknown` fits a declared one only by being
+            // tested where it is read, which a body compiled over it would
+            // not do.
+            if member.any_part(&mut |t| matches!(t, Ty::Unknown | Ty::Any)) {
+                return None;
+            }
+            if !declared.iter().any(|d| self.layout_override(d, member, depth + 1).is_some()) {
+                return None;
+            }
+            changed = true;
+        }
+        changed.then(|| got.clone())
     }
 
     /// One element's override, or the argument's own element where it
@@ -2281,6 +2329,11 @@ impl<'a> Infer<'a> {
 fn holds_layout(t: &Ty) -> bool {
     match t.inner() {
         Ty::Shape(_) | Ty::Union(_) | Ty::Gen(..) | Ty::Unknown => true,
+        // A union inside a container is a tagged cell per element, which a
+        // container of one of its members is not, and a `Function` is every
+        // closure at once. At the top a union is a union of containers.
+        Ty::Sum(_) => true,
+        Ty::Fn(f) if **f == crate::ty::FnTy::any_fn() => true,
         Ty::Array(e) | Ty::Set(e) => holds_layout(e),
         Ty::Map(_, v) => holds_layout(v),
         Ty::Tuple(items) => items.iter().any(holds_layout),

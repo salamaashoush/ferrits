@@ -4454,6 +4454,13 @@ pub struct Infer<'a> {
     held_past: Widened,
     /// The same, found this reading.
     held_found: Widened,
+    /// What each annotation is read as from the last reading, where what is
+    /// handed to it holds its layouts at others, and what this reading found:
+    /// `None` where two values disagreed and the annotation stays as written.
+    refined_past: Refined,
+    refined_found: HashMap<NodeId, Option<(NodeId, Refinement)>>,
+    refused_past: HashSet<NodeId>,
+    refused_found: HashSet<NodeId>,
     /// Every property a `string & L` declares, which the record a `String`
     /// object's properties live in is laid out from.
     string_prop_fields: Vec<Field>,
@@ -4596,6 +4603,8 @@ pub struct Infer<'a> {
     /// Each instance's body, the file it is in and its scope, for the passes
     /// that walk bodies after typing.
     local_instance_fns: Vec<(FileId, u32, &'a Function<'a>)>,
+    /// The same for a module's `const` arrow, by its initialiser.
+    local_instance_arrows: Vec<(FileId, u32, &'a Expression<'a>)>,
     /// How deep inside a type argument `unify_ty` is, where an absence in
     /// what it reads belongs to the type parameter rather than to a
     /// parameter that may be left off.
@@ -4819,7 +4828,11 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
     let mut found = Carry::default();
     let mut decided_under: Option<Widened> = None;
     let mut result = analyze_once(graph, opts, &carry, &mut found);
-    for _ in 0..3 {
+    // A refinement follows the value one declaration further each reading,
+    // a constructor's parameter, then the field it is stored in, then the
+    // getter answering the field, so a chain costs a reading a link. Only a
+    // program that has one reads again.
+    for _ in 0..5 {
         let fresh = decided_under.as_ref() != Some(&carry.widened) && !found.described.is_empty();
         let described = if carry.described.is_empty() || fresh {
             decided_under = Some(carry.widened.clone());
@@ -4829,12 +4842,17 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
         };
         let rebound_new = found.rebound.iter().any(|(site, args)| carry.rebound.get(site) != Some(args));
         let widened_new = found.widened.iter().any(|(at, held)| carry.widened.get(at) != Some(held));
-        if described == carry.described && !rebound_new && !widened_new {
+        let refined_new = found.refined.iter().any(|(at, ty)| carry.refined.get(at) != Some(ty));
+        let refused_new = found.refused.iter().any(|at| !carry.refused.contains(at));
+        if described == carry.described && !rebound_new && !widened_new && !refined_new && !refused_new {
             return result;
         }
         carry.described = described;
         carry.rebound.extend(std::mem::take(&mut found.rebound));
         carry.widened.extend(std::mem::take(&mut found.widened));
+        carry.refined.extend(std::mem::take(&mut found.refined));
+        carry.refused.extend(std::mem::take(&mut found.refused));
+        carry.refined.retain(|at, _| !carry.refused.contains(at));
         found = Carry::default();
         result = analyze_once(graph, opts, &carry, &mut found);
     }
@@ -4871,7 +4889,26 @@ pub(crate) struct Carry {
     rebound: HashMap<Site, Vec<Ty>>,
     /// What a field stored through a key `tsc` types as `any` holds.
     widened: Widened,
+    /// What an annotation is read as where every value handed to it holds
+    /// its layouts at others, by the annotation's node.
+    refined: Refined,
+    /// The annotations a refinement was tried on and a second value did not
+    /// fit, read as written from then on.
+    refused: HashSet<NodeId>,
 }
+
+/// Where an annotation's reading comes from, said so the next reading can
+/// answer it in its own tables: a type carried over would name layouts and
+/// unions that reading has not made yet, or has made under other numbers.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum Refinement {
+    /// What the check stage types the expression at this node of this file.
+    Expr(FileId, NodeId),
+    /// What another annotation is read as.
+    Annotation(NodeId),
+}
+
+pub(crate) type Refined = HashMap<NodeId, Refinement>;
 
 /// Every expression typed, every body checked, and nothing laid out: the
 /// half of the analysis that answers what TypeScript answers.
@@ -4883,7 +4920,7 @@ fn typed<'a>(
     opts: Options,
     carry: &Carry,
     keep_going: bool,
-) -> Result<Infer<'a>, (Vec<Error>, Carry)> {
+) -> Result<Infer<'a>, Box<(Vec<Error>, Carry)>> {
     let (described, rebound) = (&carry.described, carry.rebound.clone());
     let n = graph.units.len();
     let mut inf = Infer {
@@ -4986,6 +5023,10 @@ fn typed<'a>(
         taken: HashSet::default(),
         shape_intern: HashMap::default(),
         held_past: carry.widened.clone(),
+        refined_past: carry.refined.clone(),
+        refined_found: HashMap::default(),
+        refused_past: carry.refused.clone(),
+        refused_found: HashSet::default(),
         held_found: Widened::default(),
         string_prop_fields: Vec::new(),
         lambda_n: 0,
@@ -5024,6 +5065,7 @@ fn typed<'a>(
         local_generic_owner: HashMap::default(),
         proto_plan: proto::Plan::default(),
         local_instance_fns: Vec::new(),
+        local_instance_arrows: Vec::new(),
         unify_nested: 0,
         recording: false,
         scope: 0,
@@ -5349,8 +5391,8 @@ fn typed<'a>(
     // depend on; a body typed over a broken declaration reports about the
     // recovery type as often as about the program.
     if !inf.errors.is_empty() && !keep_going && std::env::var("TSLLVM_NO_CHECKPOINT").is_err() {
-        let carry = Carry { described: inf.boxed_types(), rebound: inf.rebinds_found(), widened: inf.widenings_found() };
-        return Err((inf.errors, carry));
+        let carry = Carry { described: inf.boxed_types(), rebound: inf.rebinds_found(), widened: inf.widenings_found(), refined: inf.refinements_found(), refused: inf.refusals_found() };
+        return Err(Box::new((inf.errors, carry)));
     }
 
     // Every statement the program writes out, prepared by sqlite against the
@@ -5420,13 +5462,13 @@ pub fn probe<'a>(graph: &'a Graph<'a>, opts: Options) -> (Analysis, Vec<Error>) 
     crate::rc::set_native_classes(HashMap::default());
     let first = typed(graph, opts, &Carry::default(), true);
     let carry = match &first {
-        Ok(inf) => Carry { described: inf.boxed_types(), rebound: HashMap::default(), widened: inf.widenings_found() },
-        Err((_, carry)) => Carry { described: carry.described.clone(), rebound: HashMap::default(), widened: carry.widened.clone() },
+        Ok(inf) => Carry { described: inf.boxed_types(), rebound: HashMap::default(), widened: inf.widenings_found(), refined: inf.refinements_found(), refused: inf.refusals_found() },
+        Err(failed) => Carry { described: failed.1.described.clone(), rebound: HashMap::default(), widened: failed.1.widened.clone(), refined: failed.1.refined.clone(), refused: failed.1.refused.clone() },
     };
-    let settled = if carry.described.is_empty() && carry.widened.is_empty() { first } else { typed(graph, opts, &carry, true) };
+    let settled = if carry.described.is_empty() && carry.widened.is_empty() && carry.refined.is_empty() { first } else { typed(graph, opts, &carry, true) };
     match settled {
         Ok(inf) => (inf.a, inf.errors),
-        Err((errors, _)) => (Analysis::default(), errors),
+        Err(failed) => (Analysis::default(), failed.0),
     }
 }
 
@@ -5440,13 +5482,16 @@ fn analyze_once<'a>(
     let strict_f64 = opts.strict_f64;
     let mut inf = match typed(graph, opts, carry, false) {
         Ok(inf) => inf,
-        Err((errors, carry)) => {
+        Err(failed) => {
+            let (errors, carry) = *failed;
             *out = carry;
             return Err(errors);
         }
     };
     out.rebound = inf.rebinds_found();
     out.widened = inf.widenings_found();
+    out.refined = inf.refinements_found();
+    out.refused = inf.refusals_found();
     if !inf.errors.is_empty() {
         out.described = inf.boxed_types();
         return Err(inf.errors);

@@ -709,6 +709,14 @@ impl<'a> Infer<'a> {
             self.scope = save_scope;
             self.file = save_file;
         }
+        for (file, scope, arrow) in self.local_instance_arrows.clone() {
+            let (save_file, save_scope) = (self.file, self.scope);
+            self.file = file;
+            self.scope = scope;
+            self.rp_expr(arrow);
+            self.scope = save_scope;
+            self.file = save_file;
+        }
     }
 
     /// Every instantiation of a generic class, each under the scope its bodies

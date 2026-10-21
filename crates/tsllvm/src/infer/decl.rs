@@ -5667,6 +5667,172 @@ impl<'a> Infer<'a> {
         self.held_found.clone()
     }
 
+    pub(super) fn refusals_found(&self) -> HashSet<NodeId> {
+        self.refused_found.clone()
+    }
+
+    pub(super) fn refinements_found(&self) -> super::Refined {
+        self.refined_found.iter().filter_map(|(at, found)| Some((*at, found.clone()?.1))).collect()
+    }
+
+    /// A value handed to a declaration whose annotation holds the same
+    /// layouts at others, the router's `Result<[H, RouterRoute]>` handed to
+    /// `HonoRequest`'s `Result<[unknown, RouterRoute]>`: the annotation is read
+    /// next reading as what it was handed, which is the class's or the
+    /// function's one body compiled over it rather than a copy whose
+    /// handlers are boxed. Two values disagreeing leave it as written, and
+    /// the store stays refused.
+    pub(super) fn refine_declared(&mut self, annotation: &'a TSType<'a>, value: &'a Expression<'a>, got: &Ty, want: &Ty) {
+        let at = annotation.node_id();
+        if self.quiet || self.refused_past.contains(&at) {
+            return;
+        }
+        // A value that does not fit what the annotation was read as last time
+        // is a second value, and the annotation goes back to what it says.
+        if self.refined_past.contains_key(&at) {
+            self.refused_found.insert(at);
+            return;
+        }
+        // Only a container, or a union of them, whose elements are held
+        // otherwise: a layout or a class handed where an interface is
+        // declared is a view of it already, and one value's class would
+        // decide every other's.
+        let container = |t: &Ty| matches!(t, Ty::Array(_) | Ty::Tuple(_) | Ty::Dict(_) | Ty::Set(_) | Ty::Map(..));
+        let held = self.a.tagged_members(want.inner()).unwrap_or_else(|| vec![want.inner().clone()]);
+        if !held.iter().all(|m| container(m) || matches!(m, Ty::Null | Ty::Undef)) || !held.iter().any(container) {
+            return;
+        }
+        if self.layout_override(want, got, 0).is_none() {
+            return;
+        }
+        // A type naming a type parameter is one type per instantiation, and
+        // one instantiation's value would decide every other's.
+        let Some(file) = self.graph.units.iter().position(|u| u.local_node_id(at).is_some()) else { return };
+        if names_type_parameter(&self.graph.units[file].semantic, annotation) {
+            return;
+        }
+        // A parameter handed on is read as whatever its own annotation is,
+        // which is how a field assigned from a constructor's parameter follows
+        // the parameter.
+        // So is a field read, which is how a getter answering the field
+        // follows it.
+        let field = |me: &Self, object: &Expression<'a>, name: String| -> Option<&'a TSType<'a>> {
+            let Some(Ty::Class(class)) = me.a.ty.get(&object.node_id()).map(|t| t.inner().clone()) else { return None };
+            me.field_annotation(&class, &name)
+        };
+        let followed = match value.without_parentheses() {
+            Expression::Identifier(id) => self.sym_of(id).and_then(|s| self.param_annotation(s)),
+            Expression::PrivateFieldExpression(p) => field(self, &p.object, format!("#{}", p.field.name)),
+            Expression::StaticMemberExpression(m) => field(self, &m.object, m.property.name.to_string()),
+            _ => None,
+        };
+        let source = match followed {
+            Some(of) if self.refined_past.contains_key(&of.node_id()) => super::Refinement::Annotation(of.node_id()),
+            _ => super::Refinement::Expr(self.file, value.without_parentheses().node_id()),
+        };
+        // One expression read twice is one source, the reading that follows
+        // a declaration being the better of the two; two expressions are two
+        // values, which have to agree.
+        let node = value.without_parentheses().node_id();
+        match self.refined_found.get(&at).cloned() {
+            None => {
+                self.refined_found.insert(at, Some((node, source)));
+            }
+            Some(Some((seen_node, seen))) if seen_node == node => {
+                if matches!(source, super::Refinement::Annotation(_)) && seen != source {
+                    self.refined_found.insert(at, Some((node, source)));
+                }
+            }
+            Some(Some((_, seen))) if seen == source => {}
+            Some(_) => {
+                self.refined_found.insert(at, None);
+            }
+        }
+    }
+
+    /// What a refined annotation reads as in this reading, the source
+    /// lowered here, or `None` where it has none.
+    fn refined_reading(&mut self, at: NodeId, span: Span, depth: u32) -> Option<Ty> {
+        match self.refined_past.get(&at).cloned()? {
+            super::Refinement::Annotation(of) if depth < 8 => self.refined_reading(of, span, depth + 1),
+            super::Refinement::Annotation(_) => None,
+            super::Refinement::Expr(file, node) => {
+                let save = std::mem::replace(&mut self.file, file);
+                let checked = self.checked_type(node);
+                let lowered = checked.and_then(|t| self.lower(span, t).ok());
+                self.file = save;
+                lowered
+            }
+        }
+    }
+
+    /// The return annotation of the function a node is inside, which is
+    /// what a `return` there is checked against.
+    pub(super) fn enclosing_return_annotation(&self, node: NodeId) -> Option<&'a TSType<'a>> {
+        let unit = self.graph.unit(self.file);
+        let local = unit.local_node_id(node)?;
+        let nodes = unit.semantic.nodes();
+        let mut kinds = nodes.ancestor_kinds(local);
+        let own = kinds.find_map(|k| match k {
+            oxc_ast::AstKind::Function(f) => Some(f.return_type.as_ref().map(|a| &a.type_annotation)),
+            oxc_ast::AstKind::ArrowFunctionExpression(f) => Some(f.return_type.as_ref().map(|a| &a.type_annotation)),
+            _ => None,
+        })?;
+        if own.is_some() {
+            return own;
+        }
+        // An arrow whose result is written on the binding it initialises,
+        // `const f: (p: P) => R = (p) => ...`.
+        kinds.find_map(|k| match k {
+            oxc_ast::AstKind::VariableDeclarator(d) => Some(d),
+            oxc_ast::AstKind::ParenthesizedExpression(_)
+            | oxc_ast::AstKind::TSAsExpression(_)
+            | oxc_ast::AstKind::TSSatisfiesExpression(_) => None,
+            _ => None,
+        })
+        .and_then(|d| match &d.type_annotation.as_ref()?.type_annotation {
+            TSType::TSFunctionType(f) => Some(&f.return_type.type_annotation),
+            _ => None,
+        })
+    }
+
+    /// The annotation a parameter's binding was declared with.
+    fn param_annotation(&self, sym: SymbolId) -> Option<&'a TSType<'a>> {
+        let base = self.graph.unit(self.file).sym_base;
+        let local = SymbolId::from_usize(sym.index().checked_sub(base)?);
+        let sem = self.sem();
+        let declared = sem.scoping().symbol_declaration(local);
+        let nodes = sem.nodes();
+        let param = std::iter::once(nodes.kind(declared)).chain(nodes.ancestor_kinds(declared)).find_map(|k| match k {
+            oxc_ast::AstKind::FormalParameter(p) => Some(p),
+            _ => None,
+        })?;
+        param.type_annotation.as_ref().map(|a| &a.type_annotation)
+    }
+
+    /// The annotation on the `i`th parameter of a class's own constructor.
+    pub(super) fn ctor_param_annotation(&self, cname: &str, i: usize) -> Option<&'a TSType<'a>> {
+        let (file, node, _) = self.a.class_declarations.get(cname)?;
+        let class = self.graph.unit(*file).class_at(*node)?;
+        let ctor = class.body.body.iter().find_map(|el| match el {
+            ClassElement::MethodDefinition(m) if m.kind == MethodDefinitionKind::Constructor => Some(m),
+            _ => None,
+        })?;
+        Some(&ctor.value.params.items.get(i)?.type_annotation.as_ref()?.type_annotation)
+    }
+
+    /// The annotation on a field a class declares itself.
+    pub(super) fn field_annotation(&self, cname: &str, field: &str) -> Option<&'a TSType<'a>> {
+        let (file, node, _) = self.a.class_declarations.get(cname)?;
+        let class = self.graph.unit(*file).class_at(*node)?;
+        class.body.body.iter().find_map(|el| match el {
+            ClassElement::PropertyDefinition(p) if !p.r#static && field_name(&p.key).as_deref() == Some(field) => {
+                p.type_annotation.as_ref().map(|a| &a.type_annotation)
+            }
+            _ => None,
+        })
+    }
+
     /// Records that a literal spelled this layout's keys in a given order, so
     /// that a second spelling is caught rather than answered wrongly.
     pub(super) fn note_key_order(&mut self, shape: u32, names: Vec<String>) {
@@ -6477,6 +6643,12 @@ impl<'a> Infer<'a> {
                  answer, so there is nothing here for a value to be",
             );
             return Ty::Void;
+        }
+        if self.refined_past.contains_key(&t.node_id())
+            && !self.refused_past.contains(&t.node_id())
+            && let Some(refined) = self.refined_reading(t.node_id(), t.span(), 0)
+        {
+            return refined;
         }
         self.alias_depth += 1;
         let answer = self.resolve_inner(t);
@@ -11411,6 +11583,32 @@ fn lays_out(t: &TSType<'_>) -> bool {
         TSType::TSIntersectionType(i) => i.types.iter().any(lays_out),
         _ => false,
     }
+}
+
+/// Whether a type names a type parameter anywhere in it, which makes it one
+/// type per instantiation rather than one the program reads once.
+fn names_type_parameter(semantic: &oxc_semantic::Semantic<'_>, t: &TSType<'_>) -> bool {
+    struct Finder<'s, 'b> {
+        semantic: &'s oxc_semantic::Semantic<'b>,
+        found: bool,
+    }
+    impl<'a> oxc_ast_visit::Visit<'a> for Finder<'_, '_> {
+        fn visit_ts_type_reference(&mut self, it: &TSTypeReference<'a>) {
+            if let TSTypeName::IdentifierReference(id) = &it.type_name
+                && let Some(rid) = id.reference_id.get()
+                && let Some(sym) = self.semantic.scoping().get_reference(rid).symbol_id()
+            {
+                let declared = self.semantic.scoping().symbol_declaration(sym);
+                if matches!(self.semantic.nodes().kind(declared), oxc_ast::AstKind::TSTypeParameter(_)) {
+                    self.found = true;
+                }
+            }
+            oxc_ast_visit::walk::walk_ts_type_reference(self, it);
+        }
+    }
+    let mut f = Finder { semantic, found: false };
+    oxc_ast_visit::Visit::visit_ts_type(&mut f, t);
+    f.found
 }
 
 fn mentions_name(t: &TSType<'_>, want: &str) -> bool {

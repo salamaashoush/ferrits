@@ -1130,6 +1130,75 @@ impl<'a> Infer<'a> {
         Some(ft.ret.clone())
     }
 
+    /// The same for a module's `const` bound to an arrow, which is a closure
+    /// value rather than a declaration: `escapeToBuffer(r, buf)` hands a
+    /// `string[]` to a `(string | Promise<string>)[]` that the body writes
+    /// back into, so the body is compiled again over what it was handed
+    /// rather than handed a copy whose writes the caller would not see.
+    pub(super) fn tc_const_arrow_specialised_call(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        sym: SymbolId,
+    ) -> Option<Ty> {
+        let ConstInitializer { file, expression, annotation } = self.const_initializers.get(&sym).copied()?;
+        let Expression::ArrowFunctionExpression(arrow) = expression else { return None };
+        if arrow.type_parameters.is_some() || annotation.is_some() {
+            return None;
+        }
+        let Some(Ty::Fn(declared)) = self.a.var_ty.get(&sym).cloned() else { return None };
+        let over = self.param_overrides(c, &declared.params);
+        if over.is_empty() {
+            return None;
+        }
+        let mut params = declared.params.clone();
+        for (i, t) in over {
+            if let Some(slot) = params.get_mut(i) {
+                *slot = t;
+            }
+        }
+        // The module's top level is built in the first scope, whichever
+        // instance's body the call is in.
+        let owner = 0;
+        let at = (owner, sym, params.clone());
+        let (scope, ft) = match self.local_generic_instances.get(&at) {
+            Some(known) => known.clone(),
+            None => {
+                let (outer, outer_file) = (self.scope, self.file);
+                let scope = self.fresh_scope();
+                self.scope = scope;
+                self.file = file;
+                let mut provisional = (*declared).clone();
+                provisional.params = params.clone();
+                self.local_generic_instances.insert(at.clone(), (scope, provisional));
+                self.forced_params = Some(params);
+                let body = GenericSyntax::Arrow(arrow).body()?;
+                let t = self.tc_lambda(
+                    arrow.node_id(),
+                    &arrow.params,
+                    body,
+                    arrow.return_type.as_deref(),
+                    arrow.r#async,
+                    None,
+                    crate::ty::FunctionKind::Arrow,
+                    None,
+                );
+                self.forced_params = None;
+                self.scope = outer;
+                self.file = outer_file;
+                let Ty::Fn(ft) = t else { return Some(Ty::Error) };
+                let ft = Arc::unwrap_or_clone(ft);
+                self.local_generic_instances.insert(at, (scope, ft.clone()));
+                self.a.local_instances.entry((owner, sym)).or_default().push(scope);
+                self.local_instance_arrows.push((file, scope, expression));
+                (scope, ft)
+            }
+        };
+        self.a.local_calls.insert((self.scope, c.node_id()), super::LocalCall { scope, node: arrow.node_id(), sig: ft.clone() });
+        self.tc_expr(&c.callee, None);
+        self.tc_call_args_rest(c, &ft.params, ft.min_args, ft.rest, "this function");
+        Some(ft.ret.clone())
+    }
+
     /// A call to a generic function declared inside a body.
     ///
     /// `tsc` reads its type parameters off each call. The body here is typed

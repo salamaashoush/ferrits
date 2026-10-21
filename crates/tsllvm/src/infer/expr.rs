@@ -412,6 +412,12 @@ impl<'a> Infer<'a> {
                 K::BinaryExpression(b) if b.operator.is_equality() => {
                     (b.left.node_id() == me && nullish(&b.right)) || (b.right.node_id() == me && nullish(&b.left))
                 }
+                // `xs[i]?.[1]`, which asks whether the element is there before
+                // reading into it.
+                K::ComputedMemberExpression(m) => m.optional && m.object.node_id() == me,
+                K::StaticMemberExpression(m) => m.optional && m.object.node_id() == me,
+                K::PrivateFieldExpression(m) => m.optional && m.object.node_id() == me,
+                K::CallExpression(c) => c.optional && c.callee.node_id() == me,
                 _ => false,
             };
         }
@@ -1847,6 +1853,20 @@ impl<'a> Infer<'a> {
                         }
                         if let AssignmentTarget::ComputedMemberExpression(cm) = &a.left {
                             self.widen_keyed_store(cm, &got);
+                        }
+                        // A field whose annotation holds the layouts of what is
+                        // stored at others is read as what is stored.
+                        let field = match &a.left {
+                            AssignmentTarget::StaticMemberExpression(m) => Some((&m.object, m.property.name.to_string())),
+                            AssignmentTarget::PrivateFieldExpression(p) => Some((&p.object, format!("#{}", p.field.name))),
+                            _ => None,
+                        };
+                        if let Some((object, name)) = field
+                            && !self.compatible(&got, &target)
+                            && let Some(Ty::Class(class)) = self.a.ty.get(&object.node_id()).map(|t| t.inner().clone())
+                            && let Some(annotation) = self.field_annotation(&class, &name)
+                        {
+                            self.refine_declared(annotation, &a.right, &got, &target);
                         }
                         self.check(a.right.span(), &got, &target);
                         if let AssignmentTarget::StaticMemberExpression(member) = &a.left

@@ -2077,6 +2077,32 @@ impl<'a> Infer<'a> {
                         // builds.
                         if self.in_async && self.yield_ty.is_none() && self.adopted_return(&got, &t) {
                         } else if !(self.ret_hinted && t == Ty::Bool) {
+                            // A declared result that holds what is returned at
+                            // other layouts is read as what is returned.
+                            if !self.in_async
+                                && self.yield_ty.is_none()
+                                && let Some(annotation) = self.enclosing_return_annotation(r.node_id())
+                            {
+                                // A tuple written out is typed against the
+                                // result, so it is its elements' own types
+                                // that say what was returned.
+                                let held = match (e.without_parentheses(), t.inner()) {
+                                    (Expression::ArrayExpression(l), Ty::Tuple(_)) => {
+                                        let quiet = std::mem::replace(&mut self.quiet, true);
+                                        let items: Option<Vec<Ty>> = l.elements.iter().map(|el| {
+                                            el.as_expression().map(|x| self.tc_expr(x, None))
+                                        }).collect();
+                                        self.quiet = quiet;
+                                        items.map(Ty::tuple)
+                                    }
+                                    _ => Some(got.clone()),
+                                };
+                                if let Some(held) = held
+                                    && !self.compatible(&held, &t)
+                                {
+                                    self.refine_declared(annotation, e, &held, &t);
+                                }
+                            }
                             self.check(e.span(), &got, &t);
                         }
                     }
