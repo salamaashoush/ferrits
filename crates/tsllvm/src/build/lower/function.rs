@@ -64,17 +64,37 @@ impl<'a> Builder<'a> {
     /// `bind`: the first argument, converted to what the function declared,
     /// and `undefined` where none was written. A value of another layout has
     /// nothing a body over this one could read, so it is refused.
-    pub(in crate::build) fn applied_receiver(&mut self, cx: &Cx<'a>, this: &Ty) -> R<Operand> {
+    ///
+    /// A function taking `this: unknown` is a method read off a value whose
+    /// type does not say its class, and takes the object as it is, the way a
+    /// call written out hands it over: an `unknown` box around it is not the
+    /// object the body behind reads. The type answered is what the receiver
+    /// is held as, and `receiver_word` is what is passed.
+    pub(in crate::build) fn applied_receiver(&mut self, cx: &Cx<'a>, this: &Ty) -> R<(Operand, Ty)> {
         let Some(first) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
-            return Ok(Operand::Const(Const::Undef));
+            return Ok((Operand::Const(Const::Undef), this.clone()));
         };
         let (rv, t, r) = self.expr(first)?;
         if matches!(t.inner(), Ty::Undef | Ty::Null | Ty::Void) {
             self.into_temp(rv, t, r);
-            return Ok(Operand::Const(Const::Undef));
+            return Ok((Operand::Const(Const::Undef), this.clone()));
+        }
+        if *this == Ty::Unknown && matches!(t, Ty::Class(_) | Ty::Iface(_) | Ty::Shape(_)) {
+            let held = self.materialise(rv, t.clone(), r);
+            return Ok((held, t));
         }
         let (rv, _, _) = self.convert(rv, t, r, this, Repr::F64);
-        Ok(self.materialise(rv, this.clone(), Repr::F64))
+        Ok((self.materialise(rv, this.clone(), Repr::F64), this.clone()))
+    }
+
+    /// The receiver as a method entry takes it: a view's object rather than
+    /// the view, borrowed from the view the caller holds.
+    fn receiver_word(&mut self, held: Operand, ty: &Ty) -> Operand {
+        if !matches!(ty, Ty::Iface(_)) {
+            return held;
+        }
+        let rv = self.rt_call("ts_iface_identity", vec![held], Ty::Undef, Repr::F64);
+        self.into_temp(rv, Ty::Undef, Repr::F64)
     }
 
     /// `f.bind(this, a)`: a closure holding `f`, the receiver where `f` takes
@@ -95,9 +115,9 @@ impl<'a> Builder<'a> {
         let partial = cx.call.arguments.len().saturating_sub(1);
         let mut values = vec![callee];
         let mut slots = vec![crate::mir::EnvSlot { ll: "ptr", ty: Ty::Fn(Arc::new(sig.clone())), cell: false }];
-        if let (Some(r), Some(this)) = (receiver, &sig.this_param) {
+        if let Some((r, held)) = receiver {
             values.push(r);
-            slots.push(crate::mir::EnvSlot { ll: "ptr", ty: (**this).clone(), cell: false });
+            slots.push(crate::mir::EnvSlot { ll: "ptr", ty: held, cell: false });
         }
         for (arg, want) in cx.call.arguments.iter().skip(1).zip(&sig.params) {
             let Some(e) = arg.as_expression() else {
@@ -143,6 +163,11 @@ impl<'a> Builder<'a> {
             ));
         }
         let callee = held.remove(0);
+        if sig.this_param.as_deref() == Some(&Ty::Unknown)
+            && let Some(receiver) = held.first().cloned()
+        {
+            held[0] = self.receiver_word(receiver, &slots[1].ty);
+        }
         let mut args = held;
         args.extend(taken.iter().map(|l| Operand::Copy(Place::Local(*l))));
         let passed = self.into_temp(
@@ -162,7 +187,10 @@ impl<'a> Builder<'a> {
     ) -> R<(RValue, Ty, Repr)> {
         let (recv, sig) = self.applied_callee(&cx)?;
         let receiver = match &sig.this_param {
-            Some(this) => Some(self.applied_receiver(&cx, this)?),
+            Some(this) => {
+                let (held, ty) = self.applied_receiver(&cx, this)?;
+                Some(if **this == Ty::Unknown { self.receiver_word(held, &ty) } else { held })
+            }
             None => {
                 self.applied_this(&cx)?;
                 None
@@ -223,7 +251,10 @@ impl<'a> Builder<'a> {
     ) -> R<(RValue, Ty, Repr)> {
         let (recv, sig) = self.applied_callee(&cx)?;
         let receiver = match &sig.this_param {
-            Some(this) => Some(self.applied_receiver(&cx, this)?),
+            Some(this) => {
+                let (held, ty) = self.applied_receiver(&cx, this)?;
+                Some(if **this == Ty::Unknown { self.receiver_word(held, &ty) } else { held })
+            }
             None => {
                 self.applied_this(&cx)?;
                 None
