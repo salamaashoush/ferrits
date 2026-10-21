@@ -179,6 +179,8 @@ typedef struct TsMessage {
 // Lets go of the strings `method` and `url` were read as, where the line is
 // about to change.
 void tsi_msg_forget_line(TsMessage *m);
+// Gives back the method and target a message copied, where it owns them.
+void tsi_msg_line_free(TsMessage *m);
 
 // What a message asks of the connection it arrived on. `socket` answers the
 // view `req.socket` is, one reference; `forget` unlinks a message that is
