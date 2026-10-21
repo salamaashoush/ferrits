@@ -4238,6 +4238,10 @@ pub struct Infer<'a> {
     /// A `const C = class<T> { ... }` inside a body, by its binding, which is
     /// one of those whose only use is `new C<...>()`.
     local_generic_classes: HashMap<SymbolId, GenericClass<'a>>,
+    /// How many callable interfaces' signatures are being read, during
+    /// which a class instance they name is laid out later, and those.
+    reading_callables: u32,
+    deferred_layouts: Vec<(GenericClass<'a>, HashMap<String, Ty>, String)>,
     /// The class each `(file, name, arguments)` already produced, so a second
     /// use with the same arguments names the first one.
     class_instances: HashMap<InstantiationKey, String>,
@@ -4922,6 +4926,8 @@ fn typed<'a>(
         generic_statics: HashMap::default(),
         generic_classes: vec![HashMap::default(); n],
         local_generic_classes: HashMap::default(),
+        reading_callables: 0,
+        deferred_layouts: Vec::new(),
         class_instances: HashMap::default(),
         shape_classes: HashMap::default(),
         generic_methods: HashMap::default(),

@@ -4312,12 +4312,17 @@ impl<'a> Infer<'a> {
             // inherited header. Publish that header before building members,
             // and discard bases that captured an unfinished reservation.
             let outer_instances = self.fresh_instances.replace(Vec::new());
+            self.reading_callables += 1;
             let mut callable = self.call_signature_header(&d.body.body);
             if callable.is_none() && !d.extends.is_empty() {
                 let clauses: Vec<_> = d.extends.iter().collect();
                 callable = self.inherited_signature(&clauses, d.span);
             }
+            self.reading_callables -= 1;
             self.discard_provisional_instances(outer_instances);
+            if callable.is_none() {
+                self.lay_out_deferred();
+            }
             if let Some(signature) = &mut callable {
                 signature.properties = Some(idx);
                 self.instantiations.insert(id.clone(), Ty::Fn(Arc::new(signature.clone())));
@@ -4362,6 +4367,7 @@ impl<'a> Infer<'a> {
                     log.push(id.clone());
                 }
                 self.instantiations.insert(id, Ty::Fn(Arc::new(f.clone())));
+                self.lay_out_deferred();
                 return Ty::Fn(Arc::new(f));
             }
         }

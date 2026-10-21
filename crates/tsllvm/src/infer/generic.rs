@@ -1811,11 +1811,17 @@ impl<'a> Infer<'a> {
                 args.insert(p.name.clone(), t);
             }
         }
+        // Found by what the body is typed under, so an `unknown` argument and
+        // the constraint it is read as name one class rather than two with
+        // the same body. What was written stays the instance's origin, which
+        // is what `class_twins` relates.
+        let settled: Vec<Ty> =
+            g.params.iter().filter_map(|p| args.get(&p.name).cloned()).collect();
         if key.len() != g.params.len() {
             self.err(span, format!("`{}` needs every type argument here", g.name));
             return None;
         }
-        let id = (g.file, g.name.clone(), key.clone());
+        let id = (g.file, g.name.clone(), settled);
         if let Some(k) = self.class_instances.get(&id) {
             return Some(k.clone());
         }
@@ -1850,7 +1856,32 @@ impl<'a> Infer<'a> {
         self.a.class_order.push(name.clone());
         self.forget_members(&name);
         self.a.classes.insert(name.clone(), super::decl::blank_class(name.clone()));
+        // Named here and laid out once the callable whose signatures named it
+        // has its type: `HonoBase<...>`'s field `use` is the interface whose
+        // `use(...)` answers that class, and laid out now it would hold the
+        // reservation rather than the function type it is.
+        if self.reading_callables > 0 {
+            self.deferred_layouts.push((g.clone(), args, name.clone()));
+            return Some(name);
+        }
+        self.lay_out_instance(g, args, &name);
+        Some(name)
+    }
 
+    /// The classes named while a callable's signatures were read, laid out
+    /// now that nothing is being read.
+    pub(super) fn lay_out_deferred(&mut self) {
+        while self.reading_callables == 0
+            && let Some((g, args, name)) = self.deferred_layouts.pop()
+        {
+            self.lay_out_instance(&g, args, &name);
+        }
+    }
+
+    /// One instance's members, under its arguments, in the scope its
+    /// declaration was written in.
+    fn lay_out_instance(&mut self, g: &GenericClass<'a>, args: HashMap<String, Ty>, name: &str) {
+        let name = name.to_string();
         let save_file = self.file;
         let save_params = std::mem::take(&mut self.type_params);
         // A class expression's base is what its heritage evaluates to in the
@@ -1899,7 +1930,6 @@ impl<'a> Infer<'a> {
         self.class_args.insert(name.clone(), args.clone());
         self.pending_classes.push((g.clone(), args, scope, name.clone()));
         if self.initializers_ready { self.infer_members_of_class(&name); }
-        Some(name)
     }
 
     /// The generic class a name reaches, wherever it was declared.
