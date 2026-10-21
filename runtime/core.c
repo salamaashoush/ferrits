@@ -321,7 +321,7 @@ typedef struct TsArena {
 // of a Hono request. The first thread a program starts sets
 // `tsi_threads_started` before it runs, and from then each thread finds
 // its own through the thread-local pointer, the main thread still this one.
-static int tsi_threads_started;
+int tsi_threads_started;
 static TsArena main_arena;
 static _Thread_local TsArena *thread_arena;
 static _Thread_local TsArena own_arena;
@@ -329,6 +329,8 @@ static pthread_t main_thread;
 __attribute__((constructor)) static void note_main_thread(void) { main_thread = pthread_self(); }
 
 void tsi_threads_will_start(void) { __atomic_store_n(&tsi_threads_started, 1, __ATOMIC_RELEASE); }
+
+int tsi_on_main_slow(void) { return pthread_equal(pthread_self(), main_thread); }
 
 __attribute__((noinline)) static TsArena *threaded_arena(void) {
   TsArena *a = thread_arena;

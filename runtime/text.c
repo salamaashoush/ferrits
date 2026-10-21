@@ -299,11 +299,13 @@ char *tsi_utf8_repair(const char *data, size_t n, size_t *out_n, int64_t *u16) {
 // forgets it. A string's block goes back to the arena of the thread that
 // frees it, so a block this thread reuses was freed here, through `str_free`,
 // and cannot hand the next string a position that was never its own.
-static _Thread_local struct {
+typedef struct {
   const TsString *s;
   const char *data;
   int64_t len, unit, byte;
-} cursor;
+} StrCursor;
+TSI_PER_THREAD(StrCursor, cursor_of, {0});
+#define cursor (*TSI_HERE(cursor_of))
 
 // Where every 64th UTF-16 unit of a long string that is not ASCII starts, so
 // an index into it is a table read and at most 64 units of walking.

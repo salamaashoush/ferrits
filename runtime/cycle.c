@@ -133,7 +133,8 @@ struct Collector {
   int finish_registered;
 };
 
-static _Thread_local struct Collector cc = {.roots_limit = 8192};
+TSI_PER_THREAD(struct Collector, cc_of, {.roots_limit = 8192});
+#define cc (*TSI_HERE(cc_of))
 
 
 static inline int is_old(const TsCounted *h) {

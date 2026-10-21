@@ -555,7 +555,7 @@ typedef struct TsLoop {
 // zeroed loop of its own, which is silently a second loop rather than a crash,
 // so `--rc-check` traps instead: `tsi_loop_claim` is called by the two places
 // a loop thread starts and nowhere else.
-static _Thread_local TsLoop the_loop;
+TSI_PER_THREAD(TsLoop, the_loop, {0});
 
 #ifdef TS_RC_CHECK
 static _Thread_local int32_t loop_claimed;
@@ -569,11 +569,11 @@ void tsi_loop_claim(void) { loop_claimed = 1; }
 }
 static inline TsLoop *cur_loop(void) {
   if (!loop_claimed) loop_unclaimed();
-  return &the_loop;
+  return TSI_HERE(the_loop);
 }
 #else
 void tsi_loop_claim(void) {}
-static inline TsLoop *cur_loop(void) { return &the_loop; }
+static inline TsLoop *cur_loop(void) { return TSI_HERE(the_loop); }
 #endif
 
 

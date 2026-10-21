@@ -1079,6 +1079,21 @@ void tsi_arena_adopt(void);
 // thread allocates from an arena of its own (`core.c`).
 void tsi_threads_will_start(void);
 
+// State one per thread that the hot paths read: a plain global for the main
+// thread, and a `_Thread_local` for every other. On Darwin each access to a
+// `_Thread_local` is a call through its descriptor, which the release of a
+// string and every turn of the loop made; until a second thread starts, the
+// main thread is the only one and asks nothing.
+extern int tsi_threads_started;
+int tsi_on_main_slow(void);
+static inline int tsi_on_main(void) {
+  return !__atomic_load_n(&tsi_threads_started, __ATOMIC_RELAXED) || tsi_on_main_slow();
+}
+#define TSI_PER_THREAD(type, name, ...) \
+  static type name##_main = __VA_ARGS__; \
+  static _Thread_local type name##_tls = __VA_ARGS__
+#define TSI_HERE(name) (tsi_on_main() ? &name##_main : &name##_tls)
+
 // A buffer large enough to hold a file. Safe from any thread, unlike every
 // other allocator here, because a pool thread fills the buffer a file read
 // hands to a string and the loop thread is what releases it. Answers NULL only
