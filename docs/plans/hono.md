@@ -24,7 +24,7 @@ shrinking.
 
 ## What landed (2026-10-21)
 
-152 lines over 36 rules went to 46 over 18.
+152 lines over 36 rules went to 35 over 17.
 
 - A method called through a key that is a union of names, `raw[key]()`:
   typed once per name, the builder comparing the key. A generic method under
@@ -44,6 +44,11 @@ shrinking.
 - A generic overload signature is a call shape, not a body.
 - A `String` object is a string with a flag and a property record, which is
   what Hono's `HtmlEscapedString` is; `types.md` has the design.
+- `Promise.resolve` answers a promise as itself, a stream held at a wider
+  chunk type converts each read from the type that wrote it, a `Response` or
+  `Request` is the init of another, `TextDecoder.decode` takes any buffer
+  source, `Object.create(null)` is an empty layout without a prototype, and
+  `globalThis.X` in a type names the global past a module's own `X`.
 
 ## What is left, largest first
 
@@ -60,6 +65,12 @@ Effect's `fromIterator` and Hono's router results both want.
 **Handler interfaces**, `hono-base.ts` 131 to 158, lambdas assigned to fields
 typed as Hono's overloaded handler interfaces. The lambda is typed against the
 implementation signature, and each overload is a view of it.
+
+**A record written through `any` with a value its type does not admit**,
+`body.ts` 173 and 254: `Record<string, string | File>` handed a nested
+null-prototype object. A record type is structural, so there is no
+declaration to key the widening a layout's field gets, and the design is
+open.
 
 **The rest, one or two lines each.** A generic class declared inside a
 function body. `new Request(input, init)` with the init held in a `Request`.
