@@ -359,6 +359,9 @@ impl<'a> Infer<'a> {
             && self.checked_known_present(id)
             && self.compatible(t.inner(), h)
         {
+            if let Some(sym) = self.absent_target(id) {
+                self.absent_found.insert(sym);
+            }
             self.a.implied_present.insert(id);
             return t.inner().clone();
         }
@@ -385,9 +388,14 @@ impl<'a> Infer<'a> {
     /// there: a condition, a `!`, the left of `&&`, `||` or `??`, or one side
     /// of a comparison with `undefined` or `null`.
     fn tests_presence(&self, id: NodeId) -> bool {
+        let unit = self.graph.unit(self.file);
+        unit.local_node_id(id).is_some_and(|at| self.tests_presence_at(at))
+    }
+
+    /// The same, by the file's own node id.
+    fn tests_presence_at(&self, mut at: NodeId) -> bool {
         use oxc_ast::AstKind as K;
         let unit = self.graph.unit(self.file);
-        let Some(mut at) = unit.local_node_id(id) else { return false };
         let nodes = unit.semantic.nodes();
         loop {
             let parent = nodes.parent_id(at);
@@ -428,6 +436,73 @@ impl<'a> Infer<'a> {
     /// returned value, a property's value or an element. An operand of `??`, `||`, a test
     /// or a template is not, its absence being something the program asks
     /// about or prints.
+    /// Whether a read is stored whole into a binding the program asks the
+    /// presence of somewhere: `const nextP = parts[++i]` beside a later
+    /// `nextP === undefined`. Node answers `undefined` for a read past the
+    /// end, and that test is the program reading it.
+    fn binds_tested(&self, id: NodeId) -> bool {
+        let unit = self.graph.unit(self.file);
+        let Some(mut at) = unit.local_node_id(id) else { return false };
+        let nodes = unit.semantic.nodes();
+        let scoping = unit.semantic.scoping();
+        let local = loop {
+            let parent = nodes.parent_id(at);
+            if parent == at {
+                return false;
+            }
+            match nodes.kind(parent) {
+                oxc_ast::AstKind::ParenthesizedExpression(_) => at = parent,
+                oxc_ast::AstKind::VariableDeclarator(d) => {
+                    let BindingPattern::BindingIdentifier(b) = &d.id else { return false };
+                    let Some(local) = b.symbol_id.get() else { return false };
+                    break local;
+                }
+                oxc_ast::AstKind::AssignmentExpression(a) if a.operator == AssignmentOperator::Assign => {
+                    let AssignmentTarget::AssignmentTargetIdentifier(r) = &a.left else { return false };
+                    let Some(local) = r.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else { return false };
+                    break local;
+                }
+                _ => return false,
+            }
+        };
+        scoping.get_resolved_reference_ids(local).iter().any(|&r| self.tests_presence_at(scoping.get_reference(r).node_id()))
+    }
+
+    /// The binding a value is stored into, where it is the whole of an
+    /// annotated `let`, `const` or `var` initializer or of a plain assignment
+    /// to one: what `absent_found` widens.
+    fn absent_target(&self, id: NodeId) -> Option<SymbolId> {
+        let unit = self.graph.unit(self.file);
+        let mut at = unit.local_node_id(id)?;
+        let nodes = unit.semantic.nodes();
+        let scoping = unit.semantic.scoping();
+        // The file's own symbol, which its declaration is found by, and the
+        // program's, which the binding is known by.
+        let (local, sym) = loop {
+            let parent = nodes.parent_id(at);
+            if parent == at {
+                return None;
+            }
+            match nodes.kind(parent) {
+                oxc_ast::AstKind::ParenthesizedExpression(_) => at = parent,
+                oxc_ast::AstKind::VariableDeclarator(d) => {
+                    let BindingPattern::BindingIdentifier(b) = &d.id else { return None };
+                    break (b.symbol_id.get()?, self.binding_sym(b)?);
+                }
+                oxc_ast::AstKind::AssignmentExpression(a) if a.operator == AssignmentOperator::Assign => {
+                    let AssignmentTarget::AssignmentTargetIdentifier(r) = &a.left else { return None };
+                    let local = scoping.get_reference(r.reference_id.get()?).symbol_id()?;
+                    break (local, self.sym_of(r)?);
+                }
+                _ => return None,
+            }
+        };
+        match nodes.kind(scoping.symbol_declaration(local)) {
+            oxc_ast::AstKind::VariableDeclarator(d) if d.type_annotation.is_some() => Some(sym),
+            _ => None,
+        }
+    }
+
     fn consumed_as_value(&self, id: NodeId) -> bool {
         let unit = self.graph.unit(self.file);
         let Some(mut at) = unit.local_node_id(id) else { return false };
@@ -1231,6 +1306,10 @@ impl<'a> Infer<'a> {
             // A chain is a wrapper; each link carries its own `optional`
             // flag. The link's own node needs its type recorded too, because
             // codegen looks the link up directly.
+            Expression::ChainExpression(ch) if chain_names_private(&ch.expression) => {
+                self.err(ch.span, "An optional chain cannot contain private identifiers.");
+                Ty::Error
+            }
             Expression::ChainExpression(ch) => match &ch.expression {
                 ChainElement::CallExpression(c) => {
                     let t = self.tc_call(c, None);
@@ -2045,7 +2124,15 @@ impl<'a> Infer<'a> {
             }
             Expression::ComputedMemberExpression(m) => {
                 let t = self.tc_computed_member(m, e.node_id());
-                self.flow_ty(e, &t).unwrap_or(t)
+                // A read held as possibly absent because the program tests
+                // it, which the check stage types present under its own
+                // unchecked indexing: its reading is the declaration, not a
+                // narrowing, and taking it would lose the `undefined` the
+                // test is there for.
+                match self.flow_ty(e, &t) {
+                    Some(f) if t.is_opt() && !f.is_opt() && self.read_absent.contains(&e.node_id()) => t,
+                    f => f.unwrap_or(t),
+                }
             }
             Expression::ArrayExpression(a) => {
                 if self.tuple_context == Some(a.node_id()) && a.elements.iter().all(|element| element.as_expression().is_some()) {
@@ -5429,7 +5516,10 @@ impl<'a> Infer<'a> {
         // read past the end is not: node answers `undefined` for it. Where
         // what consumes the read is a test of whether it is there,
         // `if (middleware[i])`, the read is held as what it is at run time.
-        let proven = (self.unchecked_index && !self.tests_presence(node)) || self.a.unchecked.contains(&node);
+        let proven = (self.unchecked_index && !self.tests_presence(node) && !self.binds_tested(node)) || self.a.unchecked.contains(&node);
+        if self.unchecked_index && !proven {
+            self.read_absent.insert(node);
+        }
         match obj.inner() {
             Ty::Tuple(_) | Ty::MatchResult | Ty::Arguments | Ty::Array(_) | Ty::TypedArray(_) => {
                 match self.element_type(&obj, at, proven) {
@@ -5489,8 +5579,7 @@ impl<'a> Infer<'a> {
                     })
                     .collect::<Option<Vec<_>>>()
                     .map(|v| {
-                        let opt = v.iter().any(|(_, o)| *o)
-                            || !(self.unchecked_index || self.a.unchecked.contains(&node));
+                        let opt = v.iter().any(|(_, o)| *o) || !proven;
                         v.into_iter()
                             .map(|(e, _)| if opt { e.opt() } else { e })
                             .collect()
@@ -6282,4 +6371,35 @@ impl<'a> Infer<'a> {
 fn is_unit(t: &Ty) -> bool {
     matches!(t, Ty::Undef | Ty::Null | Ty::Void | Ty::Never | Ty::StrLit(_) | Ty::BoolLit(_))
         || matches!(t, Ty::NumSet(v) if v.len() == 1)
+}
+
+/// Whether a link of a chain after its first `?.` is a private field, which
+/// `tsc` refuses (TS18030). What is in front of the first `?.` is the value
+/// the chain starts from and may read one.
+fn chain_names_private(e: &ChainElement<'_>) -> bool {
+    fn optional_in(e: &Expression<'_>) -> bool {
+        match e.without_parentheses() {
+            Expression::PrivateFieldExpression(p) => p.optional || optional_in(&p.object),
+            Expression::StaticMemberExpression(m) => m.optional || optional_in(&m.object),
+            Expression::ComputedMemberExpression(m) => m.optional || optional_in(&m.object),
+            Expression::CallExpression(c) => c.optional || optional_in(&c.callee),
+            _ => false,
+        }
+    }
+    fn private_after(e: &Expression<'_>) -> bool {
+        match e.without_parentheses() {
+            Expression::PrivateFieldExpression(p) => p.optional || optional_in(&p.object) || private_after(&p.object),
+            Expression::StaticMemberExpression(m) => private_after(&m.object),
+            Expression::ComputedMemberExpression(m) => private_after(&m.object),
+            Expression::CallExpression(c) => private_after(&c.callee),
+            _ => false,
+        }
+    }
+    match e {
+        ChainElement::PrivateFieldExpression(_) => true,
+        ChainElement::StaticMemberExpression(m) => private_after(&m.object),
+        ChainElement::ComputedMemberExpression(m) => private_after(&m.object),
+        ChainElement::CallExpression(c) => private_after(&c.callee),
+        _ => false,
+    }
 }

@@ -2085,14 +2085,33 @@ impl<'a> Infer<'a> {
                             {
                                 // A tuple written out is typed against the
                                 // result, so it is its elements' own types
-                                // that say what was returned.
+                                // that say what was returned. Asked of the
+                                // check stage rather than typed again: typing
+                                // an element a second time without the result
+                                // rewrote what it was read as, and a pattern
+                                // the result wants as a `RegExp` went back to
+                                // being a pattern.
+                                // An element its declared position takes as
+                                // it is says nothing past the declaration, and
+                                // neither does one written out there, which is
+                                // made at that position's type.
                                 let held = match (e.without_parentheses(), t.inner()) {
-                                    (Expression::ArrayExpression(l), Ty::Tuple(_)) => {
-                                        let quiet = std::mem::replace(&mut self.quiet, true);
-                                        let items: Option<Vec<Ty>> = l.elements.iter().map(|el| {
-                                            el.as_expression().map(|x| self.tc_expr(x, None))
+                                    (Expression::ArrayExpression(l), Ty::Tuple(declared)) => {
+                                        let declared = declared.clone();
+                                        let items: Option<Vec<Ty>> = l.elements.iter().enumerate().map(|(i, el)| {
+                                            let x = el.as_expression()?;
+                                            if written_out(x)
+                                                && let Some(want) = declared.get(i)
+                                            {
+                                                return Some(want.clone());
+                                            }
+                                            let checked = self.checked_type(x.node_id())?;
+                                            let own = self.lower(x.span(), checked).ok()?;
+                                            Some(match declared.get(i) {
+                                                Some(want) if self.compatible(&own, want) => want.clone(),
+                                                _ => own,
+                                            })
                                         }).collect();
-                                        self.quiet = quiet;
                                         items.map(Ty::tuple)
                                     }
                                     _ => Some(got.clone()),
@@ -3030,6 +3049,16 @@ impl<'a> Infer<'a> {
         Some(Ty::Fn(Arc::new(crate::ty::FnTy::with_rest(types, ret, min, false))))
     }
 
+    /// A binding's annotation, held as possibly absent where the last
+    /// reading found it handed a value that may be (`absent_past`).
+    fn declared_binding(&mut self, id: &BindingIdentifier<'a>, annotation: &'a TSType<'a>) -> Ty {
+        let ty = self.resolve(annotation);
+        match self.binding_sym(id) {
+            Some(sym) if self.absent_past.contains(&sym) && !ty.is_opt() => ty.opt_with(Nullish::UNDEF),
+            _ => ty,
+        }
+    }
+
     fn tc_var_decl(&mut self, decl: &'a VariableDeclaration<'a>) {
         // `using` and `await using` are Explicit Resource Management, which is
         // ES2027 and not built. They parsed as an ordinary binding and were
@@ -3168,7 +3197,7 @@ impl<'a> Infer<'a> {
                     u
                 }
                 (Some(a), Some(e)) => {
-                    let want = self.resolve(&a.type_annotation);
+                    let want = self.declared_binding(id, &a.type_annotation);
                     // Bound before the initializer is typed, not after.
                     //
                     // `const server = http.createServer((req, res) => { ...
@@ -3187,7 +3216,7 @@ impl<'a> Infer<'a> {
                     self.check(e.span(), &got, &want);
                     want
                 }
-                (Some(a), None) => self.resolve(&a.type_annotation),
+                (Some(a), None) => self.declared_binding(id, &a.type_annotation),
                 // `let aliases = {}` that is only ever assigned records of
                 // one type is a record of that type which starts empty.
                 // `tsc` types the binding `{}`, which takes any of them and
@@ -3510,4 +3539,22 @@ pub(crate) fn empty_fallback<'b, 'a>(e: &'b Expression<'a>) -> Option<&'b Expres
         Expression::ObjectExpression(o) if o.properties.is_empty() => Some(&l.left),
         _ => None,
     }
+}
+
+/// A value written out where it stands, which the position it is written in
+/// makes at its own type.
+fn written_out(e: &Expression<'_>) -> bool {
+    matches!(
+        e.without_parentheses(),
+        Expression::ArrayExpression(_)
+            | Expression::ObjectExpression(_)
+            | Expression::RegExpLiteral(_)
+            | Expression::StringLiteral(_)
+            | Expression::NumericLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::TemplateLiteral(_)
+            | Expression::ArrowFunctionExpression(_)
+            | Expression::FunctionExpression(_)
+    )
 }
