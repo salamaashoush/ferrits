@@ -4060,7 +4060,38 @@ impl<'a> Infer<'a> {
                     self.err(m.span, format!("cannot index into `{o}`"));
                     return Ty::Error;
                 }
+                // A store at a position of a union of tuples: whichever the
+                // value is, it takes what that one holds there. The builder
+                // switches on the member, and one with nothing at the position
+                // stops, since node's answer is to lengthen the tuple.
+                if let Ty::Sum(_) = obj.inner()
+                    && let Some(members) = self.a.tagged_members(obj.inner())
+                    && members.iter().all(|m| matches!(m, Ty::Tuple(_)))
+                    && let Some(at) = crate::ty::literal_position(&m.expression)
+                {
+                    let mut parts = UnionParts::default();
+                    let mut found = false;
+                    for member in &members {
+                        if let Ty::Tuple(items) = member
+                            && let Some(slot) = items.get(at)
+                        {
+                            found = true;
+                            self.collect_member(slot.clone(), &mut parts);
+                        }
+                    }
+                    if !found {
+                        self.err(m.span, format!("no member of `{}` has a position {at}", self.a.show(&obj)));
+                        return Ty::Error;
+                    }
+                    return self.assemble_union(m.span, parts);
+                }
                 self.tc_expr(&m.expression, Some(&Ty::Num));
+                // A tuple read out of a record, which the check stage types as
+                // present: the store throws node's `TypeError` where it is not.
+                let obj = match obj.inner() {
+                    tuple @ Ty::Tuple(_) => tuple.clone(),
+                    _ => obj,
+                };
                 match obj {
                     Ty::Array(e) => Arc::unwrap_or_clone(e),
                     Ty::Tuple(parts) => match m.expression.without_parentheses() {

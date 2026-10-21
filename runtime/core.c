@@ -915,6 +915,19 @@ _Noreturn void ts_unknown_cast(void) {
                   "it as one would read memory that is not there");
 }
 
+// A store at a position of a union of tuples, into the member with nothing
+// there. node lengthens the array, and a tuple here is a layout of its own
+// length, so this stops rather than storing into a slot it does not have.
+_Noreturn void ts_tuple_lengthened(int32_t length, int32_t at);
+_Noreturn void ts_tuple_lengthened(int32_t length, int32_t at) {
+  char text[160];
+  snprintf(text, sizeof text,
+           "this tuple has %d elements, and storing at position %d would lengthen it, "
+           "which a tuple's layout cannot",
+           length, at);
+  tsi_throw_named("TypeError", text);
+}
+
 // A `Function` called with fewer arguments than the function behind it takes.
 //
 // `Function` is every function, so what a call passes and what the body was

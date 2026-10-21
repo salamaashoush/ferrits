@@ -3162,6 +3162,16 @@ pub fn sequence_union(members: &[Ty]) -> bool {
         && members.iter().all(|m| matches!(m, Ty::Tuple(_) | Ty::Array(_) | Ty::MatchResult))
 }
 
+/// The position an index written as a non-negative integer literal names.
+pub fn literal_position(e: &oxc_ast::ast::Expression<'_>) -> Option<usize> {
+    match e.without_parentheses() {
+        oxc_ast::ast::Expression::NumericLiteral(n) if n.value >= 0.0 && n.value.fract() == 0.0 => {
+            Some(n.value as usize)
+        }
+        _ => None,
+    }
+}
+
 /// An index a switch may write once per arm. Only one arm runs, so the
 /// index is evaluated once whatever it is; what it may not hold is a function
 /// or a class, whose body would be built once for each arm.

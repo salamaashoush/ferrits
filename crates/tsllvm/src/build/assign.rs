@@ -975,6 +975,104 @@ impl<'a> Builder<'a> {
         self.through_accessor(a, (want, Repr::F64), read, write).map(Some)
     }
 
+    /// `t[1] = v` where `t` is one of several tuples: the member the value
+    /// is takes `v` at its own slot's type, converted as an assertion
+    /// converts and stopping where it cannot, and a member with nothing at
+    /// the position stops rather than growing the layout node would lengthen.
+    fn assign_tuple_union(&mut self, a: &'a AssignmentExpression<'a>, discard: bool) -> R<Option<(RValue, Ty, Repr)>> {
+        let Some(m) = computed_target(&a.left) else { return Ok(None) };
+        let Some(held) = self.node_ty_opt(m.object.node_id()) else { return Ok(None) };
+        let inner = held.inner().clone();
+        if !matches!(inner, Ty::Sum(_)) {
+            return Ok(None);
+        }
+        let Some(members) = self.a.tagged_members(&inner) else { return Ok(None) };
+        if !members.iter().all(|m| matches!(m, Ty::Tuple(_))) {
+            return Ok(None);
+        }
+        let Some(at) = crate::ty::literal_position(&m.expression) else { return Ok(None) };
+        if a.operator != AssignmentOperator::Assign {
+            return err(
+                self.file,
+                a.span,
+                "an operator assignment at a position of a union of tuples is not built; read \
+                 the position into a binding, then store it",
+            );
+        }
+        // `[]` is `never[]` to `tsc`, which every member's slot takes as it
+        // is, so each member builds its own: one with the type that member's
+        // element has, where one built for the first would be refused by the
+        // second.
+        let empty = matches!(a.right.without_parentheses(), Expression::ArrayExpression(l) if l.elements.is_empty());
+        if empty && !discard {
+            return err(self.file, a.span, "the value of storing `[]` into one of several tuples is not built");
+        }
+        let span = m.span;
+        let (orv, ot, or_) = self.expr(&m.object)?;
+        let recv = self.materialise(orv, ot.clone(), or_);
+        let (value, vt, vr) = if empty {
+            (Operand::Const(Const::Undef), Ty::Void, Repr::Int)
+        } else {
+            let (vrv, vt, vr) = self.expr(&a.right)?;
+            (self.materialise(vrv, vt.clone(), vr), vt, vr)
+        };
+        if ot.is_opt() {
+            let missing = self.is_nullish(recv.clone(), &ot);
+            let gone = self.fresh();
+            let ok = self.fresh();
+            self.terminate(Term::If { cond: missing, then: gone, else_: ok });
+            self.start(gone);
+            let is_null = self.into_temp(
+                RValue::Binary(BinOp::Eq, recv.clone(), Operand::Const(Const::Null)),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let key = Operand::Const(Const::Str(self.intern(&at.to_string())));
+            let throw = self.rt_call("ts_null_write", vec![is_null, key], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(throw));
+            self.terminate(Term::Unreachable);
+            self.start(ok);
+        }
+        let (rv, _, _) = self.dispatch_members(recv, &inner, Ty::Void, Repr::Int, span, |b, tuple, member| {
+            let Ty::Tuple(items) = &member else { unreachable!("every member is a tuple") };
+            let Some(slot) = items.get(at).cloned() else {
+                let length = Operand::Const(Const::Int(items.len() as i64));
+                let position = Operand::Const(Const::Int(at as i64));
+                let stop = b.rt_call("ts_tuple_lengthened", vec![length, position], Ty::Void, Repr::Int);
+                b.emit(StmtKind::Eval(stop));
+                b.terminate(Term::Unreachable);
+                let after = b.fresh();
+                b.start(after);
+                return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int));
+            };
+            let stored = if empty {
+                let Ty::Array(elem) = slot.inner() else {
+                    return err(b.file, span, "`[]` stored where this tuple holds something other than an array");
+                };
+                let elem = (**elem).clone();
+                let elem_repr = b.elem_r(&elem);
+                b.into_temp(RValue::Array { elem, elem_repr, items: Vec::new(), on_stack: false }, slot.clone(), Repr::F64)
+            } else if let Some(plan) = b.asserted(&vt, &slot) {
+                b.read_asserted(&plan, value.clone(), &vt, vr, &slot, Repr::F64)?
+            } else {
+                b.stop_asserting();
+                let after = b.fresh();
+                b.start(after);
+                return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int));
+            };
+            let Some(base) = tuple.local() else { unreachable!("a dispatched member is a temporary") };
+            let shape = b.a.tuple_shape[items.as_slice()];
+            let place = Place::Field { base, index: at as u32, owner: FieldOwner::Tuple(shape) };
+            b.store_into(&place, RValue::Use(stored), &slot, Repr::F64);
+            Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+        })?;
+        self.emit(StmtKind::Eval(rv));
+        if empty {
+            return Ok(Some(discarded()));
+        }
+        Ok(Some((RValue::Use(value), vt, vr)))
+    }
+
     fn assign_keyed_set(&mut self, a: &'a AssignmentExpression<'a>) -> R<Option<(RValue, Ty, Repr)>> {
         let Some(m) = computed_target(&a.left) else { return Ok(None) };
         let Some(crate::infer::IndexKey::Set(names)) = self.a.index_plan(self.scope, m.expression.node_id()).cloned()
@@ -1097,6 +1195,7 @@ impl<'a> Builder<'a> {
         if let Some(result) = self.assign_string_property(a)? { return Ok(result); }
         if let Some(result) = self.assign_property_operation(a)? { return Ok(result); }
         if let Some(result) = self.assign_record_union(a)? { return Ok(result); }
+        if let Some(result) = self.assign_tuple_union(a, discard)? { return Ok(result); }
         if let Some(result) = self.assign_keyed_set(a)? { return Ok(result); }
         // A property backed by a setter is a call, not a store, so the target
         // is resolved before anything asks for a place it does not have.
