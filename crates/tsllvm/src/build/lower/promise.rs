@@ -92,6 +92,28 @@ impl<'a> Builder<'a> {
         Ok(output)
     }
 
+    fn promise_array_inputs(&mut self, source: Operand, element: &Ty) -> R<Operand> {
+        let promise = Ty::Promise(Arc::new(Ty::Unknown));
+        let array = Ty::Array(Arc::new(promise.clone()));
+        let output = self.into_temp(RValue::Array { elem: promise.clone(), elem_repr: Repr::F64, items: Vec::new(), on_stack: false }, array, Repr::F64);
+        let repr = self.elem_r(element);
+        let span = self.span;
+        let out = output.clone();
+        self.walk_array_value(source, element, repr, |b, item, ty, _| {
+            let (rv, _, _) = b.dispatch_members(item, ty, promise.clone(), Repr::F64, span, |b, value, member| {
+                Ok(if matches!(member, Ty::Promise(_)) {
+                    b.convert(RValue::Use(value), member, Repr::F64, &promise, Repr::F64)
+                } else {
+                    (b.resolved_promise(value, member, Repr::F64, promise.clone(), Repr::F64), promise.clone(), Repr::F64)
+                })
+            })?;
+            let value = b.materialise(rv, promise.clone(), Repr::F64);
+            b.push_array(&out, value, &promise, Repr::F64);
+            Ok(())
+        })?;
+        Ok(output)
+    }
+
     fn promise_all_store(&mut self, name: &str, value: &Ty) -> R<Body> {
         self.body = Body::new(name.into(), (Ty::Void, Repr::Int));
         let promise = self.body.new_local(Ty::Promise(Arc::new(value.clone())), Repr::F64, None);
@@ -1606,6 +1628,15 @@ impl<'a> Builder<'a> {
                     let arr = self.materialise(arv, at.clone(), ar);
                     let Ty::Promise(inner) = ty.inner() else {
                         return err(self.file, span, "`Promise.all` answers with a promise");
+                    };
+                    // An array of values some of which are promises is made an
+                    // array of promises first, a promise as itself and a value
+                    // as one settled with it, as the tuple form is.
+                    let arr = match at.inner() {
+                        Ty::Array(el) if self.a.tagged_members(el.inner()).is_some_and(|ms| ms.iter().any(|m| matches!(m, Ty::Promise(_)))) => {
+                            self.promise_array_inputs(arr, el)?
+                        }
+                        _ => arr,
                     };
                     let (arr, el, finish) = match (at.inner(), inner.inner()) {
                         (Ty::Tuple(source), Ty::Tuple(result)) => {

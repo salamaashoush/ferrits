@@ -89,7 +89,40 @@ fn all_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         return Ok(Ty::Promise(Arc::new(Ty::Tuple(values))));
     }
     let e = element(r, "all")?;
+    let e = settled_union(r, e);
     Ok(Ty::Promise(Arc::new(Ty::Array(Arc::new(e)))))
+}
+
+/// An element that is a promise of some members and a value of others,
+/// `string | Promise<string>`, as each settles: what a promise fulfils with
+/// and every other member as it is. Each promise's value is converted into
+/// that union as it settles, which is the view registered for it.
+fn settled_union(r: &mut dyn Ret, element: Ty) -> Ty {
+    let Some(members) = r.tagged_members(element.inner()) else { return element };
+    if !members.iter().any(|m| matches!(m, Ty::Promise(_))) {
+        return element;
+    }
+    let mut settled: Vec<Ty> = Vec::new();
+    for m in &members {
+        let value = match m {
+            Ty::Promise(v) => (**v).clone(),
+            other => other.clone(),
+        };
+        for v in r.tagged_members(&value).unwrap_or_else(|| vec![value.clone()]) {
+            if !settled.contains(&v) {
+                settled.push(v);
+            }
+        }
+    }
+    let out = if settled.len() == 1 { settled.pop().expect("one member") } else { r.intern_sum(settled) };
+    for m in &members {
+        let value = match m {
+            Ty::Promise(v) => (**v).clone(),
+            other => other.clone(),
+        };
+        r.compatible(&Ty::Promise(Arc::new(value)), &Ty::Promise(Arc::new(out.clone())));
+    }
+    out
 }
 
 fn race_ty(r: &mut dyn Ret) -> Result<Ty, String> {
