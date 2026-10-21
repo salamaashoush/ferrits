@@ -21,6 +21,8 @@ measurements that decided them.
   numeric optimization evidence, toolchain provenance and remaining gaps.
 - [plans/graphics-foundation.md](plans/graphics-foundation.md): the next objective,
   shared windowing followed by Dawn WebGPU and Skia Canvas 2D.
+- [plans/hono.md](plans/hono.md): Hono compiled unchanged, the remaining
+  gaps by family and the design chosen for each.
 - [plans/tsc-ts-performance.md](plans/tsc-ts-performance.md): vercel-labs/tsc-ts
   compiled here against its scriptc build, what landed, what is next and how
   to measure it.
