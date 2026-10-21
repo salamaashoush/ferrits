@@ -354,7 +354,7 @@ impl<'a> Infer<'a> {
                     "{prop}${}",
                     targs
                         .iter()
-                        .map(|t| sanitise_name(&format!("{}", self.a.show(t))))
+                        .map(|t| sanitise_name(&self.stable_spelling(t)))
                         .collect::<Vec<_>>()
                         .join(".")
                 );
@@ -1614,7 +1614,7 @@ impl<'a> Infer<'a> {
         let mangled = format!(
             "{}${}",
             g.name,
-            key.iter().map(|t| sanitise_name(&format!("{}", self.a.show(t)))).collect::<Vec<_>>().join(".")
+            key.iter().map(|t| sanitise_name(&self.stable_spelling(t))).collect::<Vec<_>>().join(".")
         );
         let name = self.unique(&mangled);
         self.fn_instances.insert(id, name.clone());
@@ -1908,7 +1908,7 @@ impl<'a> Infer<'a> {
             "{}${}",
             g.name,
             key.iter()
-                .map(|t| sanitise_name(&format!("{}", self.a.show(t))))
+                .map(|t| sanitise_name(&self.stable_spelling(t)))
                 .collect::<Vec<_>>()
                 .join(".")
         );
@@ -2529,5 +2529,63 @@ impl<'a> Infer<'a> {
             return self.phantom_params(g.file, GenericDecl::Alias(g.body), &g.params).get(index).copied().unwrap_or(false);
         }
         false
+    }
+}
+
+impl Infer<'_> {
+    /// A type spelled for an instance's name the same in every reading: a
+    /// union and an anonymous layout by what they hold rather than by the
+    /// number this reading gave them, which the next may give another. A name
+    /// carried between readings, a type the box describes, then still names
+    /// the instance it did.
+    pub(super) fn stable_spelling(&self, t: &Ty) -> String {
+        self.stable_spelled(&self.a.show(t).to_string(), 0)
+    }
+
+    fn stable_spelled(&self, shown: &str, depth: u32) -> String {
+        if depth > 3 {
+            return shown.to_string();
+        }
+        let mut out = String::with_capacity(shown.len());
+        let mut rest = shown;
+        while let Some(at) = rest.find(['s', 'o']) {
+            out.push_str(&rest[..at]);
+            rest = &rest[at..];
+            let (prefix, numbered) = if let Some(r) = rest.strip_prefix("sum#") {
+                ("sum", r)
+            } else if let Some(r) = rest.strip_prefix("object#") {
+                ("object", r)
+            } else {
+                out.push_str(&rest[..1]);
+                rest = &rest[1..];
+                continue;
+            };
+            let digits = numbered.chars().take_while(char::is_ascii_digit).count();
+            let Ok(index) = numbered[..digits].parse::<u32>() else {
+                out.push_str(&rest[..1]);
+                rest = &rest[1..];
+                continue;
+            };
+            let spelled = match prefix {
+                "sum" => self.a.sums.get(index as usize).map(|s| {
+                    s.members.iter().map(|m| self.a.show(m).to_string()).collect::<Vec<_>>().join(" | ")
+                }),
+                _ => self.a.shapes.get(index as usize).map(|sh| {
+                    let fields = sh.fields.iter().map(|f| format!("{}: {}", f.name, self.a.show(&f.ty))).collect::<Vec<_>>().join("; ");
+                    format!("{{ {fields} }}")
+                }),
+            };
+            match spelled {
+                Some(text) => {
+                    out.push('(');
+                    out.push_str(&self.stable_spelled(&text, depth + 1));
+                    out.push(')');
+                }
+                None => out.push_str(&rest[..prefix.len() + 1 + digits]),
+            }
+            rest = &numbered[digits..];
+        }
+        out.push_str(rest);
+        out
     }
 }
