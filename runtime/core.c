@@ -315,7 +315,34 @@ typedef struct TsArena {
   // say while no thread is allocating from it.
   struct TsArena *next;
 } TsArena;
-static _Thread_local TsArena arena;
+// A program that never starts a second thread allocates from a plain global.
+// On Darwin a `_Thread_local` is a call through the variable's descriptor
+// on every access, and every allocation and release made one: six percent
+// of a Hono request. The first thread a program starts sets
+// `tsi_threads_started` before it runs, and from then each thread finds
+// its own through the thread-local pointer, the main thread still this one.
+static int tsi_threads_started;
+static TsArena main_arena;
+static _Thread_local TsArena *thread_arena;
+static _Thread_local TsArena own_arena;
+static pthread_t main_thread;
+__attribute__((constructor)) static void note_main_thread(void) { main_thread = pthread_self(); }
+
+void tsi_threads_will_start(void) { __atomic_store_n(&tsi_threads_started, 1, __ATOMIC_RELEASE); }
+
+__attribute__((noinline)) static TsArena *threaded_arena(void) {
+  TsArena *a = thread_arena;
+  if (!a) {
+    a = pthread_equal(pthread_self(), main_thread) ? &main_arena : &own_arena;
+    thread_arena = a;
+  }
+  return a;
+}
+
+static inline TsArena *the_arena(void) {
+  if (__builtin_expect(!__atomic_load_n(&tsi_threads_started, __ATOMIC_RELAXED), 1)) return &main_arena;
+  return threaded_arena();
+}
 
 // Arenas whose thread has ended, waiting for one that has not started.
 //
@@ -327,7 +354,7 @@ static pthread_mutex_t retired_lock = PTHREAD_MUTEX_INITIALIZER;
 static TsArena *retired;
 
 void tsi_arena_retire(void) {
-  TsArena *a = &arena;
+  TsArena *a = the_arena();
   if (!a->bump_ptr) return;
   TsArena *keep = malloc(sizeof *keep);
   // Nothing is lost by giving up here: the chunk stays mapped and the blocks
@@ -348,8 +375,9 @@ void tsi_arena_adopt(void) {
   if (got) retired = got->next;
   pthread_mutex_unlock(&retired_lock);
   if (!got) return;
-  arena = *got;
-  arena.next = NULL;
+  TsArena *mine = the_arena();
+  *mine = *got;
+  mine->next = NULL;
   free(got);
 }
 
@@ -385,7 +413,7 @@ static void *raw_alloc(size_t n) {  // `n` is already a multiple of TS_GRAIN
   }
   return own;
 #endif
-  TsArena *a = &arena;
+  TsArena *a = the_arena();
   size_t c = n / TS_GRAIN;
   if (c < TS_NCLASS) {
     void *p = a->free_list[c];
@@ -439,7 +467,7 @@ static void raw_free(void *p, size_t n) {
   c = TS_NCLASS;
 #endif
   if (c < TS_NCLASS) {
-    TsArena *a = &arena;
+    TsArena *a = the_arena();
     ts_store_ptr(p, a->free_list[c]);
     a->free_list[c] = p;
     return;

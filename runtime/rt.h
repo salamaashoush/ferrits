@@ -1075,6 +1075,9 @@ void *tsi_bump_grow(void *p, size_t old_n, size_t new_n, enum TsAllocKind k);
 // number ever started.
 void tsi_arena_retire(void);
 void tsi_arena_adopt(void);
+// Called before a thread this program runs is started: from then each
+// thread allocates from an arena of its own (`core.c`).
+void tsi_threads_will_start(void);
 
 // A buffer large enough to hold a file. Safe from any thread, unlike every
 // other allocator here, because a pool thread fills the buffer a file read

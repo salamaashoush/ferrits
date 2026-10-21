@@ -1320,6 +1320,7 @@ static void *sink_main(void *arg) {
 
 static bool sink_open(AudioEngine *e) {
   atomic_store(&e->sink_stop, false);
+  tsi_threads_will_start();
   if (pthread_create(&e->thread, NULL, sink_main, e) != 0) return false;
   e->thread_started = true;
   return true;
@@ -1480,6 +1481,7 @@ void ts_audio_offline_start(TsAudioValue *value, TsAudioValue *buffer) {
   if (!buffer || (void *)buffer == tsi_null || buffer->type != AUDIO_DATA)
     tsi_throw_named("TypeError", "not an AudioBuffer's data");
   if (!e->thread_started) {
+    tsi_threads_will_start();
     if (pthread_create(&e->thread, NULL, offline_main, e) != 0)
       tsi_audio_throw("NotSupportedError", "could not start the rendering thread");
     e->thread_started = true;

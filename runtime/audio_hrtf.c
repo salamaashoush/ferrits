@@ -364,6 +364,7 @@ HrtfDatabase *tsi_audio_hrtf_database(float rate) {
     pthread_mutex_init(&db->lock, NULL);
     pthread_cond_init(&db->cond, NULL);
     pthread_t thread;
+    tsi_threads_will_start();
     if (pthread_create(&thread, NULL, loader, db) == 0) {
       pthread_detach(thread);
       db->next = databases;

@@ -58,6 +58,7 @@ static void *pool_thread(void *unused) {
 // never reads a file never has four threads it did not ask for.
 static int pool_start(void) {
   if (pool_started) return 1;
+  tsi_threads_will_start();
   for (int i = 0; i < TS_POOL_THREADS; i++) {
     pthread_t th;
     if (pthread_create(&th, NULL, pool_thread, NULL) != 0) return 0;
@@ -240,6 +241,7 @@ int tsi_program_thread(pthread_t *t, size_t stack, void *(*fn)(void *), void *ar
       stack = (size_t)rl.rlim_cur;
 #endif
   }
+  tsi_threads_will_start();
   pthread_attr_t attr;
   if (pthread_attr_init(&attr) != 0) return pthread_create(t, NULL, fn, arg);
   int e = pthread_attr_setstacksize(&attr, stack);
