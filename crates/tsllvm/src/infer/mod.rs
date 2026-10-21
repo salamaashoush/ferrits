@@ -2538,6 +2538,9 @@ pub struct Analysis {
     /// whose `stdout` this compiler knows can be `null`. Node throws its
     /// `TypeError` off such a read, so the build asserts there as `!` does.
     pub implied_present: HashSet<NodeId>,
+    /// A name that binds nothing, read under a `@ts-ignore`, by its file and
+    /// where it starts: the read throws node's `ReferenceError`.
+    pub unbound_reads: HashSet<(FileId, u32)>,
     /// A value the check stage types as `any`, held as a type wider than the
     /// position it is handed to, by its node: the position's type, which the
     /// builder reads it as with an assertion's test.

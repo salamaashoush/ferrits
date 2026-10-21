@@ -807,6 +807,13 @@ impl<'a> Builder<'a> {
         if self.a.array_prototype_maps.contains(&(self.scope, node)) {
             return self.array_from(c, ty, repr, c.span);
         }
+        // A callee that binds nothing, read under a `@ts-ignore`: the read
+        // throws before any argument is evaluated, as node's does.
+        if let Expression::Identifier(id) = &c.callee
+            && self.a.unbound_reads.contains(&(self.file, id.span.start))
+        {
+            return self.expr(&c.callee);
+        }
 
         // One instance of a generic function declared in a body: its own
         // body, with the environment of the closure the declaration made.

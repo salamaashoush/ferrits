@@ -165,6 +165,21 @@ impl<'a> Infer<'a> {
     /// is still a type a program writes, so `throw` and `if` and `keyof` each
     /// have something to say about one. Hono's four `throw PATH_ERROR`s
     /// reported six sites that way.
+    /// Whether the line above the one `span` starts on is a `// @ts-ignore`
+    /// or a `// @ts-expect-error`, which `tsc` reads as taking whatever that
+    /// line does.
+    pub(super) fn ts_ignored(&self, span: Span) -> bool {
+        let source = self.graph.unit(self.file).source;
+        let at = (span.start as usize).min(source.len());
+        let line_start = source[..at].rfind('\n').map_or(0, |i| i + 1);
+        if line_start == 0 {
+            return false;
+        }
+        let above_start = source[..line_start - 1].rfind('\n').map_or(0, |i| i + 1);
+        let above = source[above_start..line_start - 1].trim();
+        above.starts_with("//") && (above.contains("@ts-ignore") || above.contains("@ts-expect-error"))
+    }
+
     pub(super) fn undefined(&mut self, span: Span, name: &str) -> Ty {
         // `arguments`, which is not a binding any scope holds: it is the
         // arguments the call passed, materialised from the parameters the body
@@ -189,6 +204,15 @@ impl<'a> Infer<'a> {
         }
         if let Some(m) = crate::infer::global_module(name) {
             return Ty::Module(Dep::Builtin(m));
+        }
+        // A name the program reads under a `@ts-ignore`, which `tsc` takes
+        // and node runs as far as the read, where it throws the
+        // `ReferenceError` it throws for any name that binds nothing: Hono's
+        // `fire` names a service worker's `addEventListener`. Nothing past the
+        // read runs, so the read is a `never`.
+        if self.ts_ignored(span) {
+            self.a.unbound_reads.insert((self.file, span.start));
+            return Ty::Never;
         }
         if let Some(module) = crate::api::exported_by(name) {
             self.err(

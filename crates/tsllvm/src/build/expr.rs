@@ -3133,6 +3133,15 @@ impl<'a> Builder<'a> {
     }
 
     fn ident(&mut self, id: &'a IdentifierReference<'a>) -> R<(RValue, Ty, Repr)> {
+        if self.a.unbound_reads.contains(&(self.file, id.span.start)) {
+            let message = Operand::Const(Const::Str(self.intern(&format!("{} is not defined", id.name))));
+            let throw = self.rt_call("ts_check_initialized", vec![Operand::Const(Const::Undef), message], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(throw));
+            self.terminate(Term::Unreachable);
+            let after = self.fresh();
+            self.start(after);
+            return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Never, Repr::F64));
+        }
         // `arguments`, which no scope holds a symbol for: the body built it on
         // entry from its own parameters and the count it was called with.
         if id.name == "arguments"
