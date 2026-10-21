@@ -13154,6 +13154,20 @@ impl<'a> Infer<'a> {
             // wants the type of an argument without naming it twice.
             "Parameters" | "ReturnType" => {
                 let t = self.type_arg(span, &n, args, 0);
+                // A union of functions answers each member's, joined: both are
+                // conditional types, which distribute over a union.
+                if n == "ReturnType"
+                    && let Some(members) = self.a.tagged_members(t.inner())
+                    && members.len() > 1
+                    && members.iter().all(|m| matches!(m, Ty::Fn(f) if !f.construct || f.callable_constructor))
+                {
+                    let mut parts = UnionParts::default();
+                    for m in members {
+                        let Ty::Fn(f) = m else { unreachable!("every member is a function") };
+                        self.collect_member(f.ret.clone(), &mut parts);
+                    }
+                    return Some(self.assemble_union(span, parts));
+                }
                 let Ty::Fn(f) = t.inner() else {
                     self.err(span, format!("`{n}` needs a function, got `{}`", self.a.show(&t)));
                     return Some(Ty::Error);

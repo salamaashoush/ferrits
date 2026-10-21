@@ -209,6 +209,11 @@ impl TypeRelation<'_> {
     /// where a retag would have kept a pointer the target cannot read.
     pub(crate) fn member_converts(&self, m: &Ty, y: &Ty) -> bool {
         let layout = |t: &Ty| matches!(t, Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_));
+        // A stream held at a wider chunk type is the same stream, read
+        // through the view the relation registers for it.
+        if let (Ty::ReadableStream(_), Ty::ReadableStream(_)) = (m, y) {
+            return m != y && self.compatible(m, y);
+        }
         m != y && layout(y) && (layout(m) || matches!(y, Ty::Iface(_))) && self.compatible(m, y)
     }
 
@@ -672,6 +677,10 @@ impl TypeRelation<'_> {
                     // reaches the caller is still a boolean.
                     && (b.ret == Ty::Void
                         || b.ret == Ty::Bool
+                        // A slot no call can reach, one of whose parameters is
+                        // `never`, has no answer to hold a function to: Hono's
+                        // `get` at an `E` whose variables have no key.
+                        || (0..b.positional_count()).any(|i| b.argument_type(i).is_some_and(|t| t == Ty::Never))
                         // A function that answers nothing where the position
                         // admits `undefined`, `boolean | void` being held as
                         // `boolean | undefined`: the call answers `undefined`

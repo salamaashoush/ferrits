@@ -4607,8 +4607,13 @@ impl<'a> Infer<'a> {
             if *value == Ty::Void && !f.params.is_empty() {
                 self.err(e.span(), "`then`'s callback takes no argument here: the promise settles with nothing");
             }
+            // Narrower than what the promise settles with is the callback's
+            // own reading of a promise `tsc` types as `any`: it is handed the
+            // value through the adapter, which tests it as an assertion does.
+            let receiver_any = self.checked_settles_any(m.object.node_id());
             if let Some(want) = f.params.first()
                 && !self.compatible(value, want)
+                && !(receiver_any && self.type_relation().asserted(value, want).is_some())
             {
                 self.err(e.span(), format!("`then`'s callback takes `{}`, but the promise settles with `{value}`", self.a.show(want)));
             }
@@ -8584,6 +8589,12 @@ impl<'a> Infer<'a> {
         ret: Ty,
         what: &str,
     ) -> Ty {
+        // A spread stands for the arguments it holds, which the flattening
+        // the rest of the calls take counts: a tuple's elements one each.
+        if c.arguments.iter().any(|a| matches!(a, Argument::SpreadElement(_))) {
+            self.tc_call_args_rest(c, params, least, false, what);
+            return ret;
+        }
         let n = c.arguments.len();
         if n < least || (n > params.len() && !self.cast_arity.is_some_and(|cast| n <= cast)) {
             let bound = if least == params.len() {

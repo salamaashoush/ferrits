@@ -231,6 +231,14 @@ impl<'a> Builder<'a> {
             let want = ty.inner().clone();
             return self.asserted_present(e.node_id(), want, rv, ty, repr);
         }
+        if let Some(want) = self.a.implied_narrow.get(&(self.scope, e.node_id())).cloned()
+            && ty != want
+            && let Some(plan) = self.asserted(&ty, &want)
+        {
+            let held = self.materialise(rv, ty.clone(), repr);
+            let read = self.read_asserted(&plan, held, &ty, repr, &want, Repr::F64)?;
+            return Ok((RValue::Use(read), want, Repr::F64));
+        }
         Ok((rv, if ty == Ty::Any { Ty::Unknown } else { ty }, repr))
     }
 

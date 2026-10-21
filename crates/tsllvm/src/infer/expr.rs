@@ -362,6 +362,22 @@ impl<'a> Infer<'a> {
             self.a.implied_present.insert(id);
             return t.inner().clone();
         }
+        // The same for a value `tsc` types as `any`, which goes anywhere
+        // there, held here as a union wider than the position: a handler's
+        // answer read through `R extends HandlerResponse<any> = any`. It is
+        // read as the position's type with the test an assertion makes, so a
+        // member no value of the program has is the test that never fails.
+        if let Some(h) = hint
+            && !matches!(h.inner(), Ty::Unknown | Ty::Any | Ty::Void | Ty::Never)
+            && !matches!(t.inner(), Ty::Unknown | Ty::Any | Ty::Error | Ty::Never)
+            && self.consumed_as_value(id)
+            && self.checked_type(id).is_some_and(|c| self.checked_is_any(c))
+            && !self.compatible(&t, h)
+            && self.type_relation().asserted(&t, h).is_some()
+        {
+            self.a.implied_narrow.insert((self.scope, id), h.clone());
+            return h.clone();
+        }
         t
     }
 

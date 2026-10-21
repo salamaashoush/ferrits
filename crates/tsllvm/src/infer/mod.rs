@@ -2538,6 +2538,10 @@ pub struct Analysis {
     /// whose `stdout` this compiler knows can be `null`. Node throws its
     /// `TypeError` off such a read, so the build asserts there as `!` does.
     pub implied_present: HashSet<NodeId>,
+    /// A value the check stage types as `any`, held as a type wider than the
+    /// position it is handed to, by its node: the position's type, which the
+    /// builder reads it as with an assertion's test.
+    pub implied_narrow: HashMap<(u32, NodeId), Ty>,
     /// `json.name` off a value `tsc` types `any` and this compiler holds as an
     /// `unknown`: the property the value has at run time, read by name.
     pub any_reads: HashSet<NodeId>,
@@ -5619,6 +5623,7 @@ fn erase_literal_types(a: &mut Analysis) {
     for t in a.var_ty.values_mut() {
         erase_ty(t);
     }
+    a.implied_narrow.values_mut().for_each(erase_ty);
     for (_, _, t) in a.keyed_calls.values_mut().flatten() {
         erase_ty(t);
     }

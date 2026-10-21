@@ -316,6 +316,14 @@ impl<'a> Infer<'a> {
         Some(super::Predicate { param: p.parameter.unwrap_or(0), ty, asserts: p.asserts, bare: p.t.is_none(), on_this: p.on_this })
     }
 
+    /// Whether the check stage says what the value at `node` settles with,
+    /// awaited, is `any`: a promise of `any` or `any` itself.
+    pub(super) fn checked_settles_any(&mut self, node: NodeId) -> bool {
+        let Some(t) = self.checked_type(node) else { return false };
+        let awaited = self.checked().checker.get_awaited_type(t);
+        self.checked_is_any(awaited)
+    }
+
     pub(super) fn checked_is_any(&mut self, t: checker::TypeId) -> bool {
         matches!(self.checked().checker.view(t), checker::TypeView::Any)
     }
