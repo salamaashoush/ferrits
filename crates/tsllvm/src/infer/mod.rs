@@ -530,6 +530,11 @@ impl ClassInfo {
         self.fields.iter().position(|f| f.name == name).map(|i| (i, &self.fields[i]))
     }
 
+    /// Where an instance holds the function written over its method `name`.
+    pub fn own_slot(&self, name: &str) -> Option<(usize, &Field)> {
+        self.field(&own_slot_field(name))
+    }
+
     /// Whether a field is an own enumerable property: what a spread and
     /// `Object.keys` list. A `#private` field is not a property at all.
     pub fn enumerable(&self, name: &str) -> bool {
@@ -3697,6 +3702,12 @@ pub fn accessor_field(getter: bool, name: &str) -> String {
     format!("\0{} {name}", if getter { "get" } else { "set" })
 }
 
+/// The name an instance keeps a method it was given in place of its class's
+/// under, beside `accessor_field`'s.
+pub fn own_slot_field(method: &str) -> String {
+    format!("\0own {method}")
+}
+
 /// The function a gathering of `return`s started in, and each `return` it
 /// found with whether it was bare.
 /// The function whose `return`s are being read, what each answered, and
@@ -4467,6 +4478,16 @@ pub struct Infer<'a> {
     refined_found: HashMap<NodeId, Option<(NodeId, Refinement)>>,
     refused_past: HashSet<NodeId>,
     refused_found: HashSet<NodeId>,
+    /// Bindings declared present that are handed a value `tsc` types present
+    /// under unchecked indexing and this compiler holds as possibly absent,
+    /// from the last reading and found in this one: each is held as absent
+    /// too, so a test of it sees `undefined` and a read through it is where
+    /// it is asserted, as in node.
+    absent_past: HashSet<SymbolId>,
+    absent_found: HashSet<SymbolId>,
+    /// Element reads held as possibly absent under unchecked indexing because
+    /// the program tests what they answer.
+    read_absent: HashSet<NodeId>,
     /// Every property a `string & L` declares, which the record a `String`
     /// object's properties live in is laid out from.
     string_prop_fields: Vec<Field>,
@@ -4850,7 +4871,8 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
         let widened_new = found.widened.iter().any(|(at, held)| carry.widened.get(at) != Some(held));
         let refined_new = found.refined.iter().any(|(at, ty)| carry.refined.get(at) != Some(ty));
         let refused_new = found.refused.iter().any(|at| !carry.refused.contains(at));
-        if described == carry.described && !rebound_new && !widened_new && !refined_new && !refused_new {
+        let absent_new = found.absent.iter().any(|at| !carry.absent.contains(at));
+        if described == carry.described && !rebound_new && !widened_new && !refined_new && !refused_new && !absent_new {
             return result;
         }
         carry.described = described;
@@ -4858,6 +4880,7 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
         carry.widened.extend(std::mem::take(&mut found.widened));
         carry.refined.extend(std::mem::take(&mut found.refined));
         carry.refused.extend(std::mem::take(&mut found.refused));
+        carry.absent.extend(std::mem::take(&mut found.absent));
         carry.refined.retain(|at, _| !carry.refused.contains(at));
         found = Carry::default();
         result = analyze_once(graph, opts, &carry, &mut found);
@@ -4901,6 +4924,8 @@ pub(crate) struct Carry {
     /// The annotations a refinement was tried on and a second value did not
     /// fit, read as written from then on.
     refused: HashSet<NodeId>,
+    /// The bindings held as possibly absent though declared present.
+    absent: HashSet<SymbolId>,
 }
 
 /// Where an annotation's reading comes from, said so the next reading can
@@ -5040,6 +5065,9 @@ fn typed<'a>(
         refined_found: HashMap::default(),
         refused_past: carry.refused.clone(),
         refused_found: HashSet::default(),
+        absent_past: carry.absent.clone(),
+        absent_found: HashSet::default(),
+        read_absent: HashSet::default(),
         held_found: Widened::default(),
         string_prop_fields: Vec::new(),
         lambda_n: 0,
@@ -5400,6 +5428,7 @@ fn typed<'a>(
             inf.infer_returns(body);
         }
     }
+    inf.settle_own_slots();
     // `TSLLVM_NO_CHECKPOINT` reads on past the declarations with errors in
     // them, for measuring how far a package is from compiling: what the
     // bodies would say once the declarations are clean. Like
@@ -5407,7 +5436,7 @@ fn typed<'a>(
     // depend on; a body typed over a broken declaration reports about the
     // recovery type as often as about the program.
     if !inf.errors.is_empty() && !keep_going && std::env::var("TSLLVM_NO_CHECKPOINT").is_err() {
-        let carry = Carry { described: inf.boxed_types(), rebound: inf.rebinds_found(), widened: inf.widenings_found(), refined: inf.refinements_found(), refused: inf.refusals_found() };
+        let carry = Carry { described: inf.boxed_types(), rebound: inf.rebinds_found(), widened: inf.widenings_found(), refined: inf.refinements_found(), refused: inf.refusals_found(), absent: inf.absent_found.clone() };
         return Err(Box::new((inf.errors, carry)));
     }
 
@@ -5478,10 +5507,10 @@ pub fn probe<'a>(graph: &'a Graph<'a>, opts: Options) -> (Analysis, Vec<Error>) 
     crate::rc::set_native_classes(HashMap::default());
     let first = typed(graph, opts, &Carry::default(), true);
     let carry = match &first {
-        Ok(inf) => Carry { described: inf.boxed_types(), rebound: HashMap::default(), widened: inf.widenings_found(), refined: inf.refinements_found(), refused: inf.refusals_found() },
-        Err(failed) => Carry { described: failed.1.described.clone(), rebound: HashMap::default(), widened: failed.1.widened.clone(), refined: failed.1.refined.clone(), refused: failed.1.refused.clone() },
+        Ok(inf) => Carry { described: inf.boxed_types(), rebound: HashMap::default(), widened: inf.widenings_found(), refined: inf.refinements_found(), refused: inf.refusals_found(), absent: inf.absent_found.clone() },
+        Err(failed) => Carry { described: failed.1.described.clone(), rebound: HashMap::default(), widened: failed.1.widened.clone(), refined: failed.1.refined.clone(), refused: failed.1.refused.clone(), absent: failed.1.absent.clone() },
     };
-    let settled = if carry.described.is_empty() && carry.widened.is_empty() && carry.refined.is_empty() { first } else { typed(graph, opts, &carry, true) };
+    let settled = if carry.described.is_empty() && carry.widened.is_empty() && carry.refined.is_empty() && carry.absent.is_empty() { first } else { typed(graph, opts, &carry, true) };
     match settled {
         Ok(inf) => (inf.a, inf.errors),
         Err(failed) => (Analysis::default(), failed.0),
@@ -5508,6 +5537,7 @@ fn analyze_once<'a>(
     out.widened = inf.widenings_found();
     out.refined = inf.refinements_found();
     out.refused = inf.refusals_found();
+    out.absent = inf.absent_found.clone();
     if !inf.errors.is_empty() {
         out.described = inf.boxed_types();
         return Err(inf.errors);

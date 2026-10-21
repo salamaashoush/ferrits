@@ -669,7 +669,16 @@ impl<'a> Builder<'a> {
     /// builder reads goes through it.
     fn build_instances(&mut self) -> R<Vec<Body>> {
         let mut out = Vec::new();
+        // An instance infer made while typing a body nothing evaluates, for
+        // the return that body's own type needed, is called from nowhere a
+        // program runs: a file is evaluated wherever anything can call into
+        // it. Its file's top level is not built either, so the body would
+        // read module bindings that have no global.
+        let code = self.code_files();
         for inst in self.a.instances.clone() {
+            if !code.contains(&inst.file) {
+                continue;
+            }
             let Some(sig) = self.a.fns.get(&inst.key).cloned() else { continue };
             let save_file = self.file;
             let save_scope = self.scope;
@@ -969,6 +978,10 @@ impl<'a> Builder<'a> {
                             sig.ll_name.clone(),
                             MethodDecl { file: self.file, scope: self.scope, class: cname.clone(), member: mname.clone(), def: m },
                         );
+                        if info.own_slot(&mname).is_some() {
+                            let built = self.own_entry(&cname, &mname, &sig, m.span);
+                            out.extend(self.kept(built));
+                        }
                     }
                     // An accessor is an ordinary method under a mangled name.
                     // Reading or writing the property becomes a call to it.

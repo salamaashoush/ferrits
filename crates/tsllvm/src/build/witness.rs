@@ -783,6 +783,135 @@ impl<'a> Builder<'a> {
         Ok((closure, Ty::Fn(Arc::new(sig.as_value())), Repr::F64))
     }
 
+    /// `o.m` as a value where the instance may hold a function of its own
+    /// under `m`: that one where it does, the prototype's where it does not.
+    pub(in crate::build) fn own_or_method(
+        &mut self, cls: &str, member: &str, o: Operand, want: &Ty, wr: Repr, span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let Some((slot, held)) = self.a.classes.get(cls).and_then(|ci| ci.own_slot(member)).map(|(i, f)| (i as u32, f.ty.clone())) else {
+            return err(self.file, span, format!("`{cls}` keeps no slot for `{member}`"));
+        };
+        let class = Ty::Class(cls.to_string());
+        let Some(base) = o.local().or_else(|| self.into_temp(RValue::Use(o.clone()), class, Repr::F64).local()) else {
+            return err(self.file, span, format!("`{member}` read off a value with no place to read it from"));
+        };
+        let own = self.into_temp(
+            RValue::Load(Place::Field { base, index: slot, owner: FieldOwner::Class(cls.to_string()) }),
+            held.clone(),
+            Repr::F64,
+        );
+        let absent = self.into_temp(RValue::Binary(BinOp::Eq, own.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+        let out = self.temp(want.clone(), wr);
+        let (proto, given, done) = (self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: absent, then: proto, else_: given });
+        self.start(given);
+        let present = held.inner().clone();
+        let own = self.into_temp(RValue::Use(own), present.clone(), Repr::F64);
+        let (rv, _, _) = self.convert(RValue::Use(own), present, Repr::F64, want, wr);
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(done));
+        self.start(proto);
+        let (rv, t, r) = self.unbound_method(cls, member, Operand::Copy(Place::Local(base)))?;
+        let (rv, _, _) = self.convert(rv, t, r, want, wr);
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(done));
+        self.start(done);
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), want.clone(), wr))
+    }
+
+    /// The entry a lookup of a method an instance may replace calls: the
+    /// function the instance holds under the name where it holds one, and the
+    /// class's body where it does not. The body itself is what a method read
+    /// as a value and `super` reach, which is the prototype's and never asks.
+    pub(in crate::build) fn own_entry(&mut self, cname: &str, member: &str, sig: &crate::infer::FnSig, span: Span) -> R<Body> {
+        let Some(info) = self.a.classes.get(cname) else {
+            return err(self.file, span, format!("unknown class `{cname}`"));
+        };
+        if info.polymorphic {
+            return err(self.file, span, format!(
+                "`{member}` written over on an instance of `{cname}`, which is in a class hierarchy: \
+                 each class's body would have to ask the instance first, which is not built"));
+        }
+        if sig.is_async || sig.is_generator {
+            return err(self.file, span, format!(
+                "`{member}` written over on an instance of `{cname}` is an `async` or generator method, \
+                 whose entry asking the instance first is not built"));
+        }
+        let Some((slot, held)) = info.own_slot(member).map(|(i, f)| (i as u32, f.ty.clone())) else {
+            return err(self.file, span, format!("`{cname}` keeps no slot for `{member}`"));
+        };
+        let raw = sig.ll_name.trim_start_matches('@').to_string();
+        self.body = Body::new(format!("{raw}.own"), (sig.ret.clone(), sig.ret_repr));
+        self.body.self_class = Some(cname.to_string());
+        self.vars.clear();
+        self.loops.clear();
+        self.labels.clear();
+        self.unwind.clear();
+        self.unwind_entry.clear();
+        let this = self.body.new_local(Ty::Class(cname.to_string()), Repr::F64, Some("this".into()));
+        self.body.params.push(this);
+        let mut taken = Vec::new();
+        for (i, t) in sig.params.iter().enumerate() {
+            let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
+            let l = self.body.new_local(t.clone(), repr, Some(format!("p{i}")));
+            self.body.params.push(l);
+            taken.push((l, t.clone(), repr));
+        }
+        let count = sig.takes_argc().then(|| {
+            let l = self.body.new_local(Ty::Num, Repr::Int, Some("argc".into()));
+            self.body.params.push(l);
+            self.body.argc = Some(l);
+            l
+        });
+        let entry = self.fresh();
+        self.reachable.clear();
+        self.start_entry(entry);
+
+        let own = self.into_temp(
+            RValue::Load(Place::Field { base: this, index: slot, owner: FieldOwner::Class(cname.to_string()) }),
+            held.clone(),
+            Repr::F64,
+        );
+        let absent = self.into_temp(RValue::Binary(BinOp::Eq, own.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+        let (proto, given) = (self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: absent, then: proto, else_: given });
+
+        self.start(given);
+        let callee = self.into_temp(RValue::Use(own), held.inner().clone(), Repr::F64);
+        let mut args = Vec::new();
+        for (l, t, repr) in &taken {
+            let (rv, ct, cr) = self.convert(RValue::Use(Operand::Copy(Place::Local(*l))), t.clone(), *repr, t, Repr::F64);
+            args.push(self.materialise(rv, ct, cr));
+        }
+        let written = match count {
+            Some(l) => Operand::Copy(Place::Local(l)),
+            None => Operand::Const(Const::Int(taken.len() as i64)),
+        };
+        let rv = self.closure_call_n(Callee::Closure(callee), args, written, sig.ret.clone(), Repr::F64);
+        self.own_entry_return(rv, &sig.ret, Repr::F64, sig.ret_repr);
+
+        self.start(proto);
+        let mut args = vec![Operand::Copy(Place::Local(this))];
+        args.extend(taken.iter().map(|(l, _, _)| Operand::Copy(Place::Local(*l))));
+        if let Some(l) = count {
+            args.push(Operand::Copy(Place::Local(l)));
+        }
+        let rv = self.user_call(sig.ll_name.clone(), args, sig.ret.clone(), sig.ret_repr);
+        self.own_entry_return(rv, &sig.ret, sig.ret_repr, sig.ret_repr);
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
+    fn own_entry_return(&mut self, rv: RValue, ret: &Ty, got: Repr, want: Repr) {
+        if matches!(ret, Ty::Void | Ty::Never) {
+            self.into_temp(rv, ret.clone(), got);
+            self.terminate(Term::Return(None));
+            return;
+        }
+        let (rv, t, r) = self.convert(rv, ret.clone(), got, ret, want);
+        let v = self.into_temp(rv, t, r);
+        self.terminate(Term::Return(Some(v)));
+    }
+
     /// The body behind a method read as a value whose body reads `this`: the
     /// receiver the call names is handed to the method looked up on the
     /// object it was read off, and with none the `.detached` variant of
@@ -827,7 +956,7 @@ impl<'a> Builder<'a> {
         self.terminate(Term::If { cond: absent, then: none, else_: some });
 
         self.start(some);
-        let (rv, _, _) = self.adapter_method_call(&input, cls, member, looked_up.clone(), receiver);
+        let (rv, _, _) = self.adapter_method_call(&input, cls, member, looked_up.clone(), receiver, false);
         match out {
             Some(o) => self.emit(StmtKind::Assign(Place::Local(o), rv)),
             None => self.emit(StmtKind::Eval(rv)),
@@ -1195,9 +1324,14 @@ impl<'a> Builder<'a> {
 
     /// Bound closures and interface entries share class dispatch and ABI
     /// adaptation. Lookup and `this` are distinct for `a.method.bind(b)`.
+    ///
+    /// `lookup` says whether the object is asked for the member here, as an
+    /// interface entry does, or was asked already, as a method read as a
+    /// value was: that one is the prototype's, whatever the instance holds
+    /// under the name by the time it is called.
     pub(in crate::build) fn adapter_method_call(
         &mut self, input: &AdapterInput<'_>, class: &str, member: &str,
-        looked_up: Operand, recv: Operand,
+        looked_up: Operand, recv: Operand, lookup: bool,
     ) -> (RValue, Ty, Repr) {
         let sig = self.a.classes[class].methods[member].clone();
         let mut args = vec![recv];
@@ -1206,7 +1340,11 @@ impl<'a> Builder<'a> {
             args.push(Operand::Copy(Place::Local(input.count)));
         }
         let method = crate::infer::VSlot::Method(member.to_string());
-        let callee = self.method_callee(class, &method, looked_up, &sig.ll_name);
+        let callee = if lookup || self.a.classes[class].own_slot(member).is_none() {
+            self.method_callee(class, &method, looked_up, &sig.ll_name)
+        } else {
+            Callee::Static(self.exact_impl(class, &method).unwrap_or_else(|| sig.ll_name.clone()))
+        };
         let (ret, repr) = if sig.is_async || sig.is_generator {
             (sig.call_result(), Repr::F64)
         } else {
@@ -1230,7 +1368,7 @@ impl<'a> Builder<'a> {
         let (rv, ret, repr) = if let Ty::Class(class) = receiver
             && self.a.classes.get(class).is_some_and(|ci| ci.methods.contains_key(member))
         {
-            self.adapter_method_call(&input, class, member, recv.clone(), recv)
+            self.adapter_method_call(&input, class, member, recv.clone(), recv, true)
         } else if let Ty::Fn(sig) = receiver
             && let Some(class) = crate::infer::class_constructed(sig)
             && matches!(self.a.static_member(&class, member), Some(crate::infer::StaticMember::Method(_)))

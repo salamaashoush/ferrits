@@ -166,7 +166,9 @@ impl<'a> Builder<'a> {
                 let Some(info) = self.a.classes.get(name) else {
                     return err(self.file, span, format!("unknown class `{name}`"));
                 };
-                let Some(index) = info.fields.iter().position(|f| f.name == prop) else {
+                // A method written over on the instance lands in the slot
+                // its class keeps for that, ahead of the prototype's.
+                let Some(index) = info.fields.iter().position(|f| f.name == prop).or_else(|| info.own_slot(prop).map(|(i, _)| i)) else {
                     return err(self.file, span, format!("`{name}` has no field `{prop}`"));
                 };
                 let f = info.fields[index].clone();

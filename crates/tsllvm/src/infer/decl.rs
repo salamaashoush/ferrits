@@ -3416,6 +3416,17 @@ impl<'a> Infer<'a> {
                 members.push(either);
             }
         }
+        // `object` is the box, which holds whatever it describes. Where the
+        // members beside it are more than a cell has tags for, each a box can
+        // hold goes into it, as it would going into an `unknown`: Hono's
+        // `JSONObject` names a function and a symbol beside `object`, eight
+        // in all, and with no slot for any of them every store was bare.
+        if object && crate::ty::sum_slots(&members).is_none() {
+            for m in members.clone().iter().filter(|m| crate::ty::boxable(m)) {
+                self.compatible(m, &Ty::Unknown);
+            }
+            members.retain(|m| !crate::ty::boxable(m));
+        }
         match members.len() {
             0 => match (n.null, n.undef) {
                 (false, false) => Ty::Never,
@@ -10070,6 +10081,23 @@ impl<'a> Infer<'a> {
                 }
             }
             self.a.class_own_members.insert(name.clone(), own);
+            // A method the class's own body writes over on `this` is an own
+            // property of the instance from then on, which a call looks up
+            // ahead of the prototype: a slot of its own, out of reach of every
+            // lookup by the method's name. Its type is the method's once
+            // returns settle, `settle_own_slots`.
+            for member in this_writes(class) {
+                if let Some(sig) = methods.get(&member)
+                    && !getters.contains_key(&member)
+                    && !setters.contains_key(&member)
+                    && !fields.iter().any(|f| f.name == member)
+                {
+                    let slot = super::own_slot_field(&member);
+                    hidden.insert(slot.clone());
+                    let ty = Ty::Fn(Arc::new(sig.as_value())).opt_with(Nullish::UNDEF);
+                    fields.push(Field { optional: false, name: slot, ty, repr: Repr::F64 });
+                }
+            }
             let c = self.a.classes.get_mut(&name).unwrap();
             c.statics = statics;
             c.static_methods = static_methods;
@@ -10089,6 +10117,18 @@ impl<'a> Infer<'a> {
             c.ctor_repr = ctor_repr;
             c.ctor_min = ctor_min;
             c.ctor_length = ctor_length;
+        }
+    }
+
+    /// The type of each slot `define_classes` gave a method an instance
+    /// writes over, which is the method's own now its return has settled.
+    pub(super) fn settle_own_slots(&mut self) {
+        for ci in self.a.classes.values_mut() {
+            for at in 0..ci.fields.len() {
+                let Some(member) = ci.fields[at].name.strip_prefix("\0own ") else { continue };
+                let Some(sig) = ci.methods.get(member) else { continue };
+                ci.fields[at].ty = Ty::Fn(Arc::new(sig.as_value())).opt_with(Nullish::UNDEF);
+            }
         }
     }
 
@@ -11749,6 +11789,46 @@ fn mentions_name(t: &TSType<'_>, want: &str) -> bool {
     }
     let mut f = Finder { want, found: false };
     oxc_ast_visit::Visit::visit_ts_type(&mut f, t);
+    f.found
+}
+
+/// The names a class's own instance members assign on `this` with `=`. An
+/// arrow keeps the member's `this` and is walked; a `function` or a class
+/// written inside has a `this` of its own and is not.
+fn this_writes(class: &Class<'_>) -> Vec<String> {
+    struct Finder {
+        found: Vec<String>,
+    }
+    impl<'a> oxc_ast_visit::Visit<'a> for Finder {
+        fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+            if it.operator == AssignmentOperator::Assign
+                && let AssignmentTarget::StaticMemberExpression(m) = &it.left
+                && matches!(m.object, Expression::ThisExpression(_))
+                && !self.found.iter().any(|n| n == m.property.name.as_str())
+            {
+                self.found.push(m.property.name.to_string());
+            }
+            oxc_ast_visit::walk::walk_assignment_expression(self, it);
+        }
+        fn visit_function(&mut self, _: &Function<'a>, _: oxc_syntax::scope::ScopeFlags) {}
+        fn visit_class(&mut self, _: &Class<'a>) {}
+    }
+    let mut f = Finder { found: Vec::new() };
+    for el in &class.body.body {
+        match el {
+            ClassElement::MethodDefinition(m) if !m.r#static => {
+                if let Some(body) = &m.value.body {
+                    oxc_ast_visit::Visit::visit_function_body(&mut f, body);
+                }
+            }
+            ClassElement::PropertyDefinition(p) if !p.r#static => {
+                if let Some(value) = &p.value {
+                    oxc_ast_visit::Visit::visit_expression(&mut f, value);
+                }
+            }
+            _ => {}
+        }
+    }
     f.found
 }
 

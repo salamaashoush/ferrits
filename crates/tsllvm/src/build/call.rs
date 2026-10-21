@@ -379,6 +379,13 @@ impl<'a> Builder<'a> {
     /// defines. Asking for the implementation answers the subclass's.
     /// Resolve one class method for calls, bound adapters and string conversion.
     pub(in crate::build) fn method_callee(&self, class: &str, member: &VSlot, receiver: Operand, fallback: &str) -> Callee {
+        // An instance may hold a function of its own under the name, which
+        // a lookup finds first: the entry that asks it before the prototype.
+        if let VSlot::Method(name) = member
+            && self.a.classes.get(class).is_some_and(|ci| ci.own_slot(name).is_some())
+        {
+            return Callee::Static(format!("{fallback}.own"));
+        }
         match self.virtual_slot(class, member) {
             Some(slot) => Callee::Virtual { recv: receiver, class: class.to_string(), slot },
             None => Callee::Static(self.exact_impl(class, member).unwrap_or_else(|| fallback.to_string())),
@@ -2633,7 +2640,7 @@ impl<'a> Builder<'a> {
             Repr::F64,
         );
         let input = super::lambda::AdapterInput { sig: &signature, taken: &taken, count };
-        let (rv, ret, repr) = self.adapter_method_call(&input, cls, name, looked_up, recv);
+        let (rv, ret, repr) = self.adapter_method_call(&input, cls, name, looked_up, recv, false);
         Ok(self.finish_adapter_body(rv, ret, repr, &signature.ret))
     }
 

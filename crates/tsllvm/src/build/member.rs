@@ -1427,6 +1427,9 @@ impl<'a> Builder<'a> {
                 // A method read as a value, which is how a view the class was
                 // cast to reads one: looked up on this object and called later
                 // with no receiver.
+                if info.own_slot(prop).is_some() {
+                    return self.own_or_method(name, prop, o, &ty, repr, span);
+                }
                 if info.methods.contains_key(prop) {
                     let (rv, t, r) = self.unbound_method(name, prop, o)?;
                     return Ok(self.convert(rv, t, r, &ty, repr));
