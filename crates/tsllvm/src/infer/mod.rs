@@ -4244,6 +4244,9 @@ pub struct Infer<'a> {
     /// Whether an alias is being read only to check it, nothing having used
     /// it, where a refusal about a value's representation is not one yet.
     reading_unused_alias: bool,
+    /// Which type parameters of each generic declaration reach no value, by
+    /// the file and the declaration's node: `phantom_params`.
+    phantoms: HashMap<(FileId, NodeId), Vec<bool>>,
     deferred_layouts: Vec<(GenericClass<'a>, HashMap<String, Ty>, String)>,
     /// The class each `(file, name, arguments)` already produced, so a second
     /// use with the same arguments names the first one.
@@ -4973,6 +4976,7 @@ fn typed<'a>(
         local_generic_classes: HashMap::default(),
         reading_callables: 0,
         reading_unused_alias: false,
+        phantoms: HashMap::default(),
         deferred_layouts: Vec::new(),
         class_instances: HashMap::default(),
         shape_classes: HashMap::default(),
@@ -5243,7 +5247,10 @@ fn typed<'a>(
         // overload signature is pushed onto a list, which would hold each of
         // them twice.
         inf.taken = taken;
-        inf.a.overloads.clear();
+        // Except a generic class's instances': an instance is made once and
+        // kept between the passes, so nothing registers its overloads again.
+        let instances = &inf.a.class_origin;
+        inf.a.overloads.retain(|key, _| key.rsplit_once('.').is_some_and(|(class, _)| instances.contains_key(class)));
     }
     // Dependency-first, so that by the time a file's imports are bound the
     // file they name has had its declarations collected. File at a time and

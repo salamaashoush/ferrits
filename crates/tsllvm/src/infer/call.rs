@@ -7840,6 +7840,24 @@ impl<'a> Infer<'a> {
         let only = call
             .and_then(|c| self.checked_overload(c.node_id()))
             .filter(|i| *i < overloads.len());
+        let fit = self.overload_fit_from(args, overloads, generic, only);
+        // The check stage's choice read over a class instance this compiler
+        // made at wider arguments, `HonoRequest` at `string` where `tsc` has
+        // the route's literal: that signature may take nothing here, and the
+        // call is then the first of the set that does take it.
+        if fit.0.is_none() && only.is_some() {
+            return self.overload_fit_from(args, overloads, generic, None);
+        }
+        fit
+    }
+
+    fn overload_fit_from(
+        &mut self,
+        args: &[&'a Expression<'a>],
+        overloads: &[crate::infer::Overload],
+        generic: Option<(&'a CallExpression<'a>, u32, Option<&Ty>)>,
+        only: Option<usize>,
+    ) -> (Option<(usize, Option<crate::infer::Instantiated>)>, Vec<Ty>) {
         // The check stage chose this signature, or there is only the one, so
         // an error inside an argument, a lambda's body, is that error and not
         // a signature that failed to fit: it is reported where it is when the

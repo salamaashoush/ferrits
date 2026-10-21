@@ -1141,6 +1141,35 @@ impl<'a> Infer<'a> {
                 self.changed = true;
             }
         }
+        // Instances of one generic class whose layouts agree are read as each
+        // other, `Context<E, "/">` handed where `Context<E, string>` is
+        // declared, so a field one of them holds as a double every one holds
+        // as a double.
+        let mut by_generic: HashMap<&str, Vec<String>> = HashMap::default();
+        for (name, (generic, _)) in &self.a.class_origin {
+            by_generic.entry(generic.as_str()).or_default().push(name.clone());
+        }
+        for instances in by_generic.into_values() {
+            let Some(first) = instances.first() else { continue };
+            let Some(len) = self.a.classes.get(first).map(|c| c.fields.len()) else { continue };
+            for index in 0..len {
+                let wide = instances.iter().any(|k| self.a.classes.get(k).and_then(|c| c.fields.get(index)).is_some_and(|f| f.repr == Repr::F64 && f.ty.inner().is_num()));
+                if !wide {
+                    continue;
+                }
+                for k in &instances {
+                    let name = self.a.classes.get(first).and_then(|c| c.fields.get(index)).map(|f| f.name.clone());
+                    if let Some(f) = self.a.classes.get_mut(k).and_then(|c| c.fields.get_mut(index))
+                        && Some(&f.name) == name.as_ref()
+                        && f.ty.inner().is_num()
+                        && f.repr != Repr::F64
+                    {
+                        f.repr = Repr::F64;
+                        self.changed = true;
+                    }
+                }
+            }
+        }
     }
 
     fn demote_field(&mut self, class: &str, field: &str, r: Repr) {

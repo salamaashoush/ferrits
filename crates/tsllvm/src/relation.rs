@@ -1292,6 +1292,12 @@ impl TypeRelation<'_> {
         same
     }
 
+    /// `held_alike` asked from outside, the builder picking the member of a
+    /// union a value goes under when its classes are twins of the member's.
+    pub(crate) fn same_word(&self, x: &Ty, y: &Ty) -> bool {
+        self.held_alike(x, y, &mut Vec::new())
+    }
+
     /// Whether two types are held as the same word with the same meaning, so
     /// a slot written as one is read as the other: stricter than
     /// `same_slot`, which asks only how a slot is released.
@@ -1321,6 +1327,16 @@ impl TypeRelation<'_> {
                     && f.params.iter().zip(&g.params).all(|(p, q)| self.held_alike(p, q, seen))
                     && self.held_alike(&f.ret, &g.ret, seen)
             }
+            // Two unions are one word where each member is held as the other's
+            // at the same tag and in the same slot, which is what a handler
+            // union naming one generic's instances at other arguments is.
+            (Ty::Sum(_), Ty::Sum(_)) => match (self.a.tagged_slots(x.inner()), self.a.tagged_slots(y.inner())) {
+                (Some(xs), Some(ys)) => {
+                    xs.len() == ys.len()
+                        && xs.iter().zip(&ys).all(|((a, sa, ta), (b, sb, tb))| sa == sb && ta == tb && self.held_alike(a, b, seen))
+                }
+                _ => false,
+            },
             // A literal is held as its primitive is.
             (a, b) => a.widen_lits() == b.widen_lits(),
         }

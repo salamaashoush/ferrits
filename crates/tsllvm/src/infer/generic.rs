@@ -1852,6 +1852,23 @@ impl<'a> Infer<'a> {
         let key: Vec<Ty> =
             g.params.iter().filter_map(|p| args.get(&p.name).cloned()).collect();
         let mut args = args;
+        // A parameter no value reaches picks nothing: every instance at it is
+        // one class, typed at the parameter's constraint.
+        let phantom = self.phantom_params(g.file, GenericDecl::Class(g.decl), &g.params);
+        for (p, unseen) in g.params.iter().zip(phantom) {
+            if unseen && args.contains_key(&p.name) {
+                args.insert(p.name.clone(), Ty::Unknown);
+            }
+            // A string literal is a string at run time, and a class is one
+            // instance per representation: a parameter that is a string by
+            // its constraint takes `string`, rather than every route path
+            // Hono writes making a `Context` and a `HonoBase` of its own.
+            if matches!(p.constraint, Some(TSType::TSStringKeyword(_)))
+                && args.get(&p.name).is_some_and(|t| matches!(t, Ty::StrLit(_) | Ty::StrSet(_)))
+            {
+                args.insert(p.name.clone(), Ty::Str);
+            }
+        }
         for p in &g.params {
             if let Some(t) = args.get(&p.name).cloned() {
                 let settled = args.clone();
@@ -2373,5 +2390,144 @@ fn class_pairs(got: &Ty, want: &Ty, out: &mut Vec<(String, String)>, depth: usiz
             }
         }
         _ => {}
+    }
+}
+
+/// A generic declaration whose type parameters are asked whether they reach
+/// a value.
+#[derive(Clone, Copy)]
+pub(super) enum GenericDecl<'a> {
+    Class(&'a Class<'a>),
+    Interface(&'a TSInterfaceDeclaration<'a>),
+    Alias(&'a TSType<'a>),
+}
+
+impl<'a> GenericDecl<'a> {
+    fn node(self) -> NodeId {
+        match self {
+            GenericDecl::Class(c) => c.node_id(),
+            GenericDecl::Interface(d) => d.node_id(),
+            GenericDecl::Alias(t) => t.node_id(),
+        }
+    }
+
+    /// Every reference to a type named `name` in the declaration.
+    fn references(self, name: &str) -> Vec<NodeId> {
+        struct Finder<'n> {
+            name: &'n str,
+            found: Vec<NodeId>,
+        }
+        impl<'b> oxc_ast_visit::Visit<'b> for Finder<'_> {
+            fn visit_ts_type_reference(&mut self, it: &TSTypeReference<'b>) {
+                if let TSTypeName::IdentifierReference(id) = &it.type_name
+                    && id.name == self.name
+                {
+                    self.found.push(it.node_id());
+                }
+                oxc_ast_visit::walk::walk_ts_type_reference(self, it);
+            }
+        }
+        let mut f = Finder { name, found: Vec::new() };
+        match self {
+            GenericDecl::Class(c) => oxc_ast_visit::Visit::visit_class(&mut f, c),
+            GenericDecl::Interface(d) => oxc_ast_visit::Visit::visit_ts_interface_declaration(&mut f, d),
+            GenericDecl::Alias(t) => oxc_ast_visit::Visit::visit_ts_type(&mut f, t),
+        }
+        f.found
+    }
+}
+
+impl<'a> Infer<'a> {
+    /// Which of a generic declaration's type parameters reach no value: each
+    /// is written only inside type arguments, at positions of other generic
+    /// declarations that are themselves of this kind. Hono's `S`, the schema
+    /// every `app.get(...)` adds a route to, only ever becomes the `S` of the
+    /// `HonoBase` the next call answers, so no field or local holds anything
+    /// it decides.
+    ///
+    /// Such a parameter does not pick a class: every instance at it lays out
+    /// alike, and keying them apart made one class per route whose callable
+    /// fields named each other and were never read as each other.
+    ///
+    /// Coinductive, as a declaration's parameter may flow back into itself:
+    /// a parameter being decided is taken to be one.
+    pub(super) fn phantom_params(&mut self, file: FileId, decl: GenericDecl<'a>, params: &[TypeParam<'a>]) -> Vec<bool> {
+        let key = (file, decl.node());
+        if let Some(known) = self.phantoms.get(&key) {
+            return known.clone();
+        }
+        self.phantoms.insert(key, vec![true; params.len()]);
+        let mut out = Vec::with_capacity(params.len());
+        for p in params {
+            let occurrences = decl.references(&p.name);
+            let phantom = !occurrences.is_empty() && occurrences.into_iter().all(|at| self.inside_phantom_argument(file, at));
+            out.push(phantom);
+        }
+        self.phantoms.insert(key, out.clone());
+        out
+    }
+
+    /// Whether a type reference sits inside a type argument at a phantom
+    /// position of some generic reference around it, before anything that
+    /// holds a value.
+    fn inside_phantom_argument(&mut self, file: FileId, at: NodeId) -> bool {
+        let unit = self.graph.unit(file);
+        let Some(local) = unit.local_node_id(at) else { return false };
+        let nodes = unit.semantic.nodes();
+        let mut child = local;
+        let ancestors: Vec<oxc_semantic::NodeId> = nodes.ancestor_ids(local).collect();
+        for id in ancestors {
+            let kind = nodes.kind(id);
+            if let oxc_ast::AstKind::TSTypeParameterInstantiation(inst) = kind {
+                let index = inst.params.iter().position(|p| unit.local_node_id(p.node_id()) == Some(child));
+                let target = match nodes.kind(nodes.parent_id(id)) {
+                    oxc_ast::AstKind::TSTypeReference(r) => match &r.type_name {
+                        TSTypeName::IdentifierReference(name) => Some(name.name.to_string()),
+                        _ => None,
+                    },
+                    // `new C<S>(...)`, which is the same instance a type
+                    // written `C<S>` is.
+                    oxc_ast::AstKind::NewExpression(n) => match n.callee.without_parentheses() {
+                        Expression::Identifier(class) => Some(class.name.to_string()),
+                        _ => None,
+                    },
+                    // `class C<S> extends Base<S>`: the base is instantiated
+                    // at it, which is a type argument like any other.
+                    oxc_ast::AstKind::Class(c) => match c.heritage.as_ref().map(|h| h.expression.without_parentheses()) {
+                        Some(Expression::Identifier(base)) => Some(base.name.to_string()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let (Some(index), Some(target)) = (index, target)
+                    && self.phantom_position(file, &target, index)
+                {
+                    return true;
+                }
+            }
+            if !format!("{:?}", kind.ty()).starts_with("TS") {
+                return false;
+            }
+            child = id;
+        }
+        false
+    }
+
+    /// Whether the generic declaration a name reaches in `file` takes its
+    /// `index`th argument without a value reaching it.
+    fn phantom_position(&mut self, file: FileId, name: &str, index: usize) -> bool {
+        let f = file as usize;
+        if let Some(g) = self.generic_classes[f].get(name).cloned() {
+            let params = g.params.clone();
+            return self.phantom_params(g.file, GenericDecl::Class(g.decl), &params).get(index).copied().unwrap_or(false);
+        }
+        if let Some((from, d)) = self.generic_shapes[f].get(name).copied() {
+            let params = d.type_parameters.as_deref().map(type_params_of).unwrap_or_default();
+            return self.phantom_params(from, GenericDecl::Interface(d), &params).get(index).copied().unwrap_or(false);
+        }
+        if let Some(g) = self.generic_aliases[f].get(name).cloned() {
+            return self.phantom_params(g.file, GenericDecl::Alias(g.body), &g.params).get(index).copied().unwrap_or(false);
+        }
+        false
     }
 }

@@ -2074,6 +2074,24 @@ impl<'a> Builder<'a> {
         self.a.slot_of(of, &Ty::Described).map_or(0, |(_, t)| t)
     }
 
+    fn related(&self, got: &Ty, want: &Ty) -> bool {
+        let boxed = std::cell::RefCell::default();
+        let assuming = std::cell::RefCell::default();
+        let widened = std::cell::RefCell::default();
+        let viewed = std::cell::RefCell::default();
+        let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false };
+        relation.compatible(got, want)
+    }
+
+    fn same_word(&self, x: &Ty, y: &Ty) -> bool {
+        let boxed = std::cell::RefCell::default();
+        let assuming = std::cell::RefCell::default();
+        let widened = std::cell::RefCell::default();
+        let viewed = std::cell::RefCell::default();
+        let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false };
+        relation.same_word(x, y)
+    }
+
     pub(in crate::build) fn tagged_member_for(&self, of: &Ty, ty: &Ty) -> Option<Ty> {
         let members = self.a.tagged_members(of)?;
         members
@@ -2106,6 +2124,20 @@ impl<'a> Builder<'a> {
             // `[A, ...A[]]` is the array it wraps with a minimum length the
             // checker has proved, held in the same storage.
             .or_else(|| members.iter().find(|m| matches!(m, Ty::ArrayMin(array, _) if **array == *ty.inner())))
+            // A member held as the same word, its classes instances of one
+            // generic that lay out alike: a handler taking `Context<E, "/">`
+            // under one taking `Context<E, string>`.
+            .or_else(|| members.iter().find(|m| self.same_word(ty, m)))
+            // A function taking those twins whose answer converts into the
+            // member's, which the adapter `convert` makes does.
+            .or_else(|| members.iter().find(|m| match (ty.inner(), m) {
+                (Ty::Fn(f), Ty::Fn(g)) => {
+                    f.params.len() == g.params.len()
+                        && f.params.iter().zip(&g.params).all(|(p, q)| self.same_word(p, q))
+                        && self.related(&f.ret, &g.ret)
+                }
+                _ => false,
+            }))
             .cloned()
             // An `unknown`'s array member stands for any array and its record
             // member for any record, so a `string[]` goes in under the tag its
