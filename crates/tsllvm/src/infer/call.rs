@@ -8059,10 +8059,19 @@ impl<'a> Infer<'a> {
                     want.clone()
                 };
                 let got = self.tc_expr(e, Some(&want));
-                let slot = entry.params.get(j).or_else(|| entry.params.last());
+                // Past the fixed parameters an argument is one element of the
+                // rest, so it is held to the element the entry's last slot is
+                // an array of.
+                let slot = match entry.params.get(j).filter(|_| j < fixed) {
+                    Some(slot) => Some(slot.clone()),
+                    None => entry.params.last().map(|last| match last.inner() {
+                        Ty::Array(elem) if member.decl.rest.is_some() => (**elem).clone(),
+                        other => other.clone(),
+                    }),
+                };
                 (decided || self.errors.len() == clean)
                     && self.compatible(&got, &want)
-                    && slot.is_some_and(|slot| self.compatible(&got, slot))
+                    && slot.is_some_and(|slot| self.compatible(&got, &slot))
             });
             self.quiet = quiet;
             fits.then_some(crate::infer::Instantiated {
