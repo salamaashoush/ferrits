@@ -1508,9 +1508,10 @@ impl Ty {
     /// Whether this type names an entry of a table one reading of the program
     /// numbers as it goes: a layout, a sum or a discriminated union. The next
     /// reading may number the same type differently, so only a type that
-    /// names none of them means the same thing to both.
+    /// names none of them means the same thing to both. A `FormData`'s entry
+    /// union is interned first in every reading, so it is not one of them.
     pub fn numbered_by_reading(&self) -> bool {
-        self.any_part(&mut |t| matches!(t, Ty::Shape(_) | Ty::Iface(_) | Ty::Sum(_) | Ty::Union(_) | Ty::FormData(_)))
+        self.any_part(&mut |t| matches!(t, Ty::Shape(_) | Ty::Iface(_) | Ty::Sum(_) | Ty::Union(_)))
     }
 
     /// Whether `f` holds of this type or of any type it is made of.

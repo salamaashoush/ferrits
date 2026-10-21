@@ -1289,7 +1289,9 @@ pub fn agent_new<'a>(b: &mut Builder<'a>, n: &'a NewExpression<'a>) -> R<(RValue
 /// two tags cross with the call, the runtime never naming a shape.
 pub fn form_data<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let recv = cx.receiver(b)?;
-    let out = b.node_ty(cx.call.node_id());
+    // The member's own answer rather than the call's: a call through a key,
+    // `raw[key]()`, answers every member's union.
+    let out = cx.ty.clone();
     let Ty::Promise(inner) = out.inner() else {
         return err(b.file, cx.span, "`formData` answers a promise of a FormData");
     };

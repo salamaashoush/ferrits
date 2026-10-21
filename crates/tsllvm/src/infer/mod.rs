@@ -5066,6 +5066,10 @@ fn typed<'a>(
     inf.a.fn_scope = vec![HashMap::default(); n];
     inf.a.class_scope = vec![HashMap::default(); n];
     inf.a.enum_scope = vec![HashMap::default(); n];
+    // A `FormData`'s entries before anything else, so every reading numbers
+    // that union alike and a type holding a `FormData` means the same in the
+    // next one: `numbered_by_reading` leaves it out for this reason.
+    inf.formdata_ty();
 
     inf.builtin_error();
     inf.builtin_aggregate_error();
