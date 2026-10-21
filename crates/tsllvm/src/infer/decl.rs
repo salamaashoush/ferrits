@@ -5778,7 +5778,7 @@ impl<'a> Infer<'a> {
     fn refined_reading(&mut self, at: NodeId, span: Span, depth: u32) -> Option<Ty> {
         match self.refined_past.get(&at).cloned()? {
             super::Refinement::Annotation(of) if depth < 8 => self.refined_reading(of, span, depth + 1),
-            super::Refinement::Annotation(_) => None,
+            super::Refinement::Annotation(_) | super::Refinement::Opaque => None,
             super::Refinement::Expr(file, node) => {
                 let save = std::mem::replace(&mut self.file, file);
                 let checked = self.checked_type(node);
@@ -5817,6 +5817,80 @@ impl<'a> Infer<'a> {
             TSType::TSFunctionType(f) => Some(&f.return_type.type_annotation),
             _ => None,
         })
+    }
+
+    /// The annotation a binding was declared with: a parameter's, or a
+    /// variable's, or where a variable has none, that of the binding it was
+    /// initialised from, which is the type it holds.
+    pub(super) fn binding_annotation(&self, e: &Expression<'a>, depth: u32) -> Option<&'a TSType<'a>> {
+        let Expression::Identifier(id) = e.without_parentheses() else { return None };
+        self.identifier_annotation(id, depth)
+    }
+
+    pub(super) fn identifier_annotation(&self, id: &IdentifierReference<'a>, depth: u32) -> Option<&'a TSType<'a>> {
+        let sym = self.sym_of(id)?;
+        if let Some(a) = self.param_annotation(sym) {
+            return Some(a);
+        }
+        let base = self.graph.unit(self.file).sym_base;
+        let local = SymbolId::from_usize(sym.index().checked_sub(base)?);
+        let sem = self.sem();
+        let declared = sem.scoping().symbol_declaration(local);
+        let nodes = sem.nodes();
+        let d = std::iter::once(nodes.kind(declared)).chain(nodes.ancestor_kinds(declared)).find_map(|k| match k {
+            oxc_ast::AstKind::VariableDeclarator(d) => Some(d),
+            _ => None,
+        })?;
+        match (&d.type_annotation, &d.init) {
+            (Some(a), _) => Some(&a.type_annotation),
+            (None, Some(init)) if depth < 4 => self.binding_annotation(init, depth + 1),
+            _ => None,
+        }
+    }
+
+    /// Read a record annotation as a record of `unknown`s from the next
+    /// reading on.
+    pub(super) fn make_opaque(&mut self, annotation: &'a TSType<'a>) {
+        let at = annotation.node_id();
+        if self.quiet || self.refused_past.contains(&at) || self.refined_past.get(&at) == Some(&super::Refinement::Opaque) {
+            return;
+        }
+        let Some(file) = self.graph.units.iter().position(|u| u.local_node_id(at).is_some()) else { return };
+        if names_type_parameter(&self.graph.units[file].semantic, annotation) {
+            return;
+        }
+        self.refined_found.insert(at, Some((at, super::Refinement::Opaque)));
+    }
+
+    /// A record handed to a parameter declaring a record of wider values,
+    /// which the callee may store into, `form` handed to Hono's
+    /// `handleParsingAllValues`: both annotations are read as records of
+    /// `unknown`s, the one representation every alias of it can share.
+    pub(super) fn opaque_record_arguments(&mut self, c: &'a CallExpression<'a>, sym: SymbolId) {
+        let Some(super::ConstInitializer { expression, annotation: None, .. }) = self.const_initializers.get(&sym).copied() else { return };
+        let Expression::ArrowFunctionExpression(arrow) = expression else { return };
+        let Some(Ty::Fn(declared)) = self.a.var_ty.get(&sym).cloned() else { return };
+        for (i, want) in declared.params.iter().enumerate() {
+            let Some(arg) = c.arguments.get(i).and_then(|a| a.as_expression()) else { continue };
+            let Some(param) = arrow.params.items.get(i).and_then(|p| p.type_annotation.as_ref()) else { continue };
+            let Ty::Dict(wanted) = want.inner() else { continue };
+            let quiet = std::mem::replace(&mut self.quiet, true);
+            let got = self.tc_expr(arg, None);
+            self.quiet = quiet;
+            let Ty::Dict(held) = got.inner() else { continue };
+            if self.compatible(&got, want) || !self.compatible(held, wanted) {
+                continue;
+            }
+            self.make_opaque(&param.type_annotation);
+            if let Some(binding) = self.binding_annotation(arg, 0) {
+                self.make_opaque(binding);
+            }
+        }
+    }
+
+    /// Whether this annotation is read as a record of `unknown`s.
+    pub(super) fn is_opaque(&self, annotation: &'a TSType<'a>) -> bool {
+        self.refined_past.get(&annotation.node_id()) == Some(&super::Refinement::Opaque)
     }
 
     /// The annotation a parameter's binding was declared with.
@@ -6667,11 +6741,17 @@ impl<'a> Infer<'a> {
             );
             return Ty::Void;
         }
-        if self.refined_past.contains_key(&t.node_id())
-            && !self.refused_past.contains(&t.node_id())
-            && let Some(refined) = self.refined_reading(t.node_id(), t.span(), 0)
-        {
-            return refined;
+        if self.refined_past.contains_key(&t.node_id()) && !self.refused_past.contains(&t.node_id()) {
+            if self.refined_past.get(&t.node_id()) == Some(&super::Refinement::Opaque) {
+                self.alias_depth += 1;
+                let written = self.resolve_inner(t);
+                self.alias_depth -= 1;
+                if let Some(opaque) = opaque_container(&written) {
+                    return opaque;
+                }
+            } else if let Some(refined) = self.refined_reading(t.node_id(), t.span(), 0) {
+                return refined;
+            }
         }
         self.alias_depth += 1;
         let answer = self.resolve_inner(t);
@@ -11611,6 +11691,19 @@ fn lays_out(t: &TSType<'_>) -> bool {
         TSType::TSIntersectionType(i) => i.types.iter().any(lays_out),
         _ => false,
     }
+}
+
+/// A record or an array holding `unknown`s, kept absent where it may be.
+fn opaque_container(t: &Ty) -> Option<Ty> {
+    let held = match t.inner() {
+        Ty::Dict(_) => Ty::Dict(Arc::new(Ty::Unknown)),
+        Ty::Array(_) => Ty::Array(Arc::new(Ty::Unknown)),
+        _ => return None,
+    };
+    Some(match t.nullish() {
+        Some(n) => held.opt_with(n),
+        None => held,
+    })
 }
 
 /// Whether a type names a type parameter anywhere in it, which makes it one

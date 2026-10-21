@@ -1853,6 +1853,24 @@ impl<'a> Infer<'a> {
                         }
                         if let AssignmentTarget::ComputedMemberExpression(cm) = &a.left {
                             self.widen_keyed_store(cm, &got);
+                            // A record handed a value its type does not admit
+                            // is held as the cell holds one.
+                            if matches!(self.a.ty.get(&cm.object.node_id()).map(Ty::inner), Some(Ty::Dict(_)))
+                                && !self.compatible(&got, &target)
+                                && let Some(binding) = self.binding_annotation(&cm.object, 0)
+                            {
+                                self.make_opaque(binding);
+                            }
+                        }
+                        // What is assigned into such a record's binding under
+                        // an annotation of its own is the same object, so that
+                        // annotation is read the same way rather than copied.
+                        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left
+                            && let Some(binding) = self.identifier_annotation(id, 0)
+                            && self.is_opaque(binding)
+                            && let Expression::TSAsExpression(cast) = a.right.without_parentheses()
+                        {
+                            self.make_opaque(&cast.type_annotation);
                         }
                         // A field whose annotation holds the layouts of what is
                         // stored at others is read as what is stored.

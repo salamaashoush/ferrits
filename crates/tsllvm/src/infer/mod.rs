@@ -4909,6 +4909,11 @@ pub(crate) enum Refinement {
     Expr(FileId, NodeId),
     /// What another annotation is read as.
     Annotation(NodeId),
+    /// The container the annotation names, holding `unknown`s: a record the
+    /// program stores values into that its type does not admit, through
+    /// aliases `tsc` takes by covariance, holds every one of them only as
+    /// the cell does.
+    Opaque,
 }
 
 pub(crate) type Refined = HashMap<NodeId, Refinement>;

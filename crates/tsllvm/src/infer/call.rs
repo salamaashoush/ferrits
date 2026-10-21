@@ -7388,6 +7388,9 @@ impl<'a> Infer<'a> {
             {
                 return t;
             }
+            if let Some(sym) = self.sym_of(id) {
+                self.opaque_record_arguments(c, sym);
+            }
             if let Some(sym) = self.sym_of(id)
                 && let Some(t) = self.tc_const_arrow_specialised_call(c, sym)
             {

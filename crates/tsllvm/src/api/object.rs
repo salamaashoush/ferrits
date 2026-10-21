@@ -263,6 +263,9 @@ fn create_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     // record of `never`, which what fills it first decides.
     Ok(match r.wanted().as_ref().map(Ty::inner) {
         Some(t @ Ty::Dict(_)) => t.clone(),
+        // Where an `unknown` is wanted, the record the cell holds, which is
+        // what an object read back out of one is read as.
+        Some(Ty::Unknown) => Ty::Dict(Arc::new(Ty::Unknown)),
         // A union of records, of which an empty table is the record of either.
         Some(t @ Ty::Sum(_)) if let Some(either) = r.record_of_either(t) => either,
         // A layout every field of which may be absent, which an empty object

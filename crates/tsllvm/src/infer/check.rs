@@ -2102,6 +2102,14 @@ impl<'a> Infer<'a> {
                                 {
                                     self.refine_declared(annotation, e, &held, &t);
                                 }
+                                // A record read as the cell holds one, returned
+                                // where a record is declared, is that object.
+                                if !self.compatible(&got, &t)
+                                    && matches!(t.inner(), Ty::Dict(_))
+                                    && self.binding_annotation(e, 0).is_some_and(|b| self.is_opaque(b))
+                                {
+                                    self.make_opaque(annotation);
+                                }
                             }
                             self.check(e.span(), &got, &t);
                         }
