@@ -4332,7 +4332,7 @@ impl<'a> Builder<'a> {
             Ty::Class(name) => {
                 // An arrow field taking the instance as its receiver is its
                 // body called with this object, whatever the field holds.
-                if let Some(at) = self.a.receiver_fields.get(&(name.clone(), prop.clone())).copied()
+                if let Some(at) = self.a.receiver_field(name, &prop)
                     && let Some(lam) = self.a.lambdas.get(&at).cloned()
                     && let Some(index) = self.a.classes.get(name).and_then(|ci| ci.field(&prop)).map(|(i, f)| (i as u32, f.ty.clone()))
                     && let Some(object) = recv.local()

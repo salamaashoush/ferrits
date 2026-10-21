@@ -1444,7 +1444,7 @@ impl<'a> Builder<'a> {
         // function once something reads it, which printing it does.
         if let Some(base) = o.local() {
             for (index, field) in info.fields.iter().enumerate() {
-                if let Some(at) = self.a.receiver_fields.get(&(class.to_string(), field.name.clone())).copied() {
+                if let Some(at) = self.a.receiver_field(class, &field.name) {
                     let place = Place::Field { base, index: index as u32, owner: owner.clone() };
                     self.receiver_field_value(base, place, &field.ty, at, &field.name)?;
                 }

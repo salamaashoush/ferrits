@@ -601,6 +601,14 @@ pub enum StaticMember {
 }
 
 impl Analysis {
+    /// The arrow field taking its instance as the receiver that `class`'s
+    /// `name` is, where it is one, declared on the class or a base.
+    pub fn receiver_field(&self, class: &str, name: &str) -> Option<(u32, NodeId)> {
+        let ci = self.classes.get(class)?;
+        let owner = ci.field_origins.get(name).map_or(class, String::as_str);
+        self.receiver_fields.get(&(owner.to_string(), name.to_string())).copied()
+    }
+
     pub(crate) fn push_union(&mut self, u: UnionInfo) -> u32 {
         self.union_shapes.extend(u.members.iter().filter_map(|(_, o)| match o {
             FieldOwner::Shape(s) => Some(*s),

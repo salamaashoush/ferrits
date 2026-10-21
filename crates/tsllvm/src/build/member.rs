@@ -1015,7 +1015,7 @@ impl<'a> Builder<'a> {
         let Some(base) = recv.local() else { return err(self.file, span, "a field read needs its receiver in a local") };
         let place = Place::Field { base, index: index as u32, owner: owner.clone() };
         if let FieldOwner::Class(class) = &owner
-            && let Some(at) = self.a.receiver_fields.get(&(class.clone(), name.to_string())).copied()
+            && let Some(at) = self.a.receiver_field(class, name)
         {
             self.receiver_field_value(base, place.clone(), &field.ty, at, name)?;
         }
@@ -1458,7 +1458,7 @@ impl<'a> Builder<'a> {
                 owner: FieldOwner::Class(name.clone()),
             };
             let f = info.fields[index].clone();
-            if let Some(at) = self.a.receiver_fields.get(&(name.clone(), prop.to_string())).copied() {
+            if let Some(at) = self.a.receiver_field(name, prop) {
                 self.receiver_field_value(l, place.clone(), &f.ty, at, prop)?;
             }
             return Ok(self.convert(RValue::Load(place), f.ty, f.repr, &ty, repr));

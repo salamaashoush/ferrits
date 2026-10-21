@@ -1206,7 +1206,7 @@ impl<'a> Builder<'a> {
             let f = &info.fields[index];
             // An arrow taking the instance as its receiver makes no closure
             // here: its body is built and the field waits for a read.
-            if self.a.receiver_fields.contains_key(&(cname.to_string(), fname.clone()))
+            if self.a.receiver_field(cname, &fname).is_some()
                 && let Some(init) = &pd.value
             {
                 self.expr(init)?;

@@ -1000,8 +1000,8 @@ impl<'a> Infer<'a> {
         }
     }
 
-    /// An arrow a field holds that closes over nothing but the instance, in a
-    /// class nothing extends, takes the instance as its receiver rather than
+    /// An arrow a field holds that closes over nothing but the instance, and
+    /// whose name no subclass declares again, takes the instance as its receiver rather than
     /// capturing it. Every instance capturing itself was a cycle, Hono's
     /// `Context` fifteen of them a request, and a call through the field
     /// needs no closure while the field holds nothing else. The closure is
@@ -1009,7 +1009,18 @@ impl<'a> Infer<'a> {
     /// (`Analysis::receiver_fields`).
     fn receiver_field(&mut self, cname: &str, name: &str, value: &'a Expression<'a>) {
         let Expression::ArrowFunctionExpression(arrow) = value.without_parentheses() else { return };
-        if arrow.r#async || self.a.classes.get(cname).is_none_or(|ci| ci.polymorphic) {
+        // Another class of the hierarchy declaring the name has a member of
+        // its own there, which a call through this field would not reach,
+        // and whose constructor stores into the same slot.
+        let declares = |class: &str| self.a.class_own_members.get(class).is_some_and(|own| own.contains(name));
+        let mut base = self.a.classes.get(cname).and_then(|ci| ci.base.clone());
+        let mut redeclared = false;
+        while let Some(b) = base {
+            redeclared |= declares(&b);
+            base = self.a.classes.get(&b).and_then(|ci| ci.base.clone());
+        }
+        redeclared |= self.a.classes.keys().any(|sub| sub != cname && Self::derives_from(&self.a, sub, cname) && declares(sub));
+        if arrow.r#async || !self.a.classes.contains_key(cname) || redeclared {
             return;
         }
         let Some(lam) = self.a.lambdas.get_mut(&(self.scope, arrow.node_id())) else { return };
