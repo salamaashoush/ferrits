@@ -367,7 +367,7 @@ impl<'a> Infer<'a> {
 
     /// Whether the expression is handed on as the value it is: a
     /// declaration's initialiser, an assignment's right side, an argument, a
-    /// returned value or a property's value. An operand of `??`, `||`, a test
+    /// returned value, a property's value or an element. An operand of `??`, `||`, a test
     /// or a template is not, its absence being something the program asks
     /// about or prints.
     fn consumed_as_value(&self, id: NodeId) -> bool {
@@ -389,6 +389,8 @@ impl<'a> Infer<'a> {
                 oxc_ast::AstKind::CallExpression(c) => return c.callee.node_id() != nodes.kind(at).node_id(),
                 oxc_ast::AstKind::NewExpression(n) => return n.callee.node_id() != nodes.kind(at).node_id(),
                 oxc_ast::AstKind::ObjectProperty(p) => return p.value.node_id() == nodes.kind(at).node_id(),
+                // An element of an array literal, which is stored as it is.
+                oxc_ast::AstKind::ArrayExpression(_) => return true,
                 _ => return false,
             }
         }

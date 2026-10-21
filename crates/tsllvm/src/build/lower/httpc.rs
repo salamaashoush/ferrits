@@ -563,11 +563,20 @@ fn request_made<'a>(
             }
             let (rv, t, r) = b.expr(init)?;
             let value = b.materialise(rv, t.clone(), r);
-            if !matches!(t.inner(), Ty::Shape(_) | Ty::Iface(_) | Ty::Undef | Ty::Void) || t.nullish().is_some_and(|n| n.null) {
+            // A `Request` is an init too, its members read off it the way a
+            // layout's are.
+            if !matches!(t.inner(), Ty::Shape(_) | Ty::Iface(_) | Ty::Undef | Ty::Void | Ty::Request) || t.nullish().is_some_and(|n| n.null) {
                 return err(b.file, span, format!("`{what}`'s init is an object, and this is a `{}`", b.a.show(&t)));
             }
             b.where_present(value, &t, |b, value, held| {
                 for name in REQUEST_MEMBERS {
+                    // A `Request`'s body is its stream, which the new request
+                    // takes over as one made from the request takes it, so the
+                    // init is where the body moves out of.
+                    if *held == Ty::Request && name == "body" {
+                        b.emit(StmtKind::Assign(Place::Local(from), RValue::Use(value.clone())));
+                        continue;
+                    }
                     if let Some((v, t)) = b.init_member(&value, held, name, span)? {
                         members.push((name.to_string(), v, t));
                     }

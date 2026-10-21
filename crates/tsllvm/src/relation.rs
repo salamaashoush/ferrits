@@ -96,7 +96,9 @@ impl TypeRelation<'_> {
 
     fn value_view(&self, got: &Ty, want: &Ty) {
         let (producer, from, to) = match (got.inner(), want.inner()) {
-            (Ty::Promise(from), Ty::Promise(to)) | (Ty::AsyncGen(from), Ty::AsyncGen(to)) => (ValueProducer::Promise, from, to),
+            (Ty::Promise(from), Ty::Promise(to))
+            | (Ty::AsyncGen(from), Ty::AsyncGen(to))
+            | (Ty::ReadableStream(from), Ty::ReadableStream(to)) => (ValueProducer::Promise, from, to),
             // What a generator returns crosses the way what it yields does,
             // and what it is sent crosses the other way: the caller holding
             // the wider type is the one writing it.
@@ -291,6 +293,11 @@ impl TypeRelation<'_> {
                 self.compatible(a, b) && self.compatible(a_ret, b_ret) && self.compatible(b_sent, a_sent)
             }
             (Ty::AsyncGen(a), Ty::AsyncGen(b)) => self.compatible(a, b),
+            // A stream held at a wider chunk type is the same stream: each
+            // read is a promise made with the ops its chunks were written
+            // with, so the read converts from the type that wrote it, as a
+            // promise held wider does.
+            (Ty::ReadableStream(a), Ty::ReadableStream(b)) => self.compatible(a, b),
             // A stream is an `AsyncIterable` of its chunks, which is what
             // `for await` over one already reads it as.
             (Ty::ReadableStream(chunk) | Ty::Readable(chunk), Ty::AsyncGen(step)) => self.compatible(chunk, step),

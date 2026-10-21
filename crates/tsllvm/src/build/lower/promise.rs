@@ -1713,7 +1713,7 @@ impl<'a> Builder<'a> {
                         Some(e) => {
                             let (rv, t, r) = self.expr(e)?;
                             let o = self.materialise(rv, t.clone(), r);
-                            self.resolved_promise(o, t, r, ty.clone(), repr)
+                            self.resolve_adopting(o, t, r, ty.clone(), repr, span)?
                         }
                         None => self.rt_call(
                             "ts_promise_resolved",
@@ -1879,4 +1879,52 @@ pub fn reaction<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
 /// The `Promise` statics, from the table rather than from a case in `call`.
 pub fn statik<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     b.promise_static(cx.call, cx.name(), cx.ty.clone(), cx.repr, cx.span)
+}
+
+impl<'a> Builder<'a> {
+    /// `Promise.resolve(v)`: a promise is answered as itself, which node does
+    /// for one of its own class, and anything else as a promise settled with
+    /// it. A union of the two is decided by its tag, and an absent value is a
+    /// promise of `undefined`.
+    fn resolve_adopting(&mut self, o: Operand, t: Ty, r: Repr, ty: Ty, repr: Repr, span: Span) -> R<RValue> {
+        let has_promise = |b: &Self, t: &Ty| match t.inner() {
+            Ty::Promise(_) => true,
+            held @ Ty::Sum(_) => b.a.tagged_members(held).is_some_and(|ms| ms.iter().any(|m| matches!(m, Ty::Promise(_)))),
+            _ => false,
+        };
+        if !has_promise(self, &t) {
+            return Ok(self.resolved_promise(o, t, r, ty, repr));
+        }
+        let out = self.temp(ty.clone(), repr);
+        let join = self.fresh();
+        if t.is_opt() {
+            let gone = self.is_undefined(o.clone(), &t);
+            let (yes, no) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: gone, then: yes, else_: no });
+            self.start(yes);
+            let made = self.resolved_promise(Operand::Const(Const::Undef), Ty::Undef, Repr::F64, Ty::Promise(Arc::new(Ty::Undef)), Repr::F64);
+            let (rv, _, _) = self.convert(made, Ty::Promise(Arc::new(Ty::Undef)), Repr::F64, &ty, repr);
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(join));
+            self.start(no);
+        }
+        let present = t.inner().clone();
+        let rv = match &present {
+            Ty::Promise(_) => self.convert(RValue::Use(o), present.clone(), r, &ty, repr).0,
+            _ => self.dispatch_members(o, &present, ty.clone(), repr, span, |b, value, member| {
+                Ok(match &member {
+                    Ty::Promise(_) => (RValue::Use(value), member, Repr::F64),
+                    other => {
+                        let promise = Ty::Promise(Arc::new(other.clone()));
+                        let made = b.resolved_promise(value, other.clone(), Repr::F64, promise.clone(), Repr::F64);
+                        (made, promise, Repr::F64)
+                    }
+                })
+            })?.0,
+        };
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok(RValue::Use(Operand::Copy(Place::Local(out))))
+    }
 }

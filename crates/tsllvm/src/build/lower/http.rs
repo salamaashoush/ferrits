@@ -197,6 +197,13 @@ impl<'a> Builder<'a> {
                 Some(f) => Some(self.member_value(init.clone(), held, name, &f.ty)?),
                 None => None,
             },
+            // A value the runtime lays out with the property, a `Response`
+            // handed over as the init of another: node reads the init's
+            // members off whatever object it is given.
+            other if let Some(property) = crate::api::property_on(other, name) => {
+                let ty = self.api_signature(property, other, span)?.ret;
+                Some(self.member_value(init.clone(), other, name, &ty)?)
+            }
             _ => None,
         };
         Ok(read.map(|(rv, ty, repr)| {
@@ -300,7 +307,7 @@ impl<'a> Builder<'a> {
         let span = init.span();
         let (rv, ty, repr) = self.expr(init)?;
         let value = self.materialise(rv, ty.clone(), repr);
-        if !matches!(ty.inner(), Ty::Shape(_) | Ty::Iface(_) | Ty::Undef | Ty::Void) || ty.nullish().is_some_and(|n| n.null) {
+        if !matches!(ty.inner(), Ty::Shape(_) | Ty::Iface(_) | Ty::Undef | Ty::Void | Ty::Response) || ty.nullish().is_some_and(|n| n.null) {
             return err(
                 self.file,
                 span,

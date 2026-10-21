@@ -132,7 +132,45 @@ fn resolve_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         }
         return Ok(Ty::Promise(Arc::new(t)));
     }
-    Ok(Ty::Promise(Arc::new(r.args().first().cloned().unwrap_or(Ty::Void))))
+    let given = r.args().first().cloned().unwrap_or(Ty::Void);
+    let answer = Ty::Promise(Arc::new(awaited(r, &given)));
+    // Each member is handed over as the promise it is or as one made of it,
+    // and read as the answer through the view that converts what it settles
+    // with.
+    let held = given.inner().clone();
+    for m in r.tagged_members(&held).unwrap_or_else(|| vec![held]) {
+        let promise = match m { Ty::Promise(_) => m, other => Ty::Promise(Arc::new(other)) };
+        r.compatible(&promise, &answer);
+    }
+    Ok(answer)
+}
+
+/// What a value settles a promise with, which for a promise is what that one
+/// settles with: `Promise.resolve(p)` is `p`, and of a `string | Promise<string>`
+/// it is a promise of a `string`.
+fn awaited(r: &mut dyn Ret, t: &Ty) -> Ty {
+    match t.inner() {
+        Ty::Promise(v) => {
+            let v = (**v).clone();
+            if t.is_opt() { v.opt() } else { v }
+        }
+        held @ Ty::Sum(_) => {
+            let Some(members) = r.tagged_members(held) else { return t.clone() };
+            if !members.iter().any(|m| matches!(m, Ty::Promise(_))) {
+                return t.clone();
+            }
+            let mut settled: Vec<Ty> = Vec::new();
+            for m in members {
+                let v = match m { Ty::Promise(v) => (*v).clone(), other => other };
+                if !settled.contains(&v) {
+                    settled.push(v);
+                }
+            }
+            let one = if settled.len() == 1 { settled.pop().expect("one") } else { r.intern_sum(settled) };
+            if t.is_opt() { one.opt() } else { one }
+        }
+        _ => t.clone(),
+    }
 }
 
 /// Nothing ever comes back out of a rejection, so there is no value type to

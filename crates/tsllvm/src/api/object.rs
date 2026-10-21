@@ -263,6 +263,19 @@ fn create_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     // record of `never`, which what fills it first decides.
     Ok(match r.wanted().as_ref().map(Ty::inner) {
         Some(t @ Ty::Dict(_)) => t.clone(),
+        // A layout every field of which may be absent, which an empty object
+        // is one of: the same fields made without a prototype, which is the
+        // layout's twin interned apart from it.
+        Some(Ty::Shape(i)) => {
+            let fields = r.fields_of(*i);
+            if !fields.iter().all(|f| f.may_be_absent()) {
+                return Err(format!(
+                    "`Object.create(null)` is an empty object, and a `{}` has fields it must hold",
+                    r.show(&Ty::Shape(*i))
+                ));
+            }
+            Ty::Shape(r.intern_row(fields))
+        }
         _ => Ty::Dict(Arc::new(Ty::Never)),
     })
 }

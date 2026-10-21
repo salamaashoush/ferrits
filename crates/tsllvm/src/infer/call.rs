@@ -1401,6 +1401,16 @@ impl<'a> Infer<'a> {
         if no_null && matches!(got.inner(), Ty::Shape(_) | Ty::Iface(_) | Ty::Undef | Ty::Void | Ty::Error) {
             return;
         }
+        // The object of the kind being made, whose own members are the
+        // init's: `new Response(body, res)` and `new Request(url, req)`.
+        let same_kind = match what {
+            "new Response" => Ty::Response,
+            "new Request" => Ty::Request,
+            _ => Ty::Error,
+        };
+        if no_null && *got.inner() == same_kind {
+            return;
+        }
         self.err(
             span,
             format!(
@@ -6110,7 +6120,14 @@ impl<'a> Infer<'a> {
             if let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) {
                 let want = Ty::TypedArray(crate::ty::Prim::U8);
                 let got = self.tc_expr(e, Some(&want));
-                self.check(e.span(), &got, &want);
+                let held = got.inner().clone();
+                let members = self.a.tagged_members(&held).unwrap_or_else(|| vec![held]);
+                if !members.iter().all(|m| crate::api::text::buffer_source(m) || matches!(m, Ty::Undef)) {
+                    self.err(
+                        e.span(),
+                        format!("`decode` takes an `ArrayBuffer` or a view of one, and this is a `{}`", self.a.show(&got)),
+                    );
+                }
             }
             if let Some(e) = c.arguments.get(1).and_then(|a| a.as_expression()) {
                 self.check_flag_options(e, &["stream"], "decode");

@@ -6385,8 +6385,18 @@ impl<'a> Infer<'a> {
                 // the name being unbound, so a program with a `globalThis` of
                 // its own keeps it.
                 if ns.name == "globalThis" && self.sym_of(ns).is_none() {
+                    let name = q.right.name.as_str();
+                    // Past a declaration of the module's own under the same
+                    // name, which is the case the prefix is written for:
+                    // Hono's `ResponseInit<T>` beside the platform's.
+                    if targs.is_none()
+                        && self.sem().scoping().get_root_binding(name.into()).is_some()
+                        && let Some(global) = self.platform_type(name, span)
+                    {
+                        return global;
+                    }
                     let here = self.file;
-                    return self.type_ref(span, targs, q.right.name.as_str(), here);
+                    return self.type_ref(span, targs, name, here);
                 }
                 // `Intl.NumberFormat` in a type position, which nothing
                 // above resolves: the global is not a module, so there is

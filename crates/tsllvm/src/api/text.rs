@@ -30,7 +30,9 @@ members! {
         // chunk: the flag is read off the literal at the call site, exactly as
         // the constructor's two are, so it is `Custom` rather than a position
         // in the list below.
-        opt0 decode(Bytes, Bool) -> Str = Lower::Custom(crate::build::lower::text::decode);
+        // What is decoded is any buffer source, an `ArrayBuffer` as well as a
+        // view of one, which the rule beside it holds the argument to.
+        opt0 decode(_, Bool) -> _ from decode_ty = Lower::Custom(crate::build::lower::text::decode);
     }
 
     "TextEncoder.prototype" {
@@ -69,6 +71,23 @@ members! {
         prop writable() -> (Sink<In>) = Lower::Rt("ts_transform_writable", &[Recv]);
         prop encoding() -> Str = Lower::Rt("ts_transform_encoding", &[Recv]);
     }
+}
+
+/// Whether a value is a buffer source, which is what `decode` takes: an
+/// `ArrayBuffer` or a `SharedArrayBuffer`, or a typed array or a `DataView`
+/// over one.
+pub(crate) fn buffer_source(t: &Ty) -> bool {
+    matches!(t, Ty::ArrayBuffer | Ty::SharedArrayBuffer | Ty::TypedArray(_) | Ty::DataView)
+}
+
+fn decode_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let Some(given) = r.args().first().cloned() else { return Ok(Ty::Str) };
+    let held = given.inner().clone();
+    let members = r.tagged_members(&held).unwrap_or_else(|| vec![held]);
+    if members.iter().all(|m| buffer_source(m) || matches!(m, Ty::Undef)) {
+        return Ok(Ty::Str);
+    }
+    Err(format!("`TextDecoder.decode` takes an `ArrayBuffer` or a view of one, and this is a `{given}`"))
 }
 
 /// `{ read, written }`, which is a layout rather than a type the table can

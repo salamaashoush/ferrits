@@ -30,6 +30,12 @@ pub fn create<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     if let Some(class) = b.a.created.get(&cx.call.node_id()).cloned() {
         return Ok((RValue::New { class, args: Vec::new(), on_stack: false, ctor: false }, cx.ty, Repr::F64));
     }
+    // A layout made without a prototype, with nothing in it yet.
+    if let Ty::Shape(shape) = cx.ty.inner().clone() {
+        let fields = b.a.shapes[shape as usize].fields.iter().map(|f| zero_of(&f.ty, f.repr)).collect();
+        let made = RValue::Object { shape, fields, present: crate::mir::Presence::default(), spread: Vec::new(), on_stack: false };
+        return Ok((made, cx.ty, Repr::F64));
+    }
     let Ty::Dict(value) = cx.ty.inner().clone() else {
         return err(b.file, cx.span, "`Object.create(null)` answers a record");
     };
