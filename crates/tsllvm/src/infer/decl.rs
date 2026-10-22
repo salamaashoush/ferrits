@@ -7743,6 +7743,13 @@ impl<'a> Infer<'a> {
         }
         let union_at = parts.iter().position(|p| matches!(p.inner(), Ty::Sum(_) | Ty::Union(_)));
         let Some(at) = union_at else {
+            // Primitives meet as sets of values: `keyof Events & string` is the
+            // names that are strings, and `string & symbol` is nothing.
+            if let Some((first, rest)) = parts.split_first()
+                && let Some(met) = rest.iter().try_fold(first.clone(), |met, part| met.intersect_primitive(part))
+            {
+                return met;
+            }
             return self.join_shapes(parts, written, span);
         };
         let members = match parts[at].inner() {
