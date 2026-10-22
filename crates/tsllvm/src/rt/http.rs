@@ -7,6 +7,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     // is where an exception from one would surface; everything else here is a
     // read or a settle and none of it throws.
     rt("ts_serve", "ptr", &["ptr", "double", "ptr"], Flag::LOOP),
+    // The same on several threads: the worker body and its end are the file
+    // that called `serve`, run on each of them up to the call.
+    rt("ts_serve_workers", "ptr", &["ptr", "double", "ptr", "double", "ptr", "ptr"], Flag::LOOP),
     // The same server with a record layer under it, which is `node:https`. The
     // context is the listener's and every connection it accepts negotiates
     // before its first request is read.

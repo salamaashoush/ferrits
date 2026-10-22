@@ -233,6 +233,14 @@ struct TsHttp {
   TsPromise *done;
   int32_t local_port;
   char local[64];
+  // `serve({ workers })`: how many more threads to start once the socket is
+  // listening, the file they run, and the workers once started.
+  int32_t spawn;
+  void (*spawn_entry)(void);
+  void (*spawn_end)(void);
+  void **threads;
+  int32_t nthreads;
+  int32_t next_thread;
 
   // A connection.
   TsHttp *server;
@@ -391,6 +399,8 @@ void ts_http_drop(void *p) {
   if (h->handler) ts_closure_drop(h->handler);
   http_events_free(h);
   if (h->done) ts_promise_drop(h->done);
+  for (int32_t i = 0; i < h->nthreads; i++) ts_worker_drop(h->threads[i]);
+  free(h->threads);
   if (h->server) ts_http_drop(h->server);
   if (h->req) ts_msg_drop(h->req);
   sweep_cancel(h);
@@ -2304,6 +2314,44 @@ static void conn_writable(TsHttp *c) {
   if (c->out) out_pump(c);
 }
 
+static void adopt_conn(TsHttp *s, int fd);
+
+// A connection accepted here and answered on another thread.
+typedef struct Handoff {
+  TsWork work;
+  TsHttp *server;
+  int fd;
+} Handoff;
+
+static void handoff_done(TsWork *w) {
+  Handoff *h = tsi_work_record(Handoff, w);
+  if (h->server && shared_ready()) adopt_conn(h->server, h->fd);
+  else close(h->fd);
+  free(h);
+}
+
+// The threads of `serve({ workers })` take connections in turn, this one
+// among them, so each answers its share on its own loop. One accepting for
+// all is what keeps that even: several threads woken by one listening socket
+// race for it, and the one that wins takes every connection waiting.
+static int hand_off(TsHttp *s, int fd) {
+  int32_t pick = s->next_thread % (s->nthreads + 1);
+  s->next_thread++;
+  if (pick == 0) return 0;
+  Handoff *h = malloc(sizeof *h);
+  if (!h) return 0;
+  memset(h, 0, sizeof *h);
+  h->work.done = handoff_done;
+  h->fd = fd;
+  void *server = NULL;
+  if (!tsi_worker_hand(s->threads[pick - 1], &h->work, &server)) {
+    free(h);
+    return 0;
+  }
+  h->server = server;
+  return 1;
+}
+
 static void listener_readable(TsHttp *s) {
   for (;;) {
     int fd = accept(s->fd, NULL, NULL);
@@ -2312,13 +2360,20 @@ static void listener_readable(TsHttp *s) {
       return;
     }
     tsi_socket_prepare(fd);
+    if (s->nthreads > 0 && hand_off(s, fd)) continue;
+    adopt_conn(s, fd);
+  }
+}
+
+static void adopt_conn(TsHttp *s, int fd) {
+  {
     TsHttp *c = http_new(fd, ROLE_CONN);
     if (s->tls) {
       c->tls = s->ctx_wrap(s->tls, fd, &c->tls_ops);
       if (!c->tls) {
         http_shut(c);
         ts_http_drop(c);
-        continue;
+        return;
       }
     }
     ts_http_dup(s);
@@ -2485,6 +2540,29 @@ void tsi_http_event(void *tag, int32_t what, int32_t err) {
 
 // ----------------------------------------------------------------- serve
 
+_Thread_local TsServeJoin *tsi_serve_join;
+
+// The rest of the threads `serve({ workers })` asked for, each handed its own
+// copy of the listening socket: the kernel wakes whichever is waiting when a
+// connection arrives, and each thread then answers it on its own loop with
+// its own instance of every module, so nothing is shared and nothing locks.
+static void serve_spawn(TsHttp *s) {
+  int32_t n = s->spawn;
+  s->spawn = 0;
+  s->threads = calloc((size_t)n, sizeof *s->threads);
+  if (!s->threads) return;
+  for (int32_t i = 0; i < n; i++) {
+    TsServeJoin join;
+    memset(&join, 0, sizeof join);
+    join.wanted = 1;
+    join.port = s->local_port;
+    snprintf(join.address, sizeof join.address, "%s", s->local);
+    void *w = tsi_worker_serving(s->spawn_entry, s->spawn_end, &join);
+    if (!w) break;
+    s->threads[s->nthreads++] = w;
+  }
+}
+
 void tsi_http_listening(void *server, int fd, const char *address, int32_t port,
                         TsPromise *opened) {
   TsHttp *s = server;
@@ -2507,6 +2585,7 @@ void tsi_http_listening(void *server, int fd, const char *address, int32_t port,
     if (s->up_hooks && s->up_hooks->listening) s->up_hooks->listening(s->up_owner);
     return;
   }
+  if (s->spawn > 0) serve_spawn(s);
   // The promise hands the server over; the reference `serve` took for the bind
   // is the one that travels.
   tsi_promise_settle_ptr(opened, s);
@@ -2533,6 +2612,45 @@ static TsPromise *serve_with(TsString *host, double port, void *handler,
 
 TsPromise *ts_serve(TsString *host, double port, void *handler) {
   return serve_with(host, port, handler, NULL);
+}
+
+// `serve({ workers })`. The first thread binds and starts the rest once the
+// socket is listening; each of those runs the file that called `serve` up to
+// this call, which joins the socket it was handed and answers a promise that
+// never settles, so what the file does after `serve` is the first thread's
+// alone.
+TsPromise *ts_serve_workers(TsString *host, double port, void *handler, double workers,
+                            void (*entry)(void), void (*end)(void)) {
+  TsServeJoin *join = tsi_serve_join;
+  if (join && join->wanted) {
+    tsi_serve_join = NULL;
+    join->wanted = 0;
+    // A server with no socket of its own: the first thread accepts, and
+    // hands this one its share of the connections.
+    TsHttp *s = http_new(-1, ROLE_LISTEN);
+    if (handler) {
+      ts_obj_dup(handler);
+      s->handler = handler;
+    }
+    s->done = ts_promise_new_of(NULL);
+    s->local_port = join->port;
+    snprintf(s->local, sizeof s->local, "%s", join->address);
+    if (shared_ready()) tsi_serve_joined(join, s, tsi_loop_queue());
+    tsi_serve_forever();
+  }
+  if (!(workers >= 1) || workers != (double)(int32_t)workers) {
+    tsi_throw_named("RangeError", "serve's `workers` is a whole number of threads, one or more");
+  }
+  TsHttp *s = http_new(-1, ROLE_LISTEN);
+  if (handler) {
+    ts_obj_dup(handler);
+    s->handler = handler;
+  }
+  s->done = ts_promise_new_of(NULL);
+  s->spawn = (int32_t)workers - 1;
+  s->spawn_entry = entry;
+  s->spawn_end = end;
+  return tsi_http_bind(host, port, s);
 }
 
 // The same server with a record layer under it, which is the whole of what
@@ -2567,6 +2685,9 @@ TsPromise *ts_http_done(TsHttp *h) {
 // asking to stop has decided about.
 TsPromise *ts_http_close(TsHttp *h) {
   TsPromise *p = tsi_promise_for_void();
+  // The other threads close what they have open by ending, which is what
+  // terminating one does: its loop stops at the next turn.
+  for (int32_t i = 0; i < h->nthreads; i++) ts_promise_drop(ts_worker_terminate(h->threads[i]));
   while (h->conns) {
     TsHttp *c = h->conns;
     // A reference of our own for the length of the shut: it may be the poller

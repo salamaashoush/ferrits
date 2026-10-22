@@ -407,6 +407,17 @@ impl<'a> Graph<'a> {
         out.into_iter().collect()
     }
 
+    /// The file `serve({ workers })` in `from` runs on each worker thread,
+    /// which is `from` itself.
+    pub fn serve_entry(&self, from: FileId) -> Option<FileId> {
+        let u = self.unit(from);
+        let key = u.worker_specs.get(&worker_key(SELF_ENTRY, true))?;
+        u.deps.iter().find_map(|(s, d)| match d {
+            Dep::File(f) if s == key => Some(*f),
+            _ => None,
+        })
+    }
+
     /// The file the `new Worker(...)` written in `from` names.
     pub fn worker_entry(&self, from: FileId, n: &NewExpression<'_>) -> Option<FileId> {
         let u = self.unit(from);
@@ -3203,6 +3214,11 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
         if is_add_module(it) {
             self.worklet_arg(it);
         }
+        // `serve({ workers, ... })` runs this file on each worker thread up
+        // to the call, so the file is an entry point of its own as well.
+        if serve_with_workers(it) {
+            self.worker_arg(SELF_ENTRY, it.span, true);
+        }
         if self.eval.member(&it.callee).is_some_and(|m| matches!(m.lower, crate::api::Lower::Query(_)))
             && let Err(msg) = self.eval.query(it)
         {
@@ -3631,6 +3647,20 @@ fn meta_url_literal<'a>(u: &'a NewExpression<'a>) -> Option<(&'a str, Span)> {
 /// front of the specifier it resolves as: an edge of its own beside an
 /// `import` of the same file. A NUL, which no specifier holds.
 pub const ENTRY_EDGE: &str = "\0entry:";
+
+/// `serve({ ..., workers })`: a call to `serve` whose options name a number
+/// of threads to answer on.
+pub fn serve_with_workers(c: &CallExpression<'_>) -> bool {
+    let named = match &c.callee {
+        Expression::Identifier(id) => id.name == "serve",
+        Expression::StaticMemberExpression(m) => m.property.name == "serve",
+        _ => false,
+    };
+    named
+        && matches!(c.arguments.first().and_then(|a| a.as_expression()).map(Expression::without_parentheses),
+            Some(Expression::ObjectExpression(o)) if o.properties.iter().any(|p| matches!(p,
+                ObjectPropertyKind::ObjectProperty(p) if p.key.static_name().is_some_and(|n| n == "workers"))))
+}
 
 /// What that pair is filed under in `Unit::worker_specs`.
 ///

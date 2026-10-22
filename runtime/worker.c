@@ -25,6 +25,10 @@
 #include "event.h"
 #include "except.h"
 #include "fds.h"
+#include "http.h"
+
+#include <setjmp.h>
+#include <unistd.h>
 #include "poll.h"
 #include "pool.h"
 #include "rt.h"
@@ -228,6 +232,13 @@ struct TsWorker {
   // dup and drop pair never reaches the generic path, so nothing else pays.
   int32_t rc;
   int32_t kind;
+
+  // A thread `serve({ workers })` started: the listening socket it joins
+  // when its entry reaches the `serve` call. Its descriptor is -1 otherwise.
+  TsServeJoin serve;
+  // Where a thread that joined one goes back to once it is stopped: past
+  // the rest of the file, which was the first thread's to run.
+  jmp_buf serve_back;
 
   TsWorkerEntry entry;
   // What lets go of the bindings `entry` made, run once the loop has drained.
@@ -1002,9 +1013,18 @@ static void *worker_thread(void *arg) {
     TsMessage *hello = message_new(w, 0, TS_END_HOST);
     hello->kind = TS_MSG_ONLINE;
     post_to(w, TS_END_HOST, hello);
-    if (tsi_guarded(run_entry, w)) tsi_uncaught_caught();
-    tsi_loop_turn_ended();
-    while (!__atomic_load_n(&w->stop, __ATOMIC_RELAXED) && tsi_loop_alive()) tsi_loop_turn();
+    int served = 0;
+    if (w->serve.wanted) {
+      tsi_serve_join = &w->serve;
+      served = setjmp(w->serve_back);
+    }
+    if (!served) {
+      if (tsi_guarded(run_entry, w)) tsi_uncaught_caught();
+      tsi_serve_join = NULL;
+      tsi_loop_turn_ended();
+      while (!__atomic_load_n(&w->stop, __ATOMIC_RELAXED) && tsi_loop_alive()) tsi_loop_turn();
+    }
+    tsi_serve_join = NULL;
     // After the loop and not at the end of the body: the body registers
     // listeners and returns, and the loop is what runs them.
     if (w->end) w->end();
@@ -1100,6 +1120,64 @@ void *ts_worker_new(TsWorkerEntry entry, TsWorkerEntry end, TsString *name) {
   }
   w->id = (double)__atomic_fetch_add(&next_thread_id, 1, __ATOMIC_RELAXED);
   pthread_mutex_init(&w->lock, NULL);
+  return w;
+}
+
+void ts_worker_run(void *p);
+
+// A thread that joined `serve({ workers })` answers requests from here until
+// it is stopped, and then leaves the file it was running rather than going on
+// past the `serve` call, which is the first thread's code: what the frames in
+// between held is let go of with the thread.
+void tsi_serve_forever(void) {
+  TsWorker *w = self;
+  tsi_loop_turn_ended();
+  while (!__atomic_load_n(&w->stop, __ATOMIC_RELAXED) && tsi_loop_alive()) tsi_loop_turn();
+  // No more connections handed over from here, and the hold the join took
+  // on this loop given back.
+  pthread_mutex_lock(&w->lock);
+  w->serve.ready = 0;
+  TsQueue *q = w->serve.queue;
+  w->serve.queue = NULL;
+  pthread_mutex_unlock(&w->lock);
+  if (q) tsi_pool_hold(q, -1);
+  longjmp(w->serve_back, 1);
+}
+
+// The `serve` call this thread reached: from here the first thread may hand
+// it connections. The hold keeps the loop waiting for one.
+void tsi_serve_joined(TsServeJoin *join, void *server, void *queue) {
+  TsWorker *w = self;
+  tsi_pool_hold(queue, 1);
+  pthread_mutex_lock(&w->lock);
+  join->server = server;
+  join->queue = queue;
+  join->ready = 1;
+  pthread_mutex_unlock(&w->lock);
+}
+
+// A connection the first thread accepted, handed to a thread that joined.
+// Answers 0 where the thread has not joined yet or has stopped, and the
+// first thread keeps the connection itself.
+int32_t tsi_worker_hand(void *p, TsWork *work, void **server) {
+  TsWorker *w = p;
+  pthread_mutex_lock(&w->lock);
+  if (!w->serve.ready || !w->serve.queue || w->child_gone) {
+    pthread_mutex_unlock(&w->lock);
+    return 0;
+  }
+  *server = w->serve.server;
+  tsi_pool_post(w->serve.queue, work);
+  pthread_mutex_unlock(&w->lock);
+  return 1;
+}
+
+// A thread `serve({ workers })` starts, running `entry` with the socket it
+// is to join. The caller holds the reference this answers.
+void *tsi_worker_serving(TsWorkerEntry entry, TsWorkerEntry end, const TsServeJoin *join) {
+  TsWorker *w = ts_worker_new(entry, end, NULL);
+  w->serve = *join;
+  ts_worker_run(w);
   return w;
 }
 

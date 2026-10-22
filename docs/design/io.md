@@ -786,6 +786,39 @@ rather than once per request, and a content length's digits come from the
 two-digits-per-multiply table in `runtime/text.c` rather than `snprintf`, which
 was a surprising fraction of a small response.
 
+### Several threads, one port
+
+`serve({ port, fetch, workers: N })` answers on N threads. The first binds
+the socket and starts the rest; each of those runs the file that called
+`serve` up to that call, with its own instance of every module it imports,
+which is node's rule for a worker, and the call joins rather than binds. What
+the file does after `serve` is the first thread's alone: the joined call never
+returns, and a thread that is stopped leaves the file from there. So building
+the app is per thread and the code after it, a log line or a test of the
+server, runs once. Nothing is shared between the threads, so nothing locks:
+the arena, the loop and the counts are each thread's own.
+
+The first thread accepts for all of them and hands the connections out in
+turn through each thread's queue, keeping one share for itself. Several
+threads woken by one listening socket race for it, and on the machine this was
+written on the winner took every connection waiting, which left one thread
+answering 128 connections and seven idle; handing them out is what makes the
+split even. `close()` terminates the other threads, whose loops stop at their
+next turn.
+
+Measured with `benchmarks/server/load.c` on an 18-core M-series machine
+(6 performance, 12 efficiency), 64 connections, a Hono app whose route
+computes for about 200 microseconds:
+
+```
+threads       1      2      4      8      12     bun
+req/s       5150  10295  20183  38729  57351   4579
+```
+
+A route that does nothing does not show it: the plaintext Hono route answers
+1.58 million requests a second on one thread pipelined sixteen deep, and the
+client on the same machine is what runs out first at any thread count.
+
 ### The handler's two shapes
 
 The handler's type is `Awaitable<Response>`, spelled `Await<Response>` in the

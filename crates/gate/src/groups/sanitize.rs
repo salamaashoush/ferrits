@@ -107,7 +107,12 @@ pub fn threaded_programs(ctx: &Ctx) -> Vec<std::path::PathBuf> {
             if base == "work.ts" || base == "echo.ts" {
                 return false;
             }
-            std::fs::read_to_string(p).is_ok_and(|s| s.contains("node:worker_threads") || s.contains("tsllvm:parallel"))
+            // `serve({ workers })` answers on threads of its own.
+            std::fs::read_to_string(p).is_ok_and(|s| {
+                s.contains("node:worker_threads")
+                    || s.contains("tsllvm:parallel")
+                    || (s.contains("serve(") && s.contains("workers:"))
+            })
                 || (under_program_dir && hosts_threaded_module(p))
         })
         .collect()

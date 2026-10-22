@@ -224,6 +224,27 @@ int32_t tsi_msg_header_count(const TsMessage *m);
 void tsi_msg_header_at(const TsMessage *m, int32_t i, const char **name,
                        size_t *nlen, const char **value, size_t *vlen);
 const char *tsi_msg_body(const TsMessage *m, size_t *len);
+
+// What a thread `serve({ workers })` started joins: what the first thread
+// bound the socket as, and, once it has reached its `serve` call, the server
+// it answers on and the queue the first thread hands it connections through.
+// Set on the thread before its entry runs, and taken by that call.
+typedef struct TsServeJoin {
+  int32_t wanted;
+  int32_t ready;
+  int32_t port;
+  char address[64];
+  void *server;
+  void *queue;
+} TsServeJoin;
+extern _Thread_local TsServeJoin *tsi_serve_join;
+void *tsi_worker_serving(void (*entry)(void), void (*end)(void), const TsServeJoin *join);
+struct TsWork;
+int32_t tsi_worker_hand(void *w, struct TsWork *work, void **server);
+void tsi_serve_joined(TsServeJoin *join, void *server, void *queue);
+[[noreturn]] void tsi_serve_forever(void);
+void *ts_worker_terminate(void *p);
+void ts_worker_drop(void *p);
 struct TsStream *tsi_msg_take_stream(TsMessage *m);
 int32_t tsi_msg_streamed(const TsMessage *m);
 

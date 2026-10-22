@@ -945,6 +945,7 @@ pub fn serve<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         let mut host = None;
         let mut port = None;
         let mut handler = None;
+        let mut workers = None;
         for p in &o.properties {
             let ObjectPropertyKind::ObjectProperty(p) = p else {
                 return err(b.file, o.span, "`serve`'s options are written out, not spread");
@@ -966,7 +967,8 @@ pub fn serve<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
                     handler = Some(b.materialise(rv, t, r));
                 }
                 "workers" => {
-                    return err(b.file, p.span, "`serve`'s `workers` is not built yet");
+                    let (rv, t, r) = b.expr_as(&p.value, &Ty::Num, Repr::F64)?;
+                    workers = Some(b.materialise(rv, t, r));
                 }
                 other => {
                     return err(
@@ -984,7 +986,22 @@ pub fn serve<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
             Some(h) => h,
             None => loopback(b),
         };
-        (host, port.unwrap_or(Operand::Const(Const::F64(3000f64.to_bits()))), handler)
+        let port = port.unwrap_or(Operand::Const(Const::F64(3000f64.to_bits())));
+        if let Some(workers) = workers {
+            let Some(entry) = b.graph.serve_entry(b.file) else {
+                return err(b.file, cx.span, "`serve`'s `workers` has no entry point for this file");
+            };
+            let args = vec![
+                host,
+                port,
+                handler,
+                workers,
+                Operand::Const(Const::FnRef(crate::build::worker_body_name(entry))),
+                Operand::Const(Const::FnRef(crate::build::worker_end_name(entry))),
+            ];
+            return Ok((b.rt_call("ts_serve_workers", args, ret.clone(), Repr::F64), ret, Repr::F64));
+        }
+        (host, port, handler)
     } else {
         let (rv, t, r) = b.expr_as(first, &Ty::Num, Repr::F64)?;
         let port = b.materialise(rv, t, r);
