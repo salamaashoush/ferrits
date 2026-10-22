@@ -320,6 +320,20 @@ impl<'a> Builder<'a> {
             return err(self.file, cx.span, "`apply` takes the arguments as an array");
         };
         let (rv, lt, lr) = self.expr(list)?;
+        if let Ty::Tuple(parts) = lt.inner() {
+            let parts = parts.clone();
+            let held = self.materialise(rv, lt, lr);
+            let reprs = vec![Repr::F64; sig.params.len()];
+            let packed = self.pack_tuple(held, &parts, list.span(), &sig.params, &reprs, sig.rest)?;
+            let mut args = packed.values;
+            self.pad_closure_args(&mut args, &sig.params);
+            if let Some(r) = receiver {
+                args.insert(0, r);
+            }
+            let ret = sig.ret.clone();
+            let rv = self.closure_call_n(Callee::Closure(recv), args, packed.count, ret.clone(), Repr::F64);
+            return Ok((rv, ret, Repr::F64));
+        }
         let elem = match lt.inner() {
             Ty::Array(e) => (**e).clone(),
             Ty::Arguments => Ty::Unknown,

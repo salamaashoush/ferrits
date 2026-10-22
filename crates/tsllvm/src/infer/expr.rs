@@ -3440,7 +3440,15 @@ impl<'a> Infer<'a> {
             self.err(f.span, "function expression needs a body");
             return Ty::Error;
         };
-        let this_param = self.declared_this(f).unwrap_or_else(|| this_ty.clone());
+        // The contextual signature's `this` wins over the literal's own
+        // layout, as `tsc`'s `getContextualThisParameterType` has it:
+        // `new Readable({ read() { this.push(c) } })` is typed against
+        // `read?(this: Readable)`, and the literal is not what calls it.
+        let contextual = fhint.and_then(|h| match h.inner() {
+            Ty::Fn(sig) => sig.this_param.as_deref().filter(|t| **t != Ty::Unknown).cloned(),
+            _ => None,
+        });
+        let this_param = self.declared_this(f).or(contextual).unwrap_or_else(|| this_ty.clone());
         self.in_own_type_params(f.type_parameters.as_deref(), |me| {
             me.tc_lambda(
                 f.node_id(),

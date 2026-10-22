@@ -3060,11 +3060,15 @@ impl<'a> Infer<'a> {
                     let sigs: Vec<crate::ty::FnTy> = decls
                         .iter()
                         .map(|d| {
-                            self.declared_signature(
+                            let mut sig = self.declared_signature(
                                 d.type_parameters.as_deref(),
                                 &d.params,
                                 d.return_type.as_ref().map(|a| &a.type_annotation),
-                            )
+                            );
+                            if let Some(this) = self.declared_receiver(d.this_param.as_deref()) {
+                                sig.this_param = Some(Arc::new(this));
+                            }
+                            sig
                         })
                         .collect();
                     let one = sigs.len() == 1;

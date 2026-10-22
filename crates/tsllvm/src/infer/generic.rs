@@ -499,6 +499,7 @@ impl<'a> Infer<'a> {
                 self.method_instances.insert(id, mangled.clone());
                 let save_file = self.file;
                 self.file = file;
+                let defining = self.defining_class.replace(cname.to_string());
                 self.type_params.push(outer.clone());
                 self.type_params.push(args.clone());
                 let mparams = self.param_types(&f.params);
@@ -509,6 +510,7 @@ impl<'a> Infer<'a> {
                 let predicate = self.predicate_of(f.return_type.as_deref(), &f.params);
                 self.type_params.pop();
                 self.type_params.pop();
+                self.defining_class = defining;
                 self.file = save_file;
                 // What it hands over, off the return type it declared, which
                 // is the same question `decl.rs` asks of every generator that

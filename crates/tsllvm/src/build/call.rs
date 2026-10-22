@@ -526,6 +526,17 @@ impl<'a> Builder<'a> {
         pack.finish(self, span)
     }
 
+    /// A tuple handed over as every argument at once, which `f.apply(t,
+    /// tuple)` is: its length is known, so it fills the parameters as a
+    /// spread of it in a direct call does.
+    pub(in crate::build) fn pack_tuple(
+        &mut self, tuple: Operand, parts: &crate::ty::TupleTy, span: Span, params: &[Ty], reprs: &[Repr], rest: bool,
+    ) -> R<PackedArguments> {
+        let mut pack = ArgumentPack::new(params, reprs, rest, false);
+        pack.spread_tuple(self, tuple, parts, span)?;
+        pack.finish(self, span)
+    }
+
     pub(in crate::build) fn lower_arguments(
         &mut self,
         arguments: &'a [Argument<'a>],
