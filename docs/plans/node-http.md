@@ -82,14 +82,14 @@ Landed with the probe:
   silent `false` (`instanceof_own_class_named_like_builtin.ts`).
 - `x instanceof Box` with `Box` generic asks every instantiation
   (`instanceof_generic_class.ts`).
+- A generic class's statics are one set, held by one instantiation per
+  declaration and reached from the bare name, an import and every other
+  instantiation (`generic_class_statics.ts` and its modules twin).
 
-Next, each a compiler mechanism rather than a library line:
+Next:
 
-- **Statics on a generic class**, refused today. `EventEmitter` has
-  `defaultMaxListeners`, `errorMonitor` and the static `once`, `on` and
-  `listenerCount`. A static cannot name the class's type parameters (TS2302),
-  so it belongs to the declaration: one holder per generic declaration,
-  reached from the bare name and from every instantiation.
+- **`lib/node/events.ts`**, node's `EventEmitter` written against the shape
+  above, with `NODE_SOURCES` rows for `node:events` and `events`.
 - **The builtin emitters are `EventEmitter`s.** `net.Socket`, `http.Server`
   and the others keep their closed event tables in
   `crates/tsllvm/src/api/event.rs` for speed, and are still assignable to

@@ -310,10 +310,19 @@ so the shape a versioned bounds check needs is there.
 
 ## What is refused, and what is left
 
-A static on a generic class is refused by name: `Box` is one class in
-JavaScript and one per set of type arguments here, so a static would not be
-shared the way node's is. `instanceof` of a generic class is the same
-question asked of every instantiation: the checker records the declaration
+A static on a generic class is one variable, as JavaScript's one `Box` has,
+although `Box` is one class per set of type arguments here. A static cannot
+name a type parameter (TS2302), so one instantiation per declaration holds
+them all (`Analysis::static_home`): it is made when the declaration is, at
+the parameters' constraints, so it exists for a program that only ever reads
+`Box.count`, and it is the first instantiation, so its initialisers are typed
+in the scope the module's top level runs in. Every static walk reaches it
+from any other instantiation (`Analysis::static_level`), a bare `Box` or an
+imported one names it as a value, and an instantiation it holds the statics
+for emits none of its own. A generic class written in a function body is a
+class per evaluation as well, its constructor value holding its statics,
+and there a static stays refused. `instanceof` of a generic class is the
+same question asked of every instantiation: the checker records the declaration
 the right side names (`Analysis::instanceof_generic`), and the builder asks
 the per-class test of each class made from it once they all exist, a value
 whose class settles the answer still folding to a constant.
