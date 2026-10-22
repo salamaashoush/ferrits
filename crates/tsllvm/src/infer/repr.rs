@@ -2851,14 +2851,38 @@ impl<'a> Infer<'a> {
                 }
             }
             let Some(Ty::Class(cname)) = obj_ty else { return self.rp_args(c) };
-            let sig = self.a.classes.get(&cname).and_then(|ci| ci.methods.get(&prop)).cloned();
+            // A method with type parameters of its own is a member per set of
+            // arguments, under the name `call_target` holds, and one made for
+            // a base is that base's. Read by the name written, it had no
+            // entry, the call answered `F64` and the caller read the bits of
+            // an `i64` return: `e.count()` printed 1e-323 for 2.
+            let (owner, prop) = match self.a.call_target.get(&(self.scope, c.node_id())).cloned() {
+                Some(target) => {
+                    let mut at = Some(cname.clone());
+                    let mut found = None;
+                    while let Some(k) = at {
+                        let ci = self.a.classes.get(&k);
+                        if ci.is_some_and(|ci| ci.methods.contains_key(&target)) {
+                            found = Some(k);
+                            break;
+                        }
+                        at = ci.and_then(|ci| ci.base.clone());
+                    }
+                    match found {
+                        Some(owner) => (owner, target),
+                        None => (cname.clone(), prop),
+                    }
+                }
+                None => (cname.clone(), prop),
+            };
+            let sig = self.a.classes.get(&owner).and_then(|ci| ci.methods.get(&prop)).cloned();
             let Some(sig) = sig else { return self.rp_args(c) };
             for (i, arg) in c.arguments.iter().enumerate() {
                 let Some(e) = arg.as_expression() else { continue };
                 let r = self.rp_parameter_argument(e, i, &sig.params, sig.rest);
                 if r == Repr::F64 && i < sig.param_repr.len() && sig.param_repr[i] != Repr::F64
                     && let Some(s) =
-                        self.a.classes.get_mut(&cname).and_then(|ci| ci.methods.get_mut(&prop))
+                        self.a.classes.get_mut(&owner).and_then(|ci| ci.methods.get_mut(&prop))
                     {
                         s.param_repr[i] = Repr::F64;
                         self.changed = true;
