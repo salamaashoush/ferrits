@@ -105,9 +105,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_http_validate_header_name", "void", &["ptr"], Flag::LOOP),
     rt("ts_http_validate_header_value", "void", &["ptr", "ptr"], Flag::LOOP),
     // `new Request(url, init)`, which is the same object a `Response` is under
-    // the other type.
-    rt("ts_request_new", "ptr", &["ptr", "ptr", "ptr", "ptr", "ptr", "i32"],
-       f(Flag::NOUNWIND, Flag::LOOP)),
+    // the other type. It throws where the URL does not parse.
+    rt("ts_request_new", "ptr", &["ptr", "ptr", "ptr", "ptr", "ptr", "i32"], Flag::LOOP),
     // Two responses over one body. It throws, because cloning one that has
     // been read is a `TypeError` rather than a second empty response.
     rt("ts_msg_clone", "ptr", &["ptr"], Flag::LOOP),

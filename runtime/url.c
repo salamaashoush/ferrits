@@ -153,6 +153,84 @@ static int url_hexval(unsigned char c) {
   return -1;
 }
 
+// Whether the parser would serialise these bytes as exactly these bytes: an
+// `http:` or `https:` URL with a lowercase name for a host, no port and no
+// credentials, a path with no dot segment, and nothing in the path, query or
+// fragment that one of the six percent-encoding sets would escape. It answers
+// no for anything it is unsure of, a host whose last label could be read as
+// an IPv4 number or one IDNA would check included, and only ever costs the
+// parser's work in that case. A `Request` made from a URL a program wrote out
+// asks this, and node parses it every time.
+static int url_canonical(const unsigned char *d, size_t n) {
+  size_t i;
+  if (n > 7 && memcmp(d, "http://", 7) == 0) i = 7;
+  else if (n > 8 && memcmp(d, "https://", 8) == 0) i = 8;
+  else return 0;
+  size_t label = i;
+  int letter = 0;
+  for (; i < n && d[i] != '/'; i++) {
+    const unsigned char c = d[i];
+    if (c == '.') {
+      if (i == label) return 0;
+      label = i + 1;
+      letter = 0;
+      continue;
+    }
+    if (i == label && n - i >= 4 && memcmp(d + i, "xn--", 4) == 0) return 0;
+    if (c >= 'a' && c <= 'z') letter = 1;
+    else if (!((c >= '0' && c <= '9') || c == '-')) return 0;
+  }
+  if (i == n || i == label || !letter) return 0;
+  if (i - label >= 2 && d[label] == '0' && d[label + 1] == 'x') return 0;
+  int part = 0;
+  for (; i < n; i++) {
+    const unsigned char c = d[i];
+    if (c == '%') {
+      if (i + 2 >= n || url_hexval(d[i + 1]) < 0 || url_hexval(d[i + 2]) < 0) return 0;
+      if (d[i + 1] == '2' && (d[i + 2] == 'e' || d[i + 2] == 'E')) return 0;
+      i += 2;
+      continue;
+    }
+    if (c == '?' && part == 0) {
+      part = 1;
+      continue;
+    }
+    if (c == '#') {
+      if (part == 2) return 0;
+      part = 2;
+      continue;
+    }
+    if (c == '.' && part == 0 && d[i - 1] == '/') {
+      size_t e = i + 1;
+      if (e < n && d[e] == '.') e++;
+      if (e == n || d[e] == '/' || d[e] == '?' || d[e] == '#') return 0;
+    }
+    const int plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                      || (c && strchr("-._~!$&()*+,;=:@/", c));
+    if (!plain && !(c == '?' && part > 0)) return 0;
+  }
+  return 1;
+}
+
+TsString *tsi_url_href_of(TsString *input, int *credentials) {
+  const char *in = input ? tsi_cstr(input) : "";
+  const size_t in_n = input ? (size_t)input->len : 0;
+  *credentials = 0;
+  if (input && url_canonical((const unsigned char *)in, in_n)) {
+    ts_str_dup(input);
+    return input;
+  }
+  ada_url raw = ada_parse(in, in_n);
+  if (!ada_is_valid(raw)) {
+    ada_free(raw);
+    return NULL;
+  }
+  *credentials = ada_get_username(raw).length > 0 || ada_get_password(raw).length > 0;
+  TsString *href = str_of_ada(ada_get_href(raw));
+  ada_free(raw);
+  return href;
+}
+
 TsString *ts_file_url_to_path(TsString *input) {
   ada_url raw = url_parse(input, NULL);
   if (!ada_is_valid(raw)) {

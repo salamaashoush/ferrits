@@ -30,6 +30,10 @@ extern const TsElemOps ts_elem_params;
 // The query text read into pairs and the pairs read back, which is what a
 // form body is once its encoding is known.
 TsParams *ts_params_new(TsString *init);
+// What the URL parser serialises `input` as, a reference the caller owns, or
+// null where it does not parse. `*credentials` says whether it named a user
+// or a password.
+TsString *tsi_url_href_of(TsString *input, int *credentials);
 TsArray *ts_params_keys(TsParams *p);
 TsArray *ts_params_values(TsParams *p);
 

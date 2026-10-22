@@ -41,6 +41,8 @@
 #include "rt.h"
 #include "stream.h"
 #include "text.h"
+#include "url.h"
+#include "fs.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -1083,12 +1085,41 @@ static const char *request_method(const char *m) {
   return m;
 }
 
+// node's `TypeError` for a request's URL, which quotes the input whole.
+static void *request_url_error(const char *says, TsString *url) {
+  TsString *head = ts_str_new_lit(says);
+  TsString *message = url ? ts_str_concat(head, url) : head;
+  if (url) ts_str_drop(head);
+  TsString *name = ts_str_new_lit("TypeError");
+  void *e = tsi_error_strings("TypeError", name, message);
+  ts_str_drop(name);
+  if (!e) tsi_throw_named("TypeError", tsi_cstr(message));
+  ts_str_drop(message);
+  return e;
+}
+
 TsMessage *ts_request_new(TsString *url, TsString *method, TsHeaders *headers,
                           TsString *body_str, TsArray *body_bytes,
                           int32_t form) {
   const char *m = method ? request_method(tsi_cstr(method)) : "GET";
-  const char *u = url ? tsi_cstr(url) : "";
-  TsMessage *r = tsi_msg_new_request(m, strlen(m), u, strlen(u));
+  // The URL is what the parser makes of it, as node's is, and one that will
+  // not parse is node's `TypeError` with the parser's own as its cause. The
+  // string answered is what `url` reads back, so it is kept rather than
+  // copied out of the line again.
+  int credentials = 0;
+  TsString *href = tsi_url_href_of(url, &credentials);
+  if (credentials) {
+    ts_str_drop(href);
+    ts_throw(request_url_error("Request cannot be constructed from a URL that includes credentials: ", url),
+             tsi_error_ops);
+  }
+  if (!href) {
+    void *e = request_url_error("Failed to parse URL from ", url);
+    tsi_error_set_cause(e, tsi_coded_error("TypeError", "ERR_INVALID_URL", "Invalid URL"));
+    ts_throw(e, tsi_error_ops);
+  }
+  TsMessage *r = tsi_msg_new_request(m, strlen(m), tsi_cstr(href), (size_t)href->len);
+  r->url_str = href;
   r->redirect_mode = 1;
   if (headers) {
     for (int32_t i = 0; i < headers->n; i++) {
