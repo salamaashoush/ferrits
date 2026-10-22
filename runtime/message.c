@@ -591,7 +591,10 @@ static int headers_fill_one(TsHeaders *h, TsString *name, TsString *value) {
   for (size_t i = 0; i < vn; i++) {
     if (v[i] == '\0' || v[i] == '\n' || v[i] == '\r') return FILL_BAD_VALUE;
   }
-  headers_append_slice(h, n, nn, v, vn);
+  // A trimmed value is kept only where it still ends at the terminator.
+  const int value_kept = lasting(value) && v + vn == tsi_bytes(value) + value->len;
+  headers_append_kept(h, n, nn, v, vn,
+                      (uint8_t)((lasting(name) ? HDR_NAME_KEPT : 0) | (value_kept ? HDR_VALUE_KEPT : 0)));
   return FILL_OK;
 }
 
