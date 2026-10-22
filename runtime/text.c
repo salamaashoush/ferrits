@@ -1535,10 +1535,17 @@ int64_t tsi_clamp_index(double v, int64_t len) {
 /// A substring shares the parent's buffer. `data[len]` is always readable
 /// (it is either the parent's next byte or its terminator), which is what
 /// `tsi_cstr` below relies on to decide whether a copy is needed.
+// The empty string, as a slice of anything answers it.
+static TsString empty_slice = {.rc = TS_RC_PERSISTENT, .kind = TS_STR_FLAT, .data = ""};
+
 TsString *tsi_str_sub(TsString *s, int64_t from, int64_t to) {
   if (to < from) to = from;
   const char *base = ts_str_flatten(s);
   int64_t n = to - from;
+  // Nothing, and one ASCII character, are strings every program shares, the
+  // way `s[i]` reads them: a regexp's empty group was a view per match.
+  if (n == 0) return &empty_slice;
+  if (n == 1 && (unsigned char)base[from] < 128) return &tsi_ascii_strs[(unsigned char)base[from]];
   TsString *v = tsi_bump_k(sizeof(TsString), TS_K_STR_HDR);
   v->pad_ = 0;
   v->rc = 1;
