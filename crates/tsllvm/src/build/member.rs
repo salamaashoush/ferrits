@@ -1957,11 +1957,36 @@ impl<'a> Builder<'a> {
         // index names, and none where it names no element, which is -1 and
         // out of range for the read below.
         let (idx, ir, num) = if matches!(it.inner(), Ty::Any | Ty::Unknown) && matches!(ot.inner(), Ty::Array(_)) {
+            let at = self.temp(Ty::Num, Repr::Int);
+            let (keyed, done) = (self.fresh(), self.fresh());
+            // A number names the element its digits would, so it is read
+            // without making them: Hono's route parameters are numbers held
+            // as `any`, each printed and parsed back to index the match.
+            let of = it.inner().clone();
+            match self.a.slot_of(&of, &Ty::Num) {
+                Some((_, tag)) => {
+                    let absent = self.into_temp(RValue::Binary(BinOp::Eq, idx.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+                    let (tagged, numeric) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: absent, then: keyed, else_: tagged });
+                    self.start(tagged);
+                    let held = self.into_temp(RValue::SumTag(idx.clone()), Ty::Num, Repr::Int);
+                    let is_num = self.into_temp(RValue::Binary(BinOp::Eq, held, Operand::Const(Const::Int(i64::from(tag)))), Ty::Bool, Repr::Int);
+                    self.terminate(Term::If { cond: is_num, then: numeric, else_: keyed });
+                    self.start(numeric);
+                    let value = self.sum_get(&of, &Ty::Num, idx.clone());
+                    let value = self.into_temp(value, Ty::Num, Repr::F64);
+                    let element = self.rt_call("ts_array_num_index", vec![value], Ty::Num, Repr::Int);
+                    self.emit(StmtKind::Assign(Place::Local(at), element));
+                    self.terminate(Term::Goto(done));
+                }
+                None => self.terminate(Term::Goto(keyed)),
+            }
+            self.start(keyed);
             let key = self.to_string_op(idx, &it, ir, index.span())?;
-            let at = self.rt_call("ts_array_key_index", vec![key.clone()], Ty::Num, Repr::Int);
-            let at = self.into_temp(at, Ty::Num, Repr::Int);
+            let found = self.rt_call("ts_array_key_index", vec![key.clone()], Ty::Num, Repr::Int);
+            let found = self.into_temp(found, Ty::Num, Repr::Int);
             let names = self.into_temp(
-                RValue::Binary(BinOp::Eq, at.clone(), Operand::Const(Const::Int(-2))),
+                RValue::Binary(BinOp::Eq, found.clone(), Operand::Const(Const::Int(-2))),
                 Ty::Bool,
                 Repr::Int,
             );
@@ -1973,7 +1998,10 @@ impl<'a> Builder<'a> {
             self.emit(StmtKind::Eval(trap));
             self.terminate(Term::Unreachable);
             self.start(element);
-            (at, Repr::Int, true)
+            self.emit(StmtKind::Assign(Place::Local(at), RValue::Use(found)));
+            self.terminate(Term::Goto(done));
+            self.start(done);
+            (Operand::Copy(Place::Local(at)), Repr::Int, true)
         } else {
             (idx, ir, num)
         };

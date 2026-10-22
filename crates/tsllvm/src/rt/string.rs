@@ -78,6 +78,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_str_chars", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_str_to_num", "double", &["ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_array_key_index", "i64", &["ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
+    rt("ts_array_num_index", "i64", &["double"], f(Flag::NOUNWIND, Flag::PURE)),
     rt("ts_array_key_property", "void", &["ptr"], f3(Flag::NORETURN, Flag::COLD, Flag::NOUNWIND)),
     rt("ts_parse_int", "double", &["ptr", "double"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_parse_float", "double", &["ptr"], f(Flag::NOUNWIND, Flag::READONLY)),

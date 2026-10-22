@@ -7,3 +7,5 @@ function read(key: any): string | undefined {
   return stash[key as any];
 }
 console.log(read(1), read("2"), read("01"), read("x"), read(1.5), read(-0), read(9));
+const keys: any[] = [0, 2, 3, -1, NaN, 4294967295, "-0", 1e21, true, undefined, null, [2], [1, 2]];
+for (const k of keys) console.log(typeof k, String(k), read(k));

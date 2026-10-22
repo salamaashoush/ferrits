@@ -2869,6 +2869,14 @@ int64_t ts_array_key_index(TsString *s) {
   return -1;
 }
 
+/// The same for a key that is a number, which names an element exactly where
+/// its string form is such an index: an integer below 2^32 - 1, `-0` being
+/// written `"0"`. No number's string form is a property's name, so it is
+/// never -2.
+int64_t ts_array_num_index(double v) {
+  return v >= 0 && v < 4294967295.0 && v == (double)(int64_t)v ? (int64_t)v : -1;
+}
+
 [[noreturn]] void ts_array_key_property(TsString *key) {
   fprintf(stderr,
           "tsllvm: an array was read at the key `%s`, which names a property of the array "

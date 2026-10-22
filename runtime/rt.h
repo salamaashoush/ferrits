@@ -1004,6 +1004,7 @@ void ts_check_initialized(void *value, TsString *message);
 extern const TsElemOps ts_elem_closure;
 
 int64_t ts_array_key_index(TsString *s);
+int64_t ts_array_num_index(double v);
 [[noreturn]] void ts_array_key_property(TsString *key);
 [[noreturn]] void ts_oob(int64_t index, int64_t len);
 // Bytes from the operating system's generator, through whichever name the
