@@ -72,19 +72,24 @@ Landed with the probe:
   `getContextualThisParameterType` gives. It used to be typed as the literal.
   This is how `new Readable({ read() { this.push(c) } })` is written.
 
-`tests/conformance/emitter_typed_events.ts` pins all three.
+`tests/conformance/emitter_typed_events.ts` pins all three. Then:
+
+- A method declared `: this` answers the receiver's class when called on a
+  subclass, so `new Server().on("x", f).listen(80)` with `on` on the base
+  compiles (`this_type_through_subclass.ts`).
+- A program's own class named `Server`, `Socket`, `Request` or `Response`
+  is what `instanceof` tests; it used to be the builtin of that name, a
+  silent `false` (`instanceof_own_class_named_like_builtin.ts`).
+- `x instanceof Box` with `Box` generic asks every instantiation
+  (`instanceof_generic_class.ts`).
 
 Next, each a compiler mechanism rather than a library line:
 
-- **Polymorphic `this`.** `: this` is monomorphic today, so
-  `new Server().on("x", f).listen(80)` with `on` declared on the base is
-  "`E` has no method `listen`". A call answering the `this` type answers the
-  receiver's static type, which is what `tsc`'s `this` type parameter is.
-- **`instanceof` over a generic class.** `x instanceof EventEmitter` is
-  refused today, a generic class being one class per instantiation here
-  ([generics.md](../design/generics.md)). Node programs ask it of emitters
-  and streams constantly. The answer is the set of instantiations, which the
-  closed world knows.
+- **Statics on a generic class**, refused today. `EventEmitter` has
+  `defaultMaxListeners`, `errorMonitor` and the static `once`, `on` and
+  `listenerCount`. A static cannot name the class's type parameters (TS2302),
+  so it belongs to the declaration: one holder per generic declaration,
+  reached from the bare name and from every instantiation.
 - **The builtin emitters are `EventEmitter`s.** `net.Socket`, `http.Server`
   and the others keep their closed event tables in
   `crates/tsllvm/src/api/event.rs` for speed, and are still assignable to

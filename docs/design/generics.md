@@ -312,8 +312,11 @@ so the shape a versioned bounds check needs is there.
 
 A static on a generic class is refused by name: `Box` is one class in
 JavaScript and one per set of type arguments here, so a static would not be
-shared the way node's is. `instanceof` of a generic class is refused for the
-same reason, naming no one of the instantiations.
+shared the way node's is. `instanceof` of a generic class is the same
+question asked of every instantiation: the checker records the declaration
+the right side names (`Analysis::instanceof_generic`), and the builder asks
+the per-class test of each class made from it once they all exist, a value
+whose class settles the answer still folding to a constant.
 
 Not built: an array whose elements are values rather than pointers, reached
 by the compiler on its own. It is worth the order of magnitude above, the
