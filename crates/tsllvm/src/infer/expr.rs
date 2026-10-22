@@ -4756,12 +4756,13 @@ impl<'a> Infer<'a> {
     }
 
     /// The builtin type the right of an `instanceof` names, where it names one
-    /// rather than a class. A name the program bound to a variable of its own
-    /// is that variable and not the builtin, which is the rule `class_value`
-    /// follows for the same reason.
+    /// rather than a class. A name the program bound to a variable or a class
+    /// of its own is that binding and not the builtin, which is the rule
+    /// `class_value` follows for the same reason: a program's `class Server`
+    /// is not `net.Server`.
     pub(super) fn builtin_value(&mut self, e: &'a Expression<'a>) -> Option<Ty> {
         let Expression::Identifier(id) = e else { return None };
-        if self.sym_of(id).is_some_and(|s| self.a.var_ty.contains_key(&s)) {
+        if self.sym_of(id).is_some_and(|s| self.a.var_ty.contains_key(&s)) || self.class_value(e).is_some() {
             return None;
         }
         if id.name == "FormData" {

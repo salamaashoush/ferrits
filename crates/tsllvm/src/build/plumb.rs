@@ -556,7 +556,7 @@ impl<'a> Builder<'a> {
     /// rather than a class. The checker resolved the same name the same way.
     pub(in crate::build) fn builtin_value(&self, e: &Expression<'_>) -> Option<crate::ty::Ty> {
         let Expression::Identifier(id) = e else { return None };
-        if self.sym_of_ref(id).is_some_and(|s| self.a.var_ty.contains_key(&s)) {
+        if self.sym_of_ref(id).is_some_and(|s| self.a.var_ty.contains_key(&s)) || self.class_value(e).is_some() {
             return None;
         }
         crate::ty::builtin_named(id.name.as_str())
