@@ -24,7 +24,8 @@ impl<'a> Builder<'a> {
         };
         let replacer = c.arguments.get(1).and_then(|a| a.as_expression());
         let space = c.arguments.get(2).and_then(|a| a.as_expression());
-        self.json_stringify_of(e, replacer, space, span)
+        let answers_absent = self.node_ty(c.node_id()).is_opt();
+        self.json_stringify_of(e, replacer, space, span, answers_absent)
     }
 
     /// The same for a value, a replacer and a spacing named apart, which is
@@ -37,6 +38,7 @@ impl<'a> Builder<'a> {
         replacer: Option<&'a Expression<'a>>,
         space: Option<&'a Expression<'a>>,
         span: Span,
+        answers_absent: bool,
     ) -> R<(RValue, Ty, Repr)> {
         let (rv, vty, vrepr) = self.expr(e)?;
         let v = self.materialise(rv, vty.clone(), vrepr);
@@ -92,11 +94,30 @@ impl<'a> Builder<'a> {
             written?;
             return Ok((self.rt_call("ts_json_end", vec![w], Ty::Str, Repr::F64), Ty::Str, Repr::F64));
         }
-        let optional = vty.nullish().is_some_and(|n| n.undef);
+        // A value that may hold something with no document, where the call
+        // is held as a `string`: `undefined` is what node answers, and a
+        // string cannot be it, so that value stops.
+        let open = matches!(vty.inner(), Ty::Unknown | Ty::Any)
+            || matches!(vty.inner(), Ty::Sum(i) if self.a.sums[*i as usize].members.contains(&Ty::Described));
+        if open && !answers_absent && !vty.nullish().is_some_and(|n| n.undef)
+            && let Some(missing) = self.json_value_absent(&v, &vty, vrepr, span)?
+        {
+            let (stop, write) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: missing, then: stop, else_: write });
+            self.start(stop);
+            let call = self.rt_call("ts_json_absent", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(call));
+            self.terminate(Term::Unreachable);
+            self.start(write);
+        }
+        let optional = vty.nullish().is_some_and(|n| n.undef) || (open && answers_absent);
         if optional {
             let out = Ty::Str.opt();
             let slot = self.temp(out.clone(), Repr::F64);
-            let missing = self.nullish_test(v.clone(), crate::ty::Nullish::UNDEF);
+            let missing = match self.json_value_absent(&v, &vty, vrepr, span)? {
+                Some(missing) => missing,
+                None => self.nullish_test(v.clone(), crate::ty::Nullish::UNDEF),
+            };
             let (gone, here, after) = (self.fresh(), self.fresh(), self.fresh());
             self.terminate(Term::If { cond: missing, then: gone, else_: here });
             self.start(gone);

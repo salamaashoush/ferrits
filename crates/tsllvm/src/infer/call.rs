@@ -119,6 +119,90 @@ pub fn written_object<'b, 'a>(e: &'b Expression<'a>) -> Option<&'b ObjectExpress
     }
 }
 
+/// The literal an expression stands for where the program settled it in a
+/// `const`.
+///
+/// `algorithm` and `algorithm.name` over
+/// `const algorithm = { name: "HMAC", hash: "SHA-256" }`, which is how Hono
+/// writes the algorithm its cookies are signed with. Only an object of
+/// literals, so the property built where the call is means what it meant
+/// where it was written, and only one nothing can change: every use reads a
+/// property or hands the object to `crypto.subtle`, which reads it. Anything
+/// else is the expression itself.
+pub fn settled<'a>(sem: &Semantic<'a>, e: &'a Expression<'a>) -> &'a Expression<'a> {
+    let literal = |v: &Expression<'_>| {
+        matches!(
+            v.without_parentheses(),
+            Expression::StringLiteral(_) | Expression::NumericLiteral(_) | Expression::BooleanLiteral(_)
+        )
+    };
+    let object = |id: &IdentifierReference<'a>| -> Option<(&'a Expression<'a>, &'a ObjectExpression<'a>)> {
+        let scoping = sem.scoping();
+        let local = scoping.get_reference(id.reference_id.get()?).symbol_id()?;
+        let declared = scoping.symbol_declaration(local);
+        let nodes = sem.nodes();
+        let oxc_ast::AstKind::VariableDeclarator(d) = nodes.kind(declared) else { return None };
+        if !matches!(nodes.parent_kind(declared), oxc_ast::AstKind::VariableDeclaration(v) if v.kind == VariableDeclarationKind::Const) {
+            return None;
+        }
+        let init = d.init.as_ref()?;
+        let Expression::ObjectExpression(o) = init.without_parentheses() else { return None };
+        let plain = o.properties.iter().all(|p| {
+            matches!(p, ObjectPropertyKind::ObjectProperty(p)
+                if !p.computed && !p.method && p.kind == PropertyKind::Init && literal(&p.value))
+        });
+        let unwritten = scoping.get_resolved_reference_ids(local).iter().all(|&r| {
+            let reference = scoping.get_reference(r);
+            if reference.is_write() {
+                return false;
+            }
+            let at = reference.node_id();
+            let parent = nodes.parent_id(at);
+            match nodes.kind(parent) {
+                oxc_ast::AstKind::StaticMemberExpression(member) => match nodes.parent_kind(parent) {
+                    oxc_ast::AstKind::AssignmentExpression(a) => !a.left.span().contains_inclusive(member.span),
+                    oxc_ast::AstKind::UpdateExpression(_)
+                    | oxc_ast::AstKind::UnaryExpression(_)
+                    | oxc_ast::AstKind::ArrayAssignmentTarget(_)
+                    | oxc_ast::AstKind::ObjectAssignmentTarget(_)
+                    | oxc_ast::AstKind::AssignmentTargetWithDefault(_)
+                    | oxc_ast::AstKind::AssignmentTargetPropertyProperty(_)
+                    | oxc_ast::AstKind::ForInStatement(_)
+                    | oxc_ast::AstKind::ForOfStatement(_) => false,
+                    _ => true,
+                },
+                oxc_ast::AstKind::CallExpression(_) => {
+                    let call = nodes.ancestor_kinds(at).find_map(|k| match k {
+                        oxc_ast::AstKind::CallExpression(c) => Some(c),
+                        _ => None,
+                    });
+                    call.is_some_and(|c| matches!(&c.callee, Expression::StaticMemberExpression(m)
+                        if matches!(&m.object, Expression::StaticMemberExpression(o) if o.property.name == "subtle")))
+                }
+                _ => false,
+            }
+        });
+        (plain && unwritten).then_some((init, &**o))
+    };
+    match e.without_parentheses() {
+        Expression::Identifier(id) => object(id).map_or(e, |(init, _)| init),
+        Expression::StaticMemberExpression(m) => {
+            let Expression::Identifier(id) = &m.object else { return e };
+            let Some((_, o)) = object(id) else { return e };
+            o.properties
+                .iter()
+                .find_map(|p| match p {
+                    ObjectPropertyKind::ObjectProperty(p) if p.key.static_name().as_deref() == Some(m.property.name.as_str()) => {
+                        Some(&p.value)
+                    }
+                    _ => None,
+                })
+                .unwrap_or(e)
+        }
+        _ => e,
+    }
+}
+
 /// The name an expression writes: itself where it is a string, or its `name`
 /// property where it is an object literal carrying one.
 ///
@@ -174,6 +258,7 @@ impl crate::api::Ret for RetCtx<'_, '_> {
         self.inf.a.shapes[shape as usize].fields.clone()
     }
     fn tagged_members(&self, t: &Ty) -> Option<Vec<Ty>> { self.inf.a.tagged_members(t) }
+    fn buffer_source(&self, t: &Ty) -> bool { self.inf.a.buffer_source(t) }
     fn record_of_either(&self, t: &Ty) -> Option<Ty> {
         self.inf.a.record_of_either(&self.inf.a.tagged_members(t)?)
     }
@@ -838,7 +923,7 @@ impl<'a> Infer<'a> {
         ]))
     }
 
-    fn json_stringify(&mut self, c: &'a CallExpression<'a>, span: Span) -> Ty {
+    fn json_stringify(&mut self, c: &'a CallExpression<'a>, span: Span, wanted: Option<&Ty>) -> Ty {
         let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
             self.err(span, "`JSON.stringify` needs a value");
             return Ty::Str;
@@ -849,8 +934,15 @@ impl<'a> Infer<'a> {
         let hint = matches!(e.without_parentheses(), Expression::ArrayExpression(a) if a.elements.is_empty()).then_some(&empty);
         let got = self.tc_expr(e, hint);
         // Only undefined suppresses the top-level document. Null has its own
-        // runtime sentinel and serializes as the string "null".
-        let absent = got.nullish().is_some_and(|n| n.undef);
+        // runtime sentinel and serializes as the string "null". An `unknown`
+        // may hold `undefined`, a function or a symbol, none of which has a
+        // document either.
+        // `tsc` types the call `string` whatever it is handed, so where the
+        // answer goes somewhere `undefined` cannot, that one is a stop.
+        let open = matches!(got.inner(), Ty::Unknown | Ty::Any)
+            || matches!(got.inner(), Ty::Sum(i) if self.a.sums[*i as usize].members.contains(&Ty::Described));
+        let takes_absent = wanted.is_none_or(|h| h.nullish().is_some_and(|n| n.undef) || matches!(h.inner(), Ty::Unknown | Ty::Any));
+        let absent = got.nullish().is_some_and(|n| n.undef) || (open && takes_absent);
         let mut seen = Vec::new();
         if let Some(why) = self.json_unwritable(&got, &mut seen) {
             self.err(e.span(), why);
@@ -4514,13 +4606,13 @@ impl<'a> Infer<'a> {
             .arguments
             .iter()
             .filter_map(|a| a.as_expression())
-            .map(written_name)
+            .map(|e| written_name(settled(self.sem(), e)))
             .collect();
         let opts: Vec<Vec<(String, String)>> = c
             .arguments
             .iter()
             .filter_map(|a| a.as_expression())
-            .map(written_opts)
+            .map(|e| written_opts(settled(self.sem(), e)))
             .collect();
         let literals: Vec<Option<Vec<Field>>> = c
             .arguments
@@ -5339,7 +5431,7 @@ impl<'a> Infer<'a> {
                 // answers depends on which, so neither half is a line of
                 // table: this checks the argument is a type the walk can
                 // write, and `build.rs` emits the walk.
-                "JSON" if prop == "stringify" => return self.json_stringify(c, m.span),
+                "JSON" if prop == "stringify" => return self.json_stringify(c, m.span, hint),
                 // The same reading `import { dlopen }` reaches, under the
                 // other spelling. What it answers is a record of the
                 // symbols the call wrote, which no signature can describe.
@@ -6181,7 +6273,7 @@ impl<'a> Infer<'a> {
                 let got = self.tc_expr(e, Some(&want));
                 let held = got.inner().clone();
                 let members = self.a.tagged_members(&held).unwrap_or_else(|| vec![held]);
-                if !members.iter().all(|m| crate::api::text::buffer_source(m) || matches!(m, Ty::Undef)) {
+                if !members.iter().all(|m| self.a.buffer_source(m) || matches!(m, Ty::Undef)) {
                     self.err(
                         e.span(),
                         format!("`decode` takes an `ArrayBuffer` or a view of one, and this is a `{}`", self.a.show(&got)),

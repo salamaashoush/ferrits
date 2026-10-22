@@ -411,6 +411,16 @@ impl<'a> Infer<'a> {
         matches!(self.checked().checker.view(t), checker::TypeView::Any | checker::TypeView::Unknown)
     }
 
+    /// The declaration the one at `node` of `file` merged into, as the check
+    /// stage merged them, when that is a declaration of another file.
+    pub(super) fn checked_merge_target(&mut self, file: FileId, node: NodeId) -> Option<(FileId, NodeId)> {
+        let checked = self.checked();
+        let from = checked.file_of.get(file as usize).copied().flatten()?;
+        let (target, at) = checked.checker.merged_declarations(from, node).into_iter().next()?;
+        let unit = checked.unit_of.get(target as usize).copied().flatten()?;
+        (unit != file).then_some((unit, at))
+    }
+
     pub(super) fn checked_is_error(&mut self, node: NodeId) -> bool {
         let Some(t) = self.checked_type(node) else { return false };
         let c = &mut self.checked().checker;

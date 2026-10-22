@@ -1933,6 +1933,9 @@ impl<'a> Infer<'a> {
                             );
                             return target;
                         }
+                        if let AssignmentTarget::StaticMemberExpression(member) = &a.left {
+                            self.widen_cast_store(member, &a.right, &target);
+                        }
                         if let AssignmentTarget::ComputedMemberExpression(cm) = &a.left {
                             self.widen_keyed_store(cm, &got);
                             // A record handed a value its type does not admit
@@ -2668,7 +2671,7 @@ impl<'a> Infer<'a> {
                 let mut written_out: Vec<String> = Vec::new();
                 // The members of a union the literal opens by spreading, each
                 // of which makes the literal a layout of its own.
-                let mut union_spread: Option<(Vec<Ty>, Span)> = None;
+                let mut union_spread: Option<(Vec<Ty>, Span, Vec<String>)> = None;
                 for (at_prop, prop) in o.properties.iter().enumerate() {
                     // `{ ...a, y: 2 }`. Every layout here is known at compile
                     // time, so a spread is the source's fields written out in
@@ -2719,12 +2722,26 @@ impl<'a> Infer<'a> {
                         // for each, which is `tsc`'s spread over a union.
                         // Only as the literal's first entry, since which
                         // member it is is asked before anything else here
-                        // runs.
+                        // runs, or after entries whose values running first
+                        // or last cannot tell apart: a literal or a binding
+                        // read, `{ path: "/", ...opt }`.
+                        // A value that may be absent spreads nothing then,
+                        // which is one more layout: what the literal writes.
                         if !conditional
-                            && !from.is_opt()
-                            && let Some(members) = self.a.layout_members(from.inner())
+                            && let Some(mut members) = self.a.layout_members(from.inner())
                         {
-                            if at_prop != 0 {
+                            if from.is_opt() {
+                                members.push(Ty::Undef);
+                            }
+                            let settled_before = o.properties[..at_prop].iter().all(|p| {
+                                matches!(p, ObjectPropertyKind::ObjectProperty(p)
+                                    if !p.computed && !p.method && p.kind == PropertyKind::Init
+                                        && matches!(p.value.without_parentheses(),
+                                            Expression::StringLiteral(_) | Expression::NumericLiteral(_)
+                                            | Expression::BooleanLiteral(_) | Expression::NullLiteral(_)
+                                            | Expression::Identifier(_)))
+                            });
+                            if !settled_before {
                                 self.err(
                                     sp.span,
                                     format!(
@@ -2735,7 +2752,8 @@ impl<'a> Infer<'a> {
                                     ),
                                 );
                             } else {
-                                union_spread = Some((members, sp.span));
+                                let before = fields.iter().map(|f| f.name.clone()).collect();
+                                union_spread = Some((members, sp.span, before));
                             }
                             continue;
                         }
@@ -2922,7 +2940,7 @@ impl<'a> Infer<'a> {
                         None => fields.push(Field { optional: false, name, ty, repr: Repr::Int }),
                     }
                 }
-                if let Some((members, at)) = union_spread {
+                if let Some((members, at, before)) = union_spread {
                     if spread_types.len() > 1 || !pending_methods.is_empty() || !accessors.is_empty() {
                         self.err(
                             at,
@@ -2932,7 +2950,7 @@ impl<'a> Infer<'a> {
                         );
                         return Ty::Error;
                     }
-                    return self.union_spread_literal(o, members, fields, at);
+                    return self.union_spread_literal(o, members, fields, &before, at);
                 }
                 // The methods, each typed with `this` as the layout the
                 // literal takes: the hint's where there is one, else its
@@ -3122,17 +3140,50 @@ impl<'a> Infer<'a> {
     /// writes after them, and the union of those as its type. Recorded under
     /// the literal for the builder, which switches on the member the value
     /// holds the way a rest over a union does.
-    fn union_spread_literal(&mut self, o: &'a ObjectExpression<'a>, members: Vec<Ty>, written: Vec<Field>, at: Span) -> Ty {
+    fn union_spread_literal(&mut self, o: &'a ObjectExpression<'a>, members: Vec<Ty>, written: Vec<Field>, before: &[String], at: Span) -> Ty {
+        let span = at;
+        let rewritten: Vec<String> = o
+            .properties
+            .iter()
+            .skip_while(|p| !matches!(p, ObjectPropertyKind::SpreadProperty(_)))
+            .filter_map(|p| match p {
+                ObjectPropertyKind::ObjectProperty(p) => prop_name(&p.key),
+                _ => None,
+            })
+            .collect();
         let mut made: Vec<(Ty, Ty, Vec<String>)> = Vec::with_capacity(members.len());
         let mut parts = UnionParts::default();
         for member in members {
-            let Some(mut fields) = self.a.enumerable_fields(&member) else {
+            let fields = if member == Ty::Undef { Some(Vec::new()) } else { self.a.enumerable_fields(&member) };
+            let Some(mut fields) = fields else {
                 self.err(at, format!("spreading `{}` needs an object with a declared layout", self.a.show(&member)));
                 return Ty::Error;
             };
             // Written after the spread, so each replaces what the member put
-            // there, at the position the member gave it.
-            for f in &written {
+            // there, at the position the member gave it. One written before
+            // it comes first, and is the member's where the member has it:
+            // a property the member may leave out holds either.
+            let leads = |f: &&Field| before.contains(&f.name) && !rewritten.contains(&f.name);
+            let after: Vec<&Field> = written.iter().filter(|f| !leads(f)).collect();
+            let mut leading: Vec<Field> = Vec::new();
+            for f in written.iter().filter(leads) {
+                let Some(at) = fields.iter().position(|g| g.name == f.name) else {
+                    leading.push(f.clone());
+                    continue;
+                };
+                let mut g = fields.remove(at);
+                if g.optional {
+                    let mut parts = UnionParts::default();
+                    self.collect_member(f.ty.clone(), &mut parts);
+                    self.collect_member(g.ty.clone(), &mut parts);
+                    g.ty = self.assemble_union(span, parts);
+                    g.optional = false;
+                }
+                leading.push(g);
+            }
+            leading.extend(fields);
+            let mut fields = leading;
+            for f in after {
                 match fields.iter_mut().find(|g| g.name == f.name) {
                     Some(g) => {
                         g.ty = f.ty.clone();
@@ -5486,6 +5537,26 @@ impl<'a> Infer<'a> {
             }
             if let Some(name) = named {
                 return self.tc_member_of(obj.inner().clone(), &name, m.span);
+            }
+            // An object literal's type read at a `string`, which `tsc` takes
+            // without an index signature and answers with what any field
+            // holds or `undefined`: `({ _: "/", "-": "+" })[m] ?? m`.
+            if let (Ty::Shape(shape), Ty::Str) = (obj.inner(), k.inner())
+                && matches!(m.object.without_parentheses(), Expression::ObjectExpression(_))
+            {
+                let fields = self.a.shapes[*shape as usize].fields.clone();
+                let names: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
+                self.record_index_key(m.expression.node_id(), IndexKey::Fields(names));
+                let mut members = UnionParts::default();
+                for f in &fields {
+                    self.collect_member(f.ty.clone(), &mut members);
+                }
+                self.collect_member(Ty::Undef, &mut members);
+                let out = self.assemble_union(m.span, members);
+                for f in &fields {
+                    self.compatible(&f.ty, &out);
+                }
+                return out;
             }
             if let Ty::StrSet(names) = k.inner().clone() {
                 self.record_index_key(m.expression.node_id(), IndexKey::Set(names.clone()));

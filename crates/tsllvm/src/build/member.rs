@@ -1666,7 +1666,7 @@ impl<'a> Builder<'a> {
         if matches!(ot, Ty::Indexed { .. }) {
             let declared = match self.a.index_plan(self.scope, index.node_id()) {
                 Some(crate::infer::IndexKey::Named(name)) => self.a.data_member(ot.inner(), name).is_some(),
-                Some(crate::infer::IndexKey::Set(_)) => true,
+                Some(crate::infer::IndexKey::Set(_) | crate::infer::IndexKey::Fields(_)) => true,
                 None => false,
             };
             if !declared {
@@ -1921,7 +1921,12 @@ impl<'a> Builder<'a> {
         // `get<T, K extends keyof T>(o, k)`, where the index is a parameter
         // and the literal is what this instantiation settled `K` on.
         if matches!(ot.inner(), Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_) | Ty::Fn(_) | Ty::Module(_)) {
-            if let Some(crate::infer::IndexKey::Set(names)) = self.a.index_plan(self.scope, index.node_id()).cloned() {
+            let plan = match self.a.index_plan(self.scope, index.node_id()) {
+                Some(crate::infer::IndexKey::Set(names)) => Some((names.clone(), false)),
+                Some(crate::infer::IndexKey::Fields(names)) => Some((names.clone(), true)),
+                _ => None,
+            };
+            if let Some((names, open)) = plan {
                 let (rv, kt, kr) = self.expr(index)?;
                 let key = self.materialise(rv, kt, kr);
                 let output = self.temp(ty.clone(), repr);
@@ -1940,9 +1945,17 @@ impl<'a> Builder<'a> {
                     self.terminate(Term::Goto(join));
                     self.start(next);
                 }
-                let invalid = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
-                self.emit(StmtKind::Eval(invalid));
-                self.terminate(Term::Unreachable);
+                if open {
+                    let absent = self.rt_call("ts_layout_key_absent", vec![key], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(absent));
+                    let (rv, _, _) = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &ty, repr);
+                    self.emit(StmtKind::Assign(Place::Local(output), rv));
+                    self.terminate(Term::Goto(join));
+                } else {
+                    let invalid = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(invalid));
+                    self.terminate(Term::Unreachable);
+                }
                 self.start(join);
                 return Ok((RValue::Use(Operand::Copy(Place::Local(output))), ty, repr));
             }

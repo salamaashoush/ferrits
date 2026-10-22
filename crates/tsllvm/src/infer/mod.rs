@@ -63,7 +63,7 @@ pub use call::compression_format;
 pub use ports::{copyable, crossable, crossable_pointer, port_property};
 pub(crate) use util::max_errors;
 pub use closure::{LamBody, lambda_reads_receiver, static_element_reads_this};
-pub use call::{written_name, written_object, written_prop};
+pub use call::{settled, written_name, written_object, written_prop};
 pub use sql::{Cell, SqlColumn};
 pub use decl::{ASYNC_ITERATOR, DISPOSE, ITERATOR, TO_PRIMITIVE, field_name, symbol_spelling, well_known_symbol, well_known_symbol_of, symbol_for_key, is_symbol_new, cast_to_any, define_property_call, is_integral, is_param_property, prop_name, symbolic};
 pub use call::shown_key;
@@ -203,6 +203,9 @@ impl FnSig {
 pub enum IndexKey {
     Named(String),
     Set(Vec<String>),
+    /// A `string` reading an object literal's type, which `tsc` answers with
+    /// every field's value or `undefined`: the names are the layout's own.
+    Fields(Vec<String>),
 }
 
 pub(super) fn argument_tail(params: &mut Vec<Ty>, rest: bool, reads_arguments: bool) -> bool {
@@ -1508,6 +1511,17 @@ impl Analysis {
             .or_else(|| crate::ty::unknown_member_for(want).filter(|u| members.contains(u)))
     }
 
+    /// Whether a value is a buffer source: an `ArrayBuffer` or a
+    /// `SharedArrayBuffer`, a typed array or a `DataView` over one, or the
+    /// `ArrayBufferView` view every one of those is under, which names the
+    /// range it covers.
+    pub fn buffer_source(&self, t: &Ty) -> bool {
+        crate::api::text::buffer_source(t)
+            || matches!(t, Ty::Iface(shape) if ["buffer", "byteOffset", "byteLength"]
+                .iter()
+                .all(|name| self.shapes[*shape as usize].fields.iter().any(|f| f.name == *name)))
+    }
+
     pub fn tagged_members(&self, ty: &Ty) -> Option<Vec<Ty>> {
         match ty {
             Ty::Sum(u) => self.sums.get(*u as usize).map(|s| s.members.clone()),
@@ -2377,6 +2391,9 @@ pub struct Analysis {
     /// with the name `k` is: a property of the closure, read or written.
     pub function_any_keys: HashMap<NodeId, String>,
     pub keyed_unions: HashSet<NodeId>,
+    /// `x.f = v as unknown as T` where the field holds `v`'s own type: the
+    /// value stored is `v`, from under the assertions.
+    pub cast_stores: HashSet<NodeId>,
     pub unions: Vec<UnionInfo>,
     /// Every shape some union in `unions` has as a member. A union's members
     /// are only ever added or copied to another slot, so this only grows.
@@ -4258,6 +4275,13 @@ pub struct Infer<'a> {
     /// Plain interface bodies remain available while recursive callable headers
     /// are discovered, before their member layouts are filled.
     interface_declarations: HashMap<u32, (FileId, String, &'a TSInterfaceDeclaration<'a>)>,
+    /// The interfaces a `declare module` block adds to another module's,
+    /// keyed by the declaration they merge into, so the members are in the
+    /// layout from the moment it is defined: a signature of the module
+    /// reading `keyof` of it is lowered in the same pass, and read before the
+    /// merge it had no names. `augmented` is those merged this way.
+    augmenting: HashMap<NodeId, Vec<(FileId, &'a TSInterfaceDeclaration<'a>)>>,
+    augmented: HashSet<NodeId>,
     /// The interfaces whose layouts are whole: their own members read and
     /// their bases merged in. One that is not yet cannot be joined by `&`.
     interfaces_done: HashSet<u32>,
@@ -5028,6 +5052,8 @@ fn typed<'a>(
         generic_aliases: vec![HashMap::default(); n],
         generic_shapes: vec![HashMap::default(); n],
         interface_declarations: HashMap::default(),
+        augmenting: HashMap::default(),
+        augmented: HashSet::default(),
         interfaces_done: HashSet::default(),
         deferred_joins: Vec::new(),
         deferred_unions: Vec::new(),
@@ -5223,6 +5249,7 @@ fn typed<'a>(
         inf.declare_classes(body);
         inf.declare_exports(body);
     }
+    inf.index_augmentations();
     // Every const in the program named before any layout is built, reporting
     // nothing. Named and not typed: what a layout needs of one is the string
     // a computed key reads, and typing an annotation here would instantiate

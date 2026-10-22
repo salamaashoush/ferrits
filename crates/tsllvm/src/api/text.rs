@@ -84,7 +84,7 @@ fn decode_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     let Some(given) = r.args().first().cloned() else { return Ok(Ty::Str) };
     let held = given.inner().clone();
     let members = r.tagged_members(&held).unwrap_or_else(|| vec![held]);
-    if members.iter().all(|m| buffer_source(m) || matches!(m, Ty::Undef)) {
+    if members.iter().all(|m| r.buffer_source(m) || matches!(m, Ty::Undef)) {
         return Ok(Ty::Str);
     }
     Err(format!("`TextDecoder.decode` takes an `ArrayBuffer` or a view of one, and this is a `{given}`"))

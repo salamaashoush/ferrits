@@ -72,9 +72,10 @@ members! {
 
         // The fourth argument says whether an end was written at all, which is
         // not the same as it being zero: `slice(2)` runs to the end and
-        // `slice(2, 0)` is empty.
-        opt1 slice(Num, Num) -> Str =
-            Lower::Rt("ts_str_slice", &[Recv, At(0), AtOr(1, F(0.0)), Have(1)]);
+        // `slice(2, 0)` is empty. A start left off is `0`, so `slice()` is
+        // the whole string.
+        opt0 slice(Num, Num) -> Str =
+            Lower::Rt("ts_str_slice", &[Recv, AtOr(0, F(0.0)), AtOr(1, F(0.0)), Have(1)]);
         opt1 substring(Num, Num) -> Str =
             Lower::Rt("ts_str_substring", &[Recv, At(0), AtOr(1, F(0.0)), Have(1)]);
 

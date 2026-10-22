@@ -258,8 +258,25 @@ impl<'a> Builder<'a> {
     /// positions that have to be there, each of those read as its own type,
     /// and a position the array stops short of left absent.
     fn read_positions(&mut self, plans: &[Asserted], value: Operand, got: &Ty, want: &Ty) -> R<Operand> {
+        if let (Ty::Tuple(from), Ty::Tuple(items)) = (got.inner().clone(), want.inner().clone()) {
+            let (Some(&source), Some(&shape)) = (self.a.tuple_shape.get(from.as_slice()), self.a.tuple_shape.get(items.as_slice())) else {
+                return err(self.file, self.span, "unknown tuple layout");
+            };
+            let Some(base) = value.local() else {
+                return err(self.file, self.span, "this tuple is not supported yet in the MIR builder");
+            };
+            let mut fields = Vec::with_capacity(items.len());
+            for (index, ((held_ty, ty), plan)) in from.iter().zip(items.iter()).zip(plans).enumerate() {
+                let load = RValue::Load(Place::Field { base, index: index as u32, owner: FieldOwner::Tuple(source) });
+                let held = self.into_temp(load, held_ty.clone(), Repr::F64);
+                fields.push(self.read_asserted(plan, held, held_ty, Repr::F64, ty, Repr::F64)?);
+            }
+            let length = Operand::Const(Const::Int(items.len() as i64));
+            let tuple = RValue::Tuple { shape, items: fields, length };
+            return Ok(self.into_temp(tuple, want.clone(), Repr::F64));
+        }
         let (Ty::Array(elem), Ty::Tuple(items)) = (got.inner().clone(), want.inner().clone()) else {
-            unreachable!("`Asserted::Positions` is an array read as a tuple")
+            unreachable!("`Asserted::Positions` is an array or a tuple read as a tuple")
         };
         let Some(&shape) = self.a.tuple_shape.get(items.as_slice()) else {
             return err(self.file, self.span, "unknown tuple layout");

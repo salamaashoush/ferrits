@@ -740,6 +740,74 @@ impl<'a> Infer<'a> {
         self.ext_decls.retain(|_, d| d.body.is_some());
     }
 
+    /// Which interface each augmentation merges into, as the check stage
+    /// merged them, which follows a re-export to the declaration. Only a
+    /// plain interface: a generic one or one with a call signature is left
+    /// to `apply_augmentations`, which refuses or reports it.
+    pub(super) fn index_augmentations(&mut self) {
+        for f in self.graph.order.clone() {
+            if self.graph.unit(f).declaration {
+                continue;
+            }
+            let body = &self.graph.unit(f).program.body;
+            for stmt in crate::loader::top_level(body).iter().filter_map(|t| t.as_stmt()) {
+                let Statement::TSExternalModuleDeclaration(m) = stmt else { continue };
+                let inner = m.body.as_ref().map(|b| b.body.as_slice()).unwrap_or_default();
+                if Self::augments_a_value(inner) {
+                    continue;
+                }
+                for member in inner {
+                    let d = match member {
+                        Statement::TSInterfaceDeclaration(d) => &**d,
+                        Statement::ExportDeclaration(e) => match &e.declaration {
+                            Declaration::TSInterfaceDeclaration(d) => &**d,
+                            _ => continue,
+                        },
+                        _ => continue,
+                    };
+                    if d.type_parameters.is_some() {
+                        continue;
+                    }
+                    let Some((target, at)) = self.checked_merge_target(f, d.node_id()) else { continue };
+                    let unit = self.graph.unit(target);
+                    let plain = unit.local_node_id(at).is_some_and(|n| {
+                        matches!(unit.semantic.nodes().kind(n), oxc_ast::AstKind::TSInterfaceDeclaration(t)
+                            if t.type_parameters.is_none()
+                                && !t.body.body.iter().any(|s| matches!(s, TSSignature::TSCallSignatureDeclaration(_))))
+                    });
+                    if plain {
+                        self.augmenting.entry(at).or_default().push((f, d));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The members an augmentation declares, added to the layout `idx`,
+    /// resolved in the scope of the file that wrote them.
+    pub(super) fn merge_augmentation(&mut self, idx: u32, d: &'a TSInterfaceDeclaration<'a>) {
+        // `interface ContextVariableMap extends RequestIdVariables {}` is how
+        // a middleware adds its variables: a base's members are the
+        // augmentation's as much as its own are.
+        let mut fields = self.augmentation_base_fields(&d.extends);
+        for f in self.signature_fields_pub(&d.body.body) {
+            match fields.iter().position(|b| b.name == f.name) {
+                Some(i) => fields[i] = f,
+                None => fields.push(f),
+            }
+        }
+        let sh = &mut self.a.shapes[idx as usize];
+        for f in fields {
+            if sh.fields.iter().any(|x| x.name == f.name) {
+                continue;
+            }
+            sh.keys.push(f.name.clone());
+            sh.fields.push(f);
+        }
+        super::decl::sort_layout(&mut sh.fields);
+        self.augmented.insert(d.node_id());
+    }
+
     /// `declare module "./lib.ts" { interface Request { user?: string } }`,
     /// performed.
     ///
@@ -801,6 +869,9 @@ impl<'a> Infer<'a> {
                         }
                         _ => continue,
                     };
+                    if self.augmented.contains(&d.node_id()) {
+                        continue;
+                    }
                     let name = d.id.name.as_str();
                     if d.type_parameters.is_some() {
                         self.err(
@@ -825,16 +896,7 @@ impl<'a> Infer<'a> {
                         );
                         continue;
                     };
-                    let fields = self.signature_fields_pub(&d.body.body);
-                    let sh = &mut self.a.shapes[idx as usize];
-                    for f in fields {
-                        if sh.fields.iter().any(|x| x.name == f.name) {
-                            continue;
-                        }
-                        sh.keys.push(f.name.clone());
-                        sh.fields.push(f);
-                    }
-                    super::decl::sort_layout(&mut sh.fields);
+                    self.merge_augmentation(idx, d);
                 }
             }
         }

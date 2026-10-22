@@ -487,6 +487,16 @@ void ts_json_bool(void *w, int32_t v) {
   j->b.len = (size_t)(o - j->b.data);
 }
 
+// `JSON.stringify` of a value with no document, `undefined`, a function or a
+// symbol inside an `unknown`, where the call is held as a `string`. node
+// answers `undefined`, which a string is not, and `Response.json` throws.
+_Noreturn void ts_json_absent(void);
+_Noreturn void ts_json_absent(void) {
+  tsi_throw_named("TypeError",
+                  "Value is not JSON serializable: `JSON.stringify` answers `undefined` for it, "
+                  "and this call is held as a string");
+}
+
 void ts_json_null(void *w) {
   Json *j = w;
   char *o = reserve(j, sep_room(j) + 4);

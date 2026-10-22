@@ -71,6 +71,38 @@ impl<'a> Builder<'a> {
                 let from = range.pop().expect("two");
                 view(self, buffer, from, len, 1)
             }
+            // `ArrayBufferView`, which every view is under: the range it
+            // names, read through the view.
+            Ty::Iface(shape)
+                if ["buffer", "byteOffset", "byteLength"]
+                    .iter()
+                    .all(|name| self.a.shapes[shape as usize].fields.iter().any(|f| f.name == *name)) =>
+            {
+                let viewed = Ty::Iface(shape);
+                let fields = self.a.shapes[shape as usize].fields.clone();
+                let read = |b: &mut Self, name: &str| -> R<(Operand, Ty)> {
+                    let ty = fields.iter().find(|f| f.name == name).map(|f| f.ty.clone()).unwrap_or(Ty::Num);
+                    let (rv, t, r) = b.member_value(o.clone(), &viewed, name, &ty)?;
+                    Ok((b.materialise(rv, t.clone(), r), t))
+                };
+                let (buffer, bt) = read(self, "buffer")?;
+                let mut range = Vec::new();
+                for name in ["byteOffset", "byteLength"] {
+                    let (n, t) = read(self, name)?;
+                    let (rv, t, r) = self.convert(RValue::Use(n), t, Repr::F64, &Ty::Num, Repr::F64);
+                    range.push(self.materialise(rv, t, r));
+                }
+                let len = range.pop().expect("two");
+                let from = range.pop().expect("two");
+                if matches!(bt.inner(), Ty::Sum(_)) {
+                    let (rv, t, r) = self.dispatch_members(buffer, bt.inner(), bytes.clone(), Repr::F64, span, |b, value, _| {
+                        Ok((RValue::Use(view(b, value, from.clone(), len.clone(), 1)), bytes.clone(), Repr::F64))
+                    })?;
+                    self.materialise(rv, t, r)
+                } else {
+                    view(self, buffer, from, len, 1)
+                }
+            }
             other => return err(self.file, span, format!("`{other}` is not a buffer source")),
         })
     }

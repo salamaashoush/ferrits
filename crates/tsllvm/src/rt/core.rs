@@ -154,6 +154,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     // An `x as T` on a tagged value whose tag says it is not a `T`.
     rt("ts_unknown_cast", "void", &[], Flag::NONE),
     rt("ts_tuple_lengthened", "void", &["i32", "i32"], Flag::NONE),
+    // A layout read by a string held at run time, under a name it has no
+    // field for: `undefined`, or a stop where the name is one every object
+    // inherits.
+    rt("ts_layout_key_absent", "void", &["ptr"], Flag::NONE),
     // A method read `this` through a view its object has no table for, or
     // was called off its object: `ts.view.*` in the emitter is the switch
     // that reaches it.

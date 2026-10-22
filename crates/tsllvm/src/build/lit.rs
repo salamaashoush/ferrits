@@ -13,6 +13,8 @@ struct Spread<'s> {
     value: Operand,
     ty: Ty,
     keys: &'s [String],
+    /// Which entry of the literal the spread is.
+    at: usize,
 }
 
 
@@ -1728,16 +1730,19 @@ impl<'a> Builder<'a> {
         // built where the value is that member: the source is read once and
         // what the literal writes after it is lowered under each arm.
         if let Some(made) = self.a.spread_members.get(&node).cloned() {
-            let Some(ObjectPropertyKind::SpreadProperty(sp)) = o.properties.first() else {
-                return err(self.file, o.span, "a literal spreading a union opens with the spread");
+            let Some((at_spread, sp)) = o.properties.iter().enumerate().find_map(|(i, p)| match p {
+                ObjectPropertyKind::SpreadProperty(sp) => Some((i, sp)),
+                _ => None,
+            }) else {
+                return err(self.file, o.span, "a literal spreading a union has a spread");
             };
             let (rv, sty, sr) = self.expr(&sp.argument)?;
             let src = self.materialise(rv, sty.clone(), sr);
-            return self.dispatch_members(src, sty.inner(), ty, Repr::F64, o.span, |b, recv, member| {
+            let arm = |b: &mut Self, recv: Operand, member: Ty| -> R<(RValue, Ty, Repr)> {
                 let Some((_, layout, keys)) = made.iter().find(|(m, _, _)| *m == member) else {
                     return err(b.file, o.span, format!("a literal spreading a `{member}` was not typed"));
                 };
-                let given = Some(Spread { value: recv, ty: member, keys });
+                let given = Some(Spread { value: recv, ty: member, keys, at: at_spread });
                 match layout.inner() {
                     Ty::Shape(idx) => b.object_lit_at(o, *idx, layout.clone(), given),
                     // A layout that is a view is built at the layout and
@@ -1749,7 +1754,28 @@ impl<'a> Builder<'a> {
                     }
                     _ => err(b.file, o.span, "a literal spreading a union is built at a layout"),
                 }
-            });
+            };
+            if !sty.is_opt() {
+                return self.dispatch_members(src, sty.inner(), ty, Repr::F64, o.span, arm);
+            }
+            // Nothing to spread where the value is absent: the literal is
+            // what it writes, under a layout of its own.
+            let out = self.temp(ty.clone(), Repr::F64);
+            let (absent, present, join) = (self.fresh(), self.fresh(), self.fresh());
+            let missing = self.nullish_test(src.clone(), crate::ty::Nullish { null: true, undef: true });
+            self.terminate(Term::If { cond: missing, then: absent, else_: present });
+            self.start(absent);
+            let (rv, lt, lr) = arm(self, Operand::Const(Const::Undef), Ty::Undef)?;
+            let (rv, _, _) = self.convert(rv, lt, lr, &ty, Repr::F64);
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(join));
+            self.start(present);
+            let (held, _) = self.payload_of(src, &sty, sr);
+            let (rv, _, _) = self.dispatch_members(held, sty.inner(), ty.clone(), Repr::F64, o.span, arm)?;
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(join));
+            self.start(join);
+            return Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, Repr::F64));
         }
         // A literal with accessors is built at the layout that holds the
         // functions behind them and handed over as a witness of the one the
@@ -1878,8 +1904,11 @@ impl<'a> Builder<'a> {
                     self.conditional_spread(sp, &shape, &mut values, &mut spread, &mut steps)?;
                     continue;
                 }
+                if given.as_ref().is_some_and(|g| at_prop == g.at && g.ty == Ty::Undef) {
+                    continue;
+                }
                 let (src, sty) = match &given {
-                    Some(g) if at_prop == 0 => (g.value.clone(), g.ty.clone()),
+                    Some(g) if at_prop == g.at => (g.value.clone(), g.ty.clone()),
                     _ => {
                         let (rv, sty, sr) = self.expr(&sp.argument)?;
                         (self.materialise(rv, sty.clone(), sr), sty)
@@ -1895,11 +1924,40 @@ impl<'a> Builder<'a> {
                     // type declares and, where an assertion made it, less
                     // than this one requires, so what it spreads is asked of
                     // the object.
-                    if keeps
-                        && let Ty::Iface(view) = &inner
+                    // And a property the view may not have is asked of the
+                    // object, so one it lacks keeps what was written before.
+                    if let Ty::Iface(view) = &inner
+                        && (keeps || self.a.shapes[*view as usize].fields.iter().any(|f| f.may_be_absent()))
                     {
                         let later = self.written_after(o, at_prop, &shape);
-                        came.push(self.spread_view(&src, *view, &shape, &later, &mut values, &mut spread, sp.span)?);
+                        let first = spread.len();
+                        let gave = self.spread_view(&src, *view, &shape, &later, &mut values, &mut spread, sp.span)?;
+                        // A layout keeping its order per value logs each in
+                        // the order the view lists them, the ones that may
+                        // be absent by whether the object had them.
+                        if shape.ordered {
+                            for f in self.a.enumerable_fields(&inner).unwrap_or_default() {
+                                let Some(at) = shape.fields.iter().position(|g| g.name == f.name) else { continue };
+                                let carried = spread[first..].iter().position(|(_, bits)| bits.iter().any(|(_, field)| *field == at as u32));
+                                steps.push(match carried {
+                                    Some(word) => crate::mir::LogStep::Carried { word: (first + word) as u32, bit: 0, field: at as u32 },
+                                    None => crate::mir::LogStep::Key(at as u32),
+                                });
+                            }
+                        }
+                        if keeps {
+                            came.push(gave);
+                        } else {
+                            // What the layout requires is there once the
+                            // view has handed it over, which `spread_view`
+                            // stops on otherwise.
+                            let members = &self.a.shapes[*view as usize].fields;
+                            for (at, want) in shape.fields.iter().enumerate() {
+                                if !want.may_be_absent() && members.iter().any(|m| m.name == want.name) {
+                                    written.set(at);
+                                }
+                            }
+                        }
                         continue;
                     }
                     for f in self.a.enumerable_fields(&inner).unwrap_or_default() {

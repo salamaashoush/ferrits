@@ -854,7 +854,12 @@ impl<'a> Infer<'a> {
             Some(t) => t,
             None => match &body {
                 LamBody::Expr(e) => self.tc_expr(e, context.as_ref()),
-                LamBody::Block(b) => self.body_return_ty(node, &b.statements, context.as_ref()).unwrap_or(Ty::Void),
+                LamBody::Block(b) => {
+                    let outer = std::mem::replace(&mut self.in_async, is_async);
+                    let found = self.body_return_ty(node, &b.statements, context.as_ref());
+                    self.in_async = outer;
+                    found.unwrap_or(Ty::Void)
+                }
             },
         };
         // What the body itself answers, which for an `async` one is what its

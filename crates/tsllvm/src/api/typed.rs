@@ -38,6 +38,7 @@ impl Ret for Typed<'_> {
     fn written_opt(&self, _: usize, _: &str) -> Option<String> { None }
     fn fields_of(&self, shape: u32) -> Vec<Field> { self.a.shapes[shape as usize].fields.clone() }
     fn tagged_members(&self, t: &Ty) -> Option<Vec<Ty>> { self.a.tagged_members(t) }
+    fn buffer_source(&self, t: &Ty) -> bool { self.a.buffer_source(t) }
     fn show(&self, t: &Ty) -> String { self.a.show(t).to_string() }
     fn keys_of(&self, shape: u32) -> Vec<String> { self.a.shapes[shape as usize].keys.clone() }
     fn has_class(&self, name: &str) -> bool { self.a.classes.contains_key(name) }

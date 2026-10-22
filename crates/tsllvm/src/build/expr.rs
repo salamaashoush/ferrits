@@ -357,6 +357,14 @@ impl<'a> Builder<'a> {
             Expression::TSAsExpression(t) if self.a.ctor_inits.contains(&t.node_id()) => {
                 self.expr(crate::infer::cast_inner(&t.expression))
             }
+            // What a field that holds it is stored, from under assertions
+            // through `unknown` that say nothing the value is.
+            Expression::TSAsExpression(t)
+                if self.a.cast_stores.contains(&t.node_id())
+                    && let Some(source) = crate::infer::cast_to_any(&t.expression) =>
+            {
+                self.expr(source)
+            }
             Expression::TSAsExpression(t) => self.assertion(e, t, None),
             Expression::TSSatisfiesExpression(t) => self.expr(&t.expression),
             // `x!` strips the nullish part, which for a payload that is not a
@@ -1081,6 +1089,10 @@ impl<'a> Builder<'a> {
                     let plan: Vec<(Ty, Option<Ty>)> = from
                         .iter()
                         .map(|m| {
+                            // Boxed on the way, as the relation has it.
+                            if w == Ty::Unknown && *m != Ty::Described && crate::ty::unknown_member_for(m) == Some(Ty::Described) {
+                                return (m.clone(), Some(Ty::Unknown));
+                            }
                             let target = self.a.target;
                             let direct = to.contains(m)
                                 || crate::ty::shape_tagged(&w, &to).then(|| crate::ty::unknown_member_for(m)).flatten().is_some_and(|u| to.contains(&u))

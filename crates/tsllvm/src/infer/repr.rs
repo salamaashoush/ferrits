@@ -2204,7 +2204,7 @@ impl<'a> Infer<'a> {
                         Some(IndexKey::Set(names)) => return names.iter().fold(Repr::Int, |repr, name| {
                             repr.join(self.member_repr(receiver.as_ref(), name))
                         }),
-                        None => {}
+                        Some(IndexKey::Fields(_)) | None => {}
                     }
                 }
                 // A typed array's element comes back in the representation its

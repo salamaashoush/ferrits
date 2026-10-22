@@ -19,6 +19,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_json_num", "void", &["ptr", "double"], Flag::NOUNWIND),
     rt("ts_json_bool", "void", &["ptr", "i32"], Flag::NOUNWIND),
     rt("ts_json_null", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_json_absent", "void", &[], Flag::NONE),
     // A `Date`, which node reaches through `Date.prototype.toJSON`: the ISO
     // string, and `null` for an instant that is not one. Written at the type
     // the way a `Buffer`'s form is, because that is where a document's shape

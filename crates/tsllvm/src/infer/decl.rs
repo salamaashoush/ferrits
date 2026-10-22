@@ -1799,8 +1799,9 @@ impl<'a> Infer<'a> {
         // those: its answer replaces the layout rather than adding to it.
         let mut seen_names: HashSet<String> = HashSet::default();
         let mut merged: HashSet<String> = HashSet::default();
-        for (name, _) in Self::type_decls(body) {
-            if !seen_names.insert(name.clone()) {
+        for (name, stmt) in Self::type_decls(body) {
+            let augmented = matches!(stmt, Statement::TSInterfaceDeclaration(d) if self.augmenting.contains_key(&d.node_id()));
+            if !seen_names.insert(name.clone()) || augmented {
                 merged.insert(name);
             }
         }
@@ -1907,6 +1908,14 @@ impl<'a> Infer<'a> {
             record_key_order(sh, keys, false);
             if index_value.is_some() { sh.index_value = index_value; }
             sh.brands = merge_brands(std::mem::take(&mut sh.brands), brands);
+            if let Some(augmentations) = self.augmenting.get(&d.node_id()).cloned() {
+                let here = self.file;
+                for (from, aug) in augmentations {
+                    self.file = from;
+                    self.merge_augmentation(idx, aug);
+                }
+                self.file = here;
+            }
             if d.extends.is_empty() {
                 continue;
             }
@@ -2931,6 +2940,58 @@ impl<'a> Infer<'a> {
 
     /// The same, for `extend.rs`, which builds the fields an augmentation
     /// contributes and has nowhere else to get them from.
+    /// The members an augmentation's bases give it, read off the bases'
+    /// declarations where `define_types` has not reached them yet: an
+    /// augmentation is merged while the module it augments is defined, and
+    /// a middleware's variables interface is usually declared in a file
+    /// that imports that module, so after it.
+    pub(super) fn augmentation_base_fields(&mut self, extends: &'a [TSInterfaceHeritage<'a>]) -> Vec<Field> {
+        let mut out: Vec<Field> = Vec::new();
+        for h in extends {
+            let Some(base) = self.heritage_shape(h) else { continue };
+            for f in self.interface_fields_now(base, &mut Vec::new()) {
+                match out.iter().position(|b| b.name == f.name) {
+                    Some(i) => out[i] = f,
+                    None => out.push(f),
+                }
+            }
+        }
+        out
+    }
+
+    fn interface_fields_now(&mut self, idx: u32, seen: &mut Vec<u32>) -> Vec<Field> {
+        let shape = &self.a.shapes[idx as usize];
+        if self.interfaces_done.contains(&idx) || !shape.fields.is_empty() || seen.contains(&idx) {
+            return shape.fields.clone();
+        }
+        let Some((file, _, d)) = self.interface_declarations.get(&idx).cloned() else {
+            return shape.fields.clone();
+        };
+        seen.push(idx);
+        let here = std::mem::replace(&mut self.file, file);
+        let mut fields: Vec<Field> = Vec::new();
+        for h in &d.extends {
+            let Some(base) = self.heritage_shape(h) else { continue };
+            for f in self.interface_fields_now(base, seen) {
+                match fields.iter().position(|b| b.name == f.name) {
+                    Some(i) => fields[i] = f,
+                    None => fields.push(f),
+                }
+            }
+        }
+        let outer = self.cur_shape.replace(idx);
+        let own = self.signature_fields(&d.body.body);
+        self.cur_shape = outer;
+        self.file = here;
+        for f in own {
+            match fields.iter().position(|b| b.name == f.name) {
+                Some(i) => fields[i] = f,
+                None => fields.push(f),
+            }
+        }
+        fields
+    }
+
     pub(super) fn signature_fields_pub(
         &mut self,
         members: &'a [TSSignature<'a>],
@@ -5645,6 +5706,52 @@ impl<'a> Infer<'a> {
             field.ty = self.assemble_union(Span::default(), parts);
         }
         fields
+    }
+
+    /// `cache.f = value as unknown as T`, where what is stored is not what
+    /// the field declares and the assertion says nothing it can test: Hono
+    /// keeps a promise of a `FormData` in a field typed `FormData` this way.
+    /// node stores the value as it is, so the next reading lays the field
+    /// out holding both and this one is refused; a field that already holds
+    /// it takes the value from under the assertions, which `cast_stores`
+    /// tells the builder.
+    pub(super) fn widen_cast_store(&mut self, target: &'a StaticMemberExpression<'a>, right: &'a Expression<'a>, field_ty: &Ty) {
+        let Expression::TSAsExpression(outer) = right.without_parentheses() else { return };
+        let Some(source) = cast_to_any(&outer.expression) else { return };
+        let Some(got) = self.ty_at_opt(source.node_id()) else { return };
+        if matches!(got.inner(), Ty::Unknown | Ty::Any) {
+            return;
+        }
+        let asserted = self.ty_at_opt(right.node_id()).unwrap_or(Ty::Unknown);
+        if self.compatible(&got, &asserted) {
+            return;
+        }
+        if self.compatible(&got, field_ty) {
+            self.a.cast_stores.insert(right.node_id());
+            return;
+        }
+        let Some(Ty::Shape(shape)) = self.ty_at_opt(target.object.node_id()).map(|t| t.inner().clone()) else { return };
+        let Some(key) = self.shape_intern.iter().find(|(_, i)| **i == shape).map(|(k, _)| k.clone()) else { return };
+        if key.iter().any(|(_, t, _)| t.numbered_by_reading()) || got.numbered_by_reading() {
+            return;
+        }
+        let name = target.property.name.as_str();
+        let Some((at, _)) = self.a.shapes[shape as usize].field(name) else { return };
+        let Some((spelled, ..)) = key.get(at) else { return };
+        let at = (key.clone(), spelled.clone());
+        let mut held = self.held_past.get(&at).cloned().unwrap_or_default();
+        if !held.contains(&got) {
+            held.push(got.clone());
+        }
+        self.held_found.insert(at, held);
+        self.err(
+            target.span,
+            format!(
+                "`{name}` is declared `{}` and is stored a `{}` here, under assertions through `unknown`",
+                self.a.show(field_ty),
+                self.a.show(&got)
+            ),
+        );
     }
 
     /// `cache[key] = value` where `key` names several of a layout's fields

@@ -958,6 +958,32 @@ _Noreturn void ts_tuple_lengthened(int32_t length, int32_t at) {
   tsi_throw_named("TypeError", text);
 }
 
+// A layout read by a string the program holds, `({ _: "/" })[m]`, under a
+// name none of its fields has. node answers what the object inherits there,
+// a function for `toString`, which a read typed as the fields' values cannot
+// hold, so a name every object inherits stops; any other is `undefined`.
+static const char *const inherited_keys[] = {
+    "constructor", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable",
+    "toLocaleString", "toString", "valueOf", "__proto__", "__defineGetter__",
+    "__defineSetter__", "__lookupGetter__", "__lookupSetter__",
+};
+
+void ts_layout_key_absent(TsString *key);
+void ts_layout_key_absent(TsString *key) {
+  const char *bytes = tsi_bytes(key);
+  size_t len = (size_t)key->len;
+  for (size_t i = 0; i < sizeof inherited_keys / sizeof *inherited_keys; i++) {
+    if (strlen(inherited_keys[i]) == len && memcmp(inherited_keys[i], bytes, len) == 0) {
+      char text[200];
+      snprintf(text, sizeof text,
+               "`%s` is a member every object inherits, and this read by a key held at "
+               "run time answers only the object's own fields",
+               inherited_keys[i]);
+      tsi_throw_named("TypeError", text);
+    }
+  }
+}
+
 // A `Function` called with fewer arguments than the function behind it takes.
 //
 // `Function` is every function, so what a call passes and what the body was

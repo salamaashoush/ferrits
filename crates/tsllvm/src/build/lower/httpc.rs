@@ -422,7 +422,7 @@ pub fn response_json<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr
     let Some(value) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
         return err(b.file, cx.span, "`Response.json` needs a value");
     };
-    let (rv, _, _) = b.json_stringify_of(value, None, None, cx.span)?;
+    let (rv, _, _) = b.json_stringify_of(value, None, None, cx.span, false)?;
     let text = b.into_temp(rv, Ty::Str, Repr::F64);
     let rv = b.rt_call("ts_response_new", vec![text], Ty::Response, Repr::F64);
     let res = b.into_temp(rv, Ty::Response, Repr::F64);

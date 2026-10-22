@@ -2101,7 +2101,20 @@ impl<'a> Infer<'a> {
                 if self.return_collect.as_ref().is_some_and(|(owner, _, _)| *owner == self.cur_fn) {
                     let context = self.return_collect.as_ref().and_then(|(_, _, c)| c.clone());
                     let found = match &r.argument {
-                        Some(e) => (false, self.tc_expr(e, context.as_ref())),
+                        Some(e) => {
+                            let got = self.tc_expr(e, context.as_ref());
+                            // A promise returned out of an `async` body is
+                            // adopted, so what it settles with is what the
+                            // body answers.
+                            let got = match &got {
+                                Ty::Promise(settles) if self.in_async && self.yield_ty.is_none() => (**settles).clone(),
+                                _ if self.in_async && self.yield_ty.is_none() => {
+                                    self.awaited_union(&got, e.span()).unwrap_or(got)
+                                }
+                                _ => got,
+                            };
+                            (false, got)
+                        }
                         None => (true, Ty::Void),
                     };
                     if let Some((_, all, _)) = &mut self.return_collect {
@@ -3290,6 +3303,28 @@ impl<'a> Infer<'a> {
                 // is given back as the record wherever one is wanted; a
                 // layout with no properties could hold none of them, so the
                 // binding is what it is assigned.
+                // `let m = undefined`, which `tsc` types as it types `let m;`:
+                // by what is assigned to it, each read at its own point.
+                (None, Some(e))
+                    if decl.kind != VariableDeclarationKind::Const
+                        && (matches!(e.without_parentheses(), Expression::Identifier(u) if u.name == "undefined")
+                            || matches!(e.without_parentheses(), Expression::NullLiteral(_)))
+                        && let Some(assigned) = self.checked_assigned(id) =>
+                {
+                    let want = match e.without_parentheses() {
+                        Expression::NullLiteral(_) => {
+                            let mut parts = UnionParts::default();
+                            self.collect_member(assigned, &mut parts);
+                            self.collect_member(Ty::Null, &mut parts);
+                            self.assemble_union(e.span(), parts)
+                        }
+                        _ => assigned,
+                    };
+                    self.pre_bind(id, &want, decl.kind);
+                    let got = self.init_scope(id, |me| me.tc_expr(e, Some(&want)));
+                    self.check(e.span(), &got, &want);
+                    want
+                }
                 (None, Some(e))
                     if decl.kind == VariableDeclarationKind::Let
                         && matches!(e.without_parentheses(), Expression::ObjectExpression(o) if o.properties.is_empty())

@@ -369,6 +369,13 @@ impl TypeRelation<'_> {
                             // tag only where something was, and where nothing
                             // was no value carries it.
                             || (*m == Ty::Described && *want == Ty::Unknown && self.a.described.is_empty())
+                            // A layout under a union's own tag is a pointer
+                            // to its fields, and goes into an `unknown` the
+                            // way one alone does, into a described box.
+                            || (*want == Ty::Unknown
+                                && *m != Ty::Described
+                                && crate::ty::unknown_member_for(m) == Some(Ty::Described)
+                                && self.compatible(m, want))
                             || self.member_widens(got, want, m, &ys)
                     }),
                     _ => false,
@@ -924,6 +931,14 @@ impl TypeRelation<'_> {
             (Ty::Array(g), Ty::Array(w)) | (Ty::Dict(g), Ty::Dict(w)) => each(g, w).map(Asserted::Each),
             (Ty::Array(g), Ty::Tuple(parts)) => {
                 parts.iter().map(|part| self.asserted(g, part)).collect::<Option<Vec<_>>>().map(Asserted::Positions)
+            }
+            // A tuple read as one of its length with a position narrowed,
+            // `values as [string, string]` over `[string, string | string[]]`:
+            // each position read as its own assertion reads it.
+            (Ty::Tuple(g), Ty::Tuple(w))
+                if g.len() == w.len() && g.required_count() == g.len() && w.required_count() == w.len() =>
+            {
+                g.iter().zip(w.iter()).map(|(from, to)| self.asserted(from, to)).collect::<Option<Vec<_>>>().map(Asserted::Positions)
             }
             // A `Function`, which says nothing of what it takes, asserted to
             // be a function of one signature: it is asked as an `unknown`

@@ -32,7 +32,7 @@ fn read_alg<'a>(b: &Builder<'a>, cx: &Cx<'a>, at: usize) -> R<Alg<'a>> {
     let Some(e) = cx.call.arguments.get(at).and_then(|a| a.as_expression()) else {
         return err(b.file, cx.span, format!("`{}` needs an algorithm", cx.name()));
     };
-    match e.without_parentheses() {
+    match crate::infer::settled(b.sem(), e).without_parentheses() {
         Expression::StringLiteral(s) => {
             Ok(Alg { name: s.value.as_str().to_string(), props: Vec::new() })
         }
@@ -55,7 +55,7 @@ fn read_alg<'a>(b: &Builder<'a>, cx: &Cx<'a>, at: usize) -> R<Alg<'a>> {
                     );
                 };
                 if key == "name" {
-                    let Expression::StringLiteral(s) = p.value.without_parentheses() else {
+                    let Expression::StringLiteral(s) = crate::infer::settled(b.sem(), &p.value).without_parentheses() else {
                         return err(
                             b.file,
                             cx.span,
@@ -159,9 +159,10 @@ fn arg_as<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, at: usize, want: &Ty) -> R<Opera
 /// `TsArray`'s payload pointer, which is memory corruption rather than a wrong
 /// answer.
 ///
-/// A view of any other width is refused by name. Node reads its bytes, and
-/// what the helper is handed here is a length in elements: a `Uint16Array`
-/// would be half the bytes the program meant.
+/// A view of any other width, and a value that is one of several of these,
+/// is a byte view over the same range of the same buffer: what the helper is
+/// handed is a length in elements, so a `Uint16Array` handed as itself would
+/// be half the bytes the program meant.
 fn byte_source<'a>(b: &mut Builder<'a>, e: &'a Expression<'a>, what: &str) -> R<Operand> {
     let t = b.node_ty(e.node_id());
     // `data as BufferSource` names the union the standard takes and changes
@@ -196,6 +197,11 @@ fn byte_source<'a>(b: &mut Builder<'a>, e: &'a Expression<'a>, what: &str) -> R<
             let want = Ty::TypedArray(*p);
             let (rv, t, r) = b.expr_as(e, &want, Repr::F64)?;
             Ok(b.materialise(rv, t, r))
+        }
+        Ty::TypedArray(_) | Ty::DataView | Ty::Sum(_) | Ty::Union(_) => {
+            let (rv, t, r) = b.expr(e)?;
+            let held = b.materialise(rv, t.clone(), r);
+            b.bytes_of_source(held, &t, e.span())
         }
         other => {
             let span = e.span();
@@ -369,12 +375,26 @@ pub fn sign<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let verify = cx.name() == "verify";
     let alg = read_alg(b, &cx, 0)?;
     let known: &[&str] = match alg.name.as_str() {
-        "HMAC" | "RSASSA-PKCS1-v1_5" | "Ed25519" => &[],
+        // The key carries its hash, and an HMAC algorithm handed to `sign`
+        // reads its name alone, so the object a program imported the key
+        // with signs as well: Hono passes one object to both.
+        "HMAC" => &["hash", "length"],
+        "RSASSA-PKCS1-v1_5" | "Ed25519" => &[],
         "ECDSA" => &["hash"],
         "RSA-PSS" => &["saltLength"],
         _ => return err(b.file, cx.span, format!("`{}` does not sign", alg.name)),
     };
     only(b, &cx, &alg, known)?;
+    // Read for what writing them does, as the object literal node builds
+    // would read them, and then not used.
+    if alg.name == "HMAC" {
+        for key in ["hash", "length"] {
+            if let Some(e) = alg.get(key) {
+                let (rv, t, r) = b.expr(e)?;
+                b.materialise(rv, t, r);
+            }
+        }
+    }
     if alg.name == "RSA-PSS" && alg.get("saltLength").is_none() {
         return err(
             b.file,

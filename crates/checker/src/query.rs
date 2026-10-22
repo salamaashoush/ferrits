@@ -144,6 +144,14 @@ impl Checker<'_> {
         self.symbols.ambient_modules.contains_key(spec)
     }
 
+    /// Every declaration of the symbol a declaration merged into, the
+    /// first being the one it merged into: an interface a `declare module`
+    /// block writes answers the interface of the module it augments.
+    pub fn merged_declarations(&self, file: FileId, node: NodeId) -> Vec<(FileId, NodeId)> {
+        let Some(s) = self.symbols.declared.get(&crate::symbol::Decl { file, node }) else { return Vec::new() };
+        self.symbols.get(*s).declarations.iter().map(|d| (d.file, d.node)).collect()
+    }
+
     pub fn knows_global(&self, name: &str) -> bool {
         self.symbols.globals.contains_key(name)
     }
