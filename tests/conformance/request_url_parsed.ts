@@ -17,6 +17,11 @@ const inputs = [
   "http://xn--nxasmq6b.example/",
   "http://example.com./a",
   "http://example.com/[a]^{b}|`c`",
+  "http://example.com/a#b?c",
+  "http://example.com/./a",
+  "http://example.com/a/.",
+  "http://example.com/a/..?x",
+  "http://example.com/a.b/.c/..d",
 ]
 for (const input of inputs) console.log(new Request(input).url)
 for (const input of ["nope", "/relative", "http://", "http://exa mple.com/", "http://salama:pw@example.com/", "http://ashoush@EXAMPLE.com/a/../"]) {

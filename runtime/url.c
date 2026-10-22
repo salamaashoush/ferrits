@@ -189,27 +189,24 @@ static int url_canonical(const unsigned char *d, size_t n) {
   int part = 0;
   for (; i < n; i++) {
     const unsigned char c = d[i];
+    if ((url_plain[c >> 6] >> (c & 63)) & 1) {
+      if (c != '.' || part != 0 || d[i - 1] != '/') continue;
+      size_t e = i + 1;
+      if (e < n && d[e] == '.') e++;
+      if (e == n || d[e] == '/' || d[e] == '?' || d[e] == '#') return 0;
+      continue;
+    }
     if (c == '%') {
       if (i + 2 >= n || url_hexval(d[i + 1]) < 0 || url_hexval(d[i + 2]) < 0) return 0;
       if (d[i + 1] == '2' && (d[i + 2] == 'e' || d[i + 2] == 'E')) return 0;
       i += 2;
-      continue;
-    }
-    if (c == '?' && part == 0) {
-      part = 1;
-      continue;
-    }
-    if (c == '#') {
-      if (part == 2) return 0;
+    } else if (c == '?') {
+      if (part == 0) part = 1;
+    } else if (c == '#' && part < 2) {
       part = 2;
-      continue;
+    } else {
+      return 0;
     }
-    if (c == '.' && part == 0 && d[i - 1] == '/') {
-      size_t e = i + 1;
-      if (e < n && d[e] == '.') e++;
-      if (e == n || d[e] == '/' || d[e] == '?' || d[e] == '#') return 0;
-    }
-    if (!((url_plain[c >> 6] >> (c & 63)) & 1) && !(c == '?' && part > 0)) return 0;
   }
   return 1;
 }
