@@ -22,3 +22,23 @@ c.text = (s: string) => `replaced ${s}`
 console.log(c.text("d"), t("e"))
 console.log(Object.keys(new Ctx()), JSON.stringify(new Ctx()))
 console.log(new Ctx())
+
+// A private one is called the same way from inside its class.
+class Req {
+  cache: Record<string, string> = {}
+  #cached = (key: string): string => (this.cache[key] ??= `${key}:${Object.keys(this.cache).length}`)
+  #swap = (key: string): string => key
+  text() { return this.#cached("text") }
+  json() { return this.#cached("json") }
+  swapped() {
+    const before = this.#swap("salama")
+    this.#swap = (key: string) => `${key} ashoush`
+    return `${before} ${this.#swap("salama")}`
+  }
+  held() {
+    const f = this.#cached
+    return f("held")
+  }
+}
+const r = new Req()
+console.log(r.text(), r.json(), r.text(), r.held(), r.swapped(), r.swapped())
