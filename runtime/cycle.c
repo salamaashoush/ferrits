@@ -395,10 +395,29 @@ static void free_block(TsCounted *h) {
 // names it, and the pass that reads it next would be reading a block that had
 // gone back to the allocator and been handed out again. Its children are
 // released either way; only the block waits.
+//
+// Most of those were put there a moment ago, though: a server's request
+// buffers its context and its closures as references to them come and go, and
+// lets go of all of them as it ends. One found among the last few entries
+// comes back out and its block is freed now, rather than waiting for a
+// collection that had nothing to do but free a request's worth of them.
+#define TS_RECLAIM_WINDOW 16
 void tsi_cycle_free(TsCounted *h) {
   set_colour(h, TS_BLACK);
-  if (buffered(h)) return;
-  free_block(h);
+  if (!buffered(h)) {
+    free_block(h);
+    return;
+  }
+  struct Collector *const k = &cc;
+  if (k->collecting) return;
+  const size_t low = k->roots_len > TS_RECLAIM_WINDOW ? k->roots_len - TS_RECLAIM_WINDOW : 0;
+  for (size_t i = k->roots_len; i-- > low;) {
+    if (k->roots[i] != h) continue;
+    k->roots[i] = k->roots[--k->roots_len];
+    set_buffered(h, 0);
+    free_block(h);
+    return;
+  }
 }
 
 // ------------------------------------------------------- the four passes
