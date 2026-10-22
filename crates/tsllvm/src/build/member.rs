@@ -917,19 +917,57 @@ impl<'a> Builder<'a> {
 
     /// `x.constructor`: the class an object was made by, as a value.
     ///
-    /// Known while compiling for an object of a class nothing extends, and
-    /// that is the one built. The class of an object whose type has
-    /// subclasses is the object's to say, and a record's and an array's are
-    /// `Object` and `Array`, which are not values here: each of those stops
-    /// the program by name where it is reached, as a walk over a value it
-    /// has no arm for does.
-    fn constructor_of(&mut self, of: &Ty, ty: &Ty, repr: Repr, span: Span) -> R<(RValue, Ty, Repr)> {
+    /// Known while compiling for an object of a class nothing extends. One
+    /// whose class has subclasses says which it is through its vtable, and
+    /// every class it can be is known, so the read is a test per class,
+    /// the deepest first so that each one that answers yes is the object's
+    /// own. A record's and an array's are `Object` and `Array`, which are
+    /// not values here, and those stop the program by name where they are
+    /// reached, as a walk over a value it has no arm for does.
+    fn constructor_of(&mut self, object: Operand, of: &Ty, ty: &Ty, repr: Repr, span: Span) -> R<(RValue, Ty, Repr)> {
         if let Ty::Class(class) = of
-            && !self.a.classes.values().any(|other| other.base.as_deref() == Some(class.as_str()))
             && self.a.classes.contains_key(class)
+            && crate::infer::Infer::native_of(self.a, class).is_none()
         {
-            let (rv, made, r) = self.constructor_value(class, span)?;
-            return Ok(self.convert(rv, made, r, ty, repr));
+            let depth = |k: &str| {
+                let mut n = 0usize;
+                let mut at = self.a.classes.get(k).and_then(|ci| ci.base.clone());
+                while let Some(b) = at {
+                    n += 1;
+                    at = self.a.classes.get(&b).and_then(|ci| ci.base.clone());
+                }
+                n
+            };
+            let mut family = self.a.class_values(class);
+            family.sort_by_key(|k| std::cmp::Reverse(depth(k)));
+            if family.len() <= 1 {
+                let (rv, made, r) = self.constructor_value(class, span)?;
+                return Ok(self.convert(rv, made, r, ty, repr));
+            }
+            let out = self.temp(ty.clone(), repr);
+            let join = self.fresh();
+            let last = family.len() - 1;
+            for (i, k) in family.iter().enumerate() {
+                if i < last {
+                    let test = RValue::IsInstance { value: object.clone(), base: class.clone(), class: k.clone() };
+                    let hit = self.into_temp(test, Ty::Bool, Repr::Int);
+                    let (yes, no) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: hit, then: yes, else_: no });
+                    self.start(yes);
+                    let (rv, made, r) = self.constructor_value(k, span)?;
+                    let (rv, _, _) = self.convert(rv, made, r, ty, repr);
+                    self.emit(StmtKind::Assign(Place::Local(out), rv));
+                    self.terminate(Term::Goto(join));
+                    self.start(no);
+                } else {
+                    let (rv, made, r) = self.constructor_value(k, span)?;
+                    let (rv, _, _) = self.convert(rv, made, r, ty, repr);
+                    self.emit(StmtKind::Assign(Place::Local(out), rv));
+                    self.terminate(Term::Goto(join));
+                }
+            }
+            self.start(join);
+            return Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty.clone(), repr));
         }
         let stop = self.rt_call("ts_constructor_unbuilt", vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(stop));
@@ -1171,7 +1209,7 @@ impl<'a> Builder<'a> {
             && matches!(ty.inner(), Ty::Fn(_))
             && !self.a.data_member(&ot, prop).is_some_and(|declared| matches!(declared.inner(), Ty::Fn(_)))
         {
-            return self.constructor_of(ot.inner(), &ty, repr, span);
+            return self.constructor_of(o.clone(), ot.inner(), &ty, repr, span);
         }
         // A literal type is its primitive at run time, so every surface below
         // is the primitive's. Narrowing a sum by `typeof` answers the member,
