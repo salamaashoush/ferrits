@@ -15,13 +15,34 @@
 // never handed to `free` or `realloc`.
 char tsi_no_payload[8];
 
+// A payload of up to `TS_PAYLOAD_SMALL` bytes comes from the size classes and
+// a bigger one from the C library, which of the two being a function of the
+// capacity and the element size, so nothing has to remember it. Most arrays
+// a request makes hold a few elements, a record's keys for a `for...in` or a
+// match's groups, and the C library's allocation and release of those were a
+// fifteenth of a Hono request. Past eight words the reason under
+// `ts_array_new` takes over: `realloc` grows a block in place.
+char *tsi_payload_alloc(size_t n, int zeroed) {
+  if (n <= TS_PAYLOAD_SMALL) {
+    char *d = tsi_bump_k(n, TS_K_ARRAY_DATA);
+    if (zeroed) memset(d, 0, n);
+    return d;
+  }
+  return zeroed ? tsi_xalloc_k(n, TS_K_ARRAY_DATA) : tsi_xalloc_uninit_k(n, TS_K_ARRAY_DATA);
+}
+
 void tsi_array_payload_free(TsArray *a) {
   if (a->data && a->data != tsi_no_payload) {
-    tsi_stat_release((size_t)(a->cap * a->elem_size));
+    const size_t n = (size_t)(a->cap * a->elem_size);
+    if (n <= TS_PAYLOAD_SMALL) {
+      tsi_bump_free(a->data, n);
+    } else {
+      tsi_stat_release(n);
 #ifdef TS_RC_CHECK
-    memset(a->data, TS_POISON, (size_t)(a->cap * a->elem_size));
+      memset(a->data, TS_POISON, n);
 #endif
-    free(a->data);
+      free(a->data);
+    }
   }
   a->data = NULL;
 }
@@ -54,7 +75,7 @@ TsArray *ts_array_new(int64_t elem_size, int64_t len, const TsElemOps *eops) {
   // elements from the size classes was a copy at every doubling, and a quarter
   // of the cycles of a churn of them. An empty one is `tsi_no_payload` and
   // asks for nothing.
-  a->data = len ? tsi_xalloc_k((size_t)(len * elem_size), TS_K_ARRAY_DATA) : tsi_no_payload;
+  a->data = len ? tsi_payload_alloc((size_t)(len * elem_size), 1) : tsi_no_payload;
   a->eops = eops;
   // Owns its payload, which every array made here does. A view is made by
   // `ts_buffer_view` instead and is the only thing that sets this.
@@ -78,7 +99,7 @@ TsArray *tsi_array_uninit(int64_t elem_size, int64_t len, const TsElemOps *eops)
   a->len = len;
   a->cap = len;
   a->elem_size = elem_size;
-  a->data = len ? tsi_xalloc_uninit_k((size_t)(len * elem_size), TS_K_ARRAY_DATA) : tsi_no_payload;
+  a->data = len ? tsi_payload_alloc((size_t)(len * elem_size), 0) : tsi_no_payload;
   a->eops = eops;
   a->owner = NULL;
   if (a->cap > len) memset(a->data + len * elem_size, 0, (size_t)((a->cap - len) * elem_size));
@@ -324,10 +345,20 @@ __attribute__((noinline, cold)) static void grow_to(TsArray *a, int64_t cap) {
   int64_t n = a->cap ? a->cap * 2 : 4;
   while (n < cap) n *= 2;
   size_t carried = (size_t)(a->cap * a->elem_size);
-  char *d = realloc(a->data == tsi_no_payload ? NULL : a->data, (size_t)(n * a->elem_size));
-  if (!d) trap("out of memory");
-  tsi_stat_req_k((size_t)((n - a->cap) * a->elem_size), TS_K_ARRAY_DATA);
-  tsi_stat_reserve((size_t)((n - a->cap) * a->elem_size));
+  const size_t want = (size_t)(n * a->elem_size);
+  char *d;
+  if (want <= TS_PAYLOAD_SMALL) {
+    d = carried ? tsi_bump_grow(a->data, carried, want, TS_K_ARRAY_DATA) : tsi_bump_k(want, TS_K_ARRAY_DATA);
+  } else if (carried && carried <= TS_PAYLOAD_SMALL) {
+    d = tsi_xalloc_uninit_k(want, TS_K_ARRAY_DATA);
+    memcpy(d, a->data, carried);
+    tsi_bump_free(a->data, carried);
+  } else {
+    d = realloc(a->data == tsi_no_payload ? NULL : a->data, want);
+    if (!d) trap("out of memory");
+    tsi_stat_req_k((size_t)((n - a->cap) * a->elem_size), TS_K_ARRAY_DATA);
+    tsi_stat_reserve((size_t)((n - a->cap) * a->elem_size));
+  }
   memset(d + a->cap * a->elem_size, 0, (size_t)((n - a->cap) * a->elem_size));
   claim_pages(d, carried);
   a->data = d;

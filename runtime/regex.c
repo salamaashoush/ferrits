@@ -358,14 +358,17 @@ extern const TsElemOps ts_elem_match;
 
 static TsArray *build_match(TsString *s, const int64_t *caps, int32_t ngroups,
                             const char *names) {
-  TsMatch *m = tsi_xalloc_k(sizeof(TsMatch), TS_K_ARRAY_HDR);
+  TsMatch *m = tsi_bump_k(sizeof(TsMatch), TS_K_ARRAY_HDR);
   m->a.rc = 1;
   m->a.kind = (int32_t)(TS_OBJ_ARRAY | TS_ARRAY_MATCH);
   m->a.len = ngroups + 1;
   m->a.cap = ngroups + 1;
   m->a.elem_size = TS_PTR;
   m->a.eops = &ts_elem_str;
-  m->a.data = tsi_xalloc_k((size_t)(m->a.cap * TS_PTR), TS_K_ARRAY_DATA);
+  m->a.data = tsi_payload_alloc((size_t)(m->a.cap * TS_PTR), 0);
+  m->a.owner = NULL;
+  m->names = NULL;
+  m->names_len = 0;
   for (int32_t g = 0; g <= ngroups; g++) {
     int64_t x = caps[2 * g], y = caps[2 * g + 1];
     TsString *piece = x < 0 ? NULL : tsi_str_sub(s, x, y);
@@ -532,11 +535,7 @@ void tsi_match_free_blocks(TsArray *a) {
     tsi_stat_release(m->names_len);
     free(m->names);
   }
-  tsi_stat_release(sizeof(TsMatch));
-#ifdef TS_RC_CHECK
-  memset(m, TS_POISON, sizeof(TsMatch));
-#endif
-  free(m);
+  tsi_bump_free(m, sizeof(TsMatch));
 }
 
 TsArray *ts_re_match_all(TsString *s, void *fn, TsRegExp *rx) {

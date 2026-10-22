@@ -470,8 +470,17 @@ TsBuffer *ts_bytes_buffer(TsArray *a) {
   // The array owned its payload and now the buffer does. Adopting rather than
   // copying is what makes `b.buffer` the same bytes `b` reads, which is the
   // whole of what a program asking for it wants. An empty array's payload is
-  // `tsi_no_payload`, which no buffer may free, so that one gets a block.
-  if (a->data == tsi_no_payload) a->data = tsi_xalloc_k(1, TS_K_ARRAY_DATA);
+  // `tsi_no_payload`, which no buffer may free, so that one gets a block, and
+  // a small one is in the size classes, which a buffer does not free into.
+  if (a->data == tsi_no_payload) {
+    a->data = tsi_xalloc_k(1, TS_K_ARRAY_DATA);
+  } else if ((size_t)(a->cap * a->elem_size) <= TS_PAYLOAD_SMALL) {
+    const size_t n = (size_t)(a->cap * a->elem_size);
+    char *own = tsi_xalloc_uninit_k(n, TS_K_ARRAY_DATA);
+    memcpy(own, a->data, n);
+    tsi_bump_free(a->data, n);
+    a->data = own;
+  }
   TsBuffer *b = tsi_xalloc_uninit_k(sizeof(TsBuffer), TS_K_OBJECT);
   b->rc = 1;
   b->kind = TS_OBJ_BUFFER;

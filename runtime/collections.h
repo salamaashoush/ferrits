@@ -14,6 +14,8 @@ void *ts_array_push_slot(TsArray *a);
 void tsi_array_free_blocks(TsArray *a);
 void tsi_match_free_blocks(TsArray *a);
 void tsi_array_payload_free(TsArray *a);
+#define TS_PAYLOAD_SMALL 64
+char *tsi_payload_alloc(size_t n, int zeroed);
 extern char tsi_no_payload[8];
 // The deep half of `ts_share_array`: the element's own walk comes in as a
 // function, because only the emitter knows what a record holds.
