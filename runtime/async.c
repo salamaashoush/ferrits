@@ -20,6 +20,7 @@
 
 #include <stdatomic.h>
 #include <time.h>
+#include <unistd.h>
 
 // ---------------------------------------------------------- async runtime
 //
@@ -3393,6 +3394,29 @@ void tsi_defer(void (*run)(void *), void *ctx, void (*drop)(void *)) {
   task_register(t);
   cur_loop()->live_tasks++;
   ready_push(t);
+}
+
+TsString *ts_title(void);
+
+static void warning_write(void *line) { fputs(line, stderr); }
+
+// node's own warning line, which is `(name:pid) Warning: text` on stderr.
+// `process.title` stands in for `process.release.name`, which is `node` there
+// and is the name of the running program here. Written on the next tick, as
+// node's `process.emitWarning` writes it from `process.nextTick`: the
+// statement after the call prints first, on stdout and on stderr alike.
+void ts_emit_warning(TsString *text, TsString *type) {
+  TsString *t = ts_title();
+  const char *kind = type && type->len ? tsi_cstr(type) : "Warning";
+  const char *title = tsi_cstr(t);
+  int pid = (int)getpid();
+  int n = snprintf(NULL, 0, "(%s:%d) %s: %.*s\n", title, pid, kind, (int)text->len, ts_str_flatten(text));
+  char *line = n >= 0 ? malloc((size_t)n + 1) : NULL;
+  if (line) {
+    snprintf(line, (size_t)n + 1, "(%s:%d) %s: %.*s\n", title, pid, kind, (int)text->len, ts_str_flatten(text));
+    tsi_defer_tick(warning_write, line, free);
+  }
+  ts_str_drop(t);
 }
 
 // The same on the tick queue, which runs ahead of every promise reaction: a

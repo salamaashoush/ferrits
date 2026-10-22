@@ -1708,17 +1708,6 @@ void ts_kill(double pid, void *sig) {
 #endif
 }
 
-// node's own warning line, which is `(name:pid) Warning: text` on stderr.
-// `process.title` stands in for `process.release.name`, which is `node` there
-// and is the name of the running program here.
-void ts_emit_warning(TsString *text, TsString *type) {
-  TsString *t = ts_title();
-  const char *kind = type && type->len ? tsi_cstr(type) : "Warning";
-  fprintf(stderr, "(%s:%d) %s: %.*s\n", tsi_cstr(t), (int)getpid(), kind,
-          (int)text->len, ts_str_flatten(text));
-  ts_str_drop(t);
-}
-
 // ------------------------------------------------------------ process records
 
 // Alphabetical, which is the layout order. `crates/tsllvm/src/api/record.rs` carries node's

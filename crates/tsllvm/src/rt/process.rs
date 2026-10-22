@@ -76,7 +76,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // A signal name this platform has not got is a `TypeError`, and a kernel
     // refusal is an `Error`.
     rt("ts_kill", "void", &["double", "ptr"], Flag::UNKNOWN),
-    rt("ts_emit_warning", "void", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_emit_warning", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_rss", "double", &[], Flag::NOUNWIND),
     rt("ts_memory_usage", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_cpu_usage", "ptr", &["double", "double", "ptr"], Flag::NOUNWIND),
