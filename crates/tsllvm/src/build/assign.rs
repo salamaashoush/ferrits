@@ -1457,6 +1457,16 @@ impl<'a> Builder<'a> {
         // checked read does. The right hand side is still evaluated, because
         // `a[9] = f()` calls `f`, and the expression still yields it
         // untruncated, because that is the value node hands back.
+        if let Some(m) = computed_target(&a.left)
+            && a.operator == AssignmentOperator::Assign
+            && let Some(name) = self.a.function_any_keys.get(&m.node_id()).cloned()
+        {
+            let function = self.closure_under_any(&m.object)?;
+            let (rv, t, r) = self.expr(&a.right)?;
+            let value = self.materialise(rv, t.clone(), r);
+            self.function_property_set(function, &name, RValue::Use(value.clone()), t.clone(), r);
+            return Ok((RValue::Use(value), t, r));
+        }
         if let Some(m) = computed_target(&a.left) {
             let obj_ty = self.node_ty_opt(m.object.node_id()).map(|t| t.inner().clone());
             if let Some(Ty::TypedArray(prim)) = obj_ty {

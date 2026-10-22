@@ -12,6 +12,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_blob_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_blob_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_blob_size", "double", &["ptr"], Flag::NOUNWIND),
+    rt("ts_blob_tag", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_blob_type", "ptr", &["ptr"], Flag::NOUNWIND),
     // The bytes are already here, so the three readers settle their promise
     // before they return and none of them leaves work on the loop.

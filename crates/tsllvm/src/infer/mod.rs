@@ -2373,6 +2373,9 @@ pub struct Analysis {
     /// Discriminated unions, indexed by `Ty::Union`.
     /// Reads `o[k]` of a union of records and layouts, which the builder
     /// makes a switch on the tag and a comparison of the key per layout.
+    /// `(f as any)[k]` over a value that holds one of several functions,
+    /// with the name `k` is: a property of the closure, read or written.
+    pub function_any_keys: HashMap<NodeId, String>,
     pub keyed_unions: HashSet<NodeId>,
     pub unions: Vec<UnionInfo>,
     /// Every shape some union in `unions` has as a member. A union's members
@@ -2608,6 +2611,11 @@ pub struct Analysis {
     pub namespace_index: HashMap<NodeId, (&'static str, Vec<String>, bool)>,
     /// A table method called on a union every member of which has it, by
     /// the call: each member and what its call answers.
+    /// Calls whose receiver is `x as T` over a union `T` is one member of,
+    /// where every member has the method: the call is made on what `x`
+    /// holds, `(request as Request).arrayBuffer()` reaching a `HonoRequest`'s
+    /// own. Each member's answer is in `union_calls`.
+    pub asserted_receivers: HashSet<NodeId>,
     pub union_calls: HashMap<NodeId, Vec<(Ty, Ty)>>,
     /// A method called through a key that may be one of several names,
     /// `raw[key]()` with `key: "json" | "text"`, by the call: each name the
@@ -5520,7 +5528,11 @@ fn typed<'a>(
         // An extension body may reach another extension, and typing it is
         // what queues the second, so this drains in the same loop.
         inf.drain_extensions();
-        if inf.pending_classes.is_empty() && inf.pending_ext.is_empty() {
+        if inf.pending_classes.is_empty()
+            && inf.pending_ext.is_empty()
+            && inf.pending_instances.is_empty()
+            && inf.pending_methods.is_empty()
+        {
             break;
         }
     }

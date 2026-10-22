@@ -3943,6 +3943,14 @@ impl<'a> Builder<'a> {
         if let Some(r) = self.one_shot_digest(c, m, m.span)? {
             return Ok(r);
         }
+        // The call is on what the asserted value holds, a member at a time.
+        if self.a.asserted_receivers.contains(&c.node_id())
+            && let Expression::TSAsExpression(a) = m.object.without_parentheses()
+        {
+            let (rv, t, r) = self.expr(&a.expression)?;
+            let recv = self.materialise(rv, t.clone(), r);
+            return self.method_on((recv, t, r), &prop, c, ty, repr, m.span);
+        }
         let (orv, ot, or_) = self.expr(&m.object)?;
         if let Some(array) = crate::api::inherited_receiver(&ot, &prop) {
             let (rv, at, ar) = self.convert(orv, ot, or_, &array, Repr::F64);
@@ -4359,6 +4367,22 @@ impl<'a> Builder<'a> {
                 // A method with type parameters of its own is one member per
                 // set of arguments, and which one this call reaches is what
                 // checking settled. The written name has no entry at all.
+                // An instance made for a base the method was inherited from is
+                // the base's, and called on this receiver as it stands.
+                if let Some(target) = self.a.call_target.get(&(self.scope, c.node_id())).cloned()
+                    && !self.a.classes.get(name).is_some_and(|ci| ci.methods.contains_key(&target))
+                {
+                    let mut at = self.a.classes.get(name).and_then(|ci| ci.base.clone());
+                    while let Some(owner) = at {
+                        if let Some(sig) = self.a.classes.get(&owner).and_then(|ci| ci.methods.get(&target)).cloned() {
+                            let mut args = vec![recv.clone()];
+                            args.extend(self.args_for(c, &sig)?);
+                            let rv = self.user_call(sig.ll_name.clone(), args, ty.clone(), repr);
+                            return Ok((rv, ty, repr));
+                        }
+                        at = self.a.classes.get(&owner).and_then(|ci| ci.base.clone());
+                    }
+                }
                 let prop = self
                     .a
                     .call_target
@@ -4600,6 +4624,12 @@ impl<'a> Builder<'a> {
         if !callable(&field_ty) { return Ok(None); }
         let held = self.materialise(value, field_ty.clone(), field_repr);
         let fty = field_ty.inner().clone();
+        // One of several functions, called through whichever it holds.
+        if !field_ty.is_opt() && matches!(fty, Ty::Sum(_)) && self.fn_sum(&fty).is_some() {
+            let (rv, t, r) = self.fn_sum_call(c, held, &fty)?;
+            let (rv, _, _) = self.convert(rv, t, r, ty, repr);
+            return Ok(Some(rv));
+        }
         let (held, fty) = match self.fn_out_of_tagged(held.clone(), &fty) {
             Some(pair) => pair,
             None => (held, fty),

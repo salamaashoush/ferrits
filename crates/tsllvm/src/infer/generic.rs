@@ -281,9 +281,18 @@ impl<'a> Infer<'a> {
         prop: &str,
         hint: Option<&Ty>,
     ) -> Option<Ty> {
-        let key = (cname.to_string(), prop.to_string());
-        
-        let (file, m) = *self.generic_methods.get(&key)?;
+        // Declared on the class or inherited from a base, whose instance is
+        // the one that holds it: `Hono` takes `basePath` from `HonoBase`.
+        let mut owner = Some(cname.to_string());
+        let found = loop {
+            let Some(c) = owner else { break None };
+            if let Some(found) = self.generic_methods.get(&(c.clone(), prop.to_string())) {
+                break Some((c, *found));
+            }
+            owner = self.a.classes.get(&c).and_then(|ci| ci.base.clone());
+        };
+        let (owner, (file, m)) = found?;
+        let cname = owner.as_str();
         let f = &m.value;
         let ps = f.type_parameters.as_ref()?;
         let params = type_params_of(ps);

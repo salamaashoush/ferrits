@@ -3983,6 +3983,22 @@ impl<'a> Builder<'a> {
                 }
                 return Ok(Operand::Copy(Place::Local(out)));
             }
+            // An object of the platform's whose `toString` is the one every
+            // object inherits: `[object Tag]`, the tag its class declares.
+            (Ty::Blob | Ty::File, _) => "ts_blob_tag",
+            (Ty::Headers | Ty::Request | Ty::Response | Ty::FormData(_) | Ty::Map(..) | Ty::Set(_)
+                | Ty::ReadableStream(_) | Ty::Promise(_) | Ty::TextEncoder, _) =>
+            {
+                let tag = match ty.inner() {
+                    Ty::FormData(_) => "FormData",
+                    Ty::Map(..) => "Map",
+                    Ty::Set(_) => "Set",
+                    Ty::ReadableStream(_) => "ReadableStream",
+                    Ty::Promise(_) => "Promise",
+                    other => return Ok(Operand::Const(Const::Str(self.intern(&format!("[object {other}]"))))),
+                };
+                return Ok(Operand::Const(Const::Str(self.intern(&format!("[object {tag}]")))));
+            }
             _ => {
                 return err(
                     self.file,

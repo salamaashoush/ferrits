@@ -305,6 +305,44 @@ impl<'a> Builder<'a> {
                     })?;
                     return Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr));
                 }
+                // An array of a union one member of which is an array,
+                // `[path].flat()` over `string | string[]`: the runtime's walk
+                // reads every element as a possible array, which a tagged word
+                // is not, so each is asked which member it holds here.
+                if matches!(elem.inner(), Ty::Sum(_))
+                    && depth == 1.0
+                    && self.a.tagged_members(elem.inner()).is_some_and(|ms| ms.iter().any(|m| matches!(m, Ty::Array(_))))
+                {
+                    let out = self.growing_array(&ty, &out_elem, out_repr);
+                    let array = Operand::Copy(Place::Local(out));
+                    let held_ty = elem.clone();
+                    let held_repr = self.elem_r(&held_ty);
+                    let Some(base) = recv.local() else {
+                        return err(self.file, span, "`flat` on this expression is not supported yet");
+                    };
+                    self.each_index(&recv, |b, index| {
+                        let item = b.into_temp(RValue::Load(Place::Index { base, index: Box::new(index) }), held_ty.clone(), held_repr);
+                        let (rv, _, _) = b.dispatch_members(item, held_ty.inner(), Ty::Void, Repr::Int, span, |b, value, member| {
+                            if let Ty::Array(inner) = &member {
+                                let inner = (**inner).clone();
+                                b.walk_array_value(value, &inner, b.elem_r(&inner), |b, x, t, r| {
+                                    let (rv, t, r) = b.convert(RValue::Use(x), t.clone(), r, &out_elem, out_repr);
+                                    let v = b.materialise(rv, t, r);
+                                    b.push_onto(&array, v, &out_elem);
+                                    Ok(())
+                                })?;
+                            } else {
+                                let (rv, t, r) = b.convert(RValue::Use(value), member, Repr::F64, &out_elem, out_repr);
+                                let v = b.materialise(rv, t, r);
+                                b.push_onto(&array, v, &out_elem);
+                            }
+                            Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+                        })?;
+                        b.emit(StmtKind::Eval(rv));
+                        Ok(())
+                    })?;
+                    return Ok((RValue::Use(array), ty, repr));
+                }
                 let (size, _) = out_elem.layout(out_repr, self.a.target);
                 let rv = self.rt_call(
                     "ts_array_flat",

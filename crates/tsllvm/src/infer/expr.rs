@@ -4161,6 +4161,16 @@ impl<'a> Infer<'a> {
                     return Ty::Unknown;
                 }
                 let obj = self.tc_expr(&m.object, None);
+                // A property of the closure a value holding one of several
+                // functions is, as `tc_computed_member` reads one.
+                if let Expression::TSAsExpression(a) = m.object.without_parentheses()
+                    && matches!(a.type_annotation, TSType::TSAnyKeyword(_))
+                    && self.ty_at_opt(a.expression.node_id()).is_some_and(|t| self.fn_sum_members(&t).is_some())
+                    && let (_, Some(name)) = self.keyed_name(&m.expression)
+                {
+                    self.a.function_any_keys.insert(m.node_id(), name);
+                    return Ty::Unknown;
+                }
                 if let Ty::Dict(v) = obj.inner() {
                     let v = (**v).clone();
                     self.tc_expr(&m.expression, Some(&Ty::Str));
@@ -5293,6 +5303,17 @@ impl<'a> Infer<'a> {
             }
         }
         let obj = self.tc_expr(&m.object, None);
+        // `(handler as any)[COMPOSED_HANDLER]` over a value holding one of
+        // several functions: a property of whichever closure it is, which
+        // every closure can carry.
+        if let Expression::TSAsExpression(a) = m.object.without_parentheses()
+            && matches!(a.type_annotation, TSType::TSAnyKeyword(_))
+            && self.ty_at_opt(a.expression.node_id()).is_some_and(|t| self.fn_sum_members(&t).is_some())
+            && let (_, Some(name)) = self.keyed_name(&m.expression)
+        {
+            self.a.function_any_keys.insert(m.node_id(), name);
+            return Ty::Unknown;
+        }
         let obj = self.never_object(&m.object, obj);
         let obj = self.read_through(&m.object, obj, m.optional, m.span, "`?.`, `!`, or narrow it");
         // A record is keyed by strings, so the index is one and the answer may

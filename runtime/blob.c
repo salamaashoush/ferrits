@@ -192,6 +192,12 @@ TsBlob *tsi_blob_of(const char *p, int64_t n, TsString *type) {
 
 double ts_blob_size(TsBlob *b) { return (double)b->size; }
 
+// `String(blob)`: the tag its class declares, which a `File` held as a
+// `Blob` still answers with its own.
+TsString *ts_blob_tag(TsBlob *b) {
+  return ts_str_new_lit(b && b->is_file ? "[object File]" : "[object Blob]");
+}
+
 TsString *ts_blob_type(TsBlob *b) {
   ts_str_dup(b->type);
   return b->type;

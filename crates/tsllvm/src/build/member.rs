@@ -880,6 +880,29 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// The closure under `(f as any)` where `f` holds one of several
+    /// functions: every member is a closure pointer under its tag.
+    pub(in crate::build) fn closure_under_any(&mut self, object: &'a Expression<'a>) -> R<Operand> {
+        let Expression::TSAsExpression(a) = object.without_parentheses() else {
+            return err(self.file, object.span(), "a function's property is read through `as any`");
+        };
+        let (rv, t, r) = self.expr(&a.expression)?;
+        // An absent one is node's `TypeError` for reading off `undefined`.
+        let (rv, t, r) = if t.is_opt() {
+            let held = self.materialise(rv, t.clone(), r);
+            self.assert_present(held.clone(), &t);
+            self.convert(RValue::Use(held), t.clone(), r, t.inner(), Repr::F64)
+        } else {
+            (rv, t, r)
+        };
+        let held = self.materialise(rv, t.clone(), r);
+        let Some(Ty::Fn(first)) = self.a.tagged_members(t.inner()).and_then(|ms| ms.into_iter().next()) else {
+            return Ok(held);
+        };
+        let rv = self.sum_get(t.inner(), &Ty::Fn(std::sync::Arc::clone(&first)), held);
+        Ok(self.into_temp(rv, Ty::Fn(first), Repr::F64))
+    }
+
     pub(in crate::build) fn function_property_get(&mut self, function: Operand, name: &str, ty: &Ty, repr: Repr) -> (RValue, Ty, Repr) {
         self.check_function_property_storage(name);
         let name = Operand::Const(Const::Str(self.intern(name)));
@@ -1578,6 +1601,10 @@ impl<'a> Builder<'a> {
     }
 
     pub(in crate::build) fn computed_member(&mut self, m: &'a ComputedMemberExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        if let Some(name) = self.a.function_any_keys.get(&m.node_id()).cloned() {
+            let function = self.closure_under_any(&m.object)?;
+            return Ok(self.function_property_get(function, &name, &Ty::Unknown, Repr::F64));
+        }
         if let Some((surface, names, exhaustive)) = self.a.namespace_index.get(&m.node_id()).cloned() {
             return self.namespace_index(m, surface, &names, exhaustive);
         }

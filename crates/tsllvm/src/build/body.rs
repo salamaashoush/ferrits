@@ -927,13 +927,41 @@ impl<'a> Builder<'a> {
             self.scope = inst.scope;
             let found = self.generic_class_decl(inst.node);
             let built = found.map(|c| self.one_class(c, &inst.key));
-            self.file = save_file;
-            self.scope = save_scope;
             if let Some(r) = built {
                 out.extend(self.kept(r).unwrap_or_default());
             }
+            // An instance's `async` and generator methods need their spawners,
+            // which `spawners_of` writes only for the class under the name it
+            // was declared with.
+            let declared = found.and_then(|c| c.id.as_ref()).and_then(|id| self.class_key(id.name.as_str()).cloned());
+            if let Some(class) = found
+                && declared.as_deref() != Some(inst.key.as_str())
+            {
+                out.extend(self.instance_spawners(class, &inst.key));
+            }
+            self.file = save_file;
+            self.scope = save_scope;
         }
         Ok(out)
+    }
+
+    fn instance_spawners(&mut self, class: &'a Class<'a>, cname: &str) -> Vec<Body> {
+        let mut out = Vec::new();
+        let Some(info) = self.a.classes.get(cname).cloned() else { return out };
+        for el in &class.body.body {
+            let ClassElement::MethodDefinition(m) = el else { continue };
+            if m.r#static || m.kind != MethodDefinitionKind::Method || m.value.body.is_none() || m.value.type_parameters.is_some() {
+                continue;
+            }
+            let Some(mname) = crate::infer::member_name(self.a, &m.key) else { continue };
+            let Some(sig) = info.methods.get(&mname).cloned() else { continue };
+            if !(sig.is_async || sig.is_generator) || sig.ll_name != format!("@ts.{cname}.{}", crate::infer::symbolic(&mname)) {
+                continue;
+            }
+            let built = self.spawner_for(&sig, Some(cname), None);
+            out.extend(self.kept(built).flatten());
+        }
+        out
     }
 
     /// The class declaration a recorded instantiation names.

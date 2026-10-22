@@ -5640,6 +5640,42 @@ impl<'a> Infer<'a> {
             return self.tc_module_member_call(*dep, &prop, c, m, hint);
         }
         let recv = Self::member_receiver(&self.a, obj.widen_lits().inner().clone(), &prop);
+        // `(x as T).m()` over a union `T` is a member of: node calls the `m`
+        // of whatever `x` holds, which every member has.
+        if let Expression::TSAsExpression(a) = m.object.without_parentheses()
+            && let Some(inner) = self.a.ty.get(&a.expression.node_id()).cloned()
+            && matches!(inner.inner(), Ty::Sum(_))
+            && let Some(members) = self.a.tagged_members(inner.inner())
+            && members.len() > 1
+            && members.contains(&recv)
+            && members.iter().all(|t| {
+                crate::api::method(t, &prop).is_some()
+                    || matches!(t, Ty::Class(k) if self.a.classes.get(k).is_some_and(|ci| ci.methods.contains_key(&prop)))
+            })
+        {
+            let mut results = Vec::new();
+            let mut answer = Ty::Error;
+            for member in &members {
+                let t = match member {
+                    Ty::Class(k) => {
+                        let sig = self.a.classes[k].methods[&prop].clone();
+                        let what = format!("`{k}.{prop}`");
+                        self.tc_sig_call(c, &sig, &what)
+                    }
+                    other => {
+                        let table = crate::api::method(other, &prop).expect("checked above");
+                        self.tc_table_method(c, table, other, &prop)
+                    }
+                };
+                if *member == recv {
+                    answer = t.clone();
+                }
+                results.push((member.clone(), t));
+            }
+            self.a.union_calls.insert(c.node_id(), results);
+            self.a.asserted_receivers.insert(c.node_id());
+            return answer;
+        }
         // A receiver an error has already been reported for. Saying so
         // again at every use is how one undefined name produced four
         // errors, three of them about the recovery type rather than about
@@ -6362,6 +6398,15 @@ impl<'a> Infer<'a> {
             && let Some(t) = self.tc_generic_receiver_field_call(c, &class.clone(), &prop, hint)
         {
             return t;
+        }
+        // A field holding one of several functions, `handler: Handler |
+        // MiddlewareHandler`: the call is through whichever it holds.
+        if narrowed.is_none()
+            && let Some(field) = declared.as_ref()
+            && !field.is_opt()
+            && let Some(members) = self.fn_sum_members(field)
+        {
+            return self.tc_fn_sum_call(c, &members);
         }
         if let Some((ft, declared_opt)) = proved.or_else(|| self.callable_field(&recv, &prop)) {
             if ft.construct && !ft.callable_constructor {

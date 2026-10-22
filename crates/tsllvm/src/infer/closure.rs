@@ -567,14 +567,17 @@ impl<'a> Infer<'a> {
                     // contextual signature, identical but for what each
                     // answers; which member the lambda is, is its body's to
                     // say, so the return is left to be inferred.
+                    // So are several whose parameters agree as far as each
+                    // goes, `(path) => R | (path, tag) => S`: the signature
+                    // `tsc` joins them into takes the longest list.
                     [first, rest @ ..]
                         if rest.iter().all(|f| {
-                            f.params == first.params
-                                && f.rest == first.rest
+                            f.rest == first.rest
+                                && (if f.rest { f.params == first.params } else { f.params.iter().zip(&first.params).all(|(a, b)| a == b) })
                                 && f.this_param.is_some() == first.this_param.is_some()
                         }) =>
                     {
-                        let mut f = first.clone();
+                        let mut f = fns.iter().max_by_key(|f| f.params.len()).cloned().unwrap_or_else(|| first.clone());
                         f.ret = Ty::Never;
                         Some(f)
                     }
@@ -975,7 +978,10 @@ impl<'a> Infer<'a> {
             LamBody::Expr(e) => {
                 let got = self.tc_expr(e, Some(&inner_ret));
                 let adopted = is_async && !is_generator && self.adopted_return(&got, &inner_ret);
-                if inner_ret != Ty::Void && !self.ret_hinted && !adopted {
+                // A body `tsc` reads as `any`, a call through `Handler<any> |
+                // MiddlewareHandler`, is taken as the position's: the value
+                // is asked what it is where the answer is converted.
+                if inner_ret != Ty::Void && !self.ret_hinted && !adopted && !self.checked_is_untyped(e.node_id()) {
                     self.check(e.span(), &got, &inner_ret);
                 }
             }
