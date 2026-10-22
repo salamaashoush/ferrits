@@ -1290,7 +1290,6 @@ pub static MODULE_CLASSES: &[(&str, &[&str])] = &[
     ("crypto", &["Hash", "Hmac"]),
     ("dgram", &["Socket"]),
     ("diagnostics_channel", &["Channel"]),
-    ("events", &["EventEmitter"]),
     ("fs", &["Dir", "Dirent", "FSWatcher", "ReadStream", "Stats", "WriteStream"]),
     (
         "http",

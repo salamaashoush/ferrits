@@ -39,6 +39,8 @@ pub static NODE_SOURCES: &[(&str, &str)] = &[
     ("timers/promises", "lib/node/timers/promises.ts"),
     ("node:stream/consumers", "lib/node/stream/consumers.ts"),
     ("stream/consumers", "lib/node/stream/consumers.ts"),
+    ("node:events", "lib/node/events.ts"),
+    ("events", "lib/node/events.ts"),
 ];
 
 /// The globals whose implementation is a file under `lib/global/`.
