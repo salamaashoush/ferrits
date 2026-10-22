@@ -2525,6 +2525,11 @@ pub struct Analysis {
     /// says which member of it: the builder reads that out with the tag
     /// checked rather than taking the widest at its word.
     pub narrow_call: HashMap<(u32, NodeId), Ty>,
+    /// `x instanceof Box` where `Box` is generic, by the test's node: the
+    /// declaration whose every instantiation the builder asks about, since
+    /// JavaScript's `Box` is one class and here it is one per set of type
+    /// arguments. The builder reads the list once every instance is made.
+    pub instanceof_generic: HashMap<(u32, NodeId), (crate::loader::FileId, NodeId)>,
     /// `Object.assign(C.prototype, source)` calls, by node: the class and
     /// the names copied, for the builder to store into the slots.
     pub proto_assigns: HashMap<(u32, NodeId), (String, Vec<String>)>,

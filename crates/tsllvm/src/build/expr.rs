@@ -3781,8 +3781,21 @@ impl<'a> Builder<'a> {
             if let Some(named) = self.builtin_value(&b.right) {
                 return self.instance_tag_test(&b.left, &named);
             }
-            let Some(target) = self.class_value(&b.right) else {
-                return err(self.file, b.span, "`instanceof` needs a class name on the right");
+            // A generic class is one class per set of type arguments here and
+            // one in JavaScript, so its test is asked of every instance.
+            let targets = match self.class_value(&b.right) {
+                Some(target) => vec![target],
+                None => match self.a.instanceof_generic.get(&(self.scope, b.node_id())) {
+                    Some(&(file, node)) => {
+                        let mut all: Vec<String> = self.a.class_declarations.iter()
+                            .filter(|(_, (f, n, _))| *f == file && *n == node)
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        all.sort();
+                        all
+                    }
+                    None => return err(self.file, b.span, "`instanceof` needs a class name on the right"),
+                },
             };
             // Read at the declared type: the branch this test decides is
             // where the narrowing applies, and reading the narrowed name here
@@ -3798,83 +3811,25 @@ impl<'a> Builder<'a> {
                 self.expr(&b.left)?
             };
             let v = self.materialise(lrv, lt.clone(), lr);
-            // An `unknown` answers from the id its described box carries.
-            // Every other member answers false, which the emitted test says by
-            // checking the tag before it reads anything.
-            if matches!(lt.inner(), Ty::Unknown | Ty::Iface(_)) {
-                let (rv, ty, repr) = self.convert(RValue::Use(v), lt, lr, &Ty::Unknown, Repr::F64);
-                let v = self.materialise(rv, ty, repr);
-                let tag = self.desc_tag(&Ty::Unknown);
-                return Ok((
-                    RValue::DescIs { value: v, ask: crate::mir::DescAsk::Class(target), tag },
-                    Ty::Bool,
-                    Repr::Int,
-                ));
+            if let [target] = targets.as_slice() {
+                return self.class_instance_test(v, lt, lr, target.clone());
             }
-            // A sum of classes is decided by the tag it already carries, the
-            // same machinery a builtin target uses. Reading it as a class
-            // pointer walked the tag bits and segfaulted.
-            if matches!(lt.inner(), Ty::Sum(_)) {
-                return self.instance_tag_test(&b.left, &Ty::Class(target));
-            }
-            // A runtime value asked whether it is a program's class over it,
-            // which the block of fields it may carry answers: a value the
-            // runtime made has none. Asked through the class at the root, the
-            // one whose layout every class under it begins with.
-            let native_root = crate::infer::Infer::native_of(self.a, &target)
-                .filter(|n| *n == *lt.inner())
-                .and_then(|_| crate::infer::Infer::native_root(self.a, &target));
-            let Some(Ty::Class(base)) = native_root.clone().map(Ty::Class).or_else(|| Some(lt.inner().clone())) else {
-                return Ok((RValue::Use(Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int));
-            };
-            let settled = if native_root.is_some() {
-                None
-            } else if crate::infer::Infer::derives_from(self.a, &base, &target) {
-                Some(true)
-            } else if !crate::infer::Infer::derives_from(self.a, &target, &base) {
-                Some(false)
-            } else {
-                None
-            };
-            // Null is not an instance of anything, so a type that admits it
-            // keeps a test even where the hierarchy settled the rest.
-            let nullish = self.is_nullish(v.clone(), &lt);
-            if let Some(answer) = settled {
-                if !answer || !lt.is_opt() {
-                    return Ok((
-                        RValue::Use(Operand::Const(Const::Bool(answer))),
-                        Ty::Bool,
-                        Repr::Int,
-                    ));
-                }
-                return Ok((RValue::Unary(UnOp::Not, nullish), Ty::Bool, Repr::Int));
-            }
-            let test = RValue::IsInstance { value: v, base, class: target };
-            if !lt.is_opt() {
-                return Ok((test, Ty::Bool, Repr::Int));
-            }
-            // A null pointer has no vtable to read, so the test only runs on
-            // the branch where there is an object.
+            // Any one of them: each test runs only where the ones before it
+            // answered false, and none at all is an instance of nothing.
             let out = self.temp(Ty::Bool, Repr::Int);
-            let empty = self.fresh();
-            let probe = self.fresh();
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(false)))));
             let join = self.fresh();
-            self.terminate(Term::If { cond: nullish, then: empty, else_: probe });
-            self.start(empty);
-            self.emit(StmtKind::Assign(
-                Place::Local(out),
-                RValue::Use(Operand::Const(Const::Bool(false))),
-            ));
-            self.terminate(Term::Goto(join));
-            self.start(probe);
-            self.emit(StmtKind::Assign(Place::Local(out), test));
+            for target in targets {
+                let (rv, ty, repr) = self.class_instance_test(v.clone(), lt.clone(), lr, target)?;
+                let hit = self.into_temp(rv, ty, repr);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(hit.clone())));
+                let next = self.fresh();
+                self.terminate(Term::If { cond: hit, then: join, else_: next });
+                self.start(next);
+            }
             self.terminate(Term::Goto(join));
             self.start(join);
-            return Ok((
-                RValue::Use(Operand::Copy(Place::Local(out))),
-                Ty::Bool,
-                Repr::Int,
-            ));
+            return Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Bool, Repr::Int));
         }
 
         if b.operator == BinaryOperator::In {
@@ -4732,6 +4687,88 @@ impl<'a> Builder<'a> {
             }
             _ => crate::ty::is_builtin_instance(m, named),
         }
+    }
+
+    /// Whether a value already read is an instance of one class, which
+    /// `instanceof` asks once per class it names.
+    fn class_instance_test(&mut self, v: Operand, lt: Ty, lr: Repr, target: String) -> R<(RValue, Ty, Repr)> {
+        // An `unknown` answers from the id its described box carries.
+        // Every other member answers false, which the emitted test says by
+        // checking the tag before it reads anything.
+        if matches!(lt.inner(), Ty::Unknown | Ty::Iface(_)) {
+            let (rv, ty, repr) = self.convert(RValue::Use(v), lt, lr, &Ty::Unknown, Repr::F64);
+            let v = self.materialise(rv, ty, repr);
+            let tag = self.desc_tag(&Ty::Unknown);
+            return Ok((
+                RValue::DescIs { value: v, ask: crate::mir::DescAsk::Class(target), tag },
+                Ty::Bool,
+                Repr::Int,
+            ));
+        }
+        // A sum of classes is decided by the tag it already carries, the
+        // same machinery a builtin target uses. Reading it as a class
+        // pointer walked the tag bits and segfaulted.
+        if matches!(lt.inner(), Ty::Sum(_)) {
+            return self.instance_value_test(v, &lt, &Ty::Class(target));
+        }
+        // A runtime value asked whether it is a program's class over it,
+        // which the block of fields it may carry answers: a value the
+        // runtime made has none. Asked through the class at the root, the
+        // one whose layout every class under it begins with.
+        let native_root = crate::infer::Infer::native_of(self.a, &target)
+            .filter(|n| *n == *lt.inner())
+            .and_then(|_| crate::infer::Infer::native_root(self.a, &target));
+        let Some(Ty::Class(base)) = native_root.clone().map(Ty::Class).or_else(|| Some(lt.inner().clone())) else {
+            return Ok((RValue::Use(Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int));
+        };
+        let settled = if native_root.is_some() {
+            None
+        } else if crate::infer::Infer::derives_from(self.a, &base, &target) {
+            Some(true)
+        } else if !crate::infer::Infer::derives_from(self.a, &target, &base) {
+            Some(false)
+        } else {
+            None
+        };
+        // Null is not an instance of anything, so a type that admits it
+        // keeps a test even where the hierarchy settled the rest.
+        let nullish = self.is_nullish(v.clone(), &lt);
+        if let Some(answer) = settled {
+            if !answer || !lt.is_opt() {
+                return Ok((
+                    RValue::Use(Operand::Const(Const::Bool(answer))),
+                    Ty::Bool,
+                    Repr::Int,
+                ));
+            }
+            return Ok((RValue::Unary(UnOp::Not, nullish), Ty::Bool, Repr::Int));
+        }
+        let test = RValue::IsInstance { value: v, base, class: target };
+        if !lt.is_opt() {
+            return Ok((test, Ty::Bool, Repr::Int));
+        }
+        // A null pointer has no vtable to read, so the test only runs on
+        // the branch where there is an object.
+        let out = self.temp(Ty::Bool, Repr::Int);
+        let empty = self.fresh();
+        let probe = self.fresh();
+        let join = self.fresh();
+        self.terminate(Term::If { cond: nullish, then: empty, else_: probe });
+        self.start(empty);
+        self.emit(StmtKind::Assign(
+            Place::Local(out),
+            RValue::Use(Operand::Const(Const::Bool(false))),
+        ));
+        self.terminate(Term::Goto(join));
+        self.start(probe);
+        self.emit(StmtKind::Assign(Place::Local(out), test));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        return Ok((
+            RValue::Use(Operand::Copy(Place::Local(out))),
+            Ty::Bool,
+            Repr::Int,
+        ));
     }
 
     fn instance_tag_test(

@@ -3543,20 +3543,9 @@ impl<'a> Infer<'a> {
             let Some(target) = self.class_value(&b.right) else {
                 // A generic class is as many classes as the program wrote
                 // arguments for, and `x instanceof Box` in JavaScript is true
-                // for every one of them. There is no single class here to
-                // answer it, and `Box<string>` is not a value that can be
-                // written on the right, so this is refused by name.
-                if let Expression::Identifier(id) = &b.right
-                    && self.generic_class(id.name.as_str()).is_some()
-                {
-                    self.err(
-                        b.span,
-                        format!(
-                            "`{}` is generic, so it is one class per set of type arguments \
-                             here and `instanceof` names no one of them",
-                            id.name
-                        ),
-                    );
+                // for every one of them, so the test is asked of each.
+                if let Some(g) = self.generic_class_value(&b.right) {
+                    self.a.instanceof_generic.insert((self.scope, b.node_id()), (g.file, g.decl.node_id()));
                     return Ty::Bool;
                 }
                 self.err(b.span, "`instanceof` needs a class name on the right");
