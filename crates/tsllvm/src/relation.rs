@@ -601,6 +601,10 @@ impl TypeRelation<'_> {
                     self.a.covariant.borrow_mut().insert((y.clone(), x.clone()));
                     true
                 }
+                // `any` is `unknown`'s boxed cell under looser checking, so an
+                // array of one is the same bytes as an array of the other.
+                // Read as written: `inner` already answers `unknown` for both.
+                _ if matches!((&**a, &**b), (Ty::Any, Ty::Unknown) | (Ty::Unknown, Ty::Any)) => true,
                 _ => false,
             },
             // A class or a witness into a layout of data members: never a
