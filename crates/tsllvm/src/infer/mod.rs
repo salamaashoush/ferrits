@@ -3615,6 +3615,17 @@ pub struct ExportVal {
     pub generic_class: Option<(FileId, NodeId)>,
 }
 
+/// A callback position written as nothing at all: `undefined`, `null` or
+/// `void 0`, which `then(undefined, g)` uses to pass the value through.
+pub fn absent_callback(e: &Expression<'_>) -> bool {
+    match e.without_parentheses() {
+        Expression::NullLiteral(_) => true,
+        Expression::Identifier(id) => id.name == "undefined",
+        Expression::UnaryExpression(u) => u.operator == oxc_ast::ast::UnaryOperator::Void,
+        _ => false,
+    }
+}
+
 /// The built-in modules node also puts on the global object, which a program
 /// may hold as a value: `const proc = globalThis.process`.
 pub fn global_module(name: &str) -> Option<&'static str> {

@@ -4699,7 +4699,10 @@ impl<'a> Infer<'a> {
             "then" => (c.arguments.first().and_then(|a| a.as_expression()), c.arguments.get(1).and_then(|a| a.as_expression())),
             _ => (None, c.arguments.first().and_then(|a| a.as_expression())),
         };
-        if prop == "then" {
+        // `then(undefined, g)` passes the value through untouched, which is
+        // `catch(g)`.
+        let passes = prop == "then" && rejected.is_some() && fulfilled.is_some_and(crate::infer::absent_callback);
+        if prop == "then" && !passes {
             if c.arguments.len() > 2 {
                 self.err(m.span, "`then` takes two callbacks at most");
             }

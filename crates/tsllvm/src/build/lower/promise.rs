@@ -1904,6 +1904,10 @@ pub fn reaction<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
                 return err(b.file, m_span, format!("`{prop}` takes a callback"));
             };
             let rejected = if kind == Reaction::Then { c.arguments.get(1).and_then(|a| a.as_expression()) } else { None };
+            // `then(undefined, g)`, which the checker typed as `catch(g)`.
+            if let Some(g) = rejected.filter(|_| crate::infer::absent_callback(e)) {
+                return b.promise_reaction(recv, &value, g, None, &ty, m_span, Reaction::Catch);
+            }
             b.promise_reaction(recv, &value, e, rejected, &ty, m_span, kind)
 }
 
