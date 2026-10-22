@@ -1,6 +1,9 @@
 // A program's own class is what its name means on the right of `instanceof`,
 // even where a builtin has that name: this `Server` is not `net.Server`, and
-// this `Response` is not fetch's.
+// this `Response` is not fetch's. A module, as a program that shadows a
+// global has to be.
+export {};
+
 class Base {}
 class Server extends Base {}
 class Response extends Base {}
