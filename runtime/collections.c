@@ -964,15 +964,33 @@ enum { TS_MAP_KEY_NUM = 0, TS_MAP_KEY_STR = 1, TS_MAP_KEY_OBJ = 2 };
 // A table allocates nothing until its first entry, as Rust's `HashMap::new`
 // and Swift's empty `Dictionary` do: its index is `map_no_index`, one slot
 // that is always empty, so every probe misses through the same loop with no
-// test in front of it. The first entry takes room for four and an index of
-// eight, and both double from there.
+// test in front of it. The first entry takes room for four, which doubles
+// from there.
+//
+// A table of up to `TS_MAP_SCAN` entries keeps no index at all, and a probe
+// walks its entries comparing hashes. Most records hold a handful of keys,
+// and the index was a second allocation for each one, half a request's worth
+// of a small server's allocations; eight hashes compared in a row is no
+// slower than a probe into slots that then reads the entry anyway.
 //
 // The inline room this replaced held eight entries and sixteen slots in
 // every table, 384 bytes before anything was put in it. Of a compiled
 // checker's 166,000 tables, 23% stayed empty and 39% held one entry, so that
 // room was most of its 272 MB of tables.
 #define TS_MAP_FIRST 4
+#define TS_MAP_SCAN 8
 static uint32_t map_no_index[1];
+
+// The probe of a table with no index, ahead of each probe through one: `e`
+// is each live entry under hash `h`, and `match` is the key comparison.
+#define MAP_SCAN(m, h, e, match)                                                                   \
+  if ((m)->index == map_no_index) {                                                                \
+    for (int32_t at_ = 0; at_ < (m)->used; at_++) {                                                \
+      MapEntry *e = &(m)->entries[at_];                                                            \
+      if (e->live == MAP_LIVE && e->hash == (h) && (match)) return e;                              \
+    }                                                                                              \
+    return NULL;                                                                                   \
+  }
 
 typedef struct TsMap {
   int32_t rc;
@@ -1361,6 +1379,7 @@ static void map_compact(TsMap *m) {
 // the index, a clear zeroes the whole of it, and a rebuild skips what is not
 // live. So a probe reads the entry's hash and its key and nothing else.
 static MapEntry *map_find_hashed(TsMap *m, uint32_t h, double kn, TsString *ks) {
+  MAP_SCAN(m, h, e, map_eq(m, e, kn, ks))
   uint64_t mask = (uint64_t)(m->index_cap - 1);
   uint64_t slot = h & mask;
   while (m->index[slot]) {
@@ -1404,6 +1423,7 @@ uint64_t *ts_map_slot(TsMap *m, double kn, TsString *ks) {
 // itself, and `nan` says whether the probe is one so the test costs nothing
 // where the key came in as an integer.
 static inline MapEntry *map_find_num(TsMap *m, uint32_t h, double kn, int nan) {
+  MAP_SCAN(m, h, e, e->kn == kn || (nan && e->kn != e->kn))
   uint64_t mask = (uint64_t)(m->index_cap - 1);
   uint64_t slot = h & mask;
   while (m->index[slot]) {
@@ -1425,6 +1445,7 @@ __attribute__((noinline)) static int str_key_eq(TsString *a, TsString *b) {
 // A table keyed by strings never holds `undefined`, a store of one being a
 // read through null, so a probe by one finds nothing.
 static inline MapEntry *map_find_str(TsMap *m, uint32_t h, TsString *ks) {
+  MAP_SCAN(m, h, e, e->ks == ks || str_key_eq(e->ks, ks))
   uint64_t mask = (uint64_t)(m->index_cap - 1);
   uint64_t slot = h & mask;
   while (m->index[slot]) {
@@ -1573,6 +1594,7 @@ static int sum_tag_of(int64_t slots, int kind) {
 // so a probe by a number compares the entry's own word rather than reading
 // the cell the key points at, exactly as the number-keyed probe does.
 static inline MapEntry *map_find_sum_num(TsMap *m, uint32_t h, double kn, int nan, uintptr_t tag) {
+  MAP_SCAN(m, h, e, ((uintptr_t)e->ks & 7) == tag && (e->kn == kn || (nan && e->kn != e->kn)))
   uint64_t mask = (uint64_t)(m->index_cap - 1);
   uint64_t slot = h & mask;
   while (m->index[slot]) {
@@ -1585,6 +1607,9 @@ static inline MapEntry *map_find_sum_num(TsMap *m, uint32_t h, double kn, int na
 }
 
 static inline MapEntry *map_find_sum_str(TsMap *m, uint32_t h, TsString *ks, uintptr_t tag) {
+  MAP_SCAN(m, h, e, ((uintptr_t)e->ks & 7) == tag &&
+                        ((TsString *)((uintptr_t)e->ks & ~(uintptr_t)7) == ks ||
+                         str_key_eq((TsString *)((uintptr_t)e->ks & ~(uintptr_t)7), ks)))
   uint64_t mask = (uint64_t)(m->index_cap - 1);
   uint64_t slot = h & mask;
   while (m->index[slot]) {
@@ -1824,9 +1849,8 @@ __attribute__((noinline, cold)) static void map_grow(TsMap *m) {
     }
     if (moved && (m->len + 1) * 2 <= m->index_cap) map_reindex(m, m->index_cap);
   }
-  if ((m->len + 1) * 2 > m->index_cap) {
-    map_reindex(m, m->index_cap < 2 * TS_MAP_FIRST ? 2 * TS_MAP_FIRST : m->index_cap * 2);
-  }
+  if (m->cap > TS_MAP_SCAN && (m->len + 1) * 2 > m->index_cap)
+    map_reindex(m, m->index == map_no_index ? 2 * m->cap : m->index_cap * 2);
 }
 
 // A new entry under a hash already computed, taking the key's reference.
@@ -1836,7 +1860,7 @@ static uint64_t *map_append(TsMap *m, uint32_t h, double kn, TsString *ks) {
   // probes on average, and a cache in front of a computation is looked up
   // mostly to miss. tsc-ts spent 180 million instructions in that walk under
   // `getResolvedSymbol` alone.
-  if (m->used == m->cap || (m->len + 1) * 2 > m->index_cap) map_grow(m);
+  if (m->used == m->cap || (m->index != map_no_index && (m->len + 1) * 2 > m->index_cap)) map_grow(m);
   if (m->key_kind == TS_MAP_KEY_STR) ts_str_dup(ks);
   else if (m->key_kind == TS_MAP_KEY_OBJ && m->kops && m->kops->dup) m->kops->dup(ks);
   MapEntry *e = &m->entries[m->used];
@@ -1855,9 +1879,11 @@ static uint64_t *map_append(TsMap *m, uint32_t h, double kn, TsString *ks) {
   e->hash = h;
   e->live = 1;
   e->enumerable = 1;
-  uint64_t slot = h & (uint64_t)(m->index_cap - 1);
-  while (m->index[slot]) slot = (slot + 1) & (uint64_t)(m->index_cap - 1);
-  m->index[slot] = (uint32_t)(m->used + 1);
+  if (m->index != map_no_index) {
+    uint64_t slot = h & (uint64_t)(m->index_cap - 1);
+    while (m->index[slot]) slot = (slot + 1) & (uint64_t)(m->index_cap - 1);
+    m->index[slot] = (uint32_t)(m->used + 1);
+  }
   m->used++;
   m->len++;
   return &e->val;
@@ -1937,19 +1963,13 @@ void ts_map_set_str(TsMap *m, TsString *key, uint64_t bits) {
 }
 
 int32_t ts_map_delete(TsMap *m, double kn, TsString *ks) {
-  uint32_t h = map_hash(m, kn, ks);
-  uint64_t slot = h & (uint64_t)(m->index_cap - 1);
-  while (m->index[slot]) {
-    MapEntry *e = &m->entries[m->index[slot] - 1];
-    if (e->live && e->hash == h && map_eq(m, e, kn, ks)) {
-      map_release_entry(m, e);
-      e->live = 0;
-      m->index[slot] = 0;
-      m->len--;
-      map_reindex(m, m->index_cap);
-      return 1;
-    }
-    slot = (slot + 1) & (uint64_t)(m->index_cap - 1);
+  MapEntry *found = map_find_entry(m, kn, ks);
+  if (found) {
+    map_release_entry(m, found);
+    found->live = MAP_DEAD;
+    m->len--;
+    map_reindex(m, m->index_cap);
+    return 1;
   }
   MapEntry *e = m->poisoned ? map_find_poisoned(m, kn, ks) : NULL;
   if (!e) return 0;
