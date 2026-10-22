@@ -465,6 +465,10 @@ options! {
     RmOptions { recursive: Bool, force: Bool }
     ReaddirOptions { recursive: Bool }
     CpOptions { recursive: Bool, force: Bool, errorOnExist: Bool }
+
+    // `serve({ ... })`: the shape Bun's `serve` and `@hono/node-server`'s
+    // take, so a fetch handler written for either is served unchanged.
+    ServeOptions { port: Num, hostname: Str, fetch: (Fn(Request) -> (Await<Response>)), workers: Num }
 }
 
 /// Every record, checked against the C struct of the same name.

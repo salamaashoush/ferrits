@@ -4581,6 +4581,9 @@ impl<'a> Infer<'a> {
                 .get(args.len())
                 .filter(|t| hinted(t) || empty_list(e, t) || declared(t))
                 .cloned();
+            // A record the rule names, which is a layout only once this
+            // program's shapes are in hand.
+            let hint = hint.map(|h| self.table_records(&h).unwrap_or(h));
             // `f.apply(x, [])`: the list is what the function is called with,
             // so an empty one is an empty list of what it takes.
             let hint = match (drops_this && m.name == "apply" && args.len() == 1, recv.inner(), e) {

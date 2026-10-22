@@ -40,6 +40,47 @@ fn form_data_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     Ok(Ty::Promise(Arc::new(Ty::FormData(value))))
 }
 
+/// The handler `serve` takes, in either of its shapes.
+fn serve_handler() -> Ty {
+    Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![Ty::Request], Ty::Awaitable(Arc::new(Ty::Response)))))
+}
+
+/// What `serve`'s arguments are typed against: its options as one object,
+/// or a port, the handler and a host.
+pub fn serve_params(_: &[Ty], _: &[Ty]) -> Vec<Ty> {
+    vec![Ty::Class("@rec ServeOptions".into()), serve_handler(), Ty::Str]
+}
+
+fn serve_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let args = r.args().to_vec();
+    let server = Ty::Promise(Arc::new(Ty::Server));
+    match args.first().map(Ty::inner) {
+        Some(Ty::Num) => {
+            if !(2..=3).contains(&args.len()) {
+                return Err("`serve` takes a port, a handler and optionally a host".into());
+            }
+            if !r.compatible(&args[1], &serve_handler()) {
+                return Err(format!("`serve`'s handler takes a `Request` and answers a `Response` or a promise of one, and this is a `{}`", r.show(&args[1])));
+            }
+            if args.get(2).is_some_and(|h| !h.inner().is_str()) {
+                return Err("`serve`'s host is a string".into());
+            }
+            Ok(server)
+        }
+        Some(Ty::Shape(_) | Ty::Class(_)) if args.len() == 1 => {
+            let want = record::ty(r, "ServeOptions")?;
+            if !r.compatible(&args[0], &want) {
+                return Err(format!(
+                    "`serve`'s options are `port`, `hostname`, `fetch` and `workers`, and this is a `{}`",
+                    r.show(&args[0])
+                ));
+            }
+            Ok(server)
+        }
+        _ => Err("`serve` takes its options as one object, or a port and a handler".into()),
+    }
+}
+
 /// What `request` and `get` type a callback against.
 ///
 /// Whichever of the two positions it was written in: node's `(url, callback)`
@@ -296,8 +337,11 @@ members! {
         // word, so the call site sees which came back and either renders it or
         // waits. A handler that answers directly costs no promise and no task,
         // which is what the plaintext benchmark measures.
-        opt2 serve(Num, (Fn(Request) -> (Await<Response>)), Str) -> (Promise<Server>) =
-            Lower::Rt("ts_serve", &[AtOr(2, S("127.0.0.1")), At(0), At(1)]);
+        //
+        // Or its options written as one object, `serve({ port, hostname,
+        // fetch })`, which is the shape a fetch handler is usually served in.
+        opt1 serve(_, _, _) -> _ hint serve_params from serve_ty =
+            Lower::Custom(crate::build::lower::http::serve);
 
         // Node's own, which is an adapter over the surface above rather than a
         // second implementation. The request listener is handed a message to

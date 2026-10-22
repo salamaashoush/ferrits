@@ -921,3 +921,86 @@ impl PairSink {
         lists: "ts_params_fill_lists",
     };
 }
+
+/// `serve(port, handler[, host])`, or `serve({ port, hostname, fetch })`.
+///
+/// The options written out are read where they are written, each an
+/// ordinary expression, so a port the program worked out is as good as one
+/// it wrote; a name `serve` does not read is a compile error naming it. A
+/// port left out is 3000, which Bun's `serve` and `@hono/node-server` both
+/// default to, and the host stays loopback for the reason the positional form
+/// gives.
+pub fn serve<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let args: Vec<&'a Expression<'a>> = cx.call.arguments.iter().filter_map(|a| a.as_expression()).collect();
+    let handler_ty = Ty::Fn(Arc::new(crate::ty::FnTy::new(
+        vec![Ty::Request],
+        Ty::Awaitable(Arc::new(Ty::Response)),
+    )));
+    let ret = Ty::Promise(Arc::new(Ty::Server));
+    let loopback = |b: &mut Builder<'a>| Operand::Const(Const::Str(b.intern("127.0.0.1")));
+    let Some(&first) = args.first() else {
+        return err(b.file, cx.span, "`serve` takes its options, or a port and a handler");
+    };
+    let (host, port, handler) = if let Expression::ObjectExpression(o) = first.without_parentheses() {
+        let mut host = None;
+        let mut port = None;
+        let mut handler = None;
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else {
+                return err(b.file, o.span, "`serve`'s options are written out, not spread");
+            };
+            let Some(name) = p.key.static_name().filter(|_| !p.computed && !p.method && p.kind == PropertyKind::Init) else {
+                return err(b.file, p.span, "`serve`'s options are named properties");
+            };
+            match name.as_ref() {
+                "port" => {
+                    let (rv, t, r) = b.expr_as(&p.value, &Ty::Num, Repr::F64)?;
+                    port = Some(b.materialise(rv, t, r));
+                }
+                "hostname" => {
+                    let (rv, t, r) = b.expr_as(&p.value, &Ty::Str, Repr::F64)?;
+                    host = Some(b.materialise(rv, t, r));
+                }
+                "fetch" => {
+                    let (rv, t, r) = b.expr_as(&p.value, &handler_ty, Repr::F64)?;
+                    handler = Some(b.materialise(rv, t, r));
+                }
+                "workers" => {
+                    return err(b.file, p.span, "`serve`'s `workers` is not built yet");
+                }
+                other => {
+                    return err(
+                        b.file,
+                        p.span,
+                        format!("`serve` reads `port`, `hostname`, `fetch` and `workers`, and this object has a `{other}`"),
+                    );
+                }
+            }
+        }
+        let Some(handler) = handler else {
+            return err(b.file, o.span, "`serve`'s options need a `fetch`, the handler each request is answered by");
+        };
+        let host = match host {
+            Some(h) => h,
+            None => loopback(b),
+        };
+        (host, port.unwrap_or(Operand::Const(Const::F64(3000f64.to_bits()))), handler)
+    } else {
+        let (rv, t, r) = b.expr_as(first, &Ty::Num, Repr::F64)?;
+        let port = b.materialise(rv, t, r);
+        let Some(&h) = args.get(1) else {
+            return err(b.file, cx.span, "`serve` takes a port and a handler");
+        };
+        let (rv, t, r) = b.expr_as(h, &handler_ty, Repr::F64)?;
+        let handler = b.materialise(rv, t, r);
+        let host = match args.get(2) {
+            Some(&e) => {
+                let (rv, t, r) = b.expr_as(e, &Ty::Str, Repr::F64)?;
+                b.materialise(rv, t, r)
+            }
+            None => loopback(b),
+        };
+        (host, port, handler)
+    };
+    Ok((b.rt_call("ts_serve", vec![host, port, handler], ret.clone(), Repr::F64), ret, Repr::F64))
+}
