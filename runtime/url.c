@@ -161,6 +161,10 @@ static int url_hexval(unsigned char c) {
 // an IPv4 number or one IDNA would check included, and only ever costs the
 // parser's work in that case. A `Request` made from a URL a program wrote out
 // asks this, and node parses it every time.
+// The characters a path, query or fragment holds that no percent-encoding
+// set escapes: letters, digits and `-._~!$&()*+,;=:@/`.
+static const uint64_t url_plain[4] = {0x2fffff5200000000u, 0x47fffffe87ffffffu, 0x0000000000000000u, 0x0000000000000000u};
+
 static int url_canonical(const unsigned char *d, size_t n) {
   size_t i;
   if (n > 7 && memcmp(d, "http://", 7) == 0) i = 7;
@@ -205,9 +209,7 @@ static int url_canonical(const unsigned char *d, size_t n) {
       if (e < n && d[e] == '.') e++;
       if (e == n || d[e] == '/' || d[e] == '?' || d[e] == '#') return 0;
     }
-    const int plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-                      || (c && strchr("-._~!$&()*+,;=:@/", c));
-    if (!plain && !(c == '?' && part > 0)) return 0;
+    if (!((url_plain[c >> 6] >> (c & 63)) & 1) && !(c == '?' && part > 0)) return 0;
   }
   return 1;
 }
