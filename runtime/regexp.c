@@ -116,6 +116,10 @@ struct TsRegExp {
   // pattern that is a literal: `zeta` over 199 MB matched 2,745,432 times and
   // re-compared four bytes at every one of them.
   uint8_t prefix_skip;
+  // Whether a `^` came before the prefix and is stepped over with it, which
+  // only holds where the subject's start is the one place it matches: the
+  // attempt is then at offset zero or nowhere.
+  uint8_t prefix_at_start;
   // Whether a match can only begin where a line does. See `find_line_start`.
   uint8_t line_start;
   // Whether it can only begin where the subject does, so there is one position
@@ -907,7 +911,7 @@ static int match_at(const M *m, int64_t at, int64_t *caps, int64_t *end) {
 // compared. `skip` is only ever what `find_prefix` proved can be stepped over.
 static int match_verified(const M *m, int64_t at, uint32_t skip, int64_t *caps, int64_t *end) {
   const Alts *a = &m->re->alts;
-  Cont c = {a->seq[0], a->len[0], skip, NULL, 0};
+  Cont c = {a->seq[0], a->len[0], skip + m->re->prefix_at_start, NULL, 0};
   return run(m, &c, at + skip, caps, end);
 }
 
@@ -951,6 +955,7 @@ static int64_t search_from(const TsRegExp *r, const unsigned char *d, int64_t le
       // Nothing can begin a match with less than the literal left.
       if (at + r->prefix_len > len) return -1;
       if (memcmp(d + at, r->prefix, r->prefix_len) != 0) {
+        if (anchored) return -1;
         // The same two ways the compiled path uses, and for the same reason:
         // the search is worth a call over a long subject and is not over a
         // short one.
@@ -965,6 +970,7 @@ static int64_t search_from(const TsRegExp *r, const unsigned char *d, int64_t le
       }
     }
     if (verified && r->prefix_skip) {
+      if (r->prefix_at_start && at != 0) return -1;
       if (match_verified(&m, at, r->prefix_skip, caps, end)) return at;
     } else if (match_at(&m, at, caps, end)) {
       return at;
@@ -1199,7 +1205,9 @@ int64_t ts_re_lre_find(void *cache, const char *src, int64_t src_len, const char
 static void find_prefix(TsRegExp *r) {
     r->prefix_len = 0;
     r->prefix_skip = 0;
+    r->prefix_at_start = 0;
     int leading = 1;
+    int at_start = 0;
     for (uint32_t b = 0; b < r->alts.n; b++) {
         char buf[TS_RE_PREFIX_MAX];
         uint32_t m = 0;
@@ -1210,8 +1218,10 @@ static void find_prefix(TsRegExp *r) {
             k++;
         }
         // Something zero-width came first, so the literal does not start where
-        // the match does and its nodes cannot simply be stepped over.
-        if (k != 0) leading = 0;
+        // the match does and its nodes cannot simply be stepped over, unless
+        // it is a lone `^` outside multiline, which holds at offset zero only.
+        if (k == 1 && r->alts.seq[b][0].kind == RE_START && !r->multiline) at_start = 1;
+        else if (k != 0) leading = 0;
         for (; k < r->alts.len[b] && m < TS_RE_PREFIX_MAX; k++) {
             const Node *n = &r->alts.seq[b][k];
             if (n->kind != RE_CLASS || n->set.negated || n->set.n != 1) break;
@@ -1237,7 +1247,10 @@ static void find_prefix(TsRegExp *r) {
     }
     // Only one alternative can be skipped into: with several, the same bytes
     // sit at different nodes and there is no single place to resume.
-    if (leading && r->alts.n == 1) r->prefix_skip = r->prefix_len;
+    if (leading && r->alts.n == 1) {
+      r->prefix_skip = r->prefix_len;
+      r->prefix_at_start = (uint8_t)at_start;
+    }
 }
 
 // Whether every alternative begins at the start of a line, which under `m` is
