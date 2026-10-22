@@ -67,7 +67,8 @@ typedef struct Json {
 // the program's and is handed no writer, and a list or an object it answers
 // with is made plain on its way out by code that tracks the path it is on the
 // way the writer's own walk does: this is how that code finds the path.
-static _Thread_local Json *json_active;
+TSI_PER_THREAD(Json *, json_active_of, NULL);
+#define json_active (*TSI_HERE(json_active_of))
 
 void *ts_json_active(void) { return json_active; }
 
@@ -93,8 +94,10 @@ typedef struct JsonHop {
 //
 // Per thread, as a worker's loop is: two workers writing JSON at once wrote
 // into one buffer.
-static _Thread_local TsBuf shared_buf;
-static _Thread_local int shared_busy;
+TSI_PER_THREAD(TsBuf, shared_buf_of, {0});
+TSI_PER_THREAD(int, shared_busy_of, 0);
+#define shared_buf (*TSI_HERE(shared_buf_of))
+#define shared_busy (*TSI_HERE(shared_busy_of))
 
 static void json_thread_finish(void) {
   free(shared_buf.data);
@@ -147,8 +150,9 @@ static inline char *sep_at(Json *j, char *p) {
 }
 
 void *ts_json_begin(double space, TsString *text) {
-  Json *j = calloc(1, sizeof *j);
-  if (!j) trap("out of memory building JSON");
+  // From the arena, zeroed: there is one of these per `stringify`, which a
+  // handler answering JSON makes once a request.
+  Json *j = ts_alloc((int64_t)sizeof *j);
   j->fresh = 1;
   j->ascii = 1;
   j->outer = json_active;
@@ -871,7 +875,7 @@ static void json_writer_free(Json *j) {
     free(j->b.data);
   }
   free(j->path);
-  free(j);
+  ts_free(j, (int64_t)sizeof *j);
 }
 
 TsString *ts_json_end(void *w) {
