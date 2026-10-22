@@ -76,6 +76,7 @@ impl<'a> Checked<'a> {
             assertions_keep_impossible: true,
             brand_tests_keep_lookalikes: true,
             string_objects: graph.makes_string_objects(),
+            closure_assignments_keep_declared: true,
         };
         let mut resolutions = rustc_hash::FxHashMap::default();
         for (unit, from) in graph.units.iter().zip(&file_of) {
@@ -404,6 +405,12 @@ impl<'a> Infer<'a> {
     }
 
     /// Whether the check stage types the value at `node` as an `Error`.
+    /// Whether the check stage types the value at `node` `any` or `unknown`.
+    pub(super) fn checked_is_untyped(&mut self, node: NodeId) -> bool {
+        let Some(t) = self.checked_type(node) else { return false };
+        matches!(self.checked().checker.view(t), checker::TypeView::Any | checker::TypeView::Unknown)
+    }
+
     pub(super) fn checked_is_error(&mut self, node: NodeId) -> bool {
         let Some(t) = self.checked_type(node) else { return false };
         let c = &mut self.checked().checker;

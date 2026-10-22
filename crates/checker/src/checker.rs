@@ -34,6 +34,11 @@ pub struct Options {
     /// `typeof` test keeps it in the object branch as well as the string one,
     /// where `tsc` treats the half as a tag and keeps it in the second alone.
     pub string_objects: bool,
+    /// A variable a closure assigns starts at its declared type rather than
+    /// at its initializer's: `let r: T | undefined = undefined`, set by a
+    /// callback the body awaits, is `never` after `if (!r) return` to `tsc`
+    /// and a `T` at run time, which is the read a compiler emits.
+    pub closure_assignments_keep_declared: bool,
 }
 
 /// `getTupleKey`: a tuple target's element kinds, whether it is readonly

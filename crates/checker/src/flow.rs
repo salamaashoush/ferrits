@@ -355,6 +355,21 @@ impl<'a> Checker<'a> {
     }
 
     fn get_initial_or_assigned_type(&mut self, st: &FlowState, node: NodeId) -> TypeId {
+        if self.options.closure_assignments_keep_declared
+            && matches!(self.nkind(st.f, node), AstKind::BindingIdentifier(_))
+            && let Some(sym) = self.node_symbol(st.f, st.reference)
+            && self.is_parameter_or_mutable_local_variable(sym)
+            && self.symbols.get(sym).value_declaration.is_some_and(|d| {
+                matches!(self.kind(d), AstKind::VariableDeclarator(v) if v.type_annotation.is_some())
+            })
+            && {
+                self.ensure_assignments_marked(sym);
+                self.flow.assignments.get(&sym).is_some_and(|(pos, _)| *pos == u32::MAX)
+            }
+        {
+            let declared = self.get_type_of_symbol(sym);
+            return self.get_narrowable_type_for_reference(declared, st.f, st.reference, crate::expr::CheckMode::NORMAL);
+        }
         let t = match self.nkind(st.f, node) {
             AstKind::BindingIdentifier(_) => self.get_initial_type(st.f, node),
             _ => self.get_assigned_type(st.f, node),
