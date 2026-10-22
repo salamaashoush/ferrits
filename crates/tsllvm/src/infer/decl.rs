@@ -10046,6 +10046,9 @@ impl<'a> Infer<'a> {
                                 if f.body.as_ref().is_some_and(|b| crate::infer::closure::reads_receiver(b)) {
                                     self.a.methods_reading_this.insert(format!("@ts.{name}.{}", symbolic(&mname)));
                                 }
+                                if returns_this(f) {
+                                    self.a.methods_returning_this.insert(format!("@ts.{name}.{}", symbolic(&mname)));
+                                }
                                 methods.insert(
                                     mname.clone(),
                                     FnSig {
@@ -13889,6 +13892,14 @@ impl<'a> Infer<'a> {
         }
         None
     }
+}
+
+/// Whether a method is declared to answer the `this` type, which an async
+/// method or a generator answers inside something else.
+pub(super) fn returns_this(f: &Function<'_>) -> bool {
+    !f.r#async
+        && !f.generator
+        && matches!(f.return_type.as_deref().map(|a| &a.type_annotation), Some(TSType::TSThisType(_)))
 }
 
 /// A member written as a method takes the object it is called on as `this`,

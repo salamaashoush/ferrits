@@ -6651,6 +6651,11 @@ impl<'a> Infer<'a> {
         // async overload's shape and ran its hooks a tick late.
         let picked = self.matching_overload_set(c, &prop, &overload_key);
         let answered = self.tc_sig_call(c, &sig, &what);
+        let own = Ty::Class(cname.clone());
+        if self.a.methods_returning_this.contains(&sig.ll_name) && answered != own {
+            self.record_narrow_result(c.node_id(), c.span, &answered, &own);
+            return own;
+        }
         if let Some(picked) = picked {
             let ret = self.inferred_call_result(&sig);
             let narrow = overload_result(&sig, &picked);

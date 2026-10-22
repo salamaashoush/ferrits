@@ -2665,6 +2665,10 @@ pub struct Analysis {
     /// method read off an object as a value is called with no receiver, and
     /// one of these throws in node where it reads it.
     pub methods_reading_this: HashSet<String>,
+    /// Class methods declared to answer `this`, by symbol. A call on a
+    /// subclass answers the subclass, which is what `tsc`'s `this` type is:
+    /// `server.on("x", f).listen(80)` with `on` declared on the base.
+    pub methods_returning_this: HashSet<String>,
     /// `Object.defineProperty(x, k, { value })` calls that store a field of
     /// `x`'s class, which the constructor's pre-scan declared.
     pub own_defines: HashMap<(u32, NodeId), (String, String)>,

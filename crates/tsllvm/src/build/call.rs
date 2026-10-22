@@ -1099,8 +1099,10 @@ impl<'a> Builder<'a> {
             let _ = self.into_temp(rv, ret, repr);
             return Ok((RValue::Use(Operand::Const(Const::Null)), Ty::Null, Repr::Int));
         }
+        // A method answering `this` called on a subclass, which is the
+        // receiver it was handed: the same object under its own class.
         if matches!(ret.inner(), Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_))
-            && matches!(want.inner(), Ty::Iface(_))
+            && matches!(want.inner(), Ty::Iface(_) | Ty::Class(_))
         {
             return Ok(self.convert(rv, ret, repr, &want, Repr::F64));
         }

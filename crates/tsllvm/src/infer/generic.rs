@@ -292,6 +292,7 @@ impl<'a> Infer<'a> {
             owner = self.a.classes.get(&c).and_then(|ci| ci.base.clone());
         };
         let (owner, (file, m)) = found?;
+        let receiver = cname;
         let cname = owner.as_str();
         let f = &m.value;
         let ps = f.type_parameters.as_ref()?;
@@ -347,7 +348,13 @@ impl<'a> Infer<'a> {
         let sig = self.a.classes.get(cname)?.methods.get(&member)?.clone();
         self.a.call_target.insert((self.scope, c.node_id()), member);
         let what = format!("`{cname}.{prop}`");
-        Some(self.tc_sig_call(c, &sig, &what))
+        let answered = self.tc_sig_call(c, &sig, &what);
+        let own = Ty::Class(receiver.to_string());
+        if super::decl::returns_this(f) && answered != own {
+            self.record_narrow_result(c.node_id(), c.span, &answered, &own);
+            return Some(own);
+        }
+        Some(answered)
     }
 
     /// A call on the instance through a field holding an arrow with type
