@@ -170,6 +170,9 @@ void tsi_msg_set_stream(TsMessage *m, TsStream *s);
 TsMessage *tsi_msg_new_response(int32_t status);
 void tsi_msg_set_header(TsMessage *m, const char *name, size_t nlen,
                         const char *value, size_t vlen);
+// The same with `kept` from `HeaderRow`, for bytes that last the whole run.
+void tsi_msg_set_header_kept(TsMessage *m, const char *name, size_t nlen,
+                             const char *value, size_t vlen, uint8_t kept);
 void tsi_msg_take_body(TsMessage *m, char *bytes, int64_t len);
 // The same as `set_header` where a repeated name has to join rather than
 // repeat, which is what a response read off a wire needs: `Headers.get` reads

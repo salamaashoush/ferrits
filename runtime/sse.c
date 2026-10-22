@@ -21,6 +21,7 @@
 // this and it is the same 1.2 MB.
 #include "buf.h"
 #include "http.h"
+#include "message.h"
 #include "rt.h"
 #include "sse.h"
 #include "stream.h"
@@ -187,8 +188,8 @@ double ts_sse_buffered(TsSse *s) { return (double)tsi_stream_queued(s->body); }
 // stops an intermediary holding the whole stream back until it ends.
 TsMessage *ts_sse_response(TsSse *s) {
   TsMessage *m = ts_response_new_stream(s->body);
-  tsi_msg_set_header(m, "content-type", 12, "text/event-stream", 17);
-  tsi_msg_set_header(m, "cache-control", 13, "no-cache", 8);
+  tsi_msg_set_header_kept(m, "content-type", 12, "text/event-stream", 17, HDR_NAME_KEPT | HDR_VALUE_KEPT);
+  tsi_msg_set_header_kept(m, "cache-control", 13, "no-cache", 8, HDR_NAME_KEPT | HDR_VALUE_KEPT);
   return m;
 }
 

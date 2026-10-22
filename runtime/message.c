@@ -67,6 +67,20 @@ static void hdr_free(const char *p, int32_t n) {
   if (p) tsi_bump_free((void *)(uintptr_t)p, (size_t)n + 1);
 }
 
+static void row_free_value(const HeaderRow *r) {
+  if (!(r->kept & HDR_VALUE_KEPT)) hdr_free(r->value, r->value_len);
+}
+
+static void row_free(const HeaderRow *r) {
+  if (!(r->kept & HDR_NAME_KEPT)) hdr_free(r->name, r->name_len);
+  row_free_value(r);
+}
+
+// Whether a string's bytes outlive every list, which a literal's do and so do
+// those of anything made persistent: nothing frees them, and a flat one ends
+// in the terminator a row's bytes are read up to.
+static int lasting(const TsString *s) { return s && s->rc == TS_RC_PERSISTENT && s->kind == TS_STR_FLAT; }
+
 
 
 TsHeaders *tsi_headers_new(int32_t owned) {
@@ -81,10 +95,7 @@ TsHeaders *tsi_headers_new(int32_t owned) {
 
 void tsi_headers_clear(TsHeaders *h) {
   if (h->owned) {
-    for (int32_t i = 0; i < h->n; i++) {
-      hdr_free(h->rows[i].name, h->rows[i].name_len);
-      hdr_free(h->rows[i].value, h->rows[i].value_len);
-    }
+    for (int32_t i = 0; i < h->n; i++) row_free(&h->rows[i]);
   }
   h->n = 0;
 }
@@ -140,16 +151,21 @@ void tsi_headers_borrow(TsHeaders *h, const char *n, size_t nn, const char *v,
   h->rows[h->n].name_len = (int32_t)nn;
   h->rows[h->n].value = v;
   h->rows[h->n].value_len = (int32_t)vn;
+  h->rows[h->n].kept = 0;
   h->n++;
 }
 
+enum { LINE_METHOD_KEPT = 1, LINE_URL_KEPT = 2 };
+
 void tsi_msg_line_free(TsMessage *m) {
   if (!m->owned) return;
-  if (m->method) tsi_bump_free((void *)(uintptr_t)m->method, (size_t)m->method_len + 1);
-  if (m->url) tsi_bump_free((void *)(uintptr_t)m->url, (size_t)m->url_len + 1);
+  if (m->method && !(m->line_kept & LINE_METHOD_KEPT))
+    tsi_bump_free((void *)(uintptr_t)m->method, (size_t)m->method_len + 1);
+  if (m->url && !(m->line_kept & LINE_URL_KEPT)) tsi_bump_free((void *)(uintptr_t)m->url, (size_t)m->url_len + 1);
   m->method = NULL;
   m->url = NULL;
   m->owned = 0;
+  m->line_kept = 0;
 }
 
 static char *dup_slice(const char *p, size_t n) {
@@ -170,6 +186,7 @@ static void headers_detach(TsHeaders *h) {
     char *v = hdr_dup(h->rows[i].value, (size_t)h->rows[i].value_len);
     h->rows[i].name = n;
     h->rows[i].value = v;
+    h->rows[i].kept = 0;
   }
   h->owned = 1;
 }
@@ -291,25 +308,35 @@ void *ts_headers_get(TsHeaders *h, TsString *name) {
 }
 
 // One row added, whatever is already there.
-static void headers_push(TsHeaders *h, const char *n, size_t nn, const char *v,
-                         size_t vn) {
+static void headers_push_kept(TsHeaders *h, const char *n, size_t nn, const char *v,
+                              size_t vn, uint8_t kept) {
   if (!headers_room(h)) return;
-  char *nc = hdr_dup(n, nn);
-  char *vc = hdr_dup(v, vn);
-  h->rows[h->n].name = nc;
+  h->rows[h->n].name = kept & HDR_NAME_KEPT ? n : hdr_dup(n, nn);
   h->rows[h->n].name_len = (int32_t)nn;
-  h->rows[h->n].value = vc;
+  h->rows[h->n].value = kept & HDR_VALUE_KEPT ? v : hdr_dup(v, vn);
   h->rows[h->n].value_len = (int32_t)vn;
+  h->rows[h->n].kept = kept;
   h->n++;
 }
 
+static void headers_push(TsHeaders *h, const char *n, size_t nn, const char *v,
+                         size_t vn) {
+  headers_push_kept(h, n, nn, v, vn, 0);
+}
+
+// A row of another list, whose lasting bytes stay pointed at.
+static void headers_push_row(TsHeaders *h, const TsHeaders *from, const HeaderRow *r) {
+  headers_push_kept(h, r->name, (size_t)r->name_len, r->value, (size_t)r->value_len,
+                    from->owned ? r->kept : 0);
+}
+
 // `Headers.append`, which adds a value rather than replacing one.
-static void headers_append_slice(TsHeaders *h, const char *n, size_t nn,
-                                 const char *v, size_t vn) {
+static void headers_append_kept(TsHeaders *h, const char *n, size_t nn,
+                                const char *v, size_t vn, uint8_t kept) {
   headers_detach(h);
   int32_t at = tsi_headers_find(h, n, nn);
   if (at < 0 || is_set_cookie(n, nn)) {
-    headers_push(h, n, nn, v, vn);
+    headers_push_kept(h, n, nn, v, vn, kept);
     return;
   }
   // Joined into the row that is there, so `get` reads one value and the
@@ -321,15 +348,22 @@ static void headers_append_slice(TsHeaders *h, const char *n, size_t nn,
   both[old + 1] = ' ';
   memcpy(both + old + 2, v, vn);
   both[old + 2 + vn] = '\0';
-  hdr_free(h->rows[at].value, h->rows[at].value_len);
+  row_free_value(&h->rows[at]);
   h->rows[at].value = both;
   h->rows[at].value_len = (int32_t)(old + 2 + vn);
+  h->rows[at].kept &= (uint8_t)~HDR_VALUE_KEPT;
+}
+
+static void headers_append_slice(TsHeaders *h, const char *n, size_t nn,
+                                 const char *v, size_t vn) {
+  headers_append_kept(h, n, nn, v, vn, 0);
 }
 
 void ts_headers_append(TsHeaders *h, TsString *name, TsString *value) {
   const char *n = tsi_cstr(name);
   const char *v = tsi_cstr(value);
-  headers_append_slice(h, n, strlen(n), v, strlen(v));
+  const uint8_t kept = (uint8_t)((lasting(name) ? HDR_NAME_KEPT : 0) | (lasting(value) ? HDR_VALUE_KEPT : 0));
+  headers_append_kept(h, n, strlen(n), v, strlen(v), kept);
 }
 
 // The rows in the order the standard iterates them, which is sorted by name.
@@ -383,11 +417,7 @@ TsString *tsi_header_name_of(const HeaderRow *r) {
 TsHeaders *ts_headers_copy(TsHeaders *from) {
   TsHeaders *h = tsi_headers_new(1);
   if (!from) return h;
-  for (int32_t i = 0; i < from->n; i++) {
-    const HeaderRow *r = &from->rows[i];
-    headers_push(h, r->name, (size_t)r->name_len, r->value,
-                 (size_t)r->value_len);
-  }
+  for (int32_t i = 0; i < from->n; i++) headers_push_row(h, from, &from->rows[i]);
   return h;
 }
 
@@ -473,18 +503,19 @@ void ts_headers_set(TsHeaders *h, TsString *name, TsString *value) {
   size_t nn = strlen(n);
   int32_t at = tsi_headers_find(h, n, nn);
   size_t vn = strlen(v);
-  char *vc = hdr_dup(v, vn);
+  const uint8_t value_kept = lasting(value) ? HDR_VALUE_KEPT : 0;
+  const char *vc = value_kept ? v : hdr_dup(v, vn);
   if (at >= 0) {
-    hdr_free(h->rows[at].value, h->rows[at].value_len);
+    row_free_value(&h->rows[at]);
     h->rows[at].value = vc;
     h->rows[at].value_len = (int32_t)vn;
+    h->rows[at].kept = (uint8_t)((h->rows[at].kept & HDR_NAME_KEPT) | value_kept);
     // Any further row with the same name goes: `set` replaces the field, and
     // only `Set-Cookie` can have been more than one to begin with.
     int32_t out = at + 1;
     for (int32_t i = at + 1; i < h->n; i++) {
       if (tsi_header_name_is(&h->rows[i], n, nn)) {
-        hdr_free(h->rows[i].name, h->rows[i].name_len);
-        hdr_free(h->rows[i].value, h->rows[i].value_len);
+        row_free(&h->rows[i]);
         continue;
       }
       h->rows[out++] = h->rows[i];
@@ -493,14 +524,15 @@ void ts_headers_set(TsHeaders *h, TsString *name, TsString *value) {
     return;
   }
   if (!headers_room(h)) {
-    hdr_free(vc, (int32_t)vn);
+    if (!value_kept) hdr_free(vc, (int32_t)vn);
     return;
   }
-  char *nc = hdr_dup(n, nn);
-  h->rows[h->n].name = nc;
+  const uint8_t name_kept = lasting(name) ? HDR_NAME_KEPT : 0;
+  h->rows[h->n].name = name_kept ? n : hdr_dup(n, nn);
   h->rows[h->n].name_len = (int32_t)nn;
   h->rows[h->n].value = vc;
   h->rows[h->n].value_len = (int32_t)vn;
+  h->rows[h->n].kept = (uint8_t)(name_kept | value_kept);
   h->n++;
 }
 
@@ -512,10 +544,7 @@ void ts_headers_delete(TsHeaders *h, TsString *name) {
   int32_t out = 0;
   for (int32_t i = 0; i < h->n; i++) {
     if (tsi_header_name_is(&h->rows[i], n, nn)) {
-      if (h->owned) {
-        hdr_free(h->rows[i].name, h->rows[i].name_len);
-        hdr_free(h->rows[i].value, h->rows[i].value_len);
-      }
+      if (h->owned) row_free(&h->rows[i]);
       continue;
     }
     h->rows[out++] = h->rows[i];
@@ -619,7 +648,8 @@ void ts_headers_fill_from(TsHeaders *h, TsHeaders *from) {
   if (!from || from == h) return;
   for (int32_t i = 0; i < from->n; i++) {
     const HeaderRow *r = &from->rows[i];
-    headers_append_slice(h, r->name, (size_t)r->name_len, r->value, (size_t)r->value_len);
+    headers_append_kept(h, r->name, (size_t)r->name_len, r->value, (size_t)r->value_len,
+                        from->owned ? r->kept : 0);
   }
 }
 
@@ -628,8 +658,7 @@ static void headers_remove(TsHeaders *h, const char *n, size_t nn) {
   int32_t out = 0;
   for (int32_t i = 0; i < h->n; i++) {
     if (tsi_header_name_is(&h->rows[i], n, nn)) {
-      hdr_free(h->rows[i].name, h->rows[i].name_len);
-      hdr_free(h->rows[i].value, h->rows[i].value_len);
+      row_free(&h->rows[i]);
       continue;
     }
     h->rows[out++] = h->rows[i];
@@ -747,7 +776,24 @@ void tsi_msg_detach(TsMessage *m) {
   }
 }
 
+// The methods a request names almost always, as strings nothing owns, so
+// `request.method` is one of these rather than one built per request. Their
+// hash is filled the first time a table asks, as a literal's is.
+#define KNOWN_METHOD(w) {.rc = TS_RC_PERSISTENT, .kind = TS_STR_FLAT, .len = sizeof w - 1, .data = w, .u16len = sizeof w - 1}
+static TsString known_methods[] = {
+    KNOWN_METHOD("GET"), KNOWN_METHOD("POST"), KNOWN_METHOD("PUT"), KNOWN_METHOD("DELETE"),
+    KNOWN_METHOD("HEAD"), KNOWN_METHOD("OPTIONS"), KNOWN_METHOD("PATCH"),
+};
+
+static TsString *known_method(const char *p, int32_t n) {
+  for (size_t i = 0; i < sizeof known_methods / sizeof known_methods[0]; i++) {
+    if (known_methods[i].len == n && memcmp(known_methods[i].data, p, (size_t)n) == 0) return &known_methods[i];
+  }
+  return NULL;
+}
+
 TsString *ts_msg_method(TsMessage *m) {
+  if (!m->method_str && m->method) m->method_str = known_method(m->method, m->method_len);
   if (!m->method_str) m->method_str = tsi_msg_str_of(m->method ? m->method : "", (size_t)m->method_len);
   ts_str_dup(m->method_str);
   return m->method_str;
@@ -1029,11 +1075,7 @@ TsMessage *ts_msg_clone(TsMessage *m) {
   }
   if (m->headers) {
     c->headers = tsi_headers_new(1);
-    for (int32_t i = 0; i < m->headers->n; i++) {
-      const HeaderRow *r = &m->headers->rows[i];
-      headers_push(c->headers, r->name, (size_t)r->name_len, r->value,
-                   (size_t)r->value_len);
-    }
+    for (int32_t i = 0; i < m->headers->n; i++) headers_push_row(c->headers, m->headers, &m->headers->rows[i]);
   }
   return c;
 }
@@ -1076,13 +1118,23 @@ TsMessage *ts_response_error(void) {
 // The six methods the standard normalises are upper-cased whatever case they
 // were written in, and any other is kept as it was: `post` is `POST` and
 // `patch` stays `patch`, which is node's.
+static const char *const normalised_methods[] = {"DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"};
+
 static const char *request_method(const char *m) {
-  static const char *const normalised[] = {"DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"};
   size_t n = strlen(m);
-  for (size_t i = 0; i < sizeof normalised / sizeof normalised[0]; i++) {
-    if (tsi_header_fold_eq(m, (int32_t)n, normalised[i], strlen(normalised[i]))) return normalised[i];
+  for (size_t i = 0; i < sizeof normalised_methods / sizeof normalised_methods[0]; i++) {
+    if (tsi_header_fold_eq(m, (int32_t)n, normalised_methods[i], strlen(normalised_methods[i])))
+      return normalised_methods[i];
   }
   return m;
+}
+
+// Whether a method is one of the list's own spellings, which last the run.
+static int static_method(const char *m) {
+  for (size_t i = 0; i < sizeof normalised_methods / sizeof normalised_methods[0]; i++) {
+    if (m == normalised_methods[i]) return 1;
+  }
+  return 0;
 }
 
 // node's `TypeError` for a request's URL, which quotes the input whole.
@@ -1118,15 +1170,21 @@ TsMessage *ts_request_new(TsString *url, TsString *method, TsHeaders *headers,
     tsi_error_set_cause(e, tsi_coded_error("TypeError", "ERR_INVALID_URL", "Invalid URL"));
     ts_throw(e, tsi_error_ops);
   }
-  TsMessage *r = tsi_msg_new_request(m, strlen(m), tsi_cstr(href), (size_t)href->len);
+  // Neither half of the line is copied: the method is the list's own
+  // spelling or the literal, and the URL is the string `url` answers.
+  TsMessage *r = tsi_msg_new();
+  const int method_kept = !method || static_method(m);
+  r->method = method_kept ? m : line_dup(m, strlen(m));
+  r->method_len = (int32_t)strlen(m);
+  r->url = tsi_cstr(href);
+  r->url_len = (int32_t)href->len;
+  r->owned = 1;
+  r->line_kept = (method_kept ? LINE_METHOD_KEPT : 0) | LINE_URL_KEPT;
+  r->headers = tsi_headers_new(1);
   r->url_str = href;
   r->redirect_mode = 1;
   if (headers) {
-    for (int32_t i = 0; i < headers->n; i++) {
-      const HeaderRow *row = &headers->rows[i];
-      headers_push(r->headers, row->name, (size_t)row->name_len, row->value,
-                   (size_t)row->value_len);
-    }
+    for (int32_t i = 0; i < headers->n; i++) headers_push_row(r->headers, headers, &headers->rows[i]);
   }
   if (body_str) {
     ts_str_dup(body_str);
@@ -1258,11 +1316,7 @@ TsMessage *ts_request_from(TsMessage *src) {
                                      src->method ? (size_t)src->method_len : 3,
                                      src->url ? src->url : "", (size_t)src->url_len);
   if (src->headers) {
-    for (int32_t i = 0; i < src->headers->n; i++) {
-      const HeaderRow *row = &src->headers->rows[i];
-      headers_push(r->headers, row->name, (size_t)row->name_len, row->value,
-                   (size_t)row->value_len);
-    }
+    for (int32_t i = 0; i < src->headers->n; i++) headers_push_row(r->headers, src->headers, &src->headers->rows[i]);
   }
   r->redirect_mode = src->redirect_mode;
   r->cache = src->cache;
@@ -1303,12 +1357,15 @@ void ts_request_init_method(TsMessage *r, TsString *method) {
   }
   m = request_method(m);
   size_t kn = strlen(m);
-  char *kept = line_dup(m, kn);
-  if (r->owned && r->method) tsi_bump_free((void *)(uintptr_t)r->method, (size_t)r->method_len + 1);
+  const int method_kept = static_method(m);
+  const char *kept = method_kept ? m : line_dup(m, kn);
+  if (r->owned && r->method && !(r->line_kept & LINE_METHOD_KEPT))
+    tsi_bump_free((void *)(uintptr_t)r->method, (size_t)r->method_len + 1);
   if (r->method_str) ts_str_drop(r->method_str);
   r->method_str = NULL;
   r->method = kept;
   r->method_len = (int32_t)kn;
+  r->line_kept = method_kept ? r->line_kept | LINE_METHOD_KEPT : r->line_kept & ~LINE_METHOD_KEPT;
 }
 
 // The init's headers in place of the input's, which is the standard's: an
@@ -1678,7 +1735,8 @@ TsMessage *ts_response_new(TsString *body) {
     // `res.headers.get("content-type")` can see it: node answers the type on a
     // `Response` nothing has sent. An init that names its own replaces this,
     // which is the order the standard puts them in too.
-    tsi_msg_set_header(m, "content-type", 12, "text/plain;charset=UTF-8", 24);
+    tsi_msg_set_header_kept(m, "content-type", 12, "text/plain;charset=UTF-8", 24,
+                            HDR_NAME_KEPT | HDR_VALUE_KEPT);
   }
   return m;
 }
@@ -1727,7 +1785,7 @@ TsMessage *ts_response_new_blob(TsBlob *body) {
   m->body = tsi_str_known(bytes, at, at);
   TsString *type = tsi_blob_type(body);
   if (type && type->len) {
-    tsi_msg_set_header(m, "content-type", 12, tsi_bytes(type), (size_t)type->len);
+    tsi_msg_set_header_kept(m, "content-type", 12, tsi_bytes(type), (size_t)type->len, HDR_NAME_KEPT);
   }
   return m;
 }
@@ -2144,18 +2202,15 @@ TsMessage *tsi_msg_new_response(int32_t status) {
   return m;
 }
 
+void tsi_msg_set_header_kept(TsMessage *m, const char *name, size_t nlen,
+                             const char *value, size_t vlen, uint8_t kept) {
+  if (!m->headers) m->headers = tsi_headers_new(1);
+  headers_push_kept(m->headers, name, nlen, value, vlen, kept);
+}
+
 void tsi_msg_set_header(TsMessage *m, const char *name, size_t nlen,
                         const char *value, size_t vlen) {
-  if (!m->headers) m->headers = tsi_headers_new(1);
-  if (!headers_room(m->headers)) return;
-  char *n = hdr_dup(name, nlen);
-  char *v = hdr_dup(value, vlen);
-  TsHeaders *h = m->headers;
-  h->rows[h->n].name = n;
-  h->rows[h->n].name_len = (int32_t)nlen;
-  h->rows[h->n].value = v;
-  h->rows[h->n].value_len = (int32_t)vlen;
-  h->n++;
+  tsi_msg_set_header_kept(m, name, nlen, value, vlen, 0);
 }
 
 int32_t tsi_headers_count(const TsHeaders *h) { return h ? h->n : 0; }

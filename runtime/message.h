@@ -14,11 +14,17 @@
 #include "emitter.h"
 #include "rt.h"
 
+// `kept` says which of a row's two byte strings last the whole run, a C
+// literal or a string the program wrote as one, and are pointed at rather
+// than copied: those are never freed. It means nothing in a list that is not
+// `owned`, whose rows all point into a buffer.
+enum { HDR_NAME_KEPT = 1, HDR_VALUE_KEPT = 2 };
 typedef struct {
   const char *name;
   const char *value;
   int32_t name_len;
   int32_t value_len;
+  uint8_t kept;
 } HeaderRow;
 
 typedef struct TsHeaders {
@@ -48,6 +54,9 @@ typedef struct TsMessage {
   int32_t status;
   // Whether `method` and `url` point at bytes this owns.
   int32_t owned;
+  // Of an owned line, which half points at bytes something else keeps: a
+  // method the standard's list spells, and a URL that is `url_str`'s own.
+  int32_t line_kept;
   const char *method;
   const char *url;
   int32_t method_len;
