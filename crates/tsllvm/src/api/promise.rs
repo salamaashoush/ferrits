@@ -150,9 +150,21 @@ fn all_settled_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 }
 
 /// `Promise.resolve<T>(x)` types `x` against the `T` written, which is what
-/// keeps a literal a member of the literal union rather than a `string`.
-fn resolve_params(_: &[Ty], type_args: &[Ty]) -> Vec<Ty> {
-    type_args.first().cloned().into_iter().collect()
+/// keeps a literal a member of the literal union rather than a `string`. With
+/// none written, `T` is what the call is wanted as, which is `tsc` inferring
+/// it from the return type: `return Promise.resolve({ done: true })` in a
+/// function answering `Promise<IteratorResult<T>>`.
+fn resolve_params(_: &[Ty], type_args: &[Ty], wanted: Option<&Ty>) -> Vec<Ty> {
+    type_args.first().cloned().or_else(|| wanted_value(wanted)).into_iter().collect()
+}
+
+/// What a promise the call is wanted as settles with, where that says
+/// something: an `unknown` or `any` one constrains nothing.
+fn wanted_value(wanted: Option<&Ty>) -> Option<Ty> {
+    match wanted?.inner() {
+        Ty::Promise(v) if !matches!(v.inner(), Ty::Unknown | Ty::Void) => Some((**v).clone()),
+        _ => None,
+    }
 }
 
 fn resolve_ty(r: &mut dyn Ret) -> Result<Ty, String> {
@@ -166,6 +178,18 @@ fn resolve_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         return Ok(Ty::Promise(Arc::new(t)));
     }
     let given = r.args().first().cloned().unwrap_or(Ty::Void);
+    // The `T` the call is wanted as, where the value is one: the argument was
+    // typed against it, so a literal in it kept the member it is.
+    if let Some(t) = wanted_value(r.wanted().as_ref())
+        && !matches!(given.inner(), Ty::Promise(_))
+        && r.compatible(&given, &t)
+    {
+        // The promise is made of the value as it was typed, and read as the
+        // wider one through the view that converts what it settles with.
+        let answer = Ty::Promise(Arc::new(t));
+        r.compatible(&Ty::Promise(Arc::new(given)), &answer);
+        return Ok(answer);
+    }
     let answer = Ty::Promise(Arc::new(awaited(r, &given)));
     // Each member is handed over as the promise it is or as one made of it,
     // and read as the answer through the view that converts what it settles

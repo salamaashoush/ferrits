@@ -661,7 +661,7 @@ fn glob_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 /// `(err, matches)` over paths. After an options object it is the check
 /// stage's to say, from the overload `tsc` picks, for the reason
 /// `dns::lookup_params` gives.
-fn glob_params(_: &[Ty], _: &[Ty]) -> Vec<Ty> {
+fn glob_params(_: &[Ty], _: &[Ty], _: Option<&Ty>) -> Vec<Ty> {
     let callback = Ty::Fn(Arc::new(crate::ty::FnTy::new(
         vec![
             Ty::Class("Error".into()).opt_with(crate::ty::Nullish::NULL),

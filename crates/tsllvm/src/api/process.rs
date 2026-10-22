@@ -258,7 +258,7 @@ members! {
 }
 
 /// A listener takes the signal's name, or for `exit` the status.
-fn process_listener(before: &[Ty], _: &[Ty]) -> Vec<Ty> {
+fn process_listener(before: &[Ty], _: &[Ty], _: Option<&Ty>) -> Vec<Ty> {
     let exit = matches!(before.first(), Some(Ty::StrLit(n)) if n == "exit");
     let takes = if exit { Ty::Num } else { Ty::Str };
     vec![Ty::Void, Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![takes], Ty::Never)))]

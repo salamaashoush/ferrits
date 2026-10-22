@@ -47,7 +47,7 @@ fn serve_handler() -> Ty {
 
 /// What `serve`'s arguments are typed against: its options as one object,
 /// or a port, the handler and a host.
-pub fn serve_params(_: &[Ty], _: &[Ty]) -> Vec<Ty> {
+pub fn serve_params(_: &[Ty], _: &[Ty], _: Option<&Ty>) -> Vec<Ty> {
     vec![Ty::Class("@rec ServeOptions".into()), serve_handler(), Ty::Str]
 }
 
@@ -90,7 +90,7 @@ fn serve_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 ///
 /// The result is `Never`, which is the hint's way of saying the body decides:
 /// a hint answering `void` is filtered out as the table saying nothing.
-pub fn client_request_params(_: &[Ty], _: &[Ty]) -> Vec<Ty> {
+pub fn client_request_params(_: &[Ty], _: &[Ty], _: Option<&Ty>) -> Vec<Ty> {
     let callback = || {
         Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![Ty::IncomingMessage], Ty::Never)))
     };

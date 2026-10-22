@@ -123,7 +123,7 @@ fn lookup_asks(r: &dyn Ret, upto: usize, callback: bool) -> Result<bool, String>
 /// `tsc` picks, because which of the two shapes it is depends on `all` and a
 /// hint is handed types rather than what was written. The result is `Never`,
 /// which is the hint's way of saying the body decides.
-fn lookup_params(before: &[Ty], _: &[Ty]) -> Vec<Ty> {
+fn lookup_params(before: &[Ty], _: &[Ty], _: Option<&Ty>) -> Vec<Ty> {
     let callback = || {
         Ty::Fn(Arc::new(crate::ty::FnTy::new(
             vec![Ty::Class("Error".into()).opt_with(crate::ty::Nullish::NULL), Ty::Str, Ty::Num],

@@ -440,7 +440,7 @@ pub type RetFrom = fn(&mut dyn Ret) -> Result<Ty, String>;
 /// from those is the program's own declaration of what an argument is, so it
 /// types any argument, not only a callback: `Promise.resolve<"a" | "b">("a")`
 /// is that shape.
-pub type ParamsFrom = fn(&[Ty], &[Ty]) -> Vec<Ty>;
+pub type ParamsFrom = fn(&[Ty], &[Ty], Option<&Ty>) -> Vec<Ty>;
 
 pub struct Member {
     /// What this member hangs off: a node module such as `fs`, or a type such

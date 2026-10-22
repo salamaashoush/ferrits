@@ -2346,6 +2346,12 @@ impl<'a> Builder<'a> {
             if crate::api::find(&cls, &prop).is_some() {
                 return self.static_table_call(c, &cls, &prop, ty, repr);
             }
+            // A static field holding a function, called through the value.
+            if let Some(crate::infer::StaticMember::Field(_, f)) = self.a.static_member(&cls, &prop)
+                && matches!(f.ty.inner(), Ty::Fn(_))
+            {
+                return self.value_call(c);
+            }
             return err(self.file, m.span, format!("`{cls}` has no static `{prop}`"));
         }
         // The same through the class as a value, `this.make()` in a static

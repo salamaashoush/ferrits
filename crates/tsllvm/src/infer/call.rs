@@ -4357,7 +4357,7 @@ impl<'a> Infer<'a> {
                 // What the argument is typed against may say more than what
                 // it is checked against: a member's `hint` is where a callback
                 // learns of a receiver, which the table's `Fn(..)` cannot spell.
-                let hint = member.params_from.and_then(|rule| rule(&before, &[]).get(i).cloned()).unwrap_or_else(|| want.clone());
+                let hint = member.params_from.and_then(|rule| rule(&before, &[], None).get(i).cloned()).unwrap_or_else(|| want.clone());
                 let t = self.tc_expr(e, Some(&hint));
                 before.push(written(t.clone()));
                 // The same assignability the rest of the checker uses. This
@@ -4558,6 +4558,11 @@ impl<'a> Infer<'a> {
         let declared = |t: &Ty| {
             m.params_from.is_some() && !type_args.is_empty() && !matches!(t, Ty::Undef | Ty::Void)
         };
+        // What the call is wanted as, which a rule may infer a type argument
+        // from where none is written. A hint that came from it is a
+        // declaration as one written would be; which do is what the rule
+        // answers differently without it.
+        let wanted = self.call_wanted.clone();
         let mut args: Vec<Ty> = Vec::new();
         // What a `hint` rule reads, a string written out being the literal it
         // is: `process.on("exit", (code) => ...)` hands its listener a status.
@@ -4573,13 +4578,18 @@ impl<'a> Infer<'a> {
                 continue;
             }
             let Some(e) = arg.as_expression() else { continue };
-            let shape = match m.params_from {
-                Some(rule) => rule(&before, &type_args),
-                None => want.clone(),
+            let (shape, inferred) = match m.params_from {
+                Some(rule) => {
+                    let shape = rule(&before, &type_args, wanted.as_ref());
+                    let plain = rule(&before, &type_args, None);
+                    let inferred = shape.get(args.len()).is_some() && shape.get(args.len()) != plain.get(args.len());
+                    (shape, inferred)
+                }
+                None => (want.clone(), false),
             };
             let hint = shape
                 .get(args.len())
-                .filter(|t| hinted(t) || empty_list(e, t) || declared(t))
+                .filter(|t| hinted(t) || empty_list(e, t) || declared(t) || inferred)
                 .cloned();
             // A record the rule names, which is a layout only once this
             // program's shapes are in hand.
@@ -5375,6 +5385,13 @@ impl<'a> Infer<'a> {
             // whether or not it was built.
             if crate::api::find(&cls, &prop).is_some() {
                 return self.tc_surface_call(&cls, &prop, c, m.span);
+            }
+            // A static field holding a function, `static once = once`, is
+            // called through the value it holds, as a field of an instance is.
+            if let Some(crate::infer::StaticMember::Field(_, f)) = self.a.static_member(&cls, &prop)
+                && matches!(f.ty.inner(), Ty::Fn(_))
+            {
+                return self.tc_value_call(c, hint);
             }
             return self.static_member_ty(&cls, &prop, m.span);
         }

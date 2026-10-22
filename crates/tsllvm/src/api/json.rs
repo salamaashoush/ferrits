@@ -40,7 +40,7 @@ pub fn holder_callback() -> Ty {
     Ty::Fn(Arc::new(f))
 }
 
-fn reviver_params(_: &[Ty], _: &[Ty]) -> Vec<Ty> {
+fn reviver_params(_: &[Ty], _: &[Ty], _: Option<&Ty>) -> Vec<Ty> {
     vec![Ty::Str, holder_callback()]
 }
 
