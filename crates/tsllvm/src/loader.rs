@@ -2974,6 +2974,10 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
 
     fn visit_ts_external_module_declaration(&mut self, declaration: &TSExternalModuleDeclaration<'a>) {
         if !self.ambient_declarations {
+            // In a module this is an augmentation, which names a module the
+            // way a type-only import does: `tsc` resolves it whether or not
+            // the file imports it, and the merge needs its types loaded.
+            self.out.push((declaration.id.value.to_string(), declaration.id.span));
             walk::walk_ts_external_module_declaration(self, declaration);
         }
     }

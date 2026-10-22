@@ -813,7 +813,12 @@ impl<'a> Infer<'a> {
                         );
                         continue;
                     }
-                    let Some(&idx) = self.shape_by_name[target as usize].get(name) else {
+                    // Declared there, or exported from where it is: a merge
+                    // into a name a module re-exports reaches the
+                    // declaration, as `tsc`'s does.
+                    let declared = self.shape_by_name[target as usize].get(name).copied()
+                        .or_else(|| self.exports[target as usize].get(name).and_then(|e| e.shape));
+                    let Some(idx) = declared else {
                         self.err(
                             d.span,
                             format!("`{spec}` declares no `{name}` for this to merge into"),

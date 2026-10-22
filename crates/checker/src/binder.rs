@@ -82,9 +82,36 @@ pub struct Symbols {
     /// `export * from "x"`: the module symbol, the file the specifier is
     /// read in, and the specifier, which the checker resolves.
     pub export_stars: Vec<(SymbolId, FileId, String)>,
+    /// `declare module "x" { ... }` in a module file, which augments the
+    /// module the specifier names: the file, the specifier, and what the
+    /// block declares, merged once modules resolve.
+    pub augmentations: Vec<(FileId, String, Vec<SymbolId>)>,
 }
 
 impl Symbols {
+    /// `mergeSymbol`: `source`'s declarations, flags and tables become
+    /// `target`'s, and every declaration that named `source` names `target`.
+    pub(crate) fn merge_symbol(&mut self, target: SymbolId, source: SymbolId) {
+        let src = self.get(source).clone();
+        for d in &src.declarations {
+            self.declared.insert(*d, target);
+        }
+        let t = self.get_mut(target);
+        t.flags |= src.flags;
+        t.declarations.extend(src.declarations.iter().copied());
+        if t.value_declaration.is_none() {
+            t.value_declaration = src.value_declaration;
+        }
+        for (table, from) in [(&mut t.members, src.members), (&mut t.exports, src.exports)] {
+            if let Some(from) = from {
+                let into = table.get_or_insert_with(Default::default);
+                for (name, s) in from {
+                    into.entry(name).or_insert(s);
+                }
+            }
+        }
+    }
+
     pub fn get(&self, id: SymbolId) -> &Symbol {
         &self.symbols[id.0 as usize]
     }
@@ -327,6 +354,23 @@ fn bind_exports(s: &mut Symbols, file: FileId, f: &SourceFile<'_>) {
         }
         return;
     }
+    for stmt in &f.program.body {
+        let Statement::TSExternalModuleDeclaration(m) = stmt else { continue };
+        let Some(body) = &m.body else { continue };
+        let declared = body.body.iter().filter_map(|st| {
+            let d = match st {
+                Statement::TSInterfaceDeclaration(d) => d,
+                Statement::ExportDeclaration(e) => match &e.declaration {
+                    Declaration::TSInterfaceDeclaration(d) => d,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            Some(s.locals[file as usize][d.id.symbol_id.get()?.index()])
+        });
+        let declared: Vec<SymbolId> = declared.collect();
+        s.augmentations.push((file, m.id.value.to_string(), declared));
+    }
     let module = s.add(Symbol::new(SymbolFlags::VALUE_MODULE, format!("\"{}\"", f.name)));
     s.get_mut(module).exports = Some(SymbolTable::default());
     s.file_symbols[file as usize] = Some(module);
@@ -468,29 +512,6 @@ struct Members<'s> {
 }
 
 impl<'a> Members<'_> {
-    /// `mergeSymbol`: `source`'s declarations, flags and tables become
-    /// `target`'s, and every declaration that named `source` names `target`.
-    fn merge_symbol(&mut self, target: SymbolId, source: SymbolId) {
-        let src = self.s.get(source).clone();
-        for d in &src.declarations {
-            self.s.declared.insert(*d, target);
-        }
-        let t = self.s.get_mut(target);
-        t.flags |= src.flags;
-        t.declarations.extend(src.declarations.iter().copied());
-        if t.value_declaration.is_none() {
-            t.value_declaration = src.value_declaration;
-        }
-        for (table, from) in [(&mut t.members, src.members), (&mut t.exports, src.exports)] {
-            if let Some(from) = from {
-                let into = table.get_or_insert_with(Default::default);
-                for (name, s) in from {
-                    into.entry(name).or_insert(s);
-                }
-            }
-        }
-    }
-
     fn decl(&self, node: oxc_syntax::node::NodeId) -> Decl {
         Decl { file: self.file, node }
     }
@@ -718,7 +739,7 @@ impl<'a> oxc_ast_visit::Visit<'a> for Members<'_> {
                             // Declarations that cannot merge, two classes, stay
                             // apart, the first keeping the name.
                             if !self.s.get(target).flags.intersects(excluded_symbol_flags(self.s.get(sym).flags)) {
-                                self.merge_symbol(target, sym);
+                                self.s.merge_symbol(target, sym);
                                 self.s.locals[self.file as usize][local.index()] = target;
                             }
                         }

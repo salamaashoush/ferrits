@@ -220,6 +220,32 @@ impl<'a> Checker<'a> {
     pub fn set_module_resolutions(&mut self, resolutions: rustc_hash::FxHashMap<(FileId, String), FileId>) {
         self.module_resolutions = resolutions;
         self.merge_export_stars();
+        self.merge_module_augmentations();
+    }
+
+    /// `mergeModuleAugmentation`: an interface a `declare module "x"` block
+    /// declares merges into the one module `x` exports under that name,
+    /// followed through a re-export to its declaration, and is a new export
+    /// of the module where it exports none.
+    fn merge_module_augmentations(&mut self) {
+        for (file, spec, declared) in self.symbols.augmentations.clone() {
+            let Some(module) = self.module_symbol(file, &spec) else { continue };
+            for source in declared {
+                let name = self.symbols.get(source).name.clone();
+                let existing = self.symbols.get(module).exports.as_ref().and_then(|e| e.get(&name)).copied();
+                match existing {
+                    Some(target) => {
+                        let target = self.resolve_alias(target);
+                        if target != source {
+                            self.symbols.merge_symbol(target, source);
+                        }
+                    }
+                    None => {
+                        self.symbols.get_mut(module).exports.get_or_insert_default().insert(name, source);
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn merge_export_stars(&mut self) {
