@@ -1210,6 +1210,16 @@ impl<'a> Builder<'a> {
                 && let Some(init) = &pd.value
             {
                 self.expr(init)?;
+                let instances = self.a.receiver_field_instances.get(&(cname.to_string(), fname.clone())).cloned();
+                if let Expression::ArrowFunctionExpression(arrow) = init.without_parentheses() {
+                    for s in instances.unwrap_or_default() {
+                        let Some(body) = crate::infer::GenericSyntax::Arrow(arrow).body() else { break };
+                        let outer = std::mem::replace(&mut self.scope, s);
+                        let built = self.lambda(arrow.node_id(), &arrow.params, body, arrow.span);
+                        self.scope = outer;
+                        built?;
+                    }
+                }
                 continue;
             }
             let rv = match &pd.value {

@@ -6351,6 +6351,12 @@ impl<'a> Infer<'a> {
             Ty::Fn(f) => Some((Arc::clone(f), t.is_opt())),
             _ => None,
         });
+        if narrowed.is_none()
+            && let Ty::Class(class) = &recv
+            && let Some(t) = self.tc_generic_receiver_field_call(c, &class.clone(), &prop, hint)
+        {
+            return t;
+        }
         if let Some((ft, declared_opt)) = proved.or_else(|| self.callable_field(&recv, &prop)) {
             if ft.construct && !ft.callable_constructor {
                 self.err(c.span, "a constructor must be invoked with `new`");

@@ -2472,6 +2472,13 @@ pub struct Analysis {
     /// is a call to the arrow's body, and the field holds the closure bound to
     /// the instance only once something reads it as a value.
     pub receiver_fields: HashMap<(String, String), (u32, NodeId)>,
+    /// A call on the instance through one of those whose arrow has type
+    /// parameters of its own, by the scope and node of the call: the arrow
+    /// typed again at the call's type arguments, in the scope named.
+    pub receiver_field_calls: HashMap<(u32, NodeId), LocalCall>,
+    /// The scopes each such arrow was typed again in, by the class whose
+    /// constructor builds it and the field's name.
+    pub receiver_field_instances: HashMap<(String, String), Vec<u32>>,
     /// Captured variables that are also assigned, so they live in a heap cell
     /// shared between the closure and the frame that declared them.
     pub boxed: HashSet<SymbolId>,
@@ -4653,6 +4660,8 @@ pub struct Infer<'a> {
     local_instance_fns: Vec<(FileId, u32, &'a Function<'a>)>,
     /// The same for a module's `const` arrow, by its initialiser.
     local_instance_arrows: Vec<(FileId, u32, &'a Expression<'a>)>,
+    /// Each receiver field's instances, by class, name and type arguments.
+    receiver_instances: HashMap<(String, String, Vec<Ty>), (u32, crate::ty::FnTy)>,
     /// How deep inside a type argument `unify_ty` is, where an absence in
     /// what it reads belongs to the type parameter rather than to a
     /// parameter that may be left off.
@@ -5128,6 +5137,7 @@ fn typed<'a>(
         proto_plan: proto::Plan::default(),
         local_instance_fns: Vec::new(),
         local_instance_arrows: Vec::new(),
+        receiver_instances: HashMap::default(),
         unify_nested: 0,
         recording: false,
         scope: 0,

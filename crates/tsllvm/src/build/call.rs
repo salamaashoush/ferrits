@@ -4491,6 +4491,8 @@ impl<'a> Builder<'a> {
         repr: Repr,
     ) -> R<Option<(RValue, Ty, Repr)>> {
         let Some(at) = self.a.receiver_field(name, prop) else { return Ok(None) };
+        // A generic arrow is the instance the call's type arguments made.
+        let at = self.a.receiver_field_calls.get(&(self.scope, c.node_id())).map_or(at, |call| (call.scope, call.node));
         let Some(lam) = self.a.lambdas.get(&at).cloned() else { return Ok(None) };
         let Some((index, held)) = self.a.classes.get(name).and_then(|ci| ci.field(prop)).map(|(i, f)| (i as u32, f.ty.clone()))
         else {

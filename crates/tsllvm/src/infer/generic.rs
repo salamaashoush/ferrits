@@ -330,6 +330,124 @@ impl<'a> Infer<'a> {
         Some(self.tc_sig_call(c, &sig, &what))
     }
 
+    /// A call on the instance through a field holding an arrow with type
+    /// parameters of its own, `c.json({ hello })`: the arrow typed again at
+    /// the call's type arguments, in a scope of its own and taking the
+    /// instance as its receiver, the way a generic method's instance is.
+    /// Typed once at its bounds instead, the object literal was handed over
+    /// as a record and written out by the JSON writer that reads one a key
+    /// at a time.
+    pub(super) fn tc_generic_receiver_field_call(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        cname: &str,
+        prop: &str,
+        hint: Option<&Ty>,
+    ) -> Option<Ty> {
+        // Found from the class's own syntax: a call may be typed before the
+        // class body that settles whether the field is a receiver field, and
+        // the builder takes this instance only where it is one.
+        let owner = self.a.classes.get(cname)?.field_origins.get(prop).cloned().unwrap_or_else(|| cname.to_string());
+        let (file, node, _) = self.a.class_declarations.get(&owner)?.clone();
+        let class = self.graph.unit(file).class_at(node)?;
+        let value = class.body.body.iter().find_map(|el| match el {
+            ClassElement::PropertyDefinition(p) if !p.r#static && member_name(&self.a, &p.key).as_deref() == Some(prop) => p.value.as_ref(),
+            _ => None,
+        })?;
+        let Expression::ArrowFunctionExpression(arrow) = value.without_parentheses() else { return None };
+        if arrow.r#async {
+            return None;
+        }
+        let params = type_params_of(arrow.type_parameters.as_ref()?);
+        let written: Vec<&'a TSType<'a>> = match &c.type_arguments {
+            Some(a) => a.params.iter().collect(),
+            None => Vec::new(),
+        };
+        let outer = self.class_args.get(&owner).cloned().unwrap_or_default();
+        self.type_params.push(outer.clone());
+        let args = self.read_type_args(
+            CallSite { span: c.span, node: Some(c.node_id()) },
+            prop,
+            &params,
+            file,
+            &written,
+            Decl {
+                params: &arrow.params.items,
+                rest: arrow.params.rest.as_ref().and_then(|r| rest_type(r)),
+                ret: arrow.return_type.as_ref().map(|a| &a.type_annotation),
+            },
+            &c.arguments,
+            hint,
+        );
+        self.type_params.pop();
+        let args = args?;
+        let targs: Vec<Ty> = params.iter().filter_map(|p| args.get(&p.name).cloned()).collect();
+        let key = (owner.clone(), prop.to_string(), targs);
+        let (scope, ft) = match self.receiver_instances.get(&key) {
+            Some(known) => known.clone(),
+            None => {
+                let Ty::Fn(declared) = self.a.classes.get(&owner)?.field(prop)?.1.ty.clone() else { return None };
+                let body = GenericSyntax::Arrow(arrow).body()?;
+                let (outer_scope, outer_file) = (self.scope, self.file);
+                let scope = self.fresh_scope();
+                // What a call back into the same instance from inside its own
+                // body reaches while that body is being typed.
+                self.receiver_instances.insert(key.clone(), (scope, (*declared).clone()));
+                self.scope = scope;
+                self.file = file;
+                self.type_params.push(outer);
+                self.type_params.push(args);
+                let class = self.cur_class.replace(owner.clone());
+                let elsewhere = std::mem::replace(&mut self.runs_elsewhere, true);
+                let t = self.tc_lambda(
+                    arrow.node_id(),
+                    &arrow.params,
+                    body,
+                    arrow.return_type.as_deref(),
+                    arrow.r#async,
+                    None,
+                    crate::ty::FunctionKind::Arrow,
+                    Some(Ty::Class(owner.clone())),
+                );
+                self.runs_elsewhere = elsewhere;
+                self.cur_class = class;
+                self.type_params.pop();
+                self.type_params.pop();
+                self.scope = outer_scope;
+                self.file = outer_file;
+                let closed = self.a.lambdas.get(&(scope, arrow.node_id())).is_some_and(|l| l.captures.is_empty() && !l.captures_arguments);
+                let Ty::Fn(ft) = t else {
+                    self.receiver_instances.remove(&key);
+                    return None;
+                };
+                // A call still reaches whatever the field holds once a
+                // program stores a function over it, through the signature
+                // at the bounds, so the instance is only taken where every
+                // value it passes or answers converts to that one: the same
+                // type, or a parameter the bounds left `unknown`.
+                let fits = ft.ret == declared.ret
+                    && ft.params.len() == declared.params.len()
+                    && ft.params.iter().zip(&declared.params).all(|(got, erased)| got == erased || *erased.inner() == Ty::Unknown);
+                if !closed || !fits {
+                    self.receiver_instances.remove(&key);
+                    return None;
+                }
+                let ft = Arc::unwrap_or_clone(ft);
+                self.receiver_instances.insert(key, (scope, ft.clone()));
+                self.a.receiver_field_instances.entry((owner, prop.to_string())).or_default().push(scope);
+                self.local_instance_arrows.push((file, scope, value));
+                (scope, ft)
+            }
+        };
+        self.a.receiver_field_calls.insert(
+            (self.scope, c.node_id()),
+            super::LocalCall { scope, node: arrow.node_id(), sig: ft.clone() },
+        );
+        let what = format!("`{prop}`");
+        self.tc_call_args_rest(c, &ft.params, ft.min_args, ft.rest, &what);
+        Some(ft.ret.clone())
+    }
+
     /// One member of a generic method per set of type arguments, under a
     /// mangled name, its body queued to be typed in a scope of its own.
     fn method_instance(
