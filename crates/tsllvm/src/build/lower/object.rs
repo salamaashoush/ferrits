@@ -1016,6 +1016,18 @@ impl<'a> Builder<'a> {
         }
     }
 
+    // Whether a property key is `name`: settled here for a key the source
+    // wrote, which interning makes the same string number, and asked of the
+    // runtime for one it computes.
+    fn key_is(&mut self, key: &Operand, name: &str) -> Operand {
+        let id = self.intern(name);
+        if let Operand::Const(Const::Str(k)) = key {
+            return Operand::Const(Const::Bool(*k == id));
+        }
+        let rv = self.rt_call("ts_str_eq", vec![key.clone(), Operand::Const(Const::Str(id))], Ty::Bool, Repr::Int);
+        self.into_temp(rv, Ty::Bool, Repr::Int)
+    }
+
     pub(in crate::build) fn object_has_property(
         &mut self,
         object: Operand,
@@ -1086,9 +1098,7 @@ impl<'a> Builder<'a> {
                         let held = b.a.shapes[layout as usize].clone();
                         let done = b.fresh();
                         for (i, field) in held.fields.iter().enumerate() {
-                            let name = Operand::Const(Const::Str(b.intern(&field.name)));
-                            let rv = b.rt_call("ts_str_eq", vec![key.clone(), name], Ty::Bool, Repr::Int);
-                            let cond = b.into_temp(rv, Ty::Bool, Repr::Int);
+                            let cond = b.key_is(&key, &field.name);
                             let (hit, next) = (b.fresh(), b.fresh());
                             b.terminate(Term::If { cond, then: hit, else_: next });
                             b.start(hit);
@@ -1115,9 +1125,7 @@ impl<'a> Builder<'a> {
                     break 'layout Operand::Const(Const::Bool(inherited && !shape.null_proto));
                 }
                 for (i, field) in shape.fields.iter().enumerate() {
-                    let name = Operand::Const(Const::Str(self.intern(&field.name)));
-                    let rv = self.rt_call("ts_str_eq", vec![key.clone(), name], Ty::Bool, Repr::Int);
-                    let cond = self.into_temp(rv, Ty::Bool, Repr::Int);
+                    let cond = self.key_is(&key, &field.name);
                     let found = self.fresh();
                     let next = self.fresh();
                     self.terminate(Term::If { cond, then: found, else_: next });
@@ -1159,9 +1167,7 @@ impl<'a> Builder<'a> {
                         if field.name.starts_with('#') || field.name.starts_with("@@") {
                             continue;
                         }
-                        let name = Operand::Const(Const::Str(b.intern(&field.name)));
-                        let rv = b.rt_call("ts_str_eq", vec![key.clone(), name], Ty::Bool, Repr::Int);
-                        let cond = b.into_temp(rv, Ty::Bool, Repr::Int);
+                        let cond = b.key_is(&key, &field.name);
                         let (found, next, own) = (b.fresh(), b.fresh(), b.fresh());
                         b.terminate(Term::If { cond, then: found, else_: next });
                         b.start(found);

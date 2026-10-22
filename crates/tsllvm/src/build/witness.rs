@@ -21,6 +21,10 @@ pub(super) enum PropertyAccess {
     /// is per layout, and whether a layout's optional field holds a function
     /// is per value.
     Present,
+    /// `member in value`, or its own-property half, for a name known while
+    /// compiling: each layout answers it from its own fields rather than by
+    /// comparing the name with every one of them as the program runs.
+    HasNamed(bool),
     /// The value as this layout of data members, for code compiled against
     /// the layout and handed the view.
     Layout(u32),
@@ -229,14 +233,14 @@ impl<'a> Builder<'a> {
             _ => {
                 let (params, ret) = match access {
                     PropertyAccess::Keys => (Vec::new(), Ty::Array(Arc::new(Ty::Str))),
-                    PropertyAccess::Present => (Vec::new(), Ty::Bool),
+                    PropertyAccess::Present | PropertyAccess::HasNamed(_) => (Vec::new(), Ty::Bool),
                     PropertyAccess::Layout(target) => (Vec::new(), self.a.shape_ty(target)),
                     PropertyAccess::Read => (Vec::new(), Ty::Unknown),
                     PropertyAccess::Write => (vec![Ty::Unknown], Ty::Void),
                     _ => (Vec::new(), Ty::Void),
                 };
                 self.start_adapter_body(name, &crate::ty::FnTy::new(params, ret), Ty::Undef, None);
-                matches!(access, PropertyAccess::Read | PropertyAccess::Write | PropertyAccess::Present)
+                matches!(access, PropertyAccess::Read | PropertyAccess::Write | PropertyAccess::Present | PropertyAccess::HasNamed(_))
                     .then(|| Operand::Const(Const::Str(self.intern(member))))
             }
         };
@@ -247,7 +251,7 @@ impl<'a> Builder<'a> {
             let absent = Operand::Const(Const::Int(0));
             let throws = match (access, key) {
                 (PropertyAccess::Write, Some(key)) => self.rt_call("ts_null_write", vec![absent, key], Ty::Void, Repr::Int),
-                (PropertyAccess::Has(_), Some(key)) => self.rt_call("ts_null_in", vec![absent, key], Ty::Void, Repr::Int),
+                (PropertyAccess::Has(_) | PropertyAccess::HasNamed(_), Some(key)) => self.rt_call("ts_null_in", vec![absent, key], Ty::Void, Repr::Int),
                 (_, Some(key)) => self.rt_call("ts_null_read", vec![absent, key], Ty::Void, Repr::Int),
                 (_, None) => self.rt_call("ts_null_assert", vec![absent], Ty::Void, Repr::Int),
             };
@@ -308,6 +312,16 @@ impl<'a> Builder<'a> {
             }
             return;
         }
+        if let PropertyAccess::HasNamed(inherited) = access {
+            let saved = self.swap_out();
+            let built = self.witness_has_named(&name, &receiver, &member, inherited);
+            self.swap_in(saved);
+            match built {
+                Ok(body) => self.extra.push(body),
+                Err(error) => self.record(error),
+            }
+            return;
+        }
         if access == PropertyAccess::Present {
             let saved = self.swap_out();
             let built = self.witness_present(&name, &receiver, &member);
@@ -348,7 +362,7 @@ impl<'a> Builder<'a> {
         let built = match access {
             PropertyAccess::Index | PropertyAccess::Has(_) => unreachable!("indexed queries use shared property adapters"),
             PropertyAccess::Json | PropertyAccess::Inspect | PropertyAccess::Keys => unreachable!("walks are built above"),
-            PropertyAccess::Present => unreachable!("presence is built above"),
+            PropertyAccess::Present | PropertyAccess::HasNamed(_) => unreachable!("presence is built above"),
             PropertyAccess::Layout(_) => unreachable!("a layout's entry is built above"),
             PropertyAccess::Delete => unreachable!("a removal is built above"),
             PropertyAccess::Read => self.witness_getter(&name, &receiver, &member, held.as_ref(), &Ty::Unknown),
@@ -390,6 +404,12 @@ impl<'a> Builder<'a> {
     }
 
     pub(in crate::build) fn view_index_has(&mut self, recv: Operand, view: u32, key: Operand, inherited: bool) -> RValue {
+        if let Operand::Const(Const::Str(name)) = key {
+            let name = self.strings[name as usize].clone();
+            let slot = self.view_property_slot(view, &name, PropertyAccess::HasNamed(inherited));
+            self.require_property_receiver(recv.clone());
+            return self.closure_call(Callee::Bound { witness: recv, slot }, Vec::new(), 0, Ty::Bool, Repr::Int);
+        }
         let slot = self.view_property_slot(view, "", PropertyAccess::Has(inherited));
         self.require_property_receiver(recv.clone());
         let rv = self.closure_call(Callee::Bound { witness: recv, slot }, vec![key], 1, Ty::Num, Repr::Int);
@@ -504,6 +524,14 @@ impl<'a> Builder<'a> {
             }
             (None, _) => RValue::Use(Operand::Const(Const::Bool(self.a.bound_method(receiver, member).is_some()))),
         };
+        Ok(self.finish_adapter_body(rv, Ty::Bool, Repr::Int, &Ty::Bool))
+    }
+
+    fn witness_has_named(&mut self, symbol: &str, receiver: &Ty, member: &str, inherited: bool) -> R<Body> {
+        let target = crate::ty::FnTy::new(Vec::new(), Ty::Bool);
+        let (data, _, _) = self.start_adapter_body(symbol, &target, receiver.clone(), None);
+        let key = Operand::Const(Const::Str(self.intern(member)));
+        let rv = self.object_has_property(Operand::Copy(Place::Local(data)), receiver, key, inherited)?;
         Ok(self.finish_adapter_body(rv, Ty::Bool, Repr::Int, &Ty::Bool))
     }
 
