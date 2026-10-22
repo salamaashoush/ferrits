@@ -977,7 +977,12 @@ impl<'a> Checker<'a> {
                 }
             }
             AstKind::ObjectProperty(p) => self.check_expression_for_mutable_location(f, &p.value, crate::expr::CheckMode::NORMAL),
-            AstKind::CatchParameter(_) => self.unknown,
+            // `getTypeForVariableLikeDeclaration`: what an annotation says,
+            // which may only be `any` or `unknown`, else `unknown`.
+            AstKind::CatchParameter(p) => match &p.type_annotation {
+                Some(a) => self.get_type_from_type_node(f, &a.type_annotation),
+                None => self.unknown,
+            },
             _ => self.any,
         }
     }

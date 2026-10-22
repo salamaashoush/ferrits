@@ -4,6 +4,14 @@
 use std::sync::Arc;
 use super::*;
 
+/// What a member read off a described box answers where the box holds none
+/// of the types that declare the member.
+#[derive(Clone, Copy)]
+pub(in crate::build) enum DescribedMiss {
+    Undefined,
+    Runtime,
+}
+
 /// The type a getter defined on a function is held at: no parameters, and
 /// an `unknown` answered, whatever it was written to answer.
 pub(in crate::build) fn function_getter() -> Ty {
@@ -15,9 +23,11 @@ impl<'a> Builder<'a> {
     /// The receiver is evaluated once; only the selected arm executes.
     /// A member read off whatever a described box holds, as the checker's
     /// `unknown`: each class or layout the program boxes that declares it is
-    /// asked for by the id the box carries.
+    /// asked for by the id the box carries. `otherwise` is what a value none
+    /// of them is answers: `undefined`, or for a whole `unknown`, the read
+    /// its other five shapes answer.
     fn described_member_read(
-        &mut self, subject: &Operand, of: &Ty, prop: &str, node: NodeId, span: Span,
+        &mut self, subject: &Operand, of: &Ty, prop: &str, node: NodeId, span: Span, otherwise: DescribedMiss,
     ) -> R<(RValue, Ty, Repr)> {
         let (want, repr) = (&Ty::Unknown, Repr::F64);
         let holders: Vec<Ty> = self.a.described.iter()
@@ -67,7 +77,15 @@ impl<'a> Builder<'a> {
             self.terminate(Term::Goto(join));
             self.start(next);
         }
-        let (rv, _, _) = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, want, repr);
+        let rv = match otherwise {
+            DescribedMiss::Undefined => {
+                self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, want, repr).0
+            }
+            DescribedMiss::Runtime => {
+                let key = Operand::Const(Const::Str(self.intern(prop)));
+                self.rt_call("ts_unknown_member", vec![subject.clone(), key], Ty::Unknown, Repr::F64)
+            }
+        };
         self.emit(StmtKind::Assign(Place::Local(out), rv));
         self.terminate(Term::Goto(join));
         self.start(join);
@@ -1253,6 +1271,15 @@ impl<'a> Builder<'a> {
             return Ok(self.convert(rv, Ty::Unknown, Repr::F64, &ty, repr));
         }
         if base == Ty::Unknown && self.a.any_reads.contains(&node) {
+            // A class instance or a layout in the box is asked by its id,
+            // which the runtime's read cannot do: `(err as any).message` is
+            // the error's message and not `undefined`.
+            let declared = self.a.described.iter()
+                .any(|t| matches!(t, Ty::Class(_) | Ty::Shape(_)) && self.a.member_has_field(t, prop));
+            if declared {
+                let (rv, t, r) = self.described_member_read(&o, &Ty::Unknown, prop, node, span, DescribedMiss::Runtime)?;
+                return Ok(self.convert(rv, t, r, &ty, repr));
+            }
             let key = Operand::Const(Const::Str(self.intern(prop)));
             let rv = self.rt_call("ts_unknown_member", vec![o, key], Ty::Unknown, Repr::F64);
             return Ok(self.convert(rv, Ty::Unknown, Repr::F64, &ty, repr));
@@ -1408,7 +1435,7 @@ impl<'a> Builder<'a> {
                 // a layout that declares the member, and `undefined` from any
                 // other, which is node's read of a property an object lacks.
                 if member == Ty::Described {
-                    return b.described_member_read(&subject, &base, prop, node, span);
+                    return b.described_member_read(&subject, &base, prop, node, span, DescribedMiss::Undefined);
                 }
                 // `typeof x.a === "number"` types this read as what survived
                 // it and leaves `x` every member it was, so a member it ruled
