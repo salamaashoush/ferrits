@@ -566,7 +566,9 @@ void ts_str_drop(TsString *s) {
 // `parMap`'s array, which is short and so is flattened where it is built;
 // `parReduce(words, "", (a, b) => a + b)` builds a rope whose right child is
 // one, and it freed the source array's elements out from under it.
-static void str_object_free(TsString *s);
+// Out of line and cold: its table is thread-local, and inlined, the release
+// of every string looked the table up in its prologue on Darwin.
+__attribute__((noinline, cold)) static void str_object_free(TsString *s);
 
 __attribute__((noinline)) static void str_free(TsString *s) {
   while (s) {

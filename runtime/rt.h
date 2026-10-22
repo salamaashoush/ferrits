@@ -1086,13 +1086,20 @@ void tsi_threads_will_start(void);
 // main thread is the only one and asks nothing.
 extern int tsi_threads_started;
 int tsi_on_main_slow(void);
-static inline int tsi_on_main(void) {
-  return !__atomic_load_n(&tsi_threads_started, __ATOMIC_RELAXED) || tsi_on_main_slow();
-}
+// The thread-local half is out of line: an address in a select is computed
+// on both arms, and `str_free` called four descriptors in its prologue to
+// throw three of their answers away. The declaration after the body is what
+// the semicolon at the use closes.
 #define TSI_PER_THREAD(type, name, ...) \
   static type name##_main = __VA_ARGS__; \
-  static _Thread_local type name##_tls = __VA_ARGS__
-#define TSI_HERE(name) (tsi_on_main() ? &name##_main : &name##_tls)
+  static _Thread_local type name##_tls = __VA_ARGS__; \
+  __attribute__((noinline, cold)) static type *name##_threaded(void) { \
+    return tsi_on_main_slow() ? &name##_main : &name##_tls; \
+  } \
+  static type *name##_threaded(void)
+#define TSI_HERE(name) \
+  (__builtin_expect(!__atomic_load_n(&tsi_threads_started, __ATOMIC_RELAXED), 1) ? &name##_main \
+                                                                                 : name##_threaded())
 
 // A buffer large enough to hold a file. Safe from any thread, unlike every
 // other allocator here, because a pool thread fills the buffer a file read
