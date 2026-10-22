@@ -480,12 +480,35 @@ const NODE_BUILTINS: &[&str] = &[
 /// shape. It is the same move `.json` already makes one level up, where a
 /// document becomes `const json = ...; export default json;` as text.
 ///
-/// A function, a class or an identifier is left alone: each already names
-/// something, which is why those worked.
+/// A function or a class is left alone, and so is an identifier naming one
+/// declared in the file: each already names something. An identifier naming
+/// a variable is rewritten like any expression, the default export being the
+/// value it held at that line.
 fn name_default_exports<'a>(program: &mut Program<'a>, alloc: &'a Allocator) {
     use oxc_ast::builder::AstBuilder;
+    // A class or a function declared here is a name already, and a copy of it
+    // under another would be a variable holding a constructor rather than the
+    // class: `instanceof`, `new` over a generic one and its statics all read
+    // the class. A variable is copied, `export default x` being the value `x`
+    // held then and not a binding that follows it.
+    let mut declared: Vec<&str> = Vec::new();
+    for stmt in program.body.iter() {
+        let decl = match stmt {
+            Statement::ExportDeclaration(e) => Some(&e.declaration),
+            other => other.as_declaration(),
+        };
+        match decl {
+            Some(Declaration::ClassDeclaration(c)) => declared.extend(c.id.as_ref().map(|i| i.name.as_str())),
+            Some(Declaration::FunctionDeclaration(f)) => declared.extend(f.id.as_ref().map(|i| i.name.as_str())),
+            _ => {}
+        }
+    }
+    let unnamed = |d: &ExportDefaultDeclaration<'_>| {
+        d.declaration.is_expression()
+            && !matches!(&d.declaration, ExportDefaultDeclarationKind::Identifier(i) if declared.contains(&i.name.as_str()))
+    };
     let has_expr = program.body.iter().any(|s| {
-        matches!(s, Statement::ExportDefaultDeclaration(d) if d.declaration.is_expression())
+        matches!(s, Statement::ExportDefaultDeclaration(d) if unnamed(d))
     });
     if !has_expr {
         return;
@@ -498,6 +521,10 @@ fn name_default_exports<'a>(program: &mut Program<'a>, alloc: &'a Allocator) {
             out.push(stmt);
             continue;
         };
+        if !unnamed(&d) {
+            out.push(Statement::ExportDefaultDeclaration(d));
+            continue;
+        }
         let span = d.span;
         let kind = d.unbox().declaration;
         if !kind.is_expression() {
