@@ -121,7 +121,7 @@ impl<'a> Builder<'a> {
                     (None, Some(shape)) if !unwritable && !matches!(field.ty.inner(), Ty::Fn(_)) => {
                         Some(self.witness_rest_setter(&name, &receiver, shape, &field.name, &field.ty))
                     }
-                    (None, None) if matches!(receiver.inner(), Ty::Dict(v) if **v == Ty::Unknown) => {
+                    (None, None) if matches!(receiver.inner(), Ty::Dict(_)) => {
                         Some(self.witness_record_setter(&name, &receiver, &field.name, &field.ty))
                     }
                     _ => None,
@@ -369,7 +369,7 @@ impl<'a> Builder<'a> {
             PropertyAccess::Write => match (held, self.rest_receiver(&receiver)) {
                 (Some(held), _) => self.witness_setter(&name, &receiver, &member, &held, &Ty::Unknown),
                 (None, Some(shape)) => self.witness_rest_setter(&name, &receiver, shape, &member, &Ty::Unknown),
-                (None, None) if matches!(receiver.inner(), Ty::Dict(v) if **v == Ty::Unknown) => {
+                (None, None) if matches!(receiver.inner(), Ty::Dict(_)) => {
                     self.witness_record_setter(&name, &receiver, &member, &Ty::Unknown)
                 }
                 (None, None) => err(self.file, self.span, format!("`{}` has no storage for dynamic property `{member}`", self.a.show(&receiver))),
@@ -692,7 +692,32 @@ impl<'a> Builder<'a> {
                 (RValue::Use(value), Ty::Unknown, Repr::F64)
             }
             // A record's members are its keys, the name a key like any
-            // other.
+            // other, read at what the record holds.
+            // A key the record lacks is `undefined`, which the view's member
+            // always admits; one it holds is converted, and stops where the
+            // view's type says the record cannot hold it.
+            (None, Ty::Dict(v)) if !matches!(v.inner(), Ty::Unknown | Ty::Any) => {
+                let key = Operand::Const(Const::Str(self.intern(member)));
+                let held = (**v).clone().opt();
+                let rv = self.dict_get(recv, key, v, held.clone(), Repr::F64);
+                let read = self.materialise(rv, held.clone(), Repr::F64);
+                let out = self.temp(want.clone(), Repr::F64);
+                let (gone, there, join) = (self.fresh(), self.fresh(), self.fresh());
+                let absent = self.is_nullish(read.clone(), &held);
+                self.terminate(Term::If { cond: absent, then: gone, else_: there });
+                self.start(gone);
+                let (rv, _, _) = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, want, Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                self.terminate(Term::Goto(join));
+                self.start(there);
+                let (rv, t, r) = self.convert(RValue::Use(read), held, Repr::F64, v, Repr::F64);
+                let value = self.materialise(rv, t, r);
+                let (rv, _, _) = self.convert(RValue::Use(value), (**v).clone(), Repr::F64, want, Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                (RValue::Use(Operand::Copy(Place::Local(out))), want.clone(), Repr::F64)
+            }
             (None, Ty::Dict(_)) => {
                 let key = Operand::Const(Const::Str(self.intern(member)));
                 (self.record_value(recv, key), Ty::Unknown, Repr::F64)
@@ -737,8 +762,12 @@ impl<'a> Builder<'a> {
         let (data, taken, _) = self.start_adapter_body(symbol, &target, receiver.clone(), None);
         let recv = Operand::Copy(Place::Local(data));
         let value = Operand::Copy(Place::Local(taken[0]));
-        let (rv, _, _) = self.adapt_one(RValue::Use(value), want.clone(), &Ty::Unknown, Repr::F64);
-        let value = self.materialise(rv, Ty::Unknown, Repr::F64);
+        let held = match receiver.inner() {
+            Ty::Dict(v) => (**v).clone(),
+            _ => Ty::Unknown,
+        };
+        let (rv, _, _) = self.adapt_one(RValue::Use(value), want.clone(), &held, Repr::F64);
+        let value = self.materialise(rv, held, Repr::F64);
         let key = Operand::Const(Const::Str(self.intern(member)));
         self.dict_set(recv, key, value);
         self.terminate(Term::Return(None));

@@ -353,8 +353,19 @@ impl<'a> Infer<'a> {
         }
         // A value whose properties only the run knows hands over every one
         // it has, in its own order.
+        // So does a view: its type names some of the object's properties and
+        // says nothing of the rest. One that may not be there is copied a
+        // declared member at a time, which a layout keeping its own order has
+        // no step for.
         let dynamic = o.properties.iter().any(|p| {
-            matches!(p, ObjectPropertyKind::SpreadProperty(sp) if self.a.dynamic_spreads.contains(&sp.argument.node_id()))
+            matches!(p, ObjectPropertyKind::SpreadProperty(sp)
+                if self.a.dynamic_spreads.contains(&sp.argument.node_id())
+                    || !self.a.conditional_spreads.contains(&sp.argument.node_id())
+                        && types.get(&sp.argument.node_id()).into_iter().flatten().any(|t| match t.inner() {
+                        Ty::Iface(_) => true,
+                        Ty::Shape(i) => self.viewed.borrow().contains(i),
+                        _ => false,
+                    }))
         });
         if dynamic {
             opens.extend(targets.iter().copied());

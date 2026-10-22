@@ -1464,6 +1464,25 @@ static void zstream_drop(void *ctx) {
 static const TsCodecOps zstream_ops = {zstream_step, zstream_finish,
                                        zstream_drop};
 
+// A format the program computed rather than wrote: which of the three it
+// names, or node's `TypeError` for a name neither class has.
+int32_t ts_compression_format(TsString *format, int32_t deflating) {
+  const char *f = format ? tsi_cstr(format) : "undefined";
+  if (strcmp(f, "deflate") == 0) return 0;
+  if (strcmp(f, "gzip") == 0) return 1;
+  if (strcmp(f, "deflate-raw") == 0) return 2;
+  if (strcmp(f, "brotli") == 0) {
+    tsi_throw_named("TypeError", "a brotli CompressionStream is not built: brotli is a second "
+                                 "library and a second format beside zlib");
+  }
+  char msg[512];
+  snprintf(msg, sizeof msg,
+           "Failed to construct '%s': 1st argument '%.400s' is not a valid enum value of type "
+           "CompressionFormat.",
+           deflating ? "CompressionStream" : "DecompressionStream", f);
+  ts_throw(tsi_coded_error("TypeError", "ERR_INVALID_ARG_VALUE", msg), tsi_error_ops);
+}
+
 // `deflating` is which of the two classes this is, and `wrap` which of the
 // three formats. Both are settled at the call: the format is a string literal
 // there, so a name neither class has is a compile error rather than a throw.

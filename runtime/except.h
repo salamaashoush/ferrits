@@ -104,9 +104,6 @@ void *ts_current_exc_unknown(void);
 // handed over travelling in the tagged word. A cursor over a table whose type
 // said nothing of its keys uses it for the same reason a handler does.
 void *ts_exc_unknown_of(void *v, const TsElemOps *ops);
-// A number as an `unknown`: its own eight-byte cell, or `undefined` and
-// `null` for the two payloads an optional number spells them with.
-void *tsi_unknown_num(double v);
 
 void ts_discard_exc(void);
 

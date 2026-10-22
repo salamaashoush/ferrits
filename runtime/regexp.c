@@ -1293,6 +1293,58 @@ const char *tsi_regexp_error(void) {
   return g_regexp_err ? g_regexp_err : "this pattern is not supported";
 }
 
+// `source` as the standard writes it back: text that reads as the same
+// pattern between two slashes. A `/` outside a class is escaped, a line
+// terminator is spelled as its escape, and no text at all is `(?:)`, which is
+// what a pattern built from a string needs and a literal already is.
+static TsString *escaped_source(TsString *source) {
+  const char *d = ts_str_flatten(source);
+  size_t n = (size_t)source->len;
+  if (n == 0) return ts_str_new_lit("(?:)");
+  int needs = 0;
+  for (size_t i = 0; i < n && !needs; i++) {
+    unsigned char c = (unsigned char)d[i];
+    needs = c == '/' || c == '\n' || c == '\r' || (c == 0xE2 && i + 2 < n && (unsigned char)d[i + 1] == 0x80
+                                                    && ((unsigned char)d[i + 2] == 0xA8 || (unsigned char)d[i + 2] == 0xA9));
+  }
+  if (!needs) {
+    ts_str_dup(source);
+    return source;
+  }
+  TsBuf b = {NULL, 0, 0};
+  int in_class = 0;
+  for (size_t i = 0; i < n; i++) {
+    char c = d[i];
+    if (c == '\\' && i + 1 < n && d[i + 1] != '\n' && d[i + 1] != '\r') {
+      tsi_buf_put(&b, d + i, 2);
+      i++;
+      continue;
+    }
+    if (c == '\n') { tsi_buf_put(&b, "\\n", 2); continue; }
+    if (c == '\r') { tsi_buf_put(&b, "\\r", 2); continue; }
+    if ((unsigned char)c == 0xE2 && i + 2 < n && (unsigned char)d[i + 1] == 0x80
+        && ((unsigned char)d[i + 2] == 0xA8 || (unsigned char)d[i + 2] == 0xA9)) {
+      tsi_buf_put(&b, (unsigned char)d[i + 2] == 0xA8 ? "\\u2028" : "\\u2029", 6);
+      i += 2;
+      continue;
+    }
+    if (c == '[') in_class = 1;
+    else if (c == ']') in_class = 0;
+    else if (c == '/' && !in_class) {
+      tsi_buf_put(&b, "\\/", 2);
+      continue;
+    }
+    tsi_buf_put(&b, &c, 1);
+  }
+  size_t len = b.len;
+  char *bytes = tsi_bump_k(len + 1, TS_K_STR_DATA);
+  memcpy(bytes, b.data, len);
+  bytes[len] = 0;
+  free(b.data);
+  int64_t u16 = tsi_utf8_measure(bytes, len);
+  return tsi_str_known(bytes, (int64_t)len, u16 < 0 ? (int64_t)len : u16);
+}
+
 // The flags as a program reads them back: alphabetical, whatever order they
 // were written in. `new RegExp("a", "mig").flags` is "gim" in node, so keeping
 // the string the caller passed would answer differently for the same pattern.
@@ -1344,8 +1396,7 @@ TsRegExp *ts_regexp_new_compiled(TsString *source, TsString *flags, void *fn, in
       default: break;
     }
   }
-  ts_str_dup(source);
-  r->source = source;
+  r->source = escaped_source(source);
   r->flags_text = canon_flags(r);
   return r;
 }
@@ -1410,8 +1461,7 @@ static TsRegExp *lre_try(TsString *source, TsString *flags) {
       q += l + LRE_GROUP_NAME_TRAILER_LEN;
     }
   }
-  ts_str_dup(source);
-  r->source = source;
+  r->source = escaped_source(source);
   r->flags_text = canon_flags(r);
   return r;
 }
@@ -1544,8 +1594,7 @@ TsRegExp *tsi_regexp_try(TsString *source, TsString *flags) {
   find_prefix(r);
   find_line_start(r);
   find_anchored(r);
-  ts_str_dup(source);
-  r->source = source;
+  r->source = escaped_source(source);
   r->flags_text = canon_flags(r);
   return r;
 }

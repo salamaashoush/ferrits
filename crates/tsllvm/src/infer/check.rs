@@ -1413,6 +1413,38 @@ impl<'a> Infer<'a> {
     /// layout's values are witnesses, so every narrower layout the prefix
     /// rule let one of them into holds a witness too, and so does every
     /// layout that is the same field list under another index.
+    /// A union of a class and a layout of data members is narrowed to the
+    /// layout by a test of a name the class lacks, `"getResponse" in err`
+    /// over `Error | HTTPResponseError`: what passes is an object of a class
+    /// under it that has the members, which only a view can stand for. So a
+    /// layout beside a class some instance of a class under it satisfies is
+    /// made one.
+    pub(super) fn view_class_members(&self) {
+        let relation = self.type_relation();
+        for sum in &self.a.sums {
+            let classes: Vec<&String> = sum.members.iter().filter_map(|m| match m {
+                Ty::Class(c) => Some(c),
+                _ => None,
+            }).collect();
+            if classes.is_empty() {
+                continue;
+            }
+            for member in &sum.members {
+                let Ty::Shape(shape) = member else { continue };
+                for base in &classes {
+                    for class in &self.a.class_order {
+                        if class != *base
+                            && self.a.instantiated.contains(class)
+                            && Self::derives_from(&self.a, class, base)
+                        {
+                            relation.views(&Ty::Class(class.clone()), *shape, false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn viewed_closed(&self, widened: &HashMap<u32, Vec<u32>>) -> HashSet<u32> {
         let mut viewed: HashSet<u32> = self.viewed.borrow().clone();
         if viewed.is_empty() {

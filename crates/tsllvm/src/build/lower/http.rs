@@ -80,10 +80,28 @@ impl<'a> Builder<'a> {
                 ),
             );
         }
+        self.fill_pairs(into, value, ty, span, &PairSink::HEADERS)
+    }
+
+    /// The pairs an init names, appended to a list of names and values: a
+    /// list of the same kind, a record, an array of `[name, value]`, an
+    /// object of strings, or a union of those.
+    pub(in crate::build) fn fill_pairs(
+        &mut self,
+        into: &Operand,
+        value: Operand,
+        ty: &Ty,
+        span: Span,
+        sink: &PairSink,
+    ) -> R<()> {
         self.where_present(value, ty, |b, value, held| {
             match held {
-                Ty::Headers => b.eval("ts_headers_fill_from", vec![into.clone(), value]),
-                Ty::Dict(_) => b.eval("ts_headers_fill_record", vec![into.clone(), value]),
+                same if *same == sink.same => b.eval(sink.from, vec![into.clone(), value]),
+                Ty::Dict(_) => b.eval(sink.record, vec![into.clone(), value]),
+                // Lists of two, which the runtime holds to their length.
+                Ty::Array(pair) if matches!(pair.inner(), Ty::Array(_)) => {
+                    b.eval(sink.lists, vec![into.clone(), value]);
+                }
                 Ty::Array(pair) => {
                     let Ty::Tuple(items) = &**pair else { return Ok(()) };
                     // A pair is given a layout wherever a program writes
@@ -105,7 +123,7 @@ impl<'a> Builder<'a> {
                             let load = RValue::Load(Place::Field { base, index, owner: FieldOwner::Tuple(layout) });
                             entry.push(b.into_temp(load, Ty::Str, Repr::F64));
                         }
-                        b.eval("ts_headers_fill", entry);
+                        b.eval(sink.pair, entry);
                         Ok(())
                     })?;
                 }
@@ -116,11 +134,11 @@ impl<'a> Builder<'a> {
                     let rv = b.dict_new(&Ty::Str, record.clone());
                     let entries = b.into_temp(rv, record, Repr::F64);
                     b.layout_into_record(&entries, &value, *layout, &Ty::Str, span)?;
-                    b.eval("ts_headers_fill_record", vec![into.clone(), entries]);
+                    b.eval(sink.record, vec![into.clone(), entries]);
                 }
                 sum @ Ty::Sum(_) => {
                     b.dispatch_members(value, sum, Ty::Void, Repr::Int, span, |b, member, held| {
-                        b.fill_headers(into, member, &held, span, what)?;
+                        b.fill_pairs(into, member, &held, span, sink)?;
                         Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
                     })?;
                 }
@@ -262,6 +280,17 @@ impl<'a> Builder<'a> {
         }
         let rv = self.rt_call("ts_msg_headers", vec![res.clone()], Ty::Headers, Repr::F64);
         let hs = self.into_temp(rv, Ty::Headers, Repr::F64);
+        // The standard fills the init first and adds the body's type after
+        // it where the init named none, so a type the init names takes its
+        // own place in the order and the body's goes to the end.
+        let names_type = o.properties.iter().any(|p| {
+            matches!(p, ObjectPropertyKind::ObjectProperty(p)
+                if p.key.static_name().is_some_and(|n| n.eq_ignore_ascii_case("content-type")))
+        });
+        if names_type {
+            let key = Operand::Const(Const::Str(self.intern("content-type")));
+            self.eval("ts_headers_delete", vec![hs.clone(), key]);
+        }
         for p in &o.properties {
             let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
             let Some(name) = p.key.static_name() else { continue };
@@ -275,6 +304,9 @@ impl<'a> Builder<'a> {
                 Repr::Int,
             );
             self.emit(StmtKind::Eval(call));
+        }
+        if !names_type {
+            self.eval("ts_response_type_last", vec![res.clone()]);
         }
         Ok(())
     }
@@ -861,4 +893,31 @@ pub fn msg_set_timeout<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Re
     let call = b.rt_call("ts_socket_set_timeout", vec![sock, ms], Ty::Void, Repr::Int);
     b.emit(StmtKind::Eval(call));
     Ok((RValue::Use(recv), cx.recv_ty.clone(), cx.repr))
+}
+
+/// Where `fill_pairs` puts what it reads: the helper taking another list of
+/// the same kind, the one taking a record, and the one taking a pair.
+pub(in crate::build) struct PairSink {
+    pub same: Ty,
+    pub from: &'static str,
+    pub record: &'static str,
+    pub pair: &'static str,
+    pub lists: &'static str,
+}
+
+impl PairSink {
+    pub const HEADERS: PairSink = PairSink {
+        same: Ty::Headers,
+        from: "ts_headers_fill_from",
+        record: "ts_headers_fill_record",
+        pair: "ts_headers_fill",
+        lists: "ts_headers_fill_lists",
+    };
+    pub const PARAMS: PairSink = PairSink {
+        same: Ty::SearchParams,
+        from: "ts_params_fill_from",
+        record: "ts_params_fill_record",
+        pair: "ts_params_append",
+        lists: "ts_params_fill_lists",
+    };
 }

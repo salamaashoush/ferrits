@@ -123,9 +123,20 @@ impl<'a> Infer<'a> {
             Ty::TypedArray(_) => Some(Ty::Num),
             Ty::Str => Some(Ty::Str),
             Ty::Map(k, v) => Some(Ty::tuple(vec![(**k).clone(), (**v).clone()])),
+            Ty::SearchParams | Ty::Headers => Some(Ty::tuple(vec![Ty::Str, Ty::Str])),
+            Ty::FormData(value) => Some(Ty::tuple(vec![Ty::Str, Ty::Sum(*value)])),
+            Ty::MatchResult => Some(Ty::Str),
             Ty::Class(c) => self.a.iterator_method(c, false).map(|(_, e)| e),
             _ => None,
         }
+    }
+
+    /// `iterable_elem` for a walk that cannot await a step.
+    pub(super) fn sync_iterable_elem(&self, t: &Ty) -> Option<Ty> {
+        if matches!(t.inner(), Ty::AsyncGen(_)) {
+            return None;
+        }
+        self.iterable_elem(t)
     }
 
     /// What a union of iterables hands over, a member at a time: each member's
@@ -425,7 +436,7 @@ impl<'a> Infer<'a> {
                 // at the bounds, so the instance is only taken where every
                 // value it passes or answers converts to that one: the same
                 // type, or a parameter the bounds left `unknown`.
-                let fits = ft.ret == declared.ret
+                let fits = (ft.ret == declared.ret || matches!((ft.ret.inner(), declared.ret.inner()), (Ty::Tuple(_), Ty::Tuple(_))))
                     && ft.params.len() == declared.params.len()
                     && ft.params.iter().zip(&declared.params).all(|(got, erased)| got == erased || *erased.inner() == Ty::Unknown);
                 if !closed || !fits {

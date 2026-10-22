@@ -646,6 +646,115 @@ static TsString *call_replacer(TsClosureRef c, int32_t n, TsString **g, double a
   }
 }
 
+// The replacer over a pattern built at run time. Its arguments past the match
+// are `any`s whose meaning the pattern's group count decides as it runs: each
+// group, then the offset, the subject and, where a group is named, the groups.
+// The callback takes `nparams` of them, the match included, as words.
+#define TS_RE_DYN_MAX_PARAMS 8
+
+static TsString *call_dyn_replacer(TsClosureRef c, int32_t n, void **a) {
+  void *e = c.env;
+  typedef TsString *R;
+  switch (n) {
+    case 1: return ((R(*)(void *, void *, int64_t))c.code)(e, a[0], 1);
+    case 2: return ((R(*)(void *, void *, void *, int64_t))c.code)(e, a[0], a[1], 2);
+    case 3: return ((R(*)(void *, void *, void *, void *, int64_t))c.code)(e, a[0], a[1], a[2], 3);
+    case 4:
+      return ((R(*)(void *, void *, void *, void *, void *, int64_t))c.code)(e, a[0], a[1], a[2], a[3], 4);
+    case 5:
+      return ((R(*)(void *, void *, void *, void *, void *, void *, int64_t))c.code)(e, a[0], a[1], a[2], a[3],
+                                                                                  a[4], 5);
+    case 6:
+      return ((R(*)(void *, void *, void *, void *, void *, void *, void *, int64_t))c.code)(
+          e, a[0], a[1], a[2], a[3], a[4], a[5], 6);
+    case 7:
+      return ((R(*)(void *, void *, void *, void *, void *, void *, void *, void *, int64_t))c.code)(
+          e, a[0], a[1], a[2], a[3], a[4], a[5], a[6], 7);
+    default:
+      return ((R(*)(void *, void *, void *, void *, void *, void *, void *, void *, void *, int64_t))c.code)(
+          e, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], 8);
+  }
+}
+
+static void *dyn_group(TsString *s, const int64_t *caps, int32_t k) {
+  int64_t a = caps[2 * k], b = caps[2 * k + 1];
+  return a < 0 ? NULL : tsi_unknown(tsi_str_sub(s, a, b), TSI_UNK_STR);
+}
+
+TsString *ts_re_replace_dyn_fn(TsString *s, TsRegExp *rx, void *closure, int32_t nparams,
+                               int32_t global) {
+  if (!s || !closure) return s;
+  if (nparams < 1) nparams = 1;
+  if (nparams > TS_RE_DYN_MAX_PARAMS) nparams = TS_RE_DYN_MAX_PARAMS;
+  TsClosureRef c = *(TsClosureRef *)closure;
+  const char *d = ts_str_flatten(s);
+  int64_t len = s->len;
+  int32_t ngroups = tsi_regexp_groups(rx);
+  const char *names = tsi_regexp_names(rx);
+  int64_t caps[2 + 2 * TS_RE_MAX_CAPS];
+  ReBuf out = {0};
+  int64_t at = 0;
+  int any = 0;
+  while (at <= len) {
+    int64_t start = re_run(NULL, rx, s, d, at, caps);
+    if (start < 0) break;
+    any = 1;
+    re_put(&out, d + at, (size_t)(start - at));
+    void *args[TS_RE_DYN_MAX_PARAMS] = {0};
+    args[0] = tsi_str_sub(s, caps[0], caps[1]);
+    for (int32_t i = 1; i < nparams; i++) {
+      int32_t k = i;
+      if (k <= ngroups) {
+        args[i] = dyn_group(s, caps, k);
+      } else if (k == ngroups + 1) {
+        args[i] = tsi_unknown_num((double)tsi_str_u16_at(s, caps[0]));
+      } else if (k == ngroups + 2) {
+        ts_str_dup(s);
+        args[i] = tsi_unknown(s, TSI_UNK_STR);
+      } else if (k == ngroups + 3 && names) {
+        TsMap *g = ts_map_new(1, &ts_elem_str, tsi_unknown_ops);
+        tsi_map_null_proto(g);
+        const char *p = names;
+        for (int32_t gi = 0; gi <= ngroups; gi++) {
+          size_t n = strlen(p);
+          if (n && gi > 0) {
+            char *kb = tsi_bump_k(n + 1, TS_K_STR_DATA);
+            memcpy(kb, p, n + 1);
+            TsString *key = tsi_str_known(kb, (int64_t)n, tsi_utf8_measure(kb, n));
+            uint64_t *slot = ts_map_insert(g, 0, key);
+            *slot = tsi_ptr_word(dyn_group(s, caps, gi));
+            ts_str_drop(key);
+          }
+          p += n + 1;
+        }
+        args[i] = tsi_unknown(g, TSI_UNK_REC);
+      }
+    }
+    TsString *rep = call_dyn_replacer(c, nparams, args);
+    if (rep) {
+      re_put(&out, ts_str_flatten(rep), (size_t)rep->len);
+      ts_str_drop(rep);
+    }
+    ts_str_drop(args[0]);
+    for (int32_t i = 1; i < nparams; i++) {
+      if (args[i]) tsi_unknown_ops->drop(args[i]);
+    }
+    int64_t nxt = after(d, len, start, caps[1]);
+    if (caps[1] == start && nxt <= len && nxt > start) {
+      re_put(&out, d + start, (size_t)(nxt - start));
+    }
+    at = nxt;
+    if (!global) break;
+  }
+  if (!any) {
+    if (out.cap) tsi_bump_free(out.data, out.cap);
+    ts_str_dup(s);
+    return s;
+  }
+  if (at < len) re_put(&out, d + at, (size_t)(len - at));
+  return re_take(&out);
+}
+
 TsString *ts_re_replace_fn(TsString *s, void *fn, TsRegExp *rx, int32_t ngroups, void *closure,
                            int32_t global) {
   if (!s || !closure) return s;

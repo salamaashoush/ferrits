@@ -48,4 +48,5 @@ pub(super) static MEMBERS: &[Rt] = &[
     // arguments are settled at the call: the format is a string literal there,
     // so a name neither class has is a compile error naming it.
     rt("ts_compression_stream_new", "ptr", &["i32", "i32"], Flag::NOUNWIND),
+    rt("ts_compression_format", "i32", &["ptr", "i32"], Flag::NONE),
 ];

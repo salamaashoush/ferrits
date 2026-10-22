@@ -8565,14 +8565,12 @@ impl<'a> Infer<'a> {
             return;
         }
         let mut found: Vec<(String, Ty)> = Vec::new();
-        let system = self.a.classes.contains_key(ERRNO_ERROR)
+        let mut system = self.a.classes.contains_key(ERRNO_ERROR)
             || self.graph.units.iter().any(|u| u.ambient.is_none() && u.source.contains("ErrnoException"));
-        if system {
-            found.extend(ERRNO_FIELDS.iter().map(|&(name, kind)| (name.to_string(), kind.ty())));
-        }
         for f in self.code.clone() {
             self.file = f;
             let mut writes: Vec<(NodeId, Span, Vec<NodeId>)> = Vec::new();
+            let mut codes: Vec<(NodeId, Option<NodeId>)> = Vec::new();
             let mut stores: Vec<(NodeId, NodeId, Span, String)> = Vec::new();
             for node in self.sem().nodes().iter() {
                 match node.kind() {
@@ -8595,7 +8593,26 @@ impl<'a> Infer<'a> {
                         let AssignmentTarget::StaticMemberExpression(m) = &a.left else { continue };
                         stores.push((m.object.node_id(), m.node_id(), m.span, m.property.name.to_string()));
                     }
+                    // A `code` read off an error, or off a value of no
+                    // known type asserted to something that has one, may be
+                    // the one the runtime's own errors carry beside the
+                    // system ones' fields: `(e as { code?: string }).code` is
+                    // `ERR_INVALID_TUPLE` off one.
+                    oxc_ast::AstKind::StaticMemberExpression(m) if m.property.name == "code" => {
+                        let asserted = match m.object.without_parentheses() {
+                            Expression::TSAsExpression(a) => Some(a.expression.node_id()),
+                            Expression::TSTypeAssertion(a) => Some(a.expression.node_id()),
+                            _ => None,
+                        };
+                        codes.push((m.object.node_id(), asserted));
+                    }
                     _ => {}
+                }
+            }
+            for (object, asserted) in codes {
+                let untyped = asserted.is_some_and(|inner| self.checked_is_untyped(inner));
+                if untyped || self.checked_is_error(object) {
+                    system = true;
                 }
             }
             for (target, span, sources) in writes {
@@ -8613,6 +8630,9 @@ impl<'a> Infer<'a> {
                     found.push((name, t));
                 }
             }
+        }
+        if system {
+            found.splice(0..0, ERRNO_FIELDS.iter().map(|&(name, kind)| (name.to_string(), kind.ty())));
         }
         let error = self.a.classes.get_mut("Error").expect("registered Error");
         for (name, ty) in found {

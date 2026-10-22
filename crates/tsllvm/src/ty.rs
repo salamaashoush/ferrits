@@ -2511,6 +2511,16 @@ pub fn abi_same(a: &Ty, b: &Ty, t: crate::target::Target) -> bool {
 /// call's and traps on any difference. So there a body declaring fewer
 /// parameters than the slot passes goes behind an adapter, which keeps its
 /// identity through `TsClosureRef.identity` the way every adapter does.
+/// Whether a value of one member of a tagged type is the word another member
+/// holds, so that moving it between the two is a retag: a function is called
+/// through its entry, and two signatures with different entries are two words.
+pub fn member_word_same(a: &Ty, b: &Ty, t: crate::target::Target) -> bool {
+    match (a, b) {
+        (Ty::Fn(x), Ty::Fn(y)) => fn_abi_same(x, y, t),
+        _ => true,
+    }
+}
+
 pub fn fn_abi_same(a: &FnTy, b: &FnTy, t: crate::target::Target) -> bool {
     // A body may declare fewer parameters than the slot passes and the extra
     // ones are simply ignored, which is what a JavaScript callback does and
@@ -2531,7 +2541,9 @@ pub fn fn_abi_same(a: &FnTy, b: &FnTy, t: crate::target::Target) -> bool {
     let rest_layout = !a.rest || !b.rest || a.params.last() == b.params.last();
     // A receiver is a parameter ahead of the rest, so an entry taking one
     // and an entry taking none are two ABIs however the parameters agree.
-    a.this_param.is_some() == b.this_param.is_some()
+    // `Function` is called with its arguments packed, whatever it holds.
+    a.any == b.any
+        && a.this_param.is_some() == b.this_param.is_some()
         && a.rest == b.rest
         && rest_layout
         && widths

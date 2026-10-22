@@ -171,6 +171,14 @@ impl<'a> Builder<'a> {
             Statement::ContinueStatement(s) => self.continue_stmt(s),
             Statement::ThrowStatement(s) => {
                 let (rv, ty, repr) = self.expr(&s.argument)?;
+                // A view travels as the object behind it. Thrown as itself, a
+                // `catch` would find a box of the view where it reads the
+                // object's own type.
+                let (rv, ty, repr) = if matches!(ty.inner(), Ty::Iface(_)) {
+                    self.convert(rv, ty, repr, &Ty::Unknown, Repr::F64)
+                } else {
+                    (rv, ty, repr)
+                };
                 let o = self.owned(rv, ty, repr);
                 self.used_rt.insert("ts_throw");
                 // A throw caught by a `try` in this same function reaches that
@@ -2411,37 +2419,9 @@ impl<'a> Builder<'a> {
                 let v = self.materialise(rv, arr_ty.clone(), Repr::F64);
                 (v, arr_ty)
             }
-            // A query walks as its pairs, which is the same zip a `Map` gets
-            // over a different pair of helpers.
-            Ty::SearchParams => {
-                let pair = Ty::tuple(vec![Ty::Str, Ty::Str]);
-                let arr_ty = Ty::Array(Arc::new(pair));
-                let rv = self.zip_entries(
-                    subject,
-                    "ts_params_keys",
-                    "ts_params_values",
-                    &Ty::Str,
-                    &Ty::Str,
-                    s.span,
-                )?;
-                let val = self.materialise(rv, arr_ty.clone(), Repr::F64);
-                (val, arr_ty)
-            }
-            // The same pairs `entries()` answers, in the standard's order:
-            // sorted by name, joined, `set-cookie` a row at a time.
-            Ty::Headers => {
-                let pair = Ty::tuple(vec![Ty::Str, Ty::Str]);
-                let arr_ty = Ty::Array(Arc::new(pair));
-                let rv = self.zip_entries(
-                    subject,
-                    "ts_headers_keys",
-                    "ts_headers_values",
-                    &Ty::Str,
-                    &Ty::Str,
-                    s.span,
-                )?;
-                let val = self.materialise(rv, arr_ty.clone(), Repr::F64);
-                (val, arr_ty)
+            Ty::Headers | Ty::SearchParams => {
+                let pairs = self.name_value_pairs(subject.clone(), &subject_ty, s.span)?;
+                pairs.expect("a type with name and value pairs")
             }
             _ => (subject, subject_ty),
         };

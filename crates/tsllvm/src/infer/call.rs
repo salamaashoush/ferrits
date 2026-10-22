@@ -2770,22 +2770,24 @@ impl<'a> Infer<'a> {
         //
         // Both answer the `TransformStream<Uint8Array, Uint8Array>` this
         // compiler already has, so `readable`, `writable` and `pipeThrough`
-        // are the members they already were. The format has to be written out:
-        // a computed one has no decidable class here and would be a throw at
-        // run time where this is a compile error naming it.
+        // are the members they already were. A format written out is settled
+        // here; a computed one is read as the program runs, and a name neither
+        // class has is node's `TypeError` there.
         if cname == "CompressionStream" || cname == "DecompressionStream" {
             match n.arguments.first().and_then(|a| a.as_expression()) {
                 Some(e) => {
                     let got = self.tc_expr(e, Some(&Ty::Str));
                     self.check_assign(e.span(), &got, &Ty::Str);
-                    if compression_format(e).is_none() {
-                        self.err(
-                            e.span(),
-                            format!(
-                                "`new {cname}` takes \"gzip\", \"deflate\" or \
-                                 \"deflate-raw\" written out here"
-                            ),
-                        );
+                    // A name written out is settled here, and one neither
+                    // class has, or the one this compiler does not build, is
+                    // refused here rather than thrown as the program runs.
+                    if matches!(e.without_parentheses(), Expression::StringLiteral(_)) && compression_format(e).is_none() {
+                        let why = if written_name(e).as_deref() == Some("brotli") {
+                            "; brotli is a second library and a second format, and is not built"
+                        } else {
+                            ""
+                        };
+                        self.err(e.span(), format!("`new {cname}` takes \"gzip\", \"deflate\" or \"deflate-raw\"{why}"));
                     }
                 }
                 None => self.err(n.span, format!("`new {cname}` needs its format")),
@@ -3632,7 +3634,11 @@ impl<'a> Infer<'a> {
             for i in 0..most {
                 if let Some(e) = n.arguments.get(i).and_then(|a| a.as_expression()) {
                     let got = self.tc_expr(e, Some(&Ty::Str));
-                    if got.inner() != &Ty::Str {
+                    // A query's pairs may be given rather than parsed: the
+                    // forms a header list is filled from, or another query.
+                    let pairs = cname == "URLSearchParams"
+                        && (got.inner() == &Ty::SearchParams || (got.inner() != &Ty::Headers && self.a.fills_headers(&got)));
+                    if got.inner() != &Ty::Str && !pairs {
                         self.err(
                             e.span(),
                             format!("`new {cname}` takes a string here; this is a {}", self.a.show(&got)),
@@ -6711,16 +6717,10 @@ impl<'a> Infer<'a> {
         // `Array.from([5, 6], (v, i) => v * 100 + i)` came
         // back `5,6`.
         if let Some(cb) = c.arguments.get(1).and_then(|a| a.as_expression()) {
-            let value = match t.inner() {
-                Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) | Ty::Gen(x, ..) => (**x).clone(),
-                Ty::Str => Ty::Str,
-                Ty::TypedArray(p) => p.elem_ty(),
-                // The `{ length: n }` form has no values in
-                // it: node hands the callback `undefined` and
-                // the index, which is what makes the idiom a
-                // range rather than a map.
-                _ => Ty::Undef,
-            };
+            // The `{ length: n }` form has no values in it: node hands the
+            // callback `undefined` and the index, which is what makes the
+            // idiom a range rather than a map.
+            let value = self.sync_iterable_elem(&t).unwrap_or(Ty::Undef);
             // What the map answers is the element the position
             // wants, where it says: `const bins: Bin[] =
             // Array.from({ length }, () => ({ data: [] }))`.
@@ -6775,6 +6775,7 @@ impl<'a> Infer<'a> {
             // A source that never arrives, a branch the narrowing
             // ruled out, makes no array either.
             Ty::Never => Ty::Never,
+            _ if let Some(elem) = self.sync_iterable_elem(&t) => Ty::Array(Arc::new(elem)),
             other => {
                 self.err(e.span(), format!("`Array.from` cannot take a `{}`", self.a.show(other)));
                 Ty::Error
@@ -7625,12 +7626,19 @@ impl<'a> Infer<'a> {
             }
             return self.assemble_union(c.span, returns);
         }
-        let first = &members[0];
-        self.tc_call_args_rest(c, &first.params, first.min_args, first.rest, what);
+        // The arguments are typed against the member taking the most of
+        // them, as `tsc` joins the signatures; one taking fewer is handed the
+        // ones it declares, the rest evaluated and dropped as a JavaScript
+        // function drops them.
+        let widest = members.iter().max_by_key(|m| if m.rest { usize::MAX } else { m.params.len() }).unwrap_or(&members[0]);
+        self.tc_call_args_rest(c, &widest.params, widest.min_args, widest.rest, what);
         let n = c.arguments.len();
-        for m in &members[1..] {
+        for m in members {
+            if std::ptr::eq(m, widest) {
+                continue;
+            }
             let spread = c.arguments.iter().any(|a| a.as_expression().is_none());
-            if !spread && (n < m.min_args || (!m.rest && n > m.params.len())) {
+            if !spread && n < m.min_args {
                 self.err(
                     c.span,
                     format!("a member of this union of functions takes {}..{} argument(s), got {n}", m.min_args, m.params.len()),

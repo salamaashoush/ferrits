@@ -221,6 +221,11 @@ impl TypeRelation<'_> {
         if let (Ty::ReadableStream(_), Ty::ReadableStream(_)) = (m, y) {
             return m != y && self.compatible(m, y);
         }
+        // A function under a signature whose entry is another, a typed one
+        // under `Function` above all: what goes under it is the adapter.
+        if let (Ty::Fn(f), Ty::Fn(g)) = (m, y) {
+            return m != y && !crate::ty::fn_abi_same(f, g, self.a.target) && self.compatible(m, y);
+        }
         m != y && layout(y) && (layout(m) || matches!(y, Ty::Iface(_))) && self.compatible(m, y)
     }
 
@@ -577,7 +582,13 @@ impl TypeRelation<'_> {
             // A class or a witness into a layout of data members: never a
             // prefix, a class keeping its methods in a table and a witness
             // its value behind one, so a view is the one way in.
+            // A record is the same: its keys are what the layout's members
+            // read, and only a layout whose properties are all optional can
+            // be one, since a record says nothing of which keys it holds.
             (Ty::Class(_) | Ty::Iface(_) | Ty::Module(_), Ty::Shape(b)) => self.views(got, *b, false),
+            (Ty::Dict(_), Ty::Shape(b)) if self.a.shapes[*b as usize].fields.iter().all(|f| f.optional && !matches!(f.ty.inner(), Ty::Fn(_))) => {
+                self.views(got, *b, false)
+            }
             // A class itself where a layout of its statics is wanted: a
             // constructor is a function and keeps them nowhere a layout
             // reads, so it goes in as a view too, each member answered by
@@ -693,6 +704,11 @@ impl TypeRelation<'_> {
                         // `boolean | undefined`: the call answers `undefined`
                         // through the adapter, which is what it answers.
                         || (a.ret == Ty::Void && b.ret.nullish().is_some_and(|n| n.undef))
+                        // A promise of nothing is only awaited, so a promise
+                        // of anything is one: a call through `Function` hands
+                        // `() => dispatch(i + 1)` to a `Next`. The promise
+                        // carries its own value's counting either way.
+                        || matches!((&a.ret, &b.ret), (Ty::Promise(_), Ty::Promise(v)) if **v == Ty::Void)
                         || self.compatible(&a.ret, &b.ret))
             }
             _ => false,
@@ -729,7 +745,7 @@ impl TypeRelation<'_> {
     /// slot calls on it: `interface P { m: () => number }` takes a class
     /// with `m()` as `tsc` does. Answering yes makes `b` a view for the
     /// whole program, which the next pass of the analysis reads.
-    fn views(&self, got: &Ty, b: u32, narrowing: bool) -> bool {
+    pub(crate) fn views(&self, got: &Ty, b: u32, narrowing: bool) -> bool {
         if self.no_views {
             return false;
         }
@@ -960,6 +976,14 @@ impl TypeRelation<'_> {
                     && (self.compatible(&g.ret, &w.ret) || self.asserted(&g.ret, &w.ret).is_some()) =>
             {
                 Some(Asserted::Widened)
+            }
+            // A value read as one member of a tagged type, `f as Handler`
+            // where the handler is one arm of a union of signatures: the
+            // member it reads as is the one it goes under.
+            (g, Ty::Sum(_)) if !matches!(g, Ty::Sum(_) | Ty::Union(_) | Ty::Unknown | Ty::Any | Ty::Described) => {
+                self.members_of(want).into_iter()
+                    .filter(|member| !matches!(member, Ty::Described | Ty::Null | Ty::Undef))
+                    .find_map(|member| self.asserted(g, &member).map(|read| Asserted::Into(member, Box::new(read))))
             }
             (Ty::Sum(_) | Ty::Union(_), _) => {
                 let members: Vec<(Ty, Asserted)> = self.members_of(got).into_iter()
@@ -1429,6 +1453,8 @@ pub(crate) enum Asserted {
     Positions(Vec<Asserted>),
     /// What a promise settles with, read where it is awaited.
     Settled,
+    /// The value read as this member of a tagged type, and put under it.
+    Into(Ty, Box<Asserted>),
 }
 
 impl Asserted {
@@ -1443,7 +1469,8 @@ impl Asserted {
             | Asserted::Members(_)
             | Asserted::Each(_)
             | Asserted::Positions(_)
-            | Asserted::Settled => true,
+            | Asserted::Settled
+            | Asserted::Into(..) => true,
         }
     }
 }

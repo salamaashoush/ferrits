@@ -2130,6 +2130,13 @@ impl<'a> Builder<'a> {
             }
         }
         let (rv, at, ar) = self.expr(e)?;
+        // Every other iterable is the array `[...e]` builds.
+        let (rv, at, ar) = match at.inner() {
+            Ty::Map(..) | Ty::Class(_) | Ty::FormData(_) | Ty::Headers | Ty::SearchParams => {
+                self.value_as_array(rv, at, ar, span)?
+            }
+            _ => (rv, at, ar),
+        };
         let o = self.materialise(rv, at.clone(), ar);
         // The source array the map reads, which for a
         // mapped call is the *source's* element type and
@@ -4524,7 +4531,7 @@ impl<'a> Builder<'a> {
         };
         let (args, count) = self.closure_args(c, &f)?;
         let rv = self.closure_call_n(Callee::Closure(current), args, count, f.ret.clone(), Repr::F64);
-        let (rv, _, _) = self.convert(rv, f.ret.clone(), Repr::F64, ty, repr);
+        let rv = self.generic_answer(rv, &f.ret, ty, repr)?;
         self.emit(StmtKind::Assign(Place::Local(out), rv));
         self.terminate(Term::Goto(join));
         self.start(join);
@@ -4609,8 +4616,24 @@ impl<'a> Builder<'a> {
         // The caller asked for a type of its own, which for a field call is
         // what the checker recorded on the node; where the narrowing already
         // answered it there is nothing left to do.
+        if r == Repr::F64 {
+            return self.generic_answer(rv, &t, ty, repr).map(Some);
+        }
         let (rv, _, _) = self.convert(rv, t, r, ty, repr);
         Ok(Some(rv))
+    }
+
+    /// What a function typed at its bounds answers, at the type this call's
+    /// arguments made. A tuple the bounds typed holds its positions as
+    /// `unknown`s where the call's holds them as what they are, so it is
+    /// read into a new one the way a tuple narrowed out of an `unknown` is.
+    fn generic_answer(&mut self, rv: RValue, from: &Ty, ty: &Ty, repr: Repr) -> R<RValue> {
+        if matches!((from.inner(), ty.inner()), (Ty::Tuple(a), Ty::Tuple(b)) if a != b) && from.is_opt() == ty.is_opt() {
+            let (rv, t, r) = self.convert(rv, from.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
+            let (rv, t, r) = self.checked_narrow(rv, t, r, ty)?;
+            return Ok(self.convert(rv, t, r, ty, repr).0);
+        }
+        Ok(self.convert(rv, from.clone(), Repr::F64, ty, repr).0)
     }
 
     /// A call whose result the escape analysis put in this frame.

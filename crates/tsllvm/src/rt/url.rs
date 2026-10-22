@@ -43,6 +43,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_params_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_params_new", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_params_append", "void", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_params_fill_record", "void", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_params_fill_from", "void", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_params_fill_lists", "void", &["ptr", "ptr"], Flag::NONE),
     rt("ts_params_set", "void", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
     // `delete` and `has` each have a one-argument and a two-argument form, and
     // which one a call is cannot be read off the values: `delete(k, "")` is

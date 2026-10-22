@@ -1352,20 +1352,45 @@ impl<'a> Builder<'a> {
                     return Ok((RValue::Use(v), want, Repr::F64));
                 }
                 if let Some(st) = crate::api::setter_on(t.inner(), prop) {
-                    if a.operator != AssignmentOperator::Assign {
-                        return err(self.file, a.span,
-                            "compound assignment through a setter is not supported yet in the MIR builder");
-                    }
                     let sig = st.sig(t.inner());
                     let want = sig.params.first().cloned().unwrap_or(Ty::Str);
                     let (orv, ot, or_) = self.expr(&m.object)?;
                     let recv = self.materialise(orv, ot, or_);
-                    let (vrv, vt, vr) = self.expr_as(&a.right, &want, Repr::F64)?;
-                    let v = self.materialise(vrv, vt, vr);
                     let crate::api::Lower::Rt(name, spec) = st.lower else {
                         return err(self.file, a.span,
                             format!("`{prop}` is declared but not implemented yet"));
                     };
+                    // `url.pathname += "/"`: the getter's answer, the
+                    // operator, and the setter, the receiver read once.
+                    if a.operator != AssignmentOperator::Assign {
+                        let Some(getter) = crate::api::property_on(t.inner(), prop) else {
+                            return err(self.file, a.span, format!("`{prop}` has a setter and no getter to read it with"));
+                        };
+                        let held = self.api_signature(getter, t.inner(), a.span)?.ret;
+                        let owner = t.inner().clone();
+                        return self.through_accessor(
+                            a,
+                            (want, Repr::F64),
+                            &mut |b| b.member_value(recv.clone(), &owner, prop, &held),
+                            &mut |b, v| {
+                                let args = b.table_args(
+                                    spec,
+                                    std::slice::from_ref(&v),
+                                    1,
+                                    Some(&recv),
+                                    Some(&owner),
+                                    a.span,
+                                    (st.surface, st.name),
+                                    &Ty::Void,
+                                )?;
+                                let rv = b.rt_call(name, args, Ty::Void, Repr::Int);
+                                b.emit(StmtKind::Eval(rv));
+                                Ok(())
+                            },
+                        );
+                    }
+                    let (vrv, vt, vr) = self.expr_as(&a.right, &want, Repr::F64)?;
+                    let v = self.materialise(vrv, vt, vr);
                     // Through the spec rather than as `(receiver, value)`. A
                     // setter may pass a constant the source never wrote,
                     // which `ws.onmessage = f` does: it is the same
@@ -1644,7 +1669,7 @@ impl<'a> Builder<'a> {
                 {
                     let (rrv, rt, rr) = self.expr(&a.right)?;
                     let r = self.materialise(rrv, rt.clone(), rr);
-                    let r = self.to_string_op(r, &rt, rr, a.right.span())?;
+                    let r = self.addend_string(r, &rt, rr, a.right.span())?;
                     let rv = RValue::AppendN(vec![Operand::Copy(place.clone()), r]);
                     self.emit(StmtKind::Assign(place.clone(), rv));
                     return Ok((RValue::Use(Operand::Copy(place)), ty, repr));
@@ -1974,7 +1999,7 @@ impl<'a> Builder<'a> {
                     "`{}` is not defined for a `string`", a.operator.as_str()));
             }
             let old = self.to_string_op(old, old_ty, old_repr, a.span)?;
-            let right = self.to_string_op(right, &rt, rr, a.right.span())?;
+            let right = self.addend_string(right, &rt, rr, a.right.span())?;
             (RValue::AppendN(vec![old, right]), Repr::F64)
         } else {
             let repr = if a.operator == AssignmentOperator::Exponential { Repr::F64 } else { value_repr };

@@ -517,6 +517,54 @@ void ts_params_append(TsParams *p, TsString *k, TsString *v) {
   params_writeback(p);
 }
 
+// `new URLSearchParams(record)`: each entry in the order the record keeps.
+void ts_params_fill_record(TsParams *p, TsMap *record) {
+  if (!p || !record) return;
+  TsArray *order = tsi_record_order(record);
+  int64_t n = order ? order->len : tsi_map_slots(record);
+  for (int64_t i = 0; i < n; i++) {
+    TsString *k = NULL;
+    void *v = NULL;
+    if (!tsi_map_at(record, tsi_record_position(order, i), &k, &v)) continue;
+    ada_search_params_append(p->p, tsi_cstr(k), (size_t)k->len, v ? tsi_cstr(v) : "",
+                             v ? (size_t)((TsString *)v)->len : 0);
+  }
+  if (order) ts_array_drop(order);
+  params_writeback(p);
+}
+
+// `new URLSearchParams([["a", "1"], ...])`, each list a name and a value.
+void ts_params_fill_lists(TsParams *p, TsArray *lists) {
+  if (!p || !lists) return;
+  for (int64_t i = 0; i < lists->len; i++) {
+    TsArray *pair = ts_load_ptr(lists->data + i * TS_PTR);
+    if (!pair || pair->len != 2) {
+      ts_throw(tsi_coded_error("TypeError", "ERR_INVALID_TUPLE",
+                               "Each query pair must be an iterable [name, value] tuple"),
+               tsi_error_ops);
+    }
+    TsString *k = ts_load_ptr(pair->data);
+    TsString *v = ts_load_ptr(pair->data + TS_PTR);
+    ada_search_params_append(p->p, tsi_cstr(k), (size_t)k->len, tsi_cstr(v), (size_t)v->len);
+  }
+  params_writeback(p);
+}
+
+// `new URLSearchParams(other)`, a copy of its pairs.
+void ts_params_fill_from(TsParams *p, TsParams *from) {
+  if (!p || !from || p == from) return;
+  TsArray *keys = ts_params_keys(from);
+  TsArray *values = ts_params_values(from);
+  for (int64_t i = 0; i < keys->len && i < values->len; i++) {
+    TsString *k = ts_load_ptr(keys->data + i * TS_PTR);
+    TsString *v = ts_load_ptr(values->data + i * TS_PTR);
+    ada_search_params_append(p->p, tsi_cstr(k), (size_t)k->len, tsi_cstr(v), (size_t)v->len);
+  }
+  ts_array_drop(keys);
+  ts_array_drop(values);
+  params_writeback(p);
+}
+
 void ts_params_set(TsParams *p, TsString *k, TsString *v) {
   if (!p) return;
   ada_search_params_set(p->p, k ? tsi_cstr(k) : "", k ? (size_t)k->len : 0,
@@ -612,6 +660,37 @@ TsArray *ts_params_values(TsParams *p) {
   }
   ada_free_search_params_values_iter(it);
   return out;
+}
+
+// `URLSearchParams { 'a' => '1' }`: each pair is a key and a value printed
+// as values, the way a `Map`'s entries are, with no size in front.
+void ts_ins_brace(TsString *name);
+void ts_ins_begin(int32_t kind);
+void ts_ins_str(TsString *s);
+void ts_ins_arrow(void);
+void ts_ins_end(void);
+void tsi_ins_fresh(void);
+int32_t ts_ins_limit(int32_t limit);
+int32_t tsi_ins_restart_depth(void);
+
+void ts_ins_params(TsParams *p) {
+  int32_t limit = tsi_ins_restart_depth();
+  TsString *brace = ts_str_new_lit("URLSearchParams ");
+  ts_ins_brace(brace);
+  ts_str_drop(brace);
+  ts_ins_begin(0);
+  tsi_ins_fresh();
+  TsArray *keys = ts_params_keys(p);
+  TsArray *values = ts_params_values(p);
+  for (int64_t i = 0; i < keys->len && i < values->len; i++) {
+    ts_ins_str(ts_load_ptr(keys->data + i * TS_PTR));
+    ts_ins_arrow();
+    ts_ins_str(ts_load_ptr(values->data + i * TS_PTR));
+  }
+  ts_array_drop(keys);
+  ts_array_drop(values);
+  ts_ins_end();
+  ts_ins_limit(limit);
 }
 
 // ------------------------------------------------------- what a client asks

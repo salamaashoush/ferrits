@@ -1081,9 +1081,10 @@ impl<'a> Builder<'a> {
                     let plan: Vec<(Ty, Option<Ty>)> = from
                         .iter()
                         .map(|m| {
+                            let target = self.a.target;
                             let direct = to.contains(m)
                                 || crate::ty::shape_tagged(&w, &to).then(|| crate::ty::unknown_member_for(m)).flatten().is_some_and(|u| to.contains(&u))
-                                || to.iter().any(|y| m.assignable_to(y));
+                                || to.iter().any(|y| m.assignable_to(y) && crate::ty::member_word_same(m, y, target));
                             let via = (!direct)
                                 .then(|| to.iter().find(|y| self.discriminants_agree(m, y) && relation.member_converts(m, y)).cloned())
                                 .flatten();
@@ -1182,7 +1183,12 @@ impl<'a> Builder<'a> {
                             // both sound, so it is compared here too rather
                             // than assumed from the assignability.
                             let by_width = || {
-                                t.iter().find(|(n, s, _)| m.assignable_to(n) && s == ms && self.discriminants_agree(m, n))
+                                t.iter().find(|(n, s, _)| {
+                                    m.assignable_to(n)
+                                        && s == ms
+                                        && self.discriminants_agree(m, n)
+                                        && crate::ty::member_word_same(m, n, self.a.target)
+                                })
                             };
                             t.iter()
                                 .find(|(n, _, _)| n == m)
@@ -1835,6 +1841,30 @@ impl<'a> Builder<'a> {
 
     fn unbox_interface_tests(&mut self, value: Operand, of: &Ty, shape: u32, repr: Repr) -> (RValue, Ty, Repr) {
         let want = Ty::Iface(shape);
+        // A class whose own members are not the view's may hold an object of
+        // a class under it whose are: `Error | HTTPResponseError` narrowed to
+        // the second holds an error that is one. Each such class is asked of
+        // the object's header and viewed as itself.
+        let below: Vec<(Ty, Vec<String>)> = {
+            let boxed = std::cell::RefCell::default();
+            let assuming = std::cell::RefCell::default();
+            let widened = std::cell::RefCell::default();
+            let viewed = std::cell::RefCell::default();
+            let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false, type_level: false };
+            self.a.tagged_members(of).unwrap_or_default().into_iter().filter_map(|member| {
+                let Ty::Class(c) = &member else { return None };
+                if relation.satisfies_view(&member, shape) {
+                    return None;
+                }
+                let subs: Vec<String> = self.a.class_order.iter()
+                    .filter(|k| k.as_str() != c.as_str() && self.a.instantiated.contains(*k)
+                        && crate::infer::Infer::derives_from(self.a, k, c)
+                        && relation.satisfies_view(&Ty::Class((*k).clone()), shape))
+                    .cloned()
+                    .collect();
+                (!subs.is_empty()).then_some((member, subs))
+            }).collect()
+        };
         let sources: Vec<Ty> = {
             let boxed = std::cell::RefCell::default();
             let assuming = std::cell::RefCell::default();
@@ -1895,6 +1925,27 @@ impl<'a> Builder<'a> {
             };
             self.emit(StmtKind::Assign(Place::Local(out), rv));
             self.terminate(Term::Goto(join));
+            self.start(next);
+        }
+        for (member, subs) in below {
+            let Ty::Class(base) = &member else { continue };
+            let is = self.narrow_test(&value, of, &member).unwrap_or(Operand::Const(Const::Bool(false)));
+            let (held, next) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: is, then: held, else_: next });
+            self.start(held);
+            let got = self.tagged_member_read(of, &member, value.clone(), Repr::F64);
+            for sub in subs {
+                let test = RValue::IsInstance { value: got.clone(), base: base.clone(), class: sub.clone() };
+                let test = self.into_temp(test, Ty::Bool, Repr::Int);
+                let (this, other) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: test, then: this, else_: other });
+                self.start(this);
+                let (rv, _, _) = self.witness(RValue::Use(got.clone()), Ty::Class(sub), Repr::F64, shape, &want, repr);
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                self.terminate(Term::Goto(join));
+                self.start(other);
+            }
+            self.terminate(Term::Goto(next));
             self.start(next);
         }
         let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
@@ -2268,6 +2319,129 @@ impl<'a> Builder<'a> {
                 ask(self, v, &other)
             }
         }
+    }
+
+    /// `name in value` for a value of this class: its own fields, the
+    /// prototype's members, and what a class under it adds, which the
+    /// object's header says it is.
+    fn class_in(&mut self, subject: Operand, c: &str, name: &str, span: Span) -> R<Operand> {
+        let yes = |v: bool| Operand::Const(Const::Bool(v));
+        if self.a.error_stack(c, name) {
+            return Ok(yes(true));
+        }
+        let own_field = self.a.classes.get(c).is_some_and(|ci| ci.field(name).is_some());
+        if !own_field && self.class_proto_member(c, name) {
+            return Ok(yes(true));
+        }
+        // A class without the field may still hold an object of a
+        // class below it that has one, which its header says.
+        if !own_field {
+            let mut roots = crate::infer::Infer::field_roots(self.a, c, name, true);
+            roots.extend(self.a.class_order.iter()
+                .filter(|k| k.as_str() != c && self.a.instantiated.contains(*k)
+                    && crate::infer::Infer::derives_from(self.a, k, c))
+                .filter(|k| self.class_proto_member(k, name))
+                .filter(|k| self.a.classes.get(*k).and_then(|ci| ci.base.as_deref())
+                    .is_none_or(|b| !self.class_proto_member(b, name)))
+                .cloned()
+                .collect::<Vec<_>>());
+            if roots.is_empty() {
+                return Ok(yes(false));
+            }
+            let out = self.temp(Ty::Bool, Repr::Int);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(yes(false))));
+            let join = self.fresh();
+            for root in roots {
+                let test = self.into_temp(
+                    RValue::IsInstance { value: subject.clone(), base: c.to_string(), class: root.clone() },
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let (hit, next) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: test, then: hit, else_: next });
+                self.start(hit);
+                // An error has only the properties something set.
+                let found = if self.a.attached_error_property(&root, name) {
+                    let held = Ty::Class(root.clone());
+                    let Some((rv, t, r)) = self.named_field_value(&subject, &held, name, span)? else {
+                        return err(self.file, span, "a system error field has no slot");
+                    };
+                    let (boxed, bt, br) = self.convert(rv, t, r, &Ty::Unknown, Repr::F64);
+                    let boxed = self.materialise(boxed, bt, br);
+                    self.into_temp(RValue::Binary(BinOp::Ne, boxed, Operand::Const(Const::Undef)), Ty::Bool, Repr::Int)
+                } else {
+                    yes(true)
+                };
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(found)));
+                self.terminate(Term::Goto(join));
+                self.start(next);
+            }
+            self.terminate(Term::Goto(join));
+            self.start(join);
+            return Ok(Operand::Copy(Place::Local(out)));
+        }
+        if self.a.attached_error_property(c, name) {
+            // Where the class keeps a bit for it, the bit is the
+            // answer: `Object.assign(e, { status: undefined })` gave
+            // the error the property, holding `undefined`.
+            let owner = FieldOwner::Class(c.to_string());
+            if let Some(base) = subject.local()
+                && let Some((index, _)) = self.a.classes[c].field(name)
+                && self.presence_of(&owner).is_some()
+                && let Some(present) = self.is_present(base, &owner, index as u32)
+            {
+                return Ok(present);
+            }
+            let ot = Ty::Class(c.to_string());
+            let Some((rv, t, r)) = self.named_field_value(&subject, &ot, name, span)? else {
+                return err(self.file, span, "an error's attached property has no slot");
+            };
+            let (boxed, bt, br) = self.convert(rv, t, r, &Ty::Unknown, Repr::F64);
+            let boxed = self.materialise(boxed, bt, br);
+            return Ok(self.into_temp(RValue::Binary(BinOp::Ne, boxed, Operand::Const(Const::Undef)), Ty::Bool, Repr::Int));
+        }
+        // A property the object may be without is its presence bit.
+        let owner = FieldOwner::Class(c.to_string());
+        if let Some(base) = subject.local()
+            && let Some((index, f)) = self.a.classes[c].field(name)
+            && f.may_be_absent()
+            && self.presence_of(&owner).is_some()
+        {
+            return Ok(self.is_present(base, &owner, index as u32).expect("tracked"));
+        }
+        Ok(yes(true))
+    }
+
+    /// The names a class and its bases put on the prototype, a method's or
+    /// an accessor's, leaving out private and symbol-keyed ones.
+    pub(in crate::build) fn class_proto_names(&self, class: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut at = Some(class);
+        while let Some(c) = at {
+            let Some(ci) = self.a.classes.get(c) else { break };
+            for name in ci.methods.keys().chain(ci.getters.keys()).chain(ci.setters.keys()) {
+                if !name.starts_with('#') && !name.starts_with("@@") && !out.contains(name) {
+                    out.push(name.clone());
+                }
+            }
+            at = ci.base.as_deref();
+        }
+        out.sort();
+        out
+    }
+
+    /// Whether a class or one of its bases puts this name on the prototype:
+    /// a method or an accessor.
+    fn class_proto_member(&self, class: &str, name: &str) -> bool {
+        let mut at = Some(class);
+        while let Some(c) = at {
+            let Some(ci) = self.a.classes.get(c) else { return false };
+            if ci.methods.contains_key(name) || ci.getters.contains_key(name) || ci.setters.contains_key(name) {
+                return true;
+            }
+            at = ci.base.as_deref();
+        }
+        false
     }
 
     pub(in crate::build) fn checked_narrow(
@@ -3700,77 +3874,10 @@ impl<'a> Builder<'a> {
                     .shapes
                     .get(*i as usize)
                     .is_some_and(|sh| sh.field(&name).is_some()),
-                Ty::Class(c) if self.a.error_stack(c, &name) => true,
-                // A class without the field may still hold an object of a
-                // class below it that has one, which its header says.
-                Ty::Class(c) if self.a.classes.get(c).is_some_and(|ci| ci.field(&name).is_none()) => {
-                    let roots = crate::infer::Infer::field_roots(self.a, c, &name, true);
-                    if roots.is_empty() {
-                        return Ok((RValue::Use(Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int));
-                    }
-                    let out = self.temp(Ty::Bool, Repr::Int);
-                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(false)))));
-                    let join = self.fresh();
-                    for root in roots {
-                        let test = self.into_temp(
-                            RValue::IsInstance { value: subject.clone(), base: c.clone(), class: root.clone() },
-                            Ty::Bool,
-                            Repr::Int,
-                        );
-                        let (yes, next) = (self.fresh(), self.fresh());
-                        self.terminate(Term::If { cond: test, then: yes, else_: next });
-                        self.start(yes);
-                        // An error has only the properties something set.
-                        let found = if self.a.attached_error_property(&root, &name) {
-                            let held = Ty::Class(root.clone());
-                            let Some((rv, t, r)) = self.named_field_value(&subject, &held, &name, b.span)? else {
-                                return err(self.file, b.span, "a system error field has no slot");
-                            };
-                            let (boxed, bt, br) = self.convert(rv, t, r, &Ty::Unknown, Repr::F64);
-                            let boxed = self.materialise(boxed, bt, br);
-                            self.into_temp(RValue::Binary(BinOp::Ne, boxed, Operand::Const(Const::Undef)), Ty::Bool, Repr::Int)
-                        } else {
-                            Operand::Const(Const::Bool(true))
-                        };
-                        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(found)));
-                        self.terminate(Term::Goto(join));
-                        self.start(next);
-                    }
-                    self.terminate(Term::Goto(join));
-                    self.start(join);
-                    return Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Bool, Repr::Int));
-                }
-                Ty::Class(c) if self.a.attached_error_property(c, &name) => {
-                    // Where the class keeps a bit for it, the bit is the
-                    // answer: `Object.assign(e, { status: undefined })` gave
-                    // the error the property, holding `undefined`.
-                    let owner = FieldOwner::Class(c.clone());
-                    if let Some(base) = subject.local()
-                        && let Some((index, _)) = self.a.classes[c].field(&name)
-                        && self.presence_of(&owner).is_some()
-                        && let Some(present) = self.is_present(base, &owner, index as u32)
-                    {
-                        return Ok((RValue::Use(present), Ty::Bool, Repr::Int));
-                    }
-                    let Some((rv, t, r)) = self.named_field_value(&subject, &ot, &name, b.span)? else {
-                        return err(self.file, b.span, "an error's attached property has no slot");
-                    };
-                    let (boxed, bt, br) = self.convert(rv, t, r, &Ty::Unknown, Repr::F64);
-                    let boxed = self.materialise(boxed, bt, br);
-                    return Ok((RValue::Binary(BinOp::Ne, boxed, Operand::Const(Const::Undef)), Ty::Bool, Repr::Int));
-                }
-                // A property the object may be without is its presence bit.
-                Ty::Class(c) if let Some(base) = subject.local()
-                    && let Some((index, f)) = self.a.classes[c].field(&name)
-                    && f.may_be_absent()
-                    && self.presence_of(&FieldOwner::Class(c.clone())).is_some() =>
-                {
-                    let owner = FieldOwner::Class(c.clone());
-                    let present = self.is_present(base, &owner, index as u32).expect("tracked");
-                    return Ok((RValue::Use(present), Ty::Bool, Repr::Int));
-                }
                 Ty::Class(c) => {
-                    self.a.classes.get(c).is_some_and(|ci| ci.field(&name).is_some())
+                    let c = c.clone();
+                    let v = self.class_in(subject, &c, &name, b.span)?;
+                    return Ok((RValue::Use(v), Ty::Bool, Repr::Int));
                 }
                 // A union does not fold: which layout it holds is in its
                 // header, so this is a comparison against the members that
@@ -3839,6 +3946,7 @@ impl<'a> Builder<'a> {
                         let asks = match &member {
                             Ty::Dict(_) => true,
                             Ty::Described => true,
+                            Ty::Class(_) => true,
                             m => self.a.member_has_field(m, &name),
                         };
                         if !asks {
@@ -3863,6 +3971,12 @@ impl<'a> Builder<'a> {
                                 self.emit(StmtKind::Assign(Place::Local(out), rv));
                             }
                             Ty::Described => self.described_has_field(&subject, &of, &name, out, b.span)?,
+                            Ty::Class(c) => {
+                                let rv = self.sum_get(&of, &member, subject.clone());
+                                let held = self.into_temp(rv, member.clone(), Repr::F64);
+                                let v = self.class_in(held, c, &name, b.span)?;
+                                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(v)));
+                            }
                             _ => self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(true))))),
                         }
                         self.terminate(Term::Goto(join));
@@ -4632,6 +4746,26 @@ impl<'a> Builder<'a> {
                 let rv = self.rt_call(helper, vec![v], Ty::Bool, Repr::Int);
                 return Ok((rv, Ty::Bool, Repr::Int));
             }
+            // A class asked about one under it: the object's header says.
+            if let (Ty::Class(base), Ty::Class(target)) = (&of, named)
+                && base != target
+                && crate::infer::Infer::derives_from(self.a, target, base)
+            {
+                let test = RValue::IsInstance { value: v.clone(), base: base.clone(), class: target.clone() };
+                if !t.is_opt() {
+                    return Ok((test, Ty::Bool, Repr::Int));
+                }
+                let out = self.temp(Ty::Bool, Repr::Int);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(false)))));
+                let nullish = self.is_nullish(v, t);
+                let (probe, join) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: nullish, then: join, else_: probe });
+                self.start(probe);
+                self.emit(StmtKind::Assign(Place::Local(out), test));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                return Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Bool, Repr::Int));
+            }
             // Nothing tagged, so the declared type settles it. The value is
             // still read, because the left of an `instanceof` may be a call.
             let yes = Self::member_is(self.a, &of, named);
@@ -4711,7 +4845,7 @@ impl<'a> Builder<'a> {
             ));
         }
         if !tags.is_empty() {
-            let tag = self.into_temp(RValue::SumTag(v), Ty::Num, Repr::Int);
+            let tag = self.into_temp(RValue::SumTag(v.clone()), Ty::Num, Repr::Int);
             for t in tags {
                 let one = self.into_temp(
                     RValue::Binary(BinOp::Eq, tag.clone(), Operand::Const(Const::Int(t))),
@@ -4732,6 +4866,29 @@ impl<'a> Builder<'a> {
         // question whatever its tag turns out to be.
         let hit = acc.unwrap_or(Operand::Const(Const::Bool(false)));
         self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(hit)));
+        // A member that is a class above the one asked about holds an object
+        // whose header says whether it is one.
+        if let Ty::Class(target) = named {
+            let above: Vec<(Ty, u8)> = members.iter()
+                .filter(|m| matches!(m, Ty::Class(c) if c != target && crate::infer::Infer::derives_from(self.a, target, c)))
+                .filter_map(|m| self.a.slot_of(&of, m).map(|(_, tag)| (m.clone(), tag)))
+                .collect();
+            if !above.is_empty() {
+                let tag = self.into_temp(RValue::SumTag(v.clone()), Ty::Num, Repr::Int);
+                for (member, t) in above {
+                    let Ty::Class(base) = &member else { continue };
+                    let is = self.into_temp(RValue::Binary(BinOp::Eq, tag.clone(), Operand::Const(Const::Int(i64::from(t)))), Ty::Bool, Repr::Int);
+                    let (probe, next) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: is, then: probe, else_: next });
+                    self.start(probe);
+                    let held = self.tagged_member_read(&of, &member, v.clone(), Repr::F64);
+                    let test = RValue::IsInstance { value: held, base: base.clone(), class: target.clone() };
+                    self.emit(StmtKind::Assign(Place::Local(out), test));
+                    self.terminate(Term::Goto(next));
+                    self.start(next);
+                }
+            }
+        }
         self.terminate(Term::Goto(join));
         self.start(join);
         Ok((
@@ -5177,10 +5334,17 @@ impl<'a> Builder<'a> {
             }),
             _ => ty.nullish(),
         };
-        let Some(n) = nullish else {
+        let Some(mut n) = nullish else {
             // Nothing about this type can be nullish, so the test is constant.
             return Operand::Const(Const::Bool(false));
         };
+        // A pointer that may be `null` may still be `undefined` where the
+        // type says it cannot: a record read at a key it has not got answers
+        // it, `matchers[method] || matchers[ALL]` over a record of
+        // `Matcher | null` being the shape. A test of both asks for both.
+        if requested.null && requested.undef && n.null && matches!(ty, Ty::Opt(inner, _) if inner.is_ptr()) {
+            n.undef = true;
+        }
         self.nullish_test(o, crate::ty::Nullish { null: n.null && requested.null, undef: n.undef && requested.undef })
     }
 
@@ -5646,10 +5810,10 @@ impl<'a> Builder<'a> {
         // type admits. `null` is a singleton with an address of its own, so
         // the comparison against `undefined` below made a `T[] | null`
         // holding `null` truthy.
-        if let Ty::Opt(held, n) = ty
+        if let Ty::Opt(held, _) = ty
             && !held.is_num()
         {
-            let absent = self.nullish_test(o, *n);
+            let absent = self.is_nullish(o, ty);
             return self.into_temp(RValue::Unary(UnOp::Not, absent), Ty::Bool, Repr::Int);
         }
         let opt_num = ty.is_opt() && ty.inner().is_num();

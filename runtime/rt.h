@@ -1162,6 +1162,9 @@ void ts_set_unknown_layout(void *true_v, void *false_v, const int32_t *tags,
 // reference the caller was holding, which is the same rule the emitted widening
 // keeps.
 void *tsi_unknown_desc(void *v, int64_t id);
+// A number as an `unknown`: its own eight-byte cell, or `undefined` and
+// `null` for the two payloads an optional number spells them with.
+void *tsi_unknown_num(double v);
 
 // Two tagged values compared by what their slots hold, each with the table
 // `ty::sum_kinds` wrote for its own type. Modes are strict equality (0),

@@ -584,6 +584,15 @@ fn from_entries_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         }
         return Ok(Ty::Dict(Arc::clone(v)));
     }
+    // Any other iterable of pairs, read as the array `[...t]` would build.
+    let walked = match t.inner() {
+        Ty::Headers | Ty::SearchParams => Some(Ty::tuple(vec![Ty::Str, Ty::Str])),
+        Ty::FormData(value) => Some(Ty::tuple(vec![Ty::Str, Ty::Sum(*value)])),
+        Ty::Iter(e) | Ty::Gen(e, ..) | Ty::Set(e) => Some((**e).clone()),
+        _ => None,
+    };
+    let walked = walked.map(|e| Ty::Array(Arc::new(e)));
+    let t = walked.as_ref().unwrap_or(t);
     let Ty::Array(e) = t.inner() else {
         return Err(format!("`Object.fromEntries` needs an array of pairs, got `{}`", r.show(t)));
     };

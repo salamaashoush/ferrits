@@ -46,6 +46,7 @@ pub static MEMBERS: &[Rt] = &[
     // The replacer is called through this, so it can unwind: a `throw` inside
     // one has to pass through the helper the way it would through any frame.
     rt("ts_re_replace_fn", "ptr", &["ptr", "ptr", "ptr", "i32", "ptr", "i32"], Flag::NONE),
+    rt("ts_re_replace_dyn_fn", "ptr", &["ptr", "ptr", "ptr", "i32", "i32"], Flag::UNKNOWN),
     // A pattern that was not known where it was written, which is a counted
     // object rather than a function the emitter wrote. `runtime/regexp.c`.
     //

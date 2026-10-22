@@ -95,6 +95,10 @@ impl<'a> Builder<'a> {
                 let read = self.read_positions(plans, value, got, want)?;
                 (RValue::Use(read), want.clone(), Repr::F64)
             }
+            Asserted::Into(member, plan) => {
+                let read = self.read_asserted(plan, value, got, repr, member, Repr::F64)?;
+                self.convert(RValue::Use(read), member.clone(), Repr::F64, want, wr)
+            }
         };
         let (rv, ty, r) = self.convert(rv, ty, r, want, wr);
         Ok(self.materialise(rv, ty, r))
@@ -316,7 +320,7 @@ impl<'a> Builder<'a> {
         match plan {
             Asserted::Renamed | Asserted::Settled | Asserted::Instance(_) => true,
             Asserted::Widened => got == want || matches!((got, want), (Ty::Shape(_) | Ty::Class(_), Ty::Union(_))),
-            Asserted::Tagged | Asserted::Erased(_) | Asserted::Positions(_) => false,
+            Asserted::Tagged | Asserted::Erased(_) | Asserted::Positions(_) | Asserted::Into(..) => false,
             Asserted::Present(payload) => {
                 !crate::ty::opt_boxed(got.inner()) && self.held_alike(payload, got.inner(), want)
             }

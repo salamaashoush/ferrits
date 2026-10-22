@@ -7,6 +7,11 @@
 use std::sync::Arc;
 use super::*;
 
+/// How many arguments a replacement function over a pattern built at run time
+/// may take, the match included: `ts_re_replace_dyn_fn` calls it through a
+/// switch of this many arms.
+pub(crate) const REPLACER_PARAMS: usize = 8;
+
 impl<'a> Infer<'a> {
     /// A method on a pattern, or a string method whose first argument is one.
     pub(super) fn tc_regex_call(
@@ -78,27 +83,47 @@ impl<'a> Infer<'a> {
                         self.err(span, format!("`{prop}` needs a replacement"));
                         return Some(Ty::Str);
                     };
-                    // Asked before the replacement is typed: a function's
-                    // parameters cannot be inferred without knowing how many of
-                    // them are groups, so typing it first reports that instead
-                    // of the reason for it.
-                    let is_fn = matches!(
-                        rep,
-                        Expression::ArrowFunctionExpression(_)
-                            | Expression::FunctionExpression(_)
-                    );
-                    let rt = if is_fn { Ty::Void } else { self.tc_expr(rep, Some(&Ty::Str)) };
-                    if is_fn || matches!(rt.inner(), Ty::Fn(_)) {
-                        self.err(
+                    // A function is handed the match and then `any`s, as
+                    // `tsc` types them: which of them are groups, the offset
+                    // or the subject is the pattern's group count, which only
+                    // the run knows, so each arrives as what it turned out to
+                    // be. How many it takes is what was written.
+                    let written = match rep {
+                        Expression::ArrowFunctionExpression(f) => Some((f.params.items.len(), f.params.rest.is_some())),
+                        Expression::FunctionExpression(f) => Some((f.params.items.len(), f.params.rest.is_some())),
+                        _ => None,
+                    };
+                    let rt = match written {
+                        Some(_) => None,
+                        None => Some(self.tc_expr(rep, Some(&Ty::Str))),
+                    };
+                    let taken = match (&written, rt.as_ref().map(Ty::inner)) {
+                        (Some((n, rest)), _) => Some((*n, *rest)),
+                        (None, Some(Ty::Fn(f))) => Some((f.params.len(), f.rest)),
+                        _ => None,
+                    };
+                    match taken {
+                        Some((_, true)) => self.err(
                             span,
-                            "a replacement function is handed the match, then one argument per \
-                             group, then the offset and the subject, so where its parameters \
-                             stop being groups is the pattern's group count; a pattern built at \
-                             run time has none until it is built. Write the pattern down, or \
-                             replace with a string",
-                        );
-                    } else {
-                        self.check_assign(rep.span(), &rt, &Ty::Str);
+                            "a replacement function over a pattern built at run time takes its \
+                             arguments one by one; a rest parameter is not built",
+                        ),
+                        Some((n, false)) if n > REPLACER_PARAMS => self.err(
+                            span,
+                            format!("a replacement function over a pattern built at run time takes at most \
+                                     {REPLACER_PARAMS} arguments"),
+                        ),
+                        Some((n, false)) => {
+                            let mut params = vec![Ty::Str];
+                            params.extend(std::iter::repeat_n(Ty::Any, n.saturating_sub(1)));
+                            let want = Ty::Fn(Arc::new(crate::ty::FnTy::new(params, Ty::Str)));
+                            let got = match rt {
+                                Some(t) => t,
+                                None => self.tc_expr(rep, Some(&want)),
+                            };
+                            self.check_assign(rep.span(), &got, &want);
+                        }
+                        None => self.check_assign(rep.span(), rt.as_ref().unwrap_or(&Ty::Str), &Ty::Str),
                     }
                     Ty::Str
                 }

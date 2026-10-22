@@ -1,6 +1,6 @@
 // `name in value` through an interface asks whatever layout the value has,
 // with the name known while compiling: a field it declares, one it may leave
-// out, a property past its type, a class's field, and one
+// out, a property past its type, a class's field, a record's key, and one
 // on the prototype for `in` but not for `Object.hasOwn`.
 interface Init {
   method?: string
@@ -22,3 +22,6 @@ probe("undefined", { method: undefined, window: null })
 probe("class", new Settings())
 const parsed = JSON.parse(`{"window":null,"extra":"ashoush"}`) as Init
 probe("parsed", parsed)
+const record: Record<string, string> = {}
+record["method"] = name
+probe("record", record)

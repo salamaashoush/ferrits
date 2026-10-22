@@ -1133,10 +1133,11 @@ impl<'a> Builder<'a> {
             // node's own classes, printed by the runtime that holds what each
             // field reads: a body is described rather than made, so printing
             // a response leaves it to be read.
-            Ty::Response | Ty::Headers | Ty::ReadableStream(_) => {
+            Ty::Response | Ty::Headers | Ty::SearchParams | Ty::ReadableStream(_) => {
                 let helper = match ty.inner() {
                     Ty::Response => "ts_ins_response",
                     Ty::Headers => "ts_ins_headers",
+                    Ty::SearchParams => "ts_ins_params",
                     _ => "ts_ins_stream",
                 };
                 let rv = self.rt_call(helper, vec![o], Ty::Void, Repr::Int);

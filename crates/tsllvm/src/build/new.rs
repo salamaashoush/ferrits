@@ -1364,20 +1364,28 @@ impl<'a> Builder<'a> {
             return Ok((rv, ty, Repr::F64));
         }
         // `new CompressionStream(format)` and its inverse. Both arguments the
-        // runtime takes are settled here: which of the two classes it is comes
-        // from the name, and which of the three framings from the literal the
-        // checker already read.
+        // runtime takes are settled here where they can be: which of the two
+        // classes it is comes from the name, and which of the three framings
+        // from the literal the checker already read, or from the string the
+        // program computed as it runs.
         if cname == "CompressionStream" || cname == "DecompressionStream" {
             let deflating = cname == "CompressionStream";
             let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) else {
                 return err(self.file, n.span, format!("`new {cname}` needs its format"));
             };
-            let Some(wrap) = crate::infer::compression_format(e) else {
-                return err(
-                    self.file,
-                    n.span,
-                    format!("`new {cname}` takes its format written out here"),
-                );
+            let wrap = match crate::infer::compression_format(e) {
+                Some(wrap) => Operand::Const(Const::Int(wrap)),
+                None => {
+                    let (rv, t, r) = self.expr_as(e, &Ty::Str, Repr::F64)?;
+                    let format = self.materialise(rv, t, r);
+                    let rv = self.rt_call(
+                        "ts_compression_format",
+                        vec![format, Operand::Const(Const::Bool(deflating))],
+                        Ty::Num,
+                        Repr::Int,
+                    );
+                    self.into_temp(rv, Ty::Num, Repr::Int)
+                }
             };
             let bytes = Ty::TypedArray(crate::ty::Prim::U8);
             let out = Ty::TransformStream(Arc::new(bytes.clone()), Arc::new(bytes));
@@ -1385,7 +1393,7 @@ impl<'a> Builder<'a> {
                 "ts_compression_stream_new",
                 vec![
                     Operand::Const(Const::Bool(deflating)),
-                    Operand::Const(Const::Int(wrap)),
+                    wrap,
                 ],
                 out.clone(),
                 Repr::F64,
@@ -1583,6 +1591,18 @@ impl<'a> Builder<'a> {
             let args = vec![Operand::Const(Const::ElemOps(Ty::Sum(*value))),
                 Operand::Const(Const::Int(string_tag as i64)), Operand::Const(Const::Int(file_tag as i64))];
             return Ok((self.rt_call("ts_formdata_new", args, ty.clone(), Repr::F64), ty, Repr::F64));
+        }
+        // A query made of pairs rather than parsed out of text.
+        if cname == "URLSearchParams"
+            && let Some(e) = n.arguments.first().and_then(|a| a.as_expression())
+            && !self.node_ty(e.node_id()).inner().is_str()
+        {
+            let made = self.rt_call("ts_params_new", vec![Operand::Const(Const::Undef)], Ty::SearchParams, Repr::F64);
+            let params = self.into_temp(made, Ty::SearchParams, Repr::F64);
+            let (rv, aty, arepr) = self.expr(e)?;
+            let init = self.materialise(rv, aty.clone(), arepr);
+            self.fill_pairs(&params, init, &aty, e.span(), &crate::build::lower::http::PairSink::PARAMS)?;
+            return Ok((RValue::Use(params), Ty::SearchParams, Repr::F64));
         }
         if cname == "URL" || cname == "URLSearchParams" {
             let ty = if cname == "URL" { Ty::Url } else { Ty::SearchParams };

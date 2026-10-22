@@ -299,6 +299,12 @@ static void ins_string_object(TsString *s) {
 }
 
 void ts_ins_str(TsString *s) {
+  // A slot of strings with nothing in it, which a match's group that took no
+  // part is, and which node prints as what it reads back.
+  if (!s) {
+    emit_entry("undefined", 9);
+    return;
+  }
   if (ts_string_is_object(s)) {
     ins_string_object(s);
     return;

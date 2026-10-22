@@ -123,6 +123,9 @@ impl<'a> Infer<'a> {
                 self.tuple_walk(&items, span, "a spread")
             }
             Ty::Map(k, v) => Ty::tuple(vec![(**k).clone(), (**v).clone()]),
+            Ty::SearchParams | Ty::Headers => Ty::tuple(vec![Ty::Str, Ty::Str]),
+            Ty::FormData(value) => Ty::tuple(vec![Ty::Str, Ty::Sum(*value)]),
+            Ty::MatchResult => Ty::Str,
             // Segments spread as the records they hold, which is the same
             // walk `for...of` makes over one.
             Ty::Segments(word) => {
@@ -2038,7 +2041,7 @@ impl<'a> Infer<'a> {
                             || big
                             || (target == Ty::Str
                                 && a.operator == AssignmentOperator::Addition
-                                && !matches!(got, Ty::Array(_) | Ty::Class(_) | Ty::Void))
+                                && got != Ty::Void)
                             // A side already refused says nothing about what
                             // the operator may do with it.
                             || target.inner() == &Ty::Error

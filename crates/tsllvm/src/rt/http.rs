@@ -153,6 +153,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // so a name or a value that is no header is a `TypeError` here.
     rt("ts_headers_fill", "void", &["ptr", "ptr", "ptr"], Flag::LOOP),
     rt("ts_headers_fill_record", "void", &["ptr", "ptr"], Flag::LOOP),
+    rt("ts_headers_fill_lists", "void", &["ptr", "ptr"], Flag::LOOP),
     rt("ts_headers_fill_from", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // A `Response` init read off a value, in the standard's order: the status
     // and the reason phrase, the headers, then the status against the body.
@@ -160,6 +161,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_response_init", "void", &["ptr", "double", "ptr"], Flag::LOOP),
     rt("ts_response_init_headers", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_response_init_done", "void", &["ptr"], Flag::LOOP),
+    rt("ts_response_type_last", "void", &["ptr"], Flag::NOUNWIND),
     // And a `Request`'s: made from its input, each member the init has
     // applied, and the checks that need all of it made at the end.
     rt("ts_request_from", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),

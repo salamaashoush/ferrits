@@ -1592,8 +1592,8 @@ impl<'a> Emitter<'a> {
             // in, in `ERRNO_FIELDS`'s order: `Error`'s own, which every error
             // carries.
             if size != 0
-                && self.a.classes.contains_key(crate::infer::decl::ERRNO_ERROR)
                 && let Some(info) = self.a.classes.get("Error").cloned()
+                && crate::infer::decl::ERRNO_FIELDS.iter().all(|(name, _)| info.fields.iter().any(|f| f.name == *name))
             {
                 // And which of them the program also writes a value of another
                 // type into, which makes the field an `unknown` the runtime

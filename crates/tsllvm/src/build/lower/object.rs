@@ -214,14 +214,19 @@ impl<'a> Builder<'a> {
     /// extends it, and an arm a class off the number in the value's header
     /// otherwise. `visit` is left in the block a name it did not answer
     /// falls to.
-    fn each_class_layout(&mut self, object: &Operand, class: &str, mut visit: impl FnMut(&mut Self, &str) -> R<()>) -> R<()> {
+    fn each_class_layout(
+        &mut self, object: &Operand, class: &str, prototype: bool, mut visit: impl FnMut(&mut Self, &str) -> R<()>,
+    ) -> R<()> {
         let candidates: Vec<String> = self.a.class_order.iter()
             .filter(|c| self.a.instantiated.contains(*c) && crate::infer::Infer::derives_from(self.a, c, class))
             .cloned()
             .collect();
+        // The names the visit reads per class: the own ones, and where it
+        // asks the prototype as well, what the chain puts there.
         let members = |b: &Self, c: &str| -> Vec<String> {
             let info = &b.a.classes[c];
-            info.fields.iter().map(|f| f.name.clone()).chain(info.getters.keys().cloned()).collect()
+            let own = info.fields.iter().map(|f| f.name.clone()).chain(info.getters.keys().cloned());
+            if prototype { own.chain(b.class_proto_names(c)).collect() } else { own.collect() }
         };
         let own = members(self, class);
         if candidates.iter().all(|c| members(self, c) == own) {
@@ -358,7 +363,7 @@ impl<'a> Builder<'a> {
                 // of whichever class the value is.
                 Ty::Class(class) => {
                     let class = class.clone();
-                    self.each_class_layout(&receiver, &class, |b, held| {
+                    self.each_class_layout(&receiver, &class, false, |b, held| {
                         let of = Ty::Class(held.to_string());
                         let info = &b.a.classes[held];
                         let names: Vec<String> = info.fields.iter().map(|f| f.name.clone())
@@ -1161,7 +1166,7 @@ impl<'a> Builder<'a> {
                 let Some(base) = object.local() else {
                     return err(self.file, self.span, "property checks need an object local");
                 };
-                self.each_class_layout(&object, &class, |b, held| {
+                self.each_class_layout(&object, &class, inherited, |b, held| {
                     let owner = FieldOwner::Class(held.to_string());
                     for (i, field) in b.a.classes[held].fields.clone().iter().enumerate() {
                         if field.name.starts_with('#') || field.name.starts_with("@@") {
@@ -1177,6 +1182,19 @@ impl<'a> Builder<'a> {
                         b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(true)))));
                         b.terminate(Term::Goto(join));
                         b.start(next);
+                    }
+                    // What the class's prototype chain holds, which `in`
+                    // reads and the own-property half does not.
+                    if inherited {
+                        for name in b.class_proto_names(held) {
+                            let cond = b.key_is(&key, &name);
+                            let (found, next) = (b.fresh(), b.fresh());
+                            b.terminate(Term::If { cond, then: found, else_: next });
+                            b.start(found);
+                            b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(true)))));
+                            b.terminate(Term::Goto(join));
+                            b.start(next);
+                        }
                     }
                     Ok(())
                 })?;
@@ -2185,6 +2203,8 @@ fn from_entries_record<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Re
         })?;
         return Ok((RValue::Use(d), cx.ty, Repr::F64));
     }
+    // Any other iterable of pairs is the array `[...e]` would build.
+    let (rv, at, ar) = if matches!(at.inner(), Ty::Array(_)) { (rv, at, ar) } else { b.value_as_array(rv, at, ar, cx.span)? };
     let Ty::Array(pair) = at.inner().clone() else {
         return err(b.file, cx.span, format!("`Object.fromEntries` needs an array of pairs, got `{at}`"));
     };

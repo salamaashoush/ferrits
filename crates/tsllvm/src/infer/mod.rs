@@ -1165,7 +1165,7 @@ impl Analysis {
         match ty.inner() {
             Ty::Undef | Ty::Void | Ty::Headers => true,
             Ty::Dict(value) => value.is_str(),
-            Ty::Array(pair) => Self::header_pair(pair),
+            Ty::Array(pair) => Self::header_pair(pair) || matches!(pair.inner(), Ty::Array(e) if e.is_str()),
             Ty::Shape(i) => self.shapes.get(*i as usize).is_some_and(|sh| sh.fields.iter().all(|f| !f.optional && f.ty.is_str())),
             sum @ Ty::Sum(_) => self.tagged_members(sum).is_some_and(|members| members.iter().all(|m| self.fills_headers(m))),
             _ => false,
@@ -5649,6 +5649,7 @@ fn analyze_once<'a>(
     inf.a.layout_twins = inf.type_relation().layout_twins();
     inf.a.widened = inf.widened_closed();
     inf.admit_deletions();
+    inf.view_class_members();
     // The layouts the relation made views of, and then every type the
     // analysis recorded read with them as views: a decision made at one
     // assignment holds for the whole program, and the builder reads the

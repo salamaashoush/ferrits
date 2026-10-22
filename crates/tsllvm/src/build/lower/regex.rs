@@ -87,17 +87,6 @@ impl<'a> Builder<'a> {
                     return err(self.file, span, format!("`{prop}` needs a replacement"));
                 };
                 let rt = self.node_ty_opt(rep.node_id()).unwrap_or(Ty::Str);
-                if matches!(rt.inner(), Ty::Fn(_)) {
-                    return err(
-                        self.file,
-                        span,
-                        "a replacement function is called with one argument per group, and a \
-                         pattern built at run time has no group count until it is; write the \
-                         pattern down, or replace with a string",
-                    );
-                }
-                let (rv, t, r) = self.expr_as(rep, &Ty::Str, Repr::F64)?;
-                let with = self.materialise(rv, t, r);
                 // `replaceAll` is every match whatever the pattern says; for
                 // `replace` it is what the pattern's own `g` flag says, which
                 // only the object knows.
@@ -110,6 +99,26 @@ impl<'a> Builder<'a> {
                         Repr::Int,
                     )
                 };
+                if let Ty::Fn(f) = rt.inner() {
+                    // The match, then `any`s, each a word: the entry the
+                    // runtime calls through has that shape whatever the
+                    // function declared.
+                    let n = f.params.len().max(1);
+                    let mut params = vec![Ty::Str];
+                    params.extend(std::iter::repeat_n(Ty::Any, n - 1));
+                    let want = Ty::Fn(std::sync::Arc::new(crate::ty::FnTy::new(params, Ty::Str)));
+                    let (rv, t, r) = self.expr_as(rep, &want, Repr::F64)?;
+                    let callback = self.materialise(rv, t, r);
+                    let rv = self.rt_call(
+                        "ts_re_replace_dyn_fn",
+                        vec![recv.clone(), rx, callback, Operand::Const(Const::Int(n as i64)), global],
+                        Ty::Str,
+                        Repr::F64,
+                    );
+                    return Ok(Some((rv, Ty::Str, Repr::F64)));
+                }
+                let (rv, t, r) = self.expr_as(rep, &Ty::Str, Repr::F64)?;
+                let with = self.materialise(rv, t, r);
                 let rv = self.rt_call(
                     "ts_re_replace",
                     vec![recv.clone(), fnref, rx, Operand::Const(Const::Int(0)), with, global, Operand::Const(Const::Undef)],

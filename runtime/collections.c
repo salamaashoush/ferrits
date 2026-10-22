@@ -433,8 +433,11 @@ TsString *ts_array_join(TsArray *a, TsString *sep, int32_t kind) {
 
   if (kind == K_STR) {
     int64_t total = gaps * sep->len, u16 = gaps * sep->u16len;
+    // An empty slot, a match's group that took no part, joins as nothing,
+    // which is what `undefined` joins as.
     for (int64_t i = 0; i < a->len; i++) {
       const TsString *e = ts_load_ptr(a->data + i * a->elem_size);
+      if (!e) continue;
       total += e->len;
       u16 += e->u16len;
     }
@@ -443,7 +446,7 @@ TsString *ts_array_join(TsArray *a, TsString *sep, int32_t kind) {
     for (int64_t i = 0; i < a->len; i++) {
       if (i) o = tsi_wtf8_put(buf, o, sd, (size_t)sep->len);
       TsString *e = ts_load_ptr(a->data + i * a->elem_size);
-      o = tsi_wtf8_put(buf, o, ts_str_flatten(e), (size_t)e->len);
+      if (e) o = tsi_wtf8_put(buf, o, ts_str_flatten(e), (size_t)e->len);
     }
     *o = 0;
     return tsi_str_from_buf(buf, (size_t)total + 1, o - buf, u16);

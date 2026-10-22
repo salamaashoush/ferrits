@@ -646,6 +646,21 @@ void ts_headers_fill_record(TsHeaders *h, TsMap *record) {
   if (why) headers_fill_refuse(why, name, value);
 }
 
+// `new Headers([["a", "1"], ...])`, each list a name and a value.
+void ts_headers_fill_lists(TsHeaders *h, TsArray *lists) {
+  if (!lists) return;
+  for (int64_t i = 0; i < lists->len; i++) {
+    TsArray *pair = ts_load_ptr(lists->data + i * TS_PTR);
+    if (!pair || pair->len != 2) {
+      char msg[160];
+      snprintf(msg, sizeof msg, "Headers constructor: expected name/value pair to be length 2, found %lld.",
+               (long long)(pair ? pair->len : 0));
+      tsi_throw_named("TypeError", msg);
+    }
+    ts_headers_fill(h, ts_load_ptr(pair->data), ts_load_ptr(pair->data + TS_PTR));
+  }
+}
+
 // Another `Headers`, whose rows were each through `append` once already.
 void ts_headers_fill_from(TsHeaders *h, TsHeaders *from) {
   if (!from || from == h) return;
@@ -1887,17 +1902,38 @@ void ts_response_init(TsMessage *m, double status, TsString *status_text) {
 
 // The init's headers over the one a body brought: a `content-type` the init
 // names replaces the body's, which the standard reaches by filling first and
-// adding the body's only where none was given.
+// adding the body's only where none was given. So the body's comes after the
+// init's rows, which is the order the list is printed in.
 void ts_response_init_headers(TsMessage *m, TsHeaders *init) {
   if (!init) return;
   if (!m->headers) m->headers = tsi_headers_new(1);
   if (tsi_headers_find(init, "content-type", 12) >= 0) {
     headers_remove(m->headers, "content-type", 12);
   }
+  if (m->headers->n == 0) {
+    ts_headers_fill_from(m->headers, init);
+    return;
+  }
+  TsHeaders *body = m->headers;
+  m->headers = tsi_headers_new(1);
   ts_headers_fill_from(m->headers, init);
+  ts_headers_fill_from(m->headers, body);
+  ts_headers_drop(body);
 }
 
 void ts_response_init_done(TsMessage *m) { response_null_body(m); }
+
+// The body's `content-type`, moved behind the rows an init written out at the
+// call set one at a time, where the init named no type of its own.
+void ts_response_type_last(TsMessage *m) {
+  TsHeaders *h = m->headers;
+  if (!h) return;
+  int32_t at = tsi_headers_find(h, "content-type", 12);
+  if (at < 0 || at == h->n - 1) return;
+  HeaderRow row = h->rows[at];
+  memmove(&h->rows[at], &h->rows[at + 1], sizeof(HeaderRow) * (size_t)(h->n - 1 - at));
+  h->rows[h->n - 1] = row;
+}
 
 TsHeaders *ts_headers_new(void) { return tsi_headers_new(1); }
 
@@ -2610,18 +2646,40 @@ static void ins_owned(void (*put)(TsString *), TsString *s) {
   ts_str_drop(s);
 }
 
+// node prints the list as it holds it rather than as it iterates: in the
+// order each name first arrived, spelled as it first arrived, and with every
+// value of the name joined, `set-cookie` included.
 void ts_ins_headers(TsHeaders *h) {
   int32_t limit = tsi_ins_restart_depth();
   ins_text(ts_ins_brace, "Headers ");
   ts_ins_begin(0);
   tsi_ins_fresh();
-  TsArray *rows = h ? ts_headers_entries(h) : NULL;
-  for (int64_t i = 0; rows && i < rows->len; i++) {
-    TsArray *pair = ts_load_ptr(rows->data + i * TS_PTR);
-    ts_ins_key(ts_load_ptr(pair->data));
-    ts_ins_str(ts_load_ptr(pair->data + TS_PTR));
+  for (int32_t i = 0; h && i < h->n; i++) {
+    const HeaderRow *r = &h->rows[i];
+    int32_t first = tsi_headers_find(h, r->name, (size_t)r->name_len);
+    if (first != i) continue;
+    ins_owned(ts_ins_key, tsi_msg_str_of(r->name, (size_t)r->name_len));
+    size_t total = (size_t)r->value_len;
+    for (int32_t j = i + 1; j < h->n; j++) {
+      const HeaderRow *more = &h->rows[j];
+      if (tsi_header_fold_eq(more->name, more->name_len, r->name, (size_t)r->name_len)) {
+        total += 2 + (size_t)more->value_len;
+      }
+    }
+    char *joined = malloc(total + 1);
+    if (!joined) abort();
+    memcpy(joined, r->value, (size_t)r->value_len);
+    size_t at = (size_t)r->value_len;
+    for (int32_t j = i + 1; j < h->n; j++) {
+      const HeaderRow *more = &h->rows[j];
+      if (!tsi_header_fold_eq(more->name, more->name_len, r->name, (size_t)r->name_len)) continue;
+      memcpy(joined + at, ", ", 2);
+      memcpy(joined + at + 2, more->value, (size_t)more->value_len);
+      at += 2 + (size_t)more->value_len;
+    }
+    ins_owned(ts_ins_str, tsi_msg_str_of(joined, total));
+    free(joined);
   }
-  if (rows) ts_array_drop(rows);
   ts_ins_end();
   ts_ins_limit(limit);
 }

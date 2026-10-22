@@ -1891,12 +1891,12 @@ impl<'a> Builder<'a> {
                 // of these records one.
                 if let Ty::Class(_) | Ty::Iface(_) = sty.inner() {
                     let inner = sty.inner().clone();
-                    // A view an assertion made is of an object that may hold
-                    // more than either type declares and less than this one
-                    // requires, so what it spreads is asked of the object.
+                    // A view is of an object that may hold more than either
+                    // type declares and, where an assertion made it, less
+                    // than this one requires, so what it spreads is asked of
+                    // the object.
                     if keeps
                         && let Ty::Iface(view) = &inner
-                        && self.a.asserted_views.iter().any(|(_, made)| made == view)
                     {
                         let later = self.written_after(o, at_prop, &shape);
                         came.push(self.spread_view(&src, *view, &shape, &later, &mut values, &mut spread, sp.span)?);
@@ -3161,6 +3161,14 @@ impl<'a> Builder<'a> {
             // out of its payload is what widens a byte into the `number` the
             // destination holds.
             src
+        } else if *st.inner() == Ty::MatchResult {
+            // An array of strings word for word, the first field of the match.
+            let strings = Ty::Array(Arc::new(Ty::Str));
+            let (rv, t, r) = self.convert(RValue::Use(src), st.clone(), Repr::F64, &strings, Repr::F64);
+            let strings_src = self.materialise(rv, t, r);
+            return self.append_iterable(out, strings_src, &strings, elem, elem_repr, span);
+        } else if let Some((pairs, _)) = self.name_value_pairs(src.clone(), &st, span)? {
+            pairs
         } else if matches!(st.inner(), Ty::Segments(_)) {
             // Spreading segments builds the same array `for...of` walks, and
             // the record's counting operations travel as an argument for the
@@ -3185,6 +3193,19 @@ impl<'a> Builder<'a> {
             return err(self.file, span, format!("spreading {st} is not supported yet in the MIR builder"));
         };
         self.append_all(out, src, elem, elem_repr, span)
+    }
+
+    /// The pairs a `Headers` or a `URLSearchParams` walks as, in the order
+    /// `entries()` answers them, as an array of `[name, value]`.
+    pub(in crate::build) fn name_value_pairs(&mut self, src: Operand, st: &Ty, span: Span) -> R<Option<(Operand, Ty)>> {
+        let (keys, values) = match st.inner() {
+            Ty::Headers => ("ts_headers_keys", "ts_headers_values"),
+            Ty::SearchParams => ("ts_params_keys", "ts_params_values"),
+            _ => return Ok(None),
+        };
+        let arr_ty = Ty::Array(Arc::new(Ty::tuple(vec![Ty::Str, Ty::Str])));
+        let rv = self.zip_entries(src, keys, values, &Ty::Str, &Ty::Str, span)?;
+        Ok(Some((self.materialise(rv, arr_ty.clone(), Repr::F64), arr_ty)))
     }
 
     /// What a spread argument walks: the array or tuple it already is, or,
@@ -3224,6 +3245,16 @@ impl<'a> Builder<'a> {
     /// case, the standard taking an iterable wherever it takes a list.
     pub(in crate::build) fn expr_as_array(&mut self, e: &'a Expression<'a>) -> R<(RValue, Ty, Repr)> {
         let (rv, t, r) = self.expr(e)?;
+        self.value_as_array(rv, t, r, e.span())
+    }
+
+    /// `expr_as_array` over a value already built.
+    pub(in crate::build) fn value_as_array(&mut self, rv: RValue, t: Ty, r: Repr, span: Span) -> R<(RValue, Ty, Repr)> {
+        if matches!(t.inner(), Ty::Headers | Ty::SearchParams) {
+            let src = self.materialise(rv, t.clone(), r);
+            let (pairs, ty) = self.name_value_pairs(src, &t, span)?.expect("a type with name and value pairs");
+            return Ok((RValue::Use(pairs), ty, Repr::F64));
+        }
         let walk = match t.inner() {
             Ty::Map(..) => Some(Walk::Entries),
             Ty::Set(_) => Some(Walk::Keys),
@@ -3232,6 +3263,7 @@ impl<'a> Builder<'a> {
         let elem = match t.inner() {
             Ty::Map(k, v) => Ty::tuple(vec![(**k).clone(), (**v).clone()]),
             Ty::Set(e) | Ty::Gen(e, ..) | Ty::Iter(e) => (**e).clone(),
+            Ty::FormData(value) => Ty::tuple(vec![Ty::Str, Ty::Sum(*value)]),
             Ty::Class(c) => match self.a.iterator_method(c, false) {
                 Some((_, e)) => e,
                 None => return Ok((rv, t, r)),
@@ -3243,10 +3275,10 @@ impl<'a> Builder<'a> {
         let array = Ty::Array(Arc::new(elem.clone()));
         let out = self.growing_array(&array, &elem, er);
         match walk {
-            Some(walk) => self.spread_table(out, src, &t, walk, &elem, er, e.span())?,
+            Some(walk) => self.spread_table(out, src, &t, walk, &elem, er, span)?,
             None => {
-                let Some(iterator) = self.sync_iterator_of(&src, &t, e.span())? else {
-                    return err(self.file, e.span(), format!("a `{t}` is not iterable"));
+                let Some(iterator) = self.sync_iterator_of(&src, &t, span)? else {
+                    return err(self.file, span, format!("a `{t}` is not iterable"));
                 };
                 self.drain_iterator(out, iterator, &elem, er)?;
             }
@@ -3263,6 +3295,12 @@ impl<'a> Builder<'a> {
         Ok(match st.inner() {
             Ty::Gen(e, ..) => Some((src.clone(), (**e).clone(), SyncIterator::Generator)),
             Ty::Iter(e) => Some((src.clone(), (**e).clone(), SyncIterator::Iterator)),
+            Ty::FormData(value) => {
+                let value = Ty::Sum(*value);
+                let (rv, ty, repr) = self.formdata_iterator(src.clone(), &value, 2, span)?;
+                let iterator = self.materialise(rv, ty, repr);
+                Some((iterator, Ty::tuple(vec![Ty::Str, value]), SyncIterator::Iterator))
+            }
             Ty::Class(cname) => {
                 let cname = cname.clone();
                 match self.iteration_method(src, &cname, false)? {
@@ -3440,9 +3478,57 @@ impl<'a> Builder<'a> {
             let o = self.materialise(rv, ty.clone(), r);
             let later = self.rest_impure(leaves[i + 1..].iter().map(|x| Some(*x)));
             let o = self.snapshot(o, &ty, r, later);
-            out.push(self.to_string_op(o, &ty, r, leaf.span())?);
+            out.push(self.addend_string(o, &ty, r, leaf.span())?);
         }
         Ok(out)
+    }
+
+    /// One side of a `+` that joins strings. `+` asks for the primitive with
+    /// no hint, which is `valueOf` before `toString`, where a template and
+    /// `String()` ask for the string.
+    pub(in crate::build) fn addend_string(&mut self, o: Operand, ty: &Ty, r: Repr, span: Span) -> R<Operand> {
+        if let Some(s) = self.own_value_of(&o, ty, span)? {
+            return Ok(s);
+        }
+        self.to_string_op(o, ty, r, span)
+    }
+
+    /// The string of what an object's own `valueOf` answers, where it has one
+    /// taking nothing and answering a primitive.
+    fn own_value_of(&mut self, o: &Operand, ty: &Ty, span: Span) -> R<Option<Operand>> {
+        let primitive = |t: &Ty| !matches!(t.inner(), Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) | Ty::Unknown | Ty::Any);
+        match ty {
+            Ty::Shape(_) => {
+                let recv = match o.local() {
+                    Some(_) => o.clone(),
+                    None => self.into_temp(RValue::Use(o.clone()), ty.clone(), Repr::F64),
+                };
+                let Some((value, field_ty, field_repr)) = self.named_field_value(&recv, ty, "valueOf", span)? else {
+                    return Ok(None);
+                };
+                let Ty::Fn(sig) = field_ty.inner().clone() else { return Ok(None) };
+                if !sig.params.is_empty() || !primitive(&sig.ret) {
+                    return Ok(None);
+                }
+                let held = self.materialise(value, field_ty, field_repr);
+                let args = if sig.this_param.is_some() { vec![recv] } else { Vec::new() };
+                let rv = self.closure_call(Callee::Closure(held), args, 0, sig.ret.clone(), Repr::F64);
+                let answer = self.materialise(rv, sig.ret.clone(), Repr::F64);
+                self.to_string_op(answer, &sig.ret, Repr::F64, span).map(Some)
+            }
+            Ty::Class(class) => {
+                let member = crate::infer::VSlot::Method("valueOf".to_string());
+                let Some(sig) = self.a.slot_sig(class, &member).cloned() else { return Ok(None) };
+                if !sig.params.is_empty() || !primitive(&sig.ret) {
+                    return Ok(None);
+                }
+                let callee = self.method_callee(class, &member, o.clone(), &sig.ll_name);
+                let rv = self.call_with(callee, vec![o.clone()], sig.ret.clone(), Repr::F64);
+                let answer = self.into_temp(rv, sig.ret.clone(), Repr::F64);
+                self.to_string_op(answer, &sig.ret, Repr::F64, span).map(Some)
+            }
+            _ => Ok(None),
+        }
     }
 
     /// An array read as a string, which is its elements joined by commas.
@@ -3492,6 +3578,28 @@ impl<'a> Builder<'a> {
         let callee = self.method_callee(class, &member, o.clone(), &sig.ll_name);
         let rv = self.call_with(callee, vec![o], Ty::Str, Repr::F64);
         Ok(self.into_temp(rv, Ty::Str, Repr::F64))
+    }
+
+    /// An object literal's own `toString`, called with the object as its
+    /// receiver. Its answer is converted again, which is what node does with
+    /// a primitive that is not a string.
+    fn own_to_string(&mut self, o: &Operand, ty: &Ty, span: Span) -> R<Option<Operand>> {
+        let recv = match o.local() {
+            Some(_) => o.clone(),
+            None => self.into_temp(RValue::Use(o.clone()), ty.clone(), Repr::F64),
+        };
+        let Some((value, field_ty, field_repr)) = self.named_field_value(&recv, ty, "toString", span)? else {
+            return Ok(None);
+        };
+        let Ty::Fn(sig) = field_ty.inner().clone() else { return Ok(None) };
+        if !sig.params.is_empty() || matches!(sig.ret.inner(), Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_)) {
+            return Ok(None);
+        }
+        let held = self.materialise(value, field_ty, field_repr);
+        let args = if sig.this_param.is_some() { vec![recv] } else { Vec::new() };
+        let rv = self.closure_call(Callee::Closure(held), args, 0, sig.ret.clone(), Repr::F64);
+        let answer = self.materialise(rv, sig.ret.clone(), Repr::F64);
+        self.to_string_op(answer, &sig.ret, Repr::F64, span).map(Some)
     }
 
     /// An array's elements joined by a separator, which is also its own string
@@ -3735,6 +3843,13 @@ impl<'a> Builder<'a> {
                 let elem = (**e).clone();
                 return self.array_to_string(o, ty, &elem, span);
             }
+            // A match is an array of strings word for word.
+            (Ty::MatchResult, _) => {
+                let strings = Ty::Array(Arc::new(Ty::Str));
+                let (rv, t, r) = self.convert(RValue::Use(o), ty.clone(), Repr::F64, &strings, Repr::F64);
+                let o = self.materialise(rv, t, r);
+                return self.array_to_string(o, &strings, &Ty::Str, span);
+            }
             // A `Buffer`'s is its bytes decoded rather than listed, because
             // node gives a string conversion the `toString` on
             // `Buffer.prototype` and not the one it inherited:
@@ -3779,6 +3894,9 @@ impl<'a> Builder<'a> {
             // own is called instead, which is the only user code a string
             // conversion ever runs.
             (Ty::Shape(_) | Ty::Iface(_), _) => {
+                if let Some(s) = self.own_to_string(&o, ty, span)? {
+                    return Ok(s);
+                }
                 let i = self.intern("[object Object]");
                 return Ok(Operand::Const(Const::Str(i)));
             }
