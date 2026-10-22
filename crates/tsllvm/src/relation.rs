@@ -165,6 +165,14 @@ impl TypeRelation<'_> {
         if got.assignable_to(want) {
             return true;
         }
+        // `T | Promise<T>` where the value or a promise of it is wanted: each
+        // member is one of the two, and both are the pointer the type holds.
+        if let (Ty::Sum(_), Ty::Awaitable(_)) = (got.inner(), want)
+            && !got.is_opt()
+            && let Some(members) = self.a.tagged_members(got)
+        {
+            return members.iter().all(|m| m.assignable_to(want));
+        }
         // Only a layout can be the one that comes back round, so the rest
         // pays nothing for this.
         // A class too, now that one may go into a layout as a view: a class

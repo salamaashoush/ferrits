@@ -29,6 +29,13 @@
 import { serve } from "node:http";
 import { connect } from "node:net/promises";
 
+// A server's `Request.url` is absolute, as the standard has it; these
+// handlers route on the target the request line carried.
+const pathOf = (req: Request) => {
+  const url = new URL(req.url);
+  return url.pathname + url.search;
+};
+
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 
@@ -156,25 +163,25 @@ async function exchange(port: number, requests: string, second?: string): Promis
 // waits while it is out, because answers go out in the order they were asked
 // for.
 const slow = await serve(0, async (req: Request): Promise<Response> => {
-  const seen = await Promise.resolve(req.method + " " + req.url);
+  const seen = await Promise.resolve(req.method + " " + pathOf(req));
   return new Response("awaited " + seen);
 });
 
 const server = await serve(0, (req: Request): Response => {
-  if (req.url === "/big") return new Response(big);
-  console.log("handler", req.method, req.url);
+  if (pathOf(req) === "/big") return new Response(big);
+  console.log("handler", req.method, pathOf(req));
   console.log("  host is a string:", (req.headers.get("host") ?? "").length > 0);
   console.log("  x-thing:", req.headers.get("x-thing"));
   console.log("  absent:", req.headers.get("x-absent"));
-  const res = new Response("body for " + req.url);
+  const res = new Response("body for " + pathOf(req));
   res.headers.set("content-type", "text/plain");
-  res.headers.set("x-echo", req.method + req.url);
+  res.headers.set("x-echo", req.method + pathOf(req));
   return res;
 });
 // The bodies. A handler that reads one has to be `async`, because a body is a
 // promise however little there is left to wait for.
 const bodies = await serve(0, async (req: Request): Promise<Response> => {
-  if (req.url === "/sum") {
+  if (pathOf(req) === "/sum") {
     const b = await req.bytes();
     let sum = 0;
     for (const v of b) sum += v;
@@ -182,7 +189,7 @@ const bodies = await serve(0, async (req: Request): Promise<Response> => {
   }
   // A status and a header set from the init, which is the only way to answer
   // anything but 200 and the reason a handler could not before this.
-  if (req.url === "/missing") {
+  if (pathOf(req) === "/missing") {
     return new Response("nothing here", {
       status: 404,
       headers: { "content-type": "text/plain", "x-echo": "gone" },
@@ -191,7 +198,7 @@ const bodies = await serve(0, async (req: Request): Promise<Response> => {
   // An answer the handler makes rather than one it was given. Nothing is
   // built until the socket has taken the chunk before it, so what this costs
   // is one chunk rather than the whole body.
-  if (req.url === "/generated") {
+  if (pathOf(req) === "/generated") {
     let at = 0;
     return new Response(new ReadableStream({
       pull(c): void {
@@ -204,7 +211,7 @@ const bodies = await serve(0, async (req: Request): Promise<Response> => {
       },
     }));
   }
-  if (req.url === "/raw") {
+  if (pathOf(req) === "/raw") {
     // A byte body, which carries no media type where a string body carries
     // `text/plain;charset=UTF-8`. That is the standard's own rule and it is
     // why `summarise` prints the type.
@@ -215,7 +222,7 @@ const bodies = await serve(0, async (req: Request): Promise<Response> => {
     out[3] = 0x9e;
     return new Response(out);
   }
-  if (req.url === "/slow") {
+  if (pathOf(req) === "/slow") {
     await new Promise<void>((resolve) => setTimeout(() => resolve(), 300));
     return new Response("slept");
   }
@@ -227,7 +234,7 @@ const bodies = await serve(0, async (req: Request): Promise<Response> => {
   // from a stream is for: the bytes go back out as they arrive and nothing
   // here holds more than one chunk of them. There is no length to declare, so
   // it goes out chunked.
-  if (req.url === "/pipe") {
+  if (pathOf(req) === "/pipe") {
     const body = req.body;
     if (body === null) return new Response("no body");
     return new Response(body);
@@ -235,7 +242,7 @@ const bodies = await serve(0, async (req: Request): Promise<Response> => {
   // The request's body through a transform and out again, which is what a
   // stream is for on a server: nothing here holds more than one chunk in
   // either direction, and the socket taking a chunk is what asks for the next.
-  if (req.url === "/through") {
+  if (pathOf(req) === "/through") {
     const body = req.body;
     if (body === null) return new Response("no body");
     const shout = new TransformStream<Uint8Array, Uint8Array>({
@@ -245,10 +252,10 @@ const bodies = await serve(0, async (req: Request): Promise<Response> => {
     });
     return new Response(body.pipeThrough(shout));
   }
-  if (req.url === "/stream" || req.url === "/first") {
+  if (pathOf(req) === "/stream" || pathOf(req) === "/first") {
     const stream = req.body;
     if (stream === null) return new Response("no body");
-    if (req.url === "/first") {
+    if (pathOf(req) === "/first") {
       // One chunk and no more. Breaking cancels the stream, which is what
       // tells the connection to stop keeping the rest; it still reads past it,
       // because a server that did not would parse the abandoned body as the

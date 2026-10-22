@@ -53,6 +53,10 @@ typedef struct H2Stream {
   // `stream_of` and `stream_free` single.
   char *method;
   char *path;
+  // `:scheme` and `:authority`, which with the path are the absolute URL a
+  // `Request` carries.
+  char *scheme;
+  char *authority;
   // The request body as it arrives, which is its own buffer because `body`
   // above is where a client puts the response's.
   char *in;
@@ -124,6 +128,8 @@ static void stream_free(H2Stream *s) {
   free(s->out);
   free(s->method);
   free(s->path);
+  free(s->scheme);
+  free(s->authority);
   free(s->in);
   free(s);
 }
@@ -661,6 +667,16 @@ static int on_request_header(nghttp2_session *session,
     s->path = dup_bytes(value, valuelen);
     return 0;
   }
+  if (namelen == 7 && memcmp(name, ":scheme", 7) == 0) {
+    free(s->scheme);
+    s->scheme = dup_bytes(value, valuelen);
+    return 0;
+  }
+  if (namelen == 10 && memcmp(name, ":authority", 10) == 0) {
+    free(s->authority);
+    s->authority = dup_bytes(value, valuelen);
+    return 0;
+  }
   if (namelen && name[0] == ':') return 0;
   if (!s->res) s->res = tsi_msg_new_request("GET", 3, "/", 1);
   tsi_msg_set_header(s->res, (const char *)name, namelen, (const char *)value,
@@ -934,7 +950,16 @@ static void dispatch(TsHttp2 *h, H2Stream *s) {
   } else {
     req = tsi_msg_new_request("GET", 3, "/", 1);
   }
-  tsi_msg_set_line(req, s->method ? s->method : "GET", s->path ? s->path : "/");
+  const char *path = s->path ? s->path : "/";
+  char *absolute = NULL;
+  if (path[0] == '/' && s->authority) {
+    const char *scheme = s->scheme ? s->scheme : "https";
+    size_t n = strlen(scheme) + 3 + strlen(s->authority) + strlen(path);
+    absolute = malloc(n + 1);
+    if (absolute) snprintf(absolute, n + 1, "%s://%s%s", scheme, s->authority, path);
+  }
+  tsi_msg_set_line(req, s->method ? s->method : "GET", absolute ? absolute : path);
+  free(absolute);
   if (s->in_len) {
     tsi_msg_take_body(req, s->in, (int64_t)s->in_len);
     s->in = NULL;

@@ -70,9 +70,12 @@ pub(super) static MEMBERS: &[Rt] = &[
     // A `Request` and a `Response` are one object under two types, so one
     // counting pair and one set of accessors serves both halves.
     rt("ts_msg_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_await_msg_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_await_msg_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_msg_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_msg_method", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_msg_url", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_request_url", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_msg_status", "double", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // Both halves of a body, and each answers a promise because that is what
     // the specification says it answers. A body is buffered by the time a

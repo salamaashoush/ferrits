@@ -728,7 +728,8 @@ members! {
         // been read cannot be cloned.
         fn clone() -> Request = Lower::Rt("ts_msg_clone", &[Recv]);
         prop method() -> Str = Lower::Rt("ts_msg_method", &[Recv]);
-        prop url() -> Str = Lower::Rt("ts_msg_url", &[Recv]);
+        // Absolute, as the standard has it, for a request a server read too.
+        prop url() -> Str = Lower::Rt("ts_request_url", &[Recv]);
         prop headers() -> Headers = Lower::Rt("ts_msg_headers", &[Recv]);
         // The standard's other fields, each the word the init gave or its
         // default, which `fetch(request)` reads `redirect` and `signal` off.

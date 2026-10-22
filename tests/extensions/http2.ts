@@ -14,6 +14,13 @@ import { readFileSync } from "node:fs";
 import { listen, createSecureContext } from "node:tls";
 import { serve, connect, getDefaultSettings } from "node:http2";
 
+// A server's `Request.url` is absolute, as the standard has it; these
+// handlers route on the target the request line carried.
+const pathOf = (req: Request) => {
+  const url = new URL(req.url);
+  return url.pathname + url.search;
+};
+
 const CERT = `-----BEGIN CERTIFICATE-----
 MIIDJzCCAg+gAwIBAgIUZ02/OJKpt0f+GX5IzlsIFyG//cswDQYJKoZIhvcNAQEL
 BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MDkwMTA0MjQ1NloYDzIxMjYw
@@ -78,13 +85,13 @@ const ctx = createSecureContext({ cert: CERT, key: KEY, ALPNProtocols: ["h2"] })
 const listener = await listen(0, "127.0.0.1");
 const server = serve(listener, async (req) => {
   const body = req.method === "POST" ? await req.text() : "";
-  if (req.url === "/missing") return new Response("gone", { status: 404 });
+  if (pathOf(req) === "/missing") return new Response("gone", { status: 404 });
   // A body nobody knows the length of, which is what the deferred data
   // provider is for: nghttp2 asks for bytes whenever it has room, which is
   // more often than a stream has any, so the frame is deferred and the chunk
   // that arrives is what resumes it. Answering zero instead would be read as
   // the end of the body.
-  if (req.url === "/stream") {
+  if (pathOf(req) === "/stream") {
     let n = 0;
     const chunks = new ReadableStream<Uint8Array>({
       pull(controller) {
@@ -98,7 +105,7 @@ const server = serve(listener, async (req) => {
     });
     return new Response(chunks, { headers: { "content-type": "text/plain" } });
   }
-  return new Response("method=" + req.method + " target=" + req.url + " body=" + body, {
+  return new Response("method=" + req.method + " target=" + pathOf(req) + " body=" + body, {
     headers: { "content-type": "text/plain" },
   });
 }, ctx);

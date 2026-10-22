@@ -710,6 +710,21 @@ impl<'a> Builder<'a> {
         if matches!(want, Ty::Void | Ty::Never) || (ty == *want && repr == wr) {
             return (rv, ty, repr);
         }
+        // Out of a `T | Promise<T>` cell into the pointer an awaitable is,
+        // which says itself which of the two it is.
+        if let (Ty::Sum(_), Ty::Awaitable(_)) = (&ty, want) {
+            let o = self.materialise(rv, ty.clone(), repr);
+            let out = self.dispatch_members(o, &ty, want.clone(), wr, self.span, |_, value, member| {
+                Ok((RValue::Use(value), member, Repr::F64))
+            });
+            return match out {
+                Ok(x) => x,
+                Err(e) => {
+                    self.record(e);
+                    (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
+                }
+            };
+        }
         // Out of a tagged value into one made of others: one function a pair,
         // because what it writes is an arm for every member the source may
         // hold, which for an `unknown` is every type the program boxes.

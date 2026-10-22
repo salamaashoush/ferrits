@@ -11,6 +11,13 @@
 import { serve } from "node:https";
 import { createSecureContext, connect } from "node:tls";
 
+// A server's `Request.url` is absolute, as the standard has it; these
+// handlers route on the target the request line carried.
+const pathOf = (req: Request) => {
+  const url = new URL(req.url);
+  return url.pathname + url.search;
+};
+
 const CERT = `-----BEGIN CERTIFICATE-----
 MIIDJzCCAg+gAwIBAgIUZ02/OJKpt0f+GX5IzlsIFyG//cswDQYJKoZIhvcNAQEL
 BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MDkwMTA0MjQ1NloYDzIxMjYw
@@ -67,7 +74,7 @@ const dec = new TextDecoder();
 const ctx = createSecureContext({ cert: CERT, key: KEY });
 const server = await serve(0, async (req) => {
   const body = req.method === "POST" ? await req.text() : "";
-  return new Response("method=" + req.method + " target=" + req.url + " body=" + body, {
+  return new Response("method=" + req.method + " target=" + pathOf(req) + " body=" + body, {
     headers: { "content-type": "text/plain" },
   });
 }, "127.0.0.1", ctx);

@@ -37,6 +37,13 @@
 import { serve } from "node:http";
 import { connect } from "node:net/promises";
 
+// A server's `Request.url` is absolute, as the standard has it; these
+// handlers route on the target the request line carried.
+const pathOf = (req: Request) => {
+  const url = new URL(req.url);
+  return url.pathname + url.search;
+};
+
 const TURNS = Number(process.argv[2] ?? "200");
 const encoder = new TextEncoder();
 
@@ -80,29 +87,29 @@ async function exchange(port: number, requests: string): Promise<number> {
 async function main(): Promise<void> {
   const server = await serve(0, async (req: Request): Promise<Response> => {
     seen++;
-    if (req.url === "/plain") {
+    if (pathOf(req) === "/plain") {
       // Nothing of the request is read, so nothing of it should be built.
       return new Response("ok");
     }
-    if (req.url === "/read") {
-      const res = new Response(req.method + " " + req.url);
+    if (pathOf(req) === "/read") {
+      const res = new Response(req.method + " " + pathOf(req));
       res.headers.set("x-tag", req.headers.get("x-tag") ?? "none");
       return res;
     }
-    if (req.url === "/text") {
+    if (pathOf(req) === "/text") {
       return new Response("text " + (await req.text()).length);
     }
-    if (req.url === "/bytes") {
+    if (pathOf(req) === "/bytes") {
       // A `Uint8Array` over a copy of the body, and a byte response built from
       // one, so both directions are counted.
       const b = await req.bytes();
       return new Response(b);
     }
-    if (req.url === "/keepbody") {
+    if (pathOf(req) === "/keepbody") {
       kept = req;
       return new Response("kept " + (await req.text()).length);
     }
-    if (req.url === "/made") {
+    if (pathOf(req) === "/made") {
       // A stream the handler makes: a counted stream, a counted closure kept
       // by it, and a counted chunk per pull, none of which anything else holds
       // once the answer has gone.
@@ -118,7 +125,7 @@ async function main(): Promise<void> {
         },
       }));
     }
-    if (req.url === "/pipe") {
+    if (pathOf(req) === "/pipe") {
       // The request's body as the answer's, so the counting has to hold with
       // one stream held by two things at once: the connection filling it and
       // the connection writing it out.
@@ -126,7 +133,7 @@ async function main(): Promise<void> {
       if (stream === null) return new Response("none");
       return new Response(stream);
     }
-    if (req.url === "/reader") {
+    if (pathOf(req) === "/reader") {
       const stream = req.body;
       if (stream === null) return new Response("none");
       // A reader is a counted object of its own and a step is a counted
@@ -142,10 +149,10 @@ async function main(): Promise<void> {
       reader.releaseLock();
       return new Response("reader " + bytes);
     }
-    if (req.url === "/stream" || req.url === "/abandon") {
+    if (pathOf(req) === "/stream" || pathOf(req) === "/abandon") {
       const stream = req.body;
       if (stream === null) return new Response("none");
-      if (req.url === "/abandon") {
+      if (pathOf(req) === "/abandon") {
         // One chunk and no more, so what is left of the queue is dropped
         // rather than handed over. Both have to come back.
         for await (const chunk of stream) {

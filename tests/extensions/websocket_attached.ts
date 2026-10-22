@@ -26,6 +26,13 @@
 import http, { serve } from "node:http";
 import { WebSocketServer } from "ws";
 
+// A server's `Request.url` is absolute, as the standard has it; these
+// handlers route on the target the request line carried.
+const pathOf = (req: Request) => {
+  const url = new URL(req.url);
+  return url.pathname + url.search;
+};
+
 const dec = new TextDecoder();
 
 function say(s: string): void {
@@ -105,7 +112,7 @@ app.on("listening", async () => {
   // two here; a handshake is taken before the handler sees it either way, so
   // the same `{ server }` attaches to one.
   const fifth = async (): Promise<void> => {
-    const fast = await serve(0, (req) => new Response("served:" + req.url), "127.0.0.1");
+    const fast = await serve(0, (req) => new Response("served:" + pathOf(req)), "127.0.0.1");
     const sock = new WebSocketServer({ server: fast, path: "/ws" });
     sock.on("connection", (s2) => {
       s2.on("message", (d) => {

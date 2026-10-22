@@ -65,6 +65,8 @@ typedef struct TsMessage {
   // a count rather than a copy: a router reads both on every request.
   struct TsString *method_str;
   struct TsString *url_str;
+  // `Request.url` made absolute, built the first time it is read.
+  struct TsString *abs_url;
   // A body, in whichever of its two forms. A response built from a string
   // holds the string; a request holds the bytes that arrived, borrowed from
   // wherever they are sitting until something keeps the request. That is a
@@ -206,6 +208,9 @@ typedef struct TsConnOps {
   void (*forget)(void *conn, TsMessage *m);
   // `destroy` on either message, which on a server is the connection.
   void (*destroy)(void *conn, TsMessage *m);
+  // Whether the connection has a record layer under it, which is the scheme
+  // a request's absolute URL is written with.
+  int32_t (*secure)(void *conn);
 } TsConnOps;
 
 // What a `ServerResponse` is over a `Response`: somewhere to accumulate the

@@ -57,6 +57,9 @@ pub fn runtime_value_ops(value: &Ty) -> bool {
 /// type, so that widening this predicate is the only change needed as the
 /// runtime grows headers for the rest.
 pub fn runtime_counts(ty: &Ty) -> bool {
+    if let Ty::Awaitable(inner) = ty.inner() {
+        return counting_ops(ty).is_some() && runtime_counts(inner);
+    }
     crate::ty::builtin(ty.inner()).is_some()
         || matches!(
         ty.inner(),
@@ -155,6 +158,9 @@ pub fn counting_ops(ty: &Ty) -> Option<(&'static str, &'static str)> {
         return Some(x.counts);
     }
     match ty.inner() {
+        // A handler's answer, the value or a promise of it, which the kind
+        // word tells apart. Only a `Response` is declared one.
+        Ty::Awaitable(inner) if **inner == Ty::Response => Some(("ts_await_msg_dup", "ts_await_msg_drop")),
         // A literal string type and a set of them are a `string`, which is
         // what `rc_managed` says of them. Leaving them out answered `None`
         // here, and `rc_before_pointer` reads that as a count behind the

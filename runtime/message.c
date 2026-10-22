@@ -702,6 +702,20 @@ TsMessage *tsi_msg_new(void) {
   return m;
 }
 
+// A handler's answer, which is a `Response` or a promise of one, and says
+// which in the kind word every counted object starts with.
+void ts_await_msg_dup(void *p) {
+  if (!p) return;
+  if (((const TsCounted *)p)->kind == TS_OBJ_PROMISE) ts_promise_dup(p);
+  else ts_msg_dup(p);
+}
+
+void ts_await_msg_drop(void *p) {
+  if (!p) return;
+  if (((const TsCounted *)p)->kind == TS_OBJ_PROMISE) ts_promise_drop(p);
+  else ts_msg_drop(p);
+}
+
 void ts_msg_dup(void *p) {
   TsMessage *m = p;
   if (!m || m->rc == TS_RC_PERSISTENT) return;
@@ -823,12 +837,44 @@ TsString *ts_msg_url(TsMessage *m) {
   return m->url_str;
 }
 
+// `Request.url`, which the standard makes absolute. A server reads the target
+// off the request line, which for every request but a proxy's is the path, so
+// the scheme comes from the connection and the authority from `Host`, as Bun
+// and Deno write it; node's `IncomingMessage.url` is the target as read.
+TsString *ts_request_url(TsMessage *m) {
+  if (!m->conn || !m->url || m->url_len == 0 || m->url[0] != '/') return ts_msg_url(m);
+  if (!m->abs_url) {
+    const char *host = "localhost";
+    size_t host_len = 9;
+    int32_t at = m->headers ? tsi_headers_find(m->headers, "host", 4) : -1;
+    if (at >= 0) {
+      host = m->headers->rows[at].value;
+      host_len = (size_t)m->headers->rows[at].value_len;
+    }
+    int secure = m->conn_ops && m->conn_ops->secure && m->conn_ops->secure(m->conn);
+    const char *scheme = secure ? "https://" : "http://";
+    size_t scheme_len = strlen(scheme);
+    size_t n = scheme_len + host_len + (size_t)m->url_len;
+    char *buf = malloc(n + 1);
+    if (!buf) return ts_msg_url(m);
+    memcpy(buf, scheme, scheme_len);
+    memcpy(buf + scheme_len, host, host_len);
+    memcpy(buf + scheme_len + host_len, m->url, (size_t)m->url_len);
+    buf[n] = '\0';
+    m->abs_url = tsi_str_own(buf, (int64_t)n, (int64_t)n);
+  }
+  ts_str_dup(m->abs_url);
+  return m->abs_url;
+}
+
 // What the line was read as last, let go of where the line changes.
 void tsi_msg_forget_line(TsMessage *m) {
   if (m->method_str) ts_str_drop(m->method_str);
   if (m->url_str) ts_str_drop(m->url_str);
+  if (m->abs_url) ts_str_drop(m->abs_url);
   m->method_str = NULL;
   m->url_str = NULL;
+  m->abs_url = NULL;
 }
 
 double ts_msg_status(TsMessage *m) { return (double)m->status; }

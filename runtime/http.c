@@ -1366,7 +1366,12 @@ static void conn_destroy(void *p, TsMessage *m) {
   ts_http_drop(c);
 }
 
-static const TsConnOps conn_ops = {conn_socket, conn_forget, conn_destroy};
+static int32_t conn_secure(void *p) {
+  TsHttp *c = p;
+  return c->tls != NULL || (c->server && c->server->tls != NULL);
+}
+
+static const TsConnOps conn_ops = {conn_socket, conn_forget, conn_destroy, conn_secure};
 
 static void conn_link(TsHttp *c, TsMessage *m) {
   if (m->conn == c) return;
