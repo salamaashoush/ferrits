@@ -548,7 +548,9 @@ impl<'a> Builder<'a> {
     pub(in crate::build) fn class_value(&self, e: &Expression<'_>) -> Option<String> {
         self.a.class_value(e, self.file, |id| self.sym_of_ref(id), |namespace, name| {
             let export = self.a.exports[self.namespace_file(namespace)? as usize].get(name)?;
-            export.class.clone().or_else(|| self.a.ctor_values.get(&export.var?).cloned())
+            export.class.clone()
+                .or_else(|| self.a.ctor_values.get(&export.var?).cloned())
+                .or_else(|| self.a.static_home.get(&export.generic_class?).cloned())
         })
     }
 

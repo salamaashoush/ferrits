@@ -538,6 +538,7 @@ impl<'a> Infer<'a> {
             found = true;
         }
         if let Some(k) = &e.generic_class {
+            self.a.generic_class_decls[file].insert(local.to_string(), (k.file, k.decl.node_id()));
             self.generic_classes[file].insert(local.to_string(), k.clone());
             found = true;
         }
@@ -8852,7 +8853,7 @@ impl<'a> Infer<'a> {
             // program gets is one class per set of arguments it writes, so
             // the declaration is kept whole and nothing is filed under `C`.
             if let Some(ps) = &class.type_parameters {
-                self.refuse_generic_statics(class, &local);
+                self.a.generic_class_decls[file].insert(local.clone(), (self.file, class.node_id()));
                 self.generic_classes[file].insert(
                     local.clone(),
                     crate::infer::GenericClass {
@@ -8889,13 +8890,31 @@ impl<'a> Infer<'a> {
             self.define_class(class, local, &name);
         }
         self.defer_done();
+        // A generic class with statics is one class in JavaScript, so its
+        // statics exist whether or not the program ever instantiates it:
+        // `EventEmitter.defaultMaxListeners = 20` constructs nothing. The
+        // home is made here, at the parameters' constraints, and is the
+        // first instantiation, so its initialisers are typed into the scope
+        // the module's top level runs in.
+        for (class, local) in &classes {
+            if class.type_parameters.is_none() || !declares_statics(class) {
+                continue;
+            }
+            let Some(g) = self.generic_class(local) else { continue };
+            if self.a.static_home.contains_key(&(g.file, g.decl.node_id())) {
+                continue;
+            }
+            let args = g.params.iter().map(|p| (p.name.clone(), Ty::Unknown)).collect();
+            self.instantiate_class(class.span, &g, args, false);
+        }
     }
 
     /// A static is one variable the class owns, and in JavaScript there is
-    /// one class however many type arguments a program writes.
-    /// Monomorphising gives each instantiation its own, so `Counter.made`
-    /// would count one instantiation's objects rather than all of them: that
-    /// is a divergence, so it is refused by name instead.
+    /// one class however many type arguments a program writes. A class
+    /// written in a function body is one class per evaluation as well, and
+    /// its constructor value holds its statics, so there they stay refused
+    /// by name; a module's generic class keeps them on one home instance
+    /// (`Analysis::static_home`).
     fn refuse_generic_statics(&mut self, class: &'a Class<'a>, local: &str) {
         for el in &class.body.body {
             let what = match el {
@@ -13892,6 +13911,17 @@ impl<'a> Infer<'a> {
         }
         None
     }
+}
+
+/// Whether a class declares any static member, a static block included.
+pub(super) fn declares_statics(class: &Class<'_>) -> bool {
+    class.body.body.iter().any(|el| match el {
+        ClassElement::StaticBlock(_) => true,
+        ClassElement::PropertyDefinition(p) => p.r#static,
+        ClassElement::MethodDefinition(m) => m.r#static,
+        ClassElement::AccessorProperty(a) => a.r#static,
+        _ => false,
+    })
 }
 
 /// Whether a method is declared to answer the `this` type, which an async

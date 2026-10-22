@@ -712,10 +712,23 @@ impl Analysis {
                 if symbol(id).is_some_and(|symbol| self.var_ty.contains_key(&symbol)) {
                     return None;
                 }
-                self.class_scope.get(file as usize)?.get(id.name.as_str()).cloned()
+                if let Some(class) = self.class_scope.get(file as usize)?.get(id.name.as_str()) {
+                    return Some(class.clone());
+                }
+                // A generic class named as a value is the instantiation that
+                // holds its statics, which is all such a name can be asked.
+                let decl = self.generic_class_decls.get(file as usize)?.get(id.name.as_str())?;
+                self.static_home.get(decl).cloned()
             }
             _ => None,
         }
+    }
+
+    /// The class whose statics a class reads at its own level: itself, or
+    /// for an instantiation of a generic declaration, that declaration's
+    /// home.
+    fn static_level<'k>(&'k self, class: &'k str) -> &'k str {
+        self.static_level.get(class).map(String::as_str).unwrap_or(class)
     }
 
     /// Class methods reachable through every member of an object union.
@@ -787,8 +800,9 @@ impl Analysis {
         let mut cur = Some(class.to_string());
         while let Some(k) = cur {
             let ci = self.classes.get(&k)?;
-            if let Some(f) = ci.r#static(name) {
-                return Some((k, f.clone()));
+            let level = self.static_level(&k);
+            if let Some(f) = self.classes.get(level)?.r#static(name) {
+                return Some((level.to_string(), f.clone()));
             }
             cur = ci.base.clone();
         }
@@ -977,13 +991,15 @@ impl Analysis {
         let mut cur = Some(class.to_string());
         while let Some(k) = cur {
             let ci = self.classes.get(&k)?;
-            if let Some(f) = ci.r#static(name) {
-                return Some(StaticMember::Field(k.clone(), f.clone()));
+            let level = self.static_level(&k);
+            let at = self.classes.get(level)?;
+            if let Some(f) = at.r#static(name) {
+                return Some(StaticMember::Field(level.to_string(), f.clone()));
             }
-            if let Some(sig) = ci.static_getters.get(name).and_then(|key| self.fns.get(key)) {
+            if let Some(sig) = at.static_getters.get(name).and_then(|key| self.fns.get(key)) {
                 return Some(StaticMember::Getter(sig.clone()));
             }
-            if let Some(key) = ci.static_methods.get(name) {
+            if let Some(key) = at.static_methods.get(name) {
                 return Some(StaticMember::Method(key.clone()));
             }
             cur = ci.base.clone();
@@ -1043,6 +1059,8 @@ impl Analysis {
     pub fn static_target(&self, class: &str, name: &str, write: bool) -> Option<StaticTarget> {
         let mut cur = Some(class.to_string());
         while let Some(k) = cur {
+            let base = self.classes.get(&k)?.base.clone();
+            let k = self.static_level(&k).to_string();
             let ci = self.classes.get(&k)?;
             if let Some(f) = ci.r#static(name) {
                 return Some(match self.static_slot(&k, name) {
@@ -1066,7 +1084,7 @@ impl Analysis {
             if !write && let Some(key) = ci.static_methods.get(name) {
                 return Some(StaticTarget::Method(key.clone()));
             }
-            cur = ci.base.clone();
+            cur = base;
         }
         None
     }
@@ -1120,7 +1138,8 @@ impl Analysis {
         let mut cur = Some(class.to_string());
         while let Some(k) = cur {
             let ci = self.classes.get(&k)?;
-            let table = if set { &ci.static_setters } else { &ci.static_getters };
+            let at = self.classes.get(self.static_level(&k))?;
+            let table = if set { &at.static_setters } else { &at.static_getters };
             if let Some(key) = table.get(name) {
                 return self.fns.get(key).cloned();
             }
@@ -1133,7 +1152,7 @@ impl Analysis {
         let mut cur = Some(class.to_string());
         while let Some(k) = cur {
             let ci = self.classes.get(&k)?;
-            if let Some(key) = ci.static_methods.get(name) {
+            if let Some(key) = self.classes.get(self.static_level(&k))?.static_methods.get(name) {
                 return Some(key.clone());
             }
             cur = ci.base.clone();
@@ -2776,6 +2795,16 @@ pub struct Analysis {
     /// `parse`, so the name a call site writes is not the key `fns` holds.
     pub fn_scope: Vec<HashMap<String, String>>,
     pub class_scope: Vec<HashMap<String, String>>,
+    /// Each file's generic class names, to the declaration each names. A
+    /// generic class has no key of its own, so `class_scope` holds none.
+    pub generic_class_decls: Vec<HashMap<String, (crate::loader::FileId, NodeId)>>,
+    /// The one instantiation of a generic declaration whose statics are the
+    /// class's, by declaration. JavaScript's `Box` is one class with one
+    /// `Box.count`; here every instantiation reads and writes this one's,
+    /// which a static may do because it cannot name a type parameter.
+    pub static_home: HashMap<(crate::loader::FileId, NodeId), String>,
+    /// Every other instantiation of such a declaration, to that home.
+    pub static_level: HashMap<String, String>,
     /// The binding behind a global whose `lib/` file exports one of its own
     /// name, by that name.
     ///
@@ -3582,6 +3611,8 @@ pub struct ExportVal {
     pub func: Option<String>,
     pub class: Option<String>,
     pub var: Option<SymbolId>,
+    /// The declaration of an exported generic class, which has no key.
+    pub generic_class: Option<(FileId, NodeId)>,
 }
 
 /// The built-in modules node also puts on the global object, which a program
@@ -5222,6 +5253,7 @@ fn typed<'a>(
     inf.a.global_aliases = global_aliases(graph);
     inf.a.fn_scope = vec![HashMap::default(); n];
     inf.a.class_scope = vec![HashMap::default(); n];
+    inf.a.generic_class_decls = vec![HashMap::default(); n];
     inf.a.enum_scope = vec![HashMap::default(); n];
     // A `FormData`'s entries before anything else, so every reading numbers
     // that union alike and a type holding a `FormData` means the same in the
@@ -5422,7 +5454,12 @@ fn typed<'a>(
                 .map(|(k, e)| {
                     (
                         k.clone(),
-                        ExportVal { func: e.func.clone(), class: e.class.clone(), var: e.var },
+                        ExportVal {
+                            func: e.func.clone(),
+                            class: e.class.clone(),
+                            var: e.var,
+                            generic_class: e.generic_class.as_ref().map(|g| (g.file, g.decl.node_id())),
+                        },
                     )
                 })
                 .collect()

@@ -3783,17 +3783,17 @@ impl<'a> Builder<'a> {
             }
             // A generic class is one class per set of type arguments here and
             // one in JavaScript, so its test is asked of every instance.
-            let targets = match self.class_value(&b.right) {
-                Some(target) => vec![target],
-                None => match self.a.instanceof_generic.get(&(self.scope, b.node_id())) {
-                    Some(&(file, node)) => {
-                        let mut all: Vec<String> = self.a.class_declarations.iter()
-                            .filter(|(_, (f, n, _))| *f == file && *n == node)
-                            .map(|(k, _)| k.clone())
-                            .collect();
-                        all.sort();
-                        all
-                    }
+            let targets = match self.a.instanceof_generic.get(&(self.scope, b.node_id())) {
+                Some(&(file, node)) => {
+                    let mut all: Vec<String> = self.a.class_declarations.iter()
+                        .filter(|(_, (f, n, _))| *f == file && *n == node)
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    all.sort();
+                    all
+                }
+                None => match self.class_value(&b.right) {
+                    Some(target) => vec![target],
                     None => return err(self.file, b.span, "`instanceof` needs a class name on the right"),
                 },
             };

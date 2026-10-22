@@ -3540,14 +3540,15 @@ impl<'a> Infer<'a> {
                 let _ = named;
                 return Ty::Bool;
             }
+            // A generic class is as many classes as the program wrote
+            // arguments for, and `x instanceof Box` in JavaScript is true for
+            // every one of them, so the test is asked of each. Before
+            // `class_value`, which answers the one holding the statics.
+            if let Some(g) = self.generic_class_value(&b.right) {
+                self.a.instanceof_generic.insert((self.scope, b.node_id()), (g.file, g.decl.node_id()));
+                return Ty::Bool;
+            }
             let Some(target) = self.class_value(&b.right) else {
-                // A generic class is as many classes as the program wrote
-                // arguments for, and `x instanceof Box` in JavaScript is true
-                // for every one of them, so the test is asked of each.
-                if let Some(g) = self.generic_class_value(&b.right) {
-                    self.a.instanceof_generic.insert((self.scope, b.node_id()), (g.file, g.decl.node_id()));
-                    return Ty::Bool;
-                }
                 self.err(b.span, "`instanceof` needs a class name on the right");
                 return Ty::Bool;
             };
@@ -4740,7 +4741,12 @@ impl<'a> Infer<'a> {
     pub(super) fn class_value(&self, e: &Expression<'a>) -> Option<String> {
         self.a.class_value(e, self.file, |id| self.sym_of(id), |namespace, name| {
             let export = self.exports[self.namespace_file(namespace)? as usize].get(name)?;
-            export.class.clone().or_else(|| self.a.ctor_values.get(&export.var?).cloned())
+            export.class.clone()
+                .or_else(|| self.a.ctor_values.get(&export.var?).cloned())
+                .or_else(|| {
+                    let g = export.generic_class.as_ref()?;
+                    self.a.static_home.get(&(g.file, g.decl.node_id())).cloned()
+                })
         })
     }
 

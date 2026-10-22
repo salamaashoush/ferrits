@@ -331,7 +331,13 @@ impl<'a> Builder<'a> {
                 // A class body is evaluated where it is written, and what that
                 // runs is its static initialisers.
                 if let Some((class, name)) = top.as_class() {
-                    let Some(key) = self.class_key(name).cloned() else { continue };
+                    // A generic class runs its static initialisers once, into
+                    // the instantiation that holds them for every other.
+                    let home = || {
+                        let decl = self.a.generic_class_decls.get(f as usize)?.get(name)?;
+                        self.a.static_home.get(decl).cloned()
+                    };
+                    let Some(key) = self.class_key(name).cloned().or_else(home) else { continue };
                     if self.a.class_closures.get(&key).is_some_and(|local| local.global) {
                         let (value, _, _) = self.constructor_definition(&key, class.span)?;
                         self.emit(StmtKind::Assign(Place::Global(Self::constructor_global(&key)), value));
@@ -1035,9 +1041,12 @@ impl<'a> Builder<'a> {
                 }
             }
 
+            // An instantiation whose statics another holds emits none of its
+            // own: every call reaches the home's.
+            let statics_here = !self.a.static_level.contains_key(&cname);
             for el in &class.body.body {
                 let ClassElement::MethodDefinition(m) = el else { continue };
-                if !m.r#static {
+                if !m.r#static || !statics_here {
                     continue;
                 }
                 let Some(fbody) = &m.value.body else { continue };
