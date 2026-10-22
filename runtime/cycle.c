@@ -329,17 +329,17 @@ static inline TsCounted *trace_pop(TsTrace *t) { return t->data[--t->len]; }
 
 // ------------------------------------------------------------ the buffer
 
-static void roots_push(TsCounted *h) {
-  if (cc.roots_len == cc.roots_cap) {
-    size_t want = cc.roots_cap ? cc.roots_cap * 2 : 1024;
-    TsCounted **grown = realloc(cc.roots, want * sizeof *grown);
+static void roots_push(struct Collector *k, TsCounted *h) {
+  if (k->roots_len == k->roots_cap) {
+    size_t want = k->roots_cap ? k->roots_cap * 2 : 1024;
+    TsCounted **grown = realloc(k->roots, want * sizeof *grown);
     // No room for one more root is a cycle that stays. It is not a reason to
     // stop the program.
     if (!grown) return;
-    cc.roots = grown;
-    cc.roots_cap = want;
+    k->roots = grown;
+    k->roots_cap = want;
   }
-  cc.roots[cc.roots_len++] = h;
+  k->roots[k->roots_len++] = h;
 }
 
 // A release that did not reach zero, on a value whose layout can reach itself.
@@ -353,17 +353,20 @@ static pthread_once_t finish_once = PTHREAD_ONCE_INIT;
 
 static void register_finish(void) { atexit(tsi_cycle_finish); }
 
+// The collector is found once per call: each `cc` is a load of whether
+// threads have started, and the compiler may not fold atomic loads together.
 void tsi_cycle_candidate(TsCounted *h) {
-  if (cc.collecting == 1 || !h || h->rc <= 0 || buffered(h)) return;
+  struct Collector *const k = &cc;
+  if (k->collecting == 1 || !h || h->rc <= 0 || buffered(h)) return;
   check_traceable(h);
-  if (!cc.finish_registered) {
-    cc.finish_registered = 1;
+  if (!k->finish_registered) {
+    k->finish_registered = 1;
     pthread_once(&finish_once, register_finish);
   }
   set_colour(h, TS_PURPLE);
   set_buffered(h, 1);
-  roots_push(h);
-  if (cc.roots_len >= cc.roots_limit) tsi_collect_cycles();
+  roots_push(k, h);
+  if (k->roots_len >= k->roots_limit) tsi_collect_cycles();
 }
 
 // The block of a value whose children have already been released.
