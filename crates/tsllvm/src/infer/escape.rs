@@ -253,7 +253,7 @@ enum Scope<'a> {
 }
 
 /// Where a frame-local object comes from.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Site {
     /// The `new` that built it.
     New(NodeId),
@@ -326,10 +326,32 @@ impl<'a> Infer<'a> {
                 _ => {}
             }
         }
-        for b in bodies {
-            match b {
-                Scope::Block(stmts) => self.escape_body(stmts, sums),
-                Scope::Answer(e) => self.escape_answer(e, sums),
+        // A body is typed once per instantiation of whatever generic encloses
+        // it, a method of `Context<E>` under each `E`, and only there: walked
+        // under the program's own scope it had no types at all, and nothing in
+        // a generic class was ever placed. Placement is recorded by node, so
+        // one body's instances share it, and a site goes in the frame only
+        // where every instance's walk puts it there.
+        let probes: Vec<Option<NodeId>> = bodies.iter().map(first_expression).collect();
+        let typed_in = self.scopes_typing(&probes);
+        let outer = self.scope;
+        for (b, probe) in bodies.into_iter().zip(probes) {
+            let Some(probe) = probe else { continue };
+            let mut agreed: Option<Vec<Site>> = None;
+            for &scope in typed_in.get(&probe).map(Vec::as_slice).unwrap_or_default() {
+                self.scope = scope;
+                let sites = match b {
+                    Scope::Block(stmts) => self.escape_body(stmts, sums),
+                    Scope::Answer(e) => self.escape_answer(e, sums),
+                };
+                agreed = Some(match agreed {
+                    None => sites,
+                    Some(prev) => prev.into_iter().filter(|s| sites.contains(s)).collect(),
+                });
+            }
+            self.scope = outer;
+            for site in agreed.unwrap_or_default() {
+                self.keep_in_frame(site, sums);
             }
         }
         let top: Vec<&Statement<'a>> = crate::loader::top_level(&program.body)
@@ -348,19 +370,43 @@ impl<'a> Infer<'a> {
         if self.a.target.browser {
             return;
         }
-        self.escape_slice(&top, sums);
+        for site in self.escape_slice(&top, sums) {
+            self.keep_in_frame(site, sums);
+        }
     }
 
-    fn escape_body(&mut self, stmts: &'a [Statement<'a>], sums: &Summaries) {
+    /// The scopes each probed node was typed in: the program's own where the
+    /// unscoped table has it, and every instance scope that typed it.
+    fn scopes_typing(&self, probes: &[Option<NodeId>]) -> HashMap<NodeId, Vec<u32>> {
+        let wanted: HashSet<NodeId> = probes.iter().flatten().copied().collect();
+        let mut out: HashMap<NodeId, Vec<u32>> = HashMap::default();
+        for node in &wanted {
+            if self.a.ty.contains_key(node) {
+                out.entry(*node).or_default().push(0);
+            }
+        }
+        for (scope, node) in self.a.scoped_ty.keys() {
+            if wanted.contains(node) {
+                out.entry(*node).or_default().push(*scope);
+            }
+        }
+        for scopes in out.values_mut() {
+            scopes.sort_unstable();
+            scopes.dedup();
+        }
+        out
+    }
+
+    fn escape_body(&mut self, stmts: &'a [Statement<'a>], sums: &Summaries) -> Vec<Site> {
         let refs: Vec<&Statement<'a>> = stmts.iter().collect();
-        self.escape_slice(&refs, sums);
+        self.escape_slice(&refs, sums)
     }
 
     /// A concise arrow, whose one expression is what it answers with. Nothing
     /// is declared, so there is nothing to name; what the walk is here for is
     /// the allocations written inside it, which a chain in this position is
     /// made of.
-    fn escape_answer(&mut self, e: &'a Expression<'a>, sums: &Summaries) {
+    fn escape_answer(&mut self, e: &'a Expression<'a>, sums: &Summaries) -> Vec<Site> {
         let cands: HashMap<SymbolId, Site> = HashMap::default();
         let mut sc = Scan {
             cands: &cands,
@@ -371,12 +417,10 @@ impl<'a> Infer<'a> {
             unnamed: Some(Vec::new()),
         };
         self.esc_expr(e, &mut sc, true);
-        for site in sc.unnamed.take().unwrap_or_default() {
-            self.keep_in_frame(site, sums);
-        }
+        sc.unnamed.take().unwrap_or_default()
     }
 
-    fn escape_slice(&mut self, stmts: &[&Statement<'a>], sums: &Summaries) {
+    fn escape_slice(&mut self, stmts: &[&Statement<'a>], sums: &Summaries) -> Vec<Site> {
         let mut cands: HashMap<SymbolId, Site> = HashMap::default();
         for s in stmts {
             self.collect_candidates(s, sums, &mut cands);
@@ -393,9 +437,7 @@ impl<'a> Infer<'a> {
             self.scan_escapes(s, &mut sc);
         }
         let Scan { escaped, unnamed, .. } = sc;
-        for site in unnamed.unwrap_or_default() {
-            self.keep_in_frame(site, sums);
-        }
+        let mut kept = unnamed.unwrap_or_default();
         for (sym, site) in cands {
             // A binding read from inside any function becomes a module global,
             // and a module global outlives every frame and is never dropped.
@@ -405,8 +447,9 @@ impl<'a> Infer<'a> {
             if escaped.contains(&sym) || self.a.captured.contains(&sym) {
                 continue;
             }
-            self.keep_in_frame(site, sums);
+            kept.push(site);
         }
+        kept
     }
 
     fn keep_in_frame(&mut self, site: Site, sums: &Summaries) {
@@ -647,7 +690,11 @@ impl<'a> Infer<'a> {
             if m.value.body.is_none() {
                 continue;
             }
-            let PropertyKey::StaticIdentifier(id) = &m.key else { continue };
+            let name = match &m.key {
+                PropertyKey::StaticIdentifier(id) => id.name.to_string(),
+                PropertyKey::PrivateIdentifier(id) => format!("#{}", id.name),
+                _ => continue,
+            };
             // A method with type parameters of its own is one
             // member per set of arguments, under a mangled name.
             // A summary filed under the written one would be read
@@ -658,7 +705,7 @@ impl<'a> Infer<'a> {
             if m.r#static {
                 // A static has no receiver, so `keeps_this` never
                 // comes up and its parameters are its own.
-                let Some(sig) = self.a.static_method(&info.name, id.name.as_str())
+                let Some(sig) = self.a.static_method(&info.name, &name)
                 else {
                     continue;
                 };
@@ -688,7 +735,7 @@ impl<'a> Infer<'a> {
                     continue;
                 }
             };
-            let Some(sig) = table.get(id.name.as_str()) else { continue };
+            let Some(sig) = table.get(&name) else { continue };
             // An inherited member's signature belongs to the class
             // that declared it, and so does its body.
             if !sig.ll_name.starts_with(&format!("@ts.{}.", info.name)) {
@@ -942,12 +989,18 @@ impl<'a> Infer<'a> {
                     // The allocation itself is what the binding names, and
                     // whether it escapes is decided by the uses of that binding
                     // rather than here. What is left on this line is what the
-                    // allocation was handed, and a constructor keeps that.
+                    // allocation was handed, which is kept where the
+                    // constructor's summary says so: Hono's `Context` reads
+                    // its options object's fields and lets go of it.
                     match i {
                         Expression::NewExpression(n) => {
-                            for a in &n.arguments {
+                            let ctor = self.new_class_name(n).or_else(|| match self.ty_at(i.node_id()).inner() {
+                                Ty::Class(c) => Some(c.clone()),
+                                _ => None,
+                            }).and_then(|class| sc.sums.get(&ctor_key(&class)).cloned());
+                            for (k, a) in n.arguments.iter().enumerate() {
                                 if let Some(e) = a.as_expression() {
-                                    self.esc_expr(e, sc, true);
+                                    self.esc_expr(e, sc, ctor.as_ref().is_none_or(|s| s.keeps(k)));
                                 }
                             }
                         }
@@ -1078,6 +1131,7 @@ impl<'a> Infer<'a> {
                 }
             }
             Expression::StaticMemberExpression(m) => self.esc_static_member(m, sc, false),
+            Expression::PrivateFieldExpression(p) => self.esc_private_field(p, sc, false),
             Expression::ComputedMemberExpression(m) => self.esc_computed_member(m, sc),
             Expression::AssignmentExpression(a) => {
                 match &a.left {
@@ -1089,6 +1143,7 @@ impl<'a> Infer<'a> {
                         self.esc_array_write(&m.object, sc);
                         self.esc_computed_member(m, sc)
                     }
+                    AssignmentTarget::PrivateFieldExpression(p) => self.esc_private_field(p, sc, true),
                     AssignmentTarget::AssignmentTargetIdentifier(_) => {}
                     other => self.esc_all(|v| v.visit_assignment_target(other), sc),
                 }
@@ -1144,6 +1199,7 @@ impl<'a> Infer<'a> {
                 ChainElement::CallExpression(x) => self.esc_call(x, sc, out),
                 ChainElement::StaticMemberExpression(m) => self.esc_static_member(m, sc, false),
                 ChainElement::ComputedMemberExpression(m) => self.esc_computed_member(m, sc),
+                ChainElement::PrivateFieldExpression(p) => self.esc_private_field(p, sc, false),
                 other => self.esc_all(|v| v.visit_chain_element(other), sc),
             },
             // A template's holes are converted to strings, which for anything
@@ -1244,6 +1300,13 @@ impl<'a> Infer<'a> {
         self.esc_expr(&m.object, sc, keeps);
     }
 
+    // A private name is a field of the class that declares it, or an
+    // accessor, which is answered as a public one is.
+    fn esc_private_field(&self, p: &'a PrivateFieldExpression<'a>, sc: &mut Scan, write: bool) {
+        let keeps = self.accessor_keeps(&p.object, &format!("#{}", p.field.name), write, sc.sums);
+        self.esc_expr(&p.object, sc, keeps);
+    }
+
     fn esc_computed_member(&self, m: &'a ComputedMemberExpression<'a>, sc: &mut Scan) {
         self.esc_expr(&m.object, sc, false);
         self.esc_expr(&m.expression, sc, true);
@@ -1282,6 +1345,7 @@ impl<'a> Infer<'a> {
             Expression::StaticMemberExpression(m) => {
                 self.esc_expr(&m.object, sc, sum.keeps_this)
             }
+            Expression::PrivateFieldExpression(p) => self.esc_expr(&p.object, sc, sum.keeps_this),
             Expression::ComputedMemberExpression(m) => {
                 self.esc_expr(&m.object, sc, true);
                 self.esc_expr(&m.expression, sc, true);
@@ -1392,6 +1456,15 @@ impl<'a> Infer<'a> {
                 };
                 self.escape_callees.borrow_mut().insert(key, callee.clone());
                 callee
+            }
+            // A private method is the one body its class declares: nothing
+            // outside the class can name it, so nothing can override it.
+            Expression::PrivateFieldExpression(p) => {
+                let Ty::Class(name) = self.ty_at(p.object.node_id()).inner().clone() else {
+                    return None;
+                };
+                let sig = self.a.classes.get(&name)?.methods.get(&format!("#{}", p.field.name))?;
+                Some(sig.ll_name.clone())
             }
             _ => None,
         }
@@ -1517,4 +1590,29 @@ fn compares(op: BinaryOperator) -> bool {
 /// can name.
 fn ctor_key(class: &str) -> String {
     format!("ctor {class}")
+}
+
+/// The first expression a body holds, which is typed wherever the body is.
+fn first_expression(body: &Scope<'_>) -> Option<NodeId> {
+    struct First(Option<NodeId>);
+    impl<'a> Visit<'a> for First {
+        fn visit_expression(&mut self, it: &Expression<'a>) {
+            if self.0.is_none() {
+                self.0 = Some(it.node_id());
+            }
+        }
+    }
+    let mut f = First(None);
+    match body {
+        Scope::Block(stmts) => {
+            for s in *stmts {
+                f.visit_statement(s);
+                if f.0.is_some() {
+                    break;
+                }
+            }
+        }
+        Scope::Answer(e) => f.visit_expression(e),
+    }
+    f.0
 }
