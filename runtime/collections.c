@@ -963,6 +963,10 @@ typedef struct {
   // `MAP_DEAD`, `MAP_LIVE` or `MAP_POISONED`.
   int8_t live;
   int8_t enumerable;
+  // A dead entry of a string-keyed table still holding its key, which a
+  // `for...in` walk open when it was deleted may yet look up: see
+  // `map_bury`.
+  int8_t kept;
 } MapEntry;
 
 // What an entry is. A poisoned one is a property a document had at a value
@@ -1059,6 +1063,29 @@ static void map_release_entry(TsMap *m, MapEntry *e) {
   else if (m->key_kind == TS_MAP_KEY_OBJ && m->kops && m->kops->drop) m->kops->drop(e->ks);
   const TsElemOps *vops = entry_vops(m, e);
   if (vops && vops->drop) vops->drop(ts_load_ptr((const char *)&e->val));
+}
+
+// An entry being deleted. `for...in` visits each key the object had when the
+// loop began that it still has at its turn, which a key deleted and then set
+// again does, under its new entry. So while a walk is open a string-keyed
+// table keeps a deleted entry's key, for the walk to look up when it reaches
+// that position; the key goes once the entry does, at the compaction no walk
+// may be open for, or with the table. Strings are never traced, which is why
+// only those are kept.
+static void map_bury(TsMap *m, MapEntry *e) {
+  if (m->iterators && m->key_kind == TS_MAP_KEY_STR) {
+    const TsElemOps *vops = entry_vops(m, e);
+    if (vops && vops->drop) vops->drop(ts_load_ptr((const char *)&e->val));
+    e->kept = 1;
+    return;
+  }
+  map_release_entry(m, e);
+}
+
+static void map_drop_kept(MapEntry *e) {
+  if (!e->kept) return;
+  ts_str_drop(e->ks);
+  e->kept = 0;
 }
 
 // The hash a table looks a string up by.
@@ -1392,8 +1419,10 @@ refill:;
 static void map_compact(TsMap *m) {
   map_forget_order(m);
   int64_t w = 0;
-  for (int64_t i = 0; i < m->used; i++)
+  for (int64_t i = 0; i < m->used; i++) {
     if (m->entries[i].live) m->entries[w++] = m->entries[i];
+    else map_drop_kept(&m->entries[i]);
+  }
   m->used = w;
 }
 
@@ -1904,6 +1933,7 @@ static uint64_t *map_append(TsMap *m, uint32_t h, double kn, TsString *ks) {
   e->hash = h;
   e->live = 1;
   e->enumerable = 1;
+  e->kept = 0;
   uint64_t slot = h & (uint64_t)(m->index_cap - 1);
   while (m->index[slot]) slot = (slot + 1) & (uint64_t)(m->index_cap - 1);
   m->index[slot] = (uint32_t)(m->used + 1);
@@ -1991,7 +2021,7 @@ int32_t ts_map_delete(TsMap *m, double kn, TsString *ks) {
   while (m->index[slot]) {
     MapEntry *e = &m->entries[m->index[slot] - 1];
     if (e->live && e->hash == h && map_eq(m, e, kn, ks)) {
-      map_release_entry(m, e);
+      map_bury(m, e);
       e->live = 0;
       m->index[slot] = 0;
       m->len--;
@@ -2002,7 +2032,7 @@ int32_t ts_map_delete(TsMap *m, double kn, TsString *ks) {
   }
   MapEntry *e = m->poisoned ? map_find_poisoned(m, kn, ks) : NULL;
   if (!e) return 0;
-  map_release_entry(m, e);
+  map_bury(m, e);
   e->live = MAP_DEAD;
   m->poisoned--;
   m->len--;
@@ -2013,6 +2043,7 @@ void ts_map_clear(TsMap *m) {
   map_forget_order(m);
   for (int64_t i = 0; i < m->used; i++) {
     if (m->entries[i].live) map_release_entry(m, &m->entries[i]);
+    else map_drop_kept(&m->entries[i]);
     m->entries[i].live = MAP_DEAD;
   }
   m->len = 0;
@@ -2044,8 +2075,10 @@ void ts_map_drop(TsMap *m) {
     if (((uint32_t)m->kind & (TS_TRACED | TS_BUFFERED)) == TS_TRACED) tsi_cycle_candidate((TsCounted *)m);
     return;
   }
-  for (int64_t i = 0; i < m->used; i++)
+  for (int64_t i = 0; i < m->used; i++) {
     if (m->entries[i].live) map_release_entry(m, &m->entries[i]);
+    else map_drop_kept(&m->entries[i]);
+  }
   if ((uint32_t)m->kind & TS_TRACED) tsi_cycle_free((TsCounted *)m);
   else tsi_map_free_blocks(m);
 }
@@ -2085,7 +2118,10 @@ static void map_release_untraced(void *p, const TsElemOps *ops) {
 void tsi_map_release(TsMap *m) {
   for (int64_t i = 0; i < m->used; i++) {
     MapEntry *e = &m->entries[i];
-    if (!e->live) continue;
+    if (!e->live) {
+      map_drop_kept(e);
+      continue;
+    }
     if (m->key_kind == TS_MAP_KEY_STR) ts_str_drop(e->ks);
     else if (m->key_kind == TS_MAP_KEY_OBJ)
       map_release_untraced(e->ks, m->kops);
@@ -2244,6 +2280,8 @@ TsMap *tsi_map_dense_copy(const TsMap *m) {
   if (m->cap) {
     d->entries = m->cap <= TS_MAP_INLINE ? d->inline_entries : tsi_bump_k(sizeof(MapEntry) * (size_t)m->cap, TS_K_MAP);
     memcpy(d->entries, m->entries, sizeof(MapEntry) * (size_t)m->used);
+    // A key a walk of the source is keeping is the source's to release.
+    for (int64_t i = 0; i < m->used; i++) d->entries[i].kept = 0;
   }
   d->index = map_no_index;
   if (m->index != map_no_index) {
@@ -2457,6 +2495,55 @@ static inline void map_walkers(TsMap *m, int64_t by) {
 
 void ts_map_walk_open(TsMap *m) { map_walkers(m, 1); }
 void ts_map_walk_close(TsMap *m) { map_walkers(m, -1); }
+
+// `for...in` over a record, in place: the keys the record has when the loop
+// begins, in the order it lists them, each one visited if the record still
+// has it at its turn. Opening answers that order where it is not the order
+// the entries are in, which only integer-like keys make it; the walk count
+// opening takes is what keeps a delete from compacting the entries under the
+// positions. A key set during the loop is appended past the bound and is not
+// visited, as node does not visit one.
+//
+// A loop over a union of records and layouts is one loop either way, handed
+// the table where the value is a record and the layout's names where it is
+// not, so each of these takes both and asks which it has.
+TsArray *ts_record_walk_open(TsMap *m) {
+  if (!m) return NULL;
+  map_walkers(m, 1);
+  return tsi_record_order(m);
+}
+
+void ts_record_walk_close(TsMap *m) {
+  if (m) map_walkers(m, -1);
+}
+
+int64_t ts_record_walk_bound(TsMap *m, TsArray *order, TsArray *names) {
+  if (!m) return names ? names->len : 0;
+  return order ? order->len : m->used;
+}
+
+// The key at the walk's `i`th turn, a reference the caller owns, or null for
+// a turn with nothing to visit: an entry dead before the loop began, one not
+// enumerable, or one deleted since and not set again.
+TsString *ts_record_walk_key(TsMap *m, TsArray *order, TsArray *names, int64_t i) {
+  if (!m) {
+    TsString *name = ts_load_ptr(names->data + i * TS_PTR);
+    ts_str_dup(name);
+    return name;
+  }
+  const MapEntry *e = &m->entries[tsi_record_position(order, i)];
+  if (e->live) {
+    if (!e->enumerable) return NULL;
+    ts_str_dup(e->ks);
+    return e->ks;
+  }
+  if (!e->kept) return NULL;
+  const MapEntry *now = map_find_str(m, str_hash(e->ks), e->ks);
+  if (!now && m->poisoned) now = map_find_poisoned(m, 0, e->ks);
+  if (!now || !now->enumerable) return NULL;
+  ts_str_dup(now->ks);
+  return now->ks;
+}
 
 int64_t ts_map_walk_next(TsMap *m, int64_t pos) {
   const MapEntry *e = m->entries;

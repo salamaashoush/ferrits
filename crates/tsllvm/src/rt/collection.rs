@@ -63,6 +63,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     // borrows the table exactly as a lookup's slot does.
     rt("ts_map_walk_open", "void", &["ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_map_walk_close", "void", &["ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
+    rt("ts_record_walk_open", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_record_walk_close", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_record_walk_bound", "i64", &["ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
+    rt("ts_record_walk_key", "ptr", &["ptr", "ptr", "ptr", "i64"], Flag::NOUNWIND),
     rt("ts_map_walk_next", "i64", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_map_walk_kn", "ptr", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_map_walk_ks", "ptr", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::READONLY)),

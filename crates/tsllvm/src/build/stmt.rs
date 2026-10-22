@@ -1523,6 +1523,81 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// `for...in` over a record walked in place, or over the names a layout
+    /// has where `table` is null: `ts_record_walk_key` says which turns visit
+    /// a key, which is node's rule for one deleted or added while the loop
+    /// runs. Both are locals the loop holds, so a body that stores another
+    /// object over the place the subject was read from walks on.
+    fn for_in_walk(
+        &mut self,
+        held: Operand,
+        names: Operand,
+        binding: &'a BindingPattern<'a>,
+        loop_body: &'a Statement<'a>,
+    ) -> R<()> {
+        let order_ty = Ty::Array(Arc::new(Ty::Num)).opt();
+        let open = self.rt_call("ts_record_walk_open", vec![held.clone()], order_ty.clone(), Repr::F64);
+        let order = self.into_temp(open, order_ty, Repr::F64);
+        let bound = self.rt_call("ts_record_walk_bound", vec![held.clone(), order.clone(), names.clone()], Ty::Num, Repr::Int);
+        let bound = self.into_temp(bound, Ty::Num, Repr::Int);
+        let idx = self.temp(Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(idx), RValue::Use(Operand::Const(Const::Int(0)))));
+        let (head, turn, visit, step, end) = (self.fresh(), self.fresh(), self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::Goto(head));
+
+        self.start(head);
+        let more = self.into_temp(
+            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), bound),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.terminate(Term::If { cond: more, then: turn, else_: end });
+
+        self.start(turn);
+        let close_pad = self.fresh();
+        self.body.blocks[close_pad as usize].catches = true;
+        self.unwind.push(close_pad);
+        let depth = self.cleanups.len();
+        self.cleanups.push(Cleanup::Iterator { value: held.clone(), close: "ts_record_walk_close" });
+        let key = self.rt_call(
+            "ts_record_walk_key",
+            vec![held.clone(), order, names, Operand::Copy(Place::Local(idx))],
+            Ty::Str.opt(),
+            Repr::F64,
+        );
+        let key = self.into_temp(key, Ty::Str.opt(), Repr::F64);
+        let absent = self.into_temp(
+            RValue::Binary(BinOp::Eq, key.clone(), Operand::Const(Const::Undef)),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.terminate(Term::If { cond: absent, then: step, else_: visit });
+
+        self.start(visit);
+        let (name, _, _) = self.convert(RValue::Use(key), Ty::Str.opt(), Repr::F64, &Ty::Str, Repr::F64);
+        let name = self.into_temp(name, Ty::Str, Repr::F64);
+        self.bind_pattern(binding, name, &Ty::Str, Repr::F64)?;
+        self.push_loop(step, end);
+        self.stmt(loop_body)?;
+        self.pop_loop();
+        self.terminate(Term::Goto(step));
+
+        self.start(step);
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(idx)), Operand::Const(Const::Int(1))),
+        ));
+        self.terminate(Term::Goto(head));
+        self.unwind.pop();
+        self.start(close_pad);
+        self.close_iterator_on_throw(held, "ts_record_walk_close")?;
+
+        self.start(end);
+        self.run_cleanups(depth)?;
+        self.cleanups.truncate(depth);
+        Ok(())
+    }
+
     /// `for...of` over a `Map` or a `Set`, or over `keys()`, `values()` or
     /// `entries()` of one: the walk in place, with the binding as its body.
     ///
@@ -2399,15 +2474,12 @@ impl<'a> Builder<'a> {
         if let Ty::Array(_) = ot.inner() {
             return self.for_in_array(subject, &d.id, &s.body, s.span);
         }
-        // A record's names are the table's keys, which is a snapshot rather
-        // than a constant list: a layout knows its properties at compile time
-        // and a record does not.
+        // A record's names are the table's keys, read off the table as the
+        // loop goes rather than copied out first: a layout knows its
+        // properties at compile time and a record does not.
         if matches!(ot.inner(), Ty::Dict(_)) {
-            let arr_ty = Ty::Array(Arc::new(Ty::Str));
-            self.runtime_array(&Ty::Str, "for...in", s.span)?;
-            let rv = self.rt_call("ts_record_keys", vec![subject], arr_ty.clone(), Repr::F64);
-            let keys = self.into_temp(rv, arr_ty, Repr::F64);
-            return self.iterate_array(keys, Ty::Str, &d.id, &s.body, s.span, false);
+            let table = self.into_temp(RValue::Use(subject), ot.clone(), Repr::F64);
+            return self.for_in_walk(table, Operand::Const(Const::Undef), &d.id, &s.body);
         }
         // A layout's names are the ones the value has, in the order it
         // defined them, which is `Object.keys`'s answer.
@@ -2415,13 +2487,18 @@ impl<'a> Builder<'a> {
             let keys = self.own_keys(&subject, &ot, s.span)?;
             return self.iterate_array(keys, Ty::Str, &d.id, &s.body, s.span, false);
         }
-        // A union of records and layouts: the names of whichever member the
-        // tag says is there, each read as that member's own are, then one loop.
+        // A union of records and layouts: whichever member the tag says is
+        // there, as the table a record is walked in place through or the
+        // names a layout has, and then one loop that asks which it was given.
         if let Ty::Sum(u) = ot.inner() {
             let of = ot.inner().clone();
             let members = self.a.sums[*u as usize].members.clone();
-            let arr_ty = Ty::Array(Arc::new(Ty::Str));
-            let keys = self.temp(arr_ty.clone(), Repr::F64);
+            let table_ty = members.iter().find(|m| matches!(m, Ty::Dict(_))).cloned().unwrap_or(Ty::Dict(Arc::new(Ty::Unknown)));
+            let names_ty = Ty::Array(Arc::new(Ty::Str)).opt();
+            let table = self.temp(table_ty, Repr::F64);
+            let names = self.temp(names_ty, Repr::F64);
+            self.emit(StmtKind::Assign(Place::Local(table), RValue::Use(Operand::Const(Const::Undef))));
+            self.emit(StmtKind::Assign(Place::Local(names), RValue::Use(Operand::Const(Const::Undef))));
             let join = self.fresh();
             let tag = self.into_temp(RValue::SumTag(subject.clone()), Ty::Num, Repr::Int);
             let mut arms: Vec<(Const, BlockId)> = Vec::new();
@@ -2434,25 +2511,25 @@ impl<'a> Builder<'a> {
             }
             let default = self.fresh();
             self.terminate(Term::Switch { scrutinee: tag, arms, default });
+            let arr_ty = Ty::Array(Arc::new(Ty::Str));
             for (b, m) in plan {
                 self.start(b);
                 let read = self.sum_get(&of, &m, subject.clone());
                 let held = self.into_temp(read, m.clone(), Repr::F64);
-                let names = match &m {
-                    Ty::Dict(_) => {
-                        self.runtime_array(&Ty::Str, "for...in", s.span)?;
-                        let rv = self.rt_call("ts_record_keys", vec![held], arr_ty.clone(), Repr::F64);
-                        self.into_temp(rv, arr_ty.clone(), Repr::F64)
+                match &m {
+                    Ty::Dict(_) => self.emit(StmtKind::Assign(Place::Local(table), RValue::Use(held))),
+                    Ty::Shape(_) | Ty::Iface(_) => {
+                        let list = self.own_keys(&held, &m, s.span)?;
+                        self.emit(StmtKind::Assign(Place::Local(names), RValue::Use(list)));
                     }
-                    Ty::Shape(_) | Ty::Iface(_) => self.own_keys(&held, &m, s.span)?,
                     _ => {
-                        let names = self.enum_names(&m, s.span)?;
-                        let items = names.iter().map(|n| Operand::Const(Const::Str(self.intern(n)))).collect();
+                        let written = self.enum_names(&m, s.span)?;
+                        let items = written.iter().map(|n| Operand::Const(Const::Str(self.intern(n)))).collect();
                         let rv = RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items, on_stack: false };
-                        self.into_temp(rv, arr_ty.clone(), Repr::F64)
+                        let list = self.into_temp(rv, arr_ty.clone(), Repr::F64);
+                        self.emit(StmtKind::Assign(Place::Local(names), RValue::Use(list)));
                     }
-                };
-                self.emit(StmtKind::Assign(Place::Local(keys), RValue::Use(names)));
+                }
                 self.terminate(Term::Goto(join));
             }
             self.start(default);
@@ -2460,7 +2537,12 @@ impl<'a> Builder<'a> {
             self.emit(StmtKind::Eval(invalid));
             self.terminate(Term::Unreachable);
             self.start(join);
-            return self.iterate_array(Operand::Copy(Place::Local(keys)), Ty::Str, &d.id, &s.body, s.span, false);
+            return self.for_in_walk(
+                Operand::Copy(Place::Local(table)),
+                Operand::Copy(Place::Local(names)),
+                &d.id,
+                &s.body,
+            );
         }
         let names = self.enum_names(ot.inner(), s.span)?;
         let arr_ty = Ty::Array(Arc::new(Ty::Str));

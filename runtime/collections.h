@@ -84,6 +84,10 @@ void ts_array_push_unknown(TsArray *a, void *value);
 // bracket the loop so a delete inside it leaves the positions alone.
 void ts_map_walk_open(TsMap *m);
 void ts_map_walk_close(TsMap *m);
+TsArray *ts_record_walk_open(TsMap *m);
+void ts_record_walk_close(TsMap *m);
+int64_t ts_record_walk_bound(TsMap *m, TsArray *order, TsArray *names);
+TsString *ts_record_walk_key(TsMap *m, TsArray *order, TsArray *names, int64_t i);
 int64_t ts_map_walk_next(TsMap *m, int64_t pos);
 double *ts_map_walk_kn(TsMap *m, int64_t pos);
 TsString **ts_map_walk_ks(TsMap *m, int64_t pos);
