@@ -330,6 +330,21 @@ impl<'a> Checker<'a> {
         IterationTypes { yield_type: Some(awaited(self, types.yield_type)), return_type: Some(awaited(self, types.return_type)), next_type: types.next_type }
     }
 
+    /// Which of `Symbol`'s own well-known symbols a property name is the key
+    /// of, as `getPropertyNameForKnownSymbolName` spells one: `iterator` for
+    /// the name `[Symbol.iterator]` is declared under.
+    pub fn known_symbol_of_property(&mut self, property: &str) -> Option<&'static str> {
+        const KNOWN: &[&str] = &[
+            "iterator", "asyncIterator", "dispose", "asyncDispose", "hasInstance", "isConcatSpreadable",
+            "match", "matchAll", "replace", "search", "species", "split", "toPrimitive", "toStringTag",
+            "unscopables", "metadata",
+        ];
+        if !property.starts_with("__@") {
+            return None;
+        }
+        KNOWN.iter().copied().find(|k| self.property_name_for_known_symbol_name(k) == property)
+    }
+
     /// `getPropertyNameForKnownSymbolName`.
     pub(crate) fn property_name_for_known_symbol_name(&mut self, name: &str) -> String {
         if let Some(ctor) = self.global_symbol("Symbol") {

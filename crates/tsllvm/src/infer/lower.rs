@@ -441,10 +441,21 @@ impl<'a> Infer<'a> {
                     Ty::Fn(sig) if p.method => Ty::Fn(Arc::new(super::decl::method_receiver(Arc::unwrap_or_clone(sig)))),
                     ty => ty,
                 };
-                out.push((p.name, ty));
+                out.push((self.symbol_key(&p.name), ty));
             }
         }
         out
+    }
+
+    /// A property name as this side spells it. The check stage keys a
+    /// well-known symbol's property under the name its unique symbol has,
+    /// `__@dispose@<id>`; here it is `@@dispose`, which is what an object
+    /// literal's `[Symbol.dispose]` and a class's are declared under.
+    fn symbol_key(&mut self, name: &str) -> String {
+        match self.checked().checker.known_symbol_of_property(name) {
+            Some(known) => format!("@@{known}"),
+            None => name.to_string(),
+        }
     }
 
     /// The check stage's type of the value at `node`, lowered.
@@ -849,7 +860,8 @@ impl<'a> Infer<'a> {
             if p.optional {
                 ty = ty.opt_with(Nullish::UNDEF);
             }
-            fields.push(Field { optional: p.optional, name: p.name.clone(), ty, repr: Repr::Int });
+            let name = self.symbol_key(&p.name);
+            fields.push(Field { optional: p.optional, name, ty, repr: Repr::Int });
         }
         Ok(fields)
     }
