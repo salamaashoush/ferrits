@@ -8036,7 +8036,12 @@ impl<'a> Infer<'a> {
                         .iter()
                         .enumerate()
                         .map(|(j, e)| {
-                            let want = inst.params.get(j).cloned();
+                            let fixed = inst.params.len() - usize::from(inst.rest);
+                            let want = match (inst.rest, inst.params.last().map(Ty::inner)) {
+                                (true, Some(Ty::Array(elem))) if j >= fixed => Some((**elem).clone()),
+                                (true, Some(Ty::Tuple(items))) if j >= fixed => items.get(j - fixed).cloned(),
+                                _ => inst.params.get(j).cloned(),
+                            };
                             self.tc_expr(e, want.as_ref())
                         })
                         .collect();
@@ -8248,9 +8253,15 @@ impl<'a> Infer<'a> {
                 let Some(want) = params.get(j).or_else(|| params.last().filter(|_| member.decl.rest.is_some())) else {
                     return false;
                 };
+                // A rest written as a tuple, `...handlers: [H, H]`, holds
+                // each argument at its own position.
                 let want = if j >= fixed {
                     match want.inner() {
                         Ty::Array(elem) => (**elem).clone(),
+                        Ty::Tuple(items) => match items.get(j - fixed) {
+                            Some(item) => item.clone(),
+                            None => return false,
+                        },
                         other => other.clone(),
                     }
                 } else {
@@ -8262,9 +8273,10 @@ impl<'a> Infer<'a> {
                 // an array of.
                 let slot = match entry.params.get(j).filter(|_| j < fixed) {
                     Some(slot) => Some(slot.clone()),
-                    None => entry.params.last().map(|last| match last.inner() {
-                        Ty::Array(elem) if member.decl.rest.is_some() => (**elem).clone(),
-                        other => other.clone(),
+                    None => entry.params.last().and_then(|last| match last.inner() {
+                        Ty::Array(elem) if member.decl.rest.is_some() => Some((**elem).clone()),
+                        Ty::Tuple(items) if member.decl.rest.is_some() => items.get(j - fixed).cloned(),
+                        other => Some(other.clone()),
                     }),
                 };
                 (decided || self.errors.len() == clean)

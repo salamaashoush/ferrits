@@ -1462,8 +1462,14 @@ impl<'a> Infer<'a> {
             if matches!(self.checked().checker.view(t), checker::TypeView::Any) {
                 continue;
             }
+            // A function whose parameters lowered to `any` is the check
+            // stage's reading of a lambda typed by its position, which this
+            // compiler types by the same position itself: taken as written
+            // here, it would hand that lambda parameters of `any`.
+            let erased = |l: &Ty| matches!(l.inner(), Ty::Fn(f) if f.params.iter().any(|p| matches!(p, Ty::Any)));
             if let Ok(l) = self.lower(span, t)
                 && !matches!(l, Ty::Error | Ty::Any)
+                && !erased(&l)
             {
                 out.push((name, l));
             }

@@ -3241,6 +3241,13 @@ pub fn shape_tagged(of: &Ty, members: &[Ty]) -> bool {
 /// hold. So widening one moves nothing, and a
 /// `string | number | boolean | string[]` becoming an `unknown` is a change of
 /// tag rather than a walk.
+/// Whether `member` is `Promise<void>` taking a promise that settles with a
+/// value, which it holds as one settling with nothing: a member naming the
+/// value is the one that keeps it.
+pub fn drops_settled(t: &Ty, member: &Ty) -> bool {
+    matches!((t.inner(), member), (Ty::Promise(v), Ty::Promise(w)) if **w == Ty::Void && !matches!(**v, Ty::Void | Ty::Undef | Ty::Never))
+}
+
 pub fn unknown_member_for(t: &Ty) -> Option<Ty> {
     match t {
         Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => Some(Ty::Str),

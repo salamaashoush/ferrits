@@ -427,6 +427,14 @@ impl TypeRelation<'_> {
                     Ty::Tuple(items) => {
                         for elem in items.iter() { self.compatible(elem, &Ty::Unknown); }
                     }
+                    // A boxed promise is awaited as a promise of `unknown`,
+                    // which reads what it settles with by the type that
+                    // wrote it: this one's has to be among those it asks.
+                    Ty::Promise(settles)
+                        if !matches!(**settles, Ty::Unknown | Ty::Any | Ty::Never) && self.compatible(settles, &Ty::Unknown) =>
+                    {
+                        self.a.value_views.borrow_mut().insert((ValueProducer::Promise, (**settles).clone(), Ty::Unknown));
+                    }
                     _ => {}
                 }
                 true
@@ -520,6 +528,7 @@ impl TypeRelation<'_> {
                     // member's, and an `unknown` has the member only where
                     // something was recorded.
                     (ms.contains(&Ty::Described) && self.compatible(g, &Ty::Described))
+                        || ms.iter().any(|m| !crate::ty::drops_settled(g, m) && self.compatible(g, m))
                         || ms.iter().any(|m| self.compatible(g, m))
                         || (crate::ty::shape_tagged(want, &ms)
                             && crate::ty::unknown_member_for(g).is_some_and(|u| ms.contains(&u))

@@ -2513,13 +2513,15 @@ TsPromise *ts_fetch_request(TsMessage *req, int32_t follow, void *signal) {
     bytes = ts_array_new(1, (int64_t)n, NULL);
     memcpy(bytes->data, b, n);
   }
+  TsStream *stream = bytes ? NULL : tsi_msg_take_stream(req);
   TsPromise *p =
-      hc_request(url, method, headers, NULL, bytes, NULL, 0, follow, signal,
+      hc_request(url, method, headers, NULL, bytes, stream, 0, follow, signal,
                  hc_open_tls, NULL, 1, 1);
   ts_str_drop(url);
   ts_str_drop(method);
   ts_headers_drop(headers);
   if (bytes) ts_array_drop(bytes);
+  if (stream) ts_stream_drop(stream);
   return p;
 }
 

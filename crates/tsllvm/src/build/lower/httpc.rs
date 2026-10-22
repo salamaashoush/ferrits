@@ -591,6 +591,14 @@ fn request_made<'a>(
                     let absent = b.into_temp(RValue::Unary(UnOp::Not, set), Ty::Bool, Repr::Int);
                     b.eval("ts_request_init_dispatcher", vec![absent]);
                 }
+                // Nor `duplex`, which the DOM's init leaves out and node's
+                // has: Hono asserts an init carrying one to the DOM's.
+                if let Ty::Iface(view) = held
+                    && !members.iter().any(|(name, _, _)| name == "duplex")
+                {
+                    let set = b.view_member_present(value.clone(), *view, "duplex");
+                    b.eval("ts_request_init_duplex_present", vec![req.clone(), set]);
+                }
                 apply_members(b, &req, members, span, what)
             })?;
         }
@@ -736,14 +744,6 @@ fn apply_member<'a>(
             if let Some(member) = b.a.body_misfit(ty) {
                 return wrong(b, &format!("a body, which a `{}` is not", b.a.show(&member)));
             }
-            if matches!(held, Ty::ReadableStream(_)) {
-                return err(
-                    b.file,
-                    span,
-                    "a `Request` holds its body, and a stream is read once: give the \
-                     stream to `fetch` instead, in an init written out at the call",
-                );
-            }
             b.where_present(value, ty, |b, value, held| request_body(b, req, value, held, span))?;
         }
         "signal" => {
@@ -760,13 +760,13 @@ fn apply_member<'a>(
             let on = b.truthy(value, ty);
             b.eval("ts_request_init_keepalive", vec![req.clone(), absent, on]);
         }
-        // Node asks for it beside a body that is a stream, which a `Request`
-        // here does not hold, so the word is checked and has nothing to do.
+        // Node asks for it beside a body that is a stream, and refuses any
+        // word but `half`.
         "duplex" => {
             if !held.is_str() || nullable {
                 return wrong(b, "`\"half\"`");
             }
-            b.eval("ts_request_init_duplex", vec![value]);
+            b.eval("ts_request_init_duplex", vec![req.clone(), value]);
         }
         "window" => {
             if *held != Ty::Null {
@@ -864,9 +864,7 @@ fn request_body<'a>(b: &mut Builder<'a>, req: &Operand, value: Operand, held: &T
             b.eval("ts_formdata_content_type", vec![hs, boundary]);
         }
         Ty::Blob => b.eval("ts_request_init_blob", vec![req.clone(), value]),
-        // Known to be one only as the program runs, which is where it is
-        // refused: a request keeps its body and a stream is read once.
-        Ty::ReadableStream(_) => b.eval("ts_request_init_stream", vec![value]),
+        Ty::ReadableStream(_) => b.eval("ts_request_init_stream", vec![req.clone(), value]),
         sum @ Ty::Sum(_) => {
             b.dispatch_members(value, sum, Ty::Void, Repr::Int, span, |b, member, held| {
                 request_body(b, req, member, &held, span)?;

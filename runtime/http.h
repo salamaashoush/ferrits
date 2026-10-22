@@ -224,6 +224,7 @@ int32_t tsi_msg_header_count(const TsMessage *m);
 void tsi_msg_header_at(const TsMessage *m, int32_t i, const char **name,
                        size_t *nlen, const char **value, size_t *vlen);
 const char *tsi_msg_body(const TsMessage *m, size_t *len);
+struct TsStream *tsi_msg_take_stream(TsMessage *m);
 int32_t tsi_msg_streamed(const TsMessage *m);
 
 // A `Headers` read row by row, which is what a client writing a request line

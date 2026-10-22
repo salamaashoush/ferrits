@@ -13434,7 +13434,29 @@ impl<'a> Infer<'a> {
             // What `new Event(type, init)` takes, as a type a program's
             // own event init can extend.
             "EventInit" => return Some(Ty::Shape(self.event_init_shape())),
-            "Promise" => return Some(Ty::Promise(Arc::new(self.type_arg(span, &n, args, 0)))),
+            // A promise settles with what a promise it is handed settles
+            // with, so `Promise<Promise<T> | U>` holds `T | U`: no value
+            // of the nested type exists at run time, and holding one would
+            // read a settled promise as the promise it adopted.
+            "Promise" => {
+                let settles = self.type_arg(span, &n, args, 0);
+                let settles = match settles.inner() {
+                    Ty::Promise(adopted) => {
+                        let adopted = (**adopted).clone();
+                        match settles.nullish() {
+                            Some(n) => {
+                                let mut parts = UnionParts::default();
+                                self.collect_member(adopted, &mut parts);
+                                parts.n = parts.n.union(n);
+                                self.assemble_union(span, parts)
+                            }
+                            None => adopted,
+                        }
+                    }
+                    _ => self.awaited_union(&settles, span).unwrap_or(settles),
+                };
+                return Some(Ty::Promise(Arc::new(settles)));
+            }
             // Nothing here is a thenable that is not a promise: a promise
             // is the one value `await` takes and the one thing a `then`
             // is on, so the set `PromiseLike` names has one member. It

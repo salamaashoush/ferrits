@@ -1407,6 +1407,11 @@ static void request_body_clear(TsMessage *r) {
   r->raw = NULL;
   r->raw_len = 0;
   r->raw_owned = 0;
+  if (r->stream) {
+    ts_stream_drop(r->stream);
+    r->stream = NULL;
+  }
+  r->stream_init = 0;
 }
 
 // A body out of the init: a string, with the media type its source gives
@@ -1448,13 +1453,18 @@ void ts_request_init_blob(TsMessage *r, TsBlob *blob) {
   if (type) request_body_type(r, tsi_bytes(type), (size_t)type->len);
 }
 
-// What a `Request` cannot hold yet, said where the value turned out to be
-// one: a stream is read once, and a request keeps its body.
-void ts_request_init_stream(void *stream) {
+// A stream as the body, which the request reads from as any message whose
+// body is one does: `text()` drains it and `fetch` sends it as it comes.
+void ts_request_init_stream(TsMessage *r, void *stream) {
   if (!stream || stream == tsi_null) return;
-  tsi_throw_named("TypeError",
-                  "a Request built from an init value cannot hold a ReadableStream body: "
-                  "write the init out at the fetch call, with duplex: \"half\"");
+  TsStream *s = stream;
+  if (ts_stream_locked(s) || tsi_stream_disturbed(s)) {
+    tsi_throw_named("TypeError", "Response body object should not be disturbed or locked");
+  }
+  request_body_clear(r);
+  ts_stream_dup(s);
+  r->stream = s;
+  r->stream_init = 1;
 }
 
 // `signal`, where `null` is no signal and `undefined` keeps the input's.
@@ -1483,13 +1493,23 @@ void ts_request_init_word(TsMessage *r, int32_t which, TsString *word) {
 
 // `duplex`, whose one word is `half`: node asks for it beside a body that
 // is a stream and refuses any other.
-void ts_request_init_duplex(TsString *word) {
-  if (!word || strcmp(tsi_cstr(word), "half") == 0) return;
+void ts_request_init_duplex(TsMessage *r, TsString *word) {
+  if (!word) return;
+  if (strcmp(tsi_cstr(word), "half") == 0) {
+    r->duplex_half = 1;
+    return;
+  }
   char msg[200];
   snprintf(msg, sizeof msg,
            "Request constructor: %.80s is not an accepted type. Expected one of half.",
            tsi_cstr(word));
   tsi_throw_named("TypeError", msg);
+}
+
+// `duplex` on the value under a view that does not declare it, where only
+// whether it is there can be asked.
+void ts_request_init_duplex_present(TsMessage *r, int32_t present) {
+  if (present) r->duplex_half = 1;
 }
 
 // `keepalive`, as whether the init had one and what it said.
@@ -1519,7 +1539,7 @@ void ts_request_init_dispatcher(int32_t absent) {
 // the init brought none, which leaves the input used, and a `GET` or a
 // `HEAD` that ended up with a body is refused.
 void ts_request_init_done(TsMessage *r, TsMessage *src) {
-  if (src && !r->body && !r->raw && (src->body || src->raw || src->stream || src->filler)) {
+  if (src && !r->body && !r->raw && !r->stream_init && (src->body || src->raw || src->stream || src->filler)) {
     if (body_disturbed(src) || (src->stream && ts_stream_locked(src->stream))) {
       tsi_throw_named("TypeError", "Cannot construct a Request with a Request object that "
                                    "has already been used.");
@@ -1538,11 +1558,23 @@ void ts_request_init_done(TsMessage *r, TsMessage *src) {
     }
     src->body_used = 1;
   }
-  if ((r->body || r->raw) &&
+  if ((r->body || r->raw || r->stream_init) &&
       (tsi_header_fold_eq(r->method, r->method_len, "GET", 3) ||
        tsi_header_fold_eq(r->method, r->method_len, "HEAD", 4))) {
     tsi_throw_named("TypeError", "Request with GET/HEAD method cannot have body.");
   }
+  if (r->stream_init && !r->duplex_half) {
+    tsi_throw_named("TypeError", "RequestInit: duplex option is required when sending a body.");
+  }
+}
+
+// The stream a request's body is, handed to the client that sends it, which
+// leaves the request used; NULL where its body is not one.
+TsStream *tsi_msg_take_stream(TsMessage *m) {
+  if (!m->stream || m->filler) return NULL;
+  m->body_used = 1;
+  ts_stream_dup(m->stream);
+  return m->stream;
 }
 
 // `req.body`, which is `null` for a message with none and the same stream

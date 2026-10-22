@@ -1233,6 +1233,18 @@ impl<'a> Infer<'a> {
                     return;
                 }
             }
+            // A function whose parameters say nothing of their types is
+            // typed by its position, which `tsc` does before it infers from
+            // it: the parameter's constraint is that position. Typed bare,
+            // its parameters were `any` and the call held a function of
+            // `any` where the constraint names the context.
+            if context_sensitive(arg)
+                && let Some(bound) = self.settled_constraint(&n, g_params, decl_file, out)
+            {
+                let t = self.tc_expr(arg, Some(&bound));
+                out.insert(n, t);
+                return;
+            }
             let hint = self.literal_constraint(&n, g_params, decl_file, out);
             let t = self.tc_expr(arg, hint.as_ref());
             out.insert(n, t);
@@ -1367,6 +1379,18 @@ impl<'a> Infer<'a> {
         decl_file: FileId,
         out: &HashMap<String, Ty>,
     ) -> Option<Ty> {
+        self.settled_constraint(name, g_params, decl_file, out)
+            .filter(|t| matches!(t.inner(), Ty::StrLit(_) | Ty::StrSet(_) | Ty::NumSet(_)))
+    }
+
+    /// A parameter's constraint under what is settled so far, quietly.
+    fn settled_constraint(
+        &mut self,
+        name: &str,
+        g_params: &[TypeParam<'a>],
+        decl_file: FileId,
+        out: &HashMap<String, Ty>,
+    ) -> Option<Ty> {
         let cst = g_params.iter().find(|p| p.name == name)?.constraint?;
         let save = self.file;
         self.file = decl_file;
@@ -1376,8 +1400,7 @@ impl<'a> Infer<'a> {
         self.quiet = quiet;
         self.type_params.pop();
         self.file = save;
-        matches!(t.inner(), Ty::StrLit(_) | Ty::StrSet(_) | Ty::NumSet(_))
-            .then_some(t)
+        (t != Ty::Error).then_some(t)
     }
 
     /// `G<T>` against an object literal, field by field.
@@ -2726,4 +2749,15 @@ impl Infer<'_> {
         out.push_str(rest);
         out
     }
+}
+
+/// A function written with a parameter that says nothing of its type, which
+/// takes its types from the position it is written in.
+fn context_sensitive(e: &Expression<'_>) -> bool {
+    let params = match e.without_parentheses() {
+        Expression::ArrowFunctionExpression(f) => &f.params,
+        Expression::FunctionExpression(f) => &f.params,
+        _ => return false,
+    };
+    params.items.iter().any(|p| p.type_annotation.is_none())
 }

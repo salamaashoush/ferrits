@@ -2174,6 +2174,10 @@ impl<'a> Builder<'a> {
             .iter()
             .find(|m| *m == ty)
             .or_else(|| members.iter().find(|m| matches!(m, Ty::Indexed { .. }) && m.inner() == ty.inner()))
+            // A promise of a value under a promise of one rather than under
+            // `Promise<void>`, which takes it too and would settle it as
+            // nothing.
+            .or_else(|| members.iter().find(|m| ty.assignable_to(m) && !crate::ty::drops_settled(ty, m)))
             .or_else(|| members.iter().find(|m| ty.assignable_to(m)))
             // The subtyping the checker has and `assignable_to` does not,
             // because it needs the program's class table: a `Buffer` under the

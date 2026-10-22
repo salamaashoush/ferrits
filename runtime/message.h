@@ -160,6 +160,10 @@ typedef struct TsMessage {
   TsSignal *signal;
   int8_t cache, credentials, mode, referrer_policy, priority;
   int32_t keepalive;
+  // A request whose body is a stream an init gave it, and whether that init
+  // said `duplex: "half"`, which node requires beside one.
+  int32_t stream_init;
+  int32_t duplex_half;
   TsString *referrer;
   TsString *integrity;
   // What `req.on("data")` and `req.on("end")` registered.

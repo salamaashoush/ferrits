@@ -169,7 +169,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_request_init_headers", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_request_init_body", "void", &["ptr", "ptr", "ptr", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_request_init_blob", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_request_init_stream", "void", &["ptr"], Flag::LOOP),
+    rt("ts_request_init_stream", "void", &["ptr", "ptr"], Flag::LOOP),
     rt("ts_request_init_signal", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_request_init_redirect", "void", &["ptr", "ptr"], Flag::LOOP),
     rt("ts_request_init_word", "void", &["ptr", "i32", "ptr"], Flag::LOOP),
@@ -177,7 +177,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_request_init_referrer", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_request_init_integrity", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_request_init_dispatcher", "void", &["i32"], Flag::LOOP),
-    rt("ts_request_init_duplex", "void", &["ptr"], Flag::LOOP),
+    rt("ts_request_init_duplex", "void", &["ptr", "ptr"], Flag::LOOP),
+    rt("ts_request_init_duplex_present", "void", &["ptr", "i32"], Flag::LOOP),
     rt("ts_request_init_done", "void", &["ptr", "ptr"], Flag::LOOP),
 
     // `node:http`'s own server, which is the same one under listeners: the
