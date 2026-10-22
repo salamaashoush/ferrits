@@ -121,6 +121,16 @@ export class EventEmitter<T extends EventMap<T> = any> {
   static readonly captureRejectionSymbol: typeof kRejection = kRejection;
   static readonly usingDomains: boolean = false;
 
+  // The module's functions themselves, as node's are: `EventEmitter.once ===
+  // once`.
+  static readonly once: typeof once = once;
+  static readonly on: typeof on = on;
+  static readonly getEventListeners: typeof getEventListeners = getEventListeners;
+  static readonly getMaxListeners: typeof getMaxListeners = getMaxListeners;
+  static readonly setMaxListeners: typeof setMaxListeners = setMaxListeners;
+  static readonly listenerCount: typeof listenerCount = listenerCount;
+  static readonly addAbortListener: typeof addAbortListener = addAbortListener;
+
   setMaxListeners(n: number): this {
     if (typeof n !== "number" || n < 0 || Number.isNaN(n)) {
       throw new RangeError(
@@ -339,3 +349,205 @@ export default EventEmitter;
 
 export const errorMonitor: typeof kErrorMonitor = kErrorMonitor;
 export const captureRejectionSymbol: typeof kRejection = kRejection;
+
+/// Node's `AbortError`, which is what an aborted `once` or `on` rejects
+/// with: not the signal's reason, which it carries as its `cause`.
+class AbortError extends Error {
+  readonly code: string = "ABORT_ERR";
+  constructor(cause: unknown) {
+    super("The operation was aborted", { cause });
+    this.name = "AbortError";
+  }
+}
+
+export interface Abortable {
+  signal?: AbortSignal | undefined;
+}
+
+/// The first time `eventName` is emitted, as the arguments it was emitted
+/// with. An `error` first rejects, unless `error` is what was asked for.
+export function once(emitter: EventEmitter, eventName: string | symbol, options?: Abortable): Promise<any[]> {
+  return new Promise<any[]>((resolve, reject) => {
+    const signal = options?.signal;
+    if (signal !== undefined && signal.aborted) {
+      reject(new AbortError(signal.reason));
+      return;
+    }
+    const onAbort = (): void => {
+      emitter.removeListener(eventName, resolver);
+      emitter.removeListener("error", errorListener);
+      reject(new AbortError(signal?.reason));
+    };
+    const resolver = (...args: any[]): void => {
+      if (eventName !== "error") emitter.removeListener("error", errorListener);
+      signal?.removeEventListener("abort", onAbort);
+      resolve(args);
+    };
+    const errorListener = (err: unknown): void => {
+      emitter.removeListener(eventName, resolver);
+      signal?.removeEventListener("abort", onAbort);
+      reject(err);
+    };
+    emitter.once(eventName, resolver);
+    if (eventName !== "error") emitter.once("error", errorListener);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export interface OnOptions extends Abortable {
+  close?: readonly string[] | undefined;
+}
+
+/// Every emit of `eventName` from the call on, as an async iterator of the
+/// arguments. Listening starts here rather than at the first `next`, so an
+/// emit before the loop begins is not lost, which is node's order.
+export class EventIterator implements AsyncIterableIterator<any[]> {
+  #emitter: EventEmitter;
+  #name: string | symbol;
+  #queue: any[][] = [];
+  #waiting: ((r: IteratorResult<any[]>) => void)[] = [];
+  #failing: ((e: unknown) => void)[] = [];
+  #error: unknown = undefined;
+  #failed = false;
+  #done = false;
+  #signal: AbortSignal | undefined;
+  #onAbort: () => void;
+  #onEvent: (...args: any[]) => void;
+  #onError: (err: unknown) => void;
+  #onClose: () => void;
+  #close: readonly string[];
+
+  constructor(emitter: EventEmitter, name: string | symbol, options?: OnOptions) {
+    this.#emitter = emitter;
+    this.#name = name;
+    this.#signal = options?.signal;
+    this.#close = options?.close ?? [];
+    this.#onEvent = (...args: any[]): void => {
+      const next = this.#waiting.shift();
+      this.#failing.shift();
+      if (next !== undefined) next({ value: args, done: false });
+      else this.#queue.push(args);
+    };
+    this.#onError = (err: unknown): void => this.#fail(err);
+    this.#onAbort = (): void => this.#fail(new AbortError(this.#signal?.reason));
+    this.#onClose = (): void => this.#finish();
+    emitter.on(name, this.#onEvent);
+    if (name !== "error") emitter.on("error", this.#onError);
+    for (const c of this.#close) emitter.on(c, this.#onClose);
+    if (this.#signal !== undefined) {
+      if (this.#signal.aborted) this.#fail(new AbortError(this.#signal.reason));
+      else this.#signal.addEventListener("abort", this.#onAbort, { once: true });
+    }
+  }
+
+  #unlisten(): void {
+    this.#emitter.removeListener(this.#name, this.#onEvent);
+    this.#emitter.removeListener("error", this.#onError);
+    for (const c of this.#close) this.#emitter.removeListener(c, this.#onClose);
+    this.#signal?.removeEventListener("abort", this.#onAbort);
+  }
+
+  #fail(err: unknown): void {
+    this.#unlisten();
+    const reject = this.#failing.shift();
+    this.#waiting.shift();
+    if (reject !== undefined) {
+      reject(err);
+      this.#done = true;
+      for (const w of this.#waiting) w({ value: undefined, done: true });
+      this.#waiting = [];
+      this.#failing = [];
+      return;
+    }
+    this.#error = err;
+    this.#failed = true;
+  }
+
+  #finish(): void {
+    this.#unlisten();
+    this.#done = true;
+    for (const w of this.#waiting) w({ value: undefined, done: true });
+    this.#waiting = [];
+    this.#failing = [];
+  }
+
+  next(): Promise<IteratorResult<any[]>> {
+    const queued = this.#queue.shift();
+    if (queued !== undefined) return Promise.resolve({ value: queued, done: false });
+    if (this.#failed) {
+      this.#failed = false;
+      this.#done = true;
+      const err = this.#error;
+      this.#error = undefined;
+      return Promise.reject(err);
+    }
+    if (this.#done) return Promise.resolve({ value: undefined, done: true });
+    return new Promise<IteratorResult<any[]>>((resolve, reject) => {
+      this.#waiting.push(resolve);
+      this.#failing.push(reject);
+    });
+  }
+
+  return(): Promise<IteratorResult<any[]>> {
+    this.#finish();
+    return Promise.resolve({ value: undefined, done: true });
+  }
+
+  throw(err: unknown): Promise<IteratorResult<any[]>> {
+    this.#unlisten();
+    this.#done = true;
+    return Promise.reject(err);
+  }
+
+  [Symbol.asyncIterator](): EventIterator {
+    return this;
+  }
+}
+
+export function on(emitter: EventEmitter, eventName: string | symbol, options?: OnOptions): EventIterator {
+  return new EventIterator(emitter, eventName, options);
+}
+
+export function getEventListeners(emitter: EventEmitter, name: string | symbol): ((...args: any[]) => void)[] {
+  return emitter.listeners(name);
+}
+
+export function getMaxListeners(emitter: EventEmitter): number {
+  return emitter.getMaxListeners();
+}
+
+export function setMaxListeners(n: number, ...eventTargets: readonly EventEmitter[]): void {
+  if (eventTargets.length === 0) {
+    EventEmitter.defaultMaxListeners = n;
+    return;
+  }
+  for (const t of eventTargets) t.setMaxListeners(n);
+}
+
+/// Deprecated in node, and still there: `emitter.listenerCount(name)`.
+export function listenerCount(emitter: EventEmitter, eventName: string | symbol): number {
+  return emitter.listenerCount(eventName);
+}
+
+/// What `addAbortListener` answers: disposing it takes the listener off.
+export class AbortListenerDisposable implements Disposable {
+  #signal: AbortSignal;
+  #listener: (event: Event) => void;
+  constructor(signal: AbortSignal, listener: (event: Event) => void) {
+    this.#signal = signal;
+    this.#listener = listener;
+  }
+  [Symbol.dispose](): void {
+    this.#signal.removeEventListener("abort", this.#listener);
+  }
+}
+
+/// Listens for `abort` once, and answers what takes the listener off again.
+export function addAbortListener(signal: AbortSignal, listener: (event: Event) => void): AbortListenerDisposable {
+  if (signal.aborted) {
+    queueMicrotask(() => listener(new Event("abort")));
+  } else {
+    signal.addEventListener("abort", listener, { once: true });
+  }
+  return new AbortListenerDisposable(signal, listener);
+}
