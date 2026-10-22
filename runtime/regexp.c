@@ -704,17 +704,6 @@ typedef struct Cont {
 
 static int run(const M *m, const Cont *c, int64_t at, int64_t *caps, int64_t *end);
 
-static int run_rest(const M *m, const Cont *c, int64_t at, int64_t *caps, int64_t *end) {
-  while (c && c->k >= c->n) {
-    if (c->close && caps) caps[2 * c->close + 1] = at;
-    c = c->up;
-  }
-  if (!c) {
-    *end = at;
-    return 1;
-  }
-  return run(m, c, at, caps, end);
-}
 
 // The positions a count could give back to, walked without remembering them
 // where every character it took was one byte.
@@ -750,46 +739,67 @@ static int repeat_walk(const M *m, const Node *node, const Cont *next, int64_t a
     for (int64_t t = hi; t >= lo; t--) {
       int64_t p = ends ? ends[t] : at + t;
       if (lit >= 0 && (p >= m->len || m->d[p] != (unsigned char)lit)) continue;
-      if (run_rest(m, next, p, caps, end)) return 1;
+      if (run(m, next, p, caps, end)) return 1;
     }
   } else {
     for (int64_t t = lo; t <= hi; t++) {
       int64_t p = ends ? ends[t] : at + t;
       if (lit >= 0 && (p >= m->len || m->d[p] != (unsigned char)lit)) continue;
-      if (run_rest(m, next, p, caps, end)) return 1;
+      if (run(m, next, p, caps, end)) return 1;
     }
   }
   return 0;
 }
 
-static int run(const M *m, const Cont *c, int64_t at, int64_t *caps, int64_t *end) {
-  const Node *node = &c->nodes[c->k];
-  Cont next = {c->nodes, c->n, c->k + 1, c->up, 0};
-  switch (node->kind) {
-    case RE_START:
-      if (at == 0 || (m->re->multiline && m->d[at - 1] == '\n')) {
-        return run_rest(m, &next, at, caps, end);
-      }
-      return 0;
-    case RE_END:
-      if (at == m->len || (m->re->multiline && m->d[at] == '\n')) {
-        return run_rest(m, &next, at, caps, end);
-      }
-      return 0;
-    case RE_BOUND: {
-      int before = at > 0 && is_word(cp_before(m, at));
-      int64_t w;
-      int after = at < m->len && is_word(cp_at(m, at, &w));
-      if ((before != after) == !node->negate) return run_rest(m, &next, at, caps, end);
-      return 0;
+// A node with one way forward, a class, an anchor or a boundary, moves this
+// frame on and goes round again; only a count and a group, which have
+// positions or branches to come back to, call down. A literal had been a call
+// per character, and Hono's `^\/json\/([^/]+)$()` was seven of them deep
+// before it reached the part that can backtrack.
+static int run(const M *m, const Cont *from, int64_t at, int64_t *caps, int64_t *end) {
+  Cont here = *from;
+  for (;;) {
+    const Cont *c = &here;
+    while (c && c->k >= c->n) {
+      if (c->close && caps) caps[2 * c->close + 1] = at;
+      c = c->up;
     }
-    case RE_CLASS: {
-      if (at >= m->len) return 0;
-      int64_t w;
-      uint32_t ch = cp_at(m, at, &w);
-      if (!in_set(&node->set, ch)) return 0;
-      return run_rest(m, &next, at + w, caps, end);
+    if (!c) {
+      *end = at;
+      return 1;
     }
+    if (c != &here) here = *c;
+    const Node *node = &here.nodes[here.k];
+    switch (node->kind) {
+      case RE_START:
+        if (!(at == 0 || (m->re->multiline && m->d[at - 1] == '\n'))) return 0;
+        here.k++;
+        continue;
+      case RE_END:
+        if (!(at == m->len || (m->re->multiline && m->d[at] == '\n'))) return 0;
+        here.k++;
+        continue;
+      case RE_BOUND: {
+        int before = at > 0 && is_word(cp_before(m, at));
+        int64_t w;
+        int after = at < m->len && is_word(cp_at(m, at, &w));
+        if ((before != after) != !node->negate) return 0;
+        here.k++;
+        continue;
+      }
+      case RE_CLASS: {
+        if (at >= m->len) return 0;
+        int64_t w;
+        uint32_t ch = cp_at(m, at, &w);
+        if (!in_set(&node->set, ch)) return 0;
+        at += w;
+        here.k++;
+        continue;
+      }
+      default: break;
+    }
+    Cont next = {here.nodes, here.n, here.k + 1, here.up, 0};
+    switch (node->kind) {
     case RE_REPEAT: {
       // Count how many the class takes from here, up to the ceiling, then walk
       // back. Greedy starts from the longest run and gives back; lazy starts
@@ -871,7 +881,7 @@ static int run(const M *m, const Cont *c, int64_t at, int64_t *caps, int64_t *en
         // position where the body finished is seen as control leaves it.
         Cont closer = {NULL, 0, 0, &next, node->index};
         Cont inner = {a->seq[b], a->len[b], 0, &closer, 0};
-        if (run_rest(m, &inner, at, caps, end)) return 1;
+        if (run(m, &inner, at, caps, end)) return 1;
         if (node->index && caps) {
           caps[2 * node->index] = saved_s;
           caps[2 * node->index + 1] = saved_e;
@@ -880,6 +890,7 @@ static int run(const M *m, const Cont *c, int64_t at, int64_t *caps, int64_t *en
       return 0;
     }
     default: return 0;
+    }
   }
 }
 
@@ -887,7 +898,7 @@ static int match_at(const M *m, int64_t at, int64_t *caps, int64_t *end) {
   const Alts *a = &m->re->alts;
   for (uint32_t b = 0; b < a->n; b++) {
     Cont c = {a->seq[b], a->len[b], 0, NULL, 0};
-    if (run_rest(m, &c, at, caps, end)) return 1;
+    if (run(m, &c, at, caps, end)) return 1;
   }
   return 0;
 }
@@ -897,7 +908,7 @@ static int match_at(const M *m, int64_t at, int64_t *caps, int64_t *end) {
 static int match_verified(const M *m, int64_t at, uint32_t skip, int64_t *caps, int64_t *end) {
   const Alts *a = &m->re->alts;
   Cont c = {a->seq[0], a->len[0], skip, NULL, 0};
-  return run_rest(m, &c, at + skip, caps, end);
+  return run(m, &c, at + skip, caps, end);
 }
 
 // One attempt per starting position, with the prefilter deciding which
