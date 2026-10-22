@@ -2074,6 +2074,12 @@ int tsi_loop_submit(TsWork *w) {
   return tsi_pool_submit(&lp->pool, w);
 }
 
+// The `serve({ workers })` a thread joins, set by `worker.c` before the
+// thread's entry runs and taken by `http.c`'s `serve`. Defined here because a
+// WebAssembly build may carry either of those units without the other, and
+// every build carries the loop.
+_Thread_local TsServeJoin *tsi_serve_join;
+
 TsQueue *tsi_loop_queue(void) {
   TsLoop *lp = cur_loop();
   // The same two lines a submit does. A threadsafe function is posted to from

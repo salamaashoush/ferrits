@@ -58,6 +58,15 @@
 
 #include "picohttpparser.h"
 
+// A WebAssembly build without threads links no `worker.c`, so
+// `serve({ workers })` has no second thread to start or to hand a connection
+// to, and answers on this one.
+#if defined(__wasi__) && !defined(__wasm_atomics__)
+#define SERVE_THREADS 0
+#else
+#define SERVE_THREADS 1
+#endif
+
 // One read buffer and one write buffer for the whole loop, borrowed by
 // whichever connection is being served. A buffer per connection would be half
 // a megabyte of untouched memory per idle socket; uSockets sizes its shared one
@@ -399,7 +408,9 @@ void ts_http_drop(void *p) {
   if (h->handler) ts_closure_drop(h->handler);
   http_events_free(h);
   if (h->done) ts_promise_drop(h->done);
+#if SERVE_THREADS
   for (int32_t i = 0; i < h->nthreads; i++) ts_worker_drop(h->threads[i]);
+#endif
   free(h->threads);
   if (h->server) ts_http_drop(h->server);
   if (h->req) ts_msg_drop(h->req);
@@ -2316,6 +2327,7 @@ static void conn_writable(TsHttp *c) {
 
 static void adopt_conn(TsHttp *s, int fd);
 
+#if SERVE_THREADS
 // A connection accepted here and answered on another thread.
 typedef struct Handoff {
   TsWork work;
@@ -2351,6 +2363,7 @@ static int hand_off(TsHttp *s, int fd) {
   h->server = server;
   return 1;
 }
+#endif
 
 static void listener_readable(TsHttp *s) {
   for (;;) {
@@ -2360,7 +2373,9 @@ static void listener_readable(TsHttp *s) {
       return;
     }
     tsi_socket_prepare(fd);
+#if SERVE_THREADS
     if (s->nthreads > 0 && hand_off(s, fd)) continue;
+#endif
     adopt_conn(s, fd);
   }
 }
@@ -2540,8 +2555,7 @@ void tsi_http_event(void *tag, int32_t what, int32_t err) {
 
 // ----------------------------------------------------------------- serve
 
-_Thread_local TsServeJoin *tsi_serve_join;
-
+#if SERVE_THREADS
 // The rest of the threads `serve({ workers })` asked for, each handed its own
 // copy of the listening socket: the kernel wakes whichever is waiting when a
 // connection arrives, and each thread then answers it on its own loop with
@@ -2562,6 +2576,7 @@ static void serve_spawn(TsHttp *s) {
     s->threads[s->nthreads++] = w;
   }
 }
+#endif
 
 void tsi_http_listening(void *server, int fd, const char *address, int32_t port,
                         TsPromise *opened) {
@@ -2585,7 +2600,9 @@ void tsi_http_listening(void *server, int fd, const char *address, int32_t port,
     if (s->up_hooks && s->up_hooks->listening) s->up_hooks->listening(s->up_owner);
     return;
   }
+#if SERVE_THREADS
   if (s->spawn > 0) serve_spawn(s);
+#endif
   // The promise hands the server over; the reference `serve` took for the bind
   // is the one that travels.
   tsi_promise_settle_ptr(opened, s);
@@ -2621,6 +2638,7 @@ TsPromise *ts_serve(TsString *host, double port, void *handler) {
 // alone.
 TsPromise *ts_serve_workers(TsString *host, double port, void *handler, double workers,
                             void (*entry)(void), void (*end)(void)) {
+#if SERVE_THREADS
   TsServeJoin *join = tsi_serve_join;
   if (join && join->wanted) {
     tsi_serve_join = NULL;
@@ -2638,9 +2656,16 @@ TsPromise *ts_serve_workers(TsString *host, double port, void *handler, double w
     if (shared_ready()) tsi_serve_joined(join, s, tsi_loop_queue());
     tsi_serve_forever();
   }
+#endif
   if (!(workers >= 1) || workers != (double)(int32_t)workers) {
     tsi_throw_named("RangeError", "serve's `workers` is a whole number of threads, one or more");
   }
+#if !SERVE_THREADS
+  if (workers > 1) {
+    tsi_throw_named("RangeError", "serve's `workers` above one needs threads, and this build carries none; "
+                                  "`wasm32-wasip1-threads` does");
+  }
+#endif
   TsHttp *s = http_new(-1, ROLE_LISTEN);
   if (handler) {
     ts_obj_dup(handler);
@@ -2687,7 +2712,9 @@ TsPromise *ts_http_close(TsHttp *h) {
   TsPromise *p = tsi_promise_for_void();
   // The other threads close what they have open by ending, which is what
   // terminating one does: its loop stops at the next turn.
+#if SERVE_THREADS
   for (int32_t i = 0; i < h->nthreads; i++) ts_promise_drop(ts_worker_terminate(h->threads[i]));
+#endif
   while (h->conns) {
     TsHttp *c = h->conns;
     // A reference of our own for the length of the shut: it may be the poller
