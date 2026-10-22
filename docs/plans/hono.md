@@ -106,6 +106,36 @@ locations.
   tuple returned as written is made at the declared result's types. A
   private field is a link of an optional chain.
 
+## Against bun (2026-10-22)
+
+Four routes through `app.request`, a text answer, a json answer read from a
+route parameter, an echo of a posted json body and a 404, each timed over
+200,000 requests in one process and taken as the fastest of seven runs,
+against `bun` over the same file. The compiled app is ahead on all four:
+0.79 of bun's time for text, 0.93 for json, 0.90 for echo and 0.92 for the
+404, at 14,300 retired instructions a json request against bun's 20,700.
+A json request makes 41 allocations, down from 63.
+
+What closed it, each a mechanism rather than a case:
+
+- An arrow field that reads only `this` takes the instance as its receiver,
+  private names included, so `Context` and `HonoRequest` are no longer each
+  a cycle per request. One with type parameters of its own is typed again at
+  each call's type arguments, which keeps `c.json`'s literal a layout written
+  by the compiled JSON writer.
+- Frame placement runs under every scope a body was typed in, so methods of
+  a generic class and private methods place their options objects.
+- `for...in` walks a record in place, header rows and the request line
+  point at bytes that last, a table of one or two keys and a small array
+  payload come from no block of their own, and `name in view` with a name
+  the source wrote is answered from the layout.
+- `new Request` parses its URL as node does, with a check for one already in
+  canonical form; that was a divergence before it was a cost.
+
+Releases are still the largest share of a request, then the arena and the
+dynamic regexp interpreter, which takes three times what bun's JIT does for
+`RegExpRouter`'s matcher.
+
 ## What is left
 
 **An instance's own method is not enumerated.** The slot is hidden, so
