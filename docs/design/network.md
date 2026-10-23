@@ -268,13 +268,13 @@ this table: `lib/node/events.ts`, a `NODE_SOURCES` row for `node:events` and
 type, `class S extends EventEmitter<{ data: [Uint8Array]; close: [] }>`, and
 an emitter declared with no map takes any name and any arguments, its
 listeners `(...args: any[]) => void`. The class keeps a list of listeners per
-name in a `Map`, walks a copy of it per `emit`, and does the rest in node's
-order from node's `lib/events.js`: `newListener` before a listener is added,
-`removeListener` after it is gone, a `once` wrapper `rawListeners` answers,
-`errorMonitor` ahead of an `error` and an unhandled one thrown, the listener
-limit's warning naming `this.constructor.name`, `captureRejections`, and
-`eventNames` in `Reflect.ownKeys` order (array indices, then strings, then
-symbols). `once` and `on` are functions of the module and statics of the
+name in a `Map` and walks a copy of it per `emit`. The rest is in the order
+node's `lib/events.js` has it. `newListener` comes before a listener is added
+and `removeListener` after it is gone, and a `once` is a wrapper
+`rawListeners` answers. `errorMonitor` hears an `error` first, and an
+unhandled one is thrown. The listener limit's warning names
+`this.constructor.name`, and `eventNames` is in `Reflect.ownKeys` order:
+array indices, then strings, then symbols. `once` and `on` are functions of the module and statics of the
 class, the same function objects, and `on` listens from the call: its
 iterator is a class of the module that `for await` walks by the iterator
 protocol and closes through `return()` at a `break`.
