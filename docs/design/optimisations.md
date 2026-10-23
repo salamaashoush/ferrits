@@ -1109,6 +1109,19 @@ comes back to a closure, though, so one whose environment reaches none
 (`Cyclic::closure_free`), in a program that gives no function a property, is
 released by its count alone, as a closure the runtime builds already was.
 
+**A call through a function value does what some body in the program does.**
+`Effects` summarised one, and an `await`, as everything, so nothing read out
+of a container survived a listener call uncounted. The program is closed, so
+whichever body runs is one of its own, and the summary is now the union of
+what every body does itself (`Effects::universe`), with a runtime helper that
+runs program code contributing that code rather than everything. An array of
+functions is keyed by its function type, an array at another one being a
+copy, so an iterator shifting its resolvers is not an emitter's list. With
+the element proven to stay where an owned array holds it
+(`slot_borrow_group`, its container's own holder no longer part of the
+proof), an emit calls each listener with no count taken: three listeners
+went from 10.8 ns to 8.0.
+
 `benchmarks/values/written.ts` is all of that in one loop, and it runs in the
 same 4 ms as the arithmetic with no objects in it, against 42 ms under node.
 `benchmarks/values/` is the three programs beside it: the chain, the same

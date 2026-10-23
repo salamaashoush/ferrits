@@ -1555,11 +1555,11 @@ fn mark_slot_borrows(body: &mut Body, effects: &crate::effects::Effects) {
     // what is live through it and not whether it is live.
     let live_out = live_out_sets(body);
     let mut index = SlotIndex::of(body, &live_out);
-    let groups: Vec<(LocalId, Vec<LocalId>, bool)> = seeds
+    let groups: Vec<(LocalId, Vec<LocalId>, bool, bool)> = seeds
         .into_iter()
         .filter_map(|(b, at, x, container)| {
             slot_borrow_group(body, b, at, x, container, &live_out, &mut index, effects)
-                .map(|(g, own)| (container, g, own))
+                .map(|(g, own, crossed)| (container, g, own, crossed))
         })
         .collect();
     // A group may read elements out of itself, which take counts of their
@@ -1567,8 +1567,8 @@ fn mark_slot_borrows(body: &mut Body, effects: &crate::effects::Effects) {
     // its container's proof covered, so only the outermost of a chain is a
     // borrow. `page[i]` out of a `page` borrowed from `this.pages` is the
     // shape, and the element is what a lookup answers.
-    let members: HashSet<LocalId> = groups.iter().flat_map(|(_, g, _)| g.iter().copied()).collect();
-    for (container, group, own_proof) in groups {
+    let members: HashSet<LocalId> = groups.iter().flat_map(|(_, g, _, _)| g.iter().copied()).collect();
+    for (container, group, own_proof, crossed) in groups {
         // Nor from an element the straight-line pass already borrowed, for
         // the same reason.
         let element_borrow = body.locals[container as usize].borrowed
@@ -1577,6 +1577,11 @@ fn mark_slot_borrows(body: &mut Body, effects: &crate::effects::Effects) {
         // frame keeps, every call and store in its region asked about each
         // step of the way: then the container being a borrow too is covered.
         if (members.contains(&container) && !own_proof) || element_borrow {
+            continue;
+        }
+        // Nor where the proof needed the container to be the frame's and an
+        // earlier pass already made it a borrow.
+        if crossed && (members.contains(&container) || body.locals[container as usize].borrowed) {
             continue;
         }
         for l in group {
@@ -1678,7 +1683,7 @@ fn slot_borrow_group(
     live_out: &HashMap<BlockId, HashSet<LocalId>>,
     index: &mut SlotIndex,
     effects: &crate::effects::Effects,
-) -> Option<(Vec<LocalId>, bool)> {
+) -> Option<(Vec<LocalId>, bool, bool)> {
     let field_seed = matches!(&body.blocks[b as usize].stmts[at].kind,
         StmtKind::Assign(_, RValue::Load(Place::Field { .. })));
     // What would take the value out of its container, which a call may do
@@ -1702,13 +1707,24 @@ fn slot_borrow_group(
     let held = container_provenance(body, container, effects, 0);
     // A chain through a field is a field this region must not write either.
     let chain_fields = held.as_ref().is_some_and(|c| c.iter().any(|e| matches!(e, crate::effects::Effect::Field(_))));
+    // A call that may take the container out of its holder still leaves the
+    // value where the frame keeps the container itself, which it does unless
+    // this same pass makes the container a borrow; the group is then kept
+    // only where that did not happen, which is what `own_proof` says.
+    let chain_crossed = std::cell::Cell::new(false);
     let call_leaves = |func: &Callee, args: &[Operand]| -> bool {
         let (Some(e), Some(chain)) = (&taken_by, &held) else { return false };
         if args.iter().any(|o| matches!(o, Operand::Move(_))) {
             return false;
         }
         let summary = effects.of_call(body, func, args);
-        !summary.may(e) && !chain.iter().any(|c| summary.may(c))
+        if summary.may(e) {
+            return false;
+        }
+        if chain.iter().any(|c| summary.may(c)) {
+            chain_crossed.set(true);
+        }
+        true
     };
     let statement_leaves = |k: &StmtKind| -> bool {
         match k {
@@ -1822,8 +1838,8 @@ fn slot_borrow_group(
     }
     // Whether the proof above covered the container's own holder, so that it
     // stands whether or not the container is itself a borrow.
-    let own_proof = held.as_ref().is_some_and(|c| !c.is_empty());
-    Some((group, own_proof))
+    let own_proof = held.as_ref().is_some_and(|c| !c.is_empty()) && !chain_crossed.get();
+    Some((group, own_proof, chain_crossed.get()))
 }
 
 /// What would take a container out of what holds it, followed back through

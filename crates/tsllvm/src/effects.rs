@@ -41,6 +41,11 @@ pub enum Effect {
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum ElemKey {
     Class(String),
+    /// An array of functions of one type. An array held at another function
+    /// type is a copy, each element adapted, so no store through one is a
+    /// store through the other: an iterator shifting its waiting resolvers
+    /// takes nothing out of an emitter's listener list.
+    Function(Ty),
     Other,
 }
 
@@ -99,6 +104,10 @@ pub struct Effects {
     declared: HashMap<(String, u32), String>,
     // The bodies every one of whose answers is an object they made.
     fresh: HashSet<String>,
+    /// What any code in the program does, which is what a call through a
+    /// function value or another task running across an `await` can do: the
+    /// program is closed, so whichever body runs is one of these.
+    universe: Summary,
 }
 
 /// Runtime helpers that may be handed an array and never take an element out
@@ -114,7 +123,46 @@ const KEEPS_ELEMENTS: &[&str] = &[
     "ts_array_index_of",
     "ts_array_includes",
     "ts_array_dup",
+    "ts_array_lend",
+    "ts_array_own_rest",
     "ts_iter_new",
+];
+
+/// Runtime helpers that write nothing a program's container or field holds
+/// and run none of its code before they return: they compare, read, print,
+/// make something new, or schedule work for later.
+const TOUCHES_NOTHING: &[&str] = &[
+    "ts_closure_identity",
+    "ts_sum_eq_str",
+    "ts_symbol_to_string",
+    "ts_fn_name",
+    "ts_signal_reason",
+    "ts_signal_aborted",
+    "ts_signal_add_abort",
+    "ts_argv",
+    "ts_log_begin",
+    "ts_log_str",
+    "ts_log_end",
+    "ts_emit_warning",
+    "ts_queue_microtask",
+    "ts_promise_closure",
+    "ts_promise_resolved_obj",
+    "ts_promise_rejected",
+    "ts_spawn_reaction",
+    "ts_event_new",
+    // An `unknown` read back as the array it holds, counted once more. Only
+    // an array made for `unknown` slots comes back; any other refuses.
+    "ts_unknown_array",
+];
+
+/// Runtime helpers whose only effect on what a program holds is the program's
+/// own code they run before returning: an executor, a getter, another task.
+const RUNS_PROGRAM_CODE: &[&str] = &[
+    "ts_promise_new_of",
+    "ts_map_property_get",
+    "ts_task_park",
+    "ts_await_value",
+    "ts_await_ready",
 ];
 
 /// Runtime helpers that may be handed a `Map` and never replace or remove a
@@ -267,12 +315,16 @@ fn fresh_makers(bodies: &[Body]) -> HashSet<String> {
 struct Direct {
     own: Summary,
     calls: Vec<String>,
+    /// Calls through a function value or suspends, either of which runs
+    /// whatever code the program has.
+    reaches_any: bool,
 }
 
 impl Effects {
     pub fn elem_key(&self, elem: &Ty) -> ElemKey {
         match elem.inner() {
             Ty::Class(c) => ElemKey::Class(self.root_of(c)),
+            Ty::Fn(_) => ElemKey::Function(elem.inner().clone()),
             _ => ElemKey::Other,
         }
     }
@@ -349,8 +401,37 @@ impl Effects {
         }
         fx.fresh = fresh_makers(bodies);
         let direct: Vec<Direct> = bodies.iter().map(|body| fx.direct(body)).collect();
+        // Everything every body does itself; what each calls is one of them.
+        // A runtime helper that runs program code has its program code in
+        // here already, and its own work on what it was handed in the body
+        // that called it.
+        let names: HashSet<&str> = bodies.iter().map(|b| b.name.as_str()).collect();
+        let mut universe = Summary::default();
+        for d in &direct {
+            universe.join(&d.own);
+            // A symbol with no body here does what nothing here can see.
+            let unseen = d.calls.iter().any(|c| {
+                !names.contains(c.as_str())
+                    && !c.strip_suffix(".thunk").is_some_and(|f| names.contains(f))
+                    && !emitted_alone(c)
+            });
+            if unseen {
+                universe = Summary::everything();
+            }
+        }
+        fx.universe = universe.clone();
+
         let index: HashMap<&str, usize> = bodies.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
-        let mut sums: Vec<Summary> = direct.iter().map(|d| d.own.clone()).collect();
+        let mut sums: Vec<Summary> = direct
+            .iter()
+            .map(|d| {
+                let mut s = d.own.clone();
+                if d.reaches_any {
+                    s.join(&universe);
+                }
+                s
+            })
+            .collect();
         // Who calls each body, so a summary that grew reaches its callers.
         let mut callers: Vec<Vec<usize>> = vec![Vec::new(); bodies.len()];
         for (i, d) in direct.iter().enumerate() {
@@ -396,9 +477,16 @@ impl Effects {
                 }
                 None => Summary::everything(),
             },
-            Callee::Runtime(name) => self.runtime(body, name, args),
+            Callee::Runtime(name) => {
+                let (mut r, runs) = self.runtime(body, name, args);
+                if runs {
+                    r.join(&self.universe);
+                }
+                r
+            }
             Callee::Intrinsic(..) => Summary::default(),
-            Callee::Closure(_) | Callee::Bound { .. } | Callee::Foreign { .. } => Summary::everything(),
+            Callee::Closure(_) | Callee::Bound { .. } => self.universe.clone(),
+            Callee::Foreign { .. } => Summary::everything(),
         }
     }
 
@@ -419,6 +507,8 @@ impl Effects {
         let made = made_here(body, &self.fresh);
         let mut own = Summary::default();
         let mut calls = Vec::new();
+        let mut reaches_any = false;
+        let mut suspends = false;
         let mut call = |own: &mut Summary, callee: &Callee, args: &[Operand]| match callee {
             Callee::Static(name) => calls.push(name.trim_start_matches('@').to_string()),
             Callee::Lambda { func, .. } => calls.push(func.trim_start_matches('@').to_string()),
@@ -427,10 +517,13 @@ impl Effects {
                 None => *own = Summary::everything(),
             },
             Callee::Runtime(name) => {
-                own.join(&self.runtime(body, name, args));
+                let (r, runs) = self.runtime(body, name, args);
+                own.join(&r);
+                reaches_any |= runs;
             }
             Callee::Intrinsic(..) => {}
-            Callee::Closure(_) | Callee::Bound { .. } | Callee::Foreign { .. } => *own = Summary::everything(),
+            Callee::Closure(_) | Callee::Bound { .. } => reaches_any = true,
+            Callee::Foreign { .. } => *own = Summary::everything(),
         };
         for blk in &body.blocks {
             for st in &blk.stmts {
@@ -473,11 +566,11 @@ impl Effects {
             match &blk.term {
                 Term::Call { func, args, .. } => call(&mut own, func, args),
                 // Other code runs while this one waits.
-                Term::Await { .. } | Term::Yield { .. } | Term::Park => own = Summary::everything(),
+                Term::Await { .. } | Term::Yield { .. } | Term::Park => suspends = true,
                 _ => {}
             }
         }
-        Direct { own, calls }
+        Direct { own, calls, reaches_any: reaches_any || suspends }
     }
 
     /// A runtime helper: nothing for a lookup or a pure one, and otherwise
@@ -485,14 +578,39 @@ impl Effects {
     /// containers a borrow here is read out of that a helper is handed; a
     /// closure means the program's own code runs, and an object is something a
     /// helper may write through.
-    fn runtime(&self, body: &Body, name: &str, args: &[Operand]) -> Summary {
-        let Some(r) = crate::rt::find(name) else { return Summary::everything() };
+    ///
+    /// The flag beside it says whether the helper may run the program's own
+    /// code before it returns, whose effects are the program's and not the
+    /// helper's: a caller joins `universe` for it.
+    fn runtime(&self, body: &Body, name: &str, args: &[Operand]) -> (Summary, bool) {
+        let Some(r) = crate::rt::find(name) else { return (Summary::everything(), false) };
         if r.flags.has(crate::rt::Flag::PURE) || r.flags.has(crate::rt::Flag::READONLY) {
-            return Summary::default();
+            return (Summary::default(), false);
+        }
+        if TOUCHES_NOTHING.contains(&name) {
+            return (Summary::default(), false);
+        }
+        if RUNS_PROGRAM_CODE.contains(&name) {
+            return (Summary::default(), true);
+        }
+        if name == "ts_array_sort_by" {
+            let mut s = Summary::default();
+            for arg in args {
+                if let Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) = arg
+                    && let Ty::Array(e) = body.ty_of(*l).inner()
+                {
+                    s.effects.insert(Effect::Elements(self.elem_key(e)));
+                }
+            }
+            return (s, true);
         }
         if !crate::rt::holds_no_program_code(name) {
-            return Summary::everything();
+            return (Summary::everything(), false);
         }
+        (self.runtime_args(body, name, args), false)
+    }
+
+    fn runtime_args(&self, body: &Body, name: &str, args: &[Operand]) -> Summary {
         let mut s = Summary::default();
         let writes_map = WRITES_MAP_VALUES.contains(&name);
         for arg in args {
@@ -523,6 +641,9 @@ impl Effects {
                 // Bytes hold no reference to anything counted, so writing,
                 // viewing or detaching them takes nothing out of a container.
                 Ty::TypedArray(_) | Ty::ArrayBuffer | Ty::SharedArrayBuffer => {}
+                // A closure handed to a helper that runs no program code is
+                // a value it compares, counts or stores, never one it calls.
+                Ty::Fn(_) => {}
                 _ => return Summary::everything(),
             }
         }
