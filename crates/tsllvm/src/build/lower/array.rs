@@ -759,10 +759,13 @@ impl<'a> Builder<'a> {
                         Ty::Bool,
                         Repr::Int,
                     )
-                } else if matches!(elem, Ty::Sum(_) | Ty::Unknown) {
+                } else if matches!(elem.inner(), Ty::Sum(_) | Ty::Unknown | Ty::Any) {
                     // `includes` scans by `SameValueZero` and the other two by
-                    // `===`, which differ over `NaN` alone.
-                    self.sum_eq_call(item, elem, needle, elem, !want_index)
+                    // `===`, which differ over `NaN` alone. An `any` is held as
+                    // an `unknown` and compared as one: by the word, two
+                    // numbers of one value were two different cells.
+                    let held = if matches!(elem.inner(), Ty::Any) { Ty::Unknown } else { elem.clone() };
+                    self.sum_eq_call(item, &held, needle, &held, !want_index)
                 } else if matches!(elem.inner(), Ty::Fn(_) | Ty::Iface(_)) {
                     // By the identity `===` reads through an adapter or a
                     // view: a listener written into a list at another
