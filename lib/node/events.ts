@@ -93,6 +93,9 @@ export class EventEmitter<T extends EventMap<T> = any> {
   #max: number | undefined = undefined;
   #warned: Set<string | symbol> = new Set();
   #capture: boolean;
+  // Whether an `errorMonitor` listener has ever been added, which is what
+  // makes an `emit` ask whether it is emitting an `error`.
+  #monitored = false;
 
   constructor(options?: EventEmitterOptions) {
     this.#capture = options?.captureRejections ?? defaultCapture;
@@ -152,6 +155,7 @@ export class EventEmitter<T extends EventMap<T> = any> {
     if (this.#raw.has("newListener")) {
       this.emit("newListener" as EventNames<T, "newListener">, ...([name, listener] as Args<T, "newListener">));
     }
+    if (name === kErrorMonitor) this.#monitored = true;
     const raws = this.#raw.get(name) ?? [];
     const origins = this.#origin.get(name) ?? [];
     const list = prepend ? [raw, ...raws] : [...raws, raw];
@@ -270,8 +274,13 @@ export class EventEmitter<T extends EventMap<T> = any> {
   emit<E extends string | symbol>(eventName: EventNames<T, E>, ...args: Args<T, E>): boolean {
     const name: string | symbol = eventName;
     const list = this.#raw.get(name);
-    if (name === "error") this.#erroring(list, args);
-    if (list === undefined) return false;
+    // An `error` is special only where nothing listens for it or something
+    // monitors it, so the name is compared in those two cases alone.
+    if (list === undefined) {
+      if (name === "error") this.#erroring(list, args);
+      return false;
+    }
+    if (this.#monitored && name === "error") this.#erroring(list, args);
     if (this.#capture) {
       this.#capturing(list, name, args);
       return true;
@@ -296,11 +305,14 @@ export class EventEmitter<T extends EventMap<T> = any> {
   /// The walk under `captureRejections`, the only one that looks at what a
   /// listener answers.
   #capturing(list: Fn[], name: string | symbol, args: unknown[]): void {
+    // The arguments outlive the emit only here, where a rejection reports
+    // them later, so this is the one place they are copied.
+    const kept = args.slice();
     for (let i = 0; i < list.length; i++) {
-      const result: unknown = (list[i]! as (...a: unknown[]) => unknown).apply(this, args);
+      const result: unknown = (list[i]! as (...a: unknown[]) => unknown).apply(this, kept);
       if (result instanceof Promise) {
         result.then(undefined, (reason: unknown) => {
-          queueMicrotask(() => this.#rejected(reason, name, args));
+          queueMicrotask(() => this.#rejected(reason, name, kept));
         });
       }
     }
