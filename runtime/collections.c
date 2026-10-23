@@ -1456,6 +1456,26 @@ refill:;
   }
 }
 
+// Takes one slot out of the index, which is linear probing's backward shift:
+// each entry after it in the run moves back into the gap unless its own home
+// slot lies after the gap, so every probe still reaches what it is looking
+// for. A delete used to rebuild the whole index, a walk over every entry for
+// every delete, which made emptying a table quadratic.
+static void map_unindex(TsMap *m, uint64_t gap) {
+  const uint64_t mask = (uint64_t)(m->index_cap - 1);
+  m->index[gap] = 0;
+  for (uint64_t at = (gap + 1) & mask; m->index[at]; at = (at + 1) & mask) {
+    const uint64_t home = m->entries[m->index[at] - 1].hash & mask;
+    // Whether `home` lies cyclically in (gap, at], in which case the entry is
+    // already as close to it as the run allows.
+    const int stays = gap < at ? (home > gap && home <= at) : (home > gap || home <= at);
+    if (stays) continue;
+    m->index[gap] = m->index[at];
+    m->index[at] = 0;
+    gap = at;
+  }
+}
+
 static void map_compact(TsMap *m) {
   map_forget_order(m);
   int64_t w = 0;
@@ -2063,9 +2083,8 @@ int32_t ts_map_delete(TsMap *m, double kn, TsString *ks) {
     if (e->live && e->hash == h && map_eq(m, e, kn, ks)) {
       map_bury(m, e);
       e->live = 0;
-      m->index[slot] = 0;
       m->len--;
-      map_reindex(m, m->index_cap);
+      map_unindex(m, slot);
       return 1;
     }
     slot = (slot + 1) & (uint64_t)(m->index_cap - 1);
