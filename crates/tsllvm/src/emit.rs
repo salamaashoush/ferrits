@@ -116,6 +116,9 @@ pub struct Emitter<'a> {
     body: String,
     tmp: u32,
     used_rt: BTreeSet<&'static str>,
+    /// Whether any body gives a function a property, which is what can put
+    /// anything at all behind a closure besides its environment.
+    function_properties: bool,
     /// Whether the entry point has to drain the event loop before it returns.
     drains_loop: bool,
     /// Whether the program assigns `process.exitCode`, which decides whether
@@ -410,6 +413,7 @@ impl<'a> Emitter<'a> {
             napi_callbacks: HashMap::default(),
             napi_mark: "%mark".to_string(),
             used_rt: BTreeSet::new(),
+            function_properties: true,
             drains_loop: true,
             sets_exit_code: false,
             globals: String::new(),
@@ -572,9 +576,9 @@ impl<'a> Emitter<'a> {
     pub fn analyse_cycles(&mut self, bodies: &[Body]) {
         self.env_representative = crate::mir::env_representatives(&self.envs);
         self.desc_types = described_types(bodies, self.a);
+        self.function_properties = reaches_helper(bodies, |name| name.starts_with("ts_function_property_"));
         self.cyclic = crate::cycle::analyse(
-            self.a, &self.envs, &self.desc_types, &self.witnesses,
-            reaches_helper(bodies, |name| name.starts_with("ts_function_property_")),
+            self.a, &self.envs, &self.desc_types, &self.witnesses, self.function_properties,
         );
     }
 
@@ -5531,6 +5535,24 @@ impl<'a> Emitter<'a> {
         self.line(format!("ret ptr {dst}"));
     }
 
+    /// The `kind` word a closure over this environment is allocated with.
+    ///
+    /// One node stands for every closure in the cycle graph, because a slot of
+    /// function type says nothing about which lambda it holds. A particular
+    /// closure is in a cycle only through what it holds, though, which is its
+    /// environment and, in a program that gives functions properties, those.
+    /// One over an environment from which no closure is reachable, in a
+    /// program that gives none, is released by its count alone and never offered to the
+    /// collector, as a closure the runtime builds already is: a listener that
+    /// captures a counter is added and removed without the collector seeing it.
+    fn closure_kind_word(&self, env_shape: u32) -> Option<u32> {
+        let env = self.representative(&FieldOwner::Env(env_shape));
+        if !self.function_properties && !self.cyclic.env_reaches_closure(&env) {
+            return None;
+        }
+        self.kind_word(&FieldOwner::Closure)
+    }
+
     /// The `kind` word a value of this layout is allocated with.
     ///
     /// `ts_alloc` writes `TS_OBJ_PLAIN` already, so this is only stored where
@@ -7621,7 +7643,7 @@ impl<'a> Emitter<'a> {
                 // what tells `ts_closure_drop` to offer it rather than free
                 // it. A closure the runtime builds carries neither, which is
                 // what makes it the case the release above has to ask about.
-                if let Some(k) = self.kind_word(&FieldOwner::Closure) {
+                if let Some(k) = self.closure_kind_word(*env_shape) {
                     let kp = self.t();
                     self.line(format!("{kp} = getelementptr inbounds i8, ptr {clo}, i64 -4"));
                     self.line(format!("store i32 {k}, ptr {kp}"));
@@ -7703,7 +7725,7 @@ impl<'a> Emitter<'a> {
                 // The environment's release is named so that it is emitted:
                 // the founder stored it, and nothing else in this body may.
                 self.layout_drop(&FieldOwner::Env(*env_shape));
-                let kind = self.kind_word(&FieldOwner::Closure).unwrap_or(0);
+                let kind = self.closure_kind_word(*env_shape).unwrap_or(0);
                 let sym = func.trim_start_matches('@');
                 self.rt_used("ts_closure_member");
                 let clo = self.t();

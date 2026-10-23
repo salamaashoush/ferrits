@@ -59,6 +59,10 @@ pub struct Cyclic {
     /// The layouts a release has to offer to the collector, because they can
     /// reach themselves. A subset of `id`'s keys.
     pub candidate: HashSet<FieldOwner>,
+    /// Environments from which no closure can be reached. A closure over one
+    /// is in no cycle whatever else its environment reaches, since every
+    /// cycle through a closure comes back to one.
+    pub closure_free: HashSet<FieldOwner>,
     /// One entry per identifier, in identifier order, holding the layout that
     /// identifier names. `None` where the number is a shape index nothing
     /// traced uses, the table being indexed by the same number a discriminated
@@ -72,6 +76,12 @@ pub struct Cyclic {
 }
 
 impl Cyclic {
+    /// Whether a closure over this environment can be part of a cycle through
+    /// what it captures.
+    pub fn env_reaches_closure(&self, env: &FieldOwner) -> bool {
+        !self.closure_free.contains(env)
+    }
+
     pub fn of(&self, owner: &FieldOwner) -> Option<u32> {
         self.id.get(owner).copied()
     }
@@ -312,9 +322,31 @@ pub fn analyse(
         .enumerate()
         .map(|(i, u)| (i as u32, u.members.iter().map(|(_, m)| m.clone()).collect()))
         .collect();
+    let closure_free = g
+        .nodes
+        .iter()
+        .filter(|o| matches!(o, FieldOwner::Env(_)))
+        .filter(|env| {
+            let mut seen: HashSet<&FieldOwner> = HashSet::default();
+            let mut queue = vec![*env];
+            while let Some(n) = queue.pop() {
+                for e in g.edges.get(n).into_iter().flatten() {
+                    if matches!(e, FieldOwner::Closure) {
+                        return false;
+                    }
+                    if seen.insert(e) {
+                        queue.push(e);
+                    }
+                }
+            }
+            true
+        })
+        .cloned()
+        .collect();
     Cyclic {
         id,
         candidate,
+        closure_free,
         table,
         tagged,
         tuple_of: a.tuple_shape.clone(),

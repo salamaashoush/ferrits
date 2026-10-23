@@ -1079,6 +1079,36 @@ and is adapted where it is held as a value. Together with the frame tuple, a
 typed `emit` went from 273 instructions to 218, against 206 for
 `runtime/emitter.c`, and from 7.8 ns to 6.6 against its 7.0.
 
+**A body that keeps its rest takes it over; the caller never copies.**
+`f.apply(t, args)` used to copy `args` into a fresh heap array for every
+call, which is how a call forwards its own arguments and so what every
+emitter's `emit` does once per listener: a hand-written emitter ran 16.8 ns
+an emit against node's 3.2. V8 forwards the caller's frame instead
+(`ReduceCallOrConstructWithArrayLikeOrSpreadOfCreateArguments` in its
+`js-call-reducer.cc`). Here the list is handed over as it is, with a second
+reference held across the call (`ts_array_lend`), and the body on the far
+side decides: one escape analysis proved neither keeps nor writes its rest
+(`Analysis::rest_read_only`) reads it where it is, and every other one runs
+`ts_array_own_rest` on entry, which keeps an array the caller holds alone on
+the heap and copies anything else, a frame's or a lent one. A coroutine's
+spawner always does, its frame outliving the call. That made the copy a
+callee's cost paid only where the rest is kept, which is the cost a caller
+building a fresh array had always paid; the hand-written emitter went to 7.4
+ns and three listeners from 41 to 12.
+
+**A call through a vtable slot keeps what any override keeps.** The program is
+closed, so the overrides `method_impls` lists are all there are, and the
+summary of the call is their join (`dispatched_summary`). Read as unknown, a
+listener list with more than one instantiation made `emit`'s rest escape and
+its caller allocate an array per emit.
+
+**A closure that can reach no closure is in no cycle.** The cycle graph has one
+node for every closure, so every closure was traced and every release of one
+that did not reach zero offered it to the collector. A cycle through a closure
+comes back to a closure, though, so one whose environment reaches none
+(`Cyclic::closure_free`), in a program that gives no function a property, is
+released by its count alone, as a closure the runtime builds already was.
+
 `benchmarks/values/written.ts` is all of that in one loop, and it runs in the
 same 4 ms as the arithmetic with no objects in it, against 42 ms under node.
 `benchmarks/values/` is the three programs beside it: the chain, the same
