@@ -487,6 +487,9 @@ pub struct Builder<'a> {
     /// Parameters that have to be moved into a cell once the entry block
     /// exists, because a closure captures and assigns them.
     param_cells: Vec<(LocalId, LocalId)>,
+    /// A rest parameter the body may keep or write, which it takes as its own
+    /// once the entry block exists (`ts_array_own_rest`).
+    owned_rest: Option<LocalId>,
     /// Parameters that a closure captures, and so need a cell. Recorded while
     /// the parameters are declared and turned into locals once they all are.
     param_boxes: Vec<(LocalId, SymbolId, Ty, Repr)>,

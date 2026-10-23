@@ -273,6 +273,32 @@ void ts_array_frame_release(TsArray *a) {
   for (int64_t i = 0, n = a->len; i < n; i++, at += a->elem_size) drop(ts_load_ptr(at));
 }
 
+static void array_retain_all(TsArray *r);
+
+// A rest array a body keeps or writes, taken over as its own. One the caller
+// holds alone on the heap is what a call packing a fresh array hands over, and
+// is kept as it is. Anything else is copied: an array in the caller's frame,
+// which ends with the call, and one the caller reads again, which is what an
+// `apply` handing its list to each listener in turn passes, and which a
+// listener writing to its own `args` must not change for the next one.
+TsArray *ts_array_own_rest(TsArray *a) {
+  if (a->owner == NULL && tsi_rc_read(&a->rc) == 1) {
+    ts_array_dup(a);
+    return a;
+  }
+  TsArray *r = ts_array_new(a->elem_size, a->len, a->eops);
+  memcpy(r->data, a->data, (size_t)(a->len * a->elem_size));
+  array_retain_all(r);
+  return r;
+}
+
+// The same array under a second reference, which a list handed to a call it
+// will be read after holds across that call.
+TsArray *ts_array_lend(TsArray *a) {
+  ts_array_dup(a);
+  return a;
+}
+
 /// Every element a new array copied out of an existing one is a second
 /// reference to the same value, so it needs a count of its own. The
 /// destination's own `eops` decides, not the source's: an array that will not

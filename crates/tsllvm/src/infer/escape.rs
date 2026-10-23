@@ -279,6 +279,7 @@ impl<'a> Infer<'a> {
     pub fn escape_all(&mut self) {
         self.escape_callees.get_mut().clear();
         let sums = self.escape_summaries();
+        self.a.rest_read_only = sums.iter().filter(|(_, e)| !e.rest_escapes).map(|(k, _)| k.clone()).collect();
         for f in self.code.clone() {
             self.file = f;
             let p = self.graph.unit(f).program;
@@ -1399,11 +1400,46 @@ impl<'a> Infer<'a> {
 
     fn call_summary(&self, c: &'a CallExpression<'a>, sums: &Summaries) -> Escapes {
         let spread = c.arguments.iter().any(|a| a.as_expression().is_none());
-        self.callee_key(c)
-            .filter(|_| !spread)
-            .and_then(|k| sums.get(&k))
-            .cloned()
-            .unwrap_or_else(Escapes::unknown)
+        if spread {
+            return Escapes::unknown();
+        }
+        if let Some(k) = self.callee_key(c) {
+            return sums.get(&k).cloned().unwrap_or_else(Escapes::unknown);
+        }
+        self.dispatched_summary(c, sums).unwrap_or_else(Escapes::unknown)
+    }
+
+    /// A call through a vtable slot keeps what any body the slot can reach
+    /// keeps. The program is closed, so those bodies are all there is, and
+    /// what none of them keeps stays the caller's: an emitter handing its
+    /// arguments to whichever listener list a name holds.
+    fn dispatched_summary(&self, c: &'a CallExpression<'a>, sums: &Summaries) -> Option<Escapes> {
+        let Expression::StaticMemberExpression(m) = &c.callee else { return None };
+        if self.a.call_target.contains_key(&(self.scope, c.node_id())) {
+            return None;
+        }
+        let Ty::Class(name) = self.ty_at(m.object.node_id()).inner().clone() else { return None };
+        self.a.classes.get(&name)?;
+        let impls = Self::method_impls(&self.a, &name, &VSlot::Method(m.property.name.as_str().to_string()));
+        let mut joined: Option<Escapes> = None;
+        for key in &impls {
+            let e = sums.get(key)?;
+            joined = Some(match joined {
+                None => Escapes { fresh: None, delegates: Vec::new(), fresh_opt: false, ..e.clone() },
+                Some(mut j) => {
+                    j.keeps_this |= e.keeps_this;
+                    if j.keeps.len() < e.keeps.len() {
+                        j.keeps.resize(e.keeps.len(), false);
+                    }
+                    for (slot, k) in e.keeps.iter().enumerate() {
+                        j.keeps[slot] |= *k;
+                    }
+                    j.rest_escapes |= e.rest_escapes;
+                    j
+                }
+            });
+        }
+        joined
     }
     /// Where an expression builds an object this frame is the only holder of.
     fn allocation_site(&self, e: &'a Expression<'a>, sums: &Summaries) -> Option<Site> {

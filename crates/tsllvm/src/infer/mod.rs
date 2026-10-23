@@ -2377,6 +2377,11 @@ pub struct Analysis {
     /// Calls whose rest array the callee neither keeps nor resizes, so the
     /// caller packs it in its own frame rather than on the heap.
     pub stack_rest: HashSet<NodeId>,
+    /// Bodies whose rest array escape analysis proved is neither kept nor
+    /// written, by `ll_name`. Every other body with a rest takes its array
+    /// over on entry, so a caller may hand one it still reads or one in its
+    /// frame.
+    pub rest_read_only: HashSet<String>,
     /// `f.apply(t, list)` on a function value, whose list is read and never
     /// kept: the lowering loads its elements into the call or copies them
     /// into the callee's own rest array.

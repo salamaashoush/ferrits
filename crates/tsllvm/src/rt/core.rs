@@ -19,6 +19,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_array_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_array_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_array_frame_release", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_array_own_rest", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_array_lend", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_iter_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_iter_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_map_dup", "void", &["ptr"], Flag::NOUNWIND),

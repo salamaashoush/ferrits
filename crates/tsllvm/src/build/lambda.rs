@@ -861,6 +861,10 @@ impl<'a> Builder<'a> {
         if let Some((t, (raw, view), at)) = pending_this {
             args[at] = self.receiver_view(&t, raw, view);
         }
+        if lam.rest && lam.spread_rest.is_none() {
+            let at = args.len() - 1;
+            args[at] = self.spawned_rest(args[at]);
+        }
 
         let fr = self.into_temp(
             RValue::Call {
@@ -1036,6 +1040,17 @@ impl<'a> Builder<'a> {
                         taken.push((self.into_temp(read, ty.clone(), repr), ty, repr));
                     }
                     self.bind_spread_rest(&rest.rest.argument, taken)?;
+                } else if let Some(rest) = &params.rest {
+                    let i = params.items.len();
+                    let ty = lam.params.get(i).cloned().unwrap_or(Ty::Void);
+                    let repr = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
+                    let read = RValue::Load(Place::Field {
+                        base: fr,
+                        index: (i + shift) as u32,
+                        owner: FieldOwner::Frame(f),
+                    });
+                    let v = self.into_temp(read, ty.clone(), repr);
+                    self.bind_pattern(&rest.rest.argument, v, &ty, repr)?;
                 }
             }
             None => {
@@ -1075,7 +1090,8 @@ impl<'a> Builder<'a> {
                     let i = params.items.len();
                     let ty = lam.params.get(i).cloned().unwrap_or(Ty::Void);
                     let repr = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
-                    self.bind_param(&rest.rest.argument, None, ty, repr);
+                    let l = self.bind_param(&rest.rest.argument, None, ty, repr);
+                    self.own_rest_if_kept(&rest.rest.argument, l, &lam.ll_name);
                 }
                 // A callback routinely ignores trailing parameters and the
                 // type it was checked against keeps them, so the lifted
@@ -1591,6 +1607,10 @@ impl<'a> Builder<'a> {
             if let Some((t, (raw, view), at)) = pending_this {
                 args[at] = self.receiver_view(&t, raw, view);
             }
+            if sig.rest {
+                let at = args.len() - 1 - usize::from(sig.takes_argc());
+                args[at] = self.spawned_rest(args[at]);
+            }
 
             let fr = self.into_temp(
                 RValue::Call {
@@ -1708,6 +1728,32 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// A rest array is the caller's: a frame it packed, or one it reads again
+    /// after the call, as an `apply` handing its list to each listener does.
+    /// A body that keeps or writes its own takes it over on entry, and only a
+    /// body escape analysis proved does neither reads it where it is.
+    pub(in crate::build) fn own_rest_if_kept(&mut self, pattern: &'a BindingPattern<'a>, param: LocalId, key: &str) {
+        if matches!(pattern, BindingPattern::BindingIdentifier(_))
+            && matches!(self.body.locals[param as usize].ty.inner(), Ty::Array(_))
+            && !self.a.rest_read_only.contains(key)
+        {
+            self.owned_rest = Some(param);
+        }
+    }
+
+    /// The rest a coroutine's frame holds past the call that made it, which
+    /// is therefore always the frame's own.
+    fn spawned_rest(&mut self, param: LocalId) -> LocalId {
+        let ty = self.body.locals[param as usize].ty.clone();
+        if !matches!(ty.inner(), Ty::Array(_)) {
+            return param;
+        }
+        let owned = self.body.new_local(ty.clone(), Repr::F64, None);
+        let rv = self.rt_call("ts_array_own_rest", vec![Operand::Copy(Place::Local(param))], ty, Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(owned), rv));
+        owned
+    }
+
     pub(in crate::build) fn create_param_cells(&mut self) {
         for (l, sym, ty, repr) in std::mem::take(&mut self.param_boxes) {
             let cell = self.body.new_local(ty, repr, None);
@@ -1719,6 +1765,18 @@ impl<'a> Builder<'a> {
     }
 
     pub(in crate::build) fn flush_param_cells(&mut self) {
+        if let Some(param) = self.owned_rest.take() {
+            let ty = self.body.locals[param as usize].ty.clone();
+            let owned = self.body.new_local(ty.clone(), Repr::F64, None);
+            let rv = self.rt_call("ts_array_own_rest", vec![Operand::Copy(Place::Local(param))], ty, Repr::F64);
+            self.emit(StmtKind::Assign(Place::Local(owned), rv));
+            for held in self.vars.values_mut().filter(|l| **l == param) {
+                *held = owned;
+            }
+            for (from, _) in self.param_cells.iter_mut().filter(|(from, _)| *from == param) {
+                *from = owned;
+            }
+        }
         for (from, cell) in std::mem::take(&mut self.param_cells) {
             self.emit(StmtKind::Assign(
                 Place::Local(cell),

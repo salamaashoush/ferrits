@@ -108,6 +108,7 @@ impl<'a> Builder<'a> {
             announce: false,
             par_bodies: Vec::new(),
             param_cells: Vec::new(),
+            owned_rest: None,
             param_boxes: Vec::new(),
             param_patterns: Vec::new(),
             taken_globals: HashSet::default(),

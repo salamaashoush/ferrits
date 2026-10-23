@@ -386,6 +386,19 @@ impl<'a> Builder<'a> {
                 return err(self.file, cx.span, "this rest parameter needs an array representation");
             };
             let rest_repr = self.elem_r(rest_elem);
+            // The list itself where it is already what the rest holds, which
+            // is how a call forwards its own arguments. A second reference is
+            // held across the call, so a body that keeps or writes its rest
+            // copies it (`ts_array_own_rest`) and the next call through the
+            // same list sees what this one was handed.
+            if fixed == 0 && **rest_elem == elem && rest_repr == self.elem_r(&elem) {
+                let lent = self.rt_call("ts_array_lend", vec![held], sig.params[fixed].clone(), Repr::F64);
+                let lent = self.into_temp(lent, sig.params[fixed].clone(), Repr::F64);
+                args.push(lent);
+                let ret = sig.ret.clone();
+                let rv = self.closure_call_n(Callee::Closure(recv), args, len, ret.clone(), Repr::F64);
+                return Ok((rv, ret, Repr::F64));
+            }
             let rest = self.into_temp(
                 RValue::Array { elem: (**rest_elem).clone(), elem_repr: rest_repr, items: Vec::new(), on_stack: false },
                 sig.params[fixed].clone(), Repr::F64,

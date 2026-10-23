@@ -567,7 +567,8 @@ impl<'a> Builder<'a> {
             let i = params.items.len();
             let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
             let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
-            self.bind_param(&rest.rest.argument, None, ty, repr);
+            let l = self.bind_param(&rest.rest.argument, None, ty, repr);
+            self.own_rest_if_kept(&rest.rest.argument, l, &sig.ll_name);
         }
 
         let named = params.items.len() + usize::from(params.rest.is_some());
@@ -1374,7 +1375,8 @@ impl<'a> Builder<'a> {
             let i = params.items.len();
             let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
             let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
-            self.bind_param(&rest.rest.argument, None, ty, repr);
+            let l = self.bind_param(&rest.rest.argument, None, ty, repr);
+            self.own_rest_if_kept(&rest.rest.argument, l, &sig.ll_name);
         }
 
         let named = params.items.len() + usize::from(params.rest.is_some());
@@ -1532,7 +1534,8 @@ impl<'a> Builder<'a> {
             let i = params.items.len();
             let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
             let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
-            self.bind_param(&rest.rest.argument, None, ty, repr);
+            let l = self.bind_param(&rest.rest.argument, None, ty, repr);
+            self.own_rest_if_kept(&rest.rest.argument, l, &sig.ll_name);
         }
 
         let named = params.items.len() + usize::from(params.rest.is_some());
