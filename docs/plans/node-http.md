@@ -117,15 +117,27 @@ Two more compiler fixes came with it: a private method with type parameters
 of its own (`private_generic_method.ts`), and `includes` over functions by
 the identity `===` reads (`includes_function_identity.ts`).
 
-Measured on 2026-10-23 against scriptc 0.4.2, porffor alpha 19, node 26.10
-and bun 1.4.2, in ns an operation: a typed emit to one listener 6.8 (node
-5.8, scriptc 13.1), three listeners 9.3 (13.4, 21.7), an untyped emit 10.2
-(5.6, 14.6), `on` + `emit` + `off` 61 (41, 68) and `once` + `emit` 94 (57,
-66). A plain `EventEmitter` with annotated listeners is where scriptc still
-leads on churn: it infers one tuple per literal event name across the whole
-program, so its plain emitter is a typed one, and that is the next step here,
-with a name the program cannot settle falling back to the untyped lists
-rather than being refused as scriptc refuses it.
+A lone listener is held as itself, a name whose listeners are all gone keeps
+its slot for the next `on` (until the empty ones are as many as the rest), and
+a `once` is the listener itself with a token beside it, taken off by the emit
+that fires it rather than by a wrapper closure that would have held itself;
+`rawListeners` makes node's wrapper for one only when asked. An emitter with
+no event map gets its slot types from the program's own call sites: `on` is
+generic over the listener it is handed and `emit` over what it passes, so a
+plain `EventEmitter` with `on("data", (n: number) => ...)` and
+`emit("data", i)` is held and called at `(n: number) => void`. A name reached
+at two types says so once (`SlotBase.mixed`) and is called through `Fn`.
+scriptc infers the same thing program-wide and refuses what disagrees; here
+nothing is refused.
+
+Measured on 2026-10-23 against scriptc 0.4.2, node 26.10 and bun 1.4.2, in ns
+an operation, a plain `EventEmitter` with annotated listeners (the program
+scriptc compiles): one listener 6.8 (scriptc 13.2, node 5.9, bun 10.6),
+three 9.0 (20.8, 13.4, 11.8), two arguments 7.0 (14.2, 6.1, 6.7), `on` +
+`emit` + `off` 33 (64, 41, 22) and `once` + `emit` 31 (67, 57, 35). Removing
+a `once` by the listener it wraps took off the last registration of that
+listener, a different one where the same function was added twice; it is
+taken off by its own token now (`events_churn_order.ts`).
 
 Two divergences found there are not fixed yet. A typed emitter is not
 assignable to `EventEmitter`, which is another instantiation, so `events.once`

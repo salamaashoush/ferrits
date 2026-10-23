@@ -45,6 +45,25 @@ type Listener<Events extends EventMap<Events>, EventName extends string | symbol
   (...args: any[]) => void
 >;
 
+// The type a name's slot is made at. An emitter with an event map has it
+// from the map. One without has it from what the program writes: a listener's
+// own parameters where one is added, and the arguments an emit passes, so
+// `new EventEmitter()` with `on("data", (n: number) => ...)` and
+// `emit("data", i)` holds and calls the listener as a `(n: number) => void`
+// with nothing adapted or boxed between. Where the two disagree the slot
+// says so once (`SlotBase.mixed`) and every listener under the name is
+// called through `Fn` from then on.
+type SlotArgs<Events extends EventMap<Events>, EventName extends string | symbol, L> = IfEventMap<
+  Events,
+  Args<Events, EventName>,
+  L extends (...args: infer P) => void ? P : any[]
+>;
+type EmitArgs<Events extends EventMap<Events>, EventName extends string | symbol, A extends unknown[]> = IfEventMap<
+  Events,
+  Args<Events, EventName>,
+  A
+>;
+
 export interface EventEmitterOptions {
   captureRejections?: boolean | undefined;
 }
@@ -83,103 +102,145 @@ function indexKey(name: string | symbol): number {
   return n < 4294967295 ? n : -1;
 }
 
+/// What marks a registration made by `once`, one per registration, so the
+/// one that fires is the one taken off however often the same listener was
+/// added. `fired` is node's flag on its wrapper: an emit or a call through
+/// `rawListeners`' wrapper sets it, and `off` does not.
+class OnceToken {
+  fired = false;
+}
+
 /// A name's listeners, held at the type its events carry: `Slot<[number]>`
 /// for a `data: [number]`, `Slot<any[]>` for an emitter with no event map.
-/// The list is replaced rather than written, so an emit walks the one it
-/// read. What every operation but a typed emit reads goes through here.
+/// What every operation but a typed emit reads goes through here.
 abstract class SlotBase {
-  abstract size(): number;
-  abstract raw(i: number): Fn;
+  // How many listeners, kept beside the lists so asking costs no call.
+  count = 0;
+  // Whether the name was reached at another type than the slot's, after
+  // which it is asked for at its own no more.
+  mixed = false;
+  // When the name last went from no listeners to one, which is where node's
+  // `_events` puts the key back and so where `eventNames` lists it.
+  order = 0;
+
   abstract origin(i: number): Fn;
-  abstract addUntyped(raw: Fn, origin: Fn, prepend: boolean): void;
+  abstract tokenAt(i: number): OnceToken | undefined;
+  abstract addUntyped(fn: Fn, token: OnceToken | undefined, prepend: boolean): void;
   abstract without(i: number): void;
   abstract find(listener: Fn): number;
-  abstract applyAll(self: unknown, args: unknown[]): void;
 
-  rawList(): Fn[] {
-    const out: Fn[] = [];
-    for (let i = 0; i < this.size(); i++) out.push(this.raw(i));
-    return out;
+  findToken(token: OnceToken): number {
+    for (let i = 0; i < this.count; i++) if (this.tokenAt(i) === token) return i;
+    return -1;
   }
 
   originList(): Fn[] {
     const out: Fn[] = [];
-    for (let i = 0; i < this.size(); i++) out.push(this.origin(i));
+    for (let i = 0; i < this.count; i++) out.push(this.origin(i));
+    return out;
+  }
+
+  tokenList(): (OnceToken | undefined)[] {
+    const out: (OnceToken | undefined)[] = [];
+    for (let i = 0; i < this.count; i++) out.push(this.tokenAt(i));
     return out;
   }
 }
 
 class Slot<A extends unknown[]> extends SlotBase {
-  fns: ((...args: A) => void)[] = [];
-  // Beside each listener the one it was registered as, which `listeners`
-  // answers and `off` is handed. A `once` stands in `fns` as its wrapper,
-  // and until the first one each listener is its own, so there is nothing to
-  // keep. At the slot's type, like `fns`, because a cast to `Fn` is an
-  // adapter and a comparison needs none.
-  owns: ((...args: A) => void)[] | undefined = undefined;
+  // A lone listener is held as itself and two or more as a list, so a name a
+  // request listens on once and lets go of costs no array. Every list is
+  // replaced rather than written, so an emit walks the one it read. Beside
+  // each, the token of a `once`, where there is one: a `once` is the listener
+  // itself and not a wrapper, and an emit takes its registration off before
+  // calling it.
+  one: ((...args: A) => void) | undefined = undefined;
+  oneToken: OnceToken | undefined = undefined;
+  fns: ((...args: A) => void)[] | undefined = undefined;
+  tokens: (OnceToken | undefined)[] | undefined = undefined;
 
-  size(): number {
-    return this.fns.length;
-  }
-
-  raw(i: number): Fn {
-    return this.fns[i]! as Fn;
+  at(i: number): (...args: A) => void {
+    return this.count === 1 ? this.one! : this.fns![i]!;
   }
 
   origin(i: number): Fn {
-    return (this.owns === undefined ? this.fns[i]! : this.owns[i]!) as Fn;
+    return this.at(i) as Fn;
   }
 
-  /// One registered as itself, which is every listener but a `once`.
-  addOwn(fn: (...args: A) => void, prepend: boolean): void {
-    if (this.owns !== undefined) this.owns = prepend ? [fn, ...this.owns] : [...this.owns, fn];
-    this.fns = prepend ? [fn, ...this.fns] : [...this.fns, fn];
+  tokenAt(i: number): OnceToken | undefined {
+    if (this.count === 1) return this.oneToken;
+    return this.tokens === undefined ? undefined : this.tokens[i];
   }
 
-  /// A `once`, which is called as its wrapper and found by what it wraps.
-  addOnce(wrapper: (...args: A) => void, origin: (...args: A) => void, prepend: boolean): void {
-    const owns = this.owns ?? this.fns;
-    this.owns = prepend ? [origin, ...owns] : [...owns, origin];
-    this.fns = prepend ? [wrapper, ...this.fns] : [...this.fns, wrapper];
+  put(fn: (...args: A) => void, token: OnceToken | undefined, prepend: boolean): void {
+    if (this.count === 0) {
+      this.one = fn;
+      this.oneToken = token;
+      this.count = 1;
+      return;
+    }
+    if (this.count === 1) {
+      const first = this.one!;
+      const firstToken = this.oneToken;
+      this.fns = prepend ? [fn, first] : [first, fn];
+      if (token !== undefined || firstToken !== undefined) {
+        this.tokens = prepend ? [token, firstToken] : [firstToken, token];
+      }
+      this.one = undefined;
+      this.oneToken = undefined;
+      this.count = 2;
+      return;
+    }
+    const fns = this.fns!;
+    if (token !== undefined || this.tokens !== undefined) {
+      const tokens = this.tokens ?? fns.map((): OnceToken | undefined => undefined);
+      this.tokens = prepend ? [token, ...tokens] : [...tokens, token];
+    }
+    this.fns = prepend ? [fn, ...fns] : [...fns, fn];
+    this.count++;
   }
 
   /// One registered at a type this slot was not made at, which a name
   /// reached through a wider type adds: held here at this slot's type, so
   /// it is called with the arguments each emit of the name passes.
-  addUntyped(raw: Fn, origin: Fn, prepend: boolean): void {
-    if (raw === origin) this.addOwn(raw as (...args: A) => void, prepend);
-    else this.addOnce(raw as (...args: A) => void, origin as (...args: A) => void, prepend);
+  addUntyped(fn: Fn, token: OnceToken | undefined, prepend: boolean): void {
+    this.put(fn as (...args: A) => void, token, prepend);
   }
 
   without(i: number): void {
-    this.fns = this.fns.filter((_, j) => j !== i);
-    if (this.owns !== undefined) this.owns = this.owns.filter((_, j) => j !== i);
+    if (this.count === 1) {
+      // Kept for the next `on` of the name rather than taken out of the
+      // table, which is the add-and-remove a `once` and a request's
+      // listeners make over and over.
+      this.one = undefined;
+      this.oneToken = undefined;
+      this.count = 0;
+      return;
+    }
+    if (this.count === 2) {
+      const other = 1 - i;
+      this.one = this.fns![other];
+      this.oneToken = this.tokens === undefined ? undefined : this.tokens[other];
+      this.fns = undefined;
+      this.tokens = undefined;
+      this.count = 1;
+      return;
+    }
+    this.fns = this.fns!.filter((_, j) => j !== i);
+    if (this.tokens !== undefined) this.tokens = this.tokens.filter((_, j) => j !== i);
+    this.count--;
   }
 
-  /// The last registration of a listener, by itself or by the `once` it was
-  /// wrapped in, which is the one node takes off.
+  /// The last registration of a listener, which is the one node takes off.
   find(listener: Fn): number {
-    const fns = this.fns;
-    const owns = this.owns;
-    for (let i = fns.length - 1; i >= 0; i--) {
-      if (fns[i] === listener || (owns !== undefined && owns[i] === listener)) return i;
-    }
+    for (let i = this.count - 1; i >= 0; i--) if (this.at(i) === listener) return i;
     return -1;
   }
 
   /// The same, for a listener at this slot's own type, which `off` is handed.
   findTyped(listener: (...args: A) => void): number {
-    const fns = this.fns;
-    const owns = this.owns;
-    for (let i = fns.length - 1; i >= 0; i--) {
-      if (fns[i] === listener || (owns !== undefined && owns[i] === listener)) return i;
-    }
+    for (let i = this.count - 1; i >= 0; i--) if (this.at(i) === listener) return i;
     return -1;
-  }
-
-  applyAll(self: unknown, args: unknown[]): void {
-    const fns = this.fns;
-    for (let i = 0; i < fns.length; i++) (fns[i]! as Fn).apply(self, args);
   }
 }
 
@@ -188,9 +249,11 @@ class Slot<A extends unknown[]> extends SlotBase {
 /// `events.once` over a typed emitter). The assertion saying so is the only
 /// throw here.
 function typedSlot<A extends unknown[]>(base: SlotBase): Slot<A> | undefined {
+  if (base.mixed) return undefined;
   try {
     return base as Slot<A>;
   } catch {
+    base.mixed = true;
     return undefined;
   }
 }
@@ -199,6 +262,11 @@ export class EventEmitter<T extends EventMap<T> = any> {
   // One slot per name, holding the listeners at the type the name's events
   // carry, so an emit calls each with its own arguments and builds nothing.
   #slots: Map<string | symbol, SlotBase> = new Map();
+  // Names whose slot is there with no listeners in it. They are kept so a
+  // name added and removed again reuses its slot, and taken out once they are
+  // as many as the rest, so a name made once per request does not stay.
+  #empty = 0;
+  #seq = 0;
   #max: number | undefined = undefined;
   #warned: Set<string | symbol> = new Set();
   #capture: boolean;
@@ -257,32 +325,52 @@ export class EventEmitter<T extends EventMap<T> = any> {
     return this.#max ?? defaultMax;
   }
 
-  #add<E extends string | symbol>(name: string | symbol, listener: Listener<T, E>, once: boolean, prepend: boolean): void {
+  /// The slot under a name where it holds a listener.
+  #live(name: string | symbol): SlotBase | undefined {
+    const slot = this.#slots.get(name);
+    return slot !== undefined && slot.count > 0 ? slot : undefined;
+  }
+
+  #emptied(): void {
+    this.#empty++;
+    if (this.#empty <= 8 || this.#empty * 2 < this.#slots.size) return;
+    for (const [name, slot] of [...this.#slots]) {
+      if (slot.count === 0) this.#slots.delete(name);
+    }
+    this.#empty = 0;
+  }
+
+  #add<E extends string | symbol, L extends Listener<T, E>>(name: string | symbol, listener: L, once: boolean, prepend: boolean): void {
     if (typeof listener !== "function") throw invalidListener(listener);
     // Before it is added, so a `newListener` listener that registers for the
     // same name lands ahead of this one.
-    if (this.#slots.has("newListener")) {
+    if (this.#live("newListener") !== undefined) {
       const added = listener as Fn;
-      this.emit<"newListener">("newListener" as EventNames<T, "newListener">, ...([name, added] as Args<T, "newListener">));
+      this.emit<"newListener", Args<T, "newListener">>(
+        "newListener" as EventNames<T, "newListener">,
+        ...([name, added] as Args<T, "newListener">),
+      );
     }
     if (name === kErrorMonitor) this.#monitored = true;
-    const typed = listener as (...a: Args<T, E>) => void;
     let base = this.#slots.get(name);
+    let slot = base === undefined ? undefined : typedSlot<SlotArgs<T, E, L>>(base);
+    if (base !== undefined && base.count === 0) {
+      this.#empty--;
+      // An empty one made at another type is remade at this one.
+      if (slot === undefined) base = undefined;
+    }
     if (base === undefined) {
-      base = new Slot<Args<T, E>>();
-      this.#slots.set(name, base);
+      const made = new Slot<SlotArgs<T, E, L>>();
+      this.#slots.set(name, made);
+      base = made;
+      slot = made;
     }
-    const slot = typedSlot<Args<T, E>>(base);
+    if (base.count === 0) base.order = ++this.#seq;
+    const token = once ? new OnceToken() : undefined;
     // As `Fn` only where it has to be one: a cast to it is an adapter.
-    if (slot === undefined) {
-      const origin = listener as Fn;
-      base.addUntyped(once ? this.#wrapUntyped(name, origin) : origin, origin, prepend);
-    } else if (once) {
-      slot.addOnce(this.#wrap<E>(name, typed), typed, prepend);
-    } else {
-      slot.addOwn(typed, prepend);
-    }
-    const length = base.size();
+    if (slot === undefined) base.addUntyped(listener as Fn, token, prepend);
+    else slot.put(listener as (...a: SlotArgs<T, E, L>) => void, token, prepend);
+    const length = base.count;
     const max = this.getMaxListeners();
     if (max > 0 && length > max && !this.#warned.has(name)) {
       this.#warned.add(name);
@@ -294,99 +382,146 @@ export class EventEmitter<T extends EventMap<T> = any> {
     }
   }
 
-  /// A `once`: unlinked before it runs, by the listener it was registered
-  /// as, which is what `off` would be handed.
-  #wrap<E extends string | symbol>(name: string | symbol, listener: (...a: Args<T, E>) => void): (...a: Args<T, E>) => void {
-    let fired = false;
-    return (...args: Args<T, E>): void => {
-      if (fired) return;
-      fired = true;
-      this.#removeTyped<E>(name, listener);
-      listener.apply(this, args);
-    };
+  /// A `once` firing: its registration comes off before it runs. Not there
+  /// any more, it was taken off by an earlier call that fired it.
+  #fire(name: string | symbol, slot: SlotBase, token: OnceToken): boolean {
+    if (token.fired) return false;
+    token.fired = true;
+    this.#removeAt(name, slot, slot.findToken(token));
+    return true;
   }
 
-  #wrapUntyped(name: string | symbol, origin: Fn): Fn {
-    let fired = false;
-    return (...args: any[]): void => {
-      if (fired) return;
-      fired = true;
-      this.#remove(name, origin);
-      origin.apply(this, args);
+  // The wrappers `rawListeners` has answered for `once` registrations, both
+  // ways round, so the same one comes back each time and `off` given one
+  // takes its registration off as node's does.
+  #wrappers: Map<OnceToken, Fn> | undefined = undefined;
+  #wrapped: Map<Fn, OnceToken> | undefined = undefined;
+
+  #wrapperFor(name: string | symbol, token: OnceToken, listener: Fn): Fn {
+    const known = this.#wrappers?.get(token);
+    if (known !== undefined) return known;
+    const wrapper = (...args: any[]): void => {
+      const slot = this.#slots.get(name);
+      if (token.fired) return;
+      if (slot === undefined) {
+        token.fired = true;
+      } else {
+        this.#fire(name, slot, token);
+      }
+      listener.apply(this, args);
     };
+    (this.#wrappers ??= new Map()).set(token, wrapper);
+    (this.#wrapped ??= new Map()).set(wrapper, token);
+    return wrapper;
   }
 
   #remove(name: string | symbol, listener: Fn): void {
     const slot = this.#slots.get(name);
     if (slot === undefined) return;
-    this.#removeAt(name, slot, slot.find(listener));
+    const token = this.#wrapped?.get(listener);
+    this.#removeAt(name, slot, token !== undefined ? slot.findToken(token) : slot.find(listener));
   }
 
   /// `off` with the listener at its name's own type, found without making
   /// the adapter a cast to `Fn` would.
-  #removeTyped<E extends string | symbol>(name: string | symbol, listener: (...a: Args<T, E>) => void): void {
+  #removeTyped<E extends string | symbol, L extends Listener<T, E>>(name: string | symbol, listener: L): void {
     const base = this.#slots.get(name);
     if (base === undefined) return;
-    const slot = typedSlot<Args<T, E>>(base);
-    const i = slot !== undefined ? slot.findTyped(listener) : base.find(listener as Fn);
+    if (this.#wrapped !== undefined) {
+      const token = this.#wrapped.get(listener as Fn);
+      if (token !== undefined) {
+        this.#removeAt(name, base, base.findToken(token));
+        return;
+      }
+    }
+    const slot = typedSlot<SlotArgs<T, E, L>>(base);
+    const i = slot !== undefined
+      ? slot.findTyped(listener as (...a: SlotArgs<T, E, L>) => void)
+      : base.find(listener as Fn);
     this.#removeAt(name, base, i);
   }
 
   #removeAt(name: string | symbol, slot: SlotBase, i: number): void {
     if (i < 0) return;
+    const token = slot.tokenAt(i);
+    if (token !== undefined && this.#wrappers !== undefined) {
+      const wrapper = this.#wrappers.get(token);
+      if (wrapper !== undefined) {
+        this.#wrappers.delete(token);
+        this.#wrapped!.delete(wrapper);
+      }
+    }
     // Asked again once it is gone, as node does: taking the last
     // `removeListener` listener off reports nothing, and one still there
     // after was there before.
-    const removed: Fn | undefined = this.#slots.has("removeListener") ? slot.origin(i) : undefined;
-    if (slot.size() === 1) this.#slots.delete(name);
-    else slot.without(i);
-    if (this.#slots.has("removeListener")) {
-      this.emit<"removeListener">(
+    const removed: Fn | undefined = this.#live("removeListener") !== undefined ? slot.origin(i) : undefined;
+    slot.without(i);
+    if (slot.count === 0) this.#emptied();
+    if (this.#live("removeListener") !== undefined) {
+      this.emit<"removeListener", Args<T, "removeListener">>(
         "removeListener" as EventNames<T, "removeListener">,
         ...([name, removed!] as Args<T, "removeListener">),
       );
     }
   }
 
-  addListener<E extends string | symbol>(eventName: EventNames<T, E>, listener: Listener<T, E>): this {
-    this.#add<E>(eventName, listener, false, false);
+  addListener<E extends string | symbol, L extends Listener<T, E>>(eventName: EventNames<T, E>, listener: L): this {
+    this.#add<E, L>(eventName, listener, false, false);
     return this;
   }
 
-  on<E extends string | symbol>(eventName: EventNames<T, E>, listener: Listener<T, E>): this {
-    this.#add<E>(eventName, listener, false, false);
+  on<E extends string | symbol, L extends Listener<T, E>>(eventName: EventNames<T, E>, listener: L): this {
+    this.#add<E, L>(eventName, listener, false, false);
     return this;
   }
 
-  prependListener<E extends string | symbol>(eventName: EventNames<T, E>, listener: Listener<T, E>): this {
-    this.#add<E>(eventName, listener, false, true);
+  prependListener<E extends string | symbol, L extends Listener<T, E>>(eventName: EventNames<T, E>, listener: L): this {
+    this.#add<E, L>(eventName, listener, false, true);
     return this;
   }
 
-  once<E extends string | symbol>(eventName: EventNames<T, E>, listener: Listener<T, E>): this {
-    this.#add<E>(eventName, listener, true, false);
+  once<E extends string | symbol, L extends Listener<T, E>>(eventName: EventNames<T, E>, listener: L): this {
+    this.#add<E, L>(eventName, listener, true, false);
     return this;
   }
 
-  prependOnceListener<E extends string | symbol>(eventName: EventNames<T, E>, listener: Listener<T, E>): this {
-    this.#add<E>(eventName, listener, true, true);
+  prependOnceListener<E extends string | symbol, L extends Listener<T, E>>(eventName: EventNames<T, E>, listener: L): this {
+    this.#add<E, L>(eventName, listener, true, true);
     return this;
   }
 
-  off<E extends string | symbol>(eventName: EventNames<T, E>, listener: Listener<T, E>): this {
-    this.#removeTyped<E>(eventName, listener as (...a: Args<T, E>) => void);
+  off<E extends string | symbol, L extends Listener<T, E>>(eventName: EventNames<T, E>, listener: L): this {
+    this.#removeTyped<E, L>(eventName, listener);
     return this;
   }
 
-  removeListener<E extends string | symbol>(eventName: EventNames<T, E>, listener: Listener<T, E>): this {
-    this.#removeTyped<E>(eventName, listener as (...a: Args<T, E>) => void);
+  removeListener<E extends string | symbol, L extends Listener<T, E>>(eventName: EventNames<T, E>, listener: L): this {
+    this.#removeTyped<E, L>(eventName, listener);
     return this;
   }
 
   removeAllListeners<E extends string | symbol>(eventName?: EventNames<T, E>): this {
-    if (!this.#slots.has("removeListener")) {
-      if (eventName === undefined) this.#slots.clear();
-      else this.#slots.delete(eventName);
+    if (this.#live("removeListener") === undefined) {
+      if (eventName === undefined) {
+        this.#slots.clear();
+        this.#empty = 0;
+        this.#wrappers = undefined;
+        this.#wrapped = undefined;
+        return this;
+      }
+      const slot = this.#slots.get(eventName);
+      if (slot !== undefined) {
+        for (let i = slot.count - 1; i >= 0; i--) {
+          const token = slot.tokenAt(i);
+          const wrapper = token === undefined ? undefined : this.#wrappers?.get(token);
+          if (wrapper !== undefined) {
+            this.#wrappers!.delete(token!);
+            this.#wrapped!.delete(wrapper);
+          }
+        }
+        if (slot.count === 0) this.#empty--;
+      }
+      this.#slots.delete(eventName);
       return this;
     }
     // With a `removeListener` listener there, each removal is reported, and
@@ -397,21 +532,30 @@ export class EventEmitter<T extends EventMap<T> = any> {
       }
       this.removeAllListeners("removeListener" as EventNames<T, E>);
       this.#slots.clear();
+      this.#empty = 0;
       return this;
     }
-    const slot = this.#slots.get(eventName);
+    const slot = this.#live(eventName);
     if (slot === undefined) return this;
-    for (let i = slot.size() - 1; i >= 0; i--) this.#remove(eventName, slot.raw(i));
+    // Last to first, each by what it was registered as, as node's walk over
+    // its own copy of the list does.
+    const origins = slot.originList();
+    const tokens = slot.tokenList();
+    for (let i = origins.length - 1; i >= 0; i--) {
+      const token = tokens[i];
+      const at = token !== undefined ? slot.findToken(token) : slot.find(origins[i]!);
+      this.#removeAt(eventName, slot, at);
+    }
     return this;
   }
 
-  emit<E extends string | symbol>(eventName: EventNames<T, E>, ...args: Args<T, E>): boolean {
+  emit<E extends string | symbol, A extends Args<T, E>>(eventName: EventNames<T, E>, ...args: A): boolean {
     const name: string | symbol = eventName;
     const base = this.#slots.get(name);
     // An `error` is special only where nothing listens for it or something
     // monitors it, so the name is compared in those two cases alone.
-    if (base === undefined) {
-      if (name === "error") this.#erroring(base, args);
+    if (base === undefined || base.count === 0) {
+      if (name === "error") this.#erroring(undefined, args);
       return false;
     }
     if (this.#monitored && name === "error") this.#erroring(base, args);
@@ -419,21 +563,50 @@ export class EventEmitter<T extends EventMap<T> = any> {
       this.#capturing(base, name, args);
       return true;
     }
-    const slot = typedSlot<Args<T, E>>(base);
-    if (slot !== undefined) {
-      const fns = slot.fns;
-      for (let i = 0; i < fns.length; i++) fns[i]!.apply(this, args);
+    const slot = typedSlot<EmitArgs<T, E, A>>(base);
+    if (slot === undefined) {
+      this.#callAll(name, base, args);
       return true;
     }
-    base.applyAll(this, args);
+    const passed = args as EmitArgs<T, E, A>;
+    const one = slot.one;
+    if (one !== undefined) {
+      const token = slot.oneToken;
+      if (token !== undefined && !this.#fire(name, base, token)) return true;
+      one.apply(this, passed);
+      return true;
+    }
+    const fns = slot.fns!;
+    const tokens = slot.tokens;
+    if (tokens === undefined) {
+      for (let i = 0; i < fns.length; i++) fns[i]!.apply(this, passed);
+      return true;
+    }
+    for (let i = 0; i < fns.length; i++) {
+      const token = tokens[i];
+      if (token !== undefined && !this.#fire(name, base, token)) continue;
+      fns[i]!.apply(this, passed);
+    }
     return true;
+  }
+
+  /// Every listener through `Fn`, for a name reached at another type than
+  /// its slot's, and for `errorMonitor`.
+  #callAll(name: string | symbol, slot: SlotBase, args: unknown[]): void {
+    const fns = slot.originList();
+    const tokens = slot.tokenList();
+    for (let i = 0; i < fns.length; i++) {
+      const token = tokens[i];
+      if (token !== undefined && !this.#fire(name, slot, token)) continue;
+      fns[i]!.apply(this, args);
+    }
   }
 
   /// `errorMonitor` hears an `error` first, and one nothing listens for is
   /// thrown.
   #erroring(slot: SlotBase | undefined, args: unknown[]): void {
-    const monitors = this.#slots.get(kErrorMonitor);
-    if (monitors !== undefined) monitors.applyAll(this, args);
+    const monitors = this.#live(kErrorMonitor);
+    if (monitors !== undefined) this.#callAll(kErrorMonitor, monitors, args);
     if (slot !== undefined) return;
     const er: unknown = args.length > 0 ? args[0] : undefined;
     if (er instanceof Error) throw er;
@@ -446,9 +619,12 @@ export class EventEmitter<T extends EventMap<T> = any> {
     // The arguments outlive the emit only here, where a rejection reports
     // them later, so this is the one place they are copied.
     const kept = args.slice();
-    const list = slot.rawList();
-    for (let i = 0; i < list.length; i++) {
-      const result: unknown = (list[i]! as (...a: unknown[]) => unknown).apply(this, kept);
+    const fns = slot.originList();
+    const tokens = slot.tokenList();
+    for (let i = 0; i < fns.length; i++) {
+      const token = tokens[i];
+      if (token !== undefined && !this.#fire(name, slot, token)) continue;
+      const result: unknown = (fns[i]! as (...a: unknown[]) => unknown).apply(this, kept);
       if (result instanceof Promise) {
         result.then(undefined, (reason: unknown) => {
           queueMicrotask(() => this.#rejected(reason, name, kept));
@@ -463,16 +639,18 @@ export class EventEmitter<T extends EventMap<T> = any> {
       (own as Fn).apply(this, [reason, name, ...args]);
       return;
     }
-    this.emit<"error">("error" as EventNames<T, "error">, ...([reason] as Args<T, "error">));
+    this.emit<"error", Args<T, "error">>("error" as EventNames<T, "error">, ...([reason] as Args<T, "error">));
   }
 
   listenerCount<E extends string | symbol>(eventName: EventNames<T, E>, listener?: Listener<T, E>): number {
     const slot = this.#slots.get(eventName);
     if (slot === undefined) return 0;
-    if (listener === undefined) return slot.size();
+    if (listener === undefined) return slot.count;
+    const wanted = listener as Fn;
+    const token = this.#wrapped?.get(wanted);
     let n = 0;
-    for (let i = 0; i < slot.size(); i++) {
-      if (slot.origin(i) === (listener as Fn) || slot.raw(i) === (listener as Fn)) n++;
+    for (let i = 0; i < slot.count; i++) {
+      if (slot.origin(i) === wanted || (token !== undefined && slot.tokenAt(i) === token)) n++;
     }
     return n;
   }
@@ -486,26 +664,35 @@ export class EventEmitter<T extends EventMap<T> = any> {
   rawListeners<E extends string | symbol>(eventName: EventNames<T, E>): Listener<T, E>[] {
     const slot = this.#slots.get(eventName);
     if (slot === undefined) return [];
-    return slot.rawList().map((f) => f as Listener<T, E>);
+    const out: Listener<T, E>[] = [];
+    for (let i = 0; i < slot.count; i++) {
+      const token = slot.tokenAt(i);
+      const fn = token === undefined ? slot.origin(i) : this.#wrapperFor(eventName, token, slot.origin(i));
+      out.push(fn as Listener<T, E>);
+    }
+    return out;
   }
 
   eventNames(): (string | symbol)[] {
     const indices: [number, string][] = [];
-    const strings: string[] = [];
-    const symbols: symbol[] = [];
-    for (const name of this.#slots.keys()) {
+    const strings: [number, string][] = [];
+    const symbols: [number, symbol][] = [];
+    for (const [name, slot] of this.#slots) {
+      if (slot.count === 0) continue;
       if (typeof name === "symbol") {
-        symbols.push(name);
+        symbols.push([slot.order, name]);
         continue;
       }
       const at = indexKey(name);
       if (at >= 0) indices.push([at, name]);
-      else strings.push(name);
+      else strings.push([slot.order, name]);
     }
     indices.sort((a, b) => a[0] - b[0]);
+    strings.sort((a, b) => a[0] - b[0]);
+    symbols.sort((a, b) => a[0] - b[0]);
     const out: (string | symbol)[] = indices.map((pair) => pair[1]);
-    for (const s of strings) out.push(s);
-    for (const s of symbols) out.push(s);
+    for (const s of strings) out.push(s[1]);
+    for (const s of symbols) out.push(s[1]);
     return out;
   }
 }
