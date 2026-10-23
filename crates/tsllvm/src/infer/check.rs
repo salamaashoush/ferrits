@@ -3120,13 +3120,21 @@ impl<'a> Infer<'a> {
             _ => return None,
         };
         let ret = ret?;
-        if generic || params.rest.is_some() || params.items.iter().any(|p| p.type_annotation.is_none()) {
+        let rest = params.rest.as_ref();
+        if generic
+            || rest.is_some_and(|r| r.type_annotation.is_none())
+            || params.items.iter().any(|p| p.type_annotation.is_none())
+        {
             return None;
         }
         let min = super::decl::required_args(params);
         let types = self.param_types(params);
         let ret = self.resolve(&ret.type_annotation);
-        Some(Ty::Fn(Arc::new(crate::ty::FnTy::with_rest(types, ret, min, false))))
+        // A rest written as a tuple is the lambda's parameters one by one,
+        // the shape `FnTy::spread_tuple_rest` gives the type: a once wrapper
+        // that takes itself off its list names itself in its own body.
+        let sig = crate::ty::FnTy::with_rest(types, ret, min, rest.is_some()).spread_tuple_rest();
+        Some(Ty::Fn(Arc::new(sig)))
     }
 
     /// A binding's annotation, held as possibly absent where the last
