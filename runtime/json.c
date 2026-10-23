@@ -1762,9 +1762,7 @@ static void *json_value(JsonR *rr) {
         JSON_ENTER();
         double v = json_number(rr);
         JSON_LEAVE();
-        void *cell = ts_alloc_raw(8, TS_OBJ_PLAIN);
-        memcpy(cell, &v, sizeof v);
-        value = tsi_unknown(cell, TSI_UNK_NUM);
+        value = tsi_num_put(v, tsi_unknown_tag[TSI_UNK_NUM]);
         have = 1;
       } else if (c == 't') {
         JSON_ENTER();
@@ -2552,7 +2550,7 @@ void ts_json_unknown(void *w, void *v, int32_t (*described)(void *w, void *v)) {
     } else if (slot == TSI_UNK_NUM) {
       double d;
       if (any == TSI_ANY_UNKNOWN) {
-        memcpy(&d, bare, sizeof d);
+        d = tsi_num_get(v);
       } else if (any == TSI_ANY_INT) {
         int64_t i;
         memcpy(&i, &word, sizeof i);

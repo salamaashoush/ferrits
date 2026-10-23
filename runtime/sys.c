@@ -1661,11 +1661,7 @@ int tsi_signal_arg(void *sig) {
   uintptr_t bits = (uintptr_t)sig;
   void *bare = (void *)(bits & ~(uintptr_t)7);
   if (!sig) return tsi_signal_number("SIGTERM");
-  if (tsi_unknown_slot[bits & 7] == TSI_UNK_NUM) {
-    double d;
-    memcpy(&d, bare, sizeof d);
-    return (int)d;
-  }
+  if (tsi_unknown_slot[bits & 7] == TSI_UNK_NUM) return (int)tsi_num_get(sig);
   if (tsi_unknown_slot[bits & 7] == TSI_UNK_STR) {
     const char *name = tsi_cstr((TsString *)bare);
     int n = tsi_signal_number(name);

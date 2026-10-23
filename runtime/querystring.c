@@ -357,9 +357,7 @@ static void qs_unknown(TsQsW *w, TsString *k, void *held) {
       ts_qs_str(w, k, bare);
       break;
     case TSI_UNK_NUM: {
-      double v;
-      memcpy(&v, bare, sizeof v);
-      ts_qs_num(w, k, v);
+      ts_qs_num(w, k, tsi_num_get(held));
       break;
     }
     case TSI_UNK_BOOL:

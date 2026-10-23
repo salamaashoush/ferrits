@@ -1311,11 +1311,7 @@ uint32_t tsi_sum_hash(void *p, int64_t slots) {
   void *x = (void *)(w & ~(uintptr_t)7);
   switch (TSI_SUM_KIND(slots, w & 7)) {
     case TSI_SUM_STR: return str_hash((TsString *)x);
-    case TSI_SUM_NUM: {
-      double d;
-      memcpy(&d, x, sizeof d);
-      return tsi_hash_number(d);
-    }
+    case TSI_SUM_NUM: return tsi_hash_number(tsi_num_get(p));
     case TSI_SUM_BIGINT: return tsi_bigint_hash((const TsBigInt *)x);
     case TSI_SUM_DESC: {
       int64_t id;
@@ -1820,8 +1816,9 @@ uint64_t ts_map_slot_read_number(TsMap *m, const uint64_t *slot) {
     if (!w) return TS_OPT_NUM_UNDEF;
     if ((const void *)w == tsi_null) return TS_OPT_NUM_NULL;
     if (TSI_SUM_KIND(ops->sum, w & 7) != TSI_SUM_NUM) return TS_MAP_NOT_A_NUMBER;
+    const double number = tsi_num_get((const void *)w);
     uint64_t held;
-    memcpy(&held, (const void *)(w & ~(uintptr_t)7), sizeof held);
+    memcpy(&held, &number, sizeof held);
     return held;
   }
   if (any == TSI_ANY_BOOL) return TS_MAP_NOT_A_NUMBER;
@@ -1901,10 +1898,11 @@ uint64_t ts_map_slot_unknown(TsMap *m, const uint64_t *slot) {
       if (bits == TS_OPT_NUM_NULL) return (uint64_t)(uintptr_t)tsi_null;
       [[fallthrough]];
     case TSI_ANY_F64:
-    case TSI_ANY_INT:
-      value = ts_alloc_raw(8, TS_OBJ_PLAIN);
-      memcpy(value, &bits, sizeof bits);
-      return (uint64_t)(uintptr_t)tsi_unknown(value, TSI_UNK_NUM);
+    case TSI_ANY_INT: {
+      double number;
+      memcpy(&number, &bits, sizeof number);
+      return (uint64_t)(uintptr_t)tsi_num_put(number, tsi_unknown_tag[TSI_UNK_NUM]);
+    }
     // The singleton under its tag: bare, its low bits are `null`'s.
     case TSI_ANY_BOOL:
       return (uint64_t)(uintptr_t)tsi_unknown(bits ? tsi_unknown_true : tsi_unknown_false, TSI_UNK_BOOL);
@@ -1987,7 +1985,7 @@ static uint64_t *map_append(TsMap *m, uint32_t h, double kn, TsString *ks) {
   if (m->key_kind == TS_MAP_KEY_OBJ && ks && m->kops) {
     uintptr_t w = (uintptr_t)ks;
     if (m->kops->any != TSI_ANY_OPT_NUM && TSI_SUM_KIND(m->kops->sum, w & 7) == TSI_SUM_NUM)
-      memcpy(&e->kn, (const void *)(w & ~(uintptr_t)7), sizeof e->kn);
+      e->kn = tsi_num_get((const void *)w);
   }
   e->val = 0;
   e->hash = h;
@@ -2979,14 +2977,15 @@ static int unknown_into_slot(const TsElemOps *ops, void *value, uint64_t *stored
         return 1;
       }
       [[fallthrough]];
-    case TSI_ANY_F64:
+    case TSI_ANY_F64: {
       if (slot != TSI_UNK_NUM) return 0;
-      memcpy(stored, bare, sizeof *stored);
+      const double number = tsi_num_get(value);
+      memcpy(stored, &number, sizeof *stored);
       return 1;
+    }
     case TSI_ANY_INT: {
       if (slot != TSI_UNK_NUM) return 0;
-      double number;
-      memcpy(&number, bare, sizeof number);
+      const double number = tsi_num_get(value);
       if (number != (double)(int64_t)number) return 0;
       *stored = (uint64_t)(int64_t)number;
       return 1;
@@ -3071,8 +3070,8 @@ int64_t ts_array_unknown_next(void *value, int64_t position, uint64_t *out) {
       double number;
       if (ops->any == TSI_ANY_INT) number = (double)(int64_t)bits;
       else memcpy(&number, &bits, sizeof number);
-      value = ts_alloc_raw(8, TS_OBJ_PLAIN);
-      memcpy(value, &number, sizeof number);
+      // Untagged here, the tag going on below as every other member's does.
+      value = tsi_num_put(number, 0);
       slot = TSI_UNK_NUM;
       break;
     }
@@ -3627,8 +3626,9 @@ int32_t ts_map_narrow_values(TsMap *m, const TsElemOps *to) {
       // stays with the bare pointer.
       case TSI_ANY_STR: e->val = 0; ts_store_ptr((char *)&e->val, bare); break;
       case TSI_ANY_F64: {
+        const double held = tsi_num_get(value);
         uint64_t number;
-        memcpy(&number, bare, sizeof number);
+        memcpy(&number, &held, sizeof number);
         tsi_unknown_ops->drop(value);
         e->val = number;
         break;
@@ -3672,7 +3672,8 @@ void ts_map_set_str_unknown(TsMap *m, TsString *key, void *value) {
     case TSI_ANY_F64:
     case TSI_ANY_INT:
       if (slot == TSI_UNK_NUM) {
-        memcpy(&stored, bare, sizeof stored);
+        const double number = tsi_num_get(value);
+        memcpy(&stored, &number, sizeof stored);
         fits = 1;
       }
       break;

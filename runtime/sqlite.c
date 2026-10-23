@@ -439,14 +439,10 @@ static void *cell_of(sqlite3_value *v, int bigints) {
                  digits);
         tsi_throw_named("RangeError", msg);
       }
-      double *box = ts_alloc_raw(8, TS_OBJ_PLAIN);
-      *box = (double)n;
-      return tagged(box, CELL_NUM);
+      return tsi_num_put((double)n, (uintptr_t)(uint32_t)cell_tag[CELL_NUM]);
     }
     case SQLITE_FLOAT: {
-      double *box = ts_alloc_raw(8, TS_OBJ_PLAIN);
-      *box = sqlite3_value_double(v);
-      return tagged(box, CELL_NUM);
+      return tsi_num_put(sqlite3_value_double(v), (uintptr_t)(uint32_t)cell_tag[CELL_NUM]);
     }
     case SQLITE_TEXT: {
       const unsigned char *t = sqlite3_value_text(v);
@@ -478,9 +474,7 @@ static void result_of(sqlite3_context *ctx, void *cell) {
   if (!cell || t == cell_tag[CELL_NULL]) {
     sqlite3_result_null(ctx);
   } else if (t == cell_tag[CELL_NUM]) {
-    double d;
-    memcpy(&d, bare, sizeof d);
-    sqlite3_result_double(ctx, d);
+    sqlite3_result_double(ctx, tsi_num_get(cell));
   } else if (t == cell_tag[CELL_BIGINT]) {
     sqlite3_result_int64(ctx, ts_bigint_to_i64_wrap(bare));
   } else if (t == cell_tag[CELL_STR]) {
@@ -783,9 +777,7 @@ static void sqlagg_final(sqlite3_context *ctx) {
   } else if (g->acc_num) {
     // No `result`, so the accumulator is the answer. A number has to be put
     // under a tag to be one, which is the same box a column read builds.
-    double *box = ts_alloc_raw(8, TS_OBJ_PLAIN);
-    *box = bits_num(acc->bits);
-    answer = tagged(box, CELL_NUM);
+    answer = tsi_num_put(bits_num(acc->bits), (uintptr_t)(uint32_t)cell_tag[CELL_NUM]);
   } else {
     answer = bits_ptr(acc->bits);
     if (cell_ops) cell_ops->dup(answer);

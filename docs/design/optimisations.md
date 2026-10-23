@@ -1122,6 +1122,23 @@ the element proven to stay where an owned array holds it
 proof), an emit calls each listener with no count taken: three listeners
 went from 10.8 ns to 8.0.
 
+**A number under a tag is held in the word where it can be.** An `unknown`,
+or a sum with a `number` among its members, used to put every number in an
+eight-byte cell, so a loop counter widened to `any` was an allocation and a
+release per value. On a 64-bit target no pointer to user memory has the top
+bit set, so a word with that bit set is an integer held inline: the value
+above the tag, sixty bits of it, any integer below two to the fifty-second.
+Anything else, `-0`, a fraction, `NaN`, keeps its cell, which every reader
+still takes. `tsi_num_put` and `tsi_num_get` in `runtime/rt.h` are the C
+half and `num_word` and `num_of_word` in the emitter the inline one; a
+retain and a release ask the bit before the count, and the cycle walk never
+followed a number. A 32-bit word has no bit to spare, so wasm keeps the cell.
+The bump allocator's grain is eight bytes, so a cell's payload is not reliably
+eight past a sixteen-byte boundary and the low bits could not carry the
+distinction. A hand-written emitter's `any[]` emit went from 7.4 ns to 6.3,
+three listeners from 12.3 to 9.8; reading a fractional value back out costs
+two instructions more (`core/map_boxed_values`, 3%).
+
 `benchmarks/values/written.ts` is all of that in one loop, and it runs in the
 same 4 ms as the arithmetic with no objects in it, against 42 ms under node.
 `benchmarks/values/` is the three programs beside it: the chain, the same

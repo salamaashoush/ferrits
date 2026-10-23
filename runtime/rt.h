@@ -1162,8 +1162,8 @@ void ts_set_unknown_layout(void *true_v, void *false_v, const int32_t *tags,
 // reference the caller was holding, which is the same rule the emitted widening
 // keeps.
 void *tsi_unknown_desc(void *v, int64_t id);
-// A number as an `unknown`: its own eight-byte cell, or `undefined` and
-// `null` for the two payloads an optional number spells them with.
+// A number as an `unknown`, `tsi_num_put`'s word, or `undefined` and `null`
+// for the two payloads an optional number spells them with.
 void *tsi_unknown_num(double v);
 
 // Two tagged values compared by what their slots hold, each with the table
@@ -1211,6 +1211,61 @@ void *ts_alloc(int64_t size);
 void *ts_alloc_raw(int64_t size, int32_t kind);
 void ts_free(void *p, int64_t size);
 void ts_obj_dup(void *p);
+
+// A number under the tag a tagged union holds one at: an `unknown`, or a sum
+// with a `number` among its members. An integer the word can carry is the
+// word itself, with the top bit set, the value above the tag and the tag
+// below; anything else is an eight-byte cell, as every number used to be.
+// No pointer to user memory has the top bit set on any 64-bit target this
+// runs on, which is what tells the two apart, and a 32-bit word has no bit to
+// spare, so there every number keeps its cell. `crates/tsllvm/src/emit.rs`
+// writes the same encoding inline: `num_word` and `num_of_word`.
+#if UINTPTR_MAX > 0xffffffffu
+#define TSI_NUM_INLINE 1
+#define TSI_NUM_MARK ((uintptr_t)1 << 63)
+// Two to the fifty-second: every integer below it is a double exactly, and
+// it fits the sixty bits between the mark and the tag with room to spare.
+#define TSI_NUM_LIMIT 4503599627370496.0
+#else
+#define TSI_NUM_INLINE 0
+#endif
+
+// Whether a tagged number is a cell, which is what has a count and is freed.
+static inline int tsi_num_is_cell(const void *word) {
+#if TSI_NUM_INLINE
+  return !((uintptr_t)word & TSI_NUM_MARK);
+#else
+  (void)word;
+  return 1;
+#endif
+}
+
+// The number a tagged word holds, either way.
+static inline double tsi_num_get(const void *word) {
+  const uintptr_t w = (uintptr_t)word;
+#if TSI_NUM_INLINE
+  if (w & TSI_NUM_MARK) return (double)((intptr_t)(w << 1) >> 4);
+#endif
+  double d;
+  memcpy(&d, (const void *)(w & ~(uintptr_t)7), sizeof d);
+  return d;
+}
+
+// A number under `tag`: in the word where it is an integer the word carries,
+// `-0` excepted, which is not one, and otherwise in a cell of its own.
+static inline void *tsi_num_put(double v, uintptr_t tag) {
+#if TSI_NUM_INLINE
+  uint64_t bits;
+  memcpy(&bits, &v, sizeof bits);
+  if (v > -TSI_NUM_LIMIT && v < TSI_NUM_LIMIT && v == (double)(int64_t)v && bits != ((uint64_t)1 << 63)) {
+    const uintptr_t held = ((uintptr_t)(intptr_t)(int64_t)v << 3) & ~TSI_NUM_MARK;
+    return (void *)(TSI_NUM_MARK | held | tag);
+  }
+#endif
+  void *cell = ts_alloc_raw(8, TS_OBJ_PLAIN);
+  memcpy(cell, &v, sizeof v);
+  return (void *)((uintptr_t)cell | tag);
+}
 
 // Hand a value to the threads: its own count first, then whatever it holds.
 //

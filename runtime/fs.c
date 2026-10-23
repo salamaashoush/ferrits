@@ -384,9 +384,7 @@ static void errno_store(void *e, int at, void *v) {
 static void errno_number(void *e, int at, int present, double v) {
   if (errno_cells[at]) {
     if (!present) return;
-    void *cell = ts_alloc_raw(8, TS_OBJ_PLAIN);
-    memcpy(cell, &v, sizeof v);
-    errno_store(e, at, tsi_unknown(cell, TSI_UNK_NUM));
+    errno_store(e, at, tsi_num_put(v, tsi_unknown_tag[TSI_UNK_NUM]));
     return;
   }
   uint64_t bits;

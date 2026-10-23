@@ -754,11 +754,10 @@ void *ts_clone_unknown(void *v, void *memo) {
   void *bare = (void *)(bits & ~(uintptr_t)7);
   switch (tsi_unknown_slot[bits & 7]) {
     case TSI_UNK_STR: return tsi_unknown(ts_clone_str(bare, memo), TSI_UNK_STR);
-    case TSI_UNK_NUM: {
-      void *cell = ts_alloc_raw(8, TS_OBJ_PLAIN);
-      memcpy(cell, bare, 8);
-      return tsi_unknown(cell, TSI_UNK_NUM);
-    }
+    // One in the word is its own copy; one in a cell gets a cell of its own.
+    case TSI_UNK_NUM:
+      if (!tsi_num_is_cell(v)) return v;
+      return tsi_num_put(tsi_num_get(v), tsi_unknown_tag[TSI_UNK_NUM]);
     // The two singletons are the module's and persistent, so either thread
     // may hold them as they are.
     case TSI_UNK_BOOL:

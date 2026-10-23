@@ -779,12 +779,15 @@ int32_t ts_sum_eq_str(void *u, TsString *s, int32_t tag) {
   return ts_str_eq((TsString *)((uintptr_t)u & ~(uintptr_t)7), s);
 }
 
+// The number a tagged word holds, for the glue a Node-API addon is called
+// through, which is written out of line where the emitter's own bodies read
+// the word inline.
+double ts_num_of_word(void *word) { return tsi_num_get(word); }
+
 int32_t ts_sum_eq_num(void *u, double d, int32_t tag) {
   if (!u) return 0;
   if ((int32_t)((uintptr_t)u & 7) != tag) return 0;
-  double x;
-  memcpy(&x, (void *)((uintptr_t)u & ~(uintptr_t)7), sizeof x);
-  return x == d;
+  return tsi_num_get(u) == d;
 }
 
 // The described box's id for `bigint`, or -1 in a program that never puts one
@@ -851,9 +854,8 @@ int32_t ts_sum_eq(void *a, void *b, int64_t sa, int64_t sb, int32_t mode) {
   switch (ka) {
     case TSI_SUM_STR: return ts_str_eq(x, y);
     case TSI_SUM_NUM: {
-      double p, q;
-      memcpy(&p, x, sizeof p);
-      memcpy(&q, y, sizeof q);
+      const double p = tsi_num_get((const void *)aw);
+      const double q = tsi_num_get((const void *)bw);
       // `NaN === NaN` is false and `0 === -0` is true, both of which this is
       // already. Comparing the cells instead would answer the first one true
       // for a value copied from a variable. A collection asks the other
@@ -1679,10 +1681,7 @@ TsMap *ts_function_props_record(void *value, TsString *names) {
       ts_map_set_str(out, name, (uint64_t)(uintptr_t)tsi_unknown(text, TSI_UNK_STR));
       ts_str_drop(text);
     } else if (n == 6 && memcmp(b, "length", 6) == 0) {
-      double length = ts_fn_length(value);
-      void *cell = ts_alloc_raw(8, TS_OBJ_PLAIN);
-      memcpy(cell, &length, sizeof length);
-      void *boxed = tsi_unknown(cell, TSI_UNK_NUM);
+      void *boxed = tsi_num_put(ts_fn_length(value), tsi_unknown_tag[TSI_UNK_NUM]);
       ts_map_set_str(out, name, (uint64_t)(uintptr_t)boxed);
       tsi_unknown_ops->drop(boxed);
     } else if (ts_function_property_query(value, name) == 1) {

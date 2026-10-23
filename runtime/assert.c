@@ -550,9 +550,8 @@ static int32_t deep(void *av, void *bv, int32_t strict, int depth) {
   switch (sa) {
     case TSI_UNK_STR: return ts_str_eq(a, b);
     case TSI_UNK_NUM: {
-      double x, y;
-      memcpy(&x, a, sizeof x);
-      memcpy(&y, b, sizeof y);
+      const double x = tsi_num_get(av);
+      const double y = tsi_num_get(bv);
       return ts_num_same_value(x, y);
     }
     case TSI_UNK_BOOL: return a == b;

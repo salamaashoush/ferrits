@@ -137,6 +137,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // tag is an argument because each sum numbers its members differently.
     rt("ts_sum_eq_str", "i32", &["ptr", "ptr", "i32"], Flag::NOUNWIND),
     rt("ts_sum_eq_num", "i32", &["ptr", "double", "i32"], Flag::NOUNWIND),
+    rt("ts_num_of_word", "double", &["ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_sum_eq", "i32", &["ptr", "ptr", "i64", "i64", "i32"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_set_bigint_desc", "void", &["i64"], Flag::NOUNWIND),
     rt("ts_set_errno_fields", "void", &["ptr", "ptr", "i64"], Flag::NOUNWIND),

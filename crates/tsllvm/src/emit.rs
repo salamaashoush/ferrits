@@ -2931,9 +2931,9 @@ impl<'a> Emitter<'a> {
                             self.napi_into(o, t, &p, mty, Repr::F64)
                         }
                         crate::ty::SumSlot::Box => {
-                            let m = napi_tmp(o, t, format!("and i64 {z}, -8"));
-                            let p = napi_tmp(o, t, format!("inttoptr i64 {m} to ptr"));
-                            let d = napi_tmp(o, t, format!("load double, ptr {p}"));
+                            self.rt_used("ts_num_of_word");
+                            let p = napi_tmp(o, t, format!("inttoptr i64 {z} to ptr"));
+                            let d = napi_tmp(o, t, format!("call double @ts_num_of_word(ptr {p})"));
                             self.napi_into(o, t, &d, mty, Repr::F64)
                         }
                         // Refused at the import: a described box carries a type
@@ -4892,6 +4892,15 @@ impl<'a> Emitter<'a> {
                         let _ = writeln!(self.body, "ps{t}:");
                         let bare = self.untag("%p");
                         if slot == crate::ty::SumSlot::Box {
+                            // One held in the word has no block to hand over.
+                            if self.num_inline() {
+                                let pz = self.t();
+                                self.line(format!("{pz} = ptrtoint ptr %p to i64"));
+                                let cell = self.t();
+                                self.line(format!("{cell} = icmp sge i64 {pz}, 0"));
+                                self.line(format!("br i1 {cell}, label %pc{t}, label %done"));
+                                let _ = writeln!(self.body, "pc{t}:");
+                            }
                             self.rt_used("ts_publish_mark");
                             self.line(format!("call i32 @ts_publish_mark(ptr {bare})"));
                         } else {
@@ -5445,12 +5454,14 @@ impl<'a> Emitter<'a> {
             let _ = writeln!(self.body, "sm{t}:");
             let bare = self.untag("%p");
             let copy = if slot == crate::ty::SumSlot::Box {
-                self.rt_used("ts_alloc_raw");
+                // A copy of its own, which for a number held in the word is
+                // the word again.
+                let pz = self.t();
+                self.line(format!("{pz} = ptrtoint ptr %p to i64"));
+                let v = self.num_of_word(&pz);
+                let w = self.num_word(&v);
                 let cell = self.t();
-                self.line(format!("{cell} = call ptr @ts_alloc_raw(i64 8, i32 {TS_OBJ_PLAIN})"));
-                let v = self.t();
-                self.line(format!("{v} = load double, ptr {bare}"));
-                self.line(format!("store double {v}, ptr {cell}"));
+                self.line(format!("{cell} = inttoptr i64 {w} to ptr"));
                 cell
             } else {
                 let f = self.clone_symbol(&m);
@@ -5942,6 +5953,17 @@ impl<'a> Emitter<'a> {
         // begins with.
         let nn = self.t();
         self.line(format!("{nn} = icmp ne i64 {bare}, 0"));
+        // A number held in the word is the one word with the top bit set, and
+        // has no count to take.
+        let nn = if self.num_inline() && all.iter().any(|(_, slot, _)| *slot == crate::ty::SumSlot::Box) {
+            let cell = self.t();
+            self.line(format!("{cell} = icmp sge i64 {z}, 0"));
+            let both = self.t();
+            self.line(format!("{both} = and i1 {nn}, {cell}"));
+            both
+        } else {
+            nn
+        };
         let ok = if ask {
             let isc = self.t();
             self.line(format!("{isc} = icmp uge i64 {tag}, {counted}"));
@@ -6059,6 +6081,13 @@ impl<'a> Emitter<'a> {
                 let _ = writeln!(self.body, "held{t}:");
                 let bare = self.untag("%p");
                 if *slot == crate::ty::SumSlot::Box {
+                    // A number held in the word has no cell to count.
+                    if self.num_inline() {
+                        let cell = self.t();
+                        self.line(format!("{cell} = icmp sge i64 {z}, 0"));
+                        self.line(format!("br i1 {cell}, label %cell{t}, label %done"));
+                        let _ = writeln!(self.body, "cell{t}:");
+                    }
                     // The cell holds a `number`, which is not counted; what has
                     // to go back is the eight bytes.
                     if retain {
@@ -8011,15 +8040,7 @@ impl<'a> Emitter<'a> {
                     }
                     crate::ty::SumSlot::Box => {
                         let v = self.coerce(&v, &ll, "double");
-                        self.rt_used("ts_alloc_raw");
-                        let p = self.t();
-                        self.line(format!(
-                            "{p} = call ptr @ts_alloc_raw(i64 8, i32 {TS_OBJ_PLAIN})"
-                        ));
-                        self.line(format!("store double {v}, ptr {p}"));
-                        let z = self.t();
-                        self.line(format!("{z} = ptrtoint ptr {p} to i64"));
-                        z
+                        self.num_word(&v)
                     }
                     // Sixteen bytes: which type it is, and the value. The box
                     // takes the value over rather than a reference to it, the
@@ -8084,9 +8105,9 @@ impl<'a> Emitter<'a> {
                         (bare, "ptr".into())
                     }
                     crate::ty::SumSlot::Box => {
-                        let bare = self.untag(&v);
-                        let t = self.t();
-                        self.line(format!("{t} = load double, ptr {bare}"));
+                        let z = self.t();
+                        self.line(format!("{z} = ptrtoint ptr {v} to i64"));
+                        let t = self.num_of_word(&z);
                         (t, "double".into())
                     }
                     // The value is the second word. What it is has already
@@ -8160,6 +8181,114 @@ impl<'a> Emitter<'a> {
         let p = self.t();
         self.line(format!("{p} = inttoptr i64 {m} to ptr"));
         p
+    }
+
+    /// Whether a number under a tag may be held in the word itself, which is
+    /// `TSI_NUM_INLINE` in `runtime/rt.h`: a 32-bit word has no bit to spare.
+    fn num_inline(&self) -> bool {
+        self.a.target.ptr_bytes == 8
+    }
+
+    /// A fresh label, as two names the caller suffixes.
+    fn label_id(&mut self) -> String {
+        let t = self.t();
+        t.trim_start_matches("%t").to_string()
+    }
+
+    /// A number as the untagged word a tagged union holds it in, which is
+    /// `tsi_num_put`'s encoding: an integer the word can carry is the word,
+    /// the top bit set and the value above where the tag goes, and anything
+    /// else, `-0` and a fraction among them, is a cell. A widening to
+    /// `unknown` allocated for every number, a loop counter included.
+    fn num_word(&mut self, v: &str) -> String {
+        if !self.num_inline() {
+            return self.num_cell(v);
+        }
+        self.intrinsics.insert("declare i64 @llvm.fptosi.sat.i64.f64(double)".into());
+        let k = self.label_id();
+        let i = self.t();
+        self.line(format!("{i} = call i64 @llvm.fptosi.sat.i64.f64(double {v})"));
+        let back = self.t();
+        self.line(format!("{back} = sitofp i64 {i} to double"));
+        let exact = self.t();
+        self.line(format!("{exact} = fcmp oeq double {back}, {v}"));
+        let lo = self.t();
+        self.line(format!("{lo} = icmp sgt i64 {i}, -4503599627370496"));
+        let hi = self.t();
+        self.line(format!("{hi} = icmp slt i64 {i}, 4503599627370496"));
+        let bits = self.t();
+        self.line(format!("{bits} = bitcast double {v} to i64"));
+        let signed_zero = self.t();
+        self.line(format!("{signed_zero} = icmp ne i64 {bits}, -9223372036854775808"));
+        let a = self.t();
+        self.line(format!("{a} = and i1 {exact}, {lo}"));
+        let b = self.t();
+        self.line(format!("{b} = and i1 {a}, {hi}"));
+        let ok = self.t();
+        self.line(format!("{ok} = and i1 {b}, {signed_zero}"));
+        self.line(format!("br i1 {ok}, label %nw{k}i, label %nw{k}c"));
+        let _ = writeln!(self.body, "nw{k}i:");
+        let sh = self.t();
+        self.line(format!("{sh} = shl i64 {i}, 3"));
+        let held = self.t();
+        self.line(format!("{held} = and i64 {sh}, 9223372036854775800"));
+        let word = self.t();
+        self.line(format!("{word} = or i64 {held}, -9223372036854775808"));
+        self.line(format!("br label %nw{k}j"));
+        let _ = writeln!(self.body, "nw{k}c:");
+        let cell = self.num_cell(v);
+        self.line(format!("br label %nw{k}j"));
+        let _ = writeln!(self.body, "nw{k}j:");
+        let out = self.t();
+        self.line(format!("{out} = phi i64 [ {word}, %nw{k}i ], [ {cell}, %nw{k}c ]"));
+        out
+    }
+
+    fn num_cell(&mut self, v: &str) -> String {
+        self.rt_used("ts_alloc_raw");
+        let p = self.t();
+        self.line(format!("{p} = call ptr @ts_alloc_raw(i64 8, i32 {TS_OBJ_PLAIN})"));
+        self.line(format!("store double {v}, ptr {p}"));
+        let z = self.t();
+        self.line(format!("{z} = ptrtoint ptr {p} to i64"));
+        z
+    }
+
+    /// The number a tagged word holds, either way it holds it.
+    fn num_of_word(&mut self, z: &str) -> String {
+        if !self.num_inline() {
+            let m = self.t();
+            self.line(format!("{m} = and i64 {z}, -8"));
+            let p = self.t();
+            self.line(format!("{p} = inttoptr i64 {m} to ptr"));
+            let d = self.t();
+            self.line(format!("{d} = load double, ptr {p}"));
+            return d;
+        }
+        let k = self.label_id();
+        let inline = self.t();
+        self.line(format!("{inline} = icmp slt i64 {z}, 0"));
+        self.line(format!("br i1 {inline}, label %nr{k}i, label %nr{k}c"));
+        let _ = writeln!(self.body, "nr{k}i:");
+        let up = self.t();
+        self.line(format!("{up} = shl i64 {z}, 1"));
+        let down = self.t();
+        self.line(format!("{down} = ashr i64 {up}, 4"));
+        let held = self.t();
+        self.line(format!("{held} = sitofp i64 {down} to double"));
+        self.line(format!("br label %nr{k}j"));
+        let _ = writeln!(self.body, "nr{k}c:");
+        let m = self.t();
+        self.line(format!("{m} = and i64 {z}, -8"));
+        let p = self.t();
+        self.line(format!("{p} = inttoptr i64 {m} to ptr"));
+        let celled = self.t();
+        self.line(format!("{celled} = load double, ptr {p}"));
+        self.line(format!("br label %nr{k}j"));
+        let _ = writeln!(self.body, "nr{k}j:");
+        let out = self.t();
+        self.line(format!("{out} = phi double [ {held}, %nr{k}i ], [ {celled}, %nr{k}c ]"));
+        out
     }
 
     fn load_place(&mut self, b: &Body, p: &Place) -> (String, String) {

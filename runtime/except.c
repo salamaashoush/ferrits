@@ -109,9 +109,7 @@ void *tsi_unknown_num(double v) {
   memcpy(&bits, &v, sizeof bits);
   if (bits == TS_OPT_NUM_UNDEF) return NULL;
   if (bits == TS_OPT_NUM_NULL) return tsi_null;
-  void *cell = ts_alloc_raw(8, TS_OBJ_PLAIN);
-  memcpy(cell, &v, sizeof v);
-  return tsi_unknown(cell, TSI_UNK_NUM);
+  return tsi_num_put(v, tsi_unknown_tag[TSI_UNK_NUM]);
 }
 
 void *ts_current_exc_unknown(void) {
@@ -240,9 +238,7 @@ TsString *tsi_thrown_text(void *v, const TsElemOps *ops) {
         ts_str_dup(text);
         break;
       case TSI_UNK_NUM: {
-        double d;
-        memcpy(&d, bare, sizeof d);
-        text = ts_num_to_str(d);
+        text = ts_num_to_str(tsi_num_get(v));
         break;
       }
       case TSI_UNK_BOOL: text = ts_str_new_lit(v == tsi_unknown_true ? "true" : "false"); break;
