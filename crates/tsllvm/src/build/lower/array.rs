@@ -763,6 +763,13 @@ impl<'a> Builder<'a> {
                     // `includes` scans by `SameValueZero` and the other two by
                     // `===`, which differ over `NaN` alone.
                     self.sum_eq_call(item, elem, needle, elem, !want_index)
+                } else if matches!(elem.inner(), Ty::Fn(_) | Ty::Iface(_)) {
+                    // By the identity `===` reads through an adapter or a
+                    // view: a listener written into a list at another
+                    // signature is the same function it was.
+                    let l = self.reference_identity(item, elem);
+                    let r = self.reference_identity(needle, elem);
+                    RValue::Binary(BinOp::Eq, l, r)
                 } else if *elem == Ty::BigInt {
                     // By value, as `===` on two of them is: two `bigint`s of
                     // one value are two words or two allocations.
