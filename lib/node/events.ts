@@ -4,8 +4,10 @@
 // list of listeners per name, walked by `emit`. Node's `lib/events.js` is the
 // reference, and the order things happen in is its order: `newListener`
 // before the listener is added, `removeListener` after it is gone, a `once`
-// listener unlinked before it runs, and a walk over a copy of the list so a
-// listener added or removed during an emit does not change that emit.
+// listener unlinked before it runs, and a listener added or removed during an
+// emit not changing that emit. That last is copy-on-write here: adding or
+// removing replaces a name's list, so an emit walks the one it read without
+// copying it, and nothing is allocated per emit.
 //
 // The type parameter is `@types/node`'s: a map from event name to the tuple
 // of arguments, `class S extends EventEmitter<{ data: [Uint8Array] }>`, or
@@ -49,13 +51,6 @@ export interface EventEmitterOptions {
 
 type Fn = (...args: any[]) => void;
 
-/// One registration: the function the program handed over, and for a `once`
-/// the wrapper that unlinks it, which is what `rawListeners` answers.
-interface Entry {
-  listener: Fn;
-  raw: Fn;
-}
-
 const kErrorMonitor: unique symbol = Symbol("events.errorMonitor");
 const kRejection: unique symbol = Symbol.for("nodejs.rejection");
 
@@ -89,7 +84,12 @@ function indexKey(name: string | symbol): number {
 }
 
 export class EventEmitter<T extends EventMap<T> = any> {
-  #events: Map<string | symbol, Entry[]> = new Map();
+  // What `emit` calls per name, and beside it what was registered: the same
+  // function except for a `once`, whose wrapper is in the first and whose
+  // listener is in the second, which is what `listeners` answers. The two are
+  // replaced together and never written in place.
+  #raw: Map<string | symbol, Fn[]> = new Map();
+  #origin: Map<string | symbol, Fn[]> = new Map();
   #max: number | undefined = undefined;
   #warned: Set<string | symbol> = new Set();
   #capture: boolean;
@@ -149,17 +149,14 @@ export class EventEmitter<T extends EventMap<T> = any> {
     if (typeof listener !== "function") throw invalidListener(listener);
     // Before it is added, so a `newListener` listener that registers for the
     // same name lands ahead of this one.
-    if (this.#events.has("newListener")) {
+    if (this.#raw.has("newListener")) {
       this.emit("newListener" as EventNames<T, "newListener">, ...([name, listener] as Args<T, "newListener">));
     }
-    let list = this.#events.get(name);
-    if (list === undefined) {
-      list = [];
-      this.#events.set(name, list);
-    }
-    const entry: Entry = { listener, raw };
-    if (prepend) list.unshift(entry);
-    else list.push(entry);
+    const raws = this.#raw.get(name) ?? [];
+    const origins = this.#origin.get(name) ?? [];
+    const list = prepend ? [raw, ...raws] : [...raws, raw];
+    this.#raw.set(name, list);
+    this.#origin.set(name, prepend ? [listener, ...origins] : [...origins, listener]);
     const max = this.getMaxListeners();
     if (max > 0 && list.length > max && !this.#warned.has(name)) {
       this.#warned.add(name);
@@ -183,18 +180,24 @@ export class EventEmitter<T extends EventMap<T> = any> {
   }
 
   #remove(name: string | symbol, listener: Fn): void {
-    const list = this.#events.get(name);
-    if (list === undefined) return;
+    const raws = this.#raw.get(name);
+    const origins = this.#origin.get(name);
+    if (raws === undefined || origins === undefined) return;
     // The last registration of it, which is the one node takes off.
-    for (let i = list.length - 1; i >= 0; i--) {
-      const entry = list[i]!;
-      if (entry.listener !== listener && entry.raw !== listener) continue;
-      list.splice(i, 1);
-      if (list.length === 0) this.#events.delete(name);
-      if (this.#events.has("removeListener")) {
+    for (let i = raws.length - 1; i >= 0; i--) {
+      const removed = origins[i]!;
+      if (removed !== listener && raws[i] !== listener) continue;
+      if (raws.length === 1) {
+        this.#raw.delete(name);
+        this.#origin.delete(name);
+      } else {
+        this.#raw.set(name, raws.filter((_, j) => j !== i));
+        this.#origin.set(name, origins.filter((_, j) => j !== i));
+      }
+      if (this.#raw.has("removeListener")) {
         this.emit(
           "removeListener" as EventNames<T, "removeListener">,
-          ...([name, entry.listener] as Args<T, "removeListener">),
+          ...([name, removed] as Args<T, "removeListener">),
         );
       }
       return;
@@ -237,9 +240,14 @@ export class EventEmitter<T extends EventMap<T> = any> {
   }
 
   removeAllListeners<E extends string | symbol>(eventName?: EventNames<T, E>): this {
-    if (!this.#events.has("removeListener")) {
-      if (eventName === undefined) this.#events.clear();
-      else this.#events.delete(eventName);
+    if (!this.#raw.has("removeListener")) {
+      if (eventName === undefined) {
+        this.#raw.clear();
+        this.#origin.clear();
+      } else {
+        this.#raw.delete(eventName);
+        this.#origin.delete(eventName);
+      }
       return this;
     }
     // With a `removeListener` listener there, each removal is reported, and
@@ -249,40 +257,53 @@ export class EventEmitter<T extends EventMap<T> = any> {
         if (name !== "removeListener") this.removeAllListeners(name as EventNames<T, E>);
       }
       this.removeAllListeners("removeListener" as EventNames<T, E>);
-      this.#events.clear();
+      this.#raw.clear();
+      this.#origin.clear();
       return this;
     }
-    const list = this.#events.get(eventName);
+    const list = this.#raw.get(eventName);
     if (list === undefined) return this;
-    for (let i = list.length - 1; i >= 0; i--) this.#remove(eventName, list[i]!.raw);
+    for (let i = list.length - 1; i >= 0; i--) this.#remove(eventName, list[i]!);
     return this;
   }
 
   emit<E extends string | symbol>(eventName: EventNames<T, E>, ...args: Args<T, E>): boolean {
     const name: string | symbol = eventName;
-    if (name === "error") {
-      const monitors = this.#events.get(kErrorMonitor);
-      if (monitors !== undefined) {
-        for (const entry of monitors.slice()) entry.raw.apply(this, args);
-      }
-      if (!this.#events.has("error")) {
-        const er: unknown = args.length > 0 ? args[0] : undefined;
-        if (er instanceof Error) throw er;
-        const err = new Error(`Unhandled error. (${inspectShort(er)})`);
-        throw err;
-      }
-    }
-    const list = this.#events.get(name);
+    const list = this.#raw.get(name);
+    if (name === "error") this.#erroring(list, args);
     if (list === undefined) return false;
-    for (const entry of list.slice()) {
-      const result: unknown = entry.raw.apply(this, args);
-      if (this.#capture && result instanceof Promise) {
+    if (this.#capture) {
+      this.#capturing(list, name, args);
+      return true;
+    }
+    for (let i = 0; i < list.length; i++) list[i]!.apply(this, args);
+    return true;
+  }
+
+  /// `errorMonitor` hears an `error` first, and one nothing listens for is
+  /// thrown.
+  #erroring(list: Fn[] | undefined, args: unknown[]): void {
+    const monitors = this.#raw.get(kErrorMonitor);
+    if (monitors !== undefined) {
+      for (let i = 0; i < monitors.length; i++) monitors[i]!.apply(this, args);
+    }
+    if (list !== undefined) return;
+    const er: unknown = args.length > 0 ? args[0] : undefined;
+    if (er instanceof Error) throw er;
+    throw new Error(`Unhandled error. (${inspectShort(er)})`);
+  }
+
+  /// The walk under `captureRejections`, the only one that looks at what a
+  /// listener answers.
+  #capturing(list: Fn[], name: string | symbol, args: unknown[]): void {
+    for (let i = 0; i < list.length; i++) {
+      const result: unknown = (list[i]! as (...a: unknown[]) => unknown).apply(this, args);
+      if (result instanceof Promise) {
         result.then(undefined, (reason: unknown) => {
           queueMicrotask(() => this.#rejected(reason, name, args));
         });
       }
     }
-    return true;
   }
 
   #rejected(reason: unknown, name: string | symbol, args: unknown[]): void {
@@ -295,33 +316,34 @@ export class EventEmitter<T extends EventMap<T> = any> {
   }
 
   listenerCount<E extends string | symbol>(eventName: EventNames<T, E>, listener?: Listener<T, E>): number {
-    const list = this.#events.get(eventName);
-    if (list === undefined) return 0;
-    if (listener === undefined) return list.length;
+    const raws = this.#raw.get(eventName);
+    const origins = this.#origin.get(eventName);
+    if (raws === undefined || origins === undefined) return 0;
+    if (listener === undefined) return raws.length;
     let n = 0;
-    for (const entry of list) {
-      if (entry.listener === (listener as Fn) || entry.raw === (listener as Fn)) n++;
+    for (let i = 0; i < raws.length; i++) {
+      if (origins[i] === (listener as Fn) || raws[i] === (listener as Fn)) n++;
     }
     return n;
   }
 
   listeners<E extends string | symbol>(eventName: EventNames<T, E>): Listener<T, E>[] {
-    const list = this.#events.get(eventName);
+    const list = this.#origin.get(eventName);
     if (list === undefined) return [];
-    return list.map((entry) => entry.listener as Listener<T, E>);
+    return list.map((f) => f as Listener<T, E>);
   }
 
   rawListeners<E extends string | symbol>(eventName: EventNames<T, E>): Listener<T, E>[] {
-    const list = this.#events.get(eventName);
+    const list = this.#raw.get(eventName);
     if (list === undefined) return [];
-    return list.map((entry) => entry.raw as Listener<T, E>);
+    return list.map((f) => f as Listener<T, E>);
   }
 
   eventNames(): (string | symbol)[] {
     const indices: [number, string][] = [];
     const strings: string[] = [];
     const symbols: symbol[] = [];
-    for (const name of this.#events.keys()) {
+    for (const name of this.#raw.keys()) {
       if (typeof name === "symbol") {
         symbols.push(name);
         continue;
