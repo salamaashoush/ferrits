@@ -350,6 +350,13 @@ export default EventEmitter;
 export const errorMonitor: typeof kErrorMonitor = kErrorMonitor;
 export const captureRejectionSymbol: typeof kRejection = kRejection;
 
+// What the module object holds under these names when it is loaded. node's
+// named exports of a builtin are taken then, so `EventEmitter.defaultMaxListeners
+// = 20` changes the class's and leaves these.
+export const defaultMaxListeners: number = 10;
+export const captureRejections: boolean = false;
+export const usingDomains: boolean = false;
+
 /// Node's `AbortError`, which is what an aborted `once` or `on` rejects
 /// with: not the signal's reason, which it carries as its `cause`.
 class AbortError extends Error {

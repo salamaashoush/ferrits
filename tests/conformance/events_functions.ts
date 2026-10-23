@@ -22,3 +22,9 @@ const ac2 = new AbortController();
 const d = addAbortListener(ac2.signal, () => console.log("aborted listener"));
 ac2.abort();
 d[Symbol.dispose](); console.log(EventEmitter.once === once, EventEmitter.on === on, EventEmitter.listenerCount === listenerCount);
+
+// The module's own values, taken when it was loaded.
+import events, { defaultMaxListeners, captureRejections, usingDomains } from "node:events";
+events.defaultMaxListeners = 20;
+console.log(defaultMaxListeners, events.defaultMaxListeners, captureRejections, usingDomains);
+events.defaultMaxListeners = 10;
