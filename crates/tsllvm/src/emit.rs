@@ -2132,7 +2132,16 @@ impl<'a> Emitter<'a> {
                 }
                 if names_local(b, o, |d| d.on_stack) {
                     // No count to drop, but the fields it holds are still let
-                    // go here, which is where the local's life ends.
+                    // go here, which is where the local's life ends. A frame
+                    // array's are its elements.
+                    if let Ty::Array(elem) = ty.inner()
+                        && crate::rc::runtime_counts(elem)
+                    {
+                        let (v, _) = self.operand(b, o);
+                        self.rt_used("ts_array_frame_release");
+                        self.line(format!("call void @ts_array_frame_release(ptr {v})"));
+                        return;
+                    }
                     let Some(owner) = self.layout_of(&ty) else { return };
                     let (fields, _) = self.layout_fields(&owner);
                     if fields.is_empty() {

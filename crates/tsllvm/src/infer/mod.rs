@@ -2377,6 +2377,10 @@ pub struct Analysis {
     /// Calls whose rest array the callee neither keeps nor resizes, so the
     /// caller packs it in its own frame rather than on the heap.
     pub stack_rest: HashSet<NodeId>,
+    /// `f.apply(t, list)` on a function value, whose list is read and never
+    /// kept: the lowering loads its elements into the call or copies them
+    /// into the callee's own rest array.
+    pub function_applies: HashSet<NodeId>,
     /// One instantiation of a program-declared extension per receiver type:
     /// the surface, the member and the receiver, to the key its signature is
     /// filed under in `fns`.

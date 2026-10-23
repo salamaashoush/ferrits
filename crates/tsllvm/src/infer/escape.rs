@@ -636,6 +636,23 @@ impl<'a> Infer<'a> {
                 scope: inst.scope,
             });
         }
+        // A method with type parameters of its own is a member per set of
+        // them, the declaration's body under the scope that instance was
+        // typed in: `emit<"data">` is read for what it does with its rest.
+        for inst in &self.a.method_instances {
+            if inst.file != self.file {
+                continue;
+            }
+            let Some(sig) = self.a.classes.get(&inst.class).and_then(|ci| ci.methods.get(&inst.member)) else {
+                continue;
+            };
+            let found = top.iter().filter_map(|t| t.as_class()).flat_map(|(c, _)| c.body.body.iter()).find_map(|el| match el {
+                ClassElement::MethodDefinition(m) if m.node_id() == inst.node => Some(&*m.value),
+                _ => None,
+            });
+            let Some(f) = found.filter(|f| f.body.is_some()) else { continue };
+            out.push(Callable { key: sig.ll_name.clone(), file: self.file, func: f, ret: sig.ret.clone(), scope: inst.scope });
+        }
         // An instance of a generic class is the declaration's members under
         // the instance's scope, filed under the instance's keys, which is
         // what a call through a value of it resolves to.
@@ -1342,6 +1359,14 @@ impl<'a> Infer<'a> {
             u.push(Site::Rest(c.node_id()));
         }
         match &c.callee {
+            // An array method that reads its receiver and builds whatever it
+            // answers anew keeps nothing of the receiver: `args.slice()` is a
+            // second array, and the first is still the frame's.
+            Expression::StaticMemberExpression(m)
+                if self.reads_array_receiver(&m.object, m.property.name.as_str()) =>
+            {
+                self.esc_expr(&m.object, sc, false)
+            }
             Expression::StaticMemberExpression(m) => {
                 self.esc_expr(&m.object, sc, sum.keeps_this)
             }
@@ -1352,11 +1377,24 @@ impl<'a> Infer<'a> {
             }
             other => self.esc_expr(other, sc, true),
         }
+        let applied = self.a.function_applies.contains(&c.node_id());
         for (i, a) in c.arguments.iter().enumerate() {
             if let Some(x) = a.as_expression() {
-                self.esc_expr(x, sc, sum.keeps(i));
+                self.esc_expr(x, sc, sum.keeps(i) && !(applied && i == 1));
             }
         }
+    }
+
+    /// Whether `object.method(...)` is one of the array methods that only
+    /// read the array they are called on, on a binding typed as an array.
+    fn reads_array_receiver(&self, object: &Expression<'a>, method: &str) -> bool {
+        const READS: &[&str] = &[
+            "slice", "at", "indexOf", "lastIndexOf", "includes", "join", "concat", "keys", "values",
+            "entries", "toString", "toReversed", "toSorted", "toSpliced", "with",
+        ];
+        let Expression::Identifier(id) = object else { return false };
+        READS.contains(&method)
+            && self.sym_of(id).and_then(|s| self.a.var_ty.get(&s)).is_some_and(|t| matches!(t.inner(), Ty::Array(_)))
     }
 
     fn call_summary(&self, c: &'a CallExpression<'a>, sums: &Summaries) -> Escapes {
@@ -1394,7 +1432,17 @@ impl<'a> Infer<'a> {
         // A call to a generic function reaches the instantiation the checker
         // picked, which is a body under a key of its own.
         if let Some(key) = self.a.call_target.get(&(self.scope, c.node_id())) {
-            return self.a.fns.get(key).map(|sig| sig.ll_name.clone());
+            if let Some(sig) = self.a.fns.get(key) {
+                return Some(sig.ll_name.clone());
+            }
+            // A generic method's instance, which is a member rather than a
+            // function, and one body only where one class registered it.
+            let mut owners = self.a.method_instances.iter().filter(|m| m.member == *key);
+            let first = owners.next()?;
+            if owners.any(|m| m.class != first.class) {
+                return None;
+            }
+            return self.a.classes.get(&first.class)?.methods.get(key).map(|sig| sig.ll_name.clone());
         }
         match &c.callee {
             Expression::Identifier(id) => {

@@ -262,6 +262,17 @@ __attribute__((noinline)) static void array_free(TsArray *a) {
   else tsi_array_free_blocks(a);
 }
 
+// What a frame array holds, let go where the frame's local dies. The array
+// itself is the frame's, a count of zero, and nothing frees it; what it was
+// packed with are references of their own, which `array_free` would have
+// released had the array been on the heap.
+void ts_array_frame_release(TsArray *a) {
+  if (!a || !a->eops || !a->eops->drop) return;
+  void (*drop)(void *) = a->eops->drop;
+  const char *at = a->data;
+  for (int64_t i = 0, n = a->len; i < n; i++, at += a->elem_size) drop(ts_load_ptr(at));
+}
+
 /// Every element a new array copied out of an existing one is a second
 /// reference to the same value, so it needs a count of its own. The
 /// destination's own `eops` decides, not the source's: an array that will not

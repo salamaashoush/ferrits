@@ -4549,6 +4549,9 @@ impl<'a> Infer<'a> {
         // refused.
         let drops_this =
             matches!(m.name, "call" | "apply") && matches!(recv.inner(), Ty::Fn(_));
+        if drops_this && m.name == "apply" {
+            self.a.function_applies.insert(c.node_id());
+        }
         let type_args: Vec<Ty> = match &c.type_arguments {
             Some(a) => a.params.iter().map(|t| self.resolve(t)).collect(),
             None => Vec::new(),
@@ -5121,6 +5124,9 @@ impl<'a> Infer<'a> {
         // was. Every other reading of it there stays refused.
         let drops_this = matches!(prop.as_str(), "call" | "apply")
             && matches!(recv.inner(), Ty::Fn(_));
+        if drops_this && prop == "apply" {
+            self.a.function_applies.insert(c.node_id());
+        }
         for (i, arg) in c.arguments.iter().enumerate() {
             // A spread stands for however many arguments it holds, so only
             // a variadic member can take one, and what it holds has to be

@@ -214,11 +214,9 @@ impl<'s> ArgumentPack<'s> {
             Ty::Array(elem) => {
                 // The array is the frame's only where it is built here from
                 // the written arguments, whole: a spread has already made it
-                // on the heap and pushed into it. Its elements have to be
-                // uncounted, since nothing releases what a frame array holds.
-                let array = if self.frame && self.array.is_none() && self.dynamic.is_none()
-                    && !crate::rc::runtime_counts(elem)
-                {
+                // on the heap and pushed into it. Counted elements are let go
+                // where the frame's local dies (`ts_array_frame_release`).
+                let array = if self.frame && self.array.is_none() && self.dynamic.is_none() {
                     b.into_temp(
                         RValue::Array {
                             elem: (**elem).clone(), elem_repr: b.elem_r(elem),
