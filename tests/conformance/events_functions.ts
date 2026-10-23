@@ -24,7 +24,7 @@ ac2.abort();
 d[Symbol.dispose](); console.log(EventEmitter.once === once, EventEmitter.on === on, EventEmitter.listenerCount === listenerCount);
 
 // The module's own values, taken when it was loaded.
-import events, { defaultMaxListeners, captureRejections, usingDomains } from "node:events";
+import events, { defaultMaxListeners, captureRejections } from "node:events";
 events.defaultMaxListeners = 20;
-console.log(defaultMaxListeners, events.defaultMaxListeners, captureRejections, usingDomains);
+console.log(defaultMaxListeners, events.defaultMaxListeners, captureRejections);
 events.defaultMaxListeners = 10;

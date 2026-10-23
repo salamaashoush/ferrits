@@ -4764,11 +4764,11 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Assign(Place::Local(out), test));
         self.terminate(Term::Goto(join));
         self.start(join);
-        return Ok((
+        Ok((
             RValue::Use(Operand::Copy(Place::Local(out))),
             Ty::Bool,
             Repr::Int,
-        ));
+        ))
     }
 
     fn instance_tag_test(

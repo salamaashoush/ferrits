@@ -2870,10 +2870,10 @@ impl<'a> Infer<'a> {
                     }
                     match found {
                         Some(owner) => (owner, target),
-                        None => (cname.clone(), prop),
+                        None => (cname, prop),
                     }
                 }
-                None => (cname.clone(), prop),
+                None => (cname, prop),
             };
             let sig = self.a.classes.get(&owner).and_then(|ci| ci.methods.get(&prop)).cloned();
             let Some(sig) = sig else { return self.rp_args(c) };
