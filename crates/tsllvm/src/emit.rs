@@ -7754,11 +7754,21 @@ impl<'a> Emitter<'a> {
             // The same walk `Callee::Bound` makes, stopping at the entry
             // rather than calling it: the table out of field 1 of the witness,
             // and the slot after the ownership and identity header.
-            RValue::Tuple { shape, items, length } => {
-                let size = self.layout_size(&FieldOwner::Tuple(*shape));
-                self.rt_used("ts_alloc");
+            RValue::Tuple { shape, items, length, on_stack } => {
                 let obj = self.t();
-                self.line(format!("{obj} = call ptr @ts_alloc(i64 {size})"));
+                if *on_stack {
+                    // The frame's, on the terms a frame object has: a zeroed
+                    // header that reads as persistent.
+                    let raw = self.t();
+                    let ty = format!("{{ [8 x i8], %T.{shape} }}");
+                    self.frame_allocas.push(format!("{raw} = alloca {ty}, align 16"));
+                    self.frame_allocas.push(format!("store [8 x i8] zeroinitializer, ptr {raw}"));
+                    self.line(format!("{obj} = getelementptr inbounds {ty}, ptr {raw}, i32 0, i32 1"));
+                } else {
+                    let size = self.layout_size(&FieldOwner::Tuple(*shape));
+                    self.rt_used("ts_alloc");
+                    self.line(format!("{obj} = call ptr @ts_alloc(i64 {size})"));
+                }
                 if let Some(k) = self.kind_word(&FieldOwner::Tuple(*shape)) {
                     let kp = self.t();
                     self.line(format!("{kp} = getelementptr inbounds i8, ptr {obj}, i64 -4"));

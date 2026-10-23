@@ -738,6 +738,17 @@ impl<'a> Infer<'a> {
                 },
             };
             let t = self.rest_param_ty(rest, t);
+            // A rest written as a tuple every element of which is required
+            // takes those parameters one by one as well, which is the shape
+            // `FnTy::spread_tuple_rest` gives the type it is written into.
+            if spread.is_none()
+                && let Ty::Tuple(parts) = &t
+                && parts.required_count() == parts.len()
+            {
+                let shape = self.tuple_shape(parts);
+                self.a.tuple_shape.insert(parts.to_vec(), shape);
+                spread = Some(parts.len());
+            }
             binds.push(t.clone());
             match (&t, spread) {
                 (Ty::Tuple(parts), Some(_)) => ptys.extend(parts.iter().cloned()),

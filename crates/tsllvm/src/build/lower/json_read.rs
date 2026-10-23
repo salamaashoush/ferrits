@@ -489,7 +489,7 @@ impl<'a> Builder<'a> {
                 }
                 let rest = self.rt_call("ts_json_read_arr_rest", vec![cursor.clone(), Operand::Copy(Place::Local(more))], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(rest));
-                (RValue::Tuple { shape, items: fields, length: Operand::Copy(Place::Local(count)) }, inner.clone(), Repr::F64)
+                (RValue::Tuple { shape, items: fields, length: Operand::Copy(Place::Local(count)), on_stack: false }, inner.clone(), Repr::F64)
             }
             Ty::Sum(sum) => {
                 let members = self.a.sums[*sum as usize].members.clone();

@@ -1650,7 +1650,7 @@ impl<'a> Builder<'a> {
                     let (rv, _, _) = self.convert(rv, vt, vr, &held, Repr::F64);
                     let value = self.into_temp(rv, held, Repr::F64);
                     let shape = self.a.tuple_shape[parts.as_slice()];
-                    let pair = RValue::Tuple { shape, items: vec![name, value], length: Operand::Const(Const::Int(2)) };
+                    let pair = RValue::Tuple { shape, items: vec![name, value], length: Operand::Const(Const::Int(2)), on_stack: false };
                     self.into_temp(pair, elem.clone(), Repr::F64)
                 }
                 _ => {

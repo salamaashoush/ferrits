@@ -60,7 +60,7 @@ impl<'a> Builder<'a> {
         }
         let shape = self.a.tuple_shape[items.as_slice()];
         let length = self.into_temp(RValue::Len(source), Ty::Num, Repr::Int);
-        let value = self.into_temp(RValue::Tuple { shape, items: fields, length }, result, Repr::F64);
+        let value = self.into_temp(RValue::Tuple { shape, items: fields, length, on_stack: false }, result, Repr::F64);
         self.terminate(Term::Return(Some(value)));
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
     }

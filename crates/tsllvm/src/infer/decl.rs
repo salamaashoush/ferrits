@@ -7053,7 +7053,7 @@ impl<'a> Infer<'a> {
                 // a plain closure and the function stored there was called
                 // with no object at all.
                 sig.this_param = self.declared_receiver(f.this_param.as_deref()).map(Arc::new);
-                Ty::Fn(Arc::new(sig))
+                Ty::Fn(Arc::new(sig.spread_tuple_rest()))
             }
             // Every union goes through one place. `T | null`, a set of
             // string literals and a discriminated union of object types each

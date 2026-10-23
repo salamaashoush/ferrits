@@ -209,7 +209,8 @@ impl<'s> ArgumentPack<'s> {
                 for ty in parts.iter().skip(self.items.len()) {
                     self.items.push(zero_of(ty, Repr::F64));
                 }
-                b.into_temp(RValue::Tuple { shape, items: self.items, length }, rest.clone(), Repr::F64)
+                let on_stack = self.frame && self.dynamic.is_none();
+                b.into_temp(RValue::Tuple { shape, items: self.items, length, on_stack }, rest.clone(), Repr::F64)
             }
             Ty::Array(elem) => {
                 // The array is the frame's only where it is built here from
@@ -967,6 +968,15 @@ impl<'a> Builder<'a> {
             let Ty::Class(cls) = self.node_ty(pf.object.node_id()).inner().clone() else {
                 return err(self.file, pf.span, format!("`{name}` is only on a class"));
             };
+            // A method with type parameters of its own, under the instance
+            // checking chose for this call.
+            let name = self
+                .a
+                .call_target
+                .get(&(self.scope, c.node_id()))
+                .filter(|k| self.a.classes.get(&cls).is_some_and(|ci| ci.methods.contains_key(*k)))
+                .cloned()
+                .unwrap_or(name);
             let Some(sig) = self.a.classes.get(&cls).and_then(|ci| ci.methods.get(&name)).cloned()
             else {
                 // On `this` only: a declined direct call falls through to the

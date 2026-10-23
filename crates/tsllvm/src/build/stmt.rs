@@ -696,7 +696,7 @@ impl<'a> Builder<'a> {
                         let length = self.tuple_length(&src, &items);
                         let length = self.bounded_tail_length(length, at, parts.len());
                         let tup_ty = Ty::Tuple(parts);
-                        let rv = RValue::Tuple { shape, items: fields, length };
+                        let rv = RValue::Tuple { shape, items: fields, length, on_stack: false };
                         let v = self.into_temp(rv, tup_ty.clone(), Repr::F64);
                         self.bind_pattern(&rest.argument, v, &tup_ty, Repr::F64)?;
                         return Ok(());

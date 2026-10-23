@@ -1419,6 +1419,31 @@ impl FnTy {
         FnTy { properties: None, params, ret, construct: false, callable_constructor: false, abstract_construct: false, min_args, rest, overloads: None, any: false, this_param: None }
     }
 
+    /// `(...args: [A, B]) => R` held as the `(a: A, b: B) => R` it is to
+    /// TypeScript, so a closure of it takes its arguments one by one rather
+    /// than as a tuple built for each call and taken apart in the callee.
+    /// That is what a generic `(...args: A) => void` instantiated at a tuple
+    /// is, which an emitter's typed listener list is. A tuple with an
+    /// optional element stays packed: its length is part of what it says.
+    pub fn spread_tuple_rest(mut self) -> FnTy {
+        if !self.rest || self.any {
+            return self;
+        }
+        let Some(Ty::Tuple(parts)) = self.params.last() else { return self };
+        if parts.required_count() != parts.len() {
+            return self;
+        }
+        let parts = parts.clone();
+        let fixed = self.params.len() - 1;
+        self.params.pop();
+        self.params.extend(parts.as_slice().iter().cloned());
+        if self.min_args >= fixed {
+            self.min_args = fixed + parts.len();
+        }
+        self.rest = false;
+        self
+    }
+
     /// `Function`: everything in, packed into one array, and a tagged word
     /// out. Every function is assignable to it and a call through one is
     /// checked against nothing, which is what the name means in TypeScript.

@@ -896,7 +896,7 @@ impl<'a> Infer<'a> {
         let mut f = FnTy::new(params, ret);
         f.min_args = s.min_args;
         f.rest = s.rest;
-        Ok(f)
+        Ok(f.spread_tuple_rest())
     }
 }
 

@@ -1058,6 +1058,27 @@ uncounted elements, since nothing releases what a frame array holds; a
 `...names: string[]` stays on the heap. With the array in the frame the
 callee inlines and the loop over two elements unrolls, and the row is 1.0 ms.
 
+A rest typed as a tuple is the same site and packs `RValue::Tuple { on_stack:
+true }`, an `alloca` of the tuple's layout behind a zeroed header, its
+counted elements released where the local dies as a frame object's fields
+are. `emit(name, ...args: Args<T, E>)` on a typed emitter is that call, once
+per emit.
+
+**`(...args: [A, B]) => R` is `(a: A, b: B) => R`.** TypeScript treats the two
+as one type, and a generic `(...args: A) => void` instantiated at a tuple is
+the first spelling: an emitter's typed listener list. Held as written, every
+call through one built a tuple for the callee to take apart, and every
+positional listener stored into it went through an adapter that did the
+taking apart. `FnTy::spread_tuple_rest` holds a function *type* whose rest is
+a tuple of required elements as the positional one, and a lambda whose rest
+is such a tuple takes its parameters one by one and builds the tuple as its
+body starts (`Lambda::spread_rest`, which an unannotated rest already used).
+A tuple with an optional element stays packed, since its length is part of
+what it says. A declared `function f(...args: [A, B])` keeps its packed entry
+and is adapted where it is held as a value. Together with the frame tuple, a
+typed `emit` went from 273 instructions to 218, against 206 for
+`runtime/emitter.c`, and from 7.8 ns to 6.6 against its 7.0.
+
 `benchmarks/values/written.ts` is all of that in one loop, and it runs in the
 same 4 ms as the arithmetic with no objects in it, against 42 ms under node.
 `benchmarks/values/` is the three programs beside it: the chain, the same

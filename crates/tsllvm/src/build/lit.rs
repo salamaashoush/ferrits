@@ -126,7 +126,7 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Assign(Place::Local(count), RValue::Use(length)));
         self.terminate(Term::Goto(counted));
         self.start(counted);
-        let tuple = RValue::Tuple { shape, items: fields, length: Operand::Copy(Place::Local(count)) };
+        let tuple = RValue::Tuple { shape, items: fields, length: Operand::Copy(Place::Local(count)), on_stack: false };
         Ok(self.into_temp(tuple, Ty::Tuple(items.clone()), Repr::F64))
     }
 
@@ -3025,7 +3025,7 @@ impl<'a> Builder<'a> {
                 for want in items.iter().skip(fields.len()) {
                     fields.push(zero_of(want, Repr::F64));
                 }
-                return Ok((RValue::Tuple { shape, items: fields, length }, ty, Repr::F64));
+                return Ok((RValue::Tuple { shape, items: fields, length, on_stack: false }, ty, Repr::F64));
             }
             for (i, el) in a.elements.iter().enumerate() {
                 let Some(e) = el.as_expression() else {
@@ -3048,7 +3048,7 @@ impl<'a> Builder<'a> {
                 fields.push(zero_of(want, Repr::F64));
             }
             let length = Operand::Const(Const::Int(a.elements.len() as i64));
-            return Ok((RValue::Tuple { shape, items: fields, length }, ty, Repr::F64));
+            return Ok((RValue::Tuple { shape, items: fields, length, on_stack: false }, ty, Repr::F64));
         }
         let Ty::Array(elem) = ty.inner().clone() else {
             return err(self.file, a.span, "an array literal of this type is not supported yet in the MIR builder");

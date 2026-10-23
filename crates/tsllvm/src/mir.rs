@@ -1430,7 +1430,9 @@ pub enum RValue {
         /// here: reading it at construction time read freed memory.
         spread: Vec<(Operand, Vec<(u32, u32)>)>,
     },
-    Tuple { shape: u32, items: Vec<Operand>, length: Operand },
+    /// `on_stack` is a rest the callee neither keeps nor resizes, packed in
+    /// the caller's frame as a frame array is.
+    Tuple { shape: u32, items: Vec<Operand>, length: Operand, on_stack: bool },
     /// Reading a field, an index, or a length.
     Load(Place),
     Len(Operand),
@@ -2079,7 +2081,7 @@ impl std::fmt::Display for RValue {
             RValue::IfaceIdentity(o) => write!(f, "witnessed {o}"),
             RValue::SumGet { value, ty, .. } => write!(f, "sumget {value} as {ty}"),
             RValue::SumRetag { value, .. } => write!(f, "retag {value}"),
-            RValue::Tuple { items, .. } => write!(f, "({})", join(items)),
+            RValue::Tuple { items, on_stack, .. } => write!(f, "{}({})", if *on_stack { "frame " } else { "" }, join(items)),
             RValue::Load(p) => write!(f, "{p}"),
             RValue::Len(o) => write!(f, "len {o}"),
             RValue::Member { of, func, slot, .. } => write!(f, "member {func}[{slot}] of {of}"),
@@ -2152,7 +2154,7 @@ impl RValue {
     /// A full tuple. Partial constructions carry their actual length explicitly.
     pub fn tuple(shape: u32, items: Vec<Operand>) -> Self {
         let length = Operand::Const(Const::Int(items.len() as i64));
-        Self::Tuple { shape, items, length }
+        Self::Tuple { shape, items, length, on_stack: false }
     }
 }
 

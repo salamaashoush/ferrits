@@ -2493,6 +2493,15 @@ impl<'a> Infer<'a> {
             let name = format!("#{}", pf.field.name);
             let recv = self.ty_at_opt(pf.object.node_id());
             if let Some(Ty::Class(cls)) = recv.map(|t| t.inner().clone()) {
+                // One with type parameters of its own, under the instance's
+                // name, which is what `call_target` holds.
+                let name = self
+                    .a
+                    .call_target
+                    .get(&(self.scope, c.node_id()))
+                    .filter(|k| self.a.classes.get(&cls).is_some_and(|ci| ci.methods.contains_key(*k)))
+                    .cloned()
+                    .unwrap_or(name);
                 let sig = self.a.classes.get(&cls).and_then(|ci| ci.methods.get(&name)).cloned();
                 if let Some(sig) = sig {
                     for (i, arg) in c.arguments.iter().enumerate() {

@@ -2722,7 +2722,8 @@ fn mark_frame_locals(body: &mut Body) {
             match rv {
                 RValue::New { on_stack: true, .. }
                 | RValue::Array { on_stack: true, .. }
-                | RValue::Object { on_stack: true, .. } => owns[i] = true,
+                | RValue::Object { on_stack: true, .. }
+                | RValue::Tuple { on_stack: true, .. } => owns[i] = true,
                 RValue::Use(o) => match o.place() {
                     Some(Place::Local(m)) => copies[i].push(*m),
                     _ => heap[i] = true,
@@ -2825,7 +2826,8 @@ fn mark_frame_locals(body: &mut Body) {
                 match rv {
                     RValue::New { on_stack, .. }
                     | RValue::Array { on_stack, .. }
-                    | RValue::Object { on_stack, .. } => *on_stack = false,
+                    | RValue::Object { on_stack, .. }
+                    | RValue::Tuple { on_stack, .. } => *on_stack = false,
                     _ => {}
                 }
             }

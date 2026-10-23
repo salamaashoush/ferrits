@@ -1786,7 +1786,7 @@ impl<'a> Builder<'a> {
             items.push(self.into_temp(rv, ty, Repr::F64));
         }
         let whole = Ty::Tuple(crate::ty::TupleTy::required(parts));
-        let tuple = self.into_temp(RValue::Tuple { shape, items, length }, whole.clone(), Repr::F64);
+        let tuple = self.into_temp(RValue::Tuple { shape, items, length, on_stack: false }, whole.clone(), Repr::F64);
         self.bind_pattern(target, tuple, &whole, Repr::F64)
     }
 
@@ -1988,7 +1988,7 @@ impl<'a> Builder<'a> {
                 self.adapter_argument(input, start + i, ty, !ty.is_opt(), Repr::F64)
             ).collect();
             let length = self.bounded_tail_length(Operand::Copy(Place::Local(input.count)), start, parts.len());
-            return self.into_temp(RValue::Tuple { shape, items, length }, want.clone(), Repr::F64);
+            return self.into_temp(RValue::Tuple { shape, items, length, on_stack: false }, want.clone(), Repr::F64);
         }
         let Ty::Array(elem) = want else { unreachable!("a checked rest is a tuple or array") };
         let elem_repr = self.elem_r(elem);

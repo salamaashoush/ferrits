@@ -594,7 +594,7 @@ impl<'a> Builder<'a> {
                     let length = self.tuple_length(&src, &items);
                     let length = self.bounded_tail_length(length, at, parts.len());
                     let tail = Ty::Tuple(parts);
-                    let value = self.into_temp(RValue::Tuple { shape, items: fields, length }, tail.clone(), Repr::F64);
+                    let value = self.into_temp(RValue::Tuple { shape, items: fields, length, on_stack: false }, tail.clone(), Repr::F64);
                     return self.assign_pattern(&rest.target, value, &tail, Repr::F64);
                 }
                 let Ty::Array(elem) = src_ty.inner().clone() else {

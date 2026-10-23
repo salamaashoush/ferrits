@@ -120,7 +120,7 @@ impl<'a> Builder<'a> {
                 self.start_entry(entry);
                 let tuple = self.into_temp(RValue::Tuple { shape,
                     items: vec![Operand::Copy(Place::Local(key)), Operand::Copy(Place::Local(val))],
-                    length: Operand::Const(Const::Int(2)) }, pair, Repr::F64);
+                    length: Operand::Const(Const::Int(2)), on_stack: false }, pair, Repr::F64);
                 self.terminate(Term::Return(Some(tuple)));
                 let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
                 self.swap_in(saved);

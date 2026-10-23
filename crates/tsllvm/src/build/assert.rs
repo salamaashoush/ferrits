@@ -272,7 +272,7 @@ impl<'a> Builder<'a> {
                 fields.push(self.read_asserted(plan, held, held_ty, Repr::F64, ty, Repr::F64)?);
             }
             let length = Operand::Const(Const::Int(items.len() as i64));
-            let tuple = RValue::Tuple { shape, items: fields, length };
+            let tuple = RValue::Tuple { shape, items: fields, length, on_stack: false };
             return Ok(self.into_temp(tuple, want.clone(), Repr::F64));
         }
         let (Ty::Array(elem), Ty::Tuple(items)) = (got.inner().clone(), want.inner().clone()) else {
@@ -327,7 +327,7 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Assign(Place::Local(count), RValue::Use(length)));
         self.terminate(Term::Goto(counted));
         self.start(counted);
-        let tuple = RValue::Tuple { shape, items: fields, length: Operand::Copy(Place::Local(count)) };
+        let tuple = RValue::Tuple { shape, items: fields, length: Operand::Copy(Place::Local(count)), on_stack: false };
         Ok(self.into_temp(tuple, want.clone(), Repr::F64))
     }
 
