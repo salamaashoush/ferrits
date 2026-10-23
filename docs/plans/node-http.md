@@ -86,10 +86,36 @@ Landed with the probe:
   declaration and reached from the bare name, an import and every other
   instantiation (`generic_class_statics.ts` and its modules twin).
 
+`lib/node/events.ts` is node's `EventEmitter` and the module's functions,
+`tests/conformance/events_emitter.ts` and `events_functions.ts` holding them
+to node. Writing it found these, each fixed with a fixture of its own:
+
+- `export default Plain;` exported a variable holding the constructor, so
+  `instanceof` and generic `new` over a default import failed.
+- A generic method's integer `number` was read as a double's bits.
+- `any[]` was refused where `unknown[]` is declared.
+- `then(undefined, g)` was refused.
+- `keyof T & string` was refused, primitives not meeting in `&`.
+- `x.constructor` on a class with subclasses threw.
+- `process.emitWarning` wrote at the call, not on the next tick.
+- A read off `any` answered `undefined` for a class instance's field, an
+  error's `message` included; `catch (e: any)` was typed `unknown`.
+- `Promise.resolve(literal)` did not take `T` from the wanted type.
+- A call through a static field holding a function was not typed.
+- A library interface's `[Symbol.dispose]` was keyed differently from a
+  literal's.
+- `for...of` and `for await` did not walk an iterator written by hand.
+
+Left from it, outside this area and noted for after: `using` and a
+`[Symbol.dispose]()` call over a structural type rather than a class;
+reading a well-known-symbol method as a value (`typeof d[Symbol.dispose]`);
+and a class being assignable where `AsyncIterableIterator<T>` is declared,
+which is lowered as the builtin async generator, so `events.on` answers its
+own iterator class. `EventEmitterAsyncResource` and the `EventTarget` halves
+of `once`, `on` and `getEventListeners` are not built.
+
 Next:
 
-- **`lib/node/events.ts`**, node's `EventEmitter` written against the shape
-  above, with `NODE_SOURCES` rows for `node:events` and `events`.
 - **The builtin emitters are `EventEmitter`s.** `net.Socket`, `http.Server`
   and the others keep their closed event tables in
   `crates/tsllvm/src/api/event.rs` for speed, and are still assignable to

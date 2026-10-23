@@ -8,7 +8,7 @@ well: a name looked up at run time, an arguments array built per emit, and a
 state machine spread over closures that share the object. This area is how
 that surface is built here anyway, for `node:net`, `node:dgram`, `node:http`'s
 server and client, the `ws` package's server, WebSockets, server-sent events
-and `EventTarget`, without a general `EventEmitter` under any of it. The one
+and `EventTarget`, without the general `EventEmitter` under any of it. The one
 decision the rest follows from is that **an event's listener signature is a
 function of the receiver's type and the name written at the call**, both of
 which the compiler can see. Every builtin emitter has a closed set of event
@@ -261,26 +261,32 @@ it is what decides the listener's parameters", followed by the same list. A
 computed name has no decidable listener signature, which is the rule the rest
 of this compiler follows and is what makes the table usable at all.
 
-What that means for `node:events` is that a general `EventEmitter` is declared
-and not built. `crates/tsllvm/src/api/events.rs` declares `on`, `off`, `once`
-and `emit` as `Todo` and `events.once` beside them; `new EventEmitter()` is
-answered "`EventEmitter` is declared but not implemented yet", and
-`class Thing extends EventEmitter {}` is "unknown base class `EventEmitter`".
-The listener machinery is not what it waits on: `runtime/emitter.c` is exactly
-what a user class would use. Nor, any longer, is the cycle, which used to be
-the stated reason: the builtin emitters have the same cycle and break it at
-their terminal state, and the collector in `crates/tsllvm/src/cycle.rs` now
-walks through a closure to its environment for the `EventTarget` case below.
-What it waits on is the typing. Every event here has a name known at compile
-time and a signature to go with it; `emitter.on(anything)` over a user type
-has an open set of names and no signature for any of them, so what a listener
-would be handed has no answer. The shape that would work is the one
-`@types/node` has modelled since node 20, the events declared in the type:
-`class S extends EventEmitter<{ data: [Uint8Array]; close: [] }>`. Until that
-is built, a program reaching for the general one is told so by name, and the
-surfaces that were said to need it first, `http.ClientRequest`, `WebSocket`,
-`stream.Readable` and `stream.Writable`, each turned out to have a closed set
-when it was checked rather than assumed.
+`node:events` itself is the general one, and it is TypeScript rather than
+this table: `lib/node/events.ts`, a `NODE_SOURCES` row for `node:events` and
+`events`. The open set of names a user emitter has is typed the way
+`@types/node` has modelled it since node 20, the events declared in the
+type, `class S extends EventEmitter<{ data: [Uint8Array]; close: [] }>`, and
+an emitter declared with no map takes any name and any arguments, its
+listeners `(...args: any[]) => void`. The class keeps a list of listeners per
+name in a `Map`, walks a copy of it per `emit`, and does the rest in node's
+order from node's `lib/events.js`: `newListener` before a listener is added,
+`removeListener` after it is gone, a `once` wrapper `rawListeners` answers,
+`errorMonitor` ahead of an `error` and an unhandled one thrown, the listener
+limit's warning naming `this.constructor.name`, `captureRejections`, and
+`eventNames` in `Reflect.ownKeys` order (array indices, then strings, then
+symbols). `once` and `on` are functions of the module and statics of the
+class, the same function objects, and `on` listens from the call: its
+iterator is a class of the module that `for await` walks by the iterator
+protocol and closes through `return()` at a `break`.
+
+What making it a library cost was compiler mechanisms rather than anything
+about events: a generic method answering the receiver's class for `this`,
+`instanceof` over a generic class asked of every instantiation, a generic
+class's statics shared by one home instantiation, a literal method's
+contextual `this`, `apply` over a tuple, and the iterator protocol. The
+builtin emitters keep their closed tables; how one of them is also an
+`EventEmitter` a program can pass where one is wanted is
+[the plan](../plans/node-http.md)'s next step.
 
 ## `dns`: a stub resolver rather than c-ares
 
@@ -917,9 +923,8 @@ A `net.Socket` lacks `ref`, `unref`, `setEncoding` (refused for the reason
 `IncomingMessage`'s is) and a Unix domain `path`; `allowHalfOpen` is refused
 with why.
 
-A general `EventEmitter` is declared and not built, for the typing reason in
-the section on it: an open set of names with no signature for any of them.
-`events.once` is declared and not built with it.
+`EventEmitterAsyncResource` and the `EventTarget` halves of `once`, `on` and
+`getEventListeners` are not built; `node:events` is otherwise whole.
 
 `WebSocketServer`'s `noServer` and `WebSocket` options are refused by decision
 with the reasons quoted above. Reading `ws.onmessage` and its three siblings
