@@ -106,6 +106,23 @@ to node. Writing it found these, each fixed with a fixture of its own:
   literal's.
 - `for...of` and `for await` did not walk an iterator written by hand.
 
+Listeners are held per name at the type the name's events carry, a
+`Slot<[number, string]>` beside the untyped lists `rawListeners` and
+`listeners` answer, so a typed `emit` calls each listener with its own
+arguments and allocates nothing (6.6 ns against `runtime/emitter.c`'s 7.0;
+[optimisations.md](../design/optimisations.md) has the mechanisms). A name
+reached through a wider type, `on(name as string)`, finds the slot made at
+another type and walks the untyped lists instead (`events_typed_slots.ts`).
+Two more compiler fixes came with it: a private method with type parameters
+of its own (`private_generic_method.ts`), and `includes` over functions by
+the identity `===` reads (`includes_function_identity.ts`).
+
+Two divergences found there are not fixed yet. A typed emitter is not
+assignable to `EventEmitter`, which is another instantiation, so `events.once`
+and `events.on` refuse one. And `f.apply(t, args)` on a closure whose type has
+no `this` drops `t`, so a `function (this: E)` listener sees `undefined`
+where node hands it the emitter.
+
 Left from it, outside this area and noted for after: `using` and a
 `[Symbol.dispose]()` call over a structural type rather than a class;
 reading a well-known-symbol method as a value (`typeof d[Symbol.dispose]`);
