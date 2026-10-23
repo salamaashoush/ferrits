@@ -9155,7 +9155,11 @@ impl<'a> Infer<'a> {
         {
             self.constructed_base(&h.expression, h.type_arguments.as_deref(), name).0
         } else { None };
-        let base = match runtime_base.or_else(|| self.class_value(&h.expression)) {
+        // A generic base is instantiated at the arguments the heritage
+        // writes, before `class_value`, which answers a generic name with the
+        // instantiation holding its statics.
+        let generic_base = self.generic_class_value(&h.expression).is_some();
+        let base = match runtime_base.or_else(|| (!generic_base).then(|| self.class_value(&h.expression)).flatten()) {
             Some(k) => k,
             None => {
                 let Some(g) = self.generic_class_value(&h.expression) else {

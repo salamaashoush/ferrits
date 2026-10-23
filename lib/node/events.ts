@@ -153,7 +153,7 @@ export class EventEmitter<T extends EventMap<T> = any> {
     // Before it is added, so a `newListener` listener that registers for the
     // same name lands ahead of this one.
     if (this.#raw.has("newListener")) {
-      this.emit("newListener" as EventNames<T, "newListener">, ...([name, listener] as Args<T, "newListener">));
+      this.emit<"newListener">("newListener" as EventNames<T, "newListener">, ...([name, listener] as Args<T, "newListener">));
     }
     if (name === kErrorMonitor) this.#monitored = true;
     const raws = this.#raw.get(name) ?? [];
@@ -199,7 +199,7 @@ export class EventEmitter<T extends EventMap<T> = any> {
         this.#origin.set(name, origins.filter((_, j) => j !== i));
       }
       if (this.#raw.has("removeListener")) {
-        this.emit(
+        this.emit<"removeListener">(
           "removeListener" as EventNames<T, "removeListener">,
           ...([name, removed] as Args<T, "removeListener">),
         );
@@ -324,7 +324,7 @@ export class EventEmitter<T extends EventMap<T> = any> {
       (own as Fn).apply(this, [reason, name, ...args]);
       return;
     }
-    this.emit("error" as EventNames<T, "error">, ...([reason] as Args<T, "error">));
+    this.emit<"error">("error" as EventNames<T, "error">, ...([reason] as Args<T, "error">));
   }
 
   listenerCount<E extends string | symbol>(eventName: EventNames<T, E>, listener?: Listener<T, E>): number {
