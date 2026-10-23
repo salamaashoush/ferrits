@@ -82,6 +82,9 @@ pub(in crate::build) use stmt::is_using;
 enum Cleanup<'x> {
     Finally { block: &'x BlockStatement<'x>, unwind_depth: usize },
     Iterator { value: Operand, close: &'static str },
+    /// An iterator a program wrote by hand, whose `return()` a loop that
+    /// leaves before it is done calls where the class has one.
+    Return { value: Operand, class: String },
     /// A `using` binding, disposed at every way out of the scope that declared
     /// it. The stack is walked innermost first, which is the reverse
     /// declaration order the specification asks for.

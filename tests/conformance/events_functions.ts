@@ -1,6 +1,7 @@
 // `node:events`' functions: `once` resolving, rejecting on `error` and on an
-// abort, the listener queries, `setMaxListeners` and `addAbortListener`, and
-// the statics that are those same functions.
+// abort, `on` stepped by `for await` and closed by its `break`, the listener
+// queries, `setMaxListeners` and `addAbortListener`, and the statics that are
+// those same functions.
 import { EventEmitter, once, on, getEventListeners, getMaxListeners, setMaxListeners, listenerCount, addAbortListener } from "node:events";
 const e = new EventEmitter();
 setTimeout(() => e.emit("ready", 1, "a"), 1);
@@ -12,6 +13,8 @@ setTimeout(() => ac.abort(), 1);
 try { await once(e, "never", { signal: ac.signal }); } catch (err: any) { console.log(err.name, err.code, err.message); }
 setTimeout(() => { e.emit("tick", 1); e.emit("tick", 2); e.emit("tick", 3); }, 1);
 let n = 0;
+for await (const args of on(e, "tick")) { console.log("tick", args); if (++n === 3) break; }
+console.log(e.listenerCount("tick"), e.listenerCount("error"));
 e.on("z", () => {});
 console.log(getEventListeners(e, "z").length, getMaxListeners(e), listenerCount(e, "z"));
 setMaxListeners(4, e); console.log(e.getMaxListeners());

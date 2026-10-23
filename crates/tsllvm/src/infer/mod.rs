@@ -832,9 +832,46 @@ impl Analysis {
         let elem = match &result {
             Ty::Gen(elem, ..) | Ty::Iter(elem) if !asynchronous => (**elem).clone(),
             Ty::AsyncGen(elem) if asynchronous => (**elem).clone(),
+            Ty::Class(it) => self.protocol_element(it, asynchronous)?,
             _ => return None,
         };
         Some((sig, elem))
+    }
+
+    /// What an iterator a program wrote by hand hands over: the `value` of
+    /// the `IteratorResult` its `next()` answers where it is not done, and
+    /// for an asynchronous one, of the promise of one.
+    pub fn protocol_element(&self, class: &str, asynchronous: bool) -> Option<Ty> {
+        let sig = self.classes.get(class)?.methods.get("next")?;
+        if sig.min_args != 0 {
+            return None;
+        }
+        let result = sig.call_result();
+        let result = match result.inner() {
+            Ty::Promise(r) if asynchronous => (**r).clone(),
+            _ if asynchronous => return None,
+            _ => result,
+        };
+        self.iterator_result_value(&result)
+    }
+
+    /// The `value` an `IteratorResult` holds in the arm that is not done:
+    /// `IteratorYieldResult<T>`'s, which is the union's arm whose `done` is
+    /// not the literal `true`.
+    pub fn iterator_result_value(&self, result: &Ty) -> Option<Ty> {
+        let members: Vec<Ty> = match result.inner() {
+            Ty::Union(u) => self.unions.get(*u as usize)?.members.iter().map(|(_, o)| self.member_ty(o)).collect(),
+            Ty::Sum(_) => self.tagged_members(result.inner())?,
+            other => vec![other.clone()],
+        };
+        members.iter().find_map(|m| {
+            let (Ty::Shape(i) | Ty::Iface(i)) = m else { return None };
+            let shape = self.shapes.get(*i as usize)?;
+            if shape.field("done").is_some_and(|(_, f)| f.ty == Ty::BoolLit(true)) {
+                return None;
+            }
+            shape.field("value").map(|(_, f)| f.ty.clone())
+        })
     }
 
     /// Whether a store into a value of this type may be a store into a

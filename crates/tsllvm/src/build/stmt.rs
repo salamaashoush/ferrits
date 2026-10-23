@@ -1458,6 +1458,166 @@ impl<'a> Builder<'a> {
         Ok(Some((held, elem, out)))
     }
 
+    /// A method of no arguments called on an iterator the program wrote,
+    /// where its class has one: `next()` each turn and `return()` on the way
+    /// out.
+    fn protocol_call(&mut self, recv: &Operand, class: &str, name: &str) -> R<Option<(RValue, Ty)>> {
+        let Some(sig) = self.a.classes.get(class).and_then(|ci| ci.methods.get(name)).cloned() else {
+            return Ok(None);
+        };
+        let member = crate::infer::VSlot::Method(name.to_string());
+        let func = match self.virtual_slot(class, &member) {
+            Some(slot) => Callee::Virtual { recv: recv.clone(), class: class.to_string(), slot },
+            None => Callee::Static(self.exact_impl(class, &member).unwrap_or_else(|| sig.ll_name.clone())),
+        };
+        let packed = self.lower_arguments(&[], self.span, &sig.params, &sig.param_repr, sig.rest, false)?;
+        let mut args = self.named_arguments(packed, &sig);
+        args.insert(0, recv.clone());
+        let out = sig.call_result();
+        Ok(Some((self.call_with(func, args, out.clone(), Repr::F64), out)))
+    }
+
+    /// `return()` on a loop's way out before the iterator said it was done,
+    /// with what it answers let go. Not awaited where it is asynchronous,
+    /// which is what the loops over an async generator here already do with
+    /// the step that abandons one.
+    fn protocol_return(&mut self, iter: &Operand, class: &str) -> R<()> {
+        if let Some((rv, ty)) = self.protocol_call(iter, class, "return")? {
+            let held = self.into_temp(rv, ty, Repr::F64);
+            self.emit(StmtKind::Eval(RValue::Use(held)));
+        }
+        Ok(())
+    }
+
+    /// One field of an `IteratorResult`, whichever of its arms the value is.
+    fn iterator_result_field(&mut self, result: Operand, ty: &Ty, field: &str, want: &Ty, repr: Repr) -> R<Operand> {
+        let read = |b: &mut Self, value: Operand, member: Ty| -> R<(RValue, Ty, Repr)> {
+            let held = match &member {
+                Ty::Shape(i) | Ty::Iface(i) => b.a.shapes[*i as usize].field(field).map(|(_, f)| f.ty.clone()),
+                _ => None,
+            };
+            match held {
+                Some(held) => b.member_value(value, &member, field, &held),
+                None => Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64)),
+            }
+        };
+        let (rv, t, r) = if matches!(ty.inner(), Ty::Union(_) | Ty::Sum(_)) {
+            self.dispatch_members(result, ty.inner(), want.clone(), repr, self.span, read)?
+        } else {
+            read(self, result, ty.inner().clone())?
+        };
+        let (rv, t, r) = self.convert(rv, t, r, want, repr);
+        Ok(self.materialise(rv, t, r))
+    }
+
+    /// `for (const x of it)` over an iterator the program wrote, which is
+    /// the protocol rather than a state machine: `next()` each turn,
+    /// awaited for `for await` where it answers a promise, `done` and
+    /// `value` read off what it answered, and `return()` where the loop is
+    /// left before the iterator is done. A loop that runs to the end does
+    /// not call it, and a throw out of the body calls it and rethrows, as
+    /// the specification's `IteratorClose` does.
+    fn for_of_protocol(
+        &mut self,
+        s: &'a ForOfStatement<'a>,
+        d: &'a VariableDeclarator<'a>,
+        iter: Operand,
+        elem: Ty,
+        class: &str,
+    ) -> R<()> {
+        let (head, body_b, exit, end) = (self.fresh(), self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::Goto(head));
+        self.start(head);
+        let Some((rv, answered)) = self.protocol_call(&iter, class, "next")? else {
+            return err(self.file, s.span, format!("`{class}` has no `next()` to step it with"));
+        };
+        let (result, result_ty, asynchronous) = match answered.inner().clone() {
+            Ty::Promise(settled) => {
+                let p = self.into_temp(rv, answered.clone(), Repr::F64);
+                let Some(local) = p.local() else {
+                    return err(self.file, s.span, "an iterator step needs its promise in a local");
+                };
+                let dest = self.temp(Ty::Num, Repr::Int);
+                let next = self.fresh();
+                let unwind = self.unwind_target();
+                self.terminate(Term::Await {
+                    promise: Operand::Copy(Place::Local(local)),
+                    dest: Some(Place::Local(dest)),
+                    ret: next,
+                    unwind,
+                });
+                self.start(next);
+                let raw = self.unpack_promise_value(
+                    Operand::Copy(Place::Local(local)),
+                    Operand::Copy(Place::Local(dest)),
+                    &settled,
+                    Repr::F64,
+                )?;
+                (raw, (*settled).clone(), true)
+            }
+            _ => (self.materialise(rv, answered.clone(), Repr::F64), answered, false),
+        };
+        let done = self.iterator_result_field(result.clone(), &result_ty, "done", &Ty::Unknown, Repr::F64)?;
+        let done = self.truthy(done, &Ty::Unknown);
+        self.terminate(Term::If { cond: done, then: end, else_: body_b });
+        self.start(body_b);
+        let er = self.elem_r(&elem);
+        let v = self.iterator_result_field(result, &result_ty, "value", &elem, er)?;
+        // A synchronous iterator under `for await` hands over values that are
+        // awaited, as an array's are.
+        let (v, elem, er) = if s.r#await && !asynchronous {
+            let (rv, t, r) = self.await_sync_element(v, elem, er)?;
+            (self.materialise(rv, t.clone(), r), t, r)
+        } else {
+            (v, elem, er)
+        };
+        let close_pad = self.fresh();
+        self.body.blocks[close_pad as usize].catches = true;
+        self.unwind.push(close_pad);
+        self.bind_pattern(&d.id, v, &elem, er)?;
+        let cleanup_depth = self.cleanups.len();
+        self.cleanups.push(Cleanup::Return { value: iter.clone(), class: class.to_string() });
+        self.loops.push(LoopTargets { brk: exit, cont: Some(head), finally_depth: self.cleanups.len() });
+        self.stmt(&s.body)?;
+        self.loops.pop();
+        self.terminate(Term::Goto(head));
+        self.unwind.pop();
+        self.start(close_pad);
+        self.close_protocol_on_throw(iter, class)?;
+        self.start(exit);
+        self.run_cleanups(cleanup_depth)?;
+        self.cleanups.truncate(cleanup_depth);
+        self.terminate(Term::Goto(end));
+        self.start(end);
+        Ok(())
+    }
+
+    /// The throw half of `IteratorClose`: `return()` runs, an error it
+    /// raises is dropped, and the body's error is what leaves.
+    fn close_protocol_on_throw(&mut self, iter: Operand, class: &str) -> R<()> {
+        if self.dead {
+            return Ok(());
+        }
+        let call = self.rt_call("ts_current_exc_unknown", vec![], Ty::Unknown, Repr::F64);
+        let error = self.into_temp(call, Ty::Unknown, Repr::F64);
+        let ignore = self.fresh();
+        let rethrow = self.fresh();
+        self.body.blocks[ignore as usize].catches = true;
+        self.unwind.push(ignore);
+        self.protocol_return(&iter, class)?;
+        self.unwind.pop();
+        self.terminate(Term::Goto(rethrow));
+        self.start(ignore);
+        let call = self.rt_call("ts_discard_exc", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(call));
+        self.terminate(Term::Goto(rethrow));
+        self.start(rethrow);
+        let error = self.owned(RValue::Use(error), Ty::Unknown, Repr::F64);
+        let unwind = self.catch_target();
+        self.terminate(Term::Throw { value: error, unwind });
+        Ok(())
+    }
+
     /// Advance a synchronous producer, branch on completion, and load the
     /// yielded value only on the successful edge.
     pub(in crate::build) fn sync_iteration_step(
@@ -2348,6 +2508,9 @@ impl<'a> Builder<'a> {
                     format!("`{cname}` has no `[Symbol.iterator]` to walk it with"),
                 );
             };
+            if let Ty::Class(it) = &iterator {
+                return self.for_of_protocol(s, d, held, elem, it);
+            }
             return if matches!(iterator, Ty::AsyncGen(_)) {
                 self.for_of_async_generator(s, d, held, elem, StepPair::AGEN)
             } else {
@@ -3022,6 +3185,7 @@ impl<'a> Builder<'a> {
                     let call = self.rt_call(close, vec![value], Ty::Void, Repr::Int);
                     self.emit(StmtKind::Eval(call));
                 }
+                Cleanup::Return { value, class } => self.protocol_return(&value, &class)?,
                 // A `return`, a `break` or a `continue` leaves the scope the
                 // same way falling off the end does, so it owes the same
                 // disposal. Nothing is in flight on this path, so a disposal
