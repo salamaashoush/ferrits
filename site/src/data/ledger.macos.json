@@ -35,12 +35,12 @@
   ],
   "counts": {
     "all": {
-      "built": 5255,
-      "declared": 1106,
-      "undeclared": 1427,
-      "no-type": 322,
+      "built": 5277,
+      "declared": 1104,
+      "undeclared": 1416,
+      "no-type": 307,
       "no-module": 165,
-      "unclear": 732,
+      "unclear": 738,
       "total": 9007
     },
     "realms": {
@@ -63,12 +63,12 @@
         "total": 584
       },
       "node": {
-        "built": 864,
-        "declared": 93,
-        "undeclared": 1333,
-        "no-type": 172,
+        "built": 886,
+        "declared": 91,
+        "undeclared": 1322,
+        "no-type": 157,
         "no-module": 165,
-        "unclear": 503,
+        "unclear": 509,
         "total": 3130
       },
       "tsllvm": {
@@ -141,28 +141,28 @@
     },
     "targets": {
       "wasm32-wasip1": {
-        "built": 1636,
+        "built": 1658,
         "refused": 141,
         "failed": 0,
-        "probed": 1777
+        "probed": 1799
       },
       "wasm32-wasip2": {
-        "built": 1737,
+        "built": 1759,
         "refused": 40,
         "failed": 0,
-        "probed": 1777
+        "probed": 1799
       },
       "wasm32-wasip3": {
-        "built": 1737,
+        "built": 1759,
         "refused": 40,
         "failed": 0,
-        "probed": 1777
+        "probed": 1799
       },
       "wasm32-wasip1-threads": {
-        "built": 1658,
+        "built": 1680,
         "refused": 119,
         "failed": 0,
-        "probed": 1777
+        "probed": 1799
       }
     }
   },
@@ -27934,7 +27934,7 @@
       "name": "",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "`typeof import(\"node:events\")` is not callable",
+      "reason": "a constructor must be invoked with `new`",
       "engines": [
         "node"
       ],
@@ -27946,12 +27946,17 @@
       "surface": "node:events",
       "name": "EventEmitter",
       "kind": "class",
-      "verdict": "declared",
-      "reason": "`EventEmitter` is declared but not implemented yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27960,7 +27965,7 @@
       "name": "EventEmitterAsyncResource",
       "kind": "accessor",
       "verdict": "undeclared",
-      "reason": "`events.EventEmitterAsyncResource` is not supported",
+      "reason": "`EventEmitterAsyncResource` is not exported by node:events",
       "engines": [
         "node"
       ],
@@ -27972,8 +27977,8 @@
       "surface": "node:events",
       "name": "addAbortListener",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`events.addAbortListener` is not supported",
+      "verdict": "unclear",
+      "reason": "expected `AbortSignal`, found `string`",
       "engines": [
         "node"
       ],
@@ -27985,12 +27990,17 @@
       "surface": "node:events",
       "name": "captureRejectionSymbol",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`events.captureRejectionSymbol` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27998,12 +28008,17 @@
       "surface": "node:events",
       "name": "captureRejections",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`events.captureRejections` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28011,12 +28026,17 @@
       "surface": "node:events",
       "name": "defaultMaxListeners",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`events.defaultMaxListeners` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28024,12 +28044,17 @@
       "surface": "node:events",
       "name": "errorMonitor",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`events.errorMonitor` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28037,8 +28062,8 @@
       "surface": "node:events",
       "name": "getEventListeners",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`events.getEventListeners` is not supported",
+      "verdict": "unclear",
+      "reason": "expected `EventEmitter$Record_string__any___`, found `string`",
       "engines": [
         "node"
       ],
@@ -28050,8 +28075,8 @@
       "surface": "node:events",
       "name": "getMaxListeners",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`events.getMaxListeners` is not supported",
+      "verdict": "unclear",
+      "reason": "expected `EventEmitter$Record_string__any___`, found `(number) => number`",
       "engines": [
         "node"
       ],
@@ -28064,7 +28089,7 @@
       "name": "init",
       "kind": "method",
       "verdict": "undeclared",
-      "reason": "`events.init` is not supported",
+      "reason": "`init` is not exported by node:events",
       "engines": [
         "node"
       ],
@@ -28077,7 +28102,7 @@
       "name": "kMaxEventTargetListeners",
       "kind": "value",
       "verdict": "undeclared",
-      "reason": "`events.kMaxEventTargetListeners` is not supported",
+      "reason": "`kMaxEventTargetListeners` is not exported by node:events",
       "engines": [
         "node"
       ],
@@ -28090,7 +28115,7 @@
       "name": "kMaxEventTargetListenersWarned",
       "kind": "value",
       "verdict": "undeclared",
-      "reason": "`events.kMaxEventTargetListenersWarned` is not supported",
+      "reason": "`kMaxEventTargetListenersWarned` is not exported by node:events",
       "engines": [
         "node"
       ],
@@ -28102,8 +28127,8 @@
       "surface": "node:events",
       "name": "listenerCount",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`events.listenerCount` is not supported",
+      "verdict": "unclear",
+      "reason": "expected `EventEmitter$Record_string__any___`, found `string`",
       "engines": [
         "node"
       ],
@@ -28115,8 +28140,8 @@
       "surface": "node:events",
       "name": "on",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`events.on` is not supported",
+      "verdict": "unclear",
+      "reason": "expected `EventEmitter$Record_string__any___`, found `string`",
       "engines": [
         "node"
       ],
@@ -28128,8 +28153,8 @@
       "surface": "node:events",
       "name": "once",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`events.once` is declared and not built yet",
+      "verdict": "unclear",
+      "reason": "expected `EventEmitter$Record_string__any___`, found `string`",
       "engines": [
         "node"
       ],
@@ -28141,12 +28166,17 @@
       "surface": "node:events",
       "name": "setMaxListeners",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`events.setMaxListeners` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28154,12 +28184,17 @@
       "surface": "node:events",
       "name": "usingDomains",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`events.usingDomains` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28167,12 +28202,17 @@
       "surface": "node:events.EventEmitter.prototype",
       "name": "addListener",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`EventEmitter` is declared but not implemented yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28180,12 +28220,17 @@
       "surface": "node:events.EventEmitter.prototype",
       "name": "emit",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`EventEmitter` is declared but not implemented yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28193,12 +28238,17 @@
       "surface": "node:events.EventEmitter.prototype",
       "name": "eventNames",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`EventEmitter` is declared but not implemented yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28206,12 +28256,17 @@
       "surface": "node:events.EventEmitter.prototype",
       "name": "getMaxListeners",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`EventEmitter` is declared but not implemented yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28219,12 +28274,17 @@
       "surface": "node:events.EventEmitter.prototype",
       "name": "listenerCount",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`EventEmitter` is declared but not implemented yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28232,12 +28292,17 @@
       "surface": "node:events.EventEmitter.prototype",
       "name": "listeners",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`EventEmitter` is declared but not implemented yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28245,12 +28310,17 @@
       "surface": "node:events.EventEmitter.prototype",
       "name": "off",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`EventEmitter` is declared but not implemented yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28258,12 +28328,17 @@
       "surface": "node:events.EventEmitter.prototype",
       "name": "on",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`EventEmitter` is declared but not implemented yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28271,12 +28346,17 @@
       "surface": "node:events.EventEmitter.prototype",
       "name": "once",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`EventEmitter` is declared but not implemented yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28284,12 +28364,17 @@
       "surface": "node:events.EventEmitter.prototype",
       "name": "prependListener",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`EventEmitter` is declared but not implemented yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28297,12 +28382,17 @@
       "surface": "node:events.EventEmitter.prototype",
       "name": "prependOnceListener",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`EventEmitter` is declared but not implemented yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28310,12 +28400,17 @@
       "surface": "node:events.EventEmitter.prototype",
       "name": "rawListeners",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`EventEmitter` is declared but not implemented yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28323,12 +28418,17 @@
       "surface": "node:events.EventEmitter.prototype",
       "name": "removeAllListeners",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`EventEmitter` is declared but not implemented yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28336,12 +28436,17 @@
       "surface": "node:events.EventEmitter.prototype",
       "name": "removeListener",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`EventEmitter` is declared but not implemented yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28349,12 +28454,17 @@
       "surface": "node:events.EventEmitter.prototype",
       "name": "setMaxListeners",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`EventEmitter` is declared but not implemented yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
