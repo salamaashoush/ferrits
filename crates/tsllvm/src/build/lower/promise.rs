@@ -1743,6 +1743,18 @@ impl<'a> Builder<'a> {
                     {
                         Some(e) => {
                             let (rv, t, r) = self.expr(e)?;
+                            // A value that is not a promise is made into one
+                            // at the type the promise settles with, which a
+                            // literal typed as one member of that union is not.
+                            let (rv, t, r) = if !matches!(t.inner(), Ty::Promise(_) | Ty::Sum(_) | Ty::Unknown | Ty::Any)
+                                && !matches!(held, Ty::Void | Ty::Unknown | Ty::Any)
+                                && t != held
+                                && matches!(held.inner(), Ty::Union(_) | Ty::Sum(_))
+                            {
+                                self.convert(rv, t, r, &held, Repr::F64)
+                            } else {
+                                (rv, t, r)
+                            };
                             let o = self.materialise(rv, t.clone(), r);
                             self.resolve_adopting(o, t, r, ty.clone(), repr, span)?
                         }

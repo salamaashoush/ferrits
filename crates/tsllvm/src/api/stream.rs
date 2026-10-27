@@ -26,9 +26,10 @@
 //! `serve`'s handler because both its arms answer a pointer, and cannot here.
 //! What can is the literal being written at the call: the builder reads each
 //! function's own type and hands the runtime a bit for it. A source's `start`
-//! and `pull` are waited on that way. Its `cancel`, a sink's callbacks and a
-//! transformer's still answer nothing, because nothing waits for their promise
-//! yet, and each refuses an `async` form by name.
+//! and `pull` are waited on that way, and so are a sink's `start`, `write` and
+//! `close`. A source's `cancel`, a sink's `abort` and a transformer's callbacks
+//! still answer nothing, because nothing waits for their promise yet, and each
+//! refuses an `async` form by name.
 //!
 //! A stream that fails keeps what it failed with: `error` takes any value and
 //! every read from then on rejects with that value, not with a sentence about
@@ -37,21 +38,6 @@
 use super::*;
 
 members! {
-    "stream" {
-        // `pipeline(source, destination, callback)`, which is `pipe` with the
-        // outcome reported: the callback is handed nothing where it ran to
-        // the end and the source's own error where it did not, and the answer
-        // is the destination, so a program may go on listening to it.
-        //
-        // Two streams and a callback, which is the shape a file copy is.
-        // Node also takes any number of transforms between them and has a
-        // promise-shaped half in `stream/promises`; a call with a different
-        // count is an arity error naming it rather than a silent half of one.
-        fn pipeline((Readable<Buffer>), (Writable<Buffer>), (Fn((Opt<Error>)) -> Void))
-            -> (Writable<Buffer>) =
-            Lower::Custom(crate::build::lower::stream::pipeline);
-    }
-
     "ReadableStream.prototype" {
         // Whether a reader holds it. `for await` takes the lock for the length
         // of the loop and gives it back on the way out, which is what stops

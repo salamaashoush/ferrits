@@ -379,12 +379,9 @@ impl<'a> Builder<'a> {
     /// Resolve one class method for calls, bound adapters and string conversion.
     pub(in crate::build) fn method_callee(&self, class: &str, member: &VSlot, receiver: Operand, fallback: &str) -> Callee {
         // An instance may hold a function of its own under the name, which
-        // a lookup finds first: the entry that asks it before the prototype.
-        if let VSlot::Method(name) = member
-            && self.a.classes.get(class).is_some_and(|ci| ci.own_slot(name).is_some())
-        {
-            return Callee::Static(format!("{fallback}.own"));
-        }
+        // a lookup finds first. The class keeping the slot answers through
+        // the entry that asks it before the prototype, which is what the
+        // implementations `exact_impl` and the vtable choose among.
         match self.virtual_slot(class, member) {
             Some(slot) => Callee::Virtual { recv: receiver, class: class.to_string(), slot },
             None => Callee::Static(self.exact_impl(class, member).unwrap_or_else(|| fallback.to_string())),
@@ -393,7 +390,22 @@ impl<'a> Builder<'a> {
 
     pub(in crate::build) fn exact_impl(&self, class: &str, member: &VSlot) -> Option<String> {
         let names = crate::infer::Infer::method_impls(self.a, class, member);
-        (names.len() == 1).then(|| names[0].clone())
+        if names.len() != 1 {
+            return None;
+        }
+        // Called directly, the body is called at its own signature, which
+        // `call_with` converts to: the thunk is for the table's callers only.
+        let only = &names[0];
+        if only.ends_with(".vt") {
+            for k in &self.a.class_order {
+                if crate::infer::Infer::derives_from(self.a, k, class)
+                    && self.a.slot_impl(k, member).as_deref() == Some(only.as_str())
+                {
+                    return self.a.slot_impl_raw(k, member);
+                }
+            }
+        }
+        Some(only.clone())
     }
 
     pub(in crate::build) fn virtual_slot(&self, class: &str, member: &VSlot) -> Option<u32> {
@@ -418,7 +430,82 @@ impl<'a> Builder<'a> {
             "a call through a closure carries the count the caller passed, so it goes \
              through `closure_call`; see `Body::argc`"
         );
+        // A member answers in its own declared type, which an override may
+        // narrow: read at the callee's and converted to what the caller
+        // holds, so `boolean` and `boolean | undefined` never share a word.
+        let Some(sig) = self.method_abi(&func) else {
+            return self.call_raw(func, args, ty, repr);
+        };
+        // The arguments at the callee's own parameter types, the receiver
+        // and a trailing count left as they are.
+        let mut args = args;
+        for (i, (want, want_repr)) in sig.params.iter().zip(sig.param_repr.iter().copied()).enumerate() {
+            let Some(arg) = args.get(i + 1).cloned() else { break };
+            let Some((have, have_repr)) = self.operand_ty(&arg) else { continue };
+            if have != *want || have_repr != want_repr {
+                let (rv, t, r) = self.convert(RValue::Use(arg), have, have_repr, want, want_repr);
+                args[i + 1] = self.materialise(rv, t, r);
+            }
+        }
+        let (own, own_repr) = crate::infer::Analysis::sig_answer(&sig);
+        if !matches!(ty, Ty::Void) && (own != ty || own_repr != repr) && !matches!(own, Ty::Void | Ty::Never) {
+            let rv = self.call_raw(func, args, own.clone(), own_repr);
+            return self.convert(rv, own, own_repr, &ty, repr).0;
+        }
         self.call_raw(func, args, ty, repr)
+    }
+
+    /// The type and representation an operand already has, where the body
+    /// records one.
+    fn operand_ty(&self, o: &Operand) -> Option<(Ty, Repr)> {
+        match o {
+            Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => {
+                let local = &self.body.locals[*l as usize];
+                Some((local.ty.clone(), local.repr))
+            }
+            _ => None,
+        }
+    }
+
+    /// The signature a call to a class member is made at: through the table,
+    /// that of the class that put the member there, and to a body, that
+    /// body's own.
+    fn method_abi(&mut self, func: &Callee) -> Option<FnSig> {
+        match func {
+            Callee::Virtual { class, slot, .. } => {
+                let member = self.a.classes.get(class)?.vslots.get(slot.checked_sub(2)? as usize)?.clone();
+                let root = self.a.slot_root(class, &member);
+                self.a.slot_sig(&root, &member).cloned()
+            }
+            Callee::Static(name) => {
+                if self.method_abis.is_none() {
+                    let mut map: HashMap<String, FnSig> = HashMap::default();
+                    for (cname, ci) in &self.a.classes {
+                        for (m, sig) in &ci.methods {
+                            map.entry(sig.ll_name.clone()).or_insert_with(|| sig.clone());
+                            if ci.own_slot(m).is_some() {
+                                map.insert(crate::infer::own_entry_symbol(cname, m), sig.clone());
+                            }
+                        }
+                        for sig in ci.getters.values() {
+                            map.entry(sig.ll_name.clone()).or_insert_with(|| sig.clone());
+                        }
+                        for slot in &ci.vslots {
+                            if self.a.needs_slot_thunk(cname, slot) {
+                                let root = self.a.slot_root(cname, slot);
+                                if let Some(sig) = self.a.slot_sig(&root, slot) {
+                                    map.insert(crate::infer::slot_thunk_symbol(cname, slot), sig.clone());
+                                }
+                            }
+                        }
+                    }
+                    self.method_abis = Some(std::sync::Arc::new(map));
+                }
+                let key = if name.starts_with('@') { name.clone() } else { format!("@{name}") };
+                self.method_abis.as_ref()?.get(&key).cloned()
+            }
+            _ => None,
+        }
     }
 
     /// A call through a closure, with the number of arguments the *source*
@@ -463,6 +550,18 @@ impl<'a> Builder<'a> {
     }
 
     fn call_raw(&mut self, func: Callee, args: Vec<Operand>, ty: Ty, repr: Repr) -> RValue {
+        // A function read out of a captured variable something assigns to is
+        // held for the length of its own call: the call may assign the
+        // variable, and a `finished` callback that clears the callback it was
+        // reached through let go of the closure that was running.
+        let func = match func {
+            Callee::Closure(Operand::Copy(Place::Cell(l))) => {
+                let local = &self.body.locals[l as usize];
+                let (held, held_repr) = (local.ty.clone(), local.repr);
+                Callee::Closure(self.into_temp(RValue::Use(Operand::Copy(Place::Cell(l))), held, held_repr))
+            }
+            other => other,
+        };
         if let Callee::Bound { witness, slot } = &func {
             if let Some(local) = witness.local()
                 && let Ty::Iface(view) = self.body.ty_of(local).inner()
@@ -2033,11 +2132,22 @@ impl<'a> Builder<'a> {
             let named = super::statics::Statics::Named(cls);
             return self.static_call(&named, name, c, ty, repr);
         }
-        let (rv, rt, rr) = self.expr(&m.object)?;
+        let (rv, rt, rr) = self.expr(crate::infer::iteration_receiver(&m.object))?;
         if crate::infer::Infer::iterates_itself(&rt, name) {
             return Ok(Some(self.convert(rv, rt, rr, &ty, repr)));
         }
         let recv = self.materialise(rv, rt.clone(), rr);
+        // A string's iterator walks its code points, which are fixed once it
+        // exists, so the cursor is over the array a spread of it makes.
+        if rt.inner() == &Ty::Str && crate::infer::Infer::builtin_iteration_member(&rt, name).is_some() {
+            let points = self.rt_call("ts_str_chars", vec![recv], Ty::Array(Arc::new(Ty::Str)), Repr::F64);
+            let points = self.materialise(points, Ty::Array(Arc::new(Ty::Str)), Repr::F64);
+            let rv = self.rt_call("ts_iter_new", vec![points], ty.clone(), repr);
+            return Ok(Some((rv, ty, repr)));
+        }
+        if let Some(member) = crate::infer::Infer::builtin_iteration_member(&rt, name) {
+            return self.method_on((recv, rt, rr), member, c, ty, repr, m.span).map(Some);
+        }
         // A receiver that is not a class holds the member in a slot the
         // way it holds `o.m`, so `o[k](...)` is `o.m(...)` under the
         // name the key spells.
@@ -2059,6 +2169,73 @@ impl<'a> Builder<'a> {
         };
         let rv = self.call_with(func, args, ty.clone(), repr);
         Ok(Some((rv, ty, repr)))
+    }
+
+    /// A call to a generic method that classes under the receiver's declare
+    /// again: the receiver is tested against each, deepest first, and the
+    /// first it is an instance of answers through its own member, which is
+    /// what a vtable would have picked had there been a slot for it.
+    fn generic_dispatch(
+        &mut self,
+        (name, recv): (&str, Operand),
+        c: &'a CallExpression<'a>,
+        targets: Vec<(String, String)>,
+        (ty, repr): (Ty, Repr),
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let Some(base_member) = self.a.call_target.get(&(self.scope, c.node_id())).cloned() else {
+            return err(self.file, span, format!("no instance of `{name}`'s method was chosen for this call"));
+        };
+        let class = Ty::Class(name.to_string());
+        let Some(base) = recv.local().or_else(|| self.into_temp(RValue::Use(recv.clone()), class, Repr::F64).local()) else {
+            return err(self.file, span, "a dispatched call needs its receiver in a local");
+        };
+        let out = self.temp(ty.clone(), repr);
+        let done = self.fresh();
+        let mut arms: Vec<(Option<String>, String)> = targets.into_iter().map(|(d, m)| (Some(d), m)).collect();
+        let mut owner = Some(name.to_string());
+        let fallback = loop {
+            let Some(o) = owner else {
+                return err(self.file, span, format!("`{name}` has no instance `{base_member}`"));
+            };
+            if self.a.classes.get(&o).is_some_and(|ci| ci.methods.contains_key(&base_member)) {
+                break o;
+            }
+            owner = self.a.classes.get(&o).and_then(|ci| ci.base.clone());
+        };
+        arms.push((None, base_member));
+        for (class, member) in arms {
+            let owner = class.clone().unwrap_or_else(|| fallback.clone());
+            let Some(sig) = self.a.classes.get(&owner).and_then(|ci| ci.methods.get(&member)).cloned() else {
+                return err(self.file, span, format!("`{owner}` has no method `{member}`"));
+            };
+            let next = match class {
+                Some(class) => {
+                    let is = self.into_temp(
+                        RValue::IsInstance { value: Operand::Copy(Place::Local(base)), base: name.to_string(), class },
+                        Ty::Bool, Repr::Int,
+                    );
+                    let (yes, no) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: is, then: yes, else_: no });
+                    self.start(yes);
+                    Some(no)
+                }
+                None => None,
+            };
+            let mut args = vec![Operand::Copy(Place::Local(base))];
+            args.extend(self.args_for(c, &sig)?);
+            let answer = sig.call_result();
+            let answer_repr = if sig.is_async || sig.is_generator { Repr::F64 } else { sig.ret_repr };
+            let rv = self.user_call(sig.ll_name.clone(), args, answer.clone(), answer_repr);
+            let (rv, _, _) = self.convert(rv, answer, answer_repr, &ty, repr);
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(done));
+            if let Some(no) = next {
+                self.start(no);
+            }
+        }
+        self.start(done);
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
     }
 
     /// `Array.from(source, map)`, answering `ty`: an array-like length, a
@@ -2293,7 +2470,22 @@ impl<'a> Builder<'a> {
                 }
                 return err(self.file, m.span, format!("`{cls}` has no base class"));
             };
-            let Some(sig) = self.a.classes[&base].methods.get(&prop).cloned() else {
+            // A generic method's instance is filed on the class declaring it,
+            // which may be above the base.
+            let instance = self.a.call_target.get(&(self.scope, c.node_id())).cloned();
+            let mut owner = Some(base.clone());
+            let found = loop {
+                let Some(o) = owner else { break None };
+                let member = instance.as_deref().unwrap_or(&prop);
+                if let Some(sig) = self.a.classes.get(&o).and_then(|ci| ci.methods.get(member)) {
+                    break Some(sig.clone());
+                }
+                if instance.is_none() {
+                    break None;
+                }
+                owner = self.a.classes.get(&o).and_then(|ci| ci.base.clone());
+            };
+            let Some(sig) = found else {
                 return err(self.file, m.span, format!("`{base}` has no method `{prop}`"));
             };
             let Some(this) = self.this_local else {
@@ -2916,6 +3108,9 @@ impl<'a> Builder<'a> {
         repr: Repr,
     ) -> R<(RValue, Ty, Repr)> {
         let module = match dep {
+            Dep::Builtin(m) if let Some(f) = crate::infer::overlay_member(self.a, self.file, m, member) => {
+                return self.module_call(Dep::File(f), member, c, ty, repr);
+            }
             Dep::Builtin(m) => m,
             Dep::AnyBuiltin => return err(self.file, c.span, "which of node's modules this is is decided as the program runs, so no member can be read through it"),
             // An addon's surface is the declaration file beside it, so the
@@ -2940,6 +3135,9 @@ impl<'a> Builder<'a> {
                     );
                 };
                 return self.call_free(&sig, c, ty, repr);
+            }
+            Dep::File(f) if let Some((module, member)) = crate::infer::builtin_export(self.a, f, member) => {
+                return self.module_call(Dep::Builtin(module), &member, c, ty, repr);
             }
             Dep::File(f) => {
                 // A generic one has no name in the export list: what it is
@@ -3575,6 +3773,9 @@ impl<'a> Builder<'a> {
         node: NodeId,
     ) -> R<(RValue, Ty, Repr)> {
         let module = match dep {
+            Dep::Builtin(m) if let Some(f) = crate::infer::overlay_member(self.a, self.file, m, name) => {
+                return self.module_property(Dep::File(f), name, span, node);
+            }
             Dep::Builtin(m) => m,
             Dep::AnyBuiltin => return err(self.file, span, "which of node's modules this is is decided as the program runs, so no member can be read through it"),
             Dep::Napi(_, dts) => {
@@ -3598,6 +3799,9 @@ impl<'a> Builder<'a> {
                 };
                 let rv = RValue::Call { func: Callee::Static(sym), args: Vec::new() };
                 return Ok((rv, ty, repr));
+            }
+            Dep::File(f) if let Some((module, member)) = crate::infer::builtin_export(self.a, f, name) => {
+                return self.module_property(Dep::Builtin(module), &member, span, node);
             }
             Dep::File(f) => {
                 let e = self.a.exports[f as usize].get(name).cloned().unwrap_or_default();
@@ -4272,6 +4476,12 @@ impl<'a> Builder<'a> {
                 return self.iter_flat_map(recv, &e, c, ty, repr, m_span);
             }
             Ty::Gen(elem, returned, sent) => {
+                if prop == "return" || prop == "throw" {
+                    let (elem, returned) = ((**elem).clone(), (**returned).clone());
+                    let arg = c.arguments.first().and_then(|a| a.as_expression());
+                    let how = if prop == "return" { 1 } else { 2 };
+                    return self.gen_resume(recv, (&elem, &returned), how, arg, ty);
+                }
                 if prop != "next" {
                     return err(self.file, m_span, format!("`{base}` has no method `{prop}`"));
                 }
@@ -4376,11 +4586,15 @@ impl<'a> Builder<'a> {
                 return self.agen_next(recv, e, ty, repr, m_span, StepPair::READER);
             }
             Ty::AsyncGen(elem) => {
-                if prop != "next" {
-                    return err(self.file, m_span, format!("`{base}` has no method `{prop}`"));
-                }
                 let e = (**elem).clone();
-                return self.agen_next(recv, e, ty, repr, m_span, StepPair::AGEN);
+                return match prop.as_str() {
+                    "next" => self.agen_next(recv, e, ty, repr, m_span, StepPair::AGEN),
+                    "return" | "throw" => {
+                        let arg = if prop == "throw" { c.arguments.first().and_then(|a| a.as_expression()) } else { None };
+                        self.agen_resume(recv, e, (if prop == "return" { 1 } else { 2 }, arg), ty, repr, m_span)
+                    }
+                    _ => err(self.file, m_span, format!("`{base}` has no method `{prop}`")),
+                };
             }
             Ty::Class(name) => {
                 if let Some(v) = self.receiver_field_call(name, &prop, &recv, c, &ty, repr)? {
@@ -4396,6 +4610,9 @@ impl<'a> Builder<'a> {
                 // checking settled. The written name has no entry at all.
                 // An instance made for a base the method was inherited from is
                 // the base's, and called on this receiver as it stands.
+                if let Some(targets) = self.a.generic_overrides.get(&(self.scope, c.node_id())).cloned() {
+                    return self.generic_dispatch((name, recv), c, targets, (ty, repr), m_span);
+                }
                 if let Some(target) = self.a.call_target.get(&(self.scope, c.node_id())).cloned()
                     && !self.a.classes.get(name).is_some_and(|ci| ci.methods.contains_key(&target))
                 {

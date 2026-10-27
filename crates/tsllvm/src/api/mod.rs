@@ -577,8 +577,6 @@ pub fn elem_of(t: &Ty) -> Ty {
         | Ty::Iter(e)
         | Ty::Promise(e)
         | Ty::ReadableStream(e)
-        | Ty::Readable(e)
-        | Ty::Writable(e)
         | Ty::StreamReader(e)
         | Ty::StreamController(e)
         | Ty::WritableStream(e)
@@ -587,7 +585,6 @@ pub fn elem_of(t: &Ty) -> Ty {
         Ty::MatchResult => Ty::Str,
         // A zlib stream's chunks, either way round, which node hands over as
         // `Buffer`s.
-        Ty::Zlib => Ty::TypedArray(crate::ty::Prim::U8B),
         // A typed array's element is a number whatever its width, which is
         // storage rather than type. The `BigInt64Array` pair is the exception
         // that makes this a question: its element is a `bigint`, and a table
@@ -667,6 +664,7 @@ macro_rules! t {
             "latin1".into(),
             "ucs-2".into(),
             "ucs2".into(),
+            "utf-16le".into(),
             "utf-8".into(),
             "utf16le".into(),
             "utf8".into(),
@@ -768,7 +766,7 @@ macro_rules! t {
     ($r:expr, Dirent) => { Ty::Dirent };
     ($r:expr, PerfEntry) => { Ty::PerfEntry };
     ($r:expr, IntervalHistogram) => { Ty::IntervalHistogram };
-    ($r:expr, ChildProcess) => { Ty::ChildProcess };
+    ($r:expr, Process) => { Ty::Process };
     ($r:expr, Dir) => { Ty::Dir };
     ($r:expr, Stdio) => { Ty::Stdio };
     ($r:expr, Console) => { Ty::Console };
@@ -853,6 +851,7 @@ macro_rules! t {
     ($r:expr, CryptoKey) => { Ty::CryptoKey };
     ($r:expr, KeyObject) => { Ty::KeyObject };
     ($r:expr, Zlib) => { Ty::Zlib };
+    ($r:expr, StreamWrap) => { Ty::StreamWrap };
     ($r:expr, Database) => { Ty::Database };
     ($r:expr, Sql) => { Ty::Sql };
     ($r:expr, SqlConn) => { Ty::SqlConn };
@@ -896,8 +895,6 @@ macro_rules! t {
     ($r:expr, Stream<$inner:tt>) => { Ty::ReadableStream(Arc::new(t!($r, $inner))) };
     // Node's own shape over that stream, which carries its chunk type for the
     // same reason.
-    ($r:expr, Readable<$inner:tt>) => { Ty::Readable(Arc::new(t!($r, $inner))) };
-    ($r:expr, Writable<$inner:tt>) => { Ty::Writable(Arc::new(t!($r, $inner))) };
     ($r:expr, Reader<$inner:tt>) => { Ty::StreamReader(Arc::new(t!($r, $inner))) };
     ($r:expr, Controller<$inner:tt>) => {
         Ty::StreamController(Box::new(t!($r, $inner)))
@@ -1170,9 +1167,7 @@ pub static MODULES: &[&str] = &[
     "ffi",
     "sqlite",
     "stream",
-    // The promise half of `node:stream`, whose two members answer the outcome
-    // rather than the destination: a different member and not a wrapper, which
-    // `src/api/stream_promises.rs` says why.
+    // The promise half of `node:stream`, `lib/node/stream/promises.ts`.
     "stream/promises",
     // The drains, which are `lib/node/stream/consumers.ts` rather than a table.
     // Here as well as in `LIBRARIES` because this list is
@@ -1255,6 +1250,14 @@ pub static MODULES: &[&str] = &[
     "tsllvm:webgpu/raw",
     "tsllvm:canvas/raw",
     "tsllvm:audio/raw",
+    // `node:fs`'s descriptor operations as promises, for `lib/node/fs.ts`
+    // alone; `INTERNAL_NS` is what keeps a program from naming it.
+    "tsllvm:internal/fd",
+    // node's `process_wrap` and `uv` bindings, which `lib/node/child_process.ts`
+    // and the `Socket` under a child's pipes are written over.
+    "tsllvm:internal/process_wrap",
+    "tsllvm:internal/pipe_wrap",
+    "tsllvm:internal/uv",
     "tsllvm:webcodecs/raw",
     // postgres, over the protocol rather than over libpq. Not `node:` because
     // node has no such module and `sql` is nobody's name to take: a program
@@ -1283,7 +1286,6 @@ pub static MODULES: &[&str] = &[
 /// `ws` is the one entry that is not node's, node having no WebSocket server;
 /// its two are the package's own.
 pub static MODULE_CLASSES: &[(&str, &[&str])] = &[
-    ("stream", &["Readable", "Writable"]),
     ("async_hooks", &["AsyncLocalStorage", "AsyncResource"]),
     ("buffer", &["Blob", "Buffer", "File"]),
     ("console", &["Console"]),
@@ -1385,10 +1387,6 @@ pub static MODULE_TYPES: &[(&str, &[&str])] = &[
     // The records a module's calls answer, under the names node's typings
     // give them.
     ("net", &["AddressInfo"]),
-    // node's seven zlib classes, which a program names to annotate what a
-    // `createGzip` answered. Each is a class there; here the factory is the
-    // way to one, so these are the names and not constructors.
-    ("zlib", &["Gzip", "Gunzip", "Deflate", "Inflate", "DeflateRaw", "InflateRaw", "Unzip"]),
     ("dgram", &["RemoteInfo"]),
     ("dns", &["LookupAddress"]),
     ("dns/promises", &["LookupAddress"]),
@@ -1457,6 +1455,12 @@ pub fn module_export<'a>(module: &str, name: &'a str) -> Option<(&'a str, Module
         ModuleExport::Member
     } else { return None };
     Some((name, kind))
+}
+
+/// Whether a builtin module has `name` among its exports, as a value or a
+/// type, built or declared and not built: what an `export *` from it carries.
+pub fn module_has(module: &str, name: &str) -> bool {
+    module_export(module, name).is_some() || module_type(module, name) || module_class(module, name)
 }
 
 /// The classes whose whole surface is the constructor.
@@ -1760,8 +1764,6 @@ pub fn surface_of(t: &Ty) -> Option<&'static str> {
         Ty::Statement(_) => Some("StatementSync.prototype"),
         Ty::PgStatement(_) => Some("SQLStatement.prototype"),
         Ty::ReadableStream(_) => Some("ReadableStream.prototype"),
-        Ty::Readable(_) => Some("stream.Readable.prototype"),
-        Ty::Writable(_) => Some("stream.Writable.prototype"),
         Ty::StreamReader(_) => Some("ReadableStreamDefaultReader.prototype"),
         Ty::StreamController(_) => Some("ReadableStreamDefaultController.prototype"),
         Ty::WritableStream(_) => Some("WritableStream.prototype"),
@@ -2204,6 +2206,21 @@ pub fn normalise_specifier(spec: &str) -> Option<&'static str> {
 /// `src/loader.rs` reads it too, to tell a name in this namespace that
 /// does not exist from a specifier that was never meant to be one.
 pub const TSLLVM_NS: &str = "tsllvm:";
+
+/// The specifiers a file under `lib/` reaches a node module's table by when
+/// that module is a file there itself.
+///
+/// `lib/node/fs.ts` is `node:fs`, and the
+/// table under it is `tsllvm:internal/fs`, which is what node's
+/// `internalBinding("fs")` is to its `lib/fs.js`. Nothing outside `lib/`
+/// resolves one, so the table stays this compiler's and never a program's.
+pub const INTERNAL_NS: &str = "tsllvm:internal/";
+
+/// The table module an internal specifier names.
+pub fn internal_binding(spec: &str) -> Option<&'static str> {
+    let rest = spec.strip_prefix(INTERNAL_NS)?;
+    normalise_specifier(&format!("node:{rest}")).or_else(|| normalise(spec))
+}
 
 /// The node modules whose only spelling is the prefixed one.
 ///

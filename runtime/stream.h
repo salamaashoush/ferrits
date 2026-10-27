@@ -34,6 +34,18 @@ void ts_reader_drop(void *r);
 extern const TsElemOps ts_elem_reader;
 void ts_writable_dup(void *w);
 void ts_writable_drop(void *w);
+
+// The cycle collector's view of a stream over a program's source or sink:
+// whether it holds that object's functions, what they are, what it lets go
+// of once proved unreachable, and its block. `runtime/cycle.c`.
+int32_t tsi_stream_traced(const void *s);
+void tsi_stream_trace(void *s, TsTrace *t);
+void tsi_stream_release(void *s);
+void tsi_stream_free(void *s);
+int32_t tsi_writable_traced(const void *w);
+void tsi_writable_trace(void *w, TsTrace *t);
+void tsi_writable_release(void *w);
+void tsi_writable_free(void *w);
 extern const TsElemOps ts_elem_writable;
 void ts_writer_dup(void *w);
 void ts_writer_drop(void *w);

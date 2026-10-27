@@ -1057,6 +1057,19 @@ impl<'a> Infer<'a> {
                 let outer = std::mem::replace(&mut self.asserted_literal, asserted);
                 let got = self.tc_expr(&a.expression, Some(&want));
                 self.asserted_literal = outer;
+                // `{ level: 0 } as object` handed to a parameter that names its
+                // fields. `tsc` takes an `object` where a type of optional
+                // properties is wanted, and the value is the literal, so it
+                // goes in as the literal would: as `object` it is a tagged
+                // value, which no position reading fields can take.
+                if let Some(h) = hint
+                    && matches!(h.inner(), Ty::Iface(_) | Ty::Shape(_))
+                    && matches!(crate::infer::cast_inner(&a.expression), Expression::ObjectExpression(_))
+                    && want == Ty::Sum(self.intern_sum(crate::ty::object_members()))
+                    && self.compatible(&got, h)
+                {
+                    return got;
+                }
                 // A constructor remains the same runtime value through an
                 // `any` assertion. Preserve its known entry and layout so a
                 // factory can return it through a construct signature.
@@ -1482,7 +1495,7 @@ impl<'a> Infer<'a> {
                 }
                 let obj = self.tc_expr(&p.object, None);
                 let t = self.tc_member_of(obj.inner().clone(), &name, p.span);
-                self.flow_ty(e, &t).unwrap_or(t)
+                self.member_flow_ty(e, t)
             }
             // A tagged template is an ordinary call: the strings are a constant
             // this compiler knows, so the only arguments that survive to run
@@ -1512,6 +1525,22 @@ impl<'a> Infer<'a> {
                 {
                     self.deleted.entry(sym).or_default().insert(name);
                     return Ty::Bool;
+                }
+                if u.operator == UnaryOperator::Typeof
+                    && let Expression::StaticMemberExpression(m) = u.argument.without_parentheses()
+                    && !m.optional
+                    && reads_nothing(&m.object)
+                {
+                    let mark = self.error_mark();
+                    let recv = self.tc_expr(&m.object, None);
+                    if native_method(&recv, &m.property.name)
+                        || self.has_generic_method(&recv, &m.property.name)
+                        || self.has_plain_method(&recv, &m.property.name)
+                    {
+                        self.a.native_method_tests.insert((self.scope, u.node_id()));
+                        return Ty::Str;
+                    }
+                    self.rollback_errors(mark);
                 }
                 // `typeof window` where nothing binds the name and this
                 // runtime has no global of it. JavaScript answers
@@ -1852,6 +1881,15 @@ impl<'a> Infer<'a> {
                 if matches!(a.inner(), Ty::Unknown | Ty::Any) || matches!(b.inner(), Ty::Unknown | Ty::Any) {
                     return if a == Ty::Any || b == Ty::Any { Ty::Any } else { Ty::Unknown };
                 }
+                // Two functions that each stand in for the other are held as
+                // the one taking more parameters: `ok ? nop : cb` held as the
+                // `() => void` dropped the argument every call made of `cb`.
+                if let (Ty::Fn(fa), Ty::Fn(fb)) = (a.inner(), b.inner())
+                    && fb.params.len() > fa.params.len()
+                    && self.compatible(&a, &b)
+                {
+                    return b;
+                }
                 // One arm or the other, so where neither stands in for the
                 // other the answer is both. Before there was a general union
                 // that had to be an error.
@@ -2126,7 +2164,7 @@ impl<'a> Infer<'a> {
             // the read.
             Expression::StaticMemberExpression(m) => {
                 let t = self.tc_static_member(m);
-                self.flow_ty(e, &t).unwrap_or(t)
+                self.member_flow_ty(e, t)
             }
             Expression::ComputedMemberExpression(m) => {
                 let t = self.tc_computed_member(m, e.node_id());
@@ -3066,7 +3104,13 @@ impl<'a> Infer<'a> {
                     for g in &fields {
                         if w.field(&g.name).is_none() {
                             if self.asserted_literal != Some(o.node_id()) {
-                                self.err(o.span, format!("`{}` is not a declared property here", g.name));
+                                // `tsc`'s own words, TS2353, the type named
+                                // as it prints one.
+                                let named = self.a.show(i);
+                                self.err(o.span, format!(
+                                    "Object literal may only specify known properties, and '{}' does not exist in type '{named}'",
+                                    g.name
+                                ));
                             }
                             ok = false;
                         }
@@ -3749,7 +3793,12 @@ impl<'a> Infer<'a> {
                     || self.compatible(&ri, &li)
                     || any_function(&li, &ri)
                     || any_function(&ri, &li);
-                if !null_cmp && !overlaps {
+                // Two literals of one primitive inside a generic body, where
+                // `ev === "data"` was written against an `E` and this instance
+                // has `E` at `"custom"`: the test answers false here, and
+                // `tsc` checked it against the parameter, not the instance.
+                let instance_literals = !self.type_params.is_empty() && li.widen_lits() == ri.widen_lits();
+                if !null_cmp && !overlaps && !instance_literals {
                     self.err(b.span, format!("cannot compare `{}` with `{}`", self.a.show(&l), self.a.show(&r)));
                 }
                 Ty::Bool
@@ -3763,9 +3812,22 @@ impl<'a> Infer<'a> {
                     && matches!(&b.left, Expression::StaticMemberExpression(m)
                         if matches!(&m.object, Expression::Identifier(id) if self.sym_of(id).is_none()))
                 {
+                    // A value no run reaches, narrowed to nothing, answers
+                    // whatever the code past the test needs it to.
+                    if r.inner() == &Ty::Never {
+                        return Ty::Bool;
+                    }
                     let members = self.a.tagged_members(r.inner()).unwrap_or_else(|| vec![r.inner().clone()]);
-                    let answers: Vec<Option<bool>> =
-                        members.iter().map(|m| crate::ty::walked(m, asynchronous)).collect();
+                    // A class answers by whether it declares the method,
+                    // which an instance cannot add to or take away from.
+                    let key = if asynchronous { super::ASYNC_ITERATOR } else { super::ITERATOR };
+                    let answers: Vec<Option<bool>> = members
+                        .iter()
+                        .map(|m| match m {
+                            Ty::Class(c) => self.a.classes.get(c).map(|ci| ci.methods.contains_key(key)),
+                            other => crate::ty::walked(other, asynchronous),
+                        })
+                        .collect();
                     match answers.first().copied().flatten() {
                         Some(first) if answers.iter().all(|a| *a == Some(first)) => return Ty::BoolLit(first),
                         _ => {
@@ -5982,12 +6044,15 @@ impl<'a> Infer<'a> {
                         let Some(sig) = self.a.classes.get(c).and_then(|ci| ci.methods.get(prop)) else {
                             return Ty::Error;
                         };
+                        let absent = self.a.absent_methods.contains(&sig.ll_name);
                         let mut value = sig.as_value();
                         if !self.a.receiver_readers(c, prop).is_empty() {
                             value.this_param = Some(Arc::new(Ty::Class(c.clone())));
                             self.a.detached_reads.insert((c.clone(), prop.to_string()));
                         }
-                        Ty::Fn(Arc::new(value))
+                        // An optional method with no body here is a function
+                        // only where the instance or its class supplies one.
+                        if absent { Ty::Fn(Arc::new(value)).opt_with(Nullish::UNDEF) } else { Ty::Fn(Arc::new(value)) }
                     }
                     // A prototype slot the program wrote after declaring the
                     // class, read where the instance has no member of the name.
@@ -6499,6 +6564,77 @@ fn chain_names_private(e: &ChainElement<'_>) -> bool {
         ChainElement::StaticMemberExpression(m) => private_after(&m.object),
         ChainElement::ComputedMemberExpression(m) => private_after(&m.object),
         ChainElement::CallExpression(c) => private_after(&c.callee),
+        _ => false,
+    }
+}
+
+impl<'a> Infer<'a> {
+    /// A property read narrowed by the tests and stores on the path to it,
+    /// except that a store alone never narrows one to a constant: `tsc`
+    /// keeps `s.chunk = null` in force across a call that may have stored
+    /// something else there, which is its documented unsoundness, and a
+    /// constant read in its place is a wrong answer rather than a wrong type.
+    /// A test that proves the constant, `typeof o.mode === "string"` over
+    /// `Layout | "auto"`, still does.
+    fn member_flow_ty(&mut self, e: &'a Expression<'a>, declared: Ty) -> Ty {
+        match self.flow_ty(e, &declared) {
+            Some(f) if f != declared && constant_like(&f) && !constant_like(&declared) => {
+                self.tested_flow_ty(e, &declared).unwrap_or(declared)
+            }
+            Some(f) => f,
+            None => declared,
+        }
+    }
+}
+
+fn constant_like(t: &Ty) -> bool {
+    match t {
+        Ty::Null | Ty::Undef | Ty::Never | Ty::BoolLit(_) | Ty::StrLit(_) => true,
+        Ty::NumSet(v) => v.len() == 1,
+        _ => false,
+    }
+}
+
+impl Infer<'_> {
+    /// Whether a class has `name` as a method rather than a field: `typeof`
+    /// of one asks whether an instance has it, which is never a value.
+    fn has_plain_method(&self, recv: &Ty, name: &str) -> bool {
+        let Ty::Class(c) = recv.inner() else { return false };
+        self.a.classes.get(c).is_some_and(|ci| ci.methods.contains_key(name) && ci.field(name).is_none())
+    }
+
+    /// Whether a class or one of its bases declares `name` as a method with
+    /// type parameters of its own, which has no value to read but is there.
+    fn has_generic_method(&self, recv: &Ty, name: &str) -> bool {
+        let Ty::Class(c) = recv.inner() else { return false };
+        let mut at = Some(c.clone());
+        while let Some(cls) = at {
+            if self.generic_methods.contains_key(&(cls.clone(), name.to_string())) {
+                return true;
+            }
+            at = self.a.classes.get(&cls).and_then(|ci| ci.base.clone());
+        }
+        false
+    }
+}
+
+/// Whether a member of a value this compiler lays out is one of its methods,
+/// which `typeof` answers without reading: a generator's three steps, and
+/// whatever the API table declares on its surface.
+pub(crate) fn native_method(recv: &Ty, name: &str) -> bool {
+    match recv.inner() {
+        Ty::Gen(..) | Ty::AsyncGen(_) => matches!(name, "next" | "return" | "throw"),
+        Ty::Class(_) | Ty::Shape(_) | Ty::Iface(_) | Ty::Union(_) | Ty::Sum(_) | Ty::Unknown | Ty::Any => false,
+        other => crate::api::method(other, name).is_some(),
+    }
+}
+
+/// A path of names, which evaluating has no effect and reading twice answers
+/// alike: `it`, `this.it`, `state.source.it`.
+pub(crate) fn reads_nothing(e: &Expression<'_>) -> bool {
+    match e.without_parentheses() {
+        Expression::Identifier(_) | Expression::ThisExpression(_) => true,
+        Expression::StaticMemberExpression(m) => !m.optional && reads_nothing(&m.object),
         _ => false,
     }
 }

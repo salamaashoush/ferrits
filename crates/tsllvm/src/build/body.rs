@@ -184,6 +184,7 @@ impl<'a> Builder<'a> {
             let built = stage(self);
             bodies.extend(self.kept(built).unwrap_or_default());
         }
+        self.settle_recasts();
         // Lambdas are lifted out of the expressions that made them.
         bodies.extend(std::mem::take(&mut self.extra));
         if self.refusals.is_empty() { Ok(bodies) } else { Err(std::mem::take(&mut self.refusals)) }
@@ -981,11 +982,36 @@ impl<'a> Builder<'a> {
         let mut out = Vec::new();
         {
             let Some(info) = self.a.classes.get(&cname).cloned() else { return Ok(out) };
+            // One entry per slot this class keeps for a function an instance
+            // may be given under a method's name, inherited slots included:
+            // the vtable and a call on this class reach the method through it.
+            for field in &info.fields {
+                let Some(member) = field.name.strip_prefix("\0own ") else { continue };
+                let Some(sig) = info.methods.get(member).cloned() else { continue };
+                let built = self.own_entry(&cname, member, &sig, class.span);
+                out.extend(self.kept(built));
+            }
+            for slot in &info.vslots {
+                if self.a.needs_slot_thunk(&cname, slot) {
+                    let built = self.slot_thunk(&cname, slot, class.span);
+                    out.extend(self.kept(built));
+                }
+            }
 
             let mut declared_ctor = None;
             for el in &class.body.body {
                 let ClassElement::MethodDefinition(m) = el else { continue };
                 if m.r#static {
+                    continue;
+                }
+                if m.value.body.is_none() && m.optional && m.kind == MethodDefinitionKind::Method {
+                    let Some(mname) = crate::infer::member_name(self.a, &m.key) else { continue };
+                    let Some(sig) = info.methods.get(&mname).cloned() else { continue };
+                    if !self.a.absent_methods.contains(&sig.ll_name) {
+                        continue;
+                    }
+                    let built = self.absent_method(&cname, &mname, &sig, m.span);
+                    out.extend(self.kept(built));
                     continue;
                 }
                 let Some(fbody) = &m.value.body else { continue };
@@ -1013,10 +1039,6 @@ impl<'a> Builder<'a> {
                             sig.ll_name.clone(),
                             MethodDecl { file: self.file, scope: self.scope, class: cname.clone(), member: mname.clone(), def: m },
                         );
-                        if info.own_slot(&mname).is_some() {
-                            let built = self.own_entry(&cname, &mname, &sig, m.span);
-                            out.extend(self.kept(built));
-                        }
                     }
                     // An accessor is an ordinary method under a mangled name.
                     // Reading or writing the property becomes a call to it.

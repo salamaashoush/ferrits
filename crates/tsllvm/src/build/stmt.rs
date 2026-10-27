@@ -17,6 +17,14 @@ impl SyncIterator {
     }
 }
 
+/// The generator a `yield*` is stepping, which a `return()` or a `throw(e)`
+/// arriving at its `yield` goes on to. The async one carries the block the
+/// `yield*` ends at, which is where an inner `throw(e)` that ends it goes.
+pub(in crate::build) enum Delegate {
+    Sync(Operand, Ty),
+    Async(Operand, Ty, BlockId),
+}
+
 impl<'a> Builder<'a> {
     /// One statement, and where it is refused the refusal is written down
     /// and the statement after it is built all the same.
@@ -1000,6 +1008,16 @@ impl<'a> Builder<'a> {
         }
         let (rv, ty, repr) = self.expr(&s.test)?;
         let v = self.materialise(rv, ty.clone(), repr);
+        if let Some(&live) = self.a.folded_tests.get(&(self.scope, s.test.node_id())) {
+            return if live {
+                self.stmt(&s.consequent)
+            } else {
+                match &s.alternate {
+                    Some(a) => self.stmt(a),
+                    None => Ok(()),
+                }
+            };
+        }
         let cond = self.truthy(v, &ty);
         let then_b = self.fresh();
         let else_b = self.fresh();
@@ -1316,6 +1334,21 @@ impl<'a> Builder<'a> {
     /// at all is written on the way in. A `try` that does not throw therefore
     /// costs exactly what the same code without it costs.
     fn try_stmt(&mut self, t: &'a TryStatement<'a>) -> R<()> {
+        // A `finally` runs after a `catch` that throws as well, so the two
+        // are a `try`/`catch` inside a `try`/`finally`, which is what makes
+        // the throw out of the handler land on the pad that runs it.
+        if let (Some(handler), Some(finalizer)) = (&t.handler, &t.finalizer) {
+            return self.try_parts(&mut |b| b.try_parts(&mut |b| b.scoped(&t.block.body), Some(handler), None), None, Some(finalizer));
+        }
+        self.try_parts(&mut |b| b.scoped(&t.block.body), t.handler.as_deref(), t.finalizer.as_deref())
+    }
+
+    fn try_parts(
+        &mut self,
+        block: &mut dyn FnMut(&mut Self) -> R<()>,
+        handler: Option<&'a CatchClause<'a>>,
+        finalizer: Option<&'a BlockStatement<'a>>,
+    ) -> R<()> {
         let body_b = self.fresh();
         let catch_b = self.fresh();
         let end_b = self.fresh();
@@ -1332,7 +1365,7 @@ impl<'a> Builder<'a> {
             .unwind
             .last()
             .is_some_and(|b| self.body.blocks[*b as usize].catches);
-        self.body.blocks[catch_b as usize].catches = t.handler.is_some() || enclosing_catches;
+        self.body.blocks[catch_b as usize].catches = handler.is_some() || enclosing_catches;
 
         self.terminate(Term::Goto(body_b));
 
@@ -1340,10 +1373,10 @@ impl<'a> Builder<'a> {
         self.start(body_b);
         self.unwind.push(catch_b);
         let depth = self.cleanups.len();
-        if let Some(f) = &t.finalizer {
+        if let Some(f) = finalizer {
             self.cleanups.push(Cleanup::Finally { block: f, unwind_depth: self.unwind.len() - 1 });
         }
-        self.scoped(&t.block.body)?;
+        block(self)?;
         // Falling off the end owes the same work every other exit does.
         self.run_cleanups(depth)?;
         self.cleanups.truncate(depth);
@@ -1353,14 +1386,28 @@ impl<'a> Builder<'a> {
         // Reached with the frame intact, which is what lets the handler read
         // what the body still held.
         self.start(catch_b);
+        // A `finally` that suspends while an exception passes through it
+        // comes back on another stack, where the unwind that was in progress
+        // and the thrown value it left in `tsi_exc` are both gone: anything
+        // the loop ran meanwhile may have raised and caught its own. So the
+        // pad takes the exception, as a `catch` would, and throws it again
+        // once the block has run.
+        let rethrow = (handler.is_none() && finalizer.is_some_and(|f| suspends_in(f)))
+            .then(|| {
+                self.body.blocks[catch_b as usize].catches = true;
+                let saved = self.temp(Ty::Unknown, Repr::F64);
+                let e = self.rt_call("ts_current_exc_unknown", vec![], Ty::Unknown, Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(saved), e));
+                saved
+            });
         let catch_depth = self.cleanups.len();
-        if let Some(f) = &t.finalizer {
+        if let Some(f) = finalizer {
             self.cleanups.push(Cleanup::Finally { block: f, unwind_depth: self.unwind.len() });
         }
-        if let Some(handler) = &t.handler {
+        if let Some(handler) = handler {
             if let Some(param) = &handler.param {
                 let BindingPattern::BindingIdentifier(id) = &param.pattern else {
-                    return err(self.file, t.span, "a destructured catch binding is not supported yet");
+                    return err(self.file, handler.span, "a destructured catch binding is not supported yet");
                 };
                 if let Some(sym) = self.sym_of(id) {
                     let ty = self.var_ty(sym);
@@ -1397,7 +1444,11 @@ impl<'a> Builder<'a> {
         // With no catch clause the exception carries on after the finally has
         // run: to the next handler out in this function where there is one,
         // and out of the frame entirely where there is not.
-        if t.handler.is_none() {
+        if let Some(saved) = rethrow {
+            let v = self.owned(RValue::Use(Operand::Copy(Place::Local(saved))), Ty::Unknown, Repr::F64);
+            let unwind = self.catch_target();
+            self.terminate(Term::Throw { value: v, unwind });
+        } else if handler.is_none() {
             match self.unwind.last().copied() {
                 Some(outer) => self.terminate(Term::Goto(outer)),
                 None => self.terminate(Term::Resume),
@@ -1458,6 +1509,125 @@ impl<'a> Builder<'a> {
         Ok(Some((held, elem, out)))
     }
 
+    /// The async generator an object whose class iterates by hand is, where
+    /// an `AsyncIterable<T>` is declared: `async function* (o) { for await
+    /// (const v of o) yield v; }` written once for the class, asking the
+    /// object for its iterator and handing on each value its `next()`
+    /// settles with. Leaving it early is that iterator's `return()`, as a
+    /// `for await` leaving the object would be. Answers the function that
+    /// starts one, which takes the object.
+    pub(in crate::build) fn protocol_generator(&mut self, cname: &str, elem: &Ty) -> R<String> {
+        let key = (cname.to_string(), elem.clone());
+        if let Some(name) = self.protocol_generators.get(&key) {
+            return Ok(name.clone());
+        }
+        let name = format!(
+            "ts.agen.over.{}.{}",
+            crate::emit::sanitise_ty(cname),
+            crate::emit::sanitise_ty(&format!("{elem}"))
+        );
+        let ll = format!("@{name}");
+        self.protocol_generators.insert(key, ll.clone());
+        let sig = FnSig {
+            function_kind: crate::ty::FunctionKind::Generator,
+            ll_name: ll.clone(),
+            reads_arguments: false,
+            min_args: 1,
+            rest: false,
+            is_async: true,
+            is_generator: true,
+            yields: elem.clone(),
+            sent: Ty::Unknown,
+            params: vec![Ty::Class(cname.to_string())],
+            ret: Ty::Void,
+            param_repr: vec![Repr::F64],
+            ret_repr: Repr::Int,
+            predicate: None,
+            properties: None,
+            receiver: None,
+        };
+        let saved = self.swap_out();
+        let built = self.protocol_generator_body(&sig, &name, cname, elem);
+        let started = match built {
+            Ok(body) => {
+                self.extra.push(body);
+                self.spawner_for(&sig, None, None)
+            }
+            Err(e) => Err(e),
+        };
+        self.swap_in(saved);
+        if let Some(body) = started? {
+            self.extra.push(body);
+        }
+        Ok(ll)
+    }
+
+    fn protocol_generator_body(&mut self, sig: &FnSig, name: &str, cname: &str, elem: &Ty) -> R<Body> {
+        let frame = self.frames.len() as u32;
+        let object = Ty::Class(cname.to_string());
+        let param_lls = vec![object.ll_repr(Repr::F64)];
+        self.frames.push(vec![crate::mir::FrameSlot { ll: object.ll_repr(Repr::F64), ty: object.clone(), cell: false, env: None }]);
+        self.frame_of.insert(name.to_string(), frame);
+        self.body = Body::new(format!("{name}.body"), (sig.ret.clone(), sig.ret_repr));
+        self.body.is_async = true;
+        self.body.is_generator = true;
+        self.body.yields = Some(elem.clone());
+        self.body.coroutine = Some(Coroutine { frame, param_lls, state_slot: None });
+        self.vars.clear();
+        self.loops.clear();
+        self.labels.clear();
+        self.unwind.clear();
+        self.unwind_entry.clear();
+        self.cleanups.clear();
+        self.arguments_local = None;
+        let fr = self.body.new_local(Ty::Undef, Repr::F64, Some("frame".into()));
+        self.body.params.push(fr);
+        let entry = self.fresh();
+        self.reachable.clear();
+        self.start_entry(entry);
+        let read = RValue::Load(Place::Field { base: fr, index: 0, owner: FieldOwner::Frame(frame) });
+        let source = self.into_temp(read, object, Repr::F64);
+        let Some((iter, _, answered)) = self.iteration_method(&source, cname, true)? else {
+            return err(self.file, self.span, format!("`{cname}` has no `[Symbol.asyncIterator]()` to walk it with"));
+        };
+        let Ty::Class(class) = answered.inner().clone() else {
+            return err(self.file, self.span, format!("`{cname}`'s `[Symbol.asyncIterator]()` answers a `{answered}`, which is walked as it is"));
+        };
+        let (head, body_b, end) = (self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::Goto(head));
+        self.start(head);
+        let Some((rv, stepped)) = self.protocol_call(&iter, &class, "next")? else {
+            return err(self.file, self.span, format!("`{class}` has no `next()` to step it with"));
+        };
+        let Ty::Promise(settled) = stepped.inner().clone() else {
+            return err(self.file, self.span, format!("`{class}.next()` answers a `{stepped}` rather than a promise"));
+        };
+        let p = self.into_temp(rv, stepped, Repr::F64);
+        let Some(local) = p.local() else {
+            return err(self.file, self.span, "an iterator step needs its promise in a local");
+        };
+        let dest = self.temp(Ty::Num, Repr::Int);
+        let next = self.fresh();
+        let unwind = self.unwind_target();
+        self.terminate(Term::Await { promise: Operand::Copy(Place::Local(local)), dest: Some(Place::Local(dest)), ret: next, unwind });
+        self.start(next);
+        let result = self.unpack_promise_value(Operand::Copy(Place::Local(local)), Operand::Copy(Place::Local(dest)), &settled, Repr::F64)?;
+        let done = self.iterator_result_field(result.clone(), &settled, "done", &Ty::Unknown, Repr::F64)?;
+        let done = self.truthy(done, &Ty::Unknown);
+        self.terminate(Term::If { cond: done, then: end, else_: body_b });
+        self.start(body_b);
+        let er = self.elem_r(elem);
+        let v = self.iterator_result_field(result, &settled, "value", elem, er)?;
+        let depth = self.cleanups.len();
+        self.cleanups.push(Cleanup::Return { value: iter.clone(), class: class.clone() });
+        self.hand_over(v, elem.clone(), er)?;
+        self.cleanups.truncate(depth);
+        self.terminate(Term::Goto(head));
+        self.start(end);
+        self.terminate(Term::Return(None));
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
     /// A method of no arguments called on an iterator the program wrote,
     /// where its class has one: `next()` each turn and `return()` on the way
     /// out.
@@ -1483,9 +1653,64 @@ impl<'a> Builder<'a> {
     /// the step that abandons one.
     fn protocol_return(&mut self, iter: &Operand, class: &str) -> R<()> {
         if let Some((rv, ty)) = self.protocol_call(iter, class, "return")? {
-            let held = self.into_temp(rv, ty, Repr::F64);
-            self.emit(StmtKind::Eval(RValue::Use(held)));
+            let held = self.into_temp(rv, ty.clone(), Repr::F64);
+            // An async iterator's `return()` is awaited, which is what
+            // `AsyncIteratorClose` does: whatever it does after its first
+            // `await` has happened before the loop's code after it runs.
+            // Taken at the type it settles with, so the result it hands back is
+            // released like any other value nobody reads.
+            if self.body.is_async && let Ty::Promise(settled) = ty.inner() {
+                let settled = (**settled).clone();
+                let repr = self.elem_r(&settled);
+                let (rv, t, r) = self.await_value(held, settled, repr)?;
+                let _ = self.into_temp(rv, t, r);
+            } else {
+                self.emit(StmtKind::Eval(RValue::Use(held)));
+            }
         }
+        Ok(())
+    }
+
+    /// An async generator's `return()`, awaited: the generator resumes at
+    /// the `yield` it stopped at, runs its `finally` blocks and is done.
+    fn generator_return(&mut self, subject: Operand) -> R<()> {
+        let pty = Ty::Promise(Arc::new(Ty::Undef));
+        let args = vec![
+            subject,
+            Operand::Const(Const::Int(1)),
+            Operand::Const(Const::Int(0)),
+            Operand::Const(Const::ValueOps(Ty::Undef)),
+        ];
+        let rv = self.rt_call("ts_agen_resume", args, pty.clone(), Repr::F64);
+        let p = self.into_temp(rv, pty, Repr::F64);
+        let (rv, t, r) = self.await_value(p, Ty::Void, Repr::Int)?;
+        let _ = self.into_temp(rv, t, r);
+        Ok(())
+    }
+
+    /// The throw half of the same: the generator is told and awaited, an
+    /// error that raises is dropped, and the body's error is what leaves.
+    fn close_generator_on_throw(&mut self, subject: Operand) -> R<()> {
+        if self.dead {
+            return Ok(());
+        }
+        let call = self.rt_call("ts_current_exc_unknown", vec![], Ty::Unknown, Repr::F64);
+        let error = self.into_temp(call, Ty::Unknown, Repr::F64);
+        let ignore = self.fresh();
+        let rethrow = self.fresh();
+        self.body.blocks[ignore as usize].catches = true;
+        self.unwind.push(ignore);
+        self.generator_return(subject)?;
+        self.unwind.pop();
+        self.terminate(Term::Goto(rethrow));
+        self.start(ignore);
+        let call = self.rt_call("ts_discard_exc", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(call));
+        self.terminate(Term::Goto(rethrow));
+        self.start(rethrow);
+        let error = self.owned(RValue::Use(error), Ty::Unknown, Repr::F64);
+        let unwind = self.catch_target();
+        self.terminate(Term::Throw { value: error, unwind });
         Ok(())
     }
 
@@ -1898,8 +2123,6 @@ impl<'a> Builder<'a> {
             Ty::AsyncGen(e) => Some((StepPair::AGEN, (**e).clone())),
             Ty::ReadableStream(e) => Some((StepPair::STREAM, (**e).clone())),
             Ty::Readline => Some((StepPair::READLINE, Ty::Str)),
-            Ty::Readable(e) => Some((StepPair::READABLE, (**e).clone())),
-            Ty::Zlib => Some((StepPair::DUPLEX, crate::api::elem_of(ty))),
             Ty::Dir => Some((StepPair::DIR, Ty::Dirent)),
             _ => None,
         }
@@ -1940,7 +2163,11 @@ impl<'a> Builder<'a> {
             Repr::Int,
         );
         self.used_rt.insert(step.done);
-        self.terminate(Term::If { cond: done, then: end, else_: body_b });
+        // A generator that finished is not told to return: only a loop that
+        // leaves it running owes it that.
+        let generator = step.next == StepPair::AGEN.next;
+        let finished = if generator { self.fresh() } else { end };
+        self.terminate(Term::If { cond: done, then: finished, else_: body_b });
 
         self.start(body_b);
         let er = self.elem_r(&elem);
@@ -1956,9 +2183,20 @@ impl<'a> Builder<'a> {
             self.unwind.push(pad);
             (pad, abandon)
         });
+        // An async generator is owed its `return()` on every way out but the
+        // end, awaited, which a `break` and a throw both are.
+        let generator_pad = generator.then(|| {
+            let pad = self.fresh();
+            self.body.blocks[pad as usize].catches = true;
+            self.unwind.push(pad);
+            pad
+        });
         self.bind_pattern(&d.id, v, &elem, er)?;
         if let Some((_, abandon)) = close_pad {
             self.cleanups.push(Cleanup::Iterator { value: subject.clone(), close: abandon });
+        }
+        if generator {
+            self.cleanups.push(Cleanup::Generator { value: subject.clone() });
         }
 
         self.loops.push(LoopTargets {
@@ -1969,6 +2207,11 @@ impl<'a> Builder<'a> {
         self.stmt(&s.body)?;
         self.loops.pop();
         self.terminate(Term::Goto(head));
+        if let Some(pad) = generator_pad {
+            self.unwind.pop();
+            self.start(pad);
+            self.close_generator_on_throw(subject.clone())?;
+        }
         if let Some((pad, abandon)) = close_pad {
             self.unwind.pop();
             self.start(pad);
@@ -1978,6 +2221,13 @@ impl<'a> Builder<'a> {
         self.start(end);
         self.run_cleanups(cleanup_depth)?;
         self.cleanups.truncate(cleanup_depth);
+        if generator {
+            let after = self.fresh();
+            self.terminate(Term::Goto(after));
+            self.start(finished);
+            self.terminate(Term::Goto(after));
+            self.start(after);
+        }
         // Both ways out of the loop land here, which is what makes one pair of
         // calls enough. Unlocking is unconditional; cancelling is not, and it
         // does not have to be tested for: a loop that ran to the end left the
@@ -2322,7 +2572,7 @@ impl<'a> Builder<'a> {
         self.start(head);
         let v = self.sync_iteration_step(subject.clone(), &elem, kind, body_b, exit)?;
         let value = self.yield_operand(v, elem.clone(), Repr::F64);
-        let delegate = matches!(kind, SyncIterator::Generator).then_some((subject.clone(), elem));
+        let delegate = matches!(kind, SyncIterator::Generator).then_some(Delegate::Sync(subject.clone(), elem));
         self.suspend_yield_from(value, delegate)?;
         // What this generator was sent goes on to the one it delegates to.
         if matches!(kind, SyncIterator::Generator) && !self.body.is_async {
@@ -2342,7 +2592,7 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(head));
 
         self.start(head);
-        let (p, bits) = self.agen_step(subject, &elem, span, "ts_agen_step")?;
+        let (p, bits) = self.agen_step(subject.clone(), &elem, span, "ts_agen_step")?;
         let done = self.into_temp(
             self.rt_call_args("ts_agen_step_done", vec![p.clone()]),
             Ty::Bool,
@@ -2353,7 +2603,8 @@ impl<'a> Builder<'a> {
 
         self.start(body_b);
         let v = self.unpack_promise_value(p, bits, &elem, Repr::F64)?;
-        self.hand_over(v, elem, Repr::F64)?;
+        let value = self.yield_operand(v, elem.clone(), Repr::F64);
+        self.suspend_yield_from(value, Some(Delegate::Async(subject, elem, exit)))?;
         self.terminate(Term::Goto(head));
 
         self.start(exit);
@@ -2386,18 +2637,24 @@ impl<'a> Builder<'a> {
         self.suspend_yield_from(value, None)
     }
 
-    fn suspend_yield_from(&mut self, value: Operand, delegate: Option<(Operand, Ty)>) -> R<()> {
+    fn suspend_yield_from(&mut self, value: Operand, delegate: Option<Delegate>) -> R<()> {
         let next = self.fresh();
         self.terminate(Term::Yield { value, ret: next });
         self.start(next);
-        if !self.body.is_async {
-            let call = self.rt_call("ts_gen_take_close", vec![], Ty::Bool, Repr::Int);
-            let closing = self.into_temp(call, Ty::Bool, Repr::Int);
-            let close = self.fresh();
-            let resume = self.fresh();
-            self.terminate(Term::If { cond: closing, then: close, else_: resume });
-            self.start(close);
-            if let Some((subject, elem)) = delegate {
+        let asynchronous = self.body.is_async;
+        let (take_close, throwing, throw_pending) = if asynchronous {
+            ("ts_agen_take_close", "ts_agen_throwing", "ts_agen_throw_pending")
+        } else {
+            ("ts_gen_take_close", "ts_gen_throwing", "ts_gen_throw_pending")
+        };
+        let call = self.rt_call(take_close, vec![], Ty::Bool, Repr::Int);
+        let closing = self.into_temp(call, Ty::Bool, Repr::Int);
+        let close = self.fresh();
+        let resume = self.fresh();
+        self.terminate(Term::If { cond: closing, then: close, else_: resume });
+        self.start(close);
+        match &delegate {
+            Some(Delegate::Sync(subject, elem)) => {
                 let call = self.rt_call("ts_gen_close", vec![subject.clone()], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(call));
                 let call = self.rt_call("ts_gen_done", vec![subject.clone()], Ty::Bool, Repr::Int);
@@ -2408,15 +2665,96 @@ impl<'a> Builder<'a> {
                 self.start(yielded);
                 let call = self.rt_call("ts_gen_value", vec![subject.clone()], Ty::Num, Repr::Int);
                 let bits = self.into_temp(call, Ty::Num, Repr::Int);
-                let raw = self.unpack_generator_value(subject, bits, &elem, Repr::F64)?;
-                let value = self.yield_operand(raw, elem, Repr::F64);
+                let raw = self.unpack_generator_value(subject.clone(), bits, elem, Repr::F64)?;
+                let value = self.yield_operand(raw, elem.clone(), Repr::F64);
                 self.terminate(Term::Yield { value, ret: next });
                 self.start(finish);
             }
-            self.run_cleanups(0)?;
-            self.terminate(Term::Return(None));
-            self.start(resume);
+            // The inner one's `return()`, awaited. A `yield` its `finally`
+            // reaches is this generator's, and resumes at this `yield` again.
+            Some(Delegate::Async(subject, elem, _)) => {
+                let args = vec![
+                    subject.clone(),
+                    Operand::Const(Const::Int(1)),
+                    Operand::Const(Const::Int(0)),
+                    Operand::Const(Const::ValueOps(Ty::Undef)),
+                ];
+                let finish = self.fresh();
+                self.await_inner_step(args, elem, next, finish)?;
+                self.start(finish);
+            }
+            None => {}
         }
+        self.run_cleanups(0)?;
+        self.terminate(Term::Return(None));
+        self.start(resume);
+        // A `throw(e)` throws at this `yield`, or goes on to the
+        // generator a `yield*` here is stepping.
+        let call = self.rt_call(throwing, vec![], Ty::Bool, Repr::Int);
+        let throwing = self.into_temp(call, Ty::Bool, Repr::Int);
+        let throw = self.fresh();
+        let resumed = self.fresh();
+        self.terminate(Term::If { cond: throwing, then: throw, else_: resumed });
+        self.start(throw);
+        match delegate {
+            Some(Delegate::Sync(subject, _)) => {
+                let forward = if asynchronous { "ts_agen_forward_throw" } else { "ts_gen_forward_throw" };
+                let call = self.rt_call(forward, vec![subject], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(call));
+                self.terminate(Term::Goto(resumed));
+            }
+            // The inner one's `throw(e)`, awaited. Its end is the end of the
+            // `yield*`, and its value, as a `next()`'s would be, is yielded.
+            Some(Delegate::Async(subject, elem, exit)) => {
+                let call = self.rt_call("ts_agen_forward_throw_async", vec![subject], Ty::Promise(Arc::new(elem.clone())), Repr::F64);
+                self.await_step(call, &elem, next, exit)?;
+            }
+            None => {
+                let call = self.rt_call(throw_pending, vec![], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(call));
+                self.terminate(Term::Unreachable);
+            }
+        }
+        self.start(resumed);
+        Ok(())
+    }
+
+    /// Await a request made of an async generator a `yield*` here delegates
+    /// to: its end goes to `done`, and its value is yielded as this
+    /// generator's own, resuming at `resume`.
+    fn await_inner_step(&mut self, args: Vec<Operand>, elem: &Ty, resume: BlockId, done: BlockId) -> R<()> {
+        let call = self.rt_call("ts_agen_resume", args, Ty::Promise(Arc::new(elem.clone())), Repr::F64);
+        self.await_step(call, elem, resume, done)
+    }
+
+    fn await_step(&mut self, call: RValue, elem: &Ty, resume: BlockId, done: BlockId) -> R<()> {
+        let pty = Ty::Promise(Arc::new(elem.clone()));
+        let p = self.into_temp(call, pty, Repr::F64);
+        let Some(p_l) = p.local() else {
+            return err(self.file, Span::default(), "an async generator step needs its promise in a local");
+        };
+        let bits = self.temp(Ty::Num, Repr::Int);
+        let after = self.fresh();
+        let unwind = self.unwind_target();
+        self.terminate(Term::Await {
+            promise: Operand::Copy(Place::Local(p_l)),
+            dest: Some(Place::Local(bits)),
+            ret: after,
+            unwind,
+        });
+        self.start(after);
+        let ended = self.into_temp(
+            self.rt_call_args("ts_agen_step_done", vec![Operand::Copy(Place::Local(p_l))]),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.used_rt.insert("ts_agen_step_done");
+        let yielded = self.fresh();
+        self.terminate(Term::If { cond: ended, then: done, else_: yielded });
+        self.start(yielded);
+        let raw = self.unpack_promise_value(Operand::Copy(Place::Local(p_l)), Operand::Copy(Place::Local(bits)), elem, Repr::F64)?;
+        let value = self.yield_operand(raw, elem.clone(), Repr::F64);
+        self.terminate(Term::Yield { value, ret: resume });
         Ok(())
     }
 
@@ -3186,6 +3524,7 @@ impl<'a> Builder<'a> {
                     self.emit(StmtKind::Eval(call));
                 }
                 Cleanup::Return { value, class } => self.protocol_return(&value, &class)?,
+                Cleanup::Generator { value } => self.generator_return(value)?,
                 // A `return`, a `break` or a `continue` leaves the scope the
                 // same way falling off the end does, so it owes the same
                 // disposal. Nothing is in flight on this path, so a disposal
@@ -3306,4 +3645,33 @@ impl<'a> Builder<'a> {
 /// opens a scope over what follows it.
 pub(in crate::build) fn is_using(st: &Statement<'_>) -> bool {
     matches!(st, Statement::VariableDeclaration(d) if d.kind == VariableDeclarationKind::Using)
+}
+
+/// Whether a block may suspend as it runs, at an `await`, a `yield` or the
+/// steps of a `for await` or an `await using`. A function inside it suspends
+/// on its own stack and does not count.
+fn suspends_in(block: &BlockStatement<'_>) -> bool {
+    use oxc_ast_visit::Visit;
+    struct Finder(bool);
+    impl<'a> Visit<'a> for Finder {
+        fn visit_await_expression(&mut self, _: &AwaitExpression<'a>) {
+            self.0 = true;
+        }
+        fn visit_yield_expression(&mut self, _: &YieldExpression<'a>) {
+            self.0 = true;
+        }
+        fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
+            self.0 |= it.r#await;
+            oxc_ast_visit::walk::walk_for_of_statement(self, it);
+        }
+        fn visit_variable_declaration(&mut self, it: &VariableDeclaration<'a>) {
+            self.0 |= it.kind == VariableDeclarationKind::AwaitUsing;
+            oxc_ast_visit::walk::walk_variable_declaration(self, it);
+        }
+        fn visit_function(&mut self, _: &Function<'a>, _: oxc_syntax::scope::ScopeFlags) {}
+        fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+    }
+    let mut f = Finder(false);
+    f.visit_block_statement(block);
+    f.0
 }

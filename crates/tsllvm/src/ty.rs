@@ -393,14 +393,18 @@ pub enum Ty {
     /// An HTTP/2 server: a TLS listener, the certificate every connection it
     /// accepts negotiates with, and the handler each request runs.
     Http2Server,
-    /// A compression stream fed a chunk at a time, which is what an HTTP body
-    /// wants: the answer is produced as the input arrives rather than after
-    /// all of it has.
+    /// node's `binding.Zlib`, the engine under `lib/node/zlib.ts`'s streams:
+    /// one library stream written through a step at a time. A program never
+    /// names it; `tsllvm:internal/zlib` is lib-only.
     ///
-    /// One type over both directions, unlike `Hash` and `Hmac`: what may be
-    /// asked of a deflater and an inflater is the same list, and which one it
-    /// is, is settled by the call that made it.
+    /// One type over every mode, unlike `Hash` and `Hmac`: what may be asked
+    /// of a deflater and an inflater is the same list, and which one it is, is
+    /// settled by the call that made it.
     Zlib,
+    /// node's `stream_wrap` handle: a descriptor read and written by callbacks,
+    /// which `lib/node/internal/stream_wrap.ts` puts a `Socket` over. A child's
+    /// piped descriptors are these; `tsllvm:internal/stream_wrap` is lib-only.
+    StreamWrap,
     /// An open shared library. `dlclose` is what letting go of the last
     /// reference does, so a symbol resolved out of one cannot outlive the
     /// image it points into.
@@ -564,13 +568,11 @@ pub enum Ty {
     /// `Dirent` costs nothing beyond the name, where a `Stats` for each would
     /// be a syscall per entry for something the directory already said.
     Dirent,
-    /// What `child_process.spawn` answers: a child whose output is read as it
-    /// arrives and whose exit arrives as an event.
-    ///
-    /// Its event set is closed, `spawn`, `exit`, `close` and `error`, which is
-    /// what lets `src/api/event.rs` resolve a listener's parameters at compile
-    /// time and is why no general emitter is under it.
-    ChildProcess,
+    /// node's `process_wrap` handle, the child under `lib/node/child_process.ts`'s
+    /// `ChildProcess`: a pid, the function its exit is handed to, and the
+    /// handles over its piped descriptors. `tsllvm:internal/process_wrap` is
+    /// lib-only, so a program never names it.
+    Process,
     /// What `performance.mark` and `performance.measure` answer, and what the
     /// three `getEntries` members hand back.
     ///
@@ -592,18 +594,6 @@ pub enum Ty {
     /// walking a directory of a million entries wants instead, and what
     /// `for await (const entry of dir)` steps.
     Dir,
-    /// `node:stream`'s own `Readable`, which is a `ReadableStream` and a set
-    /// of listeners. The web one is read when a reader asks and this one as
-    /// soon as somebody is listening, which is the whole difference between
-    /// the two shapes; underneath they are the same queue over the same
-    /// source. It carries its chunk type for the reason the web one does: a
-    /// file's chunks are `Buffer`s and a program's own may not be.
-    Readable(Arc<Ty>),
-    /// `node:stream`'s own `Writable`, which is a `WritableStream` and a set
-    /// of listeners. The web one is asked for one chunk at a time and this one
-    /// says so through `write`'s answer and a `drain` event, which is the
-    /// whole difference between the two shapes.
-    Writable(Arc<Ty>),
     /// An open descriptor with an owner. `open` answers one, `close` gives the
     /// descriptor back, and dropping the last reference closes it too, so a
     /// handle cannot outlive its file the way a bare number can.
@@ -1547,7 +1537,7 @@ impl Ty {
         match self {
             Ty::Array(t) | Ty::Opt(t, _) | Ty::Dict(t) | Ty::Set(t) | Ty::Promise(t) | Ty::Iter(t)
             | Ty::ArrayMin(t, _) | Ty::RowIter(t) | Ty::PgStatement(t) | Ty::Statement(t)
-            | Ty::AsyncGen(t) | Ty::Readable(t) | Ty::Writable(t) | Ty::AsyncLocalStorage(t)
+            | Ty::AsyncGen(t) | Ty::AsyncLocalStorage(t)
             | Ty::PortEvent(t) | Ty::Channel(t) | Ty::TracingChannel(t) | Ty::ReadableStream(t)
             | Ty::StreamReader(t) | Ty::StreamController(t) | Ty::WritableStream(t)
             | Ty::StreamWriter(t) | Ty::TransformController(t) | Ty::Awaitable(t) | Ty::Group(t) => t.any_part(f),
@@ -1678,8 +1668,6 @@ impl Ty {
                 | Ty::Gen(..)
                 | Ty::AsyncGen(_)
                 | Ty::ReadableStream(_)
-                | Ty::Readable(_)
-                | Ty::Writable(_)
                 | Ty::StreamReader(_)
                 | Ty::StreamController(_)
                 | Ty::WritableStream(_)
@@ -1956,8 +1944,6 @@ impl Ty {
             | Ty::TracingChannel(t)
             | Ty::PortEvent(t)
             | Ty::ReadableStream(t)
-            | Ty::Readable(t)
-            | Ty::Writable(t)
             | Ty::StreamReader(t)
             | Ty::StreamController(t)
             | Ty::WritableStream(t)
@@ -2023,6 +2009,7 @@ impl Ty {
             | Ty::SecureContext
             | Ty::ClientRequest
             | Ty::Zlib
+            | Ty::StreamWrap
             | Ty::CryptoKey
             | Ty::KeyObject
             | Ty::WasmMemory
@@ -2034,7 +2021,7 @@ impl Ty {
             | Ty::StatWatcher
             | Ty::FsWatcher
             | Ty::Dirent
-            | Ty::ChildProcess
+            | Ty::Process
             | Ty::PerfEntry
             | Ty::IntervalHistogram
             | Ty::Dir
@@ -2280,7 +2267,7 @@ impl std::fmt::Display for Ty {
             Ty::Dirent => f.write_str("Dirent"),
             Ty::PerfEntry => f.write_str("PerformanceEntry"),
             Ty::IntervalHistogram => f.write_str("IntervalHistogram"),
-            Ty::ChildProcess => f.write_str("ChildProcess"),
+            Ty::Process => f.write_str("ProcessHandle"),
             Ty::Dir => f.write_str("Dir"),
             Ty::Date => f.write_str("Date"),
             Ty::Stdio => f.write_str("WriteStream"),
@@ -2302,8 +2289,6 @@ impl std::fmt::Display for Ty {
             Ty::Request => f.write_str("Request"),
             Ty::Response => f.write_str("Response"),
             Ty::ReadableStream(e) => write!(f, "ReadableStream<{e}>"),
-            Ty::Readable(e) => write!(f, "Readable<{e}>"),
-            Ty::Writable(e) => write!(f, "Writable<{e}>"),
             Ty::StreamReader(e) => write!(f, "ReadableStreamDefaultReader<{e}>"),
             Ty::StreamController(e) => write!(f, "ReadableStreamDefaultController<{e}>"),
             Ty::WritableStream(e) => write!(f, "WritableStream<{e}>"),
@@ -2395,7 +2380,8 @@ impl std::fmt::Display for Ty {
             Ty::Decipher => f.write_str("Decipher"),
             Ty::CryptoKey => f.write_str("CryptoKey"),
             Ty::KeyObject => f.write_str("KeyObject"),
-            Ty::Zlib => f.write_str("Zlib"),
+            Ty::Zlib => f.write_str("ZlibHandle"),
+            Ty::StreamWrap => f.write_str("StreamHandle"),
             Ty::Database => f.write_str("DatabaseSync"),
             Ty::Library => f.write_str("DynamicLibrary"),
             Ty::Session => f.write_str("Session"),
@@ -2777,7 +2763,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::Dirent, Some("Dirent.prototype"), ("ts_dirent_dup", "ts_dirent_drop"), "@ts_elem_dirent"),
     b(Ty::PerfEntry, Some("PerformanceEntry.prototype"), ("ts_perf_entry_dup", "ts_perf_entry_drop"), "@ts_elem_perf_entry"),
     b(Ty::IntervalHistogram, Some("IntervalHistogram.prototype"), ("ts_histogram_dup", "ts_histogram_drop"), "@ts_elem_histogram"),
-    b(Ty::ChildProcess, Some("ChildProcess.prototype"), ("ts_child_dup", "ts_child_drop"), "@ts_elem_child"),
+    b(Ty::Process, Some("ProcessHandle.prototype"), ("ts_process_dup", "ts_process_drop"), "@ts_elem_process"),
     b(Ty::Dir, Some("Dir.prototype"), ("ts_dir_dup", "ts_dir_drop"), "@ts_elem_dir"),
     b(Ty::FileHandle, Some("FileHandle.prototype"), ("ts_fh_dup", "ts_fh_drop"), "@ts_elem_fh"),
     b(Ty::Socket, Some("Socket.prototype"), ("ts_watch_dup", "ts_watch_drop"), "@ts_elem_watch"),
@@ -2902,7 +2888,8 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::TlsServer, Some("tls.Server.prototype"), ("ts_watch_dup", "ts_watch_drop"), "@ts_elem_watch"),
     b(Ty::SecureContext, Some("SecureContext.prototype"), ("ts_tlsctx_dup", "ts_tlsctx_drop"), "@ts_elem_tlsctx"),
     // A zlib stream is the first `Duplex`, and the pair is the duplex's.
-    b(Ty::Zlib, Some("Zlib.prototype"), ("ts_duplex_dup", "ts_duplex_drop"), "@ts_elem_duplex"),
+    b(Ty::Zlib, Some("ZlibHandle.prototype"), ("ts_zlib_dup", "ts_zlib_drop"), "@ts_elem_zlib"),
+    b(Ty::StreamWrap, Some("StreamHandle.prototype"), ("ts_stream_wrap_dup", "ts_stream_wrap_drop"), "@ts_elem_stream_wrap"),
     b(Ty::Database, Some("DatabaseSync.prototype"), ("ts_sqlite_db_dup", "ts_sqlite_db_drop"), "@ts_elem_sqlite_db"),
     b(Ty::Sql, Some("SQL.prototype"), ("ts_pg_pool_dup", "ts_pg_pool_drop"), "@ts_elem_pg_pool"),
     b(Ty::SqlConn, Some("SQLConnection.prototype"), ("ts_pg_dup", "ts_pg_drop"), "@ts_elem_pg"),
@@ -3379,7 +3366,7 @@ pub fn walked(t: &Ty, asynchronous: bool) -> Option<bool> {
         return None;
     }
     match t {
-        Ty::AsyncGen(_) | Ty::ReadableStream(_) | Ty::Readable(_) | Ty::Zlib => Some(asynchronous),
+        Ty::AsyncGen(_) | Ty::ReadableStream(_) => Some(asynchronous),
         Ty::Array(_) | Ty::Tuple(_) | Ty::Gen(..) | Ty::Iter(_) | Ty::Set(_) | Ty::Map(..) | Ty::TypedArray(_) => {
             Some(!asynchronous)
         }

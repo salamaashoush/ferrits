@@ -1334,9 +1334,15 @@ impl<'a> Infer<'a> {
 
     /// The underlying sink of `new WritableStream`. `write` is handed the chunk
     /// and the controller, which is the writable under a second type.
+    ///
+    /// `start`, `write` and `close` may answer a promise, and the stream waits
+    /// on it: nothing is written before `start`'s has fulfilled, one write is
+    /// in flight at a time and settles with its promise, and `close()` settles
+    /// with the sink's. `abort` still answers nothing.
     fn stream_sink(&mut self, e: &'a Expression<'a>, chunk: &Ty, ctl: &Ty) {
-        let takes_ctl = self.takes(vec![ctl.clone()]);
-        let takes_chunk = self.takes(vec![chunk.clone(), ctl.clone()]);
+        let takes_ctl = self.takes_awaited(vec![ctl.clone()]);
+        let takes_chunk = self.takes_awaited(vec![chunk.clone(), ctl.clone()]);
+        let awaited = self.takes_awaited(Vec::new());
         let none = self.takes_nothing();
         self.callback_literal(
             e,
@@ -1345,7 +1351,7 @@ impl<'a> Infer<'a> {
             &[
                 ("start", takes_ctl),
                 ("write", takes_chunk),
-                ("close", none.clone()),
+                ("close", awaited),
                 ("abort", none),
             ],
             &[(
@@ -2683,7 +2689,7 @@ impl<'a> Infer<'a> {
         if cname == "StringDecoder" {
             if let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) {
                 let got = self.tc_expr(e, Some(&Ty::Str));
-                if got.inner() != &Ty::Str {
+                if got.inner().widen_lits() != Ty::Str {
                     self.err(
                         e.span(),
                         format!(
@@ -5347,6 +5353,11 @@ impl<'a> Infer<'a> {
             let base = self.a.classes.get(&cls).and_then(|ci| ci.base.clone());
             match base {
                 Some(base) => {
+                    if !self.a.classes[&base].methods.contains_key(&prop)
+                        && let Some(t) = self.tc_generic_method_call(c, &base, &prop, hint)
+                    {
+                        return t;
+                    }
                     let Some(sig) = self.a.classes[&base].methods.get(&prop).cloned() else {
                         self.err(m.span, format!("`{base}` has no method `{prop}`"));
                         return Ty::Error;
@@ -6337,6 +6348,36 @@ impl<'a> Infer<'a> {
         if recv.inner() == &Ty::Library && prop == "registerCallback" {
             return self.tc_ffi_callback(c, m.span);
         }
+        // `return(v)` and `throw(e)`, which resume a generator to leave or to
+        // throw at its `yield`, and answer the step that comes of it.
+        if let Ty::Gen(t, r, _) = &recv
+            && (prop == "return" || prop == "throw")
+        {
+            let end = r.generator_end();
+            if let Some(arg) = c.arguments.first().and_then(|a| a.as_expression()) {
+                if prop == "return" {
+                    let got = self.tc_expr(arg, Some(&end));
+                    self.check_assign(arg.span(), &got, &end);
+                } else {
+                    self.tc_expr(arg, None);
+                }
+            }
+            return self.native_step_type(t, end);
+        }
+        // An async generator's end carries nothing here, `AsyncGenerator`
+        // keeping no type for what its body returns, so a `return(v)` whose
+        // `v` is something has nowhere to put it and is refused.
+        if let Ty::AsyncGen(t) = &recv
+            && (prop == "return" || prop == "throw")
+        {
+            if let Some(arg) = c.arguments.first().and_then(|a| a.as_expression()) {
+                let got = self.tc_expr(arg, None);
+                if prop == "return" && !matches!(got.inner(), Ty::Undef | Ty::Void) {
+                    self.err(arg.span(), "`return` with a value is not supported on an async generator: nothing here carries what its body returns");
+                }
+            }
+            return Ty::Promise(Arc::new(self.native_step_type(t, Ty::Undef)));
+        }
         if let Ty::AsyncGen(t) | Ty::Gen(t, ..) | Ty::Iter(t) = &recv {
             if prop == "next" {
                 if matches!(recv, Ty::AsyncGen(_)) && !c.arguments.is_empty() {
@@ -6712,7 +6753,7 @@ impl<'a> Infer<'a> {
                 .classes
                 .get(cls)
                 .is_some_and(|ci| ci.methods.contains_key(prop) && ci.field(prop).is_none()),
-            other => crate::api::method(other, prop).is_some(),
+            other => crate::infer::expr::native_method(other, prop),
         };
         if !method {
             return None;
@@ -6964,11 +7005,26 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// The method a builtin's `[Symbol.iterator]()` is, which node defines
+    /// as that same function: `Array.prototype[Symbol.iterator] ===
+    /// Array.prototype.values`, and a `Map`'s is its `entries`.
+    pub(crate) fn builtin_iteration_member(recv: &Ty, name: &str) -> Option<&'static str> {
+        if name != super::decl::ITERATOR {
+            return None;
+        }
+        match recv.inner() {
+            Ty::Array(_) | Ty::Set(_) | Ty::Str => Some("values"),
+            Ty::Map(..) => Some("entries"),
+            _ => None,
+        }
+    }
+
     /// `x[Symbol.iterator]()`, as the member call it is.
     ///
-    /// Only a class of the program's own answers one: a builtin's iteration is
-    /// the runtime's and has no member here to name, which is a refusal rather
-    /// than a lookup that quietly finds nothing.
+    /// A class of the program's own answers one, and so do the builtins whose
+    /// iteration member is one of their methods under another name. Any other
+    /// builtin's iteration is the runtime's and has no member here to name,
+    /// which is a refusal rather than a lookup that quietly finds nothing.
     fn tc_symbol_call(
         &mut self,
         c: &'a CallExpression<'a>,
@@ -6976,6 +7032,7 @@ impl<'a> Infer<'a> {
         name: &str,
         span: Span,
     ) -> Ty {
+        let object = super::decl::iteration_receiver(object);
         let recv = self.tc_expr(object, None);
         let shown = shown_key(name);
         // An iterator is its own iterable: the iteration member of a
@@ -6987,6 +7044,14 @@ impl<'a> Infer<'a> {
                 self.err(span, format!("`[{shown}]()` takes no arguments"));
             }
             return recv;
+        }
+        if Self::builtin_iteration_member(&recv, name).is_some()
+            && let Some(elem) = self.iterable_elem(&recv)
+        {
+            if !c.arguments.is_empty() {
+                self.err(span, format!("`[{shown}]()` takes no arguments"));
+            }
+            return Ty::Iter(Arc::new(elem));
         }
         let Ty::Class(cls) = recv.inner().clone() else {
             self.err(
@@ -7842,6 +7907,16 @@ impl<'a> Infer<'a> {
         m: &'a StaticMemberExpression<'a>,
         hint: Option<&Ty>,
     ) -> Ty {
+        if let Dep::File(file) = dep
+            && let Some((module, member)) = self.builtin_reexport(file, prop)
+        {
+            return self.tc_module_member_call(Dep::Builtin(module), &member, c, m, hint);
+        }
+        if let Dep::Builtin(module) = dep
+            && let Some(f) = self.overlay_member(module, prop)
+        {
+            return self.tc_module_member_call(Dep::File(f), prop, c, m, hint);
+        }
         let prop = prop.to_string();
         // A `const` holding a function is a value in a module slot,
         // so a call to it is the indirect one any function value

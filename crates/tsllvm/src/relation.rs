@@ -318,6 +318,24 @@ impl TypeRelation<'_> {
                 self.compatible(a, b) && self.compatible(a_ret, b_ret) && self.compatible(b_sent, a_sent)
             }
             (Ty::AsyncGen(a), Ty::AsyncGen(b)) => self.compatible(a, b),
+            // An object whose class has `[Symbol.asyncIterator]` where an
+            // `AsyncIterable<T>` is declared, a `Readable` among them: the
+            // builder walks it through an async generator over that method.
+            (Ty::Class(c), Ty::AsyncGen(b)) if !self.type_level => {
+                self.a.iterator_method(c, true).is_some_and(|(_, e)| self.compatible(&e, b))
+            }
+            // An array, a `Set`, a `Map`, a string or a builtin's iterator
+            // where an `Iterable<T>` or an `Iterator<T>` is declared, which is a
+            // generator here: the builder wraps the value's own cursor in one.
+            // At exactly the element it walks, since the wrapper hands each
+            // slot on as it stands, and only where the end may carry nothing.
+            (Ty::Array(e) | Ty::Set(e) | Ty::Iter(e), Ty::Gen(y, r, _)) if !self.type_level => {
+                **e == **y && self.compatible(&Ty::Undef, r)
+            }
+            (Ty::Str, Ty::Gen(y, r, _)) if !self.type_level => **y == Ty::Str && self.compatible(&Ty::Undef, r),
+            (Ty::Map(k, v), Ty::Gen(y, r, _)) if !self.type_level => {
+                Ty::tuple(vec![(**k).clone(), (**v).clone()]) == **y && self.compatible(&Ty::Undef, r)
+            }
             // A stream held at a wider chunk type is the same stream: each
             // read is a promise made with the ops its chunks were written
             // with, so the read converts from the type that wrote it, as a
@@ -325,8 +343,7 @@ impl TypeRelation<'_> {
             (Ty::ReadableStream(a), Ty::ReadableStream(b)) => self.compatible(a, b),
             // A stream is an `AsyncIterable` of its chunks, which is what
             // `for await` over one already reads it as.
-            (Ty::ReadableStream(chunk) | Ty::Readable(chunk), Ty::AsyncGen(step)) => self.compatible(chunk, step),
-            (Ty::Zlib, Ty::AsyncGen(step)) => self.compatible(&crate::api::elem_of(&Ty::Zlib), step),
+            (Ty::ReadableStream(chunk), Ty::AsyncGen(step)) => self.compatible(chunk, step),
             (Ty::Tuple(a), Ty::Tuple(b)) => {
                 a.required_count() >= b.required_count() && a.len() <= b.len()
                     && a.iter().zip(b.iter()).all(|(from, to)| self.compatible(from, to))
@@ -586,7 +603,7 @@ impl TypeRelation<'_> {
                 (Ty::Shape(x), Ty::Shape(y)) => {
                     a.is_opt() == b.is_opt()
                         && self.a.shapes[*y as usize].brands.is_empty()
-                        && self.same_layout(*x, *y, &mut Vec::new())
+                        && self.same_layout(*x, *y, &mut Seen::default())
                 }
                 // An array of a subclass where an array of its base is wanted,
                 // which `tsc` takes because arrays are covariant there. The
@@ -626,7 +643,7 @@ impl TypeRelation<'_> {
             // same: `Context<E, string, {}>` where a `Context<E, string, I>`
             // is declared. Each is a class of its own, and the object of one
             // is read as the other where every field is the same word.
-            (Ty::Class(a), Ty::Class(b)) => self.class_twins(a, b, &mut Vec::new()),
+            (Ty::Class(a), Ty::Class(b)) => self.class_twins(a, b, &mut Seen::default()),
             // A value the runtime lays out where a layout is wanted, a string
             // or an array into a `{ length: number }`: it has the members the
             // table declares for it and no offsets, so a view is the way in
@@ -863,7 +880,7 @@ impl TypeRelation<'_> {
     /// `same_layout` asked from outside: the emitter wants it to know which
     /// layouts a slot may be releasing.
     pub fn interchangeable(&self, a: u32, b: u32) -> bool {
-        self.same_layout(a, b, &mut Vec::new())
+        self.same_layout(a, b, &mut Seen::default())
     }
 
     /// Physical layout aliases, shared by view propagation, release, and
@@ -899,7 +916,7 @@ impl TypeRelation<'_> {
         let (Ty::Shape(a), Ty::Shape(b)) = (got.inner(), want.inner()) else { return false };
         got.is_opt() == want.is_opt()
             && !self.a.shapes[*b as usize].brands.is_empty()
-            && self.same_layout(*a, *b, &mut Vec::new())
+            && self.same_layout(*a, *b, &mut Seen::default())
     }
 
     /// How `x as T` reads a value where no assignment would: the asserted type
@@ -1141,9 +1158,13 @@ impl TypeRelation<'_> {
                     // Absent is `undefined`, which is node's answer for a
                     // name node has not got either and not for one a record
                     // leaves out of what node answers.
+                    // A method under the name is a function there, which an
+                    // optional `end?: boolean` is not: a stream is not a
+                    // layout of options for having an `end`.
                     None => !narrowing
                         && (f.ty.is_opt() || f.ty == Ty::Unknown)
-                        && !crate::api::record::omits(&self.a.shapes, got, &f.name),
+                        && !crate::api::record::omits(&self.a.shapes, got, &f.name)
+                        && (f.ty == Ty::Unknown || self.a.bound_method(got, &f.name).is_none()),
                 };
             };
             if let Some(held) = self.a.data_member(got, &f.name)
@@ -1232,6 +1253,10 @@ impl TypeRelation<'_> {
     /// a map, and the count of a record it freed went negative three
     /// statements later.
     fn same_slot(&self, got: &Ty, want: &Ty) -> bool {
+        self.same_slot_in(got, want, &mut Seen::default())
+    }
+
+    fn same_slot_in(&self, got: &Ty, want: &Ty, seen: &mut Seen) -> bool {
         if got == want {
             return true;
         }
@@ -1255,7 +1280,7 @@ impl TypeRelation<'_> {
             (Ty::Class(a), Ty::Class(b)) => {
                 Infer::derives_from(self.a, a, b)
                     || Infer::derives_from(self.a, b, a)
-                    || self.class_twins(a, b, &mut Vec::new())
+                    || self.class_twins(a, b, seen)
             }
             // A layout the compiler wrote is released field by field, so what
             // one slot may hold is what walks the same fields. Two indices are
@@ -1265,7 +1290,7 @@ impl TypeRelation<'_> {
             // B> { readonly "Rebuild": X }` is that shape seventy-one times in
             // Effect's `Schema.ts`.
             (Ty::Shape(a) | Ty::Iface(a), Ty::Shape(b) | Ty::Iface(b)) => {
-                self.same_layout(*a, *b, &mut Vec::new())
+                self.same_layout(*a, *b, seen)
             }
             (
                 Ty::Shape(_)
@@ -1306,12 +1331,42 @@ impl TypeRelation<'_> {
     /// parameters do, which is what keeps two unrelated instantiations that
     /// happen to lay out the same apart. Coinductive like `same_layout`,
     /// since a class may hold one of itself at other arguments.
-    fn class_twins(&self, a: &str, b: &str, seen: &mut Vec<(String, String)>) -> bool {
+    /// Two classes over one base that each add nothing but a constructor:
+    /// node's `Gzip` and `Deflate`, which `tsc` takes for one another because
+    /// they are one structure. The object of either is read as the other
+    /// exactly, every field being the same slot and every member the same
+    /// body, so a `Deflate` where a `Gzip` is declared crosses as itself.
+    /// What still tells them apart is the object's own class, which is what
+    /// `instanceof` and `constructor` read.
+    fn class_siblings(&self, a: &str, b: &str) -> bool {
+        let (Some(ca), Some(cb)) = (self.a.classes.get(a), self.a.classes.get(b)) else { return false };
+        let Some(base) = ca.base.as_ref() else { return false };
+        if cb.base.as_ref() != Some(base)
+            || ca.polymorphic != cb.polymorphic
+            || ca.vslots != cb.vslots
+            || ca.presence_words != cb.presence_words
+            || ca.fields.len() != cb.fields.len()
+        {
+            return false;
+        }
+        let fields = ca.fields.iter().zip(&cb.fields).all(|(f, g)| {
+            f.name == g.name && f.optional == g.optional && f.repr == g.repr && f.ty == g.ty
+        });
+        let bodies = |x: &rustc_hash::FxHashMap<String, crate::infer::FnSig>, y: &rustc_hash::FxHashMap<String, crate::infer::FnSig>| {
+            x.len() == y.len() && x.iter().all(|(n, s)| y.get(n).is_some_and(|t| t.ll_name == s.ll_name))
+        };
+        fields && bodies(&ca.methods, &cb.methods) && bodies(&ca.getters, &cb.getters) && bodies(&ca.setters, &cb.setters)
+    }
+
+    fn class_twins(&self, a: &str, b: &str, seen: &mut Seen) -> bool {
         if a == b {
             return true;
         }
+        if self.class_siblings(a, b) {
+            return true;
+        }
         let pair = if a < b { (a.to_string(), b.to_string()) } else { (b.to_string(), a.to_string()) };
-        if seen.contains(&pair) {
+        if seen.classes.contains(&pair) {
             return true;
         }
         let (Some((generic, xs)), Some((other, ys))) = (self.a.class_origin.get(a), self.a.class_origin.get(b)) else {
@@ -1331,7 +1386,7 @@ impl TypeRelation<'_> {
         {
             return false;
         }
-        seen.push(pair);
+        seen.classes.push(pair);
         // The arguments are types and nothing of theirs crosses here, so
         // the question about them is the one a conditional type asks.
         let types = TypeRelation { no_views: true, type_level: true, ..*self };
@@ -1348,20 +1403,20 @@ impl TypeRelation<'_> {
             && ca.fields.iter().zip(&cb.fields).all(|(f, g)| {
                 f.name == g.name && f.optional == g.optional && f.repr == g.repr && self.held_alike(&f.ty, &g.ty, seen)
             });
-        seen.pop();
+        seen.classes.pop();
         same
     }
 
     /// `held_alike` asked from outside, the builder picking the member of a
     /// union a value goes under when its classes are twins of the member's.
     pub(crate) fn same_word(&self, x: &Ty, y: &Ty) -> bool {
-        self.held_alike(x, y, &mut Vec::new())
+        self.held_alike(x, y, &mut Seen::default())
     }
 
     /// Whether two types are held as the same word with the same meaning, so
     /// a slot written as one is read as the other: stricter than
     /// `same_slot`, which asks only how a slot is released.
-    fn held_alike(&self, x: &Ty, y: &Ty, seen: &mut Vec<(String, String)>) -> bool {
+    fn held_alike(&self, x: &Ty, y: &Ty, seen: &mut Seen) -> bool {
         if x == y {
             return true;
         }
@@ -1373,7 +1428,7 @@ impl TypeRelation<'_> {
             (Ty::Class(a), Ty::Class(b)) => self.class_twins(a, b, seen),
             (Ty::Shape(a) | Ty::Iface(a), Ty::Shape(b) | Ty::Iface(b)) => {
                 matches!(x.inner(), Ty::Iface(_)) == matches!(y.inner(), Ty::Iface(_))
-                    && self.same_layout(*a, *b, &mut Vec::new())
+                    && self.same_layout(*a, *b, seen)
             }
             (Ty::Array(a), Ty::Array(b))
             | (Ty::Dict(a), Ty::Dict(b))
@@ -1414,12 +1469,12 @@ impl TypeRelation<'_> {
     /// The names and the order are part of it, the fields being sorted into
     /// one canonical order before a layout is interned, so equal lists mean
     /// equal offsets and the same release either way round.
-    fn same_layout(&self, a: u32, b: u32, seen: &mut Vec<(u32, u32)>) -> bool {
+    fn same_layout(&self, a: u32, b: u32, seen: &mut Seen) -> bool {
         if a == b {
             return true;
         }
         let pair = if a < b { (a, b) } else { (b, a) };
-        if seen.contains(&pair) {
+        if seen.layouts.contains(&pair) {
             return true;
         }
         let (Some(sa), Some(sb)) = (self.a.shapes.get(a as usize), self.a.shapes.get(b as usize))
@@ -1435,7 +1490,7 @@ impl TypeRelation<'_> {
             .cloned()
             .zip(sb.fields.iter().cloned())
             .collect();
-        seen.push(pair);
+        seen.layouts.push(pair);
         // A representation is a number's: `Repr` picks between an integer and
         // a double and nothing else reads it, so two layouts whose string
         // fields were interned under different ones are still the same bytes.
@@ -1450,12 +1505,23 @@ impl TypeRelation<'_> {
                     (Ty::Shape(i) | Ty::Iface(i), Ty::Shape(j) | Ty::Iface(j)) => {
                         x.ty.is_opt() == y.ty.is_opt() && self.same_layout(*i, *j, seen)
                     }
-                    _ => self.same_slot(&x.ty, &y.ty),
+                    _ => self.same_slot_in(&x.ty, &y.ty, seen),
                 }
         });
-        seen.pop();
+        seen.layouts.pop();
         same
     }
+}
+
+/// The pairs `same_layout` and `class_twins` are assuming equal while they
+/// decide them. One set for both, because a class may hold a layout that
+/// holds the class: `WritableState<W>` holds a `WriteHooks<W>` whose fields
+/// name the stream that holds the state, and two sets each restarted at the
+/// crossing never close that cycle.
+#[derive(Default)]
+struct Seen {
+    classes: Vec<(String, String)>,
+    layouts: Vec<(u32, u32)>,
 }
 
 /// One step of reading a value at the type an assertion names.

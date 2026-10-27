@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 use super::*;
+use super::witness::MethodThis;
 
 /// What a member read off a described box answers where the box holds none
 /// of the types that declare the member.
@@ -30,10 +31,35 @@ impl<'a> Builder<'a> {
         &mut self, subject: &Operand, of: &Ty, prop: &str, node: NodeId, span: Span, otherwise: DescribedMiss,
     ) -> R<(RValue, Ty, Repr)> {
         let (want, repr) = (&Ty::Unknown, Repr::F64);
-        let holders: Vec<Ty> = self.a.described.iter()
-            .filter(|t| matches!(t, Ty::Class(_) | Ty::Shape(_)) && self.a.member_has_field(t, prop))
-            .cloned()
+        // A box described as a class may hold any class under it, which is
+        // what the read has to ask about: `const e: Error = new CodedError()`
+        // put in an `unknown` still has its `code`.
+        let mut candidates: Vec<Ty> = self.a.described.to_vec();
+        for t in self.a.described.iter() {
+            let Ty::Class(c) = t else { continue };
+            for k in &self.a.class_order {
+                if k != c && crate::infer::Infer::derives_from(self.a, k, c) && !candidates.contains(&Ty::Class(k.clone())) {
+                    candidates.push(Ty::Class(k.clone()));
+                }
+            }
+        }
+        let mut holders: Vec<Ty> = candidates.into_iter()
+            .filter(|t| self.described_holds(t, prop))
             .collect();
+        // A class test passes for every class under it, so the deepest is
+        // asked first: an `Error` keeps `code` as a property it may not have,
+        // and a subclass declaring it has it at the same offset, set.
+        let depth = |t: &Ty| -> usize {
+            let Ty::Class(c) = t else { return 0 };
+            let mut n = 0;
+            let mut at = self.a.classes.get(c).and_then(|ci| ci.base.clone());
+            while let Some(b) = at {
+                n += 1;
+                at = self.a.classes.get(&b).and_then(|ci| ci.base.clone());
+            }
+            n
+        };
+        holders.sort_by_key(|t| std::cmp::Reverse(depth(t)));
         let out = self.temp(want.clone(), repr);
         let join = self.fresh();
         let tag = self.desc_tag(of);
@@ -90,6 +116,24 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(join));
         self.start(join);
         Ok((RValue::Use(Operand::Copy(Place::Local(out))), want.clone(), repr))
+    }
+
+    /// Whether a value of a type the box describes answers `prop` with a
+    /// value of its own: a layout's field, a class's field or getter, a
+    /// view's length and offsets, or a property the API table declares.
+    fn described_holds(&self, t: &Ty, prop: &str) -> bool {
+        match t {
+            Ty::Shape(_) => self.a.member_has_field(t, prop),
+            Ty::Class(c) => {
+                self.a.member_has_field(t, prop)
+                    || self.a.classes.get(c).is_some_and(|ci| ci.getters.contains_key(prop))
+            }
+            Ty::TypedArray(_) => {
+                matches!(prop, "length" | "byteLength" | "byteOffset" | "buffer")
+                    || crate::api::property_on(t, prop).is_some()
+            }
+            other => crate::api::property_on(other, prop).is_some(),
+        }
     }
 
     pub(in crate::build) fn dispatch_members(
@@ -1274,8 +1318,7 @@ impl<'a> Builder<'a> {
             // A class instance or a layout in the box is asked by its id,
             // which the runtime's read cannot do: `(err as any).message` is
             // the error's message and not `undefined`.
-            let declared = self.a.described.iter()
-                .any(|t| matches!(t, Ty::Class(_) | Ty::Shape(_)) && self.a.member_has_field(t, prop));
+            let declared = self.a.described.iter().any(|t| self.described_holds(t, prop));
             if declared {
                 let (rv, t, r) = self.described_member_read(&o, &Ty::Unknown, prop, node, span, DescribedMiss::Runtime)?;
                 return Ok(self.convert(rv, t, r, &ty, repr));
@@ -1521,12 +1564,8 @@ impl<'a> Builder<'a> {
                 // A method read as a value, which is how a view the class was
                 // cast to reads one: looked up on this object and called later
                 // with no receiver.
-                if info.own_slot(prop).is_some() {
-                    return self.own_or_method(name, prop, o, &ty, repr, span);
-                }
-                if info.methods.contains_key(prop) {
-                    let (rv, t, r) = self.unbound_method(name, prop, o)?;
-                    return Ok(self.convert(rv, t, r, &ty, repr));
+                if info.own_slot(prop).is_some() || info.methods.contains_key(prop) {
+                    return self.class_method_value(name, prop, o, &ty, repr, span, MethodThis::Detached);
                 }
                 // A member neither this class nor any under it has, read
                 // through a view that declares it optional: `undefined` for

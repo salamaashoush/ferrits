@@ -327,6 +327,11 @@ impl<'a> Infer<'a> {
         span: Span,
         type_only: bool,
     ) {
+        if let Dep::Builtin(module) = dep
+            && let Some(f) = self.overlay_member(module, name)
+        {
+            return self.bind_import(Dep::File(f), name, local, binding, span, type_only);
+        }
         let from = match dep {
             Dep::Builtin(module) => {
                 let reader = module == "tty" && name == "ReadStream";
@@ -426,6 +431,9 @@ impl<'a> Infer<'a> {
             Dep::Napi(_, dts) => dts,
             Dep::File(f) => f,
         };
+        if let Some((module, member)) = self.builtin_reexport(from, name) {
+            return self.bind_import(Dep::Builtin(module), &member, local, binding, span, type_only);
+        }
         let mut e = self.export_of(from, name);
         if type_only && e.type_ns.is_some() { e.var = None; }
         if e.is_empty() {
@@ -631,7 +639,19 @@ impl<'a> Infer<'a> {
                 Statement::ExportFromDeclaration(d) => {
                     let from = match self.dep_of(d.source.value.as_str()) {
                         Some(Dep::File(f)) => f,
-                        Some(Dep::Builtin(_) | Dep::AnyBuiltin) => {
+                        Some(Dep::Builtin(m)) => {
+                            for sp in &d.specifiers {
+                                let local = export_name(&sp.local);
+                                if !crate::api::module_has(m, &local) {
+                                    self.err(sp.span, format!("`{local}` is not exported by `{m}`"));
+                                    continue;
+                                }
+                                let exported = export_name(&sp.exported);
+                                self.builtin_exports_mut(file).insert(exported, (m, local));
+                            }
+                            continue;
+                        }
+                        Some(Dep::AnyBuiltin) => {
                             self.err(d.span, "re-exporting a node builtin is not supported");
                             continue;
                         }
@@ -650,9 +670,30 @@ impl<'a> Infer<'a> {
                     }
                 }
                 Statement::ExportAllDeclaration(d) => {
-                    let Some(Dep::File(f)) = self.dep_of(d.source.value.as_str()) else {
-                        self.err(d.span, "`export *` from a node builtin is not supported");
-                        continue;
+                    let f = match self.dep_of(d.source.value.as_str()) {
+                        Some(Dep::File(f)) => f,
+                        Some(Dep::Builtin(m)) => {
+                            match &d.exported {
+                                Some(n) => {
+                                    let name = export_name(n);
+                                    let e = Export { module: Some(Dep::Builtin(m)), ..Default::default() };
+                                    self.record_export(&name, e, d.span, None);
+                                }
+                                None => {
+                                    if self.a.builtin_stars.len() <= file {
+                                        self.a.builtin_stars.resize(file + 1, Vec::new());
+                                    }
+                                    if !self.a.builtin_stars[file].contains(&m) {
+                                        self.a.builtin_stars[file].push(m);
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        _ => {
+                            self.err(d.span, "`export *` from this module is not supported");
+                            continue;
+                        }
                     };
                     match &d.exported {
                         Some(n) => {
@@ -936,6 +977,9 @@ impl<'a> Infer<'a> {
                 self.err(span, format!("which of node's modules this is is decided as the program runs, so `{prop}` cannot be read through it"));
                 Ty::Error
             }
+            Dep::Builtin(m) if let Some(f) = self.overlay_member(m, prop) => {
+                self.module_member_ty(Dep::File(f), prop, span, node)
+            }
             Dep::Builtin(m) => match crate::infer::port_property(&self.a, self.file, m, prop)
                 .or_else(|| crate::api::property(m, prop))
                 .or_else(|| crate::api::find(m, prop).and_then(|member| self.api_value_type(member, span)))
@@ -957,6 +1001,9 @@ impl<'a> Infer<'a> {
             },
             Dep::Wasm(w) => self.wasm_member_ty(w, prop, span),
             Dep::Napi(_, dts) => self.module_member_ty(Dep::File(dts), prop, span, node),
+            Dep::File(f) if let Some((module, member)) = self.builtin_reexport(f, prop) => {
+                self.module_member_ty(Dep::Builtin(module), &member, span, node)
+            }
             Dep::File(f) => {
                 self.reached(f, prop, span);
                 let Some(e) = self.exported(f, prop, span) else { return Ty::Error };
@@ -992,6 +1039,16 @@ impl<'a> Infer<'a> {
         span: Span,
         hint: Option<&Ty>,
     ) -> Ty {
+        if let Dep::File(file) = dep
+            && let Some((module, member)) = self.builtin_reexport(file, prop)
+        {
+            return self.tc_module_call(Dep::Builtin(module), &member, c, span, hint);
+        }
+        if let Dep::Builtin(m) = dep
+            && let Some(f) = self.overlay_member(m, prop)
+        {
+            return self.tc_module_call(Dep::File(f), prop, c, span, hint);
+        }
         // `connect(port[, host][, callback])`, whose optional tail node
         // overloads: the second argument is a string or a function and a
         // declared parameter list cannot say both. See
@@ -1127,6 +1184,34 @@ impl<'a> Infer<'a> {
             }
         }
         ret
+    }
+
+    fn builtin_exports_mut(&mut self, file: usize) -> &mut HashMap<String, (&'static str, String)> {
+        if self.a.builtin_exports.len() <= file {
+            self.a.builtin_exports.resize(file + 1, HashMap::default());
+        }
+        &mut self.a.builtin_exports[file]
+    }
+
+    /// The builtin member a file's export is, where it re-exports one: a name
+    /// it declares or re-exports from a file of its own wins over an
+    /// `export *` from a builtin.
+    /// The overlay file a name read through table module `m` belongs to: the
+    /// file over the table, where it declares the name itself. Never the
+    /// file asking, which reaches the table under its internal name.
+    pub(super) fn overlay_member(&self, m: &str, name: &str) -> Option<FileId> {
+        crate::infer::overlay_member(&self.a, self.file, m, name)
+    }
+
+    pub(super) fn builtin_reexport(&self, f: FileId, name: &str) -> Option<(&'static str, String)> {
+        if let Some(hit) = self.a.builtin_exports.get(f as usize).and_then(|m| m.get(name)) {
+            return Some(hit.clone());
+        }
+        if name == "default" || self.exports[f as usize].contains_key(name) {
+            return None;
+        }
+        let stars = self.a.builtin_stars.get(f as usize)?;
+        stars.iter().find(|m| crate::api::module_has(m, name)).map(|m| (*m, name.to_string()))
     }
 
     fn exported(&mut self, f: FileId, name: &str, span: Span) -> Option<Export<'a>> {
@@ -2387,6 +2472,18 @@ impl<'a> Infer<'a> {
     /// program wrote, and neither survives being typed: a string expression
     /// widens to `string`, and so does the `const`. `Symbol.iterator` is the
     /// same idea one step further, and `prop_name` reads that one.
+    /// What a value `written_key` reads holds: a `number` where it is a
+    /// numeric literal or a name bound to one, and a `string` otherwise.
+    fn written_key_ty(&self, e: &Expression<'a>) -> Ty {
+        match e.without_parentheses() {
+            Expression::NumericLiteral(_) => Ty::Num,
+            Expression::SequenceExpression(s) => s.expressions.last().map_or(Ty::Str, |last| self.written_key_ty(last)),
+            Expression::TSAsExpression(a) => self.written_key_ty(&a.expression),
+            Expression::Identifier(id) if self.sym_of(id).is_some_and(|sym| self.a.const_num.contains(&sym)) => Ty::Num,
+            _ => Ty::Str,
+        }
+    }
+
     pub(super) fn written_key(&self, e: &Expression<'a>) -> Option<String> {
         if let Some(s) = written_string(e) {
             return Some(s);
@@ -8872,6 +8969,13 @@ impl<'a> Infer<'a> {
                 );
                 continue;
             }
+            // A builtin class is named by its bare name wherever a file has no
+            // class of its own by it, so a program's class of the same name is
+            // filed under another: `tzif.ts`'s own `Event` was every other
+            // file's `new Event("abort")`.
+            if crate::api::has_surface(&format!("{local}.prototype")) {
+                self.taken.insert(local.clone());
+            }
             let name = self.unique(&local);
             self.a.class_declarations.insert(name.clone(), (self.file, class.node_id(), Vec::new()));
             self.a.class_scope[file].insert(local, name.clone());
@@ -8897,6 +9001,7 @@ impl<'a> Infer<'a> {
             self.define_class(class, local, &name);
         }
         self.defer_done();
+        self.relay_out();
         // A generic class with statics is one class in JavaScript, so its
         // statics exist whether or not the program ever instantiates it:
         // `EventEmitter.defaultMaxListeners = 20` constructs nothing. The
@@ -9558,6 +9663,7 @@ impl<'a> Infer<'a> {
     /// the caller.
     pub(super) fn define_class(&mut self, class: &'a Class<'a>, local: &str, name: &str) {
         let name = name.to_string();
+        self.defined.insert(name.clone());
         {
             // A JavaScript class carries no annotations, so where one is
             // declared beside it the members take their types from there. It
@@ -9659,8 +9765,9 @@ impl<'a> Infer<'a> {
                                 // string widens here where `tsc` keeps the
                                 // literal. Answering the literal would make
                                 // the field narrower than the value it is
-                                // given.
-                                let named = v.and_then(|e| self.written_key(e)).map(|_| Ty::Str);
+                                // given. A name bound to a number is a key
+                                // too, and the field a `number`.
+                                let named = v.and_then(|e| self.written_key(e).map(|_| self.written_key_ty(e)));
                                 let read = lit
                                     .or_else(|| v.and_then(|e| literal_ty(e)))
                                     .or(named)
@@ -10071,7 +10178,11 @@ impl<'a> Infer<'a> {
                                             .push(over);
                                         continue;
                                     }
-                                    abstract_members.push(VSlot::Method(mname.clone()));
+                                    if m.optional {
+                                        self.a.absent_methods.insert(format!("@ts.{name}.{}", symbolic(&mname)));
+                                    } else {
+                                        abstract_members.push(VSlot::Method(mname.clone()));
+                                    }
                                 }
                                 if f.body.as_ref().is_some_and(|b| crate::infer::closure::reads_receiver(b)) {
                                     self.a.methods_reading_this.insert(format!("@ts.{name}.{}", symbolic(&mname)));
@@ -10251,14 +10362,37 @@ impl<'a> Infer<'a> {
             // lookup by the method's name. Its type is the method's once
             // returns settle, `settle_own_slots`.
             for member in this_writes(class) {
-                if let Some(sig) = methods.get(&member)
+                // Declared here or inherited: a hook a base declares and the
+                // constructor of this class fills from its options.
+                let inherited = || {
+                    let mut at = self.a.classes.get(&name).and_then(|ci| ci.base.clone());
+                    while let Some(b) = at {
+                        let ci = self.a.classes.get(&b)?;
+                        if let Some(sig) = ci.methods.get(&member) {
+                            return Some(sig.clone());
+                        }
+                        if ci.fields.iter().any(|f| f.name == member) || ci.getters.contains_key(&member) {
+                            return None;
+                        }
+                        at = ci.base.clone();
+                    }
+                    None
+                };
+                let found = methods.get(&member).cloned().or_else(inherited);
+                if let Some(sig) = found.as_ref()
                     && !getters.contains_key(&member)
                     && !setters.contains_key(&member)
                     && !fields.iter().any(|f| f.name == member)
+                    && !fields.iter().any(|f| f.name == super::own_slot_field(&member))
                 {
                     let slot = super::own_slot_field(&member);
                     hidden.insert(slot.clone());
-                    let ty = Ty::Fn(Arc::new(sig.as_value())).opt_with(Nullish::UNDEF);
+                    // Called as the method it stands in for, with the
+                    // instance as its `this`, which is what node does with a
+                    // function an instance holds under a method's name.
+                    let mut value = sig.as_value();
+                    value.this_param = Some(Arc::new(Ty::Class(name.to_string())));
+                    let ty = Ty::Fn(Arc::new(value)).opt_with(Nullish::UNDEF);
                     fields.push(Field { optional: false, name: slot, ty, repr: Repr::F64 });
                 }
             }
@@ -10291,7 +10425,13 @@ impl<'a> Infer<'a> {
             for at in 0..ci.fields.len() {
                 let Some(member) = ci.fields[at].name.strip_prefix("\0own ") else { continue };
                 let Some(sig) = ci.methods.get(member) else { continue };
-                ci.fields[at].ty = Ty::Fn(Arc::new(sig.as_value())).opt_with(Nullish::UNDEF);
+                let receiver = match ci.fields[at].ty.inner() {
+                    Ty::Fn(f) => f.this_param.clone(),
+                    _ => None,
+                };
+                let mut value = sig.as_value();
+                value.this_param = receiver;
+                ci.fields[at].ty = Ty::Fn(Arc::new(value)).opt_with(Nullish::UNDEF);
             }
         }
     }
@@ -10608,9 +10748,9 @@ impl<'a> Infer<'a> {
             if a.classes.get(name).is_some_and(|c| c.abstract_members.contains(slot)) {
                 continue;
             }
-            let Some(sig) = a.slot_sig(name, slot) else { continue };
-            if !out.contains(&sig.ll_name) {
-                out.push(sig.ll_name.clone());
+            let Some(symbol) = a.slot_impl(name, slot) else { continue };
+            if !out.contains(&symbol) {
+                out.push(symbol);
             }
         }
         // Nothing in the hierarchy is constructed, so the call is unreachable.
@@ -10624,9 +10764,9 @@ impl<'a> Infer<'a> {
                 if a.classes.get(name).is_some_and(|c| c.abstract_members.contains(slot)) {
                     continue;
                 }
-                let Some(sig) = a.slot_sig(name, slot) else { continue };
-                if !out.contains(&sig.ll_name) {
-                    out.push(sig.ll_name.clone());
+                let Some(symbol) = a.slot_impl(name, slot) else { continue };
+                if !out.contains(&symbol) {
+                    out.push(symbol);
                 }
             }
         }
@@ -10995,6 +11135,9 @@ impl<'a> Infer<'a> {
                 // type widens to. A computed key is read rather than typed,
                 // and this is what it reads.
                 if let Some(text) = d.init.as_ref().and_then(|e| self.written_key(e)) {
+                    if d.init.as_ref().is_some_and(|e| matches!(self.written_key_ty(e), Ty::Num)) {
+                        self.a.const_num.insert(sym);
+                    }
                     self.a.const_str.insert(sym, text.clone());
                     self.a.const_str_at.insert((self.file, id.name.as_str().to_string()), text);
                 }
@@ -11355,6 +11498,12 @@ impl<'a> Infer<'a> {
             .filter_map(|f| f.id.as_ref())
             .map(|id| id.name.as_str().to_string())
             .collect();
+        // The key an implementation's signatures are filed under is the one
+        // the implementation itself is, which is made once and before it,
+        // the signatures coming first. Filed under the bare name, the
+        // overloads of a generic `write` in one file were every other file's
+        // `write`.
+        let mut overload_keys: HashMap<String, String> = HashMap::default();
         for f in fns {
             let Some(id) = &f.id else {
                 self.err(f.span, "function needs a name");
@@ -11393,7 +11542,17 @@ impl<'a> Infer<'a> {
                     ret,
                     predicate,
                 };
-                let key = self.fn_key(&local).cloned().unwrap_or(local);
+                let key = match self.fn_key(&local).cloned() {
+                    Some(key) => key,
+                    None => match overload_keys.get(&local) {
+                        Some(key) => key.clone(),
+                        None => {
+                            let key = self.unique(&local);
+                            overload_keys.insert(local.clone(), key.clone());
+                            key
+                        }
+                    },
+                };
                 self.a.overloads.entry(key).or_default().push(over);
                 continue;
             }
@@ -11437,7 +11596,10 @@ impl<'a> Infer<'a> {
                 );
                 continue;
             }
-            let name = self.unique(&local);
+            let name = match overload_keys.remove(&local) {
+                Some(key) => key,
+                None => self.unique(&local),
+            };
             self.plain_fns.insert(name.clone(), (f, self.file));
             self.a.fn_scope[file].insert(local.clone(), name.clone());
             let receiver = self.declared_receiver(f.this_param.as_deref());
@@ -12125,6 +12287,22 @@ fn export_name(n: &ModuleExportName<'_>) -> String {
 }
 
 /// The names one exported declaration introduces.
+/// The names a file exports that it declares or re-exports by name, read off
+/// its top level: what an overlay answers for its module, known before any
+/// file's exports are collected.
+pub(super) fn exported_names(body: &[Statement<'_>]) -> HashSet<String> {
+    let mut out = HashSet::default();
+    for stmt in body {
+        match stmt {
+            Statement::ExportDeclaration(d) => out.extend(declared_names(&d.declaration)),
+            Statement::ExportNamedDeclaration(d) => out.extend(d.specifiers.iter().map(|sp| export_name(&sp.exported))),
+            Statement::ExportFromDeclaration(d) => out.extend(d.specifiers.iter().map(|sp| export_name(&sp.exported))),
+            _ => {}
+        }
+    }
+    out
+}
+
 pub(super) fn declared_names(d: &Declaration<'_>) -> Vec<String> {
     match d {
         Declaration::FunctionDeclaration(f) => {
@@ -12398,6 +12576,21 @@ pub fn prop_name(key: &PropertyKey<'_>) -> Option<String> {
 /// call are one member spelled twice, and neither evaluates anything: a symbol
 /// is not a value here, so the expression is read rather than typed.
 /// The same, for an index written as an expression rather than a member.
+/// The receiver of an iteration symbol's call, through an `as Iterable<T>` or
+/// `as AsyncIterable<T>` around it: the assertion changes no value, and
+/// `(x as AsyncIterable<T>)[Symbol.asyncIterator]()` is the call of `x`'s own
+/// method, which a class has and the generator the type is spelled as here is
+/// not.
+pub fn iteration_receiver<'b, 'a>(e: &'b Expression<'a>) -> &'b Expression<'a> {
+    let Expression::TSAsExpression(cast) = e.without_parentheses() else { return e };
+    let oxc_ast::ast::TSType::TSTypeReference(r) = &cast.type_annotation else { return e };
+    let oxc_ast::ast::TSTypeName::IdentifierReference(id) = &r.type_name else { return e };
+    match id.name.as_str() {
+        "Iterable" | "AsyncIterable" | "IterableIterator" | "AsyncIterableIterator" => &cast.expression,
+        _ => e,
+    }
+}
+
 pub fn well_known_symbol_of(e: &Expression<'_>) -> Option<&'static str> {
     let Expression::StaticMemberExpression(m) = e else { return None };
     well_known_symbol(m)
@@ -13555,9 +13748,6 @@ impl<'a> Infer<'a> {
             // What `monitorEventLoopDelay` answers, so naming it in an
             // annotation is all a program can do with the name.
             "IntervalHistogram" => return Some(Ty::IntervalHistogram),
-            // What `spawn` answers, so naming it in an annotation is all a
-            // program can do with the name.
-            "ChildProcess" => return Some(Ty::ChildProcess),
             "Date" => return Some(Ty::Date),
             "WriteStream" | "ReadStream" => return Some(Ty::Stdio),
             "Console" => return Some(Ty::Console),
@@ -13727,11 +13917,6 @@ impl<'a> Infer<'a> {
                         Ty::Error
                     }
                 });
-            }
-            // node's seven classes are one stream under seven names, the
-            // framing and the direction being what each was made with.
-            "Zlib" | "Gzip" | "Gunzip" | "Deflate" | "Inflate" | "DeflateRaw" | "InflateRaw" | "Unzip" => {
-                return Some(Ty::Zlib);
             }
             "ClientHttp2Session" => return Some(Ty::Http2Session),
             "Http2SecureServer" => return Some(Ty::Http2Server),

@@ -65,7 +65,7 @@ pub(crate) use util::max_errors;
 pub use closure::{LamBody, lambda_reads_receiver, static_element_reads_this};
 pub use call::{settled, written_name, written_object, written_prop};
 pub use sql::{Cell, SqlColumn};
-pub use decl::{ASYNC_ITERATOR, DISPOSE, ITERATOR, TO_PRIMITIVE, field_name, symbol_spelling, well_known_symbol, well_known_symbol_of, symbol_for_key, is_symbol_new, cast_to_any, define_property_call, is_integral, is_param_property, prop_name, symbolic};
+pub use decl::{ASYNC_ITERATOR, DISPOSE, ITERATOR, TO_PRIMITIVE, field_name, iteration_receiver, symbol_spelling, well_known_symbol, well_known_symbol_of, symbol_for_key, is_symbol_new, cast_to_any, define_property_call, is_integral, is_param_property, prop_name, symbolic};
 pub use call::shown_key;
 pub use expr::MATH_INTEGRAL;
 
@@ -817,6 +817,68 @@ impl Analysis {
             VSlot::Method(n) => ci.methods.get(n),
             VSlot::Get(n) => ci.getters.get(n),
             VSlot::Set(n) => ci.setters.get(n),
+        }
+    }
+
+    /// The symbol a call of `slot` on an instance of exactly `class` runs:
+    /// the entry that asks the instance first where the class keeps a slot
+    /// for a function an instance was given under the name, the body
+    /// otherwise.
+    pub fn slot_impl(&self, class: &str, slot: &VSlot) -> Option<String> {
+        if self.needs_slot_thunk(class, slot) {
+            return Some(slot_thunk_symbol(class, slot));
+        }
+        self.slot_impl_raw(class, slot)
+    }
+
+    /// `slot_impl` before any thunk: the class's own entry or body.
+    pub fn slot_impl_raw(&self, class: &str, slot: &VSlot) -> Option<String> {
+        if let VSlot::Method(m) = slot
+            && self.classes.get(class).is_some_and(|ci| ci.own_slot(m).is_some())
+        {
+            return Some(own_entry_symbol(class, m));
+        }
+        self.slot_sig(class, slot).map(|s| s.ll_name.clone())
+    }
+
+    /// The highest class above `class` that has `slot` in its table, whose
+    /// signature is what a call through the table is made at.
+    pub fn slot_root(&self, class: &str, slot: &VSlot) -> String {
+        let mut root = class.to_string();
+        while let Some(base) = self.classes.get(&root).and_then(|ci| ci.base.clone()) {
+            if !self.classes.get(&base).is_some_and(|ci| ci.vslots.contains(slot)) {
+                break;
+            }
+            root = base;
+        }
+        root
+    }
+
+    /// What a call to `sig` answers and in which representation.
+    pub fn sig_answer(sig: &FnSig) -> (Ty, Repr) {
+        if sig.is_async || sig.is_generator { (sig.call_result(), Repr::F64) } else { (sig.ret.clone(), sig.ret_repr) }
+    }
+
+    /// Whether `class` answers `slot` in a type the table's own signature
+    /// does not: `get flag(): boolean` over a base's `boolean | undefined`.
+    /// Its entry is then a thunk that converts, so every call through the
+    /// table reads one representation.
+    pub fn needs_slot_thunk(&self, class: &str, slot: &VSlot) -> bool {
+        if !self.classes.get(class).is_some_and(|ci| ci.polymorphic) {
+            return false;
+        }
+        let root = self.slot_root(class, slot);
+        if root == class {
+            return false;
+        }
+        match (self.slot_sig(class, slot), self.slot_sig(&root, slot)) {
+            (Some(own), Some(base)) => {
+                Self::sig_answer(own) != Self::sig_answer(base)
+                    || own.params != base.params
+                    || own.param_repr != base.param_repr
+                    || own.takes_argc() != base.takes_argc()
+            }
+            _ => false,
         }
     }
 
@@ -2025,6 +2087,30 @@ impl Analysis {
 /// direct one a `function` declaration takes. That is Effect's whole public
 /// surface, and both halves read this before dispatching so neither reaches
 /// for a name the export list does not carry.
+/// The builtin member a file's export `name` is, where the file re-exports
+/// it from a builtin module rather than declaring it: the module, and the
+/// member's name there.
+pub fn builtin_export(a: &Analysis, f: FileId, name: &str) -> Option<(&'static str, String)> {
+    if let Some(hit) = a.builtin_exports.get(f as usize).and_then(|m| m.get(name)) {
+        return Some(hit.clone());
+    }
+    if name == "default" || a.exports.get(f as usize).is_some_and(|m| m.contains_key(name)) {
+        return None;
+    }
+    let stars = a.builtin_stars.get(f as usize)?;
+    stars.iter().find(|m| crate::api::module_has(m, name)).map(|m| (*m, name.to_string()))
+}
+
+/// The file over a table module that declares `name` itself, where there is
+/// one.
+///
+/// That is the module a name read through it from `from` belongs to. Never
+/// the file itself, which reaches the table under its internal name.
+pub fn overlay_member(a: &Analysis, from: FileId, module: &str, name: &str) -> Option<FileId> {
+    let f = *a.overlays.get(module)?;
+    (f != from && a.overlay_names.get(module).is_some_and(|names| names.contains(name))).then_some(f)
+}
+
 pub fn module_value_fn(a: &Analysis, dep: Dep, prop: &str) -> bool {
     let Dep::File(f) = dep else { return false };
     let Some(e) = a.exports.get(f as usize).and_then(|m| m.get(prop)) else { return false };
@@ -2735,6 +2821,21 @@ pub struct Analysis {
     /// method read off an object as a value is called with no receiver, and
     /// one of these throws in node where it reads it.
     pub methods_reading_this: HashSet<String>,
+    /// Methods a class declares optional and gives no body, `_final?(cb):
+    /// void`, by symbol. The class is constructible all the same: an instance
+    /// whose class nothing under it implements the method on reads it as
+    /// `undefined`, and a call through one throws node's `TypeError`.
+    pub absent_methods: HashSet<String>,
+    /// `typeof it.return`, by scope and node, where the receiver is a value
+    /// this compiler lays out and the member one of its methods. A method of
+    /// one is not a value a program can hold, and the question is answered
+    /// `"function"` without reading it, which is what feature tests ask.
+    pub native_method_tests: HashSet<(u32, NodeId)>,
+    /// An `if` test inside a generic instance whose type there is a literal
+    /// boolean, by scope and the test's node: `Symbol.asyncIterator in s`
+    /// with `s` an array. The arm it rules out is neither typed nor built in
+    /// that instance, being written for the other ones.
+    pub folded_tests: HashMap<(u32, NodeId), bool>,
     /// Class methods declared to answer `this`, by symbol. A call on a
     /// subclass answers the subclass, which is what `tsc`'s `this` type is:
     /// `server.on("x", f).listen(80)` with `on` declared on the base.
@@ -2867,6 +2968,19 @@ pub struct Analysis {
     /// Per file, what each exported name names once types are gone, which is
     /// what a namespace member access resolves against.
     pub exports: Vec<HashMap<String, ExportVal>>,
+    /// Per file, the names it re-exports from a builtin module by name,
+    /// `export { join } from "node:path"`, and the member each is there.
+    pub builtin_exports: Vec<HashMap<String, (&'static str, String)>>,
+    /// Per file, the builtin modules it re-exports whole, `export * from
+    /// "node:path"`. A name the file exports itself wins over these, as an
+    /// `export *` loses to a local export in the specification.
+    pub builtin_stars: Vec<Vec<&'static str>>,
+    /// The file over each table module that has one, `fs` and
+    /// `lib/node/fs.ts`: a name the file declares is the file's, and every
+    /// other name the table's.
+    pub overlays: HashMap<&'static str, FileId>,
+    /// The names each overlay declares, read off its top level.
+    pub overlay_names: HashMap<&'static str, HashSet<String>>,
     /// Each file as a diagnostic names it, for a namespace held as a value.
     pub file_names: Vec<String>,
     /// For each `for` statement whose induction variable this pass bounded,
@@ -2920,6 +3034,9 @@ pub struct Analysis {
     /// binding and the only thing a brand written that way can mean. Kept by
     /// symbol so a key naming an imported one reaches the same string.
     pub const_str: HashMap<SymbolId, String>,
+    /// Which of those were written as a number, `const MAX = 64`: a key all
+    /// the same, and a `number` as a value.
+    pub const_num: HashSet<SymbolId>,
     /// The same by the file and name it was declared under, which is how a key
     /// written `[Internal.TypeId]` reaches it: a namespace member is a name in
     /// another file rather than a binding in this one.
@@ -3001,6 +3118,13 @@ pub struct Analysis {
     /// type arguments picked, and inference is where that is worked out, so
     /// this is where the answer is written down rather than worked out twice.
     pub call_target: HashMap<(u32, NodeId), String>,
+    /// A call `call_target` sends to a generic method that classes under the
+    /// receiver's declare again: each of those, deepest first, with the member
+    /// of its own the call reaches there, either the instance at the same type
+    /// arguments or a method written without any. The builder tests the
+    /// receiver against each in turn, a vtable slot being one per member name
+    /// and these one per set of type arguments.
+    pub generic_overrides: HashMap<(u32, NodeId), Vec<(String, String)>>,
     /// The body a generic name read as a *value* stands for.
     ///
     /// A slot holds one closure with one entry, so what goes in it is the
@@ -3851,6 +3975,23 @@ pub fn own_slot_field(method: &str) -> String {
     format!("\0own {method}")
 }
 
+/// The entry a class with such a slot answers the method through, one per
+/// class: it asks the instance, then runs that class's own implementation.
+pub fn own_entry_symbol(class: &str, method: &str) -> String {
+    format!("@ts.{class}.{}.own", symbolic(method))
+}
+
+/// The table entry for a member a class answers in a narrower type than the
+/// table's signature says, converting to it.
+pub fn slot_thunk_symbol(class: &str, slot: &VSlot) -> String {
+    let member = match slot {
+        VSlot::Method(m) => symbolic(m),
+        VSlot::Get(n) => format!("get${n}"),
+        VSlot::Set(n) => format!("set${n}"),
+    };
+    format!("@ts.{class}.{member}.vt")
+}
+
 /// The function a gathering of `return`s started in, and each `return` it
 /// found with whether it was bare.
 /// The function whose `return`s are being read, what each answered, and
@@ -4416,6 +4557,10 @@ pub struct Infer<'a> {
     /// the file and the declaration's node: `phantom_params`.
     phantoms: HashMap<(FileId, NodeId), Vec<bool>>,
     deferred_layouts: Vec<(GenericClass<'a>, HashMap<String, Ty>, String)>,
+    /// Instances laid out while a base was still unread, by `record_base`
+    /// naming `R<Uint8Array>` before `define_class` reached the base: laid
+    /// out again once it has been, so what they inherit is there.
+    relayouts: Vec<(GenericClass<'a>, HashMap<String, Ty>, String)>,
     /// The class each `(file, name, arguments)` already produced, so a second
     /// use with the same arguments names the first one.
     class_instances: HashMap<InstantiationKey, String>,
@@ -4445,6 +4590,11 @@ pub struct Infer<'a> {
     /// flattened where it is made, so `resolve_hierarchy` has to know not to
     /// do it a second time.
     flattened: HashSet<String>,
+    /// Classes whose members have been read, which a base must be before an
+    /// instance made under it is merged with it: `record_base` runs over a
+    /// file's classes before `define_class` does, and a subclass naming
+    /// `R<Uint8Array>` makes that instance there.
+    defined: HashSet<String>,
     class_sources: HashMap<String, (FileId, u32, &'a Class<'a>)>,
     pending_bases: Vec<String>,
     /// Whether a type read since this was cleared named a member of a class
@@ -4718,6 +4868,11 @@ pub struct Infer<'a> {
     open_sites: HashMap<String, Vec<Site>>,
     /// The parameters `read_type_args` last fell back to a default for.
     defaulted_args: Vec<String>,
+    /// How deep the scope stack was at a generic method call, before the
+    /// receiver class's own arguments were pushed for its declaration: what
+    /// the check stage inferred for the call is written in the caller's
+    /// names, and read under the callee's a `T` of each would be the other.
+    caller_scope: Option<usize>,
     /// The instance each open site met this reading, or `None` where it met
     /// two.
     rebinds: HashMap<Site, Option<Vec<Ty>>>,
@@ -5164,6 +5319,7 @@ fn typed<'a>(
         reading_unused_alias: false,
         phantoms: HashMap::default(),
         deferred_layouts: Vec::new(),
+        relayouts: Vec::new(),
         class_instances: HashMap::default(),
         shape_classes: HashMap::default(),
         generic_methods: HashMap::default(),
@@ -5172,6 +5328,7 @@ fn typed<'a>(
         pending_methods: Vec::new(),
         pending_classes: Vec::new(),
         flattened: HashSet::default(),
+        defined: HashSet::default(),
         class_sources: HashMap::default(),
         pending_bases: Vec::new(),
         base_extras: HashMap::default(),
@@ -5244,6 +5401,7 @@ fn typed<'a>(
         rebound,
         open_sites: HashMap::default(),
         defaulted_args: Vec::new(),
+        caller_scope: None,
         rebinds: HashMap::default(),
         defining_class: None,
         cur_shape: None,
@@ -5305,6 +5463,13 @@ fn typed<'a>(
         boxed: std::cell::RefCell::new(std::collections::BTreeSet::new()),
         json_kinds: None,
     };
+    for (module, _) in crate::api::libs::NODE_OVERLAYS {
+        let key = crate::api::libs::overlay_key(module);
+        if let Some(Dep::File(f)) = graph.units.iter().find_map(|u| u.dep(&key)) {
+            inf.a.overlays.insert(module, f);
+            inf.a.overlay_names.insert(module, decl::exported_names(&graph.unit(f).program.body));
+        }
+    }
     inf.a.described = described.to_vec();
     inf.a.string_objects = graph.makes_string_objects();
     inf.a.global_aliases = global_aliases(graph);
@@ -5739,6 +5904,7 @@ fn analyze_once<'a>(
             // passed and returned.
             inf.widen_viewed_methods();
             inf.unify_virtual_reprs();
+            inf.unify_body_reprs();
             inf.unify_class_field_reprs();
             // Every instantiation past the first is a body the walk above
             // never reaches, the declaration having no name in scope. Each is

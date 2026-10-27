@@ -2169,7 +2169,7 @@ void tsi_map_trace(TsMap *m, TsTrace *t) {
 static void map_release_untraced(void *p, const TsElemOps *ops) {
   if (!ops || !ops->drop) return;
   TsCounted *c = tsi_child_of(p, ops->child);
-  if (!c || !tsi_followed(c)) ops->drop(p);
+  if (!tsi_doomed(c)) ops->drop(p);
 }
 
 void tsi_map_release(TsMap *m) {
@@ -3355,6 +3355,10 @@ int64_t ts_iter_limit(double n) {
   if (n >= 9.2233720368547758e18) return INT64_MAX;
   return (int64_t)trunc(n);
 }
+
+// How many bytes of the slot `ts_iter_next_slot` answers are the element: a
+// cursor keeps a word, and an array's slot is its stride.
+int64_t tsi_iter_slot_width(const TsIter *it) { return it->source ? 8 : it->items->elem_size; }
 
 void *ts_iter_next_slot(TsIter *it) {
   // Once done, an iterator stays done even if its backing array grows.

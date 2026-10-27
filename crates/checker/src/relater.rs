@@ -676,6 +676,18 @@ impl Checker<'_> {
 
     /// `getTypeWithThisArgument`.
     pub(crate) fn get_type_with_this_argument(&mut self, t: TypeId, this_argument: Option<TypeId>) -> TypeId {
+        // A class or interface's own declared type, which tsc's `InterfaceType`
+        // is a reference to itself for, with its own parameters as the
+        // arguments: `D extends S` written inside `S` is that type, and
+        // without its `this` the constraint `M` was checked against had a
+        // `this` that no subclass satisfies.
+        if let TypeData::Object(ObjectKind::Interface { outer_type_parameters, local_type_parameters, this_type, .. }) = &self.ty(t).data {
+            let Some(this) = this_argument.or(*this_type) else { return t };
+            let mut args = outer_type_parameters.clone();
+            args.extend(local_type_parameters.iter().copied());
+            args.push(this);
+            return self.create_type_reference(t, args);
+        }
         if let Some(target) = self.reference_target(t) {
             let args = self.type_arguments(t);
             if self.interface_type_parameters(target).len() == args.len() {

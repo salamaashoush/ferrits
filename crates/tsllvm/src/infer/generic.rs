@@ -271,9 +271,9 @@ impl<'a> Infer<'a> {
     /// arguments therefore becomes a member of its own under a mangled name,
     /// and `call_target` is what sends this call to it.
     ///
-    /// Not in the vtable, and refused where that would matter: a slot is one
-    /// per member name and these are one per set of arguments, so a class that
-    /// dispatches would need a slot it cannot have.
+    /// Not in the vtable: a slot is one per member name and these are one per
+    /// set of arguments. A call on a class whose subclasses declare the member
+    /// again is dispatched by `generic_overrides` instead.
     pub(super) fn tc_generic_method_call(
         &mut self,
         c: &'a CallExpression<'a>,
@@ -307,18 +307,9 @@ impl<'a> Infer<'a> {
                 && (self.generic_methods.contains_key(&(d.clone(), prop.to_string()))
                     || self.a.classes.get(d).is_some_and(|ci| ci.methods.contains_key(prop)))
         });
-        if overridden && self.a.classes.get(cname).is_some_and(|ci| ci.polymorphic) {
-            self.err(
-                c.span,
-                format!(
-                    "`{cname}` takes part in a hierarchy and `{prop}` has type \
-                     parameters of its own: a vtable slot is one per member name \
-                     and these are one per set of type arguments, so there is no \
-                     slot for it to be overridden through"
-                ),
-            );
-            return Some(Ty::Error);
-        }
+        // `super.on(...)` is the base's body and never dispatches.
+        let through_super = matches!(c.callee.without_parentheses(), Expression::StaticMemberExpression(m) if matches!(m.object, Expression::Super(_)));
+        let dispatches = overridden && !through_super && self.a.classes.get(cname).is_some_and(|ci| ci.polymorphic);
         let written: Vec<&'a TSType<'a>> = match &c.type_arguments {
             Some(a) => a.params.iter().collect(),
             None => Vec::new(),
@@ -327,6 +318,7 @@ impl<'a> Infer<'a> {
         // method's: `map<U>(f: (t: T) => U)` reads `T` from whichever
         // instantiation the receiver is, and only the instance knows it.
         let outer = self.class_args.get(cname).cloned().unwrap_or_default();
+        self.caller_scope = Some(self.type_params.len());
         self.type_params.push(outer.clone());
         let args = self.read_type_args(
             CallSite { span: c.span, node: Some(c.node_id()) },
@@ -343,10 +335,16 @@ impl<'a> Infer<'a> {
             hint,
         );
         self.type_params.pop();
+        self.caller_scope = None;
         let args = args?;
+        let targs: Vec<Ty> = params.iter().filter_map(|p| args.get(&p.name).cloned()).collect();
         let member = self.method_instance(cname, prop, file, m, outer, args)?;
         let sig = self.a.classes.get(cname)?.methods.get(&member)?.clone();
         self.a.call_target.insert((self.scope, c.node_id()), member);
+        if dispatches {
+            let targets = self.override_targets(c, cname, prop, &targs, &written, hint)?;
+            self.a.generic_overrides.insert((self.scope, c.node_id()), targets);
+        }
         let what = format!("`{cname}.{prop}`");
         let answered = self.tc_sig_call(c, &sig, &what);
         let own = Ty::Class(receiver.to_string());
@@ -355,6 +353,92 @@ impl<'a> Infer<'a> {
             return Some(own);
         }
         Some(answered)
+    }
+
+    /// Every class under `cname` that declares `prop` again, deepest first,
+    /// and the member of its own a call at these type arguments reaches: the
+    /// instance of its generic declaration at the same arguments by position,
+    /// or the declaration itself where it takes none.
+    fn override_targets(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        cname: &str,
+        prop: &str,
+        targs: &[Ty],
+        written: &[&'a TSType<'a>],
+        hint: Option<&Ty>,
+    ) -> Option<Vec<(String, String)>> {
+        let span = c.span;
+        let declares = |me: &Self, d: &str| {
+            if me.generic_methods.contains_key(&(d.to_string(), prop.to_string())) {
+                return true;
+            }
+            let own = me.a.classes.get(d).and_then(|ci| ci.methods.get(prop)).map(|s| s.ll_name.clone());
+            let base = me.a.classes.get(d).and_then(|ci| ci.base.clone());
+            let inherited = base.and_then(|b| me.a.classes.get(&b).and_then(|ci| ci.methods.get(prop)).map(|s| s.ll_name.clone()));
+            own.is_some() && own != inherited
+        };
+        let depth = |me: &Self, d: &str| {
+            let mut n = 0;
+            let mut at = me.a.classes.get(d).and_then(|ci| ci.base.clone());
+            while let Some(b) = at {
+                n += 1;
+                at = me.a.classes.get(&b).and_then(|ci| ci.base.clone());
+            }
+            n
+        };
+        let mut found: Vec<String> = self.a.class_order.iter()
+            .filter(|d| *d != cname && Self::derives_from(&self.a, d, cname) && declares(self, d))
+            .cloned()
+            .collect();
+        found.sort_by_key(|d| std::cmp::Reverse(depth(self, d)));
+        let mut out = Vec::new();
+        for d in found {
+            let member = match self.generic_methods.get(&(d.clone(), prop.to_string())).copied() {
+                Some((dfile, dm)) => {
+                    let dparams = type_params_of(dm.value.type_parameters.as_ref()?);
+                    if dparams.len() != targs.len() {
+                        self.err(span, format!(
+                            "`{d}.{prop}` takes {} type parameters and the `{prop}` it overrides takes {}: \
+                             a call through the base has no arguments to give the rest",
+                            dparams.len(), targs.len()));
+                        return None;
+                    }
+                    let outer = self.class_args.get(&d).cloned().unwrap_or_default();
+                    // The override's own arguments read off this call, as the
+                    // base's were: a parameter of its own may be inferred
+                    // narrower than the base's is, `ev: E` the literal event
+                    // where the base's bound is every name. Read quietly and
+                    // recorded nowhere, the base's reading being the call's.
+                    let quiet = std::mem::replace(&mut self.quiet, true);
+                    self.caller_scope = Some(self.type_params.len());
+                    self.type_params.push(outer.clone());
+                    let inferred = self.read_type_args(
+                        CallSite { span, node: None },
+                        prop,
+                        &dparams,
+                        dfile,
+                        written,
+                        Decl {
+                            params: &dm.value.params.items,
+                            rest: dm.value.params.rest.as_ref().and_then(|r| rest_type(r)),
+                            ret: dm.value.return_type.as_ref().map(|a| &a.type_annotation),
+                        },
+                        &c.arguments,
+                        hint,
+                    );
+                    self.type_params.pop();
+                    self.caller_scope = None;
+                    self.quiet = quiet;
+                    let args: HashMap<String, Ty> = inferred
+                        .unwrap_or_else(|| dparams.iter().map(|p| p.name.clone()).zip(targs.iter().cloned()).collect());
+                    self.method_instance(&d, prop, dfile, dm, outer, args)?
+                }
+                None => prop.to_string(),
+            };
+            out.push((d, member));
+        }
+        Some(out)
     }
 
     /// A call on the instance through a field holding an arrow with type
@@ -391,6 +475,7 @@ impl<'a> Infer<'a> {
             None => Vec::new(),
         };
         let outer = self.class_args.get(&owner).cloned().unwrap_or_default();
+        self.caller_scope = Some(self.type_params.len());
         self.type_params.push(outer.clone());
         let args = self.read_type_args(
             CallSite { span: c.span, node: Some(c.node_id()) },
@@ -407,6 +492,7 @@ impl<'a> Infer<'a> {
             hint,
         );
         self.type_params.pop();
+        self.caller_scope = None;
         let args = args?;
         let targs: Vec<Ty> = params.iter().filter_map(|p| args.get(&p.name).cloned()).collect();
         let key = (owner.clone(), prop.to_string(), targs);
@@ -943,7 +1029,12 @@ impl<'a> Infer<'a> {
         if out.len() < g_params.len()
             && let Some(call) = call
         {
-            for (name, t) in self.checked_type_arguments(span, call) {
+            let callee = self.caller_scope.take().map(|depth| self.type_params.split_off(depth.min(self.type_params.len())));
+            let checked = self.checked_type_arguments(span, call);
+            if let Some(callee) = callee {
+                self.type_params.extend(callee);
+            }
+            for (name, t) in checked {
                 if g_params.iter().any(|p| p.name == name) && !out.contains_key(&name) {
                     out.insert(name, t);
                 }
@@ -2115,6 +2206,30 @@ impl<'a> Infer<'a> {
         Some(name)
     }
 
+    /// The instances `relayouts` holds whose bases have now been read, laid
+    /// out again from nothing.
+    pub(super) fn relay_out(&mut self) {
+        let pending = std::mem::take(&mut self.relayouts);
+        for (g, args, name) in pending {
+            let mut base = self.a.classes.get(&name).and_then(|ci| ci.base.clone());
+            let mut ready = true;
+            while let Some(b) = base {
+                if !self.defined.contains(&b) {
+                    ready = false;
+                    break;
+                }
+                base = self.a.classes.get(&b).and_then(|ci| ci.base.clone());
+            }
+            if !ready || self.flattened.contains(&name) {
+                self.relayouts.push((g, args, name));
+                continue;
+            }
+            self.forget_members(&name);
+            self.a.classes.insert(name.clone(), super::decl::blank_class(name.clone()));
+            self.define_instance(&g, &args, &name);
+        }
+    }
+
     /// The classes named while a callable's signatures were read, laid out
     /// now that nothing is being read.
     pub(super) fn lay_out_deferred(&mut self) {
@@ -2129,6 +2244,15 @@ impl<'a> Infer<'a> {
     /// declaration was written in.
     fn lay_out_instance(&mut self, g: &GenericClass<'a>, args: HashMap<String, Ty>, name: &str) {
         let name = name.to_string();
+        self.define_instance(g, &args, &name);
+        // The first instantiation types into the program's own maps, so a
+        // class with one of them costs nothing extra and everything
+        // downstream sees it as a class the program declared.
+        self.registered_instance(g, args, name);
+    }
+
+    /// The instance's base and members, read under its arguments.
+    fn define_instance(&mut self, g: &GenericClass<'a>, args: &HashMap<String, Ty>, name: &str) {
         let save_file = self.file;
         let save_params = std::mem::take(&mut self.type_params);
         // A class expression's base is what its heritage evaluates to in the
@@ -2142,8 +2266,8 @@ impl<'a> Infer<'a> {
         self.file = g.file;
         self.type_params.push(args.clone());
         self.class_depth += 1;
-        self.record_base(g.decl, &name);
-        self.define_class(g.decl, &g.name, &name);
+        self.record_base(g.decl, name);
+        self.define_class(g.decl, &g.name, name);
         self.class_depth -= 1;
         self.type_params.pop();
         self.type_params = save_params;
@@ -2153,12 +2277,26 @@ impl<'a> Infer<'a> {
         // Where the declarations are still being collected this runs before
         // `resolve_hierarchy` and where a use is being typed it runs long
         // after, so the merge happens here either way and `flattened` is what
-        // stops it happening twice.
-        self.flatten_class(&name, &mut Vec::new());
+        // stops it happening twice. A base not yet read is left to
+        // `resolve_hierarchy`, since merging with it now would merge nothing
+        // and mark it done.
+        let mut base = self.a.classes.get(name).and_then(|ci| ci.base.clone());
+        let mut bases_read = true;
+        while let Some(b) = base {
+            if !self.defined.contains(&b) {
+                bases_read = false;
+                break;
+            }
+            base = self.a.classes.get(&b).and_then(|ci| ci.base.clone());
+        }
+        if bases_read {
+            self.flatten_class(name, &mut Vec::new());
+        } else {
+            self.relayouts.push((g.clone(), args.clone(), name.to_string()));
+        }
+    }
 
-        // The first instantiation types into the program's own maps, so a
-        // class with one of them costs nothing extra and everything
-        // downstream sees it as a class the program declared.
+    fn registered_instance(&mut self, g: &GenericClass<'a>, args: HashMap<String, Ty>, name: String) {
         let seen = self
             .class_instances
             .keys()

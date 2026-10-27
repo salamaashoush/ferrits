@@ -1357,6 +1357,24 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::driver::Option
                 if type_only {
                     l.units[id as usize].type_deps.insert(spec.clone());
                 }
+                // A module with a file over its table brings the file: what
+                // the file declares is part of the module, and its body runs
+                // before the importer's as an import's does.
+                if let Dep::Builtin(m) = d
+                    && !written.starts_with(crate::api::INTERNAL_NS)
+                    && let Some(rel) = crate::api::libs::node_overlay(m)
+                {
+                    let key = crate::api::libs::overlay_key(m);
+                    if l.units[id as usize].dep(&key).is_none()
+                        && let Some(f) = l.add(&crate::runtime_dir().join(rel), Some((id, span)))
+                    {
+                        l.units[id as usize].deps.push((key.clone(), Dep::File(f)));
+                        if !type_only {
+                            l.units[id as usize].value_deps.insert(key.clone());
+                            l.units[id as usize].body_deps.insert(key);
+                        }
+                    }
+                }
                 l.units[id as usize].deps.push((spec, d));
             }
         }
@@ -1550,6 +1568,17 @@ impl<'a> Loader<'a> {
         span: Span,
         usage: DependencyUse,
     ) -> Option<Dep> {
+        if spec.starts_with(crate::api::INTERNAL_NS) {
+            if !file.starts_with(crate::api::libs::embedded_root()) {
+                self.err(from, span, format!("`{spec}` is internal to this compiler's library; import the node module it is under"));
+                return None;
+            }
+            let Some(m) = crate::api::internal_binding(spec) else {
+                self.err(from, span, format!("`{spec}` names no node module this compiler implements"));
+                return None;
+            };
+            return Some(Dep::Builtin(m));
+        }
         // Embedded packages share the application's installed peer packages,
         // not a second class identity under the runtime cache directory.
         let project_entry = self.project_entry.clone();
@@ -1565,6 +1594,21 @@ impl<'a> Loader<'a> {
         // A node module whose implementation is a file this binary carries,
         // before the table: `timers/promises` is in both, and the table has
         // no members for it.
+        // A declaration file naming one of these for its types reads the
+        // declarations that type node's module, as it did when the module was
+        // a table: the file is code, and a type-only import from a `.d.ts`
+        // reaches no code.
+        if usage == DependencyUse::Type
+            && self.units[from as usize].declaration
+            && crate::api::libs::node_source(spec).is_some()
+        {
+            if self.ambient.contains_key(spec) {
+                return self.ambient_unit(spec).map(Dep::File);
+            }
+            if let Some(m) = builtin(spec) {
+                return Some(Dep::Builtin(m));
+            }
+        }
         if let Some(rel) = crate::api::libs::node_source(spec) {
             let path = crate::runtime_dir().join(rel);
             let id = self.add(&path, Some((from, span)))?;
@@ -2471,7 +2515,7 @@ impl<'a> Loader<'a> {
 /// wrote the prefix: this is the one place that question is about what was
 /// written rather than about a module the compiler already resolved.
 fn builtin(spec: &str) -> Option<&'static str> {
-    crate::api::normalise_specifier(spec)
+    crate::api::normalise_specifier(spec).or_else(|| crate::api::internal_binding(spec))
 }
 
 // --------------------------------------------------------------- top level

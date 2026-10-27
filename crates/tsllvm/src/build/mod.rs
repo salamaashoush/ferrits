@@ -85,6 +85,9 @@ enum Cleanup<'x> {
     /// An iterator a program wrote by hand, whose `return()` a loop that
     /// leaves before it is done calls where the class has one.
     Return { value: Operand, class: String },
+    /// An async generator a `for await` leaves before it is done: its
+    /// `return()`, awaited, which runs the generator's own `finally`.
+    Generator { value: Operand },
     /// A `using` binding, disposed at every way out of the scope that declared
     /// it. The stack is walked innermost first, which is the reverse
     /// declaration order the specification asks for.
@@ -186,27 +189,6 @@ impl StepPair {
         unlock: None,
         cancel: None,
         abandon: None,
-    };
-    /// A `Readable`, which steps the web stream underneath it: the loop and
-    /// the listeners read the same queue, so a chunk arrives in one place or
-    /// the other and never both.
-    const READABLE: StepPair = StepPair {
-        next: "ts_readable_step",
-        done: "ts_readable_step_done",
-        lock: None,
-        unlock: None,
-        cancel: None,
-        abandon: Some("ts_readable_abandon"),
-    };
-    /// A duplex, whose read half is what is stepped. Leaving the loop early
-    /// destroys the stream, both halves of it, which is node's rule.
-    const DUPLEX: StepPair = StepPair {
-        next: "ts_duplex_step",
-        done: "ts_readable_step_done",
-        lock: None,
-        unlock: None,
-        cancel: None,
-        abandon: Some("ts_duplex_abandon"),
     };
     /// A directory, which is the same pair again: a promise per entry and a
     /// question about whether the directory ended. There is no lock, one
@@ -432,6 +414,9 @@ pub struct Builder<'a> {
     /// The bound-method thunks already written, so a second `bind` of one
     /// method names the first rather than defining it again.
     bound_thunks: std::collections::BTreeSet<String>,
+    /// What each class member's symbol answers, by symbol, made on first use:
+    /// `call_with` reads a call to one at the callee's own type and converts.
+    method_abis: Option<std::sync::Arc<HashMap<String, crate::infer::FnSig>>>,
     /// Every instance method with a body, by its symbol, for a `.detached`
     /// variant built after the fact: what asks for one is a witness entry,
     /// which is lowered on demand long after the class bodies are built.
@@ -543,6 +528,9 @@ pub struct Builder<'a> {
     /// the pair, and the pair whose body is being written, which converts in
     /// place rather than calling itself.
     tagged_converters: HashMap<(Ty, Repr, Ty, Repr, bool), String>,
+    /// The async generator over each class that iterates by hand, by the
+    /// class and what it hands over: `Builder::protocol_generator`.
+    protocol_generators: HashMap<(String, Ty), String>,
     converting: Option<(Ty, Repr, Ty, Repr, bool)>,
     /// `ts.unknown.fields` and its layouts-only twin, by whether instances
     /// are among what they open, once something has asked for each.
@@ -624,6 +612,16 @@ pub struct Builder<'a> {
     view_properties: std::collections::BTreeMap<u32, Vec<(String, witness::PropertyAccess)>>,
     /// Per view, the tables `ts.view.<shape>` switches over: `ensure_views`.
     pub views: std::collections::BTreeMap<u32, Vec<crate::mir::ViewArm>>,
+    /// Each view read as another, with the table that reads through the
+    /// first view, which is the answer for an object that is not a layout.
+    recast_pairs: std::collections::BTreeMap<(u32, u32), String>,
+    /// The classes a file declares that this program loads for its types
+    /// and never evaluates, so no body of theirs is built.
+    unbuilt_classes: Option<HashSet<String>>,
+    /// What `ts.recast.<from>.<to>` chooses between, settled once every body
+    /// is built: each of `from`'s tables over a layout, beside that layout's
+    /// table for `to`, and the table for anything else.
+    pub recasts: crate::mir::Recasts,
     /// Whether anything indexed a string, so the emitter writes the inline
     /// form of it.
     pub str_index_used: bool,

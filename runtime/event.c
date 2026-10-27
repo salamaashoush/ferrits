@@ -604,14 +604,13 @@ void tsi_target_trace(void *p, TsTrace *t) {
   tsi_trace_push(t, tsi_child_of(target->ext, TS_CHILD_OBJECT));
 }
 
-// Exactly what the walk did not take: a closure it followed is on the same
-// doomed list and its reference is already spent, and everything else here is
-// this object's to let go of.
+// Everything not doomed with it: a doomed closure's reference is already
+// spent, and everything else here is this object's to let go of.
 void tsi_target_release(void *p) {
   TsEventTarget *t = p;
-  // A block the walk went through is on the same doomed list; one it could
-  // not follow is this target's to let go of.
-  if (t->ext && !tsi_followed(tsi_child_of(t->ext, TS_CHILD_OBJECT)))
+  // A doomed block is on the same list; any other is this target's to let go
+  // of.
+  if (t->ext && !tsi_doomed(tsi_child_of(t->ext, TS_CHILD_OBJECT)))
     tsi_native_release(t->ext);
   t->ext = NULL;
   TsTargetEntry *e = t->head;
@@ -619,7 +618,7 @@ void tsi_target_release(void *p) {
   while (e) {
     TsTargetEntry *next = e->next;
     if (e->type) ts_str_drop(e->type);
-    if (e->cb && !tsi_followed(tsi_child_of(e->cb, TS_CHILD_OBJECT)))
+    if (e->cb && !tsi_doomed(tsi_child_of(e->cb, TS_CHILD_OBJECT)))
       ts_closure_drop(e->cb);
     free(e);
     e = next;

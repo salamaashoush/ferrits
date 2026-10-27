@@ -55,7 +55,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // the three that unwind.
     rt("ts_writable_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_writable_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_writable_new_from", "ptr", &["ptr", "ptr", "ptr", "ptr", "double", "ptr"], Flag::LOOP),
+    rt("ts_writable_new_from", "ptr", &["ptr", "ptr", "ptr", "ptr", "double", "ptr", "i32"], Flag::LOOP),
     rt("ts_writable_locked", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_writable_lock", "void", &["ptr"], Flag::LOOP),
     rt("ts_writable_unlock", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),

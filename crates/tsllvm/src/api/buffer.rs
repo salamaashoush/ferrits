@@ -58,6 +58,8 @@ members! {
         // the same bytes.
         opt1 alloc(Num, Num) -> Buffer = Lower::Rt("ts_buf_alloc", &[At(0), AtOr(1, I(0))]);
         fn allocUnsafe(Num) -> Buffer = Lower::Rt("ts_buf_alloc_unsafe", &[At(0)]);
+        // Node's is `allocUnsafe` without its pool, and this one has no pool.
+        fn allocUnsafeSlow(Num) -> Buffer = Lower::Rt("ts_buf_alloc_unsafe", &[At(0)]);
         // Four sources, and which of them it is comes from the argument's
         // type rather than from a flag: a string at an encoding, a list of
         // numbers each taken modulo 256, another view whose elements are

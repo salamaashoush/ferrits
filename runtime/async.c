@@ -2,6 +2,7 @@
 // machines `coro.rs` builds: generators, async generators and the task groups
 // that own them.
 #include "async.h"
+#include "child.h"
 #include "poll.h"
 #include "pool.h"
 #include "readline.h"
@@ -14,8 +15,8 @@
 #include "event.h"
 #include "http.h"
 #include "net.h"
-#include "nodestream.h"
 #include "pg.h"
+#include "stream_wrap.h"
 #include "text.h"
 
 #include <stdatomic.h>
@@ -230,9 +231,15 @@ typedef struct TsSignal TsSignal;
 // One queued `next()`, and the promise it will settle. Requests queue because
 // `next()` may be called again before the last one has settled, and running
 // one state machine twice at once would interleave it with itself.
+//
+// `how` is which of the three asked: 0 `next()`, 1 `return()`, 2 `throw(e)`,
+// with `e` in `bits` until the body is entered to throw it.
 typedef struct AgenStep {
   TsPromise *p;
   struct AgenStep *next;
+  int32_t how;
+  uint64_t bits;
+  const TsElemOps *ops;
 } AgenStep;
 
 // An `async function*`. The same state machine `coro.rs` builds for a plain
@@ -250,6 +257,11 @@ struct TsAsyncGen {
   int32_t yielded;             // set by ts_agen_yield, cleared before each entry
   int32_t done;
   int32_t running;             // the body is on the stack right now
+  int32_t started;             // entered at least once, so parked at a `yield`
+  int32_t closing;             // a `return()` is resuming it, read at the `yield`
+  int32_t throwing;            // a `throw(e)` is, with `e` in `pending`
+  uint64_t pending;
+  const TsElemOps *pending_ops;
   TsTask *task;
   AgenStep *qhead, *qtail;
   // One over something that already answers a step: a stream, whose read is
@@ -2120,7 +2132,7 @@ int tsi_loop_watch_weak(int fd, int was, int mask, void *tag) {
 // routing is here rather than in either of them: the loop owns the poller, so
 // the loop is what knows the list.
 static void tag_dup(void *t) {
-  switch (((const TsCounted *)t)->kind) {
+  switch (((const TsCounted *)t)->kind & TS_KIND_MASK) {
 #if TS_HAS_SOCKETS
     case TS_OBJ_HTTP: ts_http_dup(t); break;
     case TS_OBJ_UDP: ts_udp_dup(t); break;
@@ -2132,12 +2144,14 @@ static void tag_dup(void *t) {
     default: ts_watch_dup(t); break;
 #endif
     case TS_OBJ_READLINE: ts_readline_dup(t); break;
-    case TS_OBJ_PIPE_SRC: tsi_pipe_source_dup(t); break;
+#if TS_HAS_CHILD
+    case TS_OBJ_STREAM_WRAP: ts_stream_wrap_dup(t); break;
+#endif
   }
 }
 
 static void tag_drop(void *t) {
-  switch (((const TsCounted *)t)->kind) {
+  switch (((const TsCounted *)t)->kind & TS_KIND_MASK) {
 #if TS_HAS_SOCKETS
     case TS_OBJ_HTTP: ts_http_drop(t); break;
     case TS_OBJ_UDP: ts_udp_drop(t); break;
@@ -2146,7 +2160,9 @@ static void tag_drop(void *t) {
     default: ts_watch_drop(t); break;
 #endif
     case TS_OBJ_READLINE: ts_readline_drop(t); break;
-    case TS_OBJ_PIPE_SRC: tsi_pipe_source_drop(t); break;
+#if TS_HAS_CHILD
+    case TS_OBJ_STREAM_WRAP: ts_stream_wrap_drop(t); break;
+#endif
   }
 }
 
@@ -2156,7 +2172,7 @@ static void deliver(TsPollEvent *evs, int n) {
   }
   for (int i = 0; i < n; i++) {
     if (!evs[i].tag) continue;
-    switch (((const TsCounted *)evs[i].tag)->kind) {
+    switch (((const TsCounted *)evs[i].tag)->kind & TS_KIND_MASK) {
 #if TS_HAS_SOCKETS
       case TS_OBJ_HTTP: tsi_http_event(evs[i].tag, evs[i].what, evs[i].err); break;
       case TS_OBJ_UDP: tsi_udp_event(evs[i].tag, evs[i].what, evs[i].err); break;
@@ -2173,7 +2189,9 @@ static void deliver(TsPollEvent *evs, int n) {
       case TS_OBJ_PROC_SIGNAL: tsi_procsig_ready(evs[i].tag, evs[i].what); break;
 #endif
       case TS_OBJ_READLINE: tsi_readline_ready(evs[i].tag, evs[i].what); break;
-      case TS_OBJ_PIPE_SRC: tsi_pipe_source_ready(evs[i].tag, evs[i].what); break;
+#if TS_HAS_CHILD
+      case TS_OBJ_STREAM_WRAP: tsi_stream_wrap_ready(evs[i].tag, evs[i].what); break;
+#endif
 #if defined(__linux__)
       // Persistent, as the reaper's is.
       case TS_OBJ_FSWATCH_HUB: tsi_fswatch_ready(evs[i].tag, evs[i].what); break;
@@ -2755,6 +2773,21 @@ TsPromise *ts_promise_reject_current(void) {
   TsPromise *p = ts_promise_rejected(v, ops);
   if (v && ops && ops->drop) ops->drop(v);
   return p;
+}
+
+// What a `new Promise` executor threw, handed to the promise it was building:
+// the standard calls that promise's own `reject` with it, which does nothing
+// to one the executor had already resolved or rejected.
+void ts_promise_reject_current_into(TsPromise *p) {
+  void *v = tsi_exc;
+  const TsElemOps *ops = tsi_exc_ops;
+  tsi_exc = NULL;
+  tsi_exc_ops = NULL;
+  if (p->state) {
+    if (v && ops && ops->drop) ops->drop(v);
+    return;
+  }
+  settle(p, 2, 0, v, ops);
 }
 
 // A group over these inputs, with the promise it will settle.
@@ -3478,6 +3511,13 @@ typedef struct TsGen {
   int32_t started;
   int32_t closing;
   int32_t failed;
+  // What `return(v)` or `throw(e)` handed over, held for the resumption it
+  // asks for: the value the step reports where the body leaves without a
+  // `return` of its own, or the error its `yield` throws.
+  uint64_t pending;
+  const TsElemOps *pending_ops;
+  int32_t has_pending;
+  int32_t throwing;
 } TsGen;
 
 void *ts_gen_new(void (*resume)(void *), void *frame, void (*drop_frame)(void *),
@@ -3537,6 +3577,7 @@ void ts_gen_drop(TsGen *g) {
   if (--g->rc > 0) return;
   gen_release_value(g);
   gen_release_sent(g);
+  gen_release_bits(&g->pending, g->pending_ops);
   if (g->frame && g->drop_frame) g->drop_frame(g->frame);
   g->frame = NULL;
   tsi_bump_free(g, sizeof(TsGen));
@@ -3564,6 +3605,18 @@ int32_t ts_gen_next(TsGen *g) {
   lp->cur_gen = prev;
   // What was sent and not read is the caller's value nobody took.
   gen_release_sent(g);
+  if (g->has_pending && !g->throwing && !g->yielded && !g->returned) {
+    // A `return(v)` the body ran its `finally` blocks for and did not
+    // override with a `return` of its own reports `v`.
+    gen_release_value(g);
+    g->value = g->pending;
+    g->value_ops = g->pending_ops;
+    g->pending = 0;
+    g->returned = 1;
+  }
+  gen_release_bits(&g->pending, g->pending_ops);
+  g->has_pending = 0;
+  g->throwing = 0;
   if (!g->yielded) {
     g->done = 1;
     if (!g->returned) gen_release_value(g);
@@ -3662,6 +3715,126 @@ void ts_gen_yield(uint64_t bits) {
 }
 
 int32_t ts_gen_done(TsGen *g) { return g->done; }
+
+// A generator over a builtin's iterator, which is what an array, a `Set` or a
+// `Map` is held as where the program declared an `Iterable<T>` or an
+// `Iterator<T>`: each step is the cursor's next slot, read at its own width,
+// with a whole number the array keeps as an integer carried as the double
+// every generator value is.
+typedef struct GenOverIter {
+  TsIter *it;
+  int32_t widen;
+} GenOverIter;
+
+static void gen_over_iter_resume(void *frame) {
+  GenOverIter *f = frame;
+  void *slot = ts_iter_next_slot(f->it);
+  if (!slot) return;
+  TsGen *g = cur_loop()->cur_gen;
+  uint64_t bits = 0;
+  memcpy(&bits, slot, (size_t)tsi_iter_slot_width(f->it));
+  if (f->widen) {
+    int64_t n;
+    memcpy(&n, &bits, sizeof n);
+    double d = (double)n;
+    memcpy(&bits, &d, sizeof bits);
+  } else if (g->value_ops && g->value_ops->dup && bits) {
+    g->value_ops->dup(tsi_word_ptr(bits));
+  }
+  ts_gen_yield(bits);
+}
+
+static void gen_over_iter_drop(void *frame) {
+  GenOverIter *f = frame;
+  ts_iter_drop(f->it);
+  tsi_bump_free(f, sizeof *f);
+}
+
+// Whether a generator has `return` and `throw`, which one over a cursor has not.
+int32_t ts_gen_resumable(TsGen *g) { return g->resume != gen_over_iter_resume; }
+
+void *ts_gen_over_iter(TsIter *it, const TsElemOps *ops, int32_t widen) {
+  GenOverIter *f = tsi_bump_k(sizeof *f, TS_K_MISC);
+  ts_iter_dup(it);
+  f->it = it;
+  f->widen = widen;
+  return ts_gen_new(gen_over_iter_resume, f, gen_over_iter_drop, ops);
+}
+
+// `return(v)` (1) and `throw(e)` (2): the body resumed at the `yield` it is
+// waiting on, to leave as a `return` written there would, running its
+// `finally` blocks, or to throw there, where it may catch it. One that has not
+// started, or has finished, is done at once: a return reports `v` and a throw
+// reaches the caller. Answers what `ts_gen_next` does, whether it yielded.
+static void gen_over_iter_resume(void *frame);
+
+int32_t ts_gen_resume(TsGen *g, int32_t how, uint64_t bits, const TsElemOps *ops) {
+  if (!g) return 0;
+  if (g->resume == gen_over_iter_resume) {
+    gen_release_bits(&bits, ops);
+    tsi_throw_named("TypeError", how == 1 ? "iterator.return is not a function" : "iterator.throw is not a function");
+  }
+  if (g->done || !g->started) {
+    if (!g->done) {
+      g->done = 1;
+      if (g->frame && g->drop_frame) g->drop_frame(g->frame);
+      g->frame = NULL;
+    }
+    gen_release_value(g);
+    if (how == 2) {
+      void *err;
+      memcpy(&err, &bits, sizeof err);
+      ts_throw(err, ops);
+    }
+    g->value = bits;
+    g->value_ops = ops;
+    g->returned = 1;
+    return 0;
+  }
+  gen_release_bits(&g->pending, g->pending_ops);
+  g->pending = bits;
+  g->pending_ops = ops;
+  g->has_pending = 1;
+  if (how == 2) g->throwing = 1;
+  else g->closing = 1;
+  return ts_gen_next(g);
+}
+
+// The error a `throw(e)` resumed the body with, thrown at the `yield` it
+// resumed, whose `catch` around it may take it.
+[[noreturn]] void ts_gen_throw_pending(void) {
+  TsGen *g = cur_loop()->cur_gen;
+  void *err;
+  memcpy(&err, &g->pending, sizeof err);
+  const TsElemOps *ops = g->pending_ops;
+  g->pending = 0;
+  g->pending_ops = NULL;
+  g->has_pending = 0;
+  g->throwing = 0;
+  ts_throw(err, ops);
+}
+
+// A `throw(e)` arriving at a `yield*` over another generator goes on to that
+// one, whose `yield` throws it; one that has not started or has finished has
+// no `yield` to throw at, so it is thrown here.
+void ts_gen_forward_throw(TsGen *inner) {
+  TsGen *g = cur_loop()->cur_gen;
+  if (!inner || inner->done || !inner->started) ts_gen_throw_pending();
+  gen_release_bits(&inner->pending, inner->pending_ops);
+  inner->pending = g->pending;
+  inner->pending_ops = g->pending_ops;
+  inner->has_pending = 1;
+  inner->throwing = 1;
+  g->pending = 0;
+  g->pending_ops = NULL;
+  g->has_pending = 0;
+  g->throwing = 0;
+}
+
+int32_t ts_gen_throwing(void) {
+  TsGen *g = cur_loop()->cur_gen;
+  return g && g->throwing;
+}
 
 int32_t ts_gen_take_close(void) {
   TsGen *g = cur_loop()->cur_gen;
@@ -4557,15 +4730,38 @@ static void agen_after_step(TsAsyncGen *g) {
   ts_agen_drop(g);
 }
 
+// A request answered without entering the body: it has finished, or it never
+// started and a `return()` or `throw(e)` means it never will. A `throw(e)`
+// rejects with `e` and the other two answer the end.
+static void agen_settle_unentered(TsAsyncGen *g) {
+  AgenStep *s = g->qhead;
+  if (s->how == 2) {
+    void *err;
+    memcpy(&err, &s->bits, sizeof err);
+    s->bits = 0;
+    tsi_promise_reject_with(s->p, err, s->ops);
+  }
+  agen_settle_head(g, 0);
+}
+
 static void agen_pump(TsAsyncGen *g) {
   if (g->running || (g->task && g->task->parked)) return;
   ts_agen_dup(g);
   g->running = 1;
   while (g->qhead) {
+    if (!g->done && g->qhead->how && !g->started) agen_end(g);
     if (g->done) {
-      agen_settle_head(g, 0);
+      agen_settle_unentered(g);
       continue;
     }
+    AgenStep *head = g->qhead;
+    g->started = 1;
+    g->closing = head->how == 1;
+    g->throwing = head->how == 2;
+    gen_release_bits(&g->pending, g->pending_ops);
+    g->pending = head->bits;
+    g->pending_ops = head->ops;
+    head->bits = 0;
     if (!g->task) {
       TsTask *t = tsi_bump_k(sizeof(TsTask), TS_K_TASK);
       memset(t, 0, sizeof *t);
@@ -4586,12 +4782,18 @@ static void agen_pump(TsAsyncGen *g) {
   ts_agen_drop(g);
 }
 
-// One step. The promise settles at the next `yield`, at the end of the body,
-// or with whatever the body threw.
-TsPromise *ts_agen_step(TsAsyncGen *g) {
-  if (g->source_step) return g->source_step(g->source);
+// One request, `next()`, `return()` or `throw(e)` by `how`. The promise
+// settles at the next `yield`, at the end of the body, or with whatever the
+// body threw. Requests queue behind one another, so a `return()` made while a
+// `next()` is still running waits for it, as the specification has it.
+TsPromise *ts_agen_resume(TsAsyncGen *g, int32_t how, uint64_t bits, const TsElemOps *ops) {
+  if (g->source_step) {
+    if (!how) return g->source_step(g->source);
+    gen_release_bits(&bits, ops);
+    tsi_throw_named("TypeError", "return() and throw() on an iterator over a stream are not supported yet");
+  }
   TsPromise *p = ts_promise_new_of(g->value_ops);
-  if (g->done) {
+  if (g->done && how != 2) {
     p->agen_done = 1;
     ts_promise_resolve(p, 0);
     return p;
@@ -4599,6 +4801,9 @@ TsPromise *ts_agen_step(TsAsyncGen *g) {
   AgenStep *s = tsi_bump_k(sizeof(AgenStep), TS_K_TASK);
   s->p = p;
   s->next = NULL;
+  s->how = how;
+  s->bits = bits;
+  s->ops = ops;
   // A requested step outlives the iterator reference that requested it.
   // Pump guards defer its final release until no active walk still uses g.
   ts_agen_dup(g);
@@ -4608,6 +4813,62 @@ TsPromise *ts_agen_step(TsAsyncGen *g) {
   g->qtail = s;
   agen_pump(g);
   return p;
+}
+
+TsPromise *ts_agen_step(TsAsyncGen *g) { return ts_agen_resume(g, 0, 0, NULL); }
+
+// What the body asks at each `yield` it resumes from, the same three
+// questions a plain generator's body asks of `ts_gen_take_close` and the two
+// beside it.
+int32_t ts_agen_take_close(void) {
+  TsAsyncGen *g = cur_agen_of(cur_loop()->cur_task);
+  if (!g) return 0;
+  int32_t closing = g->closing;
+  g->closing = 0;
+  return closing;
+}
+
+int32_t ts_agen_throwing(void) {
+  TsAsyncGen *g = cur_agen_of(cur_loop()->cur_task);
+  return g && g->throwing;
+}
+
+[[noreturn]] void ts_agen_throw_pending(void) {
+  TsAsyncGen *g = cur_agen_of(cur_loop()->cur_task);
+  void *err;
+  memcpy(&err, &g->pending, sizeof err);
+  const TsElemOps *ops = g->pending_ops;
+  g->pending = 0;
+  g->pending_ops = NULL;
+  g->throwing = 0;
+  ts_throw(err, ops);
+}
+
+// A `throw(e)` arriving at a `yield*` goes on to the generator it steps: a
+// plain one throws it at its own `yield`, and one that has not started or has
+// finished has none to throw at, so it is thrown here.
+void ts_agen_forward_throw(TsGen *inner) {
+  TsAsyncGen *g = cur_agen_of(cur_loop()->cur_task);
+  if (!inner || inner->done || !inner->started) ts_agen_throw_pending();
+  gen_release_bits(&inner->pending, inner->pending_ops);
+  inner->pending = g->pending;
+  inner->pending_ops = g->pending_ops;
+  inner->has_pending = 1;
+  inner->throwing = 1;
+  g->pending = 0;
+  g->pending_ops = NULL;
+  g->throwing = 0;
+}
+
+// An async one is asked, as a request of its own, and answers a promise.
+TsPromise *ts_agen_forward_throw_async(TsAsyncGen *inner) {
+  TsAsyncGen *g = cur_agen_of(cur_loop()->cur_task);
+  uint64_t bits = g->pending;
+  const TsElemOps *ops = g->pending_ops;
+  g->pending = 0;
+  g->pending_ops = NULL;
+  g->throwing = 0;
+  return ts_agen_resume(inner, 2, bits, ops);
 }
 
 // Whether the step this promise settled was the one that ended the body.
@@ -4653,10 +4914,12 @@ void ts_agen_drop(TsAsyncGen *g) {
   while (g->qhead) {
     AgenStep *s = g->qhead;
     g->qhead = s->next;
+    gen_release_bits(&s->bits, s->ops);
     ts_promise_drop(s->p);
     tsi_bump_free(s, sizeof(AgenStep));
   }
   g->qtail = NULL;
+  gen_release_bits(&g->pending, g->pending_ops);
   agen_release_value(g);
   // Before the frame goes: the promise this task is parked on is one of the
   // things the frame is holding, so releasing the frame first would leave this

@@ -609,6 +609,13 @@ impl<'a> Infer<'a> {
             if ty.inner().is_num() && *r == Repr::F64 && !abi_free {
                 self.a.var_repr.insert(s, Repr::F64);
             }
+            // A parameter the body assigned a double to is a double from the
+            // call on: the builder holds a parameter as its signature passes
+            // it, so `flag = flag / 4` stored the quotient back as an integer.
+            if ty.inner().is_num() && *r != Repr::F64 && !abi_free && self.var_r(s) == Repr::F64 {
+                let i = params.items.iter().position(|q| std::ptr::eq(q, p)).unwrap_or(0);
+                self.demote_param(i, Repr::F64);
+            }
         }
     }
 
@@ -1100,6 +1107,49 @@ impl<'a> Infer<'a> {
                             *r = *j;
                             self.changed = true;
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every copy of one body's signature agrees on how a `number` crosses it.
+    ///
+    /// A class's tables hold what it inherits as copies of the declaring
+    /// class's signatures, and a widening is written to whichever copy was
+    /// looked up: a call through a subclass reaches the subclass's, and the
+    /// body is built from the declaring class's. `unify_virtual_reprs` joins
+    /// the ones a vtable slot names; this joins everything by the body it
+    /// names, which is what a private method and any other direct call need.
+    /// Without it `this.#write(flag, cb)` passed `flag` as an integer to a
+    /// body that took a double, and `cb` arrived in the wrong register.
+    pub(super) fn unify_body_reprs(&mut self) {
+        let mut joined: HashMap<String, (Repr, Vec<Repr>)> = HashMap::default();
+        for c in self.a.classes.values() {
+            for sig in c.methods.values().chain(c.getters.values()).chain(c.setters.values()) {
+                let e = joined.entry(sig.ll_name.clone()).or_insert((Repr::Int, Vec::new()));
+                e.0 = e.0.join(sig.ret_repr);
+                if e.1.len() < sig.param_repr.len() {
+                    e.1.resize(sig.param_repr.len(), Repr::Int);
+                }
+                for (i, r) in sig.param_repr.iter().enumerate() {
+                    e.1[i] = e.1[i].join(*r);
+                }
+            }
+        }
+        for c in self.a.classes.values_mut() {
+            for sig in c.methods.values_mut().chain(c.getters.values_mut()).chain(c.setters.values_mut()) {
+                let Some((ret, params)) = joined.get(&sig.ll_name) else { continue };
+                if sig.ret_repr != *ret {
+                    sig.ret_repr = *ret;
+                    self.changed = true;
+                }
+                for (i, r) in sig.param_repr.iter_mut().enumerate() {
+                    if let Some(j) = params.get(i)
+                        && *r != *j
+                    {
+                        *r = *j;
+                        self.changed = true;
                     }
                 }
             }
@@ -2947,7 +2997,14 @@ impl<'a> Infer<'a> {
         // same reason the builder reads it. Falling through to `rp_args`
         // answered `F64` for a call whose body returns an `i64`, and the
         // caller then read the bits as a double.
-        if let Some(key) = self.a.call_target.get(&(0, c.node_id())).cloned() {
+        // Under the scope the call is typed in: an instance's bodies past the
+        // first are typed in scopes of their own, and a call there to a
+        // generic function reaches the instance `call_target` filed there.
+        if let Some(key) = self.a.call_target.get(&(self.scope, c.node_id()))
+            .or_else(|| self.a.call_target.get(&(0, c.node_id())))
+            .cloned()
+            && self.a.fns.contains_key(&key)
+        {
             return self.rp_named_call(&key, c);
         }
         let Expression::Identifier(id) = &c.callee else { return self.rp_args(c) };

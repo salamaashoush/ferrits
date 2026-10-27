@@ -1780,16 +1780,28 @@ impl<'a> Infer<'a> {
             // one already is: it goes through the lowering written for an
             // async generator, unchanged, because from the loop's side the two
             // are the same pair. Assignable it is not, and must not be: a slot
-            // declared `AsyncIterable<T>` holding a `Readable` would be
+            // declared `AsyncIterable<T>` holding a stream would be
             // released through a generator's destructor. A bound has no slot.
             (
-                Ty::Readable(g)
-                | Ty::ReadableStream(g)
+                Ty::ReadableStream(g)
                 | Ty::Gen(g, ..)
                 | Ty::AsyncGen(g),
                 Ty::AsyncGen(w),
             ) => self.satisfies_bound(g, w, d + 1),
-            (Ty::Zlib, Ty::AsyncGen(w)) => self.satisfies_bound(&crate::api::elem_of(got), w, d + 1),
+            // A class whose `[Symbol.asyncIterator]` hands over `T`s is an
+            // `AsyncIterable<T>` to a bound, a `Readable` among them.
+            (Ty::Class(c), Ty::AsyncGen(w)) => match self.a.iterator_method(c, true) {
+                Some((_, e)) => self.satisfies_bound(&e, w, d + 1),
+                None => false,
+            },
+            // `Iterable<T>` is what a generator's type is spelled as here, and
+            // as a bound it asks only that the value be walked for `T`s:
+            // `S extends Iterable<unknown>` handed an array, a `Set` or a
+            // string. No slot is declared, so nothing is held as a generator.
+            (_, Ty::Gen(w, ..)) => match self.sync_iterable_elem(got) {
+                Some(e) => self.satisfies_bound(&e, w, d + 1),
+                None => false,
+            },
             (_, Ty::Shape(wi) | Ty::Iface(wi)) => {
                 let Some(sh) = self.a.shapes.get(*wi as usize).cloned() else { return false };
                 sh.fields.iter().all(|f| match self.member_for_bound(got, &f.name) {
@@ -2236,6 +2248,17 @@ impl<'a> Infer<'a> {
                     return;
                 }
                 self.tc_cond(&s.test);
+                if !self.type_params.is_empty()
+                    && let Some(Ty::BoolLit(live)) = self.instance_answer(&s.test)
+                {
+                    self.a.folded_tests.insert((self.scope, s.test.node_id()), live);
+                    if live {
+                        self.tc_stmt(&s.consequent);
+                    } else if let Some(a) = &s.alternate {
+                        self.tc_stmt(a);
+                    }
+                    return;
+                }
                 self.tc_stmt(&s.consequent);
                 if let Some(a) = &s.alternate {
                     self.tc_stmt(a);
@@ -2333,27 +2356,6 @@ impl<'a> Infer<'a> {
                             );
                         }
                         Ty::Str
-                    }
-                    // Node's own `Readable`, whose steps are its chunks and
-                    // which waits for each the same way the web one does.
-                    Ty::Readable(e) => {
-                        if !s.r#await {
-                            self.err(
-                                s.right.span(),
-                                format!("`for await...of` is what walks a `{arr}`; a plain `for...of` cannot"),
-                            );
-                        }
-                        (**e).clone()
-                    }
-                    // A zlib stream, which is walked by its read half.
-                    Ty::Zlib => {
-                        if !s.r#await {
-                            self.err(
-                                s.right.span(),
-                                format!("`for await...of` is what walks a `{arr}`; a plain `for...of` cannot"),
-                            );
-                        }
-                        crate::api::elem_of(&arr)
                     }
                     // A directory, whose steps are its entries. `opendir`
                     // exists to be read with this loop, and node's own
@@ -2928,6 +2930,52 @@ impl<'a> Infer<'a> {
                 .unwrap_or(Ty::Unknown),
             Some(FnKey::Lambda(n)) => self.lam(*n).map(|l| l.sent.clone()).unwrap_or(Ty::Unknown),
         }
+    }
+
+    /// What a test typed in a generic instance answers there for certain:
+    /// its type where that is a literal, and `Array.isArray(x)` where `x` is
+    /// an array or a type no array is.
+    fn instance_answer(&self, test: &Expression<'a>) -> Option<Ty> {
+        let typed = |me: &Self, n: NodeId| if me.scope == 0 {
+            me.a.ty.get(&n).cloned()
+        } else {
+            me.a.scoped_ty.get(&(me.scope, n)).cloned()
+        };
+        if let Expression::CallExpression(c) = test.without_parentheses()
+            && let Expression::StaticMemberExpression(m) = &c.callee
+            && m.property.name == "isArray"
+            && m.object.is_specific_id("Array")
+            && let Some(arg) = c.arguments.first().and_then(|a| a.as_expression())
+            && let Some(t) = typed(self, arg.node_id())
+        {
+            return match t.inner() {
+                Ty::Array(_) | Ty::Tuple(_) | Ty::ArrayMin(..) if !t.is_opt() => Some(Ty::BoolLit(true)),
+                Ty::Class(_) | Ty::Gen(..) | Ty::AsyncGen(_) | Ty::Iter(_) | Ty::Str | Ty::Num | Ty::Bool
+                | Ty::TypedArray(_) | Ty::Map(..) | Ty::Set(_) | Ty::Shape(_) => Some(Ty::BoolLit(false)),
+                _ => None,
+            };
+        }
+        // Two literals compared, a type parameter's argument against the
+        // name a branch is for: `ev === "data"` in the instance whose `ev` is
+        // `"error"` is false there, whatever the declaration's `E` allowed.
+        if let Expression::BinaryExpression(b) = test.without_parentheses()
+            && matches!(b.operator, BinaryOperator::StrictEquality | BinaryOperator::StrictInequality | BinaryOperator::Equality | BinaryOperator::Inequality)
+            && let (Some(l), Some(r)) = (typed(self, b.left.node_id()), typed(self, b.right.node_id()))
+            && let (Some(ls), Some(rs)) = (literal_values(&l), literal_values(&r))
+        {
+            let equal = if ls.len() == 1 && ls == rs {
+                Some(true)
+            } else if ls.iter().all(|v| !rs.contains(v)) {
+                Some(false)
+            } else {
+                None
+            };
+            let negated = matches!(b.operator, BinaryOperator::StrictInequality | BinaryOperator::Inequality);
+            if let Some(equal) = equal {
+                return Some(Ty::BoolLit(equal != negated));
+            }
+        }
+        typed(self, test.node_id())
     }
 
     pub(super) fn tc_cond(&mut self, e: &'a Expression<'a>) {
@@ -3667,4 +3715,16 @@ fn written_out(e: &Expression<'_>) -> bool {
             | Expression::ArrowFunctionExpression(_)
             | Expression::FunctionExpression(_)
     )
+}
+
+/// The values a literal type holds, spelled so two of them compare: a string
+/// literal or a set of them, and a literal number or a set of those.
+fn literal_values(t: &Ty) -> Option<Vec<String>> {
+    match t {
+        Ty::StrLit(v) => Some(vec![format!("s{v}")]),
+        Ty::StrSet(vs) => Some(vs.iter().map(|v| format!("s{v}")).collect()),
+        Ty::NumSet(vs) => Some(vs.iter().map(|v| format!("n{v}")).collect()),
+        Ty::BoolLit(b) => Some(vec![format!("b{b}")]),
+        _ => None,
+    }
 }

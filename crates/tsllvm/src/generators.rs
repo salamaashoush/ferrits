@@ -580,6 +580,7 @@ fn rvalue(rv: &mut RValue, visit: &mut impl FnMut(&mut Place)) {
         | RValue::DescId(o)
         | RValue::IfaceNew { value: o, .. }
         | RValue::ViewOf { value: o, .. }
+        | RValue::Recast { value: o, .. }
         | RValue::IfaceIdentity(o)
         | RValue::SumGet { value: o, .. }
         | RValue::SumRetag { value: o, .. } => operand(o, visit),

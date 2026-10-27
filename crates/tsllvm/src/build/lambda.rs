@@ -1520,6 +1520,18 @@ impl<'a> Builder<'a> {
     pub fn build_detached(&mut self) -> R<Vec<Body>> {
         let mut out = Vec::new();
         while let Some(symbol) = self.detached_wanted.pop() {
+            // A method declared optional and given no body is the same throw
+            // with a receiver or without one.
+            if self.a.absent_methods.contains(&symbol) {
+                let owner = self.a.classes.iter().find_map(|(cname, ci)| {
+                    ci.methods.iter().find(|(_, sig)| sig.ll_name == symbol).map(|(m, sig)| (cname.clone(), m.clone(), sig.clone()))
+                });
+                if let Some((cname, member, mut sig)) = owner {
+                    sig.ll_name = format!("{symbol}.detached");
+                    out.push(self.absent_method(&cname, &member, &sig, self.span)?);
+                    continue;
+                }
+            }
             let Some(decl) = self.method_decls.get(&symbol).cloned() else {
                 return err(self.file, self.span, format!("`{symbol}` has no body to run without a receiver"));
             };

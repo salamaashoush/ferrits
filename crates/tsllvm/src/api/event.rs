@@ -352,52 +352,10 @@ events! {
 
     // `net.Socket`. `data` is handed a `Buffer`, as node's is: the same
     // object a `Uint8Array` is, under the type whose `toString` is the text.
-    // `node:stream`'s own `Readable`. A closed set, like every other emitter
-    // here: what a listener is handed is decided by the name at the call, so
-    // there is no general emitter under this and no name looked up at run
-    // time. `data` is the one that starts the flow.
-    args "stream.Readable.prototype" {
-        data(Elem) = "ts_readable_on_data";
-        end() = "ts_readable_on_end";
-        error(Error) = "ts_readable_on_error";
-        close() = "ts_readable_on_close";
-    }
-
-    // A child process, whose set is closed too. `exit` and `close` carry the
-    // same two, a code and a signal, and node reports one of them and never
-    // both: a code with a null signal, or a null code with the signal's name.
-    // `close` is not `exit` said twice, and waits for both output streams.
     // A standard stream, whose one event is a write that failed: `EPIPE` once
     // the reader of a pipe has gone.
     args "WriteStream.prototype" {
         error(Error) = "ts_stdio_on_error";
-    }
-
-    args "ChildProcess.prototype" {
-        spawn() = "ts_child_on_spawn";
-        exit((Null<Num>), (Null<Str>)) = "ts_child_on_exit";
-        close((Null<Num>), (Null<Str>)) = "ts_child_on_close";
-        error(Error) = "ts_child_on_error";
-    }
-
-    // A zlib stream, which is both halves: the read half's four and the write
-    // half's two, `error` and `close` being said once for the pair.
-    args "Zlib.prototype" {
-        data(Buffer) = "ts_duplex_on_data";
-        end() = "ts_duplex_on_end";
-        error(Error) = "ts_duplex_on_error";
-        close() = "ts_duplex_on_close";
-        finish() = "ts_duplex_on_finish";
-        drain() = "ts_duplex_on_drain";
-    }
-
-    // The writable half, and the same closed set. `drain` is the one the shape
-    // exists for: a caller that was told to stop is told when it may go on.
-    args "stream.Writable.prototype" {
-        drain() = "ts_writable_on_drain";
-        finish() = "ts_writable_on_finish";
-        error(Error) = "ts_writable_on_error";
-        close() = "ts_writable_on_close";
     }
 
     // An `AbortSignal`, whose one event is the whole of its surface. The

@@ -1050,6 +1050,28 @@ fn position_at<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, i: usize) -> R<Operand> {
     if matches!(e.without_parentheses(), Expression::NullLiteral(_)) {
         return Ok(Operand::Const(Const::F64((-1f64).to_bits())));
     }
+    // A position that may be absent is node's "where the descriptor is" when
+    // it is, which is -1 to the runtime: a `null` read as a number would be
+    // offset zero, and a stream reading through it would read its first
+    // block forever.
+    let held = b.node_ty(e.node_id());
+    if held.nullish().is_some() && held.inner().is_num() {
+        let (rv, t, r) = b.expr(e)?;
+        let value = b.materialise(rv, t.clone(), r);
+        let absent = b.is_nullish(value.clone(), &t);
+        let out = b.temp(Ty::Num, Repr::F64);
+        let (gone, there, join) = (b.fresh(), b.fresh(), b.fresh());
+        b.terminate(Term::If { cond: absent, then: gone, else_: there });
+        b.start(gone);
+        b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::F64((-1f64).to_bits())))));
+        b.terminate(Term::Goto(join));
+        b.start(there);
+        let (rv, _, _) = b.convert(RValue::Use(value), t, r, &Ty::Num, Repr::F64);
+        b.emit(StmtKind::Assign(Place::Local(out), rv));
+        b.terminate(Term::Goto(join));
+        b.start(join);
+        return Ok(Operand::Copy(Place::Local(out)));
+    }
     let (rv, t, r) = b.expr_as(e, &Ty::Num, Repr::F64)?;
     Ok(b.materialise(rv, t, r))
 }
@@ -1105,133 +1127,6 @@ fn no_dir_options<'a>(b: &mut Builder<'a>, cx: &Args<'a>) -> R<()> {
              a result type rather than an option"
         }
         other => return err(b.file, cx.span, format!("`{what}` has no `{other}` option")),
-    };
-    err(b.file, cx.span, format!("`{what}`'s `{name}` is {why}, and is not built"))
-}
-
-/// `createReadStream(path, options)`, whose options are each refused by name.
-pub fn create_read_stream<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let path = path_of(b, &cx, "createReadStream")?;
-    // `highWaterMark` is the one option built: how much each read asks for,
-    // which is how long each chunk is. Alone, since every other option is
-    // refused and the first one written is the one that says why.
-    let mut mark = Operand::Const(Const::F64(f64::NAN.to_bits()));
-    let sized = match arg_at(&cx, 1).map(|e| e.without_parentheses()) {
-        Some(Expression::ObjectExpression(o)) => match o.properties.as_slice() {
-            [ObjectPropertyKind::ObjectProperty(p)] if crate::infer::prop_name(&p.key).as_deref() == Some("highWaterMark") => {
-                Some(&p.value)
-            }
-            _ => None,
-        },
-        _ => None,
-    };
-    match sized {
-        Some(value) => {
-            let (rv, t, r) = b.expr_as(value, &Ty::Num, Repr::F64)?;
-            mark = b.materialise(rv, t, r);
-        }
-        None => no_stream_options(b, arg_at(&cx, 1), &cx, "createReadStream")?,
-    }
-    let out = read_stream_ty();
-    let rv = b.rt_call("ts_create_read_stream", vec![path, mark], out.clone(), Repr::F64);
-    Ok((rv, out, Repr::F64))
-}
-
-/// `createWriteStream(path, options)`, whose options are refused the way
-/// `createReadStream`'s are.
-pub fn create_write_stream<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let path = path_of(b, &cx, "createWriteStream")?;
-    no_stream_options(b, arg_at(&cx, 1), &cx, "createWriteStream")?;
-    let out = write_stream_ty();
-    let rv = b.rt_call("ts_create_write_stream", vec![path], out.clone(), Repr::F64);
-    Ok((rv, out, Repr::F64))
-}
-
-/// The same two over a descriptor a `FileHandle` already has.
-///
-/// The handle's descriptor is **taken**, which is node's own answer: after
-/// `fh.createReadStream()` node's `fh.fd` is `-1`, every later operation on it
-/// is node's "file closed", a second `createReadStream` is a `RangeError`
-/// naming the `-1`, and `fh.close()` resolves having nothing left to close. A
-/// `dup(2)` would leave the handle usable and diverge from all four.
-pub fn fh_read_stream<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let h = cx.receiver(b)?;
-    no_stream_options(b, arg_at(&cx, 0), &cx, "createReadStream")?;
-    let out = read_stream_ty();
-    let rv = b.rt_call("ts_fh_create_read_stream", vec![h], out.clone(), Repr::F64);
-    Ok((rv, out, Repr::F64))
-}
-
-pub fn fh_write_stream<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let h = cx.receiver(b)?;
-    no_stream_options(b, arg_at(&cx, 0), &cx, "createWriteStream")?;
-    let out = write_stream_ty();
-    let rv = b.rt_call("ts_fh_create_write_stream", vec![h], out.clone(), Repr::F64);
-    Ok((rv, out, Repr::F64))
-}
-
-fn read_stream_ty() -> Ty {
-    Ty::Readable(Arc::new(Ty::TypedArray(crate::ty::Prim::U8B)))
-}
-
-fn write_stream_ty() -> Ty {
-    Ty::Writable(Arc::new(Ty::TypedArray(crate::ty::Prim::U8B)))
-}
-
-/// The options node's four stream constructors take, each refused with its own
-/// reason.
-///
-/// Not `reject_unknown_options` with an empty list, for the reason
-/// `no_dir_options` gives: nine options refused for six different reasons is
-/// six sentences, and a program author reading one wants the reason rather
-/// than the list it is missing from.
-fn no_stream_options<'a>(
-    b: &mut Builder<'a>,
-    arg: Option<&'a Expression<'a>>,
-    cx: &Cx<'a>,
-    what: &str,
-) -> R<()> {
-    let Some(e) = arg else { return Ok(()) };
-    let Expression::ObjectExpression(o) = e.without_parentheses() else {
-        return err(b.file, cx.span, format!("`{what}`'s options have to be written out here"));
-    };
-    // The first is enough: every one of them is refused, so there is nothing
-    // the rest could add but a second sentence about the same call.
-    let Some(p) = o.properties.first() else { return Ok(()) };
-    let ObjectPropertyKind::ObjectProperty(prop) = p else {
-        return err(b.file, cx.span, format!("`{what}`'s options have to be written out here"));
-    };
-    let Some(name) = crate::infer::prop_name(&prop.key) else {
-        return err(b.file, cx.span, format!("`{what}`'s options have to be written out here"));
-    };
-    let why = match name.as_str() {
-        "encoding" => {
-            "what a chunk is, from a `Buffer` to a string, which is a result \
-             type here and not an option"
-        }
-        "start" | "end" => {
-            "a range this reader does not have separately from the file; read \
-             the descriptor with `fh.read` where a range is what you want"
-        }
-        "highWaterMark" => {
-            "the mark the stream underneath already sets, and node's is what \
-             the chunk boundaries a `data` listener sees are"
-        }
-        "autoClose" | "emitClose" | "fd" => {
-            "a descriptor this stream owns for its own length and no longer, \
-             which is not a thing a flag can change here"
-        }
-        "flags" | "mode" => {
-            "how the file is opened, and this one opens it the single way \
-             node's does; `fs.open` is where a program chooses"
-        }
-        "signal" | "fs" => {
-            "a cancellation and a file system implementation of the program's \
-             own, neither of which the runtime reaches back into"
-        }
-        other => {
-            return err(b.file, cx.span, format!("`{what}` has no `{other}` option"));
-        }
     };
     err(b.file, cx.span, format!("`{what}`'s `{name}` is {why}, and is not built"))
 }

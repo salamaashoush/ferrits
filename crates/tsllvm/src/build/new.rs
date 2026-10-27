@@ -1330,10 +1330,14 @@ impl<'a> Builder<'a> {
         if cname == "WritableStream" {
             let ty = self.node_ty(n.node_id()).inner().clone();
             let elem = crate::api::elem_of(&ty);
-            let (mut parts, _) = self
+            let (mut parts, answers) = self
                 .callback_literal(n.arguments.first(), &["start", "write", "close", "abort"])?;
             parts.push(self.literal_num(n.arguments.get(1), "highWaterMark")?);
             parts.push(Operand::Const(Const::ElemOps(elem)));
+            // `runtime/stream.c`'s `SINK_*`, in the order the names above are
+            // in: a `start`, `write` or `close` that answers a promise is
+            // waited on.
+            parts.push(Operand::Const(Const::Int(answers)));
             let rv = self.rt_call("ts_writable_new_from", parts, ty.clone(), Repr::F64);
             return Ok((rv, ty, Repr::F64));
         }
@@ -1906,9 +1910,26 @@ impl<'a> Builder<'a> {
                 let reject_ty = Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![Ty::Unknown], Ty::Void)));
                 args.push(handed(self, reject, reject_ty, 1));
             }
+            // An executor that throws rejects the promise it was building,
+            // which is what the standard's `new Promise` does with the
+            // completion; the throw stops here rather than at the caller.
+            let body_b = self.fresh();
+            let catch_b = self.fresh();
+            let join = self.fresh();
+            self.body.blocks[catch_b as usize].catches = true;
+            self.terminate(Term::Goto(body_b));
+            self.start(body_b);
+            self.unwind.push(catch_b);
             let call =
                 self.closure_call(Callee::Closure(exec), args, 2, Ty::Void, Repr::Int);
             self.emit(StmtKind::Eval(call));
+            self.unwind.pop();
+            self.terminate(Term::Goto(join));
+            self.start(catch_b);
+            let rej = self.rt_call("ts_promise_reject_current_into", vec![p.clone()], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rej));
+            self.terminate(Term::Goto(join));
+            self.start(join);
             return Ok((RValue::Use(p), ty, Repr::F64));
         }
         let cname = match cname.as_str() {

@@ -144,6 +144,14 @@ impl Checker<'_> {
         self.symbols.ambient_modules.contains_key(spec)
     }
 
+    /// `spec` read as the module `target` the declarations in play already
+    /// declare: a second name for one module. False where they declare none.
+    pub fn alias_module(&mut self, spec: &str, target: &str) -> bool {
+        let Some(module) = self.symbols.ambient_modules.get(target).copied() else { return false };
+        self.symbols.ambient_modules.insert(spec.to_string(), module);
+        true
+    }
+
     /// Every declaration of the symbol a declaration merged into, the
     /// first being the one it merged into: an interface a `declare module`
     /// block writes answers the interface of the module it augments.

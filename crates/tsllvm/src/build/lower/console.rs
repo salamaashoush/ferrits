@@ -1146,6 +1146,9 @@ impl<'a> Builder<'a> {
             // A view prints as the value it holds, which is the value's own
             // type and every property it has.
             Ty::Iface(view) => self.view_walk(o, view, crate::build::witness::PropertyAccess::Inspect),
+            // A zlib stream's `_handle`, node's `binding.Zlib`, whose own
+            // fields are the C++ object's and print as none.
+            Ty::Zlib => word(self, "Zlib {}"),
             other => {
                 return err(
                     self.file,

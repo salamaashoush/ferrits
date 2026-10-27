@@ -492,6 +492,11 @@ pub fn unwinding_bodies(
     unwinds
 }
 
+/// What each `ts.recast.<from>.<to>` chooses between, by the two views: each
+/// of `from`'s tables over a layout beside that layout's table for `to`, and
+/// the table for anything else.
+pub type Recasts = std::collections::BTreeMap<(u32, u32), (Vec<(String, String)>, String)>;
+
 /// The bodies the program can reach, from the symbols the module names outside
 /// any body.
 ///
@@ -773,7 +778,7 @@ fn rvalue_names(rv: &RValue, impls: &dyn Fn(&str, u32) -> Vec<String>, out: &mut
         RValue::IsInstance { value, .. } | RValue::UnionTag { value, .. }
         | RValue::DescIs { value, .. } | RValue::SumGet { value, .. }
         | RValue::SumRetag { value, .. } | RValue::IfaceNew { value, .. }
-        | RValue::ViewOf { value, .. } => {
+        | RValue::ViewOf { value, .. } | RValue::Recast { value, .. } => {
             operand_names(value, out);
         }
         RValue::SumNew { value, .. } => operand_names(value, out),
@@ -1128,6 +1133,11 @@ pub enum FieldOwner {
     /// own owner rather than a `Sum` because its member list is a constant
     /// rather than an entry in `Analysis::sums`.
     Unknown,
+    /// A captured variable something assigns to: eight bytes of its own
+    /// holding one value of the type, shared by the frame and the closures
+    /// that captured it. A layout for the collector, which walks one where a
+    /// cycle can pass through what it holds.
+    Cell(crate::ty::Ty),
 }
 
 /// A value read, and whether reading it transferred ownership.
@@ -1564,6 +1574,13 @@ pub enum RValue {
     /// in the emitter is the switch, over every layout the builder found
     /// to satisfy the view, and it stops the program on one that does not.
     ViewOf { value: Operand, view: u32 },
+    /// A witness of view `from` read as view `to`: the object it stands over
+    /// with that object's own table for `to`, where the object is a layout,
+    /// and the witness itself under a table reading through it otherwise.
+    /// `ts.recast.<from>.<to>` in the emitter is the choice, over the tables
+    /// `from` has; a view read as a wider one sees what the object holds
+    /// rather than only what the narrower view named.
+    Recast { value: Operand, from: u32, to: u32 },
     /// The receiver's canonical identity, including closure adapters or
     /// nested views. Reading it is what makes `sink === process.stdout` the comparison it
     /// looks like, TypeScript's coercion being nothing at run time.
@@ -1808,7 +1825,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::StatWatcher
         | Ty::FsWatcher
         | Ty::Dirent
-        | Ty::ChildProcess
+        | Ty::Process
         | Ty::PerfEntry
         | Ty::IntervalHistogram
         | Ty::Dir
@@ -1840,6 +1857,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::CryptoKey
         | Ty::KeyObject
         | Ty::Zlib
+        | Ty::StreamWrap
         | Ty::Database
         | Ty::Sql
         | Ty::SqlConn
@@ -1889,8 +1907,6 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Channel(_)
         | Ty::TracingChannel(_)
         | Ty::ReadableStream(_)
-        | Ty::Readable(_)
-        | Ty::Writable(_)
         | Ty::StreamReader(_)
         | Ty::StreamController(_)
         | Ty::WritableStream(_)
@@ -2078,6 +2094,7 @@ impl std::fmt::Display for RValue {
             RValue::SumTag(o) => write!(f, "sumtag {o}"),
             RValue::IfaceNew { value, vtable } => write!(f, "witness {value} : {vtable}"),
             RValue::ViewOf { value, view } => write!(f, "view {value} as object#{view}"),
+            RValue::Recast { value, from, to } => write!(f, "recast {value} from object#{from} to object#{to}"),
             RValue::IfaceIdentity(o) => write!(f, "witnessed {o}"),
             RValue::SumGet { value, ty, .. } => write!(f, "sumget {value} as {ty}"),
             RValue::SumRetag { value, .. } => write!(f, "retag {value}"),

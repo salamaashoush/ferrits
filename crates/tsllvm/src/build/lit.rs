@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 use super::*;
+use super::witness::MethodThis;
 use crate::build::lower::collection::Walk;
 use super::stmt::SyncIterator;
 
@@ -1028,7 +1029,27 @@ impl<'a> Builder<'a> {
         // of those shapes it holds and nothing of what is in it, so reading
         // one out as a member would vouch for slots nothing asked about.
         let contained = |m: &Ty| matches!(m.inner(), Ty::Array(_) | Ty::Dict(_) | Ty::Tuple(_));
-        for member in members.iter().filter(|m| **m != Ty::Null && !contained(m)) {
+        // A member that is a kind of another is asked first: the test for a
+        // `Uint8Array` is an `instanceof`, which a `Buffer` passes, so asked
+        // in sorted order it took every `Buffer` and read it back as the
+        // wider member.
+        let mut ordered: Vec<Ty> = members.iter().filter(|m| **m != Ty::Null && !contained(m)).cloned().collect();
+        let narrower = |a: &Ty, b: &Ty| match (a.inner(), b.inner()) {
+            (Ty::TypedArray(crate::ty::Prim::U8B), Ty::TypedArray(crate::ty::Prim::U8)) => true,
+            (Ty::Class(x), Ty::Class(y)) => x != y && crate::infer::Infer::derives_from(self.a, x, y),
+            _ => false,
+        };
+        let mut i = 0;
+        while i < ordered.len() {
+            match (i + 1..ordered.len()).find(|&j| narrower(&ordered[j], &ordered[i])) {
+                Some(j) => {
+                    let m = ordered.remove(j);
+                    ordered.insert(i, m);
+                }
+                None => i += 1,
+            }
+        }
+        for member in ordered.iter() {
             let Some(is) = self.narrow_test(value, &Ty::Unknown, member) else { continue };
             let (yes, next) = (self.fresh(), self.fresh());
             self.terminate(Term::If { cond: is, then: yes, else_: next });
@@ -1541,6 +1562,13 @@ impl<'a> Builder<'a> {
                     Ty::Shape(i) if b.may_hold_rest(*i) => {
                         let key = Operand::Const(Const::Str(b.intern(&field.name)));
                         Ok((b.rest_value(object, *i, key)?, Ty::Unknown, Repr::F64))
+                    }
+                    // A method is a property of the instance too, the one
+                    // its prototype holds.
+                    Ty::Class(cls) if b.a.classes.get(cls).is_some_and(|ci| ci.methods.contains_key(&field.name)) => {
+                        let span = b.span;
+                        let (rv, t, r) = b.class_method_value(cls, &field.name, object.clone(), &Ty::Unknown, Repr::F64, span, MethodThis::Object)?;
+                        Ok((b.materialise(rv, t, r), Ty::Unknown, Repr::F64))
                     }
                     // A view asks the value behind it, which may hold it.
                     Ty::Iface(view) => {

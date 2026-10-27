@@ -235,6 +235,7 @@ void ts_gen_close(void *g);
 void ts_gen_dup(TsGen *g);
 void ts_gen_drop(TsGen *g);
 TsPromise *ts_agen_step(TsAsyncGen *g);
+TsPromise *ts_agen_resume(TsAsyncGen *g, int32_t how, uint64_t bits, const TsElemOps *ops);
 int32_t ts_agen_step_done(TsPromise *p);
 const TsElemOps *tsi_agen_value_ops(const TsAsyncGen *g);
 void *tsi_agen_over(TsPromise *(*step)(void *), void *source, void (*drop)(void *),

@@ -1,5 +1,5 @@
 #include "../async.h"
-#include "../nodestream.h"
+#include "../stream_wrap.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,8 +8,9 @@
 
 void ts_loop_pump(double ms);
 uint64_t ts_await(TsPromise *promise);
-TsPromise *ts_readable_step(TsReadable *readable);
-int32_t ts_readable_step_done(TsPromise *promise);
+void ts_stream_wrap_on_read(TsStreamWrap *h, void *cb);
+double ts_stream_wrap_read_start(TsStreamWrap *h);
+double ts_stream_wrap_read_stop(TsStreamWrap *h);
 
 #define REQUIRE(condition) do { \
   if (!(condition)) { \
@@ -372,28 +373,36 @@ static void zero_delay_immediate_fairness(int frame) {
              : "ok    a zero-delay source yields to immediates in native turns");
 }
 
+static void pipe_read(void *context, double nread, void *buffer, int64_t count) {
+  (void)buffer;
+  (void)count;
+  Fairness *test = context;
+  if (nread > 0) test->fires++;
+}
+
 static void zero_delay_pipe_fairness(int frame) {
   Fairness test = {0};
   int descriptors[2];
   REQUIRE(pipe(descriptors) == 0);
-  TsReadable *readable = tsi_readable_over_pipe(descriptors[0], NULL, NULL);
-  REQUIRE(readable);
-  TsPromise *read = ts_readable_step(readable);
-  REQUIRE(!ts_promise_settled(read));
+  TsStreamWrap *pipe_handle = tsi_stream_wrap_new(descriptors[0]);
+  REQUIRE(pipe_handle);
+  void *closure = ts_closure_new((void *)pipe_read, &test);
+  ts_stream_wrap_on_read(pipe_handle, closure);
+  ts_closure_drop(closure);
+  REQUIRE(ts_stream_wrap_read_start(pipe_handle) == 0);
   REQUIRE(write(descriptors[1], "x", 1) == 1);
   test.source = tsi_loop_source_new(busy_source, fairness_drop, &test);
   REQUIRE(test.source);
   alarm(3);
-  while (!ts_promise_settled(read)) {
+  while (!test.fires) {
     if (frame) ts_loop_pump(0);
     else tsi_loop_turn();
   }
   alarm(30);
-  REQUIRE(tsi_promise_state(read) == 1 && !ts_readable_step_done(read));
   REQUIRE(test.polls > 0 && test.microtasks == test.polls);
   tsi_loop_source_remove(test.source);
-  ts_promise_drop(read);
-  ts_readable_drop(readable);
+  ts_stream_wrap_read_stop(pipe_handle);
+  ts_stream_wrap_drop(pipe_handle);
   REQUIRE(close(descriptors[1]) == 0);
   ts_loop_pump(0);
   REQUIRE(test.drops == 1 && !tsi_loop_alive());

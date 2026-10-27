@@ -34,6 +34,18 @@ pub(super) enum PropertyAccess {
     Delete,
 }
 
+/// What `this` is when a method read as a value is called.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::build) enum MethodThis {
+    /// Whatever the call names, which is JavaScript's rule.
+    Detached,
+    /// The object it was read off. Where an instance is read into a layout,
+    /// the layout is a copy, and a call through the copy naming the copy
+    /// as `this` would hand a method a receiver of another type: the
+    /// object it came from is the receiver node's `o.m()` has.
+    Object,
+}
+
 impl<'a> Builder<'a> {
     pub(in crate::build) fn ensure_witness_table(&mut self, symbol: &str, receiver: &Ty, shape: u32) {
         if self.witnesses.contains_key(symbol) { return; }
@@ -78,7 +90,11 @@ impl<'a> Builder<'a> {
         let operation = entry as usize / count;
         let field = self.a.shapes[view as usize].fields[slot].clone();
         let receiver = self.witnesses[symbol].receiver.clone();
-        if receiver == Ty::Undef {
+        // A class whose file the program only names for its types has no
+        // instance and no bodies, so nothing ever reaches its entries: they
+        // are the absent witness's rather than calls to methods never built.
+        let unbuilt = matches!(receiver.inner(), Ty::Class(c) if self.unbuilt_classes().contains(c));
+        if receiver == Ty::Undef || unbuilt {
             return self.ensure_absent_entry(symbol, entry, operation, slot, &field);
         }
         if let Ty::Module(Dep::Builtin(module)) = receiver {
@@ -110,7 +126,7 @@ impl<'a> Builder<'a> {
             1 if held.is_some() || source.is_none() => {
                 Some(self.witness_getter(&name, &receiver, &field.name, held.as_ref(), &field.ty))
             }
-            1 => Some(self.witness_unbound(&name, &receiver, &field.name, &field.ty)),
+            1 => Some(self.witness_unbound(&name, &receiver, &field.name, &field.ty, MethodThis::Detached)),
             2 => {
                 let unwritable = matches!(receiver.inner(), Ty::Class(c)
                     if self.a.classes.get(c).is_some_and(|ci| ci.field(&field.name).is_none() && !ci.setters.contains_key(&field.name))
@@ -354,8 +370,20 @@ impl<'a> Builder<'a> {
         }
         let held = self.a.data_member(&receiver, &member)
             .or_else(|| matches!(receiver.inner(), Ty::Fn(_) | Ty::Iface(_)).then_some(Ty::Unknown));
+        // A method the value's class has and the view does not declare is
+        // still a property of the value, the function its prototype holds.
         if held.is_none() && access == PropertyAccess::Read && self.a.bound_method(&receiver, &member).is_some() {
-            self.refuse(format!("method `{member}` has no property-value adapter"));
+            if !matches!(receiver.inner(), Ty::Class(_)) {
+                self.refuse(format!("method `{member}` has no property-value adapter"));
+                return;
+            }
+            let saved = self.swap_out();
+            let built = self.witness_unbound(&name, &receiver, &member, &Ty::Unknown, MethodThis::Object);
+            self.swap_in(saved);
+            match built {
+                Ok(body) => self.extra.push(body),
+                Err(error) => self.record(error),
+            }
             return;
         }
         let saved = self.swap_out();
@@ -521,6 +549,12 @@ impl<'a> Builder<'a> {
                 let value = self.into_temp(value, Ty::Unknown, Repr::F64);
                 let absent = self.is_nullish(value, &Ty::Unknown);
                 RValue::Unary(UnOp::Not, absent)
+            }
+            // A class's method may be declared and not implemented, or be
+            // one the instance was given in place of it.
+            (None, Ty::Class(cls)) if self.a.classes.get(cls).is_some_and(|ci| ci.methods.contains_key(member)) => {
+                let cls = cls.clone();
+                RValue::Use(self.method_present(&cls, member, recv)?)
             }
             (None, _) => RValue::Use(Operand::Const(Const::Bool(self.a.bound_method(receiver, member).is_some()))),
         };
@@ -788,7 +822,7 @@ impl<'a> Builder<'a> {
     /// and called later with no receiver. The closure holds the object for the
     /// lookup and nothing for `this`. A body that reads its receiver throws in
     /// node where it does, so reading one of those is refused by name.
-    fn witness_unbound(&mut self, symbol: &str, receiver: &Ty, member: &str, want: &Ty) -> R<Body> {
+    fn witness_unbound(&mut self, symbol: &str, receiver: &Ty, member: &str, want: &Ty, this: MethodThis) -> R<Body> {
         let Ty::Class(cls) = receiver.inner().clone() else {
             return err(self.file, self.span, format!(
                 "`{member}` read as a value off a `{}` is a builtin method with no receiver, which node throws on when it is called",
@@ -797,15 +831,32 @@ impl<'a> Builder<'a> {
         let target = crate::ty::FnTy::new(Vec::new(), want.clone());
         let (data, _, _) = self.start_adapter_body(symbol, &target, receiver.clone(), None);
         let looked_up = Operand::Copy(Place::Local(data));
-        let (rv, ty, repr) = self.unbound_method(&cls, member, looked_up)?;
+        let span = self.span;
+        let (rv, ty, repr) = self.class_method_value(&cls, member, looked_up, want, Repr::F64, span, this)?;
         Ok(self.finish_adapter_body(rv, ty, repr, want))
+    }
+
+    /// `o.m` as a value for a method `o`'s class has: the function the
+    /// instance holds under the name where it may hold one, and the
+    /// prototype's otherwise.
+    pub(in crate::build) fn class_method_value(
+        &mut self, cls: &str, member: &str, o: Operand, want: &Ty, wr: Repr, span: Span, this: MethodThis,
+    ) -> R<(RValue, Ty, Repr)> {
+        if self.a.classes.get(cls).is_some_and(|info| info.own_slot(member).is_some()) {
+            return self.own_or_method(cls, member, o, want, wr, span, this);
+        }
+        if !self.own_slot_holders(cls, member).is_empty() {
+            return self.own_or_method_below(cls, member, o, want, wr, span, this);
+        }
+        let (rv, t, r) = self.method_or_absent(cls, member, o, this)?;
+        Ok(self.convert(rv, t, r, want, wr))
     }
 
     /// `o.m` as a value where `m` is a method of `o`'s class: a closure over
     /// the object for the lookup and nothing for `this`, which is what
     /// JavaScript calls a method read off its object with. A body that reads
     /// its receiver throws in node where it does, so one is refused by name.
-    pub(in crate::build) fn unbound_method(&mut self, cls: &str, member: &str, looked_up: Operand) -> R<(RValue, Ty, Repr)> {
+    pub(in crate::build) fn unbound_method(&mut self, cls: &str, member: &str, looked_up: Operand, this: MethodThis) -> R<(RValue, Ty, Repr)> {
         let Some(sig) = self.a.classes.get(cls).and_then(|ci| ci.methods.get(member)).cloned() else {
             return err(self.file, self.span, format!("`{cls}` has no method `{member}`"));
         };
@@ -814,6 +865,18 @@ impl<'a> Builder<'a> {
         // is `undefined` where it names none.
         let length = self.method_decls.get(&sig.ll_name).map_or(sig.params.len() as u32, |d| Self::js_length(&d.def.value.params));
         let kind = Self::fn_kind(sig.is_async, sig.is_generator);
+        if this == MethodThis::Object {
+            let func = self.bound_thunk(cls, member, &sig, env_shape)?;
+            self.record_fn_meta(&func, member, length, kind, None);
+            let closure = RValue::Closure {
+                func,
+                env: vec![looked_up.clone(), looked_up],
+                env_shape,
+                kind: ClosureKind::Fresh,
+                function_kind: crate::ty::FunctionKind::NonConstructor,
+            };
+            return Ok((closure, Ty::Fn(Arc::new(sig.as_value())), Repr::F64));
+        }
         if !self.a.receiver_readers(cls, member).is_empty() {
             let func = self.detachable_thunk(cls, member, &sig, env_shape)?;
             self.record_fn_meta(&func, member, length, kind, None);
@@ -843,7 +906,7 @@ impl<'a> Builder<'a> {
     /// `o.m` as a value where the instance may hold a function of its own
     /// under `m`: that one where it does, the prototype's where it does not.
     pub(in crate::build) fn own_or_method(
-        &mut self, cls: &str, member: &str, o: Operand, want: &Ty, wr: Repr, span: Span,
+        &mut self, cls: &str, member: &str, o: Operand, want: &Ty, wr: Repr, span: Span, this: MethodThis,
     ) -> R<(RValue, Ty, Repr)> {
         let Some((slot, held)) = self.a.classes.get(cls).and_then(|ci| ci.own_slot(member)).map(|(i, f)| (i as u32, f.ty.clone())) else {
             return err(self.file, span, format!("`{cls}` keeps no slot for `{member}`"));
@@ -868,7 +931,279 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Assign(Place::Local(out), rv));
         self.terminate(Term::Goto(done));
         self.start(proto);
-        let (rv, t, r) = self.unbound_method(cls, member, Operand::Copy(Place::Local(base)))?;
+        let (rv, t, r) = self.method_or_absent(cls, member, Operand::Copy(Place::Local(base)), this)?;
+        let (rv, _, _) = self.convert(rv, t, r, want, wr);
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(done));
+        self.start(done);
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), want.clone(), wr))
+    }
+
+    /// The body behind an optional method a class declares and does not
+    /// implement, which is what a call reaches on an instance whose class
+    /// nothing under it implements it on and which holds none of its own:
+    /// node throws there, the property being `undefined`.
+    pub(in crate::build) fn absent_method(&mut self, cname: &str, member: &str, sig: &crate::infer::FnSig, _span: Span) -> R<Body> {
+        let raw = sig.ll_name.trim_start_matches('@').to_string();
+        self.body = Body::new(raw, (sig.ret.clone(), sig.ret_repr));
+        self.body.self_class = Some(cname.to_string());
+        self.vars.clear();
+        self.loops.clear();
+        self.labels.clear();
+        self.unwind.clear();
+        self.unwind_entry.clear();
+        let this = self.body.new_local(Ty::Class(cname.to_string()), Repr::F64, Some("this".into()));
+        self.body.params.push(this);
+        for (i, t) in sig.params.iter().enumerate() {
+            let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
+            let l = self.body.new_local(t.clone(), repr, Some(format!("p{i}")));
+            self.body.params.push(l);
+        }
+        if sig.takes_argc() {
+            let l = self.body.new_local(Ty::Num, Repr::Int, Some("argc".into()));
+            self.body.params.push(l);
+            self.body.argc = Some(l);
+        }
+        let entry = self.fresh();
+        self.reachable.clear();
+        self.start_entry(entry);
+        let text = self.intern(&format!("this.{member} is not a function"));
+        let rv = self.rt_call("ts_method_absent", vec![Operand::Const(Const::Str(text))], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        self.terminate(Term::Unreachable);
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
+    /// `o.m` as a value for an optional method `o`'s class declares without a
+    /// body: the method of whichever class under it implements one, where the
+    /// instance is of one, and `undefined` otherwise.
+    pub(in crate::build) fn method_or_absent(&mut self, cls: &str, member: &str, o: Operand, this: MethodThis) -> R<(RValue, Ty, Repr)> {
+        let Some(sig) = self.a.classes.get(cls).and_then(|ci| ci.methods.get(member)).cloned() else {
+            return err(self.file, self.span, format!("`{cls}` has no method `{member}`"));
+        };
+        if !self.a.absent_methods.contains(&sig.ll_name) {
+            return self.unbound_method(cls, member, o, this);
+        }
+        let implements = |k: &str| {
+            self.a.classes.get(k).and_then(|ci| ci.methods.get(member)).is_some_and(|s| !self.a.absent_methods.contains(&s.ll_name))
+        };
+        let roots: Vec<String> = self.a.class_order.iter()
+            .filter(|k| *k != cls && crate::infer::Infer::derives_from(self.a, k, cls) && implements(k))
+            .filter(|k| self.a.classes.get(*k).and_then(|ci| ci.base.clone()).is_none_or(|b| !implements(&b)))
+            .cloned()
+            .collect();
+        let value = Ty::Fn(Arc::new(sig.as_value())).opt_with(crate::ty::Nullish::UNDEF);
+        if roots.is_empty() {
+            return Ok((RValue::Use(Operand::Const(Const::Undef)), value, Repr::F64));
+        }
+        let class = Ty::Class(cls.to_string());
+        let Some(base) = o.local().or_else(|| self.into_temp(RValue::Use(o.clone()), class, Repr::F64).local()) else {
+            return err(self.file, self.span, format!("`{member}` read off a value with no place to read it from"));
+        };
+        let out = self.temp(value.clone(), Repr::F64);
+        let done = self.fresh();
+        for root in roots {
+            let is = self.into_temp(
+                RValue::IsInstance { value: Operand::Copy(Place::Local(base)), base: cls.to_string(), class: root },
+                Ty::Bool, Repr::Int,
+            );
+            let (yes, no) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: is, then: yes, else_: no });
+            self.start(yes);
+            let (rv, t, r) = self.unbound_method(cls, member, Operand::Copy(Place::Local(base)), this)?;
+            let (rv, _, _) = self.convert(rv, t, r, &value, Repr::F64);
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(done));
+            self.start(no);
+        }
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))));
+        self.terminate(Term::Goto(done));
+        self.start(done);
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), value, Repr::F64))
+    }
+
+    /// Whether an instance of `cls` has `member`: the class's own body or one
+    /// under it implementing it, or a function the instance was given in
+    /// its place. Asked without making the method a value.
+    pub(in crate::build) fn method_present(&mut self, cls: &str, member: &str, o: Operand) -> R<Operand> {
+        let Some(sig) = self.a.classes.get(cls).and_then(|ci| ci.methods.get(member)).cloned() else {
+            return Ok(Operand::Const(Const::Bool(false)));
+        };
+        let mut holders = self.own_slot_holders(cls, member);
+        if self.a.classes.get(cls).is_some_and(|ci| ci.own_slot(member).is_some()) {
+            holders.insert(0, cls.to_string());
+        }
+        if !self.a.absent_methods.contains(&sig.ll_name) {
+            return Ok(Operand::Const(Const::Bool(true)));
+        }
+        let absent = true;
+        let class = Ty::Class(cls.to_string());
+        let Some(base) = o.local().or_else(|| self.into_temp(RValue::Use(o.clone()), class, Repr::F64).local()) else {
+            return err(self.file, self.span, format!("`{member}` asked of a value with no place to read it from"));
+        };
+        let out = self.temp(Ty::Bool, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(!absent)))));
+        let done = self.fresh();
+        if absent {
+            let implements = |me: &Self, k: &str| {
+                me.a.classes.get(k).and_then(|ci| ci.methods.get(member)).is_some_and(|s| !me.a.absent_methods.contains(&s.ll_name))
+            };
+            let roots: Vec<String> = self.a.class_order.iter()
+                .filter(|k| *k != cls && crate::infer::Infer::derives_from(self.a, k, cls) && implements(self, k))
+                .filter(|k| self.a.classes.get(*k).and_then(|ci| ci.base.clone()).is_none_or(|b| !implements(self, &b)))
+                .cloned()
+                .collect();
+            for root in roots {
+                let is = self.into_temp(
+                    RValue::IsInstance { value: Operand::Copy(Place::Local(base)), base: cls.to_string(), class: root },
+                    Ty::Bool, Repr::Int,
+                );
+                let (yes, no) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: is, then: yes, else_: no });
+                self.start(yes);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(true)))));
+                self.terminate(Term::Goto(done));
+                self.start(no);
+            }
+        }
+        for holder in holders {
+            let held_class = holder.clone();
+            let next = self.fresh();
+            let is = if holder == cls {
+                Operand::Const(Const::Bool(true))
+            } else {
+                self.into_temp(
+                    RValue::IsInstance { value: Operand::Copy(Place::Local(base)), base: cls.to_string(), class: holder.clone() },
+                    Ty::Bool, Repr::Int,
+                )
+            };
+            let ask = self.fresh();
+            self.terminate(Term::If { cond: is, then: ask, else_: next });
+            self.start(ask);
+            let Some((slot, held)) = self.a.classes.get(&held_class).and_then(|ci| ci.own_slot(member)).map(|(i, f)| (i as u32, f.ty.clone())) else {
+                return err(self.file, self.span, format!("`{held_class}` keeps no slot for `{member}`"));
+            };
+            let typed = self.into_temp(RValue::Use(Operand::Copy(Place::Local(base))), Ty::Class(held_class.clone()), Repr::F64);
+            let Some(typed) = typed.local() else {
+                return err(self.file, self.span, "a slot read needs its receiver in a local");
+            };
+            let own = self.into_temp(
+                RValue::Load(Place::Field { base: typed, index: slot, owner: FieldOwner::Class(held_class) }),
+                held,
+                Repr::F64,
+            );
+            let given = self.into_temp(RValue::Binary(BinOp::Ne, own, Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+            let set = self.fresh();
+            self.terminate(Term::If { cond: given, then: set, else_: next });
+            self.start(set);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(true)))));
+            self.terminate(Term::Goto(done));
+            self.start(next);
+        }
+        self.terminate(Term::Goto(done));
+        self.start(done);
+        Ok(Operand::Copy(Place::Local(out)))
+    }
+
+    /// The table entry for a member `cname` answers in a narrower type than
+    /// the table's signature: its body, called at its own type, the answer
+    /// converted to the one every call through the table reads.
+    pub(in crate::build) fn slot_thunk(&mut self, cname: &str, slot: &crate::infer::VSlot, span: Span) -> R<Body> {
+        let root = self.a.slot_root(cname, slot);
+        let (Some(base), Some(own), Some(target)) = (
+            self.a.slot_sig(&root, slot).cloned(),
+            self.a.slot_sig(cname, slot).cloned(),
+            self.a.slot_impl_raw(cname, slot),
+        ) else {
+            return err(self.file, span, format!("`{cname}` has nothing in its table for this member"));
+        };
+        let (ret, ret_repr) = crate::infer::Analysis::sig_answer(&base);
+        let raw = crate::infer::slot_thunk_symbol(cname, slot).trim_start_matches('@').to_string();
+        self.body = Body::new(raw, (ret.clone(), ret_repr));
+        self.body.self_class = Some(cname.to_string());
+        self.vars.clear();
+        self.loops.clear();
+        self.labels.clear();
+        self.unwind.clear();
+        self.unwind_entry.clear();
+        let this = self.body.new_local(Ty::Class(cname.to_string()), Repr::F64, Some("this".into()));
+        self.body.params.push(this);
+        let mut taken = Vec::new();
+        for (i, t) in base.params.iter().enumerate() {
+            let repr = base.param_repr.get(i).copied().unwrap_or(Repr::F64);
+            let l = self.body.new_local(t.clone(), repr, Some(format!("p{i}")));
+            self.body.params.push(l);
+            taken.push((l, t.clone(), repr));
+        }
+        let count = base.takes_argc().then(|| {
+            let l = self.body.new_local(Ty::Num, Repr::Int, Some("argc".into()));
+            self.body.params.push(l);
+            self.body.argc = Some(l);
+            l
+        });
+        let entry = self.fresh();
+        self.reachable.clear();
+        self.start_entry(entry);
+        let mut args = vec![Operand::Copy(Place::Local(this))];
+        for (i, (l, t, r)) in taken.iter().enumerate() {
+            let (want, want_repr) = match own.params.get(i) {
+                Some(p) => (p.clone(), own.param_repr.get(i).copied().unwrap_or(Repr::F64)),
+                None => (t.clone(), *r),
+            };
+            let (rv, ct, cr) = self.convert(RValue::Use(Operand::Copy(Place::Local(*l))), t.clone(), *r, &want, want_repr);
+            args.push(self.materialise(rv, ct, cr));
+        }
+        if own.takes_argc() {
+            args.push(match count {
+                Some(l) => Operand::Copy(Place::Local(l)),
+                None => Operand::Const(Const::Int(taken.len() as i64)),
+            });
+        }
+        let rv = self.call_with(Callee::Static(target), args, ret.clone(), ret_repr);
+        self.own_entry_return(rv, &ret, ret_repr, ret_repr);
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
+    /// The classes under `cls` that keep a slot for a function an instance
+    /// may be given under `member`, the highest of each line: what a base's
+    /// read of the method as a value has to ask first.
+    pub(in crate::build) fn own_slot_holders(&self, cls: &str, member: &str) -> Vec<String> {
+        let holds = |k: &str| self.a.classes.get(k).is_some_and(|ci| ci.own_slot(member).is_some());
+        self.a.class_order.iter()
+            .filter(|k| *k != cls && crate::infer::Infer::derives_from(self.a, k, cls) && holds(k))
+            .filter(|k| self.a.classes.get(*k).and_then(|ci| ci.base.clone()).is_none_or(|b| !holds(&b)))
+            .cloned()
+            .collect()
+    }
+
+    /// `o.m` as a value on a base whose subclasses may hold a function of
+    /// their own under `m`: the instance's class decides, as node's lookup
+    /// does.
+    pub(in crate::build) fn own_or_method_below(
+        &mut self, cls: &str, member: &str, o: Operand, want: &Ty, wr: Repr, span: Span, this: MethodThis,
+    ) -> R<(RValue, Ty, Repr)> {
+        let class = Ty::Class(cls.to_string());
+        let Some(base) = o.local().or_else(|| self.into_temp(RValue::Use(o.clone()), class, Repr::F64).local()) else {
+            return err(self.file, span, format!("`{member}` read off a value with no place to read it from"));
+        };
+        let out = self.temp(want.clone(), wr);
+        let done = self.fresh();
+        for holder in self.own_slot_holders(cls, member) {
+            let is = self.into_temp(
+                RValue::IsInstance { value: Operand::Copy(Place::Local(base)), base: cls.to_string(), class: holder.clone() },
+                Ty::Bool, Repr::Int,
+            );
+            let (yes, no) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: is, then: yes, else_: no });
+            self.start(yes);
+            let held = self.into_temp(RValue::Use(Operand::Copy(Place::Local(base))), Ty::Class(holder.clone()), Repr::F64);
+            let (rv, t, r) = self.own_or_method(&holder, member, held, want, wr, span, this)?;
+            let (rv, _, _) = self.convert(rv, t, r, want, wr);
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(done));
+            self.start(no);
+        }
+        let (rv, t, r) = self.method_or_absent(cls, member, Operand::Copy(Place::Local(base)), this)?;
         let (rv, _, _) = self.convert(rv, t, r, want, wr);
         self.emit(StmtKind::Assign(Place::Local(out), rv));
         self.terminate(Term::Goto(done));
@@ -884,11 +1219,6 @@ impl<'a> Builder<'a> {
         let Some(info) = self.a.classes.get(cname) else {
             return err(self.file, span, format!("unknown class `{cname}`"));
         };
-        if info.polymorphic {
-            return err(self.file, span, format!(
-                "`{member}` written over on an instance of `{cname}`, which is in a class hierarchy: \
-                 each class's body would have to ask the instance first, which is not built"));
-        }
         if sig.is_async || sig.is_generator {
             return err(self.file, span, format!(
                 "`{member}` written over on an instance of `{cname}` is an `async` or generator method, \
@@ -897,8 +1227,8 @@ impl<'a> Builder<'a> {
         let Some((slot, held)) = info.own_slot(member).map(|(i, f)| (i as u32, f.ty.clone())) else {
             return err(self.file, span, format!("`{cname}` keeps no slot for `{member}`"));
         };
-        let raw = sig.ll_name.trim_start_matches('@').to_string();
-        self.body = Body::new(format!("{raw}.own"), (sig.ret.clone(), sig.ret_repr));
+        let raw = crate::infer::own_entry_symbol(cname, member).trim_start_matches('@').to_string();
+        self.body = Body::new(raw, (sig.ret.clone(), sig.ret_repr));
         self.body.self_class = Some(cname.to_string());
         self.vars.clear();
         self.loops.clear();
@@ -936,6 +1266,9 @@ impl<'a> Builder<'a> {
         self.start(given);
         let callee = self.into_temp(RValue::Use(own), held.inner().clone(), Repr::F64);
         let mut args = Vec::new();
+        if matches!(held.inner(), Ty::Fn(f) if f.this_param.is_some()) {
+            args.push(Operand::Copy(Place::Local(this)));
+        }
         for (l, t, repr) in &taken {
             let (rv, ct, cr) = self.convert(RValue::Use(Operand::Copy(Place::Local(*l))), t.clone(), *repr, t, Repr::F64);
             args.push(self.materialise(rv, ct, cr));
@@ -953,6 +1286,9 @@ impl<'a> Builder<'a> {
         if let Some(l) = count {
             args.push(Operand::Copy(Place::Local(l)));
         }
+        // The entry is this class's own, reached by a dispatch that already
+        // settled the instance is exactly this class, so the prototype's is
+        // this class's body.
         let rv = self.user_call(sig.ll_name.clone(), args, sig.ret.clone(), sig.ret_repr);
         self.own_entry_return(rv, &sig.ret, sig.ret_repr, sig.ret_repr);
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
@@ -1323,6 +1659,111 @@ impl<'a> Builder<'a> {
     /// Every table a value may be read through this view with, one per
     /// layout, class and view that has the members, for `ts.view.<shape>`
     /// to switch over. Asked once per view a method reads `this` through.
+    /// Every view-to-view reading's tables, once every body that may ask for
+    /// one is built: each layout or record a table of the first view is over
+    /// gets its table for the second, and building those may ask for more,
+    /// so this runs until it adds none. A record is read by name, so its
+    /// table for the wider view finds whatever the object holds.
+    /// Whether view `to` adds to view `from` and changes nothing it shares:
+    /// every member both name is the same type in both. That is the reading
+    /// `Recast` is for, `n as Wide` over a `Narrow`; one that changes a
+    /// member's type, a context built at the widest arguments handed to a
+    /// handler written for one command's, reads through the first view.
+    pub(in crate::build) fn view_adds(&self, from: u32, to: u32) -> bool {
+        let (f, t) = (&self.a.shapes[from as usize], &self.a.shapes[to as usize]);
+        t.fields.iter().all(|m| f.fields.iter().find(|n| n.name == m.name).is_none_or(|n| n.ty == m.ty))
+    }
+
+    pub(in crate::build) fn settle_recasts(&mut self) {
+        // Only a value that is one of the second view by its own layout: one
+        // that was only asserted to be, a context built at the widest
+        // arguments handed to a handler written for one command's, is read
+        // through the first view as it always was.
+        let fits = |me: &Self, t: &Ty, to: u32| {
+            let wanted = &me.a.shapes[to as usize];
+            if wanted.index_value.is_some() {
+                return false;
+            }
+            // A view some code reads as a layout of its own hands that code
+            // the value at the layout's offsets, which only a value built for
+            // the view has.
+            if me.view_properties.get(&to).is_some_and(|ps| ps.iter().any(|(_, a)| matches!(a, PropertyAccess::Layout(_)))) {
+                return false;
+            }
+            let boxed = std::cell::RefCell::default();
+            let assuming = std::cell::RefCell::default();
+            let widened = std::cell::RefCell::default();
+            let viewed = std::cell::RefCell::default();
+            let relation = crate::relation::TypeRelation { a: me.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false };
+            let has = |name: &str| -> Option<Ty> {
+                match t {
+                    Ty::Shape(s) => me.a.shapes[*s as usize].fields.iter().find(|f| f.name == name).map(|f| f.ty.clone()),
+                    Ty::Class(c) => me.a.classes.get(c).and_then(|ci| ci.fields.iter().find(|f| f.name == name)).map(|f| f.ty.clone()),
+                    _ => None,
+                }
+            };
+            match t {
+                Ty::Shape(_) | Ty::Class(_) => wanted.fields.iter().all(|m| match has(&m.name) {
+                    Some(ty) => ty == m.ty || relation.compatible(&ty, &m.ty),
+                    None => m.optional,
+                }),
+                Ty::Dict(v) => **v == Ty::Unknown,
+                _ => false,
+            }
+        };
+        loop {
+            let before = self.witnesses.len();
+            for (from, to) in self.recast_pairs.keys().copied().collect::<Vec<_>>() {
+                for symbol in self.tables_of_view(from) {
+                    let receiver = self.witnesses[&symbol].receiver.clone();
+                    if !fits(self, &receiver, to) {
+                        continue;
+                    }
+                    let target = format!("vt.{}.{}", to, crate::emit::sanitise_ty(&format!("{}", receiver.inner())));
+                    self.ensure_witness_table(&target, &receiver, to);
+                }
+            }
+            if self.witnesses.len() == before {
+                break;
+            }
+        }
+        for ((from, to), fallback) in self.recast_pairs.clone() {
+            let mut arms = Vec::new();
+            for symbol in self.tables_of_view(from) {
+                let receiver = self.witnesses[&symbol].receiver.clone();
+                if fits(self, &receiver, to) {
+                    let target = format!("vt.{}.{}", to, crate::emit::sanitise_ty(&format!("{}", receiver.inner())));
+                    arms.push((symbol, target));
+                }
+            }
+            self.recasts.insert((from, to), (arms, fallback));
+        }
+    }
+
+    fn unbuilt_classes(&mut self) -> HashSet<String> {
+        if let Some(known) = &self.unbuilt_classes {
+            return known.clone();
+        }
+        let built = self.code_files();
+        let saved = self.file;
+        let mut out = HashSet::default();
+        for f in self.graph.order.clone() {
+            if self.graph.unit(f).declaration || built.contains(&f) {
+                continue;
+            }
+            self.file = f;
+            let body = &self.graph.unit(f).program.body;
+            for (_, name) in crate::loader::top_level(body).iter().filter_map(|t| t.as_class()) {
+                if let Some(key) = self.class_key(name) {
+                    out.insert(key.clone());
+                }
+            }
+        }
+        self.file = saved;
+        self.unbuilt_classes = Some(out.clone());
+        out
+    }
+
     pub(in crate::build) fn ensure_views(&mut self, view: u32) {
         if self.views.contains_key(&view) {
             return;
@@ -1356,10 +1797,11 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        let unbuilt = self.unbuilt_classes();
         for name in self.a.class_order.clone() {
             // A prototype object's slots are a class no value is ever an
-            // instance of.
-            if self.a.proto_objects.values().any(|p| *p == name) {
+            // instance of, and a class only a type names has no instance.
+            if self.a.proto_objects.values().any(|p| *p == name) || unbuilt.contains(&name) {
                 continue;
             }
             let ty = Ty::Class(name.clone());
@@ -1400,7 +1842,7 @@ impl<'a> Builder<'a> {
         let callee = if lookup || self.a.classes[class].own_slot(member).is_none() {
             self.method_callee(class, &method, looked_up, &sig.ll_name)
         } else {
-            Callee::Static(self.exact_impl(class, &method).unwrap_or_else(|| sig.ll_name.clone()))
+            Callee::Static(sig.ll_name.clone())
         };
         let (ret, repr) = if sig.is_async || sig.is_generator {
             (sig.call_result(), Repr::F64)

@@ -70,11 +70,22 @@ impl Builder<'_> {
 /// A `Buffer` and a `Uint8Array` are one object at run time: the same
 /// `TsArray` with a one-byte element, and nothing in it says which surface a
 /// program reached it through. So the answer is the argument's static type,
-/// which is the whole of what the distinction is.
+/// which is the whole of what the distinction is, and for a tagged value the
+/// type its box records, which is the static type it went in as.
 pub fn is_buffer<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
         return err(b.file, cx.span, "`Buffer.isBuffer` needs a value");
     };
+    let held = b.node_ty(e.node_id());
+    if matches!(held.inner(), Ty::Unknown | Ty::Any | Ty::Sum(_)) {
+        let (rv, t, r) = b.expr(e)?;
+        let value = b.into_temp(rv, t.clone(), r);
+        let buffer = Ty::TypedArray(crate::ty::Prim::U8B);
+        return Ok(match b.narrow_test(&value, &t, &buffer) {
+            Some(is) => (RValue::Use(is), Ty::Bool, Repr::Int),
+            None => (RValue::Use(Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int),
+        });
+    }
     let is = b.a.ty.get(&e.node_id()).map(Ty::inner)
         == Some(&Ty::TypedArray(crate::ty::Prim::U8B));
     // The argument is still evaluated: `Buffer.isBuffer(f())` calls `f`. It

@@ -198,6 +198,8 @@ struct TsStream {
 // Which callbacks of a source answer a promise, in the order
 // `crates/tsllvm/src/build/new.rs` writes the bits.
 enum { SOURCE_START = 1, SOURCE_PULL = 2 };
+// And of a sink's, in the same order.
+enum { SINK_START = 1, SINK_WRITE = 2, SINK_CLOSE = 4 };
 
 // The shapes a source, a sink or a transformer is called in. A callback
 // answers nothing unless the compiler said otherwise: `void` and
@@ -233,12 +235,25 @@ static TsPromise *call1_promise(void *closure, void *a) {
   return call(f->env, a, 1);
 }
 
+static TsPromise *call0_promise(void *closure) {
+  const TsClosureRef *f = closure;
+  TsPromise *(*call)(void *, int64_t) = (TsPromise *(*)(void *, int64_t))f->code;
+  return call(f->env, 0);
+}
+
+static TsPromise *call2_promise(void *closure, void *a, void *b) {
+  const TsClosureRef *f = closure;
+  TsPromise *(*call)(void *, void *, void *, int64_t) =
+      (TsPromise *(*)(void *, void *, void *, int64_t))f->code;
+  return call(f->env, a, b, 2);
+}
+
 void ts_stream_dup(void *p) {
   TsStream *s = p;
   if (!s || s->rc == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
   if (s->rc < 0) rc_fail("dup of a stream whose count is already negative", s);
-  if (s->kind != TS_OBJ_STREAM)
+  if ((s->kind & TS_KIND_MASK) != TS_OBJ_STREAM)
     rc_fail("dup of a stream with a corrupt kind, probably already freed", s);
 #endif
   s->rc++;
@@ -324,12 +339,67 @@ static void settle_closed(TsStream *s) {
   ts_promise_drop(p);
 }
 
+// Everything a stream holds but its block, its source's two callbacks and
+// its `closed` promise, which each way of letting go of one treats apart.
+static void stream_let_go(TsStream *s) {
+  chunks_free(s);
+  for (TsPromise *waiting; (waiting = read_take(s));) ts_promise_drop(waiting);
+  if (s->start_wait) ts_promise_drop(s->start_wait);
+  if (s->pull_wait) ts_promise_drop(s->pull_wait);
+  if (s->holder_drop) s->holder_drop(s->holder);
+  reason_release(&s->reason);
+}
+
+// The standard's `ReadableStreamDefaultControllerClearAlgorithms`, run once
+// nothing can call them again: a stream that closed, failed or was cancelled
+// lets go of its source's functions. Those are what capture the controller,
+// which is this stream, so holding them past the end kept every stream whose
+// source wrote `start(c) { controller = c }` alive by a cycle.
+static void stream_clear_algorithms(TsStream *s) {
+  void *pull = s->pull, *cancel = s->on_cancel;
+  s->pull = NULL;
+  s->on_cancel = NULL;
+  if (pull) ts_closure_drop(pull);
+  if (cancel) ts_closure_drop(cancel);
+}
+
+// The collector's half. A stream a program's source feeds holds that source's
+// closures, and is walked through to them; a stream the runtime feeds holds
+// none and is not walked at all.
+int32_t tsi_stream_traced(const void *p) {
+  const TsStream *s = p;
+  return s->pull != NULL || s->on_cancel != NULL;
+}
+
+void tsi_stream_trace(void *p, TsTrace *t) {
+  TsStream *s = p;
+  if (s->pull) tsi_trace_push(t, tsi_child_of(s->pull, TS_CHILD_OBJECT));
+  if (s->on_cancel) tsi_trace_push(t, tsi_child_of(s->on_cancel, TS_CHILD_OBJECT));
+}
+
+// What a stream the collector proved unreachable lets go of. Nothing is told:
+// a stream nobody can reach has no reader to settle and no source to cancel,
+// which is what node's collector does with one too.
+void tsi_stream_release(void *p) {
+  TsStream *s = p;
+  void *pull = s->pull, *cancel = s->on_cancel;
+  s->pull = NULL;
+  s->on_cancel = NULL;
+  if (pull && !tsi_doomed(tsi_child_of(pull, TS_CHILD_OBJECT))) ts_closure_drop(pull);
+  if (cancel && !tsi_doomed(tsi_child_of(cancel, TS_CHILD_OBJECT))) ts_closure_drop(cancel);
+  if (s->closed) ts_promise_drop(s->closed);
+  s->closed = NULL;
+  stream_let_go(s);
+}
+
+void tsi_stream_free(void *p) { ts_free(p, (int64_t)sizeof(TsStream)); }
+
 void ts_stream_drop(void *p) {
   TsStream *s = p;
   if (!s || s->rc == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
   if (s->rc < 0) rc_fail("drop of a stream whose count is already negative", s);
-  if (s->kind != TS_OBJ_STREAM)
+  if ((s->kind & TS_KIND_MASK) != TS_OBJ_STREAM)
     rc_fail("drop of a stream with a corrupt kind, probably already freed", s);
 #endif
   if (--s->rc > 0) return;
@@ -351,15 +421,10 @@ void ts_stream_drop(void *p) {
     TsPromise *waited = ops->cancel(src);
     if (waited) ts_promise_drop(waited);
   }
-  chunks_free(s);
-  for (TsPromise *waiting; (waiting = read_take(s));) ts_promise_drop(waiting);
   settle_closed(s);
   if (s->pull) ts_closure_drop(s->pull);
   if (s->on_cancel) ts_closure_drop(s->on_cancel);
-  if (s->start_wait) ts_promise_drop(s->start_wait);
-  if (s->pull_wait) ts_promise_drop(s->pull_wait);
-  if (s->holder_drop) s->holder_drop(s->holder);
-  reason_release(&s->reason);
+  stream_let_go(s);
   ts_free(s, (int64_t)sizeof(TsStream));
 }
 
@@ -477,6 +542,7 @@ char *tsi_stream_take_all(TsStream *s, int64_t *n) {
   s->queued = 0;
   if (s->closing) {
     s->state = STREAM_CLOSED;
+    stream_clear_algorithms(s);
     settle_closed(s);
   }
   out[at] = 0;
@@ -556,6 +622,7 @@ void tsi_stream_close(TsStream *s) {
   // throw the rest away rather than do nothing.
   if (!s->head) {
     s->state = STREAM_CLOSED;
+    stream_clear_algorithms(s);
     reads_end(s);
     settle_closed(s);
   }
@@ -574,6 +641,7 @@ static void stream_fail_with(TsStream *s, StreamReason reason) {
   s->reason = reason;
   s->source = NULL;
   s->ops = NULL;
+  stream_clear_algorithms(s);
   chunks_free(s);
   for (TsPromise *waiting; (waiting = read_take(s));) {
     reason_reject(waiting, &s->reason);
@@ -639,6 +707,7 @@ TsPromise *ts_stream_read(TsStream *s) {
     free(c);
     if (!s->head && s->closing) {
       s->state = STREAM_CLOSED;
+      stream_clear_algorithms(s);
       settle_closed(s);
     }
     tsi_promise_settle_ptr(p, v);
@@ -649,6 +718,7 @@ TsPromise *ts_stream_read(TsStream *s) {
   if (s->closing || s->state != STREAM_OPEN) {
     if (s->state == STREAM_OPEN) {
       s->state = STREAM_CLOSED;
+      stream_clear_algorithms(s);
       settle_closed(s);
     }
     tsi_promise_end(p);
@@ -685,6 +755,7 @@ TsPromise *ts_stream_cancel(TsStream *s) {
     // `tee` does today, and what it is waiting for is the other branch.
     if (src && ops && ops->cancel) deferred = ops->cancel(src);
     if (s->on_cancel) call0(s->on_cancel);
+    stream_clear_algorithms(s);
   }
   if (deferred) return deferred;
   TsPromise *p = tsi_promise_for_void();
@@ -801,13 +872,18 @@ static void pull_if_needed(TsStream *s) {
   }
   s->pulling = 1;
   // Held until the outcome has been read, which is a turn from now at the
-  // soonest and may be long after the program let go of the stream.
+  // soonest and may be long after the program let go of the stream. The
+  // function is held across its own call, since closing the stream from
+  // inside it lets go of it.
   ts_stream_dup(s);
+  void *pull = s->pull;
+  ts_obj_dup(pull);
   if (tsi_guarded(pull_call, s)) {
     StreamReason thrown = thrown_taken();
     s->pull_wait = tsi_promise_for_void();
     tsi_promise_reject_with(s->pull_wait, thrown.value, thrown.ops);
   }
+  ts_closure_drop(pull);
   if (s->pull_wait) tsi_promise_continue(s->pull_wait, pull_settled, s, stream_unhold);
   else tsi_defer(pull_settled, s, stream_unhold);
 }
@@ -1091,6 +1167,13 @@ struct TsWritable {
   void *on_write;
   void *on_close;
   void *on_abort;
+  // Which of those answer a promise, `SINK_*` in the order the builder writes
+  // the bits, and what is in flight on one: a `start` nothing is written
+  // before, and a `write` the next one waits behind.
+  int32_t answers;
+  TsPromise *start_wait;
+  TsPromise *write_wait;
+  struct WriteReq *in_flight;
   TsPromise *closed;
   // Writes the sink had no room for, oldest first, and the `ready` nobody can
   // be given until it does.
@@ -1112,14 +1195,18 @@ struct TsWritable {
 };
 
 static void writable_flush(TsWritable *w);
+static void writable_let_go(TsWritable *w);
 static void writable_fail_with(TsWritable *w, StreamReason reason, int abort);
+static void writable_write_async(TsWritable *w, struct WriteReq *r);
+static void writable_close_settled(void *ctx);
+static void writable_unhold(void *ctx);
 
 void ts_writable_dup(void *p) {
   TsWritable *w = p;
   if (!w || w->rc == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
   if (w->rc < 0) rc_fail("dup of a writable whose count is already negative", w);
-  if (w->kind != TS_OBJ_WRITABLE)
+  if ((w->kind & TS_KIND_MASK) != TS_OBJ_WRITABLE)
     rc_fail("dup of a writable with a corrupt kind, probably already freed", w);
 #endif
   w->rc++;
@@ -1154,15 +1241,26 @@ void ts_writable_drop(void *p) {
   if (!w || w->rc == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
   if (w->rc < 0) rc_fail("drop of a writable whose count is already negative", w);
-  if (w->kind != TS_OBJ_WRITABLE)
+  if ((w->kind & TS_KIND_MASK) != TS_OBJ_WRITABLE)
     rc_fail("drop of a writable with a corrupt kind, probably already freed", w);
 #endif
   if (--w->rc > 0) return;
   writable_settle_closed(w, NULL);
-  // A write still parked when the stream goes is released rather than
-  // rejected. Rejecting a promise nobody is left to await is a fatal unhandled
-  // rejection, and the only way to reach here with one parked is a program
-  // that let go of both the writer and the stream.
+  if (w->on_write) ts_closure_drop(w->on_write);
+  if (w->on_close) ts_closure_drop(w->on_close);
+  if (w->on_abort) ts_closure_drop(w->on_abort);
+  writable_let_go(w);
+  ts_free(w, (int64_t)sizeof(TsWritable));
+}
+
+// Everything a writable holds but its block, its sink's callbacks and its
+// `closed` promise.
+//
+// A write still parked when the stream goes is released rather than
+// rejected. Rejecting a promise nobody is left to await is a fatal unhandled
+// rejection, and the only way to reach here with one parked is a program that
+// let go of both the writer and the stream.
+static void writable_let_go(TsWritable *w) {
   while (w->wq_head) {
     WriteReq *r = w->wq_head;
     w->wq_head = r->next;
@@ -1173,13 +1271,49 @@ void ts_writable_drop(void *p) {
   w->wq_tail = NULL;
   if (w->ready_p) ts_promise_drop(w->ready_p);
   if (w->close_p) ts_promise_drop(w->close_p);
-  if (w->on_write) ts_closure_drop(w->on_write);
-  if (w->on_close) ts_closure_drop(w->on_close);
-  if (w->on_abort) ts_closure_drop(w->on_abort);
   if (w->sink_drop) w->sink_drop(w->sink);
   reason_release(&w->reason);
-  ts_free(w, (int64_t)sizeof(TsWritable));
 }
+
+// `WritableStreamDefaultControllerClearAlgorithms`: a sink's functions go
+// once nothing can call them, for the reason a source's do.
+static void writable_clear_algorithms(TsWritable *w) {
+  void *write = w->on_write, *close = w->on_close, *abort = w->on_abort;
+  w->on_write = NULL;
+  w->on_close = NULL;
+  w->on_abort = NULL;
+  if (write) ts_closure_drop(write);
+  if (close) ts_closure_drop(close);
+  if (abort) ts_closure_drop(abort);
+}
+
+int32_t tsi_writable_traced(const void *p) {
+  const TsWritable *w = p;
+  return w->on_write != NULL || w->on_close != NULL || w->on_abort != NULL;
+}
+
+void tsi_writable_trace(void *p, TsTrace *t) {
+  TsWritable *w = p;
+  if (w->on_write) tsi_trace_push(t, tsi_child_of(w->on_write, TS_CHILD_OBJECT));
+  if (w->on_close) tsi_trace_push(t, tsi_child_of(w->on_close, TS_CHILD_OBJECT));
+  if (w->on_abort) tsi_trace_push(t, tsi_child_of(w->on_abort, TS_CHILD_OBJECT));
+}
+
+void tsi_writable_release(void *p) {
+  TsWritable *w = p;
+  void *fs[3] = {w->on_write, w->on_close, w->on_abort};
+  w->on_write = NULL;
+  w->on_close = NULL;
+  w->on_abort = NULL;
+  for (int i = 0; i < 3; i++) {
+    if (fs[i] && !tsi_doomed(tsi_child_of(fs[i], TS_CHILD_OBJECT))) ts_closure_drop(fs[i]);
+  }
+  if (w->closed) ts_promise_drop(w->closed);
+  w->closed = NULL;
+  writable_let_go(w);
+}
+
+void tsi_writable_free(void *p) { ts_free(p, (int64_t)sizeof(TsWritable)); }
 
 TS_ELEM_OPS(ts_elem_writable, void, ts_writable_dup, ts_writable_drop);
 
@@ -1206,6 +1340,7 @@ void tsi_writable_hold(TsWritable *w, void (*sink_drop)(void *sink)) {
 
 int tsi_writable_wants(TsWritable *w) {
   if (!w || w->state != WRITABLE_OPEN) return 0;
+  if (w->start_wait || w->write_wait) return 0;
   if (w->sops && w->sops->wants) return w->sops->wants(w->sink);
   return 1;
 }
@@ -1237,6 +1372,10 @@ static void writable_flush(TsWritable *w) {
     WriteReq *r = w->wq_head;
     w->wq_head = r->next;
     if (!w->wq_head) w->wq_tail = NULL;
+    if (!w->sops && w->on_write && (w->answers & SINK_WRITE)) {
+      writable_write_async(w, r);
+      continue;
+    }
     int ok = tsi_writable_write(w, r->chunk);
     if (ok) tsi_promise_settle_void(r->p);
     else writable_reject(r->p, w, "the stream would not take the chunk");
@@ -1268,7 +1407,7 @@ static void writable_flush(TsWritable *w) {
     }
     ts_promise_drop(p);
   }
-  if (w->closing && !w->wq_head) {
+  if (w->closing && !w->wq_head && !w->write_wait && !w->start_wait) {
     w->closing = 0;
     // The close settles when the *sink*'s close has finished, which
     // `tsi_writable_closed` is what says: a file sink is still writing on a
@@ -1294,7 +1433,12 @@ int tsi_writable_write(TsWritable *w, void *chunk) {
   // under a second type. A sink that errored its own stream while it had the
   // chunk still took it: the standard fulfils that write and rejects the ones
   // after it.
-  if (w->on_write) call2(w->on_write, chunk, w);
+  if (w->on_write) {
+    void *write = w->on_write;
+    ts_obj_dup(write);
+    call2(write, chunk, w);
+    ts_closure_drop(write);
+  }
   w->chunk_ops->drop(chunk);
   return 1;
 }
@@ -1306,8 +1450,27 @@ void tsi_writable_finish(TsWritable *w) {
   // `tsi_writable_closed` when it is. Everything else here has always been
   // synchronous and answers one.
   int done = 1;
-  if (w->sops && w->sops->close) done = w->sops->close(w->sink);
-  else if (w->on_close) call0(w->on_close);
+  if (w->sops && w->sops->close) {
+    done = w->sops->close(w->sink);
+  } else if (w->on_close && (w->answers & SINK_CLOSE)) {
+    // `close()` settles with the sink's close. The slot `start` used is free
+    // by now, nothing being written or closed before that settles.
+    void *close = w->on_close;
+    ts_obj_dup(close);
+    w->start_wait = call0_promise(close);
+    ts_closure_drop(close);
+    ts_writable_dup(w);
+    if (w->start_wait) tsi_promise_continue(w->start_wait, writable_close_settled, w, writable_unhold);
+    else tsi_defer(writable_close_settled, w, writable_unhold);
+    done = 0;
+  } else if (w->on_close) {
+    void *close = w->on_close;
+    ts_obj_dup(close);
+    call0(close);
+    ts_closure_drop(close);
+  }
+  // Closed now, so no sink function is called again.
+  writable_clear_algorithms(w);
   if (done) tsi_writable_closed(w, NULL);
 }
 
@@ -1353,8 +1516,15 @@ static void writable_fail_with(TsWritable *w, StreamReason reason, int abort) {
   }
   w->state = WRITABLE_ERRORED;
   w->reason = reason;
-  if (w->sops && w->sops->abort) w->sops->abort(w->sink);
-  else if (abort && w->on_abort) call0(w->on_abort);
+  if (w->sops && w->sops->abort) {
+    w->sops->abort(w->sink);
+  } else if (abort && w->on_abort) {
+    void *on_abort = w->on_abort;
+    ts_obj_dup(on_abort);
+    call0(on_abort);
+    ts_closure_drop(on_abort);
+  }
+  writable_clear_algorithms(w);
   writable_closed_with(w, &w->reason);
   writable_flush(w);
 }
@@ -1364,13 +1534,82 @@ void tsi_writable_fail(TsWritable *w, const char *why) {
   writable_fail_with(w, reason_of(why), 1);
 }
 
+// A sink's `write` that answered a promise: the write it was handed settles
+// with that promise, and the next one waits for it, which is the standard's
+// one write in flight at a time. A rejection fails the stream with the reason
+// and is not told back to the sink, the sink being the one that said so.
+static void writable_unhold(void *ctx) { ts_writable_drop(ctx); }
+
+static void writable_write_settled(void *ctx) {
+  TsWritable *w = ctx;
+  TsPromise *p = w->write_wait;
+  WriteReq *r = w->in_flight;
+  w->write_wait = NULL;
+  w->in_flight = NULL;
+  if (p && tsi_promise_state(p) == 2) {
+    StreamReason why = reason_taken(p);
+    if (r) {
+      tsi_promise_handled(r->p);
+      reason_reject(r->p, &why);
+    }
+    writable_fail_with(w, why, 0);
+  } else if (r) {
+    tsi_promise_settle_void(r->p);
+  }
+  if (r) {
+    ts_promise_drop(r->p);
+    free(r);
+  }
+  if (p) ts_promise_drop(p);
+  writable_flush(w);
+}
+
+static void writable_write_async(TsWritable *w, WriteReq *r) {
+  void *chunk = r->chunk;
+  r->chunk = NULL;
+  void *write = w->on_write;
+  ts_obj_dup(write);
+  TsPromise *p = call2_promise(write, chunk, w);
+  ts_closure_drop(write);
+  w->chunk_ops->drop(chunk);
+  w->in_flight = r;
+  w->write_wait = p;
+  ts_writable_dup(w);
+  if (p) tsi_promise_continue(p, writable_write_settled, w, writable_unhold);
+  else tsi_defer(writable_write_settled, w, writable_unhold);
+}
+
+static void writable_start_settled(void *ctx) {
+  TsWritable *w = ctx;
+  TsPromise *p = w->start_wait;
+  w->start_wait = NULL;
+  if (p && tsi_promise_state(p) == 2) writable_fail_with(w, reason_taken(p), 0);
+  if (p) ts_promise_drop(p);
+  writable_flush(w);
+}
+
+static void writable_close_settled(void *ctx) {
+  TsWritable *w = ctx;
+  TsPromise *p = w->start_wait;
+  w->start_wait = NULL;
+  if (p && tsi_promise_state(p) == 2) {
+    StreamReason why = reason_taken(p);
+    writable_closed_with(w, &why);
+    reason_release(&why);
+  } else {
+    tsi_writable_closed(w, NULL);
+  }
+  if (p) ts_promise_drop(p);
+}
+
 // `new WritableStream({ start, write, close, abort }, { highWaterMark })`. The
 // mark is kept for `desiredSize` alone: a synchronous sink never queues, so
 // there is nothing for it to bound.
 TsWritable *ts_writable_new_from(void *start, void *write, void *close,
                                  void *abort, double mark,
-                                 const TsElemOps *chunk_ops) {
+                                 const TsElemOps *chunk_ops, int32_t answers) {
   TsWritable *w = tsi_writable_new(NULL, NULL, chunk_ops);
+  w->answers = answers;
   w->mark = mark > 0 ? (int64_t)mark : 1;
   if (write) {
     ts_obj_dup(write);
@@ -1384,7 +1623,15 @@ TsWritable *ts_writable_new_from(void *start, void *write, void *close,
     ts_obj_dup(abort);
     w->on_abort = abort;
   }
-  if (start) call1(start, w);
+  if (start && (answers & SINK_START)) {
+    // Nothing is written before an `async start` has fulfilled.
+    w->start_wait = call1_promise(start, w);
+    ts_writable_dup(w);
+    if (w->start_wait) tsi_promise_continue(w->start_wait, writable_start_settled, w, writable_unhold);
+    else tsi_defer(writable_start_settled, w, writable_unhold);
+  } else if (start) {
+    call1(start, w);
+  }
   return w;
 }
 

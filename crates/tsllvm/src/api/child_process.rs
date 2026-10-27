@@ -1,4 +1,9 @@
-//! `node:child_process`, whose synchronous half is what a build script uses.
+//! `node:child_process`'s synchronous half, which is what a build script uses.
+//!
+//! `lib/node/child_process.ts` lays over it: `spawn`, `exec`, `execFile` and
+//! `ChildProcess` are the library's, written as node's are over
+//! `tsllvm:internal/process_wrap`, and every name it does not declare is
+//! answered here.
 //!
 //! `execSync` runs a command line through `/bin/sh` and `execFileSync` runs a
 //! file with its arguments and no shell between. The difference matters: a
@@ -47,77 +52,6 @@ members! {
         // `stdio`.
         opt1 spawnSync(Str, [Str], Opts) -> _ from spawn_sync_ty =
             Lower::Custom(crate::build::lower::child::spawn_sync);
-
-        // The buffered asynchronous two: the same run on a pool thread with
-        // the outcome handed to a callback rather than raised.
-        //
-        // Node's shape here differs from the synchronous one in three ways,
-        // each measured: the callback is handed `(error, stdout, stderr)` and
-        // gets all three even where the command failed, both outputs are
-        // strings by default where `execSync` answers a `Buffer`, and the
-        // standard error is captured without also being forwarded.
-        //
-        // The options sit between the command and the callback, which is
-        // node's shape and used to be the reason they were not declared at
-        // all: the callback is last either way, so the two arities put it in
-        // two different positions. `crate::api::param_at` is where that is
-        // written down now, and the same `cwd` and `input` the synchronous
-        // pair reads are honoured here.
-        //
-        // Node answers a `ChildProcess` from both and this answers nothing, so
-        // `const p = exec(...)` is a compile error naming it rather than a
-        // handle that does not work: the object is an emitter over a child
-        // whose exit is an event, which is `spawn` below.
-        opt2 exec(Str, Opts, (Fn((Null<Error>), Str, Str) -> Void)) -> Void =
-            Lower::Custom(crate::build::lower::child::exec);
-        opt3 execFile(Str, [Str], Opts, (Fn((Null<Error>), Str, Str) -> Void)) -> Void =
-            Lower::Custom(crate::build::lower::child::exec_file);
-
-        // The streaming one, which answers a `ChildProcess`: an emitter whose
-        // `stdout` and `stderr` are `Readable`s the loop drives and whose
-        // `stdin` is a `Writable`.
-        //
-        // No shell, like `execFileSync`: the arguments are the arguments.
-        // Node's `shell` option is refused for the reason its siblings are, in
-        // `src/build/lower/child.rs`, and `execSync` is the member that runs a
-        // command line.
-        opt1 spawn(Str, [Str], Opts) -> ChildProcess =
-            Lower::Custom(crate::build::lower::child::spawn);
-    }
-
-    // What `spawn` answers. Node's own object has `connected`, `spawnfile` and
-    // `spawnargs` beside these; the first belongs to an IPC channel this does
-    // not open, and the other two are what the call already wrote.
-    "ChildProcess.prototype" {
-        // The three descriptors, each answered as the stream it is. Node calls
-        // them `Socket`s, having put one over each pipe; what a program can do
-        // with them is a stream's, and `ROADMAP.md` names the difference.
-        prop stdout() -> (Readable<Buffer>) = Lower::Rt("ts_child_stdout", &[Recv]);
-        prop stderr() -> (Readable<Buffer>) = Lower::Rt("ts_child_stderr", &[Recv]);
-        prop stdin() -> (Writable<Buffer>) = Lower::Rt("ts_child_stdin", &[Recv]);
-
-        prop pid() -> Num = Lower::Rt("ts_child_pid", &[Recv]);
-        // Whether a signal was sent, not whether the child is gone: node's
-        // `killed` is the send and `exitCode` is the outcome.
-        prop killed() -> Bool = Lower::Rt("ts_child_killed", &[Recv]);
-        // `null` until it has exited, and null for one a signal took: node
-        // reports a code or a signal and never both.
-        prop exitCode() -> (Null<Num>) = Lower::Rt("ts_child_exit_code", &[Recv]);
-        prop signalCode() -> (Null<Str>) =
-            Lower::Rt("ts_child_signal_code", &[Recv]);
-
-        // `SIGTERM` where none was named, which is node's default. The answer
-        // is whether the signal went, and a child already reaped is `false`
-        // rather than an error.
-        opt0 kill(Unknown) -> Bool =
-            Lower::Rt("ts_child_kill", &[Recv, AtOr(0, Lit::Undef)]);
-
-        fn on(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
-        fn once(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
-        fn off(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
-        fn addListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
-        fn removeListener(Str, Str) -> Self =
-            Lower::Custom(crate::build::lower::event::on);
     }
 }
 

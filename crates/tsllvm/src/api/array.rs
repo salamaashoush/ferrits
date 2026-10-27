@@ -126,8 +126,7 @@ fn from_async_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         return Err("`Array.fromAsync` needs a source to drain".into());
     };
     let stepped = match src.inner() {
-        Ty::AsyncGen(t) | Ty::ReadableStream(t) | Ty::Readable(t) | Ty::Array(t) => settled(t),
-        Ty::Zlib => elem_of(src),
+        Ty::AsyncGen(t) | Ty::ReadableStream(t) | Ty::Array(t) => settled(t),
         Ty::Readline => Ty::Str,
         Ty::Dir => Ty::Dirent,
         other => {

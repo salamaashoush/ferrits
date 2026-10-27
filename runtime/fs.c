@@ -2322,9 +2322,15 @@ static void fh_close_done(TsWork *w) {
   void_done(w);
 }
 
-// Closing twice is not an error under node and the second one resolves.
+// Closing twice is not an error under node and the second one resolves. The
+// descriptor leaves the handle when the close is asked for rather than when it
+// is done, so a second close asked while the first is still on the pool finds
+// nothing to close: a `FileHandle`'s stream closing it at its end and the
+// program closing it after `finish` is that shape, and both closed the one
+// descriptor, the second with `EBADF`.
 TsPromise *ts_fh_close(TsFileHandle *h) {
   FsWork *f = fh_work(h, tsi_promise_for_void());
+  h->fd = -1;
   return fs_start(f, fh_close_run, fh_close_done);
 }
 
@@ -2471,6 +2477,23 @@ static void fh_pread_run(TsWork *w) {
     fs_fail(f, "read", FS_BARE);
     return;
   }
+#ifdef __wasi__
+  // A WASI host may answer a read of a regular file with less than was asked
+  // and more to come, where node's read of one is the whole request short of
+  // the end. So the rest is read here, until the request is filled or the
+  // file ends.
+  struct stat st;
+  if (n > 0 && n < want && fstat(f->descriptor, &st) == 0 && S_ISREG(st.st_mode)) {
+    while (n < want) {
+      ssize_t more = f->c < 0 ? read(f->descriptor, f->bytes->data + off + n, (size_t)(want - n))
+                              : pread(f->descriptor, f->bytes->data + off + n, (size_t)(want - n),
+                                      (off_t)(f->c + n));
+      if (more < 0 && errno == EINTR) continue;
+      if (more <= 0) break;
+      n += more;
+    }
+  }
+#endif
   f->len = n;
 }
 
@@ -4698,3 +4721,118 @@ void ts_unwatch_file(TsString *path, void *cb) {
   }
 }
 
+
+// ------------------------------------------------ a descriptor, asynchronously
+//
+// `fs.open`, `read`, `write`, `writev`, `close` and `fsync` over a bare
+// descriptor, which is what node's `fs.ReadStream` and `WriteStream` are
+// written against. Each is the pool's work answering a promise, the same work
+// a `FileHandle` does with no handle around the descriptor, and
+// `lib/node/fs.ts` puts node's callback on the end of it.
+
+static void fd_open_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  int fd = open(f->path, (int)f->a | O_CLOEXEC, (mode_t)f->b);
+  if (fd < 0) {
+    fs_fail(f, "open", FS_ONE_PATH);
+    return;
+  }
+  f->descriptor = fd;
+}
+
+static void fd_open_done(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (!fs_rejected(f)) {
+    tsi_promise_settle_num(f->promise, (double)f->descriptor);
+  } else if (f->descriptor >= 0) {
+    close(f->descriptor);
+  }
+  ts_promise_drop(f->promise);
+  fs_free(f);
+}
+
+TsPromise *ts_fd_open_async(TsString *path, TsString *flag, double mode) {
+  FsWork *f = fs_new(tsi_promise_for_num());
+  f->path = fs_dup(path);
+  f->descriptor = -1;
+  int flags = 0;
+  const char *spelling = flag ? tsi_cstr(flag) : "r";
+  if (!open_flags(spelling ? spelling : "r", &flags)) {
+    char msg[256];
+    snprintf(msg, sizeof msg, "Unknown file open flag: %s",
+             spelling ? spelling : "");
+    TsPromise *p = f->promise;
+    tsi_promise_settle_error(p, msg);
+    ts_promise_drop(p);
+    fs_free(f);
+    return p;
+  }
+  f->a = (double)flags;
+  f->b = mode;
+  return fs_start(f, fd_open_run, fd_open_done);
+}
+
+static void fd_count_done(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (!fs_rejected(f)) tsi_promise_settle_num(f->promise, (double)f->len);
+  ts_promise_drop(f->promise);
+  fs_free(f);
+}
+
+static FsWork *fd_work(double fd, TsPromise *promise) {
+  FsWork *f = fs_new(promise);
+  f->descriptor = (int)fd;
+  return f;
+}
+
+static TsPromise *fd_moved(double fd, TsArray *buf, double offset,
+                           double length, double position, int writing,
+                           void (*run)(TsWork *)) {
+  length = tsi_check_range(buf, offset, length, writing);
+  FsWork *f = fd_work(fd, tsi_promise_for_num());
+  ts_array_dup(buf);
+  f->bytes = buf;
+  f->a = (double)(int64_t)offset;
+  f->b = (double)(int64_t)length;
+  f->c = position;
+  return fs_start(f, run, fd_count_done);
+}
+
+// What was read, which `fs.read` hands on with the buffer it was given.
+TsPromise *ts_fd_read_async(double fd, TsArray *buf, double offset,
+                            double length, double position) {
+  return fd_moved(fd, buf, offset, length, position, 0, fh_pread_run);
+}
+
+TsPromise *ts_fd_write_async(double fd, TsArray *buf, double offset,
+                             double length, double position) {
+  return fd_moved(fd, buf, offset, length, position, 1, fh_pwrite_run);
+}
+
+// Several buffers in one syscall, which is how a `WriteStream` that was
+// corked writes what it held.
+TsPromise *ts_fd_writev_async(double fd, TsArray *bufs, double position) {
+  FsWork *f = fd_work(fd, tsi_promise_for_num());
+  if (bufs) {
+    ts_array_dup(bufs);
+    f->bytes = bufs;
+  }
+  f->c = position;
+  return fs_start(f, fh_writev_run, fd_count_done);
+}
+
+static void fd_close_run(TsWork *w) {
+  FsWork *f = (FsWork *)w;
+  if (close(f->descriptor) != 0) fs_fail(f, "close", FS_BARE);
+}
+
+TsPromise *ts_fd_close_async(double fd) {
+  FsWork *f = fd_work(fd, tsi_promise_for_void());
+  return fs_start(f, fd_close_run, void_done);
+}
+
+TsPromise *ts_fd_fsync_async(double fd, int32_t data_only) {
+  FsWork *f = fd_work(fd, tsi_promise_for_void());
+  f->append = data_only;
+  return fs_start(f, fh_sync_run, void_done);
+}

@@ -32,10 +32,11 @@
 //! question.** A slot of function type says nothing about which lambda is in
 //! it, so there is one node for every closure and its edges are every captured
 //! environment there is. That is what a listener capturing the object it was
-//! registered on needs, which is the shape every emitter makes. What is still
-//! out of reach through one is a captured variable something *assigns* to:
-//! that is a heap cell, an allocation of its own with no layout number, so its
-//! slot is not an edge either.
+//! registered on needs, which is the shape every emitter makes. A captured
+//! variable something *assigns* to is a heap cell, an allocation of its own,
+//! and it is a node of its own: the environment reaches the cell and the cell
+//! reaches what it holds. A stream's `eos` keeps its callback in one, and a
+//! cycle through it was a stream left behind every time it was read.
 //!
 //! Two sets come out of it. A layout that reaches itself is a **candidate**:
 //! its release buffers it, because a release that does not reach zero is the
@@ -92,6 +93,12 @@ impl Cyclic {
 
     pub fn is_empty(&self) -> bool {
         self.id.is_empty()
+    }
+
+    /// Whether the walk goes through a cell holding this type, which is
+    /// whether the cell has a number of its own.
+    pub fn traced_cell(&self, held: &Ty) -> bool {
+        self.id.contains_key(&FieldOwner::Cell(held.clone()))
     }
 
     /// Where a field of this type keeps its count, for the collector, or
@@ -180,6 +187,12 @@ impl Cyclic {
             // count is its first field. There is no node for it, the walk
             // passing through rather than stopping.
             Ty::EventTarget => self
+                .id
+                .contains_key(&FieldOwner::Closure)
+                .then_some(CHILD_HEAD),
+            // A web stream over a source or a sink the program wrote holds
+            // that object's functions, the same way and for the same reason.
+            Ty::ReadableStream(_) | Ty::StreamController(_) | Ty::WritableStream(_) | Ty::WritableController => self
                 .id
                 .contains_key(&FieldOwner::Closure)
                 .then_some(CHILD_HEAD),
@@ -366,6 +379,7 @@ fn owner_key(o: &FieldOwner) -> (u8, u32, String) {
         FieldOwner::Union(i) => (5, *i, String::new()),
         FieldOwner::Sum(i) => (6, *i, String::new()),
         FieldOwner::Unknown => (7, 0, String::new()),
+        FieldOwner::Cell(t) => (9, 0, format!("{t:?}")),
     }
 }
 
@@ -392,10 +406,9 @@ impl Graph<'_> {
     fn build(&mut self, envs: &[Vec<EnvSlot>], function_properties: bool) {
         self.has_closures = !envs.is_empty();
         let representatives = crate::mir::env_representatives(envs);
-        // A captured environment is a layout like any other. A slot holding a
-        // cell is not an edge: the cell is an allocation of its own that the
-        // walk cannot name, the same way a map's contents are out of reach.
-        // One node for each set of slots, which is what the emitter numbers.
+        // A captured environment is a layout like any other, and a slot
+        // holding a cell reaches the cell, which reaches what it holds. One
+        // node for each set of slots, which is what the emitter numbers.
         for (i, slots) in envs.iter().enumerate() {
             if representatives[i] != i as u32 { continue; }
             let tys: Vec<Ty> = slots
@@ -403,7 +416,22 @@ impl Graph<'_> {
                 .filter(|s| !s.cell)
                 .map(|s| s.ty.clone())
                 .collect();
-            let out = self.reach_all(&tys);
+            let mut out = self.reach_all(&tys);
+            // A cell holding nothing the walk follows, a counter or a flag, is
+            // no node: it stays the plain eight bytes it always was.
+            for slot in slots.iter().filter(|s| s.cell) {
+                let cell = FieldOwner::Cell(slot.ty.clone());
+                if !self.edges.contains_key(&cell) {
+                    let held = self.reach_all(std::slice::from_ref(&slot.ty));
+                    if held.is_empty() {
+                        continue;
+                    }
+                    self.node(cell.clone(), held);
+                }
+                if !out.contains(&cell) {
+                    out.push(cell);
+                }
+            }
             self.node(FieldOwner::Env(i as u32), out);
         }
         // One node for every closure a program makes, because a slot of
@@ -551,7 +579,16 @@ impl Graph<'_> {
             // the whole program rather than about the type, so the edge goes
             // to the one closure node and its edges are every environment
             // worth walking.
-            Ty::Fn(_) | Ty::EventTarget if self.has_closures => push(FieldOwner::Closure, out),
+            Ty::Fn(_)
+            | Ty::EventTarget
+            | Ty::ReadableStream(_)
+            | Ty::StreamController(_)
+            | Ty::WritableStream(_)
+            | Ty::WritableController
+                if self.has_closures =>
+            {
+                push(FieldOwner::Closure, out)
+            }
             Ty::Union(u) => {
                 if let Some(info) = self.a.unions.get(*u as usize) {
                     for (_, owner) in &info.members {

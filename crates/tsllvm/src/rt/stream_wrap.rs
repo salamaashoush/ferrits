@@ -1,0 +1,28 @@
+//! node's `stream_wrap` handle, in `runtime/stream_wrap.c`.
+//!
+//! The unit owns the loop: reading and a write that waits are registrations
+//! with the poller. None calls a program's function where it is called, the
+//! callbacks running from the loop, so none unwinds.
+
+use super::{Flag, Rt, f, rt};
+
+const L: Flag = f(Flag::NOUNWIND, Flag::LOOP);
+
+pub(super) static MEMBERS: &[Rt] = &[
+    rt("ts_stream_wrap_open", "ptr", &["double"], L),
+    rt("ts_stream_wrap_on_read", "void", &["ptr", "ptr"], L),
+    rt("ts_stream_wrap_on_write", "void", &["ptr", "ptr"], L),
+    rt("ts_stream_wrap_read_start", "double", &["ptr"], L),
+    rt("ts_stream_wrap_read_stop", "double", &["ptr"], L),
+    rt("ts_stream_wrap_write", "double", &["ptr", "ptr"], L),
+    rt("ts_stream_wrap_write_utf8", "double", &["ptr", "ptr"], L),
+    rt("ts_stream_wrap_writev", "double", &["ptr", "ptr"], L),
+    rt("ts_stream_wrap_shutdown", "double", &["ptr", "ptr"], L),
+    rt("ts_stream_wrap_close", "void", &["ptr"], L),
+    rt("ts_stream_wrap_fd", "double", &["ptr"], L),
+    rt("ts_stream_wrap_bytes_read", "double", &["ptr"], L),
+    rt("ts_stream_wrap_bytes_written", "double", &["ptr"], L),
+    rt("ts_stream_wrap_queue_size", "double", &["ptr"], L),
+    rt("ts_stream_wrap_dup", "void", &["ptr"], L),
+    rt("ts_stream_wrap_drop", "void", &["ptr"], L),
+];

@@ -33,10 +33,9 @@
 // `ts.trace.Closure` reads the environment out of `%TsClosure` by name. A
 // closure the runtime built rather than the compiler carries no layout number
 // and is not followed, which is why the release of a slot of function type
-// asks `tsi_traceable` rather than assuming either answer. What is still out
-// of reach is a captured variable something assigns to: that is a cell, an
-// allocation of its own with no layout number, exactly as a map's contents
-// are.
+// asks `tsi_traceable` rather than assuming either answer. A captured
+// variable something assigns to is a cell, and a cell whose contents can reach
+// a cycle carries a layout number of its own, so the walk goes through it.
 //
 // **The invariant the whole file rests on: a traceable value is never
 // persistent.** It cannot be tested for, because the trial decrement takes a
@@ -52,6 +51,8 @@
 
 #include "collections.h"
 #include "event.h"
+#include "stream.h"
+#include "stream_wrap.h"
 
 // One entry per layout the walk can reach, written by the emitter.
 //
@@ -185,6 +186,18 @@ static inline int is_target(const TsCounted *h) {
   return (h->kind & TS_KIND_MASK) == TS_OBJ_TARGET;
 }
 
+// A web stream over a source or a sink the program wrote, which holds that
+// object's functions. They capture the controller, which is the stream, so
+// `start(c) { controller = c }` is a cycle; the standard lets go of them once
+// the stream ends, and one dropped before it ends is this file's to find.
+//
+// node's stream handle is the same shape: a socket holds its handle and the
+// handle holds the socket's `onread`, which captures the socket.
+static inline int is_web_stream(const TsCounted *h) {
+  int kind = h->kind & TS_KIND_MASK;
+  return kind == TS_OBJ_STREAM || kind == TS_OBJ_WRITABLE || (TS_HAS_CHILD && kind == TS_OBJ_STREAM_WRAP);
+}
+
 // An array, as its count. The two share their first two fields by
 // construction, which is what the alignment warning cannot see.
 static inline TsArray *as_array(const TsCounted *h) {
@@ -238,6 +251,11 @@ static inline int traceable(const TsCounted *h) {
     return ops && ops->child != TS_CHILD_NONE;
   }
   case TS_OBJ_TARGET: return 1;
+  case TS_OBJ_STREAM: return tsi_stream_traced(h);
+  case TS_OBJ_WRITABLE: return tsi_writable_traced(h);
+#if TS_HAS_CHILD
+  case TS_OBJ_STREAM_WRAP: return tsi_stream_wrap_traced(h);
+#endif
   case TS_OBJ_MAP: return ((uint32_t)h->kind & TS_TRACED) != 0;
   default: return entry_of(h) != NULL;
   }
@@ -245,19 +263,22 @@ static inline int traceable(const TsCounted *h) {
 
 int32_t tsi_traceable(TsCounted *h) { return traceable(h); }
 
-// Whether the collection running now walked into a value, which is what a
-// doomed value's release asks of each child: one it walked into gave up the
-// reference the trial decrement took, and one it did not is still owed it.
-// A traceable value outside the walk is an old one during a young collection.
+// Whether the collection running now walks into a value. A traceable value
+// outside the walk is an old one during a young collection.
 static inline int followed(const struct Collector *k, const TsCounted *h) {
   return traceable(h) && !(is_old(h) && k->young);
 }
 
-int32_t tsi_followed(TsCounted *h) {
-  // The header bit before the thread-local: most children are not old, and
-  // on Darwin every read of a thread-local is a call.
-  return traceable(h) && !(is_old(h) && cc.young);
+// Whether a child is itself on the doomed list, which is what a doomed value's
+// release asks of each one: a doomed child gave up the reference the trial
+// decrement took, and every other child is still owed it, `collect_white`
+// having given back the count the walk took from a live one. Doomed is gray,
+// a colour no value keeps once the scan is over.
+static inline int doomed(const TsCounted *h) {
+  return h && traceable(h) && colour_of(h) == TS_GRAY;
 }
+
+int32_t tsi_doomed(TsCounted *h) { return doomed(h); }
 
 // Only a value the collector offered itself should ever be a root, which is
 // what says the layout analysis and the emitted release agree.
@@ -297,6 +318,11 @@ static void children(TsCounted *h, TsTrace *t) {
   }
   case TS_OBJ_MAP: tsi_map_trace((TsMap *)h, t); return;
   case TS_OBJ_TARGET: tsi_target_trace(h, t); return;
+  case TS_OBJ_STREAM: tsi_stream_trace(h, t); return;
+  case TS_OBJ_WRITABLE: tsi_writable_trace(h, t); return;
+#if TS_HAS_CHILD
+  case TS_OBJ_STREAM_WRAP: tsi_stream_wrap_trace(h, t); return;
+#endif
   default: {
     const TsTraceEntry *e = entry_of(h);
     if (e) e->trace(h, t);
@@ -356,8 +382,13 @@ static void register_finish(void) { atexit(tsi_cycle_finish); }
 // The collector is found once per call: each `cc` is a load of whether
 // threads have started, and the compiler may not fold atomic loads together.
 void tsi_cycle_candidate(TsCounted *h) {
+  // Most releases of a value that may be in a cycle are of one already
+  // buffered, a listener or a stream's callback handed round once per
+  // chunk, and that answer is in the header: asked before the collector,
+  // which on Darwin is a call to reach.
+  if (!h || h->rc <= 0 || buffered(h)) return;
   struct Collector *const k = &cc;
-  if (k->collecting == 1 || !h || h->rc <= 0 || buffered(h)) return;
+  if (k->collecting == 1) return;
   check_traceable(h);
   if (!k->finish_registered) {
     k->finish_registered = 1;
@@ -509,33 +540,41 @@ static void doom(struct Collector *k, TsCounted *h) {
 
 static void doom_white(struct Collector *k, TsCounted *h) {
   if (colour_of(h) != TS_WHITE || buffered(h)) return;
-  set_colour(h, TS_BLACK);
+  set_colour(h, TS_GRAY);
   doom(k, h);
   children(h, &k->walk);
 }
 
+// Every child of a doomed value is doomed too, or alive, and a live one gets
+// back the count the trial decrement took for this edge: the doomed value's
+// release lets go of it like any other reference. Leaving the count taken
+// instead was Bacon and Rajan's way, and it let a live child reach zero
+// through some other release in the same sweep while a doomed value still
+// held it, and then had to read its header to learn it was not doomed.
 static void collect_white(struct Collector *k, TsCounted *root) {
   TsTrace *t = &k->walk;
   doom_white(k, root);
   while (t->len) {
     TsCounted *c = trace_pop(t);
-    if (followed(k, c)) doom_white(k, c);
+    if (!followed(k, c)) continue;
+    doom_white(k, c);
+    if (colour_of(c) != TS_GRAY) c->rc++;
   }
 }
 
 // What a white value still holds, let go of.
 //
-// Its traced children are not released: the trial decrement already took the
+// Its doomed children are not released: the trial decrement already took the
 // reference it held to each of them, and they are on the same list. Everything
 // else is released here, which is what stops a cycle of objects holding
 // strings from taking the strings with it.
-static void release_white(const struct Collector *k, TsCounted *h) {
+static void release_white(TsCounted *h) {
   if (is_value_wrapper(h)) {
     const TsElemOps *ops = wrapped_ops(h);
     if (ops && ops->drop) {
       void *v = wrapped_value(h);
       TsCounted *c = tsi_child_of(v, ops->child);
-      if (!c || !followed(k, c)) ops->drop(v);
+      if (!doomed(c)) ops->drop(v);
     }
     return;
   }
@@ -544,9 +583,9 @@ static void release_white(const struct Collector *k, TsCounted *h) {
     for (int64_t i = 0; i < a->len; i++) {
       void *e = ts_load_ptr(a->data + i * a->elem_size);
       TsCounted *c = tsi_child_of(e, a->eops->child);
-      // Exactly the elements the walk did not follow, which are exactly the
-      // ones whose count it never took.
-      if (!c || !followed(k, c)) a->eops->drop(e);
+      // Exactly the elements not doomed, which are exactly the ones whose
+      // count is still this array's.
+      if (!doomed(c)) a->eops->drop(e);
     }
     return;
   }
@@ -556,6 +595,16 @@ static void release_white(const struct Collector *k, TsCounted *h) {
   }
   if (is_target(h)) {
     tsi_target_release(h);
+    return;
+  }
+  if (is_web_stream(h)) {
+    switch (h->kind & TS_KIND_MASK) {
+    case TS_OBJ_STREAM: tsi_stream_release(h); break;
+    case TS_OBJ_WRITABLE: tsi_writable_release(h); break;
+#if TS_HAS_CHILD
+    default: tsi_stream_wrap_release(h); break;
+#endif
+    }
     return;
   }
   const TsTraceEntry *e = entry_of(h);
@@ -575,6 +624,16 @@ static void free_white(TsCounted *h) {
   }
   if (is_target(h)) {
     tsi_target_free(h);
+    return;
+  }
+  if (is_web_stream(h)) {
+    switch (h->kind & TS_KIND_MASK) {
+    case TS_OBJ_STREAM: tsi_stream_free(h); break;
+    case TS_OBJ_WRITABLE: tsi_writable_free(h); break;
+#if TS_HAS_CHILD
+    default: tsi_stream_wrap_free(h); break;
+#endif
+    }
     return;
   }
   free_block(h);
@@ -646,7 +705,7 @@ static void collect(int full) {
   // alive is the difference and the blackening pays for no count of its own.
   const size_t blackened = k->traced - found;
   k->collecting = 2;
-  for (size_t i = 0; i < k->doomed_len; i++) release_white(k, k->doomed[i]);
+  for (size_t i = 0; i < k->doomed_len; i++) release_white(k->doomed[i]);
   for (size_t i = 0; i < k->doomed_len; i++) free_white(k->doomed[i]);
   k->doomed_len = 0;
 

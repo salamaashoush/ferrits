@@ -1313,8 +1313,7 @@ fn build_via_mir(
         ci.vslots
             .iter()
             .filter(|slot| !ci.abstract_members.contains(slot))
-            .filter_map(|slot| analysis.slot_sig(class, slot))
-            .map(|sig| sig.ll_name.clone())
+            .filter_map(|slot| analysis.slot_impl(class, slot))
             .collect()
     };
     let live = mir::reachable_bodies(&bodies, &roots, &class_roots, &virt, &vtable);
@@ -1344,6 +1343,7 @@ fn build_via_mir(
     }
     e.witnesses = std::mem::take(&mut b.witnesses);
     e.views = std::mem::take(&mut b.views);
+    e.recasts = std::mem::take(&mut b.recasts);
     e.used_str_index = b.str_index_used;
     e.fast_math = fast_math;
     e.rc_check = rc_check;

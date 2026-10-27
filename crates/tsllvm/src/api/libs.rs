@@ -41,7 +41,36 @@ pub static NODE_SOURCES: &[(&str, &str)] = &[
     ("stream/consumers", "lib/node/stream/consumers.ts"),
     ("node:events", "lib/node/events.ts"),
     ("events", "lib/node/events.ts"),
+    ("node:stream", "lib/node/stream.ts"),
+    ("stream", "lib/node/stream.ts"),
+    ("node:stream/promises", "lib/node/stream/promises.ts"),
+    ("stream/promises", "lib/node/stream/promises.ts"),
+    ("node:zlib", "lib/node/zlib.ts"),
+    ("zlib", "lib/node/zlib.ts"),
 ];
+
+/// The node modules that are a table and a file over it.
+///
+/// The file answers the names it declares itself and the table every other,
+/// which is node's own `lib/fs.js` over `internalBinding("fs")`. The module
+/// stays the table's to every pass, so what node's special cases and the
+/// table's lowering rules know about `fs` holds; the file reaches the table
+/// under `tsllvm:internal/<module>`, which nothing outside `lib/` can name.
+pub static NODE_OVERLAYS: &[(&str, &str)] = &[
+    ("fs", "lib/node/fs.ts"),
+    ("fs/promises", "lib/node/fs/promises.ts"),
+    ("child_process", "lib/node/child_process.ts"),
+];
+
+pub fn node_overlay(module: &str) -> Option<&'static str> {
+    NODE_OVERLAYS.iter().find(|(m, _)| *m == module).map(|(_, f)| *f)
+}
+
+/// The key a file's dependency on a module's overlay is filed under, which no
+/// program can write as a specifier.
+pub fn overlay_key(module: &str) -> String {
+    format!("\0overlay:{module}")
+}
 
 /// The globals whose implementation is a file under `lib/global/`.
 ///

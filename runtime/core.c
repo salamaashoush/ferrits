@@ -779,6 +779,12 @@ int32_t ts_sum_eq_str(void *u, TsString *s, int32_t tag) {
   return ts_str_eq((TsString *)((uintptr_t)u & ~(uintptr_t)7), s);
 }
 
+// A call through an optional method nothing implemented, `this._final()` on a
+// class that declared `_final?()` and an instance that holds none: node's
+// `TypeError`, the property being `undefined` there.
+_Noreturn void ts_method_absent(TsString *message);
+_Noreturn void ts_method_absent(TsString *message) { tsi_throw_named("TypeError", tsi_cstr(message)); }
+
 // The number a tagged word holds, for the glue a Node-API addon is called
 // through, which is written out of line where the emitter's own bodies read
 // the word inline.
@@ -1171,9 +1177,9 @@ static void function_properties_drop(TsClosureRef *closure, int cyclic) {
   ObjectProperties *prototype = closure->properties;
   if (!prototype) return;
   closure->properties = NULL;
-  if (!cyclic || !tsi_followed((TsCounted *)prototype->own)) ts_map_drop(prototype->own);
+  if (!cyclic || !tsi_doomed((TsCounted *)prototype->own)) ts_map_drop(prototype->own);
   if (prototype->ops && prototype->ops->drop &&
-      (!cyclic || !tsi_followed(tsi_child_of(prototype->value, prototype->ops->child))))
+      (!cyclic || !tsi_doomed(tsi_child_of(prototype->value, prototype->ops->child))))
     prototype->ops->drop(prototype->value);
   ts_free(prototype, sizeof(*prototype));
 }
@@ -1197,10 +1203,10 @@ static void family_forget(TsClosureRef *c);
 void ts_function_property_release_white(void *value) {
   TsClosureRef *c = value;
   family_forget(value);
-  // The environment is walked whenever the closure is, except when it is old
-  // and the collection young: then the trial decrement left its count alone
-  // and this closure still holds the reference.
-  if (c->env && c->edrop && !tsi_followed(tsi_child_of(c->env, TS_CHILD_OBJECT))) c->edrop(c->env);
+  // The environment is let go of unless it is doomed with the closure: one
+  // still alive, or old during a young collection, is still owed the
+  // reference.
+  if (c->env && c->edrop && !tsi_doomed(tsi_child_of(c->env, TS_CHILD_OBJECT))) c->edrop(c->env);
   function_properties_drop(value, 1);
 }
 

@@ -241,10 +241,7 @@ enum {
   TS_OBJ_TARGET = 0x77,
   TS_OBJ_DIRENT = 0x78,
   TS_OBJ_DIR = 0x79,
-  TS_OBJ_READABLE = 0x7A,
-  TS_OBJ_NODE_WRITABLE = 0x7B,
   TS_OBJ_PERF_ENTRY = 0x7C,
-  TS_OBJ_PIPE_SRC = 0x7D,
   TS_OBJ_CHILD = 0x7E,
   TS_OBJ_CHILD_WAIT = 0x7F,
   TS_OBJ_STATWATCHER = 0x80,
@@ -291,6 +288,7 @@ enum {
   // The loop's one `inotify` descriptor, which `fs.watch` shares. Persistent,
   // like the reaper's tag.
   TS_OBJ_FSWATCH_HUB = 0xA6,
+  TS_OBJ_STREAM_WRAP = 0xA7,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*
@@ -789,8 +787,8 @@ static inline TsCounted *tsi_child_of(void *p, int32_t child) {
 void tsi_cycle_candidate(TsCounted *h);
 void tsi_cycle_free(TsCounted *h);
 int32_t tsi_traceable(TsCounted *h);
-// Whether the collection running now walked into this value: `runtime/cycle.c`.
-int32_t tsi_followed(TsCounted *h);
+// Whether the collection running now doomed this value: `runtime/cycle.c`.
+int32_t tsi_doomed(TsCounted *h);
 void tsi_collect_cycles(void);
 void tsi_cycle_finish(void);
 

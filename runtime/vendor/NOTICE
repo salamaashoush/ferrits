@@ -204,6 +204,24 @@ way. Compressing is not slower: levels 1, 6 and 9 took 2.8%, 2.3% and 0.4%
 fewer cycles with byte-identical output. The level-1 loss in the table above is
 its SSE2 `compare256`, which a CPU with AVX2 does not run.
 
+On arm64 `arch/arm` is vendored from the same commit, less `compare256_neon.c`
+and the 32-bit `slide_hash_armv6.c`, each kernel built with upstream's flags
+and chosen by what the CPU reports (`ZLIB_NG_ARM` in `units.rs`). The match
+finder stays the portable one, which is a local change to `functable.c`: on an
+Apple M-series core NEON's `compare256` loses to the 64-bit compare with a
+count of trailing zeros. Over 32 MB of HTTP-shaped text, best of five, MB/s:
+
+                          level 1            level 6            level 9
+                     deflate  inflate   deflate  inflate   deflate  inflate
+    portable C         817     1546       121     2310       124     2542
+    every arm kernel   742     2436       121     3492       124     4114
+    this, portable
+      match finder     895     2405       123     3556       126     4071
+
+At the same ratio at every level. A gzip stream of 32 MB in 16 KB chunks,
+compressed at level 1 and inflated back through `node:zlib`, went from 30 ms to
+23 ms against 21 ms for the same loop in C, 33 ms in node and 56 in bun.
+
 What it does not match is zlib's ratio at level 1. zlib-ng's level 1 is a
 different algorithm, `deflate_quick`, aimed at throughput: it writes 0.5578 of
 that prose where zlib writes 0.4164, which is 34% more bytes for 2.8x the

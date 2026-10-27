@@ -1385,10 +1385,10 @@ impl<'a> Builder<'a> {
             // terms, a generator as it is and a stream as the walk over it.
             if let (Ty::Sum(_), Ty::AsyncGen(_)) = (&g, want)
                 && self.a.tagged_members(&g).is_some_and(|members| {
-                    members.iter().any(|m| matches!(m, Ty::ReadableStream(_) | Ty::Readable(_) | Ty::Zlib))
+                    members.iter().any(|m| matches!(m, Ty::ReadableStream(_)))
                         && members
                             .iter()
-                            .all(|m| matches!(m, Ty::AsyncGen(_) | Ty::ReadableStream(_) | Ty::Readable(_) | Ty::Zlib))
+                            .all(|m| matches!(m, Ty::AsyncGen(_) | Ty::ReadableStream(_)))
                 })
             {
                 let value = self.materialise(rv, ty.clone(), repr);
@@ -1550,18 +1550,76 @@ impl<'a> Builder<'a> {
             // A property the layout does not declare is copied with the
             // rest where the value has one, and one it does is read at its
             // own offset either way.
+            // An array, a `Set`, a `Map`, a string or a builtin's iterator
+            // where an `Iterable<T>` is declared: a generator stepping the
+            // value's own cursor, so the walk sees what the collection holds
+            // as it goes.
+            (Ty::Gen(..), Ty::Array(_) | Ty::Set(_) | Ty::Map(..) | Ty::Iter(_) | Ty::Str) => {
+                let source = self.materialise(rv, ty.clone(), repr);
+                let (cursor, elem) = match ty.inner() {
+                    Ty::Array(e) => (self.rt_call("ts_iter_new", vec![source], Ty::Iter(Arc::clone(e)), Repr::F64), (**e).clone()),
+                    Ty::Str => {
+                        let points = self.rt_call("ts_str_chars", vec![source], Ty::Array(Arc::new(Ty::Str)), Repr::F64);
+                        let points = self.materialise(points, Ty::Array(Arc::new(Ty::Str)), Repr::F64);
+                        (self.rt_call("ts_iter_new", vec![points], Ty::Iter(Arc::new(Ty::Str)), Repr::F64), Ty::Str)
+                    }
+                    Ty::Iter(e) => (RValue::Use(source), (**e).clone()),
+                    collection => {
+                        use crate::build::lower::collection::Walk;
+                        let walk = if matches!(collection, Ty::Map(..)) { Walk::Entries } else { Walk::Values };
+                        match self.map_view_iterator(source, &ty, walk, self.span) {
+                            Ok((rv, out)) => match out.inner().clone() {
+                                Ty::Iter(e) => (rv, Arc::unwrap_or_clone(e)),
+                                _ => unreachable!("a table's cursor is an iterator"),
+                            },
+                            Err(e) => {
+                                self.record(e);
+                                return (RValue::Use(Operand::Const(Const::Undef)), want.clone(), Repr::F64);
+                            }
+                        }
+                    }
+                };
+                let cursor = self.materialise(cursor, Ty::Iter(Arc::new(elem.clone())), Repr::F64);
+                let widen = elem.is_num() && self.elem_r(&elem) == Repr::Int && matches!(ty.inner(), Ty::Array(_));
+                let walked = self.rt_call(
+                    "ts_gen_over_iter",
+                    vec![cursor, Operand::Const(Const::ElemOps(elem)), Operand::Const(Const::Int(i64::from(widen)))],
+                    want.clone(),
+                    Repr::F64,
+                );
+                (walked, want.clone(), Repr::F64)
+            }
             // A stream where an `AsyncIterable` is wanted: an async generator
             // whose step is the stream's own read, so the loop over it is the
             // loop over the stream.
-            (Ty::AsyncGen(_), Ty::ReadableStream(_) | Ty::Readable(_) | Ty::Zlib) => {
-                let helper = match ty {
-                    Ty::Readable(_) => "ts_readable_values",
-                    Ty::Zlib => "ts_duplex_values",
-                    _ => "ts_stream_values",
-                };
+            (Ty::AsyncGen(_), Ty::ReadableStream(_)) => {
+                let helper = "ts_stream_values";
                 let stream = self.materialise(rv, ty.clone(), repr);
                 let walked = self.rt_call(helper, vec![stream], want.clone(), Repr::F64);
                 (walked, want.clone(), Repr::F64)
+            }
+            // An object that iterates itself where an `AsyncIterable<T>` is
+            // wanted: the generator its own method answers, or one over the
+            // iterator that method answers, `Builder::protocol_generator`.
+            (Ty::AsyncGen(y), Ty::Class(class)) if self.a.iterator_method(class, true).is_some() => {
+                let (y, class) = ((**y).clone(), class.clone());
+                let object = self.materialise(rv, ty.clone(), repr);
+                let answered = self.a.iterator_method(&class, true).map(|(sig, _)| sig.call_result());
+                if let Some(Ty::AsyncGen(_)) = answered.as_ref().map(Ty::inner)
+                    && let Ok(Some((walked, _, out))) = self.iteration_method(&object, &class, true)
+                {
+                    return self.convert(RValue::Use(walked), out, Repr::F64, want, wr);
+                }
+                match self.protocol_generator(&class, &y) {
+                    Ok(start) => {
+                        let rv = self.call_with(Callee::Static(start), vec![object], want.clone(), Repr::F64);
+                        (rv, want.clone(), Repr::F64)
+                    }
+                    Err(e) => {
+                        self.record(e);
+                        (RValue::Use(Operand::Const(Const::Undef)), want.clone(), Repr::F64)
+                    }
+                }
             }
             // An instance as the record of its own enumerable fields, which
             // is what node's `Object.entries` and a spread of one see: a fresh
@@ -2189,6 +2247,13 @@ impl<'a> Builder<'a> {
             .iter()
             .find(|m| *m == ty)
             .or_else(|| members.iter().find(|m| matches!(m, Ty::Indexed { .. }) && m.inner() == ty.inner()))
+            // An instance under a class it is one of before anything it
+            // merely fits: a `Readable` under `Stream | PipelineOptions` is
+            // the stream, not a view of it as a layout of optional fields.
+            .or_else(|| match ty.inner() {
+                Ty::Class(_) => members.iter().find(|m| matches!(m, Ty::Class(_)) && crate::infer::check::sub_member(self.a, ty, m)),
+                _ => None,
+            })
             // A promise of a value under a promise of one rather than under
             // `Promise<void>`, which takes it too and would settle it as
             // nothing.
@@ -2209,6 +2274,13 @@ impl<'a> Builder<'a> {
             // value to view, so it goes under whichever promise the sum names.
             .or_else(|| match ty.inner() {
                 Ty::Promise(v) if **v == Ty::Never => members.iter().find(|m| matches!(m, Ty::Promise(_))),
+                _ => None,
+            })
+            // A `Uint8Array` under the `Buffer` a sum names, where it has no
+            // `Uint8Array` member: an `instanceof Buffer` arm narrows a
+            // `Uint8Array` the program declared, and the value is the buffer.
+            .or_else(|| match ty.inner() {
+                Ty::TypedArray(crate::ty::Prim::U8) => members.iter().find(|m| matches!(m, Ty::TypedArray(crate::ty::Prim::U8B))),
                 _ => None,
             })
             // A `boolean` goes into whichever literal member the sum names.
@@ -2727,6 +2799,16 @@ impl<'a> Builder<'a> {
             crate::emit::sanitise_ty(&format!("{}", ty.inner()))
         );
         self.ensure_witness_table(&vtable, ty.inner(), shape);
+        // A view read as another is the object behind it read as that one:
+        // through the first view's table it would see only what that view
+        // names, and `(o as Wider).extra` read `undefined` where the object
+        // had it.
+        if let Ty::Iface(from) = &ty
+            && self.view_adds(*from, shape)
+        {
+            self.recast_pairs.insert((*from, shape), vtable);
+            return (RValue::Recast { value, from: *from, to: shape }, want.clone(), wr);
+        }
         (RValue::IfaceNew { value, vtable }, want.clone(), wr)
     }
 
@@ -4456,6 +4538,48 @@ impl<'a> Builder<'a> {
             UnaryOperator::LogicalNot => UnOp::Not,
             UnaryOperator::BitwiseNot => UnOp::BitNot,
             UnaryOperator::Typeof => {
+                // A generator over a builtin's cursor steps and has neither of
+                // the other two, as the cursor node hands back has not.
+                if self.a.native_method_tests.contains(&(self.scope, node))
+                    && let Expression::StaticMemberExpression(m) = u.argument.without_parentheses()
+                    && matches!(m.property.name.as_str(), "return" | "throw")
+                    && matches!(self.node_ty(m.object.node_id()).inner(), Ty::Gen(..))
+                {
+                    let (rv, t, r) = self.expr(&m.object)?;
+                    let g = self.materialise(rv, t, r);
+                    let has = self.rt_call("ts_gen_resumable", vec![g], Ty::Bool, Repr::Int);
+                    let has = self.materialise(has, Ty::Bool, Repr::Int);
+                    return Ok(self.function_or_undefined(has));
+                }
+                // A class's method, which an instance has unless the class
+                // declared it optional and nothing the instance is
+                // implements it, or one it was given in place of it.
+                if self.a.native_method_tests.contains(&(self.scope, node))
+                    && let Expression::StaticMemberExpression(m) = u.argument.without_parentheses()
+                    && let Ty::Class(cls) = self.node_ty(m.object.node_id()).inner().clone()
+                    && self.a.classes.get(&cls).is_some_and(|ci| ci.methods.contains_key(m.property.name.as_str()))
+                {
+                    let (rv, t, r) = self.expr(&m.object)?;
+                    let o = self.materialise(rv, t, r);
+                    let has = self.method_present(&cls, m.property.name.as_str(), o)?;
+                    return Ok(self.function_or_undefined(has));
+                }
+                // An optional method of a view: whether the value behind it
+                // has one is the table's to answer, with nothing to read.
+                if let Expression::StaticMemberExpression(m) = u.argument.without_parentheses()
+                    && !m.optional
+                    && let Ty::Iface(view) = self.node_ty(m.object.node_id()).inner().clone()
+                    && self.a.shapes[view as usize].field(m.property.name.as_str()).is_some_and(|(_, f)| f.ty.is_opt() && matches!(f.ty.inner(), Ty::Fn(_)))
+                {
+                    let (rv, t, r) = self.expr(&m.object)?;
+                    let o = self.materialise(rv, t, r);
+                    let has = self.view_member_present(o, view, m.property.name.as_str());
+                    return Ok(self.function_or_undefined(has));
+                }
+                if self.a.native_method_tests.contains(&(self.scope, node)) {
+                    let word = self.intern("function");
+                    return Ok((RValue::Use(Operand::Const(Const::Str(word))), Ty::Str, Repr::F64));
+                }
                 // A name that binds nothing and is no global here, which
                 // the analysis read as the `undefined` it is: there is no
                 // variable to load.
@@ -4578,6 +4702,20 @@ impl<'a> Builder<'a> {
     /// operand is evaluated only for its effects. A nullish type is the one
     /// case with two answers: `undefined` is its own word, and `null` reports
     /// `object` as it does in JavaScript.
+    fn function_or_undefined(&mut self, has: Operand) -> (RValue, Ty, Repr) {
+        let (function, undefined) = (self.intern("function"), self.intern("undefined"));
+        let out = self.temp(Ty::Str, Repr::F64);
+        let (yes, no, join) = (self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: has, then: yes, else_: no });
+        for (block, word) in [(yes, function), (no, undefined)] {
+            self.start(block);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Str(word)))));
+            self.terminate(Term::Goto(join));
+        }
+        self.start(join);
+        (RValue::Use(Operand::Copy(Place::Local(out))), Ty::Str, Repr::F64)
+    }
+
     pub(in crate::build) fn type_of(&mut self, rv: RValue, t: Ty, r: Repr) -> R<(RValue, Ty, Repr)> {
         if matches!(t.inner(), Ty::Iface(_)) {
             let (rv, t, r) = self.convert(rv, t, r, &Ty::Unknown, Repr::F64);

@@ -81,6 +81,9 @@ impl<'a> Checked<'a> {
         let mut resolutions = rustc_hash::FxHashMap::default();
         for (unit, from) in graph.units.iter().zip(&file_of) {
             let Some(from) = from else { continue };
+            // A module with a file over its table stays the module to the
+            // check stage, typed by the declarations that type node's: the
+            // file implements node's own surface under node's own names.
             for (spec, dep) in &unit.deps {
                 if let Dep::File(to) = dep
                     && let Some(Some(to)) = file_of.get(*to as usize)
@@ -143,6 +146,18 @@ impl<'a> Infer<'a> {
         for (spec, m) in modules {
             if self.checked().checker.knows_module(&spec) {
                 continue;
+            }
+            // A table reached under its internal name is typed as the node
+            // module it is under, by the declarations that type that one,
+            // unless that module is wholly a file: then those declarations
+            // are the file's, and the table is a binding typed by itself.
+            if spec.starts_with(crate::api::INTERNAL_NS)
+                && crate::api::libs::node_source(&format!("node:{m}")).is_none()
+            {
+                let c = &mut self.checked().checker;
+                if c.alias_module(&spec, &format!("node:{m}")) || c.alias_module(&spec, m) {
+                    continue;
+                }
             }
             let mut exports = Vec::new();
             for member in crate::api::members_of(m) {
@@ -755,6 +770,23 @@ impl<'a> Infer<'a> {
                     None => return Err(format!("`typeof {name}` names a class this compiler has not laid out")),
                 }
             }
+            // An interface node's declarations write, `Buffer` among them,
+            // is the builtin this compiler holds for the name where it holds
+            // one, as a class written there is.
+            V::Reference { name, declaration: Some(d), from_lib: false, args }
+                if self.checked().unit_of.get(d.file as usize).copied().flatten().is_none() =>
+            {
+                let lowered = self.lower_all(span, &args)?;
+                let quiet = std::mem::replace(&mut self.quiet, true);
+                let builtin = self
+                    .builtin_named(span, &name, &mut super::decl::TypeArgs::Lowered(&lowered))
+                    .or_else(|| self.builtin_named(span, &name, &mut super::decl::TypeArgs::Lowered(&[])));
+                self.quiet = quiet;
+                match builtin {
+                    Some(t) => t,
+                    None => self.lower_object(span, t)?,
+                }
+            }
             V::Reference { .. } | V::Object(_) => self.lower_object(span, t)?,
             V::Enum(_) => return Err("an enum is not lowered yet".into()),
             V::Intersection(parts) => match self.split_in_witness(t) {
@@ -1029,6 +1061,25 @@ impl<'a> Infer<'a> {
         Some(self.narrow_to(reference.span(), declared, n, literals))
     }
 
+    /// What a reference holds where it is read with only the tests on the
+    /// way narrowing it, a store leaving the declared type as it was.
+    pub(super) fn tested_flow_ty(&mut self, reference: &'a oxc_ast::ast::Expression<'a>, declared: &Ty) -> Option<Ty> {
+        use oxc_span::GetSpan;
+        let node = reference.node_id();
+        let unit = self.file;
+        let file = (*self.checked().file_of.get(unit as usize)?)?;
+        self.checked().opaque = false;
+        let raised = self.raise(declared)?;
+        if self.checked().opaque {
+            return None;
+        }
+        let n = self.checked().checker.narrow_reference_by_tests(file, node, raised);
+        if self.checked().checker.same_type(n, raised) {
+            return Some(declared.clone());
+        }
+        Some(self.narrow_to(reference.span(), declared, n, true))
+    }
+
     /// What a property read by a binding pattern holds where the pattern
     /// is: the member's type, narrowed by what the check stage reads on the
     /// way there. `cli.command ??= "install"` above `const { command } =
@@ -1164,17 +1215,59 @@ impl<'a> Infer<'a> {
         // literals read off its view, objects lowered only where the
         // declared type has more than one to tell apart.
         let mut left = Left::default();
+        // A type parameter met with an object, `NonNullable<W>` being
+        // `W & {}`, is whatever the instance's argument is less its absent
+        // values. The check stage types the body once for every instance,
+        // so the parameter is open there and every present part of the
+        // declared type may be what it stands for.
+        let mut open = false;
+        // What an open parameter is in this instance, where it is objects:
+        // the declared parts they are stay.
+        let mut instance_objects: Vec<Ty> = Vec::new();
         for m in members {
             // A primitive beside layouts in an `&` is the primitive: a brand
             // declares a field the value never holds.
             let view = match self.checked().checker.view(m) {
-                V::Intersection(parts) => parts
-                    .into_iter()
-                    .map(|p| self.checked().checker.view(p))
-                    .find(|v| matches!(v, V::String | V::Number | V::BigInt | V::Boolean | V::EsSymbol | V::StringLiteral(_) | V::NumberLiteral(_) | V::BooleanLiteral(_)))
-                    .unwrap_or(V::Intersection(Vec::new())),
+                V::Intersection(parts) => {
+                    let views: Vec<_> = parts.into_iter().map(|p| self.checked().checker.view(p)).collect();
+                    if let Some(v) = views.iter().find(|v| matches!(v, V::String | V::Number | V::BigInt | V::Boolean | V::EsSymbol | V::StringLiteral(_) | V::NumberLiteral(_) | V::BooleanLiteral(_))) {
+                        v.clone()
+                    } else if views.iter().any(|v| matches!(v, V::TypeParameter(_))) {
+                        V::TypeParameter(String::new())
+                    } else {
+                        V::Intersection(Vec::new())
+                    }
+                }
                 v => v,
             };
+            // The check stage types a generic body once, so a parameter is
+            // open there; this instance knows its argument, and what is left
+            // is that argument read as the declared parts it can be.
+            if matches!(view, V::TypeParameter(_)) {
+                match self.lower(span, m) {
+                    Ok(t) if !matches!(t.inner(), Ty::Any | Ty::Unknown | Ty::Error) => {
+                        let mut parts = UnionParts::default();
+                        self.collect_member(t, &mut parts);
+                        left.null |= parts.n.null;
+                        left.undef |= parts.n.undef;
+                        if !parts.lits.is_empty() {
+                            left.kinds |= 1 << 1;
+                        }
+                        if !parts.nums.is_empty() {
+                            left.kinds |= 1 << 2;
+                        }
+                        for part in parts.members {
+                            match value_kind(&part) {
+                                6 => {}
+                                7 => instance_objects.push(part),
+                                k => left.kinds |= 1 << k,
+                            }
+                        }
+                    }
+                    _ => open = true,
+                }
+                continue;
+            }
             match view {
                 V::Null => left.null = true,
                 V::Undefined | V::Void => left.undef = true,
@@ -1200,6 +1293,15 @@ impl<'a> Infer<'a> {
             return match self.lower(span, n) {
                 Ok(t) if !matches!(t.inner(), Ty::Sum(_)) => t,
                 _ => declared.clone(),
+            };
+        }
+        if open {
+            return match declared {
+                Ty::Opt(present, absent) => {
+                    let kept = Nullish { null: absent.null && left.null, undef: absent.undef && left.undef };
+                    if kept.null || kept.undef { (**present).clone().opt_with(kept) } else { (**present).clone() }
+                }
+                other => other.clone(),
             };
         }
         let mut d = UnionParts::default();
@@ -1304,11 +1406,12 @@ impl<'a> Infer<'a> {
                 7 => {
                     let i = object;
                     object += 1;
-                    let keep = !left.objects.is_empty()
+                    let keep = (!left.objects.is_empty()
                         && match &tags {
                             Some((field, values)) => self.tag_of(&member, field).is_none_or(|v| values.contains(&v)),
                             None => opaque || kept[i],
-                        };
+                        })
+                        || instance_objects.iter().any(|t| *t == member || self.extends_type(t, &member));
                     if keep {
                         self.collect_member(member, &mut out);
                     } else {

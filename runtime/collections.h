@@ -185,6 +185,8 @@ TsIter *ts_map_iter_boxed(TsMap *map, uint64_t (*box)(double, void *, uint64_t),
                           int32_t values, int32_t boxed);
 void ts_iter_dup(TsIter *it);
 void ts_iter_drop(TsIter *it);
+void *ts_iter_next_slot(TsIter *it);
+int64_t tsi_iter_slot_width(const TsIter *it);
 
 // The hash a table looks a string up by, for a caller that has the bytes in
 // cache already and would rather fill `TsString::hash` there than have the

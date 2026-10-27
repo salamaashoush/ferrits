@@ -271,10 +271,11 @@ static int init_functable(void) {
         ft.adler32 = &adler32_neon;
         ft.adler32_copy = &adler32_copy_neon;
         ft.chunkmemset_safe = &chunkmemset_safe_neon;
-        ft.compare256 = &compare256_neon;
+        /* tsllvm: the match finder stays the portable one, whose 64-bit
+         * compare and count of trailing zeros beat NEON's vector compare on
+         * Apple's cores: 894 MB/s deflating at level 1 against 742, and the
+         * same at 6 and 9. `runtime/vendor/NOTICE` has the table. */
         ft.inflate_fast = &inflate_fast_neon;
-        ft.longest_match = &longest_match_neon;
-        ft.longest_match_roll = &longest_match_roll_neon;
         ft.slide_hash = &slide_hash_neon;
         ft.slide_hash_head = &slide_hash_head_neon;
     }

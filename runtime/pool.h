@@ -27,6 +27,10 @@ struct TsQueue {
   // thing that still reaches this queue from another thread once its loop
   // has stopped taking anything new. A loop ending waits on `drained` for it.
   int64_t inflight;
+  // Work a pool thread has started and not yet posted back. Taken under the
+  // pool's lock and given back after the post, atomically either way, so a
+  // loop asking under that lock sees every start that came before it.
+  int32_t running;
   pthread_cond_t drained;
   int32_t retiring;
   TsPoll *wake;

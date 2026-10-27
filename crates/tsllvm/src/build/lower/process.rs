@@ -13,7 +13,12 @@ pub fn next_tick<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
         return err(b.file, cx.span, "`process.nextTick` needs a callback");
     };
-    let (rv, t, r) = b.expr(e)?;
+    // Converted to the `() => void` the table declares, as `queueMicrotask`'s
+    // is: the loop calls a tick as `(env, count)`, and a callback taking
+    // parameters, `(err?: Error) => void`, goes behind an adapter rather than
+    // reading arguments nobody passed.
+    let want = (cx.member.params)(&Ty::Void).first().cloned().unwrap_or(Ty::Unknown);
+    let (rv, t, r) = b.expr_as(e, &want, Repr::F64)?;
     let cb = b.materialise(rv, t, r);
     let call = b.rt_call("ts_next_tick", vec![cb], Ty::Void, Repr::Int);
     b.emit(StmtKind::Eval(call));

@@ -390,8 +390,8 @@ impl Effects {
                     if sub.abstract_members.contains(vslot) {
                         continue;
                     }
-                    if let Some(sig) = a.slot_sig(k, vslot) {
-                        impls.push(sig.ll_name.trim_start_matches('@').to_string());
+                    if let Some(symbol) = a.slot_impl(k, vslot) {
+                        impls.push(symbol.trim_start_matches('@').to_string());
                     }
                 }
                 // By the index a vtable is read at, which a call carries: the

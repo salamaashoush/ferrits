@@ -193,51 +193,6 @@ pub fn spawn_sync<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> 
     Ok((rv, cx.ty, Repr::F64))
 }
 
-/// `exec(command, callback)` and `execFile(file, args, callback)`, which hold
-/// the callback until the run finishes rather than answering a promise.
-///
-/// Node
-/// hands it the error and both outputs at once, which is not a shape a settled
-/// promise has.
-pub fn exec<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let command = arg_as(b, &cx, 0, &Ty::Str, "`exec` needs a command")?;
-    // The options sit between the command and the callback, which is the shape
-    // `crate::api::param_at` is for: the callback is last either way, so it is
-    // the middle slot that goes when there are two arguments rather than three.
-    let opts = (cx.call.arguments.len() > 2)
-        .then(|| cx.call.arguments.get(1).and_then(|a| a.as_expression()))
-        .flatten();
-    let (cwd, input) = cwd_and_input(b, &cx, opts, None)?;
-    let cb = callback_of(b, &cx, cx.call.arguments.len() - 1)?;
-    let call = b.rt_call(
-        "ts_exec_async",
-        vec![command, cwd, input, cb],
-        Ty::Void,
-        Repr::Int,
-    );
-    b.emit(StmtKind::Eval(call));
-    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
-}
-
-pub fn exec_file<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let file = arg_as(b, &cx, 0, &Ty::Str, "`execFile` needs a file to run")?;
-    let want = Ty::Array(Arc::new(Ty::Str));
-    let args = arg_as(b, &cx, 1, &want, "`execFile` needs its arguments")?;
-    let opts = (cx.call.arguments.len() > 3)
-        .then(|| cx.call.arguments.get(2).and_then(|a| a.as_expression()))
-        .flatten();
-    let (cwd, input) = cwd_and_input(b, &cx, opts, None)?;
-    let cb = callback_of(b, &cx, cx.call.arguments.len() - 1)?;
-    let call = b.rt_call(
-        "ts_exec_file_async",
-        vec![file, args, cwd, input, cb],
-        Ty::Void,
-        Repr::Int,
-    );
-    b.emit(StmtKind::Eval(call));
-    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
-}
-
 fn arg_as<'a>(
     b: &mut Builder<'a>,
     cx: &Cx<'a>,
@@ -252,41 +207,6 @@ fn arg_as<'a>(
     Ok(b.materialise(rv, t, r))
 }
 
-/// The callback, typed against what its member declares it takes so that a
-/// lambda written at the call has parameters at all.
-fn callback_of<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, i: usize) -> R<Operand> {
-    // The declared last parameter and not the one at this index: with the
-    // options left out the callback has moved up a slot, and what it is
-    // declared as has not changed.
-    let want = (cx.member.params)(&Ty::Void).last().cloned().unwrap_or(Ty::Void);
-    arg_as(b, cx, i, &want, "`exec` needs a callback")
-}
-
-/// `spawn(file, args, options)`, which answers a `ChildProcess` rather than
-/// what the child wrote.
-pub fn spawn<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let file = arg_as(b, &cx, 0, &Ty::Str, "`spawn` needs a file to run")?;
-    let want = Ty::Array(Arc::new(Ty::Str));
-    let args = arg_as(b, &cx, 1, &want, "`spawn` needs its arguments")?;
-    let Some(options) = spawn_options(b, &cx)? else {
-        let rv = b.rt_call("ts_spawn_child", vec![file, args], cx.ty.clone(), Repr::F64);
-        return Ok((rv, cx.ty, Repr::F64));
-    };
-    let SpawnOptions { cwd, env, stdio } = options;
-    let stdio = Operand::Const(Const::Int(stdio));
-    let rv = b.rt_call("ts_spawn_child_with", vec![file, args, cwd, env, stdio], cx.ty.clone(), Repr::F64);
-    Ok((rv, cx.ty, Repr::F64))
-}
-
-/// What a `spawn` call's options say: a directory, an environment, and where
-/// each of the child's three descriptors goes, two bits apiece in the order
-/// the runtime reads them.
-struct SpawnOptions {
-    cwd: Operand,
-    env: Operand,
-    stdio: i64,
-}
-
 /// Where one of `stdio`'s strings sends a descriptor.
 fn stdio_route(name: &str) -> Option<i64> {
     match name {
@@ -295,69 +215,6 @@ fn stdio_route(name: &str) -> Option<i64> {
         "ignore" => Some(2),
         _ => None,
     }
-}
-
-/// `spawn`'s options, each it builds read and each it does not refused by
-/// name with its own reason. `None` where the call gave none.
-fn spawn_options<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<Option<SpawnOptions>> {
-    let Some(e) = cx.call.arguments.get(2).and_then(|a| a.as_expression()) else {
-        return Ok(None);
-    };
-    let Expression::ObjectExpression(o) = e.without_parentheses() else {
-        return err(b.file, cx.span, "`spawn`'s options have to be written out here");
-    };
-    let mut out = SpawnOptions { cwd: Operand::Const(Const::Undef), env: Operand::Const(Const::Undef), stdio: 0 };
-    for p in &o.properties {
-        let ObjectPropertyKind::ObjectProperty(p) = p else {
-            return err(b.file, cx.span, "`spawn` options take no spread");
-        };
-        let Some(name) = crate::infer::prop_name(&p.key) else {
-            return err(b.file, cx.span, "`spawn`'s options have to be written out here");
-        };
-        let why = match name.as_str() {
-            "cwd" => {
-                let (rv, t, r) = b.expr_as(&p.value, &Ty::Str.opt(), Repr::F64)?;
-                out.cwd = b.materialise(rv, t, r);
-                continue;
-            }
-            // `undefined` is the parent's environment, as an absent option is.
-            "env" => {
-                let record = Ty::Dict(Arc::new(Ty::Str.opt())).opt();
-                let (rv, t, r) = b.expr_as(&p.value, &record, Repr::F64)?;
-                out.env = b.materialise(rv, t, r);
-                continue;
-            }
-            "stdio" => {
-                out.stdio = stdio_bits(b, cx, &p.value)?;
-                continue;
-            }
-            // Two Windows options, which node reads on Windows alone.
-            "windowsVerbatimArguments" | "windowsHide" => {
-                let (rv, t, r) = b.expr(&p.value)?;
-                b.materialise(rv, t, r);
-                continue;
-            }
-            "shell" => {
-                "a command line rather than an argument list, which is `execSync`: \
-                 the two are separate members here and not a flag"
-            }
-            "detached" | "uid" | "gid" => {
-                "a session and a set of credentials, which `posix_spawn` sets \
-                 through an attribute this does not build"
-            }
-            "signal" | "timeout" | "killSignal" => {
-                "a deadline and what enforces it, which is a timer over a child \
-                 and `kill` is what a program has instead"
-            }
-            "argv0" | "serialization" => {
-                "a name the child sees for itself and an IPC encoding, neither \
-                 of which this opens"
-            }
-            other => return err(b.file, cx.span, format!("`spawn` has no `{other}` option")),
-        };
-        return err(b.file, cx.span, format!("`spawn`'s `{name}` is {why}, and is not built"));
-    }
-    Ok(Some(out))
 }
 
 /// `stdio`'s routes, two bits a descriptor with the first lowest: one string

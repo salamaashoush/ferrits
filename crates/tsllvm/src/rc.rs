@@ -70,8 +70,6 @@ pub fn runtime_counts(ty: &Ty) -> bool {
             | Ty::Gen(..)
             | Ty::AsyncGen(_)
             | Ty::ReadableStream(_)
-            | Ty::Readable(_)
-            | Ty::Writable(_)
             | Ty::StreamReader(_)
             | Ty::StreamController(_)
             | Ty::WritableStream(_)
@@ -204,17 +202,6 @@ pub fn counting_ops(ty: &Ty) -> Option<(&'static str, &'static str)> {
         // holds the connection that prepared it.
         Ty::PgStatement(_) => Some(("ts_pg_stmt_dup", "ts_pg_stmt_drop")),
         Ty::ReadableStream(_) => Some(("ts_stream_dup", "ts_stream_drop")),
-        // Node's own shape over that stream, which is a second object: it
-        // holds the stream and the listeners, and letting go of it is letting
-        // go of both. The stream's own drop is what cancels the source, so a
-        // `Readable` nobody read still gives the descriptor back.
-        Ty::Readable(_) => Some(("ts_readable_dup", "ts_readable_drop")),
-        // The other half, and a second object for the same reason: it holds
-        // the writable and the listeners, and letting go of it is letting go
-        // of both.
-        Ty::Writable(_) => {
-            Some(("ts_node_writable_dup", "ts_node_writable_drop"))
-        }
         // The drop does not unlock the stream, because the specification says
         // the lock belongs to the reader: letting go of the reader is not
         // letting go of the lock.
@@ -327,6 +314,7 @@ fn produces_owned(rv: &RValue) -> bool {
         | RValue::IfaceNew { .. }
         // A view is fresh too; what it carries it took a reference to itself.
         | RValue::ViewOf { .. }
+        | RValue::Recast { .. }
         // A family's function comes counted, whether its slot held one or
         // this made it.
         | RValue::Member { .. } => true,
@@ -539,6 +527,7 @@ pub(crate) fn rvalue_reads(rv: &RValue, op: &mut impl FnMut(&Operand)) {
         | RValue::SumNew { value: o, .. }
         | RValue::IfaceNew { value: o, .. }
         | RValue::ViewOf { value: o, .. }
+        | RValue::Recast { value: o, .. }
         | RValue::IfaceIdentity(o)
         | RValue::NewCell(o)
         | RValue::Box(o, _)
@@ -884,10 +873,12 @@ impl Slots {
                     // own layouts and a sum's member is the whole cell. A
                     // closure's three words are written once where it is
                     // built and never again.
+                    // A cell is stored into as `Place::Cell`, below.
                     FieldOwner::Union(_)
                     | FieldOwner::Sum(_)
                     | FieldOwner::Unknown
-                    | FieldOwner::Closure => None,
+                    | FieldOwner::Closure
+                    | FieldOwner::Cell(_) => None,
                 }
             }
             // Only an array is stored into by index; a map goes through a slot

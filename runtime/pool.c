@@ -33,6 +33,7 @@ static void *pool_thread(void *unused) {
     TsWork *w = pool_head;
     pool_head = w->next;
     if (!pool_head) pool_tail = NULL;
+    __atomic_fetch_add(&w->home->running, 1, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&pool_lock);
 
     w->run(w);
@@ -48,6 +49,7 @@ static void *pool_thread(void *unused) {
     else q->head = w;
     q->tail = w;
     tsi_poll_wake(q->wake);
+    __atomic_fetch_sub(&q->running, 1, __ATOMIC_RELAXED);
     if (--q->inflight == 0 && q->retiring) pthread_cond_signal(&q->drained);
     pthread_mutex_unlock(&q->lock);
   }
@@ -151,8 +153,12 @@ TsWork *tsi_pool_steal(TsQueue *q) {
   TsWork *w = pool_head;
   // Only this loop's own work. Another loop's completion has to go back to the
   // thread that asked for it, and running it here would post it there from the
-  // wrong side.
-  if (!w || w->home != q) {
+  // wrong side. Nor while a pool thread runs work of this loop's: that work
+  // was asked for first and is already under way, and finishing a later
+  // piece here would hand the loop the two completions in the other order,
+  // a file's `close` ahead of the `write` before it, where libuv's queue
+  // gives them in the order they finish.
+  if (!w || w->home != q || __atomic_load_n(&q->running, __ATOMIC_RELAXED) > 0) {
     pthread_mutex_unlock(&pool_lock);
     return NULL;
   }

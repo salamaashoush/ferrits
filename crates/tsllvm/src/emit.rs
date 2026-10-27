@@ -76,6 +76,10 @@ const TS_OBJ_ARRAY: u32 = 0x41;
 /// The bytes a compiler-laid-out value's count sits behind its pointer, which
 /// is the runtime's `TS_HDR`.
 const TS_HDR: i64 = 8;
+/// A kind word's two top bits, `TS_TRACED` and `TS_BUFFERED` in
+/// `runtime/rt.h`: a value the collector watches, and one it is holding.
+const TS_TRACED: u32 = 1 << 30;
+const TS_BUFFERED: u32 = 1 << 31;
 
 /// The bytes and alignment of one scalar the emitter writes into a layout of
 /// its own, under the target. `ptr` is the one that differs between them.
@@ -172,6 +176,8 @@ pub struct Emitter<'a> {
     /// number in its header: a layout's, or a view's for a witness over a
     /// witness. `ts.view.<shape>` switches over them. See `Builder::ensure_views`.
     pub views: std::collections::BTreeMap<u32, Vec<crate::mir::ViewArm>>,
+    /// `ts.recast.<from>.<to>`'s choices: `Builder::settle_recasts`.
+    pub recasts: crate::mir::Recasts,
     /// The classes the program can build, from `mir::reachable_bodies`.
     ///
     /// A vtable is written for one of these and for nothing else, and every
@@ -429,6 +435,7 @@ impl<'a> Emitter<'a> {
             cyclic: crate::cycle::Cyclic::default(),
             witnesses: std::collections::BTreeMap::new(),
             views: std::collections::BTreeMap::new(),
+            recasts: std::collections::BTreeMap::new(),
             live_classes: rustc_hash::FxHashSet::default(),
             desc_types: Vec::new(),
             desc_tests: BTreeSet::new(),
@@ -729,8 +736,8 @@ impl<'a> Emitter<'a> {
                 if c.abstract_members.contains(slot) {
                     return "ptr null".to_string();
                 }
-                match self.a.slot_sig(&c.name, slot) {
-                    Some(sig) => format!("ptr {}", sig.ll_name),
+                match self.a.slot_impl(&c.name, slot) {
+                    Some(symbol) => format!("ptr {symbol}"),
                     None => "ptr null".to_string(),
                 }
             }));
@@ -806,6 +813,9 @@ impl<'a> Emitter<'a> {
         }
         for (view, arms) in self.views.clone() {
             m.push_str(&self.view_function(view, &arms));
+        }
+        for ((from, to), (arms, fallback)) in self.recasts.clone() {
+            m.push_str(&self.recast_function(from, to, &arms, &fallback));
         }
 
         // After the witness tables, because writing a traversal
@@ -1275,7 +1285,7 @@ impl<'a> Emitter<'a> {
         m.push_str("declare void @tsi_cycle_finish()\n");
         m.push_str("declare void @tsi_cycle_free(ptr)\n");
         m.push_str("declare i32 @tsi_traceable(ptr)\n");
-        m.push_str("declare i32 @tsi_followed(ptr)\n");
+        m.push_str("declare i32 @tsi_doomed(ptr)\n");
         m.push_str("declare void @tsi_trace_push(ptr, ptr)\n");
         let target = &self.target_attributes;
         let _ = writeln!(m, "\nattributes #0 = {{ nounwind mustprogress{target} }}");
@@ -2235,6 +2245,40 @@ impl<'a> Emitter<'a> {
         out
     }
 
+    /// A witness of `from` read as `to`. Its table says which value it is
+    /// over: one of `from`'s tables over a layout or a record is that value,
+    /// and the object it stands over is answered under the value's own table
+    /// for `to`. Anything else is the witness itself under the table reading
+    /// through it, which is what a view of a builtin or a function is. What
+    /// the new witness holds is counted by its own table's first slot, the
+    /// pair every witness releases its value through.
+    fn recast_function(&mut self, from: u32, to: u32, arms: &[(String, String)], fallback: &str) -> String {
+        self.rt_used("ts_alloc");
+        let size = self.iface_size();
+        let kind = TS_OBJ_IFACE | (to << 8);
+        let mut out = format!("\ndefine internal ptr @ts.recast.{from}.{to}(ptr %w) #0 {{\nentry:\n");
+        out.push_str("  %isnull = icmp eq ptr %w, null\n  br i1 %isnull, label %none, label %read\nnone:\n  ret ptr null\nread:\n");
+        out.push_str("  %tp = getelementptr inbounds %TsIface, ptr %w, i32 0, i32 1\n  %t = load ptr, ptr %tp\n  br label %test0\n");
+        let make = |out: &mut String, label: &str, value: &str, table: &str| {
+            let _ = write!(
+                out,
+                "{label}.make:\n  %{label}.ops = load ptr, ptr @{table}\n  %{label}.dup = load ptr, ptr %{label}.ops\n  call void %{label}.dup(ptr {value})\n  %{label}.n = call ptr @ts_alloc(i64 {size})\n  store ptr {value}, ptr %{label}.n\n  %{label}.tp = getelementptr inbounds %TsIface, ptr %{label}.n, i32 0, i32 1\n  store ptr @{table}, ptr %{label}.tp\n  %{label}.kp = getelementptr inbounds i8, ptr %{label}.n, i64 -4\n  store i32 {kind}, ptr %{label}.kp\n  ret ptr %{label}.n\n"
+            );
+        };
+        for (n, (source, target)) in arms.iter().enumerate() {
+            let _ = write!(
+                out,
+                "test{n}:\n  %is{n} = icmp eq ptr %t, @{source}\n  br i1 %is{n}, label %arm{n}, label %test{}\narm{n}:\n  %inner{n} = load ptr, ptr %w\n  br label %arm{n}.make\n",
+                n + 1
+            );
+            make(&mut out, &format!("arm{n}"), &format!("%inner{n}"), target);
+        }
+        let _ = write!(out, "test{}:\n  br label %other.make\n", arms.len());
+        make(&mut out, "other", "%w", fallback);
+        out.push_str("}\n");
+        out
+    }
+
     fn witness_table(&mut self, sym: &str, table: &crate::mir::WitnessTable) -> String {
         let mut slots = Vec::new();
         slots.push(format!("ptr {}", self.elem_ops_symbol(&table.receiver)));
@@ -2410,6 +2454,7 @@ impl<'a> Emitter<'a> {
             // A tuple layout is an interned shape, from the same table, so the
             // two have to share a naming or one index would mean two sets.
             FieldOwner::Shape(i) | FieldOwner::Tuple(i) => format!("ts.prop.{i}.{index}"),
+            FieldOwner::Cell(t) => format!("ts.cell.{}", sanitise_ty(&format!("{t}"))),
             FieldOwner::Env(i) => format!("ts.env.{}.{index}", self.env_representative.get(*i as usize).copied().unwrap_or(*i)),
             FieldOwner::Frame(i) => format!("ts.frame.{i}.{index}"),
             FieldOwner::Closure => format!("ts.closure.{index}"),
@@ -2527,8 +2572,6 @@ impl<'a> Emitter<'a> {
             Ty::Statement(_) | Ty::RowIter(_) => self.rt_eops("@ts_elem_sqlite_stmt"),
             Ty::PgStatement(_) => self.rt_eops("@ts_elem_pg_stmt"),
             Ty::ReadableStream(_) => self.rt_eops("@ts_elem_stream"),
-            Ty::Readable(_) => self.rt_eops("@ts_elem_readable"),
-            Ty::Writable(_) => self.rt_eops("@ts_elem_node_writable"),
             Ty::StreamReader(_) => self.rt_eops("@ts_elem_reader"),
             Ty::StreamController(_) | Ty::TransformController(_) => {
                 self.rt_eops("@ts_elem_stream")
@@ -4386,6 +4429,17 @@ impl<'a> Emitter<'a> {
             self.line(format!("{null} = icmp eq ptr %p, null"));
             self.line(format!("br i1 {null}, label %done, label %exact"));
             self.body.push_str("exact:\n");
+            // A persistent block has nothing to release and may not be an
+            // instance at all: `null` in a slot typed `Error | null` is the
+            // null block, whose first word is not a vtable.
+            let h = self.t();
+            self.line(format!("{h} = getelementptr inbounds i8, ptr %p, i64 -{TS_HDR}"));
+            let rc = self.t();
+            self.line(format!("{rc} = load i32, ptr {h}"));
+            let persistent = self.t();
+            self.line(format!("{persistent} = icmp eq i32 {rc}, 0"));
+            self.line(format!("br i1 {persistent}, label %done, label %dispatch"));
+            self.body.push_str("dispatch:\n");
             let vp = self.t();
             self.line(format!("{vp} = getelementptr inbounds %C.{c}, ptr %p, i32 0, i32 0"));
             let vt = self.t();
@@ -5596,8 +5650,7 @@ impl<'a> Emitter<'a> {
         let id = traced.or_else(|| self.a.layout_id(owner)).unwrap_or(0);
         // Nineteen bits, `TS_ID_MASK`: the one above them is `TS_OLD`.
         debug_assert!(id < 1 << 19, "layout number {id} does not fit the kind word");
-        // 1 << 30 is `TS_TRACED` in `runtime/rt.h`.
-        let flag = if traced.is_some() { 1u32 << 30 } else { 0 };
+        let flag = if traced.is_some() { TS_TRACED } else { 0 };
         Some(TS_OBJ_PLAIN | (id << 8) | flag)
     }
 
@@ -5621,12 +5674,17 @@ impl<'a> Emitter<'a> {
         let obj = self.t();
         self.line(format!("{obj} = getelementptr inbounds i8, ptr %h, i64 {TS_HDR}"));
         for (i, ty, cell) in fields {
-            // A cell is an allocation of its own that the walk cannot name, so
-            // what it holds is out of reach the same way a map's contents are.
-            if cell {
-                continue;
-            }
-            let Some(child) = self.cyclic.traced_child(&ty) else { continue };
+            // A cell is a node of its own where what it holds can be in a
+            // cycle, and the walk goes through it to that.
+            let child = if cell {
+                if !self.cyclic.traced_cell(&ty) {
+                    continue;
+                }
+                crate::cycle::CHILD_OBJECT
+            } else {
+                let Some(child) = self.cyclic.traced_child(&ty) else { continue };
+                child
+            };
             let fp = self.field_ptr(&obj, i, owner);
             let v = self.t();
             self.line(format!("{v} = load ptr, ptr {fp}"));
@@ -5711,7 +5769,16 @@ impl<'a> Emitter<'a> {
                 let fp = self.field_ptr(&obj, i, owner);
                 let v = self.t();
                 self.line(format!("{v} = load ptr, ptr {fp}"));
-                self.release_if_untraced(&v, &ty);
+                self.release_unless_doomed(&v, &ty, false);
+                continue;
+            }
+            // A cell the walk goes through is on the same list when doomed,
+            // and the trial decrement already took this value's reference.
+            if cell && self.cyclic.traced_cell(&ty) {
+                let fp = self.field_ptr(&obj, i, owner);
+                let v = self.t();
+                self.line(format!("{v} = load ptr, ptr {fp}"));
+                self.release_unless_doomed(&v, &ty, true);
                 continue;
             }
             let fp = self.field_ptr(&obj, i, owner);
@@ -5773,24 +5840,34 @@ impl<'a> Emitter<'a> {
         header
     }
 
-    /// Release a child only when the trial traversal left its count alone,
-    /// which `tsi_followed` answers for the collection running now.
-    fn release_if_untraced(&mut self, v: &str, ty: &Ty) {
-        self.rt_used("tsi_followed");
+    /// Release a child unless the collection running now doomed it too,
+    /// which `tsi_doomed` answers. A cell is released as one.
+    fn release_unless_doomed(&mut self, v: &str, ty: &Ty, cell: bool) {
+        self.rt_used("tsi_doomed");
         let null = self.t();
         self.line(format!("{null} = icmp eq ptr {v}, null"));
         let n = self.tmp;
         self.line(format!("br i1 {null}, label %cs{n}, label %ca{n}"));
         let _ = writeln!(self.body, "ca{n}:");
-        let child = self.cyclic.traced_child(ty).expect("a potentially traced child");
-        let hdr = self.child_header(v, child);
+        let hdr = if cell {
+            let h = self.t();
+            self.line(format!("{h} = getelementptr inbounds i8, ptr {v}, i64 -{TS_HDR}"));
+            h
+        } else {
+            let child = self.cyclic.traced_child(ty).expect("a potentially traced child");
+            self.child_header(v, child)
+        };
         let ans = self.t();
-        self.line(format!("{ans} = call i32 @tsi_followed(ptr {hdr})"));
+        self.line(format!("{ans} = call i32 @tsi_doomed(ptr {hdr})"));
         let no = self.t();
         self.line(format!("{no} = icmp eq i32 {ans}, 0"));
         self.line(format!("br i1 {no}, label %cr{n}, label %cs{n}"));
         let _ = writeln!(self.body, "cr{n}:");
-        self.emit_release(v, ty);
+        if cell {
+            self.emit_cell_release(v, ty);
+        } else {
+            self.emit_release(v, ty);
+        }
         self.line(format!("br label %cs{n}"));
         let _ = writeln!(self.body, "cs{n}:");
     }
@@ -6163,6 +6240,7 @@ impl<'a> Emitter<'a> {
                 Some(info) => (pick(&info.fields), self.class_size(c)),
                 None => (Vec::new(), 8),
             },
+            FieldOwner::Cell(t) => (vec![(0, t.clone(), false)], 8),
             FieldOwner::Tuple(i) => match self.a.shapes.get(*i as usize) {
                 Some(sh) => (pick(&sh.fields), self.layout_size(owner)),
                 None => (Vec::new(), 8),
@@ -6254,6 +6332,11 @@ impl<'a> Emitter<'a> {
     /// frame and the lambdas that captured it. Releasing it lets go of what it
     /// holds and then hands the block back.
     fn emit_cell_release(&mut self, v: &str, inner: &Ty) {
+        if self.cyclic.traced_cell(inner) {
+            let sym = self.layout_drop(&FieldOwner::Cell(inner.clone()));
+            self.line(format!("call void @{sym}(ptr {v})"));
+            return;
+        }
         let sym = format!("ts.drop.Cell.{}", sanitise_ty(&format!("{inner}")));
         self.cells.insert(sym.clone(), inner.clone());
         self.line(format!("call void @{sym}(ptr {v})"));
@@ -6392,6 +6475,9 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_release(&mut self, v: &str, ty: &Ty) {
+        if drop_is(ty, "ts_closure_drop") && !self.rc_check {
+            return self.emit_closure_release(v);
+        }
         if let Some((_, drop)) = crate::rc::counting_ops(ty) {
             // An empty slot is the null pointer, and every one of these takes
             // it and does nothing. Asked here instead: a constructor storing
@@ -6538,6 +6624,56 @@ impl<'a> Emitter<'a> {
             return;
         }
         self.line(format!("call void @{sym}(ptr {v})"));
+    }
+
+    /// A function's release, inline up to the last one. Most releases of a
+    /// function are a callback a field still holds going down by one, or a
+    /// function that captures nothing, which is persistent: neither frees,
+    /// and each was a call. Only the last release, a count shared across
+    /// threads and a first offer to the collector call into the runtime.
+    fn emit_closure_release(&mut self, v: &str) {
+        self.rt_used("ts_closure_drop");
+        let n = self.tmp;
+        let (check, counted, fast, offer, slow, done) =
+            (format!("cc{n}"), format!("ck{n}"), format!("cf{n}"), format!("co{n}"), format!("cs{n}"), format!("cd{n}"));
+        let null = self.t();
+        self.line(format!("{null} = icmp eq ptr {v}, null"));
+        self.line(format!("br i1 {null}, label %{done}, label %{check}"));
+        let _ = writeln!(self.body, "{check}:");
+        let h = self.t();
+        self.line(format!("{h} = getelementptr inbounds i8, ptr {v}, i64 -{TS_HDR}"));
+        let rc = self.t();
+        self.line(format!("{rc} = load i32, ptr {h}"));
+        let persistent = self.t();
+        self.line(format!("{persistent} = icmp eq i32 {rc}, 0"));
+        self.line(format!("br i1 {persistent}, label %{done}, label %{counted}"));
+        let _ = writeln!(self.body, "{counted}:");
+        let many = self.t();
+        self.line(format!("{many} = icmp sgt i32 {rc}, 1"));
+        self.line(format!("br i1 {many}, label %{fast}, label %{slow}"));
+        let _ = writeln!(self.body, "{fast}:");
+        let less = self.t();
+        self.line(format!("{less} = sub i32 {rc}, 1"));
+        self.line(format!("store i32 {less}, ptr {h}"));
+        let kp = self.t();
+        self.line(format!("{kp} = getelementptr inbounds i8, ptr {h}, i64 4"));
+        let kind = self.t();
+        self.line(format!("{kind} = load i32, ptr {kp}"));
+        // Offered only where the closure is one the collector traces and is
+        // not already waiting in its buffer, the sign bit.
+        let watched = self.t();
+        self.line(format!("{watched} = and i32 {kind}, {}", (TS_TRACED | TS_BUFFERED) as i32));
+        let offered = self.t();
+        self.line(format!("{offered} = icmp eq i32 {watched}, {}", TS_TRACED as i32));
+        self.line(format!("br i1 {offered}, label %{offer}, label %{done}"));
+        let _ = writeln!(self.body, "{offer}:");
+        self.rt_used("tsi_cycle_candidate");
+        self.line(format!("call void @tsi_cycle_candidate(ptr {h})"));
+        self.line(format!("br label %{done}"));
+        let _ = writeln!(self.body, "{slow}:");
+        self.line(format!("call void @ts_closure_drop(ptr {v})"));
+        self.line(format!("br label %{done}"));
+        let _ = writeln!(self.body, "{done}:");
     }
 
     /// The LLVM type held at a place.
@@ -6924,6 +7060,7 @@ impl<'a> Emitter<'a> {
             },
             // `TsClosure`: five pointers and the prototype word.
             FieldOwner::Closure => of(vec!["ptr", "ptr", "ptr", "ptr", "ptr", "i64"]),
+            FieldOwner::Cell(_) => 8,
             FieldOwner::Union(_) | FieldOwner::Sum(_) | FieldOwner::Unknown => {
                 unreachable!("a union has no field layout")
             }
@@ -7250,6 +7387,9 @@ impl<'a> Emitter<'a> {
             FieldOwner::Env(i) => format!("%Env.{}", self.env_representative.get(*i as usize).copied().unwrap_or(*i)),
             FieldOwner::Frame(i) => format!("%AFrame.{i}"),
             FieldOwner::Closure => "%TsClosure".to_string(),
+            // What the collector walks of one is a counted value, and every
+            // value it can walk is a word.
+            FieldOwner::Cell(_) => "{ ptr }".to_string(),
             // A union has no fields of its own: its release dispatches on the
             // tag and runs a member's, so nothing asks it for a layout.
             FieldOwner::Union(_) | FieldOwner::Sum(_) | FieldOwner::Unknown => {
@@ -7792,6 +7932,12 @@ impl<'a> Emitter<'a> {
                 self.line(format!("{w} = call ptr @ts.view.{view}(ptr {v})"));
                 (w, "ptr".into())
             }
+            RValue::Recast { value, from, to } => {
+                let (v, _) = self.operand(b, value);
+                let w = self.t();
+                self.line(format!("{w} = call ptr @ts.recast.{from}.{to}(ptr {v})"));
+                (w, "ptr".into())
+            }
             // A witness that is not there carries nothing, so the read is a
             // helper rather than a load: `undefined` is the null pointer and
             // the field of one faults.
@@ -7932,6 +8078,15 @@ impl<'a> Emitter<'a> {
                 self.rt_used("ts_alloc");
                 let p = self.t();
                 self.line(format!("{p} = call ptr @ts_alloc(i64 8)"));
+                // A cell the collector walks says so, and which layout it is,
+                // the way any traced block does.
+                if let Some((held, _)) = &want
+                    && let Some(k) = self.kind_word(&FieldOwner::Cell(held.clone()))
+                {
+                    let kp = self.t();
+                    self.line(format!("{kp} = getelementptr inbounds i8, ptr {p}, i64 -4"));
+                    self.line(format!("store i32 {k}, ptr {kp}"));
+                }
                 self.line(format!("store {ll} {v}, ptr {p}"));
                 (p, "ptr".into())
             }
@@ -8430,7 +8585,7 @@ impl<'a> Emitter<'a> {
                 .and_then(|fs| fs.get(index as usize))
                 .map(|f| f.ll.to_string())
                 .unwrap_or_else(|| "ptr".into()),
-            FieldOwner::Closure => "ptr".into(),
+            FieldOwner::Closure | FieldOwner::Cell(_) => "ptr".into(),
             // A union has no fields of its own: its release dispatches on the
             // tag and runs a member's, so nothing asks it for a layout.
             FieldOwner::Union(_) | FieldOwner::Sum(_) | FieldOwner::Unknown => {
@@ -9660,6 +9815,9 @@ fn drop_symbol(owner: &FieldOwner) -> String {
         FieldOwner::Union(i) => format!("ts.drop.U.{i}"),
         FieldOwner::Sum(i) => format!("ts.drop.Sum.{i}"),
         FieldOwner::Unknown => "ts.drop.Unknown".to_string(),
+        // Not `ts.drop.Cell`, which is the release of a cell the collector
+        // does not walk.
+        FieldOwner::Cell(t) => format!("ts.drop.TCell.{}", sanitise_ty(&format!("{t}"))),
     }
 }
 
@@ -10150,6 +10308,10 @@ fn str_index_thunk() -> String {
      ret ptr %c\nslow:\n  \
      %r = call ptr @ts_str_index(ptr %s, double %i)\n  ret ptr %r\n}\n";
     format!("{int_form}{double_form}")
+}
+
+fn drop_is(ty: &Ty, helper: &str) -> bool {
+    crate::rc::counting_ops(ty).is_some_and(|(_, drop)| drop == helper)
 }
 
 #[cfg(test)]

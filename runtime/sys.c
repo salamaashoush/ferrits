@@ -1973,3 +1973,40 @@ TsString *ts_version(void) { return ts_str_new_lit("v" TSLLVM_NODE_VERSION); }
 // of nanoseconds is past what a double holds exactly after about a hundred
 // days of uptime, which is the reason node has this member at all.
 TsBigInt *ts_hrtime_bigint(void) { return ts_bigint_from_i64(ts_hrtime_ns()); }
+
+// node's `internalBinding("uv")` and the `ErrnoException` its library builds
+// from one, for `lib/` code holding a negative errno from a handle: the
+// message is the call, the code, and whatever the caller adds after it.
+TsString *ts_uv_errname(double err) {
+  const char *code;
+  const char *text;
+  tsi_uv_error((int)-err, &code, &text);
+  return ts_str_new_lit(code);
+}
+
+void *ts_uv_errno_exception(double err, TsString *syscall, TsString *original) {
+  const char *code;
+  const char *text;
+  tsi_uv_error((int)-err, &code, &text);
+  const char *call = tsi_cstr(syscall);
+  char msg[4300];
+  if (original && original->len) snprintf(msg, sizeof msg, "%s %s %s", call, code, tsi_cstr(original));
+  else snprintf(msg, sizeof msg, "%s %s", call, code);
+  const TsSysCall at = {.syscall = call};
+  return tsi_system_error(msg, (int)-err, &at);
+}
+
+// What a child that never started reports: `spawn <file> <code>`, with the
+// file as `path` and the arguments after `argv0` as `spawnargs`.
+void *ts_uv_spawn_exception(double err, TsString *file, TsArray *args) {
+  const char *code;
+  const char *text;
+  tsi_uv_error((int)-err, &code, &text);
+  const char *path = tsi_cstr(file);
+  char msg[4300];
+  snprintf(msg, sizeof msg, "spawn %s %s", path, code);
+  char syscall[4200];
+  snprintf(syscall, sizeof syscall, "spawn %s", path);
+  const TsSysCall at = {.syscall = syscall, .path = path, .args = args};
+  return tsi_system_error(msg, (int)-err, &at);
+}

@@ -419,6 +419,7 @@ pub fn runtime_units(
         .iter()
         .cloned()
         .chain(x86_64.then_some(ZLIB_NG_X86_DEFINES).into_iter().flatten().map(|d| (*d).to_string()))
+        .chain(aarch64.then_some(ZLIB_NG_ARM_DEFINES).into_iter().flatten().map(|d| (*d).to_string()))
         .collect();
     // libvpx as Chromium builds it for each platform: its `x64`
     // configuration on x86-64 and its `arm64-highbd` one on arm64, Linux and
@@ -529,6 +530,12 @@ pub fn runtime_units(
     if aarch64 {
         for name in OPUS_ARM64 {
             units.push(Unit::new(&vendor_dir.join(name), name, &opus_flags));
+        }
+        for (name, features) in ZLIB_NG_ARM {
+            let flags: Vec<String> = native(&zng_flags)
+                .chain((!features.is_empty()).then(|| kernel_features(tc, features)).into_iter().flatten())
+                .collect();
+            units.push(Unit::new(&vendor_dir.join(name), name, &flags));
         }
     }
     for name in DAV1D_UNITS {
@@ -931,6 +938,7 @@ pub fn wasm_absent_vendor(w: &Wasm) -> impl Iterator<Item = &'static str> {
 pub const WASM_ABSENT: &[(&str, &str)] = &[
     ("window_sdl.c", "native SDL windows are not available in WebAssembly"),
     ("child.c", "`node:child_process`: WASI has no `fork` and no `posix_spawn`"),
+    ("stream_wrap.c", "a pipe handle: only `node:child_process` makes one, and WASI spawns nothing"),
     ("fswatch.c", "`fs.watch`: WASI has no file notification interface"),
     ("pty.c", "a pseudo-terminal: WASI has no terminal"),
     ("tui.c", "`tsllvm:tui`: WASI has no terminal to put in raw mode"),
@@ -1166,17 +1174,15 @@ pub const RUNTIME_UNITS: [&str; 131] = [
     // calling an addon would drain the loop. That is 105 KB against 409 on
     // `benchmarks/napi/addon.ts`.
     "napi_async.c",
-    // `node:stream`'s own shape over the web streams, and the file that feeds
-    // one. Its own unit because neither half belongs to the other two:
-    // `stream.c` is the Streams Standard and knows nothing of listeners, and
-    // `fs.c` would pull the whole stream layer into every program that opens a
-    // file if it named it.
-    "nodestream.c",
     // `node:child_process`'s synchronous half. Its own unit because it is on
     // no other program's path: nothing else here spawns, and `posix_spawn`,
     // `waitpid` and a poll over three descriptors belong nowhere near the
     // file layer that would otherwise have carried them.
     "child.c",
+    // node's `stream_wrap`: a descriptor read and written by callbacks, which a
+    // child's standard streams are a `Duplex` over. Its own unit because it is
+    // the handle and nothing else, the stream being TypeScript under `lib/`.
+    "stream_wrap.c",
     // `perf_hooks.monitorEventLoopDelay`'s histogram: HdrHistogram's buckets
     // and the timer that fills them. Its own unit because it leaves that timer
     // on the loop, and `LOOP` is a property of the unit: beside the clocks in
@@ -1223,6 +1229,31 @@ pub const ZLIB_NG_X86_DEFINES: &[&str] = &[
     "-DWITH_OPTIM", "-DX86_FEATURES", "-DHAVE_CPUID_GNU", "-DX86_HAVE_XSAVE_INTRIN", "-DX86_SSE2",
     "-DX86_SSSE3", "-DX86_SSE41", "-DX86_SSE42", "-DX86_PCLMULQDQ_CRC", "-DX86_AVX2", "-DX86_AVX2VNNI",
     "-DX86_AVX512", "-DX86_AVX512VNNI", "-DX86_VPCLMULQDQ_AVX2", "-DX86_VPCLMULQDQ_AVX512",
+];
+
+/// What every zlib-ng file is told on arm64.
+///
+/// The kernels below exist and are chosen by what the CPU reports on first
+/// use, and the portable ones are built beside them, because the match finder
+/// stays portable.
+pub const ZLIB_NG_ARM_DEFINES: &[&str] = &[
+    "-DWITH_OPTIM", "-DARM_FEATURES", "-DARM_NEON", "-DARM_NEON_HASLD4", "-DARM_CRC32",
+    "-DARM_PMULL_EOR3", "-DARM_NEON_DOTPROD", "-DCOMPARE256_FALLBACK", "-DSLIDE_HASH_FALLBACK",
+    "-DCRC32_BRAID_FALLBACK",
+];
+
+/// zlib-ng's arm64 kernels with the features each is built for.
+///
+/// Upstream's CMake flags. Not `compare256_neon.c`: its match finder is slower
+/// than the portable one on Apple's cores, measured in `runtime/vendor/NOTICE`.
+pub const ZLIB_NG_ARM: [(&str, &[&str]); 7] = [
+    ("vendor/zlib-ng/arch/arm/arm_features.c", &[]),
+    ("vendor/zlib-ng/arch/arm/adler32_neon.c", &[]),
+    ("vendor/zlib-ng/arch/arm/adler32_neon_dotprod.c", &["dotprod"]),
+    ("vendor/zlib-ng/arch/arm/chunkset_neon.c", &[]),
+    ("vendor/zlib-ng/arch/arm/crc32_armv8.c", &["crc"]),
+    ("vendor/zlib-ng/arch/arm/crc32_armv8_pmull_eor3.c", &["crc", "aes", "sha3"]),
+    ("vendor/zlib-ng/arch/arm/slide_hash_neon.c", &[]),
 ];
 
 const AVX512: &[&str] = &["avx512f", "avx512dq", "avx512bw", "avx512vl", "bmi", "bmi2"];

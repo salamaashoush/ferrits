@@ -73,17 +73,6 @@ members! {
             Lower::Custom(crate::build::lower::fs::fh_moved);
         opt1 writev([Buffer], (Null<Num>)) -> _ from writev_ty =
             Lower::Custom(crate::build::lower::fs::fh_moved);
-        // The same two `fs` answers for a path, from the descriptor this
-        // handle holds. The descriptor is **taken**: node's `fh.fd` is `-1`
-        // after one of these, every later operation on the handle is node's
-        // own "file closed", and `fh.close()` resolves having nothing left to
-        // close. The read half also starts where the handle is rather than at
-        // the beginning, which is node's answer and what a `read` before it
-        // can move.
-        opt0 createReadStream(Opts) -> (Readable<Buffer>) =
-            Lower::Custom(crate::build::lower::fs::fh_read_stream);
-        opt0 createWriteStream(Opts) -> (Writable<Buffer>) =
-            Lower::Custom(crate::build::lower::fs::fh_write_stream);
         fn readLines() -> (Promise<Void>) = Lower::Todo;
         fn readableWebStream() -> (Promise<Void>) = Lower::Todo;
     }

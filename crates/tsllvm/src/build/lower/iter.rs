@@ -343,6 +343,44 @@ impl<'a> Builder<'a> {
             self.send_to(recv.clone(), value, &t, r);
         }
         let call = self.rt_call("ts_gen_next", vec![recv.clone()], Ty::Bool, Repr::Int);
+        self.gen_step(recv, call, (&elem, &returned), ty)
+    }
+
+    /// `g.return(v)` (`how` 1) and `g.throw(e)` (2): the generator resumed at
+    /// its `yield` to leave there, and the step that comes of it, which is
+    /// what `next` answers.
+    pub(in crate::build) fn gen_resume(
+        &mut self, recv: Operand, generator: (&Ty, &Ty), how: i32, arg: Option<&'a Expression<'a>>, ty: Ty,
+    ) -> R<(RValue, Ty, Repr)> {
+        let (elem, returned) = (generator.0.clone(), generator.1.clone());
+        let (bits, ops) = match arg {
+            Some(arg) => {
+                let (rv, t, r) = if how == 1 {
+                    self.expr_as(arg, &returned.generator_end(), Repr::F64)?
+                } else {
+                    self.expr(arg)?
+                };
+                let value = self.owned(rv, t.clone(), r);
+                let value = self.coerce(value, t.clone(), r, Repr::F64);
+                if value.local().is_some_and(|l| crate::rc::runtime_counts(&self.body.locals[l as usize].ty)) {
+                    self.emit(StmtKind::Dup(value.clone()));
+                }
+                let bits = self.into_temp(RValue::ToBits(value), Ty::Num, Repr::Int);
+                (bits, Operand::Const(Const::ValueOps(t)))
+            }
+            None => (Operand::Const(Const::Int(0)), Operand::Const(Const::ValueOps(Ty::Undef))),
+        };
+        let call = self.rt_call(
+            "ts_gen_resume",
+            vec![recv.clone(), Operand::Const(Const::Int(i64::from(how))), bits, ops],
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.gen_step(recv, call, (&elem, &returned), ty)
+    }
+
+    fn gen_step(&mut self, recv: Operand, call: RValue, generator: (&Ty, &Ty), ty: Ty) -> R<(RValue, Ty, Repr)> {
+        let (elem, returned) = (generator.0.clone(), generator.1.clone());
         let got = self.into_temp(call, Ty::Bool, Repr::Int);
         let done = self.into_temp(
             RValue::Unary(UnOp::Not, got.clone()),
@@ -487,14 +525,53 @@ impl<'a> Builder<'a> {
         span: Span,
         step: StepPair,
     ) -> R<(RValue, Ty, Repr)> {
+        let step_ty = Ty::Promise(Arc::new(elem.clone()));
+        let next = self.rt_call(step.next, vec![recv], step_ty, Repr::F64);
+        self.used_rt.insert(step.next);
+        self.agen_answer(next, elem, (ty, repr), span, step)
+    }
+
+    /// `it.return()` and `it.throw(e)` on an async generator, by `how` as
+    /// `ts_agen_resume` takes it, answered as `next()` is.
+    pub(in crate::build) fn agen_resume(
+        &mut self,
+        recv: Operand,
+        elem: Ty,
+        (how, arg): (i32, Option<&'a Expression<'a>>),
+        ty: Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let (bits, ops) = match arg {
+            Some(arg) => {
+                let (rv, t, r) = self.expr(arg)?;
+                let value = self.owned(rv, t.clone(), r);
+                let value = self.coerce(value, t.clone(), r, Repr::F64);
+                if value.local().is_some_and(|l| crate::rc::runtime_counts(&self.body.locals[l as usize].ty)) {
+                    self.emit(StmtKind::Dup(value.clone()));
+                }
+                let bits = self.into_temp(RValue::ToBits(value), Ty::Num, Repr::Int);
+                (bits, Operand::Const(Const::ValueOps(t)))
+            }
+            None => (Operand::Const(Const::Int(0)), Operand::Const(Const::ValueOps(Ty::Undef))),
+        };
+        let step_ty = Ty::Promise(Arc::new(elem.clone()));
+        let next = self.rt_call(
+            "ts_agen_resume",
+            vec![recv, Operand::Const(Const::Int(i64::from(how))), bits, ops],
+            step_ty,
+            Repr::F64,
+        );
+        self.agen_answer(next, elem, (ty, repr), span, StepPair::AGEN)
+    }
+
+    fn agen_answer(&mut self, next: RValue, elem: Ty, (ty, repr): (Ty, Repr), span: Span, step: StepPair) -> R<(RValue, Ty, Repr)> {
         let Ty::Promise(result) = ty.inner().clone() else {
-            return err(self.file, span, "`next` on an async generator answers with a promise");
+            return err(self.file, span, "a step of an async generator answers with a promise");
         };
         let result = Arc::unwrap_or_clone(result);
         let step_ty = Ty::Promise(Arc::new(elem.clone()));
-        let next = self.rt_call(step.next, vec![recv], step_ty.clone(), Repr::F64);
         let next = self.materialise(next, step_ty.clone(), Repr::F64);
-        self.used_rt.insert(step.next);
 
         let frame_idx = self.frames.len() as u32;
         self.frames.push(vec![FrameSlot { ll: "ptr", ty: step_ty.clone(), cell: false, env: None }]);
