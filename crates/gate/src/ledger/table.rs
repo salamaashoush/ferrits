@@ -173,8 +173,12 @@ mod tests {
     use super::*;
 
     fn fixture(exports: &str) -> crate::proc::Scratch {
+        // The clock alone is not unique: two tests running at once read the
+        // same microsecond on Darwin, and the second `create_dir` fails.
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("tsllvm-ledger-exports-{}-{stamp}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tsllvm-ledger-exports-{}-{stamp}-{n}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let scratch = crate::proc::Scratch { dir };
         let package = scratch.dir.join("lib/@tsllvm/sample");
