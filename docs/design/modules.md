@@ -258,6 +258,22 @@ neither answers is refused with the list of what exists. `lib/node/` and
 `lib/global/` are not packages: `NODE_SOURCES` says which node modules are a
 file rather than a table, and it is asked before the table because
 `timers/promises` is in both and the table has no members for it.
+
+Between the two is an overlay, node's own shape of `lib/fs.js` over
+`internalBinding("fs")`: `NODE_OVERLAYS` names the node modules that are a
+table and a file over it, `fs`, `fs/promises` and `child_process`, and the file
+answers the names it declares while the table answers every other. The module
+stays the table's to every pass, so its special cases and lowering rules still
+hold for `execSync`; `lib/node/child_process.ts` declares `spawn`, `exec` and
+`ChildProcess`, and its `export * from "tsllvm:internal/child_process"` is the
+fall-through. `tsllvm:internal/<m>` is the table under its binding's name,
+reachable from `lib/` and from nothing else (`INTERNAL_NS`), and a few are
+bindings with no public module at all: `fd`, `process_wrap`, `pipe_wrap` and
+`uv`, as node's `internalBinding` has names no program imports. The check stage
+types a binding by the `@types/node` declarations of the module it is under,
+`tsllvm:internal/fs` as `node:fs`, unless that module is wholly a file: the
+declarations of `node:zlib` are then the file's own, so `tsllvm:internal/zlib`
+is typed by the table alone, which is what it is.
 `GLOBAL_SOURCES` maps `Temporal` and the WebGPU names to their files, and a
 file whose unresolved references name one of those globals, or one of the
 members in `GLOBAL_LIBRARY_MEMBERS` that a library defines on a surface the

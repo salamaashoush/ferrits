@@ -664,27 +664,26 @@ half to node at every bound either side of a step and `tests/extensions/zlib.ts`
 the other.
 
 **A zlib stream is node's `Transform`, and its machine is node's own.**
-`createGzip` and the six beside it answer one type, a duplex: a `Writable`
-that bytes go into and a `Readable` they come out of, held as one object.
-`data` and `end` are the read half's and `finish` and `drain` the write
-half's. `error` and `close` are said once for the pair. `TsDuplex` in
-`runtime/nodestream.c` is that shape over the two halves `node:stream` already
-has, and what moves bytes between them is its maker, which for zlib is
-`ZSink` in `runtime/zlib.c`.
+`lib/node/zlib.ts` is node's `lib/zlib.js` ported to TypeScript: `ZlibBase` is a
+`Transform` from `lib/node/stream.ts`, and `processCallback`, `processChunkSync`,
+the option checks and every `create*` are node's, read side by side with the
+original. Underneath is `tsllvm:internal/zlib`, node's `binding.Zlib`: an
+engine handle (`ZlibHandle`, `runtime/zlib.c`) that runs one `deflate` or
+`inflate` call over a run of input into a run of output and answers how much of
+each is left. The output buffer is `chunkSize` bytes, sliced where a call
+stopped and replaced where one filled it, which is what decides how long each
+chunk is: `tests/conformance/zlib_stream_chunks.ts` prints the lengths for
+input compressed once and written down, and they are node's to the byte.
 
-The sink is a port of node's `processCallback` rather than a paraphrase of
-it, because every part of that function shows. One call into the library is
-one trip to the pool, so an inflate runs beside the thread that parses its
-output. The output buffer is `chunkSize` bytes, sliced where a call stopped
-and replaced where one filled it, which is what decides how long each chunk
-is: `tests/conformance/zlib_stream_chunks.ts` prints the lengths for input
-compressed once and written down, and they are node's to the byte. A step
-whose output the reader has not made room for waits for the reader, and so
-does the callback of a write that handed it something, which is what
-`readableHighWaterMark` bounds. The last write before `end` runs under
-`Z_FINISH`, and one more call with nothing to read follows it, which is where
-an inflate learns its input stopped short. A whole buffer is handed on as the
-array it was filled in; only a partial one is copied.
+The call runs on the calling thread and its callback a turn later, by
+`setImmediate`. node runs it on the pool and answers in the poll phase; what a
+program can see of that is that the callback is not synchronous and lands
+after the current tick and its microtasks, which the immediate keeps, and a
+stream step is microseconds where a pool round trip costs more than the work.
+A whole input with nothing to carry across calls, which is every one-shot
+`gzipSync` and `gunzip` without a dictionary, goes through `wholeSync` and
+`whole` instead: one C loop over the buffer, on the pool for the asynchronous
+forms, with no stream between.
 
 A stream the library refuses destroys itself with the error, which is node's
 `zlibOnError`: `error` and `close` a tick later and neither `finish` nor
@@ -700,9 +699,8 @@ a flat count.
 A compressor's chunks are not compared: zlib-ng and zlib cut them
 differently, so what is checked of a deflater is the order of its events and
 that its bytes inflate to what went in. Nor is anything timed against the
-loop, a pool trip landing ahead of an immediate being a race in node as well.
-`params` and `reset` are declared and not built, and `flush` takes its
-callback and node's default kind.
+loop, a step's callback landing ahead of an immediate being a race in node as
+well. `params`, `reset` and `flush` are node's, over the engine's own.
 
 A gzip stream is every member it holds: after one ends, a byte that is not a
 zero starts another and zeroes are padding, which is node's binding's rule and

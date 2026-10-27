@@ -175,13 +175,79 @@ object mode, backpressure and event order, plus `pipeline`, `finished`,
 `stream/promises`. Node's `lib/internal/streams/` is the reference, read from
 a clone of node at the pinned version; its event order is the behaviour.
 
-`runtime/nodestream.c` holds today's closed-set adapters over the web
-streams, `FromSource` for `Readable.from` over a generator, and `TsDuplex`
-under zlib. One implementation of each rule means the TypeScript classes and
-the C adapters cannot both decide event order. Which one owns it is decided
-by measurement at this step, before either is extended. The reference is
-`~/Workspace/vendor/node-26.10.0/lib/internal/streams/`: `readable.js` is
-60 KB and `writable.js` 33 KB.
+`runtime/nodestream.c` held the closed-set adapters over the web streams,
+`FromSource` for `Readable.from` over a generator, and `TsDuplex` under zlib.
+One implementation of each rule means the TypeScript classes and the C
+adapters cannot both decide event order, so one had to own it; the file and
+`Ty::Readable` / `Ty::Writable` are gone now that every stream below has moved.
+
+Decided on 2026-10-24, by measurement: **the classes are TypeScript and the
+C runtime keeps the I/O.** A port of the flowing-mode core of node's
+`readable.js` onto `lib/node/events.ts` delivered a chunk in 21 to 23 ns and
+about 670 instructions, against 34 ns and about 1 090 for today's C adapter
+(`Readable.from` into `on("data")`, 1 000 chunks a stream); node runs the
+same TypeScript in 22 ns and its own `Readable.from` in 45, bun in 41. So
+`node:stream` is `lib/node/stream.ts`, ported from
+`~/Workspace/vendor/node-26.12.1/lib/internal/streams/` with its event order,
+and every builtin that node makes a stream or an emitter becomes a class
+over it: the C side keeps sockets, files, parsing, TLS and compression, and
+calls into the class where node's own C++ calls into its JavaScript. The
+handler-shaped `serve` stays as it is.
+
+In order, each step retiring what it replaces so no type has two owners:
+
+- `lib/node/stream.ts`: `Stream` with legacy `pipe`, `Readable`, `Writable`,
+  `Duplex`, `Transform`, `PassThrough`, `destroy`, `finished`, `pipeline`,
+  `compose`, `addAbortSignal`, `Readable.from`, the operators,
+  `duplexPair`, the default high-water marks, and `node:stream/promises`.
+  The `iter/` streams node 26 added behind a flag are not part of it.
+- The streams the runtime makes, as subclasses over C primitives:
+  `fs.ReadStream` and `fs.WriteStream` over `tsllvm:internal/fd`, zlib's
+  `Transform`s over the `ZlibHandle` engine, child process stdio as a
+  `Socket` over `runtime/stream_wrap.c`, and `Readable.toWeb` / `fromWeb`.
+  Done; `net.Socket` onto the same handle is what is left.
+
+Decided on 2026-10-27, after reading how node 26.12.1, bun and Deno build
+the same modules and how other ahead-of-time compilers reach their runtime:
+**node's own structure, over the table as the binding.**
+
+- In node, bun and Deno alike the module is script over a native binding
+  (`lib/fs.js` over `internalBinding('fs')`, bun's `src/js/node/fs.ts` over
+  `$bindgen`, Deno's polyfills over ops), the stream classes are node's own
+  code, and native code never constructs a script instance: the class makes
+  itself and attaches its handle (`handle[owner_symbol] = this`). So
+  `node:fs`, `node:zlib` and `node:child_process` become files under
+  `lib/node/`, the members they do not change passing through with
+  `export *` from their table, which moves to a `tsllvm:internal/<x>`
+  specifier the loader resolves only for a file under the embedded `lib/`
+  root. That is this compiler's `internalBinding`.
+- The crossing is already free. An `Rt` row is a direct call and the runtime
+  is bitcode LTO'd into the program under `--release`, so
+  `buf.readUInt32LE` in a loop inlines to its load: 0.45 ns a call against
+  0.52 for a C call that is not inlined. A closure called from C costs about
+  0.6 ns (a typed array sorted with a comparator, 3.6 ns a comparison
+  against 3.0 without one; node 9.75). Node's shared-memory results
+  (`streamBaseState`, zlib's `_writeState`) exist because V8 and C++ cannot
+  share a struct; here a handle's field read through an `Rt` accessor is one
+  load, so there is no second array.
+- A handle is an opaque builtin type holding the C state, given its typed
+  callbacks once when it is made, as node's `onread`, `onexit` and zlib's
+  `processCallback` are, never a closure per operation.
+- `fs.ReadStream` and `WriteStream` are node's `internal/fs/streams.js`,
+  reading through `fs.read` once a chunk as all three runtimes do.
+- zlib is node's `ZlibBase` and its subclasses over one engine handle a
+  stream, `write(flush, in, inOff, inLen, out, outOff, outLen)`, run on the
+  calling thread with `processCallback` deferred by `process.nextTick`,
+  which is Deno's answer to node's thread pool. A pool comes only if a
+  measurement asks for one.
+- `ChildProcess` is node's class over a `Process` handle, and its stdio is
+  node's shape: a stream-base `Duplex` over a pipe handle, fed by `onread`
+  as `stream_base_commons.js` is. That core is what `net.Socket` is built
+  on next, so the child's streams become sockets without a second class.
+- `net.Socket` as a `Duplex` and `net.Server` as an `EventEmitter`, then
+  `http.IncomingMessage`, `ServerResponse`, `ClientRequest` and the servers,
+  then child processes and the rest of `crates/tsllvm/src/api/event.rs`'s
+  tables.
 
 ## 3. `node:net` and `node:tls`
 

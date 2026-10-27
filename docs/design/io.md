@@ -1095,7 +1095,8 @@ is an async generator's type here, and a stream handed to it becomes one with
 no body of its own. `tsi_agen_over` makes an async generator whose step is the
 stream's read, the same promise and the same question about the end. The loop
 over it is then the loop over the stream. `ts_stream_values` is that for a web
-stream and `ts_readable_values` for node's. A union of a generator and a
+stream; node's `Readable` is a class in `lib/node/stream.ts` and is walked
+through its own `[Symbol.asyncIterator]`. A union of a generator and a
 stream asserted to be an `AsyncIterable` is a widening made member by member.
 `Symbol.asyncIterator in x` is answered from the type of `x` and is true of a
 stream, as node's is: a program tests for it before reading a stream by hand

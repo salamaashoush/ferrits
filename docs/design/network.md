@@ -938,53 +938,18 @@ there is no tree. `MessageEvent.source` and `ports` want a `MessagePort` on a
 message event; `ErrorEvent.filename`, `lineno` and `colno` are a script
 location, and there is no script.
 
-`node:stream`'s `Readable` and `Writable` have their event surfaces built with
-closed sets and no emitter under them, in `runtime/nodestream.c` as adapters
-over the web streams ([io.md](io.md)), and `Readable.from` is built; but
-`new Readable()` and `new Writable({...})` are "unknown class" and `Transform`
-and `Duplex` are not exported. The type is not the problem, since one type can
-carry both `stream.Readable.prototype` and `stream.Writable.prototype` the way
-the four `Event` subclasses share one struct. What blocks a `Transform` is the
-shape a program writes. node takes `cb(null, value)` and `this.push(value);
-cb()`, and the second is the only one that emits more than one chunk per input,
-which is the reason anyone writes a `Transform` at all. `this` inside a method
-of an object literal is "`this` outside a method" here, so that form cannot be
-written. What would land without it is a one-in-one-out mapper, which
-`TransformStream` already does in full with a controller that can enqueue as
-often as it likes. `this` in an object literal comes first, or neither does.
-
-`Readable.from` over a generator or an async generator is the one `Readable`
-that is not an adapter. An array is pushed whole because its elements exist
-before the stream does; a generator's body is the program's own code, so when
-each step runs is a line printed in a different place, and node's answer is not
-one rule. Measured on node 26: a `for await` over an async generator finds it a
-step ahead, one over a sync generator finds it exactly level until a turn of
-the loop passes between two chunks, a `data` listener finds a sync generator a
-step ahead and an async one level, and a stream nothing reads never starts its
-generator. The web stream's appetite is one rule for every consumer and cannot
-say that, so `FromSource` in `runtime/nodestream.c` is node's object-mode
-`Readable` with a mark of one and `from.js` over it, cut down to the state such
-a stream reaches and with node's names so the two read side by side; each tick
-there is `tsi_defer_tick` here. A web stream is made only where `Readable.toWeb`
-or a `pipe` asks for one, and is fed the way node's adapter feeds one, by
-listening. Leaving a `for await` early destroys the stream, which is `return()`
-on a generator stopped at a `yield`, and `tests/conformance/readable_from_iterator.ts`
-holds every one of those orders to node.
-
-Three things there are not node's. An async generator has no `return()` or
-`throw()` in this compiler, so one behind a destroyed stream is let go rather
-than closed and its `finally` does not run, which is what a `break` out of a
-`for await` over one already does. `destroy(error)` closes a sync generator
-with `return()` where node calls `throw(error)`, so a `catch` around the
-`yield` it stopped at is not entered. And a builtin iterator, a `Set` and a
-`Map` are refused by name, nothing stepping one of those from the runtime.
-
-A zlib stream is one of node's, a `Transform`, and is the first duplex here:
-`TsDuplex` holds one of each half and says whose listeners hear what, so
-`readable.pipe(createGunzip())` pipes into its write half and answers the
-stream, and `for await` steps its read half. [crypto.md](crypto.md) has the
-machine between the halves. `stream.Duplex`, `Transform` and `PassThrough` as
-classes a program constructs are not built over it yet.
+`node:stream` is node's own `lib/internal/streams` ported to TypeScript in
+`lib/node/stream.ts`, one implementation of `Readable`, `Writable`, `Duplex`,
+`Transform` and `PassThrough` with node's state machine, `Readable.from`,
+`pipeline` and `finished` included, so a stream has one owner and behaves as
+node's does by construction rather than by adapter. The builtin streams sit on
+it the way node's sit on theirs: `fs.ReadStream` over `tsllvm:internal/fd`, a
+zlib stream over `tsllvm:internal/zlib`'s engine, and a child's piped
+descriptors as a `Socket` (`lib/node/internal/stream_wrap.ts`) over
+`runtime/stream_wrap.c`, node's `stream_wrap`: a descriptor read and written
+by two callbacks registered once, a write tried on the spot and queued only
+where the kernel did not take it, and a queue flushed in gathering writes.
+`net.Socket` is still the table's and is the next to move onto that handle.
 
 HTTP/3 is [http.md](http.md)'s, and the part of it that is this area's is the
 UDP path: `runtime/dgram.c` opens and polls `SOCK_DGRAM`, so the descriptor

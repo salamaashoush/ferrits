@@ -855,10 +855,18 @@ root stays buffered for the next full collection, which runs when what the
 young collections walked again reaches a quarter of what the last full one
 found alive, the shape of CPython's rule for its oldest generation, or when
 old roots would fill the buffer. What a doomed value still holds is released by
-`tsi_followed`, whether this collection walked into it, rather than by
+`tsi_doomed`, whether this collection doomed it too, rather than by
 `tsi_traceable`, since an old child of a young dead value kept its count; and
 the doomed values' releases may buffer again, an old value whose count fell
 being exactly what may have become a dead cycle.
+
+A live child of a doomed value gets back the count the trial decrement took
+for that edge before anything is released, and the doomed value's release lets
+go of it like any other reference. Bacon and Rajan leave that count taken, and
+here that freed a live child through some other doomed value's release while a
+third still held it and had yet to read its header: an `Error` captured in a
+cell of `pipeline`'s and also held by a closure's environment, under
+`--rc-check`. Doomed is gray, a colour nothing keeps once the scan is over.
 
 A root that was published or shared after it was buffered is left without a
 write to its header: other threads read that header from then on.

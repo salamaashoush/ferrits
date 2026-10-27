@@ -103,10 +103,10 @@ Darwin's `_tlv_get_addr`, 1.2%; and the checker's own code for the rest.
   cell, and the collector cannot trace a cell. Either generic nested functions
   join function families, or cells become traceable (a `FieldOwner` for
   cells).
-- `tests/conformance/readable_from_iterator.ts` leaks about one run in twenty
-  under load: a race in the file sink's close and finish path while a write is
-  still on a pool thread (`runtime/nodestream.c`, `FileSink`,
-  `writable_done`). A gate can cache the failure; rerun with `--no-cache`.
+- `tests/conformance/readable_from_iterator.ts` leaked about one run in twenty
+  under load, a race in `runtime/nodestream.c`'s `FileSink`. That file is
+  gone and `fs.WriteStream` is `lib/node/internal/fs/streams.ts`; watch the
+  next runs under load before striking this.
 - A deferred downcast (`const t = x as Sub`) throws a `TypeError` where node
   does not when `t` escapes before a subclass-only read. A divergence to fix.
 - A `RegExpMatchArray` passed where `string[]` is declared is refused, and
