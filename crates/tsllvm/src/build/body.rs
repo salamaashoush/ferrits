@@ -37,7 +37,7 @@ impl<'a> Builder<'a> {
                     }
                     if decl.kind == VariableDeclarationKind::Const
                         && let Some(init) = &d.init
-                        && literal(init)
+                        && self.constant_expression(init)
                     {
                         self.literal_consts.insert(sym, init);
                     }
@@ -1682,6 +1682,44 @@ fn zero_init(ll: &str) -> String {
 }
 
 /// A value written out in full, which reads the same wherever it is read.
+impl Builder<'_> {
+    /// Whether an initialiser is a value fixed while compiling: a literal, or
+    /// arithmetic and bitwise operators over numbers and number constants
+    /// declared so before it. Such a `const` is its initialiser at every read,
+    /// which is what lets a flag a module defines once, `const kReading = 1 <<
+    /// 11`, fold into the test that reads it rather than load a global the
+    /// start-up wrote.
+    fn constant_expression(&self, e: &Expression<'_>) -> bool {
+        literal(e) || self.numeric_constant(e)
+    }
+
+    fn numeric_constant(&self, e: &Expression<'_>) -> bool {
+        match e {
+            Expression::NumericLiteral(_) => true,
+            Expression::BinaryExpression(b) => {
+                use oxc_syntax::operator::BinaryOperator as B;
+                matches!(
+                    b.operator,
+                    B::Addition | B::Subtraction | B::Multiplication | B::Division | B::Remainder
+                        | B::ShiftLeft | B::ShiftRight | B::ShiftRightZeroFill
+                        | B::BitwiseOR | B::BitwiseAnd | B::BitwiseXOR
+                ) && self.numeric_constant(&b.left)
+                    && self.numeric_constant(&b.right)
+            }
+            Expression::UnaryExpression(u) => {
+                matches!(u.operator, UnaryOperator::UnaryNegation | UnaryOperator::BitwiseNot)
+                    && self.numeric_constant(&u.argument)
+            }
+            Expression::ParenthesizedExpression(p) => self.numeric_constant(&p.expression),
+            Expression::Identifier(id) => self
+                .sym_of_ref(id)
+                .and_then(|s| self.literal_consts.get(&s).copied())
+                .is_some_and(|init| self.numeric_constant(init)),
+            _ => false,
+        }
+    }
+}
+
 fn literal(e: &Expression<'_>) -> bool {
     match e {
         Expression::NumericLiteral(_) | Expression::StringLiteral(_) | Expression::BooleanLiteral(_) => true,

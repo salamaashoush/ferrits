@@ -2963,6 +2963,28 @@ impl<'a> Builder<'a> {
         };
         let (ls, rs) = (table(self, lt), table(self, rt));
         let nan = Operand::Const(Const::Int(mode));
+        // The same word is the same value unless it is a number cell holding
+        // `NaN` under `===`, so where that cannot be, the call is only asked
+        // about two words that differ. An emitter's `name === lastName` is
+        // that: one string pointer, compared once per event.
+        let numeric = |b: &Self, t: &Ty| {
+            b.a.tagged_slots(t.inner()).is_none_or(|s| s.iter().any(|(m, ..)| m.is_num()))
+        };
+        if mode != 0 || !numeric(self, lt) || !numeric(self, rt) {
+            let out = self.temp(Ty::Bool, Repr::Int);
+            let same = self.into_temp(RValue::Binary(BinOp::Eq, l.clone(), r.clone()), Ty::Bool, Repr::Int);
+            let (yes, no, done) = (self.fresh(), self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: same, then: yes, else_: no });
+            self.start(yes);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(true)))));
+            self.terminate(Term::Goto(done));
+            self.start(no);
+            let call = self.rt_call("ts_sum_eq", vec![l, r, ls, rs, nan], Ty::Bool, Repr::Int);
+            self.emit(StmtKind::Assign(Place::Local(out), call));
+            self.terminate(Term::Goto(done));
+            self.start(done);
+            return RValue::Use(Operand::Copy(Place::Local(out)));
+        }
         self.rt_call("ts_sum_eq", vec![l, r, ls, rs, nan], Ty::Bool, Repr::Int)
     }
 

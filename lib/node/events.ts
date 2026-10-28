@@ -265,6 +265,11 @@ export class EventEmitter<T extends EventMap<T> = any> {
   // One slot per name, holding the listeners at the type the name's events
   // carry, so an emit calls each with its own arguments and builds nothing.
   #slots: Map<string | symbol, SlotBase> = new Map();
+  // The name `emit` looked up last and what it found, so a stream emitting
+  // `data` per chunk asks the map once rather than per chunk. Any change to
+  // the map forgets it.
+  #lastName: string | symbol | undefined = undefined;
+  #lastSlot: SlotBase | undefined = undefined;
   // Names whose slot is there with no listeners in it. They are kept so a
   // name added and removed again reuses its slot, and taken out once they are
   // as many as the rest, so a name made once per request does not stay.
@@ -344,6 +349,7 @@ export class EventEmitter<T extends EventMap<T> = any> {
     for (const [name, slot] of [...this.#slots]) {
       if (slot.count === 0) this.#slots.delete(name);
     }
+    this.#lastName = undefined;
     this.#empty = 0;
   }
 
@@ -369,6 +375,7 @@ export class EventEmitter<T extends EventMap<T> = any> {
     if (base === undefined) {
       const made = new Slot<SlotArgs<T, E, L>>();
       this.#slots.set(name, made);
+      this.#lastName = undefined;
       base = made;
       slot = made;
     }
@@ -383,6 +390,7 @@ export class EventEmitter<T extends EventMap<T> = any> {
       wide.order = base.order;
       for (let i = 0; i < base.count; i++) wide.put(base.origin(i), base.tokenAt(i), false);
       this.#slots.set(name, wide);
+      this.#lastName = undefined;
       base = wide;
     }
     if (base.count === 0) base.order = ++this.#seq;
@@ -536,6 +544,7 @@ export class EventEmitter<T extends EventMap<T> = any> {
     if (this.#live("removeListener") === undefined) {
       if (eventName === undefined) {
         this.#slots.clear();
+        this.#lastName = undefined;
         this.#empty = 0;
         this.#wrappers = undefined;
         this.#wrapped = undefined;
@@ -554,6 +563,7 @@ export class EventEmitter<T extends EventMap<T> = any> {
         if (slot.count === 0) this.#empty--;
       }
       this.#slots.delete(eventName);
+      this.#lastName = undefined;
       return this;
     }
     // With a `removeListener` listener there, each removal is reported, and
@@ -564,6 +574,7 @@ export class EventEmitter<T extends EventMap<T> = any> {
       }
       this.removeAllListeners("removeListener" as EventNames<T, E>);
       this.#slots.clear();
+      this.#lastName = undefined;
       this.#empty = 0;
       return this;
     }
@@ -586,7 +597,14 @@ export class EventEmitter<T extends EventMap<T> = any> {
 
   emit<E extends string | symbol, A extends Args<T, E>>(eventName: EventNames<T, E>, ...args: A): boolean {
     const name: string | symbol = eventName;
-    const base = this.#slots.get(name);
+    let base: SlotBase | undefined;
+    if (name === this.#lastName) {
+      base = this.#lastSlot;
+    } else {
+      base = this.#slots.get(name);
+      this.#lastName = name;
+      this.#lastSlot = base;
+    }
     // An `error` is special only where nothing listens for it or something
     // monitors it, so the name is compared in those two cases alone.
     if (base === undefined || base.count === 0) {
