@@ -249,6 +249,53 @@ the same modules and how other ahead-of-time compilers reach their runtime:
   then child processes and the rest of `crates/tsllvm/src/api/event.rs`'s
   tables.
 
+Decided on 2026-10-27: **one implementation of streams and sockets, and the
+compiled TypeScript is what has to be as fast as C.** This supersedes "the
+handler-shaped `serve` stays as it is" and the closed event tables kept for
+speed.
+`net.Socket` over a TCP handle is the only socket; the HTTP server and
+client, TLS, HTTP/2 and `serve` are built on it, and `runtime/http.c`'s own
+connection handling goes once they are. Where the TypeScript path is slower
+than a C loop over the same handle, the fix is in the compiler, never a
+second path beside it.
+
+Where it stands, measured the same day on an M-series Mac (ns a chunk,
+5,000,000 chunks of 64 bytes, while a gate ran, so read the ratios):
+
+- `Readable<Buffer>` flowing, `push` into one `data` listener: 40 (node 13,
+  bun 9). An untyped `Readable` is 230: `any` chunks box, 13 allocations a
+  push against 1.
+- `Writable.write` with a callback that calls back at once: 33 (node 14,
+  bun 21).
+- A typed `emit` with one listener: 6 (node 8, bun 1.3).
+
+`sample` and `xctrace` hang on this machine, so the profile came from a
+sampler linked into the program: `SIGPROF`, the pc and return address, and
+`nm` to symbolise. It puts the typed `push` at: the two `readableAddChunk`
+bodies 44%, `emit` 17%, `drop.Sum` 14% (counting the `Buffer | string |
+undefined` local the chunk is held in), and the string hash and compare of
+the event name's `Map` lookup 10%. Each of those is a compiler mechanism
+rather than a stream.
+
+- a local that only aliases a borrowed parameter takes no count;
+- a literal event name is hashed once, not on every lookup;
+- a rest tuple that `apply` spreads and nothing keeps is not allocated;
+- an `any` chunk on a path the call sites only ever hand a `Buffer` is held
+  as a `Buffer`.
+
+Landed since: module `const` flags fold into the tests that read them, and
+the emitter remembers the name it looked up last. A sum compare tests the
+word inline, and a tagged literal or pointer is the object it tags. A local
+that borrows on one path and owns on another carries a drop flag, and a
+copy that is only read borrows its source. A typed `push` is 2.13 G instructions
+for the loop where it was 2.82, and a typed `emit` 2.7 ns. Left: the rest
+tuple, the counted slot an emit reads back, and `any` chunks.
+
+The order: those four against the three loops above, until `push` and
+`write` are at a C loop's cost, then the TCP handle and `lib/node/net.ts`,
+then HTTP on it, holding `benchmarks/todo/soak.sh` and the `performance`
+group's instructions where they are.
+
 ## 3. `node:net` and `node:tls`
 
 - `net.Socket` as a `Duplex`: `ref`, `unref`, `setEncoding`, a Unix domain
