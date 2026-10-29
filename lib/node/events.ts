@@ -621,24 +621,26 @@ export class EventEmitter<T extends EventMap<T> = any> {
       this.#callAll(name, base, args);
       return true;
     }
-    const passed = args as EmitArgs<T, E, A>;
+    // Cast where it is used rather than named: a second binding for the rest
+    // array reads to the escape analysis as the array leaving the frame, and
+    // the caller would build it on the heap for every emit.
     const one = slot.one;
     if (one !== undefined) {
       const token = slot.oneToken;
       if (token !== undefined && !this.#fire(name, base, token)) return true;
-      one.apply(this, passed);
+      one.apply(this, args as EmitArgs<T, E, A>);
       return true;
     }
     const fns = slot.fns!;
     const tokens = slot.tokens;
     if (tokens === undefined) {
-      for (let i = 0; i < fns.length; i++) fns[i]!.apply(this, passed);
+      for (let i = 0; i < fns.length; i++) fns[i]!.apply(this, args as EmitArgs<T, E, A>);
       return true;
     }
     for (let i = 0; i < fns.length; i++) {
       const token = tokens[i];
       if (token !== undefined && !this.#fire(name, base, token)) continue;
-      fns[i]!.apply(this, passed);
+      fns[i]!.apply(this, args as EmitArgs<T, E, A>);
     }
     return true;
   }
