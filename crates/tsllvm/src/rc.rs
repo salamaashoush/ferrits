@@ -421,7 +421,7 @@ fn last_read_move(body: &Body, k: &StmtKind, live: &HashSet<LocalId>) -> Option<
         return None;
     };
     let src = *src;
-    if !counted(body, src) || live.contains(&src) {
+    if !counted(body, src) || live.contains(&src) || body.locals[src as usize].drop_flag.is_some() {
         return None;
     }
     // Moving an interior pointer would leave nothing naming the container it
@@ -1006,6 +1006,8 @@ pub fn insert(body: &mut Body, slots: &Slots) -> Report {
     mark_field_region_borrows(body, &slots.effects);
     mark_chain_borrows(body, &slots.effects);
     mark_persistent_locals(body);
+    mark_copy_borrows(body);
+    mark_flagged_locals(body);
     returns::mark_answers(body, &slots.effects, &slots.returns);
     let mut report = Report { dups: 0, drops: 0, cancelled: 0 };
     // A body that owns nothing counted usually has nothing to do, and skipping
@@ -1073,6 +1075,10 @@ pub fn insert(body: &mut Body, slots: &Slots) -> Report {
 /// reference that was keeping the value alive, and no read of the value but
 /// as the base of a field, since anything else could hand it on.
 fn cancel_pairs(body: &mut Body, report: &mut Report) {
+    // A flagged local's release happens only where it owns its value, so an
+    // increment cancelled against one would be missing wherever it does not.
+    let flagged: HashSet<LocalId> =
+        (0..body.locals.len() as LocalId).filter(|l| body.locals[*l as usize].drop_flag.is_some()).collect();
     for block in &mut body.blocks {
         let mut i = 0;
         while i < block.stmts.len() {
@@ -1086,7 +1092,9 @@ fn cancel_pairs(body: &mut Body, report: &mut Report) {
             for j in i + 1..block.stmts.len() {
                 match &block.stmts[j].kind {
                     StmtKind::Drop(Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l))) if aliases.contains(l) => {
-                        end = Some(j);
+                        if !flagged.contains(l) {
+                            end = Some(j);
+                        }
                         break;
                     }
                     StmtKind::Assign(
@@ -1160,6 +1168,10 @@ fn sink_dups(body: &mut Body, report: &mut Report) {
                     i += 1;
                     continue;
                 };
+                if body.locals[x as usize].drop_flag.is_some() {
+                    i += 1;
+                    continue;
+                }
                 let mut j = i + 1;
                 let mut cancel = None;
                 while j < body.blocks[b].stmts.len() {
@@ -2018,6 +2030,10 @@ fn mark_sum_borrows(body: &mut Body) {
                 RValue::Use(Operand::Const(Const::Undef)) => continue,
                 RValue::SumRetag { value: o, .. } | RValue::SumGet { value: o, .. }
                     | RValue::Use(o) => o.local(),
+                // A temporary read back as itself, which is how the builder
+                // carries a converted value from where it was made to the
+                // name it is given.
+                RValue::Load(Place::Local(m)) => Some(*m),
                 _ => sum_view(body, rv).and_then(|o| o.local()),
             };
             let next = match from {
@@ -2106,7 +2122,14 @@ impl SumViews {
                             copies.insert((*t, of));
                         }
                     }
-                    _ => {}
+                    RValue::Load(Place::Local(of)) => {
+                        copies.insert((*t, *of));
+                    }
+                    _ => {
+                        if let Some(root) = sum_view(body, rv).and_then(|o| o.local()) {
+                            views.entry(root).or_default().push(*t);
+                        }
+                    }
                 }
             }
         }
@@ -2115,10 +2138,27 @@ impl SumViews {
 
     /// Whether the chain extracts or re-tags a payload held by the root:
     /// `from` is one of root's views, or a copy of one.
+    ///
+    /// Through any chain of views and copies after the first view: the
+    /// builder puts an untag, a tag for the wider sum and the name it is given
+    /// in three temporaries, and each is still the root's payload.
     fn somewhere(&self, from: LocalId, root: LocalId) -> bool {
-        self.views
-            .get(&root)
-            .is_some_and(|ts| ts.iter().any(|t| *t == from || self.copies.contains(&(from, *t))))
+        let Some(first) = self.views.get(&root) else { return false };
+        let mut seen: HashSet<LocalId> = first.iter().copied().collect();
+        let mut work: Vec<LocalId> = first.clone();
+        while let Some(t) = work.pop() {
+            if t == from {
+                return true;
+            }
+            let next = self.views.get(&t).into_iter().flatten().copied()
+                .chain(self.copies.iter().filter(|(_, of)| *of == t).map(|(to, _)| *to));
+            for n in next.collect::<Vec<_>>() {
+                if seen.insert(n) {
+                    work.push(n);
+                }
+            }
+        }
+        false
     }
 }
 
@@ -2939,7 +2979,7 @@ fn mark_store_moves(
                 continue;
             }
             let d = &body.locals[l as usize];
-            if d.boxed || d.cell || d.borrowed {
+            if d.boxed || d.cell || d.borrowed || d.drop_flag.is_some() {
                 continue;
             }
             // A typed array's payload is raw bits and holds no reference, so
@@ -3339,6 +3379,21 @@ fn rewrite_block(
                     ),
                     span,
                 ));
+                // A flagged local says which this definition is instead of
+                // taking a count for a borrow: set after the old value's
+                // release, which reads the flag it had.
+                let flag = body.locals[w as usize].drop_flag;
+                // A flagged local owns what it is given unless that is a
+                // stable borrow, which it takes without a count; a borrow of
+                // anything else is counted here as for any local.
+                let flag_borrows = flag.is_some() && stable_borrow(body, &rv, &written_locals(body));
+                if let Some(f) = flag {
+                    let owns = !flag_borrows && !unread_borrow;
+                    out.push(Stmt::new(
+                        StmtKind::Assign(Place::Local(f), RValue::Use(Operand::Const(Const::Bool(owns)))),
+                        span,
+                    ));
+                }
                 if held_before {
                     out.push(Stmt::new(
                         StmtKind::Drop(Operand::Copy(Place::Local(w))),
@@ -3346,7 +3401,7 @@ fn rewrite_block(
                     ));
                     report.drops += 1;
                 }
-                if !owned_here(body, &rv) && !unread_borrow {
+                if !flag_borrows && !owned_here(body, &rv) && !unread_borrow {
                     out.push(Stmt::new(
                         StmtKind::Dup(Operand::Copy(Place::Local(tmp))),
                         span,
@@ -4656,6 +4711,311 @@ fn mark_persistent_locals(body: &mut Body) {
         .collect();
     for l in close_borrow_group(body, &defs, seeds, eligible) {
         body.locals[l as usize].borrowed = true;
+    }
+}
+
+/// A temporary that is a copy of another local and is only read, borrowed
+/// from that local rather than counted.
+///
+/// The builder carries a converted value in a temporary even where the
+/// conversion is the identity, `sum | undefined` narrowed to the sum being
+/// the same word, so a call argument read off a local was a second counted
+/// name for it: an increment where it was made and a release after the
+/// call, with the local's own release moved ahead of both. `borrows` keeps
+/// the local alive across every read of the copy instead, as it does for an
+/// element read out of an array.
+///
+/// What would make that false is the local changing while the copy is live:
+/// an assignment, a move out of it, or a write through its cell. So the
+/// local is never moved, never written in a block the copy is live into or
+/// out of, and not written after the copy in the block that makes it.
+fn mark_copy_borrows(body: &mut Body) {
+    let mut defs: Vec<Vec<&RValue>> = vec![Vec::new(); body.locals.len()];
+    let mut moved: HashSet<LocalId> = HashSet::default();
+    let mut handed: HashSet<LocalId> = HashSet::default();
+    let mut by_call: HashSet<LocalId> = HashSet::default();
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            let mut note = |o: &Operand| {
+                if let Operand::Move(Place::Local(l)) = o {
+                    moved.insert(*l);
+                }
+            };
+            match &st.kind {
+                StmtKind::Assign(place, rv) => {
+                    rvalue_reads(rv, &mut note);
+                    if let Place::Local(l) = place
+                        && !matches!(rv, RValue::Use(Operand::Const(Const::Undef)))
+                    {
+                        defs[*l as usize].push(rv);
+                    }
+                }
+                StmtKind::Eval(rv) => rvalue_reads(rv, &mut note),
+                StmtKind::Dup(o) | StmtKind::Drop(o) => note(o),
+                _ => {}
+            }
+        }
+        if let Some(w) = terminator_writes(&blk.term) {
+            by_call.insert(w);
+        }
+        match &blk.term {
+            Term::Return(Some(o)) | Term::Yield { value: o, .. } | Term::Throw { value: o, .. } => {
+                if let Some(l) = o.local() {
+                    handed.insert(l);
+                }
+            }
+            Term::Await { promise, .. } => {
+                if let Some(l) = promise.local() {
+                    handed.insert(l);
+                }
+            }
+            Term::Call { args, .. } => {
+                for a in args {
+                    if let Operand::Move(Place::Local(l)) = a {
+                        moved.insert(*l);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut kept: HashSet<LocalId> = HashSet::default();
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            let (place, rv) = match &st.kind {
+                StmtKind::Assign(place, rv) => (Some(place), rv),
+                StmtKind::Eval(rv) => (None, rv),
+                _ => continue,
+            };
+            for o in aggregate_elements(rv) {
+                if let Some(l) = o.local() {
+                    kept.insert(l);
+                }
+            }
+            if !matches!(place, Some(Place::Local(_)))
+                && let Some(o) = stored_operand(rv).or_else(|| sum_view(body, rv).cloned())
+                && let Some(l) = o.local()
+            {
+                kept.insert(l);
+            }
+        }
+    }
+    // A copy that is copied on into another counted name is a link in a
+    // chain the release pass moves along for nothing, and borrowing it would
+    // leave the next link to take a reference of its own.
+    let mut copied_on: HashSet<LocalId> = HashSet::default();
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            if let StmtKind::Assign(Place::Local(w), RValue::Use(Operand::Copy(Place::Local(m))) | RValue::Load(Place::Local(m))) = &st.kind
+                && counted(body, *w)
+            {
+                copied_on.insert(*m);
+            }
+        }
+    }
+    let mut pairs: Vec<(LocalId, LocalId)> = Vec::new();
+    for t in 0..body.locals.len() as LocalId {
+        let d = &body.locals[t as usize];
+        if !counted(body, t) || !d.is_temp || d.boxed || d.cell || d.on_stack || d.borrows.is_some()
+            || body.params.contains(&t) || moved.contains(&t) || handed.contains(&t)
+            || by_call.contains(&t) || kept.contains(&t) || copied_on.contains(&t)
+        {
+            continue;
+        }
+        let [rv] = defs[t as usize].as_slice() else { continue };
+        let src = match rv {
+            RValue::Use(Operand::Copy(Place::Local(m))) | RValue::Load(Place::Local(m)) => *m,
+            _ => continue,
+        };
+        let sd = &body.locals[src as usize];
+        if src == t || sd.boxed || sd.cell || sd.on_stack || moved.contains(&src)
+            || !(counted(body, src) || sd.borrowed)
+        {
+            continue;
+        }
+        pairs.push((t, src));
+    }
+    if pairs.is_empty() {
+        return;
+    }
+    let live_out = live_out_sets(body);
+    let live_in = live_in_sets(body);
+    let mut good = Vec::new();
+    'pair: for (t, src) in pairs {
+        for (b, blk) in body.blocks.iter().enumerate() {
+            let b = b as BlockId;
+            let live_at_edges = live_in.get(&b).is_some_and(|s| s.contains(&t))
+                || live_out.get(&b).is_some_and(|s| s.contains(&t));
+            let mut made_here = false;
+            for st in &blk.stmts {
+                match &st.kind {
+                    StmtKind::Assign(Place::Local(w), _) if *w == t => made_here = true,
+                    StmtKind::Assign(Place::Local(w) | Place::Cell(w), _) if *w == src => {
+                        if live_at_edges || made_here {
+                            continue 'pair;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if terminator_writes(&blk.term) == Some(src) && (live_at_edges || made_here) {
+                continue 'pair;
+            }
+        }
+        good.push((t, src));
+    }
+    for (t, src) in good {
+        body.locals[t as usize].borrowed = true;
+        body.locals[t as usize].borrows = Some(src);
+    }
+}
+
+/// Whether a definition names a parameter the body never assigns, under any
+/// name a copy, an untag, a re-tag or a tag gives it: a borrow alive for the
+/// whole call, which a flagged local takes without a count.
+fn stable_borrow(body: &Body, rv: &RValue, written: &HashSet<LocalId>) -> bool {
+    let from = match rv {
+        RValue::Use(Operand::Copy(Place::Local(m))) | RValue::Load(Place::Local(m)) => Some(*m),
+        RValue::SumGet { value: Operand::Copy(Place::Local(m)), .. }
+        | RValue::SumRetag { value: Operand::Copy(Place::Local(m)), .. } => Some(*m),
+        _ => sum_view(body, rv).and_then(|o| o.local()),
+    };
+    let Some(m) = from else { return false };
+    // A captured parameter is assigned through its cell, which changes it as
+    // plainly as naming the local does.
+    let through_cell = |r: LocalId| {
+        body.blocks.iter().any(|blk| blk.stmts.iter().any(|st| matches!(&st.kind, StmtKind::Assign(Place::Cell(w), _) if *w == r)))
+    };
+    let root = |r: LocalId| {
+        body.params.contains(&r) && body.locals[r as usize].borrowed && !written.contains(&r) && !through_cell(r)
+    };
+    let d = &body.locals[m as usize];
+    root(m) || (d.borrowed && d.borrows.is_some_and(root))
+}
+
+/// A local some of whose definitions borrow a parameter and the rest are
+/// values of its own, which takes a drop flag rather than a count for each
+/// borrow.
+///
+/// Counted, the borrowed definitions paid an increment for a release that
+/// was only there because the owned ones needed it: `readableAddChunk`'s
+/// `value` is the chunk it was handed, a `Buffer` made from a string, or what
+/// a decoder answered, and every `Buffer` pushed paid both. The flag is set
+/// where the local is defined and read where it is released, as Rust's is.
+///
+/// Only a local that is read and nothing else: never moved, kept, returned,
+/// thrown or written by a call, so every reference it could hand on is one
+/// its reader takes for itself. A borrow is of a parameter the body never
+/// assigns, alive for the whole call, or of a view of one. A body that
+/// suspends is left alone, its parameters living in a frame of their own.
+fn mark_flagged_locals(body: &mut Body) {
+    if body.params.is_empty() || body.coroutine.is_some() {
+        return;
+    }
+    let written = written_locals(body);
+    let mut moved: HashSet<LocalId> = HashSet::default();
+    let mut by_call: HashSet<LocalId> = HashSet::default();
+    let mut handed: HashSet<LocalId> = HashSet::default();
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            let mut note = |o: &Operand| {
+                if let Operand::Move(Place::Local(l)) = o {
+                    moved.insert(*l);
+                }
+            };
+            match &st.kind {
+                StmtKind::Assign(_, rv) | StmtKind::Eval(rv) => rvalue_reads(rv, &mut note),
+                StmtKind::Dup(o) | StmtKind::Drop(o) => note(o),
+                _ => {}
+            }
+        }
+        if let Some(w) = terminator_writes(&blk.term) {
+            by_call.insert(w);
+        }
+        match &blk.term {
+            Term::Return(Some(o)) | Term::Yield { value: o, .. } | Term::Throw { value: o, .. } => {
+                if let Some(l) = o.local() {
+                    handed.insert(l);
+                }
+            }
+            Term::Await { promise, .. } => {
+                if let Some(l) = promise.local() {
+                    handed.insert(l);
+                }
+            }
+            Term::Call { args, .. } => {
+                for a in args {
+                    if let Operand::Move(Place::Local(l)) = a {
+                        moved.insert(*l);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // What each local is assigned: a borrow of a stable parameter, which
+    // takes no count, or anything else, which the local ends up owning once
+    // this pass has moved it in or taken a reference for it.
+    let mut borrows: Vec<bool> = vec![false; body.locals.len()];
+    let mut owns: Vec<bool> = vec![false; body.locals.len()];
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            let StmtKind::Assign(Place::Local(l), rv) = &st.kind else { continue };
+            if matches!(rv, RValue::Use(Operand::Const(Const::Undef | Const::Null | Const::Str(_)))) {
+                continue;
+            }
+            if stable_borrow(body, rv, &written) {
+                borrows[*l as usize] = true;
+            } else {
+                owns[*l as usize] = true;
+            }
+        }
+    }
+    // What the body keeps directly: a value stored into a container, built
+    // into an aggregate, or put in a cell. A local that copies it takes a
+    // reference of its own where it does, so a copy is not a keep here.
+    let mut kept: HashSet<LocalId> = HashSet::default();
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            let (place, rv) = match &st.kind {
+                StmtKind::Assign(place, rv) => (Some(place), rv),
+                StmtKind::Eval(rv) => (None, rv),
+                _ => continue,
+            };
+            for o in aggregate_elements(rv) {
+                if let Some(l) = o.local() {
+                    kept.insert(l);
+                }
+            }
+            if !matches!(place, Some(Place::Local(_)))
+                && let Some(o) = stored_operand(rv).or_else(|| sum_view(body, rv).cloned())
+                && let Some(l) = o.local()
+            {
+                kept.insert(l);
+            }
+        }
+    }
+    let mut flagged = Vec::new();
+    for l in 0..body.locals.len() as LocalId {
+        let d = &body.locals[l as usize];
+        if !counted(body, l) || d.boxed || d.cell || d.on_stack || d.borrowed || d.borrows.is_some()
+            || body.params.contains(&l) || moved.contains(&l) || by_call.contains(&l)
+            || handed.contains(&l) || kept.contains(&l)
+        {
+            continue;
+        }
+        if borrows[l as usize] && owns[l as usize] {
+            flagged.push(l);
+        }
+    }
+    for l in flagged {
+        let f = body.new_temp(Ty::Bool, Repr::Int);
+        body.locals[l as usize].drop_flag = Some(f);
+        let span = body.blocks[0].span;
+        body.blocks[0].stmts.insert(0, Stmt::new(
+            StmtKind::Assign(Place::Local(f), RValue::Use(Operand::Const(Const::Bool(false)))),
+            span,
+        ));
     }
 }
 

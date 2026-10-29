@@ -2138,49 +2138,66 @@ impl<'a> Emitter<'a> {
                 self.emit_retain(&v, &ty);
             }
             StmtKind::Drop(o) => {
-                let ty = counted_ty(b, o);
-                if names_local(b, o, |d| d.cell) {
-                    let (v, _) = self.operand(b, o);
-                    self.emit_cell_release(&v, &ty);
+                if let Some(flag) = o.local().and_then(|l| b.locals[l as usize].drop_flag) {
+                    let (f, _) = self.operand(b, &Operand::Copy(Place::Local(flag)));
+                    let id = self.label_id();
+                    let (go, skip) = (format!("df{id}.go"), format!("df{id}.skip"));
+                    self.line(format!("br i1 {f}, label %{go}, label %{skip}"));
+                    let _ = writeln!(self.body, "{go}:");
+                    self.emit_drop(b, o);
+                    self.line(format!("br label %{skip}"));
+                    let _ = writeln!(self.body, "{skip}:");
                     return;
                 }
-                if names_local(b, o, |d| d.on_stack) {
-                    // No count to drop, but the fields it holds are still let
-                    // go here, which is where the local's life ends. A frame
-                    // array's are its elements.
-                    if let Ty::Array(elem) = ty.inner()
-                        && crate::rc::runtime_counts(elem)
-                    {
-                        let (v, _) = self.operand(b, o);
-                        self.rt_used("ts_array_frame_release");
-                        self.line(format!("call void @ts_array_frame_release(ptr {v})"));
-                        return;
-                    }
-                    let Some(owner) = self.layout_of(&ty) else { return };
-                    let (fields, _) = self.layout_fields(&owner);
-                    if fields.is_empty() {
-                        return;
-                    }
-                    let (v, _) = self.operand(b, o);
-                    for (i, fty, cell) in fields {
-                        let fp = self.field_ptr(&v, i, &owner);
-                        let fv = self.t();
-                        self.line(format!("{fv} = load ptr, ptr {fp}"));
-                        if cell {
-                            self.emit_cell_release(&fv, &fty);
-                        } else {
-                            self.emit_release(&fv, &fty);
-                        }
-                    }
-                    return;
-                }
-                let (v, _) = self.operand(b, o);
-                self.emit_release(&v, &ty);
+                self.emit_drop(b, o);
             }
             // Storage markers carry no code; they exist so the release pass
             // knows where a local's life begins and ends.
             StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
         }
+    }
+
+    /// A release, unconditionally: a cell, a frame object's fields, or the
+    /// value's own count.
+    fn emit_drop(&mut self, b: &Body, o: &Operand) {
+        let ty = counted_ty(b, o);
+        if names_local(b, o, |d| d.cell) {
+            let (v, _) = self.operand(b, o);
+            self.emit_cell_release(&v, &ty);
+            return;
+        }
+        if names_local(b, o, |d| d.on_stack) {
+            // No count to drop, but the fields it holds are still let
+            // go here, which is where the local's life ends. A frame
+            // array's are its elements.
+            if let Ty::Array(elem) = ty.inner()
+                && crate::rc::runtime_counts(elem)
+            {
+                let (v, _) = self.operand(b, o);
+                self.rt_used("ts_array_frame_release");
+                self.line(format!("call void @ts_array_frame_release(ptr {v})"));
+                return;
+            }
+            let Some(owner) = self.layout_of(&ty) else { return };
+            let (fields, _) = self.layout_fields(&owner);
+            if fields.is_empty() {
+                return;
+            }
+            let (v, _) = self.operand(b, o);
+            for (i, fty, cell) in fields {
+                let fp = self.field_ptr(&v, i, &owner);
+                let fv = self.t();
+                self.line(format!("{fv} = load ptr, ptr {fp}"));
+                if cell {
+                    self.emit_cell_release(&fv, &fty);
+                } else {
+                    self.emit_release(&fv, &fty);
+                }
+            }
+            return;
+        }
+        let (v, _) = self.operand(b, o);
+        self.emit_release(&v, &ty);
     }
 
     /// Wraps a top-level function so it can be used as a first-class value.

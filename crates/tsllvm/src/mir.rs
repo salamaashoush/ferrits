@@ -289,6 +289,7 @@ impl Body {
             frozen_of: None,
             cell: false,
             pinned: false,
+            drop_flag: None,
         });
         id
     }
@@ -311,6 +312,7 @@ impl Body {
             frozen_of: None,
             cell: false,
             pinned: false,
+            drop_flag: None,
         });
         id
     }
@@ -980,6 +982,11 @@ pub struct LocalDecl {
     /// LLVM may sink out of a loop: what a landing pad reads a double
     /// through, see `rc::pin_handler_doubles`.
     pub pinned: bool,
+    /// The flag saying whether this local owns what it holds, where some of
+    /// its definitions are borrows of a parameter and others are values of
+    /// its own: a release of it happens only where the flag is set, which
+    /// is Rust's drop flag, and the borrowed definitions take no count.
+    pub drop_flag: Option<LocalId>,
 }
 
 /// One slot of a captured environment.
