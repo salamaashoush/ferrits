@@ -1688,7 +1688,29 @@ impl<'a> Infer<'a> {
                     LogicalOperator::And => lt.clone(),
                     _ => lt.inner().clone(),
                 };
-                let rt = self.tc_expr(&l.right, Some(&narrowed));
+                // The right of `||` and `??` answers to the context the whole
+                // expression is in, and to the left only where there is none,
+                // which is `tsc`'s rule: `g() ?? {}` returned as
+                // `AddressInfo | {}` is the empty object rather than an
+                // `AddressInfo` missing its fields. The left is tried first,
+                // since it is what decides a literal's layout everywhere the
+                // two agree.
+                let rt = match hint {
+                    Some(h) if l.operator != LogicalOperator::And && h.inner() != narrowed.inner() =>
+                    {
+                        let mark = self.error_mark();
+                        let quiet = std::mem::replace(&mut self.quiet, true);
+                        let first = self.tc_expr(&l.right, Some(&narrowed));
+                        self.quiet = quiet;
+                        if self.error_mark() == mark {
+                            first
+                        } else {
+                            self.rollback_errors(mark);
+                            self.tc_expr(&l.right, Some(h))
+                        }
+                    }
+                    _ => self.tc_expr(&l.right, Some(&narrowed)),
+                };
                 // A refused left contributes no half to the answer. It was
                 // reported where it was written, and `a ?? 0` over one is the
                 // `0` rather than the refusal carried on into whatever reads
