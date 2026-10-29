@@ -80,8 +80,10 @@ struct TsStreamWrap {
   int32_t connecting;
   // What a `connect` finished with, held for the turn it is reported on.
   int32_t connect_status;
-  // Whether this handle holds the loop up, which an open one does until it
-  // is `unref`'d.
+  // Whether this handle holds the loop up, which is libuv's active handle:
+  // one reading, listening, connecting or with a write or a shutdown still
+  // to go, unless it is `unref`'d. An open socket doing none of those holds
+  // nothing, which is why node exits beside one.
   int32_t held;
   int32_t unrefed;
   // `AF_UNIX` for a pipe, which is made at `bind` or `connect` like a TCP
@@ -192,8 +194,6 @@ static TsStreamWrap *sw_alloc(int fd, int32_t family) {
   h->kind = TS_OBJ_STREAM_WRAP;
   h->fd = fd;
   h->family = family;
-  h->held = 1;
-  tsi_loop_ref();
   return h;
 }
 
@@ -224,12 +224,21 @@ TsStreamWrap *ts_pipe_wrap_new(void) {
 
 // What the poller should hold: readable while reading, writable while a
 // write is queued. The registration takes a reference of its own.
+static void sw_hold(TsStreamWrap *h, int32_t active) {
+  if (active == h->held) return;
+  h->held = active;
+  if (h->unrefed) return;
+  if (active) tsi_loop_ref();
+  else tsi_loop_unref();
+}
+
 static void sw_sync(TsStreamWrap *h) {
   int want = 0;
   if (h->fd >= 0 && !h->closed) {
     if (h->reading || h->listening) want |= TS_POLL_READ;
     if (h->head || h->connecting) want |= TS_POLL_WRITE;
   }
+  sw_hold(h, want != 0);
   if (want == h->mask) return;
   int was = h->mask;
   if (!tsi_loop_watch_weak(h->fd >= 0 ? h->fd : 0, was, want, h)) return;
@@ -923,7 +932,7 @@ void ts_stream_wrap_unref(TsStreamWrap *h) {
   if (h->held) tsi_loop_unref();
 }
 
-int32_t ts_stream_wrap_has_ref(TsStreamWrap *h) { return h->held && !h->unrefed; }
+int32_t ts_stream_wrap_has_ref(TsStreamWrap *h) { return !h->unrefed; }
 
 // `reset`: the connection goes with an RST rather than a FIN, which a zero
 // linger makes `close` send.
