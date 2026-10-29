@@ -1026,6 +1026,7 @@ class Host {
       open_url: (ptr) => { window.open(self.cstr(ptr), "_blank"); },
       clipboard_set: (ptr) => { navigator.clipboard?.writeText(self.cstr(ptr)).catch(() => {}); },
       clipboard_get: (buf, cap) => self.writeCstr(buf, cap, self.clipboard ?? ""),
+      base_url: (buf, cap) => self.writeCstr(buf, cap, location.href),
       gamepads: (state, pads) => self.gamepads(state, pads),
       gamepad_name: (pad, buf, cap) => self.writeCstr(buf, cap, self.gamepad(pad)?.id ?? ""),
       gamepad_vibrate: (pad, left, right, ms) => {

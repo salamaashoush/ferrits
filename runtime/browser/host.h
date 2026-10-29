@@ -88,6 +88,9 @@ TS_WEB_IMPORT("fetch_send") void tsi_web_fetch_send(int32_t id);
 TS_WEB_IMPORT("fetch_pull") void tsi_web_fetch_pull(int32_t id, int32_t on);
 TS_WEB_IMPORT("fetch_abort") void tsi_web_fetch_abort(int32_t id);
 TS_WEB_IMPORT("fetch_close") void tsi_web_fetch_close(int32_t id);
+// The document's URL, which a relative URL a page writes is resolved against:
+// `new Request("data.json")` names a file beside the page. Answers its length.
+TS_WEB_IMPORT("base_url") int32_t tsi_web_base_url(char *buf, int32_t cap);
 
 // `WebSocket`, which is the page's own: `runtime/ws_web.c` is the two ends,
 // and the messages come back through the exports there. `open` answers 0,

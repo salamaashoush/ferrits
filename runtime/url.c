@@ -23,6 +23,9 @@
 TsString *ts_path_resolve1(TsString *a);
 
 #include "ada_c.h"
+#if TS_BROWSER
+#include "browser/host.h"
+#endif
 
 TsString *ts_platform(void);
 
@@ -220,6 +223,16 @@ TsString *tsi_url_href_of(TsString *input, int *credentials) {
     return input;
   }
   ada_url raw = ada_parse(in, in_n);
+#if TS_BROWSER
+  // In a page a relative URL is one beside the document, which is the base
+  // the standard gives a `Request` there. Node has no document and refuses.
+  if (!ada_is_valid(raw)) {
+    char base[2048];
+    int32_t n = tsi_web_base_url(base, (int32_t)sizeof base);
+    ada_free(raw);
+    raw = ada_parse_with_base(in, in_n, base, (size_t)n);
+  }
+#endif
   if (!ada_is_valid(raw)) {
     ada_free(raw);
     return NULL;
