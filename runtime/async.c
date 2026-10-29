@@ -475,6 +475,10 @@ typedef struct TsLoop {
   TsWork *batch;
   // Close callbacks, run after the check phase. See `tsi_loop_closing`.
   struct TsClosing *closing_head, *closing_tail;
+  // How many polls the loop has made, which is what says a close callback's
+  // turn has come: libuv runs one at the end of the iteration it was asked
+  // for in, after that iteration's poll and check phases.
+  uint64_t polls;
   // How many across both halves keep the loop up, which is every one that has
   // neither been cleared nor been `unref`'d. Counted rather than walked,
   // because it is asked at every one of the places that decide whether there
@@ -987,6 +991,7 @@ typedef struct TsClosing {
   void (*fn)(void *);
   void (*discard)(void *);
   void *ctx;
+  uint64_t after;
 } TsClosing;
 
 void tsi_loop_closing(void (*fn)(void *), void (*discard)(void *), void *ctx) {
@@ -996,16 +1001,19 @@ void tsi_loop_closing(void (*fn)(void *), void (*discard)(void *), void *ctx) {
   c->fn = fn;
   c->discard = discard;
   c->ctx = ctx;
+  c->after = lp->polls;
   if (lp->closing_tail) lp->closing_tail->next = c;
   else lp->closing_head = c;
   lp->closing_tail = c;
 }
 
 // One close callback, not the batch, so the ticks and microtasks each one
-// queues are drained before the next, as node does after every callback.
+// queues are drained before the next, as node does after every callback. Only
+// once the loop has polled since it was asked for: a socket closed while
+// another's connect is in flight hears that connect first, as under node.
 static int run_one_closing(TsLoop *lp) {
   TsClosing *c = lp->closing_head;
-  if (!c) return 0;
+  if (!c || c->after == lp->polls) return 0;
   lp->closing_head = c->next;
   if (!lp->closing_head) lp->closing_tail = NULL;
   void (*fn)(void *) = c->fn;
@@ -2401,13 +2409,16 @@ static void pump_once(int block) {
   // Never asleep with one queued. Node's poll phase takes a zero timeout when
   // the check queue has anything in it, so what a descriptor that is already
   // readable costs is a pass rather than a wait.
-  int checks = lp->imm_next_head != NULL;
+  // A close callback waiting on this poll is the same: libuv's timeout is
+  // zero while one is pending.
+  int checks = lp->imm_next_head != NULL || lp->closing_head != NULL;
   if (checks) {
     if (lp->poll.watched) {
       TsPollEvent evs[32];
       int n = tsi_poll_wait(&lp->poll, 0, evs, 32);
       deliver(evs, n);
     }
+    lp->polls++;
     wait = 0;
   }
   if (wait != 0 && (wait > 0 || !lp->ntimers)) {
@@ -2449,6 +2460,7 @@ static void pump_once(int block) {
     double waited = now_ms_f();
     int n = tsi_poll_wait(&lp->poll, wait, evs, 32);
     lp->idle_ms += now_ms_f() - waited;
+    lp->polls++;
     deliver(evs, n);
   }
   // After the poll, which is where node's check phase is, and before the
