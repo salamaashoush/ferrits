@@ -5626,7 +5626,7 @@ impl<'a> Infer<'a> {
         // A module that is a file under `lib/node/` answers its types from
         // the file, as its values are: `http.ClientRequest` is the class
         // there and not the table's row of the same name.
-        if crate::api::libs::node_source(&format!("node:{module}")).is_some() {
+        if crate::api::libs::node_file(&module).is_some() {
             return None;
         }
         crate::api::builtin_type(&module, name)
@@ -6899,7 +6899,7 @@ impl<'a> Infer<'a> {
                 // it has one, which is what keeps this from claiming a
                 // name it does not own.
                 if let Some(module) = self.builtin_namespace(ns)
-                    && crate::api::libs::node_source(&format!("node:{module}")).is_none()
+                    && crate::api::libs::node_file(&module).is_none()
                     && !self.knows_type(q.right.name.as_str(), self.file)
                 {
                     let here = self.file;

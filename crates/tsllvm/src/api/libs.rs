@@ -70,6 +70,11 @@ pub fn node_overlay(module: &str) -> Option<&'static str> {
     NODE_OVERLAYS.iter().find(|(m, _)| *m == module).map(|(_, f)| *f)
 }
 
+/// The file under `lib/node/` a builtin module is, whole or over its table.
+pub fn node_file(module: &str) -> Option<&'static str> {
+    node_source(&format!("node:{module}")).or_else(|| node_overlay(module))
+}
+
 /// The key a file's dependency on a module's overlay is filed under, which no
 /// program can write as a specifier.
 pub fn overlay_key(module: &str) -> String {
