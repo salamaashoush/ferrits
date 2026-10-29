@@ -44,3 +44,4 @@ use("/x", async (c, next) => {
 
 const done = await compose(routes)({ path: "/x", log: [] });
 console.log(done.log.join(", "), routes.map(([[, p], i]) => `${p}:${i}`).join(" "));
+export {};

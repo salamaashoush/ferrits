@@ -19,3 +19,4 @@ const lines = new RegExp("^ab(\\d)", "gm")
 console.log("ab1\nab2\nxab3".match(lines), [..."ab1\nab2".matchAll(lines)].map((m) => m[1]))
 const alt = new RegExp("^(?:ab|ac)d")
 console.log(alt.test("acd"), alt.test("abd"), alt.test("aed"))
+export {};

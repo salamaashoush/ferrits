@@ -13,3 +13,4 @@ async function key(secret: string) {
 console.log((await one()) + 1, (await either(3)) + 1, (await either(0)) + 1);
 const k = await key("salama");
 console.log(k.type, k.extractable);
+export {};

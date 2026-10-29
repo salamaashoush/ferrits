@@ -8,3 +8,4 @@ const held: (n: number) => Answer = handler;
 const boxed: unknown = held(1);
 const got = await boxed;
 console.log(got instanceof Response ? await got.text() : String(got));
+export {};

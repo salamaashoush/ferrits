@@ -59,3 +59,4 @@ for (const path of ["/", "/user/salama", "/post/7/comments", "/nope"]) {
   const m = path.match(matcher);
   console.log(path, m ? m.indexOf("", 1) : -1, m ? m.slice(1).filter((x) => x !== undefined && x !== "") : null);
 }
+export {};

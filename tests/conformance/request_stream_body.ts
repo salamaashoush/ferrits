@@ -11,3 +11,4 @@ const lit = new Request("http://example.com/", { method: "PUT", body: new Readab
 console.log(await lit.text());
 try { new Request("http://example.com/", { method: "POST", body: new ReadableStream({ start(c) { c.close(); } }) } as RequestInit); } catch (e) { console.log((e as Error).name, (e as Error).message); }
 try { new Request("http://example.com/", { body: new ReadableStream({ start(c) { c.close(); } }), duplex: "half" } as RequestInit); } catch (e) { console.log((e as Error).name, (e as Error).message); }
+export {};

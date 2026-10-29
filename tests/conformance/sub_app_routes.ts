@@ -45,3 +45,4 @@ const mounted = new App().mount("/api", api);
 for (const r of mounted.routes) {
   console.log(r.method, r.path, await r.handler(r.path, "salama"), typeof (r.handler as any)[MARK]);
 }
+export {};

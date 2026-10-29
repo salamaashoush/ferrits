@@ -68,3 +68,4 @@ class App {
 const app = new App();
 app.onError((err) => classify(err));
 console.log(app.run(() => { throw new HttpErr(1, "x"); }));
+export {};

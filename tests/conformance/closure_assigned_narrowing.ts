@@ -23,3 +23,4 @@ function counter(): number {
   return seen ?? -1;
 }
 console.log(counter());
+export {};

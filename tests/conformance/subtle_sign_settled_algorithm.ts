@@ -7,3 +7,4 @@ const signature = await crypto.subtle.sign(algorithm.name, key, encoder.encode("
 console.log(btoa(String.fromCharCode(...new Uint8Array(signature))));
 console.log(await crypto.subtle.verify(algorithm, key, signature, encoder.encode("salama")));
 console.log(await crypto.subtle.verify(algorithm, key, signature, encoder.encode("ashoush")));
+export {};

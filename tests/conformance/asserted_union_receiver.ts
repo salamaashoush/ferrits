@@ -22,3 +22,4 @@ for (const v of [new Blob(["x"]), new File(["x"], "a"), new Headers(), new Respo
   console.log(String(v), `${v}`);
 }
 console.log(String(new Map<string, number>()), String(new Set<number>()), String(Promise.resolve(1)), String(fd.get("f")));
+export {};
