@@ -269,6 +269,7 @@ export class Socket extends Duplex<string | Buffer, Buffer> {
       highWaterMark: o.highWaterMark,
       readableHighWaterMark: o.readableHighWaterMark,
       writableHighWaterMark: o.writableHighWaterMark,
+      signal: o.signal,
     });
     this.#setNoDelay = o.noDelay === true;
     this.#setKeepAlive = o.keepAlive === true;
@@ -311,10 +312,12 @@ export class Socket extends Duplex<string | Buffer, Buffer> {
     handle.onWrite((status) => this.#onWrite(status));
   }
 
+  // `addClientAbortSignalOption`: `Duplex` destroys the socket when the
+  // signal aborts, and this is what stops an `autoSelectFamily` race from
+  // trying the next address after it has.
   #abortOn(signal: AbortSignal): void {
     const onAbort = (): void => {
       this.#aborted = true;
-      this.destroy(new AbortErrorForSocket(signal.reason));
     };
     if (signal.aborted) process.nextTick(onAbort);
     else process.nextTick(() => signal.addEventListener("abort", onAbort, { once: true }));
@@ -724,7 +727,7 @@ export class Socket extends Duplex<string | Buffer, Buffer> {
       cb(exception);
     } else {
       cb(exception);
-      process.nextTick(() => this.emit("close", exception ? true : false));
+      process.nextTick(() => this.emit("close"));
     }
     const server = this._server;
     if (server) {
@@ -1077,14 +1080,6 @@ function aggregateOf(errors: Error[]): Error {
   const first: NodeJS.ErrnoException | undefined = errors[0];
   e.code = first?.code;
   return e;
-}
-
-class AbortErrorForSocket extends Error {
-  code = "ABORT_ERR";
-  constructor(cause: unknown) {
-    super("The operation was aborted", { cause });
-    this.name = "AbortError";
-  }
 }
 
 export const Stream = Socket;
