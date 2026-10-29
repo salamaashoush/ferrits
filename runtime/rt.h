@@ -289,6 +289,7 @@ enum {
   // like the reaper's tag.
   TS_OBJ_FSWATCH_HUB = 0xA6,
   TS_OBJ_STREAM_WRAP = 0xA7,
+  TS_OBJ_HTTP_PARSER = 0xA8,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*

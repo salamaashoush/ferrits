@@ -851,6 +851,7 @@ macro_rules! t {
     ($r:expr, KeyObject) => { Ty::KeyObject };
     ($r:expr, Zlib) => { Ty::Zlib };
     ($r:expr, StreamWrap) => { Ty::StreamWrap };
+    ($r:expr, HttpParser) => { Ty::HttpParser };
     ($r:expr, Database) => { Ty::Database };
     ($r:expr, Sql) => { Ty::Sql };
     ($r:expr, SqlConn) => { Ty::SqlConn };
@@ -1258,6 +1259,7 @@ pub static MODULES: &[&str] = &[
     "tsllvm:internal/process_wrap",
     "tsllvm:internal/pipe_wrap",
     "tsllvm:internal/tcp_wrap",
+    "tsllvm:internal/http_parser",
     "tsllvm:internal/uv",
     "tsllvm:webcodecs/raw",
     // postgres, over the protocol rather than over libpq. Not `node:` because

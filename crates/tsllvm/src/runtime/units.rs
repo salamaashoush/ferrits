@@ -1015,6 +1015,7 @@ pub const WASI_ABSENT_GFX: &[(&str, &str)] = &[
 pub const WASIP1_ABSENT: &[(&str, &str)] = &[
     ("net.c", "`node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both"),
     ("stream_wrap.c", "`node:net`'s socket handle: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both"),
+    ("http_parser.c", "`node:http`'s parser: WASI preview 1 has no socket for a message to arrive on; `wasm32-wasip2` has one"),
     ("dgram.c", "`node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one"),
     ("dns.c", "`node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both"),
     ("tls.c", "`node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one"),
@@ -1036,6 +1037,7 @@ pub const WASIP1_ABSENT: &[(&str, &str)] = &[
 pub const BROWSER_ABSENT: &[(&str, &str)] = &[
     ("net.c", "`node:net`: a page opens no socket, and nothing in a browser lets it"),
     ("stream_wrap.c", "`node:net`'s socket handle: a page opens no socket, and nothing in a browser lets it"),
+    ("http_parser.c", "`node:http`'s parser: a page opens no socket for a message to arrive on"),
     ("dgram.c", "`node:dgram`: a page opens no socket, and there is no UDP in a browser at all"),
     ("dns.c", "`node:dns`: a page resolves no names; a URL handed to `fetch` is the browser's to resolve"),
     ("tls.c", "`node:tls`: a page opens no socket for it to be a transform on; `https` in a URL is the browser's own"),
@@ -1091,7 +1093,7 @@ pub(super) fn source_prefix_map(root: &Path) -> String {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-pub const RUNTIME_UNITS: [&str; 131] = [
+pub const RUNTIME_UNITS: [&str; 132] = [
     "webgpu.c", "webgpu_surface.c", "webgpu_web.c", "canvas.c",
     // Web Audio. `audio.c` is the engine and owns the loop; the samples, the
     // timeline, the processors and the periodic waves are units of their own
@@ -1185,6 +1187,10 @@ pub const RUNTIME_UNITS: [&str; 131] = [
     // are a `Duplex` over. Its own unit because it is the handle and nothing
     // else, the stream being TypeScript under `lib/`.
     "stream_wrap.c",
+    // node's `HTTPParser` over picohttpparser, which `node:http` reads every
+    // request and response with. A handle and nothing else, the messages
+    // being TypeScript under `lib/`.
+    "http_parser.c",
     // `perf_hooks.monitorEventLoopDelay`'s histogram: HdrHistogram's buckets
     // and the timer that fills them. Its own unit because it leaves that timer
     // on the loop, and `LOOP` is a property of the unit: beside the clocks in

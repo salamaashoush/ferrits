@@ -20,6 +20,10 @@ import * as dns from "node:dns";
 import { EventEmitter } from "./events.ts";
 import { Duplex, getDefaultHighWaterMark } from "./stream.ts";
 import type { WriteChunk } from "./stream.ts";
+import type { HTTPParser } from "./internal/http/common.ts";
+import type { OutgoingMessage } from "./internal/http/outgoing.ts";
+import type { IncomingMessage } from "./internal/http/incoming.ts";
+import type { ServerResponse } from "./internal/http/server.ts";
 import { NodeError, NodeRangeError, NodeTypeError, invalidArgType, invalidArgValue, outOfRange } from "./internal/errors.ts";
 
 export { isIP, isIPv4, isIPv6 };
@@ -224,6 +228,15 @@ export class Socket extends Duplex<string | Buffer, Buffer> {
   _parent: Socket | null = null;
   server: Server | null = null;
   _server: Server | null = null;
+  // What `node:http` hangs on a connection: its parser, and the response or
+  // request being written to it.
+  parser: HTTPParser | null = null;
+  _httpMessage: OutgoingMessage | null = null;
+  // An HTTP server's hold on a connection whose answers are backed up.
+  _paused = false;
+  // Whether the request on this connection has already been told of an
+  // error, so that the close after it is not reported as a hang-up too.
+  _hadError = false;
   timeout: number | undefined = undefined;
   autoSelectFamilyAttemptedAddresses: string[] = [];
   // node's is `kHandle` behind a `_handle` accessor, so it is neither printed
@@ -1084,12 +1097,22 @@ function aggregateOf(errors: Error[]): Error {
 
 export const Stream = Socket;
 
+// One map for the servers built on this one: `node:http`'s requests and the
+// rest arrive on an `http.Server`, which is a `net.Server`.
 export interface ServerEventMap {
   close: [];
   connection: [socket: Socket];
   error: [err: Error];
   listening: [];
   drop: [data?: DropArgument | undefined];
+  request: [req: IncomingMessage, res: ServerResponse];
+  checkContinue: [req: IncomingMessage, res: ServerResponse];
+  checkExpectation: [req: IncomingMessage, res: ServerResponse];
+  clientError: [err: Error, socket: Socket];
+  connect: [req: IncomingMessage, socket: Socket, head: Buffer];
+  upgrade: [req: IncomingMessage, socket: Socket, head: Buffer];
+  dropRequest: [req: IncomingMessage, socket: Socket];
+  timeout: [socket: Socket];
 }
 
 export class Server extends EventEmitter<ServerEventMap> {

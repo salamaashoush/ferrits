@@ -405,6 +405,9 @@ pub enum Ty {
     /// which `lib/node/internal/stream_wrap.ts` puts a `Socket` over. A child's
     /// piped descriptors are these; `tsllvm:internal/stream_wrap` is lib-only.
     StreamWrap,
+    /// node's `HTTPParser`: a request or a response parsed out of the bytes a
+    /// socket reads, which `lib/node/internal/http/` builds its messages over.
+    HttpParser,
     /// An open shared library. `dlclose` is what letting go of the last
     /// reference does, so a symbol resolved out of one cannot outlive the
     /// image it points into.
@@ -2004,6 +2007,7 @@ impl Ty {
             | Ty::ClientRequest
             | Ty::Zlib
             | Ty::StreamWrap
+            | Ty::HttpParser
             | Ty::CryptoKey
             | Ty::KeyObject
             | Ty::WasmMemory
@@ -2374,6 +2378,7 @@ impl std::fmt::Display for Ty {
             Ty::KeyObject => f.write_str("KeyObject"),
             Ty::Zlib => f.write_str("ZlibHandle"),
             Ty::StreamWrap => f.write_str("StreamHandle"),
+            Ty::HttpParser => f.write_str("HTTPParser"),
             Ty::Database => f.write_str("DatabaseSync"),
             Ty::Library => f.write_str("DynamicLibrary"),
             Ty::Session => f.write_str("Session"),
@@ -2881,6 +2886,7 @@ pub static BUILTINS: &[Builtin] = &[
     // A zlib stream is the first `Duplex`, and the pair is the duplex's.
     b(Ty::Zlib, Some("ZlibHandle.prototype"), ("ts_zlib_dup", "ts_zlib_drop"), "@ts_elem_zlib"),
     b(Ty::StreamWrap, Some("StreamHandle.prototype"), ("ts_stream_wrap_dup", "ts_stream_wrap_drop"), "@ts_elem_stream_wrap"),
+    b(Ty::HttpParser, Some("HTTPParser.prototype"), ("ts_http_parser_dup", "ts_http_parser_drop"), "@ts_elem_http_parser"),
     b(Ty::Database, Some("DatabaseSync.prototype"), ("ts_sqlite_db_dup", "ts_sqlite_db_drop"), "@ts_elem_sqlite_db"),
     b(Ty::Sql, Some("SQL.prototype"), ("ts_pg_pool_dup", "ts_pg_pool_drop"), "@ts_elem_pg_pool"),
     b(Ty::SqlConn, Some("SQLConnection.prototype"), ("ts_pg_dup", "ts_pg_drop"), "@ts_elem_pg"),

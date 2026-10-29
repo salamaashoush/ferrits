@@ -1149,6 +1149,8 @@ impl<'a> Builder<'a> {
             // A zlib stream's `_handle`, node's `binding.Zlib`, whose own
             // fields are the C++ object's and print as none.
             Ty::Zlib => word(self, "Zlib {}"),
+            // node's `HTTPParser` binding, the same: its fields are C's.
+            Ty::HttpParser => word(self, "HTTPParser {}"),
             other => {
                 return err(
                     self.file,

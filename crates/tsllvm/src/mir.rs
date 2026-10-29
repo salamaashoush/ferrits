@@ -1864,6 +1864,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::KeyObject
         | Ty::Zlib
         | Ty::StreamWrap
+        | Ty::HttpParser
         | Ty::Database
         | Ty::Sql
         | Ty::SqlConn
