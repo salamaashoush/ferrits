@@ -70,14 +70,20 @@ struct TsStreamWrap {
   SwWrite *tail;
 };
 
+// Each held across its call, which may register another in its place and let
+// go of the one that is running.
 static void sw_call_read(void *closure, double n, void *buf) {
+  ts_obj_dup(closure);
   const TsClosureRef *f = closure;
   ((void (*)(void *, double, void *, int64_t))f->code)(f->env, n, buf, 2);
+  ts_closure_drop(closure);
 }
 
 static void sw_call_status(void *closure, double status) {
+  ts_obj_dup(closure);
   const TsClosureRef *f = closure;
   ((void (*)(void *, double, int64_t))f->code)(f->env, status, 1);
+  ts_closure_drop(closure);
 }
 
 void ts_stream_wrap_dup(void *p) {

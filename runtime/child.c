@@ -578,9 +578,14 @@ static void child_exited(TsProcess *c, int status) {
   if (WIFSIGNALED(status)) sig = WTERMSIG(status);
   else if (WIFEXITED(status)) code = WEXITSTATUS(status);
   TsString *name = ts_str_new_lit(sig ? tsi_signal_name(sig) : "");
-  if (c->onexit) {
-    const TsClosureRef *f = c->onexit;
+  // Held across the call: `onexit` closes the handle, which lets go of the
+  // function while it is still running, and its captures with it.
+  void *onexit = c->onexit;
+  if (onexit) {
+    ts_obj_dup(onexit);
+    const TsClosureRef *f = onexit;
     ((void (*)(void *, double, void *, int64_t))f->code)(f->env, (double)code, name, 2);
+    ts_closure_drop(onexit);
   }
   ts_str_drop(name);
   child_forget(c);

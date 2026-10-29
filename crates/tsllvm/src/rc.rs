@@ -1018,6 +1018,12 @@ pub fn insert(body: &mut Body, slots: &Slots) -> Report {
     // leaked precisely the value that was replaced.
     if !(0..body.locals.len() as LocalId).any(|l| counted(body, l))
         && !overwrites_a_counted_slot(body, slots)
+        // A borrowed parameter the body stores still takes its reference in
+        // the rewrite, at the store.
+        && !body.params.iter().any(|&p| {
+            let d = &body.locals[p as usize];
+            d.borrowed && rc_managed(&d.ty) && runtime_counts(&d.ty)
+        })
         && !body.blocks.iter().any(|blk| escaping_borrow(body, &blk.term).is_some())
     {
         return report;
@@ -2613,7 +2619,56 @@ fn mark_borrowed_params(body: &mut Body) {
         let d = &body.locals[l as usize];
         !d.borrowed && !d.boxed && !d.cell && !d.on_stack
     };
-    let group = close_borrow_group(body, &defs, seeds, eligible);
+    let mut group = close_borrow_group(body, &defs, seeds.clone(), eligible);
+    // A parameter the body stores or builds into something stays borrowed
+    // all the same: the store takes the reference it keeps where it is made
+    // (`counted_operand`), so the paths that only read it pay nothing.
+    // Owned, it paid an increment on entry and a release on the way out on
+    // every path: `writeOrBuffer`'s chunk, encoding and callback, which only
+    // the buffered path keeps. Not in a body that suspends, and not one the
+    // body moves, awaits or yields, which hand the value over themselves.
+    if body.coroutine.is_none() {
+        let mut handed: HashSet<LocalId> = HashSet::default();
+        for blk in &body.blocks {
+            for st in &blk.stmts {
+                let mut note = |o: &Operand| {
+                    if let Operand::Move(Place::Local(l)) = o {
+                        handed.insert(*l);
+                    }
+                };
+                match &st.kind {
+                    StmtKind::Assign(_, rv) | StmtKind::Eval(rv) => rvalue_reads(rv, &mut note),
+                    StmtKind::Dup(o) | StmtKind::Drop(o) => note(o),
+                    _ => {}
+                }
+            }
+            match &blk.term {
+                Term::Yield { value: o, .. } => {
+                    if let Some(l) = o.local() {
+                        handed.insert(l);
+                    }
+                }
+                Term::Await { promise, .. } => {
+                    if let Some(l) = promise.local() {
+                        handed.insert(l);
+                    }
+                }
+                Term::Call { args, .. } => {
+                    for a in args {
+                        if let Operand::Move(Place::Local(l)) = a {
+                            handed.insert(*l);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for p in seeds {
+            if !handed.contains(&p) && eligible(p) {
+                group.insert(p);
+            }
+        }
+    }
     for l in group {
         body.locals[l as usize].borrowed = true;
     }
@@ -3562,7 +3617,14 @@ fn counted_operand(body: &Body, o: &Operand) -> bool {
             let d = &body.locals[*l as usize];
             d.cell && runtime_counts(&d.ty)
         }
-        Some(Place::Local(l)) => counted(body, *l),
+        // A borrowed parameter handed to an owner takes the reference the
+        // owner keeps right there, which is what lets a parameter one cold
+        // path stores stay borrowed on every other.
+        Some(Place::Local(l)) => {
+            let d = &body.locals[*l as usize];
+            counted(body, *l)
+                || (d.borrowed && !d.boxed && !d.cell && !d.on_stack && rc_managed(&d.ty) && runtime_counts(&d.ty))
+        }
         _ => false,
     }
 }
