@@ -41,6 +41,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_tcp_wrap_peer_family", "double", &["ptr"], L),
     rt("ts_tcp_wrap_set_no_delay", "double", &["ptr", "i32"], L),
     rt("ts_tcp_wrap_set_keep_alive", "double", &["ptr", "i32", "double"], L),
+    rt("ts_tcp_wrap_set_tos", "double", &["ptr", "double"], L),
+    rt("ts_tcp_wrap_get_tos", "double", &["ptr"], L),
     rt("ts_stream_wrap_ref", "void", &["ptr"], L),
     rt("ts_stream_wrap_unref", "void", &["ptr"], L),
     rt("ts_stream_wrap_has_ref", "i32", &["ptr"], L),

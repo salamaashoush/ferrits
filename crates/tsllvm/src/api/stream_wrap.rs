@@ -75,6 +75,10 @@ members! {
         fn setNoDelay(Bool) -> Num = Lower::Rt("ts_tcp_wrap_set_no_delay", &[Recv, At(0)]);
         // The delay in seconds, as node's `setKeepAlive` hands it on.
         fn setKeepAlive(Bool, Num) -> Num = Lower::Rt("ts_tcp_wrap_set_keep_alive", &[Recv, At(0), At(1)]);
+        // The TOS byte or IPv6 traffic class; the getter answers it or a
+        // negative errno.
+        fn setTypeOfService(Num) -> Num = Lower::Rt("ts_tcp_wrap_set_tos", &[Recv, At(0)]);
+        fn getTypeOfService() -> Num = Lower::Rt("ts_tcp_wrap_get_tos", &[Recv]);
         fn ref() -> Void = Lower::Rt("ts_stream_wrap_ref", &[Recv]);
         fn unref() -> Void = Lower::Rt("ts_stream_wrap_unref", &[Recv]);
         fn hasRef() -> Bool = Lower::Rt("ts_stream_wrap_has_ref", &[Recv]);

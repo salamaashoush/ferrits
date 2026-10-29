@@ -882,6 +882,35 @@ double ts_tcp_wrap_set_keep_alive(TsStreamWrap *h, int32_t on, double delay) {
   return 0;
 }
 
+// `setTypeOfService(tos)` and `getTypeOfService()`: the IPv4 header's TOS
+// byte or the IPv6 traffic class, whichever family the socket is. The getter
+// answers the byte or a negative errno.
+double ts_tcp_wrap_set_tos(TsStreamWrap *h, double tos) {
+  if (h->fd < 0) return -EBADF;
+#if defined(IP_TOS) && defined(IPV6_TCLASS)
+  int v = (int)tos;
+  int r = h->family == AF_INET6 ? setsockopt(h->fd, IPPROTO_IPV6, IPV6_TCLASS, &v, sizeof v)
+                                 : setsockopt(h->fd, IPPROTO_IP, IP_TOS, &v, sizeof v);
+  return r == 0 ? 0 : -errno;
+#else
+  (void)tos;
+  return -ENOTSUP;
+#endif
+}
+
+double ts_tcp_wrap_get_tos(TsStreamWrap *h) {
+  if (h->fd < 0) return -EBADF;
+#if defined(IP_TOS) && defined(IPV6_TCLASS)
+  int v = 0;
+  socklen_t n = sizeof v;
+  int r = h->family == AF_INET6 ? getsockopt(h->fd, IPPROTO_IPV6, IPV6_TCLASS, &v, &n)
+                                 : getsockopt(h->fd, IPPROTO_IP, IP_TOS, &v, &n);
+  return r == 0 ? v : -errno;
+#else
+  return -ENOTSUP;
+#endif
+}
+
 void ts_stream_wrap_ref(TsStreamWrap *h) {
   if (!h->unrefed) return;
   h->unrefed = 0;

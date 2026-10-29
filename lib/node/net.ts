@@ -32,6 +32,7 @@ const noop = (): void => {};
 
 // libuv's codes the library tests for by number.
 const UV_EOF = -4095;
+const UV_EBADF = -9;
 const UV_ENOTCONN = -107;
 const UV_EADDRINUSE = -98;
 const UV_ETIMEDOUT = -110;
@@ -72,6 +73,7 @@ export interface SocketConstructorOpts {
   noDelay?: boolean | undefined;
   keepAlive?: boolean | undefined;
   keepAliveInitialDelay?: number | undefined;
+  typeOfService?: number | undefined;
   highWaterMark?: number | undefined;
   readableHighWaterMark?: number | undefined;
   writableHighWaterMark?: number | undefined;
@@ -239,6 +241,7 @@ export class Socket extends Duplex<string | Buffer, Buffer> {
   #setNoDelay: boolean;
   #setKeepAlive: boolean;
   #keepAliveDelay: number;
+  #setTOS: number | undefined = undefined;
   #bytesRead = 0;
   #bytesWritten = 0;
   _pendingData: string | Buffer | WriteChunk<Buffer>[] | null = null;
@@ -270,6 +273,8 @@ export class Socket extends Duplex<string | Buffer, Buffer> {
     this.#setNoDelay = o.noDelay === true;
     this.#setKeepAlive = o.keepAlive === true;
     this.#keepAliveDelay = ~~(delay / 1000);
+    if (o.typeOfService !== undefined) validateInt32(o.typeOfService, "options.typeOfService", 0, 255);
+    this.#setTOS = o.typeOfService;
     if (handle) {
       this.#handle = handle;
     } else if (o.fd !== undefined) {
@@ -485,6 +490,30 @@ export class Socket extends Duplex<string | Buffer, Buffer> {
       handle.setKeepAlive(on, delay);
     }
     return this;
+  }
+
+  setTypeOfService(tos: number): this {
+    if (Number.isNaN(tos)) throw invalidArgType("tos", "number", tos);
+    validateInt32(tos, "tos", 0, 255);
+    const handle = this.#handle;
+    if (!handle) {
+      this.#setTOS = tos;
+      return this;
+    }
+    if (tos !== this.#setTOS) {
+      this.#setTOS = tos;
+      const err = handle.setTypeOfService(tos);
+      if (err) throw uv.errnoException(err, "setTypeOfService");
+    }
+    return this;
+  }
+
+  getTypeOfService(): number {
+    const handle = this.#handle;
+    if (!handle) return this.#setTOS ?? 0;
+    const res = handle.getTypeOfService();
+    if (res < 0) throw uv.errnoException(res, "getTypeOfService");
+    return res;
   }
 
   ref(): this {
@@ -1014,6 +1043,11 @@ export class Socket extends Duplex<string | Buffer, Buffer> {
       this._unrefTimer();
       if (this.#setNoDelay) handle.setNoDelay(true);
       if (this.#setKeepAlive) handle.setKeepAlive(true, this.#keepAliveDelay);
+      const tos = this.#setTOS;
+      if (tos !== undefined) {
+        const err = handle.setTypeOfService(tos);
+        if (err && err !== UV_EBADF) this.emit("error", uv.errnoException(err, "setTypeOfService"));
+      }
       this.emit("connect");
       this.emit("ready");
       if (this.readable && !this.isPaused()) this.read(0);
