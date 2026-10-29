@@ -19,10 +19,10 @@
 // The same handle is node's `tcp_wrap` and the socket half of `pipe_wrap`:
 // one made without a descriptor gets one at `bind` or `connect`, of the
 // family the address names, and one that `listen`s hands each connection it
-// accepts to `onconnection` as a handle of its own. An open handle keeps the
-// process up whether or not it is being read, which is node's rule for a
-// socket, until it is closed or `unref`'d; the poller's registration is only
-// how it is woken.
+// accepts to `onconnection` as a handle of its own. A handle keeps the
+// process up while it reads, listens, connects or has a write to finish,
+// which is libuv's active handle, until it is `unref`'d; an open socket doing
+// none of those holds nothing, as node's does not.
 #include "stream_wrap.h"
 
 #include "addr.h"
