@@ -879,6 +879,27 @@ impl<'a> Infer<'a> {
         {
             return Ok(Ty::Dict(Arc::new(self.lower(span, v)?)));
         }
+        // An index signature and optional properties that each hold one of
+        // its values: `@types/node`'s `IncomingHttpHeaders`, a
+        // `NodeJS.Dict<string | string[]>` naming the headers it knows. Every
+        // name is a key like any other, so it is the record, and a read of a
+        // named one is narrowed to what that name declares.
+        if let Some(v) = o.string_index
+            && o.properties.iter().all(|p| p.optional && !p.method)
+        {
+            let whole = self.lower(span, v)?;
+            let mut fits = true;
+            for p in &o.properties {
+                let member = self.lower(span, p.t)?;
+                if !self.a.value_within(member.inner(), whole.inner()) {
+                    fits = false;
+                    break;
+                }
+            }
+            if fits {
+                return Ok(Ty::Dict(Arc::new(whole)));
+            }
+        }
         // `{}` is every value but `null` and `undefined`, which is what
         // `NonNullable<unknown>` is: a string or a number is one. Held as an
         // empty layout, `u!` over an `unknown` read whatever it held as an

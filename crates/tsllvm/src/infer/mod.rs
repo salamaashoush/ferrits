@@ -1690,10 +1690,33 @@ impl Analysis {
     /// witness. Everything else is the layout itself, so an options bag stays
     /// a set of offsets and pays nothing.
     pub fn shape_ty(&self, i: u32) -> Ty {
-        if let Some(value) = &self.shapes[i as usize].index_value {
+        let sh = &self.shapes[i as usize];
+        if let Some(value) = &sh.index_value {
+            // Optional names that each hold one of the index's values are
+            // keys like any other: `IncomingHttpHeaders` is a
+            // `NodeJS.Dict<string | string[]>` naming the headers it knows.
+            if sh.fields.iter().all(|f| f.optional && !matches!(f.ty.inner(), Ty::Fn(_)) && self.value_within(f.ty.inner(), value.inner())) {
+                return Ty::Dict(Arc::new(value.clone()));
+            }
             return Ty::Indexed { object: Arc::new(Ty::Iface(i)), value: Arc::new(value.clone()) };
         }
         if self.is_method_shape(i) || self.viewed.contains(&i) { Ty::Iface(i) } else { Ty::Shape(i) }
+    }
+
+    /// Whether every value of `member` is one of `whole`'s, read off the two
+    /// as lowered: the same type, or members of the same union.
+    pub fn value_within(&self, member: &Ty, whole: &Ty) -> bool {
+        if member == whole || matches!(member, Ty::Undef | Ty::Never) {
+            return true;
+        }
+        let parts = |t: &Ty| -> Vec<Ty> {
+            match t {
+                Ty::Sum(id) => self.sums[*id as usize].members.clone(),
+                other => vec![other.clone()],
+            }
+        };
+        let wide = parts(whole);
+        parts(member).iter().all(|m| *m == Ty::Undef || wide.contains(m) || (m.is_str() && wide.iter().any(Ty::is_str)))
     }
 
     /// A type with every layout that is a view read as one, at any depth
@@ -3251,6 +3274,12 @@ pub struct Analysis {
     /// `new`: it is handed `Error`'s layout and vtable and fills one in
     /// itself, and a cancelled task raises a `CancellationError` the same way.
     pub instantiated: HashSet<String>,
+    /// Classes declared in a file no thread evaluates, which a type names
+    /// and nothing runs: no call dispatches to one, and none of their bodies
+    /// is built.
+    pub unbuilt_classes: HashSet<String>,
+    /// `class_order` with those classes still in it, for laying out structs.
+    pub layout_order: Vec<String>,
 }
 
 /// What a loop over a computed range has to prove outside itself before the
@@ -4320,6 +4349,9 @@ struct Slot {
 
 pub struct Infer<'a> {
     graph: &'a Graph<'a>,
+    /// Every file some thread evaluates. A `new` in any other is reached only
+    /// for its types, and constructs nothing a call could dispatch to.
+    evaluated: HashSet<FileId>,
     /// The check stage over this program, made the first time a type is
     /// asked of it.
     checked: Option<Box<lower::Checked<'a>>>,
@@ -4595,6 +4627,9 @@ pub struct Infer<'a> {
     /// file's classes before `define_class` does, and a subclass naming
     /// `R<Uint8Array>` makes that instance there.
     defined: HashSet<String>,
+    /// The classes whose members `define_class` is reading now, which a
+    /// class extending one cannot be flattened against yet.
+    defining: HashSet<String>,
     class_sources: HashMap<String, (FileId, u32, &'a Class<'a>)>,
     pending_bases: Vec<String>,
     /// Whether a type read since this was cleared named a member of a class
@@ -5274,6 +5309,7 @@ fn typed<'a>(
     let (described, rebound) = (&carry.described, carry.rebound.clone());
     let n = graph.units.len();
     let mut inf = Infer {
+        evaluated: graph.evaluated(),
         graph,
         checked: None,
         pattern_parents: HashMap::default(),
@@ -5329,6 +5365,7 @@ fn typed<'a>(
         pending_classes: Vec::new(),
         flattened: HashSet::default(),
         defined: HashSet::default(),
+        defining: HashSet::default(),
         class_sources: HashMap::default(),
         pending_bases: Vec::new(),
         base_extras: HashMap::default(),
@@ -5996,6 +6033,18 @@ fn analyze_once<'a>(
     // frame has no storage for, so the views are settled before any answer is
     // put in a frame.
     inf.escape_all();
+    // Every walk that names a class's methods or its constructor reads
+    // `class_order`, which a class in a file nothing evaluates leaves: no
+    // value of it exists to call anything on. Its layout is still a type's,
+    // so `layout_order` keeps it for the structs.
+    let mut unbuilt: HashSet<String> = inf.class_sources.iter()
+        .filter(|(_, (file, _, _))| !inf.evaluated.contains(file))
+        .map(|(key, _)| key.clone())
+        .collect();
+    unbuilt.extend(inf.a.class_instances.iter().filter(|i| !inf.evaluated.contains(&i.file)).map(|i| i.key.clone()));
+    inf.a.layout_order = inf.a.class_order.clone();
+    inf.a.class_order.retain(|c| !unbuilt.contains(c));
+    inf.a.unbuilt_classes = unbuilt;
     Ok(inf.a)
 }
 

@@ -2882,6 +2882,12 @@ impl<'a> Builder<'a> {
     ) -> R<Body> {
         let signature = sig.as_value();
         let (env, taken, count) = self.start_adapter_body(func, &signature, Ty::Undef, Some(env_shape));
+        // A class only a type names has no instance, so nothing reaches a
+        // method of one read as a value, and its body was never built.
+        if self.a.unbuilt_classes.contains(cls) {
+            self.terminate(Term::Unreachable);
+            return Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))));
+        }
         let looked_up = self.into_temp(
             RValue::Load(Place::Field { base: env, index: 0, owner: FieldOwner::Env(env_shape) }),
             Ty::Class(cls.to_string()),

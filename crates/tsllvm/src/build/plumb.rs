@@ -94,7 +94,6 @@ impl<'a> Builder<'a> {
             view_properties: std::collections::BTreeMap::new(),
             views: std::collections::BTreeMap::new(),
             recast_pairs: std::collections::BTreeMap::new(),
-            unbuilt_classes: None,
             recasts: std::collections::BTreeMap::new(),
             str_index_used: false,
             cleanups: Vec::new(),

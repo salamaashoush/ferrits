@@ -344,6 +344,14 @@ impl crate::api::Ret for RetCtx<'_, '_> {
 use super::decl::Flat;
 
 impl<'a> Infer<'a> {
+    /// A `new` of `class`, which makes it a receiver a call may dispatch to
+    /// where the file it is written in runs at all.
+    pub(super) fn constructed(&mut self, class: &str) {
+        if self.evaluated.contains(&self.file) {
+            self.a.instantiated.insert(class.to_string());
+        }
+    }
+
     /// What a step of a generator, an iterator or a reader answers: the
     /// discriminated `IteratorResult<T, R>` TypeScript declares, the variant
     /// whose `done` is `false` holding a `T` and the one whose `done` is `true`
@@ -2166,7 +2174,7 @@ impl<'a> Infer<'a> {
                     }
                 }
             }
-            self.a.instantiated.insert(class.clone());
+            self.constructed(&class);
             return Ty::Class(class);
         }
         // Named classes keep their direct allocation path. A constructor
@@ -2255,7 +2263,7 @@ impl<'a> Infer<'a> {
         }
         // Every construction site, for the analysis that turns a hierarchy
         // with one concrete member into a direct call.
-        self.a.instantiated.insert(cname.clone());
+        self.constructed(&cname);
         // A class with a member nobody wrote a body for has nothing to put in
         // that vtable slot, so it cannot be made. `abstract` is the usual way
         // to arrive here and the message says which member is missing, because
@@ -5434,7 +5442,7 @@ impl<'a> Infer<'a> {
                         self.tc_expr(e, None);
                     }
                     let class = self.a.created[&c.node_id()].clone();
-                    self.a.instantiated.insert(class.clone());
+                    self.constructed(&class);
                     return Ty::Class(class);
                 }
                 // `Symbol.for("s")` with the key written out is one

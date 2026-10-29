@@ -93,7 +93,7 @@ impl<'a> Builder<'a> {
         // A class whose file the program only names for its types has no
         // instance and no bodies, so nothing ever reaches its entries: they
         // are the absent witness's rather than calls to methods never built.
-        let unbuilt = matches!(receiver.inner(), Ty::Class(c) if self.unbuilt_classes().contains(c));
+        let unbuilt = matches!(receiver.inner(), Ty::Class(c) if self.a.unbuilt_classes.contains(c));
         if receiver == Ty::Undef || unbuilt {
             return self.ensure_absent_entry(symbol, entry, operation, slot, &field);
         }
@@ -1740,30 +1740,6 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn unbuilt_classes(&mut self) -> HashSet<String> {
-        if let Some(known) = &self.unbuilt_classes {
-            return known.clone();
-        }
-        let built = self.code_files();
-        let saved = self.file;
-        let mut out = HashSet::default();
-        for f in self.graph.order.clone() {
-            if self.graph.unit(f).declaration || built.contains(&f) {
-                continue;
-            }
-            self.file = f;
-            let body = &self.graph.unit(f).program.body;
-            for (_, name) in crate::loader::top_level(body).iter().filter_map(|t| t.as_class()) {
-                if let Some(key) = self.class_key(name) {
-                    out.insert(key.clone());
-                }
-            }
-        }
-        self.file = saved;
-        self.unbuilt_classes = Some(out.clone());
-        out
-    }
-
     pub(in crate::build) fn ensure_views(&mut self, view: u32) {
         if self.views.contains_key(&view) {
             return;
@@ -1797,7 +1773,7 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        let unbuilt = self.unbuilt_classes();
+        let unbuilt = self.a.unbuilt_classes.clone();
         for name in self.a.class_order.clone() {
             // A prototype object's slots are a class no value is ever an
             // instance of, and a class only a type names has no instance.

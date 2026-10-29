@@ -698,7 +698,7 @@ impl<'a> Emitter<'a> {
             };
             let _ = writeln!(m, "%AFrame.{i} = type {{ {f} }}");
         }
-        for name in &self.a.class_order {
+        for name in &self.a.layout_order {
             let c = &self.a.classes[name];
             let mut fields: Vec<&str> = Vec::new();
             if c.polymorphic {

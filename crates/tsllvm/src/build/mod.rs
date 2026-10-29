@@ -615,9 +615,6 @@ pub struct Builder<'a> {
     /// Each view read as another, with the table that reads through the
     /// first view, which is the answer for an object that is not a layout.
     recast_pairs: std::collections::BTreeMap<(u32, u32), String>,
-    /// The classes a file declares that this program loads for its types
-    /// and never evaluates, so no body of theirs is built.
-    unbuilt_classes: Option<HashSet<String>>,
     /// What `ts.recast.<from>.<to>` chooses between, settled once every body
     /// is built: each of `from`'s tables over a layout, beside that layout's
     /// table for `to`, and the table for anything else.

@@ -5623,6 +5623,12 @@ impl<'a> Infer<'a> {
 
     fn qualified_builtin(&mut self, ns: &IdentifierReference<'a>, name: &str) -> Option<Ty> {
         let module = self.builtin_namespace(ns)?;
+        // A module that is a file under `lib/node/` answers its types from
+        // the file, as its values are: `http.ClientRequest` is the class
+        // there and not the table's row of the same name.
+        if crate::api::libs::node_source(&format!("node:{module}")).is_some() {
+            return None;
+        }
         crate::api::builtin_type(&module, name)
     }
 
@@ -6892,7 +6898,8 @@ impl<'a> Infer<'a> {
                 // each resolved. The program's own declaration wins where
                 // it has one, which is what keeps this from claiming a
                 // name it does not own.
-                if self.builtin_namespace(ns).is_some()
+                if let Some(module) = self.builtin_namespace(ns)
+                    && crate::api::libs::node_source(&format!("node:{module}")).is_none()
                     && !self.knows_type(q.right.name.as_str(), self.file)
                 {
                     let here = self.file;
@@ -9612,6 +9619,11 @@ impl<'a> Infer<'a> {
         let saved_scope = self.scope;
         for key in std::mem::take(&mut self.pending_bases) {
             let (file, scope, class) = self.class_sources[&key];
+            // A class in a file nothing evaluates is a type and never a
+            // value, so it has no constructor to hold.
+            if !self.evaluated.contains(&file) {
+                continue;
+            }
             self.file = file;
             self.scope = scope;
             let heritage = class.heritage.as_ref().unwrap();
@@ -9643,11 +9655,12 @@ impl<'a> Infer<'a> {
         // A directly named subclass still inherits the evaluated constructor
         // of its base. Give the entire derived chain a definition-time value.
         loop {
-            let derived: Vec<String> = self.class_sources.keys().filter(|key| {
-                !self.a.class_closures.contains_key(*key)
+            let derived: Vec<String> = self.class_sources.iter().filter(|(key, (file, _, _))| {
+                self.evaluated.contains(file)
+                    && !self.a.class_closures.contains_key(*key)
                     && self.a.classes.get(*key).and_then(|c| c.base.as_ref())
                         .is_some_and(|base| self.a.class_closures.contains_key(base))
-            }).cloned().collect();
+            }).map(|(key, _)| key.clone()).collect();
             if derived.is_empty() { break; }
             for key in derived { self.register_class_closure(&key, Vec::new(), None, true); }
         }
@@ -9678,6 +9691,10 @@ impl<'a> Infer<'a> {
     pub(super) fn define_class(&mut self, class: &'a Class<'a>, local: &str, name: &str) {
         let name = name.to_string();
         self.defined.insert(name.clone());
+        self.defining.insert(name.clone());
+        // Read again, the class holds its own members only, so whatever
+        // merged it with its base before has to merge it again.
+        self.flattened.remove(&name);
         {
             // A JavaScript class carries no annotations, so where one is
             // declared beside it the members take their types from there. It
@@ -10430,6 +10447,7 @@ impl<'a> Infer<'a> {
             c.ctor_min = ctor_min;
             c.ctor_length = ctor_length;
         }
+        self.defining.remove(&name);
     }
 
     /// The type of each slot `define_classes` gave a method an instance
@@ -10496,6 +10514,14 @@ impl<'a> Infer<'a> {
             self.flattened.insert(name.to_string());
             return;
         };
+        // A base whose members are being read right now would merge none of
+        // them and mark this class done: `Stream extends EventEmitter`,
+        // flattened by an instance the emitter's own members named, lost the
+        // emitter's fields under every subclass. It is left to
+        // `resolve_hierarchy`, which runs once every class is read.
+        if self.defining.contains(&base) {
+            return;
+        }
         chain.push(name.to_string());
         self.flatten_class(&base, chain);
         chain.pop();

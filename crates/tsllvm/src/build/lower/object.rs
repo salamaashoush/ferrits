@@ -228,6 +228,11 @@ impl<'a> Builder<'a> {
             let own = info.fields.iter().map(|f| f.name.clone()).chain(info.getters.keys().cloned());
             if prototype { own.chain(b.class_proto_names(c)).collect() } else { own.collect() }
         };
+        // A class only a type names has no instance to read a property of,
+        // and its getters were never built.
+        if candidates.is_empty() && self.a.unbuilt_classes.contains(class) {
+            return Ok(());
+        }
         let own = members(self, class);
         if candidates.iter().all(|c| members(self, c) == own) {
             return visit(self, class);

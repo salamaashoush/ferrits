@@ -5291,6 +5291,16 @@ impl<'a> Infer<'a> {
         // is there; the chain's own `undefined` is added once, at its root.
         let mark = self.error_mark();
         let t = self.tc_member_of(obj.inner().clone(), &prop, m.span);
+        // A name a record's interface declares narrower than the record's
+        // values, `req.headers.host` among `IncomingHttpHeaders`' strings and
+        // arrays, reads as what the name declares.
+        if let Ty::Dict(v) = obj.inner()
+            && let Some(named) = self.checked_lowered(m.node_id(), m.span)
+            && named.inner() != v.inner()
+            && self.a.value_within(named.inner(), v.inner())
+        {
+            return named;
+        }
         // `JSON.parse(text).name`: `any` to `tsc`, an `unknown` here, and a
         // property no rule reads off one is whatever the value holds under
         // the name.
