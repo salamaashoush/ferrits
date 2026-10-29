@@ -5,6 +5,7 @@
 //! `net.Socket` is built over a `Pipe`. Nothing outside `lib/` can name it.
 
 use super::*;
+use super::tls::peer_cert_ty;
 
 members! {
     // node's `pipe_wrap`: `new Pipe()` opened over a descriptor it takes
@@ -23,6 +24,23 @@ members! {
     }
 
     "StreamHandle.prototype" {
+        // `new TLSSocket(socket)`: the record layer under this handle's own
+        // descriptor, as a server or a client naming the server it wants.
+        // Every read and write goes through it from here, and `onhandshake`
+        // hears 0 or a negative errno, `tlsError` saying why.
+        fn startTls(SecureContext, Bool, Str, (Fn(Num) -> Void)) -> Num =
+            Lower::Rt("ts_stream_wrap_start_tls", &[Recv, At(0), At(1), At(2), At(3)]);
+        prop tlsError() -> Str = Lower::Rt("ts_stream_wrap_tls_error", &[Recv]);
+        // What the handshake settled, read off the record layer the way the
+        // other sockets' are.
+        prop alpnProtocol() -> Str = Lower::Rt("ts_tls_alpn", &[Recv]);
+        prop tlsAuthorized() -> Bool = Lower::Rt("ts_tls_authorized", &[Recv]);
+        prop tlsAuthorizationError() -> Str = Lower::Rt("ts_tls_auth_error", &[Recv]);
+        prop tlsProtocol() -> Str = Lower::Rt("ts_tls_protocol", &[Recv]);
+        prop tlsCipher() -> Str = Lower::Rt("ts_tls_cipher", &[Recv]);
+        fn getSession() -> Buffer = Lower::Rt("ts_tls_get_session", &[Recv]);
+        opt0 getPeerCertificate(Bool) -> _ from peer_cert_ty =
+            Lower::Custom(crate::build::lower::tls::peer_certificate);
         // `onread(nread, buffer)`: the bytes as they arrive, then libuv's
         // end of file or a negative errno with an empty buffer.
         fn onRead((Fn(Num, Buffer) -> Void)) -> Void =

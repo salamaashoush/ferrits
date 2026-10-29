@@ -27,8 +27,10 @@
 #include "collections.h"
 #include "addr.h"
 #include "net.h"
+#include "stream_wrap.h"
 #include "text.h"
 
+#include <errno.h>
 #include <openssl/err.h>
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
@@ -390,8 +392,13 @@ static int tls_handshake(void *p, const char **msg) {
   return what;
 }
 
+static int tls_pending(void *p) {
+  TsTls *t = p;
+  return t && t->ssl ? SSL_pending(t->ssl) : 0;
+}
+
 static const TsTlsOps TLS_OPS = {tls_read, tls_write, tls_handshake, tls_shutdown,
-                                 tls_release};
+                                 tls_release, tls_pending};
 
 // Puts a socket under a context and hands the pair back as the handshake's
 // promise. `servername` is what SNI carries and what the certificate is
@@ -635,7 +642,31 @@ TsPromise *ts_tls_accept(TsWatch *listener, void *context) {
 
 // ---------------------------------------------------------- the properties
 
-static TsTls *tls_of(TsWatch *w) { return tsi_watch_tls(w); }
+// The record layer a socket is under, whichever kind of socket: `net.c`'s
+// watcher, or the stream handle under a `TLSSocket`. Every property below is
+// read the same way off either.
+static TsTls *tls_of(TsWatch *w) {
+  const TsCounted *c = (const TsCounted *)(const void *)w;
+  if (c && (c->kind & TS_KIND_MASK) == TS_OBJ_STREAM_WRAP) return tsi_stream_wrap_tls((const TsStreamWrap *)(const void *)w);
+  return tsi_watch_tls(w);
+}
+
+// `new TLSSocket(socket, options)` over the handle that socket reads through:
+// the record layer goes under the same descriptor, client or server, and
+// `onhandshake` hears how the handshake ended.
+double ts_stream_wrap_start_tls(TsStreamWrap *h, TsTlsContext *c, int32_t server, TsString *servername,
+                                void *onhandshake) {
+  int fd = tsi_stream_wrap_fd(h);
+  if (fd < 0 || tsi_stream_wrap_tls(h)) return -EBADF;
+  const TsTlsOps *ops = NULL;
+  void *t = server ? tsi_tls_new(c, fd, &ops) : tsi_tls_client(c, fd, servername, &ops);
+  if (!t) return -ENOMEM;
+  // A write that has to wait is retried from the queue, which may have moved
+  // it, and one record may take part of a buffer.
+  SSL_set_mode(((TsTls *)t)->ssl, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+  tsi_stream_wrap_set_tls(h, t, ops, onhandshake);
+  return 0;
+}
 
 TsString *ts_tls_alpn(TsWatch *w) {
   TsTls *t = tls_of(w);

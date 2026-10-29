@@ -59,6 +59,9 @@ typedef struct TsTlsOps {
   // The `close_notify` this side owes, sent if it can go without blocking.
   void (*shutdown)(void *tls);
   void (*release)(void *tls);
+  // Decrypted bytes the record layer holds that no read has taken, which the
+  // descriptor's readiness says nothing about.
+  int (*pending)(void *tls);
 } TsTlsOps;
 
 // Puts a socket under TLS. `runtime/tls.c` is the only caller, and the watcher

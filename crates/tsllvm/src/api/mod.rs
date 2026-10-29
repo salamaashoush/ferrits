@@ -1260,6 +1260,7 @@ pub static MODULES: &[&str] = &[
     "tsllvm:internal/pipe_wrap",
     "tsllvm:internal/tcp_wrap",
     "tsllvm:internal/http_parser",
+    "tsllvm:internal/tls_wrap",
     "tsllvm:internal/uv",
     "tsllvm:webcodecs/raw",
     // postgres, over the protocol rather than over libpq. Not `node:` because

@@ -10,6 +10,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     // not parse is an error where it is written rather than a handshake that
     // fails later, so this one is not `NOUNWIND`.
     rt("ts_tlsctx_new", "ptr", &["ptr", "ptr", "ptr", "ptr", "i32", "i32"], Flag::NONE),
+    // The handshake's first move runs here, and a failure there is heard by
+    // the program's function on the spot.
+    rt("ts_stream_wrap_start_tls", "double", &["ptr", "ptr", "i32", "ptr", "ptr"], Flag::LOOP),
     rt("ts_tlsctx_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_tlsctx_drop", "void", &["ptr"], Flag::NOUNWIND),
 

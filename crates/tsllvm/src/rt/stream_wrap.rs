@@ -10,6 +10,7 @@ const L: Flag = f(Flag::NOUNWIND, Flag::LOOP);
 
 pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_stream_wrap_open", "ptr", &["double"], L),
+    rt("ts_stream_wrap_tls_error", "ptr", &["ptr"], L),
     rt("ts_stream_wrap_on_read", "void", &["ptr", "ptr"], L),
     rt("ts_stream_wrap_on_write", "void", &["ptr", "ptr"], L),
     rt("ts_stream_wrap_read_start", "double", &["ptr"], L),

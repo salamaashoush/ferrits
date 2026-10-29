@@ -28,6 +28,7 @@
 #include "addr.h"
 #include "async.h"
 #include "collections.h"
+#include "net.h"
 #include "poll.h"
 #include "text.h"
 
@@ -109,6 +110,17 @@ struct TsStreamWrap {
   int32_t peer_port;
   int32_t local_family;
   int32_t peer_family;
+  // The record layer `tls.c` put this descriptor under, which every read and
+  // write goes through from then on: node's `TLSWrap` under a `TLSSocket`,
+  // as the same handle rather than a second one stacked on it.
+  void *tls;
+  const TsTlsOps *tls_ops;
+  int32_t tls_handshaking;
+  // What the record layer waits for to get on by itself, as `TS_POLL_*`
+  // bits: the handshake's next flight, or a read that has to write first.
+  int32_t tls_want;
+  void *onhandshake;
+  char tls_error[256];
 };
 
 // Each held across its call, which may register another in its place and let
@@ -148,6 +160,11 @@ static void sw_unhold_loop(TsStreamWrap *h) {
 }
 
 static void sw_let_go(TsStreamWrap *h) {
+  if (h->tls) {
+    h->tls_ops->shutdown(h->tls);
+    h->tls_ops->release(h->tls);
+    h->tls = NULL;
+  }
   if (h->fd >= 0) close(h->fd);
   h->fd = -1;
   sw_unhold_loop(h);
@@ -162,8 +179,8 @@ void ts_stream_wrap_drop(void *p) {
     rc_fail("drop of a stream handle already freed", h);
 #endif
   if (--h->rc > 0) return;
-  void *fs[6] = {h->onread, h->onwrite, h->onshutdown, h->onconnection, h->onconnect, h->onclose};
-  for (int i = 0; i < 6; i++) {
+  void *fs[7] = {h->onread, h->onwrite, h->onshutdown, h->onconnection, h->onconnect, h->onclose, h->onhandshake};
+  for (int i = 0; i < 7; i++) {
     if (fs[i]) ts_closure_drop(fs[i]);
   }
   sw_let_go(h);
@@ -235,8 +252,9 @@ static void sw_hold(TsStreamWrap *h, int32_t active) {
 static void sw_sync(TsStreamWrap *h) {
   int want = 0;
   if (h->fd >= 0 && !h->closed) {
-    if (h->reading || h->listening) want |= TS_POLL_READ;
-    if (h->head || h->connecting) want |= TS_POLL_WRITE;
+    if ((h->reading && !h->tls_handshaking) || h->listening) want |= TS_POLL_READ;
+    if ((h->head && !h->tls_handshaking) || h->connecting) want |= TS_POLL_WRITE;
+    want |= h->tls_want;
   }
   sw_hold(h, want != 0);
   if (want == h->mask) return;
@@ -256,10 +274,25 @@ static void sw_set(void **slot, void *closure) {
 void ts_stream_wrap_on_read(TsStreamWrap *h, void *cb) { sw_set(&h->onread, cb); }
 void ts_stream_wrap_on_write(TsStreamWrap *h, void *cb) { sw_set(&h->onwrite, cb); }
 
+static void sw_readable(TsStreamWrap *h);
+
+static void sw_pending_read(void *p) {
+  TsStreamWrap *h = p;
+  if (h->reading && !h->closed) sw_readable(h);
+}
+
+static void sw_undefer(void *p) { ts_stream_wrap_drop(p); }
+
 double ts_stream_wrap_read_start(TsStreamWrap *h) {
   if (h->closed || h->fd < 0) return -EBADF;
   h->reading = 1;
   sw_sync(h);
+  // A record decrypted before the reader stopped is in the record layer and
+  // not in the kernel, so no readiness will say it is there.
+  if (h->tls && !h->tls_handshaking && h->tls_ops->pending(h->tls) > 0) {
+    ts_stream_wrap_dup(h);
+    tsi_defer(sw_pending_read, h, sw_undefer);
+  }
   return 0;
 }
 
@@ -284,7 +317,50 @@ static void sw_end(TsStreamWrap *h, double why) {
 // is waiting, so a chunk is never copied on its way to the program. Where it
 // says nothing, at the end or for a descriptor `FIONREAD` does not answer,
 // the read goes through a buffer on the stack instead.
+static void sw_tls_step(TsStreamWrap *h);
+static void sw_tls_fail(TsStreamWrap *h, const char *msg);
+
+// Reads through the record layer until it has nothing decrypted to give, which
+// may be before the kernel has nothing: a record arrives whole or not at all.
+static void sw_tls_readable(TsStreamWrap *h) {
+  if (h->tls_handshaking) {
+    sw_tls_step(h);
+    return;
+  }
+  while (h->reading && !h->closed && h->fd >= 0 && h->onread && h->tls) {
+    char buf[SW_READ];
+    int64_t n = 0;
+    const char *msg = NULL;
+    int r = h->tls_ops->read(h->tls, buf, (int64_t)sizeof buf, &n, &msg);
+    if (r == TS_TLS_DONE) {
+      if (n == 0) {
+        sw_end(h, SW_EOF);
+        break;
+      }
+      TsArray *a = ts_array_new(1, n, NULL);
+      memcpy(a->data, buf, (size_t)n);
+      h->bytes_read += (double)n;
+      sw_call_read(h->onread, (double)n, a);
+      ts_array_drop(a);
+      continue;
+    }
+    if (r == TS_TLS_WANT_READ) break;
+    if (r == TS_TLS_WANT_WRITE) {
+      h->tls_want |= TS_POLL_WRITE;
+      sw_sync(h);
+      break;
+    }
+    sw_tls_fail(h, msg);
+    sw_end(h, -EPROTO);
+    break;
+  }
+}
+
 static void sw_readable(TsStreamWrap *h) {
+  if (h->tls) {
+    sw_tls_readable(h);
+    return;
+  }
   while (h->reading && !h->closed && h->fd >= 0 && h->onread) {
     int waiting = 0;
     ssize_t n;
@@ -328,7 +404,45 @@ static void sw_readable(TsStreamWrap *h) {
 // One gathering write, `MSG_NOSIGNAL` on a socket: what the kernel took, zero
 // where it took nothing for now, or a negative errno. WASI has no signal to
 // suppress and no `sendmsg`, so a socket there is written as a descriptor is.
+static void sw_tls_fail(TsStreamWrap *h, const char *msg) {
+  snprintf(h->tls_error, sizeof h->tls_error, "%s", msg ? msg : "the TLS connection failed");
+}
+
+// A gathering write through the record layer, which takes a buffer at a time.
+// Nothing goes before the handshake has finished, and what is queued until
+// then goes out once it has.
+static ssize_t sw_tls_gather(TsStreamWrap *h, struct iovec *iov, int count) {
+  if (h->tls_handshaking) return 0;
+  ssize_t total = 0;
+  for (int i = 0; i < count; i++) {
+    const char *p = iov[i].iov_base;
+    int64_t left = (int64_t)iov[i].iov_len;
+    while (left > 0) {
+      int64_t n = 0;
+      const char *msg = NULL;
+      int r = h->tls_ops->write(h->tls, p, left, &n, &msg);
+      if (r == TS_TLS_DONE) {
+        p += n;
+        left -= n;
+        total += n;
+        continue;
+      }
+      if (r == TS_TLS_WANT_WRITE || r == TS_TLS_WANT_READ) {
+        h->tls_want |= r == TS_TLS_WANT_WRITE ? TS_POLL_WRITE : TS_POLL_READ;
+        h->bytes_written += (double)total;
+        return total;
+      }
+      sw_tls_fail(h, msg);
+      h->bytes_written += (double)total;
+      return total ? total : -EPROTO;
+    }
+  }
+  h->bytes_written += (double)total;
+  return total;
+}
+
 static ssize_t sw_gather(TsStreamWrap *h, struct iovec *iov, int count) {
+  if (h->tls) return sw_tls_gather(h, iov, count);
   for (;;) {
     ssize_t w;
 #if defined(__wasi__)
@@ -951,9 +1065,61 @@ double ts_tcp_wrap_reset(TsStreamWrap *h, void *cb) {
 #endif
 }
 
+// One move of the handshake. Done or failed, `onhandshake` hears which once,
+// and whatever was written meanwhile goes out behind it.
+static void sw_tls_step(TsStreamWrap *h) {
+  const char *msg = NULL;
+  int r = h->tls_ops->handshake(h->tls, &msg);
+  h->tls_want = 0;
+  if (r == TS_TLS_WANT_READ || r == TS_TLS_WANT_WRITE) {
+    h->tls_want = r == TS_TLS_WANT_READ ? TS_POLL_READ : TS_POLL_WRITE;
+    sw_sync(h);
+    return;
+  }
+  h->tls_handshaking = 0;
+  if (r != TS_TLS_DONE) sw_tls_fail(h, msg);
+  sw_sync(h);
+  void *cb = h->onhandshake;
+  h->onhandshake = NULL;
+  ts_stream_wrap_dup(h);
+  if (cb) {
+    sw_call_status(cb, r == TS_TLS_DONE ? 0 : -EPROTO);
+    ts_closure_drop(cb);
+  }
+  if (r == TS_TLS_DONE && !h->closed) {
+    if (h->head) sw_writable(h);
+    if (h->reading && !h->closed) sw_readable(h);
+  }
+  ts_stream_wrap_drop(h);
+}
+
+void tsi_stream_wrap_set_tls(TsStreamWrap *h, void *tls, const TsTlsOps *ops, void *onhandshake) {
+  h->tls = tls;
+  h->tls_ops = ops;
+  h->tls_handshaking = 1;
+  h->tls_error[0] = 0;
+  sw_set(&h->onhandshake, onhandshake);
+  sw_tls_step(h);
+}
+
+void *tsi_stream_wrap_tls(const TsStreamWrap *h) { return h->tls; }
+int tsi_stream_wrap_fd(const TsStreamWrap *h) { return h->fd; }
+
+TsString *ts_stream_wrap_tls_error(TsStreamWrap *h) { return ts_str_new_lit(h->tls_error); }
+
 void tsi_stream_wrap_ready(void *tag, int32_t what) {
   TsStreamWrap *h = tag;
   if (h->closed) return;
+  if (h->tls && h->tls_handshaking && !h->connecting) {
+    if (what & (TS_EV_READ | TS_EV_WRITE | TS_EV_ERROR | TS_EV_EOF)) sw_tls_step(h);
+    return;
+  }
+  // A read that had to write first gets on once the descriptor can take it.
+  if (h->tls && (h->tls_want & TS_POLL_WRITE) && (what & TS_EV_WRITE)) {
+    h->tls_want &= ~TS_POLL_WRITE;
+    sw_sync(h);
+    if (h->reading) sw_readable(h);
+  }
   if (h->connecting) {
     if (what & (TS_EV_WRITE | TS_EV_ERROR | TS_EV_EOF)) sw_connected(h);
     return;
@@ -968,22 +1134,22 @@ void tsi_stream_wrap_ready(void *tag, int32_t what) {
 
 int32_t tsi_stream_wrap_traced(const void *p) {
   const TsStreamWrap *h = p;
-  return h->onread || h->onwrite || h->onshutdown || h->onconnection || h->onconnect || h->onclose;
+  return h->onread || h->onwrite || h->onshutdown || h->onconnection || h->onconnect || h->onclose || h->onhandshake;
 }
 
 void tsi_stream_wrap_trace(void *p, TsTrace *t) {
   TsStreamWrap *h = p;
-  void *fs[6] = {h->onread, h->onwrite, h->onshutdown, h->onconnection, h->onconnect, h->onclose};
-  for (int i = 0; i < 6; i++) {
+  void *fs[7] = {h->onread, h->onwrite, h->onshutdown, h->onconnection, h->onconnect, h->onclose, h->onhandshake};
+  for (int i = 0; i < 7; i++) {
     if (fs[i]) tsi_trace_push(t, tsi_child_of(fs[i], TS_CHILD_OBJECT));
   }
 }
 
 void tsi_stream_wrap_release(void *p) {
   TsStreamWrap *h = p;
-  void *fs[6] = {h->onread, h->onwrite, h->onshutdown, h->onconnection, h->onconnect, h->onclose};
-  h->onread = h->onwrite = h->onshutdown = h->onconnection = h->onconnect = h->onclose = NULL;
-  for (int i = 0; i < 6; i++) {
+  void *fs[7] = {h->onread, h->onwrite, h->onshutdown, h->onconnection, h->onconnect, h->onclose, h->onhandshake};
+  h->onread = h->onwrite = h->onshutdown = h->onconnection = h->onconnect = h->onclose = h->onhandshake = NULL;
+  for (int i = 0; i < 7; i++) {
     if (fs[i] && !tsi_doomed(tsi_child_of(fs[i], TS_CHILD_OBJECT))) ts_closure_drop(fs[i]);
   }
   sw_let_go(h);

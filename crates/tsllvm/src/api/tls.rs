@@ -23,6 +23,15 @@ use std::sync::Arc;
 use super::*;
 
 members! {
+    // What `lib/node/tls.ts` makes its contexts with: the certificate, the
+    // key, the roots and the ALPN list as PEM and comma-separated text, an
+    // empty string where the option is absent.
+    "tsllvm:internal/tls_wrap" {
+        fn createContext(Str, Str, Str, Str, Bool, Bool) -> SecureContext =
+            Lower::Rt("ts_tlsctx_new", &[At(0), At(1), At(2), At(3), At(4), At(5)]);
+        prop rootCertificates() -> [Str] = Lower::Rt("ts_tls_root_certificates", &[]);
+    }
+
     "tls" {
         // The certificate, the key and the roots, read at the call: what the
         // runtime needs is four strings and a flag, and an option this does
@@ -330,7 +339,7 @@ impl CertField {
 /// a self-signed one that points at itself, and a shape that contains itself is
 /// not a type this compiler has. Answering the flat object for both would be a
 /// program silently missing the chain it asked for.
-fn peer_cert_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+pub(super) fn peer_cert_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     use crate::infer::Field;
     use crate::ty::Repr;
     // `detailed` decides the *field set*, so it would have to be readable here

@@ -16,6 +16,14 @@ TsStreamWrap *tsi_stream_wrap_new(int fd);
 
 void tsi_stream_wrap_ready(void *tag, int32_t what);
 
+// Puts the handle under the record layer `tls.c` made over its descriptor,
+// which the handle owns from here; `onhandshake` hears 0 or a negative errno
+// once the handshake is over.
+typedef struct TsTlsOps TsTlsOps;
+void tsi_stream_wrap_set_tls(TsStreamWrap *h, void *tls, const TsTlsOps *ops, void *onhandshake);
+void *tsi_stream_wrap_tls(const TsStreamWrap *h);
+int tsi_stream_wrap_fd(const TsStreamWrap *h);
+
 int32_t tsi_stream_wrap_traced(const void *p);
 void tsi_stream_wrap_trace(void *p, TsTrace *t);
 void tsi_stream_wrap_release(void *p);
