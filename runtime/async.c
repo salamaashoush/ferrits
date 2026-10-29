@@ -1576,6 +1576,17 @@ const TsElemOps *ts_promise_value_ops(const TsPromise *p) {
   return p->value_ops;
 }
 
+// The reference an `await` handed over, given back where the program holds
+// the answer as `void`. A function typed to answer `Promise<void>` may answer
+// a promise of anything, as a handler read through `Function` does, and what
+// that promise settled with is still counted.
+void ts_promise_release_value(TsPromise *p, uint64_t bits) {
+  if (!bits || !p->value_ops || !p->value_ops->drop) return;
+  void *raw;
+  memcpy(&raw, &bits, sizeof raw);
+  p->value_ops->drop(raw);
+}
+
 // A promise this runtime made, told the type the program holds its value at.
 //
 // `made` is what the runtime gave it, the one table every array has here, and

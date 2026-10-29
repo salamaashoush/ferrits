@@ -3298,7 +3298,21 @@ impl<'a> Builder<'a> {
         self.used_rt.insert("ts_await");
         // `await Promise.reject(e)` has no value type: it throws. There is
         // nothing to unpack and no slot to unpack it into.
-        if matches!(ty, Ty::Void | Ty::Never) {
+        if ty == Ty::Never {
+            return Ok((RValue::Use(Operand::Const(Const::Undef)), ty, repr));
+        }
+        // A `void` answer is no bits at all unless the function behind the
+        // promise answered something, which a handler read through
+        // `Function` may, and that something came counted.
+        if ty == Ty::Void {
+            let some = self.into_temp(RValue::Binary(BinOp::Ne, bits.clone(), Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+            let (release, done) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: some, then: release, else_: done });
+            self.start(release);
+            let call = self.rt_call("ts_promise_release_value", vec![p, bits], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(call));
+            self.terminate(Term::Goto(done));
+            self.start(done);
             return Ok((RValue::Use(Operand::Const(Const::Undef)), ty, repr));
         }
         let value = self.unpack_promise_value(p, bits, &ty, repr)?;
