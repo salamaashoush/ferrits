@@ -272,11 +272,14 @@ void *ts_promise_take_reason(TsPromise *p);
 // walk is this runtime's, so what the emitter writes for an `async function*`
 // is written there by hand. These are the calls an emitted body makes, under
 // the names the helper table gives them: a task or a generator over a resume
-// function, the park an `await` is, whether one may be skipped, and the three
-// ways a body hands its outcome over.
+// function, the park an `await` is, whether one may be skipped, the three
+// ways a body hands its outcome over, and what a `yield` resumes into.
 void *ts_agen_new(void (*resume)(void *), void *frame, void (*drop_frame)(void *),
                   const TsElemOps *value_ops);
 void ts_agen_yield(uint64_t bits);
+int32_t ts_agen_take_close(void);
+int32_t ts_agen_throwing(void);
+[[noreturn]] void ts_agen_throw_pending(void);
 TsPromise *ts_spawn(void (*entry)(void *), void *frame, void (*drop_frame)(void *),
                     const TsElemOps *value_ops);
 void ts_task_park(TsPromise *p);

@@ -3131,6 +3131,13 @@ static void io_start(Walk *w) {
 // the reason an emitted `await` asks it: a turn nothing else could have run
 // in is not worth the trip through the scheduler.
 static void drive(Walk *w) {
+  // Resumed at a `yield` by `return()` or `throw(e)`, which a loop left early
+  // and a consumer's error are: the walk stops where it stood rather than
+  // finding a result nobody will read.
+  if (w->mode == M_AGEN) {
+    if (ts_agen_take_close()) return;
+    if (ts_agen_throwing()) ts_agen_throw_pending();
+  }
   if (!w->built) {
     const char *err = walk_build(w);
     if (err) tsi_throw_named("SyntaxError", err);
