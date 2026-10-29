@@ -1057,11 +1057,12 @@ impl<'a> Builder<'a> {
         // checker put the node in, which is what tells it from a `Boolean` a
         // program declared.
         let bare_truth = self.a.boolean_preds.contains(&arg.node_id());
-        let cb = if bare_truth {
-            Operand::Const(Const::Undef)
+        let (cb, cb_ty) = if bare_truth {
+            (Operand::Const(Const::Undef), None)
         } else {
             let (frv, fty, fr) = self.expr(arg)?;
-            self.materialise(frv, fty, fr)
+            let held = fty.clone();
+            (self.materialise(frv, fty, fr), Some(held))
         };
 
         let Some(base) = recv.local() else {
@@ -1252,7 +1253,13 @@ impl<'a> Builder<'a> {
         // it, because the entry a closure has is the arity its type says and
         // an argument for a parameter nobody wrote is one the loop pays for
         // every element.
-        let (params, answers) = match self.node_ty(arg.node_id()).inner() {
+        //
+        // The arity is the closure's own, as built, which is the entry the call
+        // reaches: a callback can be built wider than the checker typed it at
+        // this argument, and an entry handed fewer arguments than it declares
+        // runs natively and traps under WebAssembly.
+        let built = cb_ty.unwrap_or_else(|| self.node_ty(arg.node_id()));
+        let (params, answers) = match built.inner() {
             Ty::Fn(f) => (f.params.clone(), f.ret.clone()),
             _ => (Vec::new(), Ty::Void),
         };
