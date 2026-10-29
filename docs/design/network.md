@@ -21,19 +21,18 @@ socket layer they all sit on are [io.md](io.md)'s.
 
 ## Two socket shapes, and why one surface cannot say both
 
-A `net/promises` `Listener` and `Socket` and a `node:net` `net.Server` and
-`net.Socket` are one runtime object, a `TsWatch`, under four types. The split
-between the two halves is node's own between `fs` and `fs/promises`, and the
-reason they cannot be one type is not taste. A promise-shaped socket is read
-when the program asks and an event-shaped one whenever there are bytes, so
-`write` answers a promise on one and a boolean on the other, and a single
-surface cannot say both. Mixing them is a type error rather than something the
-runtime refuses at the call; `const s: net.Socket = await connect(...)` is
-"expected `net.Socket`, found `Socket`" from `tsllvm check`. The same pair
-exists for datagrams, where `dgram/promises`' `UdpSocket` and node's
-`dgram.Socket` are two types over one descriptor, and where a datagram
-delivered to a listener and one answered to a caller are two readers the
-runtime would otherwise have to interleave.
+`node:net` is node's own `lib/net.js`, ported to `lib/node/net.ts`: a
+`net.Socket` is a `Duplex` from `lib/node/stream.ts` over a stream handle and
+a `net.Server` is an `EventEmitter` over a listening one, so `pipe`,
+`pipeline` and anything taking a stream take a socket. `net/promises` is this
+project's other shape, a `TsWatch` read when the program asks rather than
+whenever there are bytes, so `write` answers a promise there and a boolean on
+node's socket, and a single surface cannot say both. Mixing them is a type
+error rather than something the runtime refuses at the call; `const s:
+net.Socket = await connect(...)` is "expected `Socket`, found `Socket`" from
+`tsllvm check`, the two classes being different ones. The same pair exists for
+datagrams, where `dgram/promises`' `UdpSocket` and node's `dgram.Socket` are
+two types over one descriptor.
 
 `net/promises` is `listen(port, host?)` and `connect(port, host?)`, answering a
 `Listener` with `accept`, `close`, `port`, `address` and `fd`, and a `Socket`
@@ -60,34 +59,43 @@ have.** `net/promises` and `dgram/promises` are separate modules for that
 reason, and the one place this slipped, a `port` property on `net.Server`
 where node has `address()`, is gone.
 
-`node:net`'s own event surface is `createServer(listener?)`, `server.listen`,
-`server.address()`, `server.close()`, and `listening`, `connection`, `close`
-and `error` on the server; a socket has `data`, `end`, `close`, `error`,
-`drain` and `connect`, with `write` answering node's boolean (whether the
-caller may keep writing without waiting for `drain`, not whether the bytes have
-gone), `end`, `destroy`, `address()` and the six address properties.
-`net.connect` and `createConnection` are one function, as they are in node,
-and answer a socket before it is connected that says so through `connect`,
-which is the whole difference from `net/promises`, where the promise is the
-report; both take `{ port, host, noDelay, keepAlive, keepAliveInitialDelay,
-timeout }` written out as well as the positional form. `once`, `off` and
-node's `addListener` and `removeListener` aliases are built; several
-listeners on one event run in registration order. A `data` chunk is a
-`Buffer`, the same object a `Uint8Array` is under the type whose `toString`
-is the text, which is what `data += chunk` in every node program depends
-on. `write` takes a string or bytes and a callback, answers node's boolean,
-and what the kernel would not take is held and sent as the socket drains,
-with `drain` when it has; `end` waits for those bytes before the FIN and
-`finish` says it went. `pause` and `resume` take the socket off the poller's
-read side and back; `setNoDelay`, `setKeepAlive` and `setTimeout` reach the
-descriptor and the idle clock, `timeout` firing and nothing else; `close`
-carries `hadError`; and `bytesRead`, `bytesWritten`, `readyState`,
-`connecting`, `pending` and `destroyed` are the readings. A name that
-resolves to several addresses is tried at each until one takes, and refused
-at all of them is node's `AggregateError`. `tests/conformance/net_server.ts`
-is a program written entirely against node's surface, which is why it is a
-conformance case rather than an extension: bun and node run the same bytes
-and all three agree.
+The handle is `runtime/stream_wrap.c`, which is node's `stream_wrap`, the
+socket half of `tcp_wrap` and `pipe_wrap`, under one type. One made without a
+descriptor gets one at `bind` or `connect`, of the family the address is; one
+that `listen`s hands each connection it accepts to `onconnection` as a handle
+of its own; a `connect` reports on a later turn however soon the kernel
+finished, as libuv's does. Reads and writes are two callbacks registered once:
+the bytes the kernel has are read into a buffer sized by `FIONREAD` and pushed,
+and a write is tried on the spot and queued only where the kernel did not take
+all of it, flushed in gathering writes. `close` takes a callback the loop runs
+in its close phase, after the check phase, which is where a socket's `close`
+event is in node. An open handle keeps the process up until it is closed or
+`unref`'d whether or not it is being read, which is node's rule for a socket
+(a paused one included, measured), and the poller's registration is only how
+it is woken. A child's piped descriptors are the same class over handles
+opened on the descriptor, as node's are `net.Socket`s over `Pipe`s.
+
+What the class does is node's function for function: `connect` resolves a name
+through `dns.lookup` and with `autoSelectFamily` tries every address, the
+families interleaved, `autoSelectFamilyAttemptTimeout` apart, and refused at
+all of them is node's `AggregateError` with the first one's code; a write
+before the connection is up waits for it; `setTimeout` is an unref'd timer
+every read and write refreshes; `end` is a `shutdown` after the queue, and
+`resetAndDestroy` closes with an RST. Errors are node's `ErrnoException`,
+`ExceptionWithHostPort` and `UVExceptionWithHostPort`, built in
+`runtime/sys.c` from libuv's table. `tests/conformance/net_server.ts` is a
+program written entirely against node's surface, which is why it is a
+conformance case rather than an extension: bun and node run the same bytes and
+all three agree.
+
+Measured on 2026-10-29 on the Linux workstation with `benchmarks/net/run.sh`,
+a 512-byte echo moving 40 MiB through one connection: tsllvm 263 ms, bun 437,
+node 377. The C event socket this replaced ran the same program in 224, and
+the difference is user-space work, 543 million instructions against 193:
+node's own stream bookkeeping per chunk on each side (`afterWrite` and
+`maybeReadMore` on a tick, a task record and a closure each), which the C loop
+did not do. Those are compiler mechanisms to find, [optimisations.md](optimisations.md)'s
+kind, rather than a second socket.
 
 `net.isIP`, `isIPv4` and `isIPv6` are pure text and live in `runtime/addr.c`,
 a unit of its own because none of it opens a descriptor. A helper defined in
@@ -135,9 +143,9 @@ afterwards was a segmentation fault rather than a wrong answer.
 
 `runtime/emitter.c` is the half of `node:events` that has nothing to do with
 what is emitting: a list per event, appended in registration order, with
-`once`, `off` and the standard's handler attribute. `net.Socket` was the first
-to need it, `dgram.Socket` was the second, and the second is the reason it is a
-unit of its own rather than a copy: three emitters keeping their own lists
+`once`, `off` and the standard's handler attribute. `node:net`'s C socket was
+the first to need it, `dgram.Socket` was the second, and the second is the
+reason it is a unit of its own rather than a copy: three emitters keeping their own lists
 would be three places for the rules below to stop agreeing. What stays with
 each emitter is which events it has and when they fire, both of which are
 irreducibly its own; `net`'s read loop and `dgram`'s `rinfo` are not the same
@@ -214,8 +222,8 @@ row is a surface, a name, which spelling it is, a rule for the parameter types
 and the runtime helper that stores the listener:
 
 ```
-args "net.Socket.prototype" {
-    data(Bytes) = "ts_socket_on_data";
+args "dgram.Socket.prototype" {
+    message(Buffer, (Rec<RemoteInfo>)) = "ts_udp_on_message";
     ...
 }
 dom "WebSocket.prototype" {
@@ -248,14 +256,12 @@ signature, and emits a call to the row's helper with the emitter, the closure,
 the mode and the counting pair for whichever parameter is a record, which the
 runtime needs because it builds that value and cannot name the shape it built.
 Nothing about sockets is in it, so `dgram.Socket` and `http.Server` register
-listeners exactly as `net.Socket` does, each contributing rows rather than a
-copy of the code.
+listeners the same way, each contributing rows rather than a copy of the code.
 
 Two refusals fall out of the design and both name what they refuse. A name
 that is not one of the surface's is a compile error listing the ones that are:
-`s.on("frobnicate", ...)` on a `net.Socket` answers "`net.Socket` has no
-`frobnicate` event. One of `data`, `end`, `close`, `error`, `drain`,
-`connect`". And **the event name has to be a literal**: `s.on(name, ...)` with
+`s.on("frobnicate", ...)` on a `dgram.Socket` answers "`dgram.Socket` has no
+`frobnicate` event. One of `message`, `listening`, `close`, `error`". And **the event name has to be a literal**: `s.on(name, ...)` with
 `name` a variable answers "an event name has to be written out here, because
 it is what decides the listener's parameters", followed by the same list. A
 computed name has no decidable listener signature, which is the rule the rest
@@ -446,11 +452,13 @@ at the point the program wants one. `writeHead` takes all three of node's
 shapes, a status, a status and a reason, and either with an object of headers
 written out at the call.
 
-`req.socket` and `res.socket` are one `net.Socket` per connection, a view
-over the descriptor the server keeps owning: its addresses, its options and
-`destroy` are the connection's, its `close` fires when the connection goes,
-and reading or writing through it is refused by name, the server owning the
-readiness. `close()` on the server is node's: no more connections are
+`req.socket` and `res.socket` are one socket per connection, a view over the
+descriptor the server keeps owning rather than `lib/node/net.ts`'s class: its
+addresses, its options, `setTimeout` and `destroy` are the connection's, its
+`close` fires when the connection goes, and reading, writing, `pause`, `ref`
+and the byte counts are refused by name while compiling, the server owning
+the readiness. That view is the one socket left that is not `net.Socket`, and
+it goes when the server is built on that class. `close()` on the server is node's: no more connections are
 accepted, the idle ones close now and the busy ones once they have answered,
 and `close` fires when the last has gone, which the callback is a one-time
 listener for; `closeAllConnections` and `closeIdleConnections` are the two
@@ -919,9 +927,8 @@ the absent ones where node prints nothing. NAPTR is the same question asked
 about `replacement`. A TCP retry for a truncated answer is not built either; a
 truncated answer is `EBADRESP`.
 
-A `net.Socket` lacks `ref`, `unref`, `setEncoding` (refused for the reason
-`IncomingMessage`'s is) and a Unix domain `path`; `allowHalfOpen` is refused
-with why.
+`node:net`'s `BlockList`, `SocketAddress` and node 26's `BoundSocket` are not
+built, and the ledger has what else is missing.
 
 `EventEmitterAsyncResource` and the `EventTarget` halves of `once`, `on` and
 `getEventListeners` are not built; `node:events` is otherwise whole.
@@ -945,11 +952,12 @@ location, and there is no script.
 node's does by construction rather than by adapter. The builtin streams sit on
 it the way node's sit on theirs: `fs.ReadStream` over `tsllvm:internal/fd`, a
 zlib stream over `tsllvm:internal/zlib`'s engine, and a child's piped
-descriptors as a `Socket` (`lib/node/internal/stream_wrap.ts`) over
-`runtime/stream_wrap.c`, node's `stream_wrap`: a descriptor read and written
-by two callbacks registered once, a write tried on the spot and queued only
-where the kernel did not take it, and a queue flushed in gathering writes.
-`net.Socket` is still the table's and is the next to move onto that handle.
+descriptors and `node:net` itself as `net.Socket` over `runtime/stream_wrap.c`.
+What still holds a socket of its own is `node:http`'s server: `req.socket` is
+a view over the connection `runtime/http.c` owns, the type `Ty::NetSocket`
+with the members a view can answer and the rest refused by name, and it goes
+when the server is built on `net.Socket`, which is
+[the plan](../plans/node-http.md)'s next step.
 
 HTTP/3 is [http.md](http.md)'s, and the part of it that is this area's is the
 UDP path: `runtime/dgram.c` opens and polls `SOCK_DGRAM`, so the descriptor

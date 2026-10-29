@@ -677,12 +677,10 @@ it is the same program written against node's own `net` under the gate's
 checks it, and `just conformance` compares the extension against whichever
 engine can run it.
 
-Node's own `net` is built as well now, as an event surface over the same
-`TsWatch`: `createServer`, `connect`, `net.Server` and `net.Socket`, with the
-listener lists in a side allocation a promise-shaped socket never carries. A
-socket is one shape or the other, since a standing `data` listener is a read
-that never finishes, and `read(buf)` on the same socket is refused by the rule
-that already refuses two reads. [network.md](network.md) is that half, and
+Node's own `net` is node's `net.js` in `lib/node/net.ts`, a `Duplex` over
+`runtime/stream_wrap.c` rather than over a `TsWatch`; [network.md](network.md)
+is that half. The watcher's event side is left only as `req.socket` on
+`node:http`'s server, a view over the connection `runtime/http.c` owns.
 [crypto.md](crypto.md) is TLS, which is a table of three functions the watcher
 calls instead of `recv` and `send` rather than a second kind of socket.
 

@@ -291,15 +291,49 @@ copy that is only read borrows its source. A typed `push` is 2.13 G instructions
 for the loop where it was 2.82, and a typed `emit` 2.7 ns. Left: the rest
 tuple, the counted slot an emit reads back, and `any` chunks.
 
-The order: those four against the three loops above, until `push` and
+The order was those four against the three loops above, until `push` and
 `write` are at a C loop's cost, then the TCP handle and `lib/node/net.ts`,
-then HTTP on it, holding `benchmarks/todo/soak.sh` and the `performance`
-group's instructions where they are.
+then HTTP on it. The handle and `net.ts` landed first (section 3); HTTP on it
+is next, holding `benchmarks/todo/soak.sh` and the `performance` group's
+instructions where they are, with the per-chunk costs measured there.
 
 ## 3. `node:net` and `node:tls`
 
-- `net.Socket` as a `Duplex`: `ref`, `unref`, `setEncoding`, a Unix domain
-  `path`, `allowHalfOpen`.
+Landed on 2026-10-29, ahead of the stream-speed items above because the rest
+of the stack waits on it: `lib/node/net.ts` is node's `net.js` and
+`stream_base_commons.js` over `runtime/stream_wrap.c`, which grew `tcp_wrap`
+and `pipe_wrap`'s socket half (bind, listen and accept, connect, names,
+options, type of service, `ref`, an RST, and `close` run in the loop's close
+phase). Unix domain sockets, `allowHalfOpen`, `setEncoding`, `unref`,
+`pauseOnConnect` and `maxConnections` with `drop` are held to node by
+`net_socket_options.ts` and `net_unix_socket.ts`; `autoSelectFamily`'s race
+over several addresses, `signal` and `fd` are ported and not yet held by a
+fixture. Child stdio is the same class.
+The C event server and client and `Ty::NetServer` are deleted; `net.c`'s
+event half is only `req.socket` now. The ledger reads `node:net` 46 of 55.
+
+Found on the way and fixed, each with a fixture: `??` and `||` typed their
+right by the left alone (`coalesce_wider_context.ts`); a default import of a
+`lib/node/` module and `NodeJS.ErrnoException` from node's declarations were
+not read as node's builtins are (`net_write_before_connect.ts`,
+`errno_exception_callback.ts`); `new ns.Class()` found a table surface of the
+same dotted name first; a builtin member imported and exported again was a
+variable (`net_is_ip_values.ts`); the nested waits each spelled liveness out
+and two lost the close queue, and a pump that ran only ticks slept on a
+settled promise (`await_listening.ts`); stream handles were never woken on
+wasip2, being routed only where `child_process` exists; and `stream_wrap.c`
+did not compile on Linux at all (`msg_iovlen`).
+
+Measured the same day on the Linux workstation, `benchmarks/net/run.sh`:
+tsllvm 263 ms, bun 437, node 377. The C event socket ran it in 224 on the same
+machine, with 193 million user instructions against 543: the difference is
+node's per-chunk stream bookkeeping (`afterWrite` and `maybeReadMore` ticks, a
+task and a closure each, `Readable.read`), which is the list above.
+
+Left:
+
+- `BlockList`, `SocketAddress` and node 26's `BoundSocket`;
+  `Server[Symbol.asyncDispose]` read as a value.
 - `tls.createServer` and `secureConnection`, `new TLSSocket(socket)`,
   `requestCert`, `SNICallback`, `minVersion` and `maxVersion`, `session`
   resumption offered, `getCiphers` and the constants.
