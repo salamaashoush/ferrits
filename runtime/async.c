@@ -1596,9 +1596,8 @@ void ts_promise_holds(TsPromise *p, const TsElemOps *made, const TsElemOps *held
 // and so does an executor that never calls its resolve. Node calls this an
 // unfinished top-level await and exits 13 without a message, which is what
 // `tests/divergent/unsettled_await.ts` pins.
-// Defined with the timer heap below, and needed here: `await_settled` asks
-// whether anything can still settle what it is waiting for, and a cancelled
-// timer is not one of the things that can.
+// Defined with the timer heap below, and needed before it: a cancelled timer
+// is not one of the things that can still happen.
 static int64_t timers_live(TsLoop *lp);
 static double source_delay(TsLoop *lp);
 
@@ -1609,11 +1608,12 @@ static int immediates_live(TsLoop *lp);
 static int run_one_immediate(TsLoop *lp);
 static void open_check_phase(TsLoop *lp);
 
-// Nothing ready, no tick queued, no timer and nothing watched means no input
-// can ever settle. The tick queue was left out of that list at every one of the
-// five places it is asked, so `await new Promise(done =>
-// process.nextTick(done))` decided the program had deadlocked and exited 13
-// without a word: a queued tick is work, and it is the work that settles it.
+// Nothing that can still happen means no input can ever settle, and that is
+// `tsi_loop_alive` wherever it is asked. Each wait used to spell the list out
+// for itself, and each copy lost something: the tick queue, so `await new
+// Promise(done => process.nextTick(done))` exited 13 without a word, and a
+// close callback, so a socket closed after the turn's close phase never heard
+// `close` and the `await` on it never settled.
 #if TS_BROWSER
 #include "browser/host.h"
 void ts_loop_pump(double ms);
@@ -1656,17 +1656,14 @@ TS_WEB_EXPORT("tsllvm_stack_alloc") uint32_t tsi_web_stack_alloc(uint32_t size) 
 static int watched_live(const TsLoop *lp) { return lp->poll.watched > lp->poll.weak; }
 
 static void await_settled(TsPromise *p) {
-  TsLoop *lp = cur_loop();
   while (!p->state) {
 #if TS_BROWSER
-    if (!web_nested_wait(lp)) {
+    if (!web_nested_wait(cur_loop())) {
       if (p->state) break;
       exit(13);
     }
 #else
-    if (!lp->tick_head && !lp->ready_head && !immediates_live(lp) && !timers_live(lp)
-        && !watched_live(lp) && !lp->handles && !tsi_pool_outstanding(&lp->pool))
-      exit(13);
+    if (!tsi_loop_alive()) exit(13);
     pump_once(1);
 #endif
   }
@@ -2144,7 +2141,7 @@ static void tag_dup(void *t) {
     default: ts_watch_dup(t); break;
 #endif
     case TS_OBJ_READLINE: ts_readline_dup(t); break;
-#if TS_HAS_CHILD
+#if TS_HAS_SOCKETS
     case TS_OBJ_STREAM_WRAP: ts_stream_wrap_dup(t); break;
 #endif
   }
@@ -2160,7 +2157,7 @@ static void tag_drop(void *t) {
     default: ts_watch_drop(t); break;
 #endif
     case TS_OBJ_READLINE: ts_readline_drop(t); break;
-#if TS_HAS_CHILD
+#if TS_HAS_SOCKETS
     case TS_OBJ_STREAM_WRAP: ts_stream_wrap_drop(t); break;
 #endif
   }
@@ -2189,7 +2186,7 @@ static void deliver(TsPollEvent *evs, int n) {
       case TS_OBJ_PROC_SIGNAL: tsi_procsig_ready(evs[i].tag, evs[i].what); break;
 #endif
       case TS_OBJ_READLINE: tsi_readline_ready(evs[i].tag, evs[i].what); break;
-#if TS_HAS_CHILD
+#if TS_HAS_SOCKETS
       case TS_OBJ_STREAM_WRAP: tsi_stream_wrap_ready(evs[i].tag, evs[i].what); break;
 #endif
 #if defined(__linux__)
@@ -2304,6 +2301,12 @@ static void pump_once(int block) {
   // until the microtasks are exhausted. Draining it before every microtask ran
   // a tick queued *inside* one ahead of a `then` queued beside it, which is
   // node's order at the top of a turn and not after an `await`.
+  // Whether a tick ran, which is progress for the same reason a completion is
+  // below: the tick may have settled what the caller waits on, so the caller
+  // looks before this waits. `await new Promise(done => server.listen(0, done))`
+  // at a module's top level slept on the listening socket with the promise
+  // settled by the `listening` tick.
+  int ticked = 0;
   for (;;) {
     if (!lp->in_micro) {
       while (lp->tick_head) {
@@ -2311,6 +2314,7 @@ static void pump_once(int block) {
         lp->tick_head = t->next;
         if (!lp->tick_head) lp->tick_tail = NULL;
         enter_as(t, 1);
+        ticked = 1;
       }
     }
     if (lp->ready_head) {
@@ -2358,12 +2362,10 @@ static void pump_once(int block) {
   // happened only sometimes, because a loop that stole the work instead ran
   // `done` and returned before it could reach the wait, and it could not
   // happen at all while the only thing a completion did was settle.
-  if (ran) return;
+  if (ran || ticked) return;
   if (run_one_closing(lp)) return;
   if (finish_source_turn(lp)) return;
-  if (!lp->tick_head && !immediates_live(lp) && !timers_live(lp) && !watched_live(lp)
-      && !lp->handles && !tsi_pool_outstanding(&lp->pool))
-    return;
+  if (!tsi_loop_alive()) return;
   if (run_one_source(lp)) {
     lp->source_phase = SOURCE_POLL;
     return;
@@ -2964,7 +2966,6 @@ TsPromise *ts_promise_race(TsArray *ps, const TsElemOps *value_ops) {
 // that is a layout only the compiler knows, so building it is left to the
 // caller. This only says which input won, or that none did.
 int64_t ts_promise_any_wait(TsArray *ps) {
-  TsLoop *lp = cur_loop();
   // Still a nested pump, and the last of the four that is. What `any` answers
   // is an index, because the `AggregateError` it rejects with is a layout only
   // the compiler knows, so the wait and the value it produces are on two sides
@@ -2975,14 +2976,12 @@ int64_t ts_promise_any_wait(TsArray *ps) {
   group_arm(g);
   while (!g->good && g->pending > 0) {
 #if TS_BROWSER
-    if (!web_nested_wait(lp)) {
+    if (!web_nested_wait(cur_loop())) {
       if (g->good || g->pending == 0) break;
       exit(13);
     }
 #else
-    if (!lp->tick_head && !lp->ready_head && !immediates_live(lp) && !timers_live(lp)
-        && !watched_live(lp) && !lp->handles && !tsi_pool_outstanding(&lp->pool))
-      exit(13);
+    if (!tsi_loop_alive()) exit(13);
     pump_once(1);
 #endif
   }
@@ -4458,7 +4457,6 @@ static void group_cancel(TsGroup *g) {
 // would let the siblings run to the end before noticing, which is the same as
 // not cancelling them at all.
 static int32_t group_wait(TsGroup *g, int stop_on_error) {
-  TsLoop *lp = cur_loop();
   for (;;) {
     int32_t pending = 0;
     for (int32_t i = 0; i < g->nkids; i++) {
@@ -4467,13 +4465,13 @@ static int32_t group_wait(TsGroup *g, int stop_on_error) {
     }
     if (!pending) return -1;
 #if TS_BROWSER
-    if (!web_nested_wait(lp)) {
+    if (!web_nested_wait(cur_loop())) {
       int32_t still = 0;
       for (int32_t i = 0; i < g->nkids; i++) still += !g->kids[i]->state;
       if (still) exit(13);
     }
 #else
-    if (!lp->ready_head && !lp->timers) exit(13);
+    if (!tsi_loop_alive()) exit(13);
     pump_once(1);
 #endif
   }
