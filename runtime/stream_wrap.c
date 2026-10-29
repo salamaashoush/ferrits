@@ -15,8 +15,17 @@
 // poller takes a reference while the descriptor is registered, so a handle
 // with a read outstanding stays alive with nobody else holding it, as node's
 // does.
+//
+// The same handle is node's `tcp_wrap` and the socket half of `pipe_wrap`:
+// one made without a descriptor gets one at `bind` or `connect`, of the
+// family the address names, and one that `listen`s hands each connection it
+// accepts to `onconnection` as a handle of its own. An open handle keeps the
+// process up whether or not it is being read, which is node's rule for a
+// socket, until it is closed or `unref`'d; the poller's registration is only
+// how it is woken.
 #include "stream_wrap.h"
 
+#include "addr.h"
 #include "async.h"
 #include "collections.h"
 #include "poll.h"
@@ -24,12 +33,16 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 // libuv's end of file, which `onread` is handed where node's is.
@@ -60,14 +73,40 @@ struct TsStreamWrap {
   // A socket is written with `send` and `MSG_NOSIGNAL`, so a reader that has
   // gone is `EPIPE` rather than a `SIGPIPE` that kills this process.
   int32_t socket;
+  // The descriptor is a listening socket: readiness is a connection to
+  // accept, handed to `onconnection`.
+  int32_t listening;
+  // A `connect` the kernel has not finished, which writability reports.
+  int32_t connecting;
+  // What a `connect` finished with, held for the turn it is reported on.
+  int32_t connect_status;
+  // Whether this handle holds the loop up, which an open one does until it
+  // is `unref`'d.
+  int32_t held;
+  int32_t unrefed;
+  // `AF_UNIX` for a pipe, which is made at `bind` or `connect` like a TCP
+  // socket is, and the family the descriptor was made for otherwise.
+  int32_t family;
   double bytes_read;
   double bytes_written;
   void *onread;
   void *onwrite;
   void *onshutdown;
+  void *onconnection;
+  void *onconnect;
+  // What `close` was handed, run in the close phase of the turn it closed in.
+  void *onclose;
   // The write the kernel did not take whole, the one `onwrite` is owed.
   SwWrite *head;
   SwWrite *tail;
+  // What the last `getsockname` and `getpeername` answered, read back by
+  // the accessors below so one call answers address, port and family.
+  char local[INET6_ADDRSTRLEN];
+  char peer[INET6_ADDRSTRLEN];
+  int32_t local_port;
+  int32_t peer_port;
+  int32_t local_family;
+  int32_t peer_family;
 };
 
 // Each held across its call, which may register another in its place and let
@@ -101,9 +140,15 @@ static void sw_queue_free(TsStreamWrap *h) {
   h->tail = NULL;
 }
 
+static void sw_unhold_loop(TsStreamWrap *h) {
+  if (h->held && !h->unrefed) tsi_loop_unref();
+  h->held = 0;
+}
+
 static void sw_let_go(TsStreamWrap *h) {
   if (h->fd >= 0) close(h->fd);
   h->fd = -1;
+  sw_unhold_loop(h);
   sw_queue_free(h);
 }
 
@@ -115,8 +160,8 @@ void ts_stream_wrap_drop(void *p) {
     rc_fail("drop of a stream handle already freed", h);
 #endif
   if (--h->rc > 0) return;
-  void *fs[3] = {h->onread, h->onwrite, h->onshutdown};
-  for (int i = 0; i < 3; i++) {
+  void *fs[6] = {h->onread, h->onwrite, h->onshutdown, h->onconnection, h->onconnect, h->onclose};
+  for (int i = 0; i < 6; i++) {
     if (fs[i]) ts_closure_drop(fs[i]);
   }
   sw_let_go(h);
@@ -125,35 +170,69 @@ void ts_stream_wrap_drop(void *p) {
 
 TS_ELEM_OPS(ts_elem_stream_wrap, void, ts_stream_wrap_dup, ts_stream_wrap_drop);
 
-TsStreamWrap *tsi_stream_wrap_new(int fd) {
+static void sw_nonblock(int fd) {
   int fl = fcntl(fd, F_GETFL, 0);
   if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+  int fd_fl = fcntl(fd, F_GETFD, 0);
+  if (fd_fl >= 0) fcntl(fd, F_SETFD, fd_fl | FD_CLOEXEC);
+}
+
+static void sw_socket_opts(int fd) {
+#ifdef SO_NOSIGPIPE
+  setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &(int){1}, sizeof(int));
+#else
+  (void)fd;
+#endif
+}
+
+static TsStreamWrap *sw_alloc(int fd, int32_t family) {
   TsStreamWrap *h = ts_alloc((int64_t)sizeof(TsStreamWrap));
   memset(h, 0, sizeof *h);
   h->rc = 1;
   h->kind = TS_OBJ_STREAM_WRAP;
   h->fd = fd;
+  h->family = family;
+  h->held = 1;
+  tsi_loop_ref();
+  return h;
+}
+
+TsStreamWrap *tsi_stream_wrap_new(int fd) {
+  sw_nonblock(fd);
+  TsStreamWrap *h = sw_alloc(fd, 0);
   struct stat st;
   h->socket = fstat(fd, &st) == 0 && S_ISSOCK(st.st_mode);
-#ifdef SO_NOSIGPIPE
-  if (h->socket) setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &(int){1}, sizeof(int));
-#endif
+  if (h->socket) sw_socket_opts(fd);
   return h;
 }
 
 TsStreamWrap *ts_stream_wrap_open(double fd) { return tsi_stream_wrap_new((int)fd); }
+
+// `new TCP()` and `new Pipe()`: no descriptor until `bind` or `connect` says
+// which family it is for.
+TsStreamWrap *ts_tcp_wrap_new(void) {
+  TsStreamWrap *h = sw_alloc(-1, 0);
+  h->socket = 1;
+  return h;
+}
+
+TsStreamWrap *ts_pipe_wrap_new(void) {
+  TsStreamWrap *h = sw_alloc(-1, AF_UNIX);
+  h->socket = 1;
+  return h;
+}
 
 // What the poller should hold: readable while reading, writable while a
 // write is queued. The registration takes a reference of its own.
 static void sw_sync(TsStreamWrap *h) {
   int want = 0;
   if (h->fd >= 0 && !h->closed) {
-    if (h->reading) want |= TS_POLL_READ;
-    if (h->head) want |= TS_POLL_WRITE;
+    if (h->reading || h->listening) want |= TS_POLL_READ;
+    if (h->head || h->connecting) want |= TS_POLL_WRITE;
   }
   if (want == h->mask) return;
   int was = h->mask;
-  if (!tsi_loop_watch(h->fd >= 0 ? h->fd : 0, was, want, h)) return;
+  if (!tsi_loop_watch_weak(h->fd >= 0 ? h->fd : 0, was, want, h)) return;
   h->mask = want;
   if (!was) ts_stream_wrap_dup(h);
   else if (!want) ts_stream_wrap_drop(h);
@@ -238,19 +317,24 @@ static void sw_readable(TsStreamWrap *h) {
 #define SW_IOV 64
 
 // One gathering write, `MSG_NOSIGNAL` on a socket: what the kernel took, zero
-// where it took nothing for now, or a negative errno.
+// where it took nothing for now, or a negative errno. WASI has no signal to
+// suppress and no `sendmsg`, so a socket there is written as a descriptor is.
 static ssize_t sw_gather(TsStreamWrap *h, struct iovec *iov, int count) {
   for (;;) {
     ssize_t w;
+#if defined(__wasi__)
+    w = writev(h->fd, iov, count);
+#else
     if (h->socket) {
       struct msghdr m;
       memset(&m, 0, sizeof m);
       m.msg_iov = iov;
-      m.msg_iovlen = count;
+      m.msg_iovlen = (__typeof__(m.msg_iovlen))count;
       w = sendmsg(h->fd, &m, MSG_NOSIGNAL);
     } else {
       w = writev(h->fd, iov, count);
     }
+#endif
     if (w >= 0) {
       h->bytes_written += (double)w;
       return w;
@@ -461,13 +545,55 @@ static void sw_cancelled(void *ctx) {
   if (h->onwrite) sw_call_status(h->onwrite, -ECANCELED);
 }
 
-// `close`: the descriptor goes now and nothing is read or written again. A
-// write that was waiting is cancelled, and hears so on a later turn as a
-// libuv request cancelled by `uv_close` tells node's.
-void ts_stream_wrap_close(TsStreamWrap *h) {
+static void sw_call_void(void *closure) {
+  ts_obj_dup(closure);
+  const TsClosureRef *f = closure;
+  ((void (*)(void *, int64_t))f->code)(f->env, 0);
+  ts_closure_drop(closure);
+}
+
+static void sw_closed(void *ctx) {
+  TsStreamWrap *h = ctx;
+  void *cb = h->onclose;
+  h->onclose = NULL;
+  if (cb) {
+    sw_call_void(cb);
+    ts_closure_drop(cb);
+  }
+  ts_stream_wrap_drop(h);
+}
+
+static void sw_close_discard(void *ctx) {
+  TsStreamWrap *h = ctx;
+  void *cb = h->onclose;
+  h->onclose = NULL;
+  if (cb) ts_closure_drop(cb);
+  ts_stream_wrap_drop(h);
+}
+
+static void sw_close_now(TsStreamWrap *h);
+
+// `close(callback)`: the descriptor goes now and nothing is read or written
+// again, and the callback runs in the close phase of this turn, after the
+// check phase, which is where `uv_close`'s runs node's. A write that was
+// waiting is cancelled, and hears so on a later turn as a libuv request
+// cancelled by `uv_close` tells node's.
+void ts_stream_wrap_close(TsStreamWrap *h, void *cb) {
+  if (h->closed) return;
+  if (cb) {
+    sw_set(&h->onclose, cb);
+    ts_stream_wrap_dup(h);
+    tsi_loop_closing(sw_closed, sw_close_discard, h);
+  }
+  sw_close_now(h);
+}
+
+static void sw_close_now(TsStreamWrap *h) {
   if (h->closed) return;
   h->closed = 1;
   h->reading = 0;
+  h->listening = 0;
+  h->connecting = 0;
   int waiting = 0;
   for (SwWrite *w = h->head; w; w = w->next) waiting |= w->report;
   sw_sync(h);
@@ -488,31 +614,338 @@ double ts_stream_wrap_queue_size(TsStreamWrap *h) {
   return n;
 }
 
+// ------------------------------------------------------------ the socket half
+//
+// node's `TCP` and `Pipe` methods. Each answers 0 or a negative errno as
+// libuv's do; a `connect` reports through its callback on a later turn
+// whether the kernel finished it at once or not, which is libuv's order.
+
+typedef union SwAddr {
+  struct sockaddr sa;
+  struct sockaddr_in in;
+  struct sockaddr_in6 in6;
+  struct sockaddr_un un;
+} SwAddr;
+
+// The descriptor `bind` or `connect` needs, made the first time one is
+// asked for.
+static int sw_ensure_socket(TsStreamWrap *h, int family) {
+  if (h->closed) return -EBADF;
+  if (h->fd >= 0) return 0;
+  int fd = socket(family, SOCK_STREAM, 0);
+  if (fd < 0) return -errno;
+  sw_nonblock(fd);
+  sw_socket_opts(fd);
+  h->fd = fd;
+  h->family = family;
+  return 0;
+}
+
+static int sw_inet(TsString *host, double port, SwAddr *a, socklen_t *len) {
+  TsSockAddr ss;
+  if (!tsi_addr_parse(host, (int32_t)port, &ss, len)) return -EINVAL;
+  memset(a, 0, sizeof *a);
+  memcpy(a, &ss, *len);
+  return 0;
+}
+
+// WASI has no Unix domain sockets, so a pipe there is `EAFNOSUPPORT` at the
+// `bind` or `connect` that names one, which is what a platform without the
+// family answers node.
+static int sw_unix(TsString *path, SwAddr *a, socklen_t *len) {
+#if defined(__wasi__)
+  (void)path;
+  (void)a;
+  (void)len;
+  return -EAFNOSUPPORT;
+#else
+  memset(a, 0, sizeof *a);
+  a->un.sun_family = AF_UNIX;
+  const char *p = ts_str_flatten(path);
+  if ((size_t)path->len >= sizeof a->un.sun_path) return -ENAMETOOLONG;
+  memcpy(a->un.sun_path, p, (size_t)path->len);
+  *len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + (size_t)path->len + 1);
+  return 0;
+#endif
+}
+
+// The two flags node passes, `UV_TCP_IPV6ONLY` and `UV_TCP_REUSEPORT`.
+#define SW_IPV6ONLY 1
+#define SW_REUSEPORT 2
+
+// `bind(address, port, flags)`, the family read off the address. A server
+// rebinds a port in `TIME_WAIT`, as libuv lets every TCP bind.
+double ts_tcp_wrap_bind(TsStreamWrap *h, TsString *host, double port, double flags) {
+  SwAddr a;
+  socklen_t len;
+  int err = sw_inet(host, port, &a, &len);
+  if (err) return err;
+  err = sw_ensure_socket(h, a.sa.sa_family);
+  if (err) return err;
+  if (h->family != a.sa.sa_family) return -EINVAL;
+  int one = 1;
+  setsockopt(h->fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  if (a.sa.sa_family == AF_INET6) {
+    int only = ((int)flags & SW_IPV6ONLY) ? 1 : 0;
+    setsockopt(h->fd, IPPROTO_IPV6, IPV6_V6ONLY, &only, sizeof only);
+  }
+#ifdef SO_REUSEPORT
+  if ((int)flags & SW_REUSEPORT) setsockopt(h->fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+#endif
+  if (bind(h->fd, &a.sa, len) != 0) return -errno;
+  return 0;
+}
+
+double ts_pipe_wrap_bind(TsStreamWrap *h, TsString *path) {
+  SwAddr a;
+  socklen_t len;
+  int err = sw_unix(path, &a, &len);
+  if (err) return err;
+  err = sw_ensure_socket(h, AF_UNIX);
+  if (err) return err;
+  if (bind(h->fd, &a.sa, len) != 0) return -errno;
+  return 0;
+}
+
+// `fchmod(mode)` on a bound pipe, node's `readableAll` and `writableAll`:
+// the mode is libuv's two bits, read for owner, group and others alike.
+double ts_pipe_wrap_fchmod(TsStreamWrap *h, double mode) {
+  if (h->fd < 0) return -EBADF;
+#if defined(__wasi__)
+  (void)mode;
+  return -EAFNOSUPPORT;
+#else
+  SwAddr a;
+  socklen_t len = sizeof a;
+  memset(&a, 0, sizeof a);
+  if (getsockname(h->fd, &a.sa, &len) != 0) return -errno;
+  mode_t m = 0;
+  if ((int)mode & 1) m |= S_IRUSR | S_IRGRP | S_IROTH;
+  if ((int)mode & 2) m |= S_IWUSR | S_IWGRP | S_IWOTH;
+  if (chmod(a.un.sun_path, m) != 0) return -errno;
+  return 0;
+#endif
+}
+
+// Takes every connection waiting, each a handle of its own handed to
+// `onconnection`, until the kernel has no more. An accept that fails for a
+// reason other than an empty queue is reported with the listening handle in
+// the second place, which the callee does not read.
+static void sw_accept(TsStreamWrap *h) {
+  while (h->listening && !h->closed && h->fd >= 0 && h->onconnection) {
+    int fd = accept(h->fd, NULL, NULL);
+    if (fd < 0) {
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED) return;
+      ts_obj_dup(h->onconnection);
+      const TsClosureRef *f = h->onconnection;
+      void *cb = h->onconnection;
+      ((void (*)(void *, double, void *, int64_t))f->code)(f->env, (double)-errno, h, 2);
+      ts_closure_drop(cb);
+      return;
+    }
+    sw_nonblock(fd);
+    sw_socket_opts(fd);
+    TsStreamWrap *c = sw_alloc(fd, h->family);
+    c->socket = 1;
+    void *cb = h->onconnection;
+    ts_obj_dup(cb);
+    const TsClosureRef *f = cb;
+    ((void (*)(void *, double, void *, int64_t))f->code)(f->env, 0, c, 2);
+    ts_closure_drop(cb);
+    ts_stream_wrap_drop(c);
+  }
+}
+
+double ts_stream_wrap_listen(TsStreamWrap *h, double backlog, void *cb) {
+  if (h->closed) return -EBADF;
+  if (h->fd < 0) {
+    // A TCP server that was never bound listens on a port of the kernel's
+    // choosing on every interface, as `uv_listen` does.
+    int err = sw_ensure_socket(h, h->family == AF_UNIX ? AF_UNIX : AF_INET);
+    if (err) return err;
+  }
+  if (listen(h->fd, (int)backlog) != 0) return -errno;
+  sw_set(&h->onconnection, cb);
+  h->listening = 1;
+  sw_sync(h);
+  return 0;
+}
+
+static void sw_connect_report(TsStreamWrap *h, int status) {
+  void *cb = h->onconnect;
+  h->onconnect = NULL;
+  if (!cb) return;
+  if (!h->closed) sw_call_status(cb, status);
+  ts_closure_drop(cb);
+}
+
+static void sw_connect_later(void *ctx) {
+  TsStreamWrap *h = ctx;
+  sw_connect_report(h, h->connect_status);
+}
+
+static double sw_connect(TsStreamWrap *h, const SwAddr *a, socklen_t len, void *cb) {
+  int err = sw_ensure_socket(h, a->sa.sa_family);
+  if (err) return err;
+  if (h->connecting || h->onconnect) return -EALREADY;
+  sw_set(&h->onconnect, cb);
+  int r;
+  do {
+    r = connect(h->fd, &a->sa, len);
+  } while (r != 0 && errno == EINTR);
+  if (r != 0 && errno == EINPROGRESS) {
+    h->connecting = 1;
+    sw_sync(h);
+    return 0;
+  }
+  h->connect_status = r == 0 ? 0 : -errno;
+  ts_stream_wrap_dup(h);
+  tsi_defer(sw_connect_later, h, sw_unhold);
+  return 0;
+}
+
+double ts_tcp_wrap_connect(TsStreamWrap *h, TsString *host, double port, void *cb) {
+  SwAddr a;
+  socklen_t len;
+  int err = sw_inet(host, port, &a, &len);
+  if (err) return err;
+  return sw_connect(h, &a, len, cb);
+}
+
+double ts_pipe_wrap_connect(TsStreamWrap *h, TsString *path, void *cb) {
+  SwAddr a;
+  socklen_t len;
+  int err = sw_unix(path, &a, &len);
+  if (err) return err;
+  return sw_connect(h, &a, len, cb);
+}
+
+static void sw_connected(TsStreamWrap *h) {
+  int soerr = 0;
+  socklen_t n = sizeof soerr;
+  if (getsockopt(h->fd, SOL_SOCKET, SO_ERROR, &soerr, &n) != 0) soerr = errno;
+  h->connecting = 0;
+  sw_sync(h);
+  sw_connect_report(h, -soerr);
+}
+
+static int32_t sw_family(int af) { return af == AF_INET6 ? 6 : af == AF_INET ? 4 : 0; }
+
+static double sw_name(TsStreamWrap *h, int peer) {
+  if (h->fd < 0) return -EBADF;
+  TsSockAddr ss;
+  socklen_t len = sizeof ss;
+  memset(&ss, 0, sizeof ss);
+  int r = peer ? getpeername(h->fd, &ss.sa, &len) : getsockname(h->fd, &ss.sa, &len);
+  if (r != 0) return -errno;
+  if (ss.sa.sa_family != AF_INET && ss.sa.sa_family != AF_INET6) return -EINVAL;
+  if (peer) {
+    tsi_addr_text(&ss, h->peer, sizeof h->peer, &h->peer_port);
+    h->peer_family = sw_family(ss.sa.sa_family);
+  } else {
+    tsi_addr_text(&ss, h->local, sizeof h->local, &h->local_port);
+    h->local_family = sw_family(ss.sa.sa_family);
+  }
+  return 0;
+}
+
+double ts_tcp_wrap_getsockname(TsStreamWrap *h) { return sw_name(h, 0); }
+double ts_tcp_wrap_getpeername(TsStreamWrap *h) { return sw_name(h, 1); }
+TsString *ts_tcp_wrap_sock_address(TsStreamWrap *h) { return ts_str_new_lit(h->local); }
+TsString *ts_tcp_wrap_peer_address(TsStreamWrap *h) { return ts_str_new_lit(h->peer); }
+double ts_tcp_wrap_sock_port(TsStreamWrap *h) { return h->local_port; }
+double ts_tcp_wrap_peer_port(TsStreamWrap *h) { return h->peer_port; }
+double ts_tcp_wrap_sock_family(TsStreamWrap *h) { return h->local_family; }
+double ts_tcp_wrap_peer_family(TsStreamWrap *h) { return h->peer_family; }
+
+double ts_tcp_wrap_set_no_delay(TsStreamWrap *h, int32_t on) {
+  if (h->fd < 0) return -EBADF;
+  int v = on ? 1 : 0;
+  if (setsockopt(h->fd, IPPROTO_TCP, TCP_NODELAY, &v, sizeof v) != 0) return -errno;
+  return 0;
+}
+
+// `setKeepAlive(enable, delay)`, the delay in seconds as node hands it over.
+double ts_tcp_wrap_set_keep_alive(TsStreamWrap *h, int32_t on, double delay) {
+  if (h->fd < 0) return -EBADF;
+  int v = on ? 1 : 0;
+  if (setsockopt(h->fd, SOL_SOCKET, SO_KEEPALIVE, &v, sizeof v) != 0) return -errno;
+#ifdef TCP_KEEPIDLE
+  if (on && delay > 0) {
+    int secs = (int)delay;
+    setsockopt(h->fd, IPPROTO_TCP, TCP_KEEPIDLE, &secs, sizeof secs);
+  }
+#else
+  (void)delay;
+#endif
+  return 0;
+}
+
+void ts_stream_wrap_ref(TsStreamWrap *h) {
+  if (!h->unrefed) return;
+  h->unrefed = 0;
+  if (h->held) tsi_loop_ref();
+}
+
+void ts_stream_wrap_unref(TsStreamWrap *h) {
+  if (h->unrefed) return;
+  h->unrefed = 1;
+  if (h->held) tsi_loop_unref();
+}
+
+int32_t ts_stream_wrap_has_ref(TsStreamWrap *h) { return h->held && !h->unrefed; }
+
+// `reset`: the connection goes with an RST rather than a FIN, which a zero
+// linger makes `close` send.
+// WASI has no linger to set, so there it is `ENOTSUP`, which `resetAndDestroy`
+// reports as the error it is rather than closing with a FIN instead.
+double ts_tcp_wrap_reset(TsStreamWrap *h, void *cb) {
+  if (h->fd < 0) return -EBADF;
+#if defined(__wasi__)
+  (void)cb;
+  return -ENOTSUP;
+#else
+  struct linger l = {1, 0};
+  if (setsockopt(h->fd, SOL_SOCKET, SO_LINGER, &l, sizeof l) != 0) return -errno;
+  ts_stream_wrap_close(h, cb);
+  return 0;
+#endif
+}
+
 void tsi_stream_wrap_ready(void *tag, int32_t what) {
   TsStreamWrap *h = tag;
   if (h->closed) return;
+  if (h->connecting) {
+    if (what & (TS_EV_WRITE | TS_EV_ERROR | TS_EV_EOF)) sw_connected(h);
+    return;
+  }
+  if (h->listening) {
+    if (what & (TS_EV_READ | TS_EV_ERROR)) sw_accept(h);
+    return;
+  }
   if (what & (TS_EV_WRITE | TS_EV_ERROR)) sw_writable(h);
   if ((what & (TS_EV_READ | TS_EV_EOF | TS_EV_ERROR)) && h->reading && !h->closed) sw_readable(h);
 }
 
 int32_t tsi_stream_wrap_traced(const void *p) {
   const TsStreamWrap *h = p;
-  return h->onread || h->onwrite || h->onshutdown;
+  return h->onread || h->onwrite || h->onshutdown || h->onconnection || h->onconnect || h->onclose;
 }
 
 void tsi_stream_wrap_trace(void *p, TsTrace *t) {
   TsStreamWrap *h = p;
-  void *fs[3] = {h->onread, h->onwrite, h->onshutdown};
-  for (int i = 0; i < 3; i++) {
+  void *fs[6] = {h->onread, h->onwrite, h->onshutdown, h->onconnection, h->onconnect, h->onclose};
+  for (int i = 0; i < 6; i++) {
     if (fs[i]) tsi_trace_push(t, tsi_child_of(fs[i], TS_CHILD_OBJECT));
   }
 }
 
 void tsi_stream_wrap_release(void *p) {
   TsStreamWrap *h = p;
-  void *fs[3] = {h->onread, h->onwrite, h->onshutdown};
-  h->onread = h->onwrite = h->onshutdown = NULL;
-  for (int i = 0; i < 3; i++) {
+  void *fs[6] = {h->onread, h->onwrite, h->onshutdown, h->onconnection, h->onconnect, h->onclose};
+  h->onread = h->onwrite = h->onshutdown = h->onconnection = h->onconnect = h->onclose = NULL;
+  for (int i = 0; i < 6; i++) {
     if (fs[i] && !tsi_doomed(tsi_child_of(fs[i], TS_CHILD_OBJECT))) ts_closure_drop(fs[i]);
   }
   sw_let_go(h);

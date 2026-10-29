@@ -1027,13 +1027,17 @@ function onReadableConstructed<T>(stream: Readable<T>, state: ReadableState<T>):
   if ((state.bits & kNeedReadable) !== 0) maybeReadMore(stream, state);
 }
 
+// `close` takes the `hadError` a socket passes, `net.Socket` being the
+// `Duplex` most programs listen to and the one whose map says so.
 type ReadableListener<T, E> = E extends "data"
   ? (chunk: T) => void
   : E extends "error"
     ? (err: Error) => void
-    : E extends "pause" | "resume" | "end" | "close" | "readable"
-      ? () => void
-      : (...args: any[]) => void;
+    : E extends "close"
+      ? (hadError?: boolean) => void
+      : E extends "pause" | "resume" | "end" | "readable"
+        ? () => void
+        : (...args: any[]) => void;
 
 // The listener a `data` registration holds: the stream's own chunk type where
 // the listener takes one, and the listener as written where it does not. The

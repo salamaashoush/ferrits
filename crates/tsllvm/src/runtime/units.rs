@@ -938,7 +938,6 @@ pub fn wasm_absent_vendor(w: &Wasm) -> impl Iterator<Item = &'static str> {
 pub const WASM_ABSENT: &[(&str, &str)] = &[
     ("window_sdl.c", "native SDL windows are not available in WebAssembly"),
     ("child.c", "`node:child_process`: WASI has no `fork` and no `posix_spawn`"),
-    ("stream_wrap.c", "a pipe handle: only `node:child_process` makes one, and WASI spawns nothing"),
     ("fswatch.c", "`fs.watch`: WASI has no file notification interface"),
     ("pty.c", "a pseudo-terminal: WASI has no terminal"),
     ("tui.c", "`tsllvm:tui`: WASI has no terminal to put in raw mode"),
@@ -1015,6 +1014,7 @@ pub const WASI_ABSENT_GFX: &[(&str, &str)] = &[
 /// these.
 pub const WASIP1_ABSENT: &[(&str, &str)] = &[
     ("net.c", "`node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both"),
+    ("stream_wrap.c", "`node:net`'s socket handle: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both"),
     ("dgram.c", "`node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one"),
     ("dns.c", "`node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both"),
     ("tls.c", "`node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one"),
@@ -1035,6 +1035,7 @@ pub const WASIP1_ABSENT: &[(&str, &str)] = &[
 /// (`BROWSER_ONLY`), so its unit's name is here for `http.request` alone.
 pub const BROWSER_ABSENT: &[(&str, &str)] = &[
     ("net.c", "`node:net`: a page opens no socket, and nothing in a browser lets it"),
+    ("stream_wrap.c", "`node:net`'s socket handle: a page opens no socket, and nothing in a browser lets it"),
     ("dgram.c", "`node:dgram`: a page opens no socket, and there is no UDP in a browser at all"),
     ("dns.c", "`node:dns`: a page resolves no names; a URL handed to `fetch` is the browser's to resolve"),
     ("tls.c", "`node:tls`: a page opens no socket for it to be a transform on; `https` in a URL is the browser's own"),
@@ -1179,9 +1180,10 @@ pub const RUNTIME_UNITS: [&str; 131] = [
     // `waitpid` and a poll over three descriptors belong nowhere near the
     // file layer that would otherwise have carried them.
     "child.c",
-    // node's `stream_wrap`: a descriptor read and written by callbacks, which a
-    // child's standard streams are a `Duplex` over. Its own unit because it is
-    // the handle and nothing else, the stream being TypeScript under `lib/`.
+    // node's `stream_wrap`, `tcp_wrap` and `pipe_wrap`: a descriptor read and
+    // written by callbacks, which `net.Socket` and a child's standard streams
+    // are a `Duplex` over. Its own unit because it is the handle and nothing
+    // else, the stream being TypeScript under `lib/`.
     "stream_wrap.c",
     // `perf_hooks.monitorEventLoopDelay`'s histogram: HdrHistogram's buckets
     // and the timer that fills them. Its own unit because it leaves that timer

@@ -189,6 +189,10 @@ pub struct Checker<'a> {
     pub(crate) markers: [Option<TypeId>; 3],
     pub(crate) anonymous_by_decl: FxHashMap<(Decl, Vec<SignatureId>, Vec<SignatureId>), TypeId>,
     pub options: Options,
+    /// The files a default import names the module itself of where they
+    /// export no default, which is `allowSyntheticDefaultImports` for a
+    /// CommonJS module: the host's builtins written as source.
+    pub synthetic_default: rustc_hash::FxHashSet<crate::FileId>,
     /// Set for the length of a host's tests-only narrowing query.
     pub(crate) stores_keep_declared: bool,
     pub(crate) checked_files: rustc_hash::FxHashSet<u32>,
@@ -357,6 +361,7 @@ impl<'a> Checker<'a> {
             markers: [None, None, None],
             anonymous_by_decl: FxHashMap::default(),
             options: Options::default(),
+            synthetic_default: rustc_hash::FxHashSet::default(),
             stores_keep_declared: false,
             checked_files: rustc_hash::FxHashSet::default(),
             deferred: Vec::new(),

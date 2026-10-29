@@ -52,7 +52,7 @@ await new Promise<void>((done) => {
     ));
   });
   c.on("data", (d) => {
-    raw += dec.decode(d);
+    raw += dec.decode(d as Buffer);
   });
   c.on("close", () => {
     // The head, with the one line that is never the same twice folded away.

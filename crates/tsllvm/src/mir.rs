@@ -1843,7 +1843,6 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Socket
         | Ty::Listener
         | Ty::UdpSocket
-        | Ty::NetServer
         | Ty::NetSocket
         | Ty::DgramSocket
         | Ty::HttpServer

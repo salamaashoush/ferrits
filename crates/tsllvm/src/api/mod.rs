@@ -775,7 +775,6 @@ macro_rules! t {
     ($r:expr, Socket) => { Ty::Socket };
     ($r:expr, Listener) => { Ty::Listener };
     ($r:expr, UdpSocket) => { Ty::UdpSocket };
-    ($r:expr, NetServer) => { Ty::NetServer };
     ($r:expr, NetSocket) => { Ty::NetSocket };
     ($r:expr, DgramSocket) => { Ty::DgramSocket };
     ($r:expr, HttpServer) => { Ty::HttpServer };
@@ -1093,6 +1092,7 @@ const fn min_of(kind: &str, params: &[&str]) -> usize {
         b"opt1" => 1,
         b"opt2" => 2,
         b"opt3" => 3,
+        b"opt4" => 4,
         b"prop" => 0,
         _ => params.len(),
     }
@@ -1257,6 +1257,7 @@ pub static MODULES: &[&str] = &[
     // and the `Socket` under a child's pipes are written over.
     "tsllvm:internal/process_wrap",
     "tsllvm:internal/pipe_wrap",
+    "tsllvm:internal/tcp_wrap",
     "tsllvm:internal/uv",
     "tsllvm:webcodecs/raw",
     // postgres, over the protocol rather than over libpq. Not `node:` because
@@ -1308,7 +1309,6 @@ pub static MODULE_CLASSES: &[(&str, &[&str])] = &[
         ],
     ),
     ("https", &["Agent", "Server"]),
-    ("net", &["Server", "Socket"]),
     ("ffi", &["DynamicLibrary"]),
     ("readline", &["Interface"]),
     // `Session` is node's third and this declares its surface without building

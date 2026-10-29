@@ -1972,46 +1972,28 @@ impl<'a> Infer<'a> {
         recv.clone()
     }
 
-    /// `server.listen(port[, host][, callback])`.
+    /// `server.listen(port[, host][, callback])`, or `{ port, host }` written
+    /// out with the callback after it.
     ///
-    /// Node overloads the second argument and this reads which was written,
-    /// exactly as the lowering does. The callback takes nothing: node hands it
-    /// no arguments and registers it as a one-time `listening` listener.
+    /// Node overloads the second argument: a string or a function, and a
+    /// union of the two would accept a string where the callback belongs. A
+    /// function written at the call is the callback and anything else is the
+    /// host, which is the rule `Builder::port_host_callback` applies. It has
+    /// to be the source shape rather than the type, because there is nothing
+    /// to have typed the argument against yet. The callback takes nothing:
+    /// node hands it no arguments and registers it as a one-time `listening`
+    /// listener.
     fn tc_net_listen(
         &mut self,
         recv: &Ty,
         c: &'a CallExpression<'a>,
         span: Span,
     ) -> Ty {
-        self.tc_port_host_callback(c, span, "listen");
-        recv.clone()
-    }
-
-    /// `(port[, host][, callback])`, which `listen`, `connect` and
-    /// `createConnection` all take and which a declared parameter list cannot
-    /// describe: the second argument is a string or a function, and a union of
-    /// the two would accept a string where the callback belongs.
-    ///
-    /// A function written at the call is the callback and anything else is the
-    /// host, which is the same rule the lowering applies. It has to be the
-    /// source shape rather than the type, because there is nothing to have
-    /// typed the argument against yet.
-    pub(super) fn tc_port_host_callback(
-        &mut self,
-        c: &'a CallExpression<'a>,
-        span: Span,
-        what: &str,
-    ) {
         if c.arguments.is_empty() || c.arguments.len() > 3 {
-            self.err(
-                span,
-                format!("`{what}` takes a port, and optionally a host and a callback"),
-            );
-            return;
+            self.err(span, "`listen` takes a port, and optionally a host and a callback");
+            return recv.clone();
         }
         let cb_ty = Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![], Ty::Void)));
-        // Node's other spelling, `{ port, host }` written out, which the
-        // lowering reads field by field: what it takes is checked here.
         let options = matches!(
             c.arguments[0].as_expression().map(|e| e.without_parentheses()),
             Some(Expression::ObjectExpression(_))
@@ -2022,7 +2004,7 @@ impl<'a> Infer<'a> {
                 let got = self.tc_expr(e, None);
                 if let Ty::Shape(shape) = got.inner() {
                     let fields = self.a.shapes[*shape as usize].fields.clone();
-                    if let Err(why) = crate::api::net::check_socket_options(what, &fields) {
+                    if let Err(why) = crate::api::net::check_listen_options(&fields) {
                         self.err(e.span(), why);
                     }
                 }
@@ -2036,7 +2018,7 @@ impl<'a> Infer<'a> {
             ) {
                 cb_ty.clone()
             } else if options {
-                self.err(e.span(), format!("`{what}` with its options written out takes only a callback after them"));
+                self.err(e.span(), "`listen` with its options written out takes only a callback after them");
                 continue;
             } else {
                 Ty::Str
@@ -2044,6 +2026,7 @@ impl<'a> Infer<'a> {
             let got = self.tc_expr(e, Some(&want));
             self.check_assign(e.span(), &got, &want);
         }
+        recv.clone()
     }
 
     /// What `new Worker` is handed beside its file.
@@ -5428,10 +5411,6 @@ impl<'a> Infer<'a> {
             // what is declared and not built. Reaching one of those is an
             // error naming it rather than a member that is silently not
             // there, which is the difference between a gap and a mystery.
-            if g == "net" && (prop == "connect" || prop == "createConnection") {
-                self.tc_port_host_callback(c, c.span, &prop);
-                return Ty::NetSocket;
-            }
             if let Some(entry) = crate::api::find(&g, &prop)
                 && let Some(why) = entry.lower.unbuilt(&g, &prop)
             {
@@ -6446,7 +6425,7 @@ impl<'a> Infer<'a> {
         // string or a function without making it a union, which would then
         // accept a string where the callback belongs.
         if prop == "listen"
-            && matches!(recv.inner(), Ty::NetServer | Ty::HttpServer)
+            && matches!(recv.inner(), Ty::HttpServer)
         {
             return self.tc_net_listen(&recv, c, m.span);
         }
@@ -7491,12 +7470,6 @@ impl<'a> Infer<'a> {
             if let Some(sym) = self.sym_of(id)
                 && let Some((module, member)) = self.a.imports.get(&sym).cloned()
             {
-                // `connect(port[, host][, callback])`, whose optional tail
-                // node overloads. See `tc_port_host_callback`.
-                if module == "net" && (member == "connect" || member == "createConnection") {
-                    self.tc_port_host_callback(c, c.span, &member);
-                    return Ty::NetSocket;
-                }
                 if module == "ffi" && member == "dlopen" {
                     return self.tc_ffi_dlopen(c, c.span);
                 }

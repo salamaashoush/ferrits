@@ -195,7 +195,7 @@ static inline int is_target(const TsCounted *h) {
 // handle holds the socket's `onread`, which captures the socket.
 static inline int is_web_stream(const TsCounted *h) {
   int kind = h->kind & TS_KIND_MASK;
-  return kind == TS_OBJ_STREAM || kind == TS_OBJ_WRITABLE || (TS_HAS_CHILD && kind == TS_OBJ_STREAM_WRAP);
+  return kind == TS_OBJ_STREAM || kind == TS_OBJ_WRITABLE || (TS_HAS_SOCKETS && kind == TS_OBJ_STREAM_WRAP);
 }
 
 // An array, as its count. The two share their first two fields by
@@ -253,7 +253,7 @@ static inline int traceable(const TsCounted *h) {
   case TS_OBJ_TARGET: return 1;
   case TS_OBJ_STREAM: return tsi_stream_traced(h);
   case TS_OBJ_WRITABLE: return tsi_writable_traced(h);
-#if TS_HAS_CHILD
+#if TS_HAS_SOCKETS
   case TS_OBJ_STREAM_WRAP: return tsi_stream_wrap_traced(h);
 #endif
   case TS_OBJ_MAP: return ((uint32_t)h->kind & TS_TRACED) != 0;
@@ -320,7 +320,7 @@ static void children(TsCounted *h, TsTrace *t) {
   case TS_OBJ_TARGET: tsi_target_trace(h, t); return;
   case TS_OBJ_STREAM: tsi_stream_trace(h, t); return;
   case TS_OBJ_WRITABLE: tsi_writable_trace(h, t); return;
-#if TS_HAS_CHILD
+#if TS_HAS_SOCKETS
   case TS_OBJ_STREAM_WRAP: tsi_stream_wrap_trace(h, t); return;
 #endif
   default: {
@@ -601,7 +601,7 @@ static void release_white(TsCounted *h) {
     switch (h->kind & TS_KIND_MASK) {
     case TS_OBJ_STREAM: tsi_stream_release(h); break;
     case TS_OBJ_WRITABLE: tsi_writable_release(h); break;
-#if TS_HAS_CHILD
+#if TS_HAS_SOCKETS
     default: tsi_stream_wrap_release(h); break;
 #endif
     }
@@ -630,7 +630,7 @@ static void free_white(TsCounted *h) {
     switch (h->kind & TS_KIND_MASK) {
     case TS_OBJ_STREAM: tsi_stream_free(h); break;
     case TS_OBJ_WRITABLE: tsi_writable_free(h); break;
-#if TS_HAS_CHILD
+#if TS_HAS_SOCKETS
     default: tsi_stream_wrap_free(h); break;
 #endif
     }

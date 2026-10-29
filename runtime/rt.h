@@ -357,9 +357,9 @@ static inline void ts_store_ptr(char *at, void *v) {
 // a boolean, whose element is a byte.
 #define TS_PTR ((int64_t)sizeof(void *))
 
-// Whether this build carries the units a socket, a child process or a
-// postgres connection lives in. WASI preview 1 has none of the three, so a
-// build for it leaves those units out (`WASIP1_ABSENT` in the compiler
+// Whether this build carries the units a socket, a stream handle, a child
+// process or a postgres connection lives in. WASI preview 1 has none of them,
+// so a build for it leaves those units out (`WASIP1_ABSENT` in the compiler
 // lists them), and what the loop routes to them is behind this. Preview 2
 // has `wasi:sockets`, so a build for it carries every one of them.
 #if defined(__wasip1__)

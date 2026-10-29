@@ -12,7 +12,7 @@
 import * as wrap from "tsllvm:internal/process_wrap";
 import * as uv from "tsllvm:internal/uv";
 import { EventEmitter } from "./events.ts";
-import { Socket } from "./internal/stream_wrap.ts";
+import { Socket } from "./net.ts";
 import { AbortError, NodeError, NodeRangeError, NodeTypeError, invalidArgType, invalidArgValue, outOfRange } from "./internal/errors.ts";
 
 export * from "tsllvm:internal/child_process";
@@ -261,7 +261,7 @@ export class ChildProcess extends EventEmitter<ChildProcessEventMap> {
         this.stdio.push(null);
         continue;
       }
-      const socket = new Socket(err === 0 ? handle.stdio(i) : null, i > 0);
+      const socket = new Socket({ readable: i > 0 }, err === 0 ? handle.stdio(i) : undefined);
       if (i > 0 && err === 0) {
         this._closesNeeded++;
         socket.on("close", () => maybeClose(this));

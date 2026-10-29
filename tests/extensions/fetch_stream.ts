@@ -35,7 +35,7 @@ await new Promise<void>((done) => {
   server.listen(0, "127.0.0.1", () => done());
 });
 const addr = server.address();
-const port = addr === null ? 0 : addr.port;
+const port = addr === null || typeof addr === "string" ? 0 : addr.port;
 const started = Date.now();
 const late = (): boolean => Date.now() - started > 150;
 
@@ -83,7 +83,7 @@ await new Promise<void>((done) => {
   bulk.listen(0, "127.0.0.1", () => done());
 });
 const bulkAddr = bulk.address();
-const bulkPort = bulkAddr === null ? 0 : bulkAddr.port;
+const bulkPort = bulkAddr === null || typeof bulkAddr === "string" ? 0 : bulkAddr.port;
 const large = await fetch("http://127.0.0.1:" + String(bulkPort) + "/");
 const largeBody = large.body;
 if (largeBody === null) {

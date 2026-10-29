@@ -89,6 +89,12 @@ impl<'a> Checked<'a> {
                     && let Some(Some(to)) = file_of.get(*to as usize)
                 {
                     resolutions.insert((*from, spec.clone()), *to);
+                    // node's builtins are CommonJS, so `import net from
+                    // "node:net"` is the module where its file has no
+                    // default, as `bind_imports` reads it.
+                    if crate::api::libs::node_source(spec).is_some() {
+                        checker.synthetic_default.insert(*to);
+                    }
                 }
             }
         }
@@ -773,6 +779,17 @@ impl<'a> Infer<'a> {
             // An interface node's declarations write, `Buffer` among them,
             // is the builtin this compiler holds for the name where it holds
             // one, as a class written there is.
+            // What a system error carries is laid out on `Error` itself, as
+            // `NodeJS.ErrnoException` written in an annotation is
+            // (`nodejs_type`); a callback node's declarations type with it
+            // hands the same `Error` a written one does.
+            V::Reference { name, declaration: Some(d), from_lib: false, .. }
+                if name == "ErrnoException"
+                    && self.a.builtin_error
+                    && self.checked().unit_of.get(d.file as usize).copied().flatten().is_none() =>
+            {
+                Ty::Class("Error".into())
+            }
             V::Reference { name, declaration: Some(d), from_lib: false, args }
                 if self.checked().unit_of.get(d.file as usize).copied().flatten().is_none() =>
             {

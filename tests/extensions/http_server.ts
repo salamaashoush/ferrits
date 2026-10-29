@@ -56,7 +56,7 @@ server.listen(0, "127.0.0.1", () => {
     client.write(enc.encode(
       "GET /probe HTTP/1.1\r\nHost: x\r\nX-Probe: yes\r\nConnection: close\r\n\r\n"));
   });
-  client.on("data", (c) => { raw += dec.decode(c); });
+  client.on("data", (c) => { raw += dec.decode(c as Buffer); });
   client.on("close", () => {
     console.log("status", raw.split("\r\n")[0]);
     console.log("chunked", raw.toLowerCase().includes("transfer-encoding: chunked"));

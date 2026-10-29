@@ -61,7 +61,7 @@ server.listen(0, "127.0.0.1", () => {
       "Content-Length: " + String(payload.length) +
       "\r\nConnection: close\r\n\r\n" + payload));
   });
-  client.on("data", (c) => { raw += dec.decode(c); });
+  client.on("data", (c) => { raw += dec.decode(c as Buffer); });
   client.on("close", () => {
     const at = raw.indexOf("\r\n\r\n");
     console.log("status", raw.split("\r\n")[0]);

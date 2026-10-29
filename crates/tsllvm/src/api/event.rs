@@ -178,17 +178,6 @@ events! {
         close() = "ts_readline_on_close";
     }
 
-    // `net.Server`, which is the same `TsWatch` a `Listener` is under the
-    // surface node gives it. They are separate types because what may be asked
-    // of them does not overlap, which is the same split `Listener` and
-    // `Socket` already are.
-    args "net.Server.prototype" {
-        listening() = "ts_server_on_listening";
-        connection(NetSocket) = "ts_server_on_connection";
-        close() = "ts_server_on_close";
-        error(Error) = "ts_server_on_error";
-    }
-
     // A WebSocket, on either side. The set is closed, which was checked
     // rather than assumed: what a socket has is these four and nothing a
     // program can add to, so `on` is a store into a known field and the
@@ -370,24 +359,21 @@ events! {
         abort(Event) = "ts_signal_add_abort";
     }
 
+    // `req.socket` on `node:http`'s server. Its bytes are the server's, so
+    // the events that would carry them are declared and not built.
     args "net.Socket.prototype" {
-        data(Buffer) = "ts_socket_on_data";
-        end() = "ts_socket_on_end";
+        data(Buffer) = "";
+        end() = "";
         // Whether the socket closed because of an error, which is node's one
         // argument here.
         close(Bool) = "ts_socket_on_close";
         error(Error) = "ts_socket_on_error";
-        drain() = "ts_socket_on_drain";
-        // The client half: a socket answered before it is connected reports
-        // that it is through this, which is node's shape and the whole
-        // difference from `net/promises`, where the promise is the report.
-        connect() = "ts_socket_on_connect";
+        drain() = "";
+        connect() = "";
         // `setTimeout`'s idle time ran out. Node fires it and does nothing
         // else, so the listener is where the socket is destroyed.
         timeout() = "ts_socket_on_timeout";
-        // This side's writing is over: `end` was called and the last bytes
-        // have gone, which is before the peer's own end and before `close`.
-        finish() = "ts_socket_on_finish";
+        finish() = "";
     }
 }
 

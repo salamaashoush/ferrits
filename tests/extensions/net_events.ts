@@ -12,6 +12,7 @@
 // `close` after `end` and emits it exactly once however the socket got there,
 // and a listener registered for an event that never fires is never called.
 import { createServer } from "node:net";
+import type { AddressInfo } from "node:net";
 import { connect } from "node:net/promises";
 
 const enc = new TextEncoder();
@@ -25,7 +26,7 @@ async function main(): Promise<void> {
     // Every listener here captures `socket`, which is the cycle
     // `tests/leaks/net_events.ts` measures and this file ignores.
     socket.on("data", (chunk) => {
-      order.push("data " + dec.decode(chunk));
+      order.push("data " + dec.decode(chunk as Buffer));
       socket.write(chunk);
     });
     socket.on("end", () => { order.push("end"); });
@@ -34,7 +35,7 @@ async function main(): Promise<void> {
 
   server.on("listening", () => { order.push("listening"); });
   await new Promise<void>((done) => { server.listen(0, () => done()); });
-  const port = server.address().port;
+  const port = (server.address() as AddressInfo).port;
   console.log("port is the one the kernel gave:", port > 0);
 
   const client = await connect(port);

@@ -26,29 +26,12 @@ fn address_info(r: &mut dyn Ret) -> Result<Ty, String> {
     record::ty(r, "AddressInfo")
 }
 
-/// The options `connect`, `createConnection` and `listen` read as an object.
-///
-/// What each has to be, and the ones this socket layer does not take, each
-/// with why. `listen` reads the first two.
-pub const SOCKET_OPTIONS: &[(&str, &str, Option<&str>)] = &[
+/// The options `http.Server.listen` reads as an object: `port` and `host`,
+/// and node's others each refused with why.
+pub const LISTEN_OPTIONS: &[(&str, &str, Option<&str>)] = &[
     ("port", "number", None),
     ("host", "string", None),
-    ("noDelay", "boolean", None),
-    ("keepAlive", "boolean", None),
-    ("keepAliveInitialDelay", "number", None),
-    ("timeout", "number", None),
-    ("path", "string", Some("a Unix domain socket, and the sockets here are TCP")),
-    ("family", "number", Some("chooses between the addresses a name resolves to, and the connector here takes the first the resolver answers; write the address instead of the name")),
-    ("localAddress", "string", Some("binds this end before it connects, and the connector here does not take an address to bind")),
-    ("localPort", "number", Some("binds this end before it connects, and the connector here does not take a port to bind")),
-    ("lookup", "function", Some("replaces the resolver with a function, and names here go through `dns.lookup` and nothing else")),
-    ("hints", "number", Some("are `dns.lookup` flags, and the resolver here takes none")),
-    ("autoSelectFamily", "boolean", Some("races the addresses a name resolves to, and the connector here takes the first")),
-    ("autoSelectFamilyAttemptTimeout", "number", Some("times the race `autoSelectFamily` runs, and there is none here")),
-    ("allowHalfOpen", "boolean", Some("keeps the writable side open past the peer's end, and a socket here ends when the peer does")),
-    ("onread", "object", Some("reads into a buffer of the program's own, and `data` is how bytes arrive here")),
-    ("signal", "object", Some("aborts the connect, and `destroy` is how a socket here is given up on")),
-    ("fd", "number", Some("wraps a descriptor the program already has, and a socket here opens its own")),
+    ("path", "string", Some("is a Unix domain socket, and this server listens on TCP")),
     ("backlog", "number", Some("sizes the kernel's queue of connections not yet accepted, and the listener here takes the kernel's default")),
     ("exclusive", "boolean", Some("is about sharing a port across a cluster, and there is no cluster here")),
     ("ipv6Only", "boolean", Some("turns dual-stack binding off, and the listener here binds the one address it was given")),
@@ -57,35 +40,33 @@ pub const SOCKET_OPTIONS: &[(&str, &str, Option<&str>)] = &[
     ("reusePort", "boolean", Some("shares a port across processes, and the listener here binds it alone")),
 ];
 
-/// The object at `connect({ ... })` or `listen({ ... })`, field by field.
-pub fn check_socket_options(what: &str, fields: &[crate::infer::Field]) -> Result<(), String> {
-    let listen = what == "listen";
+/// The object at `listen({ ... })`, field by field.
+pub fn check_listen_options(fields: &[crate::infer::Field]) -> Result<(), String> {
     for f in fields {
-        let Some((_, want, refused)) = SOCKET_OPTIONS.iter().find(|(n, _, _)| *n == f.name) else {
-            return Err(format!(
-                "`{what}` here reads {}, and this object has a `{}`",
-                if listen { "`port` and `host`" } else { "`port`, `host`, `noDelay`, `keepAlive`, `keepAliveInitialDelay` and `timeout`" },
-                f.name
-            ));
+        let Some((_, want, refused)) = LISTEN_OPTIONS.iter().find(|(n, _, _)| *n == f.name) else {
+            return Err(format!("`listen` here reads `port` and `host`, and this object has a `{}`", f.name));
         };
         if let Some(why) = refused {
-            return Err(format!("`{what}`'s `{}` {why}", f.name));
-        }
-        if listen && !matches!(f.name.as_str(), "port" | "host") {
-            return Err(format!("`listen` here reads `port` and `host`, and this object has a `{}`", f.name));
+            return Err(format!("`listen`'s `{}` {why}", f.name));
         }
         let ok = match *want {
             "number" => f.ty.inner() == &Ty::Num,
             "string" => f.ty.inner().is_str(),
-            "boolean" => f.ty.inner().is_bool(),
             _ => false,
         };
         if !ok {
-            return Err(format!("`{what}`'s `{}` is a {want}, and this is a `{}`", f.name, f.ty));
+            return Err(format!("`listen`'s `{}` is a {want}, and this is a `{}`", f.name, f.ty));
         }
     }
     Ok(())
 }
+
+const VIEW_IO: &str = "`req.socket` is the HTTP server's own connection: the request is read \
+     through `req` and the answer written through `res`";
+const VIEW_COUNTS: &str = "`req.socket`'s byte counts are the HTTP server's, which does not keep them \
+     per connection";
+const VIEW_REF: &str = "`req.socket` keeps the process up as long as its server does, which \
+     `server.unref()` is how to change";
 
 members! {
     "net/promises" {
@@ -134,53 +115,23 @@ members! {
         fn close() -> (Promise<Void>) = Lower::Rt("ts_socket_close", &[Recv]);
     }
 
-    // Node's own server and socket, which are the same `TsWatch` the two above
-    // are. The split is theirs: a promise-shaped socket is read when the
-    // program asks and an event-shaped one whenever there are bytes, so
-    // `write` answers a promise on one and a boolean on the other and one
-    // surface cannot say both.
+    // The socket `node:http`'s server hands out as `req.socket`, a view over
+    // the connection it keeps owning. `lib/node/net.ts` is `node:net`'s own
+    // `Socket`; this goes once the server is built on that one.
     //
     // `on`'s second parameter is declared `Str` and is never read. What a
     // listener takes is decided by the event name written at the call, and
     // `src/api/event.rs` is where that lives.
-    "net.Server.prototype" {
-        // Five names, two operations, one lowering: `addListener` is `on` and
-        // `removeListener` is `off`, which is what node calls them too.
-        fn on(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
-        fn once(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
-        fn off(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
-        fn addListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
-        fn removeListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
-        // Node answers the server so that registrations chain, and reports
-        // the bind through the callback or through `on("listening")` rather
-        // than through what this returns. The second argument is a host or the
-        // callback, which is node's overloading; the lowering reads which.
-        opt1 listen(Num, Str, Str) -> Self =
-            Lower::Custom(crate::build::lower::net::listen);
-        // Node's `address()`, which answers a record rather than the two
-        // readings `Listener` offers. `Ops` carries the counting pair for it,
-        // the runtime being unable to name a shape.
-        fn address() -> _ from address_info = Lower::Rt("ts_watch_address_info", &[Recv, Ops]);
-        // Node's: the callback is a one-time `close` listener and the server
-        // answers itself, so registrations chain.
-        opt0 close(_) -> Self = Lower::Custom(crate::build::lower::net::close);
-    }
-
     "net.Socket.prototype" {
         fn on(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
         fn once(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
         fn off(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
         fn addListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
         fn removeListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
-        // Whether the caller may keep writing without waiting for `drain`,
-        // which is node's answer and `process.stdout.write`'s, rather than
-        // whether the bytes have gone.
-        // A string or bytes, and a callback for when they have left for the
-        // kernel, which is node's; a string goes as UTF-8. The answer is
-        // whether the caller may keep writing without waiting for `drain`.
-        opt1 write(_, _) -> Bool = Lower::Custom(crate::build::lower::net::write);
-        // `end([data][, callback])`: the last bytes and then the FIN.
-        opt0 end(_, _) -> Void = Lower::Custom(crate::build::lower::net::end);
+        // The connection's bytes are the server's: what comes in is read
+        // through `req` and what goes out is written through `res`.
+        opt1 write(_, _) -> Bool = Lower::Refused(VIEW_IO);
+        opt0 end(_, _) -> Void = Lower::Refused(VIEW_IO);
         fn destroy() -> Void = Lower::Rt("ts_socket_destroy", &[Recv]);
         fn address() -> _ from address_info = Lower::Rt("ts_watch_address_info", &[Recv, Ops]);
         prop remoteAddress() -> Str = Lower::Rt("ts_watch_peer_address", &[Recv]);
@@ -199,42 +150,22 @@ members! {
         // which is node's: a program that wants the socket gone destroys it
         // from the listener. The callback is a one-time `timeout` listener.
         opt1 setTimeout(Num, _) -> Self = Lower::Custom(crate::build::lower::net::set_timeout);
-        // Off the poller's read side and back on it. Bytes the peer sends
-        // meanwhile wait in the kernel's buffer, which is what backpressure
-        // on a socket is.
-        fn pause() -> Self = Lower::Rt("ts_socket_pause", &[Recv]);
-        fn resume() -> Self = Lower::Rt("ts_socket_resume", &[Recv]);
-        prop bytesRead() -> Num = Lower::Rt("ts_socket_bytes_read", &[Recv]);
-        prop bytesWritten() -> Num = Lower::Rt("ts_socket_bytes_written", &[Recv]);
+        fn pause() -> Self = Lower::Refused(VIEW_IO);
+        fn resume() -> Self = Lower::Refused(VIEW_IO);
+        prop bytesRead() -> Num = Lower::Refused(VIEW_COUNTS);
+        prop bytesWritten() -> Num = Lower::Refused(VIEW_COUNTS);
         prop destroyed() -> Bool = Lower::Rt("ts_socket_destroyed", &[Recv]);
-        prop connecting() -> Bool = Lower::Rt("ts_socket_connecting", &[Recv]);
+        // An accepted connection is never still connecting.
+        prop connecting() -> Bool = Lower::Const(B(false));
         prop pending() -> Bool = Lower::Rt("ts_socket_pending", &[Recv]);
         prop readyState() -> Str = Lower::Rt("ts_socket_ready_state", &[Recv]);
-        // Whether an open socket keeps the process up, which it does until
-        // told otherwise, as node's does.
-        fn ref() -> Self = Lower::Rt("ts_socket_ref", &[Recv]);
-        fn unref() -> Self = Lower::Rt("ts_socket_unref", &[Recv]);
+        fn ref() -> Self = Lower::Refused(VIEW_REF);
+        fn unref() -> Self = Lower::Refused(VIEW_REF);
     }
 
+    // What `lib/node/net.ts` reaches under `tsllvm:internal/net`: `isIP`,
+    // `isIPv4` and `isIPv6`, which it exports as node's `net` does.
     "net" {
-        // Node's own server, which is a `Listener` here: the same runtime
-        // object the promise-shaped half hands back, under the surface node
-        // gives it. A program uses one shape or the other, and the runtime
-        // refuses the mix rather than interleaving two readers.
-        //
-        // The connection listener is the argument node takes, and it is the
-        // same thing as `server.on("connection", ...)`.
-        opt0 createServer((Fn(NetSocket) -> Void)) -> NetServer =
-            Lower::Custom(crate::build::lower::net::create_server);
-        // The client half. Both names are one function in node and are one
-        // here: the socket comes back before it is connected and says so
-        // through `connect`, where `net/promises` answers a promise instead.
-        // The second argument is a host or the listener, which is node's
-        // overloading and which the lowering reads.
-        opt1 connect(Num, Str, Str) -> NetSocket =
-            Lower::Custom(crate::build::lower::net::connect);
-        opt1 createConnection(Num, Str, Str) -> NetSocket =
-            Lower::Custom(crate::build::lower::net::connect);
         // These three are pure text and want no socket at all. Node writes
         // them as one regular expression enumerating the RFC 4291 forms; this
         // is that grammar as a parser, in `runtime/addr.c`, which is a unit

@@ -75,57 +75,19 @@ typedef struct WatchOp {
   int32_t want;
 } WatchOp;
 
-// The listeners a watcher carries when a program drives it with events rather
-// than with promises.
-//
-// A side allocation rather than seven fields, because a `net/promises` socket
-// never has one and a server with ten thousand connections would otherwise
-// carry fifty-six bytes each for listeners nothing registered.
-//
-// A watcher is one shape or the other and the two cannot be mixed. A standing
-// `data` listener is a read that never finishes, so `read(buf)` on the same
-// socket is refused by the rule that already refuses two reads, and it is the
-// same message.
-// Which events a socket has. The lists themselves, and every rule about how
-// they are added to, walked and removed from, are `emitter.h`'s: three
-// emitters keeping their own copy of "a `once` listener is unlinked before it
-// runs" is three places for that to stop being true.
+// What `req.socket`'s listeners and idle clock hold, a side allocation because
+// a `net/promises` socket never has one. The lists themselves, and every rule
+// about how they are added to, walked and removed from, are `emitter.h`'s.
 typedef struct WatchEvents {
-  TsListener *on_connection;
-  TsListener *on_listening;
-  TsListener *on_data;
-  TsListener *on_end;
   TsListener *on_close;
   TsListener *on_error;
-  TsListener *on_drain;
-  TsListener *on_connect;
   TsListener *on_timeout;
-  TsListener *on_finish;
-  // Whether `close` has already been delivered. Node emits it once, and the
-  // paths that reach it are `end`, an error, and the program calling `destroy`.
+  // Whether `close` has already been delivered, which node does once.
   int32_t closed;
-  // Whether the socket is closing because of an error, which is the one
-  // argument `close` carries.
-  int32_t had_error;
-  // What `write` could not hand the kernel, sent as the socket drains and
-  // followed by `drain` once it is empty. `end` while it holds bytes waits
-  // for them to go before the FIN, as node's does.
-  TsArray *pending;
-  int64_t pending_off;
-  int32_t end_after;
-  // `pause` took the socket off the poller's read side; `resume` puts it back.
-  int32_t paused;
-  // Bytes read with no `data` listener to hand them to, kept for the one
-  // that registers later: node reads a connected socket whether or not
-  // anything is listening, which is how it hears the peer go, and holds
-  // what arrives up to its high-water mark before it stops.
-  TsArray *inbox;
   // `setTimeout`: the idle time after which `timeout` fires, and the timer
-  // armed for it. Rearmed by every read and write.
+  // armed for it.
   double timeout;
   TsPromise *timer;
-  int64_t bytes_read;
-  int64_t bytes_written;
 } WatchEvents;
 
 typedef struct NetWork NetWork;
@@ -154,15 +116,6 @@ typedef struct TsWatch {
   WatchOp wr;
   // NULL until the program registers its first listener.
   WatchEvents *ev;
-  // Waiting for a non-blocking `connect` to finish, which is a writable event
-  // rather than anything the call answered.
-  int32_t connecting;
-  // `end` has been called: this side has sent its FIN and is waiting for the
-  // peer's. Node emits `close` when the socket is fully closed rather than
-  // when this side finished writing, so a half-closed socket stays registered
-  // for reading even with no `data` listener, because the FIN is what it is
-  // waiting for.
-  int32_t ending;
   // The record layer, where there is one. Null for a plain socket, and this
   // file never names anything inside it: `net.h` carries why.
   void *tls;
@@ -176,13 +129,6 @@ typedef struct TsWatch {
   // The lookup a connect is working through, kept until it has taken or
   // every address has refused; NULL otherwise. `connect_next` reads it.
   struct NetWork *retry;
-  // Node's socket holds itself and the loop while it is open, whether or
-  // not anything is reading it: a program that drops one without ending it
-  // has a connection its peer still sees, and a process that stays up for
-  // it, which is what node does. `held` is that reference and `unrefed` is
-  // `unref()`, which gives the loop's half back and keeps the socket's.
-  int32_t held;
-  int32_t unrefed;
   // A view's owner and how `destroy` reaches it, cleared when the owner
   // says the connection has gone.
   void *owner;
@@ -783,7 +729,6 @@ TsString *ts_watch_peer_address(TsWatch *w) { return ts_str_new_lit(w->peer); }
 
 // ------------------------------------------------------------------ events
 
-static void events_event(TsWatch *w, int32_t what, int32_t err);
 
 // The park's registration holds a reference of its own, as every one does,
 // and gives it back last.
@@ -812,13 +757,6 @@ void tsi_watch_event(void *tag, int32_t what, int32_t err) {
     // hand over.
     tsi_watch_unpark(w);
     gone(ctx, w);
-    return;
-  }
-  // A watcher a program drives with listeners is read whenever there are
-  // bytes; one it drives with promises is read when it asks. The two never
-  // share a socket, so this is the whole of the routing.
-  if (w->ev) {
-    events_event(w, what, err);
     return;
   }
   // kqueue puts an errno beside a failed registration and epoll has none, so
@@ -1234,43 +1172,23 @@ static TsPromise *net_start(TsString *host, double port, int passive,
                             void (*done)(TsWork *), void *ctx,
                             const TsElemOps *ops);
 
-// ------------------------------------------------------------ the listeners
+// ------------------------------------------------------------ the view
 //
-// `node:net` driven by events, which is an adapter over everything above
-// rather than a second socket layer. What differs is who asks: a promise-shaped
-// socket is read when the program asks for bytes, and an event-shaped one is
-// read whenever there are any and the bytes are handed to a listener.
-//
-// The cycle this shape makes is real and is not new. A listener that captures
-// the socket it is registered on, which is what `socket.on("data", d =>
-// socket.write(d))` is and what every echo server in node looks like, is a
-// reference from the socket to itself. Nothing here counts its way out of that,
-// and `README.md` already says cycles are not detected.
-//
-// What keeps it from being a leak per connection is that the listeners are
-// released when the socket reaches its terminal state: `end`, an error, or a
-// `destroy` clears them, so the closures go and the socket they were holding
-// goes with them. A socket that is never closed still holds its listeners, and
-// a socket that is never closed is a descriptor that never comes back either.
+// `req.socket` on `node:http`'s server: a view over a connection
+// `runtime/http.c` accepted and still owns. `node:net`'s own socket is the
+// class in `lib/node/net.ts`; this is what the server hands out until it is
+// built on that one. The addresses are the connection's and the socket
+// options reach it; reading, writing and closing the descriptor are the
+// owner's, so the table refuses those by name and `destroy` shuts the
+// connection down for the owner to notice.
 
-// Which slots a socket has is the only part of this that is a socket's: the
-// lists are `emitter.c`'s and so is every rule about them.
 static void watch_events_free(TsWatch *w) {
   if (!w->ev) return;
   WatchEvents *e = w->ev;
   w->ev = NULL;
-  tsi_listeners_free(&e->on_connection);
-  tsi_listeners_free(&e->on_listening);
-  tsi_listeners_free(&e->on_data);
-  tsi_listeners_free(&e->on_end);
   tsi_listeners_free(&e->on_close);
   tsi_listeners_free(&e->on_error);
-  tsi_listeners_free(&e->on_drain);
-  tsi_listeners_free(&e->on_connect);
   tsi_listeners_free(&e->on_timeout);
-  tsi_listeners_free(&e->on_finish);
-  if (e->pending) ts_array_drop(e->pending);
-  if (e->inbox) ts_array_drop(e->inbox);
   if (e->timer) {
     tsi_timer_cancel(e->timer);
     ts_promise_drop(e->timer);
@@ -1286,134 +1204,6 @@ static WatchEvents *events_of(TsWatch *w) {
   return w->ev;
 }
 
-// The terminal state, which is what breaks the cycle a self-capturing listener
-// makes. `close` is delivered once, and everything the socket was holding on
-// the program's behalf goes with it.
-// The socket is open on node's surface: it holds itself and the loop until
-// it closes. See `held` on the struct.
-static void watch_hold(TsWatch *w) {
-  if (w->held) return;
-  w->held = 1;
-  ts_watch_dup(w);
-  if (!w->unrefed) tsi_loop_ref();
-}
-
-// Closed: the two halves go back, the socket's last, because it may be the
-// reference that frees `w`.
-static void watch_release(TsWatch *w) {
-  if (!w->held) return;
-  w->held = 0;
-  if (!w->unrefed) tsi_loop_unref();
-  ts_watch_drop(w);
-}
-
-static void watch_finish(TsWatch *w) {
-  if (!w->ev) {
-    // Nothing was ever registered, so there is nothing to tell: the
-    // descriptor still goes, which is what `destroy` on a socket nobody
-    // listened to means.
-    watch_shut(w);
-    watch_release(w);
-    return;
-  }
-  if (w->ev->closed) return;
-  w->ev->closed = 1;
-  int had_error = w->ev->had_error;
-  TsListener *cb = w->ev->on_close;
-  w->ev->on_close = NULL;
-  watch_shut(w);
-  tsi_emit_bool(&cb, had_error != 0);
-  tsi_listeners_free(&cb);
-  watch_events_free(w);
-  watch_release(w);
-}
-
-// `ref` and `unref`: whether an open socket keeps the process up, which it
-// does until told otherwise.
-void ts_socket_unref(TsWatch *w) {
-  if (w->unrefed) return;
-  w->unrefed = 1;
-  if (w->held) tsi_loop_unref();
-}
-
-void ts_socket_ref(TsWatch *w) {
-  if (!w->unrefed) return;
-  w->unrefed = 0;
-  if (w->held) tsi_loop_ref();
-}
-
-// An error, then `close` with `hadError` true, which is node's pair.
-static void watch_fail(TsWatch *w, const char *why) {
-  if (w->ev) {
-    w->ev->had_error = 1;
-    if (w->ev->on_error) tsi_emit_error(&w->ev->on_error, tsi_error_new(why));
-  }
-  watch_finish(w);
-}
-
-// The read loop a `data` listener is. Registered while there is one and the
-// socket is open, and taken down the moment there is not: the poller is
-// level-triggered and a descriptor nobody is reading spins the loop.
-static void events_sync(TsWatch *w) {
-  if (!w->ev || w->fd < 0) return;
-  int want = 0;
-  if (w->connecting) {
-    // Writable is the only thing a connecting socket is waiting for, and it is
-    // what says the connect finished. Registering a `data` listener before it
-    // completes, which is what every client writes, otherwise replaced that
-    // interest with a read and the connect was never reported at all.
-    want = TS_POLL_WRITE;
-  } else if ((w->ev->on_data && !w->ev->paused) || w->ev->on_connection ||
-             w->ending) {
-    want |= TS_POLL_READ;
-  } else if (w->held && !w->ev->paused &&
-             (!w->ev->inbox || w->ev->inbox->len < 64 * 1024)) {
-    // Open on node's surface with nothing listening: read anyway, into the
-    // inbox, so the peer's end is heard and a later listener gets the bytes.
-    want |= TS_POLL_READ;
-  }
-  if (w->ev->pending && w->ev->pending_off < w->ev->pending->len) {
-    want |= TS_POLL_WRITE;
-  }
-  if (want == w->interest) return;
-  if (!tsi_loop_watch(w->fd, w->interest, want, w)) return;
-  int was = w->interest;
-  w->interest = want;
-  if (!was) ts_watch_dup(w);
-  else if (!want) ts_watch_drop(w);
-}
-
-// A connection arrived. Node builds the socket and hands it over; the listener
-// owns it from there, and a program that keeps none of it lets the socket go
-// at the end of the call.
-static void events_accept(TsWatch *w) {
-  for (;;) {
-    TsSockAddr ss;
-    socklen_t len = sizeof ss;
-    memset(&ss, 0, sizeof ss);
-    int fd = accept(w->fd, &ss.sa, &len);
-    if (fd < 0) {
-      if (errno == EINTR) continue;
-      // A connection the peer abandoned between the event and the call, which
-      // says nothing about the listener.
-      if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED) return;
-      if (w->ev && w->ev->on_error) {
-        tsi_emit_error(&w->ev->on_error, tsi_error_new("accept failed"));
-      }
-      return;
-    }
-    set_nonblock(fd);
-    set_stream_opts(fd);
-    TsWatch *c = watch_new(fd);
-    tsi_addr_text(&ss, c->peer, sizeof c->peer, &c->peer_port);
-    fill_local(c);
-    watch_hold(c);
-    tsi_emit1(&w->ev->on_connection, c);
-    // The listener took whatever reference it wanted; this one was ours.
-    ts_watch_drop(c);
-    if (w->fd < 0 || !w->ev || !w->ev->on_connection) return;
-  }
-}
 
 // `timeout`: nothing has moved on the socket for the time `setTimeout` gave.
 // Node fires it and does nothing else; a program that wants the socket gone
@@ -1440,8 +1230,7 @@ static void events_timed_out(void *p) {
   tsi_emit0(&w->ev->on_timeout);
 }
 
-// Something moved, so the idle clock starts again where one is set.
-static void events_active(TsWatch *w) {
+static void events_arm(TsWatch *w) {
   WatchEvents *e = w->ev;
   if (!e || !(e->timeout > 0) || w->fd < 0) return;
   if (e->timer) {
@@ -1460,145 +1249,6 @@ static void events_active(TsWatch *w) {
   tsi_promise_continue(t, events_timed_out, wt, watch_timer_drop);
 }
 
-// This side is done writing: the FIN goes and `finish` says so, which is
-// node's event for the writable half being over. Registered for reading
-// whether or not anything is listening, because the peer's own FIN is what
-// the socket is now waiting for.
-static void socket_fin(TsWatch *w) {
-  shutdown(w->fd, SHUT_WR);
-  w->ending = 1;
-  events_of(w);
-  events_sync(w);
-  if (w->ev) tsi_emit0(&w->ev->on_finish);
-}
-
-// The socket can take more: what `write` had to hold goes now, and `drain`
-// says when the last of it has gone. An `end` that waited for the bytes
-// sends its FIN after them.
-static void events_flush(TsWatch *w) {
-  WatchEvents *e = w->ev;
-  if (!e || !e->pending || w->fd < 0) return;
-  while (e->pending_off < e->pending->len) {
-    ssize_t n = send(w->fd, e->pending->data + e->pending_off,
-                     (size_t)(e->pending->len - e->pending_off), TS_SEND_FLAGS);
-    if (n > 0) {
-      e->pending_off += (int64_t)n;
-      e->bytes_written += n;
-      continue;
-    }
-    if (n < 0 && errno == EINTR) continue;
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
-    watch_fail(w, "write failed");
-    return;
-  }
-  ts_array_drop(e->pending);
-  e->pending = NULL;
-  e->pending_off = 0;
-  events_active(w);
-  if (e->end_after) {
-    e->end_after = 0;
-    socket_fin(w);
-    return;
-  }
-  tsi_emit0(&e->on_drain);
-}
-
-// Bytes arrived. A chunk is a fresh `Uint8Array` per read, which is what node
-// does with its `Buffer` and what the shape requires: the listener owns what
-// it was handed and may keep it.
-// Per thread: two workers reading sockets at once read into one buffer.
-static _Thread_local char *read_buf;
-
-static void read_buf_finish(void) {
-  free(read_buf);
-  read_buf = NULL;
-}
-
-static void events_read(TsWatch *w) {
-  static const size_t cap = 64 * 1024;
-  char *buf = read_buf;
-  if (!buf) {
-    tsi_thread_finisher(read_buf_finish);
-    buf = read_buf = malloc(cap);
-    if (!buf) trap("out of memory reading a socket");
-  }
-  for (;;) {
-    ssize_t n;
-    do {
-      n = recv(w->fd, buf, cap, 0);
-    } while (n < 0 && errno == EINTR);
-    if (n < 0) {
-      if (errno == EAGAIN || errno == EWOULDBLOCK) return;
-      watch_fail(w, "read failed");
-      return;
-    }
-    if (n == 0) {
-      // The peer half-closed. `end` first and then `close`, which is node's
-      // order and is what a program that answers on `end` depends on.
-      if (w->ev && w->ev->on_end) {
-        TsListener *cb = w->ev->on_end;
-        w->ev->on_end = NULL;
-        tsi_emit0(&cb);
-        tsi_listeners_free(&cb);
-      }
-      watch_finish(w);
-      return;
-    }
-    // A half-closed socket with nothing listening still has to drain: the
-    // bytes are what stands between here and the peer's FIN, and node reads
-    // and discards them too.
-    // A read shorter than the buffer has emptied the socket, so the `recv`
-    // that would answer EAGAIN is one this can skip: the poller is
-    // level-triggered, so anything that arrives between here and the next wait
-    // is reported again rather than lost. That is one syscall of the four a
-    // round trip costs.
-    int drained = (size_t)n < cap;
-    w->ev->bytes_read += n;
-    events_active(w);
-    if (w->ev->on_data) {
-      TsArray *chunk = ts_array_new(1, n, NULL);
-      memcpy(chunk->data, buf, (size_t)n);
-      tsi_emit1(&w->ev->on_data, chunk);
-      ts_array_drop(chunk);
-      if (w->fd < 0 || !w->ev) return;
-    } else {
-      if (!w->ev->inbox) w->ev->inbox = ts_array_new(1, 0, NULL);
-      tsi_array_reserve(w->ev->inbox, w->ev->inbox->len + n);
-      memcpy(w->ev->inbox->data + w->ev->inbox->len, buf, (size_t)n);
-      w->ev->inbox->len += n;
-      if (w->ev->inbox->len >= 64 * 1024) return;
-    }
-    if (drained) return;
-  }
-}
-
-// The event a poller wake is, for a watcher a program drives with listeners.
-// The promise-shaped half is `tsi_watch_event`, and a watcher is one or the
-// other: `on` refuses a socket with an operation outstanding and the operations
-// refuse one with listeners.
-static void connect_events_event(TsWatch *w, int32_t what, int32_t err);
-
-static void events_event(TsWatch *w, int32_t what, int32_t err) {
-  if (w->fd < 0 || !w->ev) return;
-  if (w->connecting) {
-    connect_events_event(w, what, err);
-    return;
-  }
-  if ((what & TS_EV_ERROR) && err) {
-    watch_fail(w, "socket error");
-    return;
-  }
-  if (what & TS_EV_WRITE) events_flush(w);
-  if (w->fd < 0 || !w->ev) return;
-  if (what & (TS_EV_READ | TS_EV_EOF)) {
-    if (w->ev->on_connection) events_accept(w);
-    else if (w->ev->on_data || w->held) events_read(w);
-  }
-  if (w->fd >= 0) events_sync(w);
-}
-
-// A view over a connection `runtime/http.c` accepted and still owns, which is
-// node's `req.socket`. See `borrowed` on the struct.
 TsWatch *tsi_watch_view(int fd) {
   TsWatch *w = watch_new(fd);
   w->borrowed = 1;
@@ -1609,13 +1259,13 @@ TsWatch *tsi_watch_view(int fd) {
   return w;
 }
 
-// The owner closed the connection: the view's `close` listeners hear it, and
-// the descriptor, which was never the view's, is forgotten.
 void tsi_watch_view_owner(TsWatch *w, void *owner, void (*destroy)(void *owner)) {
   w->owner = owner;
   w->owner_destroy = destroy;
 }
 
+// The owner closed the connection: the view's `close` listeners hear it, and
+// the descriptor, which was never the view's, is forgotten.
 void tsi_watch_view_closed(TsWatch *w) {
   w->fd = -1;
   w->owner = NULL;
@@ -1624,86 +1274,27 @@ void tsi_watch_view_closed(TsWatch *w) {
   w->ev->closed = 1;
   TsListener *cb = w->ev->on_close;
   w->ev->on_close = NULL;
-  tsi_emit0(&cb);
+  tsi_emit_bool(&cb, 0);
   tsi_listeners_free(&cb);
   watch_events_free(w);
 }
 
-static void borrowed_refuse(const TsWatch *w) {
-  if (!w->borrowed) return;
-  tsi_throw_message(
-      "this socket is an HTTP server's own connection: the request is read "
-      "through `req` and the answer written through `res`, and the socket "
-      "answers its addresses, its options and `destroy`");
-}
-
-// ------------------------------------------------------------ the setters
-//
 // One helper per event rather than a name looked up at run time. The event is
 // a string literal at the call, so the compiler already knows which one this
 // is, and naming each helper means `abi-check` holds the arity of every
 // listener the way it holds every other member's.
-
-#define TS_ON(fn, slot)                                          \
-  void fn(TsWatch *w, void *cb, double mode, const TsElemOps *ops) {                   \
-    borrowed_refuse(w);                                          \
-    if (w->rd.kind || w->wr.kind) {                              \
-      tsi_throw_message(                                         \
-          "a socket with an operation outstanding cannot also "  \
-          "have listeners: it is one shape or the other");       \
-    }                                                            \
-    tsi_listen(&events_of(w)->slot, cb, (int32_t)mode);      \
-    (void)ops;                                                   \
-    events_inbox(w);                                             \
-    events_sync(w);                                              \
+#define TS_ON(fn, slot)                                                      \
+  void fn(TsWatch *w, void *cb, double mode, const TsElemOps *ops) {         \
+    tsi_listen(&events_of(w)->slot, cb, (int32_t)mode);                      \
+    (void)ops;                                                               \
   }
 
-// What arrived before anything listened, handed to the listener that now
-// does, in a turn of its own the way node's buffered chunk is.
-static void events_inbox_deliver(void *p) {
-  TsWatch *w = p;
-  if (w->ev && w->ev->inbox && w->ev->on_data) {
-    TsArray *chunk = w->ev->inbox;
-    w->ev->inbox = NULL;
-    tsi_emit1(&w->ev->on_data, chunk);
-    ts_array_drop(chunk);
-    if (w->fd >= 0) events_sync(w);
-  }
-}
+TS_ON(ts_socket_on_close, on_close)
+TS_ON(ts_socket_on_error, on_error)
+TS_ON(ts_socket_on_timeout, on_timeout)
 
-static void events_inbox_drop(void *p) { ts_watch_drop(p); }
-
-static void events_inbox(TsWatch *w) {
-  if (!w->ev || !w->ev->inbox || !w->ev->on_data || w->ev->inbox->len == 0) return;
-  ts_watch_dup(w);
-  tsi_defer(events_inbox_deliver, w, events_inbox_drop);
-}
-
-TS_ON(ts_server_on_connection, on_connection)
-TS_ON(ts_socket_on_data, on_data)
-
-// The rest register nothing with the poller: they are delivered from paths
-// that are already running.
-#define TS_ON_QUIET(fn, slot)                                    \
-  void fn(TsWatch *w, void *cb, double mode, const TsElemOps *ops) {                   \
-    tsi_listen(&events_of(w)->slot, cb, (int32_t)mode);      \
-    (void)ops;                                                   \
-  }
-
-TS_ON_QUIET(ts_server_on_listening, on_listening)
-TS_ON_QUIET(ts_socket_on_end, on_end)
-TS_ON_QUIET(ts_socket_on_close, on_close)
-TS_ON_QUIET(ts_socket_on_error, on_error)
-TS_ON_QUIET(ts_socket_on_drain, on_drain)
-TS_ON_QUIET(ts_server_on_close, on_close)
-TS_ON_QUIET(ts_socket_on_timeout, on_timeout)
-TS_ON_QUIET(ts_socket_on_finish, on_finish)
-
-// ------------------------------------------------------------- the members
-//
-// Node's socket options and readings, on the event-shaped socket. The two
-// `setsockopt`s reach the descriptor whichever unit owns it, which is what
-// makes them work on `req.socket` too.
+// Node's socket options and readings. The two `setsockopt`s reach the
+// descriptor the owner polls, which is what makes them work on `req.socket`.
 
 void ts_socket_set_no_delay(TsWatch *w, int32_t on) {
   if (w->fd < 0) return;
@@ -1729,8 +1320,7 @@ void ts_socket_set_keep_alive(TsWatch *w, int32_t on, double initial_delay) {
 #endif
 }
 
-// `setTimeout(ms)`: zero turns it off. The idle clock starts now and is
-// rearmed by every read and write.
+// `setTimeout(ms)`: zero turns it off, and the clock starts now.
 void ts_socket_set_timeout(TsWatch *w, double ms) {
   WatchEvents *e = events_of(w);
   e->timeout = ms > 0 ? ms : 0;
@@ -1739,322 +1329,20 @@ void ts_socket_set_timeout(TsWatch *w, double ms) {
     ts_promise_drop(e->timer);
     e->timer = NULL;
   }
-  events_active(w);
-}
-
-void ts_socket_pause(TsWatch *w) {
-  borrowed_refuse(w);
-  events_of(w)->paused = 1;
-  events_sync(w);
-}
-
-void ts_socket_resume(TsWatch *w) {
-  borrowed_refuse(w);
-  events_of(w)->paused = 0;
-  events_sync(w);
-}
-
-double ts_socket_bytes_read(TsWatch *w) {
-  return w->ev ? (double)w->ev->bytes_read : 0;
-}
-
-double ts_socket_bytes_written(TsWatch *w) {
-  return w->ev ? (double)w->ev->bytes_written : 0;
+  events_arm(w);
 }
 
 int32_t ts_socket_destroyed(TsWatch *w) { return w->fd < 0; }
-int32_t ts_socket_connecting(TsWatch *w) { return w->connecting != 0; }
-int32_t ts_socket_pending(TsWatch *w) { return w->fd < 0 || w->connecting; }
-
-// Node's four words for where the two halves of the stream are.
+int32_t ts_socket_pending(TsWatch *w) { return w->fd < 0; }
 TsString *ts_socket_ready_state(TsWatch *w) {
-  if (w->connecting) return ts_str_new_lit("opening");
-  if (w->fd < 0) return ts_str_new_lit("closed");
-  if (w->ending) return ts_str_new_lit("readOnly");
-  return ts_str_new_lit("open");
-}
-TS_ON_QUIET(ts_server_on_error, on_error)
-TS_ON_QUIET(ts_socket_on_connect, on_connect)
-
-// ------------------------------------------------------- createServer, listen
-
-TsWatch *ts_net_create_server(void) {
-  // No descriptor yet: `listen` is what opens one, which is the whole reason
-  // node's server exists before it is bound.
-  TsWatch *w = watch_new(-1);
-  return w;
+  return ts_str_new_lit(w->fd < 0 ? "closed" : "open");
 }
 
-// The bind, which is the same work `listen` in `net/promises` does. What
-// differs is that the descriptor lands on a watcher the program already holds
-// rather than on one this hands back, and that `listening` is an event.
-static void listen_events_done(TsWork *ww) {
-  NetWork *n = tsi_work_record(NetWork, ww);
-  TsWatch *w = n->ctx;
-  TsPromise *p = n->promise;
-  int fd = bind_and_listen(n, p);
-  if (fd < 0) {
-    // The promise carries the reason, and a program with an `error` listener
-    // is told through it as well, because that is where node reports it.
-    if (w->ev && w->ev->on_error) {
-      tsi_emit_error(&w->ev->on_error, tsi_error_new("listen failed"));
-    }
-  } else {
-    w->fd = fd;
-    fill_local(w);
-    events_sync(w);
-    tsi_promise_settle_void(p);
-    if (w->ev && w->ev->on_listening) tsi_emit0(&w->ev->on_listening);
-  }
-  ts_promise_drop(p);
-  ts_watch_drop(w);
-  net_free(n);
-}
-
-// Answers nothing, for the reason `ts_http_listen` does: node reports the bind
-// through `listening` and through the callback that registered for it, and a
-// promise handed back here is one the lowering discards and nobody releases.
-void ts_server_listen(TsWatch *w, TsString *host, double port) {
-  if (w->fd >= 0) {
-    tsi_throw_message("listen EALREADY: the server is already listening");
-  }
-  ts_watch_dup(w);
-  ts_promise_drop(net_start(host, port, 1, listen_events_done, w, &ts_elem_watch));
-}
-
-// ------------------------------------------------------------- write and end
-//
-// Node's `write` answers whether the caller may keep writing without waiting
-// for `drain` rather than whether the bytes have gone. Here they have gone by
-// the time this returns unless the kernel would not take them, which is the
-// same answer `process.stdout.write` gives and for the same reason.
-
-int32_t ts_socket_write_now(TsWatch *w, TsArray *bytes) {
-  borrowed_refuse(w);
-  WatchEvents *e = events_of(w);
-  if (e->end_after || w->ending) return 0;
-  int64_t off = 0;
-  // Behind whatever is already waiting, so the bytes keep their order. A
-  // socket still resolving its address has no descriptor yet and one still
-  // connecting has nowhere to send: node holds what is written to either
-  // until `connect`, and Darwin answers a send on the second ENOTCONN.
-  int unconnected = w->fd < 0 || w->connecting;
-  int queued = unconnected || (e->pending && e->pending_off < e->pending->len);
-  while (!queued && off < bytes->len) {
-    ssize_t n = send(w->fd, bytes->data + off, (size_t)(bytes->len - off),
-                     TS_SEND_FLAGS);
-    if (n > 0) {
-      off += (int64_t)n;
-      e->bytes_written += n;
-      continue;
-    }
-    if (n < 0 && errno == EINTR) continue;
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-    watch_fail(w, "write failed");
-    return 0;
-  }
-  events_active(w);
-  if (off == bytes->len) return 1;
-  // The socket buffer is full. What did not go is held and sent as the
-  // socket drains, and `drain` is what says it has; node answers false here
-  // for the same reason, so a program that writes faster than the peer reads
-  // has somewhere to wait.
-  if (!e->pending) {
-    e->pending = ts_array_new(1, 0, NULL);
-    e->pending_off = 0;
-  }
-  int64_t rest = bytes->len - off;
-  tsi_array_reserve(e->pending, e->pending->len + rest);
-  memcpy(e->pending->data + e->pending->len, bytes->data + off, (size_t)rest);
-  e->pending->len += rest;
-  events_sync(w);
-  // Node's answer for a write it is holding: whether what it holds is still
-  // under the socket's high-water mark, 64 KiB.
-  if (unconnected) return e->pending->len - e->pending_off < 65536;
-  return 0;
-}
-
-// `write(string)`, which node encodes as UTF-8 unless told otherwise: the
-// same bytes the typed-array form sends.
-int32_t ts_socket_write_str(TsWatch *w, TsString *s) {
-  TsArray *bytes = ts_array_new(1, s->len, NULL);
-  memcpy(bytes->data, tsi_utf8(s), (size_t)s->len);
-  int32_t ok = ts_socket_write_now(w, bytes);
-  ts_array_drop(bytes);
-  return ok;
-}
-
-// `write(data, callback)`: node calls back once the bytes have left for the
-// kernel, which is now where they all went and `drain` otherwise. In a turn
-// of its own either way, because node's is never synchronous.
-void ts_socket_write_callback(TsWatch *w, int32_t went, void *cb) {
-  if (went) {
-    void *h = ts_set_immediate(cb);
-    ts_immediate_drop(h);
-    return;
-  }
-  tsi_listen(&events_of(w)->on_drain, cb, 1);
-}
-
-// Half-close. The peer sees the end of the stream and may still answer, and
-// this side is not finished until the peer's own FIN arrives.
-//
-// Finishing here instead was a divergence with a shape worth naming: `close`
-// ran while the peer still had the reply in flight, so a program that answered
-// on `close` ran before a program under node would have.
-void ts_socket_end_now(TsWatch *w) {
-  borrowed_refuse(w);
-  // Bytes still waiting go first: the FIN follows the last of them, which
-  // is what `end` means. A socket not connected yet ends once it is, the way
-  // what was written to it goes then.
-  if (w->fd < 0 || w->connecting
-      || (w->ev && w->ev->pending && w->ev->pending_off < w->ev->pending->len)) {
-    events_of(w)->end_after = 1;
-    return;
-  }
-  socket_fin(w);
-}
-
+// `destroy`, which asks the owner to shut the connection down and lets it
+// report, through `tsi_watch_view_closed`.
 void ts_socket_destroy(TsWatch *w) {
-  // A view shuts the connection down for its owner, whose next read then
-  // reaches the end of the stream and closes it; `close` is the owner's to
-  // report, through `tsi_watch_view_closed`.
-  if (w->borrowed) {
-    if (w->owner_destroy) w->owner_destroy(w->owner);
-    else if (w->fd >= 0) shutdown(w->fd, SHUT_RDWR);
-    return;
-  }
-  watch_finish(w);
-}
-
-
-// --------------------------------------------------------------- connecting
-//
-// The client half of the event surface. `connect` answers a socket that is not
-// connected yet and reports that it is through an event, which is node's shape
-// and is the whole difference from `net/promises`, where the promise is the
-// report.
-
-static void connect_events_ready(TsWatch *w) {
-  fill_local(w);
-  if (w->ev && w->ev->on_connect) {
-    TsListener *cb = w->ev->on_connect;
-    w->ev->on_connect = NULL;
-    tsi_emit0(&cb);
-    tsi_listeners_free(&cb);
-  }
-  if (w->fd < 0) return;
-  // An `end` asked for before the connect, with nothing written ahead of it
-  // to carry the FIN after.
-  WatchEvents *e = w->ev;
-  if (e && e->end_after && !(e->pending && e->pending_off < e->pending->len)) {
-    e->end_after = 0;
-    socket_fin(w);
-    return;
-  }
-  events_sync(w);
-}
-
-// The connect completed or failed, which on a non-blocking socket is a
-// writable event and `SO_ERROR` rather than anything the call said. kqueue
-// calls a refused socket writable with `EV_EOF` and epoll reports `EPOLLERR`
-// alone, so the only thing both agree on is that something happened.
-static void connect_events_event(TsWatch *w, int32_t what, int32_t err) {
-  int e = err;
-  if (!e) {
-    socklen_t len = sizeof e;
-    if (getsockopt(w->fd, SOL_SOCKET, SO_ERROR, &e, &len) != 0) e = errno;
-  }
-  (void)what;
-  if (e) {
-    if (w->retry && connect_next(w, w->retry)) return;
-    void *failure = connect_error(w, w->retry, e);
-    if (w->ev) {
-      w->ev->had_error = 1;
-      tsi_emit_error(&w->ev->on_error, failure);
-    } else if (tsi_error_ops) {
-      tsi_error_ops->drop(failure);
-    }
-    watch_finish(w);
-    return;
-  }
-  if (w->retry) {
-    net_free(w->retry);
-    w->retry = NULL;
-  }
-  // Connected. The interest goes back to whatever the listeners ask for,
-  // which `events_sync` works out now that `connecting` is clear.
-  w->connecting = 0;
-  connect_events_ready(w);
-}
-
-static void connect_events_done(TsWork *ww) {
-  NetWork *n = tsi_work_record(NetWork, ww);
-  TsWatch *w = n->ctx;
-  // The promise `net_start` made is this side's and nothing reads it: a socket
-  // answered before it is connected reports through `connect` and `error`,
-  // which is node's shape. It still has to be released, which every other
-  // completion here does and this one did not: one promise per `connect`.
-  ts_promise_drop(n->promise);
-  if (n->gai) {
-    char msg[256];
-    snprintf(msg, sizeof msg, "getaddrinfo ENOTFOUND %s", n->host);
-    watch_fail(w, msg);
-    ts_watch_drop(w);
-    net_free(n);
-    return;
-  }
-  int fd = socket(n->addr.sa.sa_family, SOCK_STREAM, 0);
-  if (fd < 0) {
-    watch_fail(w, "socket failed");
-    ts_watch_drop(w);
-    net_free(n);
-    return;
-  }
-  tsi_socket_prepare(fd);
-  w->fd = fd;
-  tsi_addr_text(&n->addr, w->peer, sizeof w->peer, &w->peer_port);
-  int rc = connect(fd, &n->addr.sa, n->addrlen);
-  if (rc == 0 || errno == EINPROGRESS || errno == EINTR) {
-    // Writable is what says it finished, and that is the path even when the
-    // connect succeeded outright.
-    //
-    // A loopback connect to a listening socket does succeed outright, and
-    // reporting it here would emit `connect` before the program has had a
-    // chance to register for it: `net.connect(...)` answers the socket and the
-    // listeners go on the line after. Node never emits on the turn that caused
-    // the event, and letting the poller report a socket that is already
-    // writable is how this does the same for nothing.
-    w->connecting = 1;
-    if (tsi_loop_watch(fd, 0, TS_POLL_WRITE, w)) {
-      w->interest = TS_POLL_WRITE;
-      ts_watch_dup(w);
-    }
-    if (n->naddrs > 1) {
-      w->retry = n;
-      n = NULL;
-    }
-  } else {
-    w->connecting = 1;
-    if (n->naddrs > 1) {
-      w->retry = n;
-      n = NULL;
-    }
-    connect_events_event(w, TS_EV_ERROR, errno);
-  }
-  ts_watch_drop(w);
-  if (n) net_free(n);
-}
-
-TsWatch *ts_net_connect(TsString *host, double port) {
-  TsWatch *w = watch_new(-1);
-  watch_hold(w);
-  ts_watch_dup(w);
-  TsPromise *p = net_start(host, port, 0, connect_events_done, w, &ts_elem_watch);
-  // The promise is this side's and nothing reads it: the socket reports
-  // through `connect` and `error`, which is node's shape.
-  ts_promise_drop(p);
-  return w;
+  if (w->owner_destroy) w->owner_destroy(w->owner);
+  else if (w->fd >= 0) shutdown(w->fd, SHUT_RDWR);
 }
 
 // ------------------------------------------------------------ address info

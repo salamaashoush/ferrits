@@ -1996,6 +1996,43 @@ void *ts_uv_errno_exception(double err, TsString *syscall, TsString *original) {
   return tsi_system_error(msg, (int)-err, &at);
 }
 
+// node's `ExceptionWithHostPort` and `UVExceptionWithHostPort`, which differ
+// in whether libuv's words follow the code: `connect ECONNREFUSED
+// 127.0.0.1:80` and `listen EADDRINUSE: address already in use :::80`. A port
+// of zero or less is left out of the text and off the error, an address that
+// is a path stands alone, and `additional` is the local end a connect was
+// bound to.
+static void *uv_host_port(double err, TsString *syscall, TsString *address, double port,
+                          TsString *additional, int words) {
+  const char *code;
+  const char *text;
+  tsi_uv_error((int)-err, &code, &text);
+  const char *call = tsi_cstr(syscall);
+  char addr[4200];
+  snprintf(addr, sizeof addr, "%s", address ? tsi_cstr(address) : "");
+  char details[4400] = "";
+  if (port > 0) snprintf(details, sizeof details, " %s:%d", addr, (int)port);
+  else if (addr[0]) snprintf(details, sizeof details, " %s", addr);
+  char msg[4800];
+  if (words) snprintf(msg, sizeof msg, "%s %s: %s%s", call, code, text, details);
+  else snprintf(msg, sizeof msg, "%s %s%s", call, code, details);
+  if (additional && additional->len) {
+    size_t at = strlen(msg);
+    snprintf(msg + at, sizeof msg - at, " - Local (%s)", tsi_cstr(additional));
+  }
+  const TsSysCall at = {.syscall = call, .address = addr, .port = (int32_t)port, .has_port = port != 0};
+  return tsi_system_error(msg, (int)-err, &at);
+}
+
+void *ts_uv_exception_with_host_port(double err, TsString *syscall, TsString *address, double port,
+                                     TsString *additional) {
+  return uv_host_port(err, syscall, address, port, additional, 0);
+}
+
+void *ts_uv_uv_exception_with_host_port(double err, TsString *syscall, TsString *address, double port) {
+  return uv_host_port(err, syscall, address, port, NULL, 1);
+}
+
 // What a child that never started reports: `spawn <file> <code>`, with the
 // file as `path` and the arguments after `argv0` as `spawnargs`.
 void *ts_uv_spawn_exception(double err, TsString *file, TsArray *args) {

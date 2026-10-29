@@ -21,7 +21,7 @@ const server = net.createServer((s) => {
 });
 
 server.listen(0, "127.0.0.1", () => {
-  const a = server.address();
+  const a = server.address() as net.AddressInfo;
   const client = net.connect(a.port, "127.0.0.1");
   let echoed = 0;
   let start = 0;

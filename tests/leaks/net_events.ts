@@ -19,6 +19,7 @@
 // is a deterministic point rather than a collector, which is why this measures
 // a socket closed by the peer, one closed by this side, and one that errored.
 import { createServer } from "node:net";
+import type { AddressInfo } from "node:net";
 import { connect } from "node:net/promises";
 
 const TURNS = Number(process.argv[2] ?? "500");
@@ -30,11 +31,11 @@ async function main(): Promise<void> {
   const server = createServer((socket) => {
     // Every one of these captures `socket`, so every one of them is the cycle.
     socket.on("data", (chunk) => { socket.write(chunk); });
-    socket.on("end", () => { ended += socket.remotePort > 0 ? 1 : 0; });
+    socket.on("end", () => { ended += (socket.remotePort ?? 0) > 0 ? 1 : 0; });
     socket.on("close", () => { closed++; });
   });
   await new Promise<void>((done) => { server.listen(0, () => done()); });
-  const port = server.address().port;
+  const port = (server.address() as AddressInfo).port;
   const payload = enc.encode("hello");
   const buf = new Uint8Array(64);
   let bytes = 0;

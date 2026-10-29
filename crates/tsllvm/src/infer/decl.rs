@@ -189,6 +189,18 @@ impl<'a> Infer<'a> {
                                     self.a.namespaces.insert(sym, dep);
                                 }
                             }
+                            // The same for one of node's modules that is a
+                            // file under `lib/node/`, where the file declares
+                            // no default of its own: `import net from
+                            // "node:net"` is the module there too.
+                            Dep::File(f)
+                                if crate::api::libs::node_source(spec).is_some()
+                                    && !self.exports[f as usize].contains_key("default") =>
+                            {
+                                if let Some(sym) = self.binding_sym(&ds.local) {
+                                    self.a.namespaces.insert(sym, dep);
+                                }
+                            }
                             Dep::File(_) => {
                                 self.bind_import(dep, "default", &local, &ds.local, ds.span,
                                     self.graph.unit(self.file).declaration || d.import_kind.is_type())
@@ -924,7 +936,10 @@ impl<'a> Infer<'a> {
                 // table's own refusal, naming it.
                 if let Expression::Identifier(ns) = &m.object {
                     let dotted = format!("{}.{}", ns.name, m.property.name);
-                    if crate::api::has_surface(&dotted) {
+                    // A namespace a file is answers with what the file
+                    // exports, whatever the table holds under the same
+                    // dotted name: `new net.Socket()` over `lib/node/net.ts`.
+                    if crate::api::has_surface(&dotted) && !matches!(self.module_of(&m.object), Some(Dep::File(_))) {
                         return Some(dotted);
                     }
                     // Neither a surface the table holds nor a module anything
@@ -1048,16 +1063,6 @@ impl<'a> Infer<'a> {
             && let Some(f) = self.overlay_member(m, prop)
         {
             return self.tc_module_call(Dep::File(f), prop, c, span, hint);
-        }
-        // `connect(port[, host][, callback])`, whose optional tail node
-        // overloads: the second argument is a string or a function and a
-        // declared parameter list cannot say both. See
-        // `tc_port_host_callback`.
-        if let Dep::Builtin("net") = dep
-            && (prop == "connect" || prop == "createConnection")
-        {
-            self.tc_port_host_callback(c, span, prop);
-            return Ty::NetSocket;
         }
         // A member whose result the receiver cannot describe answers through a
         // rule, and a module function has no receiver at all. This path read

@@ -22,7 +22,7 @@ async function once(label: string, run: (port: number) => Promise<void>): Promis
   const srv = net.createServer((s) => {
     let buf = "";
     s.on("data", (d) => {
-      buf += dec.decode(d);
+      buf += dec.decode(d as Buffer);
       const at = buf.indexOf("\r\n\r\n");
       if (at < 0) return;
       const m = /content-length: *(\d+)/i.exec(buf.slice(0, at));
@@ -46,7 +46,7 @@ async function once(label: string, run: (port: number) => Promise<void>): Promis
     srv.listen(0, "127.0.0.1", () => d());
   });
   const a = srv.address();
-  await run(a === null ? 0 : a.port);
+  await run(a === null || typeof a === "string" ? 0 : a.port);
   srv.close();
 }
 

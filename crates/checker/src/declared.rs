@@ -165,7 +165,15 @@ impl<'a> Checker<'a> {
         let module = self.module_symbol(d.file, source)?;
         let found = match imported {
             None => return Some(module),
-            Some(name) => self.symbols.get(module).exports.as_ref()?.get(&name).copied()?,
+            Some(name) => match self.symbols.get(module).exports.as_ref().and_then(|e| e.get(&name)).copied() {
+                Some(found) => found,
+                None if name == "default"
+                    && self.module_file(d.file, source).is_some_and(|f| self.synthetic_default.contains(&f)) =>
+                {
+                    return Some(module);
+                }
+                None => return None,
+            },
         };
         // `resolveAlias` follows a re-export to what it re-exports.
         if self.symbols.get(found).flags.intersects(SymbolFlags::ALIAS) && found != d_symbol(self, d) {

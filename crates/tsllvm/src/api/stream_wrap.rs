@@ -11,6 +11,15 @@ members! {
     // ownership of, which is what `net.Socket({ fd })` builds on.
     "tsllvm:internal/pipe_wrap" {
         fn open(Num) -> StreamWrap = Lower::Rt("ts_stream_wrap_open", &[At(0)]);
+        // `new Pipe(PipeConstants.SOCKET | SERVER)`: a Unix domain socket
+        // with no descriptor until `bindPath` or `connectPath`.
+        fn create() -> StreamWrap = Lower::Rt("ts_pipe_wrap_new", &[]);
+    }
+
+    // node's `tcp_wrap`: `new TCP(...)`, a socket whose descriptor `bind` or
+    // `connect` makes for the family the address is.
+    "tsllvm:internal/tcp_wrap" {
+        fn create() -> StreamWrap = Lower::Rt("ts_tcp_wrap_new", &[]);
     }
 
     "StreamHandle.prototype" {
@@ -32,7 +41,46 @@ members! {
         // Ends the write side once what waits has gone, answering on a later
         // turn.
         fn shutdown((Fn(Num) -> Void)) -> Num = Lower::Rt("ts_stream_wrap_shutdown", &[Recv, At(0)]);
-        fn close() -> Void = Lower::Rt("ts_stream_wrap_close", &[Recv]);
+        // `close(callback)`: the descriptor goes now and the callback runs
+        // in the close phase of this turn, which is where node's does.
+        fn close((Fn() -> Void)) -> Void = Lower::Rt("ts_stream_wrap_close", &[Recv, At(0)]);
+        // `bind(address, port, flags)` and `bind6`, one call whose family
+        // is the address's. The flags are `UV_TCP_IPV6ONLY` and
+        // `UV_TCP_REUSEPORT`.
+        fn bind(Str, Num, Num) -> Num = Lower::Rt("ts_tcp_wrap_bind", &[Recv, At(0), At(1), At(2)]);
+        fn bindPath(Str) -> Num = Lower::Rt("ts_pipe_wrap_bind", &[Recv, At(0)]);
+        fn fchmod(Num) -> Num = Lower::Rt("ts_pipe_wrap_fchmod", &[Recv, At(0)]);
+        // `onconnection(status, client)`, every connection the kernel has
+        // waiting as a handle of its own. A failed accept is a negative
+        // status, with this handle in the second place.
+        fn listen(Num, (Fn(Num, StreamWrap) -> Void)) -> Num =
+            Lower::Rt("ts_stream_wrap_listen", &[Recv, At(0), At(1)]);
+        // `connect(req, address, port)`, whose `oncomplete` hears the status
+        // on a later turn however soon the kernel finished.
+        fn connect(Str, Num, (Fn(Num) -> Void)) -> Num =
+            Lower::Rt("ts_tcp_wrap_connect", &[Recv, At(0), At(1), At(2)]);
+        fn connectPath(Str, (Fn(Num) -> Void)) -> Num =
+            Lower::Rt("ts_pipe_wrap_connect", &[Recv, At(0), At(1)]);
+        // `getsockname(out)` and `getpeername(out)` answer the status and
+        // leave the three fields on the handle for the readings below; the
+        // family is 4 or 6.
+        fn getsockname() -> Num = Lower::Rt("ts_tcp_wrap_getsockname", &[Recv]);
+        fn getpeername() -> Num = Lower::Rt("ts_tcp_wrap_getpeername", &[Recv]);
+        prop sockAddress() -> Str = Lower::Rt("ts_tcp_wrap_sock_address", &[Recv]);
+        prop sockPort() -> Num = Lower::Rt("ts_tcp_wrap_sock_port", &[Recv]);
+        prop sockFamily() -> Num = Lower::Rt("ts_tcp_wrap_sock_family", &[Recv]);
+        prop peerAddress() -> Str = Lower::Rt("ts_tcp_wrap_peer_address", &[Recv]);
+        prop peerPort() -> Num = Lower::Rt("ts_tcp_wrap_peer_port", &[Recv]);
+        prop peerFamily() -> Num = Lower::Rt("ts_tcp_wrap_peer_family", &[Recv]);
+        fn setNoDelay(Bool) -> Num = Lower::Rt("ts_tcp_wrap_set_no_delay", &[Recv, At(0)]);
+        // The delay in seconds, as node's `setKeepAlive` hands it on.
+        fn setKeepAlive(Bool, Num) -> Num = Lower::Rt("ts_tcp_wrap_set_keep_alive", &[Recv, At(0), At(1)]);
+        fn ref() -> Void = Lower::Rt("ts_stream_wrap_ref", &[Recv]);
+        fn unref() -> Void = Lower::Rt("ts_stream_wrap_unref", &[Recv]);
+        fn hasRef() -> Bool = Lower::Rt("ts_stream_wrap_has_ref", &[Recv]);
+        // Closes with an RST, node's `resetAndDestroy`, the callback as
+        // `close`'s.
+        fn reset((Fn() -> Void)) -> Num = Lower::Rt("ts_tcp_wrap_reset", &[Recv, At(0)]);
         prop fd() -> Num = Lower::Rt("ts_stream_wrap_fd", &[Recv]);
         prop bytesRead() -> Num = Lower::Rt("ts_stream_wrap_bytes_read", &[Recv]);
         prop bytesWritten() -> Num = Lower::Rt("ts_stream_wrap_bytes_written", &[Recv]);
