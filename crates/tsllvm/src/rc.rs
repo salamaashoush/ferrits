@@ -5865,8 +5865,10 @@ fn copy_defs(body: &Body) -> Vec<Vec<CopyDef<'_>>> {
                 // A literal or a singleton under a tag is still the literal or
                 // the singleton, the tag being the word's low bits: the event
                 // name `emit("data", ...)` hands an emitter typed by an event
-                // map, once a chunk.
-                RValue::SumNew { value: Operand::Const(Const::Str(_)), .. }
+                // map, once a chunk. A described box around one is an
+                // allocation of its own, as a module word put in an `unknown`
+                // is.
+                RValue::SumNew { slot: crate::ty::SumSlot::Ptr, value: Operand::Const(Const::Str(_)), .. }
                 | RValue::SumNew { slot: crate::ty::SumSlot::Null | crate::ty::SumSlot::Bool, .. } => CopyDef::Persistent,
                 RValue::Use(o) => match o.place() {
                     Some(Place::Local(m)) => CopyDef::Copy(*m),
