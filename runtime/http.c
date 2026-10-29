@@ -2331,13 +2331,16 @@ static void adopt_conn(TsHttp *s, int fd);
 // A connection accepted here and answered on another thread.
 typedef struct Handoff {
   TsWork work;
-  TsHttp *server;
+  // Written by `tsi_worker_hand` before it posts the work, under the lock
+  // the other thread takes to run it: written after, the thread could run
+  // the work first and read nothing here.
+  void *server;
   int fd;
 } Handoff;
 
 static void handoff_done(TsWork *w) {
   Handoff *h = tsi_work_record(Handoff, w);
-  if (h->server && shared_ready()) adopt_conn(h->server, h->fd);
+  if (h->server && shared_ready()) adopt_conn((TsHttp *)h->server, h->fd);
   else close(h->fd);
   free(h);
 }
@@ -2355,12 +2358,10 @@ static int hand_off(TsHttp *s, int fd) {
   memset(h, 0, sizeof *h);
   h->work.done = handoff_done;
   h->fd = fd;
-  void *server = NULL;
-  if (!tsi_worker_hand(s->threads[pick - 1], &h->work, &server)) {
+  if (!tsi_worker_hand(s->threads[pick - 1], &h->work, &h->server)) {
     free(h);
     return 0;
   }
-  h->server = server;
   return 1;
 }
 #endif
