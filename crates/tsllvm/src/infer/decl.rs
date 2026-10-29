@@ -642,6 +642,15 @@ impl<'a> Infer<'a> {
     pub(super) fn collect_exports(&mut self, body: &'a [Statement<'a>]) {
         let file = self.export_home();
         for (local, exported, span) in self.declared_export_names(body) {
+            // A builtin's member imported and exported again, the barrel
+            // shape, is the same re-export `export { a } from "m"` is.
+            if let Some(sym) = self.import_binding(&local)
+                && let Some((m, member)) = self.a.imports.get(&sym).cloned()
+                && let Some(m) = crate::api::MODULES.iter().find(|x| **x == m).copied()
+                && crate::api::module_has(m, &member)
+            {
+                self.builtin_exports_mut(file).insert(exported.clone(), (m, member));
+            }
             let e = self.local_export(&local);
             self.record_export(&exported, e, span, None);
         }
