@@ -808,13 +808,15 @@ void tsi_msg_detach(TsMessage *m) {
   }
 }
 
-// The methods a request names almost always, as strings nothing owns, so
-// `request.method` is one of these rather than one built per request. Their
-// hash is filled the first time a table asks, as a literal's is.
-#define KNOWN_METHOD(w) {.rc = TS_RC_PERSISTENT, .kind = TS_STR_FLAT, .len = sizeof w - 1, .data = w, .u16len = sizeof w - 1}
+// A word as a string nothing owns, whose hash is filled the first time a
+// table asks, as a literal's is.
+#define LASTING_WORD(w) {.rc = TS_RC_PERSISTENT, .kind = TS_STR_FLAT, .len = sizeof w - 1, .data = w, .u16len = sizeof w - 1}
+
+// The methods a request names almost always, so `request.method` is one of
+// these rather than one built per request.
 static TsString known_methods[] = {
-    KNOWN_METHOD("GET"), KNOWN_METHOD("POST"), KNOWN_METHOD("PUT"), KNOWN_METHOD("DELETE"),
-    KNOWN_METHOD("HEAD"), KNOWN_METHOD("OPTIONS"), KNOWN_METHOD("PATCH"),
+    LASTING_WORD("GET"), LASTING_WORD("POST"), LASTING_WORD("PUT"), LASTING_WORD("DELETE"),
+    LASTING_WORD("HEAD"), LASTING_WORD("OPTIONS"), LASTING_WORD("PATCH"),
 };
 
 static TsString *known_method(const char *p, int32_t n) {
@@ -1274,21 +1276,24 @@ TsMessage *ts_request_new(TsString *url, TsString *method, TsHeaders *headers,
 }
 
 // A `Request`'s other settings, each a word out of the standard's list, kept
-// as its index and answered as the word. The defaults are what `new
+// as its index and answered as the word, which the compiler types as the
+// standard's set and so counts no reference to. The defaults are what `new
 // Request(url)` answers under node.
-static const char *const request_words[] = {
+static TsString request_words[] = {
     // cache
-    "default", "no-store", "reload", "no-cache", "force-cache", "only-if-cached",
+    LASTING_WORD("default"), LASTING_WORD("no-store"), LASTING_WORD("reload"),
+    LASTING_WORD("no-cache"), LASTING_WORD("force-cache"), LASTING_WORD("only-if-cached"),
     // credentials
-    "same-origin", "omit", "include",
+    LASTING_WORD("same-origin"), LASTING_WORD("omit"), LASTING_WORD("include"),
     // mode
-    "cors", "no-cors", "same-origin", "navigate",
+    LASTING_WORD("cors"), LASTING_WORD("no-cors"), LASTING_WORD("same-origin"), LASTING_WORD("navigate"),
     // referrerPolicy
-    "", "no-referrer", "no-referrer-when-downgrade", "same-origin", "origin",
-    "strict-origin", "origin-when-cross-origin", "strict-origin-when-cross-origin",
-    "unsafe-url",
+    LASTING_WORD(""), LASTING_WORD("no-referrer"), LASTING_WORD("no-referrer-when-downgrade"),
+    LASTING_WORD("same-origin"), LASTING_WORD("origin"), LASTING_WORD("strict-origin"),
+    LASTING_WORD("origin-when-cross-origin"), LASTING_WORD("strict-origin-when-cross-origin"),
+    LASTING_WORD("unsafe-url"),
     // priority
-    "auto", "high", "low",
+    LASTING_WORD("auto"), LASTING_WORD("high"), LASTING_WORD("low"),
 };
 enum { RW_CACHE = 0, RW_CREDENTIALS = 6, RW_MODE = 9, RW_REFERRER_POLICY = 13, RW_PRIORITY = 22 };
 
@@ -1301,7 +1306,7 @@ void ts_request_set_word(TsMessage *m, int32_t which, TsString *value) {
   int end = which == 0 ? RW_CREDENTIALS : which == 1 ? RW_MODE : which == 2 ? RW_REFERRER_POLICY
           : which == 3 ? RW_PRIORITY : (int)(sizeof request_words / sizeof request_words[0]);
   for (int i = base; i < end; i++) {
-    if (strcmp(request_words[i], v) == 0) {
+    if (strcmp(request_words[i].data, v) == 0) {
       int8_t at = (int8_t)(i - base);
       if (which == 0) m->cache = at;
       else if (which == 1) m->credentials = at;
@@ -1319,13 +1324,12 @@ TsString *ts_request_word(TsMessage *m, int32_t which) {
            : which == 3 ? RW_REFERRER_POLICY : RW_PRIORITY;
   int8_t at = which == 0 ? m->cache : which == 1 ? m->credentials : which == 2 ? m->mode
             : which == 3 ? m->referrer_policy : m->priority;
-  return ts_str_new_lit(request_words[base + at]);
+  return &request_words[base + at];
 }
 
 void ts_request_set_redirect(TsMessage *m, int32_t mode) { m->redirect_mode = mode; }
-TsString *ts_request_redirect(TsMessage *m) {
-  return ts_str_new_lit(m->redirect_mode == 2 ? "error" : m->redirect_mode == 0 ? "manual" : "follow");
-}
+static TsString redirect_words[] = {LASTING_WORD("manual"), LASTING_WORD("follow"), LASTING_WORD("error")};
+TsString *ts_request_redirect(TsMessage *m) { return &redirect_words[m->redirect_mode]; }
 int32_t tsi_msg_redirect_mode(const TsMessage *m) { return m->redirect_mode; }
 
 void ts_request_set_signal(TsMessage *m, TsSignal *s) {
