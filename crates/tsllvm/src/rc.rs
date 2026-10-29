@@ -286,6 +286,22 @@ fn counted(body: &Body, l: LocalId) -> bool {
     rc_managed(&d.ty) && runtime_counts(&d.ty)
 }
 
+/// A pointer put under a tag: the sum's word is the operand's own pointer with
+/// the member in its low bits, the same allocation and no cell, which is what
+/// a re-tag is too. Not a `bigint`, which the slot takes in its heap form and
+/// may allocate to get there, and not a moved operand, whose reference the
+/// sum takes over.
+fn sum_view<'r>(body: &Body, rv: &'r RValue) -> Option<&'r Operand> {
+    let RValue::SumNew { slot: crate::ty::SumSlot::Ptr, value: value @ Operand::Copy(_), .. } = rv else { return None };
+    let l = value.local()?;
+    (!matches!(body.ty_of(l).inner(), Ty::BigInt)).then_some(value)
+}
+
+/// `produces_owned`, with a pointer put under a tag read as the view it is.
+fn owned_here(body: &Body, rv: &RValue) -> bool {
+    sum_view(body, rv).is_none() && produces_owned(rv)
+}
+
 /// Where a value came from decides whether holding onto it needs an increment.
 ///
 /// Something freshly allocated arrives owned: the caller is the only holder and
@@ -2002,7 +2018,7 @@ fn mark_sum_borrows(body: &mut Body) {
                 RValue::Use(Operand::Const(Const::Undef)) => continue,
                 RValue::SumRetag { value: o, .. } | RValue::SumGet { value: o, .. }
                     | RValue::Use(o) => o.local(),
-                _ => None,
+                _ => sum_view(body, rv).and_then(|o| o.local()),
             };
             let next = match from {
                 Some(l) => Src::Same(l),
@@ -2623,6 +2639,19 @@ fn retained_locals(body: &Body, borrowing: &HashSet<LocalId>) -> HashSet<LocalId
                     {
                         continue;
                     }
+                    // A pointer put under a tag is followed the way a re-tag
+                    // is: a copy into a local, a keep into anything else.
+                    if let Some(o) = sum_view(body, rv) {
+                        match (place, o.local()) {
+                            (Place::Local(w), Some(from)) => {
+                                if !borrowing.contains(w) {
+                                    copies.push((*w, from));
+                                }
+                            }
+                            _ => note(o, &mut retained),
+                        }
+                        continue;
+                    }
                     // The base of a field or an index is inspected, not kept.
                     // What is stored *into* one is.
                     match rv {
@@ -3168,7 +3197,9 @@ fn rewrite_block(
         // on what the aggregate is assigned to: an object holding a string is
         // built the same way whether or not the object itself is counted.
         let mut kept: Vec<Stmt> = Vec::new();
-        if let StmtKind::Assign(_, rv) | StmtKind::Eval(rv) = &st.kind {
+        if let StmtKind::Assign(_, rv) | StmtKind::Eval(rv) = &st.kind
+            && sum_view(body, rv).is_none()
+        {
             for o in aggregate_elements(rv) {
                 if counted_operand(body, &o) {
                     kept.push(Stmt::new(StmtKind::Dup(o), span));
@@ -3223,8 +3254,8 @@ fn rewrite_block(
                         | Place::Global(_) => true,
                         Place::Local(_) => false,
                     };
-                    if container && !produces_owned(rv) && hands_over.is_none()
-                        && let Some(o) = stored_operand(rv)
+                    if container && !owned_here(body, rv) && hands_over.is_none()
+                        && let Some(o) = stored_operand(rv).or_else(|| sum_view(body, rv).cloned())
                         && counted_operand(body, &o)
                     {
                         retained.push(Stmt::new(StmtKind::Dup(o), span));
@@ -3291,7 +3322,7 @@ fn rewrite_block(
                     out.push(s);
                 }
                 // A borrowed value nothing reads is neither taken nor let go.
-                let unread_borrow = !wanted_after && !produces_owned(&rv);
+                let unread_borrow = !wanted_after && !owned_here(body, &rv);
                 // Stored and never read: release it at once rather than
                 // carrying a value nothing wants to the end of its block.
                 if !wanted_after && !unread_borrow {
@@ -3315,7 +3346,7 @@ fn rewrite_block(
                     ));
                     report.drops += 1;
                 }
-                if !produces_owned(&rv) && !unread_borrow {
+                if !owned_here(body, &rv) && !unread_borrow {
                     out.push(Stmt::new(
                         StmtKind::Dup(Operand::Copy(Place::Local(tmp))),
                         span,
@@ -5362,6 +5393,10 @@ fn copy_defs(body: &Body) -> Vec<Vec<CopyDef<'_>>> {
     for blk in &body.blocks {
         for st in &blk.stmts {
             let StmtKind::Assign(Place::Local(l), rv) = &st.kind else { continue };
+            if let Some(Place::Local(m)) = sum_view(body, rv).and_then(|o| o.place()) {
+                defs[*l as usize].push(CopyDef::Copy(*m));
+                continue;
+            }
             defs[*l as usize].push(match rv {
                 RValue::Load(Place::Global(g)) => CopyDef::Global(g.as_str()),
                 RValue::Load(Place::Local(m)) => CopyDef::Copy(*m),
