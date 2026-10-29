@@ -468,8 +468,19 @@ impl Gen<'_> {
         let z = self.t();
         self.line(format!("{z} = zext i8 {b} to i64"));
 
-        let (ascii, wide): (Ranges, Ranges) =
-            set.ranges.iter().partition(|(_, b)| *b < 128);
+        // A range across 128 is two: its ASCII part tested on the byte and
+        // the rest on the decoded character. Filed whole on the wide side,
+        // `[^\u0021-\u00ff]` matched every printable ASCII character.
+        let mut ascii: Ranges = Vec::new();
+        let mut wide: Ranges = Vec::new();
+        for &(a, b) in &set.ranges {
+            if a < 128 {
+                ascii.push((a, b.min(127)));
+            }
+            if b >= 128 {
+                wide.push((a.max(128), b));
+            }
+        }
         let asc = self.l("asc");
         let wid = self.l("wide");
         let is_asc = self.t();
