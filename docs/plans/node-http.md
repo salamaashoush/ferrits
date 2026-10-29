@@ -340,6 +340,47 @@ Left:
 
 ## 4. `node:http`
 
+The design, from reading node 26.10's `_http_common.js`, `_http_server.js`
+and `_http_incoming.js` against what `runtime/http.c` already does:
+
+- **The parser is a handle, as node's `HTTPParser` is.** `runtime/http.c`
+  parses with picohttpparser, re-run over the bytes held for a head and
+  `phr_decode_chunked` for a body, which is incremental already. A
+  `tsllvm:internal/http_parser` handle carries that: `initialize(kind,
+  maxHeaderSize)`, `execute(bytes)` answering what it consumed or node's
+  `HPE_*` code, `finish`, `pause` and `resume`, and four callbacks given once,
+  node's `kOnHeadersComplete(versionMajor, versionMinor, headers, method, url,
+  statusCode, statusMessage, upgrade, shouldKeepAlive)` (its answer saying
+  whether a body follows, as node's does for `HEAD`), `kOnBody(bytes)`,
+  `kOnMessageComplete()` and `kOnExecute`.
+- **`consume` is node's fast path, and is the one here.** node's server hands
+  the socket's handle to the parser (`parser.consume(socket._handle)`) so
+  reads go into the parser in C++ and never through the `Readable`. The
+  stream handle takes a parser the same way: its reads feed `execute` in C,
+  and TypeScript hears a request at `kOnHeadersComplete` and a body chunk at
+  `kOnBody`. That is what keeps a request off the per-chunk stream path
+  measured in section 3, and it is node's structure rather than a second one.
+- **The modules are node's files.** `lib/node/http.ts` with
+  `lib/node/internal/http/` holding `common.ts`, `incoming.ts`,
+  `outgoing.ts`, `server.ts`, `client.ts` and `agent.ts`, ported from
+  `_http_*.js` function for function: `IncomingMessage` a `Readable`,
+  `OutgoingMessage` a `Stream` with node's corked head-then-body writes,
+  `ServerResponse` and `ClientRequest` over it, `Server` a `net.Server`
+  subclass, and `Agent` with its free-socket pool.
+- **What it retires.** `Ty::HttpServer`, `IncomingMessage`,
+  `ServerResponse`, `ClientRequest` and `Ty::NetSocket`, their rows in
+  `crates/tsllvm/src/api/http.rs` and `event.rs`, `build/lower/http.rs`, the
+  `TsWatch` view in `net.c`, and `http.c`'s connection handling and
+  `httpc.c`'s `http.request` half. `serve` and `fetch` move onto the same
+  socket and parser after, so the handler-shaped server is built on what
+  node's is.
+- **The bar.** Every `tests/conformance/http_*` and `tests/extensions/http_*`
+  fixture against node, Express 5.2.1 and Fastify 5.12.1 compiled unchanged,
+  and `benchmarks/todo/soak.sh` and the `performance` group no worse than
+  today's C server.
+
+The members, unchanged from the decision of 2026-10-22:
+
 - `IncomingMessage` a `Readable`, and `ServerResponse`, `ClientRequest` and
   `OutgoingMessage` `Writable`s, so `pipe` and `pipeline` work on them.
 - The response reaches the wire when node's does: the head at `writeHead`,
