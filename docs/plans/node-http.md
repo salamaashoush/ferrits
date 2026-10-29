@@ -306,9 +306,10 @@ and `pipe_wrap`'s socket half (bind, listen and accept, connect, names,
 options, type of service, `ref`, an RST, and `close` run in the loop's close
 phase). Unix domain sockets, `allowHalfOpen`, `setEncoding`, `unref`,
 `pauseOnConnect` and `maxConnections` with `drop` are held to node by
-`net_socket_options.ts` and `net_unix_socket.ts`; `autoSelectFamily`'s race
-over several addresses, `signal` and `fd` are ported and not yet held by a
-fixture. Child stdio is the same class.
+`net_socket_options.ts` and `net_unix_socket.ts`, `autoSelectFamily`'s race
+over several addresses by `net_auto_select_family.ts`, and `signal` by
+`net_abort_signal.ts`; `fd` is ported and not yet held by a fixture. Child
+stdio is the same class.
 The C event server and client and `Ty::NetServer` are deleted; `net.c`'s
 event half is only `req.socket` now. The ledger reads `node:net` 46 of 55.
 
@@ -322,7 +323,10 @@ variable (`net_is_ip_values.ts`); the nested waits each spelled liveness out
 and two lost the close queue, and a pump that ran only ticks slept on a
 settled promise (`await_listening.ts`); stream handles were never woken on
 wasip2, being routed only where `child_process` exists; and `stream_wrap.c`
-did not compile on Linux at all (`msg_iovlen`).
+did not compile on Linux at all (`msg_iovlen`). After it: a stream handle
+held the loop while open rather than while active as libuv's does, close
+callbacks ran ahead of the poll rather than after it, and a socket's signal
+went through a tick where `Duplex`'s is synchronous (`net_abort_signal.ts`).
 
 Measured the same day on the Linux workstation, `benchmarks/net/run.sh`:
 tsllvm 263 ms, bun 437, node 377. The C event socket ran it in 224 on the same
