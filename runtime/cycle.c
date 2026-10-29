@@ -753,7 +753,12 @@ void tsi_cycle_finish(void) {
   // but a count of live blocks reads what it frees. So it runs where one is
   // being kept: `--stats`, `--rc-check` and the leak sanitiser.
 #if defined(TS_STATS) || defined(TS_RC_CHECK) || CYCLE_UNDER_ASAN
-  collect(1);
+  // A release in one collection's sweep may buffer a value again, and one
+  // that then reaches zero waits there for the next collection to free it.
+  // At the end of the program that is this one, for as long as each finds
+  // something.
+  do collect(1);
+  while (cc.roots_len);
 #endif
   free(cc.roots);
   cc.roots = NULL;
