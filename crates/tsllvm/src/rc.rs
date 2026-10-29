@@ -4800,16 +4800,23 @@ fn mark_copy_borrows(body: &mut Body) {
             }
         }
     }
-    // A copy that is copied on into another counted name is a link in a
-    // chain the release pass moves along for nothing, and borrowing it would
-    // leave the next link to take a reference of its own.
-    let mut copied_on: HashSet<LocalId> = HashSet::default();
+    // What a definition copies: a read of a local, or a pointer of one put
+    // under a tag, which is the same object.
+    let copy_of = |rv: &RValue| -> Option<LocalId> {
+        match rv {
+            RValue::Use(Operand::Copy(Place::Local(m))) | RValue::Load(Place::Local(m)) => Some(*m),
+            _ => sum_view(body, rv).and_then(|o| o.local()),
+        }
+    };
+    // Each `w = copy t` with `w` counted, as `(t, w)`.
+    let mut copies_into: Vec<(LocalId, LocalId)> = Vec::new();
     for blk in &body.blocks {
         for st in &blk.stmts {
-            if let StmtKind::Assign(Place::Local(w), RValue::Use(Operand::Copy(Place::Local(m))) | RValue::Load(Place::Local(m))) = &st.kind
+            if let StmtKind::Assign(Place::Local(w), rv) = &st.kind
+                && let Some(m) = copy_of(rv)
                 && counted(body, *w)
             {
-                copied_on.insert(*m);
+                copies_into.push((m, *w));
             }
         }
     }
@@ -4818,15 +4825,12 @@ fn mark_copy_borrows(body: &mut Body) {
         let d = &body.locals[t as usize];
         if !counted(body, t) || !d.is_temp || d.boxed || d.cell || d.on_stack || d.borrows.is_some()
             || body.params.contains(&t) || moved.contains(&t) || handed.contains(&t)
-            || by_call.contains(&t) || kept.contains(&t) || copied_on.contains(&t)
+            || by_call.contains(&t) || kept.contains(&t)
         {
             continue;
         }
         let [rv] = defs[t as usize].as_slice() else { continue };
-        let src = match rv {
-            RValue::Use(Operand::Copy(Place::Local(m))) | RValue::Load(Place::Local(m)) => *m,
-            _ => continue,
-        };
+        let Some(src) = copy_of(rv) else { continue };
         let sd = &body.locals[src as usize];
         if src == t || sd.boxed || sd.cell || sd.on_stack || moved.contains(&src)
             || !(counted(body, src) || sd.borrowed)
@@ -4863,6 +4867,18 @@ fn mark_copy_borrows(body: &mut Body) {
             }
         }
         good.push((t, src));
+    }
+    // A copy that is copied on into a counted name outside the set is a link
+    // in a chain the release pass moves along for nothing, and borrowing it
+    // would leave the next link to take a reference of its own. So the set
+    // is what remains once every such link is out, to a fixed point.
+    loop {
+        let names: HashSet<LocalId> = good.iter().map(|(t, _)| *t).collect();
+        let before = good.len();
+        good.retain(|(t, _)| copies_into.iter().all(|(of, w)| of != t || names.contains(w)));
+        if good.len() == before {
+            break;
+        }
     }
     for (t, src) in good {
         body.locals[t as usize].borrowed = true;
