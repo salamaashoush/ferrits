@@ -4,12 +4,15 @@
   "workspaces": {
     "": {
       "devDependencies": {
+        "@tsllvm/math": "file:lib/@tsllvm/math",
         "@types/node": "^26.4.0",
         "typescript": "^7.0.2",
       },
     },
   },
   "packages": {
+    "@tsllvm/math": ["@tsllvm/math@file:lib/@tsllvm/math", {}],
+
     "@types/node": ["@types/node@26.4.0", "", { "dependencies": { "undici-types": "~8.3.0" } }, "sha512-faiGnoIrLH/V8cibOMEAZ8pMw6oXqSukl29ra4mN8GdaB2ZewzeaLj+INpV5N+Z1eKWzY+IzaIZH2EIR6YZRNQ=="],
 
     "@typescript/typescript-aix-ppc64": ["@typescript/typescript-aix-ppc64@7.0.2", "", { "os": "aix", "cpu": "ppc64" }, "sha512-MTKKkWB7p/0E9xi1d1tHtZ5PiLkGEMIq88pK2CubZjOsLtYTLqhgIgi6zepFa+9GHZ6h05NMCkQxGKiPXMxXtQ=="],
