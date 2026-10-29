@@ -2663,9 +2663,30 @@ fn mark_borrowed_params(body: &mut Body) {
                 _ => {}
             }
         }
-        for p in seeds {
+        for p in seeds.iter().copied() {
             if !handed.contains(&p) && eligible(p) {
                 group.insert(p);
+            }
+        }
+        // And every other name for one, `const name = eventName`, which a
+        // store keeps as well: a local all of whose definitions copy the
+        // borrow is the borrow, and the store takes its reference the same.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for l in 0..body.locals.len() as LocalId {
+                if group.contains(&l) || !eligible(l) || handed.contains(&l) || defs[l as usize].is_empty() {
+                    continue;
+                }
+                let joins = defs[l as usize].iter().all(|d| match d {
+                    CopyDef::Undef | CopyDef::Null | CopyDef::Persistent => true,
+                    CopyDef::Copy(m) => group.contains(m),
+                    _ => false,
+                }) && defs[l as usize].iter().any(|d| matches!(d, CopyDef::Copy(_)));
+                if joins {
+                    group.insert(l);
+                    changed = true;
+                }
             }
         }
     }
@@ -4916,10 +4937,10 @@ fn mark_copy_borrows(body: &mut Body) {
             for st in &blk.stmts {
                 match &st.kind {
                     StmtKind::Assign(Place::Local(w), _) if *w == t => made_here = true,
-                    StmtKind::Assign(Place::Local(w) | Place::Cell(w), _) if *w == src => {
-                        if live_at_edges || made_here {
-                            continue 'pair;
-                        }
+                    StmtKind::Assign(Place::Local(w) | Place::Cell(w), _)
+                        if *w == src && (live_at_edges || made_here) =>
+                    {
+                        continue 'pair;
                     }
                     _ => {}
                 }
