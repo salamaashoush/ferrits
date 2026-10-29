@@ -529,19 +529,20 @@ impl<'a> Builder<'a> {
         ty: Ty,
         repr: Repr,
     ) -> RValue {
-        self.pad_to_entry(&func, &mut args);
         args.push(Operand::Const(Const::Int(argc as i64)));
         self.call_raw(func, args, ty, repr)
     }
 
-    /// Every parameter the closure's entry declares, the ones the caller has
-    /// no value for in the absent form. A site that passes what node passes
-    /// may still reach an entry built wider, as a fused `filter` does a
-    /// predicate infer laid out as `(value, index, array)`: a native call
-    /// ignores what is missing and a WebAssembly one traps on it.
-    fn pad_to_entry(&mut self, func: &Callee, args: &mut Vec<Operand>) {
-        let (Callee::Closure(held) | Callee::Lambda { closure: held, .. }) = func else { return };
-        let Some(l) = held.local() else { return };
+    /// Every parameter a closure just built from a lambda declares, the ones
+    /// the caller has no value for in the absent form. A site that passes
+    /// what node passes may still reach an entry built wider, as a fused
+    /// `filter` does a predicate infer laid out as `(value, index, array)`: a
+    /// native call ignores what is missing and a WebAssembly one traps on it.
+    ///
+    /// Only for a lambda's own closure, whose type is its entry's. A local
+    /// typed by the slot it came out of may be wider than the entry behind it.
+    pub(in crate::build) fn pad_to_lambda(&mut self, closure: &Operand, args: &mut Vec<Operand>) {
+        let Some(l) = closure.local() else { return };
         let Ty::Fn(f) = self.body.ty_of(l).inner().clone() else { return };
         if !f.rest && args.len() < f.params.len() {
             self.pad_closure_args(args, &f.params);
@@ -560,7 +561,6 @@ impl<'a> Builder<'a> {
         ty: Ty,
         repr: Repr,
     ) -> RValue {
-        self.pad_to_entry(&func, &mut args);
         args.push(argc);
         self.call_raw(func, args, ty, repr)
     }

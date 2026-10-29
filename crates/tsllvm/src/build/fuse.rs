@@ -299,13 +299,9 @@ impl<'a> Builder<'a> {
                         Some(cb) => {
                             let arg = self.coerce(val.clone(), vty.clone(), vr, Repr::F64);
                             let at = self.coerce(at, Ty::Num, Repr::Int, Repr::F64);
-                            let rv = self.closure_call(
-                                Callee::Closure(cb),
-                                vec![arg, at],
-                                2,
-                                o.clone(),
-                                Repr::F64,
-                            );
+                            let mut args = vec![arg, at];
+                            self.pad_to_lambda(&cb, &mut args);
+                            let rv = self.closure_call(Callee::Closure(cb), args, 2, o.clone(), Repr::F64);
                             (rv, o.clone(), Repr::F64)
                         }
                     };
@@ -323,13 +319,9 @@ impl<'a> Builder<'a> {
                         Some(cb) => {
                             let arg = self.coerce(val.clone(), vty.clone(), vr, Repr::F64);
                             let at = self.coerce(at, Ty::Num, Repr::Int, Repr::F64);
-                            self.closure_call(
-                                Callee::Closure(cb),
-                                vec![arg, at],
-                                2,
-                                Ty::Bool,
-                                Repr::Int,
-                            )
+                            let mut args = vec![arg, at];
+                            self.pad_to_lambda(&cb, &mut args);
+                            self.closure_call(Callee::Closure(cb), args, 2, Ty::Bool, Repr::Int)
                         }
                     };
                     let keep = self.materialise(rv, Ty::Bool, Repr::Int);
@@ -366,13 +358,9 @@ impl<'a> Builder<'a> {
                     }
                     Some(f) => {
                         let arg = self.coerce(val, vty.clone(), vr, Repr::F64);
-                        self.closure_call(
-                            Callee::Closure(f),
-                            vec![acc.0, arg],
-                            2,
-                            ty.clone(),
-                            repr,
-                        )
+                        let mut args = vec![acc.0, arg];
+                        self.pad_to_lambda(&f, &mut args);
+                        self.closure_call(Callee::Closure(f), args, 2, ty.clone(), repr)
                     }
                 };
                 self.emit(StmtKind::Assign(Place::Local(out), rv));
@@ -399,13 +387,9 @@ impl<'a> Builder<'a> {
                     Some(f) => {
                         let idx = self.coerce(at.clone(), Ty::Num, Repr::Int, Repr::F64);
                         let arg = self.coerce(val.clone(), vty.clone(), vr, Repr::F64);
-                        self.closure_call(
-                            Callee::Closure(f),
-                            vec![arg, idx],
-                            2,
-                            Ty::Bool,
-                            Repr::Int,
-                        )
+                        let mut args = vec![arg, idx];
+                        self.pad_to_lambda(&f, &mut args);
+                        self.closure_call(Callee::Closure(f), args, 2, Ty::Bool, Repr::Int)
                     }
                 };
                 let answer = self.materialise(rv, Ty::Bool, Repr::Int);
@@ -457,7 +441,9 @@ impl<'a> Builder<'a> {
                             Ty::Fn(sig) if crate::mir::rc_managed(&sig.ret) => sig.ret.clone(),
                             _ => Ty::Void,
                         };
-                        let rv = self.closure_call(Callee::Closure(f), vec![arg, cur], 2, answers.clone(), Repr::F64);
+                        let mut args = vec![arg, cur];
+                        self.pad_to_lambda(&f, &mut args);
+                        let rv = self.closure_call(Callee::Closure(f), args, 2, answers.clone(), Repr::F64);
                         if answers != Ty::Void {
                             self.into_temp(rv, answers, Repr::F64);
                             RValue::Use(Operand::Const(Const::Undef))
