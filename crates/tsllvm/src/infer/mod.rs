@@ -6044,6 +6044,9 @@ fn analyze_once<'a>(
     unbuilt.extend(inf.a.class_instances.iter().filter(|i| !inf.evaluated.contains(&i.file)).map(|i| i.key.clone()));
     inf.a.layout_order = inf.a.class_order.clone();
     inf.a.class_order.retain(|c| !unbuilt.contains(c));
+    // Nor is one ever in a box, so a read through `unknown` asks about the
+    // classes that can be there.
+    inf.a.described.retain(|t| !matches!(t, Ty::Class(c) if unbuilt.contains(c)));
     inf.a.unbuilt_classes = unbuilt;
     Ok(inf.a)
 }
