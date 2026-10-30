@@ -57,6 +57,8 @@ pub static NODE_SOURCES: &[(&str, &str)] = &[
     ("https", "lib/node/https.ts"),
     ("node:http2", "lib/node/http2.ts"),
     ("http2", "lib/node/http2.ts"),
+    // node's own is behind `--experimental-quic` and only ever prefixed.
+    ("node:quic", "lib/node/quic.ts"),
 ];
 
 /// The node modules that are a table and a file over it.

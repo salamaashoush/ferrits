@@ -392,6 +392,10 @@ pub enum Ty {
     /// node's `Http2Session` binding, nghttp2's state for one connection,
     /// which `lib/node/internal/http2/core.ts` builds `node:http2` over.
     Http2Session,
+    /// node's QUIC endpoint and session bindings, a UDP socket and the
+    /// ngtcp2 connections on it, which `lib/node/quic.ts` is written over.
+    QuicEndpoint,
+    QuicSession,
     /// node's `binding.Zlib`, the engine under `lib/node/zlib.ts`'s streams:
     /// one library stream written through a step at a time. A program never
     /// names it; `tsllvm:internal/zlib` is lib-only.
@@ -2082,6 +2086,8 @@ impl Ty {
             | Ty::Segments(_)
             | Ty::Controller
             | Ty::Http2Session
+            | Ty::QuicEndpoint
+            | Ty::QuicSession
             | Ty::Signal => false,
         }
     }
@@ -2394,6 +2400,8 @@ impl std::fmt::Display for Ty {
             Ty::RowIter(e) => write!(f, "Iterator<{e}>"),
             Ty::ClientRequest => f.write_str("http.ClientRequest"),
             Ty::Http2Session => f.write_str("Http2Session"),
+            Ty::QuicEndpoint => f.write_str("QuicEndpoint"),
+            Ty::QuicSession => f.write_str("QuicSession"),
             Ty::TlsSocket => f.write_str("TLSSocket"),
             Ty::TlsServer => f.write_str("tls.Server"),
             Ty::SecureContext => f.write_str("SecureContext"),
@@ -2892,6 +2900,8 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::ClientRequest, Some("http.ClientRequest.prototype"), ("ts_creq_dup", "ts_creq_drop"), "@ts_elem_creq"),
     b(Ty::Agent, Some("http.Agent.prototype"), ("ts_agent_dup", "ts_agent_drop"), "@ts_elem_agent"),
     b(Ty::Http2Session, Some("Http2Session.prototype"), ("ts_http2_session_dup", "ts_http2_session_drop"), "@ts_elem_http2_session"),
+    b(Ty::QuicEndpoint, Some("QuicEndpoint.prototype"), ("ts_quic_endpoint_dup", "ts_quic_endpoint_drop"), "@ts_elem_quic_endpoint"),
+    b(Ty::QuicSession, Some("QuicSession.prototype"), ("ts_quic_session_dup", "ts_quic_session_drop"), "@ts_elem_quic_session"),
 ];
 
 impl Ty {

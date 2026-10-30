@@ -1152,6 +1152,8 @@ impl<'a> Builder<'a> {
             // node's `HTTPParser` binding, the same: its fields are C's.
             Ty::HttpParser => word(self, "HTTPParser {}"),
             Ty::Http2Session => word(self, "Http2Session {}"),
+            Ty::QuicEndpoint => word(self, "QuicEndpoint {}"),
+            Ty::QuicSession => word(self, "QuicSession {}"),
             other => {
                 return err(
                     self.file,

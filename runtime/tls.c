@@ -182,6 +182,45 @@ static void tls_error(char *out, size_t cap, const char *fallback) {
   tsi_throw_named("Error", msg);
 }
 
+// The certificate, the chain after it and the private key, as PEM, into a
+// context: what `createSecureContext` reads for a TLS socket and `node:quic`
+// for an endpoint. Answers why it could not, or NULL.
+const char *tsi_tls_identity(SSL_CTX *ctx, TsString *cert, TsString *key) {
+  if (cert && cert->len > 0) {
+    BIO *bio = BIO_new_mem_buf(ts_str_flatten(cert), (int)cert->len);
+    X509 *x = bio ? PEM_read_bio_X509(bio, NULL, NULL, NULL) : NULL;
+    int ok = x && SSL_CTX_use_certificate(ctx, x);
+    // Anything after the leaf is the chain the peer needs to build a path.
+    while (ok) {
+      X509 *extra = PEM_read_bio_X509(bio, NULL, NULL, NULL);
+      if (!extra) break;
+      if (!SSL_CTX_add0_chain_cert(ctx, extra)) {
+        X509_free(extra);
+        break;
+      }
+    }
+    ERR_clear_error();
+    if (x) X509_free(x);
+    if (bio) BIO_free(bio);
+    if (!ok) return "the certificate is not readable PEM";
+  }
+  if (key && key->len > 0) {
+    BIO *bio = BIO_new_mem_buf(ts_str_flatten(key), (int)key->len);
+    EVP_PKEY *k = bio ? PEM_read_bio_PrivateKey(bio, NULL, NULL, NULL) : NULL;
+    int ok = k && SSL_CTX_use_PrivateKey(ctx, k);
+    if (k) EVP_PKEY_free(k);
+    if (bio) BIO_free(bio);
+    ERR_clear_error();
+    if (!ok) return "the private key is not readable PEM";
+  }
+  return NULL;
+}
+
+// The roots a client verifies against: the PEM it was given, or the system's.
+int tsi_tls_roots(SSL_CTX *ctx, TsString *ca) {
+  return ca && ca->len > 0 ? load_pem_roots(ctx, ts_str_flatten(ca), (size_t)ca->len) : load_system_roots(ctx);
+}
+
 // `tls.createSecureContext(...)`, and what every client and server here is
 // built from.
 //
@@ -213,42 +252,13 @@ void *ts_tlsctx_new(TsString *cert, TsString *key, TsString *ca, TsString *alpn,
     ts_tlsctx_drop(c);
     tsi_throw_named("Error", "the ALPN protocol list is not usable");
   }
-  if (cert && cert->len > 0) {
-    BIO *bio = BIO_new_mem_buf(ts_str_flatten(cert), (int)cert->len);
-    X509 *x = bio ? PEM_read_bio_X509(bio, NULL, NULL, NULL) : NULL;
-    int ok = x && SSL_CTX_use_certificate(ctx, x);
-    // Anything after the leaf is the chain the peer needs to build a path.
-    while (ok) {
-      X509 *extra = PEM_read_bio_X509(bio, NULL, NULL, NULL);
-      if (!extra) break;
-      if (!SSL_CTX_add0_chain_cert(ctx, extra)) {
-        X509_free(extra);
-        break;
-      }
-    }
-    ERR_clear_error();
-    if (x) X509_free(x);
-    if (bio) BIO_free(bio);
-    if (!ok) {
-      ts_tlsctx_drop(c);
-      tsi_throw_named("Error", "the certificate is not readable PEM");
-    }
-  }
-  if (key && key->len > 0) {
-    BIO *bio = BIO_new_mem_buf(ts_str_flatten(key), (int)key->len);
-    EVP_PKEY *k = bio ? PEM_read_bio_PrivateKey(bio, NULL, NULL, NULL) : NULL;
-    int ok = k && SSL_CTX_use_PrivateKey(ctx, k);
-    if (k) EVP_PKEY_free(k);
-    if (bio) BIO_free(bio);
-    ERR_clear_error();
-    if (!ok) {
-      ts_tlsctx_drop(c);
-      tsi_throw_named("Error", "the private key is not readable PEM");
-    }
+  const char *why = tsi_tls_identity(ctx, cert, key);
+  if (why) {
+    ts_tlsctx_drop(c);
+    tsi_throw_named("Error", why);
   }
   if (!server && c->verify) {
-    int have = ca && ca->len > 0 ? load_pem_roots(ctx, ts_str_flatten(ca), (size_t)ca->len)
-                                 : load_system_roots(ctx);
+    int have = tsi_tls_roots(ctx, ca);
     if (!have) {
       ts_tlsctx_drop(c);
       tsi_throw_named("Error",

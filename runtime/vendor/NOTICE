@@ -286,6 +286,27 @@ Only the library is taken. `src/` is nghttp2's own client, server and proxy,
 which are C++ and want libev, libc-ares and a great deal else; none of it is
 reachable from the four entry points `runtime/http2.c` uses.
 
+ngtcp2/ is ngtcp2/ngtcp2 v1.25.0 at f9e9ff0, and nghttp3/ is ngtcp2/nghttp3 v1.18.0
+at dbfc242, both MIT licensed with the licence beside the sources. They are
+`node:quic` and its HTTP/3: QUIC's transport, loss recovery and congestion
+control in the first, HTTP/3's framing and QPACK in the second. The versions
+are the ones this machine's curl links, which is what lets `curl --http3-only`
+stand as the other end of a test where node, built without QUIC, cannot.
+
+ngtcp2's TLS is BoringSSL through its own `crypto/boringssl` backend, so the
+only TLS library is still the one `node:tls` uses. What is vendored is each
+`lib/`, the public headers, ngtcp2's `crypto/shared.c` and `crypto/boringssl/
+boringssl.c` renamed `ngtcp2_crypto_shared.c` and `ngtcp2_crypto_boringssl.c`
+so the archive has no two members of one name, and a version header from each
+`.in` file with two substitutions. Both read nghttp2's `config.h`, whose four
+defines are the platform questions they ask too; the byte-order ones they do
+not find there have portable fallbacks.
+
+nghttp3 takes sfparse as a git submodule, and the copy is nghttp2's:
+`nghttp3/sfparse/sfparse.h` is one line including `nghttp2/sfparse.h`, and the
+object is nghttp2's `sfparse.c`. The two submodules are the same library, and
+two copies would be two definitions of every `sfparse_` symbol in one link.
+
 termbox2/ is termbox2 at 5d60ed6 (30 August 2026), MIT licensed; the notice is
 beside the source. One header of 4321 lines holding both the declarations and,
 under `TB_IMPL`, the implementation, which is why there is a two-line

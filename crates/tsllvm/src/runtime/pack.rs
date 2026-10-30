@@ -173,6 +173,8 @@ pub fn vendor_include() -> Vec<String> {
         format!("-I{}", dir.join("vendor/zlib-ng").display()),
         format!("-I{}", dir.join("vendor/nghttp2").display()),
         format!("-I{}", dir.join("vendor/nghttp2/includes").display()),
+        format!("-I{}", dir.join("vendor/ngtcp2/includes").display()),
+        format!("-I{}", dir.join("vendor/nghttp3/includes").display()),
         format!("-I{}", dir.join("vendor/termbox2").display()),
         format!("-I{}", dir.join("vendor/raylib").display()),
         format!("-I{}", dir.join("vendor/sdl3/include").display()),

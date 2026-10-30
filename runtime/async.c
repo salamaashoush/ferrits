@@ -17,6 +17,7 @@
 #include "net.h"
 #include "pg.h"
 #include "stream_wrap.h"
+#include "quic.h"
 #include "text.h"
 
 #include <stdatomic.h>
@@ -2168,6 +2169,7 @@ static void tag_dup(void *t) {
     case TS_OBJ_READLINE: ts_readline_dup(t); break;
 #if TS_HAS_SOCKETS
     case TS_OBJ_STREAM_WRAP: ts_stream_wrap_dup(t); break;
+    case TS_OBJ_QUIC_ENDPOINT: ts_quic_endpoint_dup(t); break;
 #endif
   }
 }
@@ -2184,6 +2186,7 @@ static void tag_drop(void *t) {
     case TS_OBJ_READLINE: ts_readline_drop(t); break;
 #if TS_HAS_SOCKETS
     case TS_OBJ_STREAM_WRAP: ts_stream_wrap_drop(t); break;
+    case TS_OBJ_QUIC_ENDPOINT: ts_quic_endpoint_drop(t); break;
 #endif
   }
 }
@@ -2213,6 +2216,7 @@ static void deliver(TsPollEvent *evs, int n) {
       case TS_OBJ_READLINE: tsi_readline_ready(evs[i].tag, evs[i].what); break;
 #if TS_HAS_SOCKETS
       case TS_OBJ_STREAM_WRAP: tsi_stream_wrap_ready(evs[i].tag, evs[i].what); break;
+      case TS_OBJ_QUIC_ENDPOINT: tsi_quic_ready(evs[i].tag, evs[i].what); break;
 #endif
 #if defined(__linux__)
       // Persistent, as the reaper's is.

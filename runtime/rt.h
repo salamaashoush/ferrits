@@ -291,6 +291,8 @@ enum {
   TS_OBJ_STREAM_WRAP = 0xA7,
   TS_OBJ_HTTP_PARSER = 0xA8,
   TS_OBJ_HTTP2_SESSION = 0xA9,
+  TS_OBJ_QUIC_ENDPOINT = 0xAA,
+  TS_OBJ_QUIC_SESSION = 0xAB,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*

@@ -1875,6 +1875,8 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::RowIter(_)
         | Ty::ClientRequest
         | Ty::Http2Session
+        | Ty::QuicEndpoint
+        | Ty::QuicSession
         | Ty::TlsSocket
         | Ty::TlsServer
         | Ty::SecureContext

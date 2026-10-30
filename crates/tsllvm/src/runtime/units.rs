@@ -1022,6 +1022,7 @@ pub const WASIP1_ABSENT: &[(&str, &str)] = &[
     ("http.c", "`node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it"),
     ("httpc.c", "`fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it"),
     ("http2.c", "`node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one"),
+    ("quic.c", "`node:quic`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one"),
     ("ws.c", "`WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one"),
     ("sse.c", "server-sent events: WASI preview 1 has no socket; `wasm32-wasip2` has one"),
     ("eventsource.c", "`EventSource`: WASI preview 1 has no socket; `wasm32-wasip2` has one"),
@@ -1044,6 +1045,7 @@ pub const BROWSER_ABSENT: &[(&str, &str)] = &[
     ("http.c", "`node:http`'s server: a page listens for nothing"),
     ("httpc.c", "`node:http`'s client: a page opens no socket, and `fetch` there is the page's own"),
     ("http2.c", "`node:http2`: a page opens no socket; the browser speaks HTTP/2 for `fetch` itself"),
+    ("quic.c", "`node:quic`: a page opens no UDP socket; the browser speaks HTTP/3 for `fetch` itself"),
     ("ws.c", "`WebSocketServer`: a page listens for nothing; `WebSocket` there is the page's own"),
     ("pg.c", "`tsllvm:sql`: a page opens no socket, so there is no server to reach"),
 ];
@@ -1072,8 +1074,8 @@ pub const BROWSER_ABSENT_VENDOR: &[&str] = &[
     "vendor/libvpx/", "vendor/dav1d/", "vendor/libaom/", "vendor/openh264/", "vendor/libjpeg-turbo/",
 ];
 
-/// The two that only the socket units read.
-pub const WASIP1_ABSENT_VENDOR: &[&str] = &["vendor/nghttp2/", "vendor/picohttpparser/"];
+/// The ones only the socket units read.
+pub const WASIP1_ABSENT_VENDOR: &[&str] = &["vendor/nghttp2/", "vendor/ngtcp2/", "vendor/nghttp3/", "vendor/picohttpparser/"];
 
 /// The units a build without threads leaves out: the two that start one.
 /// `wasm32-wasip1-threads` has `pthread_create` over `wasi:thread-spawn`
@@ -1093,7 +1095,7 @@ pub(super) fn source_prefix_map(root: &Path) -> String {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-pub const RUNTIME_UNITS: [&str; 132] = [
+pub const RUNTIME_UNITS: [&str; 133] = [
     "webgpu.c", "webgpu_surface.c", "webgpu_web.c", "canvas.c",
     // Web Audio. `audio.c` is the engine and owns the loop; the samples, the
     // timeline, the processors and the periodic waves are units of their own
@@ -1191,6 +1193,10 @@ pub const RUNTIME_UNITS: [&str; 132] = [
     // request and response with. A handle and nothing else, the messages
     // being TypeScript under `lib/`.
     "http_parser.c",
+    // node's QUIC binding over ngtcp2 and nghttp3, which `node:quic` and its
+    // HTTP/3 are TypeScript over: an endpoint's UDP socket, the sessions on
+    // it and their timers.
+    "quic.c",
     // `perf_hooks.monitorEventLoopDelay`'s histogram: HdrHistogram's buckets
     // and the timer that fills them. Its own unit because it leaves that timer
     // on the loop, and `LOOP` is a property of the unit: beside the clocks in
@@ -2575,7 +2581,7 @@ pub const NASM_UNITS: [&str; 84] = [
     "zlib/zutil.c",
 ];
 
-pub const VENDOR_UNITS: [&str; 203] = [
+pub const VENDOR_UNITS: [&str; 282] = [
     "vendor/picohttpparser/picohttpparser.c",
     // QuickJS-ng's libregexp, which matches what the compiled matcher cannot.
     "vendor/libregexp/libregexp.c",
@@ -2694,6 +2700,46 @@ pub const VENDOR_UNITS: [&str; 203] = [
     "vendor/nghttp2/nghttp2_session.c", "vendor/nghttp2/nghttp2_stream.c",
     "vendor/nghttp2/nghttp2_submit.c", "vendor/nghttp2/nghttp2_time.c",
     "vendor/nghttp2/nghttp2_version.c", "vendor/nghttp2/sfparse.c",
+    // ngtcp2 and nghttp3, which are `node:quic` and HTTP/3: QUIC's transport
+    // and its HTTP mapping, MIT both, plain C with the BoringSSL crypto
+    // backend this tree already links. Version headers written from their
+    // `.in` files, nghttp2's `config.h` read for the platform, and nghttp3's
+    // copy of sfparse taken from nghttp2's: `runtime/vendor/NOTICE` has both.
+    "vendor/ngtcp2/ngtcp2_acktr.c", "vendor/ngtcp2/ngtcp2_addr.c", "vendor/ngtcp2/ngtcp2_balloc.c",
+    "vendor/ngtcp2/ngtcp2_bbr.c", "vendor/ngtcp2/ngtcp2_buf.c", "vendor/ngtcp2/ngtcp2_callbacks.c",
+    "vendor/ngtcp2/ngtcp2_cc.c", "vendor/ngtcp2/ngtcp2_cid.c", "vendor/ngtcp2/ngtcp2_conn.c",
+    "vendor/ngtcp2/ngtcp2_conn_info.c", "vendor/ngtcp2/ngtcp2_conv.c",
+    "vendor/ngtcp2/ngtcp2_crypto.c", "vendor/ngtcp2/ngtcp2_crypto_boringssl.c",
+    "vendor/ngtcp2/ngtcp2_crypto_shared.c", "vendor/ngtcp2/ngtcp2_dcidtr.c",
+    "vendor/ngtcp2/ngtcp2_err.c", "vendor/ngtcp2/ngtcp2_fmt.c",
+    "vendor/ngtcp2/ngtcp2_frame_chain.c", "vendor/ngtcp2/ngtcp2_gaptr.c",
+    "vendor/ngtcp2/ngtcp2_idtr.c", "vendor/ngtcp2/ngtcp2_ksl.c", "vendor/ngtcp2/ngtcp2_log.c",
+    "vendor/ngtcp2/ngtcp2_map.c", "vendor/ngtcp2/ngtcp2_mem.c", "vendor/ngtcp2/ngtcp2_objalloc.c",
+    "vendor/ngtcp2/ngtcp2_opl.c", "vendor/ngtcp2/ngtcp2_path.c", "vendor/ngtcp2/ngtcp2_pcg.c",
+    "vendor/ngtcp2/ngtcp2_pkt.c", "vendor/ngtcp2/ngtcp2_pmtud.c", "vendor/ngtcp2/ngtcp2_ppe.c",
+    "vendor/ngtcp2/ngtcp2_pq.c", "vendor/ngtcp2/ngtcp2_pv.c", "vendor/ngtcp2/ngtcp2_qlog.c",
+    "vendor/ngtcp2/ngtcp2_range.c", "vendor/ngtcp2/ngtcp2_ratelim.c",
+    "vendor/ngtcp2/ngtcp2_ringbuf.c", "vendor/ngtcp2/ngtcp2_rob.c", "vendor/ngtcp2/ngtcp2_rst.c",
+    "vendor/ngtcp2/ngtcp2_rtb.c", "vendor/ngtcp2/ngtcp2_settings.c", "vendor/ngtcp2/ngtcp2_str.c",
+    "vendor/ngtcp2/ngtcp2_strm.c", "vendor/ngtcp2/ngtcp2_transport_params.c",
+    "vendor/ngtcp2/ngtcp2_unreachable.c", "vendor/ngtcp2/ngtcp2_vec.c",
+    "vendor/ngtcp2/ngtcp2_version.c", "vendor/ngtcp2/ngtcp2_wf.c",
+    "vendor/nghttp3/nghttp3_balloc.c", "vendor/nghttp3/nghttp3_buf.c",
+    "vendor/nghttp3/nghttp3_callbacks.c", "vendor/nghttp3/nghttp3_conn.c",
+    "vendor/nghttp3/nghttp3_conv.c", "vendor/nghttp3/nghttp3_debug.c",
+    "vendor/nghttp3/nghttp3_err.c", "vendor/nghttp3/nghttp3_frame.c",
+    "vendor/nghttp3/nghttp3_gaptr.c", "vendor/nghttp3/nghttp3_http.c",
+    "vendor/nghttp3/nghttp3_idtr.c", "vendor/nghttp3/nghttp3_ksl.c",
+    "vendor/nghttp3/nghttp3_map.c", "vendor/nghttp3/nghttp3_mem.c",
+    "vendor/nghttp3/nghttp3_objalloc.c", "vendor/nghttp3/nghttp3_opl.c",
+    "vendor/nghttp3/nghttp3_pq.c", "vendor/nghttp3/nghttp3_qpack.c",
+    "vendor/nghttp3/nghttp3_qpack_huffman.c", "vendor/nghttp3/nghttp3_qpack_huffman_data.c",
+    "vendor/nghttp3/nghttp3_range.c", "vendor/nghttp3/nghttp3_ratelim.c",
+    "vendor/nghttp3/nghttp3_rcbuf.c", "vendor/nghttp3/nghttp3_ringbuf.c",
+    "vendor/nghttp3/nghttp3_settings.c", "vendor/nghttp3/nghttp3_str.c",
+    "vendor/nghttp3/nghttp3_stream.c", "vendor/nghttp3/nghttp3_tnode.c",
+    "vendor/nghttp3/nghttp3_unreachable.c", "vendor/nghttp3/nghttp3_vec.c",
+    "vendor/nghttp3/nghttp3_version.c",
     // termbox2, which is `tsllvm:tui`. The header is the library and this is
     // the one unit that asks it for the implementation; see the NOTICE beside
     // it for the two patches the vendored copy carries.

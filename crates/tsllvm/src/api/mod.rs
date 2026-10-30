@@ -875,6 +875,8 @@ macro_rules! t {
     ($r:expr, Row) => { crate::api::sqlite::row_ty($r) };
     ($r:expr, ClientRequest) => { Ty::ClientRequest };
     ($r:expr, Http2Session) => { Ty::Http2Session };
+    ($r:expr, QuicEndpoint) => { Ty::QuicEndpoint };
+    ($r:expr, QuicSession) => { Ty::QuicSession };
     ($r:expr, TlsSocket) => { Ty::TlsSocket };
     ($r:expr, TlsServer) => { Ty::TlsServer };
     ($r:expr, SecureContext) => { Ty::SecureContext };
@@ -1260,6 +1262,7 @@ pub static MODULES: &[&str] = &[
     "tsllvm:internal/tcp_wrap",
     "tsllvm:internal/http_parser",
     "tsllvm:internal/http2_session",
+    "tsllvm:internal/quic",
     "tsllvm:internal/tls_wrap",
     "tsllvm:internal/uv",
     "tsllvm:webcodecs/raw",
