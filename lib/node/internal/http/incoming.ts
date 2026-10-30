@@ -91,6 +91,18 @@ const knownFields: Map<string, number> = new Map([
   ["cookie", COOKIE], ["set-cookie", SET_COOKIE],
 ]);
 
+// `name` against a lower-case ASCII `lower`, ignoring case and allocating
+// nothing.
+function sameLower(name: string, lower: string): boolean {
+  if (name.length !== lower.length) return false;
+  for (let i = 0; i < name.length; i++) {
+    let c = name.charCodeAt(i);
+    if (c >= 65 && c <= 90) c += 32;
+    if (c !== lower.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
 export class IncomingMessage extends Readable<Buffer> {
   // node's declarations say a `Socket`, and node sets it to `null` where a
   // kept-alive socket goes back to its agent: held as what it is, read as
@@ -155,6 +167,18 @@ export class IncomingMessage extends Readable<Buffer> {
   }
   set headers(value: IncomingHttpHeaders) {
     this.#headers = value;
+  }
+
+  // Whether the message named a header, read off the raw list where `headers`
+  // is not built yet: the server asks this of every request, and a handler
+  // that never reads `headers` should not pay for the record.
+  _hasHeader(lower: string): boolean {
+    if (this.#headers) return this.#headers[lower] !== undefined;
+    const src = this.rawHeaders;
+    for (let n = 0; n < this.#headersCount; n += 2) {
+      if (sameLower(src[n]!, lower)) return true;
+    }
+    return false;
   }
 
   get headersDistinct(): NodeJS.Dict<string[]> {

@@ -510,7 +510,7 @@ export class HttpServerCore {
     res.on("finish", () => this.#resOnFinish(req, res, socket, state));
     let handled = false;
     if (req.httpVersionMajor === 1 && req.httpVersionMinor === 1) {
-      if (this.#settings.requireHostHeader && req.headers.host === undefined) {
+      if (this.#settings.requireHostHeader && !req._hasHeader("host")) {
         res.writeHead(400, ["Connection", "close"]);
         res.end();
         return 0;
@@ -525,9 +525,9 @@ export class HttpServerCore {
         this.#server.emit("dropRequest", req, socket);
         res.writeHead(503);
         res.end();
-      } else if (req.headers.expect !== undefined) {
+      } else if (req._hasHeader("expect")) {
         handled = true;
-        if (continueExpression.test(req.headers.expect)) {
+        if (continueExpression.test(req.headers.expect ?? "")) {
           res._expect_continue = true;
           if (this.#server.listenerCount("checkContinue") > 0) {
             this.#server.emit("checkContinue", req, res);

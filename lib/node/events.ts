@@ -264,7 +264,9 @@ function typedSlot<A extends unknown[]>(base: SlotBase): Slot<A> | undefined {
 export class EventEmitter<T extends EventMap<T> = any> {
   // One slot per name, holding the listeners at the type the name's events
   // carry, so an emit calls each with its own arguments and builds nothing.
-  #slots: Map<string | symbol, SlotBase> = new Map();
+  // Made at the first listener: most emitters a server makes per request never
+  // get one, and the table was two allocations each.
+  #slots: Map<string | symbol, SlotBase> | null = null;
   // The name `emit` looked up last and what it found, so a stream emitting
   // `data` per chunk asks the map once rather than per chunk. Any change to
   // the map forgets it.
@@ -276,7 +278,7 @@ export class EventEmitter<T extends EventMap<T> = any> {
   #empty = 0;
   #seq = 0;
   #max: number | undefined = undefined;
-  #warned: Set<string | symbol> = new Set();
+  #warned: Set<string | symbol> | null = null;
   #capture: boolean;
   // Whether an `errorMonitor` listener has ever been added, which is what
   // makes an `emit` ask whether it is emitting an `error`.
@@ -339,15 +341,16 @@ export class EventEmitter<T extends EventMap<T> = any> {
 
   /// The slot under a name where it holds a listener.
   #live(name: string | symbol): SlotBase | undefined {
-    const slot = this.#slots.get(name);
+    const slot = this.#slots?.get(name);
     return slot !== undefined && slot.count > 0 ? slot : undefined;
   }
 
   #emptied(): void {
     this.#empty++;
-    if (this.#empty <= 8 || this.#empty * 2 < this.#slots.size) return;
-    for (const [name, slot] of [...this.#slots]) {
-      if (slot.count === 0) this.#slots.delete(name);
+    const slots = this.#slots;
+    if (!slots || this.#empty <= 8 || this.#empty * 2 < slots.size) return;
+    for (const [name, slot] of [...slots]) {
+      if (slot.count === 0) slots.delete(name);
     }
     this.#lastName = undefined;
     this.#empty = 0;
@@ -365,7 +368,7 @@ export class EventEmitter<T extends EventMap<T> = any> {
       );
     }
     if (name === kErrorMonitor) this.#monitored = true;
-    let base = this.#slots.get(name);
+    let base = this.#slots?.get(name);
     let slot = base === undefined ? undefined : typedSlot<SlotArgs<T, E, L>>(base);
     if (base !== undefined && base.count === 0) {
       this.#empty--;
@@ -374,7 +377,7 @@ export class EventEmitter<T extends EventMap<T> = any> {
     }
     if (base === undefined) {
       const made = new Slot<SlotArgs<T, E, L>>();
-      this.#slots.set(name, made);
+      (this.#slots ??= new Map()).set(name, made);
       this.#lastName = undefined;
       base = made;
       slot = made;
@@ -389,7 +392,7 @@ export class EventEmitter<T extends EventMap<T> = any> {
       wide.mixed = true;
       wide.order = base.order;
       for (let i = 0; i < base.count; i++) wide.put(base.origin(i), base.tokenAt(i), false);
-      this.#slots.set(name, wide);
+      (this.#slots ??= new Map()).set(name, wide);
       this.#lastName = undefined;
       base = wide;
     }
@@ -400,8 +403,8 @@ export class EventEmitter<T extends EventMap<T> = any> {
     else slot.put(listener as (...a: SlotArgs<T, E, L>) => void, token, prepend);
     const length = base.count;
     const max = this.getMaxListeners();
-    if (max > 0 && length > max && !this.#warned.has(name)) {
-      this.#warned.add(name);
+    if (max > 0 && length > max && !this.#warned?.has(name)) {
+      (this.#warned ??= new Set()).add(name);
       const what = typeof name === "symbol" ? name.toString() : name;
       process.emitWarning(
         `Possible EventEmitter memory leak detected. ${length} ${what} listeners added to [${this.constructor.name}]. MaxListeners is ${max}. Use emitter.setMaxListeners() to increase limit`,
@@ -429,7 +432,7 @@ export class EventEmitter<T extends EventMap<T> = any> {
     const known = this.#wrappers?.get(token);
     if (known !== undefined) return known;
     const wrapper = (...args: any[]): void => {
-      const slot = this.#slots.get(name);
+      const slot = this.#slots?.get(name);
       if (token.fired) return;
       if (slot === undefined) {
         token.fired = true;
@@ -444,7 +447,7 @@ export class EventEmitter<T extends EventMap<T> = any> {
   }
 
   #remove(name: string | symbol, listener: Fn): void {
-    const slot = this.#slots.get(name);
+    const slot = this.#slots?.get(name);
     if (slot === undefined) return;
     const token = this.#wrapped?.get(listener);
     this.#removeAt(name, slot, token !== undefined ? slot.findToken(token) : slot.find(listener));
@@ -453,7 +456,7 @@ export class EventEmitter<T extends EventMap<T> = any> {
   /// `off` with the listener at its name's own type, found without making
   /// the adapter a cast to `Fn` would.
   #removeTyped<E extends string | symbol, L extends Listener<T, E>>(name: string | symbol, listener: L): void {
-    const base = this.#slots.get(name);
+    const base = this.#slots?.get(name);
     if (base === undefined) return;
     if (this.#wrapped !== undefined) {
       const token = this.#wrapped.get(listener as Fn);
@@ -543,14 +546,14 @@ export class EventEmitter<T extends EventMap<T> = any> {
   removeAllListeners<E extends string | symbol>(eventName?: EventNames<T, E>): this {
     if (this.#live("removeListener") === undefined) {
       if (eventName === undefined) {
-        this.#slots.clear();
+        this.#slots?.clear();
         this.#lastName = undefined;
         this.#empty = 0;
         this.#wrappers = undefined;
         this.#wrapped = undefined;
         return this;
       }
-      const slot = this.#slots.get(eventName);
+      const slot = this.#slots?.get(eventName);
       if (slot !== undefined) {
         for (let i = slot.count - 1; i >= 0; i--) {
           const token = slot.tokenAt(i);
@@ -562,7 +565,7 @@ export class EventEmitter<T extends EventMap<T> = any> {
         }
         if (slot.count === 0) this.#empty--;
       }
-      this.#slots.delete(eventName);
+      this.#slots?.delete(eventName);
       this.#lastName = undefined;
       return this;
     }
@@ -573,7 +576,7 @@ export class EventEmitter<T extends EventMap<T> = any> {
         if (name !== "removeListener") this.removeAllListeners(name as EventNames<T, E>);
       }
       this.removeAllListeners("removeListener" as EventNames<T, E>);
-      this.#slots.clear();
+      this.#slots?.clear();
       this.#lastName = undefined;
       this.#empty = 0;
       return this;
@@ -601,7 +604,7 @@ export class EventEmitter<T extends EventMap<T> = any> {
     if (name === this.#lastName) {
       base = this.#lastSlot;
     } else {
-      base = this.#slots.get(name);
+      base = this.#slots?.get(name);
       this.#lastName = name;
       this.#lastSlot = base;
     }
@@ -698,7 +701,7 @@ export class EventEmitter<T extends EventMap<T> = any> {
   }
 
   listenerCount<E extends string | symbol>(eventName: EventNames<T, E>, listener?: Listener<T, E>): number {
-    const slot = this.#slots.get(eventName);
+    const slot = this.#slots?.get(eventName);
     if (slot === undefined) return 0;
     if (listener === undefined) return slot.count;
     const wanted = listener as Fn;
@@ -711,13 +714,13 @@ export class EventEmitter<T extends EventMap<T> = any> {
   }
 
   listeners<E extends string | symbol>(eventName: EventNames<T, E>): Listener<T, E>[] {
-    const slot = this.#slots.get(eventName);
+    const slot = this.#slots?.get(eventName);
     if (slot === undefined) return [];
     return slot.originList().map((f) => f as Listener<T, E>);
   }
 
   rawListeners<E extends string | symbol>(eventName: EventNames<T, E>): Listener<T, E>[] {
-    const slot = this.#slots.get(eventName);
+    const slot = this.#slots?.get(eventName);
     if (slot === undefined) return [];
     const out: Listener<T, E>[] = [];
     for (let i = 0; i < slot.count; i++) {
@@ -732,7 +735,7 @@ export class EventEmitter<T extends EventMap<T> = any> {
     const indices: [number, string][] = [];
     const strings: [number, string][] = [];
     const symbols: [number, symbol][] = [];
-    for (const [name, slot] of this.#slots) {
+    for (const [name, slot] of this.#slots ?? new Map<string | symbol, SlotBase>()) {
       if (slot.count === 0) continue;
       if (typeof name === "symbol") {
         symbols.push([slot.order, name]);
