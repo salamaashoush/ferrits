@@ -512,6 +512,10 @@ export class QuicEndpoint {
 
   _listen(onsession: (session: QuicSession) => void, options: SessionOptions): void {
     if (this.#listening) throw new NodeError("ERR_INVALID_STATE", "Invalid state: Endpoint is already listening");
+    const named = options.sni ? Object.keys(options.sni).filter((name) => name !== "*") : [];
+    if (named.length > 0) {
+      throw new NodeError("ERR_FEATURE_UNAVAILABLE_ON_PLATFORM", `a QUIC endpoint here answers every name with the \`*\` identity, and \`sni\` names ${named.join(", ")}`);
+    }
     const sni = options.sni?.["*"];
     const cert = pemText(sni?.certs ?? options.certs);
     const key = pemText(sni?.keys ?? options.keys);
