@@ -17,6 +17,7 @@
 // `onBody` as it comes. A head over `maxHeaderSize` is node's
 // `HPE_HEADER_OVERFLOW`.
 #include "rt.h"
+#include "buffer.h"
 #include "collections.h"
 #include "text.h"
 
@@ -143,23 +144,6 @@ static int hp_fail(TsHttpParser *p, const char *code, const char *reason) {
 
 // Header bytes are read as latin1, as node reads them: a byte at or above 0x80
 // is the code point it is, which in UTF-8 is two bytes.
-static TsString *hp_latin1(const char *s, size_t n) {
-  size_t wide = 0;
-  for (size_t i = 0; i < n; i++) wide += (unsigned char)s[i] >= 0x80;
-  char *b = tsi_bump_k(n + wide + 1, TS_K_STR_DATA);
-  size_t o = 0;
-  for (size_t i = 0; i < n; i++) {
-    unsigned char c = (unsigned char)s[i];
-    if (c < 0x80) {
-      b[o++] = (char)c;
-    } else {
-      b[o++] = (char)(0xC0 | (c >> 6));
-      b[o++] = (char)(0x80 | (c & 0x3F));
-    }
-  }
-  b[o] = '\0';
-  return tsi_str_known(b, (int64_t)o, (int64_t)n);
-}
 
 static void hp_push(TsArray *a, TsString *s) { ts_store_ptr(ts_array_push_slot(a), s); }
 
@@ -286,8 +270,8 @@ static int hp_head(TsHttpParser *p, void *on_headers, size_t rows) {
   for (size_t i = 0; i < rows; i++) {
     struct phr_header *h = &p->rows[i];
     if (!h->name) continue;
-    hp_push(p->headers, hp_latin1(h->name, h->name_len));
-    hp_push(p->headers, hp_latin1(h->value, h->value_len));
+    hp_push(p->headers, tsi_latin1_str((const uint8_t *)h->name, h->name_len));
+    hp_push(p->headers, tsi_latin1_str((const uint8_t *)h->value, h->value_len));
     if (hp_ieq(h->name, h->name_len, "content-length")) {
       uint64_t v = 0;
       if (h->value_len == 0) return hp_fail(p, "HPE_INVALID_CONTENT_LENGTH", "Invalid character in Content-Length");
@@ -361,8 +345,8 @@ static int hp_parse_head(TsHttpParser *p, void *on_headers, const char *b, size_
       r = phr_parse_request(b, n, &m, &m_len, &path, &path_len, &minor, p->rows, &rows, 0);
       if (r > 0) {
         hp_message_clear(p);
-        p->method = hp_latin1(m, m_len);
-        p->url = hp_latin1(path, path_len);
+        p->method = tsi_latin1_str((const uint8_t *)m, m_len);
+        p->url = tsi_latin1_str((const uint8_t *)path, path_len);
         p->status = 0;
         p->status_message = NULL;
       }
@@ -374,7 +358,7 @@ static int hp_parse_head(TsHttpParser *p, void *on_headers, const char *b, size_
       if (r > 0) {
         hp_message_clear(p);
         p->status = status;
-        p->status_message = hp_latin1(msg, msg_len);
+        p->status_message = tsi_latin1_str((const uint8_t *)msg, msg_len);
       }
     }
     if (r == -2) {
@@ -421,8 +405,8 @@ static int hp_trailers(TsHttpParser *p, const char *b, size_t n, size_t *used) {
   p->trailers = ts_array_new(TS_PTR, 0, &ts_elem_str);
   for (size_t i = 0; i < rows; i++) {
     if (!p->rows[i].name) continue;
-    hp_push(p->trailers, hp_latin1(p->rows[i].name, p->rows[i].name_len));
-    hp_push(p->trailers, hp_latin1(p->rows[i].value, p->rows[i].value_len));
+    hp_push(p->trailers, tsi_latin1_str((const uint8_t *)p->rows[i].name, p->rows[i].name_len));
+    hp_push(p->trailers, tsi_latin1_str((const uint8_t *)p->rows[i].value, p->rows[i].value_len));
   }
   *used = (size_t)r;
   return 1;

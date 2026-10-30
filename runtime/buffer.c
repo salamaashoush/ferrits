@@ -198,6 +198,14 @@ TsArray *ts_buf_from_str(TsString *s, TsString *enc) {
   if (id == ENC_UTF8) return ts_encode_utf8(s);
   if (id == ENC_BASE64 || id == ENC_BASE64URL) return from_base64(s);
   if (id == ENC_HEX) return from_hex(s);
+  // Every code unit of an ASCII string is one of its bytes, which is what
+  // `latin1` and `ascii` both take: the head of every HTTP message node
+  // writes goes this way.
+  if (id != ENC_UTF16LE && s->u16len == s->len) {
+    TsArray *out = ts_array_new(1, s->len, NULL);
+    if (s->len) memcpy(out->data, ts_str_flatten(s), (size_t)s->len);
+    return out;
+  }
 
   int64_t count;
   uint16_t *u = units_alloc(s, &count);
@@ -258,18 +266,31 @@ static char *put_utf8(char *o, uint32_t cp) {
 // One byte a code point, which is the whole of `latin1`. `ascii` is the same
 // with the high bit taken off first, and node takes it off on the way out and
 // not on the way in.
+// Sized exactly before it is written, and kept in the string's own block where
+// it fits: a header name or value is one allocation rather than three.
 static TsString *byte_decode(const char *d, int64_t n, int mask) {
-  char *buf = tsi_bump_k((size_t)n * 2 + 1, TS_K_STR_DATA);
+  int64_t len = n;
+  if (!mask)
+    for (int64_t i = 0; i < n; i++) len += (unsigned char)d[i] >= 0x80;
+  char *buf;
+  TsString *s;
+  if (len < TS_NUM_BUF) {
+    s = tsi_str_inline(&buf);
+    s->len = len;
+    s->u16len = n;
+    s->hash = 0;
+  } else {
+    buf = tsi_bump_k((size_t)len + 1, TS_K_STR_DATA);
+    s = tsi_str_known(buf, len, n);
+  }
   char *o = buf;
-  int64_t u16 = 0;
   for (int64_t i = 0; i < n; i++) {
     uint32_t c = (unsigned char)d[i];
     if (mask) c &= 0x7F;
     o = put_utf8(o, c);
-    u16++;
   }
   *o = 0;
-  return tsi_str_from_buf(buf, (size_t)n * 2 + 1, (int64_t)(o - buf), u16);
+  return s;
 }
 
 // UTF-16 little-endian, with a surrogate pair joined into one code point and a
