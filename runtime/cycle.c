@@ -168,6 +168,18 @@ static const TsTraceEntry *entry_of(const TsCounted *h) {
   return e->trace ? e : NULL;
 }
 
+// The entry of a layout the compiler numbered, asked first wherever the
+// collector dispatches on what a value is, because that is what most of them
+// are. A map and an array carry `TS_TRACED` as well and are not layouts.
+static inline const TsTraceEntry *layout_of(const TsCounted *h) {
+  const uint32_t kind = (uint32_t)h->kind;
+  if (!(kind & TS_TRACED)) return NULL;
+  const uint32_t k = kind & TS_KIND_MASK;
+  if (k == TS_OBJ_MAP || k == TS_OBJ_ARRAY) return NULL;
+  const int32_t id = TS_KIND_TAG(kind);
+  return id < tsi_trace_count ? &tsi_trace_table[id] : NULL;
+}
+
 static inline int is_array(const TsCounted *h) {
   return (h->kind & TS_KIND_MASK) == TS_OBJ_ARRAY;
 }
@@ -315,15 +327,12 @@ static inline void check_traceable(const TsCounted *h) { (void)h; }
 // header and no layout number, and it arrives here through a field of exactly
 // the type that does.
 static void children(TsCounted *h, TsTrace *t) {
-  // A layout the compiler numbered is most of what a walk meets, and its
-  // number is already in hand.
-  const uint32_t kind = (uint32_t)h->kind;
-  if ((kind & TS_TRACED) && (kind & TS_KIND_MASK) != TS_OBJ_MAP && (kind & TS_KIND_MASK) != TS_OBJ_ARRAY) {
-    const int32_t id = TS_KIND_TAG(kind);
-    if (id < tsi_trace_count) tsi_trace_table[id].trace(h, t);
+  const TsTraceEntry *layout = layout_of(h);
+  if (layout) {
+    layout->trace(h, t);
     return;
   }
-  switch (kind & TS_KIND_MASK) {
+  switch (h->kind & TS_KIND_MASK) {
   case TS_OBJ_DESC:
   case TS_OBJ_IFACE: {
     const TsElemOps *ops = wrapped_ops(h);
@@ -423,6 +432,11 @@ void tsi_cycle_candidate(TsCounted *h) {
 
 // The block of a value whose children have already been released.
 static void free_block(TsCounted *h) {
+  const TsTraceEntry *layout = layout_of(h);
+  if (layout) {
+    ts_free((char *)h + TS_HDR, layout->size);
+    return;
+  }
   if (is_array(h)) {
     tsi_array_free_blocks(as_array(h));
     return;
@@ -631,6 +645,11 @@ static void collect_white(struct Collector *k, TsCounted *root) {
 // else is released here, which is what stops a cycle of objects holding
 // strings from taking the strings with it.
 static void release_white(TsCounted *h) {
+  const TsTraceEntry *layout = layout_of(h);
+  if (layout) {
+    layout->release(h);
+    return;
+  }
   if (is_value_wrapper(h)) {
     const TsElemOps *ops = wrapped_ops(h);
     if (ops && ops->drop) {
@@ -680,6 +699,11 @@ static void release_white(TsCounted *h) {
 // freed earlier in the same sweep is exactly one of the things it would be
 // asking. Two passes cost one more walk of a list that is already in hand.
 static void free_white(TsCounted *h) {
+  const TsTraceEntry *layout = layout_of(h);
+  if (layout) {
+    ts_free((char *)h + TS_HDR, layout->size);
+    return;
+  }
   if (is_array(h)) {
     tsi_array_free_blocks(as_array(h));
     return;
