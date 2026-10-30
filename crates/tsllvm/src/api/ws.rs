@@ -39,6 +39,16 @@ fn send_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 }
 
 members! {
+    // What `lib/node/internal/http/server.ts` hands a WebSocket server an
+    // upgrade with: the server, the socket's handle, the request line, the
+    // raw header list and the bytes read past it. 1 is taken, 400 refused.
+    "tsllvm:internal/ws_upgrade" {
+        fn accept(WsServer, StreamWrap, Str, Str, [Str], Buffer) -> Num =
+            Lower::Rt("ts_ws_server_accept", &[At(0), At(1), At(2), At(3), At(4), At(5)]);
+        fn chain(WsServer, WsServer) -> Void =
+            Lower::Rt("ts_ws_server_chain", &[At(0), At(1)]);
+    }
+
     "WebSocket.prototype" {
         // The four the standard gives a socket, and node's global has them
         // with the same numbers: 0 connecting, 1 open, 2 closing, 3 closed.

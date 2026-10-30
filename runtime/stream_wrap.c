@@ -1101,6 +1101,28 @@ void tsi_stream_wrap_set_tls(TsStreamWrap *h, void *tls, const TsTlsOps *ops, vo
   sw_tls_step(h);
 }
 
+// The descriptor and its record layer handed to another owner, which is what
+// a WebSocket upgrade over a TypeScript `http.Server` does: the poller lets
+// go of the handle first, so the new owner's registration is the only one,
+// and the handle is left closed with nothing of its own to close.
+int tsi_stream_wrap_hand_over(TsStreamWrap *h, int *fd, void **tls, const TsTlsOps **ops) {
+  if (h->closed || h->fd < 0) return 0;
+  h->reading = 0;
+  h->listening = 0;
+  h->connecting = 0;
+  h->closed = 1;
+  sw_sync(h);
+  *fd = h->fd;
+  *tls = h->tls;
+  *ops = h->tls_ops;
+  h->tls = NULL;
+  h->tls_ops = NULL;
+  h->fd = -1;
+  sw_unhold_loop(h);
+  sw_queue_free(h);
+  return 1;
+}
+
 void *tsi_stream_wrap_tls(const TsStreamWrap *h) { return h->tls; }
 int tsi_stream_wrap_fd(const TsStreamWrap *h) { return h->fd; }
 

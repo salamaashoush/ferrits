@@ -33,6 +33,7 @@
 #include "except.h"
 #include "http.h"
 #include "net.h"
+#include "stream_wrap.h"
 #include "zlib.h"
 #include "rt.h"
 #include "text.h"
@@ -2429,7 +2430,18 @@ static void ws_server_protocol(void *owner, TsArray *offered, TsMessage *req,
   TsWsServer *head = owner;
   TsWsServer *s = head->taking ? head->taking : head;
   *len = 0;
-  if (!s->protocols) return;
+  // `ws`'s rule with no `handleProtocols`: the first the client offered.
+  if (!s->protocols) {
+    if (offered->len > 0) {
+      TsString *first = ts_load_ptr(offered->data);
+      size_t n = (size_t)first->len;
+      if (n > 0 && n < cap) {
+        memcpy(out, tsi_bytes(first), n);
+        *len = n;
+      }
+    }
+    return;
+  }
   TsClosureRef *c = s->protocols;
   ts_array_dup(offered);
   ts_msg_dup(req);
@@ -2669,6 +2681,70 @@ TsWsServer *ts_ws_server_attach(TsHttp *http, TsString *path, void *verify,
     tsi_http_set_upgrade(http, s, &ws_server_hooks);
   }
   return s;
+}
+
+// `new WebSocketServer({ server })` over a TypeScript `http.Server` or
+// `https.Server`, and `{ noServer: true }`: a server that binds nothing and is
+// handed each upgrade by `accept`. More than one over a server is a chain, as
+// `attach`'s are, walked in the order they were made.
+TsWsServer *ts_ws_server_detached(TsString *path, void *verify, void *protocols, double max_payload,
+                                  double max_fragments, double max_buffered, double close_timeout,
+                                  double pmd_threshold, int32_t tracking, int32_t auto_pong, int32_t skip_utf8,
+                                  int32_t sync_events, int32_t pmd_on, int32_t pmd_reset_out,
+                                  int32_t pmd_reset_in, int32_t pmd_bits_out, int32_t pmd_bits_in) {
+  WsServerOpts o = {path,          verify,        protocols,     max_payload,
+                    max_fragments, max_buffered,  close_timeout, 0,
+                    pmd_threshold, tracking,      auto_pong,     skip_utf8,
+                    sync_events,   pmd_on,        pmd_reset_out, pmd_reset_in,
+                    pmd_bits_out,  pmd_bits_in};
+  return ws_server_alloc(&o);
+}
+
+void ts_ws_server_chain(TsWsServer *head, TsWsServer *next) {
+  if (head == next) return;
+  while (head->attach_next) head = head->attach_next;
+  ts_ws_server_dup(next);
+  head->attach_next = next;
+}
+
+// An upgrade a TypeScript server read: the request line and headers as the
+// parser gave them, the socket's handle, and the bytes read past the request.
+// The handshake is `http.c`'s own check, so both kinds of server take and
+// refuse the same requests; answers 1 with the handle's descriptor and
+// record layer now the socket's, 400 where the request is refused, and 0
+// where it asked for no WebSocket at all.
+double ts_ws_server_accept(TsWsServer *head, TsStreamWrap *h, TsString *method, TsString *url, TsArray *raw,
+                           TsArray *rest) {
+  const char *m = ts_str_flatten(method);
+  const char *u = ts_str_flatten(url);
+  TsMessage *req = tsi_msg_new_request(m, (size_t)method->len, u, (size_t)url->len);
+  for (int64_t i = 0; i + 1 < raw->len; i += 2) {
+    TsString *name = ts_load_ptr(raw->data + i * (int64_t)sizeof(void *));
+    TsString *value = ts_load_ptr(raw->data + (i + 1) * (int64_t)sizeof(void *));
+    tsi_msg_append_header(req, ts_str_flatten(name), (size_t)name->len, ts_str_flatten(value), (size_t)value->len);
+  }
+  TsWsOffer o;
+  int checked = tsi_http_ws_check(head, &ws_server_hooks, req, &o);
+  if (checked != 1) {
+    ts_msg_drop(req);
+    return checked;
+  }
+  int fd = -1;
+  void *tls = NULL;
+  const TsTlsOps *ops = NULL;
+  if (!tsi_stream_wrap_hand_over(h, &fd, &tls, &ops)) {
+    ts_msg_drop(req);
+    return 400;
+  }
+  size_t key_len = 0;
+  const char *key = tsi_http_ws_key(req, &o, &key_len);
+  void *ws = tsi_ws_adopt(fd, tls, ops, key, key_len, o.proto_len ? o.proto : NULL,
+                          o.proto_len, o.ext_len ? o.ext : NULL, o.ext_len, rest->data, (size_t)rest->len);
+  ws_server_upgraded(head, req, ws);
+  ts_msg_drop(req);
+  tsi_ws_start(ws);
+  ts_ws_drop(ws);
+  return 1;
 }
 
 // The set itself rather than a copy of it, which is what `ws` answers and what

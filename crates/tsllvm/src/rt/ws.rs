@@ -63,6 +63,15 @@ pub(super) static MEMBERS: &[Rt] = &[
     // The same server over one the program already has, which is `{ server }`
     // and is how an HTTP application and a WebSocket route share a port. It
     // binds nothing, so there is no backlog to choose.
+    // A server over a TypeScript `http.Server`: made with nothing to bind,
+    // chained behind the first over the same server, and handed each upgrade
+    // with the socket's handle. `accept` may run the program's `verifyClient`
+    // and `handleProtocols` and its `connection` listeners.
+    rt("ts_ws_server_detached", "ptr",
+       &["ptr", "ptr", "ptr", "double", "double", "double", "double", "double", "i32", "i32", "i32", "i32", "i32",
+         "i32", "i32", "i32", "i32"], Flag::LOOP),
+    rt("ts_ws_server_chain", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_ws_server_accept", "double", &["ptr", "ptr", "ptr", "ptr", "ptr", "ptr"], Flag::LOOP),
     rt("ts_ws_server_attach", "ptr",
        &["ptr", "ptr", "ptr", "ptr", "double", "double", "double", "double",
          "double", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32",

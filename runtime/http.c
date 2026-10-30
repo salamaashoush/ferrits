@@ -1602,8 +1602,12 @@ static TsArray *upgrade_protocols(const HeaderRow *r) {
 //
 // Answers 1 when the connection has been handed over or refused, in either
 // case leaving nothing for the caller to do with it.
-static int try_upgrade(TsHttp *c, TsMessage *req, char *buf, size_t len,
-                       size_t used) {
+// The handshake's checks and what the owner agrees to, for any request that
+// asked for a WebSocket: this server's own, and one a TypeScript
+// `http.Server` read and handed over with its socket. Answers 0 where the
+// request is no upgrade, 400 where it asked and is refused, and 1 with the
+// key's row and the chosen protocol and extensions where it is taken.
+int tsi_http_ws_check(void *owner, const TsUpgradeHooks *hooks, TsMessage *req, TsWsOffer *o) {
   int32_t up = tsi_headers_find(req->headers, "upgrade", 7);
   if (up < 0 || !tsi_header_fold_eq(req->headers->rows[up].value,
                          req->headers->rows[up].value_len, "websocket", 9)) {
@@ -1617,24 +1621,18 @@ static int try_upgrade(TsHttp *c, TsMessage *req, char *buf, size_t len,
            && tsi_header_fold_eq(req->headers->rows[ver].value,
                       req->headers->rows[ver].value_len, "13", 2)
            && req->method_len == 3 && tsi_header_fold_eq(req->method, 3, "get", 3);
-  if (!ok) {
-    send_error(c, 400);
-    return 1;
-  }
+  if (!ok) return 400;
   // Which targets this server takes, which is `ws`'s `path` option. A request
   // for another one is answered 400 before anything is handed over, so a
   // target nothing serves costs the parse and no socket at all.
-  if (c->server->up_hooks && c->server->up_hooks->accepts
-      && !c->server->up_hooks->accepts(c->server->up_owner, req->url,
-                                       (size_t)req->url_len, req)) {
-    send_error(c, 400);
-    return 1;
+  if (hooks && hooks->accepts
+      && !hooks->accepts(owner, req->url, (size_t)req->url_len, req)) {
+    return 400;
   }
-
+  o->key_row = key;
+  o->proto_len = 0;
+  o->ext_len = 0;
   int32_t proto = tsi_headers_find(req->headers, "sec-websocket-protocol", 22);
-  const char *pname = NULL;
-  size_t pn = 0;
-  char pbuf[256];
   if (proto >= 0) {
     // The first the client offered, which is the rule without a hook and is
     // what `ws` does. `handleProtocols` is the hook, and it is handed every
@@ -1647,41 +1645,52 @@ static int try_upgrade(TsHttp *c, TsMessage *req, char *buf, size_t len,
     while (i < r->value_len && r->value[i] != ',') i++;
     int32_t end = i;
     while (end > start && r->value[end - 1] == ' ') end--;
-    if (end > start) {
-      pname = r->value + start;
-      pn = (size_t)(end - start);
+    if (end > start && (size_t)(end - start) < sizeof o->proto) {
+      memcpy(o->proto, r->value + start, (size_t)(end - start));
+      o->proto_len = (size_t)(end - start);
     }
-    if (c->server->up_hooks && c->server->up_hooks->protocol) {
+    if (hooks && hooks->protocol) {
       TsArray *offered = upgrade_protocols(r);
       size_t chosen = 0;
-      c->server->up_hooks->protocol(c->server->up_owner, offered, req, pbuf,
-                                    sizeof pbuf, &chosen);
+      hooks->protocol(owner, offered, req, o->proto, sizeof o->proto, &chosen);
       ts_array_drop(offered);
       // The empty string is what `handleProtocols` returning `false` means: no
       // `Sec-WebSocket-Protocol` field at all rather than an empty one.
-      pname = chosen ? pbuf : NULL;
-      pn = chosen;
+      o->proto_len = chosen;
     }
   }
-
   // What the two ends agree to speak on top of the framing, which today is
-  // `permessage-deflate` or nothing. The offer is borrowed out of the read
-  // buffer, so this happens before `tsi_msg_detach` hands that buffer over.
-  char ebuf[256];
-  const char *ename = NULL;
-  size_t en = 0;
+  // `permessage-deflate` or nothing.
   int32_t ext = tsi_headers_find(req->headers, "sec-websocket-extensions", 24);
-  if (ext >= 0 && c->server->up_hooks && c->server->up_hooks->extensions) {
+  if (ext >= 0 && hooks && hooks->extensions) {
     const HeaderRow *r = &req->headers->rows[ext];
     size_t chosen = 0;
-    c->server->up_hooks->extensions(c->server->up_owner, r->value,
-                                    (size_t)r->value_len, ebuf, sizeof ebuf,
-                                    &chosen);
-    if (chosen) {
-      ename = ebuf;
-      en = chosen;
-    }
+    hooks->extensions(owner, r->value, (size_t)r->value_len, o->ext, sizeof o->ext, &chosen);
+    o->ext_len = chosen;
   }
+  return 1;
+}
+
+// The key a checked handshake carries, which the accept answer is made from.
+const char *tsi_http_ws_key(TsMessage *req, const TsWsOffer *o, size_t *len) {
+  *len = (size_t)req->headers->rows[o->key_row].value_len;
+  return req->headers->rows[o->key_row].value;
+}
+
+static int try_upgrade(TsHttp *c, TsMessage *req, char *buf, size_t len,
+                       size_t used) {
+  TsWsOffer o;
+  int checked = tsi_http_ws_check(c->server->up_owner, c->server->up_hooks, req, &o);
+  if (checked == 0) return 0;
+  if (checked == 400) {
+    send_error(c, 400);
+    return 1;
+  }
+  int32_t key = o.key_row;
+  const char *pname = o.proto_len ? o.proto : NULL;
+  size_t pn = o.proto_len;
+  const char *ename = o.ext_len ? o.ext : NULL;
+  size_t en = o.ext_len;
 
   // The headers and the target are borrowed out of the read buffer, which is
   // about to belong to somebody else.

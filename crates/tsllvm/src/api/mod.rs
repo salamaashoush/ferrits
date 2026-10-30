@@ -1263,6 +1263,7 @@ pub static MODULES: &[&str] = &[
     "tsllvm:internal/http_parser",
     "tsllvm:internal/http2_session",
     "tsllvm:internal/quic",
+    "tsllvm:internal/ws_upgrade",
     "tsllvm:internal/tls_wrap",
     "tsllvm:internal/uv",
     "tsllvm:webcodecs/raw",

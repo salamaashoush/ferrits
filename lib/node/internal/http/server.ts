@@ -11,6 +11,7 @@ import { NodeError, NodeRangeError, NodeTypeError, invalidArgType, invalidArgVal
 import { HTTPParser, HTTPParserRequest, ParseError, allocParser, checkInvalidHeaderChar, freeParser } from "./common.ts";
 import { IncomingMessage } from "./incoming.ts";
 import { OutgoingMessage, validateHeaderName, validateHeaderValue, type OutgoingHttpHeader, type OutgoingHttpHeaders } from "./outgoing.ts";
+import { accept as acceptUpgrade, chain as chainUpgrade } from "tsllvm:internal/ws_upgrade";
 
 export const STATUS_CODES: { [code: number]: string | undefined } = {
   100: "Continue", 101: "Switching Protocols", 102: "Processing", 103: "Early Hints",
@@ -282,6 +283,7 @@ export class HttpServerCore {
   #connections: Set<Socket> = new Set();
   #states: Map<Socket, ConnectionState> = new Map();
   #checking: ReturnType<typeof setInterval> | null = null;
+  #ws: WebSocketServer | null = null;
 
   constructor(server: net.Server, settings: HttpServerSettings, o: ServerOptions) {
     this.#server = server;
@@ -292,6 +294,28 @@ export class HttpServerCore {
 
   closeAllConnections(): void {
     for (const socket of [...this.#connections]) socket.destroy();
+  }
+
+  // `new WebSocketServer({ server })`: the first over this server takes its
+  // `upgrade` event, and each after it is chained behind, so the handshake
+  // is offered to them in the order they were made.
+  wsAttach(ws: WebSocketServer): void {
+    const head = this.#ws;
+    if (head) {
+      chainUpgrade(head, ws);
+      return;
+    }
+    this.#ws = ws;
+    this.#server.on("upgrade", (req, socket, bodyHead) => {
+      const handle = socket._handle;
+      const taken = handle ? acceptUpgrade(ws, handle, req.method ?? "GET", req.url, req.rawHeaders, bodyHead) : 400;
+      if (taken === 1) {
+        socket._takeHandle();
+        socket.destroy();
+      } else {
+        socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+      }
+    });
   }
 
   closeIdleConnections(): void {
@@ -591,6 +615,10 @@ export class Server extends net.Server {
 
   closeAllConnections(): void {
     this.#http.closeAllConnections();
+  }
+
+  _wsAttach(ws: WebSocketServer): void {
+    this.#http.wsAttach(ws);
   }
 
   closeIdleConnections(): void {

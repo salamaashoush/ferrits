@@ -99,6 +99,10 @@ export class Server extends tls.Server {
     this.#http.closeAllConnections();
   }
 
+  _wsAttach(ws: WebSocketServer): void {
+    this.#http.wsAttach(ws);
+  }
+
   closeIdleConnections(): void {
     this.#http.closeIdleConnections();
   }

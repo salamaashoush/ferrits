@@ -1188,10 +1188,35 @@ impl<'a> Builder<'a> {
             // port. Several may attach to one server, which is what `ws`
             // reaches `noServer` for.
             if let Some(e) = opts.and_then(|e| self.named_option(e, "server")) {
-                // Either server type, which are one `TsHttp` under two names
-                // and one counting pair: the checker has already refused
-                // anything that is neither.
                 let (rv, ty, repr) = self.expr(e)?;
+                // `node:http`'s and `node:https`'s, which are TypeScript: the
+                // server binds nothing and the program's server hands it each
+                // upgrade with the socket.
+                if let Ty::Class(cls) = ty.inner().clone() {
+                    let server = self.materialise(rv, ty.clone(), repr);
+                    let made = self.rt_call(
+                        "ts_ws_server_detached",
+                        vec![
+                            path, verify, protocols, max_payload, max_fragments, max_buffered, close_timeout,
+                            pmd_threshold, tracking, auto_pong, skip_utf8, sync_events, pmd_on, pmd_reset_out,
+                            pmd_reset_in, pmd_bits_out, pmd_bits_in,
+                        ],
+                        Ty::WsServer,
+                        Repr::F64,
+                    );
+                    let wss = self.into_temp(made, Ty::WsServer, Repr::F64);
+                    let member = crate::infer::VSlot::Method("_wsAttach".to_string());
+                    let Some(sig) = self.a.slot_sig(&cls, &member).cloned() else {
+                        return err(self.file, n.span, format!("`{cls}` takes no WebSocket server"));
+                    };
+                    let callee = self.method_callee(&cls, &member, server.clone(), &sig.ll_name);
+                    let rv = self.call_with(callee, vec![server, wss.clone()], sig.ret.clone(), Repr::Int);
+                    self.emit(StmtKind::Eval(rv));
+                    return Ok((RValue::Use(wss), Ty::WsServer, Repr::F64));
+                }
+                // Either server type this compiler's table has, which are one
+                // `TsHttp` under two names and one counting pair: the checker
+                // has already refused anything that is neither.
                 let http = self.materialise(rv, ty, repr);
                 let rv = self.rt_call(
                     "ts_ws_server_attach",

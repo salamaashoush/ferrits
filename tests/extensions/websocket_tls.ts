@@ -1,18 +1,16 @@
-// tsc-diverges: TS2339 -- `@types/node` types an `upgrade` listener's second
-// argument a `Duplex` and its `WebSocket` global an `EventTarget` with no
-// `on`, both of which are true of node and neither of which is true here.
-// tsc-diverges: TS2551 -- the same, where `tsc` finds a near miss on the
-// `Duplex` it thought this was.
-// tsc-diverges: TS7006 -- and a listener parameter with no type, `Duplex.on`
-// taking `(...args: any[])` there.
+// tsc-diverges: TS2307 -- `ws` is a package this compiler implements rather
+// than one it resolves, so `tsc` looks for it in `node_modules`.
+// tsc-diverges: TS7006 -- and every listener parameter is then untyped.
+// tsc-diverges: TS2339 -- node's `WebSocket` global is an `EventTarget` with
+// no `on`, which is true of node's and not of this one.
 // tsc-diverges: TS2554 -- node's `WebSocket` constructor takes two arguments
 // and `ws`'s takes three; the third is the options a self-signed certificate
 // needs and node's global has no way to say.
 // A WebSocket over TLS, which is the same framing with a record layer under
 // it and nothing else.
 //
-// `https.createServer` is `node:http`'s server with a certificate on it, so
-// the upgrade path is the one `websocket.ts` uses: the request stops being a
+// `https.createServer` is `node:http`'s server over a TLS socket, so the
+// upgrade path is the one `websocket.ts` uses: the request stops being a
 // request and hands over its descriptor, its record layer and whatever was
 // read past it. Nothing in `runtime/ws.c` knows which of the two it is on.
 //
@@ -20,6 +18,7 @@
 // standard's, which has none: a client that has to trust a certificate it was
 // handed has no other way to say so, and this one is self-signed.
 import https from "node:https";
+import { WebSocketServer } from "ws";
 
 const CERT = `-----BEGIN CERTIFICATE-----
 MIIDJzCCAg+gAwIBAgIUZ02/OJKpt0f+GX5IzlsIFyG//cswDQYJKoZIhvcNAQEL
@@ -86,7 +85,8 @@ function bothClosed(): void {
   server.close();
 }
 
-server.on("upgrade", (req, sock) => {
+const wss = new WebSocketServer({ server });
+wss.on("connection", (sock, req) => {
   console.log("server upgrade " + req.url + " state=" + String(sock.readyState));
   sock.on("message", (data, binary) => {
     console.log("server " + (binary ? "binary" : "text") + " " + dec.decode(data));

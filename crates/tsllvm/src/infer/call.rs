@@ -3103,7 +3103,11 @@ impl<'a> Infer<'a> {
                             // sockets share a port whichever was written.
                             "server" => {
                                 let got = self.tc_expr(&p.value, Some(&Ty::HttpServer));
-                                if !matches!(got.inner(), Ty::HttpServer | Ty::Server) {
+                                // `node:http`'s and `node:https`'s, which are
+                                // TypeScript and hand over their upgrades.
+                                let attaches = matches!(got.inner(), Ty::Class(c)
+                                    if crate::infer::Infer::method_impls(&self.a, c, &crate::infer::VSlot::Method("_wsAttach".into())).len() == 1);
+                                if !matches!(got.inner(), Ty::HttpServer | Ty::Server) && !attaches {
                                     self.err(
                                         p.value.span(),
                                         format!(

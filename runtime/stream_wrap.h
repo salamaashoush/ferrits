@@ -22,6 +22,7 @@ void tsi_stream_wrap_ready(void *tag, int32_t what);
 typedef struct TsTlsOps TsTlsOps;
 void tsi_stream_wrap_set_tls(TsStreamWrap *h, void *tls, const TsTlsOps *ops, void *onhandshake);
 void *tsi_stream_wrap_tls(const TsStreamWrap *h);
+int tsi_stream_wrap_hand_over(TsStreamWrap *h, int *fd, void **tls, const TsTlsOps **ops);
 int tsi_stream_wrap_fd(const TsStreamWrap *h);
 
 int32_t tsi_stream_wrap_traced(const void *p);

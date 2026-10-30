@@ -1,20 +1,19 @@
-// tsc-diverges: TS2339 -- `@types/node` types an `upgrade` listener's second
-// argument a `Duplex`, node having no WebSocket server, and its `WebSocket`
-// global an `EventTarget` with no `on`. Both are true of node and neither is
-// true here: the socket a program is handed is a `WebSocket` and its events
-// are the closed set `crates/tsllvm/src/api/event.rs` resolves.
+// tsc-diverges: TS2307 -- `ws` is a package this compiler implements rather
+// than one it resolves, node having no WebSocket server of its own, so `tsc`
+// looks for it in `node_modules` and finds nothing.
+// tsc-diverges: TS7006 -- and every listener parameter is then untyped, the
+// server having come out of a module `tsc` could not read.
+// tsc-diverges: TS2339 -- node's `WebSocket` global is an `EventTarget` with no
+// `on`, which is true of node's and not of this one.
 // tsc-diverges: TS2551 -- the same thing, where `tsc` finds a near miss on the
-// `Duplex` it thought this was.
-// tsc-diverges: TS7006 -- and a listener parameter with no type, for the same
-// reason: `Duplex.on` takes `(...args: any[])` there and the event set here
-// gives every listener its own signature.
+// `EventTarget` it thought this was.
 // WebSockets, RFC 6455, both ends in one program.
 //
-// The server is `node:http`'s with an `upgrade` listener, which is the path
-// that did not exist: a request carrying `Upgrade: websocket` stops being an
-// HTTP request and hands its descriptor, its record layer and whatever was
-// read past it to the socket that now owns them. The client is the `WebSocket`
-// node has had as a global since 22.
+// The server is `node:http`'s with `ws`'s `WebSocketServer` over it, which is
+// the path a deployed program takes: a request carrying `Upgrade: websocket`
+// stops being an HTTP request and hands its descriptor, its record layer and
+// whatever was read past it to the socket that now owns them. The client is
+// the `WebSocket` node has had as a global since 22.
 //
 // The transcript is what is pinned. Every line is something a conforming peer
 // must do: the handshake proves the key, a text frame and a binary frame are
@@ -27,6 +26,7 @@
 // event: node's own client has no way to be told one arrived, and the
 // reference beside this file is written against that client.
 import http from "node:http";
+import { WebSocketServer } from "ws";
 
 const dec = new TextDecoder();
 const enc = new TextEncoder();
@@ -124,7 +124,8 @@ function standardClient(port: number): void {
 }
 
 
-server.on("upgrade", (req, sock) => {
+const wss = new WebSocketServer({ server });
+wss.on("connection", (sock, req) => {
   say("server upgrade " + req.url + " protocol=" + sock.protocol);
   say("server state " + String(sock.readyState));
   sock.on("message", (data, binary) => {

@@ -83,6 +83,18 @@ typedef struct TsUpgradeHooks {
 } TsUpgradeHooks;
 
 void tsi_http_set_upgrade(TsHttp *h, void *owner, const TsUpgradeHooks *hooks);
+
+// What a WebSocket handshake asked for and was given: the row its key is in,
+// and the protocol and extensions the owner chose, empty where none.
+typedef struct TsWsOffer {
+  int32_t key_row;
+  char proto[256];
+  size_t proto_len;
+  char ext[256];
+  size_t ext_len;
+} TsWsOffer;
+int tsi_http_ws_check(void *owner, const TsUpgradeHooks *hooks, TsMessage *req, TsWsOffer *o);
+const char *tsi_http_ws_key(TsMessage *req, const TsWsOffer *o, size_t *len);
 // Who already has them, so a second `WebSocketServer` on one server joins that
 // one's chain rather than replacing it. Null where nothing is attached.
 void *tsi_http_upgrade_owner(const TsHttp *h);
