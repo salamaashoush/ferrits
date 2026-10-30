@@ -4,6 +4,7 @@
 // body larger than one flow-control window, and an HTTP/3 request answered
 // with a header block, a body and trailers. The certificate is self-signed for
 // `alpha.test`, generated for this file and valid for a hundred years.
+import { createPrivateKey } from "node:crypto";
 import { connect, listen } from "node:quic";
 import type { QuicSession, QuicStream } from "node:quic";
 
@@ -55,19 +56,29 @@ TkKgVEMTJsZE8cU96TBS7lqimiOVZxrDgm/NSdbSwRTSKagEPS72ECVhb7TP9udA
 UHDjEhO6tR4PIJKJy/xJYA==
 -----END PRIVATE KEY-----`;
 
+const keys = createPrivateKey(KEY);
+const certs = Buffer.from(CERT);
+
+async function text(stream: QuicStream): Promise<string> {
+  const decoder = new TextDecoder();
+  let out = "";
+  for await (const chunks of stream) for (const chunk of chunks) out += decoder.decode(chunk, { stream: true });
+  return out + decoder.decode();
+}
+
 async function echo(): Promise<void> {
   const server = await listen((session: QuicSession) => {
     session.onstream = async (stream: QuicStream) => {
-      const body = await stream.text();
+      const body = await text(stream);
       stream.setBody(body.toUpperCase());
     };
-  }, { keys: KEY, certs: CERT, alpn: "echo", endpoint: { address: { address: "127.0.0.1", port: 0 } } });
-  const client = await connect(server.address, { alpn: "echo", servername: "alpha.test", rejectUnauthorized: false });
+  }, { keys, certs, alpn: "echo", endpoint: { address: "127.0.0.1:0" } });
+  const client = await connect(server.address!, { alpn: "echo", servername: "alpha.test", rejectUnauthorized: false });
   const info = await client.opened;
   console.log("echo protocol", info.protocol, info.servername);
   const big = "quic ".repeat(60000);
   const stream = await client.createBidirectionalStream({ body: big });
-  const back = await stream.text();
+  const back = await text(stream);
   console.log("echo", back.length, back.slice(0, 10), back === big.toUpperCase());
   await client.close();
   await server.close();
@@ -77,13 +88,13 @@ async function h3(): Promise<void> {
   const server = await listen((session: QuicSession) => {
     session.onstream = (stream: QuicStream) => {
       stream.onheaders = (headers) => {
-        stream.sendHeaders({ ":status": 200, "content-type": "text/plain", "x-path": String(headers[":path"]) });
+        stream.sendHeaders({ ":status": "200", "content-type": "text/plain", "x-path": String(headers[":path"]) });
         stream.writer.writeSync("hello over h3");
         stream.sendHeaders({ "x-trailer": "done" }, { terminal: true });
       };
     };
-  }, { keys: KEY, certs: CERT, endpoint: { address: { address: "127.0.0.1", port: 0 } } });
-  const client = await connect(server.address, { servername: "alpha.test", rejectUnauthorized: false });
+  }, { keys, certs, endpoint: { address: "127.0.0.1:0" } });
+  const client = await connect(server.address!, { servername: "alpha.test", rejectUnauthorized: false });
   console.log("h3 protocol", (await client.opened).protocol);
   const stream = await client.createBidirectionalStream({
     headers: { ":method": "GET", ":scheme": "https", ":authority": "alpha.test", ":path": "/hello" },
@@ -92,9 +103,9 @@ async function h3(): Promise<void> {
   stream.ontrailers = (t) => {
     trailer = String(t["x-trailer"]);
   };
-  const text = await stream.text();
+  const body = await text(stream);
   const head = stream.headers ?? {};
-  console.log("h3", head[":status"], head["content-type"], head["x-path"], text, trailer);
+  console.log("h3", head[":status"], head["content-type"], head["x-path"], body, trailer);
   await client.close();
   await server.close();
 }

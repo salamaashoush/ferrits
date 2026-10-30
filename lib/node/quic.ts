@@ -2,6 +2,8 @@
 // `runtime/quic.c`: an endpoint is a UDP socket, a session is a QUIC
 // connection on it, and a session whose ALPN is `h3` speaks HTTP/3, its
 // streams carrying header blocks and bodies rather than bytes alone.
+import type { KeyObject } from "node:crypto";
+import { SocketAddress, type SocketAddressInitOptions } from "./net.ts";
 import { NodeError, invalidArgType, invalidArgValue } from "./internal/errors.ts";
 import { connect as connectSession, endpoint as bindEndpoint } from "tsllvm:internal/quic";
 
@@ -28,31 +30,41 @@ export const constants = {
 };
 
 export type Headers = Record<string, string | string[] | number | undefined>;
-type Pem = string | Uint8Array;
+type Bytes = ArrayBuffer | ArrayBufferView;
 
 export interface EndpointOptions {
-  address?: { address?: string; port?: number } | string | undefined;
+  address?: SocketAddress | SocketAddressInitOptions | string | undefined;
+}
+
+export interface SNIEntry {
+  keys?: KeyObject | readonly KeyObject[] | undefined;
+  certs?: Bytes | readonly Bytes[] | undefined;
 }
 
 export interface SessionOptions {
   endpoint?: QuicEndpoint | EndpointOptions | undefined;
   alpn?: string | string[] | undefined;
   servername?: string | undefined;
-  keys?: Pem | Pem[] | undefined;
-  certs?: Pem | Pem[] | undefined;
-  ca?: Pem | Pem[] | undefined;
-  sni?: Record<string, { keys?: Pem | Pem[]; certs?: Pem | Pem[] }> | undefined;
+  keys?: KeyObject | readonly KeyObject[] | undefined;
+  certs?: Bytes | readonly Bytes[] | undefined;
+  ca?: Bytes | readonly Bytes[] | undefined;
+  sni?: Record<string, SNIEntry> | undefined;
   rejectUnauthorized?: boolean | undefined;
-  verifyPeer?: string | undefined;
+  verifyPeer?: "strict" | "auto" | "manual" | undefined;
   onstream?: ((stream: QuicStream) => void) | undefined;
   onhandshake?: ((info: SessionInfo) => void) | undefined;
 }
 
 export interface SessionInfo {
-  local: { address: string; port: number };
-  remote: { address: string; port: number };
+  local: SocketAddress;
+  remote: SocketAddress;
   servername: string;
   protocol: string;
+}
+
+export interface SessionPath {
+  local: SocketAddress;
+  remote: SocketAddress;
 }
 
 export interface StreamOptions {
@@ -60,15 +72,45 @@ export interface StreamOptions {
   body?: string | Uint8Array | undefined;
 }
 
-function pemText(v: Pem | Pem[] | undefined): string {
-  if (v === undefined) return "";
-  if (typeof v === "string") return v;
-  if (Array.isArray(v)) {
-    let out = "";
-    for (const x of v) out += (typeof x === "string" ? x : Buffer.from(x).toString("latin1")) + "\n";
-    return out;
+function bytesText(v: Bytes): string {
+  if (v instanceof ArrayBuffer) return Buffer.from(v).toString("latin1");
+  const storage = v.buffer;
+  const bytes = storage instanceof ArrayBuffer
+    ? Buffer.from(storage, v.byteOffset, v.byteLength)
+    : Buffer.from(new Uint8Array(storage as SharedArrayBuffer, v.byteOffset, v.byteLength));
+  return bytes.toString("latin1");
+}
+
+// The certificates as the PEM text the binding reads, one after another.
+function certText(certs: Bytes | readonly Bytes[] | undefined): string {
+  if (certs === undefined) return "";
+  if (!Array.isArray(certs)) return bytesText(certs as Bytes);
+  let out = "";
+  for (const c of certs as readonly Bytes[]) out += `${bytesText(c)}\n`;
+  return out;
+}
+
+// node's `processIdentityOptions`: a key is a private `KeyObject`.
+function keyText(keys: KeyObject | readonly KeyObject[] | undefined, label: string): string {
+  if (keys === undefined) return "";
+  const list: readonly KeyObject[] = Array.isArray(keys) ? (keys as readonly KeyObject[]) : [keys as KeyObject];
+  let out = "";
+  for (const key of list) {
+    if (key.type !== "private") throw invalidArgValue(`${label}.keys`, key.type, "must be a private key");
+    out += `${key.export({ format: "pem", type: "pkcs8" })}\n`;
   }
-  return Buffer.from(v).toString("latin1");
+  return out;
+}
+
+function socketAddress(address: SocketAddress | SocketAddressInitOptions | string | undefined, name: string): SocketAddress {
+  if (address === undefined) return new SocketAddress();
+  if (address instanceof SocketAddress) return address;
+  if (typeof address === "string") {
+    const parsed = SocketAddress.parse(address);
+    if (parsed === undefined) throw invalidArgType(name, ["SocketAddress", "string"], address);
+    return parsed;
+  }
+  return new SocketAddress(address);
 }
 
 function alpnText(alpn: string | string[] | undefined, server: boolean): string {
@@ -291,11 +333,12 @@ export class QuicStream {
     this._closed(code);
   }
 
-  async *[Symbol.asyncIterator](): AsyncGenerator<Uint8Array> {
+  // Each turn hands over every chunk that arrived since the last, which is
+  // node's batch: `for await (const chunks of stream)`.
+  async *[Symbol.asyncIterator](): AsyncGenerator<Uint8Array[]> {
     for (;;) {
-      const next = this.#chunks.shift();
-      if (next) {
-        yield next;
+      if (this.#chunks.length > 0) {
+        yield this.#chunks.splice(0);
         continue;
       }
       if (this.#ended) return;
@@ -303,14 +346,6 @@ export class QuicStream {
         this.#waiting = resolve;
       });
     }
-  }
-
-  // The whole body as text, which is what a program reading a small one wants.
-  async text(): Promise<string> {
-    let out = "";
-    const decoder = new TextDecoder();
-    for await (const chunk of this) out += decoder.decode(chunk, { stream: true });
-    return out + decoder.decode();
   }
 }
 
@@ -355,10 +390,16 @@ export class QuicSession {
   get destroyed(): boolean {
     return this.#destroyed;
   }
-  get path(): { local: { address: string; port: number }; remote: { address: string; port: number } } | undefined {
+  get path(): SessionPath | undefined {
     const h = this.#handle;
-    if (!h) return undefined;
-    return { local: this.#endpoint.address, remote: { address: h.remoteAddress, port: h.remotePort } };
+    const local = this.#endpoint.address;
+    if (!h || !local) return undefined;
+    return { local, remote: this.#remote(h) };
+  }
+
+  #remote(h: SessionHandle): SocketAddress {
+    const address = h.remoteAddress;
+    return new SocketAddress({ address, port: h.remotePort, family: address.includes(":") ? "ipv6" : "ipv4" });
   }
 
   #stream(id: number): QuicStream {
@@ -376,10 +417,12 @@ export class QuicSession {
     switch (type) {
       case EV_HANDSHAKE: {
         const h = this.#handle;
+        const local = this.#endpoint.address;
+        if (!h || !local) break;
         const info: SessionInfo = {
-          local: this.#endpoint.address,
-          remote: h ? { address: h.remoteAddress, port: h.remotePort } : { address: "", port: 0 },
-          servername: h ? h.servername : "",
+          local,
+          remote: this.#remote(h),
+          servername: h.servername,
           protocol: data.toString("latin1"),
         };
         this.#isOpen = true;
@@ -478,27 +521,20 @@ export class QuicEndpoint {
   #closing = false;
   #listening = false;
 
+  #address: SocketAddress | undefined = undefined;
+
   constructor(options?: EndpointOptions) {
-    let host = "127.0.0.1";
-    let port = 0;
-    const a = options?.address;
-    if (typeof a === "string") {
-      const at = a.lastIndexOf(":");
-      if (at > 0) {
-        host = a.slice(0, at).replace(/^\[|\]$/g, "");
-        port = Number(a.slice(at + 1));
-      } else {
-        host = a;
-      }
-    } else if (a) {
-      host = a.address ?? host;
-      port = a.port ?? 0;
-    }
-    this.#handle = bindEndpoint(host, port);
+    const at = socketAddress(options?.address, "options.address");
+    this.#handle = bindEndpoint(at.address, at.port);
   }
 
-  get address(): { address: string; port: number } {
-    return { address: this.#handle.address, port: this.#handle.port };
+  get address(): SocketAddress | undefined {
+    if (this.#closing) return undefined;
+    if (!this.#address) {
+      const address = this.#handle.address;
+      this.#address = new SocketAddress({ address, port: this.#handle.port, family: address.includes(":") ? "ipv6" : "ipv4" });
+    }
+    return this.#address;
   }
   get listening(): boolean {
     return this.#listening;
@@ -517,8 +553,8 @@ export class QuicEndpoint {
       throw new NodeError("ERR_FEATURE_UNAVAILABLE_ON_PLATFORM", `a QUIC endpoint here answers every name with the \`*\` identity, and \`sni\` names ${named.join(", ")}`);
     }
     const sni = options.sni?.["*"];
-    const cert = pemText(sni?.certs ?? options.certs);
-    const key = pemText(sni?.keys ?? options.keys);
+    const cert = certText(sni?.certs ?? options.certs);
+    const key = keyText(sni?.keys ?? options.keys, sni ? "options.sni['*']" : "options");
     if (!cert || !key) throw invalidArgValue("options.sni", options.sni, "a listening endpoint needs a certificate and its key");
     this.#listening = true;
     this.#handle.listen(cert, key, alphaOrDefault(options.alpn), (handle) => {
@@ -529,8 +565,8 @@ export class QuicEndpoint {
   }
 
   _connect(host: string, port: number, options: SessionOptions): QuicSession {
-    const verify = options.rejectUnauthorized !== false && options.verifyPeer !== "never";
-    const handle = connectSession(this.#handle, host, port, options.servername ?? "", alpnText(options.alpn, false), pemText(options.ca), verify);
+    const verify = options.rejectUnauthorized !== false && options.verifyPeer !== "manual";
+    const handle = connectSession(this.#handle, host, port, options.servername ?? "", alpnText(options.alpn, false), certText(options.ca), verify);
     const session = new QuicSession(this, handle, options);
     this.#sessions.add(session);
     handle.start();
@@ -587,19 +623,9 @@ export async function listen(callback: (session: QuicSession) => void, options?:
   return endpoint;
 }
 
-export async function connect(address: string | { address: string; port: number }, options?: SessionOptions): Promise<QuicSession> {
-  let host: string;
-  let port: number;
-  if (typeof address === "string") {
-    const at = address.lastIndexOf(":");
-    if (at <= 0) throw invalidArgValue("address", address, "must be host:port");
-    host = address.slice(0, at).replace(/^\[|\]$/g, "");
-    port = Number(address.slice(at + 1));
-  } else {
-    host = address.address;
-    port = address.port;
-  }
+export async function connect(address: SocketAddress | SocketAddressInitOptions | string, options?: SessionOptions): Promise<QuicSession> {
+  const at = socketAddress(address, "address");
   const o: SessionOptions = options ?? {};
   const endpoint = endpointOf(o.endpoint);
-  return endpoint._connect(host, port, o);
+  return endpoint._connect(at.address, at.port, o);
 }
