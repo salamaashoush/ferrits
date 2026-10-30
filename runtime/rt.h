@@ -1028,14 +1028,26 @@ enum TsAllocKind {
   TS_K_MAP, TS_K_TASK, TS_K_MISC, TS_K__N
 };
 
+// What the counting costs at run time, by the entry point a program reaches:
+// each call is a dup or a drop, and the two outcomes worth separating from a
+// plain count change are a call that did nothing (null, or a persistent
+// value) and a drop that freed. The collector's work is counted beside it.
+enum TsRcStatKind { TS_RCS_OBJ, TS_RCS_STR, TS_RCS_ARR, TS_RCS_MAP, TS_RCS_PROMISE, TS_RCS__N };
+enum TsRcStatOp { TS_RCS_DUP, TS_RCS_DROP, TS_RCS_INERT, TS_RCS_FREED, TS_RCS__OPS };
+enum TsCycStat { TS_CYS_BUFFERED, TS_CYS_COLLECTIONS, TS_CYS_TRACED, TS_CYS_FOUND, TS_CYS__N };
+
 #ifdef TS_STATS
 void tsi_stat_req_k(size_t n, enum TsAllocKind k);
 void tsi_stat_reserve(size_t n);
 void tsi_stat_release(size_t n);
+void tsi_stat_rc(enum TsRcStatKind k, enum TsRcStatOp op);
+void tsi_stat_cycle(enum TsCycStat what, size_t n);
 #else
 #define tsi_stat_req_k(n, k) ((void)0)
 #define tsi_stat_reserve(n)  ((void)0)
 #define tsi_stat_release(n)  ((void)0)
+#define tsi_stat_rc(k, op)   ((void)0)
+#define tsi_stat_cycle(w, n) ((void)0)
 #endif
 uint64_t ts_stats_live(void);
 

@@ -624,7 +624,11 @@ TsPromise *ts_promise_new_of(const TsElemOps *value_ops) {
 }
 
 void ts_promise_dup(TsPromise *p) {
-  if (!p || p->rc == TS_RC_PERSISTENT) return;
+  tsi_stat_rc(TS_RCS_PROMISE, TS_RCS_DUP);
+  if (!p || p->rc == TS_RC_PERSISTENT) {
+    tsi_stat_rc(TS_RCS_PROMISE, TS_RCS_INERT);
+    return;
+  }
 #ifdef TS_RC_CHECK
   if (p->rc < 0) rc_fail("dup of a promise whose count is already negative", p);
   if (p->kind != TS_OBJ_PROMISE)
@@ -647,13 +651,18 @@ static void check_unhandled(void) {
 
 void ts_promise_drop(TsPromise *p) {
   TsLoop *lp = cur_loop();
-  if (!p || p->rc == TS_RC_PERSISTENT) return;
+  tsi_stat_rc(TS_RCS_PROMISE, TS_RCS_DROP);
+  if (!p || p->rc == TS_RC_PERSISTENT) {
+    tsi_stat_rc(TS_RCS_PROMISE, TS_RCS_INERT);
+    return;
+  }
 #ifdef TS_RC_CHECK
   if (p->rc < 0) rc_fail("drop of a promise whose count is already negative", p);
   if (p->kind != TS_OBJ_PROMISE)
     rc_fail("drop of a promise with a corrupt kind, probably already freed", p);
 #endif
   if (--p->rc > 0) return;
+  tsi_stat_rc(TS_RCS_PROMISE, TS_RCS_FREED);
   // The references the promise kept for what it settled with go with it. For
   // a rejection that is also what stops an unhandled one leaking its value.
   if (p->state == 1 && p->value_ops && p->value_ops->drop && p->value) {

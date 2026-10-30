@@ -114,7 +114,16 @@ static struct {
   uint64_t peak;
   uint64_t k_allocs[TS_K__N];
   uint64_t k_bytes[TS_K__N];
+  uint64_t rc[TS_RCS__N][TS_RCS__OPS];
+  uint64_t cycle[TS_CYS__N];
 } ts_stats;
+
+void tsi_stat_rc(enum TsRcStatKind k, enum TsRcStatOp op) {
+  __atomic_fetch_add(&ts_stats.rc[k][op], 1, __ATOMIC_RELAXED);
+}
+void tsi_stat_cycle(enum TsCycStat what, size_t n) {
+  __atomic_fetch_add(&ts_stats.cycle[what], n, __ATOMIC_RELAXED);
+}
 
 void tsi_stat_req_k(size_t n, enum TsAllocKind k) {
   __atomic_fetch_add(&ts_stats.allocs, 1, __ATOMIC_RELAXED);
@@ -150,6 +159,20 @@ static void ts_stats_dump(void) {
             ts_kind_name[i], (unsigned long long)ts_stats.k_allocs[i],
             (unsigned long long)ts_stats.k_bytes[i]);
   }
+  static const char *const rc_name[TS_RCS__N] = {"object", "string", "array", "map", "promise"};
+  for (int i = 0; i < TS_RCS__N; i++) {
+    const uint64_t *r = ts_stats.rc[i];
+    if (!r[TS_RCS_DUP] && !r[TS_RCS_DROP]) continue;
+    fprintf(stderr, "tsllvm-stats   rc %-7s dup=%-10llu drop=%-10llu inert=%-10llu freed=%llu\n", rc_name[i],
+            (unsigned long long)r[TS_RCS_DUP], (unsigned long long)r[TS_RCS_DROP],
+            (unsigned long long)r[TS_RCS_INERT], (unsigned long long)r[TS_RCS_FREED]);
+  }
+  if (ts_stats.cycle[TS_CYS_BUFFERED])
+    fprintf(stderr, "tsllvm-stats   cycle buffered=%llu collections=%llu traced=%llu found=%llu\n",
+            (unsigned long long)ts_stats.cycle[TS_CYS_BUFFERED],
+            (unsigned long long)ts_stats.cycle[TS_CYS_COLLECTIONS],
+            (unsigned long long)ts_stats.cycle[TS_CYS_TRACED],
+            (unsigned long long)ts_stats.cycle[TS_CYS_FOUND]);
 }
 __attribute__((constructor)) static void ts_stats_install(void) {
   atexit(ts_stats_dump);
@@ -1064,7 +1087,11 @@ void *ts_alloc_raw(int64_t size, int32_t kind) {
 }
 
 void ts_obj_dup(void *p) {
-  if (!p) return;
+  tsi_stat_rc(TS_RCS_OBJ, TS_RCS_DUP);
+  if (!p) {
+    tsi_stat_rc(TS_RCS_OBJ, TS_RCS_INERT);
+    return;
+  }
   TsHeader *h = ts_header(p);
   // Persistent first and the kind after, which is the order this always had
   // and is not a detail: a value the emitter wrote into read-only memory
@@ -1075,7 +1102,10 @@ void ts_obj_dup(void *p) {
   // with 0xDD, which is not zero, so it falls through to the kind check rather
   // than into the count.
   int32_t n = tsi_rc_read(&h->rc);
-  if (n == TS_RC_PERSISTENT) return;
+  if (n == TS_RC_PERSISTENT) {
+    tsi_stat_rc(TS_RCS_OBJ, TS_RCS_INERT);
+    return;
+  }
 #ifdef TS_RC_CHECK
   if ((h->kind & TS_KIND_MASK) != TS_OBJ_PLAIN &&
       (h->kind & TS_KIND_MASK) != TS_OBJ_DESC &&
@@ -1089,17 +1119,26 @@ void ts_obj_dup(void *p) {
 /// layout has to release before it goes back are emitted by the compiler,
 /// which knows them; only the count lives here.
 int32_t ts_obj_release(void *p) {
-  if (!p) return 0;
+  tsi_stat_rc(TS_RCS_OBJ, TS_RCS_DROP);
+  if (!p) {
+    tsi_stat_rc(TS_RCS_OBJ, TS_RCS_INERT);
+    return 0;
+  }
   TsHeader *h = ts_header(p);
   int32_t n = tsi_rc_read(&h->rc);
-  if (n == TS_RC_PERSISTENT) return 0;
+  if (n == TS_RC_PERSISTENT) {
+    tsi_stat_rc(TS_RCS_OBJ, TS_RCS_INERT);
+    return 0;
+  }
 #ifdef TS_RC_CHECK
   if ((h->kind & TS_KIND_MASK) != TS_OBJ_PLAIN &&
       (h->kind & TS_KIND_MASK) != TS_OBJ_DESC &&
       (h->kind & TS_KIND_MASK) != TS_OBJ_IFACE)
     rc_fail("drop of an object with a corrupt kind, probably already freed", p);
 #endif
-  return tsi_rc_release_read(&h->rc, n);
+  int32_t dead = tsi_rc_release_read(&h->rc, n);
+  if (dead) tsi_stat_rc(TS_RCS_OBJ, TS_RCS_FREED);
+  return dead;
 }
 
 // A method read `this` through a view its object has no table for, which

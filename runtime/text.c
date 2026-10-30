@@ -541,14 +541,22 @@ int64_t tsi_str_u16_at(TsString *s, int64_t byte) {
 __attribute__((noinline)) static void str_free(TsString *s);
 
 void ts_str_drop(TsString *s) {
-  if (!s) return;
+  tsi_stat_rc(TS_RCS_STR, TS_RCS_DROP);
+  if (!s) {
+    tsi_stat_rc(TS_RCS_STR, TS_RCS_INERT);
+    return;
+  }
   int32_t n = tsi_rc_read(&s->rc);
-  if (n == TS_RC_PERSISTENT) return;
+  if (n == TS_RC_PERSISTENT) {
+    tsi_stat_rc(TS_RCS_STR, TS_RCS_INERT);
+    return;
+  }
 #ifdef TS_RC_CHECK
   if (s->kind < TS_STR_FLAT || s->kind > TS_STR_BUILD)
     rc_fail("drop of a string with a corrupt kind, probably already freed", s);
 #endif
   if (!tsi_rc_release_read(&s->rc, n)) return;
+  tsi_stat_rc(TS_RCS_STR, TS_RCS_FREED);
   // Handed back at one, because `str_free` takes it from one to zero the way
   // every other entry into the walk does. A shared string reaches zero from
   // below and is set to one here for the same reason.
@@ -638,9 +646,16 @@ __attribute__((noinline)) static void str_free(TsString *s) {
 }
 
 void ts_str_dup(TsString *s) {
-  if (!s) return;
+  tsi_stat_rc(TS_RCS_STR, TS_RCS_DUP);
+  if (!s) {
+    tsi_stat_rc(TS_RCS_STR, TS_RCS_INERT);
+    return;
+  }
   int32_t n = tsi_rc_read(&s->rc);
-  if (n == TS_RC_PERSISTENT) return;
+  if (n == TS_RC_PERSISTENT) {
+    tsi_stat_rc(TS_RCS_STR, TS_RCS_INERT);
+    return;
+  }
 #ifdef TS_RC_CHECK
   if (s->kind < TS_STR_FLAT || s->kind > TS_STR_BUILD)
     rc_fail("dup of a string with a corrupt kind, probably already freed", s);

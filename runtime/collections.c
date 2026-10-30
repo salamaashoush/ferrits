@@ -107,9 +107,16 @@ TsArray *tsi_array_uninit(int64_t elem_size, int64_t len, const TsElemOps *eops)
 }
 
 void ts_array_dup(TsArray *a) {
-  if (!a) return;
+  tsi_stat_rc(TS_RCS_ARR, TS_RCS_DUP);
+  if (!a) {
+    tsi_stat_rc(TS_RCS_ARR, TS_RCS_INERT);
+    return;
+  }
   int32_t n = tsi_rc_read(&a->rc);
-  if (n == TS_RC_PERSISTENT) return;
+  if (n == TS_RC_PERSISTENT) {
+    tsi_stat_rc(TS_RCS_ARR, TS_RCS_INERT);
+    return;
+  }
 #ifdef TS_RC_CHECK
   if ((a->kind & TS_KIND_MASK) != TS_OBJ_ARRAY)
     rc_fail("dup of an array with a corrupt kind, probably already freed", a);
@@ -123,9 +130,16 @@ void ts_array_dup(TsArray *a) {
 __attribute__((noinline)) static void array_free(TsArray *a);
 
 void ts_array_drop(TsArray *a) {
-  if (!a) return;
+  tsi_stat_rc(TS_RCS_ARR, TS_RCS_DROP);
+  if (!a) {
+    tsi_stat_rc(TS_RCS_ARR, TS_RCS_INERT);
+    return;
+  }
   int32_t n = tsi_rc_read(&a->rc);
-  if (n == TS_RC_PERSISTENT) return;
+  if (n == TS_RC_PERSISTENT) {
+    tsi_stat_rc(TS_RCS_ARR, TS_RCS_INERT);
+    return;
+  }
 #ifdef TS_RC_CHECK
   if ((a->kind & TS_KIND_MASK) != TS_OBJ_ARRAY)
     rc_fail("drop of an array with a corrupt kind, probably already freed", a);
@@ -142,6 +156,7 @@ void ts_array_drop(TsArray *a) {
   // At one, because `array_free` and everything under it read the count the
   // way a thread-local value carries it. A shared array reaches its last
   // reference from below, which leaves a zero that means persistent.
+  tsi_stat_rc(TS_RCS_ARR, TS_RCS_FREED);
   a->rc = 1;
   array_free(a);
 }
@@ -2112,7 +2127,11 @@ void ts_map_clear(TsMap *m) {
 double ts_map_size(TsMap *m) { return (double)m->len; }
 
 void ts_map_dup(TsMap *m) {
-  if (!m || m->rc == TS_RC_PERSISTENT) return;
+  tsi_stat_rc(TS_RCS_MAP, TS_RCS_DUP);
+  if (!m || m->rc == TS_RC_PERSISTENT) {
+    tsi_stat_rc(TS_RCS_MAP, TS_RCS_INERT);
+    return;
+  }
 #ifdef TS_RC_CHECK
   if (m->rc < 0) rc_fail("dup of a map whose count is already negative", m);
   if ((m->kind & TS_KIND_MASK) != TS_OBJ_MAP)
@@ -2122,7 +2141,11 @@ void ts_map_dup(TsMap *m) {
 }
 
 void ts_map_drop(TsMap *m) {
-  if (!m || m->rc == TS_RC_PERSISTENT) return;
+  tsi_stat_rc(TS_RCS_MAP, TS_RCS_DROP);
+  if (!m || m->rc == TS_RC_PERSISTENT) {
+    tsi_stat_rc(TS_RCS_MAP, TS_RCS_INERT);
+    return;
+  }
 #ifdef TS_RC_CHECK
   if (m->rc < 0) rc_fail("drop of a map whose count is already negative", m);
   if ((m->kind & TS_KIND_MASK) != TS_OBJ_MAP)
@@ -2132,6 +2155,7 @@ void ts_map_drop(TsMap *m) {
     if (((uint32_t)m->kind & (TS_TRACED | TS_BUFFERED)) == TS_TRACED) tsi_cycle_candidate((TsCounted *)m);
     return;
   }
+  tsi_stat_rc(TS_RCS_MAP, TS_RCS_FREED);
   for (int64_t i = 0; i < m->used; i++) {
     if (m->entries[i].live) map_release_entry(m, &m->entries[i]);
     else map_drop_kept(&m->entries[i]);
