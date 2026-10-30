@@ -53,8 +53,8 @@ typedef struct TsHistogram {
   // reset. It outlives a `disable`, which is node's: the first tick after an
   // `enable` records the whole time the histogram spent switched off.
   int64_t prev;
-  // The period in milliseconds, as the 32 bits node keeps of it.
-  int32_t interval;
+  // The period in milliseconds.
+  double interval;
   int32_t enabled;
   // Borrowed. The timer clears this as it goes, whichever of the two went
   // first: a loop that retires frees its timers under whoever held them.
@@ -306,8 +306,6 @@ static void hist_tick(void *ctx) {
   int64_t now = ts_hrtime_ns();
   if (h->prev > 0 && !hist_record(h, now - h->prev)) h->exceeds++;
   h->prev = now;
-  // A period of zero is libuv's timer that does not repeat.
-  if (h->interval == 0) tsi_repeat_cancel(h->timer);
 }
 
 // `monitorEventLoopDelay(options)`. An absent `resolution` is node's ten
@@ -327,9 +325,7 @@ TsHistogram *ts_histogram_interval(double resolution) {
     tsi_throw_out_of_range("options.resolution", ">= 1 && <= 9007199254740991", resolution);
   }
   TsHistogram *h = hist_new(1000, INT64_MAX, 3);
-  // Node hands the period to a 32-bit field and the timer reads it back from
-  // there, so what a period past 2^31 means is whatever its low bits say.
-  h->interval = (int32_t)(uint32_t)(uint64_t)resolution;
+  h->interval = resolution;
   return h;
 }
 
@@ -340,10 +336,7 @@ TsHistogram *ts_histogram_interval(double resolution) {
 int32_t ts_histogram_enable(TsHistogram *h) {
   if (h->enabled) return 0;
   h->enabled = 1;
-  // A negative period is, read as the unsigned number libuv takes, further
-  // off than the loop's clock can count: a timer that never fires.
-  if (h->interval < 0) return 1;
-  h->timer = tsi_repeat_new((double)h->interval, hist_tick, hist_timer_gone, h);
+  h->timer = tsi_repeat_new(h->interval, hist_tick, hist_timer_gone, h);
   tsi_repeat_ref(h->timer, 0);
   return 1;
 }

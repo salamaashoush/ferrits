@@ -115,32 +115,28 @@ async function main(): Promise<void> {
   await sleep(10);
   console.log(lag.disable(), lag.max >= 60e6, (lag.max + 1) % 32768);
 
-  // The period is kept in 32 bits, so one past 2 ** 31 is what its low bits
-  // say: a tick every millisecond, one tick at each `enable`, or none at all.
+  // The period is kept whole, so 2 ** 31 milliseconds and past is a timer
+  // that long, and none of these ticks while the program runs.
   const wrapped = monitorEventLoopDelay({ resolution: 2 ** 32 + 1 });
-  const once = monitorEventLoopDelay({ resolution: 2 ** 32 });
+  const long = monitorEventLoopDelay({ resolution: 2 ** 32 });
   const never = monitorEventLoopDelay({ resolution: 2 ** 31 });
-  console.log(wrapped.enable(), once.enable(), never.enable());
+  console.log(wrapped.enable(), long.enable(), never.enable());
   await sleep(20);
-  console.log(once.count, never.count);
+  console.log(wrapped.count, long.count, never.count);
 
-  // One tick at a time is what shows `reset` forgetting the last tick as well
-  // as the counts: the tick after one has nothing to measure from again.
-  console.log(once.disable(), once.enable());
-  await sleep(20);
-  console.log(once.count, wrapped.count > 0);
-
-  // One sample is one bucket: `min` its bottom, `max` and every percentile its
-  // top, the mean its middle, and no spread.
+  // A tick is a timer, so a turn of the loop records one sample at most and
+  // stopping at the first sample stops at one. One sample is one bucket:
+  // `min` its bottom, `max` and every percentile its top, the mean its
+  // middle, and no spread.
+  const once = monitorEventLoopDelay({ resolution: 1 });
+  once.enable();
+  while (once.count === 0) await new Promise<void>((done) => setImmediate(done));
+  console.log(once.disable(), once.count);
   console.log(once.mean === (once.min + once.max + 1) / 2, once.stddev, once.percentile(1) === once.max);
   console.log([...once.percentiles.keys()].join(), [...once.percentiles.values()].every((v) => v === once.min));
   once.reset();
-  console.log(once.disable(), once.enable(), readings(once));
-  await sleep(20);
-  console.log(once.count);
-  console.log(once.disable(), once.enable());
-  await sleep(20);
-  console.log(once.count, never.count, never.disable());
+  console.log(once.enable(), readings(once), once.disable());
+  console.log(never.disable(), long.disable());
 
   // Still sampling when the program runs out of other work, which ends it: the
   // timer is not one the loop waits for.

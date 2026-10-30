@@ -1813,9 +1813,9 @@ static Timer *timer_pop(TsLoop *lp) {
 // Cancelled timers at the top of the heap, taken off before anything reads a
 // deadline or decides the loop has nothing left to do.
 //
-// One buried under a live timer is left where it is and costs nothing: the
-// live one is the deadline the loop would wait for regardless, and this runs
-// again when that one fires.
+// One buried under a live timer is left for `timer_sweep`: the live one is the
+// deadline the loop would wait for regardless, and this runs again when that
+// one fires.
 // A timer that is finished with, whichever way it ended. The handle is told
 // first, because a program holding one may outlive the timer by any amount and
 // a stale pointer there is what `clearTimeout` would follow.
@@ -1839,6 +1839,27 @@ static void timer_prune(TsLoop *lp) {
     lp->ncancelled--;
     timer_free(t);
   }
+}
+
+// The buried ones, swept out once they are half the heap. Buried is free for a
+// short timer and holds a long one for its whole delay: a server re-arms a
+// connection's five-second keep-alive clock per request and cancels the last
+// one, so a busy one would hold five seconds of requests' timers where node
+// unlinks each as it is cleared. The running timer is off the heap, and every
+// holder of one is told at the free, so this is safe wherever a timer is
+// cancelled. `all` is the loop having nothing left, where what is left behind
+// is only what the program let go of.
+static void timer_sweep(TsLoop *lp, int all) {
+  if (!all && (lp->ncancelled < 32 || lp->ncancelled * 2 < lp->ntimers)) return;
+  int64_t kept = 0;
+  for (int64_t i = 0; i < lp->ntimers; i++) {
+    Timer *t = lp->timers[i];
+    if (t->cancelled) timer_free(t);
+    else lp->timers[kept++] = t;
+  }
+  lp->ntimers = kept;
+  lp->ncancelled = 0;
+  for (int64_t i = kept / 2; i-- > 0;) timer_sift_down(lp, i);
 }
 
 // Whether the loop still has a timer that can fire, which is not the same
@@ -1974,6 +1995,7 @@ void tsi_timer_cancel(TsPromise *p) {
     t->cancelled = 1;
     lp->ncancelled++;
     ts_promise_resolve(p, 0);
+    timer_sweep(lp, 0);
     return;
   }
 }
@@ -2658,6 +2680,27 @@ static void run_done(void *arg) {
 // Then what was still waiting to run is let go, and the poller is closed,
 // which is two descriptors a finished worker otherwise kept for the life of
 // the process: three hundred workers had left six hundred open.
+// What was queued to run on a loop that will not turn again: each frame is let
+// go of as a finished task's is, without being resumed, which is node's rule
+// for a terminated thread's pending callbacks. A continuation the runtime
+// parked on a timer it has just cancelled is the one this exists for: its
+// context is a server, held until it runs. An async generator's step belongs
+// to the generator and is left to it.
+static void drop_queued(TsLoop *lp) {
+  for (int round = 0; round < 64 && (lp->ready_head || lp->tick_head); round++) {
+    TsTask *queues[2] = {lp->ready_head, lp->tick_head};
+    lp->ready_head = lp->ready_tail = lp->tick_head = lp->tick_tail = NULL;
+    for (int k = 0; k < 2; k++) {
+      for (TsTask *t = queues[k]; t;) {
+        TsTask *next = t->next;
+        t->next = NULL;
+        if (!t->agen) finish_task(t);
+        t = next;
+      }
+    }
+  }
+}
+
 void tsi_loop_retire(void) {
   TsLoop *lp = cur_loop();
   tsi_pool_quiesce(&lp->pool);
@@ -2671,6 +2714,7 @@ void tsi_loop_retire(void) {
   for (TsWork *w = tsi_pool_take(&lp->pool); w; w = tsi_pool_take(&lp->pool)) {
     if (tsi_guarded(run_done, w)) ts_discard_exc();
   }
+  drop_queued(lp);
   while (lp->ntimers) timer_free(timer_pop(lp));
   free(lp->timers);
   lp->timers = NULL;
@@ -2725,6 +2769,7 @@ void ts_run_loop(void) {
   web_turn_ended = now_ms_f();
 #else
   while (tsi_loop_alive()) tsi_loop_turn();
+  timer_sweep(cur_loop(), 1);
 #endif
 }
 
@@ -2765,16 +2810,10 @@ double tsi_web_turn(void) {
 
 #endif
 
-static Timer *timer_new(double ms) {
+static Timer *timer_arm(double ms) {
   TsLoop *lp = cur_loop();
   Timer *t = tsi_bump_k(sizeof(Timer), TS_K_MISC);
   memset(t, 0, sizeof(Timer));
-  // node clamps anything that is not at least a millisecond, and anything a
-  // 32-bit signed integer cannot hold, to one. That is not a rounding detail:
-  // `setTimeout(f, 0)` written after `setTimeout(g, 1)` fires second there,
-  // and fired first here, because 0 sorted ahead of 1. The comparison is
-  // written so that NaN takes the same path.
-  if (!(ms >= 1.0) || ms > 2147483647.0) ms = 1.0;
   t->armed_ms = now_ms_f();
   t->due_ms = t->armed_ms + ms;
   t->seq = lp->timer_seq++;
@@ -2783,6 +2822,16 @@ static Timer *timer_new(double ms) {
   t->refed = 1;
   timer_push(lp, t);
   return t;
+}
+
+static Timer *timer_new(double ms) {
+  // node clamps anything that is not at least a millisecond, and anything a
+  // 32-bit signed integer cannot hold, to one. That is not a rounding detail:
+  // `setTimeout(f, 0)` written after `setTimeout(g, 1)` fires second there,
+  // and fired first here, because 0 sorted ahead of 1. The comparison is
+  // written so that NaN takes the same path.
+  if (!(ms >= 1.0) || ms > 2147483647.0) ms = 1.0;
+  return timer_arm(ms);
 }
 
 TsPromise *ts_timer(double ms) {
@@ -3343,6 +3392,7 @@ void ts_clear_timeout(void *p) {
   t->repeat_ms = 0;
   cur_loop()->ncancelled++;
   ts_promise_resolve(t->promise, 0);
+  timer_sweep(cur_loop(), 0);
 }
 
 // A repeating action of this runtime's own, on the loop's own timer list.
@@ -3351,13 +3401,18 @@ void ts_clear_timeout(void *p) {
 // is freed nowhere but the cancel below: it re-arms itself otherwise. Whoever
 // cancels clears its own pointer on the next line, so the window in which a
 // pruned timer is still named is one in which nothing reads it.
+//
+// A period is libuv's and not `setInterval`'s: one past what a 32-bit integer
+// holds is that long, which is node's `monitorEventLoopDelay` and
+// `fs.watchFile` both, where `setInterval` would read it as one millisecond.
 void *tsi_repeat_new(double ms, void (*fn)(void *), void (*drop)(void *),
                      void *ctx) {
-  Timer *t = timer_new(ms);
+  if (!(ms >= 1.0)) ms = 1.0;
+  Timer *t = timer_arm(ms);
   t->native = fn;
   t->ndrop = drop;
   t->nctx = ctx;
-  t->repeat_ms = (!(ms >= 1.0) || ms > 2147483647.0) ? 1.0 : ms;
+  t->repeat_ms = ms;
   return t;
 }
 
@@ -3369,13 +3424,14 @@ void tsi_repeat_cancel(void *h) {
   cur_loop()->ncancelled++;
   ts_promise_resolve(t->promise, 0);
   // Released here rather than at the free. A cancelled timer is pruned only
-  // once it reaches the head of the heap, so a program that cancels one and
-  // then ends would hold what the timer captured until a prune that never
-  // comes.
+  // once it reaches the head of the heap or is swept with others, so a
+  // program that cancels one and then ends would hold what the timer captured
+  // until a prune that never comes.
   if (t->ndrop) t->ndrop(t->nctx);
   t->native = NULL;
   t->ndrop = NULL;
   t->nctx = NULL;
+  timer_sweep(cur_loop(), 0);
 }
 
 void tsi_repeat_ref(void *h, int32_t on) {
