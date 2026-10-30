@@ -1,8 +1,11 @@
+// tsc-diverges: TS2345 -- `new Headers(bad)` hands node a list of the wrong
+// length on purpose, which its declarations type out and its constructor throws on.
 // The forms a query and a header list are made from beside a string: a
 // record, lists of a name and a value, and another of the same kind. A list
 // of the wrong length is node's `TypeError` for each. A component written
 // through a setter takes a compound operator as a field does, and a
 // compression format may be computed.
+type CompressionFormat = ConstructorParameters<typeof CompressionStream>[0];
 const src = (s: string) => (process.argv.length > 99 ? "" : s);
 
 const fromRecord = new URLSearchParams({ name: "salama", city: "cairo" });
@@ -12,7 +15,7 @@ fromParams.append("c", "3");
 console.log(fromRecord.toString(), fromPairs.toString(), fromParams.toString(), fromPairs.toString());
 const rec: Record<string, string> = { q: "ashoush" };
 console.log(new URLSearchParams(rec).get("q"));
-const lists: string[][] = [["x-salama", "1"], ["X-Ashoush", "2"]];
+const lists: [string, string][] = [["x-salama", "1"], ["X-Ashoush", "2"]];
 console.log([...new Headers(lists)]);
 for (const bad of [[["a"]], [["a", "b", "c"]]]) {
   try {
@@ -45,3 +48,4 @@ try {
 
 const pick = src("m").length > 0 ? (a: string, b: number) => `${a}${b}` : () => "none";
 console.log(pick("x", 2));
+export {};

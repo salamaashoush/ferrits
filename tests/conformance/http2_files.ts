@@ -65,7 +65,7 @@ server.on("session", (session) => {
   session.altsvc('h3=":443"', "https://alpha.test");
   session.origin("https://alpha.test", "https://beta.test");
 });
-server.on("stream", (stream, headers) => {
+server.on("stream", (stream: http2.ServerHttp2Stream, headers: http2.IncomingHttpHeaders) => {
   const path = String(headers[":path"]);
   if (path === "/file") {
     stream.respondWithFile(`${dir}/a.txt`, { "content-type": "text/plain" }, { offset: 5, length: 8 });

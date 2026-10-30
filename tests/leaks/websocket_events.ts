@@ -17,14 +17,16 @@
 // Both binary shapes are here because `binaryType` decides between them at run
 // time and each has its own release.
 import http from "node:http";
+import { WebSocketServer } from "ws";
 
 const TURNS = Number(process.argv[2] ?? "40");
 const server = http.createServer();
+const wss = new WebSocketServer({ server });
 let sink = 0;
 let done = 0;
 let port = 0;
 
-server.on("upgrade", (req, sock) => {
+wss.on("connection", (sock, req) => {
   sink += req.url.length;
   sock.on("message", (data) => {
     sock.send(data);

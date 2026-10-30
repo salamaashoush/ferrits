@@ -18,10 +18,12 @@
 // away. A turn that reused one socket would measure the frames and not the
 // sockets.
 import http from "node:http";
+import { WebSocketServer } from "ws";
 
 const TURNS = Number(process.argv[2] ?? "40");
 const dec = new TextDecoder();
 const server = http.createServer();
+const wss = new WebSocketServer({ server });
 let sink = 0;
 let done = 0;
 let port = 0;
@@ -31,7 +33,7 @@ for (let i = 0; i < big.length; i++) {
   big[i] = i % 251;
 }
 
-server.on("upgrade", (req, sock) => {
+wss.on("connection", (sock, req) => {
   sink += req.url.length;
   sock.on("message", (data, binary) => {
     sink += data.length + (binary ? 1 : 0);
