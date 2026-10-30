@@ -80,6 +80,10 @@ const TS_HDR: i64 = 8;
 /// `runtime/rt.h`: a value the collector watches, and one it is holding.
 const TS_TRACED: u32 = 1 << 30;
 const TS_BUFFERED: u32 = 1 << 31;
+/// The collector's colour bits in the same word, and the one a value the
+/// running collection doomed carries: `TS_COLOUR_MASK` and `TS_GRAY`.
+const TS_COLOUR_MASK: u32 = 3 << 28;
+const TS_GRAY: u32 = 1 << 28;
 
 /// The bytes and alignment of one scalar the emitter writes into a layout of
 /// its own, under the target. `ptr` is the one that differs between them.
@@ -5712,8 +5716,7 @@ impl<'a> Emitter<'a> {
             self.line(format!("br i1 {null}, label %{skip}, label %{go}"));
             let _ = writeln!(self.body, "{go}:");
             let hdr = self.child_header(&v, child);
-            self.line(format!("call void @tsi_trace_push(ptr %t, ptr {hdr})"));
-            self.line(format!("br label %{skip}"));
+            self.trace_push(&hdr, child & 3 == crate::cycle::CHILD_TAGGED, &skip);
             let _ = writeln!(self.body, "{skip}:");
         }
         self.line("ret void");
@@ -5721,6 +5724,45 @@ impl<'a> Emitter<'a> {
         let body = std::mem::replace(&mut self.body, saved);
         self.tmp = saved_tmp;
         format!("\ndefine internal void @{sym}(ptr %h, ptr %t) #0 {{\nentry:\n{body}}}\n")
+    }
+
+    /// Adds a child's count to the work list `%t`, `TsTrace` in
+    /// `runtime/rt.h`, in line: a store and an increment, with the runtime's
+    /// push left for the list that has to grow. A tagged child may decode to
+    /// no count at all, which the list never holds.
+    fn trace_push(&mut self, hdr: &str, tagged: bool, done: &str) {
+        let n = self.tmp;
+        if tagged {
+            let none = self.t();
+            self.line(format!("{none} = icmp eq ptr {hdr}, null"));
+            self.line(format!("br i1 {none}, label %{done}, label %tp{n}"));
+            let _ = writeln!(self.body, "tp{n}:");
+        }
+        let (word, size) = if self.a.target.ptr_bytes == 8 { ("i64", 8) } else { ("i32", 4) };
+        let lp = self.t();
+        self.line(format!("{lp} = getelementptr inbounds i8, ptr %t, i64 {size}"));
+        let len = self.t();
+        self.line(format!("{len} = load {word}, ptr {lp}"));
+        let cp = self.t();
+        self.line(format!("{cp} = getelementptr inbounds i8, ptr %t, i64 {}", 2 * size));
+        let cap = self.t();
+        self.line(format!("{cap} = load {word}, ptr {cp}"));
+        let full = self.t();
+        self.line(format!("{full} = icmp eq {word} {len}, {cap}"));
+        self.line(format!("br i1 {full}, label %tg{n}x, label %ts{n}"));
+        let _ = writeln!(self.body, "tg{n}x:");
+        self.line(format!("call void @tsi_trace_push(ptr %t, ptr {hdr})"));
+        self.line(format!("br label %{done}"));
+        let _ = writeln!(self.body, "ts{n}:");
+        let data = self.t();
+        self.line(format!("{data} = load ptr, ptr %t"));
+        let slot = self.t();
+        self.line(format!("{slot} = getelementptr inbounds ptr, ptr {data}, {word} {len}"));
+        self.line(format!("store ptr {hdr}, ptr {slot}"));
+        let next = self.t();
+        self.line(format!("{next} = add {word} {len}, 1"));
+        self.line(format!("store {word} {next}, ptr {lp}"));
+        self.line(format!("br label %{done}"));
     }
 
     /// A closure's one traced child: the environment it captured.
@@ -5858,27 +5900,38 @@ impl<'a> Emitter<'a> {
     }
 
     /// Release a child unless the collection running now doomed it too,
-    /// which `tsi_doomed` answers. A cell is released as one.
+    /// which its colour answers. A cell is released as one.
     fn release_unless_doomed(&mut self, v: &str, ty: &Ty, cell: bool) {
-        self.rt_used("tsi_doomed");
         let null = self.t();
         self.line(format!("{null} = icmp eq ptr {v}, null"));
         let n = self.tmp;
         self.line(format!("br i1 {null}, label %cs{n}, label %ca{n}"));
         let _ = writeln!(self.body, "ca{n}:");
-        let hdr = if cell {
+        let (hdr, tagged) = if cell {
             let h = self.t();
             self.line(format!("{h} = getelementptr inbounds i8, ptr {v}, i64 -{TS_HDR}"));
-            h
+            (h, false)
         } else {
             let child = self.cyclic.traced_child(ty).expect("a potentially traced child");
-            self.child_header(v, child)
+            (self.child_header(v, child), child & 3 == crate::cycle::CHILD_TAGGED)
         };
-        let ans = self.t();
-        self.line(format!("{ans} = call i32 @tsi_doomed(ptr {hdr})"));
-        let no = self.t();
-        self.line(format!("{no} = icmp eq i32 {ans}, 0"));
-        self.line(format!("br i1 {no}, label %cr{n}, label %cs{n}"));
+        if tagged {
+            let none = self.t();
+            self.line(format!("{none} = icmp eq ptr {hdr}, null"));
+            self.line(format!("br i1 {none}, label %cr{n}, label %ck{n}"));
+            let _ = writeln!(self.body, "ck{n}:");
+        }
+        // Doomed is gray, a colour only a value the running collection
+        // walked carries, so the header answers without a call.
+        let kp = self.t();
+        self.line(format!("{kp} = getelementptr inbounds i8, ptr {hdr}, i64 4"));
+        let kind = self.t();
+        self.line(format!("{kind} = load i32, ptr {kp}"));
+        let colour = self.t();
+        self.line(format!("{colour} = and i32 {kind}, {}", TS_COLOUR_MASK as i32));
+        let gray = self.t();
+        self.line(format!("{gray} = icmp eq i32 {colour}, {}", TS_GRAY as i32));
+        self.line(format!("br i1 {gray}, label %cs{n}, label %cr{n}"));
         let _ = writeln!(self.body, "cr{n}:");
         if cell {
             self.emit_cell_release(v, ty);

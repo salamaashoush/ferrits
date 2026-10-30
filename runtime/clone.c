@@ -977,7 +977,7 @@ void ts_publish_bigint(void *p) {
 void ts_publish_elems(void *p, void (*f)(void *)) {
   TsArray *a = p;
   if (!a || publish_counted((TsCounted *)a)) return;
-  a->kind = (int32_t)((uint32_t)a->kind | TS_ARRAY_PUBLISHED);
+  a->kind = (int32_t)(((uint32_t)a->kind | TS_ARRAY_PUBLISHED) & ~TS_TRACED);
   if (!f) return;
   for (int64_t i = 0; i < a->len; i++) {
     void *e = ts_load_ptr(a->data + i * a->elem_size);

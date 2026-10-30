@@ -47,6 +47,17 @@ void tsi_array_payload_free(TsArray *a) {
   a->data = NULL;
 }
 
+// An array's element operations, and with them the header bit that tells the
+// cycle collector it may walk the array: elements the walk can follow, a
+// payload of its own and not published. The collector reads the bit before
+// anything else, so it has to change wherever the operations do.
+static inline void array_set_eops(TsArray *a, const TsElemOps *eops) {
+  a->eops = eops;
+  const int walked = eops && eops->child != TS_CHILD_NONE && !a->owner
+                     && ((uint32_t)a->kind & TS_ARRAY_PUBLISHED) == 0;
+  a->kind = (int32_t)(walked ? (uint32_t)a->kind | TS_TRACED : (uint32_t)a->kind & ~TS_TRACED);
+}
+
 TsArray *ts_array_new(int64_t elem_size, int64_t len, const TsElemOps *eops) {
   // The header comes from the bump chunks, recycled through its size class.
   // It once measured slower there, `03_array_write` at twice the time and a
@@ -76,10 +87,10 @@ TsArray *ts_array_new(int64_t elem_size, int64_t len, const TsElemOps *eops) {
   // of the cycles of a churn of them. An empty one is `tsi_no_payload` and
   // asks for nothing.
   a->data = len ? tsi_payload_alloc((size_t)(len * elem_size), 1) : tsi_no_payload;
-  a->eops = eops;
   // Owns its payload, which every array made here does. A view is made by
   // `ts_buffer_view` instead and is the only thing that sets this.
   a->owner = NULL;
+  array_set_eops(a, eops);
   return a;
 }
 
@@ -100,8 +111,8 @@ TsArray *tsi_array_uninit(int64_t elem_size, int64_t len, const TsElemOps *eops)
   a->cap = len;
   a->elem_size = elem_size;
   a->data = len ? tsi_payload_alloc((size_t)(len * elem_size), 0) : tsi_no_payload;
-  a->eops = eops;
   a->owner = NULL;
+  array_set_eops(a, eops);
   if (a->cap > len) memset(a->data + len * elem_size, 0, (size_t)((a->cap - len) * elem_size));
   return a;
 }
@@ -2979,7 +2990,7 @@ void ts_iter_close(void *value) {
 // object of one type, and the id a box of it carries. An array that has been
 // told, or was handed another table, keeps what it has.
 void ts_array_holds(TsArray *a, const TsElemOps *made, const TsElemOps *held) {
-  if (a && (const void *)a != tsi_null && a->eops == made) a->eops = held;
+  if (a && (const void *)a != tsi_null && a->eops == made) array_set_eops(a, held);
 }
 
 // An `unknown` as the slot of a container whose operations say what its
@@ -3414,7 +3425,7 @@ void ts_array_adopt(TsArray *dst, TsArray *src) {
   dst->cap = src->cap;
   dst->elem_size = src->elem_size;
   dst->data = src->data;
-  dst->eops = src->eops;
+  array_set_eops(dst, src->eops);
   // The payload moved rather than being shared, so releasing `src` afterwards
   // must not free it twice or release the elements a second time.
   src->data = NULL;

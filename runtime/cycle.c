@@ -232,11 +232,13 @@ static void *wrapped_value(const TsCounted *h) {
 // Whether the walk can follow this value.
 //
 // Structural, and deliberately says nothing about the count: see the invariant
-// at the top. An array carries no layout number, its traversal being the same
-// whatever its elements are; what says its elements are references the walk can
-// follow is the element operations, which is the same thing its release reads.
-static inline int traceable(const TsCounted *h) {
-  if (!h) return 0;
+// at the top. `TS_TRACED` answers for a layout the compiler numbered and for a
+// map of traced values, which are most of what a walk meets, so the answer is
+// one bit before anything is looked up. An array carries no layout number, its
+// traversal being the same whatever its elements are; what says its elements
+// are references the walk can follow is the element operations, which is the
+// same thing its release reads.
+__attribute__((noinline)) static int traceable_by_kind(const TsCounted *h) {
   switch (h->kind & TS_KIND_MASK) {
   case TS_OBJ_ARRAY: {
     const TsArray *a = as_array(h);
@@ -256,9 +258,14 @@ static inline int traceable(const TsCounted *h) {
 #if TS_HAS_SOCKETS
   case TS_OBJ_STREAM_WRAP: return tsi_stream_wrap_traced(h);
 #endif
-  case TS_OBJ_MAP: return ((uint32_t)h->kind & TS_TRACED) != 0;
-  default: return entry_of(h) != NULL;
+  default: return 0;
   }
+}
+
+static inline int traceable(const TsCounted *h) {
+  if (!h) return 0;
+  if ((uint32_t)h->kind & TS_TRACED) return 1;
+  return traceable_by_kind(h);
 }
 
 int32_t tsi_traceable(TsCounted *h) { return traceable(h); }
@@ -273,9 +280,14 @@ static inline int followed(const struct Collector *k, const TsCounted *h) {
 // release asks of each one: a doomed child gave up the reference the trial
 // decrement took, and every other child is still owed it, `collect_white`
 // having given back the count the walk took from a live one. Doomed is gray,
-// a colour no value keeps once the scan is over.
+// a colour no value keeps once the scan is over and only a value the walk
+// followed ever has, so the colour is the whole answer. Asking whether the
+// value is traceable as well would be asking a question whose answer the
+// sweep changes: a stream's release lets go of its callbacks, and from then on
+// it reads as one the walk never follows, so a doomed stream released before
+// a value holding it would be released twice.
 static inline int doomed(const TsCounted *h) {
-  return h && traceable(h) && colour_of(h) == TS_GRAY;
+  return h && colour_of(h) == TS_GRAY;
 }
 
 int32_t tsi_doomed(TsCounted *h) { return doomed(h); }
@@ -303,7 +315,15 @@ static inline void check_traceable(const TsCounted *h) { (void)h; }
 // header and no layout number, and it arrives here through a field of exactly
 // the type that does.
 static void children(TsCounted *h, TsTrace *t) {
-  switch (h->kind & TS_KIND_MASK) {
+  // A layout the compiler numbered is most of what a walk meets, and its
+  // number is already in hand.
+  const uint32_t kind = (uint32_t)h->kind;
+  if ((kind & TS_TRACED) && (kind & TS_KIND_MASK) != TS_OBJ_MAP && (kind & TS_KIND_MASK) != TS_OBJ_ARRAY) {
+    const int32_t id = TS_KIND_TAG(kind);
+    if (id < tsi_trace_count) tsi_trace_table[id].trace(h, t);
+    return;
+  }
+  switch (kind & TS_KIND_MASK) {
   case TS_OBJ_DESC:
   case TS_OBJ_IFACE: {
     const TsElemOps *ops = wrapped_ops(h);
@@ -463,22 +483,58 @@ void tsi_cycle_free(TsCounted *h) {
 // visited in changes and nothing depends on it, each pass asking only which
 // values it reaches.
 
-static void mark_gray(struct Collector *k, TsCounted *root) {
-  if (colour_of(root) == TS_GRAY) return;
+static void doom(struct Collector *k, TsCounted *h);
+
+// The trial decrement from one root, which also answers whether what it
+// reached first is garbage on its own.
+//
+// It is when no value it reached first is still referenced from outside and
+// none of them points into what an earlier root reached. Every reference to a
+// value of the group is then an edge inside it: one from anywhere else would
+// have kept a count above zero, and one from an earlier group would have
+// reached the value first. So the scan and the collection that follow could
+// only turn the whole group white and doom it, and it is doomed here instead,
+// walked once rather than three times. That is the shape a server's request
+// leaves behind, a graph of objects and closures that all die together.
+//
+// The group goes straight onto the doomed list as it is reached, white, a
+// colour nothing has before the scan starts, which is also how it is told
+// from what earlier roots reached. `live` is how many of it still have a
+// count above zero, kept as the counts fall, so the answer needs no second
+// walk. Either way the group ends gray: doomed, or waiting for the scan like
+// any other, in which case it comes back off the list.
+static int mark_gray(struct Collector *k, TsCounted *root) {
+  if (colour_of(root) == TS_GRAY) return 0;
   TsTrace *t = &k->walk;
-  set_colour(root, TS_GRAY);
-  size_t traced = 1;
+  const size_t first = k->doomed_len;
+  set_colour(root, TS_WHITE);
+  doom(k, root);
+  size_t live = 1;
+  int closed = 1;
   children(root, t);
   while (t->len) {
     TsCounted *c = trace_pop(t);
     if (!followed(k, c)) continue;
-    c->rc--;
-    if (colour_of(c) == TS_GRAY) continue;
-    set_colour(c, TS_GRAY);
-    traced++;
+    const int32_t rc = --c->rc;
+    const uint32_t colour = colour_of(c);
+    if (colour == TS_WHITE) {
+      live -= rc == 0;
+      continue;
+    }
+    if (colour == TS_GRAY) {
+      closed = 0;
+      continue;
+    }
+    set_colour(c, TS_WHITE);
+    doom(k, c);
+    live += rc != 0;
     children(c, t);
   }
-  k->traced += traced;
+  k->traced += k->doomed_len - first;
+  for (size_t i = first; i < k->doomed_len; i++) set_colour(k->doomed[i], TS_GRAY);
+  if (closed && live == 0) return 1;
+  k->doomed_len = first;
+  return 0;
 }
 
 static inline void blacken(const struct Collector *k, TsCounted *h) {
@@ -528,11 +584,16 @@ static void scan(struct Collector *k, TsCounted *root) {
   }
 }
 
+// A value left off the list keeps a colour the next collection would misread,
+// so a list that cannot grow stops the program, as the work list does.
 static void doom(struct Collector *k, TsCounted *h) {
   if (k->doomed_len == k->doomed_cap) {
     size_t want = k->doomed_cap ? k->doomed_cap * 2 : 256;
     TsCounted **grown = realloc(k->doomed, want * sizeof *grown);
-    if (!grown) return;
+    if (!grown) {
+      fputs("tsllvm: out of memory\n", stderr);
+      abort();
+    }
     k->doomed = grown;
     k->doomed_cap = want;
   }
@@ -645,6 +706,7 @@ static void collect(int full) {
   if (k->collecting || k->roots_len == 0) return;
   k->collecting = 1;
   k->traced = 0;
+  k->doomed_len = 0;
   full = full || k->full_due || k->young_walked * 4 > k->old_population;
   k->young = !full;
 
@@ -675,8 +737,8 @@ static void collect(int full) {
         k->old_roots[old_kept++] = h;
         continue;
       }
-      mark_gray(k, h);
-      k->roots[kept++] = h;
+      if (mark_gray(k, h)) set_buffered(h, 0);
+      else k->roots[kept++] = h;
     } else {
       // Black and at zero is a value whose own release reached zero while it
       // waited here: its children are already released and the block is what
@@ -695,7 +757,6 @@ static void collect(int full) {
   // refuses a buffered value: one still in the list is a root of this pass and
   // its own turn has not come.
   for (size_t i = 0; i < k->roots_len; i++) set_buffered(k->roots[i], 0);
-  k->doomed_len = 0;
   for (size_t i = 0; i < k->roots_len; i++) collect_white(k, k->roots[i]);
   // The old ones go back, still purple and buffered. The buffer held them
   // before, so it has the room.
