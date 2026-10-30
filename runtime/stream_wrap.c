@@ -30,6 +30,7 @@
 #include "collections.h"
 #include "net.h"
 #include "poll.h"
+#include "buffer.h"
 #include "text.h"
 
 #include <errno.h>
@@ -601,6 +602,19 @@ double ts_stream_wrap_write(TsStreamWrap *h, TsArray *bytes) {
 double ts_stream_wrap_write_utf8(TsStreamWrap *h, TsString *s) {
   if (h->closed || h->fd < 0) return -EBADF;
   return sw_write(h, tsi_utf8(s), s->len, NULL, 1);
+}
+
+// `writeLatin1String`: an ASCII string's bytes are its latin1, which is every
+// HTTP head node writes, and anything else is converted first.
+double ts_stream_wrap_write_latin1(TsStreamWrap *h, TsString *s) {
+  if (h->closed || h->fd < 0) return -EBADF;
+  if (s->u16len == s->len) return sw_write(h, tsi_utf8(s), s->len, NULL, 1);
+  TsString *enc = ts_str_new_lit("latin1");
+  TsArray *bytes = ts_buf_from_str(s, enc);
+  ts_str_drop(enc);
+  double r = sw_write(h, bytes->data, bytes->len, bytes, 1);
+  ts_array_drop(bytes);
+  return r;
 }
 
 static TsArray *sw_buffer_at(TsArray *list, int64_t i) {

@@ -708,13 +708,19 @@ export class Socket extends Duplex<string | Buffer, Buffer> {
     if (writev) {
       const buffers: Buffer[] = [];
       for (const { chunk, encoding: e } of chunks) {
-        buffers.push(typeof chunk === "string" ? Buffer.from(chunk, e as BufferEncoding) : chunk);
+        if (typeof chunk === "string") {
+          if (chunk.length !== 0) buffers.push(Buffer.from(chunk, e as BufferEncoding));
+        } else {
+          buffers.push(chunk);
+        }
       }
       this.#dispatched(handle.writev(buffers), cb);
     } else if (typeof data !== "string") {
       this.#dispatched(handle.writeBuffer(data), cb);
     } else if (encoding === "utf8" || encoding === "utf-8") {
       this.#dispatched(handle.writeUtf8String(data), cb);
+    } else if (encoding === "latin1" || encoding === "binary") {
+      this.#dispatched(handle.writeLatin1String(data), cb);
     } else {
       this.#dispatched(handle.writeBuffer(Buffer.from(data, encoding)), cb);
     }
