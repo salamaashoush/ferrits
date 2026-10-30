@@ -2479,14 +2479,12 @@ static int32_t slots_hold(const TsElemOps *ops) { return ops ? ops->any : TSI_AN
 // Whether a property's value has no document, which the standard leaves the
 // property out for: `undefined`, and a box the program's writer says holds a
 // function or a symbol when asked with no writer.
-static int json_w_absent(int32_t any, void *v, uint64_t word, int32_t (*described)(void *w, void *v)) {
+static int json_w_absent(int32_t any, void *v, uint64_t word, bool (*described)(void *w, void *v)) {
   switch (any) {
     case TSI_ANY_UNKNOWN: {
       if (!v) return 1;
       uintptr_t bits = (uintptr_t)v;
-      // The writer is compiled code answering a `boolean`, whose bits above
-      // the lowest no calling convention promises.
-      return tsi_unknown_slot[bits & 7] == TSI_UNK_DESC && described && !(described(NULL, v) & 1);
+      return tsi_unknown_slot[bits & 7] == TSI_UNK_DESC && described && !described(NULL, v);
     }
     case TSI_ANY_STR:
     case TSI_ANY_ARR:
@@ -2498,11 +2496,11 @@ static int json_w_absent(int32_t any, void *v, uint64_t word, int32_t (*describe
 
 // The same question of one `unknown`, for a record whose values the compiler
 // walks itself.
-int32_t ts_json_unwritten(void *v, int32_t (*described)(void *w, void *v)) {
+int32_t ts_json_unwritten(void *v, bool (*described)(void *w, void *v)) {
   return json_w_absent(TSI_ANY_UNKNOWN, v, 0, described);
 }
 
-void ts_json_unknown(void *w, void *v, int32_t (*described)(void *w, void *v)) {
+void ts_json_unknown(void *w, void *v, bool (*described)(void *w, void *v)) {
   if (!tsi_unknown_ready()) {
     trap("the `unknown` encoding was never handed over: `ts_json_unknown` needs "
          "`Flag::UNKNOWN` in `crates/tsllvm/src/rt/json.rs`");

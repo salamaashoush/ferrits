@@ -76,8 +76,10 @@ void *ts_json_parse(TsString *text);
 // `JSON.stringify` of one. The compiler walks every other type where the call
 // is, the layout being known there; an `unknown` is made of itself, so the
 // walk has to be a loop at run time and this is it.
-void ts_json_unknown(void *w, void *v, int32_t (*described)(void *w, void *v));
-int32_t ts_json_unwritten(void *v, int32_t (*described)(void *w, void *v));
+// `described` is the program's writer for a described box, which answers a
+// `boolean` and is typed as one: on wasm a call through any other type traps.
+void ts_json_unknown(void *w, void *v, bool (*described)(void *w, void *v));
+int32_t ts_json_unwritten(void *v, bool (*described)(void *w, void *v));
 
 // `JSON.parse` that answers rather than raises, for `res.json()`, which
 // rejects where the global throws. NULL where the document does not parse,

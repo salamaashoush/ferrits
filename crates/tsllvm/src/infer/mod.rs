@@ -2586,8 +2586,9 @@ pub struct Analysis {
     /// what makes the seventh member present only where it can be reached:
     /// the narrowing, the printer and the release all read it.
     pub described: Vec<Ty>,
-    /// Those of `described` that `JSON.stringify` writes, which the walk of an
-    /// `unknown` hands back to a writer the builder emits over them.
+    /// Those of `described` and the classes derived from them that
+    /// `JSON.stringify` writes, which the walk of an `unknown` hands back to a
+    /// writer the builder emits over them.
     pub json_described: Vec<Ty>,
     pub dynamic_prototypes: std::cell::Cell<bool>,
     pub value_views: std::cell::RefCell<std::collections::BTreeSet<(ValueProducer, Ty, Ty)>>,
@@ -6019,7 +6020,10 @@ fn analyze_once<'a>(
         }
     }
     inf.settle_key_logs();
-    inf.a.json_described = inf.a.described.clone().into_iter()
+    // A box of a class may hold one derived from it, and the writer switches
+    // on the class the value has, so each descendant is asked on its own: a
+    // writable `Duplex` says nothing about a `net.Socket` under it.
+    inf.a.json_described = with_descendants(&inf.a, inf.a.described.clone()).into_iter()
         .filter(|t| inf.json_unwritable(t, &mut Vec::new()).is_none())
         .collect();
     inf.check_wasm_imports();

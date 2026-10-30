@@ -1095,8 +1095,7 @@ impl<'a> Builder<'a> {
             self.terminate(Term::Return(Some(Operand::Const(Const::Bool(false)))));
             self.start(write);
             let join = self.fresh();
-            let written = crate::infer::with_descendants(self.a, types);
-            self.desc_switch(&value, None, join, |_, ty| written.contains(ty) || json_field_unwritten(ty), |b, raw, ty| b.json_write(&w, raw, ty, Repr::F64, span))?;
+            self.desc_switch(&value, None, join, |_, ty| types.contains(ty) || json_field_unwritten(ty), |b, raw, ty| b.json_write(&w, raw, ty, Repr::F64, span))?;
             let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
             self.emit(StmtKind::Eval(refuse));
             self.terminate(Term::Goto(join));
