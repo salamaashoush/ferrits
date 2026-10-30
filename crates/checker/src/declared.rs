@@ -330,7 +330,10 @@ impl<'a> Checker<'a> {
             }
             TSTypeName::QualifiedName(q) => {
                 let left = self.resolve_type_name(f, &q.left)?;
-                self.symbols.get(left).exports.as_ref()?.get(q.right.name.as_str()).copied()
+                let s = self.symbols.get(left).exports.as_ref()?.get(q.right.name.as_str()).copied()?;
+                // `resolveEntityName`'s last step: a module's export may be
+                // an alias of its own import, `import { C } ...; export { C }`.
+                Some(self.resolve_alias(s))
             }
             TSTypeName::ThisExpression(_) => None,
         }
