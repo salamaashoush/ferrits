@@ -414,10 +414,18 @@ fn bind_module_statements(s: &mut Symbols, file: FileId, f: &SourceFile<'_>, mod
             }
             Statement::ExportNamedDeclaration(e) => {
                 for spec in &e.specifiers {
-                    if let ModuleExportName::IdentifierReference(r) = &spec.local
-                        && let Some(sym) = referenced(s, r)
-                    {
-                        put(s, spec.exported.name().as_str(), sym);
+                    let ModuleExportName::IdentifierReference(r) = &spec.local else { continue };
+                    let name = spec.exported.name().to_string();
+                    match referenced(s, r) {
+                        Some(sym) => put(s, &name, sym),
+                        // A name the module's own scope does not bind, which
+                        // in a declaration file is a global its `global`
+                        // block declares: an alias, resolved once every file
+                        // is bound. `node:buffer` exports `Buffer` this way.
+                        None => {
+                            let id = alias(s, &name, spec.node_id());
+                            put(s, &name, id);
+                        }
                     }
                 }
             }

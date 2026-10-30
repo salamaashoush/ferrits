@@ -113,7 +113,23 @@ impl<'a> Checker<'a> {
                 AstKind::ImportDefaultSpecifier(_) => break (nodes.parent_id(at), Some("default".to_string())),
                 AstKind::ImportNamespaceSpecifier(_) => break (nodes.parent_id(at), None),
                 // `export { a as b } from "m"` and `export * as ns from "m"`.
-                AstKind::ExportSpecifier(sp) => break (nodes.parent_id(at), Some(sp.local.name().to_string())),
+                // Without a `from` it names what `a` is where it is written,
+                // which in a declaration file is often a global the module's
+                // `global` block declares: `@types/node`'s `node:buffer`
+                // exports its `Buffer` that way.
+                AstKind::ExportSpecifier(sp) => {
+                    let decl = nodes.parent_id(at);
+                    if let AstKind::ExportNamedDeclaration(_) = nodes.kind(decl)
+                        && let oxc_ast::ast::ModuleExportName::IdentifierReference(id) = &sp.local
+                    {
+                        let s = self.resolve_reference(d.file, id)?;
+                        if self.symbols.get(s).flags.intersects(SymbolFlags::ALIAS) {
+                            return self.alias_target_at_depth(s, depth + 1).or(Some(s));
+                        }
+                        return Some(s);
+                    }
+                    break (decl, Some(sp.local.name().to_string()));
+                }
                 AstKind::ExportAllDeclaration(_) => break (at, None),
                 // `export = x` names an entity the module stands for.
                 AstKind::TSExportAssignment(e) => {
