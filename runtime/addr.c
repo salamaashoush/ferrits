@@ -147,6 +147,21 @@ double ts_net_is_ip(TsString *s) { return (double)tsi_ip_kind(s); }
 int32_t ts_net_is_ipv4(TsString *s) { return tsi_ip_kind(s) == 4; }
 int32_t ts_net_is_ipv6(TsString *s) { return tsi_ip_kind(s) == 6; }
 
+// An address of one family as the platform writes it back, which is what
+// `net.SocketAddress` answers for `address`: `::0:1` reads back as `::1`. ""
+// for text that is not an address of that family.
+TsString *ts_net_canonical(TsString *host, double family) {
+  TsSockAddr ss;
+  socklen_t len;
+  char out[64];
+  int32_t port;
+  if (!tsi_addr_parse(host, 0, &ss, &len) ||
+      ss.sa.sa_family != (family == 6 ? AF_INET6 : AF_INET))
+    return ts_str_new_lit("");
+  tsi_addr_text(&ss, out, sizeof out, &port);
+  return ts_str_new_lit(out);
+}
+
 // ------------------------------------------------------- and as a sockaddr
 //
 // The two directions between an address and the bytes a syscall takes. Neither

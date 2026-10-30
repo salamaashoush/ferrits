@@ -15,7 +15,7 @@
 import * as uv from "tsllvm:internal/uv";
 import * as pipe from "tsllvm:internal/pipe_wrap";
 import * as tcp from "tsllvm:internal/tcp_wrap";
-import { isIP, isIPv4, isIPv6 } from "tsllvm:internal/net";
+import { canonical, isIP, isIPv4, isIPv6 } from "tsllvm:internal/net";
 import * as dns from "node:dns";
 import { EventEmitter } from "./events.ts";
 import { Duplex, getDefaultHighWaterMark } from "./stream.ts";
@@ -192,6 +192,66 @@ function toNumber(x: unknown): number | false {
 
 function isPipeName(s: unknown): s is string {
   return typeof s === "string" && toNumber(s) === false;
+}
+
+export type IPVersion = "ipv4" | "ipv6";
+
+export interface SocketAddressInitOptions {
+  address?: string | undefined;
+  family?: IPVersion | undefined;
+  flowlabel?: number | undefined;
+  port?: number | undefined;
+}
+
+// node's `internal/socketaddress.js`: an address as the platform parsed it and
+// writes it back, so `::0:1` and `::1` are one address. The four are fields
+// rather than node's getters over a handle, which is what makes `inspect`
+// print node's `SocketAddress { address: ... }` with no hook of its own.
+export class SocketAddress {
+  readonly address: string;
+  readonly port: number;
+  readonly family: IPVersion;
+  readonly flowlabel: number;
+
+  static isSocketAddress(value: unknown): value is SocketAddress {
+    return value instanceof SocketAddress;
+  }
+
+  static parse(input: string): SocketAddress | undefined {
+    if (typeof input !== "string") throw invalidArgType("input", "string", input);
+    const url = URL.parse(`http://${input}`);
+    if (url === null) return undefined;
+    const host = url.hostname;
+    const port = Number(url.port) | 0;
+    try {
+      if (host.startsWith("[") && host.endsWith("]")) return new SocketAddress({ address: host.slice(1, -1), port, family: "ipv6" });
+      return new SocketAddress({ address: host, port });
+    } catch {
+      return undefined;
+    }
+  }
+
+  constructor(options: SocketAddressInitOptions = {}) {
+    if (options === null || typeof options !== "object") throw invalidArgType("options", "object", options);
+    const family = String(options.family ?? "ipv4").toLowerCase();
+    if (family !== "ipv4" && family !== "ipv6") throw invalidArgValue("options.family", options.family);
+    const address = options.address ?? (family === "ipv4" ? "127.0.0.1" : "::");
+    const port = options.port ?? 0;
+    const flowlabel = options.flowlabel ?? 0;
+    if (typeof address !== "string") throw invalidArgType("options.address", "string", address);
+    validatePort(port, "options.port");
+    validateInt32(flowlabel, "options.flowlabel", 0, 4294967295);
+    const text = canonical(address, family === "ipv6" ? 6 : 4);
+    if (text === "") throw new NodeError("ERR_INVALID_ADDRESS", "Invalid socket address");
+    this.address = text;
+    this.port = port | 0;
+    this.family = family;
+    this.flowlabel = family === "ipv6" ? flowlabel | 0 : 0;
+  }
+
+  toJSON(): { address: string; port: number; family: IPVersion; flowlabel: number } {
+    return { address: this.address, port: this.port, family: this.family, flowlabel: this.flowlabel };
+  }
 }
 
 function familyName(family: number): string {

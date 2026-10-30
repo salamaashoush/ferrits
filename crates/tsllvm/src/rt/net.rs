@@ -10,6 +10,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_net_is_ip", "double", &["ptr"], Flag::NOUNWIND),
     rt("ts_net_is_ipv4", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_net_is_ipv6", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_net_canonical", "ptr", &["ptr", "double"], Flag::NOUNWIND),
     // Sockets. A `Listener` and a `Socket` are one counted object under two
     // types, so there is one counting pair and the accessors are shared where
     // the question is the same one asked of either end.

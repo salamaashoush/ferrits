@@ -61,7 +61,8 @@ members! {
     }
 
     // What `lib/node/net.ts` reaches under `tsllvm:internal/net`: `isIP`,
-    // `isIPv4` and `isIPv6`, which it exports as node's `net` does.
+    // `isIPv4` and `isIPv6`, which it exports as node's `net` does, and the
+    // written-back form of an address its `SocketAddress` holds.
     "net" {
         // These three are pure text and want no socket at all. Node writes
         // them as one regular expression enumerating the RFC 4291 forms; this
@@ -70,5 +71,6 @@ members! {
         fn isIP(Str) -> Num = Lower::Rt("ts_net_is_ip", &[At(0)]);
         fn isIPv4(Str) -> Bool = Lower::Rt("ts_net_is_ipv4", &[At(0)]);
         fn isIPv6(Str) -> Bool = Lower::Rt("ts_net_is_ipv6", &[At(0)]);
+        fn canonical(Str, Num) -> Str = Lower::Rt("ts_net_canonical", &[At(0), At(1)]);
     }
 }
