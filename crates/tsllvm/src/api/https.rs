@@ -1,7 +1,9 @@
-//! `node:https`'s `serve`, this compiler's handler-shaped server with a record
-//! layer under it, which `lib/node/https.ts` exports over node's own context:
-//! every connection negotiates before its first request is read, and a
-//! handler written for `http.serve` runs unchanged under it.
+//! `node:https`'s `serve`: this compiler's handler-shaped server with a record
+//! layer under it.
+//!
+//! `lib/node/https.ts` exports it over node's own context. Every connection
+//! negotiates before its first request is read, and a handler written for
+//! `http.serve` runs unchanged under it.
 
 use super::*;
 

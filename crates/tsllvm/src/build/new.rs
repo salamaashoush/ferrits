@@ -1203,7 +1203,7 @@ impl<'a> Builder<'a> {
                         return err(self.file, n.span, format!("`{cls}` takes no WebSocket server"));
                     };
                     let callee = self.method_callee(&cls, &member, server.clone(), &sig.ll_name);
-                    let rv = self.call_with(callee, vec![server, wss.clone()], sig.ret.clone(), Repr::Int);
+                    let rv = self.call_with(callee, vec![server, wss.clone()], sig.ret, Repr::Int);
                     self.emit(StmtKind::Eval(rv));
                     return Ok((RValue::Use(wss), Ty::WsServer, Repr::F64));
                 }
