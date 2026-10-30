@@ -19,6 +19,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_buf_byte_length", "i64", &["ptr", "ptr"], Flag::NONE),
     rt("ts_buf_concat", "ptr", &["ptr", "double", "i32"], Flag::NONE),
     rt("ts_buf_equals", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
+    // `indexOf`, `lastIndexOf` and `includes`, one helper per kind of value
+    // sought. The string's throws for an encoding it does not know.
+    rt("ts_buf_index_of_str", "double", &["ptr", "ptr", "double", "ptr", "i32"], Flag::NONE),
+    rt("ts_buf_index_of_bytes", "double", &["ptr", "ptr", "double", "i32"], Flag::NOUNWIND),
+    rt("ts_buf_index_of_byte", "double", &["ptr", "double", "double", "i32"], Flag::NOUNWIND),
     rt("ts_buf_compare", "i64", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_buf_copy", "i64", &["ptr", "ptr", "double", "double", "double"], Flag::NOUNWIND),
     rt("ts_buf_write", "i64", &["ptr", "ptr", "double", "double", "ptr"], Flag::NONE),

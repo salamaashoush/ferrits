@@ -254,3 +254,65 @@ pub fn write<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let rv = b.rt_call("ts_buf_write", vec![recv, text, offset, length, encoding], Ty::Num, Repr::Int);
     Ok(b.convert(rv, Ty::Num, Repr::Int, &cx.ty, cx.repr))
 }
+
+pub fn index_of<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let rv = search(b, &cx, false)?;
+    Ok(b.convert(rv, Ty::Num, Repr::F64, &cx.ty, cx.repr))
+}
+
+pub fn last_index_of<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let rv = search(b, &cx, true)?;
+    Ok(b.convert(rv, Ty::Num, Repr::F64, &cx.ty, cx.repr))
+}
+
+pub fn includes<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let rv = search(b, &cx, false)?;
+    let at = b.into_temp(rv, Ty::Num, Repr::F64);
+    let found = RValue::Binary(BinOp::Ge, at, Operand::Const(Const::F64(0f64.to_bits())));
+    Ok(b.convert(found, Ty::Bool, Repr::Int, &cx.ty, cx.repr))
+}
+
+/// The value sought, the offset and the encoding, handed to the helper for
+/// the kind of value it is. An absent offset is `NaN`, which is what tells
+/// the runtime to search the whole buffer from the end the direction starts at.
+fn search<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, last: bool) -> R<RValue> {
+    let Some(recv) = cx.recv.clone() else {
+        return err(b.file, cx.span, "`indexOf` needs the buffer it searches");
+    };
+    let mut args = cx.call.arguments.iter().map(|a| a.as_expression());
+    let Some(Some(value)) = args.next() else {
+        return err(b.file, cx.span, "`indexOf` needs the value to look for");
+    };
+    let mut offset = Operand::Const(Const::F64(f64::NAN.to_bits()));
+    let mut encoding = Operand::Const(Const::Str(b.intern("utf8")));
+    for e in args {
+        let Some(e) = e else { return err(b.file, cx.span, "`indexOf` takes no spread") };
+        if b.node_ty(e.node_id()).inner().widen_lits() == Ty::Str {
+            let want = crate::api::buffer::enc_ty();
+            let (rv, t, r) = b.expr_as(e, &want, Repr::F64)?;
+            encoding = b.materialise(rv, t, r);
+        } else {
+            let (rv, t, r) = b.expr_as(e, &Ty::Num, Repr::F64)?;
+            offset = b.materialise(rv, t, r);
+        }
+    }
+    let last = Operand::Const(Const::Int(i64::from(last)));
+    let sought = b.node_ty(value.node_id()).inner().widen_lits();
+    Ok(match sought {
+        Ty::Str => {
+            let (rv, t, r) = b.expr_as(value, &Ty::Str, Repr::F64)?;
+            let s = b.materialise(rv, t, r);
+            b.rt_call("ts_buf_index_of_str", vec![recv, s, offset, encoding, last], Ty::Num, Repr::F64)
+        }
+        Ty::TypedArray(p) => {
+            let (rv, t, r) = b.expr_as(value, &Ty::TypedArray(p), Repr::F64)?;
+            let bytes = b.materialise(rv, t, r);
+            b.rt_call("ts_buf_index_of_bytes", vec![recv, bytes, offset, last], Ty::Num, Repr::F64)
+        }
+        _ => {
+            let (rv, t, r) = b.expr_as(value, &Ty::Num, Repr::F64)?;
+            let byte = b.materialise(rv, t, r);
+            b.rt_call("ts_buf_index_of_byte", vec![recv, byte, offset, last], Ty::Num, Repr::F64)
+        }
+    })
+}

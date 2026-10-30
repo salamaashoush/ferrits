@@ -35,6 +35,33 @@ fn buf_write_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     Ok(Ty::Num)
 }
 
+/// `indexOf`'s value is a string, a `Uint8Array` or a byte, and what follows
+/// it an offset and an encoding, or the encoding alone.
+fn buf_search_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    match r.args().first().map(Ty::inner) {
+        Some(Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) => {}
+        Some(t) if t.is_num() => {}
+        Some(Ty::TypedArray(crate::ty::Prim::U8 | crate::ty::Prim::U8B)) => {}
+        Some(other) => {
+            return Err(format!(
+                "`indexOf` on a `Buffer` looks for a string, a `Uint8Array` or a byte, and this is a `{other}`"
+            ))
+        }
+        None => return Err("`indexOf` needs the value to look for".into()),
+    }
+    for (i, t) in r.args().iter().enumerate().skip(1) {
+        let is_str = matches!(t.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_));
+        if !(is_str || (i == 1 && t.is_num())) {
+            return Err("`indexOf` takes the value, then a byte offset, then an encoding".into());
+        }
+    }
+    Ok(Ty::Num)
+}
+
+fn buf_includes_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    buf_search_ty(r).map(|_| Ty::Bool)
+}
+
 members! {
     "buffer" {
         // The two node reports, and they are node's numbers rather than this
@@ -91,6 +118,14 @@ members! {
         opt1 write(Str, _, _, _) -> Num from buf_write_ty =
             Lower::Custom(crate::build::lower::buffer::write);
         fn equals(Buffer) -> Bool = Lower::Rt("ts_buf_equals", &[Recv, At(0)]);
+        // node's `bidirectionalIndexOf`: the bytes of a string in an encoding,
+        // of a view, or one byte, searched from an offset either way.
+        opt1 indexOf(_, _, _) -> Num from buf_search_ty =
+            Lower::Custom(crate::build::lower::buffer::index_of);
+        opt1 lastIndexOf(_, _, _) -> Num from buf_search_ty =
+            Lower::Custom(crate::build::lower::buffer::last_index_of);
+        opt1 includes(_, _, _) -> Bool from buf_includes_ty =
+            Lower::Custom(crate::build::lower::buffer::includes);
         fn compare(Buffer) -> Num = Lower::Rt("ts_buf_compare", &[Recv, At(0)]);
         opt1 copy(Buffer, Num, Num, Num) -> Num =
             Lower::Rt("ts_buf_copy", &[Recv, At(0), AtOr(1, I(0)), AtOr(2, I(0)), AtOrLen(3)]);

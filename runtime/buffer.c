@@ -622,3 +622,72 @@ int64_t ts_buf_write_big(TsArray *a, double offset, struct TsBigInt *v, int64_t 
   ts_view_set_big(a, offset, v, width, little);
   return (int64_t)offset + 8;
 }
+
+// node's `IndexOfOffset`: where a search for `n` bytes starts in `len`, which
+// counts back from the end when negative and answers -1 where nothing can
+// match.
+static int64_t buf_search_start(int64_t len, double offset, int64_t n, int forward) {
+  // An absent or non-numeric offset searches the whole buffer, from whichever
+  // end the direction starts at.
+  if (offset != offset) return forward ? 0 : len;
+  if (offset > 2147483647.0) offset = 2147483647.0;
+  if (offset < -2147483648.0) offset = -2147483648.0;
+  int64_t at = (int64_t)offset;
+  if (at < 0) {
+    if (at + len >= 0) return len + at;
+    return forward || n == 0 ? 0 : -1;
+  }
+  if (at + n <= len) return at;
+  if (n == 0) return len;
+  return forward ? -1 : len - 1;
+}
+
+static double buf_search(TsArray *hay, const unsigned char *needle, int64_t n, double offset, int32_t last) {
+  int64_t len = hay->len;
+  int64_t start = buf_search_start(len, offset, n, !last);
+  if (n == 0) return (double)start;
+  if (len == 0 || start <= -1) return -1;
+  const unsigned char *p = (const unsigned char *)hay->data;
+  if (!last) {
+    if (len - start < n) return -1;
+    if (n == 1) {
+      const void *hit = memchr(p + start, needle[0], (size_t)(len - start));
+      return hit ? (double)((const unsigned char *)hit - p) : -1;
+    }
+    // The first byte by `memchr`, which is vectorised, and the rest compared
+    // where it lands: `memmem` is a GNU extension the wasm targets lack.
+    const unsigned char *at = p + start, *end = p + len - n + 1;
+    while (at < end) {
+      const unsigned char *hit = memchr(at, needle[0], (size_t)(end - at));
+      if (!hit) return -1;
+      if (memcmp(hit + 1, needle + 1, (size_t)(n - 1)) == 0) return (double)(hit - p);
+      at = hit + 1;
+    }
+    return -1;
+  }
+  int64_t i = start + n > len ? len - n : start;
+  for (; i >= 0; i--) {
+    if (p[i] == needle[0] && memcmp(p + i, needle, (size_t)n) == 0) return (double)i;
+  }
+  return -1;
+}
+
+// `buf.indexOf(value, byteOffset, encoding)` and `lastIndexOf`, for each of
+// the three things `value` may be: a string in an encoding, a view's bytes, or
+// one byte, which is the low eight bits of the number as `>>> 0` leaves it.
+double ts_buf_index_of_str(TsArray *b, TsString *s, double offset, TsString *enc, int32_t last) {
+  TsArray *needle = ts_buf_from_str(s, enc);
+  double at = buf_search(b, (const unsigned char *)needle->data, needle->len, offset, last);
+  ts_array_drop(needle);
+  return at;
+}
+
+double ts_buf_index_of_bytes(TsArray *b, TsArray *needle, double offset, int32_t last) {
+  return buf_search(b, (const unsigned char *)needle->data, needle->len, offset, last);
+}
+
+double ts_buf_index_of_byte(TsArray *b, double v, double offset, int32_t last) {
+  unsigned char byte = (unsigned char)((uint32_t)(int64_t)v & 0xFF);
+  if (v != v) byte = 0;
+  return buf_search(b, &byte, 1, offset, last);
+}
