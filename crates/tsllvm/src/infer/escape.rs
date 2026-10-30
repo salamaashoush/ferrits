@@ -13,7 +13,7 @@ use super::*;
 /// put it somewhere. A nominal class has a closed method set, so which of the
 /// two it is, is decidable by reading the body.
 #[derive(Clone, Default)]
-pub(super) struct Escapes {
+struct Escapes {
     /// The receiver outlives the call.
     keeps_this: bool,
     /// Argument `i` outlives the call. An index past the end is `true`: a
@@ -69,7 +69,7 @@ impl Escapes {
     }
 }
 
-pub(super) type Summaries = HashMap<String, Escapes>;
+type Summaries = HashMap<String, Escapes>;
 
 /// What one walk of a body is asking about, and what it found.
 ///
@@ -223,15 +223,15 @@ impl<'a> Visit<'a> for FreshCheck<'_, 'a> {
 }
 
 /// One body a call site can name, with the key its signature is filed under.
-pub(super) struct Callable<'a> {
-    pub(super) key: String,
-    pub(super) file: FileId,
-    pub(super) func: &'a Function<'a>,
+struct Callable<'a> {
+    key: String,
+    file: FileId,
+    func: &'a Function<'a>,
     ret: Ty,
     /// The type scope the body is read under: an instantiation of a generic
     /// function is the declaration's body under the scope the checker typed
     /// that instantiation in, and is a callable of its own under its own key.
-    pub(super) scope: u32,
+    scope: u32,
 }
 
 /// What reading one body's `return`s found: the class its answers are built
@@ -278,18 +278,17 @@ impl<'a> Infer<'a> {
     /// what the walk below consults.
     pub fn escape_all(&mut self) {
         self.escape_callees.get_mut().clear();
-        let (sums, bodies) = self.escape_summaries();
-        let holds = self.hold_summaries(&bodies, &sums);
+        let sums = self.escape_summaries();
         self.a.rest_read_only = sums.iter().filter(|(_, e)| !e.rest_escapes).map(|(k, _)| k.clone()).collect();
         for f in self.code.clone() {
             self.file = f;
             let p = self.graph.unit(f).program;
-            self.escape_program(p, &sums, &holds);
+            self.escape_program(p, &sums);
         }
         self.escape_callees.get_mut().clear();
     }
 
-    fn escape_program(&mut self, program: &'a Program<'a>, sums: &Summaries, holds: &super::groups::HoldSums) {
+    fn escape_program(&mut self, program: &'a Program<'a>, sums: &Summaries) {
         // Every body in the file, taken from the node table rather than by
         // walking the declarations, so a lambda and a function nested in
         // another are each a frame of their own. Reached the other way they
@@ -343,7 +342,7 @@ impl<'a> Infer<'a> {
             for &scope in typed_in.get(&probe).map(Vec::as_slice).unwrap_or_default() {
                 self.scope = scope;
                 let sites = match b {
-                    Scope::Block(stmts) => self.escape_body(stmts, sums, holds),
+                    Scope::Block(stmts) => self.escape_body(stmts, sums),
                     Scope::Answer(e) => self.escape_answer(e, sums),
                 };
                 agreed = Some(match agreed {
@@ -372,7 +371,7 @@ impl<'a> Infer<'a> {
         if self.a.target.browser {
             return;
         }
-        for site in self.escape_slice(&top, sums, holds) {
+        for site in self.escape_slice(&top, sums) {
             self.keep_in_frame(site, sums);
         }
     }
@@ -399,9 +398,9 @@ impl<'a> Infer<'a> {
         out
     }
 
-    fn escape_body(&mut self, stmts: &'a [Statement<'a>], sums: &Summaries, holds: &super::groups::HoldSums) -> Vec<Site> {
+    fn escape_body(&mut self, stmts: &'a [Statement<'a>], sums: &Summaries) -> Vec<Site> {
         let refs: Vec<&Statement<'a>> = stmts.iter().collect();
-        self.escape_slice(&refs, sums, holds)
+        self.escape_slice(&refs, sums)
     }
 
     /// A concise arrow, whose one expression is what it answers with. Nothing
@@ -422,7 +421,7 @@ impl<'a> Infer<'a> {
         sc.unnamed.take().unwrap_or_default()
     }
 
-    fn escape_slice(&mut self, stmts: &[&'a Statement<'a>], sums: &Summaries, holds: &super::groups::HoldSums) -> Vec<Site> {
+    fn escape_slice(&mut self, stmts: &[&Statement<'a>], sums: &Summaries) -> Vec<Site> {
         let mut cands: HashMap<SymbolId, Site> = HashMap::default();
         for s in stmts {
             self.collect_candidates(s, sums, &mut cands);
@@ -450,17 +449,6 @@ impl<'a> Infer<'a> {
                 continue;
             }
             kept.push(site);
-        }
-        // What one object's walk calls an escape may be a store into another
-        // object of the same group, which dies with it: a request and a
-        // response that point at each other, and the closures over both.
-        let first = self.a.stack_group.values().max().map_or(0, |m| m + 1);
-        for (node, group) in self.frame_groups(stmts, holds, sums, first) {
-            if kept.contains(&Site::New(node)) {
-                continue;
-            }
-            self.a.stack_group.insert(node, group);
-            kept.push(Site::New(node));
         }
         kept
     }
@@ -503,7 +491,7 @@ impl<'a> Infer<'a> {
     /// calls deep still arrives. Monotone, so it settles; a program that has
     /// not settled by the cap is answered pessimistically rather than left
     /// half-propagated, which would be a stack address in a global.
-    fn escape_summaries(&mut self) -> (Summaries, Vec<Callable<'a>>) {
+    fn escape_summaries(&mut self) -> Summaries {
         let mut bodies: Vec<Callable<'a>> = Vec::new();
         for f in self.code.clone() {
             self.file = f;
@@ -582,13 +570,13 @@ impl<'a> Infer<'a> {
             }
             if !changed {
                 self.unfresh_kept(&mut sums);
-                return (sums, bodies);
+                return sums;
             }
         }
         for e in sums.values_mut() {
             *e = Escapes::unknown();
         }
-        (sums, bodies)
+        sums
     }
 
     /// Takes back a fresh answer whose class's constructor hands `this` out.
@@ -1476,7 +1464,7 @@ impl<'a> Infer<'a> {
     ///
     /// A polymorphic receiver is not that: which override runs is the object's
     /// answer and not the type's, so a class in a hierarchy is left alone.
-    pub(super) fn callee_key(&self, c: &CallExpression<'a>) -> Option<String> {
+    fn callee_key(&self, c: &CallExpression<'a>) -> Option<String> {
         // A call to a generic function reaches the instantiation the checker
         // picked, which is a body under a key of its own.
         if let Some(key) = self.a.call_target.get(&(self.scope, c.node_id())) {
@@ -1592,7 +1580,7 @@ impl<'a> Infer<'a> {
     /// something that keeps it, `this.mapper = new Mapper(this)` being the
     /// shape. Such an object is reachable from what it handed itself to, so
     /// the frame that ran `new` cannot be where it lives.
-    pub(super) fn ctor_keeps_this(&self, class: &str, sums: &Summaries) -> bool {
+    fn ctor_keeps_this(&self, class: &str, sums: &Summaries) -> bool {
         let mut cur = Some(class.to_string());
         while let Some(k) = cur {
             if sums.get(&ctor_key(&k)).is_some_and(|e| e.keeps_this) {
@@ -1606,7 +1594,7 @@ impl<'a> Infer<'a> {
     /// The class a `new` builds, where the program declares it. A builtin
     /// surface with a constructor is not one: what it lays out is the runtime's
     /// and not this compiler's.
-    pub(super) fn new_class_name(&self, n: &NewExpression<'_>) -> Option<String> {
+    fn new_class_name(&self, n: &NewExpression<'_>) -> Option<String> {
         let Expression::Identifier(c) = &n.callee else { return None };
         let key = self.class_key(c.name.as_str())?;
         self.a.classes.contains_key(key).then(|| key.clone())
@@ -1662,11 +1650,11 @@ fn uses_arguments(body: &FunctionBody<'_>) -> bool {
 /// An `alloca` promoted inside a coroutine is a slot on whatever stack resumed
 /// it, which is not the stack that ran the statement before the `await`. The
 /// value read back after one is whatever that stack holds now.
-pub(super) fn suspends(f: &Function<'_>) -> bool {
+fn suspends(f: &Function<'_>) -> bool {
     f.r#async || f.generator
 }
 
-pub(super) fn compares(op: BinaryOperator) -> bool {
+fn compares(op: BinaryOperator) -> bool {
     matches!(
         op,
         BinaryOperator::Equality
@@ -1684,7 +1672,7 @@ pub(super) fn compares(op: BinaryOperator) -> bool {
 
 /// The summary key a class's constructor is read under, which no call site
 /// can name.
-pub(super) fn ctor_key(class: &str) -> String {
+fn ctor_key(class: &str) -> String {
     format!("ctor {class}")
 }
 

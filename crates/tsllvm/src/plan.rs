@@ -1,0 +1,916 @@
+//! Where every allocation lives, decided for the whole program before
+//! anything is counted.
+//!
+//! Every fast system this compiler is measured against settles at compile time
+//! where an object lives and who lets go of it: Rust by ownership, Swift by
+//! stack promotion, scriptc by result slots and region groups, bun by
+//! points-to and frame allocation. Counting each reference and walking for
+//! cycles at run time is what is left for the objects none of that places.
+//! This pass is the placing: `docs/plans/memory.md` has the storage classes
+//! and the order they arrive in.
+//!
+//! It reads the MIR after building and inlining, as a graph of which value
+//! holds which. Each body is summarised relative to its parameters, what it
+//! keeps, what it stores into what, what it answers, so a call is read
+//! through its callee's summary at each call site rather than merged across
+//! all of them. The summaries are solved optimistically to a fixed point over
+//! the call graph. A body is then read once more with its own allocations as
+//! the values in question, and the ones nothing outside the body can reach
+//! when it returns go in its frame.
+//!
+//! An object in the frame carries no count, so a cycle through one holds
+//! nothing: when the body returns and the frame lets go of what its objects
+//! hold, counting frees the rest. That only holds where every cycle passes
+//! through a frame object. Objects that hold each other on the heap outlive
+//! the frame, and a frame object any of them points at is not placed.
+
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+
+use crate::infer::Analysis;
+use crate::mir::*;
+use crate::rt::Flag;
+
+/// A value a body's walk follows: something it was handed, something it
+/// built, or the sink everything that outlives the walk ends in.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+enum Node {
+    Param(u32),
+    /// What a parameter's object holds, as one value: the walk reads into the
+    /// caller's objects but does not lay them out.
+    ParamInside(u32),
+    /// An allocation, by where it was made: `(block, statement)`, with
+    /// `usize::MAX` for the result of the block's call.
+    Site(BlockId, usize),
+    /// What a callee stored inside an allocation, which this walk saw only
+    /// as the callee's summary.
+    SiteInside(BlockId, usize),
+    Out,
+}
+
+impl Node {
+    /// The object an interior belongs to, which holds it.
+    fn owner(self) -> Option<Node> {
+        match self {
+            Node::ParamInside(i) => Some(Node::Param(i)),
+            Node::SiteInside(b, i) => Some(Node::Site(b, i)),
+            _ => None,
+        }
+    }
+
+    /// What a read out of this object may answer besides what was stored
+    /// into it where this walk could see.
+    fn inside(self) -> Node {
+        match self {
+            Node::Param(i) | Node::ParamInside(i) => Node::ParamInside(i),
+            Node::Site(b, i) | Node::SiteInside(b, i) => Node::SiteInside(b, i),
+            Node::Out => Node::Out,
+        }
+    }
+}
+
+/// What a body does with what it is handed.
+#[derive(Clone, Default, PartialEq, Debug)]
+struct Summary {
+    /// Argument `i` outlives the call.
+    keeps: Vec<bool>,
+    /// Argument `i` is held by argument `j`, or by something `j` holds.
+    held_by: Vec<Vec<bool>>,
+    /// The answer may be argument `i` or something it holds.
+    answers: Vec<bool>,
+    /// The answer may be an object the body built, which holds argument `i`
+    /// where `fresh_holds[i]`.
+    fresh: bool,
+    fresh_holds: Vec<bool>,
+    /// Argument `i` is left held by objects that hold each other, which can
+    /// outlive any frame it is in.
+    cyclic: Vec<bool>,
+}
+
+impl Summary {
+    fn unknown(n: usize) -> Summary {
+        Summary {
+            keeps: vec![true; n],
+            held_by: vec![vec![false; n]; n],
+            answers: vec![true; n],
+            fresh: true,
+            fresh_holds: vec![true; n],
+            cyclic: vec![true; n],
+        }
+    }
+
+    fn empty(n: usize) -> Summary {
+        Summary {
+            keeps: vec![false; n],
+            held_by: vec![vec![false; n]; n],
+            answers: vec![false; n],
+            fresh: false,
+            fresh_holds: vec![false; n],
+            cyclic: vec![false; n],
+        }
+    }
+
+    fn join(&mut self, o: &Summary) {
+        fn or(a: &mut Vec<bool>, b: &[bool]) {
+            if a.len() < b.len() {
+                a.resize(b.len(), false);
+            }
+            for (x, y) in a.iter_mut().zip(b) {
+                *x |= *y;
+            }
+        }
+        or(&mut self.keeps, &o.keeps);
+        or(&mut self.answers, &o.answers);
+        or(&mut self.fresh_holds, &o.fresh_holds);
+        or(&mut self.cyclic, &o.cyclic);
+        self.fresh |= o.fresh;
+        if self.held_by.len() < o.held_by.len() {
+            self.held_by.resize(o.held_by.len(), Vec::new());
+        }
+        for (a, b) in self.held_by.iter_mut().zip(&o.held_by) {
+            or(a, b);
+        }
+    }
+
+    fn flag(v: &[bool], i: usize) -> bool {
+        v.get(i).copied().unwrap_or(false)
+    }
+}
+
+/// How a runtime helper holds what it is handed, where it is one of the
+/// container operations the planner reads. A helper not listed and not
+/// read-only lets every argument go.
+enum Helper {
+    /// Answers a slot inside argument 0, through which the caller loads or
+    /// stores an element.
+    Slot,
+    /// Stores the listed arguments into argument 0.
+    Stores(&'static [usize]),
+    /// Answers argument 0 itself, perhaps grown.
+    Same,
+    /// Builds something new out of argument 0's elements.
+    From,
+    /// Reads what it is handed and keeps none of it.
+    Reads,
+}
+
+fn helper(name: &str) -> Option<Helper> {
+    Some(match name {
+        "ts_map_slot" | "ts_map_slot_str" | "ts_map_slot_int" | "ts_map_slot_f64" | "ts_map_slot_any_str"
+        | "ts_map_slot_any_int" | "ts_map_slot_any_f64" | "ts_array_push_slot" | "ts_array_pop_slot"
+        | "ts_array_shift_slot" | "ts_array_unshift_slot" | "ts_array_insert_slot" | "ts_array_unknown_at" => {
+            Helper::Slot
+        }
+        "ts_map_set_str" | "ts_map_set_str_unknown" => Helper::Stores(&[1, 2]),
+        "ts_map_set_f64" | "ts_map_set_int" => Helper::Stores(&[2]),
+        "ts_map_set_value" => Helper::Stores(&[2, 3]),
+        "ts_map_insert" => Helper::Stores(&[2]),
+        "ts_array_push_unknown" => Helper::Stores(&[1]),
+        "ts_array_store_unknown" => Helper::Stores(&[2]),
+        "ts_array_ensure" => Helper::Same,
+        "ts_array_slice" | "ts_array_concat" | "ts_array_flat" | "ts_array_splice" => Helper::From,
+        "ts_map_has_str" | "ts_map_size" | "ts_map_slot_holds_string" | "ts_map_delete" | "ts_map_clear"
+        | "ts_array_check_index" | "ts_array_set_length" | "ts_array_reverse" | "ts_array_splice_drop"
+        | "ts_array_join" | "ts_map_keys" | "ts_map_own_names" | "ts_array_dup" | "ts_array_drop" | "ts_map_dup"
+        | "ts_map_drop" | "ts_obj_dup" | "ts_obj_release" | "ts_array_new" | "ts_map_new" => Helper::Reads,
+        _ => return None,
+    })
+}
+
+/// One body's walk: what each local may name, and which value holds which.
+struct Walk<'x> {
+    body: &'x Body,
+    sums: &'x HashMap<String, Summary>,
+    params: HashMap<LocalId, u32>,
+    pts: HashMap<LocalId, Vec<Node>>,
+    edges: HashSet<(Node, Node)>,
+    answers: Vec<Node>,
+    /// Values a callee left held by a cycle of heap objects.
+    cyclic: HashSet<Node>,
+}
+
+impl<'x> Walk<'x> {
+    fn new(body: &'x Body, sums: &'x HashMap<String, Summary>, params: bool) -> Self {
+        let mut w = Walk {
+            body,
+            sums,
+            params: HashMap::default(),
+            pts: HashMap::default(),
+            edges: HashSet::default(),
+            answers: Vec::new(),
+            cyclic: HashSet::default(),
+        };
+        if params {
+            for (i, &p) in body.params.iter().enumerate() {
+                w.params.insert(p, i as u32);
+                w.pts.insert(p, vec![Node::Param(i as u32)]);
+            }
+        }
+        w
+    }
+
+    fn of(&self, o: &Operand) -> Vec<Node> {
+        match o.place() {
+            Some(Place::Local(l)) => self.pts.get(l).cloned().unwrap_or_default(),
+            // A read out of an object is what was stored into it where this
+            // walk saw, and its interior for what it did not.
+            Some(Place::Field { base, .. }) | Some(Place::Index { base, .. }) | Some(Place::Cell(base)) => {
+                let of = self.pts.get(base).cloned().unwrap_or_default();
+                let mut v: Vec<Node> = Vec::new();
+                for &o in &of {
+                    let inner = o.inside();
+                    if !v.contains(&inner) {
+                        v.push(inner);
+                    }
+                }
+                for &(held, holder) in &self.edges {
+                    if of.contains(&holder) && holder.owner().is_none() && !v.contains(&held) {
+                        v.push(held);
+                    }
+                }
+                v
+            }
+            // A module binding is reachable from anywhere.
+            Some(Place::Global(_)) => vec![Node::Out],
+            None => Vec::new(),
+        }
+    }
+
+    fn point(&mut self, l: LocalId, v: &[Node]) -> bool {
+        for &n in v {
+            self.own(n);
+        }
+        let set = self.pts.entry(l).or_default();
+        let before = set.len();
+        for &n in v {
+            if !set.contains(&n) {
+                set.push(n);
+            }
+        }
+        set.len() != before
+    }
+
+    /// An interior is held by its object, and may hold it back: what a
+    /// constructor builds inside `this` often points at `this`, so an
+    /// interior that leaves takes its object with it.
+    fn own(&mut self, n: Node) {
+        if let Some(o) = n.owner() {
+            self.edges.insert((n, o));
+            self.edges.insert((o, n));
+        }
+    }
+
+    fn hold(&mut self, held: &[Node], holders: &[Node]) {
+        for &n in held.iter().chain(holders) {
+            self.own(n);
+        }
+        if holders.is_empty() {
+            for &h in held {
+                self.edges.insert((h, Node::Out));
+            }
+            return;
+        }
+        for &h in held {
+            for &holder in holders {
+                self.edges.insert((h, holder));
+            }
+        }
+    }
+
+    fn leave(&mut self, v: &[Node]) {
+        for &h in v {
+            self.edges.insert((h, Node::Out));
+        }
+    }
+
+    /// What an rvalue may be, recording what building it holds. `at` names
+    /// the allocation if this is one.
+    fn rvalue(&mut self, rv: &RValue, at: Node) -> Vec<Node> {
+        match rv {
+            RValue::Use(o) => self.of(o),
+            RValue::Load(p) => self.of(&Operand::Copy(p.clone())),
+            RValue::New { args, .. } => {
+                for a in args {
+                    let v = self.of(a);
+                    self.hold(&v, &[at]);
+                }
+                vec![at]
+            }
+            RValue::Array { items, .. } | RValue::Tuple { items, .. } => {
+                for a in items {
+                    let v = self.of(a);
+                    self.hold(&v, &[at]);
+                }
+                vec![at]
+            }
+            RValue::Object { fields, spread, .. } => {
+                for a in fields {
+                    let v = self.of(a);
+                    self.hold(&v, &[at]);
+                }
+                for (o, _) in spread {
+                    let v = self.of(o);
+                    self.hold(&v, &[at]);
+                }
+                vec![at]
+            }
+            RValue::NewCell(o) => {
+                let v = self.of(o);
+                self.hold(&v, &[at]);
+                vec![at]
+            }
+            RValue::Closure { func, env, .. } => {
+                let mut captured: Vec<Node> = Vec::new();
+                for a in env {
+                    let v = self.of(a);
+                    self.hold(&v, &[at]);
+                    captured.extend(v);
+                }
+                // Its body runs wherever it is called, with its environment
+                // as its first parameter: one that keeps what it captured,
+                // or may answer it to whoever called, has let it out.
+                let lets_out = match self.sums.get(func.trim_start_matches('@')) {
+                    Some(s) => Summary::flag(&s.keeps, 0) || Summary::flag(&s.answers, 0) || s.keeps.is_empty(),
+                    None => true,
+                };
+                if lets_out {
+                    self.leave(&captured);
+                }
+                vec![at]
+            }
+            // A value carried in another word is the same value.
+            RValue::Cast { val, .. } => self.of(val),
+            RValue::ToBits(o) | RValue::FromBits(o, _) | RValue::Unbox(o, _) => self.of(o),
+            RValue::SumGet { value, .. } | RValue::Recast { value, .. } => self.of(value),
+            // A box, a sum, a witness and a view each own the value they wrap
+            // and are released as themselves, which a frame object cannot be.
+            RValue::Box(o, _) | RValue::SumNew { value: o, .. } | RValue::IfaceNew { value: o, .. }
+            | RValue::ViewOf { value: o, .. } => {
+                let v = self.of(o);
+                self.leave(&v);
+                Vec::new()
+            }
+            RValue::Call { func, args } => self.call(func, args, at),
+            RValue::Member { of, .. } => {
+                let v = self.of(of);
+                self.leave(&v);
+                Vec::new()
+            }
+            RValue::NapiFrom(b) => {
+                let v = self.of(&b.0);
+                self.leave(&v);
+                Vec::new()
+            }
+            RValue::NapiInto(b) => {
+                let v = self.of(&b.0);
+                self.leave(&v);
+                Vec::new()
+            }
+            RValue::NapiCall(b) => {
+                for o in std::iter::once(&b.0).chain(std::iter::once(&b.1)).chain(b.2.iter()).chain(std::iter::once(&b.3)) {
+                    let v = self.of(o);
+                    self.leave(&v);
+                }
+                Vec::new()
+            }
+            RValue::NapiNew(b) => {
+                for o in std::iter::once(&b.0).chain(b.1.iter()).chain(std::iter::once(&b.2)) {
+                    let v = self.of(o);
+                    self.leave(&v);
+                }
+                Vec::new()
+            }
+            // Everything else answers a number, a boolean, a string or a tag,
+            // none of which holds anything this walk follows.
+            _ => Vec::new(),
+        }
+    }
+
+    fn call(&mut self, func: &Callee, args: &[Operand], at: Node) -> Vec<Node> {
+        let vals: Vec<Vec<Node>> = args.iter().map(|a| self.of(a)).collect();
+        match func {
+            Callee::Static(name) => {
+                let Some(s) = self.sums.get(name.trim_start_matches('@')).cloned() else {
+                    for v in &vals {
+                        self.leave(v);
+                    }
+                    return Vec::new();
+                };
+                self.apply(&s, &vals, at)
+            }
+            Callee::Runtime(name) => self.runtime(name, &vals, at),
+            Callee::Intrinsic(..) => Vec::new(),
+            // Calling a closure keeps neither it nor what it captured: what
+            // its body does with those was read where it was made. What it is
+            // handed it may keep.
+            Callee::Closure(_) | Callee::Lambda { .. } => {
+                for v in &vals {
+                    self.leave(v);
+                }
+                Vec::new()
+            }
+            Callee::Virtual { recv, .. } | Callee::Bound { witness: recv, .. } | Callee::Foreign { ptr: recv, .. } => {
+                // A body this walk cannot name: everything handed to it, the
+                // receiver included, may be kept.
+                let r = self.of(recv);
+                self.leave(&r);
+                for v in &vals {
+                    self.leave(v);
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    fn apply(&mut self, s: &Summary, vals: &[Vec<Node>], at: Node) -> Vec<Node> {
+        let n = vals.len();
+        let mut answer = Vec::new();
+        for i in 0..n {
+            if Summary::flag(&s.keeps, i) || i >= s.keeps.len() {
+                self.leave(&vals[i]);
+            }
+            for j in 0..n {
+                if s.held_by.get(i).is_some_and(|row| Summary::flag(row, j)) {
+                    let holders = vals[j].clone();
+                    self.hold(&vals[i], &holders);
+                }
+            }
+            if Summary::flag(&s.cyclic, i) {
+                self.cyclic.extend(vals[i].iter().copied());
+            }
+            if Summary::flag(&s.answers, i) {
+                answer.extend(vals[i].iter().copied());
+            }
+        }
+        if s.fresh {
+            for (i, v) in vals.iter().enumerate() {
+                if Summary::flag(&s.fresh_holds, i) {
+                    self.hold(v, &[at]);
+                }
+            }
+            answer.push(at);
+        }
+        answer
+    }
+
+    fn runtime(&mut self, name: &str, vals: &[Vec<Node>], at: Node) -> Vec<Node> {
+        let first = vals.first().cloned().unwrap_or_default();
+        match helper(name) {
+            Some(Helper::Slot) | Some(Helper::Same) => first,
+            Some(Helper::Stores(which)) => {
+                for &i in which {
+                    if let Some(v) = vals.get(i) {
+                        let v = v.clone();
+                        self.hold(&v, &first);
+                    }
+                }
+                Vec::new()
+            }
+            Some(Helper::From) => {
+                self.hold(&first, &[at]);
+                vec![at]
+            }
+            Some(Helper::Reads) => Vec::new(),
+            None => {
+                let quiet = crate::rt::find(name).is_some_and(|r| r.flags.has(Flag::READONLY) || r.flags.has(Flag::PURE));
+                if !quiet {
+                    for v in vals {
+                        self.leave(v);
+                    }
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    /// One pass over the body. Answers whether any local came to name more.
+    fn pass(&mut self) -> bool {
+        let edges_before = self.edges.len();
+        let mut grew = false;
+        let body = self.body;
+        for (b, blk) in body.blocks.iter().enumerate() {
+            let b = b as BlockId;
+            for (i, st) in blk.stmts.iter().enumerate() {
+                let at = Node::Site(b, i);
+                match &st.kind {
+                    StmtKind::Assign(place, rv) => {
+                        let mut v = self.rvalue(rv, at);
+                        // A number, a boolean or a string read out of an
+                        // object, or answered by a call, is not an object and
+                        // holds none. A pointer carried as bits is still one.
+                        if let Place::Local(l) = place
+                            && scalar(&body.locals[*l as usize])
+                            && derived_or_answer(rv)
+                        {
+                            v.clear();
+                        }
+                        match place {
+                            Place::Local(l) => {
+                                // A parameter written is a value of the
+                                // caller's no longer, so what it holds
+                                // afterwards is left alone here.
+                                if !self.params.contains_key(l) {
+                                    grew |= self.point(*l, &v);
+                                } else {
+                                    self.leave(&v);
+                                }
+                            }
+                            Place::Field { base, .. } | Place::Index { base, .. } | Place::Cell(base) => {
+                                let holders = self.pts.get(base).cloned().unwrap_or_default();
+                                self.hold(&v, &holders);
+                            }
+                            Place::Global(_) => self.leave(&v),
+                        }
+                    }
+                    StmtKind::Eval(rv) => {
+                        self.rvalue(rv, at);
+                    }
+                    StmtKind::Dup(_) | StmtKind::Drop(_) | StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
+                }
+            }
+            let at = Node::Site(b, usize::MAX);
+            match &blk.term {
+                Term::Call { func, args, dest, .. } => {
+                    let mut v = self.call(func, args, at);
+                    if let Some(Place::Local(l)) = dest
+                        && scalar(&body.locals[*l as usize])
+                    {
+                        v.clear();
+                    }
+                    match dest {
+                        Some(Place::Local(l)) if !self.params.contains_key(l) => grew |= self.point(*l, &v),
+                        Some(Place::Field { base, .. }) | Some(Place::Index { base, .. }) | Some(Place::Cell(base)) => {
+                            let holders = self.pts.get(base).cloned().unwrap_or_default();
+                            self.hold(&v, &holders);
+                        }
+                        Some(_) => self.leave(&v),
+                        None => {}
+                    }
+                }
+                Term::Return(Some(o)) => {
+                    let v = self.of(o);
+                    for n in v {
+                        if !self.answers.contains(&n) {
+                            self.answers.push(n);
+                        }
+                    }
+                }
+                Term::Throw { value, .. } | Term::Yield { value, .. } => {
+                    let v = self.of(value);
+                    self.leave(&v);
+                }
+                Term::Await { promise, .. } => {
+                    let v = self.of(promise);
+                    self.leave(&v);
+                }
+                _ => {}
+            }
+        }
+        grew || self.edges.len() != edges_before
+    }
+
+    fn settle(&mut self) {
+        for _ in 0..32 {
+            if !self.pass() {
+                return;
+            }
+        }
+        let all: Vec<Node> = self.pts.values().flatten().copied().collect();
+        self.leave(&all);
+    }
+
+    /// Everything held, through any chain, by what has left.
+    fn gone(&self) -> HashSet<Node> {
+        let mut holds: HashMap<Node, Vec<Node>> = HashMap::default();
+        for &(held, holder) in &self.edges {
+            holds.entry(holder).or_default().push(held);
+        }
+        let mut out: HashSet<Node> = HashSet::default();
+        out.insert(Node::Out);
+        let mut work = vec![Node::Out];
+        while let Some(n) = work.pop() {
+            for &h in holds.get(&n).map(Vec::as_slice).unwrap_or_default() {
+                if out.insert(h) {
+                    work.push(h);
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether `from` is held, through any chain, by `to`.
+    fn reaches(&self, from: Node, to: Node) -> bool {
+        let mut seen: HashSet<Node> = HashSet::default();
+        let mut work = vec![from];
+        while let Some(n) = work.pop() {
+            if n == to {
+                return true;
+            }
+            if !seen.insert(n) {
+                continue;
+            }
+            for &(held, holder) in &self.edges {
+                if held == n {
+                    work.push(holder);
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether anything `n` holds holds `n` in turn.
+    /// An object's link to its own interior is not a holding of it for
+    /// this question: what the interior lets out is `gone`'s to answer.
+    fn reaches_back(&self, n: Node) -> bool {
+        let inner = n.inside();
+        self.edges
+            .iter()
+            .any(|&(held, holder)| holder == n && held != n && held != inner && self.reaches_outside(n, held, inner))
+            || self.edges.contains(&(n, n))
+    }
+
+    /// `reaches`, not through `n`'s own interior.
+    fn reaches_outside(&self, from: Node, to: Node, skip: Node) -> bool {
+        let mut seen: HashSet<Node> = HashSet::default();
+        let mut work = vec![from];
+        while let Some(m) = work.pop() {
+            if m == to {
+                return true;
+            }
+            if m == skip || !seen.insert(m) {
+                continue;
+            }
+            for &(held, holder) in &self.edges {
+                if held == m {
+                    work.push(holder);
+                }
+            }
+        }
+        false
+    }
+
+    /// What may outlive the frame though nothing outside holds it: heap
+    /// objects on a cycle no frame object breaks, whatever such a cycle
+    /// holds, and what a callee left held by one.
+    fn outliving(&self, framed: &HashSet<Node>) -> HashSet<Node> {
+        let heap = |n: &Node| matches!(n, Node::Site(..)) && !framed.contains(n);
+        let mut holders: HashMap<Node, Vec<Node>> = HashMap::default();
+        let mut holds: HashMap<Node, Vec<Node>> = HashMap::default();
+        for &(held, holder) in &self.edges {
+            holds.entry(holder).or_default().push(held);
+            if heap(&held) && heap(&holder) {
+                holders.entry(held).or_default().push(holder);
+            }
+        }
+        let mut out: HashSet<Node> = HashSet::default();
+        let nodes: HashSet<Node> = self.edges.iter().flat_map(|&(a, b)| [a, b]).filter(heap).collect();
+        for &n in &nodes {
+            let mut seen: HashSet<Node> = HashSet::default();
+            let mut work: Vec<Node> = holders.get(&n).cloned().unwrap_or_default();
+            while let Some(m) = work.pop() {
+                if m == n {
+                    out.insert(n);
+                    break;
+                }
+                if seen.insert(m) {
+                    work.extend(holders.get(&m).cloned().unwrap_or_default());
+                }
+            }
+        }
+        out.extend(self.cyclic.iter().copied());
+        let mut work: Vec<Node> = out.iter().copied().collect();
+        while let Some(n) = work.pop() {
+            for &h in holds.get(&n).map(Vec::as_slice).unwrap_or_default() {
+                if out.insert(h) {
+                    work.push(h);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// A read out of an object, or a call's answer: what a value of a scalar type
+/// assigned from one names nothing.
+fn derived_or_answer(rv: &RValue) -> bool {
+    match rv {
+        RValue::Load(p) | RValue::Use(Operand::Copy(p) | Operand::Move(p)) => {
+            matches!(p, Place::Field { .. } | Place::Index { .. } | Place::Cell(_))
+        }
+        RValue::Call { .. } => true,
+        _ => false,
+    }
+}
+
+/// Whether a value of this type can be one of the objects this pass
+/// follows, or hold one. A string or a bigint is counted and holds nothing.
+fn objectish(ty: &crate::ty::Ty) -> bool {
+    crate::mir::rc_managed(ty) && !matches!(ty.inner(), crate::ty::Ty::Str | crate::ty::Ty::BigInt)
+}
+
+/// A local that can name none of this pass's objects. A slot a runtime
+/// helper handed back points into one, whatever its element is.
+fn scalar(d: &LocalDecl) -> bool {
+    !objectish(&d.ty) && !d.boxed && !d.cell
+}
+
+/// A body whose locals live in a coroutine frame or whose frame is not one a
+/// summary can describe.
+fn opaque(body: &Body) -> bool {
+    body.coroutine.is_some() || body.is_async || body.is_generator
+}
+
+fn summarise(body: &Body, sums: &HashMap<String, Summary>) -> Summary {
+    let n = body.params.len();
+    if opaque(body) {
+        return Summary::unknown(n);
+    }
+    let mut w = Walk::new(body, sums, true);
+    w.settle();
+    let gone = w.gone();
+    let outliving = w.outliving(&HashSet::default());
+    let mut s = Summary::empty(n);
+    for i in 0..n {
+        let me = Node::Param(i as u32);
+        s.keeps[i] = gone.contains(&me);
+        for j in 0..n {
+            let holder = &body.locals[body.params[j] as usize].ty;
+            if i != j && objectish(holder) && w.reaches(me, Node::Param(j as u32)) {
+                s.held_by[i][j] = true;
+            }
+        }
+        s.answers[i] = w.answers.iter().any(|&a| a == me || w.reaches(me, a));
+        s.cyclic[i] = outliving.contains(&me);
+    }
+    let fresh: Vec<Node> = w.answers.iter().copied().filter(|a| matches!(a, Node::Site(..))).collect();
+    s.fresh = !fresh.is_empty();
+    for i in 0..n {
+        let me = Node::Param(i as u32);
+        s.fresh_holds[i] = fresh.iter().any(|&f| w.reaches(me, f));
+    }
+    s
+}
+
+/// Blocks on a cycle of the control-flow graph: an allocation there is made
+/// once per turn into the same frame slot.
+fn looping(body: &Body) -> HashSet<BlockId> {
+    let n = body.blocks.len();
+    let succ: Vec<Vec<BlockId>> = body.blocks.iter().map(|b| b.term.successors()).collect();
+    let mut out: HashSet<BlockId> = HashSet::default();
+    for start in 0..n as BlockId {
+        let mut seen: HashSet<BlockId> = HashSet::default();
+        let mut work: Vec<BlockId> = succ[start as usize].clone();
+        while let Some(b) = work.pop() {
+            if b == start {
+                out.insert(start);
+                break;
+            }
+            if (b as usize) < n && seen.insert(b) {
+                work.extend(succ[b as usize].iter().copied());
+            }
+        }
+    }
+    out
+}
+
+/// The `new`s of a body to place in its frame: those that die with others
+/// and so live to the body's exit, and those alone, which nothing holds and
+/// which hold nothing that points back, and which die at their own last use
+/// like any local, a loop's turn included.
+struct Placed {
+    grouped: Vec<(BlockId, usize, LocalId)>,
+    alone: Vec<(BlockId, usize)>,
+}
+
+fn place(body: &Body, sums: &HashMap<String, Summary>) -> Placed {
+    let mut placed = Placed { grouped: Vec::new(), alone: Vec::new() };
+    if opaque(body) {
+        return placed;
+    }
+    let mut w = Walk::new(body, sums, false);
+    w.settle();
+    // What the body answers belongs to its caller, and its parameters are
+    // the caller's objects: a store into either outlives the frame.
+    let answered = w.answers.clone();
+    w.leave(&answered);
+    let gone = w.gone();
+    let loops = looping(body);
+    let mut roots: Vec<(BlockId, usize, LocalId)> = Vec::new();
+    for (b, blk) in body.blocks.iter().enumerate() {
+        let b = b as BlockId;
+        for (i, st) in blk.stmts.iter().enumerate() {
+            let l = match &st.kind {
+                StmtKind::Assign(Place::Local(l), RValue::New { on_stack: false, .. }) => l,
+                // A literal written out a field at a time into a layout of
+                // its own, which is what a frame can hold.
+                StmtKind::Assign(Place::Local(l), RValue::Object { on_stack: false, spread, .. })
+                    if spread.is_empty() && matches!(body.locals[*l as usize].ty, crate::ty::Ty::Shape(_)) =>
+                {
+                    l
+                }
+                _ => continue,
+            };
+            let me = Node::Site(b, i);
+            if gone.contains(&me) {
+                continue;
+            }
+            // Every local naming it names it alone. A local that is
+            // sometimes this object and sometimes another is one the counting
+            // pass keeps on the heap, and a counted local holding a frame
+            // object reads its fields after the frame let go of them.
+            if w.pts.values().any(|v| v.contains(&me) && v.len() > 1) {
+                continue;
+            }
+            // Held by nothing but its own interior, and holding nothing that
+            // holds it back.
+            let held = w.edges.iter().any(|&(h, holder)| h == me && holder != me.inside());
+            if !held && !w.reaches_back(me) && !w.cyclic.contains(&me) {
+                placed.alone.push((b, i));
+                continue;
+            }
+            if !loops.contains(&b) {
+                roots.push((b, i, *l));
+            }
+        }
+    }
+    let mut framed: HashSet<Node> = roots.iter().map(|&(b, i, _)| Node::Site(b, i)).collect();
+    loop {
+        let outliving = w.outliving(&framed);
+        let before = framed.len();
+        framed.retain(|n| !outliving.contains(n));
+        if framed.len() == before {
+            break;
+        }
+    }
+    roots.retain(|&(b, i, _)| framed.contains(&Node::Site(b, i)));
+    placed.grouped = roots;
+    placed
+}
+
+fn frame(k: &mut StmtKind) {
+    if let StmtKind::Assign(_, RValue::New { on_stack, .. } | RValue::Object { on_stack, .. }) = k {
+        *on_stack = true;
+    }
+}
+
+/// Places what the program's bodies can keep in their frames, before
+/// counting. `first_group` numbers the groups so that no two bodies share
+/// one, inlining having already put callees' locals into their callers.
+pub fn run(bodies: &mut [Body], _a: &Analysis) {
+    let mut sums: HashMap<String, Summary> = HashMap::default();
+    for body in bodies.iter() {
+        sums.insert(body.name.clone(), Summary::empty(body.params.len()));
+    }
+    let mut settled = false;
+    for _ in 0..64 {
+        let mut changed = false;
+        for body in bodies.iter() {
+            let s = summarise(body, &sums);
+            let cur = sums.get_mut(&body.name).expect("a summary for every body");
+            let mut next = cur.clone();
+            next.join(&s);
+            if next != *cur {
+                *cur = next;
+                changed = true;
+            }
+        }
+        if !changed {
+            settled = true;
+            break;
+        }
+    }
+    if !settled {
+        return;
+    }
+    let mut group: u32 = 0;
+    for body in bodies.iter_mut() {
+        let placed = place(body, &sums);
+        for &(b, i) in &placed.alone {
+            frame(&mut body.blocks[b as usize].stmts[i].kind);
+        }
+        if placed.grouped.is_empty() {
+            continue;
+        }
+        let mut members: Vec<LocalId> = Vec::new();
+        for (b, i, l) in placed.grouped {
+            frame(&mut body.blocks[b as usize].stmts[i].kind);
+            body.locals[l as usize].group = Some(group);
+            members.push(l);
+        }
+        // A closure in one member's table may reach another long after the
+        // last line naming it, so every member is read once more where the
+        // body returns and they die together there. Inlining carries the
+        // reads to the end of the inlined copy, which is where a call made in
+        // a loop ends each turn. A member a path never built is null there,
+        // which its release tests for.
+        for blk in &mut body.blocks {
+            if !matches!(blk.term, Term::Return(_)) {
+                continue;
+            }
+            let span = blk.span;
+            for &m in &members {
+                blk.stmts.push(Stmt::new(StmtKind::Eval(RValue::Use(Operand::Copy(Place::Local(m)))), span));
+            }
+        }
+        group += 1;
+    }
+}

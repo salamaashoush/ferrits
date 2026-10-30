@@ -993,7 +993,6 @@ fn materialize_slot_copies(body: &mut Body, slots: &Slots) {
 
 pub fn insert(body: &mut Body, slots: &Slots) -> Report {
     materialize_slot_copies(body, slots);
-    hold_groups_to_exit(body);
     mark_frame_locals(body);
     mark_borrowed_params(body);
     mark_frozen_field_borrows(body, slots);
@@ -1072,31 +1071,6 @@ pub fn insert(body: &mut Body, slots: &Slots) -> Report {
     cancel_pairs(body, &mut report);
     sink_dups(body, &mut report);
     report
-}
-
-/// Every member of a frame group read once more where the body returns.
-///
-/// A closure in one member's table may reach another member long after the
-/// last line that names it, so no member may let go of what it holds before
-/// all of them are done. Read at every `return`, each lives to the body's
-/// exit, and an exception leaving earlier releases them on the unwind edge as
-/// it does anything live there. A member a path never built is null there,
-/// which its release tests for.
-fn hold_groups_to_exit(body: &mut Body) {
-    let members: Vec<LocalId> =
-        (0..body.locals.len() as LocalId).filter(|&l| body.locals[l as usize].group.is_some()).collect();
-    if members.is_empty() {
-        return;
-    }
-    for blk in &mut body.blocks {
-        if !matches!(blk.term, Term::Return(_)) {
-            continue;
-        }
-        let span = blk.span;
-        for &m in &members {
-            blk.stmts.push(Stmt::new(StmtKind::Eval(RValue::Use(Operand::Copy(Place::Local(m)))), span));
-        }
-    }
 }
 
 /// An increment the same block gives back before anything could look at the
@@ -2987,6 +2961,24 @@ fn mark_frame_locals(body: &mut Body) {
                 heap[m as usize] = true;
             }
             changed = true;
+        }
+    }
+    // A frame group dies whole or not at all: one member on the heap is a
+    // cycle through the others with no frame object on it to break it.
+    loop {
+        let fallen: HashSet<u32> = (0..n)
+            .filter(|&i| owns[i] && heap[i])
+            .filter_map(|i| body.locals[i].group)
+            .collect();
+        let mut more = false;
+        for i in 0..n {
+            if owns[i] && !heap[i] && body.locals[i].group.is_some_and(|g| fallen.contains(&g)) {
+                heap[i] = true;
+                more = true;
+            }
+        }
+        if !more {
+            break;
         }
     }
     // An allocation the frame can no longer hold takes the heap in the rvalue

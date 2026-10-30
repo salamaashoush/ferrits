@@ -2064,20 +2064,15 @@ impl<'a> Builder<'a> {
             return Ok((RValue::Use(obj), ty, Repr::F64));
         }
         let args = self.ctor_arguments(&info, n)?;
-        let on_stack = self.a.stack_new.contains(&n.node_id());
-        let group = if on_stack { self.a.stack_group.get(&n.node_id()).copied() } else { None };
+        // Where the object lives is `plan.rs`'s to decide, once the whole
+        // program is MIR; every `new` starts on the heap.
+        let on_stack = false;
         if !info.has_ctor {
-            let rv = RValue::New { class: cname, args, on_stack, ctor: true };
-            // A group member is named by the local it is built into, which
-            // is what the counting pass asks the group of.
-            if let Some(g) = group {
-                let obj = self.into_temp(rv, ty.clone(), Repr::F64);
-                if let Some(l) = obj.local() {
-                    self.body.locals[l as usize].group = Some(g);
-                }
-                return Ok((RValue::Use(obj), ty, Repr::F64));
-            }
-            return Ok((rv, ty, Repr::F64));
+            return Ok((
+                RValue::New { class: cname, args, on_stack, ctor: true },
+                ty,
+                Repr::F64,
+            ));
         }
         // A constructor runs the program's own code, so it can throw, and a
         // `new` inside a `try` has to be caught by it. That needs the call to
@@ -2089,9 +2084,6 @@ impl<'a> Builder<'a> {
             ty.clone(),
             Repr::F64,
         );
-        if let (Some(g), Some(l)) = (group, obj.local()) {
-            self.body.locals[l as usize].group = Some(g);
-        }
         let mut cargs = vec![obj.clone()];
         cargs.extend(args);
         let call = self.call_with(
