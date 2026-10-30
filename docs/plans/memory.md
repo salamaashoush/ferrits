@@ -460,6 +460,45 @@ allocator's share of 12.14G moves with M4.
 Peak RSS on the server: flat at the 11.4 MB R1 gives, lower with M5 returning
 pages.
 
+## Where it stands
+
+Instructions on `benchmarks/heap/`, then per request on the server, after
+each step on this branch (scriptc and bun `--aot` for reference):
+
+- trees: 412M, then 275M after M4 (scriptc 246M, bun 216M).
+- parents: 1,223M, then 595M after M0 (524M, 88M).
+- emitter: 8,592M, then 4,950M after M0 (6,367M, 1,184M).
+- passing: 90M, unchanged (30M, 38M).
+- strings: 717M, unchanged (742M, 862M).
+- server: 63.3k, then 59.4k after M0 (11.5k, 18.2k), peak 11 MB flat.
+
+What the next three steps are, as measured on those programs:
+
+- **M2 removes most candidates.** Per emitter call the collector is offered
+  eight values, and every one is a value built, stored by a callee and then
+  dropped by the caller: three closures handed to `on`, three listener
+  arrays, the request and the response. A callee that keeps a parameter takes
+  it owned, so the caller's last use moves into the call and neither the
+  increment in the callee nor the release that buffered the value happens.
+  Only a function every call site of which is direct gets owned parameters;
+  one held as a value keeps the borrowed entry.
+- **M8 is what beats a tracing collector on cyclic garbage.** Trial deletion
+  costs something per dead object however it is tuned (about 130 at scriptc's
+  best, about 140 here now); bun pays nothing per dead object. A call whose
+  callee is proved to leak nothing it allocates (`handle` in emitter) or whose
+  fresh result the caller only reads and drops (`build` in parents) frees its
+  graph whole.
+- **M6 for a reassigned accumulator.** `s = add(s, t)` is refused a result
+  slot because the slot is the local being read, which is only a hazard where
+  the callee writes a field before reading one. A callee that builds its
+  answer as a literal reads every input first, so the slot may alias one.
+  That is the 3M allocations of passing.
+
+The promise half of the collector is also still open: a task waiting on a
+promise and the promise holding the task are a cycle the walk does not
+follow, which `tests/extensions/deadlocked_group.reference.ts` shows as a
+leak at exit (on main too). It belongs with M1.
+
 ## Order, and how each step is held
 
 Decided by the maintainer on 2026-10-30, after the measurements above:
