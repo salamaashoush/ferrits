@@ -3487,6 +3487,17 @@ impl<'a> Infer<'a> {
                 members.push(Ty::NumSet(nums));
             }
         }
+        // More views than a sum has tags for, node's `NodeJS.ArrayBufferView`
+        // naming all thirteen, are held as the layout every view shares, which
+        // is `ArrayBufferView` written bare.
+        let is_view = |m: &Ty| matches!(m, Ty::TypedArray(_) | Ty::DataView);
+        if members.iter().filter(|m| is_view(m)).count() > 1 && crate::ty::sum_slots(&members).is_none() {
+            members.retain(|m| !is_view(m));
+            let view = self.array_buffer_view_ty(None);
+            if !members.contains(&view) {
+                members.push(view);
+            }
+        }
         // A container of string literals beside the same container of
         // strings is that container: `Record<string, "a" | "b">` holds the
         // same words `Record<string, string>` does, so beside it the union says
@@ -5638,8 +5649,9 @@ impl<'a> Infer<'a> {
         let module = self.builtin_namespace(ns)?;
         // A module that is a file under `lib/node/` answers its types from
         // the file, as its values are: `http.ClientRequest` is the class
-        // there and not the table's row of the same name.
-        if crate::api::libs::node_file(&module).is_some() {
+        // there and not the table's row of the same name. An overlay does
+        // the same for the names it declares itself.
+        if crate::api::libs::node_source(&format!("node:{module}")).is_some() || self.overlay_member(&module, name).is_some() {
             return None;
         }
         crate::api::builtin_type(&module, name)
@@ -6938,17 +6950,19 @@ impl<'a> Infer<'a> {
                 // each resolved. The program's own declaration wins where
                 // it has one, which is what keeps this from claiming a
                 // name it does not own.
+                // An overlay's own names are the file's, `fs` over its table
+                // being one, and every other name the table's.
                 if let Some(module) = self.builtin_namespace(ns)
-                    && crate::api::libs::node_file(&module).is_none()
-                    && !self.knows_type(q.right.name.as_str(), self.file)
+                    && crate::api::libs::node_source(&format!("node:{module}")).is_none()
                 {
-                    let here = self.file;
-                    return self.type_ref(
-                        span,
-                        targs,
-                        q.right.name.as_str(),
-                        here,
-                    );
+                    let name = q.right.name.as_str();
+                    if let Some(f) = self.overlay_member(&module, name) {
+                        return self.module_type_ref(span, targs, name, f);
+                    }
+                    if !self.knows_type(name, self.file) {
+                        let here = self.file;
+                        return self.type_ref(span, targs, name, here);
+                    }
                 }
                 // `globalThis.RegExp` is `RegExp`, which is what the prefix
                 // means: a program writes it to say it wants the global rather

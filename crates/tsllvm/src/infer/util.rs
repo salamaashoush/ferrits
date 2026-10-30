@@ -401,7 +401,13 @@ impl<'a> Infer<'a> {
     /// where infer cannot; a top-level name infer cannot read is wrong in the
     /// program, and stays refused.
     pub(super) fn type_declared_where(&self, name: &TSTypeName<'a>) -> TypeDeclared {
-        let TSTypeName::IdentifierReference(id) = name else { return TypeDeclared::Module };
+        // A qualified name is declared where its head is: `NodeJS.BufferSource`
+        // by nothing the program wrote, `ns.T` wherever `ns` is bound.
+        let mut head = name;
+        while let TSTypeName::QualifiedName(q) = head {
+            head = &q.left;
+        }
+        let TSTypeName::IdentifierReference(id) = head else { return TypeDeclared::Module };
         let scoping = self.sem().scoping();
         match id.reference_id.get().and_then(|rid| scoping.get_reference(rid).symbol_id()) {
             None => TypeDeclared::Nowhere,

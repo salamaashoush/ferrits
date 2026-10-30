@@ -664,6 +664,13 @@ impl<'a> Infer<'a> {
             V::BooleanLiteral(b) => Ty::BoolLit(b),
             V::Union(members) => {
                 let lowered = self.lower_all(span, &members)?;
+                // `void | undefined` is `void`, `undefined` being one of the
+                // values a `void` may be: what `tsc` infers a callback
+                // `() => p?.post()` answers, where `undefined` alone is a type
+                // a `void` call does not go into.
+                if lowered.iter().all(|t| matches!(t, Ty::Void | Ty::Undef)) && lowered.contains(&Ty::Void) {
+                    return Ok(Ty::Void);
+                }
                 // `never[]` holds nothing, so beside another array it adds
                 // nothing: it is what an empty literal infers to where tsc
                 // leaves it unwidened, `p.catch(() => [])` and `xs ?? []`.
