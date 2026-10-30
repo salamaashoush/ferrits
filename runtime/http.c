@@ -2438,8 +2438,9 @@ TsPromise *ts_http_done(TsHttp *h) {
 // asking to stop has decided about.
 TsPromise *ts_http_close(TsHttp *h) {
   TsPromise *p = tsi_promise_for_void();
-  // The other threads close what they have open by ending, which is what
-  // terminating one does: its loop stops at the next turn.
+  // The other threads close what they have open as they end, which is what
+  // terminating one does: its loop stops at the next turn and
+  // `tsi_http_leave` is the last thing it does.
 #if SERVE_THREADS
   for (int32_t i = 0; i < h->nthreads; i++) ts_promise_drop(ts_worker_terminate(h->threads[i]));
 #endif
@@ -2451,10 +2452,20 @@ TsPromise *ts_http_close(TsHttp *h) {
     http_shut(c);
     ts_http_drop(c);
   }
+  sweep_cancel(h);
   http_shut(h);
   if (h->done && !ts_promise_settled(h->done)) tsi_promise_settle_void(h->done);
   tsi_promise_settle_void(p);
   return p;
+}
+
+// A thread that joined `serve({ workers })`, ending: the connections the
+// first thread handed it are closed rather than left open on a loop that
+// will never turn again, and its hold on the server goes with them.
+void tsi_http_leave(void *p) {
+  TsHttp *h = p;
+  ts_promise_drop(ts_http_close(h));
+  ts_http_drop(h);
 }
 
 // A connection with nothing in flight: no handler waiting to answer, no body

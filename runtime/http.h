@@ -243,6 +243,7 @@ void *tsi_worker_serving(void (*entry)(void), void (*end)(void), const TsServeJo
 struct TsWork;
 int32_t tsi_worker_hand(void *w, struct TsWork *work, void **server);
 void tsi_serve_joined(TsServeJoin *join, void *server, void *queue);
+void tsi_http_leave(void *server);
 [[noreturn]] void tsi_serve_forever(void);
 void *ts_worker_terminate(void *p);
 void ts_worker_drop(void *p);

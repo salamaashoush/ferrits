@@ -29,6 +29,7 @@
 
 #include <setjmp.h>
 #include <unistd.h>
+#include <unwind.h>
 #include "poll.h"
 #include "pool.h"
 #include "rt.h"
@@ -237,8 +238,10 @@ struct TsWorker {
   // when its entry reaches the `serve` call. Its descriptor is -1 otherwise.
   TsServeJoin serve;
   // Where a thread that joined one goes back to once it is stopped: past
-  // the rest of the file, which was the first thread's to run.
+  // the rest of the file, which was the first thread's to run. The frame
+  // address is where the unwind back to it stops.
   jmp_buf serve_back;
+  uintptr_t serve_frame;
 
   TsWorkerEntry entry;
   // What lets go of the bindings `entry` made, run once the loop has drained.
@@ -1016,6 +1019,7 @@ static void *worker_thread(void *arg) {
     int served = 0;
     if (w->serve.wanted) {
       tsi_serve_join = &w->serve;
+      w->serve_frame = (uintptr_t)__builtin_frame_address(0);
       served = setjmp(w->serve_back);
     }
     if (!served) {
@@ -1125,10 +1129,26 @@ void *ts_worker_new(TsWorkerEntry entry, TsWorkerEntry end, TsString *name) {
 
 void ts_worker_run(void *p);
 
+// The unwind that leaves a joined thread's file: each frame's cleanups run as
+// an exception's would, its catches do not, and at the frame that set the
+// jump it goes back there.
+static _Unwind_Reason_Code serve_stop(int version, _Unwind_Action actions, _Unwind_Exception_Class cls,
+                                      struct _Unwind_Exception *exc, struct _Unwind_Context *ctx, void *arg) {
+  (void)version;
+  (void)cls;
+  (void)exc;
+  TsWorker *w = arg;
+  if ((actions & _UA_END_OF_STACK) || _Unwind_GetCFA(ctx) > w->serve_frame) longjmp(w->serve_back, 1);
+  return _URC_NO_REASON;
+}
+
+static _Thread_local struct _Unwind_Exception serve_leave;
+
 // A thread that joined `serve({ workers })` answers requests from here until
 // it is stopped, and then leaves the file it was running rather than going on
-// past the `serve` call, which is the first thread's code: what the frames in
-// between held is let go of with the thread.
+// past the `serve` call, which is the first thread's code. It leaves by
+// unwinding rather than jumping, so what the frames in between held is let go
+// of: the call's own arguments and whatever the file's top level made first.
 void tsi_serve_forever(void) {
   TsWorker *w = self;
   tsi_loop_turn_ended();
@@ -1138,9 +1158,17 @@ void tsi_serve_forever(void) {
   pthread_mutex_lock(&w->lock);
   w->serve.ready = 0;
   TsQueue *q = w->serve.queue;
+  void *server = w->serve.server;
   w->serve.queue = NULL;
+  w->serve.server = NULL;
   pthread_mutex_unlock(&w->lock);
   if (q) tsi_pool_hold(q, -1);
+  // The server this thread made at its `serve` call, which nothing past the
+  // unwind names again.
+  if (server) tsi_http_leave(server);
+  memset(&serve_leave, 0, sizeof serve_leave);
+  serve_leave.exception_class = 0x54534c4c53455256ULL;
+  _Unwind_ForcedUnwind(&serve_leave, serve_stop, w);
   longjmp(w->serve_back, 1);
 }
 
