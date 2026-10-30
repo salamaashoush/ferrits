@@ -202,6 +202,11 @@ export class IncomingMessage extends Readable<Buffer> {
         cleanup();
         process.nextTick(() => onError(this, reason || err, cb));
       });
+    } else if (err == null && !this.aborted) {
+      // A message read whole and destroyed cleanly finishes now, as node's
+      // does: `close` still follows a tick later, and with no error there is
+      // no listener the deferral could have been waiting for.
+      cb();
     } else {
       process.nextTick(() => onError(this, err, cb));
     }
