@@ -361,34 +361,9 @@ pub enum Ty {
     /// rather than a state the runtime has to refuse.
     Cipher,
     Decipher,
-    /// A TLS connection and the listener that accepts them, which are the same
-    /// `TsWatch` a `Socket` and a `Listener` are, with a record layer over the
-    /// byte stream.
-    ///
-    /// Separate types for the reason those two are: what may be asked of them
-    /// does not overlap. A `TlsSocket` answers `alpnProtocol` and `authorized`
-    /// and a plain one does not, and reading either off a socket that never
-    /// negotiated is a compile error rather than an empty string.
-    TlsSocket,
-    TlsServer,
     /// The certificate, the key and the roots a connection is made from, which
     /// a server holds once for every connection it accepts.
     SecureContext,
-    /// An HTTP/2 session over one connection, which is a `nghttp2_session` and
-    /// the socket it runs on.
-    ///
-    /// A session rather than a connection because that is what multiplexes: a
-    /// request is a stream inside one of these, and several are in flight at
-    /// once over the same socket, which is the whole of what HTTP/2 is for.
-    /// `http.ClientRequest`, which is the request half of node's own client:
-    /// a program is handed one, writes a body into it, ends it, and is given
-    /// the answer through a `response` event rather than as a value.
-    ///
-    /// It is the same object `runtime/httpc.c` drives for `fetch`, under the
-    /// other surface. What differs is only where the answer goes: `fetch`
-    /// settles a promise and this emits, which is the same split `net` and
-    /// `net/promises` already are.
-    ClientRequest,
     /// node's `Http2Session` binding, nghttp2's state for one connection,
     /// which `lib/node/internal/http2/core.ts` builds `node:http2` over.
     Http2Session,
@@ -618,20 +593,7 @@ pub enum Ty {
     /// the two barely overlaps, and a datagram socket has no peer to report
     /// until one has sent something.
     UdpSocket,
-    /// The socket `node:http`'s server hands out as `req.socket`: the same
-    /// `TsWatch` the connection is, viewed under node's surface. `node:net`'s
-    /// own `Socket` is the class in `lib/node/net.ts`; this goes once the
-    /// server is built on that one.
-    NetSocket,
-    /// `http.Server`, `http.IncomingMessage` and `http.ServerResponse`.
-    ///
-    /// The same objects `Server`, `Request` and `Response` are, under node's
-    /// own surface. A `Response` is a value a handler answers and a
-    /// `ServerResponse` is one it fills in and finishes later, so `end` exists
-    /// on one and not the other and the two cannot be one type.
-    HttpServer,
     IncomingMessage,
-    ServerResponse,
     /// `dgram.Socket`, which is the same `TsUdp` a `UdpSocket` is and is a
     /// separate type for the same reason `net.Socket` is separate from
     /// `Socket`: a datagram delivered to a listener and one answered to a
@@ -812,8 +774,6 @@ pub enum Ty {
     /// `http.Server` with a hook on its upgrade rather than a second server,
     /// which is why it shares that type's counting pair.
     WsServer,
-    /// `http.Agent`, a connection pool with its policy: `runtime/httpc.c`.
-    Agent,
     /// A `node:diagnostics_channel` channel, carrying the type of the message
     /// it publishes: node's own declarations are generic in exactly that, and
     /// a subscriber that is handed an `unknown` would have to narrow a value
@@ -2004,10 +1964,7 @@ impl Ty {
             | Ty::Hmac
             | Ty::Cipher
             | Ty::Decipher
-            | Ty::TlsSocket
-            | Ty::TlsServer
             | Ty::SecureContext
-            | Ty::ClientRequest
             | Ty::Zlib
             | Ty::StreamWrap
             | Ty::HttpParser
@@ -2030,10 +1987,7 @@ impl Ty {
             | Ty::Socket
             | Ty::Listener
             | Ty::UdpSocket
-            | Ty::NetSocket
-            | Ty::HttpServer
             | Ty::IncomingMessage
-            | Ty::ServerResponse
             | Ty::DgramSocket
             | Ty::Server
             | Ty::Request
@@ -2066,7 +2020,6 @@ impl Ty {
             | Ty::CustomEvent
             | Ty::EventTarget
             | Ty::WsServer
-            | Ty::Agent
             | Ty::WritableController
             | Ty::TextDecoderStream
             | Ty::TextEncoderStream
@@ -2280,11 +2233,8 @@ impl std::fmt::Display for Ty {
             // Node's own names, qualified because `Server` is the HTTP one
             // here and a message naming two different types the same way is
             // worse than a long name.
-            Ty::NetSocket => f.write_str("net.Socket"),
             Ty::DgramSocket => f.write_str("dgram.Socket"),
-            Ty::HttpServer => f.write_str("http.Server"),
             Ty::IncomingMessage => f.write_str("http.IncomingMessage"),
-            Ty::ServerResponse => f.write_str("http.ServerResponse"),
             Ty::Server => f.write_str("Server"),
             Ty::Request => f.write_str("Request"),
             Ty::Response => f.write_str("Response"),
@@ -2320,7 +2270,6 @@ impl std::fmt::Display for Ty {
             Ty::AsyncResource => f.write_str("AsyncResource"),
             Ty::WebSocket => f.write_str("WebSocket"),
             Ty::WsServer => f.write_str("WebSocketServer"),
-            Ty::Agent => f.write_str("http.Agent"),
             Ty::Event => f.write_str("Event"),
             Ty::MessageEvent => f.write_str("MessageEvent"),
             Ty::CloseEvent => f.write_str("CloseEvent"),
@@ -2398,12 +2347,9 @@ impl std::fmt::Display for Ty {
             Ty::SqlConn => f.write_str("SQLConnection"),
             Ty::PgStatement(_) => f.write_str("SQLStatement"),
             Ty::RowIter(e) => write!(f, "Iterator<{e}>"),
-            Ty::ClientRequest => f.write_str("http.ClientRequest"),
             Ty::Http2Session => f.write_str("Http2Session"),
             Ty::QuicEndpoint => f.write_str("QuicEndpoint"),
             Ty::QuicSession => f.write_str("QuicSession"),
-            Ty::TlsSocket => f.write_str("TLSSocket"),
-            Ty::TlsServer => f.write_str("tls.Server"),
             Ty::SecureContext => f.write_str("SecureContext"),
             Ty::MatchResult => f.write_str("RegExpMatchArray"),
             Ty::Arguments => f.write_str("IArguments"),
@@ -2771,11 +2717,8 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::Socket, Some("Socket.prototype"), ("ts_watch_dup", "ts_watch_drop"), "@ts_elem_watch"),
     b(Ty::Listener, Some("Listener.prototype"), ("ts_watch_dup", "ts_watch_drop"), "@ts_elem_watch"),
     b(Ty::UdpSocket, Some("UdpSocket.prototype"), ("ts_udp_dup", "ts_udp_drop"), "@ts_elem_udp"),
-    b(Ty::NetSocket, Some("net.Socket.prototype"), ("ts_watch_dup", "ts_watch_drop"), "@ts_elem_watch"),
     b(Ty::DgramSocket, Some("dgram.Socket.prototype"), ("ts_udp_dup", "ts_udp_drop"), "@ts_elem_udp"),
-    b(Ty::HttpServer, Some("http.Server.prototype"), ("ts_http_dup", "ts_http_drop"), "@ts_elem_http"),
     b(Ty::IncomingMessage, Some("http.IncomingMessage.prototype"), ("ts_msg_dup", "ts_msg_drop"), "@ts_elem_msg"),
-    b(Ty::ServerResponse, Some("http.ServerResponse.prototype"), ("ts_msg_dup", "ts_msg_drop"), "@ts_elem_msg"),
     b(Ty::Server, Some("Server.prototype"), ("ts_http_dup", "ts_http_drop"), "@ts_elem_http"),
     b(Ty::Request, Some("Request.prototype"), ("ts_msg_dup", "ts_msg_drop"), "@ts_elem_msg"),
     b(Ty::Response, Some("Response.prototype"), ("ts_msg_dup", "ts_msg_drop"), "@ts_elem_msg"),
@@ -2885,8 +2828,6 @@ pub static BUILTINS: &[Builtin] = &[
     // key APIs handed it over is the surface's business and not the type's.
     b(Ty::KeyObject, Some("KeyObject.prototype"), ("ts_cryptokey_dup", "ts_cryptokey_drop"), "@ts_elem_cryptokey"),
     // The same `TsWatch` a socket and a listener are, so the same pair.
-    b(Ty::TlsSocket, Some("TLSSocket.prototype"), ("ts_watch_dup", "ts_watch_drop"), "@ts_elem_watch"),
-    b(Ty::TlsServer, Some("tls.Server.prototype"), ("ts_watch_dup", "ts_watch_drop"), "@ts_elem_watch"),
     b(Ty::SecureContext, Some("SecureContext.prototype"), ("ts_tlsctx_dup", "ts_tlsctx_drop"), "@ts_elem_tlsctx"),
     // A zlib stream is the first `Duplex`, and the pair is the duplex's.
     b(Ty::Zlib, Some("ZlibHandle.prototype"), ("ts_zlib_dup", "ts_zlib_drop"), "@ts_elem_zlib"),
@@ -2897,8 +2838,6 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::SqlConn, Some("SQLConnection.prototype"), ("ts_pg_dup", "ts_pg_drop"), "@ts_elem_pg"),
     b(Ty::Library, Some("DynamicLibrary.prototype"), ("ts_ffi_dup", "ts_ffi_drop"), "@ts_elem_library"),
     b(Ty::Session, Some("Session.prototype"), ("ts_sqlite_session_dup", "ts_sqlite_session_drop"), "@ts_elem_sqlite_session"),
-    b(Ty::ClientRequest, Some("http.ClientRequest.prototype"), ("ts_creq_dup", "ts_creq_drop"), "@ts_elem_creq"),
-    b(Ty::Agent, Some("http.Agent.prototype"), ("ts_agent_dup", "ts_agent_drop"), "@ts_elem_agent"),
     b(Ty::Http2Session, Some("Http2Session.prototype"), ("ts_http2_session_dup", "ts_http2_session_drop"), "@ts_elem_http2_session"),
     b(Ty::QuicEndpoint, Some("QuicEndpoint.prototype"), ("ts_quic_endpoint_dup", "ts_quic_endpoint_drop"), "@ts_elem_quic_endpoint"),
     b(Ty::QuicSession, Some("QuicSession.prototype"), ("ts_quic_session_dup", "ts_quic_session_drop"), "@ts_elem_quic_session"),

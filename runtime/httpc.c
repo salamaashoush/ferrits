@@ -12,17 +12,14 @@
 // nothing to do with readiness. That is what makes it work over TLS unchanged,
 // the record layer being a table on the watcher rather than a second socket.
 //
-// **Nothing here may name anything in `tls.c` except `ts_fetch`.** `tls.c`
-// reaches BoringSSL's SSL layer, which is 1.2 MB, and a program that only ever
-// speaks plain HTTP must not link it. The connector is a pointer on the
-// request, exactly as `TsHttp` holds `ctx_wrap`, and `ts_fetch` is the one
-// function that fills in the TLS one, because a scheme it learns at run time
-// can be either. That is the same split `ts_serve` and `ts_serve_tls` are.
+// Either scheme, because the URL says which at run time and a client that
+// refused one of them would not be `fetch`, so this file links the record
+// layer and `hc_open` is the one function that names `tls.c`. `node:http`'s
+// client is `lib/node/internal/http/client.ts`, over `node:net`.
 #include "rt.h"
 
 #include "async.h"
 #include "collections.h"
-#include "emitter.h"
 #include "except.h"
 #include "http.h"
 #include "message.h"
@@ -33,11 +30,7 @@
 
 #include "picohttpparser.h"
 
-#include <math.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <stdio.h>
-#include <sys/socket.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -61,11 +54,9 @@ int32_t tsi_inflate(const void *in, size_t in_len, int32_t gzip, void **out,
 
 // ------------------------------------------------------------------ the pool
 //
-// Node's `http.Agent`: a set of idle connections keyed by origin, and the
-// policy over them. `globalAgent` is the one every request shares, one per
-// module the way node keeps two, and `new Agent({...})` makes another with
-// node's defaults for one, which are not the global's: since node 19 the
-// global keeps connections alive and a fresh agent does not.
+// The idle connections `fetch` keeps, keyed by origin, one pool per thread:
+// one shared pool had two threads taking the same idle connection, whose
+// socket was registered with the other's loop.
 
 // One connection nobody is using, waiting for the next request to the same
 // origin.
@@ -79,40 +70,10 @@ typedef struct HcConn {
   char *key;
 } HcConn;
 
-// One origin's count of connections in use and the requests waiting for one,
-// which is what `maxSockets` bounds.
-typedef struct HcOrigin {
-  struct HcOrigin *next;
-  char *key;
-  int32_t active;
-  struct HcReq *queue_head;
-  struct HcReq *queue_tail;
-} HcOrigin;
-
-typedef struct HcAgent {
-  int32_t rc;
-  int32_t kind;
-  // Whether an idle connection is kept for the next request, and the TCP
-  // keep-alive delay set on the ones that are.
-  int32_t keep_alive;
-  double keep_alive_msecs;
-  // Bounds: connections in use per origin, idle ones kept in all, and in
-  // use in all. Infinity is no bound, which is node's default for two.
-  double max_sockets;
-  double max_free;
-  double max_total;
-  // The idle time on a pooled connection, which `timeout` on a request
-  // defaults to, and 0 for none.
-  double timeout;
-  // `lifo` takes the connection most recently returned, `fifo` the one idle
-  // longest.
-  int32_t fifo;
-  int32_t secure;
-  HcConn *idle;
-  int32_t idle_n;
-  int32_t active_n;
-  HcOrigin *origins;
-} HcAgent;
+static _Thread_local HcConn *hc_idle;
+static _Thread_local int32_t hc_idle_n;
+static _Thread_local void *hc_tls_ctx;
+static _Thread_local int32_t hc_finishing;
 
 static void hc_shut(void *watch) {
   TsPromise *p = ts_socket_close(watch);
@@ -120,162 +81,55 @@ static void hc_shut(void *watch) {
   ts_watch_drop(watch);
 }
 
-void ts_agent_dup(void *p) {
-  HcAgent *a = p;
-  if (!a || a->rc == TS_RC_PERSISTENT) return;
-#ifdef TS_RC_CHECK
-  if (a->rc < 0) rc_fail("dup of an Agent whose count is negative", a);
-  if (a->kind != TS_OBJ_AGENT) rc_fail("dup of an Agent with a corrupt kind, probably freed", a);
-#endif
-  a->rc++;
-}
-
-static void hc_agent_free(HcAgent *a) {
-  while (a->idle) {
-    HcConn *c = a->idle;
-    a->idle = c->next;
+static void hc_thread_finish(void) {
+  while (hc_idle) {
+    HcConn *c = hc_idle;
+    hc_idle = c->next;
     hc_shut(c->watch);
     free(c->key);
     free(c);
   }
-  while (a->origins) {
-    HcOrigin *o = a->origins;
-    a->origins = o->next;
-    free(o->key);
-    free(o);
-  }
-  free(a);
-}
-
-void ts_agent_drop(void *p) {
-  HcAgent *a = p;
-  if (!a || a->rc == TS_RC_PERSISTENT) return;
-#ifdef TS_RC_CHECK
-  if (a->rc < 0) rc_fail("drop of an Agent whose count is negative", a);
-  if (a->kind != TS_OBJ_AGENT) rc_fail("drop of an Agent with a corrupt kind, probably freed", a);
-#endif
-  if (--a->rc > 0) return;
-  hc_agent_free(a);
-}
-
-TS_ELEM_OPS(ts_elem_agent, void, ts_agent_dup, ts_agent_drop);
-
-static HcAgent *hc_agent_alloc(int32_t secure) {
-  HcAgent *a = calloc(1, sizeof *a);
-  if (!a) trap("out of memory making an Agent");
-  a->rc = 1;
-  a->kind = TS_OBJ_AGENT;
-  a->keep_alive_msecs = 1000;
-  a->max_sockets = (double)INFINITY;
-  a->max_free = 256;
-  a->max_total = (double)INFINITY;
-  a->secure = secure;
-  return a;
-}
-
-// `new Agent()`: node's defaults for one made by a program.
-HcAgent *ts_agent_new(void) { return hc_agent_alloc(0); }
-
-// `http.globalAgent` and `https.globalAgent`, made on first use and kept for
-// the thread: node's keep connections alive, since 19. Each worker has its
-// own, as each of node's has: one shared pool had two threads taking the same
-// idle connection, whose socket was registered with the other's loop.
-static _Thread_local HcAgent *hc_globals[2];
-static _Thread_local void *hc_tls_ctx;
-
-static void hc_thread_finish(void) {
-  for (int k = 0; k < 2; k++) {
-    if (hc_globals[k]) hc_agent_free(hc_globals[k]);
-    hc_globals[k] = NULL;
-  }
+  hc_idle_n = 0;
   if (hc_tls_ctx) ts_tlsctx_drop(hc_tls_ctx);
   hc_tls_ctx = NULL;
+  hc_finishing = 0;
 }
 
-HcAgent *ts_agent_global(int32_t secure) {
-  HcAgent *a = hc_globals[secure ? 1 : 0];
-  if (!a) {
-    tsi_thread_finisher(hc_thread_finish);
-    a = hc_agent_alloc(secure);
-    a->rc = TS_RC_PERSISTENT;
-    a->keep_alive = 1;
-    hc_globals[secure ? 1 : 0] = a;
-  }
-  return a;
+// A worker's pool and context are released with the thread.
+static void hc_thread_state(void) {
+  if (hc_finishing) return;
+  hc_finishing = 1;
+  tsi_thread_finisher(hc_thread_finish);
 }
 
-int32_t ts_agent_keep_alive(HcAgent *a) { return a->keep_alive; }
-void ts_agent_set_keep_alive(HcAgent *a, int32_t on) { a->keep_alive = on; }
-double ts_agent_keep_alive_msecs(HcAgent *a) { return a->keep_alive_msecs; }
-void ts_agent_set_keep_alive_msecs(HcAgent *a, double ms) { a->keep_alive_msecs = ms; }
-double ts_agent_max_sockets(HcAgent *a) { return a->max_sockets; }
-void ts_agent_set_max_sockets(HcAgent *a, double n) { a->max_sockets = n; }
-double ts_agent_max_free(HcAgent *a) { return a->max_free; }
-void ts_agent_set_max_free(HcAgent *a, double n) { a->max_free = n; }
-double ts_agent_max_total(HcAgent *a) { return a->max_total; }
-void ts_agent_set_max_total(HcAgent *a, double n) { a->max_total = n; }
-double ts_agent_timeout(HcAgent *a) { return a->timeout; }
-void ts_agent_set_timeout(HcAgent *a, double ms) { a->timeout = ms; }
-TsString *ts_agent_scheduling(HcAgent *a) { return ts_str_new_lit(a->fifo ? "fifo" : "lifo"); }
-TsString *ts_agent_protocol(HcAgent *a) { return ts_str_new_lit(a->secure ? "https:" : "http:"); }
-double ts_agent_default_port(HcAgent *a) { return a->secure ? 443 : 80; }
-
-void ts_agent_set_scheduling(HcAgent *a, TsString *which) {
-  const char *w = tsi_cstr(which);
-  if (strcmp(w, "fifo") == 0) a->fifo = 1;
-  else if (strcmp(w, "lifo") == 0) a->fifo = 0;
-  else tsi_throw_named("TypeError", "The \"scheduling\" option is one of \"lifo\" and \"fifo\"");
-}
-
-// `agent.destroy()`: the idle connections close now, and the ones in use are
-// not kept once their request is done.
-void ts_agent_destroy(HcAgent *a) {
-  while (a->idle) {
-    HcConn *c = a->idle;
-    a->idle = c->next;
-    hc_shut(c->watch);
+// A connection for this origin, or NULL, the one most recently returned. The
+// reference travels to the caller.
+static void *hc_take(const char *key) {
+  for (HcConn **at = &hc_idle; *at; at = &(*at)->next) {
+    HcConn *c = *at;
+    if (strcmp(c->key, key) != 0) continue;
+    *at = c->next;
+    hc_idle_n--;
+    void *w = c->watch;
     free(c->key);
     free(c);
+    tsi_watch_unpark(w);
+    return w;
   }
-  a->idle_n = 0;
-}
-
-// A connection for this origin, or NULL. The reference travels to the caller.
-static void *hc_take(HcAgent *a, const char *key) {
-  HcConn **at = &a->idle;
-  HcConn **found = NULL;
-  while (*at) {
-    if (strcmp((*at)->key, key) == 0) {
-      found = at;
-      // Most recently returned first unless `fifo` asked for the one that
-      // has waited longest, which is the last on the list.
-      if (!a->fifo) break;
-    }
-    at = &(*at)->next;
-  }
-  if (!found) return NULL;
-  HcConn *c = *found;
-  *found = c->next;
-  a->idle_n--;
-  void *w = c->watch;
-  free(c->key);
-  free(c);
-  tsi_watch_unpark(w);
-  return w;
+  return NULL;
 }
 
 // An idle connection's peer closed it, or said something nobody asked for,
-// and either way it cannot carry another request: node's agent drops a free
-// socket on its `close`. Without this a connection the server had closed
-// stayed in the pool, a descriptor and its socket, until a request tried it
-// or the program ended.
+// and either way it cannot carry another request. Without this a connection
+// the server had closed stayed in the pool, a descriptor and its socket,
+// until a request tried it or the program ended.
 static void hc_idle_gone(void *ctx, TsWatch *w) {
-  HcAgent *a = ctx;
-  for (HcConn **at = &a->idle; *at; at = &(*at)->next) {
+  (void)ctx;
+  for (HcConn **at = &hc_idle; *at; at = &(*at)->next) {
     HcConn *c = *at;
     if (c->watch != w) continue;
     *at = c->next;
-    a->idle_n--;
+    hc_idle_n--;
     free(c->key);
     free(c);
     hc_shut(w);
@@ -288,13 +142,10 @@ static void hc_idle_gone(void *ctx, TsWatch *w) {
 //
 // An idle socket is parked rather than read, registered without keeping the
 // loop up, so the pool does not keep a program alive and still hears its peer
-// close. What it does keep is a descriptor, which is why there is a bound: a client talking to many origins would otherwise hold one per origin
-// for as long as it ran.
-static void hc_keep(HcAgent *a, const char *key, void *watch) {
-  if (!a->keep_alive || !(a->max_free > 0)) {
-    hc_shut(watch);
-    return;
-  }
+// close. What it does keep is a descriptor, which is why there is a bound: a
+// client talking to many origins would otherwise hold one per origin for as
+// long as it ran.
+static void hc_keep(const char *key, void *watch) {
   HcConn *c = malloc(sizeof *c);
   char *k = c ? strdup(key) : NULL;
   if (!c || !k) {
@@ -303,62 +154,31 @@ static void hc_keep(HcAgent *a, const char *key, void *watch) {
     hc_shut(watch);
     return;
   }
+  hc_thread_state();
   c->watch = watch;
   c->key = k;
-  c->next = a->idle;
-  a->idle = c;
-  a->idle_n++;
-  tsi_watch_park(watch, hc_idle_gone, a);
-  while ((double)a->idle_n > a->max_free) {
+  c->next = hc_idle;
+  hc_idle = c;
+  hc_idle_n++;
+  tsi_watch_park(watch, hc_idle_gone, NULL);
+  while (hc_idle_n > HC_MAX_IDLE) {
     // The oldest, which is the one at the end.
-    HcConn **at = &a->idle;
+    HcConn **at = &hc_idle;
     while ((*at)->next) at = &(*at)->next;
     HcConn *old = *at;
     *at = NULL;
-    a->idle_n--;
+    hc_idle_n--;
     hc_shut(old->watch);
     free(old->key);
     free(old);
   }
 }
 
-static HcOrigin *hc_origin(HcAgent *a, const char *key) {
-  for (HcOrigin *o = a->origins; o; o = o->next) {
-    if (strcmp(o->key, key) == 0) return o;
-  }
-  HcOrigin *o = calloc(1, sizeof *o);
-  char *k = o ? strdup(key) : NULL;
-  if (!o || !k) trap("out of memory keying a connection pool");
-  o->key = k;
-  o->next = a->origins;
-  a->origins = o;
-  return o;
-}
-
 // --------------------------------------------------------------- the request
-
-// How a connection is opened, as a pointer rather than as a call by name. See
-// the note at the top of this file.
-typedef TsPromise *(*HcOpen)(const char *host, int32_t port, int32_t secure,
-                             void *user);
 
 typedef struct HcReq {
   int32_t rc;
-  // Program-visible as `http.ClientRequest`, which is the same object under
-  // node's own surface: `fetch` settles a promise and this emits, and nothing
-  // else about it differs.
-  int32_t kind;
   TsPromise *out;
-  // Where the answer goes when it is not a promise. A request the program was
-  // handed reports through these, and `hc_hand_over` and `hc_fail` are the two
-  // places that choose.
-  TsListener *on_response;
-  TsListener *on_error;
-  // Whether `end` has been called, so that a second is a no-op rather than a
-  // second request.
-  int32_t sent;
-  // The body a program wrote with `write`, held until `end` sends it.
-  TsArray *pending_body;
   // The socket, one reference, or NULL before it is opened.
   void *watch;
 
@@ -367,8 +187,6 @@ typedef struct HcReq {
   int32_t port;
   int32_t secure;
   char key[320];
-  HcOpen open;
-  void *open_user;
 
   // The request bytes, whole, so that a pooled connection the peer closed
   // before it answered can be written again on a fresh one.
@@ -457,14 +275,6 @@ typedef struct HcReq {
   // same flag for the same reason.
   int32_t reading;
   int64_t got;
-  // Whether a failure is reported in node's words or in this file's.
-  //
-  // Node's `fetch` rejects with `TypeError: fetch failed` whatever went wrong
-  // and puts the detail on `cause`; node's `http.request` emits the real one,
-  // `connect ECONNREFUSED 127.0.0.1:1`. A connection that could not be opened
-  // carries the socket layer's error as that `cause`; a failure after it has
-  // no error of its own to carry.
-  int32_t wrapped;
   // Whether this connection came off the pool, which decides what an end of
   // stream before the head means: on a fresh connection the server hung up,
   // and on a reused one the keep-alive timer ran out between the last
@@ -473,50 +283,9 @@ typedef struct HcReq {
   // Where a redirect points, owned, or NULL.
   char *location;
 
-  // Node's own client's options, each read where the request is made and
-  // applied when it is sent. `agent` is the pool this request's connection
-  // comes from and goes back to, one reference, or NULL for `agent: false`,
-  // a connection of the request's own that the head says to `close`; `keep`
-  // is whether the head says keep-alive at all, which is the agent's policy.
-  // `counted` says the origin's count of connections in use includes this
-  // request, and `queue_next` links a request waiting for one. `send_host`
-  // is `setHost`. `auth` is the
-  // `Authorization` field `options.auth` writes, owned. `timeout` is the idle
-  // time after which `timeout` fires, and `timer` the one armed for it.
-  HcAgent *agent;
-  int32_t counted;
-  char counted_key[320];
-  // `destroy` was called, and `finish` has fired: the two readings node's
-  // request has beside `sent`.
-  int32_t destroyed;
-  int32_t finished;
-  // `setNoDelay` and `setSocketKeepAlive`, kept until the connection is
-  // open where they were called before it was.
-  int32_t no_delay_set;
-  int32_t no_delay;
-  int32_t keep_alive_set;
-  int32_t keep_alive_on;
-  double keep_alive_delay;
-  int32_t queued;
-  struct HcReq *queue_next;
-  int32_t keep;
-  int32_t send_host;
-  // Whether the `Host` row in `headers` is the one this client added, so
-  // `setHost: false` can take it out and a redirect can rewrite it.
-  int32_t host_added;
-  TsString *auth;
-  double timeout;
-  TsPromise *timer;
-  TsListener *on_timeout;
-  TsListener *on_close;
-  TsListener *on_finish;
-  // `https.request`'s own context and the name it verifies against, where the
-  // options gave either; the shared client context otherwise. Owned.
-  void *tls_ctx;
-  TsString *servername;
   // A chunked body's trailer section, which the decoder leaves unconsumed,
-  // gathered until its blank line so it is read into the response rather
-  // than left on a connection the next request would read it off.
+  // gathered until its blank line so it is taken off the connection rather
+  // than left where the next response would be read from.
   char *trailer_buf;
   size_t trailer_len;
   int32_t trailing;
@@ -528,28 +297,7 @@ static void hc_unwatch(HcReq *r) {
   tsi_signal_unwatch(r->signal, r);
 }
 
-static void hc_uncount(HcReq *r);
-
-static void hc_timer_cancel(HcReq *r) {
-  if (!r->timer) return;
-  tsi_timer_cancel(r->timer);
-  ts_promise_drop(r->timer);
-  r->timer = NULL;
-}
-
 static void hc_req_free(HcReq *r) {
-  tsi_listeners_free(&r->on_response);
-  tsi_listeners_free(&r->on_error);
-  tsi_listeners_free(&r->on_timeout);
-  tsi_listeners_free(&r->on_close);
-  tsi_listeners_free(&r->on_finish);
-  hc_timer_cancel(r);
-  hc_uncount(r);
-  if (r->agent) ts_agent_drop(r->agent);
-  if (r->auth) ts_str_drop(r->auth);
-  if (r->tls_ctx) ts_tlsctx_drop(r->tls_ctx);
-  if (r->servername) ts_str_drop(r->servername);
-  if (r->pending_body) ts_array_drop(r->pending_body);
   hc_unwatch(r);
   if (r->signal) ts_signal_drop(r->signal);
   if (r->watch) ts_watch_drop(r->watch);
@@ -578,50 +326,6 @@ static void hc_drop(HcReq *r) {
 }
 
 static void hc_start(HcReq *r);
-static void hc_use_agent(HcReq *r, HcAgent *a);
-static void hc_apply_socket_options(HcReq *r);
-static void hc_host_row(HcReq *r);
-
-// A request that was waiting for a connection under `maxSockets` and is no
-// longer waiting, because it got one or because it was given up on.
-static void hc_unqueue(HcReq *r) {
-  if (!r->queued || !r->agent) return;
-  HcOrigin *o = hc_origin(r->agent, r->key);
-  HcReq **at = &o->queue_head;
-  while (*at && *at != r) at = &(*at)->queue_next;
-  if (*at) {
-    *at = r->queue_next;
-    if (o->queue_tail == r) {
-      o->queue_tail = NULL;
-      for (HcReq *q = o->queue_head; q; q = q->queue_next) o->queue_tail = q;
-    }
-  }
-  r->queued = 0;
-  r->queue_next = NULL;
-  hc_drop(r);
-}
-
-// The connection this request was counted under is no longer its own: the
-// origin's count goes down and the request waiting longest for that origin,
-// or for any origin where the bound was the total, starts.
-static void hc_uncount(HcReq *r) {
-  if (!r->counted) return;
-  r->counted = 0;
-  HcAgent *a = r->agent;
-  if (!a) return;
-  a->active_n--;
-  HcOrigin *o = hc_origin(a, r->counted_key);
-  if (o->active > 0) o->active--;
-  HcReq *next = o->queue_head;
-  if (!next) {
-    for (HcOrigin *each = a->origins; each && !next; each = each->next) next = each->queue_head;
-  }
-  if (!next) return;
-  hc_dup(next);
-  hc_unqueue(next);
-  hc_start(next);
-  hc_drop(next);
-}
 
 // One step of the sequence, holding the request and the promise it waits on.
 // The shape is `http2.c`'s `chain` and for the same reason: a resume runs in a
@@ -655,12 +359,11 @@ static void hc_chain(HcReq *r, TsPromise *p, void (*resume)(void *)) {
 // the body is. A request that has done both is finished and every callback
 // still in flight for it returns at once.
 static int hc_live(const HcReq *r) {
-  return r->out != NULL || tsi_listening(r->on_response) ||
-         tsi_listening(r->on_error) || (r->res != NULL && !r->body_done);
+  return r->out != NULL || (r->res != NULL && !r->body_done);
 }
 
-// The failure a caller sees, in the words the surface it was asked through
-// would have used. See `wrapped` above.
+// The failure a caller sees, which is node's `TypeError: fetch failed`
+// whatever went wrong, the detail on its `cause`.
 //
 // Where the response has already been handed over there is no promise left to
 // reject, and the failure belongs to the body: whatever parked on it rejects
@@ -668,7 +371,6 @@ static int hc_live(const HcReq *r) {
 // response that never came.
 static void hc_fail(HcReq *r, const char *why);
 static void hc_stop_filling(HcReq *r);
-static void hc_listeners_done(HcReq *r);
 
 // The signal fired. Everything in flight fails with the reason the program
 // gave, which is the program's own `Error` rather than a message this file
@@ -677,12 +379,10 @@ static void hc_listeners_done(HcReq *r);
 static void hc_aborted(void *ctx) {
   HcReq *r = ctx;
   r->watching = 0;
-  hc_unqueue(r);
   if (r->watch) {
     hc_shut(r->watch);
     r->watch = NULL;
   }
-  hc_uncount(r);
   void *reason = ts_signal_reason(r->signal);
   if (r->out) {
     if (reason) {
@@ -692,18 +392,6 @@ static void hc_aborted(void *ctx) {
     }
     ts_promise_drop(r->out);
     r->out = NULL;
-    return;
-  }
-  // Node's own client reports it as an `error` carrying an `AbortError`: the
-  // reason goes on that error's `cause` there, and there is no `cause` here,
-  // so what the listener gets is the name and node's message.
-  if (!r->wrapped && !r->handed && tsi_listening(r->on_error)) {
-    if (reason && tsi_error_ops) tsi_error_ops->drop(reason);
-    r->body_done = 1;
-    hc_timer_cancel(r);
-    tsi_emit_error(&r->on_error, tsi_error_named("AbortError", "The operation was aborted"));
-    tsi_emit0(&r->on_close);
-    hc_listeners_done(r);
     return;
   }
   // Past the hand-over, so the failure belongs to the body: whatever parked on
@@ -728,17 +416,6 @@ static void hc_aborted(void *ctx) {
   hc_stop_filling(r);
 }
 
-// A request that has failed or finished is terminal, so the listeners go with
-// it: a listener that captured the request it is on is a cycle, and this is
-// what breaks it, exactly as a socket's `end` does.
-static void hc_listeners_done(HcReq *r) {
-  tsi_listeners_free(&r->on_response);
-  tsi_listeners_free(&r->on_error);
-  tsi_listeners_free(&r->on_timeout);
-  tsi_listeners_free(&r->on_close);
-  tsi_listeners_free(&r->on_finish);
-}
-
 static void hc_fail_caused(HcReq *r, const char *why, void *cause);
 
 static void hc_fail(HcReq *r, const char *why) { hc_fail_caused(r, why, NULL); }
@@ -747,14 +424,12 @@ static void hc_fail(HcReq *r, const char *why) { hc_fail_caused(r, why, NULL); }
 // with `fetch failed` and carries it as the `cause`, as node's does.
 static void hc_fail_caused(HcReq *r, const char *why, void *cause) {
   hc_unwatch(r);
-  hc_unqueue(r);
   if (r->watch) {
     hc_shut(r->watch);
     r->watch = NULL;
   }
-  hc_uncount(r);
   if (r->out) {
-    void *err = tsi_error_named("TypeError", r->wrapped ? "fetch failed" : why);
+    void *err = tsi_error_named("TypeError", "fetch failed");
     if (err && cause) {
       tsi_error_set_cause(err, cause);
       cause = NULL;
@@ -769,26 +444,7 @@ static void hc_fail_caused(HcReq *r, const char *why, void *cause) {
     r->out = NULL;
     return;
   }
-  // Node's own surface reports a failure as an `error` event rather than as a
-  // rejection, and a request that never got an answer has nothing else to
-  // report through. A request whose response is already out is past this: its
-  // failure belongs to the body below.
   if (cause && tsi_error_ops) tsi_error_ops->drop(cause);
-  if (!r->handed && tsi_listening(r->on_error)) {
-    r->body_done = 1;
-    hc_timer_cancel(r);
-    // The error is handed over rather than lent, which is what every other
-    // emitter here does: `net.c` and `dgram.c` both pass `tsi_error_new`
-    // straight in and let the listener keep what it wants. Dropping it after
-    // releases a reference nobody took, which is a use after free the moment
-    // a listener holds on to it.
-    tsi_emit_error(&r->on_error, tsi_error_new(why));
-    // `close` follows `error`, which is node's order for a request that
-    // failed before it was answered.
-    tsi_emit0(&r->on_close);
-    hc_listeners_done(r);
-    return;
-  }
   if (!r->res || r->body_done) return;
   r->body_done = 1;
   TsStream *st = r->sink;
@@ -941,26 +597,23 @@ static void hc_render(HcReq *r, const char *path, size_t path_len,
     }
   }
   int head = r->method->len == 4 && memcmp(m, "HEAD", 4) == 0;
-  const char *conn_text = conn ? NULL : (head || !r->keep ? "close" : "keep-alive");
+  const char *conn_text = conn ? NULL : (head ? "close" : "keep-alive");
 
-  // `fetch` writes the connection's own fields before the program's, folded,
-  // and `http.request` writes them after, capitalised. Neither order is
-  // required by anything; both are what node does and both are visible to a
-  // server that echoes what it was sent.
-  if (r->wrapped) {
-    hc_puts(a, "host: ");
-    hc_puts(a, r->host);
-    // The port only where it is not the scheme's, which is what the URL
-    // serialisation drops and what node writes.
-    if (r->port != (r->secure ? 443 : 80)) {
-      hc_puts(a, ":");
-      hc_put_uint(a, (uint64_t)r->port);
-    }
-    hc_puts(a, "\r\nconnection: ");
-    if (conn_text) hc_puts(a, conn_text);
-    else hc_put(a, conn, conn_len);
-    hc_puts(a, "\r\n");
+  // The connection's own fields go before the program's, folded. Nothing
+  // requires the order; it is what node does, and a server that echoes what
+  // it was sent can see it.
+  hc_puts(a, "host: ");
+  hc_puts(a, r->host);
+  // The port only where it is not the scheme's, which is what the URL
+  // serialisation drops and what node writes.
+  if (r->port != (r->secure ? 443 : 80)) {
+    hc_puts(a, ":");
+    hc_put_uint(a, (uint64_t)r->port);
   }
+  hc_puts(a, "\r\nconnection: ");
+  if (conn_text) hc_puts(a, conn_text);
+  else hc_put(a, conn, conn_len);
+  hc_puts(a, "\r\n");
 
   // Which of the four defaults below the program has already written. Node
   // sends the program's value for each and its own only where there is none,
@@ -978,14 +631,7 @@ static void hc_render(HcReq *r, const char *path, size_t path_len,
     const char *value;
     size_t nlen, vlen;
     tsi_headers_at(r->headers, i, &name, &nlen, &value, &vlen);
-    // `fetch` writes `host` itself, first; node's client keeps the row where
-    // the program or the call put it.
-    if (r->wrapped ? hc_reserved(name, nlen)
-                   : (hc_fold_eq(name, nlen, "connection") ||
-                      hc_fold_eq(name, nlen, "content-length") ||
-                      hc_fold_eq(name, nlen, "transfer-encoding"))) {
-      continue;
-    }
+    if (hc_reserved(name, nlen)) continue;
     if (hc_fold_eq(name, nlen, "content-type")) typed = 1;
     if (hc_fold_eq(name, nlen, "accept")) wrote_accept = 1;
     else if (hc_fold_eq(name, nlen, "accept-language")) wrote_language = 1;
@@ -1000,49 +646,37 @@ static void hc_render(HcReq *r, const char *path, size_t path_len,
   const char *body = NULL;
   int64_t body_len = hc_body_len(r, &body);
 
-  if (r->wrapped) {
-    // What the Fetch standard calls extracting a body, which gives each kind
-    // its own media type: a string `text/plain;charset=UTF-8`, a
-    // `URLSearchParams` the form encoding, and bytes and a stream none at all.
-    // It goes on the list after whatever the program wrote, which is where
-    // node puts it, and a program that wrote its own keeps it.
-    if (!typed && r->form) {
-      hc_puts(a,
-              "content-type: application/x-www-form-urlencoded;charset=UTF-8\r\n");
-    } else if (!typed && r->body_str) {
-      hc_puts(a, "content-type: text/plain;charset=UTF-8\r\n");
-    }
-    // Four defaults and one that is always sent. Each of the four is skipped
-    // where the program wrote its own, which is node's rule and not this
-    // file's guess; `sec-fetch-mode` goes out either way, exactly as node's
-    // does.
-    if (!wrote_accept) hc_puts(a, "accept: */*\r\n");
-    if (!wrote_language) hc_puts(a, "accept-language: *\r\n");
-    hc_puts(a, "sec-fetch-mode: cors\r\n");
-    if (!wrote_agent) hc_puts(a, "user-agent: node\r\n");
-    if (!wrote_encoding) hc_puts(a, "accept-encoding: gzip, deflate\r\n");
-  } else {
-    // Node's own client adds none of the five above and no media type: a
-    // request carries what the program set and nothing else. `Host` and an
-    // `auth`'s `Authorization` are rows of the head already, written above
-    // with the rest.
-    hc_puts(a, "Connection: ");
-    if (conn_text) hc_puts(a, conn_text);
-    else hc_put(a, conn, conn_len);
-    hc_puts(a, "\r\n");
+  // What the Fetch standard calls extracting a body, which gives each kind
+  // its own media type: a string `text/plain;charset=UTF-8`, a
+  // `URLSearchParams` the form encoding, and bytes and a stream none at all.
+  // It goes on the list after whatever the program wrote, which is where
+  // node puts it, and a program that wrote its own keeps it.
+  if (!typed && r->form) {
+    hc_puts(a,
+            "content-type: application/x-www-form-urlencoded;charset=UTF-8\r\n");
+  } else if (!typed && r->body_str) {
+    hc_puts(a, "content-type: text/plain;charset=UTF-8\r\n");
   }
+  // Four defaults and one that is always sent. Each of the four is skipped
+  // where the program wrote its own, which is node's rule and not this
+  // file's guess; `sec-fetch-mode` goes out either way, exactly as node's
+  // does.
+  if (!wrote_accept) hc_puts(a, "accept: */*\r\n");
+  if (!wrote_language) hc_puts(a, "accept-language: *\r\n");
+  hc_puts(a, "sec-fetch-mode: cors\r\n");
+  if (!wrote_agent) hc_puts(a, "user-agent: node\r\n");
+  if (!wrote_encoding) hc_puts(a, "accept-encoding: gzip, deflate\r\n");
 
   // A stream has no length to declare, so it is framed a chunk at a time and
   // the head says so. Everything else has one.
   if (r->body_stream) {
-    hc_puts(a, r->wrapped ? "transfer-encoding: chunked\r\n\r\n"
-                          : "Transfer-Encoding: chunked\r\n\r\n");
+    hc_puts(a, "transfer-encoding: chunked\r\n\r\n");
     return;
   }
   // No field at all where there is no body, which is what node writes: a `GET`
   // carries neither the length nor a zero.
   if (body) {
-    hc_puts(a, r->wrapped ? "content-length: " : "Content-Length: ");
+    hc_puts(a, "content-length: ");
     hc_put_uint(a, (uint64_t)body_len);
     hc_puts(a, "\r\n");
   }
@@ -1067,13 +701,6 @@ static void hc_adopt(HcReq *r, const TsUrlParts *parts, TsUrl *keep) {
            r->host, r->port);
   if (r->url) ts_str_drop(r->url);
   r->url = tsi_url_parts_href(keep);
-  if (r->host_added) {
-    TsString *name = ts_str_new_lit("host");
-    ts_headers_delete(r->headers, name);
-    ts_str_drop(name);
-    r->host_added = 0;
-    hc_host_row(r);
-  }
   hc_render(r, parts->path, parts->path_len, parts->query, parts->query_len);
   tsi_url_parts_free(keep);
 }
@@ -1085,29 +712,6 @@ static void hc_read_settled(void *p);
 static void hc_start(HcReq *r);
 static void hc_finish(HcReq *r);
 static void hc_redirect(HcReq *r);
-
-// `timeout`: nothing has moved on the connection for the time the options
-// gave. Node fires it and does nothing else, the request going on until the
-// program destroys it, which is what a `timeout` listener is for.
-static void hc_timed_out(void *p) {
-  HcStep *s = p;
-  HcReq *r = s->r;
-  if (r->timer != s->p) return;
-  ts_promise_drop(r->timer);
-  r->timer = NULL;
-  if (!hc_live(r) || r->body_done) return;
-  tsi_emit0(&r->on_timeout);
-}
-
-// Something moved, so the idle clock starts again. Node's socket timeout is
-// exactly this: rearmed by every read and write, fired by their absence.
-static void hc_activity(HcReq *r) {
-  if (!(r->timeout > 0) || r->wrapped) return;
-  hc_timer_cancel(r);
-  TsPromise *t = ts_timer(r->timeout);
-  r->timer = t;
-  hc_chain(r, t, hc_timed_out);
-}
 
 static void hc_send(HcReq *r) {
   TsPromise *p = ts_socket_write(r->watch, r->outbuf);
@@ -1135,8 +739,6 @@ static int hc_retry(HcReq *r) {
   ts_watch_drop(r->watch);
   r->watch = NULL;
   r->reused = 0;
-  // Counted still: the connection was this request's turn and the fresh one
-  // is the same turn.
   hc_start(r);
   return 1;
 }
@@ -1215,12 +817,6 @@ static void hc_written(void *p) {
     hc_pull(r);
     return;
   }
-  hc_activity(r);
-  // Node's `finish`: the request is on the wire, whatever comes back.
-  if (!r->wrapped) {
-    r->finished = 1;
-    tsi_emit0(&r->on_finish);
-  }
   hc_read(r);
 }
 
@@ -1263,7 +859,7 @@ static int hc_trailers(HcReq *r, const char *p, size_t n) {
   r->trailer_len += n;
   size_t section = 0;
   int scanned = tsi_trailers_scan(r->trailer_buf, r->trailer_len, &section);
-  if (scanned < 0 || (scanned > 0 && !tsi_msg_take_trailers(r->res, r->trailer_buf, section))) {
+  if (scanned < 0 || (scanned > 0 && !tsi_trailers_valid(r->trailer_buf, section))) {
     hc_fail(r, "the server's trailers are malformed");
     return 0;
   }
@@ -1319,7 +915,6 @@ static TsPromise *hc_body_cancel(void *source) {
     hc_shut(r->watch);
     r->watch = NULL;
   }
-  hc_uncount(r);
   hc_unwatch(r);
   if (r->res) {
     TsMessage *res = r->res;
@@ -1365,46 +960,20 @@ static TsStream *hc_client_body_stream(void *owner, TsMessage *m) {
   return st;
 }
 
-// `res.destroy()`: the rest of the body is not wanted and the connection
-// goes with it, which is what cancelling the body stream does.
-static void hc_client_destroy(void *owner, TsMessage *m) {
-  HcReq *r = owner;
-  (void)m;
-  TsPromise *p = hc_body_cancel(r);
-  if (p) ts_promise_drop(p);
-}
-
 static const TsBodyOps hc_body_ops = {hc_client_await_body,
-                                      hc_client_body_stream,
-                                      hc_client_destroy};
+                                      hc_client_body_stream};
 
 // The response, handed to whoever called `fetch`. From here the body is still
 // arriving and the message says so, which is what lets `text()` park and
 // `body` stream.
 static void hc_hand_over(HcReq *r) {
-  if (r->handed || (!r->out && !tsi_listening(r->on_response))) return;
+  if (r->handed || !r->out) return;
   r->handed = 1;
   // A reference for the pointer the message is about to hold, released by
   // `hc_stop_filling`. See `filling` above for what its absence cost.
   r->filling = 1;
   hc_dup(r);
   tsi_msg_set_filler(r->res, r, &hc_body_ops);
-  if (!r->out) {
-    // Node's own surface, where the answer is an event rather than a value.
-    // The listener registers for the body and returns, exactly as a request
-    // listener on the server does, and the body is handed over after that.
-    // `res.socket` is a view over the connection, closed with the response:
-    // the connection may go back to the pool and serve another.
-    TsMessage *res = r->res;
-    if (r->watch && !res->socket) {
-      res->socket = tsi_watch_view(tsi_watch_fd(r->watch));
-      res->socket_drop = ts_watch_drop;
-    }
-    ts_msg_dup(res);
-    tsi_emit1(&r->on_response, res);
-    ts_msg_drop(res);
-    return;
-  }
   ts_msg_dup(r->res);
   tsi_promise_settle_ptr(r->out, r->res);
   ts_promise_drop(r->out);
@@ -1573,7 +1142,6 @@ static void hc_read_settled(void *p) {
   HcReq *r = s->r;
   r->reading = 0;
   if (!hc_live(r)) return;
-  hc_activity(r);
   if (tsi_promise_state(s->p) == 2) {
     if (!r->res && hc_retry(r)) return;
     hc_fail(r, "the connection closed before the response was complete");
@@ -1654,17 +1222,15 @@ static void hc_finish(HcReq *r) {
     }
   }
   r->body_done = 1;
-  hc_timer_cancel(r);
 
   if (r->watch) {
-    if (r->keep_alive && r->keep && r->agent) {
-      hc_keep(r->agent, r->key, r->watch);
+    if (r->keep_alive) {
+      hc_keep(r->key, r->watch);
     } else {
       hc_shut(r->watch);
     }
     r->watch = NULL;
   }
-  hc_uncount(r);
 
   // The head may not have been handed over yet: a coded body is held until it
   // is whole, and so is a response nothing has settled because the head and
@@ -1675,24 +1241,8 @@ static void hc_finish(HcReq *r) {
   TsMessage *res = r->res;
   r->res = NULL;
   tsi_msg_set_filler(res, NULL, NULL);
-  if (res->socket) tsi_watch_view_closed(res->socket);
   tsi_msg_body_done(res);
-  // Node's own surface reads a body through `data` and `end`, and the
-  // listeners were registered when `response` fired. This is the same handover
-  // the server does after its request listener returns.
-  // The listener may have been a `once`, which is what a callback written
-  // at the call is, so what says node's surface took the answer is that it
-  // was handed over with no promise to settle.
-  if (!r->wrapped && r->handed) {
-    tsi_msg_deliver_body(res, 1);
-  }
   ts_msg_drop(res);
-  // The request is over on node's surface: `close` is its last event, and
-  // the listeners go with it for the reason `hc_fail` frees them.
-  if (!r->wrapped) {
-    tsi_emit0(&r->on_close);
-    hc_listeners_done(r);
-  }
   hc_stop_filling(r);
 }
 
@@ -1758,13 +1308,12 @@ static void hc_redirect(HcReq *r) {
   snprintf(was, sizeof was, "%s", r->key);
   hc_adopt(r, &parts, keep);
   if (r->watch && strcmp(was, r->key) != 0) {
-    if (keep_it && r->agent) {
-      hc_keep(r->agent, was, r->watch);
+    if (keep_it) {
+      hc_keep(was, r->watch);
     } else {
       hc_shut(r->watch);
     }
     r->watch = NULL;
-    hc_uncount(r);
   }
   hc_start(r);
 }
@@ -1776,35 +1325,14 @@ static void hc_connected(void *p) {
   HcReq *r = s->r;
   if (!hc_live(r)) return;
   if (tsi_promise_state(s->p) == 2) {
-    // The socket layer's message is node's for `http.request`, which is what
-    // that surface reports: `connect ECONNREFUSED 127.0.0.1:1` says what
-    // happened and where. `fetch` says `fetch failed` instead, so the error
-    // already made is dropped rather than forwarded.
-    void *err = ts_promise_take_error(s->p);
-    if (err && !r->wrapped) {
-      if (r->out) {
-        tsi_promise_reject_owned(r->out, err);
-        ts_promise_drop(r->out);
-        r->out = NULL;
-        return;
-      }
-      if (tsi_listening(r->on_error)) {
-        r->body_done = 1;
-        hc_timer_cancel(r);
-        tsi_emit_error(&r->on_error, err);
-        tsi_emit0(&r->on_close);
-        hc_listeners_done(r);
-        return;
-      }
-    }
-    hc_fail_caused(r, "the connection could not be opened", err);
+    hc_fail_caused(r, "the connection could not be opened",
+                   ts_promise_take_error(s->p));
     return;
   }
   uint64_t bits = ts_promise_take_value(s->p);
   void *w = NULL;
   memcpy(&w, &bits, sizeof w);
   r->watch = w;
-  hc_apply_socket_options(r);
   hc_send(r);
 }
 
@@ -1826,62 +1354,59 @@ static int hc_bad_port(int32_t port) {
   return 0;
 }
 
+// The connector, and the one function in this file that names anything in
+// `tls.c`.
+//
+// One context for every request a thread makes: the trust anchors are the
+// platform's and are read once, and building a second would read them again.
+//
+// Declared here rather than in a header so that the reference is visible where
+// the rule about it is written.
+void *ts_tlsctx_new(TsString *cert, TsString *key, TsString *ca, TsString *alpn,
+                    int32_t reject_unauthorized, int32_t server);
+TsPromise *tsi_tls_connect(TsString *host, double port, void *ctx,
+                           TsString *servername);
+
+static TsPromise *hc_open(HcReq *r) {
+  TsString *h = ts_str_new_lit(r->host);
+  TsPromise *p;
+  if (!r->secure) {
+    p = ts_connect_async(h, (double)r->port);
+  } else {
+    if (!hc_tls_ctx) {
+      hc_thread_state();
+      TsString *alpn = ts_str_new_lit("http/1.1");
+      hc_tls_ctx = ts_tlsctx_new(NULL, NULL, NULL, alpn, 1, 0);
+      ts_str_drop(alpn);
+    }
+    p = tsi_tls_connect(h, (double)r->port, hc_tls_ctx, h);
+  }
+  ts_str_drop(h);
+  return p;
+}
+
 static void hc_start(HcReq *r) {
-  if (r->wrapped && hc_bad_port(r->port)) {
+  if (hc_bad_port(r->port)) {
     hc_fail_caused(r, "bad port", tsi_error_new("bad port"));
     return;
   }
-  hc_activity(r);
-  HcAgent *a = r->agent;
-  if (a && !r->counted) {
-    // `maxSockets` and `maxTotalSockets`: a request past either waits its
-    // turn, and `hc_uncount` is what gives it one.
-    HcOrigin *o = hc_origin(a, r->key);
-    if ((double)o->active >= a->max_sockets || (double)a->active_n >= a->max_total) {
-      if (!r->queued) {
-        r->queued = 1;
-        r->queue_next = NULL;
-        hc_dup(r);
-        if (o->queue_tail) o->queue_tail->queue_next = r;
-        else o->queue_head = r;
-        o->queue_tail = r;
-      }
-      return;
-    }
-    o->active++;
-    a->active_n++;
-    r->counted = 1;
-    snprintf(r->counted_key, sizeof r->counted_key, "%s", r->key);
-  }
-  if (!r->watch && a) {
-    void *pooled = hc_take(a, r->key);
+  if (!r->watch) {
+    void *pooled = hc_take(r->key);
     if (pooled) {
       r->watch = pooled;
       r->reused = 1;
     }
   }
   if (r->watch) {
-    hc_apply_socket_options(r);
     hc_send(r);
     return;
   }
-  TsPromise *p = r->open(r->host, r->port, r->secure, r->open_user);
+  TsPromise *p = hc_open(r);
   hc_chain(r, p, hc_connected);
   ts_promise_drop(p);
 }
 
-// The plain connector, which is the socket layer's and nothing more.
-static TsPromise *hc_open_plain(const char *host, int32_t port, int32_t secure,
-                                void *user) {
-  (void)secure;
-  (void)user;
-  TsString *h = ts_str_new_lit(host);
-  TsPromise *p = ts_connect_async(h, (double)port);
-  ts_str_drop(h);
-  return p;
-}
-
-// One request, whatever opened its connection.
+// One request.
 //
 // A helper borrows its arguments, so everything kept past the call is duped
 // here: the method, the headers and the body all outlive it, a redirect being
@@ -1889,24 +1414,19 @@ static TsPromise *hc_open_plain(const char *host, int32_t port, int32_t secure,
 static TsPromise *hc_request(TsString *url, TsString *method, void *headers,
                              TsString *body_str, TsArray *body_bytes,
                              void *body_stream, int32_t form, int32_t follow,
-                             void *signal, HcOpen open, void *user,
-                             int32_t allow_tls, int32_t wrapped) {
+                             void *signal) {
   TsPromise *out = tsi_promise_for(&ts_elem_msg);
   TsUrlParts parts;
   TsUrl *keep = NULL;
   int32_t ok = tsi_url_parts(url, NULL, &parts, &keep);
-  if (ok != 1 || (parts.secure && !allow_tls)) {
+  if (ok != 1) {
     if (keep) tsi_url_parts_free(keep);
     // The one failure node words differently: a URL that will not parse is
     // named at the point of the call rather than wrapped, because nothing was
     // fetched for it to have failed at, and node quotes the input back.
     char msg[320];
-    if (ok != 1) {
-      snprintf(msg, sizeof msg, "Failed to parse URL from %s",
-               url ? tsi_cstr(url) : "");
-    } else {
-      snprintf(msg, sizeof msg, "this request cannot be made over https");
-    }
+    snprintf(msg, sizeof msg, "Failed to parse URL from %s",
+             url ? tsi_cstr(url) : "");
     void *err = tsi_error_named("TypeError", msg);
     if (err) {
       tsi_promise_reject_owned(out, err);
@@ -1920,11 +1440,6 @@ static TsPromise *hc_request(TsString *url, TsString *method, void *headers,
   r->rc = 1;
   r->out = out;
   ts_promise_dup(out);
-  r->wrapped = wrapped;
-  r->send_host = 1;
-  hc_use_agent(r, ts_agent_global(1));
-  r->open = open;
-  r->open_user = user;
   r->follow = follow;
   r->clen = -1;
   r->method = method;
@@ -1979,518 +1494,6 @@ static TsPromise *hc_request(TsString *url, TsString *method, void *headers,
   return out;
 }
 
-// ------------------------------------------------- node's own client surface
-//
-// `http.request` hands the program a request rather than a promise: it is
-// written into, ended, and answers through a `response` event. The object is
-// the same `HcReq` `fetch` drives, so the writer, the parser, the pool and the
-// redirect handling are all the one implementation and only the report differs.
-
-void ts_creq_dup(void *p) {
-  HcReq *r = p;
-  if (!r || r->rc == TS_RC_PERSISTENT) return;
-#ifdef TS_RC_CHECK
-  if (r->rc < 0) rc_fail("dup of a ClientRequest whose count is negative", r);
-  if (r->kind != TS_OBJ_CREQ)
-    rc_fail("dup of a ClientRequest with a corrupt kind, probably freed", r);
-#endif
-  r->rc++;
-}
-
-void ts_creq_drop(void *p) {
-  HcReq *r = p;
-  if (!r || r->rc == TS_RC_PERSISTENT) return;
-#ifdef TS_RC_CHECK
-  if (r->rc < 0) rc_fail("drop of a ClientRequest whose count is negative", r);
-  if (r->kind != TS_OBJ_CREQ)
-    rc_fail("drop of a ClientRequest with a corrupt kind, probably freed", r);
-#endif
-  hc_drop(r);
-}
-
-TS_ELEM_OPS(ts_elem_creq, void, ts_creq_dup, ts_creq_drop);
-
-// Node's `Host` row, written into the head rows when the request is made so
-// that `getHeaders` and `hasHeader` see it, as node's do: after the rows the
-// options gave and before anything set later. A program that wrote its own
-// keeps it.
-static void hc_host_row(HcReq *r) {
-  if (r->host_added || !r->send_host || !r->url) return;
-  if (tsi_headers_find(r->headers, "host", 4) >= 0) return;
-  TsUrlParts parts;
-  TsUrl *keep = NULL;
-  if (tsi_url_parts(r->url, NULL, &parts, &keep) != 1) {
-    if (keep) tsi_url_parts_free(keep);
-    return;
-  }
-  char value[300];
-  int v6 = memchr(parts.host, ':', parts.host_len) != NULL;
-  if (parts.port != (parts.secure ? 443 : 80)) {
-    snprintf(value, sizeof value, "%s%.*s%s:%d", v6 ? "[" : "", (int)parts.host_len, parts.host,
-             v6 ? "]" : "", parts.port);
-  } else {
-    snprintf(value, sizeof value, "%s%.*s%s", v6 ? "[" : "", (int)parts.host_len, parts.host,
-             v6 ? "]" : "");
-  }
-  tsi_url_parts_free(keep);
-  TsString *name = ts_str_new_lit("Host");
-  TsString *val = ts_str_new_lit(value);
-  ts_headers_append(r->headers, name, val);
-  ts_str_drop(name);
-  ts_str_drop(val);
-  r->host_added = 1;
-}
-
-// The request as it is being built, before anything is sent. Nothing is opened
-// here: `end` is what starts it, which is node's, and it is what lets a
-// program set a header on the line after the call.
-static HcReq *creq_new(TsString *url, TsString *method, void *headers,
-                       int32_t follow, HcOpen open, int32_t allow_tls) {
-  HcReq *r = calloc(1, sizeof *r);
-  if (!r) trap("out of memory starting an HTTP request");
-  r->rc = 1;
-  r->kind = TS_OBJ_CREQ;
-  r->open = open;
-  r->follow = follow;
-  r->clen = -1;
-  r->secure = allow_tls;
-  r->method = method ? method : ts_str_new_lit("GET");
-  if (method) ts_str_dup(method);
-  r->headers = ts_headers_copy(headers);
-  r->url = url;
-  ts_str_dup(url);
-  r->outbuf = ts_array_new(1, 0, NULL);
-  r->inbuf = ts_array_new(1, HC_READ, NULL);
-  r->send_host = 1;
-  hc_use_agent(r, ts_agent_global(allow_tls));
-  hc_host_row(r);
-  return r;
-}
-
-TsHeaders *ts_creq_headers(HcReq *r) {
-  ts_headers_dup(r->headers);
-  return r->headers;
-}
-
-void ts_creq_write(HcReq *r, TsString *chunk) {
-  if (!chunk || chunk->len == 0) return;
-  if (!r->pending_body) r->pending_body = ts_array_new(1, 0, NULL);
-  hc_put(r->pending_body, tsi_utf8(chunk), (size_t)chunk->len);
-}
-
-void ts_creq_write_bytes(HcReq *r, TsArray *chunk) {
-  if (!chunk || chunk->len == 0) return;
-  if (!r->pending_body) r->pending_body = ts_array_new(1, 0, NULL);
-  hc_put(r->pending_body, chunk->data, (size_t)chunk->len);
-}
-
-// `end`, which is what sends. A second is a no-op rather than a second
-// request, which is node's: a request is ended once.
-void ts_creq_end(HcReq *r) {
-  if (r->sent) return;
-  r->sent = 1;
-  if (r->pending_body) {
-    r->body_bytes = r->pending_body;
-    r->pending_body = NULL;
-  }
-  TsUrlParts parts;
-  TsUrl *keep = NULL;
-  int32_t ok = tsi_url_parts(r->url, NULL, &parts, &keep);
-  if (ok != 1 || (parts.secure && !r->secure)) {
-    if (keep) tsi_url_parts_free(keep);
-    hc_fail(r, ok != 1 ? "the URL could not be parsed"
-                       : "this request cannot be made over https");
-    return;
-  }
-  hc_adopt(r, &parts, keep);
-  // A signal already aborted is a request that never starts, as on `fetch`.
-  if (r->signal) {
-    if (tsi_signal_watch(r->signal, hc_aborted, r)) {
-      hc_aborted(r);
-      return;
-    }
-    r->watching = 1;
-  }
-  hc_start(r);
-}
-
-void ts_creq_end_str(HcReq *r, TsString *chunk) {
-  ts_creq_write(r, chunk);
-  ts_creq_end(r);
-}
-
-void ts_creq_end_bytes(HcReq *r, TsArray *chunk) {
-  ts_creq_write_bytes(r, chunk);
-  ts_creq_end(r);
-}
-
-// The program giving up on a request in flight, which node calls `destroy`,
-// and `abort` before that. The request answers itself, so calls chain.
-HcReq *ts_creq_destroy(HcReq *r) {
-  hc_dup(r);
-  r->destroyed = 1;
-  if (r->body_done && !r->out) return r;
-  hc_fail(r, "socket hang up");
-  return r;
-}
-
-void ts_creq_abort(HcReq *r) {
-  HcReq *kept = ts_creq_destroy(r);
-  hc_drop(kept);
-}
-
-// The socket options, kept until the connection is open and applied then,
-// and applied now to one that already is.
-static void hc_apply_socket_options(HcReq *r) {
-  if (!r->watch) return;
-  int fd = tsi_watch_fd(r->watch);
-  if (fd < 0) return;
-  if (r->no_delay_set) {
-    int v = r->no_delay ? 1 : 0;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &v, sizeof v);
-  }
-  if (r->keep_alive_set) {
-    int v = r->keep_alive_on ? 1 : 0;
-    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &v, sizeof v);
-#ifdef TCP_KEEPIDLE
-    if (v && r->keep_alive_delay > 0) {
-      int secs = (int)(r->keep_alive_delay / 1000);
-      if (secs < 1) secs = 1;
-      setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &secs, sizeof secs);
-    }
-#endif
-  }
-}
-
-void ts_creq_set_no_delay(HcReq *r, int32_t on) {
-  r->no_delay_set = 1;
-  r->no_delay = on;
-  hc_apply_socket_options(r);
-}
-
-void ts_creq_set_keep_alive(HcReq *r, int32_t on, double delay) {
-  r->keep_alive_set = 1;
-  r->keep_alive_on = on;
-  r->keep_alive_delay = delay;
-  hc_apply_socket_options(r);
-}
-
-// What the request was made to, as node spells it: the target with its
-// query, the method, the host with its port where it is not the scheme's,
-// and the scheme with its colon. Read off the URL, which `end` resolves the
-// options into, so before `end` they are what the call gave.
-static TsString *hc_url_part(HcReq *r, int which) {
-  TsUrlParts parts;
-  TsUrl *keep = NULL;
-  if (!r->url || tsi_url_parts(r->url, NULL, &parts, &keep) != 1) {
-    return ts_str_new_lit(which == 0 ? "/" : "");
-  }
-  TsString *out;
-  if (which == 0) {
-    char *buf = malloc(parts.path_len + parts.query_len + 1);
-    if (!buf) trap("out of memory reading a request's path");
-    memcpy(buf, parts.path, parts.path_len);
-    memcpy(buf + parts.path_len, parts.query, parts.query_len);
-    buf[parts.path_len + parts.query_len] = '\0';
-    out = ts_str_new_lit(buf);
-    free(buf);
-  } else if (which == 1) {
-    char *buf = malloc(parts.host_len + 1);
-    if (!buf) trap("out of memory reading a request's host");
-    memcpy(buf, parts.host, parts.host_len);
-    buf[parts.host_len] = '\0';
-    out = ts_str_new_lit(buf);
-    free(buf);
-  } else {
-    out = ts_str_new_lit(parts.secure ? "https:" : "http:");
-  }
-  tsi_url_parts_free(keep);
-  return out;
-}
-
-TsString *ts_creq_path(HcReq *r) { return hc_url_part(r, 0); }
-TsString *ts_creq_host(HcReq *r) { return hc_url_part(r, 1); }
-TsString *ts_creq_protocol(HcReq *r) { return hc_url_part(r, 2); }
-TsString *ts_creq_method(HcReq *r) {
-  ts_str_dup(r->method);
-  return r->method;
-}
-
-int32_t ts_creq_sent(HcReq *r) { return r->sent; }
-int32_t ts_creq_finished(HcReq *r) { return r->finished; }
-int32_t ts_creq_destroyed(HcReq *r) { return r->destroyed; }
-int32_t ts_creq_reused(HcReq *r) { return r->reused; }
-
-// `getHeaders` and `getHeaderNames`, over the same rows `headers` holds,
-// folded the way node folds them.
-TsMap *ts_creq_header_record(HcReq *r) {
-  TsMap *out = ts_map_new(1, &ts_elem_str, &ts_elem_str);
-  int32_t n = tsi_headers_count(r->headers);
-  for (int32_t i = 0; i < n; i++) {
-    const char *name;
-    const char *value;
-    size_t nlen, vlen;
-    tsi_headers_at(r->headers, i, &name, &nlen, &value, &vlen);
-    char lower[128];
-    if (nlen >= sizeof lower) nlen = sizeof lower - 1;
-    for (size_t j = 0; j < nlen; j++) {
-      char ch = name[j];
-      lower[j] = (ch >= 'A' && ch <= 'Z') ? (char)(ch - 'A' + 'a') : ch;
-    }
-    lower[nlen] = '\0';
-    TsString *key = ts_str_new_lit(lower);
-    char *vbuf = malloc(vlen + 1);
-    if (!vbuf) trap("out of memory reading a request's headers");
-    memcpy(vbuf, value, vlen);
-    vbuf[vlen] = '\0';
-    TsString *val = ts_str_new_lit(vbuf);
-    free(vbuf);
-    uint64_t *slot = ts_map_insert(out, 0, key);
-    *slot = tsi_ptr_word(val);
-    ts_str_drop(key);
-  }
-  return out;
-}
-
-TsArray *ts_creq_header_names(HcReq *r) {
-  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
-  int32_t n = tsi_headers_count(r->headers);
-  for (int32_t i = 0; i < n; i++) {
-    const char *name;
-    const char *value;
-    size_t nlen, vlen;
-    tsi_headers_at(r->headers, i, &name, &nlen, &value, &vlen);
-    char lower[128];
-    if (nlen >= sizeof lower) nlen = sizeof lower - 1;
-    for (size_t j = 0; j < nlen; j++) {
-      char ch = name[j];
-      lower[j] = (ch >= 'A' && ch <= 'Z') ? (char)(ch - 'A' + 'a') : ch;
-    }
-    lower[nlen] = '\0';
-    ts_store_ptr(ts_array_push_slot(out), ts_str_new_lit(lower));
-  }
-  return out;
-}
-
-#define TS_CREQ_ON(fn, slot)                                                 \
-  void fn(HcReq *r, void *cb, double mode, const TsElemOps *ops) {           \
-    (void)ops;                                                               \
-    tsi_listen(&r->slot, cb, (int32_t)mode);                                 \
-  }
-
-TS_CREQ_ON(ts_creq_on_response, on_response)
-TS_CREQ_ON(ts_creq_on_error, on_error)
-TS_CREQ_ON(ts_creq_on_timeout, on_timeout)
-TS_CREQ_ON(ts_creq_on_close, on_close)
-TS_CREQ_ON(ts_creq_on_finish, on_finish)
-
-// ------------------------------------------------- node's request options
-//
-// Each is read where the request is written, checked by the compiler, and
-// applied here before `end` sends anything.
-
-// `timeout`, and `req.setTimeout(ms)`: the idle time after which `timeout`
-// fires. A request already on the wire starts the clock now.
-void ts_creq_set_timeout(HcReq *r, double ms) {
-  r->timeout = ms;
-  if (r->sent) hc_activity(r);
-}
-
-// `signal`: watched from `end`, because a signal aborted before the request
-// is sent is a request that never goes.
-void ts_creq_set_signal(HcReq *r, TsSignal *signal) {
-  if (r->signal) {
-    hc_unwatch(r);
-    ts_signal_drop(r->signal);
-  }
-  r->signal = signal;
-  if (signal) ts_signal_dup(signal);
-}
-
-// Which pool, and so whether the head says keep-alive: node's rule is that
-// a pool that neither keeps idle connections nor bounds them will never
-// reuse one, so the head says `close`.
-static void hc_use_agent(HcReq *r, HcAgent *a) {
-  if (r->agent) ts_agent_drop(r->agent);
-  r->agent = a;
-  if (a) ts_agent_dup(a);
-  r->keep = a && (a->keep_alive || !isinf(a->max_sockets));
-}
-
-// `agent: false` is a connection of this request's own closed after it;
-// an `Agent` is the pool it names. `is_agent` says which, the pointer being
-// whatever the option's word held where it was the boolean.
-void ts_creq_set_agent(HcReq *r, HcAgent *agent, bool is_agent) {
-  hc_use_agent(r, is_agent ? agent : NULL);
-}
-
-// `setHost: false`: no `Host` field, for a program writing its own.
-void ts_creq_set_host(HcReq *r, int32_t send) {
-  r->send_host = send;
-  if (!send && r->host_added) {
-    TsString *name = ts_str_new_lit("host");
-    ts_headers_delete(r->headers, name);
-    ts_str_drop(name);
-    r->host_added = 0;
-  }
-}
-
-// `auth`: `user:password`, which goes over as a Basic `Authorization`, a
-// row of the head where the program wrote none.
-void ts_creq_set_auth(HcReq *r, TsString *auth) {
-  if (r->auth) ts_str_drop(r->auth);
-  r->auth = auth;
-  if (auth) ts_str_dup(auth);
-  if (!auth || tsi_headers_find(r->headers, "authorization", 13) >= 0) return;
-  size_t alen = (size_t)auth->len;
-  char *enc = malloc((alen + 2) / 3 * 4 + 7);
-  if (!enc) trap("out of memory starting an HTTP request");
-  memcpy(enc, "Basic ", 6);
-  tsi_base64_bytes((const unsigned char *)tsi_bytes(auth), alen, enc + 6);
-  TsString *name = ts_str_new_lit("Authorization");
-  TsString *val = ts_str_new_lit(enc);
-  free(enc);
-  ts_headers_append(r->headers, name, val);
-  ts_str_drop(name);
-  ts_str_drop(val);
-}
-
-// `options.hostname`, `port`, `path` and `protocol`, over the URL the call
-// gave where it gave one: node reads the URL into the same names and then
-// the options over them, so a part written out wins.
-//
-// `port` is NaN where none was written and `default_port` the module's own
-// where `defaultPort` was not. A protocol that is not the module's is what
-// node throws for, synchronously, with its message.
-TsString *ts_http_url_from(TsString *url, TsString *protocol, TsString *host,
-                           double port, TsString *path, double default_port,
-                           int32_t secure) {
-  const char *scheme = secure ? "https:" : "http:";
-  char *base_host = NULL;
-  char *base_path = NULL;
-  int32_t base_port = -1;
-  if (url) {
-    TsUrlParts parts;
-    TsUrl *keep = NULL;
-    int32_t ok = tsi_url_parts(url, NULL, &parts, &keep);
-    if (ok != 1) {
-      if (keep) tsi_url_parts_free(keep);
-      tsi_throw_named("TypeError", "Invalid URL");
-    }
-    base_host = strndup(parts.host, parts.host_len);
-    base_path = malloc(parts.path_len + parts.query_len + 1);
-    if (!base_host || !base_path) trap("out of memory starting an HTTP request");
-    memcpy(base_path, parts.path, parts.path_len);
-    memcpy(base_path + parts.path_len, parts.query, parts.query_len);
-    base_path[parts.path_len + parts.query_len] = '\0';
-    base_port = parts.port;
-    if (parts.secure != secure) {
-      tsi_url_parts_free(keep);
-      free(base_host);
-      free(base_path);
-      tsi_throw_named("TypeError", secure
-          ? "Protocol \"http:\" not supported. Expected \"https:\""
-          : "Protocol \"https:\" not supported. Expected \"http:\"");
-    }
-    tsi_url_parts_free(keep);
-  }
-  if (protocol) {
-    const char *p = tsi_bytes(protocol);
-    if (strcmp(p, scheme) != 0) {
-      char msg[96];
-      snprintf(msg, sizeof msg, "Protocol \"%s\" not supported. Expected \"%s\"",
-               p, scheme);
-      free(base_host);
-      free(base_path);
-      tsi_throw_named("TypeError", msg);
-    }
-  }
-  const char *h = host ? tsi_bytes(host) : base_host ? base_host : "localhost";
-  int32_t pt = port == port ? (int32_t)port
-               : base_port > 0 ? base_port
-               : default_port == default_port ? (int32_t)default_port
-               : secure ? 443 : 80;
-  const char *pa = path ? tsi_bytes(path) : base_path ? base_path : "/";
-  // A literal IPv6 address is bracketed in a URL and bare in an option.
-  int v6 = strchr(h, ':') != NULL && h[0] != '[';
-  size_t cap = strlen(scheme) + 2 + strlen(h) + 2 + 16 + strlen(pa) + 2;
-  char *out = malloc(cap);
-  if (!out) trap("out of memory starting an HTTP request");
-  snprintf(out, cap, "%s//%s%s%s:%d%s%s", scheme, v6 ? "[" : "", h, v6 ? "]" : "",
-           pt, pa[0] == '/' ? "" : "/", pa);
-  free(base_host);
-  free(base_path);
-  TsString *s = ts_str_new_lit(out);
-  free(out);
-  return s;
-}
-
-// ------------------------------------------------------------- the entries
-
-// `http.request` and `http.get`, which are plaintext by definition: `https:`
-// is `node:https` and a different entry, so nothing here reaches `tls.c`.
-// `http.request(url, options?)`, which is plaintext by definition: node's
-// `https` half is a different module and is the entry below.
-//
-// Nothing is opened here. The program is handed a request to write into and
-// `end` is what sends it, which is node's shape and what lets a header be set
-// on the line after the call.
-HcReq *ts_http_request(TsString *url, TsString *method, void *headers) {
-  return creq_new(url, method, headers, 0, hc_open_plain, 0);
-}
-
-// The TLS connector, and **the one function in this file that names anything
-// in `tls.c`**.
-//
-// One context for every request a thread makes, which is what node's global
-// agent is: the trust anchors are the platform's and are read once, and
-// building a second would read them again. A worker's is released with the
-// thread, beside its agents.
-//
-// Declared here rather than in a header so that the reference is visible where
-// the rule about it is written.
-void *ts_tlsctx_new(TsString *cert, TsString *key, TsString *ca, TsString *alpn,
-                    int32_t reject_unauthorized, int32_t server);
-TsPromise *ts_tls_connect(TsString *host, double port, void *ctx,
-                          TsString *servername);
-
-// `user` is the request, whose own context and server name stand in for the
-// shared ones where the options gave either.
-static TsPromise *hc_open_tls(const char *host, int32_t port, int32_t secure,
-                              void *user) {
-  HcReq *r = user;
-  if (!secure) return hc_open_plain(host, port, secure, NULL);
-  void *ctx = r && r->tls_ctx ? r->tls_ctx : NULL;
-  if (!ctx) {
-    if (!hc_tls_ctx) {
-      tsi_thread_finisher(hc_thread_finish);
-      TsString *alpn = ts_str_new_lit("http/1.1");
-      hc_tls_ctx = ts_tlsctx_new(NULL, NULL, NULL, alpn, 1, 0);
-      ts_str_drop(alpn);
-    }
-    ctx = hc_tls_ctx;
-  }
-  TsString *h = ts_str_new_lit(host);
-  // The name SNI carries and the certificate is checked against, which for a
-  // client is the host it asked for unless `servername` said otherwise.
-  TsString *name = r && r->servername ? r->servername : h;
-  TsPromise *p = ts_tls_connect(h, (double)port, ctx, name);
-  ts_str_drop(h);
-  return p;
-}
-
-// `https.request`'s `ca`, `cert`, `key`, `rejectUnauthorized`, `servername`
-// and `secureContext`: a context of this request's own, taking the reference,
-// and the name to verify against.
-void ts_creq_set_tls(HcReq *r, void *ctx, TsString *servername) {
-  if (r->tls_ctx) ts_tlsctx_drop(r->tls_ctx);
-  r->tls_ctx = ctx;
-  if (ctx) ts_tlsctx_dup(ctx);
-  if (r->servername) ts_str_drop(r->servername);
-  r->servername = servername;
-  if (servername) ts_str_dup(servername);
-}
-
 // `fetch(request)`, where the program built the request rather than writing an
 // init at the call.
 //
@@ -2515,8 +1518,7 @@ TsPromise *ts_fetch_request(TsMessage *req, int32_t follow, void *signal) {
   }
   TsStream *stream = bytes ? NULL : tsi_msg_take_stream(req);
   TsPromise *p =
-      hc_request(url, method, headers, NULL, bytes, stream, 0, follow, signal,
-                 hc_open_tls, NULL, 1, 1);
+      hc_request(url, method, headers, NULL, bytes, stream, 0, follow, signal);
   ts_str_drop(url);
   ts_str_drop(method);
   ts_headers_drop(headers);
@@ -2526,23 +1528,9 @@ TsPromise *ts_fetch_request(TsMessage *req, int32_t follow, void *signal) {
 }
 
 // `fetch(input, init)`.
-//
-// Either scheme, because the URL says which at run time and a client that
-// refused one of them would not be `fetch`. That is why this is the function
-// that links the record layer: a program that calls it gets BoringSSL and a
-// program that calls `http.request` does not.
-// `https.request`, which is the same request with the record layer under it.
-// It is the second function in this file that names `tls.c`, and it is only
-// reached by a program that asks for it.
-HcReq *ts_https_request(TsString *url, TsString *method, void *headers) {
-  HcReq *r = creq_new(url, method, headers, 0, hc_open_tls, 1);
-  r->open_user = r;
-  return r;
-}
-
 TsPromise *ts_fetch(TsString *url, TsString *method, void *headers,
                     TsString *body_str, TsArray *body_bytes, void *body_stream,
                     int32_t follow, int32_t form, void *signal) {
   return hc_request(url, method, headers, body_str, body_bytes, body_stream,
-                    form, follow, signal, hc_open_tls, NULL, 1, 1);
+                    form, follow, signal);
 }

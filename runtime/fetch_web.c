@@ -172,7 +172,7 @@ static TsStream *web_body_stream(void *owner, TsMessage *m) {
   return st;
 }
 
-static const TsBodyOps web_body_ops = {web_await_body, web_body_stream, NULL};
+static const TsBodyOps web_body_ops = {web_await_body, web_body_stream};
 
 // ------------------------------------------------------------- the abort
 

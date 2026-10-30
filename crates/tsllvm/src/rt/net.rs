@@ -1,4 +1,5 @@
-//! `node:net`: listeners, sockets and the addresses either end reports.
+//! The promise-shaped sockets under `net/promises`, and the addresses either
+//! end reports.
 
 use super::{Flag, Rt, f, rt};
 
@@ -20,10 +21,6 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_watch_peer_port", "double", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_watch_address", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_watch_peer_address", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_watch_peer_family", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    // The counting pair for the record travels as an argument: this side can
-    // build the bytes and can never name the shape it built.
-    rt("ts_watch_address_info", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // The name lookup goes to the pool and everything after it is a
     // non-blocking syscall on the loop thread, so none of these can throw:
     // a failure is a rejected promise like any other.
@@ -35,27 +32,4 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_socket_shutdown", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_socket_close", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
 
-    // The event-shaped half, which is `req.socket` on `node:http`'s server
-    // over the same watcher. Registering throws where the socket already has an operation
-    // outstanding, or where the event already has a listener, so none of these
-    // is NOUNWIND.
-    rt("ts_socket_destroy", "void", &["ptr"], Flag::LOOP),
-    // Node's socket options and readings. The two `setsockopt`s reach the
-    // descriptor whichever unit owns it, so they work on `req.socket` too.
-    rt("ts_socket_set_no_delay", "void", &["ptr", "i32"], Flag::LOOP),
-    rt("ts_socket_set_keep_alive", "void", &["ptr", "i32", "double"], Flag::LOOP),
-    rt("ts_socket_set_timeout", "void", &["ptr", "double"], Flag::LOOP),
-    rt("ts_socket_destroyed", "i32", &["ptr"], Flag::LOOP),
-    rt("ts_socket_pending", "i32", &["ptr"], Flag::LOOP),
-    rt("ts_socket_ready_state", "ptr", &["ptr"], Flag::LOOP),
-    rt("ts_socket_on_timeout", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
-    // One per event. The third argument is which of `on`, `once` and `off`
-    // this is, and the fourth is the counting pair for whichever of the
-    // listener's parameters is a record, or null where none is: the runtime
-    // hands a record over and has to release it, and the pair that does that
-    // is the one the compiler emitted for the shape. It is: three helpers per event would be thirty names where ten
-    // do. A slot number instead of a name would be a constant on each side
-    // with nothing comparing them; a named helper is checked already.
-    rt("ts_socket_on_close", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
-    rt("ts_socket_on_error", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
 ];

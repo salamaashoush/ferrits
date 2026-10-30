@@ -40,12 +40,11 @@ TsPromise *tsi_http_bind_at(TsString *host, double port, void *server,
 void tsi_http_listening(void *server, int fd, const char *address, int32_t port,
                         TsPromise *opened);
 
-// The node-shaped server, for the one caller that builds one without being a
-// program: `runtime/ws.c`'s `WebSocketServer` is an `http.Server` with a hook
-// on its upgrade rather than a second accept loop.
-TsHttp *ts_http_create_server(void);
+// A server with no handler, for `runtime/ws.c`'s `WebSocketServer`, which is
+// this server with a hook on its upgrade rather than a second accept loop.
+TsHttp *tsi_http_server_new(void);
 TsPromise *ts_http_close(TsHttp *h);
-void *ts_http_address_info(TsHttp *h, const TsElemOps *ops);
+void *tsi_http_address_info(TsHttp *h);
 
 typedef struct TsMessage TsMessage;
 
@@ -131,9 +130,6 @@ enum {
 typedef struct TsBodyOps {
   void (*await_body)(void *owner, TsMessage *m, TsPromise *p, int32_t as);
   TsStream *(*body_stream)(void *owner, TsMessage *m);
-  // `res.destroy()` on node's client surface: the rest of the body is not
-  // wanted and the connection goes. NULL where a filler has no such notion.
-  void (*destroy)(void *owner, TsMessage *m);
 } TsBodyOps;
 
 // What a built `Request` carries for the `fetch` that sends it: the
@@ -159,10 +155,6 @@ void tsi_msg_body_rejected(TsMessage *m, void *err);
 // which is the backpressure a filler that can stop reading acts on.
 int32_t tsi_msg_body_push(TsMessage *m, const char *p, int64_t n);
 void tsi_msg_body_done(TsMessage *m);
-// The body to whatever registered for it with `on("data")` and `on("end")`,
-// which is how node's own surface reads one. A listener registers and returns,
-// and this is what runs after that.
-void tsi_msg_deliver_body(TsMessage *m, int close_after);
 void tsi_msg_drop_body(TsMessage *m);
 void tsi_msg_trim_body(TsMessage *m, int64_t len);
 // The stream a filler is feeding, which it makes and the message keeps. NULL
@@ -171,22 +163,20 @@ TsStream *tsi_msg_stream(const TsMessage *m);
 void tsi_msg_set_stream(TsMessage *m, TsStream *s);
 
 // A `Response` built by something other than a handler, which is what an HTTP
-// client answers with. `runtime/http2.c` is the caller: the object, its
+// client answers with. `runtime/httpc.c` is the caller: the object, its
 // headers and its body all belong to this file, and a second implementation of
 // them would be a second `Response` that `text()` and `json()` did not know
 // about.
 //
-// `set_header` copies both slices. `take_body` takes ownership of `bytes`,
-// which must have come from `malloc`; passing null leaves the response with no
-// body at all, which is what a 204 has.
+// `set_header_kept` points at bytes that last the whole run, with `kept` from
+// `HeaderRow`. `take_body` takes ownership of `bytes`, which must have come
+// from `malloc`; passing null leaves the response with no body at all, which
+// is what a 204 has.
 TsMessage *tsi_msg_new_response(int32_t status);
-void tsi_msg_set_header(TsMessage *m, const char *name, size_t nlen,
-                        const char *value, size_t vlen);
-// The same with `kept` from `HeaderRow`, for bytes that last the whole run.
 void tsi_msg_set_header_kept(TsMessage *m, const char *name, size_t nlen,
                              const char *value, size_t vlen, uint8_t kept);
 void tsi_msg_take_body(TsMessage *m, char *bytes, int64_t len);
-// The same as `set_header` where a repeated name has to join rather than
+// A header copied in, where a repeated name has to join rather than
 // repeat, which is what a response read off a wire needs: `Headers.get` reads
 // one value per name and the field grammar says a repeat means a comma.
 void tsi_msg_append_header(TsMessage *m, const char *name, size_t nlen,
@@ -228,9 +218,8 @@ TsMessage *tsi_msg_new_request(const char *method, size_t mlen, const char *url,
                                size_t ulen);
 // And what a `Response` holds, for a caller that has to put it on a wire this
 // file does not write. `tsi_msg_body` answers the bytes and their length, or
-// null where the response has neither a string body nor a byte one; a body
-// that is a stream answers null too and `tsi_msg_streamed` says which of the
-// two it was.
+// null where the response has neither a string body nor a byte one, a body
+// that is a stream included.
 int32_t tsi_msg_status(const TsMessage *m);
 int32_t tsi_msg_header_count(const TsMessage *m);
 void tsi_msg_header_at(const TsMessage *m, int32_t i, const char **name,
@@ -258,7 +247,6 @@ void tsi_serve_joined(TsServeJoin *join, void *server, void *queue);
 void *ts_worker_terminate(void *p);
 void ts_worker_drop(void *p);
 struct TsStream *tsi_msg_take_stream(TsMessage *m);
-int32_t tsi_msg_streamed(const TsMessage *m);
 
 // A `Headers` read row by row, which is what a client writing a request line
 // by line needs and what `get` cannot answer: a name may repeat, and the order

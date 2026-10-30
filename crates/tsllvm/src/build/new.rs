@@ -605,11 +605,10 @@ impl<'a> Builder<'a> {
                 Some(Dep::File(f)) => self.a.exports[f as usize]
                     .get(m.property.name.as_str())
                     .and_then(|e| e.class.clone()),
-                // `new http.Agent(...)`, a builtin module's class the checker
-                // resolved the same way; see `new_target`.
+                // `new m.Name(...)` over a builtin module's class, which the
+                // checker resolved the same way; see `new_target`.
                 Some(Dep::Builtin(module))
-                    if crate::api::constructible(module, m.property.name.as_str())
-                        || crate::api::module_with_class(m.property.name.as_str()) == Some(module) =>
+                    if crate::api::module_with_class(m.property.name.as_str()) == Some(module) =>
                 {
                     Some(m.property.name.to_string())
                 }
@@ -1062,12 +1061,6 @@ impl<'a> Builder<'a> {
         if cname == "ServerSentEvents" {
             let rv = self.rt_call("ts_sse_new", vec![], Ty::ServerSentEvents, Repr::F64);
             return Ok((rv, Ty::ServerSentEvents, Repr::F64));
-        }
-        // `new http.Agent(options?)`: a pool with its policy, read where it
-        // is written. Node's defaults for one made this way, which are not
-        // `globalAgent`'s: no keep-alive, no bound on sockets.
-        if cname == "Agent" {
-            return crate::build::lower::httpc::agent_new(self, n);
         }
         // `new EventSource(url)`. The connect is started here and the source
         // comes back at once in its connecting state, which is what makes

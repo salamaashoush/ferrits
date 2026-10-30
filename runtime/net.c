@@ -23,7 +23,6 @@
 
 #include "addr.h"
 #include "async.h"
-#include "emitter.h"
 #include "except.h"
 #include "collections.h"
 #include "fs.h"
@@ -75,21 +74,6 @@ typedef struct WatchOp {
   int32_t want;
 } WatchOp;
 
-// What `req.socket`'s listeners and idle clock hold, a side allocation because
-// a `net/promises` socket never has one. The lists themselves, and every rule
-// about how they are added to, walked and removed from, are `emitter.h`'s.
-typedef struct WatchEvents {
-  TsListener *on_close;
-  TsListener *on_error;
-  TsListener *on_timeout;
-  // Whether `close` has already been delivered, which node does once.
-  int32_t closed;
-  // `setTimeout`: the idle time after which `timeout` fires, and the timer
-  // armed for it.
-  double timeout;
-  TsPromise *timer;
-} WatchEvents;
-
 typedef struct NetWork NetWork;
 static void net_free(NetWork *n);
 static int connect_next(TsWatch *w, NetWork *n);
@@ -114,25 +98,13 @@ typedef struct TsWatch {
   char peer[INET6_ADDRSTRLEN];
   WatchOp rd;
   WatchOp wr;
-  // NULL until the program registers its first listener.
-  WatchEvents *ev;
   // The record layer, where there is one. Null for a plain socket, and this
   // file never names anything inside it: `net.h` carries why.
   void *tls;
   const TsTlsOps *tls_ops;
-  // A view over a descriptor another unit owns and polls, which is what
-  // `req.socket` on an HTTP connection is. The addresses are the
-  // connection's and the socket options reach it; reading, writing and
-  // closing the descriptor are the owner's, so each is refused by name and
-  // `destroy` shuts the connection down for the owner to notice.
-  int32_t borrowed;
   // The lookup a connect is working through, kept until it has taken or
   // every address has refused; NULL otherwise. `connect_next` reads it.
   struct NetWork *retry;
-  // A view's owner and how `destroy` reaches it, cleared when the owner
-  // says the connection has gone.
-  void *owner;
-  void (*owner_destroy)(void *owner);
   // Parked in a pool: `tsi_watch_park`.
   void (*parked)(void *ctx, TsWatch *w);
   void *parked_ctx;
@@ -150,7 +122,6 @@ void ts_watch_dup(void *p) {
 }
 
 static void watch_shut(TsWatch *w);
-static void watch_events_free(TsWatch *w);
 
 void ts_watch_drop(void *p) {
   TsWatch *w = p;
@@ -166,7 +137,6 @@ void ts_watch_drop(void *p) {
   // The descriptor still has to go back, which is what makes a socket owned
   // rather than a number that happens to be open.
   watch_shut(w);
-  watch_events_free(w);
   if (w->retry) net_free(w->retry);
   ts_free(w, (int64_t)sizeof(TsWatch));
 }
@@ -231,10 +201,6 @@ static int watch_sync(TsWatch *w) {
 static void watch_shut(TsWatch *w) {
   if (w->fd < 0) return;
   tsi_watch_unpark(w);
-  if (w->borrowed) {
-    w->fd = -1;
-    return;
-  }
   // The `close_notify` this side owes goes first, while the descriptor is
   // still open: a peer that never gets one cannot tell an orderly close from a
   // truncation, which is what the alert is for.
@@ -285,15 +251,6 @@ static void fill_local(TsWatch *w) {
   memset(&ss, 0, sizeof ss);
   if (getsockname(w->fd, &ss.sa, &len) == 0) {
     tsi_addr_text(&ss, w->local, sizeof w->local, &w->local_port);
-  }
-}
-
-static void fill_peer(TsWatch *w) {
-  TsSockAddr ss;
-  socklen_t len = sizeof ss;
-  memset(&ss, 0, sizeof ss);
-  if (getpeername(w->fd, &ss.sa, &len) == 0) {
-    tsi_addr_text(&ss, w->peer, sizeof w->peer, &w->peer_port);
   }
 }
 
@@ -1162,216 +1119,4 @@ TsPromise *tsi_http_bind_at(TsString *host, double port, void *server,
                             double backlog) {
   return net_start_at(host, port, 1, serve_done, server, &ts_elem_http,
                       backlog > 0 ? (int32_t)backlog : 0);
-}
-
-typedef struct NetWork NetWork;
-
-static int bind_and_listen(NetWork *n, TsPromise *p);
-static void net_free(NetWork *n);
-static TsPromise *net_start(TsString *host, double port, int passive,
-                            void (*done)(TsWork *), void *ctx,
-                            const TsElemOps *ops);
-
-// ------------------------------------------------------------ the view
-//
-// `req.socket` on `node:http`'s server: a view over a connection
-// `runtime/http.c` accepted and still owns. `node:net`'s own socket is the
-// class in `lib/node/net.ts`; this is what the server hands out until it is
-// built on that one. The addresses are the connection's and the socket
-// options reach it; reading, writing and closing the descriptor are the
-// owner's, so the table refuses those by name and `destroy` shuts the
-// connection down for the owner to notice.
-
-static void watch_events_free(TsWatch *w) {
-  if (!w->ev) return;
-  WatchEvents *e = w->ev;
-  w->ev = NULL;
-  tsi_listeners_free(&e->on_close);
-  tsi_listeners_free(&e->on_error);
-  tsi_listeners_free(&e->on_timeout);
-  if (e->timer) {
-    tsi_timer_cancel(e->timer);
-    ts_promise_drop(e->timer);
-  }
-  free(e);
-}
-
-static WatchEvents *events_of(TsWatch *w) {
-  if (!w->ev) {
-    w->ev = calloc(1, sizeof(WatchEvents));
-    if (!w->ev) trap("out of memory registering a listener");
-  }
-  return w->ev;
-}
-
-
-// `timeout`: nothing has moved on the socket for the time `setTimeout` gave.
-// Node fires it and does nothing else; a program that wants the socket gone
-// destroys it from the listener.
-typedef struct WatchTimer {
-  TsWatch *w;
-  TsPromise *p;
-} WatchTimer;
-
-static void watch_timer_drop(void *p) {
-  WatchTimer *t = p;
-  ts_promise_drop(t->p);
-  ts_watch_drop(t->w);
-  free(t);
-}
-
-static void events_timed_out(void *p) {
-  WatchTimer *t = p;
-  TsWatch *w = t->w;
-  if (!w->ev || w->ev->timer != t->p) return;
-  ts_promise_drop(w->ev->timer);
-  w->ev->timer = NULL;
-  if (w->fd < 0) return;
-  tsi_emit0(&w->ev->on_timeout);
-}
-
-static void events_arm(TsWatch *w) {
-  WatchEvents *e = w->ev;
-  if (!e || !(e->timeout > 0) || w->fd < 0) return;
-  if (e->timer) {
-    tsi_timer_cancel(e->timer);
-    ts_promise_drop(e->timer);
-    e->timer = NULL;
-  }
-  TsPromise *t = ts_timer(e->timeout);
-  e->timer = t;
-  WatchTimer *wt = malloc(sizeof *wt);
-  if (!wt) trap("out of memory arming a socket timeout");
-  wt->w = w;
-  ts_watch_dup(w);
-  wt->p = t;
-  ts_promise_dup(t);
-  tsi_promise_continue(t, events_timed_out, wt, watch_timer_drop);
-}
-
-TsWatch *tsi_watch_view(int fd) {
-  TsWatch *w = watch_new(fd);
-  w->borrowed = 1;
-  if (fd >= 0) {
-    fill_local(w);
-    fill_peer(w);
-  }
-  return w;
-}
-
-void tsi_watch_view_owner(TsWatch *w, void *owner, void (*destroy)(void *owner)) {
-  w->owner = owner;
-  w->owner_destroy = destroy;
-}
-
-// The owner closed the connection: the view's `close` listeners hear it, and
-// the descriptor, which was never the view's, is forgotten.
-void tsi_watch_view_closed(TsWatch *w) {
-  w->fd = -1;
-  w->owner = NULL;
-  w->owner_destroy = NULL;
-  if (!w->ev || w->ev->closed) return;
-  w->ev->closed = 1;
-  TsListener *cb = w->ev->on_close;
-  w->ev->on_close = NULL;
-  tsi_emit_bool(&cb, 0);
-  tsi_listeners_free(&cb);
-  watch_events_free(w);
-}
-
-// One helper per event rather than a name looked up at run time. The event is
-// a string literal at the call, so the compiler already knows which one this
-// is, and naming each helper means `abi-check` holds the arity of every
-// listener the way it holds every other member's.
-#define TS_ON(fn, slot)                                                      \
-  void fn(TsWatch *w, void *cb, double mode, const TsElemOps *ops) {         \
-    tsi_listen(&events_of(w)->slot, cb, (int32_t)mode);                      \
-    (void)ops;                                                               \
-  }
-
-TS_ON(ts_socket_on_close, on_close)
-TS_ON(ts_socket_on_error, on_error)
-TS_ON(ts_socket_on_timeout, on_timeout)
-
-// Node's socket options and readings. The two `setsockopt`s reach the
-// descriptor the owner polls, which is what makes them work on `req.socket`.
-
-void ts_socket_set_no_delay(TsWatch *w, int32_t on) {
-  if (w->fd < 0) return;
-  int v = on ? 1 : 0;
-  setsockopt(w->fd, IPPROTO_TCP, TCP_NODELAY, &v, sizeof v);
-}
-
-// `initialDelay` is how long the connection sits idle before the first probe,
-// which Linux and the BSDs both spell `TCP_KEEPIDLE` in seconds; node rounds
-// the milliseconds the same way.
-void ts_socket_set_keep_alive(TsWatch *w, int32_t on, double initial_delay) {
-  if (w->fd < 0) return;
-  int v = on ? 1 : 0;
-  setsockopt(w->fd, SOL_SOCKET, SO_KEEPALIVE, &v, sizeof v);
-#ifdef TCP_KEEPIDLE
-  if (on && initial_delay > 0) {
-    int secs = (int)(initial_delay / 1000);
-    if (secs < 1) secs = 1;
-    setsockopt(w->fd, IPPROTO_TCP, TCP_KEEPIDLE, &secs, sizeof secs);
-  }
-#else
-  (void)initial_delay;
-#endif
-}
-
-// `setTimeout(ms)`: zero turns it off, and the clock starts now.
-void ts_socket_set_timeout(TsWatch *w, double ms) {
-  WatchEvents *e = events_of(w);
-  e->timeout = ms > 0 ? ms : 0;
-  if (e->timer) {
-    tsi_timer_cancel(e->timer);
-    ts_promise_drop(e->timer);
-    e->timer = NULL;
-  }
-  events_arm(w);
-}
-
-int32_t ts_socket_destroyed(TsWatch *w) { return w->fd < 0; }
-int32_t ts_socket_pending(TsWatch *w) { return w->fd < 0; }
-TsString *ts_socket_ready_state(TsWatch *w) {
-  return ts_str_new_lit(w->fd < 0 ? "closed" : "open");
-}
-
-// `destroy`, which asks the owner to shut the connection down and lets it
-// report, through `tsi_watch_view_closed`.
-void ts_socket_destroy(TsWatch *w) {
-  if (w->owner_destroy) w->owner_destroy(w->owner);
-  else if (w->fd >= 0) shutdown(w->fd, SHUT_RDWR);
-}
-
-// ------------------------------------------------------------ address info
-//
-// What `server.address()` and `socket.address()` answer, which is a record
-// rather than the two readings the promise-shaped half offers. The fields are
-// in **alphabetical order**, which is the layout the compiler gives the shape
-// and is not the order node prints them in; `abi-check` compares the two.
-
-typedef struct {
-  TsString *address;
-  TsString *family;
-  double port;
-} TsRecAddressInfo;
-
-// `IPv4` or `IPv6`, which node answers as text where `dns.lookup` answers 4 or
-// 6. A numeric address holds a colon only in the second form, so the text is
-// what says which and there is nothing to store.
-static TsString *family_of(const char *text) {
-  return ts_str_new_lit(strchr(text, ':') ? "IPv6" : "IPv4");
-}
-
-TsString *ts_watch_peer_family(TsWatch *w) { return family_of(w->peer); }
-
-void *ts_watch_address_info(TsWatch *w, const TsElemOps *ops) {
-  (void)ops;
-  TsRecAddressInfo *r = ts_alloc((int64_t)sizeof(TsRecAddressInfo));
-  r->address = ts_str_new_lit(w->local);
-  r->family = family_of(w->local);
-  r->port = (double)w->local_port;
-  return r;
 }

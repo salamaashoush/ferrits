@@ -27,9 +27,13 @@ members! {
         // descriptor, as a server or a client naming the server it wants, and
         // whether a server asks for the client's chain and requires one.
         // Every read and write goes through it from here, and `onhandshake`
-        // hears 0 or a negative errno, `tlsError` saying why.
-        fn startTls(SecureContext, Bool, Str, Bool, Bool, (Fn(Num) -> Void)) -> Num =
-            Lower::Rt("ts_stream_wrap_start_tls", &[Recv, At(0), At(1), At(2), At(3), At(4), At(5)]);
+        // hears 0 or a negative errno, `tlsError` saying why. A client offers
+        // the session it is given, empty for none; a server with `sni` set
+        // pauses for `oncert`, which answers with `certDone`, and a client
+        // hears `onsession` when the server hands it a session to keep.
+        fn startTls(SecureContext, Bool, Str, Bool, Bool, Bytes, Bool, (Fn(Num) -> Void), (Fn() -> Void), (Fn() -> Void)) -> Num =
+            Lower::Rt("ts_stream_wrap_start_tls", &[Recv, At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9)]);
+        fn certDone(SecureContext) -> Void = Lower::Rt("ts_stream_wrap_cert_done", &[Recv, At(0)]);
         prop tlsError() -> Str = Lower::Rt("ts_stream_wrap_tls_error", &[Recv]);
         // What the handshake settled, read off the record layer the way the
         // other sockets' are. `verifyCode` is node's name for why the chain

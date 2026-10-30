@@ -10,9 +10,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     // The same on several threads: the worker body and its end are the file
     // that called `serve`, run on each of them up to the call.
     rt("ts_serve_workers", "ptr", &["ptr", "double", "ptr", "double", "ptr", "ptr"], Flag::LOOP),
-    // The same server with a record layer under it, which is `node:https`. The
-    // context is the listener's and every connection it accepts negotiates
-    // before its first request is read.
+    // The same server with a record layer under it. The context is the
+    // listener's and every connection it accepts negotiates before its first
+    // request is read.
     rt("ts_serve_tls", "ptr", &["ptr", "double", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_http_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_http_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
@@ -20,20 +20,6 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_http_address", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_http_done", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_http_close", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_http_close_node", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_http_close_connections", "void", &["ptr", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_http_listening", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_http_keep_alive_timeout", "double", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_http_set_keep_alive_timeout", "void", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_http_timeout", "double", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_http_set_timeout", "void", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_http_headers_timeout", "double", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_http_set_headers_timeout", "void", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_http_request_timeout", "double", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_http_set_request_timeout", "void", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_http_on_timeout", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_http_on_connection", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_msg_socket", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_msg_form_data", "ptr", &["ptr", "ptr", "i32", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
     // A built `Request`'s own settings, read where it is made and answered
     // as the standard's words.
@@ -49,27 +35,6 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_request_referrer", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_request_set_integrity", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_request_integrity", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_msg_closed", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_msg_aborted_flag", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_msg_resume", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_msg_destroy", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_msg_trailer_record", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_msg_raw_trailers", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_msg_headers_distinct", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_msg_trailers_distinct", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_res_set_headers", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_res_raw_header_names", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_res_writable_length", "double", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_res_req", "ptr", &["ptr"], Flag::LOOP),
-    rt("ts_res_send_date", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_res_set_send_date", "void", &["ptr", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_res_destroy", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_res_early_hint", "void", &["ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_res_early_hint_list", "void", &["ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_res_early_hint_end", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_res_add_trailer", "void", &["ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_res_end_callback", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_res_writable_finished", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // A `Request` and a `Response` are one object under two types, so one
     // counting pair and one set of accessors serves both halves.
     rt("ts_msg_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
@@ -98,18 +63,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_msg_status_text", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_msg_redirected", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_msg_type", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    // What node's `IncomingMessage` answers beside its headers: what the peer
-    // spoke, whether the body is all here, and the wire's own rows.
+    // What the upgrade request a `WebSocketServer` hands over answers beside
+    // its headers: what the peer spoke, and the wire's own rows.
     rt("ts_msg_http_version", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_msg_complete", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_msg_raw_headers", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    // The module's own three, and the two validators. `STATUS_CODES` is built
-    // from `tsi_status_text` rather than a second list, which is what keeps it
-    // and the status line agreeing.
-    rt("ts_http_status_codes", "ptr", &[], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_http_methods", "ptr", &[], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_http_validate_header_name", "void", &["ptr"], Flag::LOOP),
-    rt("ts_http_validate_header_value", "void", &["ptr", "ptr"], Flag::LOOP),
     // `new Request(url, init)`, which is the same object a `Response` is under
     // the other type. It throws where the URL does not parse.
     rt("ts_request_new", "ptr", &["ptr", "ptr", "ptr", "ptr", "ptr", "i32"], Flag::LOOP),
@@ -187,48 +144,5 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_request_init_duplex_present", "void", &["ptr", "i32"], Flag::LOOP),
     rt("ts_request_init_done", "void", &["ptr", "ptr"], Flag::LOOP),
 
-    // `node:http`'s own server, which is the same one under listeners: the
-    // request listener is handed a response to fill in, and the promise that
-    // finishing it settles is what `serve`'s machinery parks on.
-    rt("ts_http_create_server", "ptr", &[], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_http_listen", "void", &["ptr", "ptr", "double"], Flag::LOOP),
-    rt("ts_res_status", "void", &["ptr", "double"], Flag::LOOP),
-    rt("ts_res_write", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_res_write_bytes", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_res_end", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_res_end_str", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_res_end_bytes", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_res_set_header", "void", &["ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_res_get_header", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_msg_header_record", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    // The rest of what an outgoing message is asked about its head. `getHeader`
-    // and `getHeaders` answer a string and an object of strings, where node
-    // answers an array for a name that was appended to: nothing here appends,
-    // `appendHeader` being refused for that reason, so the two agree.
-    rt("ts_res_has_header", "i32", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_res_remove_header", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_res_header_names", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_res_headers", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_res_headers_sent", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_res_head_written", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_res_writable_ended", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_res_status_message", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_res_set_status_message", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    // What `req.on("data")` and `req.on("end")` store. The body is already
-    // buffered by the time a handler runs, so neither leaves anything on the
-    // loop; they carry `LOOP` because `http.c` owns it and `abi-check` holds
-    // the flag against the unit that defines a helper rather than against what
-    // it does.
-    rt("ts_msg_on_data", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_msg_on_end", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_msg_on_close", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_msg_on_finish", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_msg_on_error", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_msg_on_aborted", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_http_address_info", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_http_on_request", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
-    rt("ts_http_on_listening", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
-    rt("ts_http_on_close", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
-    rt("ts_http_on_error", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
-    rt("ts_http_on_upgrade", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
 ];

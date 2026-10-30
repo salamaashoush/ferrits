@@ -159,6 +159,7 @@ function pemKey(v: string | Buffer | Array<string | Buffer>): string {
 
 export class Agent extends HttpAgent {
   maxCachedSessions: number;
+  _sessionCache: { map: Map<string, Buffer>; list: string[] } = { map: new Map(), list: [] };
   #tls: AgentOptions;
 
   constructor(options?: AgentOptions) {
@@ -179,7 +180,49 @@ export class Agent extends HttpAgent {
   }
 
   override createConnection(options: RequestOptions, _callback?: (err: Error | null, socket?: Socket) => void): Socket {
-    return tls.connect(connectOptionsOf(options));
+    const key = options._agentKey;
+    const reuse = key !== undefined && key !== "" && options._perRequestIdentity === undefined;
+    const c = connectOptionsOf(options);
+    if (reuse && c.session === undefined) c.session = this._getSession(key);
+    const socket = tls.connect(c);
+    if (reuse) {
+      socket.on("session", (session: Buffer) => this._cacheSession(key, session));
+      socket.once("close", (hadError: boolean) => {
+        if (hadError) this._evictSession(key);
+      });
+    }
+    return socket;
+  }
+
+  _getSession(key: string): Buffer | undefined {
+    return this._sessionCache.map.get(key);
+  }
+
+  _cacheSession(key: string, session: Buffer): void {
+    if (this.maxCachedSessions === 0) return;
+    const cache = this._sessionCache;
+    if (cache.map.has(key)) {
+      cache.map.set(key, session);
+      return;
+    }
+    if (cache.list.length >= this.maxCachedSessions) {
+      const old = cache.list.shift();
+      if (old !== undefined) cache.map.delete(old);
+    }
+    cache.list.push(key);
+    cache.map.set(key, session);
+  }
+
+  _evictSession(key: string): void {
+    const cache = this._sessionCache;
+    const at = cache.list.indexOf(key);
+    if (at === -1) return;
+    cache.list.splice(at, 1);
+    cache.map.delete(key);
+  }
+
+  _checksIdentity(): boolean {
+    return this.#tls.checkServerIdentity !== undefined;
   }
 
   override _another(): Agent {
@@ -221,6 +264,7 @@ export class Agent extends HttpAgent {
     name += ":";
     if (options.maxVersion) name += options.maxVersion;
     name += "::::::::::";
+    if (options._perRequestIdentity) name += `:${options._perRequestIdentity}`;
     return name;
   }
 }
@@ -249,8 +293,24 @@ function makeRequest(
     opts.port ??= from.port;
     opts.auth ??= from.auth;
   }
+  if (opts.checkServerIdentity !== undefined && opts.checkServerIdentity !== tls.checkServerIdentity && !agentChecksIdentity(opts)) {
+    opts._perRequestIdentity = ++perRequestIdentity;
+  }
   opts._defaultAgent = globalAgent;
   return new ClientRequest(opts, cb);
+}
+
+let perRequestIdentity = 0;
+
+// node's `hasAgentCheckServerIdentity`.
+function agentChecksIdentity(options: RequestOptions): boolean {
+  let agent = options.agent;
+  if (agent === false) return false;
+  if (agent === null || agent === undefined) {
+    if (typeof options.createConnection === "function") return false;
+    agent = globalAgent;
+  }
+  return agent instanceof Agent && agent._checksIdentity();
 }
 
 export function request(url: string | URL, options: RequestOptions, callback?: (res: IncomingMessage) => void): ClientRequest;

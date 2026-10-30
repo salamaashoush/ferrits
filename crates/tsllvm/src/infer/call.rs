@@ -1980,63 +1980,6 @@ impl<'a> Infer<'a> {
         recv.clone()
     }
 
-    /// `server.listen(port[, host][, callback])`, or `{ port, host }` written
-    /// out with the callback after it.
-    ///
-    /// Node overloads the second argument: a string or a function, and a
-    /// union of the two would accept a string where the callback belongs. A
-    /// function written at the call is the callback and anything else is the
-    /// host, which is the rule `Builder::port_host_callback` applies. It has
-    /// to be the source shape rather than the type, because there is nothing
-    /// to have typed the argument against yet. The callback takes nothing:
-    /// node hands it no arguments and registers it as a one-time `listening`
-    /// listener.
-    fn tc_net_listen(
-        &mut self,
-        recv: &Ty,
-        c: &'a CallExpression<'a>,
-        span: Span,
-    ) -> Ty {
-        if c.arguments.is_empty() || c.arguments.len() > 3 {
-            self.err(span, "`listen` takes a port, and optionally a host and a callback");
-            return recv.clone();
-        }
-        let cb_ty = Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![], Ty::Void)));
-        let options = matches!(
-            c.arguments[0].as_expression().map(|e| e.without_parentheses()),
-            Some(Expression::ObjectExpression(_))
-        );
-        for (i, a) in c.arguments.iter().enumerate() {
-            let Some(e) = a.as_expression() else { continue };
-            if i == 0 && options {
-                let got = self.tc_expr(e, None);
-                if let Ty::Shape(shape) = got.inner() {
-                    let fields = self.a.shapes[*shape as usize].fields.clone();
-                    if let Err(why) = crate::api::net::check_listen_options(&fields) {
-                        self.err(e.span(), why);
-                    }
-                }
-                continue;
-            }
-            let want = if i == 0 {
-                Ty::Num
-            } else if matches!(
-                e,
-                Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
-            ) {
-                cb_ty.clone()
-            } else if options {
-                self.err(e.span(), "`listen` with its options written out takes only a callback after them");
-                continue;
-            } else {
-                Ty::Str
-            };
-            let got = self.tc_expr(e, Some(&want));
-            self.check_assign(e.span(), &got, &want);
-        }
-        recv.clone()
-    }
-
     /// What `new Worker` is handed beside its file.
     ///
     /// `workerData` is the value the worker starts with, and it is copied to
@@ -2944,25 +2887,6 @@ impl<'a> Infer<'a> {
             }
             return Ty::WebSocket;
         }
-        // `new http.Agent(options?)`, whose options are read where they are
-        // written; the lowering refuses a name it does not take.
-        if cname == "Agent" {
-            if let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) {
-                let got = self.tc_expr(e, None);
-                if let Ty::Shape(shape) = got.inner() {
-                    let fields = self.a.shapes[*shape as usize].fields.clone();
-                    if let Err(why) = crate::api::http::check_agent_options(&fields) {
-                        self.err(e.span(), why);
-                    }
-                } else {
-                    self.err(e.span(), format!("`new Agent` takes its options as an object written out at the call, and this is a `{got}`"));
-                }
-            }
-            if n.arguments.len() > 1 {
-                self.err(n.span, "`new Agent` takes its options and nothing else");
-            }
-            return Ty::Agent;
-        }
         // `new ServerSentEvents()`, which takes nothing: what it is, is a
         // stream and the framing that goes into it.
         if cname == "ServerSentEvents" {
@@ -3095,19 +3019,16 @@ impl<'a> Infer<'a> {
                                 continue;
                             }
                             "host" | "path" => Ty::Str,
-                            // Either shape of server this compiler has, which
-                            // are one `TsHttp` under two types: node's own,
-                            // and the one `serve` answers. A handshake is
-                            // taken before the handler or the `request`
-                            // listener sees it either way, so pages and
-                            // sockets share a port whichever was written.
+                            // `serve`'s, which takes a handshake before the
+                            // handler sees it, or `node:http`'s and
+                            // `node:https`'s, which are TypeScript and hand
+                            // over their upgrades; either way pages and
+                            // sockets share a port.
                             "server" => {
-                                let got = self.tc_expr(&p.value, Some(&Ty::HttpServer));
-                                // `node:http`'s and `node:https`'s, which are
-                                // TypeScript and hand over their upgrades.
+                                let got = self.tc_expr(&p.value, None);
                                 let attaches = matches!(got.inner(), Ty::Class(c)
                                     if crate::infer::Infer::method_impls(&self.a, c, &crate::infer::VSlot::Method("_wsAttach".into())).len() == 1);
-                                if !matches!(got.inner(), Ty::HttpServer | Ty::Server) && !attaches {
+                                if !matches!(got.inner(), Ty::Server) && !attaches {
                                     self.err(
                                         p.value.span(),
                                         format!(
@@ -6432,15 +6353,6 @@ impl<'a> Infer<'a> {
                     return self.tc_listener(surface, &recv, c, &prop, m.span);
                 }
             }
-        // `listen(port[, host][, callback])`, whose second argument is
-        // either. One line of table cannot declare a parameter that is a
-        // string or a function without making it a union, which would then
-        // accept a string where the callback belongs.
-        if prop == "listen"
-            && matches!(recv.inner(), Ty::HttpServer)
-        {
-            return self.tc_net_listen(&recv, c, m.span);
-        }
         // `wasi.start(m)` names a module rather than passing a value, so
         // its argument has no type to check against: what it has to be is
         // a namespace import of a `.wasm` file, and that is a question

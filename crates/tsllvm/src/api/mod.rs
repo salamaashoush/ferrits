@@ -775,11 +775,8 @@ macro_rules! t {
     ($r:expr, Socket) => { Ty::Socket };
     ($r:expr, Listener) => { Ty::Listener };
     ($r:expr, UdpSocket) => { Ty::UdpSocket };
-    ($r:expr, NetSocket) => { Ty::NetSocket };
     ($r:expr, DgramSocket) => { Ty::DgramSocket };
-    ($r:expr, HttpServer) => { Ty::HttpServer };
     ($r:expr, IncomingMessage) => { Ty::IncomingMessage };
-    ($r:expr, ServerResponse) => { Ty::ServerResponse };
     ($r:expr, Server) => { Ty::Server };
     ($r:expr, Request) => { Ty::Request };
     ($r:expr, Response) => { Ty::Response };
@@ -789,7 +786,6 @@ macro_rules! t {
     ($r:expr, AsyncResource) => { Ty::AsyncResource };
     ($r:expr, WebSocket) => { Ty::WebSocket };
     ($r:expr, WsServer) => { Ty::WsServer };
-    ($r:expr, Agent) => { Ty::Agent };
     ($r:expr, ServerSentEvents) => { Ty::ServerSentEvents };
     ($r:expr, EventSource) => { Ty::EventSource };
     ($r:expr, JsValue) => { Ty::JsValue };
@@ -873,12 +869,9 @@ macro_rules! t {
     // What the receiver answers a row of. A statement carries its row type, so
     // one line of table serves both the laid-out row and node's own record.
     ($r:expr, Row) => { crate::api::sqlite::row_ty($r) };
-    ($r:expr, ClientRequest) => { Ty::ClientRequest };
     ($r:expr, Http2Session) => { Ty::Http2Session };
     ($r:expr, QuicEndpoint) => { Ty::QuicEndpoint };
     ($r:expr, QuicSession) => { Ty::QuicSession };
-    ($r:expr, TlsSocket) => { Ty::TlsSocket };
-    ($r:expr, TlsServer) => { Ty::TlsServer };
     ($r:expr, SecureContext) => { Ty::SecureContext };
     ($r:expr, MatchResult) => { Ty::MatchResult };
     ($r:expr, Arguments) => { Ty::Arguments };
@@ -1301,21 +1294,9 @@ pub static MODULE_CLASSES: &[(&str, &[&str])] = &[
     ("dgram", &["Socket"]),
     ("diagnostics_channel", &["Channel"]),
     ("fs", &["Dir", "Dirent", "FSWatcher", "ReadStream", "Stats", "WriteStream"]),
-    (
-        "http",
-        &[
-            "Agent",
-            "ClientRequest",
-            "CloseEvent",
-            "IncomingMessage",
-            "MessageEvent",
-            "OutgoingMessage",
-            "Server",
-            "ServerResponse",
-            "WebSocket",
-        ],
-    ),
-    ("https", &["Agent", "Server"]),
+    // `tsllvm:internal/http`'s, which `lib/node/http.ts` re-exports: node
+    // hangs the Web socket classes on `node:http`.
+    ("http", &["CloseEvent", "MessageEvent", "WebSocket"]),
     ("ffi", &["DynamicLibrary"]),
     ("readline", &["Interface"]),
     // `Session` is node's third and this declares its surface without building
@@ -1324,7 +1305,6 @@ pub static MODULE_CLASSES: &[(&str, &[&str])] = &[
     ("tsllvm:sql", &["SQL", "SQLConnection", "SQLStatement"]),
     ("readline/promises", &["Interface"]),
     ("string_decoder", &["StringDecoder"]),
-    ("tls", &["SecureContext", "Server", "TLSSocket"]),
     ("tty", &["ReadStream", "WriteStream"]),
     ("url", &["URL", "URLSearchParams"]),
     // The standard's stream layer, every class of which is a global here
@@ -1370,14 +1350,6 @@ pub static MODULE_CLASSES: &[(&str, &[&str])] = &[
     ("ws", &["WebSocket", "WebSocketServer"]),
 ];
 
-/// Whether `new module.Name(...)` is a constructor this compiler builds.
-///
-/// As an arm in `tc_new` and `new_expr`. `http.Agent` and `https.Agent` are
-/// one class, node's own being the same object under two modules.
-pub fn constructible(module: &str, name: &str) -> bool {
-    matches!((module, name), ("http" | "https", "Agent"))
-}
-
 /// The types a builtin module exports that are not classes.
 ///
 /// `tsc` finds them in `@types/node`, and the checker answers each by name
@@ -1393,7 +1365,6 @@ pub static MODULE_TYPES: &[(&str, &[&str])] = &[
     ("perf_hooks", &["IntervalHistogram"]),
     // The records a module's calls answer, under the names node's typings
     // give them.
-    ("net", &["AddressInfo"]),
     ("dgram", &["RemoteInfo"]),
     ("dns", &["LookupAddress"]),
     ("dns/promises", &["LookupAddress"]),
@@ -1649,9 +1620,6 @@ pub fn member_reprs(
 /// two modules wanting the same name, is not reachable here yet and is an
 /// error naming the pair rather than a guess at which module meant it.
 pub fn builtin_type(module: &str, name: &str) -> Option<crate::ty::Ty> {
-    // `https` exports `http`'s classes under its own name, and node's are the
-    // same objects: `https.Server` is an `http.Server` with a context on it.
-    let module = if module == "https" { "http" } else { module };
     let want = format!("{module}.{name}.prototype");
     crate::ty::BUILTINS
         .iter()

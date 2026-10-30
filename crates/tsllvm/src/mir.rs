@@ -1843,11 +1843,8 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Socket
         | Ty::Listener
         | Ty::UdpSocket
-        | Ty::NetSocket
         | Ty::DgramSocket
-        | Ty::HttpServer
         | Ty::IncomingMessage
-        | Ty::ServerResponse
         | Ty::Server
         | Ty::Request
         | Ty::Response
@@ -1873,12 +1870,9 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Statement(_)
         | Ty::PgStatement(_)
         | Ty::RowIter(_)
-        | Ty::ClientRequest
         | Ty::Http2Session
         | Ty::QuicEndpoint
         | Ty::QuicSession
-        | Ty::TlsSocket
-        | Ty::TlsServer
         | Ty::SecureContext
         | Ty::MatchResult
         | Ty::Arguments
@@ -1889,7 +1883,6 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::AsyncResource
         | Ty::WebSocket
         | Ty::WsServer
-        | Ty::Agent
         | Ty::Event
         | Ty::CustomEvent
         | Ty::EventTarget

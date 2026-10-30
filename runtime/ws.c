@@ -1679,8 +1679,8 @@ static TsPromise *ws_open_plain(const char *host, int port, TsString *h) {
 // same reason.
 void *ts_tlsctx_new(TsString *cert, TsString *key, TsString *ca, TsString *alpn,
                     int32_t reject_unauthorized, int32_t is_server);
-TsPromise *ts_tls_connect(TsString *host, double port, void *ctx,
-                          TsString *servername);
+TsPromise *tsi_tls_connect(TsString *host, double port, void *ctx,
+                           TsString *servername);
 
 static void *ws_tls_ctx;
 
@@ -1697,7 +1697,7 @@ static TsPromise *ws_open_tls(const char *host, int port, void *ctx,
   }
   TsString *hs = ts_str_new_lit(host);
   TsString *name = servername ? servername : hs;
-  TsPromise *p = ts_tls_connect(hs, (double)port, ctx, name);
+  TsPromise *p = tsi_tls_connect(hs, (double)port, ctx, name);
   ts_str_drop(hs);
   return p;
 }
@@ -2514,9 +2514,8 @@ static void ws_server_bound(void *p) {
 static void ws_server_bind(void *p) {
   TsWsServer *s = p;
   if (s->closed) return;
-  // The reference the bind's promise settles with, for the reason
-  // `ts_http_listen` takes one: this server is holding its own and the promise
-  // releases what it was settled with.
+  // The reference the bind's promise settles with: this server is holding its
+  // own and the promise releases what it was settled with.
   ts_http_dup(s->http);
   TsPromise *bp = tsi_http_bind_at(s->host, s->port, s->http, s->backlog);
   WsSrvStep *st = malloc(sizeof *st);
@@ -2526,8 +2525,7 @@ static void ws_server_bind(void *p) {
   st->p = bp;
   ts_promise_dup(bp);
   tsi_promise_continue(bp, ws_server_bound, st, ws_srv_step_drop);
-  // The reference this call holds, which is the one `ts_http_listen` gives
-  // back at the same point.
+  // The reference this call holds.
   ts_promise_drop(bp);
 }
 
@@ -2614,7 +2612,7 @@ TsWsServer *ts_ws_server_new(TsString *host, double port, TsString *path,
                     sync_events,   pmd_on,        pmd_reset_out, pmd_reset_in,
                     pmd_bits_out,  pmd_bits_in};
   TsWsServer *s = ws_server_alloc(&o);
-  s->http = ts_http_create_server();
+  s->http = tsi_http_server_new();
   s->owns_http = 1;
   // The reference the listening server holds back.
   //
@@ -2888,7 +2886,8 @@ double ts_ws_server_publish_bytes(TsWsServer *s, TsString *topic, TsArray *m) {
 }
 
 void *ts_ws_server_address(TsWsServer *s, const TsElemOps *ops) {
-  return ts_http_address_info(s->http, ops);
+  (void)ops;
+  return tsi_http_address_info(s->http);
 }
 
 TsPromise *ts_ws_server_close(TsWsServer *s) {

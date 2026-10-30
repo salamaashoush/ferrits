@@ -36,6 +36,9 @@ enum {
   TS_TLS_WANT_READ = 1,
   TS_TLS_WANT_WRITE = 2,
   TS_TLS_FAILED = 3,
+  // A server's handshake paused for the program to say which certificate it
+  // answers the name the client asked for with.
+  TS_TLS_WANT_CERT = 4,
 };
 
 // How a socket carrying TLS reads and writes, as a table the socket holds
@@ -62,6 +65,9 @@ typedef struct TsTlsOps {
   // Decrypted bytes the record layer holds that no read has taken, which the
   // descriptor's readiness says nothing about.
   int (*pending)(void *tls);
+  // Whether a client has been handed a resumable session since it was last
+  // asked, which a TLS 1.3 server sends after the handshake has finished.
+  int (*session_ready)(void *tls);
 } TsTlsOps;
 
 // Puts a socket under TLS. `runtime/tls.c` is the only caller, and the watcher
@@ -74,13 +80,6 @@ int tsi_watch_fd(const TsWatch *w);
 // an upgraded HTTP connection is: the server accepted it, spoke HTTP on it,
 // and has finished with it. The watcher takes the descriptor and closes it.
 TsWatch *tsi_watch_adopt(int fd);
-// A view over a descriptor the caller keeps owning and polling, which is
-// node's `req.socket` on an HTTP connection: addresses, options and
-// `destroy` work, and reading or writing through it is refused by name. The
-// owner says when the connection has gone, which is the view's `close`.
-TsWatch *tsi_watch_view(int fd);
-void tsi_watch_view_owner(TsWatch *w, void *owner, void (*destroy)(void *owner));
-void tsi_watch_view_closed(TsWatch *w);
 // A socket a pool keeps between requests, which reads for nothing and still
 // has to hear its peer close, as a free socket in node's agent does. Parked,
 // it is registered for readability without keeping the loop up, and the
@@ -102,7 +101,6 @@ TsPromise *ts_socket_read(TsWatch *w, TsArray *into);
 TsPromise *ts_socket_write(TsWatch *w, TsArray *from);
 // The protocol ALPN chose, for a caller that has to check before it speaks.
 TsString *ts_tls_alpn(TsWatch *w);
-TsPromise *ts_tls_accept(TsWatch *listener, void *context);
 TsPromise *ts_socket_close(TsWatch *w);
 double ts_watch_port(TsWatch *w);
 

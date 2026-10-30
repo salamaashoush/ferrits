@@ -18,9 +18,13 @@ void tsi_stream_wrap_ready(void *tag, int32_t what);
 
 // Puts the handle under the record layer `tls.c` made over its descriptor,
 // which the handle owns from here; `onhandshake` hears 0 or a negative errno
-// once the handshake is over.
+// once the handshake is over, `oncert` that a server's handshake has paused
+// for a certificate, and `onsession` that a client has a session to keep.
+// `resume` carries a paused handshake on once it has its answer.
 typedef struct TsTlsOps TsTlsOps;
-void tsi_stream_wrap_set_tls(TsStreamWrap *h, void *tls, const TsTlsOps *ops, void *onhandshake);
+void tsi_stream_wrap_set_tls(TsStreamWrap *h, void *tls, const TsTlsOps *ops, void *onhandshake,
+                             void *oncert, void *onsession);
+void tsi_stream_wrap_tls_resume(TsStreamWrap *h);
 void *tsi_stream_wrap_tls(const TsStreamWrap *h);
 int tsi_stream_wrap_hand_over(TsStreamWrap *h, int *fd, void **tls, const TsTlsOps **ops);
 int tsi_stream_wrap_fd(const TsStreamWrap *h);

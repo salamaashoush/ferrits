@@ -221,6 +221,8 @@ int tsi_tls_roots(SSL_CTX *ctx, TsString *ca) {
   return ca && ca->len > 0 ? load_pem_roots(ctx, ts_str_flatten(ca), (size_t)ca->len) : load_system_roots(ctx);
 }
 
+static int tls_new_session(SSL *ssl, SSL_SESSION *session);
+
 // `tls.createSecureContext(...)`, and what every client and server here is
 // built from.
 //
@@ -269,7 +271,73 @@ void *ts_tlsctx_new(TsString *cert, TsString *key, TsString *ca, TsString *alpn,
   } else if (!server) {
     SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
   }
+  // A client keeps no cache of its own; the callback is how the session the
+  // server hands it reaches `getSession` and the `session` event.
+  if (!server) {
+    SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT);
+    SSL_CTX_sess_set_new_cb(ctx, tls_new_session);
+  }
   return c;
+}
+
+static int tls_version_of(const char *name) {
+  if (strcmp(name, "TLSv1") == 0) return TLS1_VERSION;
+  if (strcmp(name, "TLSv1.1") == 0) return TLS1_1_VERSION;
+  if (strcmp(name, "TLSv1.2") == 0) return TLS1_2_VERSION;
+  if (strcmp(name, "TLSv1.3") == 0) return TLS1_3_VERSION;
+  return 0;
+}
+
+// The rest of `createSecureContext`'s options, which `lib/node/tls.ts` has
+// already checked the types of. Answers the empty string, or the reason a
+// value was refused as node's `SSL_R_*` spells it, which the caller turns
+// into node's error.
+//
+// `ciphers` is the TLS 1.2 list alone. BoringSSL's TLS 1.3 suites are fixed,
+// so a list naming only some of them restricts nothing: the divergence
+// `docs/design/crypto.md` names.
+TsString *ts_tlsctx_configure(TsTlsContext *c, TsString *min, TsString *max, TsString *ciphers,
+                              TsString *curve, double secure_options, TsString *session_id,
+                              double timeout) {
+  SSL_CTX *ctx = c->ctx;
+  int lo = min && min->len ? tls_version_of(tsi_cstr(min)) : 0;
+  int hi = max && max->len ? tls_version_of(tsi_cstr(max)) : 0;
+  if (lo) SSL_CTX_set_min_proto_version(ctx, (uint16_t)lo);
+  if (hi) SSL_CTX_set_max_proto_version(ctx, (uint16_t)hi);
+  if (ciphers && ciphers->len && !SSL_CTX_set_cipher_list(ctx, tsi_cstr(ciphers))) {
+    ERR_clear_error();
+    return ts_str_new_lit("NO_CIPHER_MATCH");
+  }
+  if (curve && curve->len && strcmp(tsi_cstr(curve), "auto") != 0 &&
+      !SSL_CTX_set1_curves_list(ctx, tsi_cstr(curve))) {
+    ERR_clear_error();
+    return ts_str_new_lit("ECDH_CURVE");
+  }
+  // OpenSSL's `SSL_OP_*` bits, which BoringSSL keeps the values of for the
+  // ones it honours: the version switches and the server's cipher order.
+  if (secure_options > 0) SSL_CTX_set_options(ctx, (uint32_t)secure_options);
+  if (session_id && session_id->len) {
+    size_t n = (size_t)session_id->len;
+    if (n > SSL_MAX_SID_CTX_LENGTH) n = SSL_MAX_SID_CTX_LENGTH;
+    SSL_CTX_set_session_id_context(ctx, (const uint8_t *)tsi_bytes(session_id), n);
+  }
+  if (timeout > 0) {
+    SSL_CTX_set_timeout(ctx, (uint32_t)timeout);
+    SSL_CTX_set_session_psk_dhe_timeout(ctx, (uint32_t)timeout);
+  }
+  return ts_str_new_lit("");
+}
+
+// The 48 bytes a server's session tickets are encrypted and authenticated
+// with, which BoringSSL generates and rotates until a program sets its own.
+TsArray *ts_tlsctx_ticket_keys(TsTlsContext *c) {
+  TsArray *out = ts_array_new(1, 48, NULL);
+  if (!SSL_CTX_get_tlsext_ticket_keys(c->ctx, out->data, 48)) memset(out->data, 0, 48);
+  return out;
+}
+
+void ts_tlsctx_set_ticket_keys(TsTlsContext *c, TsArray *keys) {
+  if (keys->len == 48) SSL_CTX_set_tlsext_ticket_keys(c->ctx, keys->data, 48);
 }
 
 // ------------------------------------------------------------ the connection
@@ -282,12 +350,18 @@ typedef struct TsTls {
   TsTlsContext *ctx;
   // Filled once the handshake finishes, for the properties a program reads.
   char alpn[64];
-  int32_t authorized;
-  char auth_error[128];
   // The chain's verification result as BoringSSL left it, for the stream
   // handle under a `TLSSocket`, which decides what to do with it in
   // TypeScript as node's does.
   long verify;
+  // A server's certificate callback, paused for the program's `SNICallback`:
+  // 1 while it waits, 2 once the context to answer with has been named.
+  int32_t cert_state;
+  TsTlsContext *sni_ctx;
+  // A client's newest resumable session, one reference, and whether the
+  // program has been told about it.
+  SSL_SESSION *session;
+  int32_t session_new;
 } TsTls;
 
 static void tls_release(void *p) {
@@ -295,7 +369,25 @@ static void tls_release(void *p) {
   if (!t) return;
   if (t->ssl) SSL_free(t->ssl);
   if (t->ctx) ts_tlsctx_drop(t->ctx);
+  if (t->sni_ctx) ts_tlsctx_drop(t->sni_ctx);
+  if (t->session) SSL_SESSION_free(t->session);
   free(t);
+}
+
+// The record layer over a descriptor, under a context, with no side chosen.
+static TsTls *tls_alloc(TsTlsContext *c, int fd) {
+  TsTls *t = calloc(1, sizeof *t);
+  if (!t) trap("out of memory starting a TLS connection");
+  t->ssl = SSL_new(c->ctx);
+  if (!t->ssl || !SSL_set_fd(t->ssl, fd)) {
+    tls_release(t);
+    ERR_clear_error();
+    return NULL;
+  }
+  SSL_set_app_data(t->ssl, t);
+  ts_tlsctx_dup(c);
+  t->ctx = c;
+  return t;
 }
 
 // The `close_notify` this side owes, sent only if it can go without blocking.
@@ -319,6 +411,7 @@ static int tls_result(TsTls *t, int r, const char **msg) {
   switch (e) {
     case SSL_ERROR_WANT_READ: return TS_TLS_WANT_READ;
     case SSL_ERROR_WANT_WRITE: return TS_TLS_WANT_WRITE;
+    case SSL_ERROR_WANT_X509_LOOKUP: return TS_TLS_WANT_CERT;
     case SSL_ERROR_ZERO_RETURN: return TS_TLS_DONE;
     default: break;
   }
@@ -380,13 +473,7 @@ static void tls_record_outcome(TsTls *t) {
     memcpy(t->alpn, proto, plen);
     t->alpn[plen] = 0;
   }
-  long v = SSL_get_verify_result(t->ssl);
-  t->verify = v;
-  t->authorized = v == X509_V_OK ? 1 : 0;
-  if (!t->authorized) {
-    snprintf(t->auth_error, sizeof t->auth_error, "%s",
-             X509_verify_cert_error_string(v));
-  }
+  t->verify = SSL_get_verify_result(t->ssl);
 }
 
 static int tls_handshake(void *p, const char **msg) {
@@ -412,79 +499,65 @@ static int tls_pending(void *p) {
   return t && t->ssl ? SSL_pending(t->ssl) : 0;
 }
 
-static const TsTlsOps TLS_OPS = {tls_read, tls_write, tls_handshake, tls_shutdown,
-                                 tls_release, tls_pending};
-
-// Puts a socket under a context and hands the pair back as the handshake's
-// promise. `servername` is what SNI carries and what the certificate is
-// checked against, which node keeps as one option.
-static TsPromise *wrap(TsWatch *w, TsTlsContext *c, TsString *servername,
-                       int server) {
-  TsTls *t = calloc(1, sizeof *t);
-  if (!t) trap("out of memory starting a TLS connection");
-  t->ssl = SSL_new(c->ctx);
-  if (!t->ssl || !SSL_set_fd(t->ssl, tsi_watch_fd(w))) {
-    tls_release(t);
-    TsPromise *p = tsi_promise_for(&ts_elem_watch);
-    tsi_promise_settle_error(p, "could not start a TLS connection");
-    ERR_clear_error();
-    return p;
-  }
-  ts_tlsctx_dup(c);
-  t->ctx = c;
-  if (server) {
-    SSL_set_accept_state(t->ssl);
-  } else {
-    SSL_set_connect_state(t->ssl);
-    if (servername && servername->len > 0) {
-      const char *name = tsi_cstr(servername);
-      // An address literal is not a name. RFC 6066 says SNI carries a host
-      // name and never an address, and the certificate check is against the
-      // `iPAddress` entries rather than the DNS ones, which is a different
-      // call: `SSL_set1_host` on "127.0.0.1" matches nothing and every
-      // connection to a literal failed verification.
-      int literal = tsi_ip_kind(servername) != 0;
-      if (!literal) SSL_set_tlsext_host_name(t->ssl, name);
-      // The name the certificate has to carry. Without this a chain that
-      // verifies against the roots but was issued for somebody else is
-      // accepted, which is the whole of what a man in the middle needs.
-      if (c->verify) {
-        if (literal) {
-          X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(t->ssl), name);
-        } else {
-          SSL_set1_host(t->ssl, name);
-        }
-      }
-    }
-  }
-  tsi_watch_set_tls(w, t, &TLS_OPS);
-  return tsi_watch_handshake(w);
+static int tls_session_ready(void *p) {
+  TsTls *t = p;
+  if (!t || !t->session_new) return 0;
+  t->session_new = 0;
+  return 1;
 }
 
-// The client half of the same record layer, for a caller that owns its own
+static const TsTlsOps TLS_OPS = {tls_read, tls_write, tls_handshake, tls_shutdown,
+                                 tls_release, tls_pending, tls_session_ready};
+
+// A client's session ticket, kept for `getSession` and the `session` event.
+// The callback runs inside `SSL_read`, so it only records: the stream handle
+// tells the program once the read has returned.
+static int tls_new_session(SSL *ssl, SSL_SESSION *session) {
+  TsTls *t = SSL_get_app_data(ssl);
+  if (!t) return 0;
+  if (t->session) SSL_SESSION_free(t->session);
+  t->session = session;
+  t->session_new = 1;
+  return 1;
+}
+
+// node's `oncertcb`: the first call pauses the handshake for the program's
+// `SNICallback`, and the call after `certDone` answers with the context it
+// named, which carries the certificate for the name the client asked for.
+static int tls_cert_cb(SSL *ssl, void *arg) {
+  TsTls *t = arg;
+  if (t->cert_state != 2) {
+    t->cert_state = 1;
+    return -1;
+  }
+  if (t->sni_ctx) SSL_set_SSL_CTX(ssl, t->sni_ctx->ctx);
+  return 1;
+}
+
+// The client half of the record layer, for a caller that owns its own
 // descriptor and drives its own readiness.
 //
 // `runtime/pg.c` is that caller. Postgres asks for TLS with one 8-byte packet
 // before the handshake and then speaks its own protocol underneath, so what it
 // needs is the state and the table and none of the socket layer around them.
-// The name is what SNI carries and what the certificate is checked against,
-// with the address-literal rule `wrap` explains above.
+// The name is what SNI carries and, with `check_host`, what the certificate is
+// checked against.
 static TsTls *tls_client_new(TsTlsContext *c, int fd, TsString *servername, int check_host) {
-  TsTls *t = calloc(1, sizeof *t);
-  if (!t) trap("out of memory starting a TLS connection");
-  t->ssl = SSL_new(c->ctx);
-  if (!t->ssl || !SSL_set_fd(t->ssl, fd)) {
-    tls_release(t);
-    ERR_clear_error();
-    return NULL;
-  }
-  ts_tlsctx_dup(c);
-  t->ctx = c;
+  TsTls *t = tls_alloc(c, fd);
+  if (!t) return NULL;
   SSL_set_connect_state(t->ssl);
   if (servername && servername->len > 0) {
     const char *name = tsi_cstr(servername);
+    // An address literal is not a name. RFC 6066 says SNI carries a host
+    // name and never an address, and the certificate check is against the
+    // `iPAddress` entries rather than the DNS ones, which is a different
+    // call: `SSL_set1_host` on "127.0.0.1" matches nothing and every
+    // connection to a literal failed verification.
     int literal = tsi_ip_kind(servername) != 0;
     if (!literal) SSL_set_tlsext_host_name(t->ssl, name);
+    // The name the certificate has to carry. Without this a chain that
+    // verifies against the roots but was issued for somebody else is
+    // accepted, which is the whole of what a man in the middle needs.
     if (check_host) {
       if (literal) {
         X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(t->ssl), name);
@@ -511,26 +584,18 @@ void *tsi_tls_client(void *context, int fd, TsString *servername,
 // through a `TsWatch`, so what it needs is the state and the table and none of
 // the socket layer around them. Two callers, one implementation.
 void *tsi_tls_new(void *context, int fd, const TsTlsOps **ops) {
-  TsTlsContext *c = context;
-  TsTls *t = calloc(1, sizeof *t);
-  if (!t) trap("out of memory starting a TLS connection");
-  t->ssl = SSL_new(c->ctx);
-  if (!t->ssl || !SSL_set_fd(t->ssl, fd)) {
-    tls_release(t);
-    ERR_clear_error();
-    return NULL;
-  }
+  TsTls *t = tls_alloc(context, fd);
+  if (!t) return NULL;
   SSL_set_accept_state(t->ssl);
-  ts_tlsctx_dup(c);
-  t->ctx = c;
   *ops = &TLS_OPS;
   return t;
 }
 
 // ------------------------------------------------------------- the entries
 
-// `tls.connect`, as the two halves it is: the TCP connect the socket layer
-// already does, and the handshake over it once that has finished.
+// A connect, as the two halves it is: the TCP connect the socket layer
+// already does, and the handshake over it once that has finished. `fetch` and
+// a `WebSocket` client are the callers.
 typedef struct ConnectCtx {
   TsPromise *out;
   TsPromise *tcp;
@@ -547,7 +612,7 @@ static void connect_ctx_free(void *p) {
   free(c);
 }
 
-// The handshake's promise, forwarded to the one the program is holding.
+// The handshake's promise, forwarded to the one the caller is holding.
 static void handshake_settled(void *p) {
   TsPromise *pair[2];
   memcpy(pair, p, sizeof pair);
@@ -589,7 +654,15 @@ static void connect_settled(void *p) {
   uint64_t v = ts_promise_take_value(c->tcp);
   TsWatch *w = NULL;
   memcpy(&w, &v, sizeof w);
-  TsPromise *hs = wrap(w, c->ctx, c->servername, 0);
+  TsTls *t = tls_client_new(c->ctx, tsi_watch_fd(w), c->servername, c->ctx->verify);
+  TsPromise *hs;
+  if (t) {
+    tsi_watch_set_tls(w, t, &TLS_OPS);
+    hs = tsi_watch_handshake(w);
+  } else {
+    hs = tsi_promise_for(&ts_elem_watch);
+    tsi_promise_settle_error(hs, "could not start a TLS connection");
+  }
   // The socket's own reference goes with the handshake's promise, which
   // settles with the same socket.
   ts_watch_drop(w);
@@ -597,8 +670,8 @@ static void connect_settled(void *p) {
   ts_promise_drop(hs);
 }
 
-TsPromise *ts_tls_connect(TsString *host, double port, TsTlsContext *ctx,
-                          TsString *servername) {
+TsPromise *tsi_tls_connect(TsString *host, double port, TsTlsContext *ctx,
+                           TsString *servername) {
   TsPromise *out = tsi_promise_for(&ts_elem_watch);
   ConnectCtx *c = calloc(1, sizeof *c);
   if (!c) trap("out of memory starting a TLS connection");
@@ -612,51 +685,6 @@ TsPromise *ts_tls_connect(TsString *host, double port, TsTlsContext *ctx,
   c->servername = servername && servername->len > 0 ? servername : host;
   ts_str_dup(c->servername);
   tsi_promise_continue(c->tcp, connect_settled, c, connect_ctx_free);
-  return out;
-}
-
-// `server.accept()` followed by the handshake, which is what a TLS server's
-// own accept is.
-typedef struct AcceptCtx {
-  TsPromise *out;
-  TsPromise *tcp;
-  TsTlsContext *ctx;
-} AcceptCtx;
-
-static void accept_ctx_free(void *p) {
-  AcceptCtx *a = p;
-  ts_promise_drop(a->out);
-  ts_promise_drop(a->tcp);
-  ts_tlsctx_drop(a->ctx);
-  free(a);
-}
-
-static void accept_settled(void *p) {
-  AcceptCtx *a = p;
-  if (tsi_promise_state(a->tcp) == 2) {
-    tsi_promise_reject_owned(a->out, ts_promise_take_error(a->tcp));
-    return;
-  }
-  uint64_t v = ts_promise_take_value(a->tcp);
-  TsWatch *w = NULL;
-  memcpy(&w, &v, sizeof w);
-  TsPromise *hs = wrap(w, a->ctx, NULL, 1);
-  ts_watch_drop(w);
-  forward(hs, a->out);
-  ts_promise_drop(hs);
-}
-
-TsPromise *ts_tls_accept(TsWatch *listener, void *context) {
-  TsTlsContext *ctx = context;
-  TsPromise *out = tsi_promise_for(&ts_elem_watch);
-  AcceptCtx *a = calloc(1, sizeof *a);
-  if (!a) trap("out of memory accepting a TLS connection");
-  a->out = out;
-  ts_promise_dup(out);
-  a->tcp = ts_accept_async(listener);
-  a->ctx = ctx;
-  ts_tlsctx_dup(ctx);
-  tsi_promise_continue(a->tcp, accept_settled, a, accept_ctx_free);
   return out;
 }
 
@@ -689,13 +717,27 @@ static int tls_accept_any(int ok, X509_STORE_CTX *ctx) {
 // makes a requirement where `rejectUnauthorized` is set. Neither fails the
 // handshake over the chain itself, and the host name is not checked here:
 // `checkServerIdentity` is a function a program may replace.
+//
+// A client offers `session`, the bytes an earlier `getSession` answered, where
+// there are any; a server with `sni` set pauses at its certificate for
+// `oncert`, which answers through `ts_stream_wrap_cert_done`.
 double ts_stream_wrap_start_tls(TsStreamWrap *h, TsTlsContext *c, int32_t server, TsString *servername,
-                                int32_t request_cert, int32_t reject, void *onhandshake) {
+                                int32_t request_cert, int32_t reject, TsArray *session, int32_t sni,
+                                void *onhandshake, void *oncert, void *onsession) {
   int fd = tsi_stream_wrap_fd(h);
   if (fd < 0 || tsi_stream_wrap_tls(h)) return -EBADF;
   const TsTlsOps *ops = &TLS_OPS;
   TsTls *t = server ? tsi_tls_new(c, fd, &ops) : tls_client_new(c, fd, servername, 0);
   if (!t) return -ENOMEM;
+  if (server && sni) SSL_set_cert_cb(t->ssl, tls_cert_cb, t);
+  if (!server && session && session->len > 0) {
+    SSL_SESSION *offered = SSL_SESSION_from_bytes((const uint8_t *)session->data, (size_t)session->len, c->ctx);
+    if (offered) {
+      SSL_set_session(t->ssl, offered);
+      SSL_SESSION_free(offered);
+    }
+    ERR_clear_error();
+  }
   int mode = SSL_VERIFY_NONE;
   if (!server || request_cert) mode = SSL_VERIFY_PEER;
   if (server && request_cert && reject) mode |= SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
@@ -703,8 +745,20 @@ double ts_stream_wrap_start_tls(TsStreamWrap *h, TsTlsContext *c, int32_t server
   // A write that has to wait is retried from the queue, which may have moved
   // it, and one record may take part of a buffer.
   SSL_set_mode(t->ssl, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
-  tsi_stream_wrap_set_tls(h, t, ops, onhandshake);
+  tsi_stream_wrap_set_tls(h, t, ops, onhandshake, oncert, onsession);
   return 0;
+}
+
+// node's `certCbDone`, with the context `SNICallback` chose or the server's
+// own: the paused handshake goes on and answers with its certificate.
+void ts_stream_wrap_cert_done(TsStreamWrap *h, TsTlsContext *c) {
+  TsTls *t = tsi_stream_wrap_tls(h);
+  if (!t || t->cert_state != 1) return;
+  ts_tlsctx_dup(c);
+  if (t->sni_ctx) ts_tlsctx_drop(t->sni_ctx);
+  t->sni_ctx = c;
+  t->cert_state = 2;
+  tsi_stream_wrap_tls_resume(h);
 }
 
 // node's names for the chain's verification results, which are OpenSSL's
@@ -798,16 +852,6 @@ TsString *ts_tls_alpn(TsWatch *w) {
   return ts_str_new_lit(t ? t->alpn : "");
 }
 
-int32_t ts_tls_authorized(TsWatch *w) {
-  TsTls *t = tls_of(w);
-  return t ? t->authorized : 0;
-}
-
-TsString *ts_tls_auth_error(TsWatch *w) {
-  TsTls *t = tls_of(w);
-  return ts_str_new_lit(t ? t->auth_error : "");
-}
-
 TsString *ts_tls_protocol(TsWatch *w) {
   TsTls *t = tls_of(w);
   return ts_str_new_lit(t ? SSL_get_version(t->ssl) : "");
@@ -820,27 +864,6 @@ TsString *ts_tls_cipher(TsWatch *w) {
   return ts_str_new_lit(c ? SSL_CIPHER_get_name(c) : "");
 }
 
-// The peer's certificate, as the subject and issuer lines a program prints.
-// The whole certificate is an object node builds and this does not; what is
-// here is what a program actually looks at.
-// `SSL_get_peer_certificate` hands over a reference, so both of these give it
-// back: a program reading `subject` on every request would otherwise leak a
-// certificate a request.
-static TsString *peer_name(TsWatch *w, int issuer) {
-  TsTls *t = tls_of(w);
-  if (!t) return ts_str_new_lit("");
-  X509 *x = SSL_get_peer_certificate(t->ssl);
-  if (!x) return ts_str_new_lit("");
-  char buf[512];
-  X509_NAME_oneline(issuer ? X509_get_issuer_name(x) : X509_get_subject_name(x),
-                    buf, sizeof buf);
-  X509_free(x);
-  return ts_str_new_lit(buf);
-}
-
-TsString *ts_tls_peer_subject(TsWatch *w) { return peer_name(w, 0); }
-TsString *ts_tls_peer_issuer(TsWatch *w) { return peer_name(w, 1); }
-
 // ------------------------------------------------- the whole certificate
 //
 // `getPeerCertificate()`, which is nineteen fields. The note this replaces
@@ -848,12 +871,8 @@ TsString *ts_tls_peer_issuer(TsWatch *w) { return peer_name(w, 1); }
 // algorithm, and that is not what node does: every one of the nineteen is an
 // own key on every certificate, in one order, and what differs is the values.
 // `modulus` and `exponent` are a string for an RSA key and undefined for an
-// EC one; `asn1Curve` and `nistCurve` are the other way round. So one interned
-// shape is exact, and `crates/tsllvm/src/build/lower/tls.rs` builds it a field at a time.
-//
-// A record could still not be it: `ca` is a boolean and a record's fields are
-// every one eight bytes. That is why the shape is interned at the call, which
-// is what `http2.getDefaultSettings` already does.
+// EC one; `asn1Curve` and `nistCurve` are the other way round. So one object
+// is exact, and `lib/node/tls.ts` builds it a field at a time.
 //
 // Every accessor here takes the socket and gives its certificate reference
 // back. `SSL_get_peer_certificate` hands one over, and a program reading
@@ -1308,7 +1327,13 @@ TsArray *ts_tls_root_certificates(void) {
 TsArray *ts_tls_get_session(TsWatch *w) {
   TsTls *t = tls_of(w);
   if (!t) return ts_array_new(1, 0, NULL);
-  SSL_SESSION *sess = SSL_get1_session(t->ssl);
+  // The ticket the server sent, where it sent one: a TLS 1.3 session read off
+  // the connection before its ticket has arrived resumes nothing.
+  SSL_SESSION *sess = t->session ? (SSL_SESSION_up_ref(t->session), t->session) : SSL_get1_session(t->ssl);
+  if (sess && !SSL_SESSION_is_resumable(sess)) {
+    SSL_SESSION_free(sess);
+    sess = NULL;
+  }
   if (!sess) return ts_array_new(1, 0, NULL);
   uint8_t *der = NULL;
   size_t len = 0;
@@ -1322,99 +1347,4 @@ TsArray *ts_tls_get_session(TsWatch *w) {
   OPENSSL_free(der);
   SSL_SESSION_free(sess);
   return out;
-}
-
-// `tls.checkServerIdentity(host, cert)`, which is RFC 6125 section 6.4 as node
-// implements it: the subject alternative names decide, and the subject's
-// common name is read only where the certificate carried no DNS name at all.
-//
-// The wildcard rule is the narrow one and not a glob. A leading `*.` matches
-// exactly one label, so `*.example.com` covers `a.example.com` and neither
-// `example.com` nor `a.b.example.com`, and a `*` anywhere but at the front of
-// the leftmost label is not a wildcard. That is what stops a certificate for
-// `*.com` standing for the internet.
-static int host_label_eq(const char *a, size_t an, const char *b, size_t bn) {
-  if (an != bn) return 0;
-  for (size_t i = 0; i < an; i++) {
-    char x = a[i], y = b[i];
-    if (x >= 'A' && x <= 'Z') x = (char)(x - 'A' + 'a');
-    if (y >= 'A' && y <= 'Z') y = (char)(y - 'A' + 'a');
-    if (x != y) return 0;
-  }
-  return 1;
-}
-
-static int host_matches(const char *host, size_t hn, const char *pat, size_t pn) {
-  if (pn > 2 && pat[0] == '*' && pat[1] == '.') {
-    // One label, and the host must have one to give: the wildcard stands for
-    // a label that is there rather than for nothing.
-    const char *dot = memchr(host, '.', hn);
-    if (!dot) return 0;
-    size_t head = (size_t)(dot - host);
-    if (head == 0) return 0;
-    return host_label_eq(dot + 1, hn - head - 1, pat + 2, pn - 2);
-  }
-  return host_label_eq(host, hn, pat, pn);
-}
-
-// The `DNS:` entries of a `subjectaltname` string, which is the form
-// `getPeerCertificate` answers rather than a list: node checks the same string.
-static int alt_has(const char *alt, size_t an, const char *host, size_t hn,
-                   int *saw_dns) {
-  size_t i = 0;
-  while (i < an) {
-    size_t j = i;
-    while (j < an && !(alt[j] == ',' && j + 1 < an && alt[j + 1] == ' ')) j++;
-    size_t len = j - i;
-    if (len > 4 && memcmp(alt + i, "DNS:", 4) == 0) {
-      *saw_dns = 1;
-      if (host_matches(host, hn, alt + i + 4, len - 4)) return 1;
-    } else if (len > 3 && memcmp(alt + i, "IP:", 3) == 0) {
-      *saw_dns = 1;
-      if (host_label_eq(host, hn, alt + i + 3, len - 3)) return 1;
-    }
-    i = j + 2;
-  }
-  return 0;
-}
-
-void *ts_tls_check_identity(TsString *host, TsString *alt, TsMap *subject) {
-  const char *h = tsi_bytes(host);
-  size_t hn = (size_t)host->len;
-  int saw_dns = 0;
-  if (alt && alt->len && alt_has(tsi_bytes(alt), (size_t)alt->len, h, hn, &saw_dns)) {
-    return NULL;
-  }
-  // The common name, and only where no DNS name was offered. A certificate
-  // that carries alternative names has said what it is for, and reading the
-  // subject as well is the fallback RFC 6125 deprecates and node keeps for
-  // certificates that predate it.
-  if (!saw_dns && subject) {
-    TsString *cn = ts_str_new_lit("CN");
-    uint64_t *slot = ts_map_slot(subject, 0, cn);
-    ts_str_drop(cn);
-    if (slot) {
-      void *held = tsi_word_ptr(*slot);
-      if (unk_slot(held) == TSI_UNK_STR) {
-        TsString *v = unk_bare(held);
-        if (host_matches(h, hn, tsi_bytes(v), (size_t)v->len)) return NULL;
-      }
-    }
-  }
-  // Node's own words, which a program compares against or prints. The
-  // undefined above is the null pointer, which is how a helper answering
-  // `T | undefined` spells the absence.
-  char msg[512];
-  if (alt && alt->len) {
-    snprintf(msg, sizeof msg,
-             "Hostname/IP does not match certificate's altnames: Host: %s. is "
-             "not in the cert's altnames: %s",
-             h, tsi_bytes(alt));
-  } else {
-    snprintf(msg, sizeof msg,
-             "Hostname/IP does not match certificate's altnames: Host: %s. is "
-             "not cert's CN",
-             h);
-  }
-  return tsi_error_new(msg);
 }

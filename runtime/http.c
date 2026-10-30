@@ -41,7 +41,6 @@
 #include "collections.h"
 #include "json.h"
 #include "encoding.h"
-#include "emitter.h"
 #include "except.h"
 #include "net.h"
 #include "poll.h"
@@ -154,10 +153,6 @@ static size_t put_uint(char *out, uint64_t v) {
 }
 
 
-// Defined with the node-shaped server at the end of this file, and needed
-// where a message is released and where a handler is called.
-static void http_events_free(TsHttp *h);
-
 // The upgrade, in `runtime/ws.c`. Declared here rather than in a header
 // because it is the whole of the boundary: this file hands over a descriptor,
 // a record layer and the bytes it read past the request, and never looks at a
@@ -168,7 +163,6 @@ void *tsi_ws_adopt(int fd, void *tls, const TsTlsOps *ops, const char *key,
                    size_t rest_len);
 void tsi_ws_start(void *ws);
 void ts_ws_drop(void *ws);
-static SrvRes *srv_of(TsMessage *m);
 // ------------------------------------------------------------- the server
 
 enum { ROLE_LISTEN = 1, ROLE_CONN = 2 };
@@ -193,9 +187,9 @@ struct TsHttp {
   // a name here is a reference from this file, and `tls.c` reaches BoringSSL's
   // SSL layer. `http_shut` and `listener_readable` are on every HTTP path, so
   // naming either would put 1.2 MB into a program that serves plain HTTP.
-  // `ts_serve_tls` and `ts_https_create_server` fill both, and they are the
-  // only two functions here that name anything in `tls.c`; nothing reaches
-  // either in a program that never asks for a certificate.
+  // `ts_serve_tls` fills both, and is the only function here that names
+  // anything in `tls.c`; nothing reaches it in a program that never asks for
+  // a certificate.
   void (*ctx_drop)(void *ctx);
   void *(*ctx_wrap)(void *ctx, int fd, const TsTlsOps **ops);
   // Whether the handshake has finished, and which readiness it is waiting for
@@ -210,21 +204,10 @@ struct TsHttp {
   // environment without counting it, and the release pass then freed it under
   // the server.
   void *handler;
-  // The node-shaped surface, which is the same server under listeners. A
-  // program uses one shape or the other: `serve` takes a handler and
-  // `createServer` registers a `request` listener, and the two are told apart
-  // by which of these is set.
-  TsListener *on_request;
-  TsListener *on_listening;
-  TsListener *on_close;
-  TsListener *on_error;
   // A request that stops being one. `Upgrade: websocket` hands the descriptor,
-  // the record layer and whatever was read past the request to `runtime/ws.c`,
-  // and this connection is finished with without closing anything.
-  TsListener *on_upgrade;
-  const TsElemOps *ws_ops;
-  // The same handover, where what takes it is a `WebSocketServer` rather than
-  // a listener the program wrote. `http.h` carries why that is a table.
+  // the record layer and whatever was read past the request to the
+  // `WebSocketServer` that takes it, and this connection is finished with
+  // without closing anything. `http.h` carries why that is a table.
   void *up_owner;
   const TsUpgradeHooks *up_hooks;
   // This server was made to be upgraded and serves nothing else, which is what
@@ -232,13 +215,6 @@ struct TsHttp {
   // Upgrade Required, which is the answer `ws` installs a request handler to
   // give and is a different thing from a server with no handler at all.
   int32_t upgrade_only;
-  // How to release the `ServerResponse` this hands a listener, which is a
-  // message and is released through the table the compiler emitted.
-  const TsElemOps *msg_ops;
-  // Started by `createServer` rather than by `serve`, which decides who the
-  // bind reports to: node's reports through the `listening` event and this
-  // one's answers the promise `serve` returned.
-  int32_t node_shaped;
   TsPromise *done;
   int32_t local_port;
   char local[64];
@@ -271,31 +247,23 @@ struct TsHttp {
   size_t pending_off;
   size_t pending_cap;
   int32_t closing;
-  // Node's four timeouts, on a listener, in milliseconds with 0 for none:
-  // how long an idle keep-alive connection is kept, how long a busy one may
-  // go without a byte moving before `timeout` fires, and how long a request
-  // may take to arrive, its head and the whole of it. Enforced by a sweep a
-  // second while any connection is open, which `sweep` is the timer for,
-  // rather than by a timer per connection: a timer armed per request is an
-  // allocation on the path every request takes, and a second's slack on a
-  // five-second timeout is what node's own timers have too.
+  // Node's three default timeouts, on a listener, in milliseconds: how long
+  // an idle keep-alive connection is kept, and how long a request may take to
+  // arrive, its head and the whole of it. Enforced by a sweep a second while
+  // any connection is open, which `sweep` is the timer for, rather than by a
+  // timer per connection: a timer armed per request is an allocation on the
+  // path every request takes, and a second's slack on a five-second timeout
+  // is what node's own timers have too.
   double keep_alive_timeout;
-  double timeout;
   double headers_timeout;
   double request_timeout;
   TsPromise *sweep;
-  TsListener *on_timeout;
-  TsListener *on_connection;
   // On a connection: when a byte last moved either way, when the request
   // now arriving started, 0 between requests, and whether a response has
   // gone out on it, which is what makes an idle one a keep-alive one.
   double last_active;
   double request_started;
   int32_t served;
-  // On a listener: node's `close` was called, so no connection is accepted,
-  // the idle ones were closed and the busy ones close as they finish, and the
-  // last one to go is what fires `close` and settles `done`.
-  int32_t draining;
   // Answers rendered and not sent, because more of this batch is on its way.
   // The loop flushes every connection on this list before it waits, so the
   // bytes are never held past the moment they would have gone out anyway.
@@ -339,9 +307,6 @@ struct TsHttp {
   // The consumer cancelled, so the rest of the body is read past rather than
   // kept: a server that stopped reading would parse it as the next request.
   int32_t body_dropping;
-  // A `request` listener has returned while the body was still arriving, so
-  // its `data` and `end` wait for `body_finished` rather than going out empty.
-  int32_t deliver_pending;
   struct phr_chunked_decoder chunk;
   // Read off the request line and its `connection` field, and wanted again
   // when the body finishes arriving several reads later.
@@ -370,12 +335,6 @@ struct TsHttp {
   char *trailer_buf;
   size_t trailer_len;
   int32_t trailing;
-  // The messages that point at this connection through `TsMessage::conn`,
-  // which is every request it has handed over that is still alive, and the
-  // view `req.socket` answers for it, built once the first time a program
-  // asks and closed with the connection.
-  TsMessage *messages;
-  void *socket_view;
 };
 
 static void http_shut(TsHttp *h);
@@ -406,7 +365,6 @@ void ts_http_drop(void *p) {
   http_shut(h);
   if (h->out) ts_stream_drop(h->out);
   if (h->handler) ts_closure_drop(h->handler);
-  http_events_free(h);
   if (h->done) ts_promise_drop(h->done);
 #if SERVE_THREADS
   for (int32_t i = 0; i < h->nthreads; i++) ts_worker_drop(h->threads[i]);
@@ -446,8 +404,8 @@ static TsHttp *http_new(int fd, int32_t role) {
   h->fd = fd;
   h->role = role;
   if (role == ROLE_LISTEN) {
-    // Node's defaults: five seconds idle, no busy timeout, a minute for a
-    // head and five minutes for a request.
+    // Node's defaults: five seconds idle, a minute for a head and five
+    // minutes for a request.
     h->keep_alive_timeout = 5000;
     h->headers_timeout = 60000;
     h->request_timeout = 300000;
@@ -508,24 +466,16 @@ static void conn_rearm(TsHttp *c) {
   http_arm(c, mask);
 }
 
-static void http_closed(TsHttp *s);
-
-static void conn_unlink_all(TsHttp *c);
-static void conn_link(TsHttp *c, TsMessage *m);
 static int trailer_gather(TsHttp *c, const char *p, size_t n);
 
 static void http_shut(TsHttp *h) {
   held_leave(h);
   h->shutting = 1;
-  if (h->role == ROLE_CONN) conn_unlink_all(h);
   if (h->conn_at) {
     *h->conn_at = h->conn_next;
     if (h->conn_next) h->conn_next->conn_at = h->conn_at;
     h->conn_at = NULL;
     h->conn_next = NULL;
-    if (h->server && h->server->draining && !h->server->conns) {
-      http_closed(h->server);
-    }
   }
   if (h->fd < 0) return;
   // A body still arriving is a stream whose source has just gone, and a read
@@ -624,7 +574,7 @@ static TsStream *server_body_stream(void *owner, TsMessage *m) {
   return m->stream;
 }
 
-static const TsBodyOps server_body_ops = {server_await_body, server_body_stream, NULL};
+static const TsBodyOps server_body_ops = {server_await_body, server_body_stream};
 
 // ---------------------------------------------------------- writing back
 
@@ -834,9 +784,6 @@ static int render(TsHttp *c, TsMessage *res, int keep_alive) {
   // A body that is a stream has no length to declare, so it goes out chunked
   // and a chunk at a time. That is the only body this does not write here.
   int streamed = !res->body && !res->raw && res->stream;
-  // A `ServerResponse` whose body was written a piece at a time is already
-  // framed: the chunk headers went into the buffer as each `write` made one.
-  int pre_chunked = res->srv && res->srv->chunked;
   if (res->body) {
     body = tsi_utf8(res->body);
     body_len = (size_t)res->body->len;
@@ -868,14 +815,6 @@ static int render(TsHttp *c, TsMessage *res, int keep_alive) {
     // this has to cope with.
     if (!cork_room(head)) return 0;
   }
-  // Informational responses the handler wrote ahead, in front of the answer.
-  if (res->srv && res->srv->early_len) {
-    if (!cork_room(res->srv->early_len)) {
-      if (!flush(c)) return -1;
-      if (!cork_room(res->srv->early_len + head)) return 0;
-    }
-    cork_put(res->srv->early, res->srv->early_len);
-  }
   CORK_LIT("HTTP/1.1 ");
   cork_used += put_uint(shared_cork + cork_used, (uint64_t)res->status);
   shared_cork[cork_used++] = ' ';
@@ -899,7 +838,7 @@ static int render(TsHttp *c, TsMessage *res, int keep_alive) {
       CORK_LIT("\r\n");
     }
   }
-  if (!res->srv || !res->srv->no_date) cork_put(date_line, date_len);
+  cork_put(date_line, date_len);
   if (keep_alive) {
     // The seconds node advertises are `keepAliveTimeout`'s, and none where
     // it is off, which is what node writes then.
@@ -920,7 +859,7 @@ static int render(TsHttp *c, TsMessage *res, int keep_alive) {
                 (res->status >= 100 && res->status < 200);
   if (no_body) {
     /* nothing */
-  } else if (streamed || pre_chunked) {
+  } else if (streamed) {
     CORK_LIT("Transfer-Encoding: chunked\r\n");
   } else if (!h || tsi_headers_find(h, "content-length", 14) < 0) {
     CORK_LIT("Content-Length: ");
@@ -1150,39 +1089,8 @@ static void out_pump(TsHttp *c) {
 // one: `Awaitable<Response>` in `crates/tsllvm/src/api/http.rs` is what accepts both, and the
 // kind word in the first eight bytes is what tells them apart here. Nothing had
 // to be passed alongside to say which.
-// The handler, in whichever of the two shapes this server has.
-//
-// `serve` answers a `Response` or a promise of one. `createServer` is handed a
-// response to fill in and finishes it later, so what it answers is the promise
-// that finishing settles: from here down the two are the same path, which is
-// what makes this an adapter rather than a second server.
 static void *call_handler(TsHttp *c, TsMessage *req) {
-  TsHttp *s = c->server;
-  if (s->on_request) {
-    TsMessage *res = tsi_msg_new();
-    conn_link(c, res);
-    SrvRes *r = srv_of(res);
-    r->done = ts_promise_new_of(s->msg_ops);
-    ts_msg_dup(req);
-    r->req = req;
-    // One for the promise this answers with, one for the listener's argument.
-    ts_promise_dup(r->done);
-    TsPromise *answer = r->done;
-    ts_msg_dup(req);
-    void *args[2] = { req, res };
-    tsi_emit(&s->on_request, args, 2);
-    // After the listener has returned and not during it, which is the whole of
-    // what an event surface promises: a handler registers for the body on the
-    // line after it was handed the request, and a body delivered inside the
-    // emit would arrive before anything had asked for it. A body whose head
-    // came in one read and whose bytes are still coming waits for them.
-    if (c->collecting) c->deliver_pending = 1;
-    else tsi_msg_deliver_body(req, 0);
-    ts_msg_drop(req);
-    ts_msg_drop(res);
-    return answer;
-  }
-  const TsClosureRef *h = s->handler;
+  const TsClosureRef *h = c->server->handler;
   if (!h) return NULL;
   void *(*f)(void *, void *, int64_t) = (void *(*)(void *, void *, int64_t))h->code;
   return f(h->env, req, 1);
@@ -1345,116 +1253,8 @@ static void body_release(TsHttp *c) {
 // connection and reused when the handler gave the last one back, which a count
 // of one says. A handler that kept the last one gets a fresh object rather
 // than having its own overwritten.
-// The view `req.socket` answers, one per connection so that every request on
-// it and its response answer the same object, as node's do.
-// `destroy` on the view: the connection goes, and the poller's next word
-// about it is what frees the rest.
-static void conn_view_destroy(void *p) {
-  TsHttp *c = p;
-  ts_http_dup(c);
-  http_shut(c);
-  ts_http_drop(c);
-}
-
-static void *conn_socket(void *p, TsMessage *m) {
-  TsHttp *c = p;
-  (void)m;
-  if (!c->socket_view) {
-    c->socket_view = tsi_watch_view(c->fd);
-    tsi_watch_view_owner(c->socket_view, c, conn_view_destroy);
-  }
-  ts_watch_dup(c->socket_view);
-  return c->socket_view;
-}
-
-static void conn_forget(void *p, TsMessage *m) {
-  TsHttp *c = p;
-  TsMessage **at = &c->messages;
-  while (*at && *at != m) at = &(*at)->conn_next;
-  if (*at) *at = m->conn_next;
-  m->conn = NULL;
-  m->conn_ops = NULL;
-  m->conn_next = NULL;
-}
-
-// `req.destroy()` and `res.destroy()`: the connection goes, and the peer
-// reads a reset where the rest of the answer would have been.
-static void conn_destroy(void *p, TsMessage *m) {
-  TsHttp *c = p;
-  (void)m;
-  ts_http_dup(c);
-  http_shut(c);
-  ts_http_drop(c);
-}
-
-static int32_t conn_secure(void *p) {
-  TsHttp *c = p;
+static int32_t conn_secure(const TsHttp *c) {
   return c->tls != NULL || (c->server && c->server->tls != NULL);
-}
-
-static const TsConnOps conn_ops = {conn_socket, conn_forget, conn_destroy, conn_secure};
-
-static void conn_link(TsHttp *c, TsMessage *m) {
-  if (m->conn == c) return;
-  if (m->conn) m->conn_ops->forget(m->conn, m);
-  m->conn = c;
-  m->conn_ops = &conn_ops;
-  m->conn_next = c->messages;
-  c->messages = m;
-}
-
-// The connection is closing: nothing may reach it through a message any
-// more, and the view a program holds hears `close`.
-static void conn_unlink_all(TsHttp *c) {
-  while (c->messages) {
-    TsMessage *m = c->messages;
-    c->messages = m->conn_next;
-    m->conn = NULL;
-    m->conn_ops = NULL;
-    m->conn_next = NULL;
-    // A request still arriving was cut short, and a response not yet sent
-    // closes without its `finish`; both are what node's messages report
-    // when the peer goes. The message may be freed by its last listener
-    // going, so it is held across the emit.
-    ts_msg_dup(m);
-    if (m->srv || m->complete) tsi_msg_closed(m);
-    else tsi_msg_aborted(m);
-    // A response the handler never finished still owes the promise its
-    // dispatch is parked on, and that wait holds the connection: a request
-    // left unanswered when its socket timed out kept the connection, the
-    // request and the response alive for the life of the process. Settled
-    // here, the wait finds the connection gone and lets go of it.
-    if (m->srv) {
-      SrvRes *r = srv_of(m);
-      if (r->done) {
-        TsPromise *p = r->done;
-        r->done = NULL;
-        ts_msg_dup(m);
-        tsi_promise_settle_ptr(p, m);
-        ts_promise_drop(p);
-      }
-    }
-    ts_msg_drop(m);
-  }
-  if (c->socket_view) {
-    tsi_watch_view_closed(c->socket_view);
-    ts_watch_drop(c->socket_view);
-    c->socket_view = NULL;
-  }
-}
-
-// `req.socket` and `res.socket`, and `req.connection`, which node keeps as
-// the older name for the same thing.
-void *ts_msg_socket(TsMessage *m) {
-  if (!m->socket) {
-    // A message with no connection behind it, which is one a program built
-    // or one whose connection has gone: a view with nothing in it, the way
-    // node answers a destroyed socket.
-    m->socket = m->conn ? m->conn_ops->socket(m->conn, m) : tsi_watch_view(-1);
-    m->socket_drop = ts_watch_drop;
-  }
-  ts_watch_dup(m->socket);
-  return m->socket;
 }
 
 static TsMessage *take_req(TsHttp *c) {
@@ -1467,8 +1267,8 @@ static TsMessage *take_req(TsHttp *c) {
   if (!req || req->rc != 1) {
     if (req) ts_msg_drop(req);
     req = tsi_msg_new();
+    req->scheme = conn_secure(c) ? 2 : 1;
     c->req = req;
-    conn_link(c, req);
     return req;
   }
   tsi_msg_forget_line(req);
@@ -1478,12 +1278,6 @@ static TsMessage *take_req(TsHttp *c) {
   req->raw_len = 0;
   req->raw_owned = 0;
   req->body_used = 0;
-  req->closed = 0;
-  req->was_aborted = 0;
-  if (req->trailers) {
-    ts_headers_drop(req->trailers);
-    req->trailers = NULL;
-  }
   if (req->stream) {
     tsi_stream_detach(req->stream);
     ts_stream_drop(req->stream);
@@ -1722,18 +1516,9 @@ static int try_upgrade(TsHttp *c, TsMessage *req, char *buf, size_t len,
   c->closing = 1;
 
   ts_msg_dup(req);
-  if (c->server->up_hooks) {
-    // `(socket, request)`, which is the order `ws` hands a `connection`
-    // listener and the reverse of the one `upgrade` uses. `runtime/ws.c` puts
-    // the socket in its set before it calls anything, so `wss.clients` holds
-    // this connection while the listener is running.
-    c->server->up_hooks->upgraded(c->server->up_owner, req, ws);
-  } else {
-    void *args[2];
-    args[0] = req;
-    args[1] = ws;
-    tsi_emit(&c->server->on_upgrade, args, 2);
-  }
+  // `runtime/ws.c` puts the socket in its set before it calls anything, so
+  // `wss.clients` holds this connection while the listener is running.
+  c->server->up_hooks->upgraded(c->server->up_owner, req, ws);
   ts_msg_drop(req);
   // After the listener, so that a listener registered on the line after
   // `upgrade` is already there when the first frame is parsed.
@@ -1787,8 +1572,7 @@ static int serve_one(TsHttp *c, char *buf, size_t len, int *keep_alive,
   // the connection outlives the parser. Everything the upgrade needs is in the
   // headers that were just read, and what it takes away is the descriptor, the
   // record layer and the bytes after this request.
-  if (c->server && (c->server->on_upgrade || c->server->up_hooks)
-      && try_upgrade(c, req, buf, len, (size_t)used)) {
+  if (c->server && c->server->up_hooks && try_upgrade(c, req, buf, len, (size_t)used)) {
     return -1;
   }
 
@@ -1891,7 +1675,7 @@ static int serve_one(TsHttp *c, char *buf, size_t len, int *keep_alive,
       const char *tail = buf + used + decoded;
       size_t section = 0;
       int scanned = tsi_trailers_scan(tail, (size_t)left, &section);
-      if (scanned < 0 || (scanned > 0 && !tsi_msg_take_trailers(req, tail, section))) {
+      if (scanned < 0 || (scanned > 0 && !tsi_trailers_valid(tail, section))) {
         send_error(c, 400);
         return -1;
       }
@@ -1981,10 +1765,6 @@ static void body_finished(TsHttp *c) {
   // A `text()`, `bytes()`, `json()` or `arrayBuffer()` that asked before the
   // bytes were here.
   if (req) tsi_msg_body_settled(req);
-  if (req && c->deliver_pending) {
-    c->deliver_pending = 0;
-    tsi_msg_deliver_body(req, 0);
-  }
   c->body_paused = 0;
   c->body_dropping = 0;
 }
@@ -2003,7 +1783,7 @@ static int resume_body(TsHttp *c, char *buf, size_t len, int *keep_alive,
     if (!trailer_gather(c, buf, len)) return -1;
     size_t section = 0;
     int scanned = tsi_trailers_scan(c->trailer_buf, c->trailer_len, &section);
-    if (scanned < 0 || (scanned > 0 && !tsi_msg_take_trailers(c->req, c->trailer_buf, section))) {
+    if (scanned < 0 || (scanned > 0 && !tsi_trailers_valid(c->trailer_buf, section))) {
       send_error(c, 400);
       return -1;
     }
@@ -2024,7 +1804,7 @@ static int resume_body(TsHttp *c, char *buf, size_t len, int *keep_alive,
     const char *tail = buf + (len - (size_t)left);
     size_t section = 0;
     int scanned = tsi_trailers_scan(tail, (size_t)left, &section);
-    if (scanned < 0 || (scanned > 0 && !tsi_msg_take_trailers(c->req, tail, section))) {
+    if (scanned < 0 || (scanned > 0 && !tsi_trailers_valid(tail, section))) {
       send_error(c, 400);
       return -1;
     }
@@ -2254,18 +2034,6 @@ static void handler_settled(void *ctx) {
   c->last_active = http_now_ms();
   c->request_started = 0;
   c->served = 1;
-  // Node's order once the response has left for the socket, which is now:
-  // the callbacks `end` was given, `finish`, the request's `close` and then
-  // the response's. From node 26.9 a request that arrived whole is destroyed
-  // at once rather than a tick later, so its `close` comes first.
-  if (ok > 0 && res->srv) {
-    res->srv->finished = 1;
-    tsi_emit0(&res->srv->end_callbacks);
-    tsi_listeners_free(&res->srv->end_callbacks);
-    tsi_emit0(&res->on_finish);
-    if (res->srv->req) tsi_msg_closed(res->srv->req);
-    tsi_msg_closed(res);
-  }
   ts_msg_drop(res);
   if (ok <= 0) {
     if (ok == 0) send_error(c, 500);
@@ -2414,14 +2182,6 @@ static void adopt_conn(TsHttp *s, int fd) {
     if (!http_arm(c, TS_POLL_READ)) {
       http_shut(c);
     }
-    // Node's `connection`, handed the socket: the same view `req.socket`
-    // answers, built now only because something asked to be told.
-    if (tsi_listening(s->on_connection) && c->fd >= 0) {
-      void *view = conn_socket(c, NULL);
-      tsi_emit1(&s->on_connection, view);
-      // The listener took whatever reference it wanted; this one was ours.
-      ts_watch_drop(view);
-    }
     ts_http_drop(c);
   }
 }
@@ -2453,7 +2213,7 @@ static void sweep_tick(void *p);
 // listener, which is what a server with connections is entitled to anyway.
 static void sweep_arm(TsHttp *s) {
   if (s->sweep || !s->conns) return;
-  if (!(s->keep_alive_timeout > 0) && !(s->timeout > 0) && !(s->headers_timeout > 0) &&
+  if (!(s->keep_alive_timeout > 0) && !(s->headers_timeout > 0) &&
       !(s->request_timeout > 0)) {
     return;
   }
@@ -2470,10 +2230,8 @@ static void sweep_arm(TsHttp *s) {
 
 // What the sweep does to a connection that has run out a timeout, which is
 // node's socket timer read off `_http_server.js`: a connection idle after a
-// response is given `keepAliveTimeout` and node's second of slack, one that
-// is busy or arriving is given `timeout`, and either running out is the
-// server's `timeout` event with the socket, or the connection closed where
-// nothing listens. A request whose head or whole has taken longer than
+// response is given `keepAliveTimeout` and node's second of slack and then
+// closed, and a request whose head or whole has taken longer than
 // `headersTimeout` or `requestTimeout` is answered 408 and closed.
 static void sweep_tick(void *p) {
   SweepWait *w = p;
@@ -2481,7 +2239,7 @@ static void sweep_tick(void *p) {
   if (s->sweep != w->p) return;
   ts_promise_drop(s->sweep);
   s->sweep = NULL;
-  if (s->fd < 0 && !s->draining) return;
+  if (s->fd < 0) return;
   double now = http_now_ms();
   TsHttp *c = s->conns;
   while (c) {
@@ -2489,8 +2247,7 @@ static void sweep_tick(void *p) {
     ts_http_dup(c);
     int idle = conn_idle(c);
     int arriving = c->request_started > 0 && !c->waiting;
-    double limit = idle ? (c->served && s->keep_alive_timeout > 0 ? s->keep_alive_timeout + 1000 : 0)
-                        : s->timeout;
+    double limit = idle && c->served && s->keep_alive_timeout > 0 ? s->keep_alive_timeout + 1000 : 0;
     // Each timer's own deadline, and the earliest that has passed is the
     // one that fires: node's are separate timers and a second's sweep sees
     // two at once.
@@ -2510,42 +2267,12 @@ static void sweep_tick(void *p) {
     if (what == 2) {
       send_error(c, 408);
     } else if (what == 1) {
-      c->last_active = now;
-      if (tsi_listening(s->on_timeout)) {
-        void *view = conn_socket(c, NULL);
-        tsi_emit1(&s->on_timeout, view);
-        ts_watch_drop(view);
-      } else {
-        http_shut(c);
-      }
+      http_shut(c);
     }
     ts_http_drop(c);
     c = next;
   }
   sweep_arm(s);
-}
-
-// Node's four, readable and writable; `setTimeout(ms[, callback])` is the
-// second with the callback a `timeout` listener.
-double ts_http_keep_alive_timeout(TsHttp *h) { return h->keep_alive_timeout; }
-void ts_http_set_keep_alive_timeout(TsHttp *h, double ms) {
-  h->keep_alive_timeout = ms > 0 ? ms : 0;
-  sweep_arm(h);
-}
-double ts_http_timeout(TsHttp *h) { return h->timeout; }
-void ts_http_set_timeout(TsHttp *h, double ms) {
-  h->timeout = ms > 0 ? ms : 0;
-  sweep_arm(h);
-}
-double ts_http_headers_timeout(TsHttp *h) { return h->headers_timeout; }
-void ts_http_set_headers_timeout(TsHttp *h, double ms) {
-  h->headers_timeout = ms > 0 ? ms : 0;
-  sweep_arm(h);
-}
-double ts_http_request_timeout(TsHttp *h) { return h->request_timeout; }
-void ts_http_set_request_timeout(TsHttp *h, double ms) {
-  h->request_timeout = ms > 0 ? ms : 0;
-  sweep_arm(h);
 }
 
 void tsi_http_event(void *tag, int32_t what, int32_t err) {
@@ -2600,22 +2327,13 @@ void tsi_http_listening(void *server, int fd, const char *address, int32_t port,
     ts_http_drop(s);
     return;
   }
-  if (s->node_shaped) {
-    // Node reports the bind through the event and through the callback that
-    // registered for it, not through a value. The promise settles so that
-    // nothing is left waiting on it, and the reference the bind took is given
-    // back here rather than travelling with it.
-    tsi_promise_settle_ptr(opened, s);
-    tsi_emit0(&s->on_listening);
-    if (s->up_hooks && s->up_hooks->listening) s->up_hooks->listening(s->up_owner);
-    return;
-  }
 #if SERVE_THREADS
   if (s->spawn > 0) serve_spawn(s);
 #endif
-  // The promise hands the server over; the reference `serve` took for the bind
-  // is the one that travels.
+  // The promise hands the server over; the reference the bind took is the
+  // one that travels.
   tsi_promise_settle_ptr(opened, s);
+  if (s->up_hooks && s->up_hooks->listening) s->up_hooks->listening(s->up_owner);
 }
 
 static TsPromise *serve_with(TsString *host, double port, void *handler,
@@ -2747,284 +2465,7 @@ static int conn_idle(const TsHttp *c) {
          c->partial_len == c->partial_off && c->pending_len == c->pending_off;
 }
 
-// The last connection has gone from a server that was closing: `close` is
-// its last event, and the listeners go with it for the reason a socket's do
-// at its end.
-static void http_closed(TsHttp *s) {
-  s->draining = 0;
-  sweep_cancel(s);
-  if (s->done && !ts_promise_settled(s->done)) tsi_promise_settle_void(s->done);
-  tsi_emit0(&s->on_close);
-  http_events_free(s);
-}
-
-// Node's `server.close()`: no more connections are accepted, the idle ones
-// close now, which node has done since 19, and the busy ones once they have
-// answered. The promise, which is `done`'s, settles when the last has gone,
-// and that is also when `close` fires. A callback written at the call is a
-// one-time `close` listener, which is what node registers it as.
-TsPromise *ts_http_close_node(TsHttp *h) {
-  if (h->done) ts_promise_dup(h->done);
-  TsPromise *p = h->done ? h->done : tsi_promise_for_void();
-  if (h->draining) return p;
-  h->draining = 1;
-  http_shut(h);
-  TsHttp *c = h->conns;
-  while (c) {
-    TsHttp *next = c->conn_next;
-    if (conn_idle(c)) {
-      ts_http_dup(c);
-      http_shut(c);
-      ts_http_drop(c);
-    } else {
-      c->closing = 1;
-    }
-    c = next;
-  }
-  if (!h->conns) http_closed(h);
-  return p;
-}
-
-// Whether the listener is bound and open, which it is from `listen` until
-// `close`.
-int32_t ts_http_listening(TsHttp *h) { return h->fd >= 0 && !h->draining; }
-
-// `closeAllConnections` and `closeIdleConnections`, which are the two halves
-// of `close` as calls of their own.
-void ts_http_close_connections(TsHttp *h, int32_t idle_only) {
-  TsHttp *c = h->conns;
-  while (c) {
-    TsHttp *next = c->conn_next;
-    if (!idle_only || conn_idle(c)) {
-      ts_http_dup(c);
-      http_shut(c);
-      ts_http_drop(c);
-    }
-    c = next;
-  }
-}
-
-// ------------------------------------------------------- node's own server
-//
-// `http.createServer` over `serve`, which is what it is: the request listener
-// is handed a message to fill in and a promise settles when it says it is
-// finished, and the parking, the ordering and the batching are the ones
-// `serve` already had. Nothing below is a second server.
-//
-// The one thing that is genuinely different is the shape of the answer. A
-// `serve` handler is a function from a request to a response and cannot be
-// half done; a `ServerResponse` is mutable and is finished by a call that may
-// come turns later, which is why it carries a promise rather than being one.
-
-// The same record `net` and `dgram` answer, in **alphabetical order**, which
-// is the layout the compiler gives the shape and is not the order node prints
-// them in. `abi-check` compares the two.
-typedef struct {
-  TsString *address;
-  TsString *family;
-  double port;
-} TsRecAddressInfo;
-
-static SrvRes *srv_of(TsMessage *m) {
-  if (!m->srv) {
-    m->srv = calloc(1, sizeof(SrvRes));
-    if (!m->srv) trap("out of memory building a response");
-  }
-  return m->srv;
-}
-
-static void srv_append(TsMessage *m, const char *data, int64_t n) {
-  if (n <= 0) return;
-  SrvRes *r = srv_of(m);
-  if (r->len + n > r->cap) {
-    int64_t want = r->cap ? r->cap * 2 : 256;
-    while (want < r->len + n) want *= 2;
-    char *grown = realloc(r->out, (size_t)want);
-    if (!grown) trap("out of memory building a response");
-    r->out = grown;
-    r->cap = want;
-  }
-  memcpy(r->out + r->len, data, (size_t)n);
-  r->len += n;
-}
-
-// `res.statusCode = n` and `res.writeHead(n, headers?)`. Node lets both set
-// the status and the second also set headers, and neither sends anything: the
-// head goes out when the body is finished, which is what makes a single write
-// per response possible at all.
-void ts_res_status(TsMessage *m, double status) {
-  int32_t code = (int32_t)status;
-  if (code < 100 || code > 599) {
-    tsi_throw_message("a response status has to be between 100 and 599");
-  }
-  m->status = code;
-}
-
-// One chunk, framed. A zero-length chunk is what ends the body, so there is
-// never one before that.
-static void srv_frame(TsMessage *m, const char *data, int64_t n) {
-  if (n <= 0) return;
-  char head[24];
-  int k = snprintf(head, sizeof head, "%llx\r\n", (unsigned long long)n);
-  srv_append(m, head, k);
-  srv_append(m, data, n);
-  srv_append(m, "\r\n", 2);
-}
-
-// What was written while the message was corked, as the one chunk node sends
-// for it.
-static void srv_uncork(TsMessage *m) {
-  SrvRes *r = srv_of(m);
-  srv_frame(m, r->pend, r->pend_len);
-  r->pend_len = 0;
-}
-
-static void srv_uncork_tick(void *ctx) {
-  TsMessage *m = ctx;
-  SrvRes *r = srv_of(m);
-  if (r->corked) {
-    r->corked = 0;
-    srv_uncork(m);
-  }
-}
-
-static void srv_uncork_drop(void *ctx) { ts_msg_drop(ctx); }
-
-static void srv_pend(TsMessage *m, const char *data, int64_t n) {
-  SrvRes *r = srv_of(m);
-  if (n <= 0) return;
-  if (r->pend_len + n > r->pend_cap) {
-    int64_t want = r->pend_cap ? r->pend_cap * 2 : 256;
-    while (want < r->pend_len + n) want *= 2;
-    char *grown = realloc(r->pend, (size_t)want);
-    if (!grown) trap("out of memory building a response");
-    r->pend = grown;
-    r->pend_cap = want;
-  }
-  memcpy(r->pend + r->pend_len, data, (size_t)n);
-  r->pend_len += n;
-}
-
-// A `write`, which corks the message if nothing has this tick: what follows
-// in the same tick joins its chunk, and the tick queue sends it.
-static void srv_write(TsMessage *m, const char *data, int64_t n) {
-  SrvRes *r = srv_of(m);
-  r->chunked = 1;
-  r->head_sent = 1;
-  if (r->ended) return;
-  if (!r->corked) {
-    r->corked = 1;
-    ts_msg_dup(m);
-    tsi_defer_tick(srv_uncork_tick, m, srv_uncork_drop);
-  }
-  srv_pend(m, data, n);
-}
-
-void ts_res_write(TsMessage *m, TsString *chunk) {
-  if (!chunk) return;
-  srv_write(m, tsi_utf8(chunk), chunk->len);
-}
-
-void ts_res_write_bytes(TsMessage *m, TsArray *chunk) {
-  if (!chunk) return;
-  srv_write(m, chunk->data, chunk->len);
-}
-
-// The end of the response, which is what settles the promise the handler
-// answered with. Everything after this is `serve`'s.
-//
-// The body is buffered and sent with a `Content-Length` rather than chunked.
-// Node chunks when a handler writes more than once and has not set a length,
-// so the bytes on the wire differ there; what a client reads does not, and the
-// framing is the one thing about this that is not yet node's.
-static void res_finish(TsMessage *m) {
-  SrvRes *r = srv_of(m);
-  if (r->ended) return;
-  r->ended = 1;
-  // Whatever this tick wrote goes out first, as its one chunk; the uncork
-  // still queued finds nothing left.
-  if (r->corked) {
-    r->corked = 0;
-    srv_uncork(m);
-  }
-  // The last chunk, which is what says the body is over when there is no
-  // length to have said it, and the trailers between it and the blank
-  // line where `addTrailers` gave some. Node drops them from a response
-  // that was not chunked, and so does this.
-  if (r->chunked) {
-    srv_append(m, "0\r\n", 3);
-    if (r->trailers) {
-      for (int32_t i = 0; i < r->trailers->n; i++) {
-        const HeaderRow *row = &r->trailers->rows[i];
-        srv_append(m, row->name, row->name_len);
-        srv_append(m, ": ", 2);
-        srv_append(m, row->value, row->value_len);
-        srv_append(m, "\r\n", 2);
-      }
-    }
-    srv_append(m, "\r\n", 2);
-  }
-  if (r->len) {
-    char *buf = tsi_bump_k((size_t)r->len + 1, TS_K_STR_DATA);
-    memcpy(buf, r->out, (size_t)r->len);
-    buf[r->len] = '\0';
-    m->body = tsi_str_alloc(buf, r->len);
-  }
-  if (r->done) {
-    TsPromise *p = r->done;
-    r->done = NULL;
-    ts_msg_dup(m);
-    tsi_promise_settle_ptr(p, m);
-    ts_promise_drop(p);
-  }
-}
-
-void ts_res_end(TsMessage *m) { res_finish(m); }
-
-// `end(body)` on its own knows the length, so it is not a chunk: node sends a
-// `content-length` for exactly this case. After a `write` it is one more chunk
-// like any other.
-// `end`'s chunk after a `write`, which joins that tick's chunk while the
-// message is still corked and is a chunk of its own after the tick has sent
-// it.
-static void srv_end_chunk(TsMessage *m, const char *data, int64_t n) {
-  SrvRes *r = srv_of(m);
-  if (!r->chunked) srv_append(m, data, n);
-  else if (r->corked) srv_pend(m, data, n);
-  else srv_frame(m, data, n);
-}
-
-void ts_res_end_str(TsMessage *m, TsString *chunk) {
-  if (chunk && !srv_of(m)->ended) srv_end_chunk(m, tsi_utf8(chunk), chunk->len);
-  res_finish(m);
-}
-
-void ts_res_end_bytes(TsMessage *m, TsArray *chunk) {
-  if (chunk && !srv_of(m)->ended) srv_end_chunk(m, chunk->data, chunk->len);
-  res_finish(m);
-}
-// The listeners, whose lists and rules are `emitter.h`'s. What is here is
-// which events a server has and when each fires.
-static void http_events_free(TsHttp *h) {
-  tsi_listeners_free(&h->on_request);
-  tsi_listeners_free(&h->on_timeout);
-  tsi_listeners_free(&h->on_connection);
-  tsi_listeners_free(&h->on_listening);
-  tsi_listeners_free(&h->on_close);
-  tsi_listeners_free(&h->on_error);
-  tsi_listeners_free(&h->on_upgrade);
-}
-
-#define TS_HTTP_ON(fn, slot)                                       \
-  void fn(TsHttp *h, void *cb, double mode, const TsElemOps *ops) { \
-    if (h->handler) {                                              \
-      tsi_throw_message(                                           \
-          "a server started with `serve` answers its handler and " \
-          "has no listeners: it is one shape or the other");       \
-    }                                                              \
-    if (ops) h->msg_ops = ops;                                     \
-    tsi_listen(&h->slot, cb, (int32_t)mode);                       \
-  }
+// ------------------------------------------------------- the upgrade hook
 
 // The hook `http.h` describes, which is the whole of what `runtime/ws.c` needs
 // of this file to be a WebSocket server. Clearing it is how a
@@ -3038,349 +2479,24 @@ void *tsi_http_upgrade_owner(const TsHttp *h) { return h->up_owner; }
 
 void tsi_http_upgrade_only(TsHttp *h) { h->upgrade_only = 1; }
 
-TS_HTTP_ON(ts_http_on_request, on_request)
-TS_HTTP_ON(ts_http_on_timeout, on_timeout)
-TS_HTTP_ON(ts_http_on_connection, on_connection)
-TS_HTTP_ON(ts_http_on_listening, on_listening)
-TS_HTTP_ON(ts_http_on_close, on_close)
-TS_HTTP_ON(ts_http_on_error, on_error)
-TS_HTTP_ON(ts_http_on_upgrade, on_upgrade)
-
-TsHttp *ts_http_create_server(void) {
-  // No descriptor yet: `listen` is what opens one, which is the whole reason
-  // node's server exists before it is bound.
+// A server with no handler and no descriptor yet, which `new
+// WebSocketServer({ port })` binds and hooks.
+TsHttp *tsi_http_server_new(void) {
   TsHttp *h = http_new(-1, ROLE_LISTEN);
   h->done = ts_promise_new_of(NULL);
-  h->node_shaped = 1;
   return h;
 }
 
-// `https.createServer`, which is the node-shaped server with the same record
-// layer on it. The second of the two functions in this file that name
-// anything in `tls.c`, and it is only reached by a program that asked for a
-// certificate.
-TsHttp *ts_https_create_server(void *context) {
-  TsHttp *h = ts_http_create_server();
-  if (context) {
-    ts_tlsctx_dup(context);
-    h->tls = context;
-    h->ctx_drop = ts_tlsctx_drop;
-    h->ctx_wrap = tsi_tls_new;
-  }
-  return h;
-}
+// The record `dgram` and `ws` answer, in **alphabetical order**, which is the
+// layout the compiler gives the shape and is not the order node prints them
+// in. `abi-check` compares the two.
+typedef struct {
+  TsString *address;
+  TsString *family;
+  double port;
+} TsRecAddressInfo;
 
-// `server.listen(port[, host][, cb])`. The bind is `net.c`'s, which is where
-// resolving a name happens, and `tsi_http_listening` is what it calls back
-// into; `listening` fires from there.
-// Answers nothing: node reports the bind through `listening` and through the
-// callback that registered for it. A promise handed back here would be one the
-// lowering discards, which is a counted value nobody releases.
-void ts_http_listen(TsHttp *h, TsString *host, double port) {
-  if (h->fd >= 0) {
-    tsi_throw_message("listen EALREADY: the server is already listening");
-  }
-  // The reference the bind's promise settles with.
-  //
-  // `tsi_http_listening` hands the server to the promise and the promise
-  // releases it when it goes, which is right for `serve`: the one `http_new`
-  // made travels into it and out again as the value the program awaits.
-  // Nothing is handed over here, the program already holding its own, so this
-  // is where the one the promise consumes comes from. Without it the count
-  // that survives the bind is the poller's alone, and `close` on a server the
-  // program has stopped holding frees it inside `http_shut` and then reads its
-  // `done` promise: a segfault under `--rc-check` and a poisoned read without.
-  ts_http_dup(h);
-  ts_promise_drop(tsi_http_bind(host, port, h));
-}
-
-void ts_res_set_header(TsMessage *m, TsString *name, TsString *value) {
-  if (!m->headers) m->headers = tsi_headers_new(1);
-  ts_headers_set(m->headers, name, value);
-}
-
-// Every row of a `Headers`, set as `setHeader` would each.
-TsMessage *ts_res_set_headers(TsMessage *m, TsHeaders *from) {
-  if (!m->headers) m->headers = tsi_headers_new(1);
-  int32_t n = tsi_headers_count(from);
-  for (int32_t i = 0; i < n; i++) {
-    const char *name;
-    const char *value;
-    size_t nlen, vlen;
-    tsi_headers_at(from, i, &name, &nlen, &value, &vlen);
-    TsString *k = tsi_msg_str_of(name, nlen);
-    TsString *v = tsi_msg_str_of(value, vlen);
-    ts_headers_set(m->headers, k, v);
-    ts_str_drop(k);
-    ts_str_drop(v);
-  }
-  ts_msg_dup(m);
-  return m;
-}
-
-// The names as they were set, which is what the rows hold: folding is
-// `getHeaderNames`'s and the wire's.
-TsArray *ts_res_raw_header_names(TsMessage *m) {
-  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
-  if (!m->headers) return out;
-  for (int32_t i = 0; i < m->headers->n; i++) {
-    const HeaderRow *r = &m->headers->rows[i];
-    ts_store_ptr(ts_array_push_slot(out), tsi_msg_str_of(r->name, (size_t)r->name_len));
-  }
-  return out;
-}
-
-double ts_res_writable_length(TsMessage *m) {
-  if (!m->srv) return 0;
-  const SrvRes *r = m->srv;
-  // A corked chunk counts as the framed chunk it will be, as node counts it.
-  int64_t pending = 0;
-  if (r->pend_len) {
-    char head[24];
-    pending = r->pend_len + snprintf(head, sizeof head, "%llx", (unsigned long long)r->pend_len) + 4;
-  }
-  return (double)(r->len + pending);
-}
-
-TsMessage *ts_res_req(TsMessage *m) {
-  TsMessage *req = m->srv ? m->srv->req : NULL;
-  if (!req) tsi_throw_message("this response answers no request");
-  ts_msg_dup(req);
-  return req;
-}
-
-int32_t ts_res_writable_finished(TsMessage *m) { return m->srv && m->srv->finished; }
-int32_t ts_res_send_date(TsMessage *m) { return !m->srv || !m->srv->no_date; }
-void ts_res_set_send_date(TsMessage *m, int32_t send) { srv_of(m)->no_date = !send; }
-
-TsMessage *ts_msg_destroy(TsMessage *m);
-void ts_res_destroy(TsMessage *m) {
-  TsMessage *kept = ts_msg_destroy(m);
-  ts_msg_drop(kept);
-}
-
-// `writeEarlyHints({ link, ... })`, rendered now and sent ahead of the
-// response: a 103 with the fields given, `link` being the one the standard
-// names and the rest passed through as written.
-void ts_res_early_hint(TsMessage *m, TsString *name, TsString *value) {
-  SrvRes *r = srv_of(m);
-  size_t nl = (size_t)name->len, vl = (size_t)value->len;
-  int first = r->early_len == 0 || memcmp(r->early + r->early_len - 4, "\r\n\r\n", 4) == 0;
-  size_t need = (first ? 26 : 0) + nl + 2 + vl + 2;
-  char *grown = realloc(r->early, r->early_len + need + 1);
-  if (!grown) trap("out of memory writing early hints");
-  r->early = grown;
-  if (first) {
-    memcpy(r->early + r->early_len, "HTTP/1.1 103 Early Hints\r\n", 26);
-    r->early_len += 26;
-  }
-  memcpy(r->early + r->early_len, tsi_bytes(name), nl);
-  r->early_len += nl;
-  memcpy(r->early + r->early_len, ": ", 2);
-  r->early_len += 2;
-  memcpy(r->early + r->early_len, tsi_bytes(value), vl);
-  r->early_len += vl;
-  memcpy(r->early + r->early_len, "\r\n", 2);
-  r->early_len += 2;
-}
-
-// A list of values under one name, joined with `, ` into one row, which is
-// how node writes several `Link`s.
-void ts_res_early_hint_list(TsMessage *m, TsString *name, TsArray *values) {
-  size_t total = 0;
-  for (int64_t i = 0; i < values->len; i++) {
-    TsString *v = ts_load_ptr(values->data + i * values->elem_size);
-    total += (size_t)v->len + 2;
-  }
-  char *joined = malloc(total + 1);
-  if (!joined) trap("out of memory writing early hints");
-  size_t at = 0;
-  for (int64_t i = 0; i < values->len; i++) {
-    TsString *v = ts_load_ptr(values->data + i * values->elem_size);
-    if (i) {
-      memcpy(joined + at, ", ", 2);
-      at += 2;
-    }
-    memcpy(joined + at, tsi_bytes(v), (size_t)v->len);
-    at += (size_t)v->len;
-  }
-  joined[at] = '\0';
-  TsString *one = ts_str_new_lit(joined);
-  free(joined);
-  ts_res_early_hint(m, name, one);
-  ts_str_drop(one);
-}
-
-// The blank line that ends one informational response.
-void ts_res_early_hint_end(TsMessage *m) {
-  SrvRes *r = srv_of(m);
-  char *grown = realloc(r->early, r->early_len + 3);
-  if (!grown) trap("out of memory writing early hints");
-  r->early = grown;
-  memcpy(r->early + r->early_len, "\r\n", 2);
-  r->early_len += 2;
-}
-
-// `end(callback)`: node runs these before `finish`, in the order given.
-void ts_res_end_callback(TsMessage *m, void *cb) {
-  tsi_listen(&srv_of(m)->end_callbacks, cb, 1);
-}
-
-void ts_res_add_trailer(TsMessage *m, TsString *name, TsString *value) {
-  SrvRes *r = srv_of(m);
-  if (!r->trailers) r->trailers = tsi_headers_new(1);
-  ts_headers_set(r->trailers, name, value);
-}
-
-TsString *ts_res_get_header(TsMessage *m, TsString *name) {
-  if (!m->headers) return tsi_null;
-  return ts_headers_get(m->headers, name);
-}
-
-int32_t ts_res_has_header(TsMessage *m, TsString *name) {
-  if (!m->headers) return 0;
-  return ts_headers_has(m->headers, name);
-}
-
-void ts_res_remove_header(TsMessage *m, TsString *name) {
-  if (!m->headers) return;
-  ts_headers_delete(m->headers, name);
-}
-
-// `http.STATUS_CODES`, as the object node exports: every code it has a phrase
-// for, keyed by the code written out. It is built from `tsi_status_text` rather
-// than from a second list, which is what keeps it and the status line agreeing.
-TsMap *ts_http_status_codes(void) {
-  TsMap *out = ts_map_new(1 /* keyed by string */, &ts_elem_str, &ts_elem_str);
-  for (int32_t code = 100; code <= 599; code++) {
-    const char *text = tsi_status_text(code);
-    if (!text[0]) continue;
-    char key[8];
-    int n = snprintf(key, sizeof key, "%d", code);
-    TsString *k = tsi_msg_str_of(key, (size_t)n);
-    uint64_t *slot = ts_map_insert(out, 0, k);
-    *slot = tsi_ptr_word(ts_str_new_lit(text));
-    ts_str_drop(k);
-  }
-  return out;
-}
-
-// `http.METHODS`, which is the list node's parser accepts, sorted as node
-// sorts it. It is written out because it is llhttp's list and nothing here
-// derives it: this server takes any token as a method.
-TsArray *ts_http_methods(void) {
-  static const char *const names[] = {
-      "ACL", "BIND", "CHECKOUT", "CONNECT", "COPY", "DELETE", "GET", "HEAD",
-      "LINK", "LOCK", "M-SEARCH", "MERGE", "MKACTIVITY", "MKCALENDAR", "MKCOL",
-      "MOVE", "NOTIFY", "OPTIONS", "PATCH", "POST", "PROPFIND", "PROPPATCH",
-      "PURGE", "PUT", "QUERY", "REBIND", "REPORT", "SEARCH", "SOURCE",
-      "SUBSCRIBE", "TRACE", "UNBIND", "UNLINK", "UNLOCK", "UNSUBSCRIBE"};
-  size_t n = sizeof names / sizeof *names;
-  TsArray *out = ts_array_new(TS_PTR, (int64_t)n, &ts_elem_str);
-  for (size_t i = 0; i < n; i++) {
-    ts_store_ptr(out->data + (int64_t)i * TS_PTR, ts_str_new_lit(names[i]));
-  }
-  return out;
-}
-
-// `validateHeaderName` and `validateHeaderValue`, which answer nothing and
-// throw where the argument is not one. The grammar is RFC 9110's: a name is a
-// token, and a value carries no control character but a horizontal tab.
-void ts_http_validate_header_name(TsString *name) {
-  int64_t n = name ? name->len : 0;
-  const char *p = n ? tsi_bytes(name) : "";
-  int ok = n > 0;
-  for (int64_t i = 0; ok && i < n; i++) {
-    unsigned char c = (unsigned char)p[i];
-    ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
-         (c >= 'A' && c <= 'Z') || strchr("!#$%&'*+-.^_`|~", (char)c) != NULL;
-  }
-  if (!ok) {
-    char msg[160];
-    snprintf(msg, sizeof msg,
-             "Header name must be a valid HTTP token [\"%.*s\"]", (int)n, p);
-    tsi_throw_named("TypeError", msg);
-  }
-}
-
-void ts_http_validate_header_value(TsString *name, TsString *value) {
-  int64_t n = value ? value->len : 0;
-  const char *p = n ? tsi_bytes(value) : "";
-  for (int64_t i = 0; i < n; i++) {
-    unsigned char c = (unsigned char)p[i];
-    if (c == 9 || (c >= 32 && c != 127)) continue;
-    char msg[200];
-    snprintf(msg, sizeof msg,
-             "Invalid character in header content [\"%s\"]",
-             name ? tsi_cstr(name) : "");
-    tsi_throw_named("TypeError", msg);
-  }
-}
-
-// `getHeaderNames`, which node answers folded because a field name is
-// case-insensitive and the names of an object are not.
-TsArray *ts_res_header_names(TsMessage *m) {
-  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
-  if (!m->headers) return out;
-  for (int32_t i = 0; i < m->headers->n; i++) {
-    ts_store_ptr(ts_array_push_slot(out), tsi_header_name_of(&m->headers->rows[i]));
-  }
-  return out;
-}
-
-// `getHeaders`, which is the same object `req.headers` is: node answers a
-// plain object with folded names rather than a `Headers`.
-TsMap *ts_msg_header_record(TsMessage *m);
-TsMap *ts_res_headers(TsMessage *m) { return ts_msg_header_record(m); }
-
-// `headersSent`, which is whether the head has gone.
-//
-// It is false until the response is finished here, and node's is false until
-// the head is written. Those are the same moment for every response this
-// server sends: nothing goes out before `end`, which is what makes one write
-// per response possible, and `writeHead` therefore only records what to send.
-int32_t ts_res_headers_sent(TsMessage *m) {
-  SrvRes *r = m->srv;
-  return r && (r->head_sent || r->ended);
-}
-
-// `writeHead` deciding the head, which is the moment node's `headersSent`
-// becomes true. Nothing goes out here until `end`, so this records the
-// decision rather than the send.
-//
-// It also decides the framing, and that is not bookkeeping. Node's head is on
-// the wire by the time this returns, so a body whose length nobody declared
-// can only be chunked; this server could still count the bytes at `end` and
-// send a length, and then the same handler would put different bytes on the
-// wire under the two. Called after the call's own headers are applied, so a
-// `content-length` written in `writeHead` itself counts.
-void ts_res_head_written(TsMessage *m) {
-  SrvRes *r = srv_of(m);
-  r->head_sent = 1;
-  if (!m->headers || tsi_headers_find(m->headers, "content-length", 14) < 0) {
-    r->chunked = 1;
-  }
-}
-
-int32_t ts_res_writable_ended(TsMessage *m) {
-  SrvRes *r = m->srv;
-  return r && r->ended;
-}
-
-// `res.statusMessage`, which is the reason phrase on the status line. Node
-// answers the empty string until something sets one and sends the status's own
-// where none was set, which is what `tsi_status_text` is.
-TsString *ts_res_status_message(TsMessage *m) {
-  return ts_str_new_lit(m->status_text ? m->status_text : "");
-}
-
-void ts_res_set_status_message(TsMessage *m, TsString *text) {
-  const char *t = text ? tsi_cstr(text) : "";
-  tsi_msg_set_status_text(m, t, strlen(t));
-}
-
-void *ts_http_address_info(TsHttp *h, const TsElemOps *ops) {
-  (void)ops;
+void *tsi_http_address_info(TsHttp *h) {
   TsRecAddressInfo *r = ts_alloc((int64_t)sizeof(TsRecAddressInfo));
   r->address = ts_str_new_lit(h->local);
   r->family = ts_str_new_lit(strchr(h->local, ':') ? "IPv6" : "IPv4");

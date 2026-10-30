@@ -36,7 +36,6 @@
 #include "collections.h"
 #include "json.h"
 #include "encoding.h"
-#include "emitter.h"
 #include "except.h"
 #include "rt.h"
 #include "stream.h"
@@ -740,17 +739,6 @@ void ts_msg_drop(void *p) {
   tsi_msg_line_free(m);
   if (m->raw_owned) free((void *)(uintptr_t)m->raw);
   free(m->status_text);
-  if (m->srv) {
-    free(m->srv->out);
-    free(m->srv->pend);
-    free(m->srv->early);
-    if (m->srv->done) ts_promise_drop(m->srv->done);
-    if (m->srv->req) ts_msg_drop(m->srv->req);
-    if (m->srv->trailers) ts_headers_drop(m->srv->trailers);
-    tsi_listeners_free(&m->srv->end_callbacks);
-    free(m->srv);
-    m->srv = NULL;
-  }
   if (m->stream) {
     // The connection is what fills it and the connection is going, so the
     // stream is told before it is dropped: a stream still expecting bytes
@@ -760,23 +748,9 @@ void ts_msg_drop(void *p) {
   }
   if (m->body) ts_str_drop(m->body);
   if (m->headers) ts_headers_drop(m->headers);
-  if (m->conn) m->conn_ops->forget(m->conn, m);
-  if (m->socket) m->socket_drop(m->socket);
-  if (m->trailers) ts_headers_drop(m->trailers);
   if (m->signal) ts_signal_drop(m->signal);
   if (m->referrer) ts_str_drop(m->referrer);
   if (m->integrity) ts_str_drop(m->integrity);
-  // A message that was never handed its body still holds what registered for
-  // it, and one of those listeners may have captured the message: the count
-  // would then never reach here at all if this were the only place they were
-  // let go of, which is why `tsi_msg_deliver_body` clears them the moment the body
-  // is over. This is the message nothing listened to.
-  tsi_listeners_free(&m->on_data);
-  tsi_listeners_free(&m->on_end);
-  tsi_listeners_free(&m->on_close);
-  tsi_listeners_free(&m->on_finish);
-  tsi_listeners_free(&m->on_error);
-  tsi_listeners_free(&m->on_aborted);
   ts_free(m, (int64_t)sizeof(TsMessage));
 }
 
@@ -844,7 +818,7 @@ TsString *ts_msg_url(TsMessage *m) {
 // the scheme comes from the connection and the authority from `Host`, as Bun
 // and Deno write it; node's `IncomingMessage.url` is the target as read.
 TsString *ts_request_url(TsMessage *m) {
-  if (!m->conn || !m->url || m->url_len == 0 || m->url[0] != '/') return ts_msg_url(m);
+  if (!m->scheme || !m->url || m->url_len == 0 || m->url[0] != '/') return ts_msg_url(m);
   if (!m->abs_url) {
     const char *host = "localhost";
     size_t host_len = 9;
@@ -853,8 +827,7 @@ TsString *ts_request_url(TsMessage *m) {
       host = m->headers->rows[at].value;
       host_len = (size_t)m->headers->rows[at].value_len;
     }
-    int secure = m->conn_ops && m->conn_ops->secure && m->conn_ops->secure(m->conn);
-    const char *scheme = secure ? "https://" : "http://";
+    const char *scheme = m->scheme == 2 ? "https://" : "http://";
     size_t scheme_len = strlen(scheme);
     size_t n = scheme_len + host_len + (size_t)m->url_len;
     char *buf = malloc(n + 1);
@@ -1677,11 +1650,6 @@ TsString *ts_msg_http_version(TsMessage *m) {
   return ts_str_new_lit(m->http_minor == 0 ? "1.0" : "1.1");
 }
 
-// `req.complete`, which is whether the whole message has arrived. It is false
-// inside a handler and true from the `end` event on, which is node's: the flag
-// is set where that event fires.
-int32_t ts_msg_complete(TsMessage *m) { return m->complete; }
-
 // `req.rawHeaders`, which is the wire's own: the case it used, the order it
 // sent them in, repeats kept apart, and a flat array of name and value rather
 // than pairs. `req.headers` is the folded and joined view of the same rows.
@@ -2329,11 +2297,6 @@ void tsi_msg_set_header_kept(TsMessage *m, const char *name, size_t nlen,
   headers_push_kept(m->headers, name, nlen, value, vlen, kept);
 }
 
-void tsi_msg_set_header(TsMessage *m, const char *name, size_t nlen,
-                        const char *value, size_t vlen) {
-  tsi_msg_set_header_kept(m, name, nlen, value, vlen, 0);
-}
-
 int32_t tsi_headers_count(const TsHeaders *h) { return h ? h->n : 0; }
 
 void tsi_headers_at(const TsHeaders *h, int32_t i, const char **name,
@@ -2410,95 +2373,6 @@ const char *tsi_msg_body(const TsMessage *m, size_t *len) {
   *len = 0;
   return NULL;
 }
-
-int32_t tsi_msg_streamed(const TsMessage *m) {
-  return !m->body && !m->raw && m->stream ? 1 : 0;
-}
-
-
-// `req.on("data")` and `req.on("end")`, which is how node's own surface reads
-// a body.
-//
-// The bytes are already here: `serve` buffers a request before it calls
-// anything, so there is nothing left to wait for and what these are for is the
-// shape rather than the plumbing. The whole body goes over as one chunk, which
-// is a chunking node's own is not required to match: node's depends on how the
-// bytes arrived off the wire, and a program that only works for one split is
-// already broken there.
-//
-// The listeners are released the moment the body is over. A listener that
-// captured the message it is on is a cycle, and this is the terminal state
-// that breaks it, exactly as a socket's is `end`.
-// The same, for a filler outside this file. A client's `response` listener
-// registers for the body and returns exactly as a server's `request` listener
-// does, so the body is handed over after that and through the same path.
-void tsi_msg_deliver_body(TsMessage *m, int close_after) {
-  if (tsi_listening(m->on_data)) {
-    // The same bytes `request.bytes()` answers, through the same helper: this
-    // is node's surface over the message `serve` already built and not a
-    // second body.
-    TsArray *a = tsi_msg_buffered_bytes(m);
-    // A body of nothing at all is no `data` event, which is node: a request
-    // with no body ends without ever having had one.
-    if (a->len > 0) {
-      // Reading it here disturbs it exactly as reading it there does, so a
-      // message cannot be read once through each surface.
-      m->body_used = 1;
-      tsi_emit1(&m->on_data, a);
-    }
-    ts_array_drop(a);
-  }
-  // Before the `end` listeners run, because node's `complete` is true inside
-  // one: the flag and the event are the same moment.
-  m->complete = 1;
-  tsi_emit0(&m->on_end);
-  tsi_listeners_free(&m->on_data);
-  tsi_listeners_free(&m->on_end);
-  // A client's response that has ended is done with, and `close` is how
-  // node says so; a server's request closes after its answer has gone.
-  if (close_after) tsi_msg_closed(m);
-}
-
-// `close`, once. The terminal state of either message, which is where a
-// listener that captured the message it is on is let go of.
-void tsi_msg_closed(TsMessage *m) {
-  if (m->closed) return;
-  m->closed = 1;
-  tsi_emit0(&m->on_close);
-  tsi_listeners_free(&m->on_data);
-  tsi_listeners_free(&m->on_end);
-  tsi_listeners_free(&m->on_close);
-  tsi_listeners_free(&m->on_finish);
-  tsi_listeners_free(&m->on_error);
-  tsi_listeners_free(&m->on_aborted);
-}
-
-// The connection went before the request's body had all arrived. Node's
-// order: `aborted`, then `error` for a listener that asked for one and
-// nobody else, then `close`.
-void tsi_msg_aborted(TsMessage *m) {
-  if (m->closed) return;
-  m->complete = 0;
-  m->was_aborted = 1;
-  tsi_emit0(&m->on_aborted);
-  if (tsi_listening(m->on_error)) {
-    tsi_emit_error(&m->on_error, tsi_error_new("aborted"));
-  }
-  tsi_msg_closed(m);
-}
-
-#define TS_MSG_ON(fn, slot)                                                 \
-  void fn(TsMessage *m, void *cb, double mode, const TsElemOps *ops) {       \
-    (void)ops;                                                              \
-    tsi_listen(&m->slot, cb, (int32_t)mode);                                \
-  }
-
-TS_MSG_ON(ts_msg_on_data, on_data)
-TS_MSG_ON(ts_msg_on_end, on_end)
-TS_MSG_ON(ts_msg_on_close, on_close)
-TS_MSG_ON(ts_msg_on_finish, on_finish)
-TS_MSG_ON(ts_msg_on_error, on_error)
-TS_MSG_ON(ts_msg_on_aborted, on_aborted)
 
 
 // `req.headers`, which node answers as a plain object rather than as a
@@ -2583,8 +2457,6 @@ static TsMap *header_record_of(TsHeaders *h) {
 
 TsMap *ts_msg_header_record(TsMessage *m) { return header_record_of(m->headers); }
 
-// `trailers`, folded the way `headers` are.
-TsMap *ts_msg_trailer_record(TsMessage *m) { return header_record_of(m->trailers); }
 
 static TsArray *raw_rows_of(TsHeaders *h) {
   TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
@@ -2598,41 +2470,6 @@ static TsArray *raw_rows_of(TsHeaders *h) {
 }
 
 TsArray *ts_msg_raw_headers(TsMessage *m) { return raw_rows_of(m->headers); }
-TsArray *ts_msg_raw_trailers(TsMessage *m) { return raw_rows_of(m->trailers); }
-
-// `headersDistinct` and `trailersDistinct`: every value under its name,
-// unjoined, in an array each, which is node's other view of the rows.
-static TsMap *distinct_of(TsHeaders *h) {
-  TsMap *out = ts_map_new(1, &ts_elem_str, &ts_elem_array);
-  if (!h) return out;
-  for (int32_t i = 0; i < h->n; i++) {
-    const HeaderRow *row = &h->rows[i];
-    char lower[128];
-    size_t n = (size_t)row->name_len;
-    if (n >= sizeof lower) n = sizeof lower - 1;
-    for (size_t j = 0; j < n; j++) {
-      char ch = row->name[j];
-      lower[j] = (ch >= 'A' && ch <= 'Z') ? (char)(ch - 'A' + 'a') : ch;
-    }
-    lower[n] = '\0';
-    TsString *key = ts_str_new_lit(lower);
-    uint64_t *found = ts_map_slot(out, 0, key);
-    TsArray *list;
-    if (found) {
-      list = tsi_word_ptr(*found);
-    } else {
-      list = ts_array_new(TS_PTR, 0, &ts_elem_str);
-      uint64_t *slot = ts_map_insert(out, 0, key);
-      *slot = tsi_ptr_word(list);
-    }
-    ts_store_ptr(ts_array_push_slot(list), tsi_msg_str_of(row->value, (size_t)row->value_len));
-    ts_str_drop(key);
-  }
-  return out;
-}
-
-TsMap *ts_msg_headers_distinct(TsMessage *m) { return distinct_of(m->headers); }
-TsMap *ts_msg_trailers_distinct(TsMessage *m) { return distinct_of(m->trailers); }
 
 int tsi_trailers_scan(const char *buf, size_t len, size_t *section) {
   // An empty section is the bare line that ends the body.
@@ -2656,48 +2493,11 @@ int tsi_trailers_scan(const char *buf, size_t len, size_t *section) {
   return 0;
 }
 
-int tsi_msg_take_trailers(TsMessage *m, const char *buf, size_t len) {
-  if (m->trailers) {
-    ts_headers_drop(m->trailers);
-    m->trailers = NULL;
-  }
+int tsi_trailers_valid(const char *buf, size_t len) {
   if (len <= 2) return 1;
   struct phr_header rows[32];
   size_t n = sizeof rows / sizeof rows[0];
-  int got = phr_parse_headers(buf, len, rows, &n, 0);
-  if (got < 0) return 0;
-  m->trailers = tsi_headers_new(0);
-  for (size_t i = 0; i < n; i++) {
-    tsi_headers_borrow(m->trailers, rows[i].name, rows[i].name_len, rows[i].value, rows[i].value_len);
-  }
-  headers_detach(m->trailers);
-  return 1;
-}
-
-// The flags and the two calls node's readable half has.
-int32_t ts_msg_closed(TsMessage *m) { return m->closed; }
-int32_t ts_msg_aborted_flag(TsMessage *m) { return m->was_aborted; }
-
-// `resume`, which node reads a body nobody wants with: the body here is
-// already off the wire and delivered after the listener returns, `end` and
-// `close` included, so there is nothing to start. The message answers itself.
-TsMessage *ts_msg_resume(TsMessage *m) {
-  ts_msg_dup(m);
-  return m;
-}
-
-// `destroy`, which on a server is the connection and on a client is the
-// response being given up on.
-TsMessage *ts_msg_destroy(TsMessage *m) {
-  ts_msg_dup(m);
-  if (m->conn) {
-    m->conn_ops->destroy(m->conn, m);
-  } else if (m->filler && m->fill_ops && m->fill_ops->destroy) {
-    m->fill_ops->destroy(m->filler, m);
-  } else if (!m->closed) {
-    tsi_msg_closed(m);
-  }
-  return m;
+  return phr_parse_headers(buf, len, rows, &n, 0) >= 0;
 }
 
 // ------------------------------------------------------------ inspection

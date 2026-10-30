@@ -54,6 +54,10 @@ export interface ClientRequestArgs {
   session?: Buffer | undefined;
   // What an agent adds to the options it connects with.
   _agentKey?: string | undefined;
+  // `https.request`'s own `checkServerIdentity`, numbered so the request's
+  // socket is pooled apart and resumes no session: a resumption skips the
+  // check the program asked for.
+  _perRequestIdentity?: number | undefined;
   encoding?: null | undefined;
   noDelay?: boolean | undefined;
   keepAlive?: boolean | undefined;

@@ -930,12 +930,11 @@ impl<'a> Infer<'a> {
                 Some(local.to_string())
             }
             Expression::StaticMemberExpression(m) => {
-                // `new http.Agent(...)`, a builtin module's class with a
-                // constructor arm of its own, before the dotted lookup below
-                // reads `http.Agent.prototype` as a surface under that name.
+                // `new m.Name(...)` over a builtin module's class, before the
+                // dotted lookup below reads `m.Name.prototype` as a surface
+                // under that name.
                 if let Some(Dep::Builtin(module)) = self.module_of(&m.object)
-                    && (crate::api::constructible(module, m.property.name.as_str())
-                        || crate::api::module_with_class(m.property.name.as_str()) == Some(module))
+                    && crate::api::module_with_class(m.property.name.as_str()) == Some(module)
                 {
                     return Some(m.property.name.to_string());
                 }
@@ -6411,6 +6410,19 @@ impl<'a> Infer<'a> {
         for t in &shape_fields {
             collect(t, &mut seen);
         }
+        // A class's own slots, which an instance carries whether or not the
+        // program ever reads them: `inspect` over an `unknown` walks every
+        // field of every class, and a field of `Array<[RegExp, X]>` that only
+        // a method ever pushes to had no layout for that walk to read.
+        let mut class_names: Vec<_> = self.a.classes.keys().cloned().collect();
+        class_names.sort_unstable();
+        for c in class_names {
+            let info = &self.a.classes[&c];
+            let slots: Vec<Ty> = info.fields.iter().chain(&info.statics).chain(&info.proto).map(|f| f.ty.clone()).collect();
+            for t in &slots {
+                collect(t, &mut seen);
+            }
+        }
         // A union names its members by id, so `walk` stops at one: a tuple
         // only a union holds, `Record<string, Stamp | boolean>`'s, is found
         // here or nowhere.
@@ -6804,6 +6816,20 @@ impl<'a> Infer<'a> {
         let (head, rest) = name.split_once('.').map_or((name, None), |(head, rest)| (head, Some(rest)));
         let e = self.export_of(home, head);
         if e.is_empty() {
+            // A class or a type a builtin module answers for, which the file
+            // re-exports with `export * from` the table, `lib/node/fs.ts`'s
+            // `Stats` being one: the name is the builtin's, spelled bare.
+            if rest.is_none()
+                && let Some((module, member)) = self.builtin_reexport(home, head)
+            {
+                if let Some(t) = crate::api::builtin_type(module, &member) {
+                    return t;
+                }
+                if crate::api::module_class(module, &member) || crate::api::module_type(module, &member) {
+                    let here = self.file;
+                    return self.type_ref(span, targs, &member, here);
+                }
+            }
             self.err(span, format!("`{head}` is not exported by {}", self.graph.unit(home).display()));
             return Ty::Error;
         }
@@ -13901,7 +13927,6 @@ impl<'a> Infer<'a> {
             "CustomEvent" => return Some(Ty::CustomEvent),
             "EventTarget" => return Some(Ty::EventTarget),
             "WebSocketServer" => return Some(Ty::WsServer),
-            "Agent" => return Some(Ty::Agent),
             "ServerSentEvents" => return Some(Ty::ServerSentEvents),
             "EventSource" => return Some(Ty::EventSource),
             "StringDecoder" => return Some(Ty::StringDecoder),
@@ -13973,7 +13998,6 @@ impl<'a> Infer<'a> {
                     }
                 });
             }
-            "TLSSocket" => return Some(Ty::TlsSocket),
             "SecureContext" => return Some(Ty::SecureContext),
             "Hash" => return Some(Ty::Hash),
             "Hmac" => return Some(Ty::Hmac),

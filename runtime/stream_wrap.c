@@ -120,6 +120,8 @@ struct TsStreamWrap {
   // bits: the handshake's next flight, or a read that has to write first.
   int32_t tls_want;
   void *onhandshake;
+  void *oncert;
+  void *onsession;
   char tls_error[256];
 };
 
@@ -129,6 +131,13 @@ static void sw_call_read(void *closure, double n, void *buf) {
   ts_obj_dup(closure);
   const TsClosureRef *f = closure;
   ((void (*)(void *, double, void *, int64_t))f->code)(f->env, n, buf, 2);
+  ts_closure_drop(closure);
+}
+
+static void sw_call_void(void *closure) {
+  ts_obj_dup(closure);
+  const TsClosureRef *f = closure;
+  ((void (*)(void *, int64_t))f->code)(f->env, 0);
   ts_closure_drop(closure);
 }
 
@@ -179,8 +188,9 @@ void ts_stream_wrap_drop(void *p) {
     rc_fail("drop of a stream handle already freed", h);
 #endif
   if (--h->rc > 0) return;
-  void *fs[7] = {h->onread, h->onwrite, h->onshutdown, h->onconnection, h->onconnect, h->onclose, h->onhandshake};
-  for (int i = 0; i < 7; i++) {
+  void *fs[9] = {h->onread, h->onwrite, h->onshutdown, h->onconnection, h->onconnect, h->onclose,
+                 h->onhandshake, h->oncert, h->onsession};
+  for (int i = 0; i < 9; i++) {
     if (fs[i]) ts_closure_drop(fs[i]);
   }
   sw_let_go(h);
@@ -320,6 +330,14 @@ static void sw_end(TsStreamWrap *h, double why) {
 static void sw_tls_step(TsStreamWrap *h);
 static void sw_tls_fail(TsStreamWrap *h, const char *msg);
 
+// A session the record layer has been handed since it was last asked, told
+// to the program between reads rather than from inside one: the callback that
+// hands it over runs in the middle of `SSL_read`.
+static void sw_tls_session(TsStreamWrap *h) {
+  if (!h->tls || !h->onsession || !h->tls_ops->session_ready(h->tls)) return;
+  sw_call_void(h->onsession);
+}
+
 // Reads through the record layer until it has nothing decrypted to give, which
 // may be before the kernel has nothing: a record arrives whole or not at all.
 static void sw_tls_readable(TsStreamWrap *h) {
@@ -327,6 +345,7 @@ static void sw_tls_readable(TsStreamWrap *h) {
     sw_tls_step(h);
     return;
   }
+  ts_stream_wrap_dup(h);
   while (h->reading && !h->closed && h->fd >= 0 && h->onread && h->tls) {
     char buf[SW_READ];
     int64_t n = 0;
@@ -354,6 +373,8 @@ static void sw_tls_readable(TsStreamWrap *h) {
     sw_end(h, -EPROTO);
     break;
   }
+  if (!h->closed) sw_tls_session(h);
+  ts_stream_wrap_drop(h);
 }
 
 static void sw_readable(TsStreamWrap *h) {
@@ -665,13 +686,6 @@ double ts_stream_wrap_shutdown(TsStreamWrap *h, void *cb) {
 static void sw_cancelled(void *ctx) {
   TsStreamWrap *h = ctx;
   if (h->onwrite) sw_call_status(h->onwrite, -ECANCELED);
-}
-
-static void sw_call_void(void *closure) {
-  ts_obj_dup(closure);
-  const TsClosureRef *f = closure;
-  ((void (*)(void *, int64_t))f->code)(f->env, 0);
-  ts_closure_drop(closure);
 }
 
 static void sw_closed(void *ctx) {
@@ -1075,6 +1089,17 @@ static void sw_tls_step(TsStreamWrap *h) {
     sw_sync(h);
     return;
   }
+  // Nothing to wait on until the program answers, which may be a later turn:
+  // `SNICallback` is asynchronous in node.
+  if (r == TS_TLS_WANT_CERT) {
+    sw_sync(h);
+    if (h->oncert) {
+      ts_stream_wrap_dup(h);
+      sw_call_void(h->oncert);
+      ts_stream_wrap_drop(h);
+    }
+    return;
+  }
   h->tls_handshaking = 0;
   if (r != TS_TLS_DONE) sw_tls_fail(h, msg);
   sw_sync(h);
@@ -1086,19 +1111,27 @@ static void sw_tls_step(TsStreamWrap *h) {
     ts_closure_drop(cb);
   }
   if (r == TS_TLS_DONE && !h->closed) {
-    if (h->head) sw_writable(h);
+    sw_tls_session(h);
+    if (h->head && !h->closed) sw_writable(h);
     if (h->reading && !h->closed) sw_readable(h);
   }
   ts_stream_wrap_drop(h);
 }
 
-void tsi_stream_wrap_set_tls(TsStreamWrap *h, void *tls, const TsTlsOps *ops, void *onhandshake) {
+void tsi_stream_wrap_set_tls(TsStreamWrap *h, void *tls, const TsTlsOps *ops, void *onhandshake,
+                             void *oncert, void *onsession) {
   h->tls = tls;
   h->tls_ops = ops;
   h->tls_handshaking = 1;
   h->tls_error[0] = 0;
   sw_set(&h->onhandshake, onhandshake);
+  sw_set(&h->oncert, oncert);
+  sw_set(&h->onsession, onsession);
   sw_tls_step(h);
+}
+
+void tsi_stream_wrap_tls_resume(TsStreamWrap *h) {
+  if (h->tls && h->tls_handshaking && !h->closed) sw_tls_step(h);
 }
 
 // The descriptor and its record layer handed to another owner, which is what
@@ -1163,17 +1196,20 @@ int32_t tsi_stream_wrap_traced(const void *p) {
 
 void tsi_stream_wrap_trace(void *p, TsTrace *t) {
   TsStreamWrap *h = p;
-  void *fs[7] = {h->onread, h->onwrite, h->onshutdown, h->onconnection, h->onconnect, h->onclose, h->onhandshake};
-  for (int i = 0; i < 7; i++) {
+  void *fs[9] = {h->onread, h->onwrite, h->onshutdown, h->onconnection, h->onconnect, h->onclose,
+                 h->onhandshake, h->oncert, h->onsession};
+  for (int i = 0; i < 9; i++) {
     if (fs[i]) tsi_trace_push(t, tsi_child_of(fs[i], TS_CHILD_OBJECT));
   }
 }
 
 void tsi_stream_wrap_release(void *p) {
   TsStreamWrap *h = p;
-  void *fs[7] = {h->onread, h->onwrite, h->onshutdown, h->onconnection, h->onconnect, h->onclose, h->onhandshake};
-  h->onread = h->onwrite = h->onshutdown = h->onconnection = h->onconnect = h->onclose = h->onhandshake = NULL;
-  for (int i = 0; i < 7; i++) {
+  void *fs[9] = {h->onread, h->onwrite, h->onshutdown, h->onconnection, h->onconnect, h->onclose,
+                 h->onhandshake, h->oncert, h->onsession};
+  h->onread = h->onwrite = h->onshutdown = h->onconnection = h->onconnect = h->onclose = NULL;
+  h->onhandshake = h->oncert = h->onsession = NULL;
+  for (int i = 0; i < 9; i++) {
     if (fs[i] && !tsi_doomed(tsi_child_of(fs[i], TS_CHILD_OBJECT))) ts_closure_drop(fs[i]);
   }
   sw_let_go(h);

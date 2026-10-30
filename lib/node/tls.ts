@@ -80,6 +80,7 @@ export interface CipherNameAndProtocol {
 
 export interface SecureContextOptions {
   ca?: Pem | undefined;
+  secureProtocol?: string | undefined;
   cert?: Pem | undefined;
   key?: Pem | undefined;
   passphrase?: string | undefined;
@@ -101,8 +102,11 @@ export interface CommonConnectionOptions {
   rejectUnauthorized?: boolean | undefined;
 }
 
+type SNICallback = (servername: string, cb: (err: Error | null, ctx?: SecureContext) => void) => void;
+
 export interface TLSSocketOptions extends SecureContextOptions, CommonConnectionOptions {
   isServer?: boolean | undefined;
+  SNICallback?: SNICallback | undefined;
   server?: Server | undefined;
   session?: Buffer | undefined;
   requestOCSP?: boolean | undefined;
@@ -143,7 +147,7 @@ export interface TlsOptions extends SecureContextOptions, CommonConnectionOption
   handshakeTimeout?: number | undefined;
   sessionTimeout?: number | undefined;
   ticketKeys?: Buffer | undefined;
-  SNICallback?: ((servername: string, cb: (err: Error | null, ctx?: SecureContext) => void) => void) | undefined;
+  SNICallback?: SNICallback | undefined;
 }
 
 // What a context's PEM option holds, as the one string BoringSSL reads: a
@@ -193,6 +197,30 @@ class NodeRangeErrorLike extends RangeError {
   code = "ERR_OUT_OF_RANGE";
 }
 
+const tlsVersions = ["TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3"];
+
+// node's `toV`.
+function tlsVersion(which: string, v: string | undefined, def: string): string {
+  const version = v ?? def;
+  if (!tlsVersions.includes(version)) {
+    throw new NodeTypeError("ERR_TLS_INVALID_PROTOCOL_VERSION", `${JSON.stringify(version)} is not a valid ${which} TLS protocol version`);
+  }
+  return version;
+}
+
+// node's `processCiphers`: the TLS 1.3 suites are the names that start
+// `TLS_`, and the rest is the TLS 1.2 list.
+function processCiphers(ciphers: string | undefined, name: string): { cipherList: string; cipherSuites: string } {
+  const all = (ciphers || DEFAULT_CIPHERS).split(":");
+  const suite = (c: string): boolean => c.startsWith("TLS_") || c.startsWith("!TLS_");
+  const cipherList = all.filter((c) => c.length > 0 && !suite(c)).join(":");
+  const cipherSuites = all.filter((c) => c.length > 0 && suite(c)).join(":");
+  if (cipherSuites === "" && cipherList === "") throw invalidArgValue(name, all);
+  return { cipherList, cipherSuites };
+}
+
+const SSL_OP_CIPHER_SERVER_PREFERENCE = 0x00400000;
+
 // node's `SecureContext`: the options a connection is made from. BoringSSL's
 // context is per side here, a server's carrying its own method and a client's
 // the roots it verifies against, so each side's is made the first time a
@@ -200,6 +228,10 @@ class NodeRangeErrorLike extends RangeError {
 export class SecureContext {
   #options: SecureContextOptions;
   #contexts: Map<string, NativeContext> = new Map();
+  #minVersion: string;
+  #maxVersion: string;
+  #cipherList: string;
+  #ticketKeys: Buffer | undefined = undefined;
 
   constructor(options?: SecureContextOptions) {
     this.#options = options ?? {};
@@ -207,8 +239,19 @@ export class SecureContext {
     if (o.passphrase !== undefined) {
       throw new NodeError("ERR_FEATURE_UNAVAILABLE_ON_PLATFORM", "an encrypted private key (`passphrase`) is not read by this build; pass the key decrypted");
     }
-    if (o.minVersion !== undefined && o.minVersion !== "TLSv1.2" && o.minVersion !== "TLSv1.3") {
-      throw new NodeTypeError("ERR_TLS_INVALID_PROTOCOL_VERSION", `${o.minVersion} is not a supported TLS protocol version`);
+    if (o.secureProtocol) {
+      if (o.minVersion != null) throw new NodeTypeError("ERR_TLS_PROTOCOL_VERSION_CONFLICT", `TLS protocol version ${JSON.stringify(o.minVersion)} conflicts with secureProtocol ${JSON.stringify(o.secureProtocol)}`);
+      if (o.maxVersion != null) throw new NodeTypeError("ERR_TLS_PROTOCOL_VERSION_CONFLICT", `TLS protocol version ${JSON.stringify(o.maxVersion)} conflicts with secureProtocol ${JSON.stringify(o.secureProtocol)}`);
+      throw new NodeError("ERR_FEATURE_UNAVAILABLE_ON_PLATFORM", "`secureProtocol` names an OpenSSL method, and BoringSSL has none; pass `minVersion` and `maxVersion`");
+    }
+    this.#minVersion = tlsVersion("minimum", o.minVersion, DEFAULT_MIN_VERSION);
+    this.#maxVersion = tlsVersion("maximum", o.maxVersion, DEFAULT_MAX_VERSION);
+    if (o.ciphers !== undefined && o.ciphers !== null && typeof o.ciphers !== "string") throw invalidArgType("options.ciphers", "string", o.ciphers);
+    const { cipherList } = processCiphers(o.ciphers, "options.ciphers");
+    this.#cipherList = cipherList;
+    // A list naming only TLS 1.3 suites leaves TLS 1.2 nothing to negotiate.
+    if (cipherList === "" && tlsVersions.indexOf(this.#minVersion) < 3 && tlsVersions.indexOf(this.#maxVersion) > 2) {
+      this.#minVersion = "TLSv1.3";
     }
     // Read once now, so a certificate that does not parse is an error where
     // the context was made, as node's is.
@@ -225,9 +268,26 @@ export class SecureContext {
     if (!made) {
       const o = this.#options;
       made = createContext(pemOf(o.cert, "cert"), pemOf(o.key, "key"), pemOf(o.ca, "ca"), alpn, !server, server);
+      const secureOptions = (o.secureOptions ?? 0) | (o.honorCipherOrder ? SSL_OP_CIPHER_SERVER_PREFERENCE : 0);
+      const refused = made.configure(this.#minVersion, this.#maxVersion, this.#cipherList, o.ecdhCurve ?? DEFAULT_ECDH_CURVE,
+        secureOptions, o.sessionIdContext ?? "", o.sessionTimeout ?? 0);
+      if (refused === "NO_CIPHER_MATCH") throw sslError("NO_CIPHER_MATCH");
+      if (refused) throw new NodeError("ERR_CRYPTO_OPERATION_FAILED", "Failed to set ECDH curve");
+      if (server && this.#ticketKeys) made.setTicketKeys(this.#ticketKeys);
       this.#contexts.set(key, made);
     }
     return made;
+  }
+
+  // A server's ticket keys, which every side of this context made from now on
+  // takes as well as the ones already made.
+  _setTicketKeys(keys: Buffer): void {
+    this.#ticketKeys = keys;
+    for (const [key, made] of this.#contexts) if (key.startsWith("s")) made.setTicketKeys(keys);
+  }
+
+  _getTicketKeys(alpn: string): Buffer {
+    return Buffer.from(this._native(true, alpn).getTicketKeys());
   }
 }
 
@@ -265,6 +325,12 @@ export class TLSSocket extends net.Socket {
   #context: SecureContext;
   #alpn: string;
   #sniName = "";
+  #session: Buffer | undefined = undefined;
+  #SNICallback: SNICallback | null = null;
+  // A session handed over before the peer was verified, which node holds
+  // until `secureConnect` rather than offering a program an unchecked one.
+  _pendingSession: Buffer | null = null;
+  _verified = false;
   #started = false;
   #hadTlsError = false;
   // Who hears an error before control is released: the server's
@@ -295,6 +361,19 @@ export class TLSSocket extends net.Socket {
     this._rejectUnauthorized = !!o.rejectUnauthorized;
     this.server = o.server ?? null;
     if (o.servername) this.#sniName = o.servername;
+    if (o.session) this.#session = o.session;
+    // node's rule: a server pauses at its certificate only where there is
+    // something to choose, a callback of the program's own or a context
+    // `addContext` gave a name.
+    if (o.isServer) {
+      const server = o.server;
+      if (o.SNICallback) {
+        if (typeof o.SNICallback !== "function") throw invalidArgType("options.SNICallback", "Function", o.SNICallback);
+        this.#SNICallback = o.SNICallback;
+      } else if (server !== undefined && server._contexts.length > 0) {
+        this.#SNICallback = (name, cb) => contextFor(server._contexts, name, cb);
+      }
+    }
     const onTlsError = (err: Error): void => {
       this.#tlsError(err);
     };
@@ -330,8 +409,57 @@ export class TLSSocket extends net.Socket {
     this.#started = true;
     const server = !!this._tlsOptions.isServer;
     const native = this.#context._native(server, this.#alpn);
-    const err = handle.startTls(native, server, this.#sniName, this._requestCert, this._rejectUnauthorized, (status) => this.#onHandshake(status));
+    const session = !server && this.#session ? this.#session : Buffer.alloc(0);
+    const err = handle.startTls(native, server, this.#sniName, this._requestCert, this._rejectUnauthorized, session,
+      this.#SNICallback !== null, (status) => this.#onHandshake(status), () => this.#onCert(), () => this.#onSession());
     if (err < 0) this.destroy(sslError("could not start a TLS connection"));
+  }
+
+  // node's `loadSNI`: the program's callback names the context for the name
+  // the client asked for, and the handshake goes on with it, or with this
+  // socket's own where it names none.
+  #onCert(): void {
+    const handle = this._handle;
+    if (!handle) return;
+    const servername = handle.servername;
+    const callback = this.#SNICallback;
+    if (!servername || !callback) {
+      handle.certDone(this.#context._native(true, this.#alpn));
+      return;
+    }
+    let once = false;
+    try {
+      callback(servername, (err, context) => {
+        if (once) {
+          this.destroy(new NodeError("ERR_MULTIPLE_CALLBACK", "Callback called multiple times"));
+          return;
+        }
+        once = true;
+        if (err) {
+          this.destroy(err);
+          return;
+        }
+        const h = this._handle;
+        if (!h) {
+          this.destroy(new NodeError("ERR_SOCKET_CLOSED", "Socket is closed"));
+          return;
+        }
+        h.certDone((context ?? this.#context)._native(true, this.#alpn));
+      });
+    } catch (err) {
+      this.destroy(err as Error);
+    }
+  }
+
+  // node's `onnewsessionclient`.
+  #onSession(): void {
+    const handle = this._handle;
+    if (!handle) return;
+    const bytes = handle.getSession();
+    if (!bytes.length) return;
+    const session = Buffer.from(bytes);
+    if (this._verified) this.emit("session", session);
+    else this._pendingSession = session;
   }
 
   #onHandshake(status: number): void {
@@ -398,9 +526,8 @@ export class TLSSocket extends net.Socket {
     this.#sniName = name;
   }
 
-  setSession(_session: string | Buffer): void {
-    // Resumption is offered from a ticket the handshake receives; a session
-    // handed in from elsewhere has nothing to attach to before the hello.
+  setSession(session: string | Buffer): void {
+    this.#session = typeof session === "string" ? Buffer.from(session, "latin1") : session;
   }
 
   getSession(): Buffer | undefined {
@@ -434,6 +561,9 @@ export class TLSSocket extends net.Socket {
   getPeerCertificate(_detailed?: boolean): PeerCertificate {
     const handle = this._handle;
     if (!handle || !handle.hasPeerCertificate) return {} as PeerCertificate;
+    // node reads a client's from the chain the server sent, and a resumed
+    // session was sent none.
+    if (!this._tlsOptions.isServer && handle.sessionReused) return {} as PeerCertificate;
     return {
       subject: handle.certSubject,
       issuer: handle.certIssuer,
@@ -613,6 +743,19 @@ export function checkServerIdentity(hostname: string, cert: PeerCertificate): Er
   return undefined;
 }
 
+// node's default `SNICallback`: the context `addContext` gave the last
+// matching name, or none.
+function contextFor(contexts: Array<[RegExp, SecureContext]>, servername: string, callback: (err: Error | null, ctx?: SecureContext) => void): void {
+  for (let i = contexts.length - 1; i >= 0; --i) {
+    const [re, ctx] = contexts[i]!;
+    if (re.test(servername)) {
+      callback(null, ctx);
+      return;
+    }
+  }
+  callback(null, undefined);
+}
+
 export class Server extends net.Server {
   _contexts: Array<[RegExp, SecureContext]> = [];
   requestCert: boolean;
@@ -621,6 +764,7 @@ export class Server extends net.Server {
   sessionTimeout: number | undefined = undefined;
   #handshakeTimeout: number;
   #context: SecureContext;
+  #SNICallback: SNICallback | undefined;
 
   constructor(options?: TlsOptions | ((socket: TLSSocket) => void), listener?: (socket: TLSSocket) => void) {
     let o: TlsOptions = {};
@@ -635,6 +779,8 @@ export class Server extends net.Server {
     this.#context = o.secureContext ?? createSecureContext(o);
     this.#handshakeTimeout = o.handshakeTimeout || 120 * 1000;
     if (typeof this.#handshakeTimeout !== "number") throw invalidArgType("options.handshakeTimeout", "number", this.#handshakeTimeout);
+    this.#SNICallback = o.SNICallback;
+    if (o.ticketKeys !== undefined) this.setTicketKeys(o.ticketKeys);
     if (onSecure) this.on("secureConnection", onSecure);
   }
 
@@ -650,10 +796,14 @@ export class Server extends net.Server {
   }
 
   getTicketKeys(): Buffer {
-    return Buffer.alloc(48);
+    return this.#context._getTicketKeys(alpnOf(this.ALPNProtocols));
   }
 
-  setTicketKeys(_keys: Buffer): void {}
+  setTicketKeys(keys: Buffer): void {
+    if (!(keys instanceof Uint8Array)) throw invalidArgType("keys", ["Buffer", "TypedArray", "DataView"], keys);
+    if (keys.byteLength !== 48) throw invalidArgValue("keys", keys.byteLength, "must be exactly 48 bytes");
+    this.#context._setTicketKeys(Buffer.from(keys));
+  }
 
   // node's `tlsConnectionListener`.
   #onConnection(raw: net.Socket): void {
@@ -666,6 +816,7 @@ export class Server extends net.Server {
       handshakeTimeout: this.#handshakeTimeout,
       ALPNProtocols: this.ALPNProtocols,
       pauseOnConnect: this.pauseOnConnect,
+      SNICallback: this.#SNICallback,
     });
     let errorEmitted = false;
     const tlsClientError = (err: Error): void => {
@@ -771,6 +922,7 @@ export function connect(
     keepAliveInitialDelay: options.keepAliveInitialDelay,
   });
   if (cb) tlssock.once("secureConnect", cb);
+  if (options.session) tlssock.setSession(options.session);
   if (options.servername) tlssock.setServername(options.servername);
   if (!options.socket) {
     if (options.timeout) tlssock.setTimeout(options.timeout);
@@ -811,6 +963,10 @@ export function connect(
     }
     tlssock.secureConnecting = false;
     tlssock.emit("secureConnect");
+    tlssock._verified = true;
+    const session = tlssock._pendingSession;
+    tlssock._pendingSession = null;
+    if (session) tlssock.emit("session", session);
     tlssock.removeListener("end", onConnectEnd);
   });
   tlssock.prependListener("end", onConnectEnd);
