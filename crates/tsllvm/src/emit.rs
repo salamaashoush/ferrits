@@ -8112,17 +8112,19 @@ impl<'a> Emitter<'a> {
                 if *ty == Ty::Void {
                     return ("null".into(), "ptr".into());
                 }
-                // A `boolean` is one bit in a register and eight bytes in the
-                // box, so it widens on the way in and truncates on the way
-                // out. Storing the `i1` would leave seven bytes of whatever
-                // the allocator had.
-                let (v, ll) = if ty.is_bool() {
+                // A `boolean` has two values and a box for each, so boxing one
+                // is choosing which: `@ts.bool.box`, eight bytes a value with
+                // the count before it, as an allocated box keeps them.
+                if ty.is_bool() {
                     let w = self.t();
                     self.line(format!("{w} = zext i1 {v} to i64"));
-                    (w, "i64".to_string())
-                } else {
-                    (self.coerce(&v, &ll, "double"), "double".to_string())
-                };
+                    let p = self.t();
+                    self.line(format!(
+                        "{p} = getelementptr inbounds [2 x {{ i32, i32, i64 }}], ptr @ts.bool.box, i64 0, i64 {w}, i32 2"
+                    ));
+                    return (p, "ptr".into());
+                }
+                let (v, ll) = (self.coerce(&v, &ll, "double"), "double".to_string());
                 self.rt_used("ts_alloc");
                 let p = self.t();
                 self.line(format!("{p} = call ptr @ts_alloc(i64 8)"));
@@ -10263,6 +10265,11 @@ pub const PRELUDE: &str = r#"
 ; offset says persistent and neither is ever freed or counted.
 @ts.false.blk = internal unnamed_addr global { [8 x i8], [16 x i8] } zeroinitializer, align 16
 @ts.true.blk = internal unnamed_addr global { [8 x i8], [16 x i8] } zeroinitializer, align 16
+; The two boxes a `boolean | undefined` points at, false and then true, each a
+; plain object's header with a count of zero and its value after it. Persistent,
+; so neither is counted or freed, and a boolean read out of an array or an
+; option costs no allocation.
+@ts.bool.box = internal unnamed_addr global [2 x { i32, i32, i64 }] [{ i32, i32, i64 } { i32 0, i32 79, i64 0 }, { i32, i32, i64 } { i32 0, i32 79, i64 1 }], align 16
 "#;
 
 /// `s[i]` as one function in the module, so it inlines into the caller.
