@@ -210,6 +210,46 @@ Each of those is evidence of what is achievable, and none is adopted from
 here. Where a design below resembles one of theirs, it is because both come
 from the same literature, and the source named is the literature.
 
+### Measured: where each one's speed comes from
+
+Second pass, same day: scriptc at `7f6951732` (npm 0.4.6), bun canary
+1.4.4-canary.1+da867c60b and its `-profile` build for symbols. Five programs,
+one memory pattern each, under `perf stat` and callgrind, with bun's own
+per-site counter (`BUN_JSC_aotCountsPath`) saying what it allocated.
+Instructions, and peak RSS:
+
+- trees, an acyclic tree built and dropped: tsllvm 412M, scriptc 246M, bun
+  216M; 6.9, 5.5 and 34.2 MB.
+- parents, a tree with parent links that is all garbage: 1,223M, 524M, 88M;
+  5.2, 2.3, 25.8 MB.
+- emitter, a request and a response with listener closures per call: 8,592M,
+  6,367M, 1,184M; 5.2, 2.1, 25.9 MB.
+- passing, small records returned from functions: 90M, 30M, 38M.
+- strings, split, join and concatenation: 717M, 742M, 862M.
+
+What that comes from:
+
+- **Bun allocates what tsllvm allocates** on trees, parents and emitter (its
+  counter: 1.0M `El`, and per call two maps, a request, a response and three
+  closures). Its 14x on parents and 7x on emitter is the collector model: a
+  trace costs what is live, and garbage is swept in bulk. The price is five
+  to ten times the memory. On passing it allocates 502 records in all, where
+  tsllvm allocates 3M: allocation sinking.
+- **scriptc does not allocate** on passing (result slots, `record-results.ts`)
+  and has no out-of-line allocator or free on trees (both inlined, the class
+  from the address). Its collector costs about 130 instructions per dead
+  cyclic object: precise emitted traces, a release that leaves a value alive
+  costing one sign test, and a component whose members all reach zero in the
+  trial decrement doomed in the same walk rather than scanned and collected.
+- **tsllvm's collector costs about 520 instructions per dead object**: 75% of
+  parents and 65% of emitter. Each dead object is walked three times (mark
+  gray, scan, collect white) and released in a fourth, and every edge pays a
+  kind switch, a bounds-checked table lookup and a push and pop.
+- **On node:http neither wins by its memory system.** Both implement the
+  request and response as native handles: scriptc makes about 25 allocations
+  and 40 retain or release calls a request and never runs its collector;
+  bun's collector and malloc are about 2% of its request.
+
 ## The techniques, and what each costs
 
 Per allocation, per pointer copy and per free, what the language must give,
@@ -422,33 +462,37 @@ pages.
 
 ## Order, and how each step is held
 
-Each step is its own commit or series, measured on the server, the core suite
-and tsc-ts before the next starts, and kept only if conformance holds and the
-numbers improve. `cargo gate ready rc leaks sanitize tsan` and the
-`performance` group on every step; `live=` in `tests/leaks` flat.
+Decided by the maintainer on 2026-10-30, after the measurements above:
+counting with a collector rebuilt for cost per dead object, and every
+mechanism that keeps a value out of the heap, in the order of what each
+measured cost is. Each step is its own commit or series, measured on the
+five memory programs, the server, the core suite and tsc-ts, and kept only if
+conformance holds and the numbers improve. `cargo gate ready rc leaks
+sanitize tsan` and the `performance` group on every step; `live=` in
+`tests/leaks` flat.
 
-1. R1, the schedule, with the `--stats` counters for counting and collection.
-   In this branch.
-2. M1, collector precision. First because it is the largest single cost on the
-   server, and the smallest change in reach.
-3. M4, emitted allocation. Independent of the rest and mechanical.
-4. M3, emitted and specialised counting, without reuse.
-5. M2, ownership across calls, then reuse.
-6. M7, optional scalars in a word, after `work/net-perf` lands so the two do
-   not fight over `opt_boxed`.
-7. M5, pages, if the maintainer agrees.
-8. M6, after a new site profile of the server.
+1. R1, the schedule, with the `--stats` counters. Landed on this branch.
+2. M0, the collector's algorithm. A component whose members all reach zero in
+   the trial decrement, with no edge into an earlier component, is doomed in
+   the walk that found it, so a dead cycle is walked once and released once.
+   Whether the walk follows a value becomes one header bit. Survivors of any
+   pass are promoted, not only of a full one.
+3. M1, collector precision, as above.
+4. M4, emitted allocation and free, the class a constant.
+5. M6, fewer allocations: result slots for fresh records, frame storage for
+   closures and environments whose every use is a call, then allocation
+   sinking where a value escapes on one path only.
+6. M8, regions for graphs that die together: a call whose callee is proved to
+   leak nothing it allocates, or whose fresh result the caller only reads,
+   allocates into an arena dropped as a whole, cycles included, with no
+   count or walk per object.
+7. M3, emitted and specialised counting, then M2, ownership across calls, and
+   reuse.
+8. M7, optional scalars in a word, after `work/net-perf` lands.
+9. M5, pages owning their free lists, measured on its own.
+10. The node:http request and response as native handles, measured against
+    the library's 207 allocations a request.
 
-`benchmarks/server/` gets the `node:http` hello and an `instructions.sh` that
+`benchmarks/server/` has the `node:http` hello and an `instructions.sh` that
 reports instructions, cycles and peak RSS per request for tsllvm, scriptc and
 bun `--aot` side by side, so each step is measured the same way.
-
-## Questions for the maintainer
-
-- M5 is mimalloc's free-list sharding. Adopt it, or keep one list per class
-  and take only M4's inline path?
-- M1 replaces the one closure node with one per function type. That is a
-  whole-program fact about which lambdas can sit in which slot; is that the
-  closed-world assumption you want the collector to rest on?
-- The library side (R6 beyond escape analysis): a separate plan after this
-  one, or folded in as M7?
