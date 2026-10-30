@@ -710,6 +710,22 @@ impl<'a> Builder<'a> {
                 self.terminate(Term::Goto(after));
                 self.start(after);
             }
+            // `AbortSignal { aborted: false }`, which is all node shows of one.
+            Ty::Signal => {
+                let pre = self.intern("AbortSignal ");
+                let rv = self.rt_call("ts_ins_brace", vec![Operand::Const(Const::Str(pre))], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+                let begin = self.rt_call("ts_ins_begin", vec![Operand::Const(Const::Int(0))], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(begin));
+                let k = self.intern("aborted");
+                let rv = self.rt_call("ts_ins_key", vec![Operand::Const(Const::Str(k))], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+                let aborted = self.rt_call("ts_signal_aborted", vec![o.clone()], Ty::Bool, Repr::Int);
+                let aborted = self.into_temp(aborted, Ty::Bool, Repr::Int);
+                let rv = self.rt_call("ts_ins_bool", vec![aborted], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+                call0(self, "ts_ins_end");
+            }
             // `Blob { size: 3, type: 'x/y' }` and a `File` with its name and
             // `lastModified` after them: an object group under the class's
             // name, so node's line-breaking applies to it as to any object.
