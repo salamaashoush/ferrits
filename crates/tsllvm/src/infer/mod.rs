@@ -43,6 +43,7 @@ pub use expr::well_known_iteration;
 mod repr;
 mod bce;
 mod escape;
+mod groups;
 mod closure;
 mod pgbind;
 mod ports;
@@ -2467,6 +2468,10 @@ pub struct Analysis {
     pub boolean_preds: HashSet<NodeId>,
     /// `new` expressions whose object provably does not escape its frame.
     pub stack_new: HashSet<NodeId>,
+    /// The `new`s in `stack_new` that are there as a group rather than alone,
+    /// each with the group it dies with: objects that point at each other
+    /// and at nothing outside, which have to be let go of together.
+    pub stack_group: HashMap<NodeId, u32>,
     /// Calls whose result provably does not escape the caller's frame, and
     /// whose callee builds that result on the spot.
     ///

@@ -290,6 +290,7 @@ impl Body {
             cell: false,
             pinned: false,
             drop_flag: None,
+            group: None,
         });
         id
     }
@@ -313,6 +314,7 @@ impl Body {
             cell: false,
             pinned: false,
             drop_flag: None,
+            group: None,
         });
         id
     }
@@ -987,6 +989,11 @@ pub struct LocalDecl {
     /// its own: a release of it happens only where the flag is set, which
     /// is Rust's drop flag, and the borrowed definitions take no count.
     pub drop_flag: Option<LocalId>,
+    /// The frame group this frame object dies with. A closure in one
+    /// member's table may reach another member long after the last line that
+    /// names it, so a read of any member is a read of all of them, and the
+    /// whole group's fields are let go of together.
+    pub group: Option<u32>,
 }
 
 /// One slot of a captured environment.

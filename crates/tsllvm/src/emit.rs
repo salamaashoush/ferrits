@@ -2188,6 +2188,16 @@ impl<'a> Emitter<'a> {
                 return;
             }
             let (v, _) = self.operand(b, o);
+            // A group member lives to the body's exit, which a path that
+            // never built it reaches with the local still null.
+            let grouped = names_local(b, o, |d| d.group.is_some());
+            let n = self.tmp;
+            if grouped {
+                let none = self.t();
+                self.line(format!("{none} = icmp eq ptr {v}, null"));
+                self.line(format!("br i1 {none}, label %fgd{n}, label %fgr{n}"));
+                let _ = writeln!(self.body, "fgr{n}:");
+            }
             for (i, fty, cell) in fields {
                 let fp = self.field_ptr(&v, i, &owner);
                 let fv = self.t();
@@ -2197,6 +2207,10 @@ impl<'a> Emitter<'a> {
                 } else {
                     self.emit_release(&fv, &fty);
                 }
+            }
+            if grouped {
+                self.line(format!("br label %fgd{n}"));
+                let _ = writeln!(self.body, "fgd{n}:");
             }
             return;
         }
