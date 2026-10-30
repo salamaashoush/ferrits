@@ -479,6 +479,10 @@ typedef struct TsLoop {
   // turn has come: libuv runs one at the end of the iteration it was asked
   // for in, after that iteration's poll and check phases.
   uint64_t polls;
+  // Whether the loop is past this iteration's poll, in its poll or check
+  // phase, so a close asked for now is this iteration's. A timer firing or a
+  // close callback running ends it.
+  int32_t poll_phase;
   // How many across both halves keep the loop up, which is every one that has
   // neither been cleared nor been `unref`'d. Counted rather than walked,
   // because it is asked at every one of the places that decide whether there
@@ -1001,7 +1005,7 @@ void tsi_loop_closing(void (*fn)(void *), void (*discard)(void *), void *ctx) {
   c->fn = fn;
   c->discard = discard;
   c->ctx = ctx;
-  c->after = lp->polls;
+  c->after = lp->poll_phase ? lp->polls - 1 : lp->polls;
   if (lp->closing_tail) lp->closing_tail->next = c;
   else lp->closing_head = c;
   lp->closing_tail = c;
@@ -1016,6 +1020,7 @@ static int run_one_closing(TsLoop *lp) {
   if (!c || c->after == lp->polls) return 0;
   lp->closing_head = c->next;
   if (!lp->closing_head) lp->closing_tail = NULL;
+  lp->poll_phase = 0;
   void (*fn)(void *) = c->fn;
   void *ctx = c->ctx;
   tsi_bump_free(c, sizeof(TsClosing));
@@ -2043,6 +2048,7 @@ static int fire_one_timer(void) {
   // Taken off the heap before the callback runs: a callback that makes another
   // timer must not have it fired by this same pass.
   Timer *t = timer_pop(lp);
+  lp->poll_phase = 0;
   TimerRun run = {lp, lp->als_cur, t, lp->timer_run};
   lp->als_cur = t->ctx;
   lp->timer_run = &run;
@@ -2219,6 +2225,18 @@ static void deliver(TsPollEvent *evs, int n) {
   }
 }
 
+// One poll's events, delivered. A close their callbacks or the ticks after
+// them ask for is this iteration's, as libuv's close phase follows its poll
+// and check phases, so the FIN a shutdown sent from here cannot be seen by a
+// peer before the `close` it led to. Every poll counts, the source turn's and
+// a frame loop's as well as the blocking one, or a close asked for after one
+// of those waits for an unrelated descriptor.
+static void poll_deliver(TsLoop *lp, TsPollEvent *evs, int n) {
+  lp->polls++;
+  lp->poll_phase = 1;
+  deliver(evs, n);
+}
+
 // A source is poll-phase work, not a microtask. Its continuation must reach
 // descriptors, immediates and timers before another zero-delay source runs.
 // Returning after each callback lets the normal tick/microtask drain interleave.
@@ -2228,7 +2246,7 @@ static int finish_source_turn(TsLoop *lp) {
     if (lp->poll.watched) {
       TsPollEvent evs[32];
       int n = tsi_poll_wait(&lp->poll, 0, evs, 32);
-      deliver(evs, n);
+      poll_deliver(lp, evs, n);
       if (n) return 1;
     }
   }
@@ -2416,9 +2434,11 @@ static void pump_once(int block) {
     if (lp->poll.watched) {
       TsPollEvent evs[32];
       int n = tsi_poll_wait(&lp->poll, 0, evs, 32);
-      deliver(evs, n);
+      poll_deliver(lp, evs, n);
+    } else {
+      lp->polls++;
+      lp->poll_phase = 1;
     }
-    lp->polls++;
     wait = 0;
   }
   if (wait != 0 && (wait > 0 || !lp->ntimers)) {
@@ -2460,8 +2480,7 @@ static void pump_once(int block) {
     double waited = now_ms_f();
     int n = tsi_poll_wait(&lp->poll, wait, evs, 32);
     lp->idle_ms += now_ms_f() - waited;
-    lp->polls++;
-    deliver(evs, n);
+    poll_deliver(lp, evs, n);
   }
   // After the poll, which is where node's check phase is, and before the
   // timers of the next turn.
@@ -2559,7 +2578,7 @@ static void loop_pump(void *arg) {
       double waited = now_ms_f();
       int n = tsi_poll_wait(&lp->poll, left - 1.0, evs, 32);
       lp->idle_ms += now_ms_f() - waited;
-      deliver(evs, n);
+      poll_deliver(lp, evs, n);
       continue;
     }
     // The last stretch is slept all but a slice and then spun out.

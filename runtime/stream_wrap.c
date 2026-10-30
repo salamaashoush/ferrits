@@ -253,7 +253,7 @@ static void sw_sync(TsStreamWrap *h) {
   int want = 0;
   if (h->fd >= 0 && !h->closed) {
     if ((h->reading && !h->tls_handshaking) || h->listening) want |= TS_POLL_READ;
-    if ((h->head && !h->tls_handshaking) || h->connecting) want |= TS_POLL_WRITE;
+    if (((h->head || h->shutting) && !h->tls_handshaking) || h->connecting) want |= TS_POLL_WRITE;
     want |= h->tls_want;
   }
   sw_hold(h, want != 0);
@@ -637,6 +637,7 @@ static void sw_finish_shutdown(TsStreamWrap *h) {
   if (h->fd >= 0 && shutdown(h->fd, SHUT_WR) != 0 && errno != ENOTSOCK && errno != ENOTCONN) {
     status = -errno;
   }
+  sw_sync(h);
   void *cb = h->onshutdown;
   h->onshutdown = NULL;
   if (cb) {
@@ -645,21 +646,16 @@ static void sw_finish_shutdown(TsStreamWrap *h) {
   }
 }
 
-static void sw_shutdown_later(void *ctx) {
-  TsStreamWrap *h = ctx;
-  if (!h->head) sw_finish_shutdown(h);
-  else h->shutting = 1;
-}
-
-static void sw_unhold(void *ctx) { ts_stream_wrap_drop(ctx); }
-
-// `shutdown`, which ends the write side once what is queued has gone, and
-// answers on a later turn as node's `ShutdownWrap` does.
+// `shutdown`, which ends the write side once what is queued has gone. It
+// waits for the descriptor to be writable even when nothing is queued, which
+// is libuv's `uv_shutdown`: the FIN goes out from the poll, so the close that
+// follows it runs in that iteration's close phase, before the peer's next poll
+// can see the FIN.
 double ts_stream_wrap_shutdown(TsStreamWrap *h, void *cb) {
   if (h->closed || h->fd < 0) return -EBADF;
   sw_set(&h->onshutdown, cb);
-  ts_stream_wrap_dup(h);
-  tsi_defer(sw_shutdown_later, h, sw_unhold);
+  h->shutting = 1;
+  sw_sync(h);
   return 0;
 }
 
@@ -723,7 +719,7 @@ static void sw_close_now(TsStreamWrap *h) {
   sw_let_go(h);
   if (waiting) {
     ts_stream_wrap_dup(h);
-    tsi_defer(sw_cancelled, h, sw_unhold);
+    tsi_defer(sw_cancelled, h, sw_undefer);
   }
 }
 
@@ -924,7 +920,7 @@ static double sw_connect(TsStreamWrap *h, const SwAddr *a, socklen_t len, void *
   }
   h->connect_status = r == 0 ? 0 : -errno;
   ts_stream_wrap_dup(h);
-  tsi_defer(sw_connect_later, h, sw_unhold);
+  tsi_defer(sw_connect_later, h, sw_undefer);
   return 0;
 }
 
@@ -1128,7 +1124,10 @@ void tsi_stream_wrap_ready(void *tag, int32_t what) {
     if (what & (TS_EV_READ | TS_EV_ERROR)) sw_accept(h);
     return;
   }
-  if (what & (TS_EV_WRITE | TS_EV_ERROR)) sw_writable(h);
+  // A hangup is a write event too, which is libuv's `uv__stream_io`: a pipe's
+  // read end asked to shut down reports nothing else, and the shutdown has to
+  // finish for the stream to.
+  if (what & (TS_EV_WRITE | TS_EV_ERROR | TS_EV_EOF)) sw_writable(h);
   if ((what & (TS_EV_READ | TS_EV_EOF | TS_EV_ERROR)) && h->reading && !h->closed) sw_readable(h);
 }
 
