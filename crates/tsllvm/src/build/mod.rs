@@ -628,8 +628,9 @@ pub struct Builder<'a> {
     /// Runtime helpers this module calls, so only those are declared.
     pub used_rt: std::collections::BTreeSet<&'static str>,
     taken_globals: HashSet<String>,
-    /// Globals a static field lives in, named by the class that declared it.
-    static_globals: std::collections::BTreeMap<String, &'static str>,
+    /// Globals a static field lives in, named by the class that declared it,
+    /// with how each is held and what it holds.
+    static_globals: std::collections::BTreeMap<String, (&'static str, Ty)>,
     /// The module globals of the files a worker evaluates, and how each one
     /// is held.
     ///

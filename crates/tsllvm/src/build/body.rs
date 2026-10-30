@@ -85,6 +85,14 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        // An instantiation of a generic one is a class of its own, keyed
+        // apart from the declaration: `EventEmitter<Record<string, any>>`'s
+        // `errorMonitor` is one slot per thread as `EventEmitter`'s would be.
+        for instance in &self.a.class_instances {
+            if self.graph.per_thread.contains(&instance.file) {
+                worker_classes.insert(instance.key.clone());
+            }
+        }
         for name in &self.a.class_order {
             let Some(ci) = self.a.classes.get(name) else { continue };
             if let Some(local) = self.a.class_closures.get(name)
@@ -95,7 +103,7 @@ impl<'a> Builder<'a> {
                     let ty = Ty::Fn(Arc::new(ci.constructor_type()));
                     self.worker_globals.insert(global.clone(), (ty, Repr::F64));
                 }
-                self.static_globals.insert(global, "ptr");
+                self.static_globals.insert(global, ("ptr", Ty::Fn(Arc::new(ci.constructor_type()))));
             }
             let on_value = self.a.statics_on_value(name);
             for f in ci.statics.iter().filter(|_| !on_value) {
@@ -103,14 +111,14 @@ impl<'a> Builder<'a> {
                 if worker_classes.contains(name) {
                     self.worker_globals.insert(g.clone(), (f.ty.clone(), f.repr));
                 }
-                self.static_globals.insert(g.clone(), f.ty.ll_repr(f.repr));
+                self.static_globals.insert(g.clone(), (f.ty.ll_repr(f.repr), f.ty.clone()));
             }
             for f in &ci.proto {
                 let g = Analysis::proto_global(name, &f.name);
                 if worker_classes.contains(name) {
                     self.worker_globals.insert(g.clone(), (f.ty.clone(), f.repr));
                 }
-                self.static_globals.insert(g.clone(), f.ty.ll_repr(f.repr));
+                self.static_globals.insert(g.clone(), (f.ty.ll_repr(f.repr), f.ty.clone()));
             }
         }
     }
@@ -141,7 +149,7 @@ impl<'a> Builder<'a> {
             .values()
             .map(|(n, t, r)| (n.clone(), t.ll_repr(*r), global_init(t, *r)))
             .collect();
-        out.extend(self.static_globals.iter().map(|(n, t)| (n.clone(), *t, zero_init(t))));
+        out.extend(self.static_globals.iter().map(|(n, (t, _))| (n.clone(), *t, zero_init(t))));
         // A global the program declared, which has no symbol in any file's
         // scope and so is not in `globals` above: `declare global` binds a
         // name and nothing else.

@@ -1260,10 +1260,13 @@ impl<'a> Builder<'a> {
         Operand::Copy(Place::Local(t))
     }
 
-    /// Every module global, with what it holds. A store into one replaces a
-    /// value nothing else is holding, so the release pass needs the type.
+    /// Every module global and every static, with what it holds. A store into
+    /// one replaces a value nothing else is holding, so the release pass needs
+    /// the type: without it `Box.last = [..]` in a loop kept every array.
     pub fn global_types(&self) -> Vec<(String, Ty)> {
-        self.globals.values().map(|(n, t, _)| (n.clone(), t.clone())).collect()
+        self.globals.values().map(|(n, t, _)| (n.clone(), t.clone()))
+            .chain(self.static_globals.iter().map(|(n, (_, t))| (n.clone(), t.clone())))
+            .collect()
     }
 
     /// The pad in this function that a `throw` at the current point is caught
