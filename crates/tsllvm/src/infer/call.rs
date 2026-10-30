@@ -7362,7 +7362,12 @@ impl<'a> Infer<'a> {
                     format!("{what} takes {}..{} argument(s)", sig.min_args, sig.params.len()),
                 );
             }
-            return self.tc_call_args_min(c, &sig.params, sig.min_args, sig.ret, &what);
+            // What a call answers, which for an `async` method is the promise
+            // of what its body returns rather than that value: read as the
+            // body's, `return this.#open()` handed the caller the promise
+            // itself as the value it settled with.
+            let out = self.inferred_call_result(&sig);
+            return self.tc_call_args_min(c, &sig.params, sig.min_args, out, &what);
         }
         // `x[Symbol.iterator]()`, which is the same member `*[Symbol.iterator]()`
         // declares, written the way the specification writes it. A symbol is
