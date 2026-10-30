@@ -53,7 +53,7 @@ export class AbortError extends Error {
 export function describeReceived(value: unknown): string {
   if (value === null) return " Received null";
   if (value === undefined) return " Received undefined";
-  if (typeof value === "function") return ` Received function ${(value as Function).name || "<anonymous>"}`;
+  if (typeof value === "function") return ` Received function ${value.name || "<anonymous>"}`;
   if (typeof value === "object") {
     const name = (value as object).constructor?.name;
     return name ? ` Received an instance of ${name}` : " Received [object Object]";

@@ -51,6 +51,10 @@ pub static NODE_SOURCES: &[(&str, &str)] = &[
     ("net", "lib/node/net.ts"),
     ("node:http", "lib/node/http.ts"),
     ("http", "lib/node/http.ts"),
+    ("node:tls", "lib/node/tls.ts"),
+    ("tls", "lib/node/tls.ts"),
+    ("node:https", "lib/node/https.ts"),
+    ("https", "lib/node/https.ts"),
 ];
 
 /// The node modules that are a table and a file over it.

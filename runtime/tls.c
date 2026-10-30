@@ -274,6 +274,10 @@ typedef struct TsTls {
   char alpn[64];
   int32_t authorized;
   char auth_error[128];
+  // The chain's verification result as BoringSSL left it, for the stream
+  // handle under a `TLSSocket`, which decides what to do with it in
+  // TypeScript as node's does.
+  long verify;
 } TsTls;
 
 static void tls_release(void *p) {
@@ -367,6 +371,7 @@ static void tls_record_outcome(TsTls *t) {
     t->alpn[plen] = 0;
   }
   long v = SSL_get_verify_result(t->ssl);
+  t->verify = v;
   t->authorized = v == X509_V_OK ? 1 : 0;
   if (!t->authorized) {
     snprintf(t->auth_error, sizeof t->auth_error, "%s",
@@ -454,9 +459,7 @@ static TsPromise *wrap(TsWatch *w, TsTlsContext *c, TsString *servername,
 // needs is the state and the table and none of the socket layer around them.
 // The name is what SNI carries and what the certificate is checked against,
 // with the address-literal rule `wrap` explains above.
-void *tsi_tls_client(void *context, int fd, TsString *servername,
-                     const TsTlsOps **ops) {
-  TsTlsContext *c = context;
+static TsTls *tls_client_new(TsTlsContext *c, int fd, TsString *servername, int check_host) {
   TsTls *t = calloc(1, sizeof *t);
   if (!t) trap("out of memory starting a TLS connection");
   t->ssl = SSL_new(c->ctx);
@@ -472,7 +475,7 @@ void *tsi_tls_client(void *context, int fd, TsString *servername,
     const char *name = tsi_cstr(servername);
     int literal = tsi_ip_kind(servername) != 0;
     if (!literal) SSL_set_tlsext_host_name(t->ssl, name);
-    if (c->verify) {
+    if (check_host) {
       if (literal) {
         X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(t->ssl), name);
       } else {
@@ -480,7 +483,14 @@ void *tsi_tls_client(void *context, int fd, TsString *servername,
       }
     }
   }
-  *ops = &TLS_OPS;
+  return t;
+}
+
+void *tsi_tls_client(void *context, int fd, TsString *servername,
+                     const TsTlsOps **ops) {
+  TsTlsContext *c = context;
+  TsTls *t = tls_client_new(c, fd, servername, c->verify);
+  if (t) *ops = &TLS_OPS;
   return t;
 }
 
@@ -651,21 +661,126 @@ static TsTls *tls_of(TsWatch *w) {
   return tsi_watch_tls(w);
 }
 
+// What node's `VerifyCallback` answers: every chain is let through the
+// handshake, and the result is read once it has finished, so a client that
+// set `rejectUnauthorized: false` still learns why its peer is unauthorized.
+static int tls_accept_any(int ok, X509_STORE_CTX *ctx) {
+  (void)ok;
+  (void)ctx;
+  return 1;
+}
+
 // `new TLSSocket(socket, options)` over the handle that socket reads through:
 // the record layer goes under the same descriptor, client or server, and
 // `onhandshake` hears how the handshake ended.
+//
+// The checks are node's. A client always asks for the server's chain and a
+// server only when `requestCert` says so, which `SSL_VERIFY_FAIL_IF_NO_PEER_CERT`
+// makes a requirement where `rejectUnauthorized` is set. Neither fails the
+// handshake over the chain itself, and the host name is not checked here:
+// `checkServerIdentity` is a function a program may replace.
 double ts_stream_wrap_start_tls(TsStreamWrap *h, TsTlsContext *c, int32_t server, TsString *servername,
-                                void *onhandshake) {
+                                int32_t request_cert, int32_t reject, void *onhandshake) {
   int fd = tsi_stream_wrap_fd(h);
   if (fd < 0 || tsi_stream_wrap_tls(h)) return -EBADF;
-  const TsTlsOps *ops = NULL;
-  void *t = server ? tsi_tls_new(c, fd, &ops) : tsi_tls_client(c, fd, servername, &ops);
+  const TsTlsOps *ops = &TLS_OPS;
+  TsTls *t = server ? tsi_tls_new(c, fd, &ops) : tls_client_new(c, fd, servername, 0);
   if (!t) return -ENOMEM;
+  int mode = SSL_VERIFY_NONE;
+  if (!server || request_cert) mode = SSL_VERIFY_PEER;
+  if (server && request_cert && reject) mode |= SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
+  SSL_set_verify(t->ssl, mode, mode == SSL_VERIFY_NONE ? NULL : tls_accept_any);
   // A write that has to wait is retried from the queue, which may have moved
   // it, and one record may take part of a buffer.
-  SSL_set_mode(((TsTls *)t)->ssl, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+  SSL_set_mode(t->ssl, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
   tsi_stream_wrap_set_tls(h, t, ops, onhandshake);
   return 0;
+}
+
+// node's names for the chain's verification results, which are OpenSSL's
+// constants without their prefix, and OpenSSL 3's sentences for them, which
+// is the library node links: BoringSSL words several of them differently.
+static const struct {
+  long code;
+  const char *name;
+  const char *text;
+} VERIFY_ERRORS[] = {
+    {X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT, "UNABLE_TO_GET_ISSUER_CERT", "unable to get issuer certificate"},
+    {X509_V_ERR_UNABLE_TO_GET_CRL, "UNABLE_TO_GET_CRL", "unable to get certificate CRL"},
+    {X509_V_ERR_UNABLE_TO_DECRYPT_CERT_SIGNATURE, "UNABLE_TO_DECRYPT_CERT_SIGNATURE", "unable to decrypt certificate's signature"},
+    {X509_V_ERR_UNABLE_TO_DECRYPT_CRL_SIGNATURE, "UNABLE_TO_DECRYPT_CRL_SIGNATURE", "unable to decrypt CRL's signature"},
+    {X509_V_ERR_UNABLE_TO_DECODE_ISSUER_PUBLIC_KEY, "UNABLE_TO_DECODE_ISSUER_PUBLIC_KEY", "unable to decode issuer public key"},
+    {X509_V_ERR_CERT_SIGNATURE_FAILURE, "CERT_SIGNATURE_FAILURE", "certificate signature failure"},
+    {X509_V_ERR_CRL_SIGNATURE_FAILURE, "CRL_SIGNATURE_FAILURE", "CRL signature failure"},
+    {X509_V_ERR_CERT_NOT_YET_VALID, "CERT_NOT_YET_VALID", "certificate is not yet valid"},
+    {X509_V_ERR_CERT_HAS_EXPIRED, "CERT_HAS_EXPIRED", "certificate has expired"},
+    {X509_V_ERR_CRL_NOT_YET_VALID, "CRL_NOT_YET_VALID", "CRL is not yet valid"},
+    {X509_V_ERR_CRL_HAS_EXPIRED, "CRL_HAS_EXPIRED", "CRL has expired"},
+    {X509_V_ERR_ERROR_IN_CERT_NOT_BEFORE_FIELD, "ERROR_IN_CERT_NOT_BEFORE_FIELD", "format error in certificate's notBefore field"},
+    {X509_V_ERR_ERROR_IN_CERT_NOT_AFTER_FIELD, "ERROR_IN_CERT_NOT_AFTER_FIELD", "format error in certificate's notAfter field"},
+    {X509_V_ERR_ERROR_IN_CRL_LAST_UPDATE_FIELD, "ERROR_IN_CRL_LAST_UPDATE_FIELD", "format error in CRL's lastUpdate field"},
+    {X509_V_ERR_ERROR_IN_CRL_NEXT_UPDATE_FIELD, "ERROR_IN_CRL_NEXT_UPDATE_FIELD", "format error in CRL's nextUpdate field"},
+    {X509_V_ERR_OUT_OF_MEM, "OUT_OF_MEM", "out of memory"},
+    {X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT, "DEPTH_ZERO_SELF_SIGNED_CERT", "self-signed certificate"},
+    {X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN, "SELF_SIGNED_CERT_IN_CHAIN", "self-signed certificate in certificate chain"},
+    {X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY, "UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "unable to get local issuer certificate"},
+    {X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE, "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "unable to verify the first certificate"},
+    {X509_V_ERR_CERT_CHAIN_TOO_LONG, "CERT_CHAIN_TOO_LONG", "certificate chain too long"},
+    {X509_V_ERR_CERT_REVOKED, "CERT_REVOKED", "certificate revoked"},
+    {X509_V_ERR_INVALID_CA, "INVALID_CA", "invalid CA certificate"},
+    {X509_V_ERR_PATH_LENGTH_EXCEEDED, "PATH_LENGTH_EXCEEDED", "path length constraint exceeded"},
+    {X509_V_ERR_INVALID_PURPOSE, "INVALID_PURPOSE", "unsuitable certificate purpose"},
+    {X509_V_ERR_CERT_UNTRUSTED, "CERT_UNTRUSTED", "certificate not trusted"},
+    {X509_V_ERR_CERT_REJECTED, "CERT_REJECTED", "certificate rejected"},
+    {X509_V_ERR_HOSTNAME_MISMATCH, "HOSTNAME_MISMATCH", "hostname mismatch"},
+};
+
+// `verifyError()`'s code, or the empty string where the chain verified.
+TsString *ts_tls_verify_code(TsWatch *w) {
+  TsTls *t = tls_of(w);
+  if (!t || t->verify == X509_V_OK) return ts_str_new_lit("");
+  for (size_t i = 0; i < sizeof VERIFY_ERRORS / sizeof *VERIFY_ERRORS; i++) {
+    if (VERIFY_ERRORS[i].code == t->verify) return ts_str_new_lit(VERIFY_ERRORS[i].name);
+  }
+  return ts_str_new_lit("UNSPECIFIED");
+}
+
+TsString *ts_tls_verify_message(TsWatch *w) {
+  TsTls *t = tls_of(w);
+  if (!t || t->verify == X509_V_OK) return ts_str_new_lit("");
+  for (size_t i = 0; i < sizeof VERIFY_ERRORS / sizeof *VERIFY_ERRORS; i++) {
+    if (VERIFY_ERRORS[i].code == t->verify) return ts_str_new_lit(VERIFY_ERRORS[i].text);
+  }
+  return ts_str_new_lit(X509_verify_cert_error_string(t->verify));
+}
+
+int32_t ts_tls_has_peer_cert(TsWatch *w) {
+  TsTls *t = tls_of(w);
+  if (!t) return 0;
+  X509 *x = SSL_get_peer_certificate(t->ssl);
+  if (!x) return 0;
+  X509_free(x);
+  return 1;
+}
+
+// The name a client asked for in its hello, on the server's side, or the
+// empty string where it sent none.
+TsString *ts_tls_servername(TsWatch *w) {
+  TsTls *t = tls_of(w);
+  const char *name = t ? SSL_get_servername(t->ssl, TLSEXT_NAMETYPE_host_name) : NULL;
+  return ts_str_new_lit(name ? name : "");
+}
+
+int32_t ts_tls_session_reused(TsWatch *w) {
+  TsTls *t = tls_of(w);
+  return t ? SSL_session_reused(t->ssl) : 0;
+}
+
+// The cipher's IETF name, which node's `getCipher().standardName` is.
+TsString *ts_tls_cipher_standard(TsWatch *w) {
+  TsTls *t = tls_of(w);
+  const SSL_CIPHER *c = t ? SSL_get_current_cipher(t->ssl) : NULL;
+  return ts_str_new_lit(c ? SSL_CIPHER_standard_name(c) : "");
 }
 
 TsString *ts_tls_alpn(TsWatch *w) {

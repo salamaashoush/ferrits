@@ -213,7 +213,6 @@ interface ConnectionState {
   headersDone: boolean;
 }
 
-export const kConnections: unique symbol = Symbol("http.server.connections");
 
 const badRequestResponse = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
 const requestTimeoutResponse = "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n";
@@ -227,11 +226,14 @@ function validateTimeoutOption(value: number | undefined, name: string, fallback
   return value;
 }
 
-export class Server extends net.Server {
-  timeout = 0;
-  maxHeadersCount: number | null = null;
-  maxRequestsPerSocket = 0;
-  httpAllowHalfOpen = false;
+// What `storeHTTPOptions` puts on a server: node keeps these as the server's
+// own properties, which a program reads and assigns, and `https.Server` has
+// the same set over a `tls.Server`.
+export interface HttpServerSettings {
+  timeout: number;
+  maxHeadersCount: number | null;
+  maxRequestsPerSocket: number;
+  httpAllowHalfOpen: boolean;
   maxHeaderSize: number | undefined;
   insecureHTTPParser: boolean | undefined;
   requestTimeout: number;
@@ -243,55 +245,49 @@ export class Server extends net.Server {
   joinDuplicateHeaders: boolean | undefined;
   rejectNonStandardBodyWrites: boolean;
   shouldUpgradeCallback: (request: IncomingMessage) => boolean;
+}
+
+// node's `storeHTTPOptions`.
+export function storeHTTPOptions(server: net.Server, settings: HttpServerSettings, o: ServerOptions): void {
+  if (o.maxHeaderSize !== undefined && (!Number.isInteger(o.maxHeaderSize) || o.maxHeaderSize < 0)) {
+    throw new NodeRangeError("ERR_OUT_OF_RANGE", `The value of "maxHeaderSize" is out of range. It must be >= 0 && <= 9007199254740991. Received ${o.maxHeaderSize}`);
+  }
+  settings.timeout = 0;
+  settings.maxHeadersCount = null;
+  settings.maxRequestsPerSocket = 0;
+  settings.httpAllowHalfOpen = false;
+  settings.maxHeaderSize = o.maxHeaderSize;
+  settings.insecureHTTPParser = o.insecureHTTPParser;
+  settings.requestTimeout = validateTimeoutOption(o.requestTimeout, "requestTimeout", 300_000);
+  settings.headersTimeout = validateTimeoutOption(o.headersTimeout, "headersTimeout", Math.min(60_000, settings.requestTimeout));
+  if (settings.requestTimeout > 0 && settings.headersTimeout > 0 && settings.headersTimeout > settings.requestTimeout) {
+    throw new NodeRangeError("ERR_OUT_OF_RANGE", `The value of "headersTimeout" is out of range. It must be <= requestTimeout. Received ${o.headersTimeout}`);
+  }
+  settings.keepAliveTimeout = validateTimeoutOption(o.keepAliveTimeout, "keepAliveTimeout", 5_000);
+  settings.keepAliveTimeoutBuffer = validateTimeoutOption(o.keepAliveTimeoutBuffer, "keepAliveTimeoutBuffer", 1000);
+  settings.connectionsCheckingInterval = validateTimeoutOption(o.connectionsCheckingInterval, "connectionsCheckingInterval", 30_000);
+  settings.requireHostHeader = o.requireHostHeader ?? true;
+  settings.joinDuplicateHeaders = o.joinDuplicateHeaders;
+  settings.rejectNonStandardBodyWrites = o.rejectNonStandardBodyWrites ?? false;
+  settings.shouldUpgradeCallback = o.shouldUpgradeCallback ?? (() => server.listenerCount("upgrade") > 0);
+}
+
+// node's `_connectionListener` and everything under it: a server's
+// connections read through a parser, whether they arrived plain or through
+// TLS. The server is what hears the events and the settings are its own.
+export class HttpServerCore {
+  #server: net.Server;
+  #settings: HttpServerSettings;
   #uniqueHeaders: string[] | null;
   #connections: Set<Socket> = new Set();
   #states: Map<Socket, ConnectionState> = new Map();
   #checking: ReturnType<typeof setInterval> | null = null;
 
-  constructor(requestListener?: RequestListener);
-  constructor(options: ServerOptions, requestListener?: RequestListener);
-  constructor(options?: ServerOptions | RequestListener, requestListener?: RequestListener) {
-    let o: ServerOptions = {};
-    if (typeof options === "function") requestListener = options;
-    else if (options != null) {
-      if (typeof options !== "object") throw invalidArgType("options", "object", options);
-      o = options;
-    }
-    super({ allowHalfOpen: true, noDelay: o.noDelay ?? true, keepAlive: o.keepAlive, keepAliveInitialDelay: o.keepAliveInitialDelay, highWaterMark: o.highWaterMark });
-    if (o.maxHeaderSize !== undefined && (!Number.isInteger(o.maxHeaderSize) || o.maxHeaderSize < 0)) {
-      throw new NodeRangeError("ERR_OUT_OF_RANGE", `The value of "maxHeaderSize" is out of range. It must be >= 0 && <= 9007199254740991. Received ${o.maxHeaderSize}`);
-    }
-    this.maxHeaderSize = o.maxHeaderSize;
-    this.insecureHTTPParser = o.insecureHTTPParser;
-    this.requestTimeout = validateTimeoutOption(o.requestTimeout, "requestTimeout", 300_000);
-    this.headersTimeout = validateTimeoutOption(o.headersTimeout, "headersTimeout", Math.min(60_000, this.requestTimeout));
-    if (this.requestTimeout > 0 && this.headersTimeout > 0 && this.headersTimeout > this.requestTimeout) {
-      throw new NodeRangeError("ERR_OUT_OF_RANGE", `The value of "headersTimeout" is out of range. It must be <= requestTimeout. Received ${o.headersTimeout}`);
-    }
-    this.keepAliveTimeout = validateTimeoutOption(o.keepAliveTimeout, "keepAliveTimeout", 5_000);
-    this.keepAliveTimeoutBuffer = validateTimeoutOption(o.keepAliveTimeoutBuffer, "keepAliveTimeoutBuffer", 1000);
-    this.connectionsCheckingInterval = validateTimeoutOption(o.connectionsCheckingInterval, "connectionsCheckingInterval", 30_000);
-    this.requireHostHeader = o.requireHostHeader ?? true;
-    this.joinDuplicateHeaders = o.joinDuplicateHeaders;
-    this.rejectNonStandardBodyWrites = o.rejectNonStandardBodyWrites ?? false;
-    const shouldUpgrade = o.shouldUpgradeCallback;
-    this.shouldUpgradeCallback = shouldUpgrade ?? (() => this.listenerCount("upgrade") > 0);
+  constructor(server: net.Server, settings: HttpServerSettings, o: ServerOptions) {
+    this.#server = server;
+    this.#settings = settings;
     this.#uniqueHeaders = parseUniqueHeaders(o.uniqueHeaders);
-    if (requestListener) this.on("request", requestListener);
-    this.on("connection", (socket: Socket) => this.#connectionListener(socket));
-    this.on("listening", () => this.#setupConnectionsTracking());
-  }
-
-  override setTimeout(msecs?: number, callback?: () => void): this {
-    this.timeout = msecs ?? 0;
-    if (callback) this.on("timeout", callback);
-    return this;
-  }
-
-  override close(callback?: (err?: Error) => void): this {
-    this.#preClose();
-    super.close(callback);
-    return this;
+    server.on("listening", () => this.#setupConnectionsTracking());
   }
 
   closeAllConnections(): void {
@@ -305,7 +301,7 @@ export class Server extends net.Server {
     }
   }
 
-  #preClose(): void {
+  preClose(): void {
     this.closeIdleConnections();
     if (this.#checking) {
       clearInterval(this.#checking);
@@ -313,21 +309,18 @@ export class Server extends net.Server {
     }
   }
 
-  async [Symbol.asyncDispose](): Promise<void> {
-    await new Promise<void>((resolve, reject) => this.close((err) => (err ? reject(err) : resolve())));
-  }
-
   #setupConnectionsTracking(): void {
     if (this.#checking) clearInterval(this.#checking);
-    if (this.connectionsCheckingInterval > 0) {
-      this.#checking = setInterval(() => this.#checkConnections(), this.connectionsCheckingInterval);
+    if (this.#settings.connectionsCheckingInterval > 0) {
+      this.#checking = setInterval(() => this.#checkConnections(), this.#settings.connectionsCheckingInterval);
       this.#checking.unref();
     }
   }
 
   #checkConnections(): void {
-    const headersTimeout = Number.isFinite(this.headersTimeout) && this.headersTimeout >= 0 ? this.headersTimeout : 0;
-    const requestTimeout = Number.isFinite(this.requestTimeout) && this.requestTimeout >= 0 ? this.requestTimeout : 0;
+    const s = this.#settings;
+    const headersTimeout = Number.isFinite(s.headersTimeout) && s.headersTimeout >= 0 ? s.headersTimeout : 0;
+    const requestTimeout = Number.isFinite(s.requestTimeout) && s.requestTimeout >= 0 ? s.requestTimeout : 0;
     if (headersTimeout === 0 && requestTimeout === 0) return;
     const now = Date.now();
     for (const [socket, state] of this.#states) {
@@ -341,15 +334,16 @@ export class Server extends net.Server {
     }
   }
 
-  #connectionListener(socket: Socket): void {
-    socket.server = this;
-    if (this.timeout) socket.setTimeout(this.timeout);
+  connectionListener(socket: Socket): void {
+    const s = this.#settings;
+    socket.server = this.#server;
+    if (s.timeout) socket.setTimeout(s.timeout);
     socket.on("timeout", () => this.#socketOnTimeout(socket));
-    const parser = allocParser(HTTPParserRequest, this.maxHeaderSize || 16384, !!this.insecureHTTPParser);
+    const parser = allocParser(HTTPParserRequest, s.maxHeaderSize || 16384, !!s.insecureHTTPParser);
     parser.socket = socket;
-    parser.joinDuplicateHeaders = !!this.joinDuplicateHeaders;
+    parser.joinDuplicateHeaders = !!s.joinDuplicateHeaders;
     socket.parser = parser;
-    if (typeof this.maxHeadersCount === "number") parser.maxHeaderPairs = this.maxHeadersCount;
+    if (typeof s.maxHeadersCount === "number") parser.maxHeaderPairs = s.maxHeadersCount;
     const state: ConnectionState = {
       outgoing: [],
       incoming: [],
@@ -401,11 +395,11 @@ export class Server extends net.Server {
       this.#connections.delete(socket);
       parser.finish();
       freeParser(parser, null, socket);
-      if (this.listenerCount(eventName) > 0) {
+      if (this.#server.listenerCount(eventName) > 0) {
         const bodyHead = d.subarray(ret, d.length);
         socket.readableFlowing = null;
-        if (eventName === "connect") this.emit("connect", req, socket, bodyHead);
-        else this.emit("upgrade", req, socket, bodyHead);
+        if (eventName === "connect") this.#server.emit("connect", req, socket, bodyHead);
+        else this.#server.emit("upgrade", req, socket, bodyHead);
       } else {
         socket.destroy();
       }
@@ -418,7 +412,7 @@ export class Server extends net.Server {
     const ret = parser.finish();
     if (ret instanceof ParseError) {
       this.#socketOnError(socket, ret);
-    } else if (!this.httpAllowHalfOpen) {
+    } else if (!this.#settings.httpAllowHalfOpen) {
       socket.end();
     } else if (state.outgoing.length) {
       state.outgoing[state.outgoing.length - 1]!._last = true;
@@ -439,7 +433,7 @@ export class Server extends net.Server {
 
   #socketOnError(socket: Socket, e: Error): void {
     if (socket.listenerCount("error") <= 1) socket.on("error", () => {});
-    if (!this.emit("clientError", e, socket)) {
+    if (!this.#server.emit("clientError", e, socket)) {
       if (socket.writable && (!socket._httpMessage || !socket._httpMessage._headerSent)) {
         const code = (e as NodeJS.ErrnoException).code;
         const response = code === "HPE_HEADER_OVERFLOW" ? requestHeaderFieldsTooLargeResponse
@@ -456,7 +450,7 @@ export class Server extends net.Server {
     const reqTimeout = !!req && !req.complete && req.emit("timeout", socket);
     const res = socket._httpMessage;
     const resTimeout = !!res && res.emit("timeout", socket);
-    const serverTimeout = this.emit("timeout", socket);
+    const serverTimeout = this.#server.emit("timeout", socket);
     if (!reqTimeout && !resTimeout && !serverTimeout) socket.destroy();
   }
 
@@ -464,11 +458,11 @@ export class Server extends net.Server {
     state.headersDone = true;
     if (state.keepAliveTimeoutSet) {
       socket.setTimeout(0);
-      if (this.timeout) socket.setTimeout(this.timeout);
+      if (this.#settings.timeout) socket.setTimeout(this.#settings.timeout);
       state.keepAliveTimeoutSet = false;
     }
     if (req.upgrade) {
-      req.upgrade = req.method === "CONNECT" || !!this.shouldUpgradeCallback(req);
+      req.upgrade = req.method === "CONNECT" || !!this.#settings.shouldUpgradeCallback(req);
       if (req.upgrade) return 2;
     }
     state.incoming.push(req);
@@ -478,9 +472,9 @@ export class Server extends net.Server {
         socket.pause();
       }
     }
-    const res = new ServerResponse(req, { highWaterMark: socket.writableHighWaterMark, rejectNonStandardBodyWrites: this.rejectNonStandardBodyWrites });
-    res._keepAliveTimeout = this.keepAliveTimeout;
-    res._maxRequestsPerSocket = this.maxRequestsPerSocket;
+    const res = new ServerResponse(req, { highWaterMark: socket.writableHighWaterMark, rejectNonStandardBodyWrites: this.#settings.rejectNonStandardBodyWrites });
+    res._keepAliveTimeout = this.#settings.keepAliveTimeout;
+    res._maxRequestsPerSocket = this.#settings.maxRequestsPerSocket;
     res._onPendingData = (delta) => {
       state.outgoingData += delta;
       socketOnDrain(socket, state);
@@ -492,40 +486,40 @@ export class Server extends net.Server {
     res.on("finish", () => this.#resOnFinish(req, res, socket, state));
     let handled = false;
     if (req.httpVersionMajor === 1 && req.httpVersionMinor === 1) {
-      if (this.requireHostHeader && req.headers.host === undefined) {
+      if (this.#settings.requireHostHeader && req.headers.host === undefined) {
         res.writeHead(400, ["Connection", "close"]);
         res.end();
         return 0;
       }
-      const limited = typeof this.maxRequestsPerSocket === "number" && this.maxRequestsPerSocket > 0;
+      const limited = typeof this.#settings.maxRequestsPerSocket === "number" && this.#settings.maxRequestsPerSocket > 0;
       if (limited) {
         state.requestsCount++;
-        res.maxRequestsOnConnectionReached = this.maxRequestsPerSocket <= state.requestsCount;
+        res.maxRequestsOnConnectionReached = this.#settings.maxRequestsPerSocket <= state.requestsCount;
       }
-      if (limited && this.maxRequestsPerSocket < state.requestsCount) {
+      if (limited && this.#settings.maxRequestsPerSocket < state.requestsCount) {
         handled = true;
-        this.emit("dropRequest", req, socket);
+        this.#server.emit("dropRequest", req, socket);
         res.writeHead(503);
         res.end();
       } else if (req.headers.expect !== undefined) {
         handled = true;
         if (continueExpression.test(req.headers.expect)) {
           res._expect_continue = true;
-          if (this.listenerCount("checkContinue") > 0) {
-            this.emit("checkContinue", req, res);
+          if (this.#server.listenerCount("checkContinue") > 0) {
+            this.#server.emit("checkContinue", req, res);
           } else {
             res.writeContinue();
-            this.emit("request", req, res);
+            this.#server.emit("request", req, res);
           }
-        } else if (this.listenerCount("checkExpectation") > 0) {
-          this.emit("checkExpectation", req, res);
+        } else if (this.#server.listenerCount("checkExpectation") > 0) {
+          this.#server.emit("checkExpectation", req, res);
         } else {
           res.writeHead(417);
           res.end();
         }
       }
     }
-    if (!handled) this.emit("request", req, res);
+    if (!handled) this.#server.emit("request", req, res);
     return 0;
   }
 
@@ -539,8 +533,8 @@ export class Server extends net.Server {
     if (res._last) {
       socket.destroySoon();
     } else if (state.outgoing.length === 0) {
-      const keepAliveTimeout = Number.isFinite(this.keepAliveTimeout) && this.keepAliveTimeout >= 0 ? this.keepAliveTimeout : 0;
-      const buffer = Number.isFinite(this.keepAliveTimeoutBuffer) && this.keepAliveTimeoutBuffer >= 0 ? this.keepAliveTimeoutBuffer : 1e3;
+      const keepAliveTimeout = Number.isFinite(this.#settings.keepAliveTimeout) && this.#settings.keepAliveTimeout >= 0 ? this.#settings.keepAliveTimeout : 0;
+      const buffer = Number.isFinite(this.#settings.keepAliveTimeoutBuffer) && this.#settings.keepAliveTimeoutBuffer >= 0 ? this.#settings.keepAliveTimeoutBuffer : 1e3;
       if (keepAliveTimeout) {
         socket.setTimeout(keepAliveTimeout + buffer);
         state.keepAliveTimeoutSet = true;
@@ -549,6 +543,62 @@ export class Server extends net.Server {
       const m = state.outgoing.shift();
       if (m) m.assignSocket(socket);
     }
+  }
+}
+
+export class Server extends net.Server {
+  timeout!: number;
+  maxHeadersCount!: number | null;
+  maxRequestsPerSocket!: number;
+  httpAllowHalfOpen!: boolean;
+  maxHeaderSize!: number | undefined;
+  insecureHTTPParser!: boolean | undefined;
+  requestTimeout!: number;
+  headersTimeout!: number;
+  keepAliveTimeout!: number;
+  keepAliveTimeoutBuffer!: number;
+  connectionsCheckingInterval!: number;
+  requireHostHeader!: boolean;
+  joinDuplicateHeaders!: boolean | undefined;
+  rejectNonStandardBodyWrites!: boolean;
+  shouldUpgradeCallback!: (request: IncomingMessage) => boolean;
+  #http: HttpServerCore;
+
+  constructor(requestListener?: RequestListener);
+  constructor(options: ServerOptions, requestListener?: RequestListener);
+  constructor(options?: ServerOptions | RequestListener, requestListener?: RequestListener) {
+    let o: ServerOptions = {};
+    if (typeof options === "function") requestListener = options;
+    else if (options != null) o = options;
+    super({ allowHalfOpen: true, noDelay: o.noDelay ?? true, keepAlive: o.keepAlive, keepAliveInitialDelay: o.keepAliveInitialDelay, highWaterMark: o.highWaterMark });
+    storeHTTPOptions(this, this, o);
+    this.#http = new HttpServerCore(this, this, o);
+    if (requestListener) this.on("request", requestListener);
+    this.on("connection", (socket: Socket) => this.#http.connectionListener(socket));
+  }
+
+  override setTimeout(msecs?: number, callback?: () => void): this {
+    this.timeout = msecs ?? 0;
+    if (callback) this.on("timeout", callback);
+    return this;
+  }
+
+  override close(callback?: (err?: Error) => void): this {
+    this.#http.preClose();
+    super.close(callback);
+    return this;
+  }
+
+  closeAllConnections(): void {
+    this.#http.closeAllConnections();
+  }
+
+  closeIdleConnections(): void {
+    this.#http.closeIdleConnections();
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await new Promise<void>((resolve, reject) => this.close((err) => (err ? reject(err) : resolve())));
   }
 }
 

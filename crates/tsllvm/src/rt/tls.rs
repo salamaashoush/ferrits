@@ -12,7 +12,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_tlsctx_new", "ptr", &["ptr", "ptr", "ptr", "ptr", "i32", "i32"], Flag::NONE),
     // The handshake's first move runs here, and a failure there is heard by
     // the program's function on the spot.
-    rt("ts_stream_wrap_start_tls", "double", &["ptr", "ptr", "i32", "ptr", "ptr"], Flag::LOOP),
+    rt("ts_stream_wrap_start_tls", "double", &["ptr", "ptr", "i32", "ptr", "i32", "i32", "ptr"], Flag::LOOP),
     rt("ts_tlsctx_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_tlsctx_drop", "void", &["ptr"], Flag::NOUNWIND),
 
@@ -29,6 +29,12 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_tls_auth_error", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_tls_protocol", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_tls_cipher", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_tls_verify_code", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_tls_verify_message", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_tls_has_peer_cert", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_tls_servername", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_tls_session_reused", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_tls_cipher_standard", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_tls_peer_subject", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_tls_peer_issuer", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // `getPeerCertificate`, a field at a time. One call each rather than one

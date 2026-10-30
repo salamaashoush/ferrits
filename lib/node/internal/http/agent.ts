@@ -109,8 +109,14 @@ export class Agent extends EventEmitter<AgentEventMap> {
     freeSockets.push(socket);
   }
 
-  createConnection(options: NetConnectOpts, _callback?: (err: Error | null, socket?: Socket) => void): Socket {
-    return net.createConnection(options);
+  createConnection(options: RequestOptions, _callback?: (err: Error | null, socket?: Socket) => void): Socket {
+    return net.createConnection(connectOptions(options));
+  }
+
+  // node's `new defaultAgent.constructor()`, which is what `agent: false`
+  // asks for: a pool of the default's kind holding nothing.
+  _another(): Agent {
+    return new Agent();
   }
 
   getName(options: RequestOptions = {}): string {
@@ -125,7 +131,7 @@ export class Agent extends EventEmitter<AgentEventMap> {
   }
 
   addRequest(req: ClientRequest, options: RequestOptions): void {
-    const opts = this.#withOptions(options);
+    const opts = this._withOptions(options);
     if (opts.socketPath) opts.path = opts.socketPath;
     normalizeServerName(opts, req);
     const name = this.getName(opts);
@@ -154,7 +160,7 @@ export class Agent extends EventEmitter<AgentEventMap> {
   }
 
   createSocket(req: ClientRequest, options: RequestOptions, cb: (err: Error | null, socket?: Socket) => void): void {
-    const opts = this.#withOptions(options);
+    const opts = this._withOptions(options);
     if (opts.socketPath) opts.path = opts.socketPath;
     normalizeServerName(opts, req);
     const name = this.getName(opts);
@@ -173,10 +179,9 @@ export class Agent extends EventEmitter<AgentEventMap> {
       this.#installListeners(s, opts);
       cb(null, s);
     };
-    const connectOpts = connectOptions(opts);
     const newSocket = req.createConnectionFn
-      ? req.createConnectionFn(connectOpts, oncreate)
-      : this.createConnection(connectOpts, oncreate);
+      ? req.createConnectionFn(opts, oncreate)
+      : this.createConnection(opts, oncreate);
     if (newSocket) oncreate(null, newSocket);
   }
 
@@ -276,7 +281,7 @@ export class Agent extends EventEmitter<AgentEventMap> {
 
   // node's `{ __proto__: null, ...options, ...this.options }`: the agent's
   // own options win.
-  #withOptions(options: RequestOptions): RequestOptions {
+  _withOptions(options: RequestOptions): RequestOptions {
     const o: RequestOptions = { ...options };
     const a = this.options;
     if (a.timeout !== undefined) o.timeout = a.timeout;
@@ -315,7 +320,25 @@ export function connectOptions(o: RequestOptions): NetConnectOpts {
 }
 
 function normalizeServerName(options: RequestOptions, req: ClientRequest): void {
-  if (!options.servername && options.servername !== "") options.servername = req.getHeader("host") as string | undefined;
+  if (!options.servername && options.servername !== "") options.servername = calculateServerName(options, req);
+}
+
+// The name TLS asks for: the `Host` field without its port or brackets, and
+// nothing where that is an address, which SNI may not carry.
+function calculateServerName(options: RequestOptions, req: ClientRequest): string {
+  let servername = options.host ?? "";
+  const hostHeader = req.getHeader("host");
+  if (hostHeader) {
+    if (typeof hostHeader !== "string") throw invalidArgType("options.headers.host", "string", hostHeader);
+    if (hostHeader.startsWith("[")) {
+      const index = hostHeader.indexOf("]");
+      servername = index === -1 ? hostHeader : hostHeader.substring(1, index);
+    } else {
+      servername = hostHeader.split(":", 1)[0]!;
+    }
+  }
+  if (net.isIP(servername)) servername = "";
+  return servername;
 }
 
 export const globalAgent: Agent = new Agent({ keepAlive: true, scheduling: "lifo", timeout: 5000 });

@@ -5,7 +5,6 @@
 //! `net.Socket` is built over a `Pipe`. Nothing outside `lib/` can name it.
 
 use super::*;
-use super::tls::peer_cert_ty;
 
 members! {
     // node's `pipe_wrap`: `new Pipe()` opened over a descriptor it takes
@@ -25,22 +24,45 @@ members! {
 
     "StreamHandle.prototype" {
         // `new TLSSocket(socket)`: the record layer under this handle's own
-        // descriptor, as a server or a client naming the server it wants.
+        // descriptor, as a server or a client naming the server it wants, and
+        // whether a server asks for the client's chain and requires one.
         // Every read and write goes through it from here, and `onhandshake`
         // hears 0 or a negative errno, `tlsError` saying why.
-        fn startTls(SecureContext, Bool, Str, (Fn(Num) -> Void)) -> Num =
-            Lower::Rt("ts_stream_wrap_start_tls", &[Recv, At(0), At(1), At(2), At(3)]);
+        fn startTls(SecureContext, Bool, Str, Bool, Bool, (Fn(Num) -> Void)) -> Num =
+            Lower::Rt("ts_stream_wrap_start_tls", &[Recv, At(0), At(1), At(2), At(3), At(4), At(5)]);
         prop tlsError() -> Str = Lower::Rt("ts_stream_wrap_tls_error", &[Recv]);
         // What the handshake settled, read off the record layer the way the
-        // other sockets' are.
+        // other sockets' are. `verifyCode` is node's name for why the chain
+        // did not verify, empty where it did.
         prop alpnProtocol() -> Str = Lower::Rt("ts_tls_alpn", &[Recv]);
-        prop tlsAuthorized() -> Bool = Lower::Rt("ts_tls_authorized", &[Recv]);
-        prop tlsAuthorizationError() -> Str = Lower::Rt("ts_tls_auth_error", &[Recv]);
+        prop verifyCode() -> Str = Lower::Rt("ts_tls_verify_code", &[Recv]);
+        prop verifyMessage() -> Str = Lower::Rt("ts_tls_verify_message", &[Recv]);
+        prop hasPeerCertificate() -> Bool = Lower::Rt("ts_tls_has_peer_cert", &[Recv]);
+        prop servername() -> Str = Lower::Rt("ts_tls_servername", &[Recv]);
+        prop sessionReused() -> Bool = Lower::Rt("ts_tls_session_reused", &[Recv]);
         prop tlsProtocol() -> Str = Lower::Rt("ts_tls_protocol", &[Recv]);
         prop tlsCipher() -> Str = Lower::Rt("ts_tls_cipher", &[Recv]);
+        prop tlsCipherStandard() -> Str = Lower::Rt("ts_tls_cipher_standard", &[Recv]);
         fn getSession() -> Buffer = Lower::Rt("ts_tls_get_session", &[Recv]);
-        opt0 getPeerCertificate(Bool) -> _ from peer_cert_ty =
-            Lower::Custom(crate::build::lower::tls::peer_certificate);
+        // The peer's certificate a field at a time, which `TLSSocket`'s
+        // `getPeerCertificate` puts together.
+        prop certSubject() -> (Record<Unknown>) = Lower::Rt("ts_tls_cert_subject", &[Recv]);
+        prop certIssuer() -> (Record<Unknown>) = Lower::Rt("ts_tls_cert_issuer", &[Recv]);
+        prop certAltname() -> Str = Lower::Rt("ts_tls_cert_altname", &[Recv]);
+        prop certInfoAccess() -> (Record<[Str]>) = Lower::Rt("ts_tls_cert_info_access", &[Recv]);
+        prop certCa() -> Bool = Lower::Rt("ts_tls_cert_ca", &[Recv]);
+        prop certModulus() -> (Opt<Str>) = Lower::Rt("ts_tls_cert_modulus", &[Recv]);
+        prop certExponent() -> (Opt<Str>) = Lower::Rt("ts_tls_cert_exponent", &[Recv]);
+        prop certAsn1Curve() -> (Opt<Str>) = Lower::Rt("ts_tls_cert_asn1_curve", &[Recv]);
+        prop certNistCurve() -> (Opt<Str>) = Lower::Rt("ts_tls_cert_nist_curve", &[Recv]);
+        prop certBits() -> Num = Lower::Rt("ts_tls_cert_bits", &[Recv]);
+        prop certPubkey() -> Buffer = Lower::Rt("ts_tls_cert_pubkey", &[Recv]);
+        prop certRaw() -> Buffer = Lower::Rt("ts_tls_cert_raw", &[Recv]);
+        prop certValidFrom() -> Str = Lower::Rt("ts_tls_cert_valid_from", &[Recv]);
+        prop certValidTo() -> Str = Lower::Rt("ts_tls_cert_valid_to", &[Recv]);
+        fn certFingerprint(Num) -> Str = Lower::Rt("ts_tls_cert_fingerprint", &[Recv, At(0)]);
+        prop certSerial() -> Str = Lower::Rt("ts_tls_cert_serial", &[Recv]);
+        prop certExtKeyUsage() -> [Str] = Lower::Rt("ts_tls_cert_ext_key_usage", &[Recv]);
         // `onread(nread, buffer)`: the bytes as they arrive, then libuv's
         // end of file or a negative errno with an empty buffer.
         fn onRead((Fn(Num, Buffer) -> Void)) -> Void =

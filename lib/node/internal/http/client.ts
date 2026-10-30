@@ -1,20 +1,21 @@
 // node's `_http_client.js`: `ClientRequest`, a request written to a socket
 // an agent hands it and the response read back off the same socket.
 import * as net from "../../net.ts";
-import type { Socket, NetConnectOpts, LookupFunction } from "../../net.ts";
+import type { Socket, LookupFunction } from "../../net.ts";
 import { addAbortSignal, finished } from "../../stream.ts";
 import { NodeError, NodeTypeError, invalidArgType } from "../errors.ts";
 import { HTTPParserResponse, ParseError, allocParser, checkIsHttpToken, freeParser, type HTTPParser } from "./common.ts";
 import type { IncomingMessage } from "./incoming.ts";
 import { OutgoingMessage, type OutgoingHttpHeader, type OutgoingHttpHeaders } from "./outgoing.ts";
 import { Agent, connectOptions, globalAgent } from "./agent.ts";
+import type { PeerCertificate, SecureContext } from "../../tls.ts";
 import { connReset } from "./server.ts";
 
 export interface ClientRequestArgs {
   _defaultAgent?: Agent | undefined;
   agent?: Agent | boolean | undefined;
   auth?: string | null | undefined;
-  createConnection?: ((options: NetConnectOpts, oncreate: (err: Error | null, socket?: Socket) => void) => Socket | undefined) | undefined;
+  createConnection?: ((options: ClientRequestArgs, oncreate: (err: Error | null, socket?: Socket) => void) => Socket | undefined) | undefined;
   defaultPort?: number | string | undefined;
   family?: number | undefined;
   headers?: OutgoingHttpHeaders | readonly string[] | undefined;
@@ -39,6 +40,18 @@ export interface ClientRequestArgs {
   joinDuplicateHeaders?: boolean | undefined;
   highWaterMark?: number | undefined;
   servername?: string | undefined;
+  // `https.request`'s, which reach `tls.connect` through the agent.
+  ca?: string | Buffer | Array<string | Buffer> | undefined;
+  cert?: string | Buffer | Array<string | Buffer> | undefined;
+  key?: string | Buffer | Array<string | Buffer> | undefined;
+  ciphers?: string | undefined;
+  rejectUnauthorized?: boolean | undefined;
+  checkServerIdentity?: ((hostname: string, cert: PeerCertificate) => Error | undefined) | undefined;
+  ALPNProtocols?: string[] | Uint8Array | undefined;
+  minVersion?: string | undefined;
+  maxVersion?: string | undefined;
+  secureContext?: SecureContext | undefined;
+  session?: Buffer | undefined;
   // What an agent adds to the options it connects with.
   _agentKey?: string | undefined;
   encoding?: null | undefined;
@@ -182,7 +195,7 @@ export class ClientRequest extends OutgoingMessage {
     let agent: Agent | undefined;
     const defaultAgent = opts._defaultAgent ?? globalAgent;
     const given = opts.agent;
-    if (given === false) agent = new Agent();
+    if (given === false) agent = defaultAgent._another();
     else if (given === null || given === undefined || given === true) {
       if (typeof opts.createConnection !== "function") agent = defaultAgent;
     } else if (given instanceof Agent) agent = given;
@@ -279,7 +292,7 @@ export class ClientRequest extends OutgoingMessage {
           else this.onSocket(socket);
         };
         try {
-          const s = create(connectOptions(c), oncreate);
+          const s = create(c, oncreate);
           if (s) oncreate(null, s);
         } catch (e) {
           oncreate(e as Error);

@@ -634,6 +634,9 @@ double ts_stream_wrap_writev(TsStreamWrap *h, TsArray *list) {
 static void sw_finish_shutdown(TsStreamWrap *h) {
   h->shutting = 0;
   int status = 0;
+  // The record layer's own end goes first, as TLSWrap's does: a peer that
+  // reads the FIN without a `close_notify` cannot tell it from a truncation.
+  if (h->tls && !h->tls_handshaking) h->tls_ops->shutdown(h->tls);
   if (h->fd >= 0 && shutdown(h->fd, SHUT_WR) != 0 && errno != ENOTSOCK && errno != ENOTCONN) {
     status = -errno;
   }

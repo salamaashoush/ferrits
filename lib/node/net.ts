@@ -24,6 +24,7 @@ import type { HTTPParser } from "./internal/http/common.ts";
 import type { OutgoingMessage } from "./internal/http/outgoing.ts";
 import type { IncomingMessage } from "./internal/http/incoming.ts";
 import type { ServerResponse } from "./internal/http/server.ts";
+import type { TLSSocket } from "./tls.ts";
 import { NodeError, NodeRangeError, NodeTypeError, invalidArgType, invalidArgValue, outOfRange } from "./internal/errors.ts";
 
 export { isIP, isIPv4, isIPv6 };
@@ -234,9 +235,6 @@ export class Socket extends Duplex<string | Buffer, Buffer> {
   _httpMessage: OutgoingMessage | null = null;
   // An HTTP server's hold on a connection whose answers are backed up.
   _paused = false;
-  // Whether the request on this connection has already been told of an
-  // error, so that the close after it is not reported as a hang-up too.
-  _hadError = false;
   timeout: number | undefined = undefined;
   autoSelectFamilyAttemptedAddresses: string[] = [];
   // node's is `kHandle` behind a `_handle` accessor, so it is neither printed
@@ -313,6 +311,16 @@ export class Socket extends Duplex<string | Buffer, Buffer> {
 
   get _handle(): StreamHandle | null {
     return this.#handle;
+  }
+
+  // What `new TLSSocket(socket)` takes over: the handle goes to the TLS
+  // socket, which reads and writes it from then on, and this one is left with
+  // nothing to close.
+  _takeHandle(): StreamHandle | null {
+    const handle = this.#handle;
+    this.#handle = null;
+    this.#reading = false;
+    return handle;
   }
 
   // `initSocketHandle`: the handle's callbacks, registered once.
@@ -1113,6 +1121,9 @@ export interface ServerEventMap {
   upgrade: [req: IncomingMessage, socket: Socket, head: Buffer];
   dropRequest: [req: IncomingMessage, socket: Socket];
   timeout: [socket: Socket];
+  secureConnection: [tlsSocket: TLSSocket];
+  tlsClientError: [err: Error, tlsSocket: TLSSocket];
+  keylog: [line: Buffer, tlsSocket: TLSSocket];
 }
 
 export class Server extends EventEmitter<ServerEventMap> {
