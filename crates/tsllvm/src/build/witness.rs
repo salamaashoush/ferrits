@@ -1144,14 +1144,20 @@ impl<'a> Builder<'a> {
         let entry = self.fresh();
         self.reachable.clear();
         self.start_entry(entry);
+        // The body is called at its own arity: an override may declare fewer
+        // parameters than the table, `destroy(err)` under `destroy(err, cb)`,
+        // and on wasm a call with any other count traps.
         let mut args = vec![Operand::Copy(Place::Local(this))];
-        for (i, (l, t, r)) in taken.iter().enumerate() {
-            let (want, want_repr) = match own.params.get(i) {
-                Some(p) => (p.clone(), own.param_repr.get(i).copied().unwrap_or(Repr::F64)),
-                None => (t.clone(), *r),
+        for (i, want) in own.params.iter().enumerate() {
+            let want_repr = own.param_repr.get(i).copied().unwrap_or(Repr::F64);
+            let arg = match taken.get(i) {
+                Some((l, t, r)) => {
+                    let (rv, ct, cr) = self.convert(RValue::Use(Operand::Copy(Place::Local(*l))), t.clone(), *r, want, want_repr);
+                    self.materialise(rv, ct, cr)
+                }
+                None => zero_of(want, want_repr),
             };
-            let (rv, ct, cr) = self.convert(RValue::Use(Operand::Copy(Place::Local(*l))), t.clone(), *r, &want, want_repr);
-            args.push(self.materialise(rv, ct, cr));
+            args.push(arg);
         }
         if own.takes_argc() {
             args.push(match count {
