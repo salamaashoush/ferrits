@@ -471,7 +471,9 @@ static void free_block(TsCounted *h) {
 // comes back out and its block is freed now, rather than waiting for a
 // collection that had nothing to do but free a request's worth of them.
 #define TS_RECLAIM_WINDOW 16
-void tsi_cycle_free(TsCounted *h) {
+// Reached only for a block the collector is holding, which a drop tests for
+// in line first, so it stays out of the drop's own code.
+__attribute__((cold)) void tsi_cycle_free(TsCounted *h) {
   set_colour(h, TS_BLACK);
   if (!buffered(h)) {
     free_block(h);
