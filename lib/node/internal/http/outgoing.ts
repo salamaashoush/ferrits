@@ -76,6 +76,27 @@ export function validateHeaderName(name: string, label = "Header name"): void {
   }
 }
 
+export function isValidHeaderName(name: unknown): boolean {
+  return typeof name === "string" && checkIsHttpToken(name);
+}
+
+export interface HeaderValidationOptions {
+  httpValidation?: "strict" | "relaxed";
+}
+
+export function isValidHeaderValue(value: OutgoingHttpHeader | undefined, options?: HeaderValidationOptions): boolean {
+  let lenient = false;
+  if (options !== undefined) {
+    const mode = options.httpValidation;
+    if (mode === "relaxed") lenient = true;
+    else if (mode !== undefined && mode !== "strict") {
+      throw invalidArgValue("options.httpValidation", mode, "must be one of: 'strict', 'relaxed'");
+    }
+  }
+  if (value === undefined) return false;
+  return !checkInvalidHeaderChar(String(value), lenient);
+}
+
 export function validateHeaderValue(name: string, value: OutgoingHttpHeader | undefined): void {
   if (value === undefined) {
     throw new NodeTypeError("ERR_HTTP_INVALID_HEADER_VALUE", `Invalid value "${value}" for header "${name}"`);

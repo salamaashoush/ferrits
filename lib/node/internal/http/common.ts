@@ -196,11 +196,13 @@ export function checkIsHttpToken(val: string): boolean {
 }
 
 // A header value may hold a tab and anything from a space up, but no other
-// control character and nothing past latin1.
-export function checkInvalidHeaderChar(val: string): boolean {
+// control character and nothing past latin1. `lenient` is node's relaxed
+// rule, which refuses only NUL, CR, LF and what latin1 cannot hold.
+export function checkInvalidHeaderChar(val: string, lenient = false): boolean {
   for (let i = 0; i < val.length; i++) {
     const c = val.charCodeAt(i);
-    if ((c < 32 && c !== 9) || c === 127 || c > 255) return true;
+    if (c > 255) return true;
+    if (lenient ? c === 0 || c === 10 || c === 13 : (c < 32 && c !== 9) || c === 127) return true;
   }
   return false;
 }
