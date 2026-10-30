@@ -25,6 +25,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_http2_session_rst", "double", &["ptr", "double", "double"], R),
     rt("ts_http2_session_goaway", "double", &["ptr", "double", "double", "ptr"], R),
     rt("ts_http2_session_ping", "double", &["ptr", "ptr"], R),
+    rt("ts_http2_session_altsvc", "double", &["ptr", "double", "ptr", "ptr"], R),
+    rt("ts_http2_session_origin", "double", &["ptr", "ptr"], R),
     rt("ts_http2_session_settings", "double", &["ptr", "ptr"], R),
     rt("ts_http2_session_local_setting", "double", &["ptr", "double"], R),
     rt("ts_http2_session_remote_setting", "double", &["ptr", "double"], R),

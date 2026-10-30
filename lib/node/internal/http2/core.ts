@@ -2,12 +2,13 @@
 // session reads every chunk its socket gives through nghttp2 and writes back
 // what nghttp2 answers, and a stream is a `Duplex` whose body nghttp2 pulls as
 // the flow-control windows allow.
+import * as fs from "../../fs.ts";
 import * as net from "../../net.ts";
 import type { Socket } from "../../net.ts";
 import * as tls from "../../tls.ts";
 import { EventEmitter } from "../../events.ts";
 import { Duplex } from "../../stream.ts";
-import { NodeError, NodeRangeError, NodeTypeError, invalidArgType } from "../errors.ts";
+import { NodeError, NodeRangeError, NodeTypeError, invalidArgType, invalidArgValue } from "../errors.ts";
 import { checkIsHttpToken } from "../http/common.ts";
 import { create as createHandle, strerror } from "tsllvm:internal/http2_session";
 import { constants } from "./constants.ts";
@@ -26,6 +27,33 @@ const EV_RST_STREAM = 8;
 const EV_FRAME_ERROR = 9;
 const EV_WRITE_DONE = 10;
 const EV_WANT_TRAILERS = 11;
+const EV_ALTSVC = 13;
+const EV_ORIGIN = 14;
+
+// The most an ALTSVC or ORIGIN frame carries, which is node's `kMaxALTSVC`.
+const MAX_ALTSVC = 2 ** 14 - 2;
+const QUOTED_STRING = /^[\x09\x20-\x5b\x5d-\x7e\x80-\xff]*$/;
+
+function urlOrigin(url: string): string {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return "null";
+  }
+}
+
+// node's `utcDate`, made once a second.
+let dateCache = "";
+let dateSecond = -1;
+function utcDate(): string {
+  const now = Date.now();
+  const second = Math.floor(now / 1000);
+  if (second !== dateSecond) {
+    dateSecond = second;
+    dateCache = new Date(now).toUTCString();
+  }
+  return dateCache;
+}
 
 const HCAT_RESPONSE = 1;
 const HCAT_PUSH_RESPONSE = 2;
@@ -89,6 +117,7 @@ export interface SessionOptions {
 
 export interface ClientSessionOptions extends SessionOptions {
   maxReservedRemoteStreams?: number | undefined;
+  maxOriginSetSize?: number | undefined;
   protocol?: "http:" | "https:" | undefined;
   createConnection?: ((authority: URL, option: SessionOptions) => Socket) | undefined;
 }
@@ -122,6 +151,19 @@ export interface ClientSessionRequestOptions {
 export interface ServerStreamResponseOptions {
   endStream?: boolean | undefined;
   waitForTrailers?: boolean | undefined;
+  sendDate?: boolean | undefined;
+}
+
+export interface ServerStreamFileResponseOptions {
+  statCheck?: ((stats: fs.Stats, headers: OutgoingHttpHeaders, statOptions: { offset: number; length: number }) => void | boolean) | undefined;
+  waitForTrailers?: boolean | undefined;
+  offset?: number | undefined;
+  length?: number | undefined;
+  sendDate?: boolean | undefined;
+}
+
+export interface ServerStreamFileResponseOptionsWithError extends ServerStreamFileResponseOptions {
+  onError?: ((err: NodeJS.ErrnoException) => void) | undefined;
 }
 
 // The settings and their ids, in the order node packs and reports them.
@@ -343,6 +385,8 @@ interface SessionEventMap {
   localSettings: [settings: Settings];
   remoteSettings: [settings: Settings];
   ping: [payload: Buffer];
+  altsvc: [alt: string, origin: string, stream: number];
+  origin: [origins: string[]];
   stream: [stream: Http2Stream, headers: IncomingHttpHeaders, flags: number, rawHeaders: string[]];
   timeout: [];
 }
@@ -647,10 +691,20 @@ export class Http2Session extends EventEmitter<SessionEventMap> {
         if (stream) process.nextTick(() => stream._wantTrailers());
         break;
       }
+      case EV_ALTSVC: {
+        const at = data.indexOf(0);
+        this.emit("altsvc", data.toString("latin1", at + 1), data.toString("latin1", 0, at), id);
+        break;
+      }
+      case EV_ORIGIN:
+        this._onOrigin(data.toString("latin1").split("\0").slice(0, code));
+        break;
       default:
         break;
     }
   }
+
+  _onOrigin(_origins: string[]): void {}
 
   #onGoaway(code: number, lastStreamID: number, data: Buffer): void {
     if (this.#destroyed) return;
@@ -797,13 +851,92 @@ export class ServerHttp2Session extends Http2Session {
     this.server = server;
   }
 
-  altsvc(_alt: string, _originOrStream: number | string | URL): void {}
+  altsvc(alt: string, originOrStream?: number | string | URL | { origin: string }): void {
+    if (this.destroyed) throw new NodeError("ERR_HTTP2_INVALID_SESSION", "The session has been destroyed");
+    let stream = 0;
+    let origin = "";
+    if (typeof originOrStream === "string") {
+      origin = urlOrigin(originOrStream);
+      if (origin === "null") throw new NodeTypeError("ERR_HTTP2_ALTSVC_INVALID_ORIGIN", "HTTP/2 ALTSVC frames require a valid origin");
+    } else if (typeof originOrStream === "number") {
+      if (originOrStream >>> 0 !== originOrStream || originOrStream === 0) {
+        throw new NodeRangeError("ERR_OUT_OF_RANGE", `The value of "originOrStream" is out of range. It must be > 0 && < ${2 ** 32}. Received ${originOrStream}`);
+      }
+      stream = originOrStream;
+    } else if (originOrStream !== undefined) {
+      origin = originOrStream.origin;
+      if (origin === "null" || origin.length === 0) throw new NodeTypeError("ERR_HTTP2_ALTSVC_INVALID_ORIGIN", "HTTP/2 ALTSVC frames require a valid origin");
+    }
+    if (typeof alt !== "string") throw invalidArgType("alt", "string", alt);
+    if (!QUOTED_STRING.test(alt)) throw new NodeTypeError("ERR_INVALID_CHAR", 'Invalid character in alt');
+    if (alt.length + origin.length > MAX_ALTSVC) throw new NodeTypeError("ERR_HTTP2_ALTSVC_LENGTH", "HTTP/2 ALTSVC frames are limited to 16382 bytes");
+    const h = this._handle();
+    if (!h) return;
+    h.altsvc(stream, origin, alt);
+    this._flush();
+  }
 
-  origin(..._origins: Array<string | URL>): void {}
+  origin(...origins: Array<string | URL | { origin: string }>): void {
+    if (this.destroyed) throw new NodeError("ERR_HTTP2_INVALID_SESSION", "The session has been destroyed");
+    if (origins.length === 0) return;
+    const list: string[] = [];
+    let len = 0;
+    for (const given of origins) {
+      const origin = typeof given === "string" ? urlOrigin(given) : given.origin;
+      if (typeof origin !== "string") throw invalidArgType("origin", "string", origin);
+      if (origin === "null") throw new NodeTypeError("ERR_HTTP2_INVALID_ORIGIN", "HTTP/2 ORIGIN frames require a valid origin");
+      list.push(origin);
+      len += origin.length;
+    }
+    if (len > MAX_ALTSVC) throw new NodeTypeError("ERR_HTTP2_ORIGIN_LENGTH", "HTTP/2 ORIGIN frames are limited to 16382 bytes");
+    const h = this._handle();
+    if (!h) return;
+    h.origin(list);
+    this._flush();
+  }
 }
 
 export class ClientHttp2Session extends Http2Session {
   _connected = false;
+  _maxOriginSetSize = 128;
+  #originSet: Set<string> | undefined = undefined;
+
+  // node's `initOriginSet`: the origin the connection was made to, before any
+  // ORIGIN frame adds to it.
+  #origins(): Set<string> {
+    let set = this.#originSet;
+    if (set === undefined) {
+      set = new Set();
+      this.#originSet = set;
+      const socket = this.socket;
+      let host = socket instanceof tls.TLSSocket ? socket.servername : null;
+      if (host === null || host === false || host === undefined) {
+        host = socket.remoteFamily === "IPv6" ? `[${socket.remoteAddress}]` : String(socket.remoteAddress);
+      }
+      let url = `https://${host}`;
+      if (socket.remotePort != null) url += `:${socket.remotePort}`;
+      set.add(urlOrigin(url));
+    }
+    return set;
+  }
+
+  get originSet(): string[] | undefined {
+    if (!this.encrypted || this.destroyed) return undefined;
+    return [...this.#origins()];
+  }
+
+  override _onOrigin(origins: string[]): void {
+    if (this.destroyed || !this.encrypted) return;
+    const set = this.#origins();
+    for (const origin of origins) {
+      if (set.size >= this._maxOriginSetSize) {
+        this.destroy(new NodeError("ERR_HTTP2_TOO_MANY_ORIGINS", `The server sent more ORIGIN frames than the allowed number of ${this._maxOriginSetSize}`));
+        return;
+      }
+      set.add(origin);
+    }
+    this.emit("origin", origins);
+  }
 
   constructor(options: ClientSessionOptions, socket: Socket) {
     super(constants.NGHTTP2_SESSION_CLIENT, options, socket);
@@ -1080,6 +1213,7 @@ export class ServerHttp2Stream extends Http2Stream {
     const obj: OutgoingHttpHeaders = { ...headers };
     const o: ServerStreamResponseOptions = { ...options };
     if (obj[":status"] === undefined) obj[":status"] = 200;
+    if (obj["date"] == null && (o.sendDate == null || o.sendDate)) obj["date"] = utcDate();
     const status = Number(obj[":status"]);
     if (status < 200 || status > 599) throw new NodeRangeError("ERR_HTTP2_STATUS_INVALID", `Invalid status code: ${status}`);
     if (status === 101) throw new NodeError("ERR_HTTP2_STATUS_101", "HTTP status code 101 (Switching Protocols) is forbidden in HTTP/2");
@@ -1112,12 +1246,123 @@ export class ServerHttp2Stream extends Http2Stream {
     this.session._flush();
   }
 
-  respondWithFD(): void {
-    throw new NodeError("ERR_FEATURE_UNAVAILABLE_ON_PLATFORM", "respondWithFD is not built here; read the file and write it to the stream");
+  // node's `prepareResponseHeadersObject` and the payload check both
+  // `respondWith` forms make before anything is opened.
+  #fileHeaders(headers: OutgoingHttpHeaders | undefined, sendDate: boolean | undefined): OutgoingHttpHeaders {
+    if (this.destroyed || this.closed) throw new NodeError("ERR_HTTP2_INVALID_STREAM", "The stream has been destroyed");
+    if (this.headersSent) throw new NodeError("ERR_HTTP2_HEADERS_SENT", "Response has already been initiated.");
+    const obj: OutgoingHttpHeaders = { ...headers };
+    const status = Number(obj[":status"] ?? 0) | 0 || 200;
+    obj[":status"] = status;
+    if (obj["date"] == null && (sendDate == null || sendDate)) obj["date"] = utcDate();
+    if (status < 200 || status > 599) throw new NodeRangeError("ERR_HTTP2_STATUS_INVALID", `Invalid status code: ${status}`);
+    if (status === 204 || status === 205 || status === 304 || this.#headers[":method"] === "HEAD") {
+      throw new NodeError("ERR_HTTP2_PAYLOAD_FORBIDDEN", `Responses with ${status} status must not have a payload`);
+    }
+    return obj;
   }
 
-  respondWithFile(): void {
-    throw new NodeError("ERR_FEATURE_UNAVAILABLE_ON_PLATFORM", "respondWithFile is not built here; read the file and write it to the stream");
+  // node's `processRespondWithFD`: the head, and then the file piped into the
+  // stream, `length` bytes from `offset`, or to the end where it is negative.
+  #sendFD(fd: number, headers: OutgoingHttpHeaders, offset: number, length: number, waitForTrailers: boolean, owns: boolean): void {
+    this.respond(headers, { waitForTrailers, sendDate: false });
+    if (length === 0) {
+      if (owns) fs.close(fd, () => {});
+      this.end();
+      return;
+    }
+    const file = fs.createReadStream("", {
+      fd,
+      start: offset >= 0 ? offset : undefined,
+      end: length > 0 ? Math.max(offset, 0) + length - 1 : undefined,
+      autoClose: owns,
+    });
+    file.on("error", (err: Error) => this.destroy(err));
+    file.pipe(this);
+  }
+
+  respondWithFD(fd: number, headers?: OutgoingHttpHeaders, options?: ServerStreamFileResponseOptions): void {
+    const o: ServerStreamFileResponseOptions = { ...options };
+    if (o.offset !== undefined && typeof o.offset !== "number") throw invalidArgValue("options.offset", o.offset);
+    if (o.length !== undefined && typeof o.length !== "number") throw invalidArgValue("options.length", o.length);
+    if (o.statCheck !== undefined && typeof o.statCheck !== "function") throw invalidArgValue("options.statCheck", o.statCheck);
+    if (typeof fd !== "number") throw invalidArgType("fd", ["number", "FileHandle"], fd);
+    const obj = this.#fileHeaders(headers, o.sendDate);
+    const statOptions = { offset: o.offset ?? 0, length: o.length ?? -1 };
+    if (o.statCheck !== undefined) {
+      const check = o.statCheck;
+      let stat: fs.Stats;
+      try {
+        stat = fs.fstatSync(fd);
+      } catch (err) {
+        this.destroy(err as Error);
+        return;
+      }
+      process.nextTick(() => {
+        if (this.destroyed || this.closed) {
+          this.destroy(new NodeError("ERR_HTTP2_INVALID_STREAM", "The stream has been destroyed"));
+          return;
+        }
+        if (check.call(this, stat, obj, statOptions) === false || this.headersSent) return;
+        this.#sendFD(fd, obj, statOptions.offset | 0, statOptions.length | 0, !!o.waitForTrailers, false);
+      });
+      return;
+    }
+    this.#sendFD(fd, obj, statOptions.offset, statOptions.length, !!o.waitForTrailers, false);
+  }
+
+  respondWithFile(path: string, headers?: OutgoingHttpHeaders, options?: ServerStreamFileResponseOptionsWithError): void {
+    const o: ServerStreamFileResponseOptionsWithError = { ...options };
+    if (o.offset !== undefined && typeof o.offset !== "number") throw invalidArgValue("options.offset", o.offset);
+    if (o.length !== undefined && typeof o.length !== "number") throw invalidArgValue("options.length", o.length);
+    if (o.statCheck !== undefined && typeof o.statCheck !== "function") throw invalidArgValue("options.statCheck", o.statCheck);
+    const obj = this.#fileHeaders(headers, o.sendDate);
+    const fail = (err: NodeJS.ErrnoException): void => {
+      if (o.onError) o.onError(err);
+      else this.destroy(err);
+    };
+    fs.open(path, "r", (err, fd) => {
+      if (err) {
+        fail(err);
+        return;
+      }
+      if (this.destroyed || this.closed) {
+        fs.close(fd, () => {});
+        return;
+      }
+      let stat: fs.Stats;
+      try {
+        stat = fs.fstatSync(fd);
+      } catch (e) {
+        fs.close(fd, () => {});
+        fail(e as NodeJS.ErrnoException);
+        return;
+      }
+      let offset = o.offset;
+      let length = o.length;
+      if (!stat.isFile()) {
+        const directory = stat.isDirectory();
+        if (offset !== undefined || length !== undefined || directory) {
+          fs.close(fd, () => {});
+          fail(directory
+            ? new NodeError("ERR_HTTP2_SEND_FILE", "Directories cannot be sent")
+            : new NodeError("ERR_HTTP2_SEND_FILE_NOSEEK", "Offset or length can only be specified for regular files"));
+          return;
+        }
+        offset = -1;
+        length = -1;
+      }
+      const statOptions = { offset: offset ?? 0, length: length ?? -1 };
+      if ((o.statCheck !== undefined && o.statCheck.call(this, stat, obj, statOptions) === false) || this.headersSent) {
+        fs.close(fd, () => {});
+        return;
+      }
+      if (stat.isFile()) {
+        statOptions.length = statOptions.length < 0 ? stat.size - statOptions.offset : Math.min(stat.size - statOptions.offset, statOptions.length);
+        obj["content-length"] = statOptions.length;
+      }
+      this.#sendFD(fd, obj, offset === -1 ? -1 : statOptions.offset | 0, statOptions.length | 0, !!o.waitForTrailers, true);
+    });
   }
 
   pushStream(headers: OutgoingHttpHeaders, options: object | PushCallback, callback?: PushCallback): void {
@@ -1160,13 +1405,14 @@ export class ClientHttp2Stream extends Http2Stream {
 function attachSession(server: Http2ServerBase, options: ServerOptions, socket: Socket): ServerHttp2Session {
   const session = new ServerHttp2Session(options, socket, server);
   session.on("stream", (stream, headers, flags, raw) => {
+    if (!(stream instanceof ServerHttp2Stream)) return;
     const wantsRequest = server.listenerCount("request") > 0;
     if (server.listenerCount("stream") === 0 && !wantsRequest) {
       stream.close(REFUSED_STREAM);
       return;
     }
     server.emit("stream", stream, headers, flags, raw);
-    if (wantsRequest && stream instanceof ServerHttp2Stream) {
+    if (wantsRequest) {
       const [req, res] = compatRequest(stream, headers, raw);
       if (headers["expect"] === "100-continue" && server.listenerCount("checkContinue") > 0) server.emit("checkContinue", req, res);
       else server.emit("request", req, res);
@@ -1195,7 +1441,7 @@ interface ServerEventMap {
   request: [request: Http2ServerRequest, response: Http2ServerResponse];
   session: [session: ServerHttp2Session];
   sessionError: [err: Error, session: ServerHttp2Session];
-  stream: [stream: Http2Stream, headers: IncomingHttpHeaders, flags: number, rawHeaders: string[]];
+  stream: [stream: ServerHttp2Stream, headers: IncomingHttpHeaders, flags: number, rawHeaders: string[]];
   timeout: [session: ServerHttp2Session];
   unknownProtocol: [socket: Socket];
   tlsClientError: [err: Error, socket: tls.TLSSocket];
@@ -1405,6 +1651,12 @@ export function connect(
   const socket = connectionFor(url, protocol, host, port, o);
   const event = protocol === "http:" ? "connect" : "secureConnect";
   const session = new ClientHttp2Session(o, socket);
+  if (o.maxOriginSetSize != null) {
+    if (typeof o.maxOriginSetSize !== "number" || o.maxOriginSetSize < 0) {
+      throw new NodeRangeError("ERR_OUT_OF_RANGE", `The value of "options.maxOriginSetSize" is out of range. It must be >= 0. Received ${o.maxOriginSetSize}`);
+    }
+    session._maxOriginSetSize = o.maxOriginSetSize;
+  }
   session._authority = url.port ? `${host}:${url.port}` : host;
   session._protocol = protocol;
   if (onConnect) session.once("connect", onConnect);

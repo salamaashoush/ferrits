@@ -42,6 +42,10 @@ enum {
   H2E_WRITE_DONE = 10,
   H2E_WANT_TRAILERS = 11,
   H2E_PRIORITY = 12,
+  // A client's ALTSVC, its origin and field as one buffer split at the
+  // first NUL, and its ORIGIN frame, the origins each followed by a NUL.
+  H2E_ALTSVC = 13,
+  H2E_ORIGIN = 14,
 };
 
 typedef struct H2Chunk {
@@ -222,6 +226,34 @@ static int h2_frame_recv(nghttp2_session *ng, const nghttp2_frame *frame, void *
     case NGHTTP2_PRIORITY:
       h2_event(h, H2E_PRIORITY, id, frame->priority.pri_spec.weight, NULL, 0);
       break;
+    case NGHTTP2_ALTSVC: {
+      const nghttp2_ext_altsvc *alt = frame->ext.payload;
+      size_t n = alt->origin_len + 1 + alt->field_value_len;
+      uint8_t *buf = malloc(n ? n : 1);
+      if (!buf) trap("out of memory reading an ALTSVC frame");
+      memcpy(buf, alt->origin, alt->origin_len);
+      buf[alt->origin_len] = 0;
+      memcpy(buf + alt->origin_len + 1, alt->field_value, alt->field_value_len);
+      h2_event(h, H2E_ALTSVC, id, 0, buf, n);
+      free(buf);
+      break;
+    }
+    case NGHTTP2_ORIGIN: {
+      const nghttp2_ext_origin *origin = frame->ext.payload;
+      size_t n = 0;
+      for (size_t i = 0; i < origin->nov; i++) n += origin->ov[i].origin_len + 1;
+      uint8_t *buf = malloc(n ? n : 1);
+      if (!buf) trap("out of memory reading an ORIGIN frame");
+      size_t at = 0;
+      for (size_t i = 0; i < origin->nov; i++) {
+        memcpy(buf + at, origin->ov[i].origin, origin->ov[i].origin_len);
+        at += origin->ov[i].origin_len;
+        buf[at++] = 0;
+      }
+      h2_event(h, H2E_ORIGIN, 0, (double)origin->nov, buf, n);
+      free(buf);
+      break;
+    }
     default:
       break;
   }
@@ -325,6 +357,11 @@ TsHttp2Session *ts_http2_session_new(int32_t server, double max_reserved) {
   nghttp2_option *opt;
   if (nghttp2_option_new(&opt) != 0) trap("out of memory starting an HTTP/2 session");
   if (max_reserved > 0) nghttp2_option_set_max_reserved_remote_streams(opt, (uint32_t)max_reserved);
+  // The two extension frames node reads, which nghttp2 drops unless told.
+  if (!server) {
+    nghttp2_option_set_builtin_recv_extension_type(opt, NGHTTP2_ALTSVC);
+    nghttp2_option_set_builtin_recv_extension_type(opt, NGHTTP2_ORIGIN);
+  }
   int r = server ? nghttp2_session_server_new2(&h->ng, cb, h, opt) : nghttp2_session_client_new2(&h->ng, cb, h, opt);
   nghttp2_option_del(opt);
   nghttp2_session_callbacks_del(cb);
@@ -511,6 +548,42 @@ double ts_http2_session_goaway(TsHttp2Session *h, double code, double last_id, T
   int32_t last = last_id < 0 ? nghttp2_session_get_last_proc_stream_id(h->ng) : (int32_t)last_id;
   return nghttp2_submit_goaway(h->ng, NGHTTP2_FLAG_NONE, last, (uint32_t)code, (const uint8_t *)data->data,
                                (size_t)data->len);
+}
+
+// `altsvc(alt, originOrStream)`: on stream 0 with an origin, or on a stream
+// with none.
+double ts_http2_session_altsvc(TsHttp2Session *h, double stream, TsString *origin, TsString *alt) {
+  return nghttp2_submit_altsvc(h->ng, NGHTTP2_FLAG_NONE, (int32_t)stream, (const uint8_t *)tsi_bytes(origin),
+                               (size_t)origin->len, (const uint8_t *)tsi_bytes(alt), (size_t)alt->len);
+}
+
+// `origin(...origins)`, each already serialised as its origin.
+double ts_http2_session_origin(TsHttp2Session *h, TsArray *origins) {
+  size_t n = (size_t)origins->len;
+  size_t total = 0;
+  for (size_t i = 0; i < n; i++) {
+    TsString *o;
+    memcpy(&o, origins->data + i * sizeof o, sizeof o);
+    total += (size_t)o->len;
+  }
+  // nghttp2 copies what it is handed, so one buffer of the bytes serves every
+  // entry for the length of the call.
+  nghttp2_origin_entry *ov = calloc(n ? n : 1, sizeof *ov);
+  uint8_t *bytes = malloc(total ? total : 1);
+  if (!ov || !bytes) trap("out of memory writing an ORIGIN frame");
+  size_t at = 0;
+  for (size_t i = 0; i < n; i++) {
+    TsString *o;
+    memcpy(&o, origins->data + i * sizeof o, sizeof o);
+    memcpy(bytes + at, tsi_bytes(o), (size_t)o->len);
+    ov[i].origin = bytes + at;
+    ov[i].origin_len = (size_t)o->len;
+    at += (size_t)o->len;
+  }
+  int r = nghttp2_submit_origin(h->ng, NGHTTP2_FLAG_NONE, ov, n);
+  free(bytes);
+  free(ov);
+  return r;
 }
 
 double ts_http2_session_ping(TsHttp2Session *h, TsArray *payload) {

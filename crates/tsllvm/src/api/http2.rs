@@ -45,6 +45,9 @@ members! {
         fn goaway(Num, Num, Bytes) -> Num =
             Lower::Rt("ts_http2_session_goaway", &[Recv, At(0), At(1), At(2)]);
         fn ping(Bytes) -> Num = Lower::Rt("ts_http2_session_ping", &[Recv, At(0)]);
+        // A server's ALTSVC and ORIGIN frames, which nghttp2 frames and sends.
+        fn altsvc(Num, Str, Str) -> Num = Lower::Rt("ts_http2_session_altsvc", &[Recv, At(0), At(1), At(2)]);
+        fn origin([Str]) -> Num = Lower::Rt("ts_http2_session_origin", &[Recv, At(0)]);
         // Ids and values in turn.
         fn settings([Num]) -> Num = Lower::Rt("ts_http2_session_settings", &[Recv, At(0)]);
         fn localSetting(Num) -> Num = Lower::Rt("ts_http2_session_local_setting", &[Recv, At(0)]);
