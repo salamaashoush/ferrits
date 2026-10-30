@@ -397,6 +397,7 @@ void tsi_cycle_candidate(TsCounted *h) {
   set_colour(h, TS_PURPLE);
   set_buffered(h, 1);
   roots_push(k, h);
+  tsi_stat_cycle(TS_CYS_BUFFERED, 1);
   if (k->roots_len >= k->roots_limit) tsi_collect_cycles();
 }
 
@@ -701,6 +702,9 @@ static void collect(int full) {
   if (old_kept) memcpy(k->roots, k->old_roots, old_kept * sizeof *k->roots);
   k->roots_len = old_kept;
   const size_t found = k->doomed_len;
+  tsi_stat_cycle(TS_CYS_COLLECTIONS, 1);
+  tsi_stat_cycle(TS_CYS_TRACED, k->traced);
+  tsi_stat_cycle(TS_CYS_FOUND, found);
   // Everything the walk turned gray ends black or doomed, so what it found
   // alive is the difference and the blackening pays for no count of its own.
   const size_t blackened = k->traced - found;
@@ -716,8 +720,16 @@ static void collect(int full) {
   // a sixteenth: tsc-ts's checkers free about one value in fifty of what
   // they walk, and at one in sixty-four as the line the collector was 5% of
   // the run and walked the same live types three times a thread.
+  //
+  // What is waited for is the walk of what survived, not the walk as a
+  // whole. A value found dead is walked once and freed, which its own
+  // allocation paid for; only a live value walked again is wasted work. A
+  // server's requests are cycles that are all garbage by the time they are
+  // buffered, and pacing on the whole walk made each wait four times the
+  // last: 8,192 roots, then 30,000, then 120,000, and peak memory that grew
+  // with the number of requests served.
   const size_t factor = found * 16 < k->traced ? 16 : 4;
-  k->roots_limit = k->traced * factor > roots_floor ? k->traced * factor : roots_floor;
+  k->roots_limit = blackened * factor > roots_floor ? blackened * factor : roots_floor;
   k->roots_limit += old_kept;
   k->full_due = old_kept * 2 > k->roots_limit;
   if (full) {
