@@ -344,8 +344,14 @@ algorithm, `ed25519` under `generateKeyPairSync` against the `Ed25519` a
 `CryptoKey.algorithmName` answers, and `rsa` under `asymmetricKeyType` against
 `RSA-OAEP`. `generateKeyPairSync` builds `rsa`, `ec`, `ed25519` and `x25519`,
 the four families BoringSSL has, and needs the type written out because it
-decides which generator the program links; `createSecretKey` wraps bytes; the
-key answers `type`, `asymmetricKeyType`, `symmetricKeySize`, `equals` and
+decides which generator the program links; `createSecretKey` wraps bytes;
+`createPrivateKey` and `createPublicKey` read PEM given as a string or its
+bytes, PKCS#8 and SPKI and the per-family PKCS#1 and SEC 1, a public key out
+of a private one or a certificate too, and what no decoder reads is node's
+OpenSSL 3 `ERR_OSSL_UNSUPPORTED` in its words. The PEM is decoded beside the
+export for the reason the export encodes there, BoringSSL's BIO layer being a
+stream abstraction for a search and a base64. node's `{ key, format, type,
+passphrase }` form is refused by name. The key answers `type`, `asymmetricKeyType`, `symmetricKeySize`, `equals` and
 `export`. The public half of a pair is a key of its own rather than a second
 reference to the private one, because sharing an `EVP_PKEY` would let a key of
 type `public` sign, which is the whole of what the split is for.
@@ -819,8 +825,8 @@ compiler at the current commit.
 
 `node:crypto` is missing the shapes over an `EVP_PKEY` that node spells
 outside `subtle`: `sign`, `verify`, `createSign`, `createVerify`,
-`publicEncrypt`, `privateDecrypt`, `createPublicKey`, `createPrivateKey`,
-`createECDH`, `createDiffieHellman` and `X509Certificate`. Also the two other
+`publicEncrypt`, `privateDecrypt`, the object form of `createPublicKey` and
+`createPrivateKey`, `createECDH`, `createDiffieHellman` and `X509Certificate`. Also the two other
 stretches, `scryptSync` and `hkdfSync`, which BoringSSL has both of; the
 callback and promise forms `pbkdf2`, `generateKeyPair` and `randomFill`; and
 `randomFillSync`. Then `getHashes`, `getCiphers` and `getCurves`, which are
@@ -838,7 +844,11 @@ the resumption both sides use. `getEphemeralKeyInfo` answers an empty object
 on a client where node names the group, and `setMaxSendFragment` leaves
 BoringSSL's record size alone. A `ciphers` list restricts TLS 1.2 alone:
 BoringSSL's three TLS 1.3 suites are fixed, so a list naming some of them is
-the divergence `tests/conformance/tls_sni_session.ts` does not reach.
+the divergence `tests/conformance/tls_sni_session.ts` does not reach. Their
+order is fixed too, and BoringSSL puts ChaCha20 first where it finds no AES
+instructions, which on wasm is everywhere, where node's OpenSSL lists AES
+first on any machine: a wasm build negotiates ChaCha20 where node negotiates
+AES.
 `getCACertificates`, `setDefaultCACertificates` and
 `getCertificateCompressionAlgorithms` are node 26's and not built.
 `node:zlib` has no `constants` export and no `params`, `reset` or

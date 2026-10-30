@@ -29,13 +29,13 @@ compiler tsllvm 0.1.0, surface from node 26.12.1 and bun 1.4.2
                             built  declared  undeclared  no-type  no-module  unclear    all
 ECMAScript                    745        77          20       27          0       83    952
 Web APIs                      224        17          74      124          0      148    587
-node modules and globals     1452        86         817       51        165      574   3145
+node modules and globals     1456        86         815       47        165      576   3145
 tsllvm: modules              3448       919           0        0          0        0   4367
 
-wasm32-wasip1               1915 of 2365 built members compile, 450 refused by name, 0 failed
-wasm32-wasip2               2321 of 2365 built members compile, 44 refused by name, 0 failed
-wasm32-wasip3               2321 of 2365 built members compile, 44 refused by name, 0 failed
-wasm32-wasip1-threads       1937 of 2365 built members compile, 428 refused by name, 0 failed
+wasm32-wasip1               1918 of 2369 built members compile, 451 refused by name, 0 failed
+wasm32-wasip2               2325 of 2369 built members compile, 44 refused by name, 0 failed
+wasm32-wasip3               2325 of 2369 built members compile, 44 refused by name, 0 failed
+wasm32-wasip1-threads       1940 of 2369 built members compile, 429 refused by name, 0 failed
 
 ES2015                    23 of 25 built
 ES2016                     1 of 1 built
@@ -60,7 +60,7 @@ node:buffer                   60 of 124 built
 node:child_process            10 of 13 built
 node:cluster                   0 of 19 built
 node:console                  18 of 46 built
-node:crypto                   20 of 212 built
+node:crypto                   23 of 212 built
 node:dgram                    11 of 30 built
 node:diagnostics_channel      10 of 22 built
 node:dns                       4 of 65 built
@@ -76,7 +76,7 @@ node:https                    11 of 14 built
 node:inspector                 0 of 25 built
 node:inspector/promises        0 of 7 built
 node:module                    9 of 33 built
-node:net                      46 of 55 built
+node:net                      47 of 55 built
 node:os                      145 of 146 built
 node:path                     13 of 28 built
 node:perf_hooks                2 of 40 built

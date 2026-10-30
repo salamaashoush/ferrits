@@ -9,12 +9,12 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **5869** built
+- **5873** built
 - **1099** declared and refused by name
-- **911** refused, and not in the API table at all
-- **202** on a type that does not exist here
+- **909** refused, and not in the API table at all
+- **198** on a type that does not exist here
 - **165** on a module this compiler does not implement
-- **805** known to the checker, no probe could call them
+- **807** known to the checker, no probe could call them
 - 9051 members in all
 
 Every bucket but the first is a compile error naming the member, so the
@@ -31,7 +31,7 @@ surface's name. The `tsllvm:` realm is the table's word and is not on this
 axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 `tsllvm:parallel` except the threaded one, and `tsllvm:sql` on preview 1.
 
-### `wasm32-wasip1`: 1915 of 2365 built members compile, 450 refused by name
+### `wasm32-wasip1`: 1918 of 2369 built members compile, 451 refused by name
 
 - `node:child_process`, 10: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
@@ -42,7 +42,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:http`, 42: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:http2`, 247: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:https`, 11: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:net`, 46: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:net`, 47: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:tls`, 24: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
 - `node:worker_threads`, 15: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
@@ -51,7 +51,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebSocket`, 8: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `globals`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip2`: 2321 of 2365 built members compile, 44 refused by name
+### `wasm32-wasip2`: 2325 of 2369 built members compile, 44 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
@@ -62,7 +62,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 4: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip3`: 2321 of 2365 built members compile, 44 refused by name
+### `wasm32-wasip3`: 2325 of 2369 built members compile, 44 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
@@ -73,7 +73,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 4: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip1-threads`: 1937 of 2365 built members compile, 428 refused by name
+### `wasm32-wasip1-threads`: 1940 of 2369 built members compile, 429 refused by name
 
 - `node:child_process`, 10: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
@@ -84,7 +84,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:http`, 42: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:http2`, 247: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:https`, 11: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:net`, 46: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:net`, 47: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:tls`, 24: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
@@ -1171,7 +1171,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:console.Console.prototype.trace` unclear: no receiver could be written for this surface
 - `node:console.Console.prototype.warn` unclear: no receiver could be written for this surface
 
-### `node:crypto`: 20 of 212 built
+### `node:crypto`: 23 of 212 built
 
 - `Certificate` undeclared: `Certificate` is not a class
 - `DiffieHellman` undeclared: `crypto.createDiffieHellman` is not supported
@@ -1190,8 +1190,6 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `createDiffieHellmanGroup` undeclared: `crypto.createDiffieHellmanGroup` is not supported
 - `createECDH` undeclared: `crypto.createECDH` is not supported
 - `createMac` undeclared: `crypto.createMac` is not supported
-- `createPrivateKey` undeclared: `crypto.createPrivateKey` is not supported
-- `createPublicKey` undeclared: `crypto.createPublicKey` is not supported
 - `createSign` undeclared: `crypto.createSign` is not supported
 - `createVerify` undeclared: `crypto.createVerify` is not supported
 - `decapsulate` undeclared: `crypto.decapsulate` is not supported
@@ -1271,11 +1269,10 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:crypto.ECDH.prototype.getPublicKey` no-type: `ECDH` is not exported by `node:crypto`
 - `node:crypto.ECDH.prototype.setPrivateKey` no-type: `ECDH` is not exported by `node:crypto`
 - `node:crypto.ECDH.prototype.setPublicKey` no-type: `ECDH` is not exported by `node:crypto`
-- `node:crypto.KeyObject.from` undeclared: `KeyObject` is not exported by `node:crypto`
-- `node:crypto.KeyObject.prototype.Symbol(Symbol.toStringTag)` no-type: `KeyObject` is not exported by `node:crypto`
-- `node:crypto.KeyObject.prototype.equals` no-type: `KeyObject` is not exported by `node:crypto`
-- `node:crypto.KeyObject.prototype.toCryptoKey` no-type: `KeyObject` is not exported by `node:crypto`
-- `node:crypto.KeyObject.prototype.type` no-type: `KeyObject` is not exported by `node:crypto`
+- `node:crypto.KeyObject.from` undeclared: `KeyObject.from` is not supported
+- `node:crypto.KeyObject.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `node:crypto.KeyObject.prototype.equals` unclear: expected `KeyObject`, found `(number) => number`
+- `node:crypto.KeyObject.prototype.toCryptoKey` undeclared: `KeyObject` has no method `toCryptoKey`
 - `node:crypto.Sign.prototype.sign` no-type: `Sign` is not exported by `node:crypto`
 - `node:crypto.Sign.prototype.update` no-type: `Sign` is not exported by `node:crypto`
 - `node:crypto.Verify.prototype.update` no-type: `Verify` is not exported by `node:crypto`
@@ -1895,11 +1892,10 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:module.SourceMap.prototype.lineLengths` unclear: no receiver could be written for this surface
 - `node:module.SourceMap.prototype.payload` unclear: no receiver could be written for this surface
 
-### `node:net`: 46 of 55 built
+### `node:net`: 47 of 55 built
 
 - `BlockList` undeclared: `BlockList` is not exported by node:net
 - `BoundSocket` undeclared: `BoundSocket` is not exported by node:net
-- `SocketAddress` undeclared: `SocketAddress` is not exported by node:net
 - `node:net.BoundSocket.prototype.Symbol(Symbol.dispose)` unclear: no receiver could be written for this surface
 - `node:net.BoundSocket.prototype.address` unclear: no receiver could be written for this surface
 - `node:net.BoundSocket.prototype.close` unclear: no receiver could be written for this surface

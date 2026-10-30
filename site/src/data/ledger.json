@@ -35,12 +35,12 @@
   ],
   "counts": {
     "all": {
-      "built": 5869,
+      "built": 5873,
       "declared": 1099,
-      "undeclared": 911,
-      "no-type": 202,
+      "undeclared": 909,
+      "no-type": 198,
       "no-module": 165,
-      "unclear": 805,
+      "unclear": 807,
       "total": 9051
     },
     "realms": {
@@ -63,12 +63,12 @@
         "total": 587
       },
       "node": {
-        "built": 1452,
+        "built": 1456,
         "declared": 86,
-        "undeclared": 817,
-        "no-type": 51,
+        "undeclared": 815,
+        "no-type": 47,
         "no-module": 165,
-        "unclear": 574,
+        "unclear": 576,
         "total": 3145
       },
       "tsllvm": {
@@ -141,28 +141,28 @@
     },
     "targets": {
       "wasm32-wasip1": {
-        "built": 1915,
-        "refused": 450,
+        "built": 1918,
+        "refused": 451,
         "failed": 0,
-        "probed": 2365
+        "probed": 2369
       },
       "wasm32-wasip2": {
-        "built": 2321,
+        "built": 2325,
         "refused": 44,
         "failed": 0,
-        "probed": 2365
+        "probed": 2369
       },
       "wasm32-wasip3": {
-        "built": 2321,
+        "built": 2325,
         "refused": 44,
         "failed": 0,
-        "probed": 2365
+        "probed": 2369
       },
       "wasm32-wasip1-threads": {
-        "built": 1937,
-        "refused": 428,
+        "built": 1940,
+        "refused": 429,
         "failed": 0,
-        "probed": 2365
+        "probed": 2369
       }
     }
   },
@@ -22802,12 +22802,17 @@
       "surface": "node:crypto",
       "name": "createPrivateKey",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`crypto.createPrivateKey` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -22815,12 +22820,17 @@
       "surface": "node:crypto",
       "name": "createPublicKey",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`crypto.createPublicKey` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -24090,7 +24100,7 @@
       "name": "from",
       "kind": "method",
       "verdict": "undeclared",
-      "reason": "`KeyObject` is not exported by `node:crypto`",
+      "reason": "`KeyObject.from` is not supported",
       "engines": [
         "node"
       ],
@@ -24102,8 +24112,8 @@
       "surface": "node:crypto.KeyObject.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`KeyObject` is not exported by `node:crypto`",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -24115,8 +24125,8 @@
       "surface": "node:crypto.KeyObject.prototype",
       "name": "equals",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`KeyObject` is not exported by `node:crypto`",
+      "verdict": "unclear",
+      "reason": "expected `KeyObject`, found `(number) => number`",
       "engines": [
         "node"
       ],
@@ -24128,8 +24138,8 @@
       "surface": "node:crypto.KeyObject.prototype",
       "name": "toCryptoKey",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`KeyObject` is not exported by `node:crypto`",
+      "verdict": "undeclared",
+      "reason": "`KeyObject` has no method `toCryptoKey`",
       "engines": [
         "node"
       ],
@@ -24141,12 +24151,17 @@
       "surface": "node:crypto.KeyObject.prototype",
       "name": "type",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`KeyObject` is not exported by `node:crypto`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -41756,12 +41771,17 @@
       "surface": "node:net",
       "name": "SocketAddress",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`SocketAddress` is not exported by node:net",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",

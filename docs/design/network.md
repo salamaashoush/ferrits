@@ -890,8 +890,19 @@ the absent ones where node prints nothing. NAPTR is the same question asked
 about `replacement`. A TCP retry for a truncated answer is not built either; a
 truncated answer is `EBADRESP`.
 
-`node:net`'s `BlockList`, `SocketAddress` and node 26's `BoundSocket` are not
-built, and the ledger has what else is missing.
+`node:net`'s `SocketAddress` is node's `internal/socketaddress.js`, the
+address written back by the platform through `tsllvm:internal/net`'s
+`canonical`, so `::0:1` and `::1` are one address. Its four values are fields
+rather than node's getters over a handle, which is what makes `console.log`
+print node's `SocketAddress { address: ... }`; node prints it on one line
+through a custom inspector and this, with no `util.inspect.custom`, breaks it
+where a class instance of that width breaks. `BlockList` and node 26's
+`BoundSocket` are not built, and the ledger has what else is missing.
+
+Under WASI a fresh socket can answer a write with `EAGAIN` where Linux takes
+it on the spot, so the write's callback lands a turn later than node's and a
+`nextTick` queued behind it runs first: `tests/conformance/http_server_events.ts`
+prints the request's `close` before the response's `finish` under wasmtime.
 
 `node:http`'s parser is fed through the socket's `data` event rather than
 node's `consume`, which reads into the parser below the stream. The `request`

@@ -387,6 +387,13 @@ rather than this server's.
 
 The reviver's `context`. HTTP/3's `sni` answers every name with the `*`
 identity and refuses a map naming others, and `node:quic`'s session tickets,
-0-RTT and connection migration are not offered. `node:http`'s server reads
+0-RTT and connection migration are not offered. The shapes a program writes
+are node 26's declarations: keys are private `KeyObject`s, certificates are
+bytes, an address is a `SocketAddress` or a string, and a stream iterates in
+batches of chunks. Node's `internal/quic/quic.js` is five thousand lines over
+`node:stream/iter`, which is not built, so a stream's `writer` is this
+module's own rather than a `stream/iter` `Writer`, and the handshake's
+information carries no `cipher`, `cipherVersion`, validation result or
+early-data flags. `node:http`'s server reads
 through the socket's `data` event rather than node's `consume`, which is the
 first thing its profile would ask for.
