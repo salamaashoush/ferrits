@@ -56,6 +56,13 @@ or a harness beside the compiler is not progress.
   Perceus). Another engine is a measuring stick, never a source of mechanisms:
   honouring scriptc's `ProgramLifetime` marker and a `CLONE_VM` exit helper
   won a benchmark and were reverted. Ask before adopting any outside design.
+- **Pull a measuring stick before reading it.** The other compilers change
+  weekly: pull each clone under `~/Workspace/vendor/` and fetch the latest
+  release or canary binary before saying anything about one. A clone two
+  months old said bun compiled to bytecode; bun's canary has
+  `bun build --compile --aot`, and it served a `node:http` request in 18.2k
+  instructions against 63k here. `benchmarks/server/instructions.sh` takes
+  `SCRIPTC=` and `BUN=` for the comparison.
 - **Speed first, then size, and size never costs speed.** Hot paths have no
   per-call allocation. Slow paths (printing, `unknown` conversion, witnesses)
   are one function per type or a descriptor table, never code inlined per site.
