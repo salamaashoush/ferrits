@@ -429,7 +429,37 @@ static void bump_retire_tail(TsArena *a) {
 #define TSI_ASAN 1
 #endif
 
-static void *raw_alloc(size_t n) {  // `n` is already a multiple of TS_GRAIN
+// What the inline half of `raw_alloc` cannot answer: a block past the size
+// classes, or a chunk that has run out. Once per two megabytes of small
+// blocks, so it stays a call and the half every allocation inlines is a pop
+// or a bump.
+__attribute__((noinline, cold)) static void *raw_alloc_refill(TsArena *a, size_t n) {
+  if (n / TS_GRAIN >= TS_NCLASS) {
+    void *p = malloc(n);
+    if (!p) {
+      fputs("tsllvm: out of memory\n", stderr);
+      exit(1);
+    }
+    tsi_stat_reserve(n);
+    return p;
+  }
+  bump_retire_tail(a);
+  size_t chunk = n > TS_CHUNK ? n : TS_CHUNK;
+  a->bump_ptr = bump_chunk(chunk);
+  if (!a->bump_ptr) {
+    fputs("tsllvm: out of memory\n", stderr);
+    exit(1);
+  }
+  // What `bump_chunk` rounded up to, so the tail is not stranded.
+  a->bump_left = (chunk + (TS_CHUNK - 1)) & ~(size_t)(TS_CHUNK - 1);
+  tsi_stat_reserve(a->bump_left);
+  void *p = a->bump_ptr;
+  a->bump_ptr += n;
+  a->bump_left -= n;
+  return p;
+}
+
+static inline void *raw_alloc(size_t n) {  // `n` is already a multiple of TS_GRAIN
 #ifdef TSI_ASAN
   void *own = malloc(n);
   if (!own) {
@@ -446,31 +476,14 @@ static void *raw_alloc(size_t n) {  // `n` is already a multiple of TS_GRAIN
       a->free_list[c] = ts_load_ptr(p);
       return p;
     }
-  } else {
-    void *p = malloc(n);
-    if (!p) {
-      fputs("tsllvm: out of memory\n", stderr);
-      exit(1);
+    if (n <= a->bump_left) {
+      p = a->bump_ptr;
+      a->bump_ptr += n;
+      a->bump_left -= n;
+      return p;
     }
-    tsi_stat_reserve(n);
-    return p;
   }
-  if (n > a->bump_left) {
-    bump_retire_tail(a);
-    size_t chunk = n > TS_CHUNK ? n : TS_CHUNK;
-    a->bump_ptr = bump_chunk(chunk);
-    if (!a->bump_ptr) {
-      fputs("tsllvm: out of memory\n", stderr);
-      exit(1);
-    }
-    // What `bump_chunk` rounded up to, so the tail is not stranded.
-    a->bump_left = (chunk + (TS_CHUNK - 1)) & ~(size_t)(TS_CHUNK - 1);
-    tsi_stat_reserve(a->bump_left);
-  }
-  void *p = a->bump_ptr;
-  a->bump_ptr += n;
-  a->bump_left -= n;
-  return p;
+  return raw_alloc_refill(a, n);
 }
 
 // Under -DTS_RC_CHECK a freed block is filled with a pattern before it goes

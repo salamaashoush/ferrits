@@ -4571,10 +4571,24 @@ impl<'a> Emitter<'a> {
             self.line(format!("call void @{release}(ptr {v})"));
         }
         if keep == "keep" {
-            // The block only goes back where the collector is not holding it.
+            // The block only goes back where the collector is not holding it,
+            // which the header says. One it is not holding is nearly every
+            // one, and its size is this layout's, so it goes straight back.
             let h = self.t();
             self.line(format!("{h} = getelementptr inbounds i8, ptr %p, i64 -{TS_HDR}"));
+            let kp = self.t();
+            self.line(format!("{kp} = getelementptr inbounds i8, ptr %p, i64 -4"));
+            let kind = self.t();
+            self.line(format!("{kind} = load i32, ptr {kp}"));
+            let held = self.t();
+            self.line(format!("{held} = icmp slt i32 {kind}, 0"));
+            self.line("br i1 %HELD, label %buffered, label %unbuffered".replace("%HELD", &held));
+            self.body.push_str("buffered:\n");
             self.line(format!("call void @tsi_cycle_free(ptr {h})"));
+            self.line("br label %done");
+            self.body.push_str("unbuffered:\n");
+            self.rt_used("ts_free");
+            self.line(format!("call void @ts_free(ptr %p, i64 {size})"));
         } else {
             self.line(format!("call void @ts_free(ptr %p, i64 {size})"));
         }
