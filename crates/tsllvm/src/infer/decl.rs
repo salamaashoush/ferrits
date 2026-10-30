@@ -1171,10 +1171,9 @@ impl<'a> Infer<'a> {
             match params.get(i) {
                 // A `_` parameter is the table saying it has nothing true to
                 // write in that position, which is what a member whose
-                // lowering reads the argument's own shape declares:
-                // `http.request`'s options and `fetch`'s init are both read
-                // where they are written. The other three paths already read
-                // it this way.
+                // lowering reads the argument's own shape declares: `fetch`'s
+                // init is read where it is written. The other three paths
+                // already read it this way.
                 Some(want) if *want == Ty::Void => {
                     self.tc_expr(e, None);
                 }

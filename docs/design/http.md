@@ -7,10 +7,11 @@ three routes against bun, node and axum. It reads 469,034 requests a second on
 1,578,488 pipelined against 656,367. The p50 is 132 microseconds against 183
 and 336, holding 7.9 MB where bun holds 122 and node 179. This document is the two
 halves of that program the server loop does not own: JSON in both directions,
-and the request and response surfaces on both of node's spellings, `serve` and
-`createServer`. It also covers the client that `fetch` and `http.request`
-share, HTTP/2 over nghttp2, and what the three frameworks a node program is
-written with stop on today. The loop, the poller and the server's batching are
+and the request and response `serve` hands a handler. It also covers `fetch`'s
+client, HTTP/2 over nghttp2, HTTP/3 over ngtcp2 and nghttp3, and what the three
+frameworks a node program is written with stop on today. `node:http`'s own
+server and client are node's files over `net.Socket`, which
+[network.md](network.md) describes. The loop, the poller and the server's batching are
 [io.md](io.md)'s; sockets, WebSockets and the typed emitters are
 [network.md](network.md)'s.
 
@@ -121,30 +122,17 @@ come from Dragonbox rather than `snprintf` at rising precision: 7 nanoseconds
 against 1,052, agreeing with Ryū on 2.6 million values, and that is `String(n)`
 and every log line as well as JSON.
 
-## The request body, on both surfaces
+## The request body
 
 `req.text()` and `req.bytes()` on `serve`'s `Request` answer a body that
 arrived with its headers borrowed where it lies and one that did not collected
-across as many reads as it takes; chunked is decoded, framing that cannot be
-trusted is a 400, and 16 MB is the cap. `req.body` is a `ReadableStream` filled
-from the connection as the bytes arrive ([io.md](io.md)). Node's own spelling
-is a surface on the same core. `req.on("data")` and `req.on("end")` are rows in
-`crates/tsllvm/src/api/event.rs` and two listener lists on `TsMessage`, and the
-body is handed over after the request listener has returned rather than during
-it. The bytes come out of `tsi_msg_buffered_bytes`, which is what
-`request.bytes()` reads too, so reading through either marks the body disturbed
-for both. `TsMessage` is what a `Request`, a `Response`, an `IncomingMessage`
-and a `ServerResponse` all are, and one `render` writes every answer.
-`setEncoding` is refused by name, making the chunk a string being a second type
-for one event.
-
-`http.createServer` registers a `request` listener over `serve`'s loop, and the
-framing is node's: `end(body)` on its own sends a `content-length`, and a
-`write` before it sends the head and the body chunked, one chunk per `write`,
-which `tests/extensions/http_server.ts` reads off a socket rather than through a
-client because a client would hide it. `benchmarks/server/load.c` is the load
-generator for both server benchmarks and decodes both framings for the same
-reason.
+across as many reads as it takes; chunked is decoded, its trailer section read
+past rather than parsed as the next request, framing that cannot be trusted is
+a 400, and 16 MB is the cap. `req.body` is a `ReadableStream` filled from the
+connection as the bytes arrive ([io.md](io.md)). `TsMessage` is what a
+`Request` and a `Response` both are, and one `render` writes every answer.
+`benchmarks/server/load.c` is the load generator for the server benchmarks and
+decodes both framings, a length and chunks.
 
 ## `fetch`, and the client under it
 
@@ -159,74 +147,29 @@ structs and the eleven helpers, because the server reads what picohttpparser
 parsed straight into those fields and a call per field would be the parse
 again.
 
-`runtime/httpc.c` is a request writer, a response parser over the same
-picohttpparser the server reads requests with, and a pool keyed on scheme,
-host and port, so a burst is one connection rather than one each. It drives a
-watcher one operation at a time the way `runtime/http2.c` drives a session, so
-it works over TLS unchanged and `ts_fetch` is the one function in it that names
-`tls.c`, for the size reason `ts_serve_tls` is the one in `http.c`
-([crypto.md](crypto.md)). Two surfaces sit on it: `fetch` with the Web's
-`Request`, `Response` and `Headers`, and `http.request`, `http.get` and the
-`https` pair, whose `ClientRequest` has two events with known signatures,
-`response` and `error`, so it needed no general emitter.
-
-`http.request` and `http.get` take all three of node's shapes,
-`(url[, options][, callback])` and `(options[, callback])`, the callback
-being a one-time `response` listener and the options read where they are
-written: `hostname`, `host`, `port`, `path`, `protocol` and `defaultPort`
-assemble the target, over a URL where one was also given, and a protocol the
-module does not speak is node's `TypeError` at the call; `method` and
-`headers` are the head; `auth` is a Basic `Authorization`; `setHost: false`
-leaves `Host` out; `timeout` is the idle time after which `timeout` fires,
-which node reports and does nothing about; `signal` fails the request with an
-`AbortError` through `error`; and `agent` names the pool. The rest of node's
-list, `family`, `localAddress`, `socketPath`, `lookup`, `createConnection`
-and the parser knobs, is refused by name with why
-(`crates/tsllvm/src/api/http.rs`). `IncomingMessage`, `ServerResponse`,
-`ClientRequest`, `Server` and `Agent` are exported as types, and a name
-imported out of `node:http` is the module's own: `Server` there is
-`http.Server` where the bare name is `serve`'s.
-
-`http.Agent` is the pool with its policy, one per agent in `runtime/httpc.c`:
-`maxSockets` bounds the connections one origin has open and a request past it
-waits its turn, `maxTotalSockets` bounds them all, `maxFreeSockets` bounds the
-idle ones kept, `keepAlive` decides whether any is, `scheduling` picks the
-most recently returned or the longest idle, and `destroy` closes the idle
-ones. An idle connection is parked (`tsi_watch_park` in `runtime/net.c`):
-registered for readability without keeping the loop up, so the first FIN or
-unasked-for byte takes it out of the pool and closes it, as a free socket's
-`close` does in node's agent. Before that a connection the server had closed
-stayed pooled until a request tried it, and whether the last one of
-`tests/leaks/sse.ts` was pooled or closed decided its `live=` by 280 bytes. `globalAgent` is one per module and keeps connections alive, as node's
-has since 19; `new Agent()` neither keeps nor bounds, so its requests say
-`Connection: close`, which is node's rule for a pool that would never reuse
-one; `agent: false` is a connection of the request's own. A name that
-resolves to several addresses is tried at each in turn, which is what makes
-`localhost` reach a server listening on `127.0.0.1` when the resolver answers
-`::1` first, and a connect refused at every one of them is node's
-`AggregateError` with an empty message. `tests/conformance/http_agent.ts` and
-`http_client_options.ts` hold both.
-
-A chunked body's trailers are read on both sides rather than parsed as the
-next message, which they were: `req.trailers`, `rawTrailers` and the two
-`Distinct` views answer them, and `res.addTrailers` writes them after the
-last chunk. A `ClientRequest` has `finish`, `timeout` and `close` beside
-`response` and `error`, its head read back with the `Host` row node adds,
-`path`, `method`, `host` and `protocol`, `setTimeout`, the two socket
-options, and `abort`, which fails it with node's `socket hang up`; a
-response's `socket` is a view over the connection, and the request's is
-refused, being the pool's (`tests/conformance/http_client_request.ts`).
+`runtime/httpc.c` is `fetch`'s: a request writer, a response parser over the
+same picohttpparser the server reads requests with, and a pool per thread keyed
+on scheme, host and port, so a burst is one connection rather than one each.
+It drives a watcher one operation at a time, so it works over TLS unchanged,
+and `hc_open` is the one function in it that names `tls.c`
+([crypto.md](crypto.md)). An idle connection is parked (`tsi_watch_park` in
+`runtime/net.c`): registered for readability without keeping the loop up, so
+the first FIN or unasked-for byte takes it out of the pool and closes it, as a
+free socket's `close` does in node's agent. Before that a connection the
+server had closed stayed pooled until a request tried it, and whether the last
+one of `tests/leaks/sse.ts` was pooled or closed decided its `live=` by 280
+bytes. A pooled connection the server closed before it answered is a retry on
+a fresh one rather than a failure. A name that resolves to several addresses
+is tried at each in turn, which is what makes `localhost` reach a server
+listening on `127.0.0.1` when the resolver answers `::1` first.
 
 The wire bytes were read off node through a raw socket rather than out of its
 documentation, and every one is a line in `tests/extensions/fetch_wire.ts`:
 the header set `fetch` adds and its order, that a string body carries
 `text/plain;charset=UTF-8` and bytes carry none, that a `HEAD` gets `connection:
-close`, that a `content-length` disagreeing with the body is a refusal. The two
-spellings write different heads and both are node's: `fetch` writes the
-connection's fields first and folded and adds its own where the program wrote
-none, `sec-fetch-mode` being the one it sends either way, and `http.request`
-writes what the program set first and then `Host`, `Connection` and
-`Content-Length` capitalised.
+close`, that a `content-length` disagreeing with the body is a refusal. `fetch`
+writes the connection's fields first and folded and adds its own where the
+program wrote none, `sec-fetch-mode` being the one it sends either way.
 
 The promise settles on the head and not the body, which is node's behaviour
 and the whole reason `res.body` is a stream: a message holds a filler rather
@@ -373,24 +316,58 @@ system's frontier and is [types.md](types.md)'s.
 
 ## HTTP/2
 
-Both halves are built over nghttp2, which is a byte-in, byte-out state machine
-with no I/O and no event loop of its own, twenty-six plain C files and 151,976
-bytes linked. The client answers a `Response` and multiplexes several requests
-down one socket; the server takes `http.serve`'s handler unchanged, as
-`http2.serve(listener, handler, context)`, TLS with ALPN `h2`. Neither goes
-near the HTTP/1.1 connection code, there being nothing to share but the
-request and the response. A response whose body is a stream goes through
-nghttp2's deferred data provider. It asks for bytes whenever it has room, which
-is more often than a stream has any, so the read callback defers the frame and
-the chunk that arrives resumes it. Answering zero would be read as the end of
-the body, which is why this used to be a 501. No `content-length` goes out and
-`END_STREAM` is what says the body is over. `getPackedSettings` writes the same
-bytes node does. It skips the warning node prints where `maxHeaderSize`
-overwrites `maxHeaderListSize`, that process warning channel being one this
-compiler does not have, and the divergence is named. `http2.createServer`, the cleartext
-server, is refused by name: h2c is a second protocol path on top of node's
-event-shaped server and no browser speaks it. Node's event-shaped server, whose
-`stream` event carries a duplex, waits on node's own stream classes.
+`node:http2` is node's `http2.js` and `internal/http2/core.js` and `compat.js`
+over a binding in `runtime/http2.c` that is node's `Http2Session` and nothing
+more: nghttp2's state machine, with the socket left to TypeScript. The session
+hands every chunk its socket reads to `receive` and writes whatever `send`
+answers, which is the shape node's own binding has under a `JSStreamSocket`,
+so a TLS socket, a plain one and a `Duplex` a program made are one path. What
+nghttp2 reports while it reads goes to three functions handed over on each
+call rather than kept, `onHeaders`, `onData` and `onEvent`, so the handle
+holds no function and the session that owns it is no cycle through C. A
+stream is a `Duplex`, and its outgoing body is a queue of buffers nghttp2
+pulls from as the flow-control windows allow, so a write never copies and
+never waits on a window the program can see; trailers wait for the queue to
+drain.
+
+The rule that keeps it right is that nothing calls into nghttp2 from inside
+one of nghttp2's own callbacks. A listener that answers a stream from its
+`stream` event runs inside `receive`, so the session marks itself busy and the
+write it asks for waits for `receive` to return; calling `nghttp2_submit_*`
+from inside the callback was a `STREAM_CLOSED` on a 100 KB body.
+
+So the surface is node's whole: `createSecureServer` with ALPN `h2`, cleartext
+`createServer` with prior knowledge, `connect`, `Http2Session` and
+`ServerHttp2Session` with `settings`, `ping` and `goaway`, the ALTSVC and
+ORIGIN frames a server sends and a client reads into `originSet`, `respond`,
+`respondWithFile` and `respondWithFD` with node's `statCheck`, offset, length
+and `onError`, `pushStream` and `additionalHeaders`, the compatibility request
+and response an HTTP/1 handler takes, `constants`, `getDefaultSettings`,
+`getPackedSettings` and `getUnpackedSettings` in the payload's own order. A
+server holds a `net.Server` or a `tls.Server` rather than being one, because
+the typed emitter cannot carry `http2`'s `request` beside `net`'s.
+`tests/conformance/http2.ts`, `http2_settings.ts` and `http2_files.ts` hold it
+against node.
+
+## HTTP/3 and `node:quic`
+
+`node:quic` is node's `internal/quic/quic.js` over `runtime/quic.c`: an
+endpoint is a UDP socket and the sessions it carries, a session is ngtcp2's
+connection under BoringSSL's QUIC TLS, and a session whose ALPN is `h3`
+carries nghttp3 over its streams, so HTTP/3's framing and QPACK are the
+library's and a program sees header blocks and bodies. The endpoint owns the
+one descriptor and hands each datagram to the session its destination
+connection id names, which is the opposite of `runtime/net.c`'s descriptor per
+peer and is why QUIC is a unit of its own rather than a mode of the socket
+layer. Writes are kept until the peer acknowledges them, because QUIC may send
+any byte again, and the same re-entrancy rule as nghttp2's holds: a callback
+records, and the endpoint carries the work on once the library has returned.
+
+Node's official builds leave `node:quic` out, so there is no oracle to run.
+`tests/conformance/quic.ts` is marked as such and checks itself: a raw stream
+echoing a body larger than one flow-control window, and an HTTP/3 request
+answered with a header block, a body and trailers. `curl --http3-only` against
+a server here is the outside check.
 
 ## What the profile says
 
@@ -402,20 +379,14 @@ the C library's copies and wipes another 12. A small table carrying its
 entries and its index inside itself took a page of records 15 per cent faster
 and is in; removing a redundant `memset` from three constructors measured as
 nothing (467,535 against 469,034) and is in as a provably redundant wipe rather
-than a saving. What the call graph points at is per-request allocation on the
-`createServer` path, a fresh `ServerResponse` message, its accumulator and the
-promise `end` settles, where the request message is already reused across a
-connection. Keeping the response on the connection the way `take_req` keeps
-the request is not written, because ownership of a response is not the
-connection's alone and a count wrong either side of the emit is a use after
-free on the busiest path in the runtime.
+than a saving. `node:http`'s server is node's own files over `net.Socket` now
+([network.md](network.md)), and its cost is node's per-chunk stream work
+rather than this server's.
 
 ## What is left
 
-HTTP/3, which is the nghttp2 argument again with ngtcp2 and picotls or quicly,
-plus a UDP path in the poller. It is a larger argument as well: QUIC is its own
-transport rather than a framing over the socket that is here, and it wants a
-connection demultiplexed by connection id over one descriptor, which is the
-opposite of every assumption in `runtime/net.c`. The reviver's `context`.
-Node's event-shaped HTTP/2 server. And the response reuse above, once its
-counts are worked out and measured.
+The reviver's `context`. HTTP/3's `sni` answers every name with the `*`
+identity and refuses a map naming others, and `node:quic`'s session tickets,
+0-RTT and connection migration are not offered. `node:http`'s server reads
+through the socket's `data` event rather than node's `consume`, which is the
+first thing its profile would ask for.

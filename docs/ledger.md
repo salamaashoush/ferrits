@@ -9,13 +9,13 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **5577** built
-- **1109** declared and refused by name
-- **1186** refused, and not in the API table at all
-- **214** on a type that does not exist here
+- **5869** built
+- **1099** declared and refused by name
+- **911** refused, and not in the API table at all
+- **202** on a type that does not exist here
 - **165** on a module this compiler does not implement
-- **791** known to the checker, no probe could call them
-- 9042 members in all
+- **805** known to the checker, no probe could call them
+- 9051 members in all
 
 Every bucket but the first is a compile error naming the member, so the
 contract holds across the whole surface: nothing here is silently absent.
@@ -31,7 +31,7 @@ surface's name. The `tsllvm:` realm is the table's word and is not on this
 axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 `tsllvm:parallel` except the threaded one, and `tsllvm:sql` on preview 1.
 
-### `wasm32-wasip1`: 1917 of 2082 built members compile, 165 refused by name
+### `wasm32-wasip1`: 1915 of 2365 built members compile, 450 refused by name
 
 - `node:child_process`, 10: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
@@ -39,11 +39,11 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:dns/promises`, 13: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
 - `node:fs`, 1: `fs.watch`: WASI has no file notification interface
-- `node:http`, 30: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it
-- `node:http2`, 2: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one
-- `node:https`, 4: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it
+- `node:http`, 42: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:http2`, 247: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:https`, 11: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:net`, 46: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:tls`, 3: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one
+- `node:tls`, 24: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
 - `node:worker_threads`, 15: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `MessagePort`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
@@ -51,7 +51,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebSocket`, 8: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `globals`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip2`: 2038 of 2082 built members compile, 44 refused by name
+### `wasm32-wasip2`: 2321 of 2365 built members compile, 44 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
@@ -62,7 +62,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 4: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip3`: 2038 of 2082 built members compile, 44 refused by name
+### `wasm32-wasip3`: 2321 of 2365 built members compile, 44 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
@@ -73,7 +73,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 4: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip1-threads`: 1939 of 2082 built members compile, 143 refused by name
+### `wasm32-wasip1-threads`: 1937 of 2365 built members compile, 428 refused by name
 
 - `node:child_process`, 10: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
@@ -81,11 +81,11 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:dns/promises`, 13: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
 - `node:fs`, 1: `fs.watch`: WASI has no file notification interface
-- `node:http`, 30: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it
-- `node:http2`, 2: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one
-- `node:https`, 4: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it
+- `node:http`, 42: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:http2`, 247: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:https`, 11: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:net`, 46: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:tls`, 3: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one
+- `node:tls`, 24: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `WebSocket`, 8: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
@@ -1667,31 +1667,24 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `mkdtempDisposable` declared: `fs/promises.mkdtempDisposable` is declared and not built yet
 - `watch` declared: `fs/promises.watch` is declared and not built yet
 
-### `node:http`: 31 of 154 built
+### `node:http`: 42 of 154 built
 
 - `CloseEvent` undeclared: `http.CloseEvent` is not supported
-- `IncomingMessage` no-type: unknown class `IncomingMessage`
+- `IncomingMessage` unclear: this constructor expects at least 1 argument(s), got 0
 - `MessageEvent` undeclared: `http.MessageEvent` is not supported
-- `OutgoingMessage` no-type: unknown class `OutgoingMessage`
-- `ServerResponse` no-type: unknown class `ServerResponse`
+- `ServerResponse` unclear: this constructor expects at least 1 argument(s), got 0
 - `WebSocket` undeclared: `http.WebSocket` is not supported
-- `isValidHeaderName` undeclared: `http.isValidHeaderName` is not supported
-- `isValidHeaderValue` undeclared: `http.isValidHeaderValue` is not supported
-- `setGlobalProxyFromEnv` undeclared: `http.setGlobalProxyFromEnv` is not supported
-- `setMaxIdleHTTPParsers` undeclared: `http.setMaxIdleHTTPParsers` is not supported
-- `websocketMask` undeclared: `http.websocketMask` is not supported
-- `websocketUnmask` undeclared: `http.websocketUnmask` is not supported
-- `node:http.Agent.defaultMaxSockets` undeclared: `number` has no property `defaultMaxSockets`
-- `node:http.Agent.prototype.addRequest` unclear: expected `http.ClientRequest`, found `string`
-- `node:http.Agent.prototype.createConnection` declared: `http.Agent.prototype.createConnection` is declared and not built: the connection an agent opens is the socket layer's, not a function a program supplies
-- `node:http.Agent.prototype.createSocket` undeclared: `http.Agent` has no method `createSocket`
-- `node:http.Agent.prototype.getName` declared: `http.Agent.prototype.getName` is declared and not built: `getName` spells the pool's key for an options object, which is the pool's own business: node's is `host:port:localAddress:family`
-- `node:http.Agent.prototype.keepSocketAlive` unclear: expected `net.Socket`, found `(number) => number`
-- `node:http.Agent.prototype.removeSocket` undeclared: `http.Agent` has no method `removeSocket`
-- `node:http.Agent.prototype.reuseSocket` unclear: expected `net.Socket`, found `string`
-- `node:http.ClientRequest.prototype.clearTimeout` undeclared: `http.ClientRequest` has no method `clearTimeout`
-- `node:http.ClientRequest.prototype.onSocket` undeclared: `http.ClientRequest` has no method `onSocket`
-- `node:http.IncomingMessage.prototype.signal` undeclared: `http.IncomingMessage` has no property `signal`
+- `setGlobalProxyFromEnv` undeclared: `setGlobalProxyFromEnv` is not exported by node:http
+- `websocketMask` unclear: `websocketMask` takes 5..5 argument(s)
+- `websocketUnmask` unclear: expected `{ buffer: ArrayBuffer | SharedArrayBuffer; byteLength: number; byteOffset: number }`, found `string`
+- `node:http.Agent.prototype.addRequest` unclear: `Agent.addRequest` expects 2 argument(s), got 3
+- `node:http.Agent.prototype.createConnection` unclear: `Agent.createConnection` expects 1..2 argument(s), got 3
+- `node:http.Agent.prototype.createSocket` unclear: expected `ClientRequest`, found `string`
+- `node:http.Agent.prototype.keepSocketAlive` unclear: `Agent.keepSocketAlive` expects 1 argument(s), got 3
+- `node:http.Agent.prototype.removeSocket` unclear: `Agent.removeSocket` expects 2 argument(s), got 3
+- `node:http.Agent.prototype.reuseSocket` unclear: `Agent.reuseSocket` expects 2 argument(s), got 3
+- `node:http.ClientRequest.prototype.onSocket` unclear: `ClientRequest.onSocket` expects 1..2 argument(s), got 3
+- `node:http.IncomingMessage.prototype.signal` undeclared: `IncomingMessage` has no property `signal`
 - `node:http.OutgoingMessage.prototype.addTrailers` unclear: no receiver could be written for this surface
 - `node:http.OutgoingMessage.prototype.appendHeader` unclear: no receiver could be written for this surface
 - `node:http.OutgoingMessage.prototype.closed` unclear: no receiver could be written for this surface
@@ -1786,22 +1779,14 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:http.STATUS_CODES.510` unclear: no probe could be written for this name
 - `node:http.STATUS_CODES.511` unclear: no probe could be written for this name
 - `node:http.Server.prototype.Symbol(Symbol.asyncDispose)` unclear: array index must be a number, found `symbol`
-- `node:http.ServerResponse.prototype.assignSocket` unclear: expected `net.Socket`, found `(number) => number`
-- `node:http.ServerResponse.prototype.detachSocket` unclear: expected `net.Socket`, found `(number) => number`
-- `node:http.ServerResponse.prototype.writeContinue` unclear: `writeContinue` takes 0..0 argument(s), got 3
-- `node:http.ServerResponse.prototype.writeEarlyHints` unclear: `writeEarlyHints` takes 1..1 argument(s), got 2
-- `node:http.ServerResponse.prototype.writeInformation` undeclared: `http.ServerResponse` has no method `writeInformation`
-- `node:http.ServerResponse.prototype.writeProcessing` undeclared: `http.ServerResponse` has no method `writeProcessing`
+- `node:http.ServerResponse.prototype.assignSocket` unclear: `ServerResponse.assignSocket` expects 1 argument(s), got 3
+- `node:http.ServerResponse.prototype.detachSocket` unclear: `ServerResponse.detachSocket` expects 1 argument(s), got 3
 
-### `node:http2`: 3 of 316 built
+### `node:http2`: 247 of 316 built
 
-- `Http2ServerRequest` undeclared: `Http2ServerRequest` is not a class
-- `Http2ServerResponse` undeclared: `Http2ServerResponse` is not a class
-- `createSecureServer` declared: `http2.createSecureServer` is declared and not built: node's secure server answers an `EventEmitter` whose `stream` event carries a duplex, which is node's own stream classes rather than anything HTTP/2 needs. `http2.serve(listener, handler, context)` is the same server, taking the handler `http.serve` takes
-- `createServer` declared: `http2.createServer` is declared and not built: cleartext HTTP/2 needs the h2c upgrade dance, which is a second protocol path on top of node's event-shaped server, and no browser speaks it. `http2.serve(listener, handler, context)` is the server here and it is TLS with ALPN `h2`
-- `getUnpackedSettings` declared: `http2.getUnpackedSettings` is declared and not built: node walks the payload and assigns as it goes, so the key order is the order the entries arrived: id 5 before id 1 answers `["maxFrameSize", "headerTableSize"]` and the reverse payload answers the reverse. A shape's field order is fixed when it is interned and `Object.keys` prints it, so no one order is node's for every payload. `getPackedSettings` is the direction that has an answer
-- `performServerHandshake` undeclared: `http2.performServerHandshake` is not supported
-- `sensitiveHeaders` undeclared: `http2.sensitiveHeaders` is not supported
+- `Http2ServerRequest` unclear: `new Http2ServerRequest` expects 3..3 argument(s), got 0
+- `Http2ServerResponse` unclear: `new Http2ServerResponse` expects 2..2 argument(s), got 0
+- `performServerHandshake` unclear: expected `Socket$2`, found `string`
 - `node:http2.Http2ServerRequest.prototype.aborted` unclear: no receiver could be written for this surface
 - `node:http2.Http2ServerRequest.prototype.authority` unclear: no receiver could be written for this surface
 - `node:http2.Http2ServerRequest.prototype.complete` unclear: no receiver could be written for this surface
@@ -1855,272 +1840,25 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:http2.Http2ServerResponse.prototype.writeEarlyHints` unclear: no receiver could be written for this surface
 - `node:http2.Http2ServerResponse.prototype.writeHead` unclear: no receiver could be written for this surface
 - `node:http2.Http2ServerResponse.prototype.writeInformation` unclear: no receiver could be written for this surface
-- `node:http2.constants.DEFAULT_SETTINGS_ENABLE_CONNECT_PROTOCOL` undeclared: `http2.constants` is not supported
-- `node:http2.constants.DEFAULT_SETTINGS_ENABLE_PUSH` undeclared: `http2.constants` is not supported
-- `node:http2.constants.DEFAULT_SETTINGS_HEADER_TABLE_SIZE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.DEFAULT_SETTINGS_INITIAL_WINDOW_SIZE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.DEFAULT_SETTINGS_MAX_CONCURRENT_STREAMS` undeclared: `http2.constants` is not supported
-- `node:http2.constants.DEFAULT_SETTINGS_MAX_FRAME_SIZE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_ACCEPT` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_ACCEPT_CHARSET` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_ACCEPT_ENCODING` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_ACCEPT_LANGUAGE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_ACCEPT_RANGES` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_ACCESS_CONTROL_ALLOW_CREDENTIALS` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_ACCESS_CONTROL_ALLOW_HEADERS` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_ACCESS_CONTROL_ALLOW_METHODS` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_ACCESS_CONTROL_ALLOW_ORIGIN` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_ACCESS_CONTROL_EXPOSE_HEADERS` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_ACCESS_CONTROL_MAX_AGE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_ACCESS_CONTROL_REQUEST_HEADERS` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_ACCESS_CONTROL_REQUEST_METHOD` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_AGE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_ALLOW` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_ALT_SVC` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_AUTHORITY` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_AUTHORIZATION` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_CACHE_CONTROL` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_CONNECTION` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_CONTENT_DISPOSITION` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_CONTENT_ENCODING` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_CONTENT_LANGUAGE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_CONTENT_LENGTH` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_CONTENT_LOCATION` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_CONTENT_MD5` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_CONTENT_RANGE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_CONTENT_SECURITY_POLICY` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_CONTENT_TYPE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_COOKIE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_DATE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_DNT` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_EARLY_DATA` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_ETAG` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_EXPECT` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_EXPECT_CT` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_EXPIRES` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_FORWARDED` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_FROM` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_HOST` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_HTTP2_SETTINGS` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_IF_MATCH` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_IF_MODIFIED_SINCE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_IF_NONE_MATCH` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_IF_RANGE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_IF_UNMODIFIED_SINCE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_KEEP_ALIVE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_LAST_MODIFIED` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_LINK` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_LOCATION` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_MAX_FORWARDS` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_METHOD` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_ORIGIN` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_PATH` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_PREFER` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_PRIORITY` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_PROTOCOL` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_PROXY_AUTHENTICATE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_PROXY_AUTHORIZATION` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_PROXY_CONNECTION` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_PURPOSE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_RANGE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_REFERER` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_REFRESH` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_RETRY_AFTER` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_SCHEME` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_SERVER` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_SET_COOKIE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_STATUS` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_STRICT_TRANSPORT_SECURITY` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_TE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_TIMING_ALLOW_ORIGIN` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_TK` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_TRAILER` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_TRANSFER_ENCODING` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_UPGRADE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_UPGRADE_INSECURE_REQUESTS` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_USER_AGENT` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_VARY` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_VIA` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_WARNING` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_WWW_AUTHENTICATE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_X_CONTENT_TYPE_OPTIONS` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_X_FORWARDED_FOR` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_X_FRAME_OPTIONS` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_HEADER_X_XSS_PROTECTION` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_ACL` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_BASELINE_CONTROL` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_BIND` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_CHECKIN` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_CHECKOUT` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_CONNECT` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_COPY` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_DELETE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_GET` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_HEAD` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_LABEL` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_LINK` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_LOCK` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_MERGE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_MKACTIVITY` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_MKCALENDAR` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_MKCOL` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_MKREDIRECTREF` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_MKWORKSPACE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_MOVE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_OPTIONS` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_ORDERPATCH` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_PATCH` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_POST` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_PRI` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_PROPFIND` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_PROPPATCH` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_PUT` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_REBIND` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_REPORT` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_SEARCH` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_TRACE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_UNBIND` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_UNCHECKOUT` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_UNLINK` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_UNLOCK` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_UPDATE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_UPDATEREDIRECTREF` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP2_METHOD_VERSION_CONTROL` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_ACCEPTED` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_ALREADY_REPORTED` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_BAD_GATEWAY` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_BAD_REQUEST` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_BANDWIDTH_LIMIT_EXCEEDED` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_CONFLICT` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_CONTINUE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_CREATED` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_EARLY_HINTS` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_EXPECTATION_FAILED` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_FAILED_DEPENDENCY` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_FORBIDDEN` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_FOUND` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_GATEWAY_TIMEOUT` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_GONE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_HTTP_VERSION_NOT_SUPPORTED` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_IM_USED` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_INSUFFICIENT_STORAGE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_INTERNAL_SERVER_ERROR` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_LENGTH_REQUIRED` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_LOCKED` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_LOOP_DETECTED` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_METHOD_NOT_ALLOWED` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_MISDIRECTED_REQUEST` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_MOVED_PERMANENTLY` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_MULTIPLE_CHOICES` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_MULTI_STATUS` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_NETWORK_AUTHENTICATION_REQUIRED` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_NON_AUTHORITATIVE_INFORMATION` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_NOT_ACCEPTABLE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_NOT_EXTENDED` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_NOT_FOUND` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_NOT_IMPLEMENTED` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_NOT_MODIFIED` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_NO_CONTENT` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_OK` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_PARTIAL_CONTENT` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_PAYLOAD_TOO_LARGE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_PAYMENT_REQUIRED` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_PERMANENT_REDIRECT` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_PRECONDITION_FAILED` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_PRECONDITION_REQUIRED` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_PROCESSING` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_PROXY_AUTHENTICATION_REQUIRED` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_RANGE_NOT_SATISFIABLE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_REQUEST_HEADER_FIELDS_TOO_LARGE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_REQUEST_TIMEOUT` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_RESET_CONTENT` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_SEE_OTHER` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_SERVICE_UNAVAILABLE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_SWITCHING_PROTOCOLS` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_TEAPOT` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_TEMPORARY_REDIRECT` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_TOO_EARLY` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_TOO_MANY_REQUESTS` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_UNAUTHORIZED` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_UNAVAILABLE_FOR_LEGAL_REASONS` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_UNPROCESSABLE_ENTITY` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_UNSUPPORTED_MEDIA_TYPE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_UPGRADE_REQUIRED` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_URI_TOO_LONG` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_USE_PROXY` undeclared: `http2.constants` is not supported
-- `node:http2.constants.HTTP_STATUS_VARIANT_ALSO_NEGOTIATES` undeclared: `http2.constants` is not supported
-- `node:http2.constants.MAX_INITIAL_WINDOW_SIZE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.MAX_MAX_FRAME_SIZE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.MIN_MAX_FRAME_SIZE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_CANCEL` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_COMPRESSION_ERROR` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_CONNECT_ERROR` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_DEFAULT_WEIGHT` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_ENHANCE_YOUR_CALM` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_ERR_DEFERRED` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_ERR_FRAME_SIZE_ERROR` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_ERR_INVALID_ARGUMENT` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_ERR_NOMEM` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_ERR_STREAM_CLOSED` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_ERR_STREAM_ID_NOT_AVAILABLE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_FLAG_ACK` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_FLAG_END_HEADERS` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_FLAG_END_STREAM` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_FLAG_NONE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_FLAG_PADDED` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_FLAG_PRIORITY` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_FLOW_CONTROL_ERROR` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_FRAME_SIZE_ERROR` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_HCAT_HEADERS` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_HCAT_PUSH_RESPONSE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_HCAT_REQUEST` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_HCAT_RESPONSE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_HTTP_1_1_REQUIRED` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_INADEQUATE_SECURITY` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_INTERNAL_ERROR` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_NO_ERROR` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_NV_FLAG_NONE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_NV_FLAG_NO_INDEX` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_PROTOCOL_ERROR` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_REFUSED_STREAM` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_SESSION_CLIENT` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_SESSION_SERVER` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_SETTINGS_ENABLE_PUSH` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_SETTINGS_HEADER_TABLE_SIZE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_SETTINGS_MAX_FRAME_SIZE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_SETTINGS_TIMEOUT` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_STREAM_CLOSED` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_STREAM_STATE_CLOSED` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_STREAM_STATE_HALF_CLOSED_LOCAL` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_STREAM_STATE_HALF_CLOSED_REMOTE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_STREAM_STATE_IDLE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_STREAM_STATE_OPEN` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_STREAM_STATE_RESERVED_LOCAL` undeclared: `http2.constants` is not supported
-- `node:http2.constants.NGHTTP2_STREAM_STATE_RESERVED_REMOTE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.PADDING_STRATEGY_ALIGNED` undeclared: `http2.constants` is not supported
-- `node:http2.constants.PADDING_STRATEGY_CALLBACK` undeclared: `http2.constants` is not supported
-- `node:http2.constants.PADDING_STRATEGY_MAX` undeclared: `http2.constants` is not supported
-- `node:http2.constants.PADDING_STRATEGY_NONE` undeclared: `http2.constants` is not supported
-- `node:http2.constants.STREAM_OPTION_EMPTY_PAYLOAD` undeclared: `http2.constants` is not supported
-- `node:http2.constants.STREAM_OPTION_GET_TRAILERS` undeclared: `http2.constants` is not supported
+- `node:http2.constants.NGHTTP2_ERR_DEFERRED` undeclared: `object` has no property `NGHTTP2_ERR_DEFERRED`
+- `node:http2.constants.NGHTTP2_ERR_INVALID_ARGUMENT` undeclared: `object` has no property `NGHTTP2_ERR_INVALID_ARGUMENT`
+- `node:http2.constants.NGHTTP2_ERR_NOMEM` undeclared: `object` has no property `NGHTTP2_ERR_NOMEM`
+- `node:http2.constants.NGHTTP2_ERR_STREAM_CLOSED` undeclared: `object` has no property `NGHTTP2_ERR_STREAM_CLOSED`
+- `node:http2.constants.NGHTTP2_ERR_STREAM_ID_NOT_AVAILABLE` undeclared: `object` has no property `NGHTTP2_ERR_STREAM_ID_NOT_AVAILABLE`
+- `node:http2.constants.NGHTTP2_HCAT_HEADERS` undeclared: `object` has no property `NGHTTP2_HCAT_HEADERS`
+- `node:http2.constants.NGHTTP2_HCAT_PUSH_RESPONSE` undeclared: `object` has no property `NGHTTP2_HCAT_PUSH_RESPONSE`
+- `node:http2.constants.NGHTTP2_HCAT_REQUEST` undeclared: `object` has no property `NGHTTP2_HCAT_REQUEST`
+- `node:http2.constants.NGHTTP2_HCAT_RESPONSE` undeclared: `object` has no property `NGHTTP2_HCAT_RESPONSE`
+- `node:http2.constants.NGHTTP2_NV_FLAG_NONE` undeclared: `object` has no property `NGHTTP2_NV_FLAG_NONE`
+- `node:http2.constants.NGHTTP2_NV_FLAG_NO_INDEX` undeclared: `object` has no property `NGHTTP2_NV_FLAG_NO_INDEX`
+- `node:http2.constants.STREAM_OPTION_EMPTY_PAYLOAD` undeclared: `object` has no property `STREAM_OPTION_EMPTY_PAYLOAD`
+- `node:http2.constants.STREAM_OPTION_GET_TRAILERS` undeclared: `object` has no property `STREAM_OPTION_GET_TRAILERS`
 
-### `node:https`: 4 of 14 built
+### `node:https`: 11 of 14 built
 
-- `Server` unclear: `createServer` takes 1..1 argument(s)
-- `createServer` unclear: `createServer` takes its options written out at the call, as `{ cert, key }`
-- `node:https.Agent.prototype.createConnection` declared: `http.Agent.prototype.createConnection` is declared and not built: the connection an agent opens is the socket layer's, not a function a program supplies
-- `node:https.Agent.prototype.getName` declared: `http.Agent.prototype.getName` is declared and not built: `getName` spells the pool's key for an options object, which is the pool's own business: node's is `host:port:localAddress:family`
-- `node:https.Agent.prototype.keepSocketAlive` unclear: expected `net.Socket`, found `(number) => number`
-- `node:https.Server.prototype.Symbol(Symbol.asyncDispose)` no-type: `createServer` takes 1..1 argument(s)
-- `node:https.Server.prototype.close` no-type: `createServer` takes 1..1 argument(s)
-- `node:https.Server.prototype.closeAllConnections` no-type: `createServer` takes 1..1 argument(s)
-- `node:https.Server.prototype.closeIdleConnections` no-type: `createServer` takes 1..1 argument(s)
-- `node:https.Server.prototype.setTimeout` no-type: `createServer` takes 1..1 argument(s)
+- `node:https.Agent.prototype.createConnection` unclear: `Agent$2.createConnection` expects 1..2 argument(s), got 3
+- `node:https.Agent.prototype.keepSocketAlive` unclear: `Agent$2.keepSocketAlive` expects 1 argument(s), got 3
+- `node:https.Server.prototype.Symbol(Symbol.asyncDispose)` unclear: array index must be a number, found `symbol`
 
 ### `node:inspector`: 0 of 25 built
 
@@ -2631,49 +2369,28 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 - `setImmediate` undeclared: `setImmediate` is not exported by node:timers/promises
 
-### `node:tls`: 3 of 44 built
+### `node:tls`: 24 of 44 built
 
-- `CLIENT_RENEG_LIMIT` undeclared: `tls.CLIENT_RENEG_LIMIT` is not supported
-- `CLIENT_RENEG_WINDOW` undeclared: `tls.CLIENT_RENEG_WINDOW` is not supported
-- `DEFAULT_CIPHERS` undeclared: `tls.DEFAULT_CIPHERS` is not supported
-- `DEFAULT_ECDH_CURVE` undeclared: `tls.DEFAULT_ECDH_CURVE` is not supported
-- `DEFAULT_MAX_VERSION` undeclared: `tls.DEFAULT_MAX_VERSION` is not supported
-- `DEFAULT_MIN_VERSION` undeclared: `tls.DEFAULT_MIN_VERSION` is not supported
-- `SecureContext` declared: `SecureContext` is declared but not implemented yet
-- `Server` declared: `tls.createServer` is declared and not built: node's `tls.createServer` answers an `EventEmitter` whose `secureConnection` event carries the socket; `tls.listen` and `server.accept(context)` are that server with the promise shape this module takes, and `https.createServer` is the event-shaped one over HTTP
-- `checkServerIdentity` unclear: `checkServerIdentity` takes the object `getPeerCertificate()` answers, and this is a `string`
-- `connect` unclear: `connect` takes a port, and this is a `string`
-- `convertALPNProtocols` undeclared: `tls.convertALPNProtocols` is not supported
-- `createServer` declared: `tls.createServer` is declared and not built: node's `tls.createServer` answers an `EventEmitter` whose `secureConnection` event carries the socket; `tls.listen` and `server.accept(context)` are that server with the promise shape this module takes, and `https.createServer` is the event-shaped one over HTTP
-- `getCACertificates` undeclared: `tls.getCACertificates` is not supported
-- `getCertificateCompressionAlgorithms` undeclared: `tls.getCertificateCompressionAlgorithms` is not supported
-- `getCiphers` undeclared: `tls.getCiphers` is not supported
-- `setDefaultCACertificates` undeclared: `tls.setDefaultCACertificates` is not supported
-- `node:tls.Server.prototype.addContext` no-type: `tls.createServer` is declared and not built: node's `tls.createServer` answers an `EventEmitter` whose `secureConnection` event carries the socket; `tls.listen` and `server.accept(context)` are that server with the promise shape this module takes, and `https.createServer` is the event-shaped one over HTTP
-- `node:tls.Server.prototype.getTicketKeys` no-type: `tls.createServer` is declared and not built: node's `tls.createServer` answers an `EventEmitter` whose `secureConnection` event carries the socket; `tls.listen` and `server.accept(context)` are that server with the promise shape this module takes, and `https.createServer` is the event-shaped one over HTTP
-- `node:tls.Server.prototype.setSecureContext` no-type: `tls.createServer` is declared and not built: node's `tls.createServer` answers an `EventEmitter` whose `secureConnection` event carries the socket; `tls.listen` and `server.accept(context)` are that server with the promise shape this module takes, and `https.createServer` is the event-shaped one over HTTP
-- `node:tls.Server.prototype.setTicketKeys` no-type: `tls.createServer` is declared and not built: node's `tls.createServer` answers an `EventEmitter` whose `secureConnection` event carries the socket; `tls.listen` and `server.accept(context)` are that server with the promise shape this module takes, and `https.createServer` is the event-shaped one over HTTP
-- `node:tls.TLSSocket.prototype.disableRenegotiation` undeclared: `Promise<TLSSocket>` has no method `disableRenegotiation`
-- `node:tls.TLSSocket.prototype.enableTrace` undeclared: `Promise<TLSSocket>` has no method `enableTrace`
-- `node:tls.TLSSocket.prototype.exportKeyingMaterial` undeclared: `Promise<TLSSocket>` has no method `exportKeyingMaterial`
-- `node:tls.TLSSocket.prototype.getCertificate` undeclared: `Promise<TLSSocket>` has no method `getCertificate`
-- `node:tls.TLSSocket.prototype.getCipher` undeclared: `Promise<TLSSocket>` has no method `getCipher`
-- `node:tls.TLSSocket.prototype.getEphemeralKeyInfo` undeclared: `Promise<TLSSocket>` has no method `getEphemeralKeyInfo`
-- `node:tls.TLSSocket.prototype.getFinished` undeclared: `Promise<TLSSocket>` has no method `getFinished`
-- `node:tls.TLSSocket.prototype.getPeerCertificate` undeclared: `Promise<TLSSocket>` has no method `getPeerCertificate`
-- `node:tls.TLSSocket.prototype.getPeerFinished` undeclared: `Promise<TLSSocket>` has no method `getPeerFinished`
-- `node:tls.TLSSocket.prototype.getPeerX509Certificate` undeclared: `Promise<TLSSocket>` has no method `getPeerX509Certificate`
-- `node:tls.TLSSocket.prototype.getProtocol` undeclared: `Promise<TLSSocket>` has no method `getProtocol`
-- `node:tls.TLSSocket.prototype.getSession` undeclared: `Promise<TLSSocket>` has no method `getSession`
-- `node:tls.TLSSocket.prototype.getSharedSigalgs` undeclared: `Promise<TLSSocket>` has no method `getSharedSigalgs`
-- `node:tls.TLSSocket.prototype.getTLSTicket` undeclared: `Promise<TLSSocket>` has no method `getTLSTicket`
-- `node:tls.TLSSocket.prototype.getX509Certificate` undeclared: `Promise<TLSSocket>` has no method `getX509Certificate`
-- `node:tls.TLSSocket.prototype.isSessionReused` undeclared: `Promise<TLSSocket>` has no method `isSessionReused`
-- `node:tls.TLSSocket.prototype.renegotiate` undeclared: `Promise<TLSSocket>` has no method `renegotiate`
-- `node:tls.TLSSocket.prototype.setKeyCert` undeclared: `Promise<TLSSocket>` has no method `setKeyCert`
-- `node:tls.TLSSocket.prototype.setMaxSendFragment` undeclared: `Promise<TLSSocket>` has no method `setMaxSendFragment`
-- `node:tls.TLSSocket.prototype.setServername` undeclared: `Promise<TLSSocket>` has no method `setServername`
-- `node:tls.TLSSocket.prototype.setSession` undeclared: `Promise<TLSSocket>` has no method `setSession`
+- `checkServerIdentity` unclear: expected `PeerCertificate`, found `(number) => number`
+- `connect` unclear: expected `number | ConnectionOptions`, found `string`
+- `convertALPNProtocols` unclear: expected `string[] | Uint8Array`, found `string`
+- `getCACertificates` undeclared: `getCACertificates` is not exported by node:tls
+- `getCertificateCompressionAlgorithms` undeclared: `getCertificateCompressionAlgorithms` is not exported by node:tls
+- `setDefaultCACertificates` undeclared: `setDefaultCACertificates` is not exported by node:tls
+- `node:tls.Server.prototype.addContext` unclear: `Server$3.addContext` expects 2 argument(s), got 3
+- `node:tls.Server.prototype.setSecureContext` unclear: `Server$3.setSecureContext` expects 1 argument(s), got 3
+- `node:tls.Server.prototype.setTicketKeys` unclear: `Server$3.setTicketKeys` expects 1 argument(s), got 5
+- `node:tls.TLSSocket.prototype.enableTrace` undeclared: `TLSSocket` has no method `enableTrace`
+- `node:tls.TLSSocket.prototype.exportKeyingMaterial` undeclared: `TLSSocket` has no method `exportKeyingMaterial`
+- `node:tls.TLSSocket.prototype.getCertificate` undeclared: `TLSSocket` has no method `getCertificate`
+- `node:tls.TLSSocket.prototype.getFinished` undeclared: `TLSSocket` has no method `getFinished`
+- `node:tls.TLSSocket.prototype.getPeerFinished` undeclared: `TLSSocket` has no method `getPeerFinished`
+- `node:tls.TLSSocket.prototype.getPeerX509Certificate` undeclared: `TLSSocket` has no method `getPeerX509Certificate`
+- `node:tls.TLSSocket.prototype.getSharedSigalgs` undeclared: `TLSSocket` has no method `getSharedSigalgs`
+- `node:tls.TLSSocket.prototype.getTLSTicket` undeclared: `TLSSocket` has no method `getTLSTicket`
+- `node:tls.TLSSocket.prototype.getX509Certificate` undeclared: `TLSSocket` has no method `getX509Certificate`
+- `node:tls.TLSSocket.prototype.renegotiate` unclear: `TLSSocket.renegotiate` expects 2 argument(s), got 5
+- `node:tls.TLSSocket.prototype.setKeyCert` undeclared: `TLSSocket` has no method `setKeyCert`
 
 ### `node:trace_events`: 0 of 2 built
 
@@ -3841,16 +3558,31 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 ### `tsllvm:internal/fd`: 7 of 7 built
 
 
+### `tsllvm:internal/http2_session`: 2 of 2 built
+
+
+### `tsllvm:internal/http_parser`: 1 of 1 built
+
+
 ### `tsllvm:internal/pipe_wrap`: 2 of 2 built
 
 
 ### `tsllvm:internal/process_wrap`: 2 of 2 built
 
 
+### `tsllvm:internal/quic`: 2 of 2 built
+
+
 ### `tsllvm:internal/tcp_wrap`: 1 of 1 built
 
 
+### `tsllvm:internal/tls_wrap`: 2 of 2 built
+
+
 ### `tsllvm:internal/uv`: 5 of 5 built
+
+
+### `tsllvm:internal/ws_upgrade`: 2 of 2 built
 
 
 ### `tsllvm:math`: 1 of 1 built

@@ -2108,8 +2108,8 @@ void ts_ws_on_pong(void *w, void *cb, double mode, const TsElemOps *ops) {
 // a program expects, and its own source is what the rules below were read off
 // rather than its documentation.
 //
-// **It is an `http.Server` with a hook on its upgrade**, not a second accept
-// loop. Everything a connection costs is already paid there: the parser, the
+// **It is `runtime/http.c`'s server with a hook on its upgrade**, not a
+// second accept loop. Everything a connection costs is already paid there: the parser, the
 // request object, the descriptor handover and the record layer. What this adds
 // is three things and no more.
 //
@@ -2153,7 +2153,7 @@ struct TsWsServer {
   // leaves the server itself listening, which is what `ws` does and is the
   // only sensible answer when an HTTP application is serving pages on it.
   int32_t owns_http;
-  // The other servers attached to the same `http.Server`, and which of them
+  // The other servers attached to the same HTTP server, and which of them
   // is taking the handshake being answered.
   //
   // This is what `ws` uses `noServer` and `handleUpgrade` for: one HTTP server
@@ -2496,8 +2496,8 @@ static void ws_srv_step_drop(void *p) {
 }
 
 // The bind, where it failed. A bind that worked has already reported through
-// `ws_server_listening`, which fires from the same place `http.Server`'s own
-// `listening` event does, so there is nothing to do here for one.
+// `ws_server_listening`, which `tsi_http_listening` calls once the socket is
+// bound, so there is nothing to do here for one.
 static void ws_server_bound(void *p) {
   WsSrvStep *st = p;
   TsWsServer *s = st->s;
@@ -2617,7 +2617,7 @@ TsWsServer *ts_ws_server_new(TsString *host, double port, TsString *path,
   // The reference the listening server holds back.
   //
   // A `WebSocketServer` is kept alive by the loop while it is taking upgrades,
-  // exactly as a listening `http.Server` is by the poller. Without this, a
+  // exactly as a listening server is by the poller. Without this, a
   // program whose listeners do not capture it lets go of the last reference at
   // the end of its top-level scope and the port stops answering: every example
   // written so far read `wss.address()` inside a listener, which captured it
@@ -2643,8 +2643,8 @@ TsWsServer *ts_ws_server_new(TsString *host, double port, TsString *path,
 //
 // Nothing is bound here: the server was handed over already listening or about
 // to be, and all this does is take its upgrades. That is also why `close()`
-// leaves it alone, and why `listening` still arrives: the hook fires from the
-// same place `http.Server`'s own event does.
+// leaves it alone, and why `listening` still arrives: the hook fires once
+// the server is bound.
 //
 // Several may attach to one server, which is what `ws` reaches `noServer` and
 // `handleUpgrade` for: the chain is walked in attachment order and the first

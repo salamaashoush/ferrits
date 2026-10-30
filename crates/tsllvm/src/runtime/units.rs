@@ -1033,8 +1033,9 @@ pub const WASIP1_ABSENT: &[(&str, &str)] = &[
 ///
 /// A page opens no socket at all, so the sentence a WASI build gets would be
 /// the wrong reason there; and two of these a page answers another way, which
-/// is what the second half of each line says. `fetch` is built
-/// (`BROWSER_ONLY`), so its unit's name is here for `http.request` alone.
+/// is what the second half of each line says. `fetch` is built over the
+/// page's own (`BROWSER_ONLY`), so `httpc.c` is here as the native client it
+/// stands in for.
 pub const BROWSER_ABSENT: &[(&str, &str)] = &[
     ("net.c", "`node:net`: a page opens no socket, and nothing in a browser lets it"),
     ("stream_wrap.c", "`node:net`'s socket handle: a page opens no socket, and nothing in a browser lets it"),
@@ -1042,8 +1043,8 @@ pub const BROWSER_ABSENT: &[(&str, &str)] = &[
     ("dgram.c", "`node:dgram`: a page opens no socket, and there is no UDP in a browser at all"),
     ("dns.c", "`node:dns`: a page resolves no names; a URL handed to `fetch` is the browser's to resolve"),
     ("tls.c", "`node:tls`: a page opens no socket for it to be a transform on; `https` in a URL is the browser's own"),
-    ("http.c", "`node:http`'s server: a page listens for nothing"),
-    ("httpc.c", "`node:http`'s client: a page opens no socket, and `fetch` there is the page's own"),
+    ("http.c", "`serve`: a page listens for nothing"),
+    ("httpc.c", "`fetch`'s native client: a page opens no socket, and `fetch` there is the page's own"),
     ("http2.c", "`node:http2`: a page opens no socket; the browser speaks HTTP/2 for `fetch` itself"),
     ("quic.c", "`node:quic`: a page opens no UDP socket; the browser speaks HTTP/3 for `fetch` itself"),
     ("ws.c", "`WebSocketServer`: a page listens for nothing; `WebSocket` there is the page's own"),

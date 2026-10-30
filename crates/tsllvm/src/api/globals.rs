@@ -127,9 +127,8 @@ members! {
         // is what lets the header set be built at the call and a name this
         // does not implement be an error naming it.
         //
-        // It is the one entry here that can speak either scheme, the URL
-        // saying which at run time, so a program that calls it links the
-        // record layer and a program that calls `http.request` does not.
+        // It speaks either scheme, the URL saying which at run time, so a
+        // program that calls it links the record layer.
         opt1 fetch(_, _) -> (Promise<Response>) from fetch_ty =
             Lower::Custom(crate::build::lower::httpc::fetch);
 

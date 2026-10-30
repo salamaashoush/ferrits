@@ -334,106 +334,40 @@ machine, with 193 million user instructions against 543: the difference is
 node's per-chunk stream bookkeeping (`afterWrite` and `maybeReadMore` ticks, a
 task and a closure each, `Readable.read`), which is the list above.
 
-Left:
-
-- `BlockList`, `SocketAddress` and node 26's `BoundSocket`;
-  `Server[Symbol.asyncDispose]` read as a value.
-- `tls.createServer` and `secureConnection`, `new TLSSocket(socket)`,
-  `requestCert`, `SNICallback`, `minVersion` and `maxVersion`, `session`
-  resumption offered, `getCiphers` and the constants.
+Left: `BlockList`, `SocketAddress` and node 26's `BoundSocket`, and
+`Server[Symbol.asyncDispose]` read as a value. `node:tls` landed with
+section 5 below.
 
 ## 4. `node:http`
 
-The design, from reading node 26.10's `_http_common.js`, `_http_server.js`
-and `_http_incoming.js` against what `runtime/http.c` already does:
+Landed on 2026-10-30. `lib/node/http.ts` and `lib/node/internal/http/` are
+node's `_http_*.js` files function for function over `net.Socket` and
+`tsllvm:internal/http_parser`, and what they replaced is deleted: the C
+adapter that put `createServer` over `serve`, `ServerResponse`'s accumulator,
+the `req.socket` view in `net.c`, `httpc.c`'s `ClientRequest` and `Agent`, and
+`Ty::HttpServer`, `ServerResponse`, `ClientRequest`, `Agent`, `NetSocket`,
+`TlsSocket` and `TlsServer` with their rows and lowerings. `serve` stays on
+`runtime/http.c` and `fetch` on `runtime/httpc.c`. Left: node's `consume`,
+which feeds the parser below the stream, and `setGlobalProxyFromEnv`, which
+wants a proxy-aware agent and dispatcher.
 
-- **The parser is a handle, as node's `HTTPParser` is.** `runtime/http.c`
-  parses with picohttpparser, re-run over the bytes held for a head and
-  `phr_decode_chunked` for a body, which is incremental already. A
-  `tsllvm:internal/http_parser` handle carries that: `initialize(kind,
-  maxHeaderSize)`, `execute(bytes)` answering what it consumed or node's
-  `HPE_*` code, `finish`, `pause` and `resume`, and four callbacks given once,
-  node's `kOnHeadersComplete(versionMajor, versionMinor, headers, method, url,
-  statusCode, statusMessage, upgrade, shouldKeepAlive)` (its answer saying
-  whether a body follows, as node's does for `HEAD`), `kOnBody(bytes)`,
-  `kOnMessageComplete()` and `kOnExecute`.
-- **`consume` is node's fast path, and is the one here.** node's server hands
-  the socket's handle to the parser (`parser.consume(socket._handle)`) so
-  reads go into the parser in C++ and never through the `Readable`. The
-  stream handle takes a parser the same way: its reads feed `execute` in C,
-  and TypeScript hears a request at `kOnHeadersComplete` and a body chunk at
-  `kOnBody`. That is what keeps a request off the per-chunk stream path
-  measured in section 3, and it is node's structure rather than a second one.
-- **The modules are node's files.** `lib/node/http.ts` with
-  `lib/node/internal/http/` holding `common.ts`, `incoming.ts`,
-  `outgoing.ts`, `server.ts`, `client.ts` and `agent.ts`, ported from
-  `_http_*.js` function for function: `IncomingMessage` a `Readable`,
-  `OutgoingMessage` a `Stream` with node's corked head-then-body writes,
-  `ServerResponse` and `ClientRequest` over it, `Server` a `net.Server`
-  subclass, and `Agent` with its free-socket pool.
-- **What it retires.** `Ty::HttpServer`, `IncomingMessage`,
-  `ServerResponse`, `ClientRequest` and `Ty::NetSocket`, their rows in
-  `crates/tsllvm/src/api/http.rs` and `event.rs`, `build/lower/http.rs`, the
-  `TsWatch` view in `net.c`, and `http.c`'s connection handling and
-  `httpc.c`'s `http.request` half. `serve` and `fetch` move onto the same
-  socket and parser after, so the handler-shaped server is built on what
-  node's is.
-- **The bar.** Every `tests/conformance/http_*` and `tests/extensions/http_*`
-  fixture against node, Express 5.2.1 and Fastify 5.12.1 compiled unchanged,
-  and `benchmarks/todo/soak.sh` and the `performance` group no worse than
-  today's C server.
+## 5. `node:https` and `node:tls`
 
-The members, unchanged from the decision of 2026-10-22:
-
-- `IncomingMessage` a `Readable`, and `ServerResponse`, `ClientRequest` and
-  `OutgoingMessage` `Writable`s, so `pipe` and `pipeline` work on them.
-- The response reaches the wire when node's does: the head at `writeHead`,
-  `flushHeaders` or the first `write`, and each `write`'s chunk as it is
-  written. The one-write path stays for a response whose `end` is its only
-  write, which is the case the soak benchmark measures.
-- `appendHeader`, `setHeaders`, `getRawHeaderNames`, trailers,
-  `writeContinue`, `writeEarlyHints`, `writeProcessing` and
-  `writeInformation`.
-- `Agent` with `maxSockets`, `maxFreeSockets`, `keepAlive`, `timeout` and
-  `scheduling`, `globalAgent`, and `createConnection`, `getName`,
-  `onSocket`, `removeSocket` and `createSocket`.
-- `STATUS_CODES`, `METHODS`, `maxHeaderSize`, `validateHeaderName`,
-  `validateHeaderValue` and `setMaxIdleHTTPParsers`.
-
-## 5. `node:https`
-
-`Agent` and `globalAgent` over TLS, with `createServer`'s whole TLS option
-set from step 3.
+Landed on 2026-10-30: `lib/node/tls.ts` is node's TLS files over the stream
+handle's `startTls`, with SNI through `addContext` and `SNICallback`, client
+sessions and the `session` event, ticket keys and the context options
+[crypto.md](../design/crypto.md) lists; `lib/node/https.ts` is `https.js` over
+it with the agent's session cache. Left: OCSP both ways, a server-side
+session cache, the key log, and node 26's CA-store calls.
 
 ## 6. `node:http2`
 
-- The event-shaped server and client: `createSecureServer`, cleartext
-  `createServer` with h2c (prior knowledge and the `Upgrade` path), and
-  `connect`. `Http2Session` and `ServerHttp2Session` with `settings`,
-  `ping`, `goaway` and `altsvc`; `Http2Stream` as a `Duplex` with
-  `respond`, `respondWithFile`, `respondWithFD`, `pushStream` and
-  `additionalHeaders`.
-- The compatibility API, `Http2ServerRequest` and `Http2ServerResponse`.
-- `constants`, `sensitiveHeaders`, `performServerHandshake`, and
-  `getUnpackedSettings`, whose key order is the payload's order (measured: id
-  5 before id 1 answers `["maxFrameSize", "headerTableSize"]`). The
-  representation has to carry insertion order, which a fixed layout does not.
+Landed on 2026-10-30 over a binding that is node's `Http2Session`, the
+surface [http.md](../design/http.md) lists. Left: nothing named.
 
 ## 7. `node:quic` and HTTP/3
 
-Before vendoring, say what each step costs and wait, as
-`docs/development.md` asks.
-
-- Build the oracle: node 26.10.0 from source with
-  `./configure --experimental-quic` (`configure_quic` in its
-  `configure.py`; it is off without SSL). The clone is
-  `~/Workspace/vendor/node-26.10.0`, shallow at the tag. Its surface is
-  `lib/internal/quic/quic.js`, 186 KB.
-- Vendor ngtcp2 1.25.0 and nghttp3 1.18.0, the versions node pins under
-  `deps/ngtcp2/` (both MIT), and use ngtcp2's BoringSSL crypto backend, which
-  keeps one TLS library in the runtime.
-- Add the poller's UDP path: one descriptor demultiplexed by QUIC connection
-  id, which is the opposite of `runtime/net.c`'s descriptor per peer
-  ([network.md](../design/network.md)).
-- Build `node:quic`'s surface as the oracle answers it, then HTTP/3 on
-  nghttp3.
+Landed on 2026-10-30 over ngtcp2 1.25.0 and nghttp3 1.18.0, the versions node
+pins. Node's official build has no `node:quic`, so the fixture checks itself
+and `curl --http3-only` is the outside check. Left: per-name `sni`, session
+tickets, 0-RTT and migration.

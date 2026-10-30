@@ -31,8 +31,9 @@ ordering rules; `threads.md` is workers as pthreads, what crosses a port, and
 compiling. `modules.md` is resolution, declaration files and cycles. `io.md`,
 `http.md`, `network.md` and `crypto.md` are the runtime a server needs: the
 loop, files, sockets, the HTTP server and the Streams Standard; JSON, the
-request body, `fetch`, HTTP/2; node's event-shaped sockets, WebSockets, SSE and
-`EventTarget`; BoringSSL, TLS as a transform on a socket, zlib-ng and nghttp2.
+request body, `fetch`, HTTP/2 and HTTP/3; node's event-shaped sockets,
+WebSockets, SSE and `EventTarget`; BoringSSL, TLS as a transform on a socket,
+zlib-ng, nghttp2, ngtcp2 and nghttp3.
 `web.md` is the Web platform surface as a surface. `extend.md` is declaration
 merging, and `sqlite.md` and `postgres.md` are the two databases with SQL
 checked while compiling. `ffi.md` and `napi.md` are the two foreign-code

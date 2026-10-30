@@ -29,13 +29,13 @@ compiler tsllvm 0.1.0, surface from node 26.12.1 and bun 1.4.2
                             built  declared  undeclared  no-type  no-module  unclear    all
 ECMAScript                    745        77          20       27          0       83    952
 Web APIs                      224        17          74      124          0      148    587
-node modules and globals     1169        96        1092       63        165      560   3145
-tsllvm: modules              3439       919           0        0          0        0   4358
+node modules and globals     1452        86         817       51        165      574   3145
+tsllvm: modules              3448       919           0        0          0        0   4367
 
-wasm32-wasip1               1917 of 2082 built members compile, 165 refused by name, 0 failed
-wasm32-wasip2               2038 of 2082 built members compile, 44 refused by name, 0 failed
-wasm32-wasip3               2038 of 2082 built members compile, 44 refused by name, 0 failed
-wasm32-wasip1-threads       1939 of 2082 built members compile, 143 refused by name, 0 failed
+wasm32-wasip1               1915 of 2365 built members compile, 450 refused by name, 0 failed
+wasm32-wasip2               2321 of 2365 built members compile, 44 refused by name, 0 failed
+wasm32-wasip3               2321 of 2365 built members compile, 44 refused by name, 0 failed
+wasm32-wasip1-threads       1937 of 2365 built members compile, 428 refused by name, 0 failed
 
 ES2015                    23 of 25 built
 ES2016                     1 of 1 built
@@ -70,9 +70,9 @@ node:events                   22 of 33 built
 node:ffi                       3 of 65 built
 node:fs                      130 of 187 built
 node:fs/promises              29 of 32 built
-node:http                     31 of 154 built
-node:http2                     3 of 316 built
-node:https                     4 of 14 built
+node:http                     42 of 154 built
+node:http2                   247 of 316 built
+node:https                    11 of 14 built
 node:inspector                 0 of 25 built
 node:inspector/promises        0 of 7 built
 node:module                    9 of 33 built
@@ -96,7 +96,7 @@ node:test                     16 of 18 built
 node:test/reporters            0 of 5 built
 node:timers                    3 of 7 built
 node:timers/promises           3 of 4 built
-node:tls                       3 of 44 built
+node:tls                      24 of 44 built
 node:trace_events              0 of 2 built
 node:tty                       1 of 12 built
 node:url                       4 of 19 built
@@ -116,10 +116,15 @@ tsllvm:dom                   131 of 131 built
 tsllvm:dom/raw              1660 of 2551 built
 tsllvm:geometry                8 of 8 built
 tsllvm:internal/fd             7 of 7 built
+tsllvm:internal/http2_session     2 of 2 built
+tsllvm:internal/http_parser     1 of 1 built
 tsllvm:internal/pipe_wrap      2 of 2 built
 tsllvm:internal/process_wrap     2 of 2 built
+tsllvm:internal/quic           2 of 2 built
 tsllvm:internal/tcp_wrap       1 of 1 built
+tsllvm:internal/tls_wrap       2 of 2 built
 tsllvm:internal/uv             5 of 5 built
+tsllvm:internal/ws_upgrade     2 of 2 built
 tsllvm:math                    1 of 1 built
 tsllvm:math/batch              3 of 3 built
 tsllvm:math/colors            27 of 27 built
@@ -258,13 +263,13 @@ a design document.
   HTTP server, the request body and the Streams Standard
   ([design/io.md](design/io.md)).
 - `node:net`, `node:dgram` and `node:dns` on their event surfaces,
-  `http.createServer` as an adapter, `fetch` and `http.request` over one
-  client, WebSockets in the `ws` package's shape, server-sent events and
-  `EventTarget` ([design/network.md](design/network.md),
+  `node:http` and `node:https` as node's own files over `net.Socket`,
+  `fetch` over a client of its own, WebSockets in the `ws` package's shape,
+  server-sent events and `EventTarget` ([design/network.md](design/network.md),
   [design/http.md](design/http.md)).
-- `node:crypto`, Web Crypto, `node:tls`, `node:https`, `node:http2` and
-  `node:zlib` over BoringSSL, nghttp2 and zlib-ng
-  ([design/crypto.md](design/crypto.md)).
+- `node:crypto`, Web Crypto, `node:tls`, `node:http2`, `node:quic` with
+  HTTP/3, and `node:zlib` over BoringSSL, nghttp2, ngtcp2, nghttp3 and zlib-ng
+  ([design/crypto.md](design/crypto.md), [design/http.md](design/http.md)).
 - `node:sqlite` with SQL checked while compiling
   ([design/sqlite.md](design/sqlite.md)), `node:ffi`
   ([design/ffi.md](design/ffi.md)), and Node-API addons linked while compiling
@@ -355,16 +360,12 @@ Each is a compile error naming itself today.
    ([design/threads.md](design/threads.md)).
 8. **`Intl`'s locale matcher** (43 cases of 7,248) and `Intl.Locale`'s seven
    `get*` members ([design/intl.md](design/intl.md)).
-9. **HTTP/3** over ngtcp2 or quicly, which is a UDP path in the poller and a
-   connection demultiplexed by connection id, the opposite of every assumption
-   in the socket layer ([design/http.md](design/http.md)).
-10. **A computed `import()` folded to a bounded set** out of the type checker,
-    and the once-guard that also fixes the dynamic import's ordering divergence
-    ([design/modules.md](design/modules.md)).
-11. **The smaller gaps each document names**: `node:crypto`'s `EVP_PKEY`
-    shapes outside `subtle`, `node:tls`'s `session` and `requestCert`,
-    `fs.watch` on the promise half, a `net.Socket`'s `setNoDelay`
-    family, `dns.resolveCaa` and `resolveNaptr`, the 49 Node-API functions
+9. **A computed `import()` folded to a bounded set** out of the type checker,
+   and the once-guard that also fixes the dynamic import's ordering divergence
+   ([design/modules.md](design/modules.md)).
+10. **The smaller gaps each document names**: `node:crypto`'s `EVP_PKEY`
+    shapes outside `subtle`, `node:tls`'s OCSP, `node:http`'s `consume`,
+    `fs.watch` on the promise half, `dns.resolveCaa` and `resolveNaptr`, the 49 Node-API functions
     that refuse by name, `SQLConnection.begin`, postgres arrays as arrays,
     colour quantisation and bracketed paste in the terminal, the compute
     shaders and a Wayland backend in `tsllvm:raylib`.

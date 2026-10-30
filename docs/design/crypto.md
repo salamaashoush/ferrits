@@ -389,77 +389,98 @@ key's algorithm, which is the stronger statement.
 
 ## TLS is a transform on a socket's byte stream
 
-A TLS socket is the same `TsWatch` a plain one is, with a record layer over its
-bytes rather than a second kind of socket. `runtime/net.c` keeps the
-descriptor, the poller registration and the one-operation-per-direction rule;
-what `runtime/tls.c` adds is a `TsTlsOps` table of `read`, `write`,
-`handshake`, `shutdown` and `release` that the watcher calls instead of `recv`
-and `send`. A socket with no TLS holds a null there and the branch is a load
-and a test. The table is held **by pointer, and `http.c` and `net.c` must not
-name anything in `tls.c`**: both are on every program's path and `tls.c`
-reaches BoringSSL's SSL layer, which is 1.2 MB, so a reference by name would
-put it into every program that opened a plain socket. `http_shut` named
-`ts_tlsctx_drop` for one commit and a `node:zlib` program was 1,377,784 bytes
-rather than 242,808. The tables of function pointers in `runtime/net.h` and on
-`TsHttp` are what keep the two apart, and `TsBodyOps` in `runtime/http.h`
-keeps `httpc.c` out of every server for the same reason.
+A TLS socket is the handle a plain one is, with a record layer over its bytes
+rather than a second kind of socket. `runtime/tls.c` is a `TsTlsOps` table of
+`read`, `write`, `handshake`, `shutdown`, `release`, `pending` and
+`session_ready` that the handle calls instead of `recv` and `send`, and two
+handles hold one: `runtime/stream_wrap.c`'s, under every `net.Socket` and so
+under `node:tls`, and `runtime/net.c`'s `TsWatch`, under `fetch`, a `WebSocket`
+client and `net/promises`. A socket with no TLS holds a null there and the
+branch is a load and a test. The table is held **by pointer, and `http.c`,
+`net.c` and `stream_wrap.c` must not name anything in `tls.c`**: they are on
+every program's path and `tls.c` reaches BoringSSL's SSL layer, which is 1.2
+MB, so a reference by name would put it into every program that opened a plain
+socket. `http_shut` named `ts_tlsctx_drop` for one commit and a `node:zlib`
+program was 1,377,784 bytes rather than 242,808. The tables of function
+pointers in `runtime/net.h` and on `TsHttp` are what keep them apart, and
+`TsBodyOps` in `runtime/http.h` keeps `httpc.c` out of every server for the
+same reason.
 
 The nonblocking contract is the whole of the plumbing. `SSL_read` may need to
 write and `SSL_write` may need to read, because a record is a unit and a
 session ticket can arrive in the middle of either, so an operation carries
 which readiness it is waiting for rather than assuming its own direction:
-`TS_TLS_WANT_READ` and `TS_TLS_WANT_WRITE` map onto the poller and
-`WatchOp::want` in `net.c` is that field. The `close_notify` this side owes is
-sent only if it can go without blocking. A shutdown that would block is
-dropped, because the descriptor is about to close and a peer that misses the
-alert reads an unexpected end of stream, which is what it would read if the
-process had died. Waiting would mean a close that cannot finish.
+`TS_TLS_WANT_READ` and `TS_TLS_WANT_WRITE` map onto the poller. A server's
+handshake can also stop for the program, `TS_TLS_WANT_CERT`, which waits on
+nothing until `SNICallback` answers. The `close_notify` this side owes is sent
+only if it can go without blocking. A shutdown that would block is dropped,
+because the descriptor is about to close and a peer that misses the alert
+reads an unexpected end of stream, which is what it would read if the process
+had died. Waiting would mean a close that cannot finish.
 
-The record layer has three callers and one implementation. The socket layer
-reaches it through `tls.connect`, `tls.listen` and `server.accept(context)`.
-The HTTP server owns its own descriptors and readiness rather than going
-through a `TsWatch`, so `tsi_tls_new` hands it the state and the table and
-none of the socket layer around them, which is what `https.serve` and
-`https.createServer` are. And `runtime/pg.c` is the client version of the same
-call, `tsi_tls_client`: postgres asks for TLS with one eight-byte packet before
-the handshake and then speaks its own protocol underneath, so it needs the
-state and the table and nothing else (see [postgres](postgres.md)). `wss` is a
-fourth by composition, the WebSocket code driving `ts_socket_read` and
-`ts_socket_write` with a record layer under it that no line above the wire
-knows about (see [network](network.md), and
-`tests/extensions/websocket_tls.ts`).
+The record layer has four callers and one implementation. `lib/node/tls.ts`
+puts it under a stream handle with `startTls`, as a client or a server. The
+socket layer's `tsi_tls_connect` is a TCP connect and a handshake chained in
+C, which is what `fetch` and `wss://` open. The handler-shaped server owns its
+own descriptors and readiness, so `tsi_tls_new` hands it the state and the
+table and none of the socket layer around them, which is what `https.serve` is.
+And `runtime/pg.c` is the client version of that call, `tsi_tls_client`:
+postgres asks for TLS with one eight-byte packet before the handshake and then
+speaks its own protocol underneath (see [postgres](postgres.md)).
 
-**What buys all of this is that `https` adds no protocol of its own.**
-`https.serve` is `http.serve` with one more argument, the context: the
-certificate belongs to the listener, every connection it accepts negotiates
-before its first request is read, and nothing above that line knows the
-difference, so a handler written for one runs unchanged under the other.
-`https.createServer({ key, cert })` is node's own spelling of the same server,
-the options read at the call by the lowering `tls.createSecureContext` uses;
-`https.request` and `https.get` are `http`'s client with the scheme choosing
-the connector, `runtime/httpc.c` being the one implementation of both and of
-`fetch` (see [http](http.md)). `tests/extensions/https.ts` and
-`https.reference.ts` beside it are the same program against this surface and
-against node's event-shaped one, and `just conformance` requires the two to
-print the same thing. A program that opens a plain socket links none of the
-SSL layer.
+**`node:tls` is node's own files over that handle.** `lib/node/tls.ts` is
+`internal/tls/wrap.js`, `internal/tls/common.js`, `internal/tls/secure-context.js`
+and `tls.js`: a `TLSSocket` is a `net.Socket` whose handle has the record layer
+under its descriptor, so its bytes are decrypted before `onread` hears them
+and `pipe`, `pipeline` and every `Duplex` rule are the socket's own. `new
+TLSSocket(socket)` takes the plain socket's handle over; `tls.Server` is a
+`net.Server` that wraps each connection, emits `secureConnection` and reports
+a failed handshake as `tlsClientError`; `tls.connect` checks the chain and then
+the name with `checkServerIdentity`, which is node's function ported and a
+program may replace. A chain that did not verify is not a failed handshake,
+because node lets it through and decides afterwards: `authorized` and
+`authorizationError` are read off the verification result, `verifyError()`'s
+code is OpenSSL's constant name and its message OpenSSL 3's sentence, and
+`rejectUnauthorized` is what turns either into a destroyed socket.
 
-**The context is built from values, not from an object.** `createSecureContext`
-reads `cert`, `key`, `ca`, `ALPNProtocols`, `rejectUnauthorized` and
-`servername` at the call, so an option this does not implement is refused
-where it is written rather than ignored. The rule that checks them exists
-because a bare `Opts` with no rule is checked against `unknown`, which widened
-`ALPNProtocols: ["h2"]` into an array of `unknown` cells where the lowering
-read string slots. TLS 1.2 is the floor and 1.3 the ceiling: node's floor is
-1.2 as well and everything below it has been withdrawn. A context carrying a
+`https` adds no protocol of its own. `node:https` is `https.js`: `http`'s
+server over a `tls.Server`, and `http`'s agent connecting through
+`tls.connect`, with `getName` carrying the TLS options so two requests with
+different trust share no socket, and node's session cache, so a second request
+to an origin resumes the first's session. A request with its own
+`checkServerIdentity` is pooled apart and resumes nothing, because a resumed
+session skips the check. `https.serve` is `serve` with a context, the
+certificate belonging to the listener, so a handler written for one runs
+unchanged under the other.
+
+**What the handshake chooses is node's.** A server answers the name the client
+asked for through `addContext` or an asynchronous `SNICallback`: the
+certificate callback pauses the handshake, the program names a context, and
+`SSL_set_SSL_CTX` switches to it before anything is sent. A client offers the
+`session` it is handed, and hears `session` when a server sends a ticket,
+which a TLS 1.3 server does after the handshake: the callback inside
+`SSL_read` only records it, and the handle tells the program once the read has
+returned. On a resumed session a client's `getPeerCertificate()` is empty, as
+node's is, the server having sent no chain. Ticket keys are BoringSSL's own,
+rotated until a program sets its 48 bytes. A context takes `minVersion` and
+`maxVersion` from TLS 1 to 1.3, with node's defaults of 1.2 and 1.3. It takes
+the TLS 1.2 `ciphers` list with node's default and node's tolerance of names it
+does not know, and a list naming only TLS 1.3 suites raises the floor to 1.3,
+as node's does. `ecdhCurve`, `honorCipherOrder`, the `secureOptions` bits
+BoringSSL honours, `sessionIdContext` and `sessionTimeout` are the rest.
+`tests/conformance/tls_sni_session.ts` holds all of it against node.
+
+**The context is built from values, not from an object.** `cert`, `key`, `ca`
+and the ALPN list cross into C as PEM text and a comma-separated string, so
+the C side reads nothing it would have to lay out. A context carrying a
 certificate is a server's and one without is a client's, which is the only
-thing the two differ in. The ALPN list is set on the context and not on the
-connection, because `SSL_new` copies what the context holds and a list set
-afterwards leaves the ClientHello without one. A server picks the first of its
-own that the client offered, which is what BoringSSL does with no callback
-installed. Anything after the leaf in `cert` is the chain the peer needs to
-build a path. `rejectUnauthorized` defaults to true, and turning it off is a
-decision a program has to write down.
+thing the two differ in, so `SecureContext` makes BoringSSL's per side and per
+ALPN list the first time a socket asks and keeps it. The ALPN list is set on
+the context and not on the connection, because `SSL_new` copies what the
+context holds and a list set afterwards leaves the ClientHello without one. A
+server picks the first of its own that the client offered, which is what
+BoringSSL does with no callback installed. Anything after the leaf in `cert`
+is the chain the peer needs to build a path.
 
 **An address literal is not a name.** RFC 6066 says SNI carries a host name and
 never an address, and the certificate check for a literal is against the
@@ -469,8 +490,7 @@ literal failed verification until `X509_VERIFY_PARAM_set1_ip_asc` was the call
 for that case. The name check is not optional where verification is on: without
 it a chain that verifies against the roots but was issued for somebody else is
 accepted, which is the whole of what a man in the middle needs.
-`tls.checkServerIdentity(host, cert)` is the same rule as a function a program
-can run over a certificate it has in hand, RFC 6125 section 6.4 as node
+`tls.checkServerIdentity(host, cert)` is RFC 6125 section 6.4 as node
 implements it. The subject alternative names decide, and the common name is
 read only where the certificate carried no DNS name at all. A leading `*.`
 matches exactly one label, so `*.example.com` covers `a.example.com` and
@@ -492,25 +512,10 @@ the divergences. A machine with no store at all is an error naming that rather
 than a connection that trusts nothing. A program that wants an exact set passes
 `ca`, which replaces the store rather than adding to it. Neither list is then
 consulted and the two engines agree by construction, which is what
-`tests/extensions/tls.ts` does. `tls.rootCertificates` is that store as the
+`tests/conformance/tls.ts` does. `tls.rootCertificates` is that store as the
 PEM texts it is kept in, so a program can hand one straight back as `ca`, and
 an empty array on a machine with none: the question is what is trusted and the
 answer is nothing.
-
-**The surface is the promise-shaped one.** node's own `tls` is an
-`EventEmitter`, and the half that monomorphises is the one `net/promises`
-already takes, so `tls.connect(port, host, options)` answers the handshake
-rather than a socket that has not negotiated, a connection with no session
-being nothing a program can use. `tls.listen` is a plain listener and the
-certificate belongs to `accept`, because a server that answers more than one
-name has a context per name and one listener over all of them. A socket whose
-negotiation failed never reaches the program, the promise rejecting instead,
-which is what stops a server writing a reply into a connection that has no
-session. What the handshake settled is properties, because it is settled once:
-`alpnProtocol`, `authorized` and `authorizationError`, `protocol` and `cipher`
-(node's `getProtocol()` and `getCipher().name`), and `peerSubject` and
-`peerIssuer`. `getSession` answers the ticket bytes a resumption would need,
-empty before the handshake and empty where the peer issued none.
 
 `getPeerCertificate()` is nineteen fields, and how it got built is the lesson
 of asking what node *answers* rather than what its documentation says. It was
@@ -518,11 +523,8 @@ written off as an object whose field set varied per algorithm; read off node,
 every one of the nineteen is an own key on every certificate in one order, and
 only the values differ: `modulus` and `exponent` are strings for an RSA key
 and undefined for an EC one, `asn1Curve` and `nistCurve` the other way round.
-So one interned shape is exact. It is not a record, for the reason
-`http2.getDefaultSettings` is not: `ca` is a boolean and a record's fields are
-every one eight bytes. So `crates/tsllvm/src/build/lower/tls.rs` interns the
-shape at the call and builds it a field at a time, and a program that reads one
-field links one accessor. Every accessor gives its `SSL_get_peer_certificate`
+So one object is exact, and `lib/node/tls.ts` builds it a field at a time from
+one accessor each on the stream handle. Every accessor gives its `SSL_get_peer_certificate`
 reference back, since a program reading nineteen fields would otherwise leak
 nineteen certificates a connection. Each value is node's spelling of OpenSSL's
 printer. A name's attributes are short where OpenSSL has a short name and
@@ -758,6 +760,15 @@ library is taken: `src/` is nghttp2's own client, server and proxy, C++ wanting
 libev, c-ares and a great deal else, and none of it is reachable from the
 entry points `runtime/http2.c` uses.
 
+`node:quic` is ngtcp2 1.25.0 and nghttp3 1.18.0 under MIT, in
+`runtime/vendor/ngtcp2/` and `runtime/vendor/nghttp3/`, the versions node
+pins under its own `deps/`. They are vendored for HTTP/2's reason, a transport
+and a framing rather than a binding, and with ngtcp2's BoringSSL crypto
+backend, which keeps one TLS library in the runtime. Their crypto files are
+renamed so two `shared.c`s do not collide in one archive, and nghttp3's
+`sfparse.h` forwards to nghttp2's, which is the same library at the same
+version. The protocol over them is [http.md](http.md)'s.
+
 `process.versions` reports each of these libraries under its own key the day
 it is linked and not before, because a program reads them to decide whether a
 codec or a cipher is there; node reports `nghttp3` and `ngtcp2` as the empty
@@ -776,28 +787,18 @@ reason is beside the line in `crates/tsllvm/src/api/`.
 - `CryptoKey.prototype.algorithm`: three shapes under one property, above;
   `algorithmName`, `hashName`, `namedCurve` and `length` are the parts that are
   the same question everywhere.
-- `tls.createServer`: node's answers an `EventEmitter` whose `secureConnection`
-  event carries the socket, and `tls.listen` with `server.accept(context)` is
-  that server in the promise shape this module takes; `https.createServer` is
-  the event-shaped one over HTTP, which is the protocol anybody writing this
-  wants.
 - `tls.createSecurePair`: deprecated in node since 0.11, and what it wrapped
   was a BIO pair, a session over two memory buffers rather than a socket.
-- `TLSSocket.prototype.renegotiate`: TLS 1.3 removed renegotiation and 1.2 is
-  this build's floor, so the name has nothing to do on a session that got that
-  far; node's own answers false on a 1.3 session.
 - `SecureContext.prototype.options`: a context here holds no state a program
   can read; node answers the object that was passed in, which is the object the
   caller still has.
-- `https.globalAgent`: node's `Agent` is a pool tuned through `maxSockets` and
-  `keepAlive`; `runtime/httpc.c` keeps the pool and does not take those
-  settings, so an object answering them would report numbers that decided
-  nothing.
-- `getPeerCertificate(true)`: the detailed form adds `issuerCertificate`, a
-  certificate holding a certificate up to a self-signed one that points at
-  itself, and a shape that contains itself is not a type this compiler has. The
-  argument arrives as `boolean` whichever way it was written, so it is refused
-  whole and `getPeerCertificate()` is the flat object.
+- `getPeerCertificate(true)`'s `issuerCertificate`: a certificate holding a
+  certificate up to a self-signed one that points at itself, and a shape that
+  contains itself is not a type this compiler has. The flat object is what
+  either call answers, and a program reading `issuerCertificate` is told the
+  type has no such field.
+- `secureProtocol`: it names an OpenSSL method and BoringSSL has none, so a
+  context given one throws and says to pass `minVersion` and `maxVersion`.
 - A `jwk` key format, a computed algorithm name, an algorithm option the named
   algorithm has no use for, a `zlib` option other than `level` and
   `maxOutputLength`, a second
@@ -830,14 +831,17 @@ third argument the one-shot does not read. `crypto.subtle.digest` with a name ou
 other `subtle` members refuse an unknown algorithm; the runtime fails the work
 item but still runs it, so the program crashes rather than rejects.
 
-`node:tls` has no `session` option to hand a `getSession` ticket back, so
-resumption is read and not offered. There is no `minVersion` or `maxVersion`
-under the fixed 1.2 to 1.3 range, and no `requestCert` for a server that wants
-a client certificate, though a client passing `cert` and `key` presents one.
-There is no `SNICallback`, the per-name context being `accept(context)`'s
-argument instead. `new TLSSocket(socket)` over an existing socket is declared
-and not built, and `getCiphers`, `DEFAULT_MIN_VERSION` and the other constants
-are undeclared. `node:zlib` has no `constants` export and no `params`, `reset` or
+`node:tls` neither staples nor requests OCSP (`requestOCSP`, the server's
+`OCSPRequest`), keeps no server-side session cache of its own (`newSession`,
+`resumeSession`), and writes no key log (`keylog`, `enableTrace`); a ticket is
+the resumption both sides use. `getEphemeralKeyInfo` answers an empty object
+on a client where node names the group, and `setMaxSendFragment` leaves
+BoringSSL's record size alone. A `ciphers` list restricts TLS 1.2 alone:
+BoringSSL's three TLS 1.3 suites are fixed, so a list naming some of them is
+the divergence `tests/conformance/tls_sni_session.ts` does not reach.
+`getCACertificates`, `setDefaultCACertificates` and
+`getCertificateCompressionAlgorithms` are node 26's and not built.
+`node:zlib` has no `constants` export and no `params`, `reset` or
 `close` on its streams; its brotli and zstd families are refused above rather
 than pending, so the six sync and stream names are the whole of what node has
 that a program here cannot spell, and the async `zstdCompress` and the brotli

@@ -869,12 +869,10 @@ not an oversight to route around: TC55's Sockets API proposal is explicit that
 it covers connecting and not listening, and every runtime that serves HTTP
 spells the entry itself, as `Bun.serve`, `Deno.serve` or a default export with
 a `fetch` on it. So `serve` is ours and takes the argument shape those agree
-on. Node's own `createServer` is built as an adapter over it, handing the
-listener a message to read and a response to fill in, with finishing the
-response settling the promise `serve`'s own parking, ordering and batching
-already handle; `fetch` is the client half over the same `Request` and
-`Response`, in `runtime/httpc.c`, and HTTP/2 is `runtime/http2.c` over
-`nghttp2`. All three are [http.md](http.md)'s.
+on. Node's own `createServer` is node's `_http_server.js` over `net.Socket`
+([network.md](network.md)) rather than anything over `serve`; `fetch` is the
+client half over the same `Request` and `Response`, in `runtime/httpc.c`, and
+HTTP/2 is `runtime/http2.c` over `nghttp2`, which are [http.md](http.md)'s.
 
 `new Response(body, { status, headers })` is the standard shape and is built.
 The object is written out at the call and the names are read there, which is

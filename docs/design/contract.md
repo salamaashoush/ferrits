@@ -439,7 +439,7 @@ the answer.
 - TLS trust anchors are the platform's, where node bundles Mozilla's 69,632
   bytes in every binary. A certificate can verify here and not under node
   wherever the two lists differ; `ca` overrides both and then the engines agree
-  by construction. `tests/extensions/tls.ts`.
+  by construction. `tests/conformance/tls.ts`.
 - The resolver's server list is the one place node and bun disagree with each
   other, so there is no answer that matches both. `tests/divergent/dns_servers.ts`.
 - A `Response` body that arrived compressed is delivered as one chunk, having

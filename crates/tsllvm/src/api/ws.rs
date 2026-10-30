@@ -7,7 +7,7 @@
 //! **The event set is closed**, which is what `src/api/event.rs` needs and is
 //! what makes a listener's parameter types decidable: `open`, `message`,
 //! `close` and `error`, and nothing a program can add to. That was checked
-//! rather than assumed, exactly as it was for `http.ClientRequest`.
+//! rather than assumed.
 //!
 //! **Both spellings are built.** `ws`'s hands a `message` listener the bytes
 //! and a flag; the standard's hands it a `MessageEvent` whose `data` is

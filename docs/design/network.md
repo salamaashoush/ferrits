@@ -410,105 +410,68 @@ node 547. `benchmarks/net/run.sh`, a TCP echo through `node:net` with one file
 for all three engines because the surface is node's own on each: tsllvm 201,
 bun 383, node 397. All three scripts run under `just bench`.
 
-## `http.createServer` is an adapter, and its framing is node's
+## `node:http` is node's files over `net.Socket`
 
-`node:http`'s server is genuinely an adapter over `serve`, the handler-shaped
-server [http.md](http.md) describes, and nothing under it is a second server.
-`createServer(listener?)` registers a `request` listener; the listener is
-handed an `IncomingMessage` to read and a `ServerResponse` to fill in, and the
-promise that `end` settles is the one `serve`'s parking, ordering and batching
-already knew how to wait on. The server's events are `request`, `listening`,
-`close`, `error` and `upgrade`; the message's are `data` and `end`, which is
-how node's surface reads a body, with the chunk a `Uint8Array` because node's
-`Buffer` is a subclass of it that is not built and the bytes and the methods
-are the same under the name they actually have. `listen(port, host?, cb?)`
-answers the server so registrations chain, reports the bind through the
-callback or `listening` rather than through what it returns, and hands over no
-reference of its own: the program already holds one. `https.createServer` is
-the same server with a TLS context on it ([crypto.md](crypto.md)).
+`lib/node/http.ts` and `lib/node/internal/http/` are node's `_http_common.js`,
+`_http_incoming.js`, `_http_outgoing.js`, `_http_server.js`,
+`_http_client.js` and `_http_agent.js`, ported function for function at
+26.12.1. `IncomingMessage` is a `Readable`, `OutgoingMessage` a `Stream` with
+node's corked head-then-body writes, `ServerResponse` and `ClientRequest` sit
+on it, `Server` is a `net.Server` whose connections are read through a
+parser, and `Agent` is node's pool, one list of sockets in use and one of free
+ones per origin. So `req.pipe(res)`, `pipeline(req, gunzip, res)` and a
+middleware taking a `Writable` take these, and the bytes on the wire are what
+node's files write because they are those files.
+`tests/extensions/http_server.ts` reads them off a raw socket rather than
+through a client, because a client would hide exactly that.
 
-The framing is node's, which is the part that is easy to get almost right, and
-it is decided the way node decides it even though the bytes leave differently.
-Node's head is on the wire by the time `writeHead` or the first `write`
-returns, so `end(body)` on its own is the only case where the length is known
-when the head goes: it sends a `content-length`. A `write` before `end`, or a
-`writeHead` that named no `content-length`, means the head went out without
-one, so the body is chunked, one chunk per `write`, with the boundaries the
-program made. This server buffers the whole response and sends it in one write
-at `end`, which is what lets a response be one syscall, but `ts_res_head_written`
-and `srv_chunk` in `runtime/http.c` record the same decision at the same moment
-node makes it, so the bytes on the wire are node's. `tests/extensions/http_server.ts`
-reads them off a raw socket rather than through a client, because a client
-would hide exactly that. Two refusals follow from the one-write design and both
-say why. `flushHeaders` has no head to send early, and a no-op would make
-`headersSent` say the head had gone when it had not. `appendHeader` would make
-`getHeader` answer `string | string[]` for that name, a union that would change
-what every other `getHeader` in the program answers, and `setHeader(name, a +
-", " + b)` is the join written where the program means it.
-`setEncoding` on the message is refused for a reason that is this area's.
-It decides the type of the `data` listener's parameter, and that listener was
-compiled before the call runs. `new TextDecoder().decode(chunk)` is the string
-at the point the program wants one. `writeHead` takes all three of node's
-shapes, a status, a status and a reason, and either with an object of headers
-written out at the call.
+The parser is `tsllvm:internal/http_parser`, node's `HTTPParser` binding over
+picohttpparser in `runtime/http_parser.c`. Node registers its callbacks on the
+binding once; here they are the parser class's methods, handed to each
+`execute`, so the C handle holds no function and a socket that owns a parser
+is no cycle through C. A connection's bytes reach it through the socket's
+`data` event. Node's server goes further and hands the socket's handle to the
+parser, so its reads go into the parser in C++ and never through the
+`Readable`; that path is not built here, and it is the first thing the
+per-request profile would ask for.
 
-`req.socket` and `res.socket` are one socket per connection, a view over the
-descriptor the server keeps owning rather than `lib/node/net.ts`'s class: its
-addresses, its options, `setTimeout` and `destroy` are the connection's, its
-`close` fires when the connection goes, and reading, writing, `pause`, `ref`
-and the byte counts are refused by name while compiling, the server owning
-the readiness. That view is the one socket left that is not `net.Socket`, and
-it goes when the server is built on that class. `close()` on the server is node's: no more connections are
-accepted, the idle ones close now and the busy ones once they have answered,
-and `close` fires when the last has gone, which the callback is a one-time
-listener for; `closeAllConnections` and `closeIdleConnections` are the two
-halves as calls. A response's `finish` is its bytes leaving and `close`
-follows, then the request's; a request cut short by its peer reports
-`aborted`, `error` for a listener that asked, and `close`. The `Date` line is
-capitalised, as node writes it. The server's timeouts are node's socket
-timer as a sweep a second over the open connections: an idle keep-alive
-connection is closed after `keepAliveTimeout` and the second of slack node
-adds, which is also what the `Keep-Alive` line advertises; a busy one quiet
-for `timeout` reaches the server's `timeout` listener with its socket, or is
-closed where there is none; and a head or a request past `headersTimeout` or
-`requestTimeout` is answered 408. `connection` is handed the same socket.
-`tests/conformance/http_server_timeouts.ts` holds the four.
+`node:https` is `https.js`: the same server over a `tls.Server`, and the same
+agent connecting through `tls.connect`, with `getName` carrying the TLS
+options so two requests with different trust do not share a socket
+([crypto.md](crypto.md)).
 
-`upgrade` is the event that stops a request being one. The listener is handed
-the request that asked and the `WebSocket` it became, and the connection is
-finished with: the descriptor, the record layer and the bytes read past the
-request all move to `runtime/ws.c`, and `http.c` never looks at a WebSocket
-again. That handover is the whole of the boundary between the two files, and
-the next section is what happens on the other side of it.
+`serve` is the one name on `node:http` and `node:https` that is not node's. It
+is the handler-shaped server [http.md](http.md) describes, `runtime/http.c`'s
+own connections, and the module re-exports it from `tsllvm:internal/http`. A
+`WebSocketServer` given either kind of server as `server` takes its upgrades:
+`serve`'s through the hook `http.c` calls, and node's through `_wsAttach`,
+which hands the socket's descriptor and the bytes read past the request to
+`runtime/ws.c` and lets the `net.Socket` go without closing it.
 
-## The client's two heads
+What this replaced is gone rather than kept beside it: the C adapter that put
+`createServer` over `serve` with a `ServerResponse` accumulating a body, the
+`req.socket` view over a descriptor `http.c` owned, and `httpc.c`'s
+`ClientRequest` and `Agent`, with the `Ty` variants, table rows and lowerings
+each of them had.
 
-`http.request(url, options?)` and `http.get`, and the `https` pair, are node's
-own client: the program is handed a `ClientRequest`, writes into it, ends it,
-and is told the answer through a `response` event carrying an
-`IncomingMessage`, with `error` for a connection that never answered. Those two
-events are the surface's whole set, which is why this needed no general
-emitter and was the first surface to show that it did not. `fetch` is the Web
-one, and `runtime/httpc.c` is the one implementation of both: a request
-writer, a response parser over the same picohttpparser the server reads
-requests with, and a pool keyed on scheme, host and port so a burst is one
-connection rather than one each. What is inside a request and a response is
-[http.md](http.md)'s.
+## `fetch`'s head
 
-The two write different heads and both are node's, read off node 26 through a
-raw socket rather than out of its documentation, because the documentation does
-not say what goes on the wire and a server that echoes what it was sent makes
-every difference observable (`tests/extensions/fetch.ts` is that server).
-`fetch` writes the connection's own fields first and folded, `host` and
-`connection`, then what the program wrote, then its defaults, then
-`content-length` last. Its defaults are four that are skipped where the program
-wrote its own, `accept: */*`, `accept-language: *`, `user-agent: node` and
-`accept-encoding: gzip, deflate`, and one that goes out either way,
-`sec-fetch-mode: cors`; a request that asked for `accept: text/event-stream`
-therefore carries that row and not a second one saying `*/*`, which is the
-case an `EventSource` turned up. `http.request` writes what the program set
-first and then `Host`, `Connection` and `Content-Length` capitalised, and adds
-nothing. Neither order is required by anything; both are what node does.
+`fetch` is `runtime/httpc.c`: a request writer, a response parser over the
+same picohttpparser, and a pool per thread keyed on scheme, host and port so a
+burst is one connection rather than one each. What is inside a request and a
+response is [http.md](http.md)'s.
+
+Its head is node's, read off node 26 through a raw socket rather than out of
+its documentation, because the documentation does not say what goes on the
+wire and a server that echoes what it was sent makes every difference
+observable (`tests/extensions/fetch.ts` is that server). The connection's own
+fields go first and folded, `host` and `connection`, then what the program
+wrote, then the defaults, then `content-length` last. The defaults are four
+that are skipped where the program wrote its own, `accept: */*`,
+`accept-language: *`, `user-agent: node` and `accept-encoding: gzip, deflate`,
+and one that goes out either way, `sec-fetch-mode: cors`; a request that asked
+for `accept: text/event-stream` therefore carries that row and not a second
+one saying `*/*`, which is the case an `EventSource` turned up.
 
 ## WebSockets on the socket layer that exists
 
@@ -930,6 +893,15 @@ truncated answer is `EBADRESP`.
 `node:net`'s `BlockList`, `SocketAddress` and node 26's `BoundSocket` are not
 built, and the ledger has what else is missing.
 
+`node:http`'s parser is fed through the socket's `data` event rather than
+node's `consume`, which reads into the parser below the stream. The `request`
+a `WebSocketServer`'s `connection` listener is handed is the table's
+`IncomingMessage`, the message `runtime/ws.c` made, rather than
+`node:http`'s class, so a listener annotated with the class does not compile.
+`setGlobalProxyFromEnv` wants a proxy-aware agent and dispatcher, and neither
+exists. `http.WebSocket`, `MessageEvent` and `CloseEvent` import by name and do
+not read as values, a builtin class having no value here.
+
 `EventEmitterAsyncResource` and the `EventTarget` halves of `once`, `on` and
 `getEventListeners` are not built; `node:events` is otherwise whole.
 
@@ -953,11 +925,9 @@ node's does by construction rather than by adapter. The builtin streams sit on
 it the way node's sit on theirs: `fs.ReadStream` over `tsllvm:internal/fd`, a
 zlib stream over `tsllvm:internal/zlib`'s engine, and a child's piped
 descriptors and `node:net` itself as `net.Socket` over `runtime/stream_wrap.c`.
-What still holds a socket of its own is `node:http`'s server: `req.socket` is
-a view over the connection `runtime/http.c` owns, the type `Ty::NetSocket`
-with the members a view can answer and the rest refused by name, and it goes
-when the server is built on `net.Socket`, which is
-[the plan](../plans/node-http.md)'s next step.
+`node:http`'s server and client are `net.Socket`s too, so every socket a
+program reaches through node's modules is that class; the connections `serve`
+answers on are `runtime/http.c`'s own, and a program never holds one.
 
 HTTP/3 is [http.md](http.md)'s, and the part of it that is this area's is the
 UDP path: `runtime/dgram.c` opens and polls `SOCK_DGRAM`, so the descriptor
