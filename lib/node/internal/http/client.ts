@@ -8,7 +8,7 @@ import { HTTPParserResponse, ParseError, allocParser, checkIsHttpToken, freePars
 import type { IncomingMessage } from "./incoming.ts";
 import { OutgoingMessage, type OutgoingHttpHeader, type OutgoingHttpHeaders } from "./outgoing.ts";
 import { Agent, connectOptions, globalAgent } from "./agent.ts";
-import type { PeerCertificate, SecureContext } from "../../tls.ts";
+import type { PeerCertificate, SecureContext, SecureVersion } from "../../tls.ts";
 import { connReset } from "./server.ts";
 
 export interface ClientRequestArgs {
@@ -48,8 +48,8 @@ export interface ClientRequestArgs {
   rejectUnauthorized?: boolean | undefined;
   checkServerIdentity?: ((hostname: string, cert: PeerCertificate) => Error | undefined) | undefined;
   ALPNProtocols?: string[] | Uint8Array | undefined;
-  minVersion?: string | undefined;
-  maxVersion?: string | undefined;
+  minVersion?: SecureVersion | undefined;
+  maxVersion?: SecureVersion | undefined;
   secureContext?: SecureContext | undefined;
   session?: Buffer | undefined;
   // What an agent adds to the options it connects with.
@@ -496,7 +496,7 @@ export class ClientRequest extends OutgoingMessage {
       if (this.socket) this.socket.emit("free");
     });
     this.destroyed = true;
-    if (this.res) this.res.socket = null as unknown as Socket;
+    if (this.res) this.res.socket = null;
   }
 
   // What `this.#onSocketClose` does for the request on this socket.

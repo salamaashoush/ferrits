@@ -92,7 +92,10 @@ const knownFields: Map<string, number> = new Map([
 ]);
 
 export class IncomingMessage extends Readable<Buffer> {
-  socket: Socket;
+  // node's declarations say a `Socket`, and node sets it to `null` where a
+  // kept-alive socket goes back to its agent: held as what it is, read as
+  // what the declarations say.
+  #socket: Socket | null;
   #headers: IncomingHttpHeaders | null = null;
   #headersCount = 0;
   rawHeaders: string[] = [];
@@ -120,7 +123,14 @@ export class IncomingMessage extends Readable<Buffer> {
   constructor(socket: Socket | null) {
     super(socket ? { highWaterMark: socket.readableHighWaterMark } : undefined);
     this._readableState.readingMore = true;
-    this.socket = socket as Socket;
+    this.#socket = socket;
+  }
+
+  get socket(): Socket {
+    return this.#socket as Socket;
+  }
+  set socket(value: Socket | null) {
+    this.#socket = value;
   }
 
   get connection(): Socket {
@@ -193,7 +203,7 @@ export class IncomingMessage extends Readable<Buffer> {
       this.aborted = true;
       this.emit("aborted");
     }
-    const socket = this.socket;
+    const socket = this.#socket;
     if (socket && !socket.destroyed && this.aborted) {
       socket.destroy(err ?? undefined);
       const cleanup = finished(socket, (e?: Error | null) => {
