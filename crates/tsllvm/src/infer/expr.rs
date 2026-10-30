@@ -1770,6 +1770,19 @@ impl<'a> Infer<'a> {
                             // `x = "a"; x ?? "b"` is `"a"` however `x` was
                             // declared.
                             narrowed
+                        } else if let Some(h) = hint.map(Ty::inner)
+                            && matches!(h, Ty::Union(_) | Ty::Sum(_))
+                            && !self.compatible(&rt, &narrowed)
+                            && self.compatible(&narrowed, h)
+                            && self.right_within(&l.right, &rt, h)
+                        {
+                            // Two members of the context's union are that
+                            // union, as a conditional's two arms are:
+                            // `name || false` stored into a
+                            // `string | false | null` is one of those and not
+                            // `boolean | string`, which the right's literal
+                            // widened to when it was typed against the left.
+                            h.clone()
                         } else if rt.is_opt() && !narrowed.is_opt() && self.compatible(&narrowed, &rt) {
                             // A right that may be absent leaves the answer
                             // that may be absent too. Taken as the narrowed
@@ -6157,6 +6170,22 @@ impl<'a> Infer<'a> {
     /// `a ?? b` and `a && b` each answer one operand or the other, so where
     /// neither stands in for the other the answer is both. Before there was a
     /// general union that was an error; now it is the type it always was.
+    /// Whether the right of a `||` or `??` is a member of the context's
+    /// union, typed again against it where the left's type widened a
+    /// literal: `false` read against a `string` is a `boolean`.
+    fn right_within(&mut self, right: &'a Expression<'a>, typed: &Ty, union: &Ty) -> bool {
+        if self.compatible(typed, union) {
+            return true;
+        }
+        let mark = self.error_mark();
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let again = self.tc_expr(right, Some(union));
+        self.quiet = quiet;
+        let clean = self.error_mark() == mark;
+        self.rollback_errors(mark);
+        clean && self.compatible(&again, union)
+    }
+
     pub(super) fn either(&mut self, span: Span, a: &Ty, b: &Ty) -> Ty {
         // Two classes in one hierarchy are their nearest common base. A union
         // of them would be a second way to say a relationship the layouts
