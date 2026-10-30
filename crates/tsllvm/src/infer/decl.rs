@@ -3447,6 +3447,21 @@ impl<'a> Infer<'a> {
         let UnionParts { n, mut lits, mut nums, mut members } = u;
         if members.contains(&Ty::Any) { return Ty::Any; }
         Self::normalize_boolean_members(&mut members);
+        // A class beside a class it derives from is the base, which is what
+        // `either` answers for two arms: an instance of either is laid out as
+        // the base and dispatches through its table. Kept as two members, an
+        // aliased test narrowing a `Socket` to `Socket | TLSSocket` left a sum
+        // with no method on it at all.
+        let classes: Vec<String> = members.iter().filter_map(|m| match m {
+            Ty::Class(c) => Some(c.clone()),
+            _ => None,
+        }).collect();
+        if classes.len() > 1 {
+            members.retain(|m| match m {
+                Ty::Class(c) => !classes.iter().any(|b| b != c && crate::infer::Infer::derives_from(&self.a, c, b)),
+                _ => true,
+            });
+        }
         // `symbol` swallows a unique symbol the way `string` swallows a
         // string literal: a symbol beside the type it is one of is that type.
         if members.contains(&Ty::Symbol) {
@@ -13958,8 +13973,6 @@ impl<'a> Infer<'a> {
                     }
                 });
             }
-            "ClientHttp2Session" => return Some(Ty::Http2Session),
-            "Http2SecureServer" => return Some(Ty::Http2Server),
             "TLSSocket" => return Some(Ty::TlsSocket),
             "SecureContext" => return Some(Ty::SecureContext),
             "Hash" => return Some(Ty::Hash),

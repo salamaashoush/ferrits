@@ -1191,6 +1191,17 @@ export class Server extends EventEmitter<ServerEventMap> {
     arg2?: number | (() => void),
     arg3?: () => void,
   ): this {
+    return this._listenAny(arg0, arg1, arg2, arg3);
+  }
+
+  // Every spelling `listen` takes at once, for a server that is a `Server`
+  // inside another one and hands its own arguments on.
+  _listenAny(
+    arg0?: number | string | ListenOptions | (() => void) | null,
+    arg1?: string | number | (() => void),
+    arg2?: number | (() => void),
+    arg3?: () => void,
+  ): this {
     if (this.#handle) throw new NodeError("ERR_SERVER_ALREADY_LISTEN", "Listen method has been called more than once without closing.");
     let options: ListenOptions = {};
     let portGiven = false;

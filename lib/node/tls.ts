@@ -9,7 +9,6 @@
 // passes `ca`.
 import * as net from "./net.ts";
 import type { NetConnectOpts, ServerOpts } from "./net.ts";
-import { Buffer } from "node:buffer";
 import { NodeError, NodeTypeError, invalidArgType, invalidArgValue } from "./internal/errors.ts";
 import { createContext, rootCertificates as systemRoots } from "tsllvm:internal/tls_wrap";
 

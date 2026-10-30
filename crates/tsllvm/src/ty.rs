@@ -389,10 +389,9 @@ pub enum Ty {
     /// settles a promise and this emits, which is the same split `net` and
     /// `net/promises` already are.
     ClientRequest,
+    /// node's `Http2Session` binding, nghttp2's state for one connection,
+    /// which `lib/node/internal/http2/core.ts` builds `node:http2` over.
     Http2Session,
-    /// An HTTP/2 server: a TLS listener, the certificate every connection it
-    /// accepts negotiates with, and the handler each request runs.
-    Http2Server,
     /// node's `binding.Zlib`, the engine under `lib/node/zlib.ts`'s streams:
     /// one library stream written through a step at a time. A program never
     /// names it; `tsllvm:internal/zlib` is lib-only.
@@ -2083,7 +2082,6 @@ impl Ty {
             | Ty::Segments(_)
             | Ty::Controller
             | Ty::Http2Session
-            | Ty::Http2Server
             | Ty::Signal => false,
         }
     }
@@ -2395,8 +2393,7 @@ impl std::fmt::Display for Ty {
             Ty::PgStatement(_) => f.write_str("SQLStatement"),
             Ty::RowIter(e) => write!(f, "Iterator<{e}>"),
             Ty::ClientRequest => f.write_str("http.ClientRequest"),
-            Ty::Http2Session => f.write_str("ClientHttp2Session"),
-            Ty::Http2Server => f.write_str("Http2SecureServer"),
+            Ty::Http2Session => f.write_str("Http2Session"),
             Ty::TlsSocket => f.write_str("TLSSocket"),
             Ty::TlsServer => f.write_str("tls.Server"),
             Ty::SecureContext => f.write_str("SecureContext"),
@@ -2894,8 +2891,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::Session, Some("Session.prototype"), ("ts_sqlite_session_dup", "ts_sqlite_session_drop"), "@ts_elem_sqlite_session"),
     b(Ty::ClientRequest, Some("http.ClientRequest.prototype"), ("ts_creq_dup", "ts_creq_drop"), "@ts_elem_creq"),
     b(Ty::Agent, Some("http.Agent.prototype"), ("ts_agent_dup", "ts_agent_drop"), "@ts_elem_agent"),
-    b(Ty::Http2Session, Some("ClientHttp2Session.prototype"), ("ts_http2_dup", "ts_http2_drop"), "@ts_elem_http2"),
-    b(Ty::Http2Server, Some("Http2SecureServer.prototype"), ("ts_http2_server_dup", "ts_http2_server_drop"), "@ts_elem_http2srv"),
+    b(Ty::Http2Session, Some("Http2Session.prototype"), ("ts_http2_session_dup", "ts_http2_session_drop"), "@ts_elem_http2_session"),
 ];
 
 impl Ty {

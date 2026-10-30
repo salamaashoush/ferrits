@@ -1151,6 +1151,7 @@ impl<'a> Builder<'a> {
             Ty::Zlib => word(self, "Zlib {}"),
             // node's `HTTPParser` binding, the same: its fields are C's.
             Ty::HttpParser => word(self, "HTTPParser {}"),
+            Ty::Http2Session => word(self, "Http2Session {}"),
             other => {
                 return err(
                     self.file,

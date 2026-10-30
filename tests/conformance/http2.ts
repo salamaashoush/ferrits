@@ -1,19 +1,10 @@
-// engines-only: `http2.serve` takes a handler that answers a `Response`, and
-// node's server is an `EventEmitter` whose `stream` event carries a duplex.
-// This is the same program written that way, which is what an engine can run.
+// `node:http2`, both halves: a secure server whose `stream` listener answers
+// each request, and a client session multiplexing requests down one TLS
+// connection, a large body crossing the flow-control windows and a response
+// written in pieces among them.
 //
-// bun-diverges: the two engines order `getDefaultSettings`'s eight keys
-// differently, and the program prints the object, so the order is part of the
-// observable result. bun answers them in the order RFC 9113 numbers the
-// settings, which puts `maxConcurrentStreams` third and `maxHeaderListSize`
-// before `maxHeaderSize`; node answers a different order of its own. The
-// values agree. tsllvm answers node's, which is what the contract names.
-//
-// The reference for `http2.ts`. Every await over there is a listener and a
-// promise built by hand here: a request is a stream that emits `response` and
-// then `data`, the status arrives as a pseudo-header in an object, and the
-// server answers by calling `respond` and then `end`. The output has to be
-// identical, which is what pins the semantics against a real engine.
+// The certificate below is self-signed for `localhost` and inline so the file
+// is the whole case.
 import { createSecureServer, connect, getDefaultSettings } from "node:http2";
 import type { ClientHttp2Session, ServerHttp2Stream } from "node:http2";
 import type { AddressInfo } from "node:net";

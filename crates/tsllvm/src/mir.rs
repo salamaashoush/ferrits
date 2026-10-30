@@ -1875,7 +1875,6 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::RowIter(_)
         | Ty::ClientRequest
         | Ty::Http2Session
-        | Ty::Http2Server
         | Ty::TlsSocket
         | Ty::TlsServer
         | Ty::SecureContext
