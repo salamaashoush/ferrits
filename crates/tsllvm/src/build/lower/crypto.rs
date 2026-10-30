@@ -36,6 +36,25 @@ pub fn update<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     Ok((rv, out, Repr::F64))
 }
 
+pub fn create_private_key<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    pem_key(b, cx, "ts_keyobject_private_str", "ts_keyobject_private")
+}
+
+pub fn create_public_key<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    pem_key(b, cx, "ts_keyobject_public_str", "ts_keyobject_public")
+}
+
+fn pem_key<'a>(b: &mut Builder<'a>, cx: Cx<'a>, string: &'static str, bytes: &'static str) -> R<(RValue, Ty, Repr)> {
+    let Some(e) = arg_at(&cx, 0) else {
+        return err(b.file, cx.span, "this takes the PEM a key is read from");
+    };
+    let (name, want) = data_helper(b, e, string, bytes);
+    let (rv, t, r) = b.expr_as(e, &want, Repr::F64)?;
+    let pem = b.materialise(rv, t, r);
+    let rv = b.rt_call(name, vec![pem], Ty::KeyObject, Repr::F64);
+    Ok((rv, Ty::KeyObject, Repr::F64))
+}
+
 /// `digest()` answers the bytes and `digest(enc)` their spelling.
 pub fn digest<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let recv = cx.receiver(b)?;

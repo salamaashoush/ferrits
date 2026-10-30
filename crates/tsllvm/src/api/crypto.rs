@@ -73,6 +73,11 @@ members! {
             Lower::Custom(crate::build::lower::crypto::generate_key_pair);
         fn createSecretKey(Bytes) -> KeyObject =
             Lower::Rt("ts_keyobject_secret", &[At(0)]);
+        // A key read from PEM, given as a string or its bytes.
+        fn createPrivateKey(_) -> _ from pem_key_ty =
+            Lower::Custom(crate::build::lower::crypto::create_private_key);
+        fn createPublicKey(_) -> _ from pem_key_ty =
+            Lower::Custom(crate::build::lower::crypto::create_public_key);
     }
 
     // The cipher's two halves. They share every helper, being one object;
@@ -239,6 +244,18 @@ members! {
 /// table like every other record.
 fn key_pair_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     record::ty(r, "KeyObjectPair")
+}
+
+/// `createPrivateKey(pem)` and `createPublicKey(pem)`: the PEM as a string or
+/// as its bytes. node's `{ key, format, type, passphrase }` form is not built.
+fn pem_key_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    match r.args() {
+        [one] if matches!(one.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::TypedArray(_)) => Ok(Ty::KeyObject),
+        [_] => Err("a key is read here from PEM, a string or a `Buffer`; node's \
+                    `{ key, format, type, passphrase }` form is not built"
+            .into()),
+        _ => Err("this takes the PEM a key is read from".into()),
+    }
 }
 
 /// What `KeyObject.export` answers, which the `format` option decides.

@@ -1290,7 +1290,7 @@ pub static MODULE_CLASSES: &[(&str, &[&str])] = &[
     ("async_hooks", &["AsyncLocalStorage", "AsyncResource"]),
     ("buffer", &["Blob", "Buffer", "File"]),
     ("console", &["Console"]),
-    ("crypto", &["Hash", "Hmac"]),
+    ("crypto", &["Hash", "Hmac", "KeyObject"]),
     ("dgram", &["Socket"]),
     ("diagnostics_channel", &["Channel"]),
     ("fs", &["Dir", "Dirent", "FSWatcher", "ReadStream", "Stats", "WriteStream"]),

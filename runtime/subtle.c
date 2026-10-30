@@ -28,6 +28,7 @@
 #include "collections.h"
 #include "arraybuffer.h"
 #include "except.h"
+#include "fs.h"
 #include "pool.h"
 #include "text.h"
 
@@ -50,6 +51,7 @@
 #include <openssl/nid.h>
 #include <openssl/rand.h>
 #include <openssl/rsa.h>
+#include <openssl/x509.h>
 
 // ---------------------------------------------------------------- the names
 
@@ -2016,4 +2018,162 @@ TsString *ts_keyobject_export_pem(TsCryptoKey *k) {
   // PEM is base64, dashes and newlines, so its UTF-16 length is its byte
   // length and the scan `tsi_str_alloc` would do has a known answer.
   return tsi_str_own(out, (int64_t)at, (int64_t)at);
+}
+
+// `createPrivateKey` and `createPublicKey` over PEM, which is read back here
+// for the reason it is written here: the DER between two labels, in base64.
+//
+// What no decoder reads is node's error, which is OpenSSL 3's wording rather
+// than BoringSSL's, so a program matching on it matches what node throws.
+[[noreturn]] static void key_unsupported(void) {
+  tsi_throw_coded("Error", "ERR_OSSL_UNSUPPORTED",
+                  "error:1E08010C:DECODER routines::unsupported");
+}
+
+static const char *find_text(const char *s, size_t n, const char *what) {
+  size_t m = strlen(what);
+  for (size_t i = 0; m <= n && i <= n - m; i++)
+    if (memcmp(s + i, what, m) == 0) return s + i;
+  return NULL;
+}
+
+// The DER of the first PEM block in `text`, and the label it carried.
+static uint8_t *pem_block(const char *text, size_t n, char label[64],
+                          size_t *der_len) {
+  const char *p = find_text(text, n, "-----BEGIN ");
+  if (!p) return NULL;
+  p += 11;
+  const char *tail = find_text(p, (size_t)(text + n - p), "-----");
+  if (!tail || tail - p >= 64) return NULL;
+  memcpy(label, p, (size_t)(tail - p));
+  label[tail - p] = '\0';
+  const char *body = tail + 5;
+  char close[96];
+  snprintf(close, sizeof close, "-----END %s-----", label);
+  const char *stop = find_text(body, (size_t)(text + n - body), close);
+  if (!stop) return NULL;
+  size_t m = 0, out_cap = 0;
+  uint8_t *b64 = malloc((size_t)(stop - body) + 1);
+  if (!b64) trap("out of memory reading a key");
+  for (const char *q = body; q < stop; q++)
+    if (*q != '\n' && *q != '\r' && *q != ' ' && *q != '\t') b64[m++] = (uint8_t)*q;
+  uint8_t *der = NULL;
+  if (EVP_DecodedLength(&out_cap, m)) {
+    der = malloc(out_cap ? out_cap : 1);
+    if (!der) trap("out of memory reading a key");
+    if (!EVP_DecodeBase64(der, der_len, out_cap, b64, m)) {
+      free(der);
+      der = NULL;
+    }
+  }
+  free(b64);
+  return der;
+}
+
+static EVP_PKEY *wrap_rsa(RSA *r) {
+  if (!r) return NULL;
+  EVP_PKEY *k = EVP_PKEY_new();
+  if (!k || !EVP_PKEY_assign_RSA(k, r)) {
+    RSA_free(r);
+    EVP_PKEY_free(k);
+    return NULL;
+  }
+  return k;
+}
+
+// PKCS#8, and the two encodings a family writes on its own: PKCS#1 for RSA
+// and SEC 1 for an EC key.
+static EVP_PKEY *parse_private(const char *label, const uint8_t *der,
+                               size_t n) {
+  CBS cbs;
+  CBS_init(&cbs, der, n);
+  EVP_PKEY *k = NULL;
+  if (strcmp(label, "PRIVATE KEY") == 0) {
+    k = EVP_parse_private_key(&cbs);
+  } else if (strcmp(label, "RSA PRIVATE KEY") == 0) {
+    k = wrap_rsa(RSA_parse_private_key(&cbs));
+  } else if (strcmp(label, "EC PRIVATE KEY") == 0) {
+    EC_KEY *e = EC_KEY_parse_private_key(&cbs, NULL);
+    k = e ? EVP_PKEY_new() : NULL;
+    if (k && !EVP_PKEY_assign_EC_KEY(k, e)) {
+      EVP_PKEY_free(k);
+      k = NULL;
+    }
+    if (!k) EC_KEY_free(e);
+  }
+  if (k && CBS_len(&cbs) != 0) {
+    EVP_PKEY_free(k);
+    k = NULL;
+  }
+  return k;
+}
+
+// SPKI, PKCS#1's public form, a certificate's key, and a private key, which
+// node reads as its public half.
+static EVP_PKEY *parse_public(const char *label, const uint8_t *der,
+                              size_t n) {
+  CBS cbs;
+  CBS_init(&cbs, der, n);
+  if (strcmp(label, "PUBLIC KEY") == 0) {
+    EVP_PKEY *k = EVP_parse_public_key(&cbs);
+    if (k && CBS_len(&cbs) != 0) {
+      EVP_PKEY_free(k);
+      return NULL;
+    }
+    return k;
+  }
+  if (strcmp(label, "RSA PUBLIC KEY") == 0) return wrap_rsa(RSA_parse_public_key(&cbs));
+  if (strcmp(label, "CERTIFICATE") == 0) {
+    const uint8_t *p = der;
+    X509 *x = d2i_X509(NULL, &p, (long)n);
+    EVP_PKEY *k = x ? X509_get_pubkey(x) : NULL;
+    X509_free(x);
+    return k;
+  }
+  return parse_private(label, der, n);
+}
+
+static TsCryptoKey *key_from_pem(const char *text, size_t n, int type) {
+  char label[64];
+  size_t der_len = 0;
+  uint8_t *der = pem_block(text, n, label, &der_len);
+  if (!der) key_unsupported();
+  EVP_PKEY *pkey = type == KEY_PRIVATE ? parse_private(label, der, der_len)
+                                       : parse_public(label, der, der_len);
+  free(der);
+  if (!pkey) key_unsupported();
+  int alg = ALG_NONE, curve = NID_undef;
+  switch (EVP_PKEY_id(pkey)) {
+    case EVP_PKEY_RSA: alg = ALG_RSA_PKCS1; break;
+    case EVP_PKEY_EC:
+      alg = ALG_ECDSA;
+      curve = EC_GROUP_get_curve_name(EC_KEY_get0_group(EVP_PKEY_get0_EC_KEY(pkey)));
+      break;
+    case EVP_PKEY_ED25519: alg = ALG_ED25519; break;
+    case EVP_PKEY_X25519: alg = ALG_X25519; break;
+    default:
+      EVP_PKEY_free(pkey);
+      key_unsupported();
+  }
+  TsCryptoKey *k = key_alloc(type, alg);
+  k->pkey = pkey;
+  k->curve = curve;
+  k->extractable = 1;
+  return k;
+}
+
+TsCryptoKey *ts_keyobject_private(TsArray *pem) {
+  return key_from_pem((const char *)pem->data, (size_t)pem->len, KEY_PRIVATE);
+}
+
+TsCryptoKey *ts_keyobject_private_str(TsString *pem) {
+  return key_from_pem(ts_str_flatten(pem), (size_t)pem->len, KEY_PRIVATE);
+}
+
+TsCryptoKey *ts_keyobject_public(TsArray *pem) {
+  return key_from_pem((const char *)pem->data, (size_t)pem->len, KEY_PUBLIC);
+}
+
+TsCryptoKey *ts_keyobject_public_str(TsString *pem) {
+  return key_from_pem(ts_str_flatten(pem), (size_t)pem->len, KEY_PUBLIC);
 }
