@@ -329,7 +329,59 @@ and whether this closed world gives it.
   operation; the sign encoding already makes an unshared value pay nothing,
   because sharing here is explicit. Rejected.
 
-## The decision
+## The rewrite: storage and ownership decided while compiling
+
+Decided 2026-10-30, replacing the tuning of the existing collector below.
+Every reference system that is fast decides at compile time where an object
+lives and who frees it: Rust by ownership and drop, Swift by OSSA and stack
+promotion, Koka and Lean by Perceus with borrow inference and reuse, scriptc
+by result slots, stack objects and region groups, bun by points-to, frame
+allocation and allocation sinking. Counting every reference and finding
+cycles at run time is the fallback for what none of that can place, not the
+model.
+
+**One planner over the MIR.** A whole-program pass after building and
+inlining, before counting, replaces `infer/escape.rs`, `infer/groups.rs` and
+the parameter half of `rc.rs`. It solves allocation-site points-to,
+field-sensitive per layout and closure environment, interprocedurally with a
+summary per body, and from it gives every allocation site one storage class:
+
+1. **Scalar**: never allocated. The fields become locals where every use is
+   a field access after inlining (allocation sinking).
+2. **Frame**: an `alloca` in the frame its lifetime ends in, its fields
+   released with the frame, groups whose cycles pass through it included.
+3. **Slot**: storage the caller passes down, through any chain of calls that
+   answer it, a named local as well as a `new`.
+4. **Region**: a bump block whose lifetime is a frame or an owning object,
+   freed whole. Members carry no count; what they hold outside the region is
+   released when the region goes. A graph built in a loop with cycles among
+   its members is this (parents), and so is a request's graph, owned by the
+   request.
+5. **Unique**: one owner at every point, Rust's `Box`: moved, never counted,
+   freed where its owner drops it.
+6. **Shared**: counted, the only class the runtime counts. Only a shared
+   value of a layout that can cycle is the collector's.
+
+**Ownership across calls** is part of the same pass: borrowed or owned per
+parameter by Lean's fixed point, so a caller's last use moves into a callee
+that keeps it.
+
+**The runtime is reduced to** the size-class allocator with inline fast
+paths, region blocks, counting for the shared class, and a collector for the
+shared cyclic remainder.
+
+**Deleted**: `infer/escape.rs` and `infer/groups.rs`, the `stack_new`,
+`stack_call` and `out_bodies` outputs (the planner rewrites the MIR),
+`mark_borrowed_params` and the parameter rules in `rc.rs`, and the
+trial-deletion machinery the shared cyclic remainder no longer needs.
+
+**Order**: (1) the points-to solver and classes 1 to 3, deleting escape and
+groups; (2) regions; (3) unique ownership and owned parameters; (4) the
+collector cut down to the shared remainder. Each step lands only with
+conformance, `rc`, `leaks`, `sanitize` and `tsan` green, measured on
+`benchmarks/heap/` and the server against scriptc and bun `--aot`.
+
+## The first decision, superseded by the rewrite above
 
 Counting stays, and so does synchronous trial deletion for cycles: both are
 the right family for an ahead-of-time compiler with no stack maps, deterministic
@@ -467,10 +519,12 @@ each step on this branch (scriptc and bun `--aot` for reference):
 
 - trees: 412M, then 275M after M4 (scriptc 246M, bun 216M).
 - parents: 1,223M, then 595M after M0 (524M, 88M).
-- emitter: 8,592M, then 4,950M after M0 (6,367M, 1,184M).
+- emitter: 8,592M, then 4,950M after M0 and 2,879M after M8's frame
+  groups, with no collection run at all (6,367M, 1,184M).
 - passing: 90M, unchanged (30M, 38M).
 - strings: 717M, unchanged (742M, 862M).
-- server: 63.3k, then 59.4k after M0 (11.5k, 18.2k), peak 11 MB flat.
+- server: 63.3k, then 59.4k after M0 and 54.8k after M8 (11.5k, 18.2k),
+  peak 11 MB flat.
 
 What the next three steps are, as measured on those programs:
 
@@ -482,6 +536,15 @@ What the next three steps are, as measured on those programs:
   increment in the callee nor the release that buffered the value happens.
   Only a function every call site of which is direct gets owned parameters;
   one held as a value keeps the borrowed entry.
+- **M8 has landed for a group whose cycles all pass through a frame
+  object** (`infer/groups.rs`): emitter's request and response go in the
+  frame, and counting frees their tables and closures when the frame lets
+  go. It does not reach parents, whose children and grandchildren hold each
+  other on the heap: those cycles survive the frame and would point into
+  it, so the analysis refuses them, as it refuses a ring built in a loop.
+  What reaches them is a region variant of the building body, every
+  allocation of the group into one block freed whole, which is the rest
+  of M8.
 - **M8 is what beats a tracing collector on cyclic garbage.** Trial deletion
   costs something per dead object however it is tuned (about 130 at scriptc's
   best, about 140 here now); bun pays nothing per dead object. A call whose
