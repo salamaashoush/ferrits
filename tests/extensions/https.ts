@@ -6,10 +6,11 @@
 // beside this is the same program against node's own `https`, where the server
 // is an `EventEmitter` and the response is an object filled in by hand.
 //
-// The client half is a raw TLS socket speaking HTTP/1.1 on both sides, so what
-// the pair compares is the server rather than two different clients.
+// The client half is node's own TLS socket speaking HTTP/1.1, the same bytes
+// as the reference's, so what the pair compares is the two servers.
 import { serve } from "node:https";
 import { createSecureContext, connect } from "node:tls";
+import type { TLSSocket } from "node:tls";
 
 // A server's `Request.url` is absolute, as the standard has it; these
 // handlers route on the target the request line carried.
@@ -67,9 +68,16 @@ wIP7C3aoW4wBm2nUHr1UF+OVlTNLZDjBLLWEQNL5VH+lpR+EoRv8xSI8Lh181n1L
 POXvJD7TtmDdRTg91hRiKg==
 -----END PRIVATE KEY-----`;
 
-
 const enc = new TextEncoder();
 const dec = new TextDecoder();
+
+function once<T>(): { promise: Promise<T>; resolve: (v: T) => void } {
+  let resolve!: (v: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
 
 const ctx = createSecureContext({ cert: CERT, key: KEY });
 const server = await serve(0, async (req) => {
@@ -79,23 +87,35 @@ const server = await serve(0, async (req) => {
   });
 }, "127.0.0.1", ctx);
 
-// One request, written by hand so the exchange is the same on both sides.
-async function ask(port: number, request: string): Promise<string> {
-  const s = await connect(port, "127.0.0.1", { ca: CERT, servername: "localhost" });
-  await s.write(enc.encode(request));
-  const buf = new Uint8Array(4096);
+function open(p: number): Promise<TLSSocket> {
+  const w = once<TLSSocket>();
+  const s = connect({ port: p, host: "127.0.0.1", ca: CERT, servername: "localhost" }, () =>
+    w.resolve(s),
+  );
+  return w.promise;
+}
+
+// Everything the socket produces until it ends.
+function drain(s: TLSSocket): Promise<string> {
+  const w = once<string>();
   let text = "";
-  for (;;) {
-    const n = await s.read(buf);
-    if (n === 0) break;
-    text += dec.decode(buf.subarray(0, n));
-  }
-  await s.close();
+  s.on("data", (b: Buffer) => {
+    text += dec.decode(new Uint8Array(b));
+  });
+  s.on("end", () => w.resolve(text));
+  s.on("close", () => w.resolve(text));
+  return w.promise;
+}
+
+async function ask(p: number, request: string): Promise<string> {
+  const s = await open(p);
+  const done = drain(s);
+  s.write(Buffer.from(enc.encode(request)));
+  const text = await done;
+  s.destroy();
   return text;
 }
 
-// The status line, the one header the handler set, and the body. Not every
-// header: the date is the clock and the order is each server's own.
 function report(label: string, raw: string): void {
   const head = raw.slice(0, raw.indexOf("\r\n\r\n"));
   const body = raw.slice(raw.indexOf("\r\n\r\n") + 4);
@@ -112,25 +132,27 @@ report("get:", await ask(server.port,
 report("post:", await ask(server.port,
   "POST /b HTTP/1.1\r\nHost: localhost\r\nContent-Length: 7\r\nConnection: close\r\n\r\npayload"));
 
-// Two requests on one connection, which is what makes the record layer and
-// the keep-alive rule meet.
-const s = await connect(server.port, "127.0.0.1", { ca: CERT, servername: "localhost" });
-await s.write(enc.encode("GET /one HTTP/1.1\r\nHost: localhost\r\n\r\n"));
-const buf = new Uint8Array(4096);
-let first = "";
-while (!first.includes("body=")) {
-  const n = await s.read(buf);
-  if (n === 0) break;
-  first += dec.decode(buf.subarray(0, n));
-}
-await s.write(enc.encode("GET /two HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
-let second = "";
-for (;;) {
-  const n = await s.read(buf);
-  if (n === 0) break;
-  second += dec.decode(buf.subarray(0, n));
-}
+const s = await open(server.port);
+let seen = "";
+const w1 = once<string>();
+const w2 = once<string>();
+let stage = 1;
+s.on("data", (b: Buffer) => {
+  seen += dec.decode(new Uint8Array(b));
+  if (stage === 1 && seen.includes("body=")) {
+    stage = 2;
+    w1.resolve(seen);
+    seen = "";
+  } else if (stage === 2 && seen.includes("body=")) {
+    stage = 3;
+    w2.resolve(seen);
+  }
+});
+s.write(Buffer.from(enc.encode("GET /one HTTP/1.1\r\nHost: localhost\r\n\r\n")));
+const first = await w1.promise;
+s.write(Buffer.from(enc.encode("GET /two HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")));
+const second = await w2.promise;
 console.log("kept alive:", first.includes("target=/one"), second.includes("target=/two"));
-await s.close();
+s.destroy();
 
 await server.close();

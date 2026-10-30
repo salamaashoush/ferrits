@@ -1,14 +1,13 @@
-// engines-only: node's own `tls` is event-shaped and is declared here and not
-// built, so this compiles under an engine and not under this compiler.
+// `node:tls`, written the way node's own documentation writes it: a server
+// from `createServer` whose connections arrive as `secureConnection`, a client
+// from `connect` that hears `secureConnect`, and both reading through `data`.
 //
-// The reference for `tls.ts`: the same program against node's own `tls`, which
-// is event-shaped.
-//
-// What the spelling costs is the point of the pair. Every await over there is
-// a listener and a promise built by hand here: the handshake is a callback,
-// the accept is a `secureConnection` event, and reading a known number of
-// bytes is a `data` listener that counts and unsubscribes. The output has to
-// be identical, which is what pins the semantics against a real engine.
+// The certificate below is self-signed for `localhost`, generated for this file
+// and valid for a hundred years, and inline so the file is the whole case.
+// What it pins is the handshake's outcome as each side reports it, the record
+// layer carrying a write larger than one record, and the two ways a client
+// refuses a server: a name the certificate does not carry, and a root it was
+// not given.
 import { createServer, connect } from "node:tls";
 import type { TLSSocket } from "node:tls";
 

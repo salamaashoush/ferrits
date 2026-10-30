@@ -1,6 +1,5 @@
-// engines-only: `serve` and `node:tls`'s promise-shaped half are this
-// compiler's own, and node's `https.createServer` is declared here and not
-// built, so this compiles under an engine and not under this one.
+// engines-only: this is the reference an engine runs; `https_server.ts` under
+// `tests/conformance/` is the same server compiled here.
 //
 // The reference for `https.ts`: the same server against node's own `https`,
 // where it is an `EventEmitter` and the response is an object filled in by
@@ -96,8 +95,7 @@ function open(p: number): Promise<TLSSocket> {
   return w.promise;
 }
 
-// Everything the socket produces until it ends, which is what a read loop over
-// there gathers one chunk at a time.
+// Everything the socket produces until it ends.
 function drain(s: TLSSocket): Promise<string> {
   const w = once<string>();
   let text = "";

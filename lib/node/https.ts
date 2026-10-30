@@ -1,7 +1,8 @@
 // `node:https`, which is node's `https.js`: `http`'s server over a
 // `tls.Server`, and `http`'s agent connecting through `tls.connect`.
 // `serve` is this compiler's own, the handler-shaped server, and is the
-// table's under `tsllvm:internal/https`.
+// table's under `tsllvm:internal/https` over the context node's
+// `createSecureContext` made.
 import * as tls from "./tls.ts";
 import type { Socket } from "./net.ts";
 import { invalidArgType } from "./internal/errors.ts";
@@ -13,7 +14,18 @@ import type { IncomingMessage } from "./internal/http/incoming.ts";
 import { HttpServerCore, storeHTTPOptions } from "./internal/http/server.ts";
 import type { RequestListener, ServerOptions as HttpServerOptions } from "./internal/http/server.ts";
 
-export { serve } from "tsllvm:internal/https";
+import { serve as serveOver } from "tsllvm:internal/https";
+
+// This compiler's handler-shaped server with node's context: the record layer
+// is the server half of what `createSecureContext` holds.
+export function serve(
+  port: number,
+  handler: (req: Request) => Response | Promise<Response>,
+  host: string,
+  context: tls.SecureContext,
+): ReturnType<typeof serveOver> {
+  return serveOver(port, handler, host, context._native(true, ""));
+}
 
 export interface ServerOptions extends HttpServerOptions, tls.TlsOptions {}
 
