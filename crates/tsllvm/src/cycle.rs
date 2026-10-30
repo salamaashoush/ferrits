@@ -191,8 +191,11 @@ impl Cyclic {
                 .contains_key(&FieldOwner::Closure)
                 .then_some(CHILD_HEAD),
             // A web stream over a source or a sink the program wrote holds
-            // that object's functions, the same way and for the same reason.
-            Ty::ReadableStream(_) | Ty::StreamController(_) | Ty::WritableStream(_) | Ty::WritableController => self
+            // that object's functions, the same way and for the same reason,
+            // and so does a socket's handle, whose callbacks are the
+            // socket's.
+            Ty::ReadableStream(_) | Ty::StreamController(_) | Ty::WritableStream(_) | Ty::WritableController
+            | Ty::StreamWrap => self
                 .id
                 .contains_key(&FieldOwner::Closure)
                 .then_some(CHILD_HEAD),
@@ -585,6 +588,7 @@ impl Graph<'_> {
             | Ty::StreamController(_)
             | Ty::WritableStream(_)
             | Ty::WritableController
+            | Ty::StreamWrap
                 if self.has_closures =>
             {
                 push(FieldOwner::Closure, out)

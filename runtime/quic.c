@@ -328,14 +328,6 @@ static void qs_tell_written(TsQuicSession *s) {
 
 // ------------------------------------------------------------- HTTP/3
 
-static TsString *q_latin1(const uint8_t *p, size_t n) {
-  TsArray *bytes = ts_array_new(1, (int64_t)n, NULL);
-  if (n) memcpy(bytes->data, p, n);
-  TsString *s = ts_buf_to_str(bytes, ts_str_new_lit("latin1"), 0, (double)n);
-  ts_array_drop(bytes);
-  return s;
-}
-
 static int h3_begin_headers(nghttp3_conn *h3, int64_t id, void *user, void *stream_user) {
   (void)h3;
   (void)id;
@@ -357,8 +349,8 @@ static int h3_recv_header(nghttp3_conn *h3, int64_t id, int32_t token, nghttp3_r
   if (!s->block) s->block = ts_array_new(TS_PTR, 0, &ts_elem_str);
   nghttp3_vec n = nghttp3_rcbuf_get_buf(name);
   nghttp3_vec v = nghttp3_rcbuf_get_buf(value);
-  ts_store_ptr(ts_array_push_slot(s->block), q_latin1(n.base, n.len));
-  ts_store_ptr(ts_array_push_slot(s->block), q_latin1(v.base, v.len));
+  ts_store_ptr(ts_array_push_slot(s->block), tsi_latin1_str(n.base, n.len));
+  ts_store_ptr(ts_array_push_slot(s->block), tsi_latin1_str(v.base, v.len));
   return 0;
 }
 
@@ -895,7 +887,6 @@ static void qs_arm(TsQuicSession *s) {
   if (expiry == UINT64_MAX) return;
   TsPromise *t = ts_timer(ms);
   s->timer = t;
-  ts_promise_dup(t);
   ts_quic_session_dup(s);
   tsi_promise_continue(t, qs_timer_fired, s, qs_timer_free);
 }

@@ -339,6 +339,10 @@ static int64_t buf_bound(double v, int64_t len) {
   return (int64_t)v;
 }
 
+TsString *tsi_latin1_str(const uint8_t *p, size_t n) {
+  return byte_decode((const char *)p, (int64_t)n, 0);
+}
+
 TsString *ts_buf_to_str(TsArray *a, TsString *enc, double start, double end) {
   int id = enc_of(enc);
   int64_t s = buf_bound(start, a->len);

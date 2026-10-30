@@ -1191,7 +1191,8 @@ void tsi_stream_wrap_ready(void *tag, int32_t what) {
 
 int32_t tsi_stream_wrap_traced(const void *p) {
   const TsStreamWrap *h = p;
-  return h->onread || h->onwrite || h->onshutdown || h->onconnection || h->onconnect || h->onclose || h->onhandshake;
+  return h->onread || h->onwrite || h->onshutdown || h->onconnection || h->onconnect || h->onclose || h->onhandshake
+         || h->oncert || h->onsession;
 }
 
 void tsi_stream_wrap_trace(void *p, TsTrace *t) {

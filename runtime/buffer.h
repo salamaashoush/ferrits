@@ -25,6 +25,9 @@ TsArray *ts_buf_alloc(double len, double fill);
 TsArray *ts_buf_alloc_unsafe(double len);
 TsArray *ts_buf_from_str(TsString *s, TsString *enc);
 TsString *ts_buf_to_str(TsArray *a, TsString *enc, double start, double end);
+// Bytes as `latin1` reads them, for a caller holding bytes that are not an
+// array: what nghttp2 and nghttp3 hand a header name and value as.
+TsString *tsi_latin1_str(const uint8_t *p, size_t n);
 int64_t ts_buf_byte_length(TsString *s, TsString *enc);
 // `total` is the length to cut the result to, and `given` says whether the
 // caller wrote one: without it the answer is as long as the parts.

@@ -150,14 +150,6 @@ static void h2_event(TsHttp2Session *h, double type, double id, double code, con
   ts_array_drop(bytes);
 }
 
-static TsString *h2_latin1(const uint8_t *p, size_t n) {
-  TsArray *bytes = ts_array_new(1, (int64_t)n, NULL);
-  if (n) memcpy(bytes->data, p, n);
-  TsString *s = ts_buf_to_str(bytes, ts_str_new_lit("latin1"), 0, (double)n);
-  ts_array_drop(bytes);
-  return s;
-}
-
 static int h2_begin_headers(nghttp2_session *ng, const nghttp2_frame *frame, void *user) {
   (void)ng;
   TsHttp2Session *h = user;
@@ -177,8 +169,8 @@ static int h2_header(nghttp2_session *ng, const nghttp2_frame *frame, const uint
   int32_t id = frame->hd.type == NGHTTP2_PUSH_PROMISE ? frame->push_promise.promised_stream_id : frame->hd.stream_id;
   H2Stream *s = h2_stream(h, id, 1);
   if (!s->block) s->block = ts_array_new(TS_PTR, 0, &ts_elem_str);
-  ts_store_ptr(ts_array_push_slot(s->block), h2_latin1(name, namelen));
-  ts_store_ptr(ts_array_push_slot(s->block), h2_latin1(value, valuelen));
+  ts_store_ptr(ts_array_push_slot(s->block), tsi_latin1_str(name, namelen));
+  ts_store_ptr(ts_array_push_slot(s->block), tsi_latin1_str(value, valuelen));
   return 0;
 }
 
