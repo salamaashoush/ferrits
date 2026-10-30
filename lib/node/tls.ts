@@ -78,6 +78,8 @@ export interface CipherNameAndProtocol {
   version: string;
 }
 
+export type SecureVersion = "TLSv1.3" | "TLSv1.2" | "TLSv1.1" | "TLSv1";
+
 export interface SecureContextOptions {
   ca?: Pem | undefined;
   secureProtocol?: string | undefined;
@@ -87,8 +89,8 @@ export interface SecureContextOptions {
   ciphers?: string | undefined;
   ecdhCurve?: string | undefined;
   honorCipherOrder?: boolean | undefined;
-  minVersion?: string | undefined;
-  maxVersion?: string | undefined;
+  minVersion?: SecureVersion | undefined;
+  maxVersion?: SecureVersion | undefined;
   secureOptions?: number | undefined;
   sessionIdContext?: string | undefined;
   sessionTimeout?: number | undefined;

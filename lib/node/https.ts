@@ -40,8 +40,8 @@ export interface AgentOptions extends HttpAgentOptions {
   rejectUnauthorized?: boolean | undefined;
   servername?: string | undefined;
   checkServerIdentity?: ((hostname: string, cert: tls.PeerCertificate) => Error | undefined) | undefined;
-  minVersion?: string | undefined;
-  maxVersion?: string | undefined;
+  minVersion?: tls.SecureVersion | undefined;
+  maxVersion?: tls.SecureVersion | undefined;
   secureContext?: tls.SecureContext | undefined;
 }
 

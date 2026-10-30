@@ -1,3 +1,5 @@
+// tsc-diverges: TS2339 -- `agent._sessionCache` is the field node's `https.Agent`
+// keeps its sessions in, which its declarations leave out.
 // `node:tls`'s choices a handshake makes before any byte of data: the
 // certificate a server answers a name with, through `addContext` and through
 // an asynchronous `SNICallback`; a client resuming the session it was handed,
@@ -7,7 +9,7 @@
 // The two certificates are self-signed for `alpha.test` and `beta.test`,
 // generated for this file and valid for a hundred years.
 import { createServer, connect, createSecureContext } from "node:tls";
-import type { TLSSocket } from "node:tls";
+import type { SecureVersion, TLSSocket } from "node:tls";
 import * as https from "node:https";
 
 const ALPHA_CERT = `-----BEGIN CERTIFICATE-----
@@ -107,8 +109,8 @@ TdWe8NsU5i6sKTrfR2y9iA0=
 
 interface Dial {
   session?: Buffer;
-  maxVersion?: string;
-  minVersion?: string;
+  maxVersion?: SecureVersion;
+  minVersion?: SecureVersion;
 }
 
 function subjectOf(s: TLSSocket): string {
@@ -211,7 +213,8 @@ function pooled(): Promise<void> {
 
 function refused(): void {
   try {
-    createSecureContext({ minVersion: "TLSv0" });
+    const bogus: string = "TLSv0";
+    createSecureContext({ minVersion: bogus as SecureVersion });
   } catch (e) {
     console.log((e as NodeJS.ErrnoException).code, (e as Error).message);
   }
