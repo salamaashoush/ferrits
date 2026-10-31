@@ -1190,7 +1190,7 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis
             }
         }
     }
-    body_regions(bodies, sums, &index, &mut variants, &mut pending);
+    body_regions(bodies, sums, a, &index, &mut variants, &mut pending);
     while let Some(bare) = pending.pop() {
         let Some(&fi) = index.get(&bare) else { continue };
         let mut v = bodies[fi].clone();
@@ -1221,8 +1221,9 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis
                     let StmtKind::Assign(place, rv) = &st.kind else { continue };
                     let n = Node::Site(b as BlockId, i);
                     let single = matches!(place, Place::Local(l) if counts[*l as usize] == 1);
-                    let splits = matches!(rv, RValue::New { .. } | RValue::Object { .. } | RValue::Array { .. });
-                    if allocates(rv) && member(n) && (single || splits) {
+                    let splits = stored_ty(a, &v, place, rv).is_some();
+                    let makes = allocates(rv);
+                    if makes && member(n) && (single || splits) {
                         placed.insert(n);
                     }
                 }
@@ -1258,9 +1259,12 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis
                     },
                 };
                 // What the callee leaves inside an argument has to be the
-                // region's too, so every argument it fills has to be.
+                // region's too: a member, or one of this variant's own
+                // parameters, which every region call site fills only with
+                // members and frame objects.
                 let fills_members = args.iter().enumerate().all(|(j, a)| {
-                    !Summary::flag(&s.fills, j) || w.of(a).iter().all(|&n| member(n))
+                    !Summary::flag(&s.fills, j)
+                        || w.of(a).iter().all(|&n| member(n) || matches!(n, Node::Param(_) | Node::ParamInside(_)))
                 });
                 if fills_members {
                     calls.push(site);
@@ -1287,12 +1291,7 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis
                 // is what names the region the allocation goes into.
                 _ => {
                     let StmtKind::Assign(place, rv) = v.blocks[b as usize].stmts[i].kind.clone() else { continue };
-                    let ty = match &rv {
-                        RValue::New { class, .. } => crate::ty::Ty::Class(class.clone()),
-                        RValue::Object { shape, .. } => crate::ty::Ty::Shape(*shape),
-                        RValue::Array { elem, .. } => crate::ty::Ty::Array(std::sync::Arc::new(elem.clone())),
-                        _ => continue,
-                    };
+                    let Some(ty) = stored_ty(a, &v, &place, &rv) else { continue };
                     let tmp = v.new_temp(ty, crate::ty::Repr::F64);
                     let span = v.blocks[b as usize].stmts[i].span;
                     v.blocks[b as usize].stmts[i] = Stmt::new(StmtKind::Assign(Place::Local(tmp), rv), span);
@@ -1335,6 +1334,7 @@ fn allocates(rv: &RValue) -> bool {
 fn body_regions(
     bodies: &mut [Body],
     sums: &HashMap<String, Summary>,
+    a: &Analysis,
     index: &HashMap<String, usize>,
     variants: &mut HashMap<String, String>,
     pending: &mut Vec<String>,
@@ -1364,16 +1364,20 @@ fn body_regions(
                     })
                 })
                 .collect();
-            let mut members: Vec<(BlockId, usize, LocalId)> = Vec::new();
+            let mut members: Vec<(BlockId, usize, Option<LocalId>)> = Vec::new();
             for (b, blk) in body.blocks.iter().enumerate() {
                 if loops.contains(&(b as BlockId)) {
                     continue;
                 }
                 for (i, st) in blk.stmts.iter().enumerate() {
-                    let StmtKind::Assign(Place::Local(l), rv) = &st.kind else { continue };
+                    let StmtKind::Assign(place, rv) = &st.kind else { continue };
                     let n = Node::Site(b as BlockId, i);
-                    if allocates(rv) && !gone.contains(&n) && !body.locals[*l as usize].borrows.is_some() {
-                        members.push((b as BlockId, i, *l));
+                    let kept = matches!(place, Place::Local(l) if body.locals[*l as usize].borrows.is_some());
+                    if allocates(rv) && !gone.contains(&n) && !kept && stored_ty(a, body, place, rv).is_some() {
+                        members.push((b as BlockId, i, match place {
+                            Place::Local(l) => Some(*l),
+                            _ => None,
+                        }));
                     }
                 }
             }
@@ -1443,11 +1447,11 @@ fn body_regions(
         let mut members = members;
         members.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
         for (b, i, l) in members {
-            let l = if defs[l as usize] == 1 {
+            let l = if let Some(l) = l.filter(|l| defs[*l as usize] == 1) {
                 l
             } else {
                 let StmtKind::Assign(place, rv) = body.blocks[b as usize].stmts[i].kind.clone() else { continue };
-                let ty = body.locals[l as usize].ty.clone();
+                let Some(ty) = stored_ty(a, body, &place, &rv) else { continue };
                 let tmp = body.new_temp(ty, crate::ty::Repr::F64);
                 let span = body.blocks[b as usize].stmts[i].span;
                 body.blocks[b as usize].stmts[i] = Stmt::new(StmtKind::Assign(Place::Local(tmp), rv), span);
@@ -1767,4 +1771,26 @@ fn stores_into(body: &Body, w: &Walk<'_>, sums: &HashMap<String, Summary>, graph
         }
     }
     false
+}
+
+/// The type of what an allocation statement makes, from the rvalue where it
+/// says, else from the place it is stored into.
+fn stored_ty(a: &Analysis, body: &Body, place: &Place, rv: &RValue) -> Option<crate::ty::Ty> {
+    use crate::ty::Ty;
+    match rv {
+        RValue::New { class, .. } => return Some(Ty::Class(class.clone())),
+        RValue::Object { shape, .. } => return Some(Ty::Shape(*shape)),
+        RValue::Array { elem, .. } => return Some(Ty::Array(std::sync::Arc::new(elem.clone()))),
+        _ => {}
+    }
+    match place {
+        Place::Local(l) => Some(body.locals[*l as usize].ty.clone()),
+        Place::Field { owner: FieldOwner::Class(c), index, .. } => {
+            a.classes.get(c).and_then(|i| i.fields.get(*index as usize)).map(|f| f.ty.clone())
+        }
+        Place::Field { owner: FieldOwner::Shape(s), index, .. } => {
+            a.shapes.get(*s as usize).and_then(|i| i.fields.get(*index as usize)).map(|f| f.ty.clone())
+        }
+        _ => None,
+    }
 }

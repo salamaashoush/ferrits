@@ -379,7 +379,7 @@ impl Bits {
         Bits(vec![0; n.div_ceil(64)])
     }
     fn get(&self, i: u32) -> bool {
-        self.0[(i / 64) as usize] >> (i % 64) & 1 != 0
+        (self.0[(i / 64) as usize] >> (i % 64)) & 1 != 0
     }
     fn set(&mut self, i: u32) {
         self.0[(i / 64) as usize] |= 1 << (i % 64);
