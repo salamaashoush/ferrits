@@ -79,7 +79,7 @@ fn returned_param(body: &Body) -> Option<usize> {
         return None;
     }
     let ret = &body.ret.0;
-    if !rc_managed(ret) || !crate::rc::runtime_counts(ret) {
+    if !rc_managed(ret) || !crate::own::table::runtime_counts(ret) {
         return None;
     }
     let written = written(body);

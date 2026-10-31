@@ -292,7 +292,7 @@ pub fn run(body: &mut Body, strings: &mut Vec<String>, ptr_bytes: u64) {
                     changed |= facts[*l as usize].merge(value);
                 }
             }
-            if let Some(l) = crate::rc::terminator_writes(&block.term) {
+            if let Some(l) = crate::mir::terminator_writes(&block.term) {
                 let value = match &block.term {
                     Term::Call { func: Callee::Runtime(name), args, .. } => runtime(name, args, &facts, strings),
                     _ => Err(Fact::Unknown),
@@ -324,14 +324,14 @@ pub fn run(body: &mut Body, strings: &mut Vec<String>, ptr_bytes: u64) {
             pruned = true;
         }
     }
-    if pruned { crate::rc::clear_unreachable(body); }
+    if pruned { crate::mir::clear_unreachable(body); }
     loop {
         let mut read = vec![false; facts.len()];
         for block in &body.blocks {
             for stmt in &block.stmts {
-                for l in crate::rc::statement_effects(&stmt.kind).0 { read[l as usize] = true; }
+                for l in crate::mir::statement_effects(&stmt.kind).0 { read[l as usize] = true; }
             }
-            for l in crate::rc::terminator_reads(&block.term) { read[l as usize] = true; }
+            for l in crate::mir::terminator_reads(&block.term) { read[l as usize] = true; }
         }
         let mut changed = false;
         let locals = &body.locals;

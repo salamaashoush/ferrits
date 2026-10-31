@@ -1317,7 +1317,7 @@ impl TypeRelation<'_> {
             // `counting_ops` names no pair for either, so without this
             // `{ kind: "x" }` read under `<const T>` shared no slot with the
             // `{ kind: string }` it is one of.
-            _ => crate::rc::counting_ops(&g.widen_lits()) == crate::rc::counting_ops(&w.widen_lits()),
+            _ => crate::own::table::counting_ops(&g.widen_lits()) == crate::own::table::counting_ops(&w.widen_lits()),
         }
     }
 

@@ -35,7 +35,7 @@ fn projected(body: &Body, p: LocalId) -> bool {
     let mut observed = false;
     for block in &body.blocks {
         for stmt in &block.stmts {
-            let (reads, write) = crate::rc::statement_effects(&stmt.kind);
+            let (reads, write) = crate::mir::statement_effects(&stmt.kind);
             if write == Some(p) || matches!(stmt.kind, StmtKind::StorageLive(l) | StmtKind::StorageDead(l) if l == p) {
                 return false;
             }
@@ -48,11 +48,11 @@ fn projected(body: &Body, p: LocalId) -> bool {
             { return false; }
             observed = true;
         }
-        if crate::rc::terminator_reads(&block.term).contains(&p)
-            || crate::rc::terminator_writes(&block.term) == Some(p)
+        if crate::mir::terminator_reads(&block.term).contains(&p)
+            || crate::mir::terminator_writes(&block.term) == Some(p)
         { return false; }
         if let Term::Call { dest: Some(dest), .. } = &block.term {
-            let (reads, write) = crate::rc::statement_effects(&StmtKind::Assign(
+            let (reads, write) = crate::mir::statement_effects(&StmtKind::Assign(
                 dest.clone(), RValue::Use(Operand::Const(Const::Undef)),
             ));
             if reads.contains(&p) || write == Some(p) { return false; }

@@ -5200,7 +5200,7 @@ pub struct Options {
 /// that class's layout, and rebinding it made two instances that were one
 /// layout two layouts, which refused more of Effect than it allowed.
 pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<Error>> {
-    crate::rc::set_native_classes(HashMap::default());
+    crate::own::table::set_native_classes(HashMap::default());
     let mut carry = Carry::default();
     let mut found = Carry::default();
     let mut decided_under: Option<Widened> = None;
@@ -5741,7 +5741,7 @@ fn typed<'a>(
     inf.prototype_objects();
     inf.bound_method_instances();
     inf.resolve_hierarchy();
-    crate::rc::set_native_classes(
+    crate::own::table::set_native_classes(
         inf.a.classes.keys()
             .filter_map(|c| Infer::native_of(&inf.a, c).map(|t| (c.clone(), t)))
             .collect(),
@@ -5880,7 +5880,7 @@ fn typed<'a>(
 /// single reading reports every value handed to one as a refusal the
 /// compiler does not make.
 pub fn probe<'a>(graph: &'a Graph<'a>, opts: Options) -> (Analysis, Vec<Error>) {
-    crate::rc::set_native_classes(HashMap::default());
+    crate::own::table::set_native_classes(HashMap::default());
     let first = typed(graph, opts, &Carry::default(), true);
     let carry = match &first {
         Ok(inf) => Carry { described: inf.boxed_types(), rebound: HashMap::default(), widened: inf.widenings_found(), refined: inf.refinements_found(), refused: inf.refusals_found(), absent: inf.absent_found.clone() },

@@ -267,8 +267,8 @@ impl<'a> Builder<'a> {
     pub(in crate::build) fn rt_call(&mut self, name: &'static str, args: Vec<Operand>, ty: Ty, repr: Repr) -> RValue {
         let held = match &ty {
             Ty::Promise(held)
-                if !crate::rc::runtime_value_ops(held)
-                    && crate::rc::runtime_counts(held)
+                if !crate::own::table::runtime_value_ops(held)
+                    && crate::own::table::runtime_counts(held)
                     && !args.iter().any(|a| matches!(a, Operand::Const(Const::ValueOps(_)))) =>
             {
                 Some((**held).clone())

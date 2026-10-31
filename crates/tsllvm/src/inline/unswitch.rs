@@ -25,7 +25,7 @@ struct Loops {
 
 impl Loops {
     fn of(body: &Body) -> Self {
-        let cycles = crate::rc::cycles(body);
+        let cycles = crate::mir::cycles(body);
         let cycle_of = cycles.iter().enumerate().flat_map(|(at, members)| members.iter().map(move |b| (*b, at))).collect();
         Loops { predecessors: body.predecessors(), cycles, cycle_of }
     }
@@ -76,10 +76,10 @@ fn candidate(body: &Body, header: BlockId, blocks: &[BlockId], writes: &[usize],
     for &id in blocks {
         let block = &body.blocks[id as usize];
         for stmt in &block.stmts {
-            if let Some(local) = crate::rc::statement_effects(&stmt.kind).1 { changed.insert(local); }
+            if let Some(local) = crate::mir::statement_effects(&stmt.kind).1 { changed.insert(local); }
             if let StmtKind::StorageLive(local) | StmtKind::StorageDead(local) = stmt.kind { changed.insert(local); }
         }
-        if let Some(local) = crate::rc::terminator_writes(&block.term) { changed.insert(local); }
+        if let Some(local) = crate::mir::terminator_writes(&block.term) { changed.insert(local); }
     }
     let invariant_operand = |operand: &Operand| match operand {
         Operand::Const(Const::Int(_) | Const::F64(_)) => true,
@@ -128,9 +128,9 @@ pub(super) fn run(body: &mut Body) {
     let mut writes = vec![0; body.locals.len()];
     for block in &body.blocks {
         for stmt in &block.stmts {
-            if let Some(local) = crate::rc::statement_effects(&stmt.kind).1 { writes[local as usize] += 1; }
+            if let Some(local) = crate::mir::statement_effects(&stmt.kind).1 { writes[local as usize] += 1; }
         }
-        if let Some(local) = crate::rc::terminator_writes(&block.term) { writes[local as usize] += 1; }
+        if let Some(local) = crate::mir::terminator_writes(&block.term) { writes[local as usize] += 1; }
     }
     // A header off every cycle has no region, and asking `region` of each
     // branch in a long straight function was a walk of every block per branch.
@@ -147,13 +147,13 @@ pub(super) fn run(body: &mut Body) {
         let copies: HashMap<_, _> = blocks.iter().enumerate().map(|(index, &id)| (id, base + index as BlockId)).collect();
         let mut cloned: Vec<_> = blocks.iter().map(|&id| body.blocks[id as usize].clone()).collect();
         for block in &mut cloned {
-            for (&from, &to) in &copies { crate::rc::redirect(&mut block.term, from, to); }
+            for (&from, &to) in &copies { crate::mir::redirect(&mut block.term, from, to); }
         }
         specialise(&mut body.blocks[header as usize], &candidate, false);
         specialise(&mut cloned[(copies[&header] - base) as usize], &candidate, true);
         let preheader = base + cloned.len() as BlockId;
         for (index, block) in body.blocks.iter_mut().enumerate() {
-            if !copies.contains_key(&(index as BlockId)) { crate::rc::redirect(&mut block.term, header, preheader); }
+            if !copies.contains_key(&(index as BlockId)) { crate::mir::redirect(&mut block.term, header, preheader); }
         }
         body.blocks.extend(cloned);
         let dispatch = body.new_block();
@@ -284,7 +284,7 @@ fn masked_checks(body: &Body, header: BlockId, blocks: &[BlockId]) -> Option<Mas
         if matches!(block.term, Term::Await { .. } | Term::Yield { .. } | Term::Park) {
             return None;
         }
-        if let Some(l) = crate::rc::terminator_writes(&block.term) {
+        if let Some(l) = crate::mir::terminator_writes(&block.term) {
             defs.insert(l, None);
         }
     }
@@ -371,7 +371,7 @@ fn version(body: &mut Body, header: BlockId, blocks: &[BlockId], found: Masked) 
     let copies: HashMap<_, _> = blocks.iter().enumerate().map(|(index, &id)| (id, base + index as BlockId)).collect();
     let mut cloned: Vec<_> = blocks.iter().map(|&id| body.blocks[id as usize].clone()).collect();
     for block in &mut cloned {
-        for (&from, &to) in &copies { crate::rc::redirect(&mut block.term, from, to); }
+        for (&from, &to) in &copies { crate::mir::redirect(&mut block.term, from, to); }
     }
     for check in &found.checks {
         let block = &mut cloned[(copies[check] - base) as usize];
@@ -383,7 +383,7 @@ fn version(body: &mut Body, header: BlockId, blocks: &[BlockId], found: Masked) 
     let present = base + cloned.len() as BlockId;
     let long = present + 1;
     for (index, block) in body.blocks.iter_mut().enumerate() {
-        if !copies.contains_key(&(index as BlockId)) { crate::rc::redirect(&mut block.term, header, present); }
+        if !copies.contains_key(&(index as BlockId)) { crate::mir::redirect(&mut block.term, header, present); }
     }
     body.blocks.extend(cloned);
     let span = body.blocks[header as usize].span;

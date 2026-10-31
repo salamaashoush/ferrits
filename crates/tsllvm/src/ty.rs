@@ -3439,7 +3439,7 @@ pub fn sum_slots(members: &[Ty]) -> Option<Vec<(Ty, SumSlot, u8)>> {
         // every compiler-laid-out value's does.
         SumSlot::Box | SumSlot::Desc => 2,
         SumSlot::Ptr if !crate::mir::rc_managed(m) => 0,
-        SumSlot::Ptr => u8::from(crate::rc::rc_before_pointer(m)) + 1,
+        SumSlot::Ptr => u8::from(crate::own::table::rc_before_pointer(m)) + 1,
     };
 
     let mut next: u8 = 1;
@@ -3531,7 +3531,7 @@ pub fn sum_thresholds(slots: &[(Ty, SumSlot, u8)]) -> (u8, u8) {
             continue;
         }
         counted = counted.min(*tag);
-        if own || crate::rc::rc_before_pointer(m) {
+        if own || crate::own::table::rc_before_pointer(m) {
             before = before.min(*tag);
         }
     }

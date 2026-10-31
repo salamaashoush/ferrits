@@ -558,7 +558,7 @@ impl<'a> Builder<'a> {
         let rv = match (place, &rv) {
             (Place::Local(_), _) => rv,
             (_, RValue::Load(Place::Local(_))) => rv,
-            (_, RValue::Load(_)) if crate::rc::runtime_counts(ty) => {
+            (_, RValue::Load(_)) if crate::own::table::runtime_counts(ty) => {
                 let t = self.into_temp(rv, ty.clone(), repr);
                 RValue::Use(t)
             }
@@ -1609,7 +1609,7 @@ impl<'a> Builder<'a> {
                 // A slot the array was padded with holds no pointer, which is
                 // `undefined` for an element that is one, so the read is of
                 // the element or nothing whatever its type says.
-                let held = if !ty.is_opt() && crate::rc::runtime_counts(&ty) { ty.clone().opt() } else { ty.clone() };
+                let held = if !ty.is_opt() && crate::own::table::runtime_counts(&ty) { ty.clone().opt() } else { ty.clone() };
                 let old = self.into_temp(RValue::Load(place.clone()), held.clone(), repr);
                 let cond = if a.operator == AssignmentOperator::LogicalNullish {
                     self.is_nullish(old.clone(), &held)

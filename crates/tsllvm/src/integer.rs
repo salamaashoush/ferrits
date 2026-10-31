@@ -66,7 +66,7 @@ fn local_kinds(body: &Body, returns: &HashMap<String, u8>) -> Vec<u8> {
                 else { kinds[*l as usize] |= UNBOUNDED; }
             }
         }
-        if let Some(l) = crate::rc::terminator_writes(&block.term) {
+        if let Some(l) = crate::mir::terminator_writes(&block.term) {
             kinds[l as usize] |= match &block.term {
                 Term::Call { func, .. } => call_kind(func, returns),
                 _ => UNBOUNDED,

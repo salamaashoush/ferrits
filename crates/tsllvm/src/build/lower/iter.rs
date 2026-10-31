@@ -362,7 +362,7 @@ impl<'a> Builder<'a> {
                 };
                 let value = self.owned(rv, t.clone(), r);
                 let value = self.coerce(value, t.clone(), r, Repr::F64);
-                if value.local().is_some_and(|l| crate::rc::runtime_counts(&self.body.locals[l as usize].ty)) {
+                if value.local().is_some_and(|l| crate::own::table::runtime_counts(&self.body.locals[l as usize].ty)) {
                     self.emit(StmtKind::Dup(value.clone()));
                 }
                 let bits = self.into_temp(RValue::ToBits(value), Ty::Num, Repr::Int);
@@ -428,7 +428,7 @@ impl<'a> Builder<'a> {
     /// it from here, tagged with the type it was sent as.
     pub(in crate::build) fn send_to(&mut self, generator: Operand, value: Operand, ty: &Ty, repr: Repr) {
         let value = self.coerce(value, ty.clone(), repr, Repr::F64);
-        if value.local().is_some_and(|l| crate::rc::runtime_counts(&self.body.locals[l as usize].ty)) {
+        if value.local().is_some_and(|l| crate::own::table::runtime_counts(&self.body.locals[l as usize].ty)) {
             self.emit(StmtKind::Dup(value.clone()));
         }
         let bits = self.into_temp(RValue::ToBits(value), Ty::Num, Repr::Int);
@@ -547,7 +547,7 @@ impl<'a> Builder<'a> {
                 let (rv, t, r) = self.expr(arg)?;
                 let value = self.owned(rv, t.clone(), r);
                 let value = self.coerce(value, t.clone(), r, Repr::F64);
-                if value.local().is_some_and(|l| crate::rc::runtime_counts(&self.body.locals[l as usize].ty)) {
+                if value.local().is_some_and(|l| crate::own::table::runtime_counts(&self.body.locals[l as usize].ty)) {
                     self.emit(StmtKind::Dup(value.clone()));
                 }
                 let bits = self.into_temp(RValue::ToBits(value), Ty::Num, Repr::Int);

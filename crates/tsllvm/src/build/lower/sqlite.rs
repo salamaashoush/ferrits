@@ -808,7 +808,7 @@ pub fn aggregate<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         // the pointer, and an interned literal has no header at all. `start:
         // ""` is exactly that, and retaining it the wrong way reads outside
         // the global the literal is.
-        if let Some((dup, _)) = crate::rc::counting_ops(&acc) {
+        if let Some((dup, _)) = crate::own::table::counting_ops(&acc) {
             let call = b.rt_call(dup, vec![v.clone()], Ty::Void, Repr::Int);
             b.emit(StmtKind::Eval(call));
         }
@@ -844,7 +844,7 @@ pub fn aggregate<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
             // a `number` answers `ts_elem_int`, whose pair is null because
             // there is nothing to count, and calling through it is a jump to
             // zero rather than the no-op it reads as.
-            if crate::rc::runtime_counts(&acc) {
+            if crate::own::table::runtime_counts(&acc) {
                 elem_ops_operand(&acc)
             } else {
                 Operand::Const(Const::Undef)

@@ -987,7 +987,7 @@ impl<'a> Emitter<'a> {
         let mut virtual_drops = std::collections::BTreeSet::new();
         let mut value_callbacks = std::collections::BTreeSet::new();
         for (sym, ty) in self.eops.clone() {
-            let counts = crate::rc::counting_ops(&ty);
+            let counts = crate::own::table::counting_ops(&ty);
             // C ownership functions take typed pointers; table callbacks
             // require void *, which is a different function type under UBSan.
             if let Some((dup, drop)) = counts {
@@ -1004,7 +1004,7 @@ impl<'a> Emitter<'a> {
                 (_, Some((_, drop))) => {
                     format!("@ts.value.{drop}")
                 }
-                (_, None) if !crate::rc::runtime_counts(&ty) => "null".into(),
+                (_, None) if !crate::own::table::runtime_counts(&ty) => "null".into(),
                 (Ty::Class(c), _) if self.a.classes.get(c).is_some_and(|i| i.polymorphic) => {
                     if virtual_drops.insert(c.clone()) {
                         let text = self.vdrop_body(c);
@@ -1026,7 +1026,7 @@ impl<'a> Emitter<'a> {
                     format!("@ts.value.{dup}")
                 }
                 (_, Some(sym)) => format!("@{sym}"),
-                _ if !crate::rc::runtime_counts(&ty) => "null".into(),
+                _ if !crate::own::table::runtime_counts(&ty) => "null".into(),
                 _ => {
                     self.rt_used("ts_obj_dup");
                     "@ts_obj_dup".to_string()
@@ -2175,7 +2175,7 @@ impl<'a> Emitter<'a> {
             // go here, which is where the local's life ends. A frame
             // array's are its elements.
             if let Ty::Array(elem) = ty.inner()
-                && crate::rc::runtime_counts(elem)
+                && crate::own::table::runtime_counts(elem)
             {
                 let (v, _) = self.operand(b, o);
                 self.rt_used("ts_array_frame_release");
@@ -2567,7 +2567,7 @@ impl<'a> Emitter<'a> {
     fn value_ops_symbol(&mut self, value: &Ty) -> String {
         if value.is_num() && !value.is_opt() { return self.rt_eops("@ts_elem_f64"); }
         if value.is_bool() && !value.is_opt() { return self.rt_eops("@ts_elem_bool"); }
-        if crate::rc::runtime_value_ops(value) {
+        if crate::own::table::runtime_value_ops(value) {
             return self.elem_ops_symbol(value);
         }
         if let Some(symbol) = self.value_ops.get(value) { return format!("@{symbol}"); }
@@ -2580,11 +2580,11 @@ impl<'a> Emitter<'a> {
     /// The `TsElemOps` constant an array of this element type walks its
     /// payload with, or `null` where the elements are not counted.
     ///
-    /// This has to track `rc::runtime_counts` exactly. An array that releases
+    /// This has to track `own::table::runtime_counts` exactly. An array that releases
     /// what a store never retained frees a value someone else still holds, and
     /// one that retains what it will not release leaks it.
     fn elem_ops_symbol(&mut self, elem: &Ty) -> String {
-        if !crate::rc::runtime_counts(elem) {
+        if !crate::own::table::runtime_counts(elem) {
             return "null".into();
         }
         if matches!(elem, Ty::Opt(inner, _) if crate::ty::opt_boxed(inner)) {
@@ -3062,7 +3062,7 @@ impl<'a> Emitter<'a> {
             Ty::Dict(val) => {
                 let val = (**val).clone();
                 let vr = self.a.elem_repr(&val);
-                let held = crate::rc::runtime_counts(&val);
+                let held = crate::own::table::runtime_counts(&val);
                 self.rt_used("ts_napi_object");
                 self.rt_used("ts_napi_set_of");
                 self.rt_used("ts_napi_dict_len");
@@ -3455,7 +3455,7 @@ impl<'a> Emitter<'a> {
             // A record, built key by key out of the addon's own object.
             Ty::Dict(val) => {
                 let val = (**val).clone();
-                let held = crate::rc::runtime_counts(&val);
+                let held = crate::own::table::runtime_counts(&val);
                 let vops = self.elem_ops_symbol(&val);
                 self.rt_used("ts_map_new");
                 self.rt_used("ts_map_insert");
@@ -4636,7 +4636,7 @@ impl<'a> Emitter<'a> {
                 self.rt_used("ts_clone_str");
                 "@ts_clone_str".into()
             }
-            Ty::Array(e) if !crate::rc::runtime_counts(e) => {
+            Ty::Array(e) if !crate::own::table::runtime_counts(e) => {
                 self.rt_used("ts_clone_plain");
                 "@ts_clone_plain".into()
             }
@@ -4736,7 +4736,7 @@ impl<'a> Emitter<'a> {
     /// else. `null` where the type owns nothing, which is the answer for a
     /// number and for an array of them.
     fn share_symbol(&mut self, t: &Ty) -> String {
-        if !crate::rc::runtime_counts(t) {
+        if !crate::own::table::runtime_counts(t) {
             return "null".into();
         }
         match t.inner() {
@@ -4759,7 +4759,7 @@ impl<'a> Emitter<'a> {
             // Its elements are reached through `eops`, which is exact as far
             // as a string and no further, so this is the one-level walk that
             // already existed.
-            Ty::Array(e) if !crate::rc::runtime_counts(e) || is_str(e) => {
+            Ty::Array(e) if !crate::own::table::runtime_counts(e) || is_str(e) => {
                 self.rt_used("ts_share_array");
                 "@ts_share_array".into()
             }
@@ -4834,7 +4834,7 @@ impl<'a> Emitter<'a> {
     /// the layout number its member wrote, a sum by its tag, and a table and a
     /// set by their entries.
     fn publish_symbol(&mut self, t: &Ty) -> String {
-        if !crate::rc::runtime_counts(t) {
+        if !crate::own::table::runtime_counts(t) {
             return "null".into();
         }
         if matches!(t, Ty::Opt(inner, _) if crate::ty::opt_boxed(inner)) {
@@ -4981,7 +4981,7 @@ impl<'a> Emitter<'a> {
                         .into_iter()
                         .filter(|(m, slot, _)| match slot {
                             crate::ty::SumSlot::Box => true,
-                            crate::ty::SumSlot::Ptr => crate::rc::runtime_counts(m),
+                            crate::ty::SumSlot::Ptr => crate::own::table::runtime_counts(m),
                             _ => false,
                         })
                         .collect();
@@ -5107,7 +5107,7 @@ impl<'a> Emitter<'a> {
     /// A table's key and value slots are eight bytes whatever is in them, so a
     /// number key needs no call at all and the runtime carries the word over.
     fn counted_clone(&mut self, t: &Ty) -> String {
-        if crate::rc::runtime_counts(t) { self.clone_symbol(t) } else { "null".into() }
+        if crate::own::table::runtime_counts(t) { self.clone_symbol(t) } else { "null".into() }
     }
 
     /// The walk for one type, written once every function is emitted.
@@ -5383,7 +5383,7 @@ impl<'a> Emitter<'a> {
             }
             for (t, held) in children {
                 let t = t.inner().clone();
-                if !crate::rc::runtime_counts(&t) {
+                if !crate::own::table::runtime_counts(&t) {
                     continue;
                 }
                 let k = clone_symbol_of(&t);
@@ -5543,7 +5543,7 @@ impl<'a> Emitter<'a> {
             .into_iter()
             .filter(|(m, slot, _)| match slot {
                 crate::ty::SumSlot::Box => true,
-                crate::ty::SumSlot::Ptr => crate::rc::runtime_counts(m),
+                crate::ty::SumSlot::Ptr => crate::own::table::runtime_counts(m),
                 _ => false,
             })
             .collect();
@@ -6329,7 +6329,7 @@ impl<'a> Emitter<'a> {
         let pick = |fs: &[crate::infer::Field]| -> Vec<(u32, Ty, bool)> {
             fs.iter()
                 .enumerate()
-                .filter(|(_, f)| crate::rc::runtime_counts(&f.ty))
+                .filter(|(_, f)| crate::own::table::runtime_counts(&f.ty))
                 .map(|(i, f)| (i as u32, f.ty.clone(), false))
                 .collect()
         };
@@ -6365,7 +6365,7 @@ impl<'a> Emitter<'a> {
                     .map(|fs| {
                         fs.iter()
                             .enumerate()
-                            .filter(|(_, f)| f.cell || crate::rc::runtime_counts(&f.ty))
+                            .filter(|(_, f)| f.cell || crate::own::table::runtime_counts(&f.ty))
                             .map(|(i, f)| (i as u32, f.ty.clone(), f.cell))
                             .collect()
                     })
@@ -6381,7 +6381,7 @@ impl<'a> Emitter<'a> {
                     .map(|fs| {
                         fs.iter()
                             .enumerate()
-                            .filter(|(_, f)| f.cell || crate::rc::runtime_counts(&f.ty))
+                            .filter(|(_, f)| f.cell || crate::own::table::runtime_counts(&f.ty))
                             .map(|(i, f)| (i as u32, f.ty.clone(), f.cell))
                             .collect()
                     })
@@ -6410,7 +6410,7 @@ impl<'a> Emitter<'a> {
         self.line(format!("{last} = icmp ne i32 {dead}, 0"));
         self.line(format!("br i1 {last}, label %free, label %done"));
         self.body.push_str("free:\n");
-        if crate::rc::runtime_counts(inner) {
+        if crate::own::table::runtime_counts(inner) {
             let v = self.t();
             self.line(format!("{v} = load ptr, ptr %p"));
             self.emit_release(&v, inner);
@@ -6451,7 +6451,7 @@ impl<'a> Emitter<'a> {
             self.line(format!("call void @{sym}(ptr {v})"));
             return;
         }
-        match crate::rc::counting_ops(ty) {
+        match crate::own::table::counting_ops(ty) {
             Some((dup, _)) => {
                 self.rt_used(dup);
                 self.line(format!("call void @{dup}(ptr {v})"));
@@ -6576,7 +6576,7 @@ impl<'a> Emitter<'a> {
         if drop_is(ty, "ts_closure_drop") && !self.rc_check {
             return self.emit_closure_release(v);
         }
-        if let Some((_, drop)) = crate::rc::counting_ops(ty) {
+        if let Some((_, drop)) = crate::own::table::counting_ops(ty) {
             // An empty slot is the null pointer, and every one of these takes
             // it and does nothing. Asked here instead: a constructor storing
             // into fields its allocation left empty, and a release of an
@@ -10416,7 +10416,7 @@ fn str_index_thunk() -> String {
 }
 
 fn drop_is(ty: &Ty, helper: &str) -> bool {
-    crate::rc::counting_ops(ty).is_some_and(|(_, drop)| drop == helper)
+    crate::own::table::counting_ops(ty).is_some_and(|(_, drop)| drop == helper)
 }
 
 #[cfg(test)]

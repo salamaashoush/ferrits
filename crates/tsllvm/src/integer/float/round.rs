@@ -133,7 +133,7 @@ impl Analysis {
                     StmtKind::Assign(Place::Local(_), RValue::Binary(BinOp::Add, a, b)) => Some((a, b)),
                     _ => None,
                 };
-                for l in crate::rc::statement_effects(&stmt.kind).0 {
+                for l in crate::mir::statement_effects(&stmt.kind).0 {
                     let safe = add.is_some_and(|(a, b)| {
                         (a.local() != Some(l) || excludes_negative_zero(b, &no_negative_zero))
                             && (b.local() != Some(l) || excludes_negative_zero(a, &no_negative_zero))
@@ -141,7 +141,7 @@ impl Analysis {
                     observed[l as usize] |= !safe;
                 }
             }
-            for l in crate::rc::terminator_reads(&block.term) { observed[l as usize] = true; }
+            for l in crate::mir::terminator_reads(&block.term) { observed[l as usize] = true; }
         }
         loop {
             let mut changed = false;

@@ -31,7 +31,7 @@ pub(super) fn definitions(body: &Body) -> Vec<Vec<RValue>> {
         }
         if let Term::Call { func, args, dest: Some(Place::Local(l)), .. } = &block.term {
             out[*l as usize].push(RValue::Call { func: func.clone(), args: args.clone() });
-        } else if let Some(l) = crate::rc::terminator_writes(&block.term) {
+        } else if let Some(l) = crate::mir::terminator_writes(&block.term) {
             out[l as usize].push(RValue::Use(Operand::Const(Const::Undef)));
         }
     }
@@ -230,7 +230,7 @@ fn recurrence(defs: &[Vec<RValue>], local: LocalId) -> bool {
         if seen[at as usize] { continue; }
         seen[at as usize] = true;
         for rv in &defs[at as usize] {
-            for from in crate::rc::statement_effects(&StmtKind::Eval(rv.clone())).0 {
+            for from in crate::mir::statement_effects(&StmtKind::Eval(rv.clone())).0 {
                 if from == local { return true; }
                 work.push(from);
             }
@@ -427,7 +427,7 @@ fn promote(body: &mut Body, returns: &HashMap<String, u8>, numbers: &storage::Re
             }
         }
     }
-    let cycles = crate::rc::blocks_on_a_cycle(body);
+    let cycles = crate::mir::blocks_on_a_cycle(body);
     let defs = definitions(body);
     let constants = constants(&defs, body, literals);
     let cached = cached_locals(body, &defs, literals);
@@ -516,7 +516,7 @@ fn promote(body: &mut Body, returns: &HashMap<String, u8>, numbers: &storage::Re
                         else { RValue::Binary(BinOp::Shr, local(words.low), int(63)) };
                 }
             }
-            materialise(crate::rc::statement_effects(&stmt.kind).0, &raw, &bits, &kinds, &cached, stmt.span, &mut out);
+            materialise(crate::mir::statement_effects(&stmt.kind).0, &raw, &bits, &kinds, &cached, stmt.span, &mut out);
             out.push(stmt);
             out.extend(after);
         }
@@ -546,7 +546,7 @@ fn promote(body: &mut Body, returns: &HashMap<String, u8>, numbers: &storage::Re
                     let mut error = term.clone();
                     if let Term::Call { dest, ret, .. } = &mut error { *dest = None; *ret = unreachable; }
                     let mut stmts = Vec::new();
-                    materialise(crate::rc::terminator_reads(&error), &raw, &bits, &kinds, &cached, span, &mut stmts);
+                    materialise(crate::mir::terminator_reads(&error), &raw, &bits, &kinds, &cached, span, &mut stmts);
                     body.blocks[fail as usize].stmts = stmts;
                     body.blocks[fail as usize].term = error;
                     body.blocks[unreachable as usize].term = Term::Unreachable;
@@ -560,7 +560,7 @@ fn promote(body: &mut Body, returns: &HashMap<String, u8>, numbers: &storage::Re
             body.blocks[bridge as usize].term = Term::Goto(*ret);
             if let Term::Call { ret, .. } = &mut body.blocks[index].term { *ret = bridge; }
         }
-        materialise(crate::rc::terminator_reads(&body.blocks[index].term), &raw, &bits, &kinds, &cached, span, &mut out);
+        materialise(crate::mir::terminator_reads(&body.blocks[index].term), &raw, &bits, &kinds, &cached, span, &mut out);
         body.blocks[index].stmts = out;
     }
 }
@@ -590,7 +590,7 @@ pub(super) fn prune_branches(bodies: &mut [Body], returns: &HashMap<String, u8>,
                 pruned = true;
             }
         }
-        if pruned { crate::rc::clear_unreachable(body); }
+        if pruned { crate::mir::clear_unreachable(body); }
         changed |= pruned;
     }
     changed

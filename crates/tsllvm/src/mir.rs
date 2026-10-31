@@ -215,7 +215,7 @@ pub fn uninitialised_reads(body: &Body) -> HashSet<LocalId> {
             let mut edge = out.clone();
             if let Term::Call { ret, .. } | Term::Await { ret, .. } = &block.term
                 && *ret == next
-                && let Some(l) = crate::rc::terminator_writes(&block.term)
+                && let Some(l) = crate::mir::terminator_writes(&block.term)
             { clear(&mut edge, l); }
             let mut changed = !reached[next as usize];
             for (to, from) in incoming[next as usize].iter_mut().zip(edge) {
@@ -238,11 +238,11 @@ pub fn uninitialised_reads(body: &Body) -> HashSet<LocalId> {
             }
         };
         for stmt in &block.stmts {
-            let (reads, writes) = crate::rc::statement_effects(&stmt.kind);
+            let (reads, writes) = crate::mir::statement_effects(&stmt.kind);
             note(&bits, reads, &mut result);
             if let Some(l) = writes { clear(&mut bits, l); }
         }
-        note(&bits, crate::rc::terminator_reads(&block.term), &mut result);
+        note(&bits, crate::mir::terminator_reads(&block.term), &mut result);
     }
     result
 }
@@ -1813,7 +1813,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Array(_)
         | Ty::TypedArray(_)
         // Counted before the runtime can count them, which is the staging
-        // `rc::runtime_counts` describes: the analysis reasons about every
+        // `own::table::runtime_counts` describes: the analysis reasons about every
         // counted type, so widening that predicate is the whole of what
         // building one of these later costs. None can be constructed yet.
         | Ty::ArrayBuffer
@@ -2220,4 +2220,419 @@ pub fn ask_widened_arrays(body: &mut Body) {
         local.borrowed = false;
         local.borrows = None;
     }
+}
+
+/// A read of an interior pointer is a read of what it points into.
+///
+/// A runtime helper that hands back a slot, as `push`, `Map.get` and `pop` all
+/// do, returns an address inside a counted object. The load or store that follows
+/// dereferences it, so the object has to be alive at that point and not merely
+/// at the call that produced the address. Without this the container's release
+/// lands between the two.
+pub(crate) fn through_borrows(body: &Body, reads: Vec<LocalId>) -> Vec<LocalId> {
+    let mut out = reads;
+    let mut i = 0;
+    while i < out.len() {
+        let l = out[i];
+        i += 1;
+        let Some(base) = body.locals.get(l as usize).and_then(|d| d.borrows) else {
+            continue;
+        };
+        if !out.contains(&base) {
+            out.push(base);
+        }
+    }
+    out
+}
+
+/// Locals read by a statement, and the local it writes.
+pub(crate) fn statement_effects(k: &StmtKind) -> (Vec<LocalId>, Option<LocalId>) {
+    let mut reads = Vec::new();
+    let mut writes = None;
+    match k {
+        StmtKind::Assign(place, rv) => {
+            match place {
+                Place::Local(l) => writes = Some(*l),
+                // Writing through a field, an index or a cell reads the base
+                // rather than replacing it.
+                Place::Field { base, .. } => reads.push(*base),
+                Place::Cell(l) => reads.push(*l),
+                Place::Index { base, index } => {
+                    reads.push(*base);
+                    if let Some(l) = index.local() {
+                        reads.push(l);
+                    }
+                }
+                Place::Global(_) => {}
+            }
+            rvalue_reads(rv, &mut |o: &Operand| {
+                if let Some(l) = o.local() {
+                    reads.push(l);
+                }
+            });
+        }
+        StmtKind::Eval(rv) => rvalue_reads(rv, &mut |o: &Operand| {
+            if let Some(l) = o.local() {
+                reads.push(l);
+            }
+        }),
+        StmtKind::Dup(o) | StmtKind::Drop(o) => {
+            if let Some(l) = o.local() {
+                reads.push(l);
+            }
+        }
+        StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
+    }
+    (reads, writes)
+}
+
+pub(crate) fn rvalue_reads(rv: &RValue, op: &mut impl FnMut(&Operand)) {
+    match rv {
+        // A static address the emitter wrote, which reads no operand.
+        RValue::FfiPool(_) | RValue::NativeNew { .. } => {}
+        // The handle and the scope's mark, both of which are borrowed: the
+        // handle belongs to the scope and the mark is a number.
+        RValue::NapiFrom(x) => {
+            op(&x.0);
+            op(&x.3);
+        }
+        RValue::NapiInto(x) => op(&x.0),
+        RValue::NapiExports(_) => {}
+        RValue::NapiNew(x) => {
+            op(&x.0);
+            for a in &x.1 {
+                op(a);
+            }
+            op(&x.2);
+        }
+        RValue::NapiCall(x) => {
+            op(&x.0);
+            op(&x.1);
+            for a in &x.2 {
+                op(a);
+            }
+            op(&x.3);
+        }
+        RValue::Use(o)
+        | RValue::Unary(_, o)
+        | RValue::Len(o)
+        | RValue::Member { of: o, .. }
+        | RValue::IsInstance { value: o, .. }
+        | RValue::UnionTag { value: o, .. }
+        | RValue::UnionIndex(o)
+        | RValue::SumTag(o)
+        | RValue::DescIs { value: o, .. }
+        | RValue::DescWord(o)
+        | RValue::DescId(o)
+        | RValue::SumRetag { value: o, .. }
+        | RValue::SumGet { value: o, .. }
+        | RValue::SumNew { value: o, .. }
+        | RValue::IfaceNew { value: o, .. }
+        | RValue::ViewOf { value: o, .. }
+        | RValue::Recast { value: o, .. }
+        | RValue::IfaceIdentity(o)
+        | RValue::NewCell(o)
+        | RValue::Box(o, _)
+        | RValue::Unbox(o, _)
+        | RValue::ToBits(o)
+        | RValue::FromBits(o, _) => op(o),
+        RValue::Cast { val, .. } => op(val),
+        RValue::Binary(_, a, b) => {
+            op(a);
+            op(b);
+        }
+        RValue::Tuple { items, length, .. } => {
+            op(length);
+            for item in items { op(item); }
+        }
+        // A literal reads the presence words its spreads carried as well as
+        // its fields. They are plain integers and nothing counts them, but a
+        // pass that asks what is read has to hear about them: left out, the
+        // assignment that made one was removed as dead and the literal read a
+        // word nothing had written.
+        RValue::Object { fields, spread, .. } => {
+            for x in fields {
+                op(x);
+            }
+            for (word, _) in spread {
+                op(word);
+            }
+        }
+        RValue::New { args: xs, .. }
+        | RValue::Array { items: xs, .. }
+        | RValue::Closure { env: xs, .. }
+        | RValue::ConcatN(xs)
+        | RValue::Integer { args: xs, .. }
+        | RValue::AppendN(xs) => {
+            for x in xs {
+                op(x);
+            }
+        }
+        RValue::Call { func, args } => {
+            for a in args {
+                op(a);
+            }
+            if let Callee::Virtual { recv, .. }
+            | Callee::Closure(recv)
+            | Callee::Foreign { ptr: recv, .. }
+            | Callee::Bound { witness: recv, .. }
+            | Callee::Lambda { closure: recv, .. } = func
+        {
+                op(recv);
+            }
+        }
+        RValue::Load(p) => match p {
+            Place::Field { base, .. } | Place::Cell(base) => {
+                op(&Operand::Copy(Place::Local(*base)))
+            }
+            Place::Index { base, index } => {
+                op(&Operand::Copy(Place::Local(*base)));
+                op(index);
+            }
+            Place::Local(l) => op(&Operand::Copy(Place::Local(*l))),
+            Place::Global(_) => {}
+        },
+    }
+}
+
+pub(crate) fn terminator_reads(t: &Term) -> Vec<LocalId> {
+    let mut reads = Vec::new();
+    let mut op = |o: &Operand| {
+        if let Some(l) = o.local() {
+            reads.push(l);
+        }
+    };
+    match t {
+        Term::If { cond, .. } => op(cond),
+        Term::Switch { scrutinee, .. } => op(scrutinee),
+        Term::Call { func, args, .. } => {
+            for a in args {
+                op(a);
+            }
+            if let Callee::Virtual { recv, .. }
+            | Callee::Closure(recv)
+            | Callee::Foreign { ptr: recv, .. }
+            | Callee::Bound { witness: recv, .. }
+            | Callee::Lambda { closure: recv, .. } = func
+        {
+                op(recv);
+            }
+        }
+        Term::Await { promise, .. } => op(promise),
+        Term::Yield { value, .. } => op(value),
+        Term::Return(Some(o)) | Term::Throw { value: o, .. } => op(o),
+        _ => {}
+    }
+    reads
+}
+
+pub(crate) fn terminator_writes(t: &Term) -> Option<LocalId> {
+    match t {
+        Term::Call { dest: Some(Place::Local(l)), .. }
+        | Term::Await { dest: Some(Place::Local(l)), .. } => Some(*l),
+        _ => None,
+    }
+}
+
+/// Backward liveness: which counted locals are still wanted on the way out of
+/// each block.
+pub(crate) fn live_out_sets(body: &Body) -> HashMap<BlockId, HashSet<LocalId>> {
+    let n = body.blocks.len();
+    let mut live_in: Vec<HashSet<LocalId>> = vec![HashSet::default(); n];
+    let mut live_out: Vec<HashSet<LocalId>> = vec![HashSet::default(); n];
+
+    // Reverse postorder reversed is a good order for a backward analysis, and
+    // the loop runs to a fixed point regardless.
+    let mut order = body.rpo();
+    order.reverse();
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &order {
+            let mut out = HashSet::default();
+            for s in body.successors(b) {
+                out.extend(live_in[s as usize].iter().copied());
+            }
+            let mut cur = out.clone();
+
+            let blk = &body.blocks[b as usize];
+            if let Some(w) = terminator_writes(&blk.term) {
+                cur.remove(&w);
+            }
+            for l in through_borrows(body, terminator_reads(&blk.term)) {
+                cur.insert(l);
+            }
+            for st in blk.stmts.iter().rev() {
+                let (reads, writes) = statement_effects(&st.kind);
+                if let Some(w) = writes {
+                    cur.remove(&w);
+                }
+                for l in through_borrows(body, reads) {
+                    cur.insert(l);
+                }
+            }
+
+            if cur != live_in[b as usize] || out != live_out[b as usize] {
+                live_in[b as usize] = cur;
+                live_out[b as usize] = out;
+                changed = true;
+            }
+        }
+    }
+
+    live_in
+        .iter()
+        .enumerate()
+        .map(|(i, _)| (i as BlockId, live_out[i].clone()))
+        .collect()
+}
+
+pub(crate) fn live_in_sets(body: &Body) -> HashMap<BlockId, HashSet<LocalId>> {
+    // Recomputing the in-sets from the out-sets is one more backward sweep and
+    // keeps the two definitions in one place.
+    let out = live_out_sets(body);
+    let mut ins = HashMap::default();
+    for b in 0..body.blocks.len() as BlockId {
+        let mut cur = out[&b].clone();
+        let blk = &body.blocks[b as usize];
+        if let Some(w) = terminator_writes(&blk.term) {
+            cur.remove(&w);
+        }
+        for l in through_borrows(body, terminator_reads(&blk.term)) {
+            cur.insert(l);
+        }
+        for st in blk.stmts.iter().rev() {
+            let (reads, writes) = statement_effects(&st.kind);
+            if let Some(w) = writes {
+                cur.remove(&w);
+            }
+            for l in through_borrows(body, reads) {
+                cur.insert(l);
+            }
+        }
+        ins.insert(b, cur);
+    }
+    ins
+}
+
+/// A block nothing reaches any more still gets emitted, so empty it. Left
+/// alone, a `Resume` stranded by pruning would ask for a landing pad value
+/// this function no longer has.
+pub(crate) fn clear_unreachable(body: &mut Body) {
+    let live: HashSet<BlockId> = body.rpo().into_iter().collect();
+    for b in 0..body.blocks.len() as BlockId {
+        if live.contains(&b) {
+            continue;
+        }
+        body.blocks[b as usize].stmts.clear();
+        body.blocks[b as usize].term = Term::Unreachable;
+        body.blocks[b as usize].catches = false;
+    }
+}
+
+pub(crate) fn redirect(t: &mut Term, from: BlockId, to: BlockId) {
+    let swap = |b: &mut BlockId| {
+        if *b == from {
+            *b = to;
+        }
+    };
+    match t {
+        Term::Goto(b) => swap(b),
+        Term::If { then, else_, .. } => {
+            swap(then);
+            swap(else_);
+        }
+        Term::Switch { arms, default, .. } => {
+            for (_, b) in arms {
+                swap(b);
+            }
+            swap(default);
+        }
+        Term::Call { ret, unwind, .. } | Term::Await { ret, unwind, .. } => {
+            swap(ret);
+            if let Some(u) = unwind {
+                swap(u);
+            }
+        }
+        Term::Yield { ret, .. } => swap(ret),
+        Term::Throw { unwind: Some(u), .. } => swap(u),
+        _ => {}
+    }
+}
+
+/// Every block that can reach itself.
+///
+/// Its strongly connected component holds another block, or it is its own
+/// successor. Tarjan's algorithm, iteratively, so the answer is one walk of the
+/// graph: a search from every block was quadratic, and a function printing a
+/// layout of seventy optional properties is thousands of blocks.
+pub(crate) fn blocks_on_a_cycle(body: &Body) -> HashSet<BlockId> {
+    cycles(body).into_iter().flatten().collect()
+}
+
+/// Each set of blocks every one of which reaches every other, where it is a
+/// cycle: more than one block, or one that branches to itself. The blocks a
+/// header reaches that also reach it back are its own set's.
+pub(crate) fn cycles(body: &Body) -> Vec<Vec<BlockId>> {
+    let n = body.blocks.len();
+    let succ: Vec<Vec<BlockId>> = body.blocks.iter().map(|b| b.term.successors()).collect();
+    let mut index = vec![u32::MAX; n];
+    let mut low = vec![0u32; n];
+    let mut on_stack = vec![false; n];
+    let mut stack: Vec<BlockId> = Vec::new();
+    let mut out = Vec::new();
+    let mut next = 0u32;
+    for root in 0..n {
+        if index[root] != u32::MAX {
+            continue;
+        }
+        index[root] = next;
+        low[root] = next;
+        next += 1;
+        stack.push(root as BlockId);
+        on_stack[root] = true;
+        let mut work: Vec<(usize, usize)> = vec![(root, 0)];
+        while let Some(&(v, i)) = work.last() {
+            if let Some(&w) = succ[v].get(i) {
+                if let Some(top) = work.last_mut() {
+                    top.1 += 1;
+                }
+                let w = w as usize;
+                if w >= n {
+                    continue;
+                }
+                if index[w] == u32::MAX {
+                    index[w] = next;
+                    low[w] = next;
+                    next += 1;
+                    stack.push(w as BlockId);
+                    on_stack[w] = true;
+                    work.push((w, 0));
+                } else if on_stack[w] {
+                    low[v] = low[v].min(index[w]);
+                }
+                continue;
+            }
+            work.pop();
+            if let Some(&(parent, _)) = work.last() {
+                low[parent] = low[parent].min(low[v]);
+            }
+            if low[v] != index[v] {
+                continue;
+            }
+            let mut members = Vec::new();
+            while let Some(w) = stack.pop() {
+                on_stack[w as usize] = false;
+                members.push(w);
+                if w as usize == v {
+                    break;
+                }
+            }
+            if members.len() > 1 || succ[v].contains(&(v as BlockId)) {
+                out.push(members);
+            }
+        }
+    }
+    out
 }

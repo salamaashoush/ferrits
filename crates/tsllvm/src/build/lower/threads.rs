@@ -11,7 +11,7 @@ pub fn publish<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     };
     let (rv, t, r) = b.expr(e)?;
     let value = b.materialise(rv, t.clone(), r);
-    if crate::rc::runtime_counts(&t) {
+    if crate::own::table::runtime_counts(&t) {
         let held = b.coerce(value.clone(), t.clone(), r, Repr::F64);
         let call = b.rt_call(
             "ts_publish_value",

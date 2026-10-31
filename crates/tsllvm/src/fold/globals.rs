@@ -184,7 +184,7 @@ fn prefix(body: &Body, writes: &HashMap<String, usize>, strings: &[String], effe
     let mut globals = HashMap::default();
     let mut reads = HashSet::default();
     let mut facts = vec![Fact::Unknown; body.locals.len()];
-    let cycles = crate::rc::blocks_on_a_cycle(body);
+    let cycles = crate::mir::blocks_on_a_cycle(body);
     let mut seen = vec![false; body.blocks.len()];
     let mut at = 0;
     while !seen[at] {

@@ -460,7 +460,7 @@ fn fuse(body: &mut Body, site: Site, template: &Template, ramp: &Ramp) {
             Term::Yield { value, ret } => {
                 let k = arms.len() as i64;
                 arms.push((Const::Int(k), *ret + blocks));
-                let counted = value.local().is_some_and(|l| crate::rc::runtime_counts(&body.locals[l as usize].ty));
+                let counted = value.local().is_some_and(|l| crate::own::table::runtime_counts(&body.locals[l as usize].ty));
                 let span = block.span;
                 if counted {
                     block.stmts.push(Stmt::new(StmtKind::Dup(value.clone()), span));

@@ -148,7 +148,7 @@ fn bounds_params(body: &Body, returns: &Returns, field: FieldWidth, params: &[Op
                         next[*l as usize] = Some(next[*l as usize].map_or(width, |old| old.join(width)));
                     }
                 }
-                if let Some(l) = crate::rc::terminator_writes(&block.term) {
+                if let Some(l) = crate::mir::terminator_writes(&block.term) {
                     let width = if let Term::Call { func, .. } = &block.term { call_width(func, returns) } else { FULL };
                     next[l as usize] = Some(next[l as usize].map_or(width, |old| old.join(width)));
                 }
@@ -296,7 +296,7 @@ pub fn fields(
                 if let RValue::Call { func: Callee::Lambda { func, .. }, .. } = rv {
                     valued.insert(func.trim_start_matches('@').to_string());
                 }
-                crate::rc::rvalue_reads(rv, &mut |o| note(o, &mut valued));
+                crate::mir::rvalue_reads(rv, &mut |o| note(o, &mut valued));
             }
             match &block.term {
                 Term::Call { func, args, .. } => {

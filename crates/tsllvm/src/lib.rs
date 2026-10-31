@@ -31,6 +31,7 @@ pub mod intl;
 pub mod loader;
 pub mod mir;
 mod plan;
+pub mod own;
 pub mod rc;
 pub mod regex;
 mod relation;

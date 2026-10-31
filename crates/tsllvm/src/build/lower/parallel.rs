@@ -2515,7 +2515,7 @@ fn scatter_kernel<'a>(
 /// the body would be the slices racing to write the same word. A width holds
 /// no reference, so there is nothing to hand over and nothing is emitted.
 fn share_elems<'a>(b: &mut Builder<'a>, e: &Elems, src: &Operand, arr: Ty) {
-    if e.is_width() || !crate::rc::runtime_counts(&e.ty()) {
+    if e.is_width() || !crate::own::table::runtime_counts(&e.ty()) {
         return;
     }
     let call = b.rt_call(
@@ -2562,7 +2562,7 @@ fn share_globals<'a>(b: &mut Builder<'a>, fname: &str) -> Vec<String> {
         // may read one -- and there is no count on them to hand over, so
         // emitting a call for one would pass a `double` where a pointer goes.
         .filter(|(name, ty, _)| {
-            want.contains(name) && crate::rc::runtime_counts(ty) && shareable(b.a, ty)
+            want.contains(name) && crate::own::table::runtime_counts(ty) && shareable(b.a, ty)
         })
         .map(|(name, ty, repr)| (name.clone(), name.clone(), ty.clone(), *repr))
         .collect();

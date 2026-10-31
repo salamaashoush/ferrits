@@ -268,7 +268,7 @@ impl<'a> Builder<'a> {
             let bits = self.into_temp(call, Ty::Num, Repr::Int);
             return self.into_temp(RValue::FromBits(bits, vty.clone()), vty.clone(), Repr::F64);
         }
-        let held = crate::rc::runtime_counts(vty);
+        let held = crate::own::table::runtime_counts(vty);
         let (slot_ty, slot_repr) = if held { (vty.clone(), Repr::F64) } else { (Ty::Num, Repr::Int) };
         let slot = self.slot_temp(slot_ty, slot_repr, recv);
         let call = self.rt_call("ts_map_walk_val", vec![recv.clone(), at], Ty::Num, Repr::Int);
@@ -827,7 +827,7 @@ impl<'a> Builder<'a> {
     fn map_read_slot(
         &mut self, recv: Operand, call: RValue, vty: &Ty, ty: Ty, repr: Repr, record_key: Option<Operand>,
     ) -> RValue {
-        let held = crate::rc::runtime_counts(vty);
+        let held = crate::own::table::runtime_counts(vty);
         let (slot_ty, slot_repr) =
             if held { (vty.clone(), Repr::F64) } else { (Ty::Num, Repr::Int) };
         let slot = self.slot_temp(slot_ty, slot_repr, &recv);
@@ -900,7 +900,7 @@ impl<'a> Builder<'a> {
         ty: Ty,
         repr: Repr,
     ) -> RValue {
-        let held = crate::rc::runtime_counts(vty);
+        let held = crate::own::table::runtime_counts(vty);
         let (slot_ty, slot_repr) =
             if held { (vty.clone(), Repr::F64) } else { (Ty::Num, Repr::Int) };
         let slot = self.slot_temp(slot_ty, slot_repr, &recv);
@@ -1450,7 +1450,7 @@ impl<'a> Builder<'a> {
         } else {
             let key = self.map_key_from(krv, kt, kr, &kty, true);
             let call = self.map_slot_call(recv.clone(), key, Ty::Num, Repr::Int);
-            let held = crate::rc::runtime_counts(&vty);
+            let held = crate::own::table::runtime_counts(&vty);
             let (slot_ty, slot_repr) = if held { (vty.clone(), Repr::F64) } else { (Ty::Num, Repr::Int) };
             let slot = self.slot_temp(slot_ty, slot_repr, &recv);
             self.emit(StmtKind::Assign(Place::Local(slot), call));
@@ -1468,7 +1468,7 @@ impl<'a> Builder<'a> {
         self.start(hit);
         match &narrow {
             None => {
-                let held = crate::rc::runtime_counts(&vty);
+                let held = crate::own::table::runtime_counts(&vty);
                 let v = if held {
                     self.into_temp(RValue::Load(Place::Cell(slot)), vty.clone(), Repr::F64)
                 } else {

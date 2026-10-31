@@ -137,7 +137,7 @@ impl Analysis<'_> {
             seen[l] = true;
         };
         for stmt in &block.stmts {
-            if let Some(l) = crate::rc::statement_effects(&stmt.kind).1 {
+            if let Some(l) = crate::mir::statement_effects(&stmt.kind).1 {
                 comparisons.retain(|key, (a, b)| *key != l && *a != l && *b != l);
                 predicates.retain(|key, (_, a, b)| *key != l && *a != l && *b != l);
                 if let StmtKind::Assign(Place::Local(_), rv) = &stmt.kind {
@@ -172,7 +172,7 @@ impl Analysis<'_> {
                 } };
                 if !refine(&mut edge, op, a, b) { continue; }
             }
-            if let Some(l) = crate::rc::terminator_writes(&block.term) {
+            if let Some(l) = crate::mir::terminator_writes(&block.term) {
                 if let Term::Call { func, args, ret, .. } = &block.term {
                     if next == *ret {
                         self.assign(l, &RValue::Call { func: func.clone(), args: args.clone() }, &mut edge);

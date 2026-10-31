@@ -234,7 +234,7 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
     let mut frames = std::mem::take(&mut b.frames);
     for body in &mut all {
         coro::split(body, &mut frames);
-        rc::clear_unreachable(body);
+        crate::mir::clear_unreachable(body);
         rc::split_shared_pads(body);
     }
     if analysis.arrays_widened.get() {
@@ -1199,7 +1199,7 @@ fn build_via_mir(
     let mut frames = std::mem::take(&mut b.frames);
     for body in &mut bodies {
         coro::split(body, &mut frames);
-        rc::clear_unreachable(body);
+        crate::mir::clear_unreachable(body);
         // Nested finally bodies can branch into a handler also reached by unwinding.
         rc::split_shared_pads(body);
     }

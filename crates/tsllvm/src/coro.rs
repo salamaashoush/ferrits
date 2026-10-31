@@ -65,7 +65,7 @@ pub fn split(body: &mut Body, frames: &mut [Vec<FrameSlot>]) {
         return;
     };
 
-    let live_out = crate::rc::live_out_sets(body);
+    let live_out = crate::mir::live_out_sets(body);
 
     // The first slot this pass appends is the resume index. Everything after
     // it is one local's spill slot, shared by every `await` that spills it.
@@ -267,7 +267,7 @@ fn rewrite_await(
             // the release pass lets the local go straight after it.
             let counted = value
                 .local()
-                .is_some_and(|l| crate::rc::runtime_counts(&body.locals[l as usize].ty));
+                .is_some_and(|l| crate::own::table::runtime_counts(&body.locals[l as usize].ty));
             // An async generator hands its value to a task rather than to a
             // caller on the stack, because the step it settles may be several
             // turns away. Which of the two this is decides nothing else: the

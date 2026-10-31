@@ -102,7 +102,7 @@ pub fn structured_clone<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, R
         return err(b.file, cx.span, "`structuredClone` needs a value to copy");
     };
     let (rv, ty, r) = b.expr(arg)?;
-    if !crate::rc::runtime_counts(&ty) {
+    if !crate::own::table::runtime_counts(&ty) {
         return Ok((rv, ty, r));
     }
     if let Err(why) = crate::infer::copyable(b.a, &ty) {
