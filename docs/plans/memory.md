@@ -584,12 +584,12 @@ Measured against freshly pulled scriptc 0.4.7 and bun canary
 `1.4.4-canary.1+da867c60b` on 2026-10-31. Instructions on the heap rows,
 tsllvm before / now / scriptc / bun `--aot`:
 
-- trees: 274.5M / 261.0M / 225.6M / 204.4M
+- trees: 274.5M / 142.7M / 225.6M / 204.4M
 - parents: 575.0M / 114.6M / 513.8M / 76.5M
-- emitter: 2,879.4M / 2,879.4M / 6,354.2M / 1,172.8M
+- emitter: 2,879.4M / 2,239.4M / 6,354.2M / 1,172.8M
 - passing: 90.5M / 90.5M / 30.3M / 26.8M
 - strings: 720.9M / 711.6M / 749.5M / 850.5M
-- server per request (before): 53,998 / scriptc 11,810 / bun 17,604
+- server per request: 53,998 / 54,531 / 12,031 / 17,604
 
 Landed on `work/rc`:
 
@@ -598,33 +598,62 @@ Landed on `work/rc`:
 2. `9136cd72`: `own::count` with the one borrow rule replaces `rc.rs`, `rc/`
    and `effects.rs` (moved to `own/effects.rs`, table-driven). A borrow needs
    one dominating definition, or several reading one source; a consumed copy
-   of an owned local takes the value over; frozen fields stay open to a store
-   in the same body (`Loc::BuiltField`). `rc+verify` on tsc-ts is 9.6 s.
-3. `f609a1ca`: call-scoped regions in `plan.rs` (`regions`), `.region`
-   variants made by cloning the MIR (`mir::push_param`, `renumber_locals`),
-   `LocalDecl::region` and `closed`, `ts_region_*` in `runtime/core.c`,
-   `ts_array_new_in` in `runtime/collections.c`, `Ty::Region` as a builtin row
-   whose release is `ts_region_free`. Members are counted by nothing;
-   region releases are placed after every other release at one point
-   (`own::count::regions_last`).
+   of an owned local takes the value over; a field only constructors write
+   still conflicts with a store in the same body (`Loc::BuiltField`); a
+   captured cell borrows like any local. `rc+verify` on tsc-ts is 9.6 s.
+3. `f609a1ca`, `ac3b1fe7`, `99e11b3d`: call-scoped regions in `plan.rs`
+   (`regions`, `seal`, `stores_into`), `.region` variants cloned in the MIR
+   (`mir::push_param`, `renumber_locals`), `LocalDecl::region` and `closed`,
+   `ts_region_*` in `runtime/core.c`, `ts_array_new_in` in
+   `runtime/collections.c`, `Ty::Region` as a builtin row whose release is
+   `ts_region_free`, and `own::region::spread`, which after inlining makes
+   every local derived from a region-tainted one keep it alive, chaining
+   regions where one local reaches several. The rules each gate run forced:
+   - a local is uncounted only when every definition is a region
+     allocation or a copy of such a local (points-to has no node for a
+     value a helper makes, so it cannot decide this);
+   - a caller that stores into the graph after the call, or calls something
+     that does, gets no region for it;
+   - one region call fills a given frame object;
+   - a member skips its finaliser only where `seal`'s fixed point over the
+     variants proves everything stored into it is a member, with every
+     store's source known (a pointer carried as bits never is).
+   The gate run on `ac3b1fe7` failed 193 checks; every one of the 115
+   fixtures among them passes `--rc-check` and `--sanitize` on `99e11b3d`.
 
-Next, in order:
+4. `d70c8e18`, `46010a5f`: body-scoped regions (`body_regions`): a body
+   whose allocations nothing outside reaches makes a region at entry; maps
+   go in through the helper row's `in_region` twin (`ts_map_new_in`),
+   closures and environments through the emitter's region path, and an
+   allocation stored straight into a field goes through a local of its own
+   typed from the field (`stored_ty`). A parameter counts as already
+   defined, so a closure built into a written parameter is split too. A
+   member declared `-> Self` whose helper answers `void` now reads the
+   receiver (`setRawMode` released the stream twice). The gate run on
+   `d70c8e18` failed 20 checks, every one also failing on the baseline.
 
-- trees: the `.out` body escape.rs gives `make` puts the root in the
-  caller's frame, so the subtrees' call results are held by a frame object and
-  `regions` refuses them. Either take the frame holder into the tainted set
-  with one region per frame object, or retire `.out` for a callee that can
-  have a region (step 3 below does the second).
-- emitter: body-scoped regions. A body whose allocations do not outlive it
-  (`handle`) makes a region at entry; maps (`ts_map_new_in`), closures and
-  environments (emitter `Closure` lowering) need region paths and finalizers,
-  as arrays have.
-- Array payloads grown inside their region rather than by `malloc`, which is
-  most of what parents still spends (`grow_to`, `array_region_payload`).
-- Step 3: `own::storage` taking over `escape.rs` and `.out` bodies, and
+Next, in order. The library code under `lib/node/` is optimised only once
+every step here is done.
+
+- server: regions do not reach it, the request graph living across events.
+  Its memory cost is the collector and counting. Next is `own::cycles`:
+  the cycle graph built from the points-to result (a closure node per
+  lambda, a field's edges only to layouts that flow into it), traversals
+  that push only fields inside the component, and frame objects and region
+  members never offered. Then a region with a count of its own for the
+  request, Verona's `iso`, measured against what the collector still costs.
+- emitter (2,239M against bun 1,173M): about 320 instructions a call are the
+  region's finalisers releasing arrays and closures that are themselves
+  members. `seal` cannot see that a variant's parameter is a member; carrying
+  "this argument is a member" from region call sites into the variant would
+  skip them. About 500 a call are map insertion, growth and reindexing.
+- parents: array payloads grown inside their region instead of `malloc`
+  (`grow_to`, `array_region_payload`).
+- passing: scalar replacement after inlining; `add` is not inlined, so the
+  record crosses a call, which a slot variant or inlining it answers.
+- Step 3: `own::storage` taking over `escape.rs` and the `.out` bodies, and
   `plan.rs` moved under `own/`.
-- Step 5: the collector reduced to refined cycles; then scalar replacement
-  for passing (`add` is not inlined, so the record crosses a call).
+- `just clippy` and `just ready` on the final state.
 
 ## Tried before and rejected
 
