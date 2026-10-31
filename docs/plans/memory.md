@@ -1,635 +1,599 @@
-# Memory management: what it costs, why, and what replaces it
-
-The objective is a memory system for compiled TypeScript that costs what C,
-Rust, C++ and Swift pay, and less than the other native-AOT TypeScript
-compilers, correct for every program the compiler accepts. This plan is the
-measurement, the root causes, the techniques considered and the decision. It
-is waiting for the maintainer's answer before the implementation starts, and
-the open questions are at the end.
-
-The rule that holds throughout is the one `docs/development.md` sets: profile
-our own output, fix the mechanism, and take designs from Rust, Swift and the
-literature. The other compilers are measuring sticks. Nothing below is a fast
-path for one benchmark; each step is a rule that changes every program the
-compiler builds, and each is judged on the server, on the core suite and on
-tsc-ts.
-
-## Where it stands (2026-10-30, main at 1dc14a66)
-
-The workload is a keep-alive `node:http` hello server
-(`benchmarks/server/node_http.ts`), driven by `oha` at 32 connections for
-20,000 requests, counted with `perf stat -e instructions:u,cycles:u` over the
-whole process. Every compiler below was pulled or downloaded the same day:
-bun canary `1.4.4-canary.1+da867c60b` with `--compile --aot`, scriptc 0.4.6
-from npm, node 26.13, bun 1.4.2.
-
-- tsllvm: 55.0k instructions a request as built today, 63.3k once the
-  collector actually reclaims (below), 19.6k cycles, peak RSS growing with
-  the number of requests served.
-- scriptc 0.4.6: 11.6k instructions, 4.1k cycles, 2.8 MB peak, flat.
-- bun `--compile --aot`: 18.2k instructions, 8.8k cycles, 40 MB peak, flat.
-- bun 1.4.2 with its JIT: 98k instructions. node 26: 125k to 129k.
-
-perry 0.5.1520 from npm does not link a `node:http` program
-(`js_node_http_create_server_with_options` undefined), so it has no row.
-
-The earlier comparison against node and bun's JIT is the wrong one. Two
-compilers of the same kind are three to five times cheaper per request, and
-one of them, scriptc, uses the same family of memory management as this one:
-reference counting with trial-deletion cycle collection.
-
-### The explosion: peak memory grew with every request
-
-Peak RSS was 48.6 MB after 20,000 requests and 138.6 MB after 60,000. Live
-memory at exit was the same 55 KB, so nothing leaked; garbage waited. Every
-request makes cycles (a listener captures the emitter it is registered on),
-so 20 to 25 values a request go into the collector's buffer, and the next
-collection was scheduled at four times what the last one walked. On a server
-nearly everything walked is garbage, so the schedule grew geometrically:
-8,192 roots, then about 30,000, then 120,000, then 480,000. A process serving
-long enough would hold its whole history of requests between collections.
-
-The fix is in this branch (`runtime/cycle.c`): the wait is set by what the
-last collection walked *and found alive*, not by everything it walked. A
-dead value is walked once and freed, which its allocation paid for; only a
-live value walked again is wasted work, which is what the factor was there to
-amortise. tsc-ts, whose collections free about one value in fifty of what
-they walk, is scheduled as before. The server's peak is 11.4 MB at 20,000
-requests and 11.5 MB at 60,000.
-
-That fix costs 8.3k instructions a request (55.0k to 63.3k), because the
-server built today never collected most of its garbage before exit: no
-collection runs at exit outside `--stats`. 63.3k is the honest number and the
-baseline for everything below.
-
-### Where the 63k instructions go
-
-Exact counts, not samples: the server built with `--target-cpu=x86-64` so
-that callgrind can decode it, 3,000 requests, every function's own
-instructions. Sampling profiles of the release build agree on the ranking but
-attribute stalls to the instruction after them, which inflated the allocator
-to 17% under `instructions:u` sampling.
-
-- Generated code: 18.1k (29%). The `node:http` library compiled from
-  `lib/node/`, with the inline part of reference counting inside it.
-- Cycle collector: 13.3k (21%).
-- Strings: 9.6k (15%). Mostly `units_of`, walking UTF-16 to write a latin1
-  response, which `work/net-perf` already fixes.
-- Allocator: 8.4k (13%).
-- Reference counting out of line: 5.2k (8%). The inline part, about 4.4k
-  more, is inside generated code (620 operations at 6 to 8 instructions).
-- Maps: 3.3k (5%). Loop and I/O 2.2k, the C HTTP parser 1.1k.
-
-Memory management is therefore about 31k of the 63k: collector 13.3k,
-allocator 8.4k, counting about 9.6k. tsc-ts says the same about counting from
-a different direction: with counting removed it runs 8.2G instructions instead
-of 12.14G (`docs/plans/tsc-ts-performance.md`).
-
-Top-down, per request: 34% of dispatch slots retire, 40% are frontend bound,
-26% backend bound, 1.6% lost to bad speculation (26 branch misses a request).
-scriptc's run is 3.5% backend bound. Cycles follow instructions here; the gap
-is work, not one stall.
-
-Allocations per request, from `--stats` over 5,000 requests: 207 blocks and
-10.4 KB. 101 objects, 28 string headers and 15 string payloads, 21 array
-headers and 17 payloads, 8 maps, 6 tasks of 152 bytes, 11 others.
-
-Reference operations per request, from the counters this branch adds to
-`--stats`: objects 210 dups and 112 drops, strings 73 dups and 143 drops,
-arrays 14 and 41, maps 1 and 13, promises 7 drops. 128 of the 143 string
-drops and 81 of the object operations were on null or a persistent value: a
-call that does nothing.
-
-### The root causes
-
-**R1. The collector's schedule** grew geometrically on a workload whose walk
-is mostly garbage. Fixed above.
-
-**R2. Nearly every closure is a candidate.** 17 of the 25 values buffered per
-request are closures (`ts.trace[Closure]`); the rest are a `Slot`, two arrays,
-`ServerResponse`, `IncomingMessage`, a `ReadableState` and a shape. The cycle
-graph in `crates/tsllvm/src/cycle.rs` has one node for every closure in the
-program, with an edge to every environment, because a slot of function type
-was taken to say nothing about which lambda is in it. In a closed world it
-says a great deal: a slot of type `F` holds only lambdas whose type is
-assignable to `F`. With one node, 360 of 387 traced layouts are candidates,
-`Error` included, and every release of a listener that does not reach zero is
-buffered.
-
-**R3. The walk follows edges that cannot close a cycle.** Each request costs
-about 37 calls to emitted traversals, and each pass pops some 55 to 60 child
-pointers, each costing a push, a pop, a switch on the child's kind and a
-colour test: about 25 instructions an edge, three or four passes. Most of
-those edges leave the root's strongly connected component in the layout
-graph. A garbage cycle lies entirely within one component, so an edge to a
-layout outside it can only lead to values that counting frees once the cycle
-is released. The doc's "traced but never buffered" layouts are walked for
-this reason today.
-
-**R4. Allocation and free are out-of-line calls that compute at run time
-what the compiler knew.** `tsi_bump_k_at` is 25 instructions: rounding a size
-that is a constant at the call, a test of whether threads have started, the
-class index, then the pop. `ts_free` is 27 doing the same arithmetic. The
-emitted `ts_alloc` zeroes the block with `memset` behind that. Free lists are
-one LIFO list per size class per thread, so a block freed by a collection is
-handed out cold. No chunk is ever returned, and a block freed on another
-thread joins the freeing thread's list, so a producer and a consumer thread
-grow without bound in opposite directions.
-
-**R5. Counting stops at calls.** Parameters are borrowed only when the body
-keeps nothing and copies nothing (`docs/design/refcount.md`, "What is left").
-No runtime helper takes ownership of an argument, so a last use passed to one
-pays a dup in the caller and a drop after. And a value proved null or
-persistent on a path is still released through a call. 620 operations a
-request, about 9.6k instructions.
-
-**R6. The allocations themselves.** 195 to 207 a request. The sites come from
-a breakpoint on the allocator over 10 and 30 requests on one connection, the
-difference divided by 20. There are 15 in `OutgoingMessage._writeRaw`, 12 in
-`checkIsHttpToken`, 8 each in `hp_latin1`'s strings, `clearBuffer` and the
-header-name lowering (`map_case`), 7 in `parserOnIncoming`, 6 in `_write`, 5
-in `ReadableStateBase`'s constructor, and a long tail of string growth, array
-payloads, tasks, closures and `EventEmitter` tables. Some of that is the
-escape analysis not reaching closures and environments; some is the library
-being node's object graph per request, which is not a memory management
-question and is noted at the end.
-
-**R7. A boolean that may be absent is a heap box.** The 12 in
-`checkIsHttpToken` are one per character of `content-type`:
-`validTokenChars[c]` reads a `boolean | undefined`, and `ty::opt_boxed` boxes
-every optional whose inner type is neither a pointer nor a number. A number
-keeps its absence in a spare NaN and a pointer in null; a boolean has 62
-spare bits and is given a 16-byte allocation instead. `work/net-perf` points
-the box at one of two persistent ones, which removes the allocation and keeps
-the pointer, the load and the counting test.
-
-What is *not* a cause, measured: cache coldness of the collector. Sweeping
-the first collection's threshold from 8,192 roots down to 128 changed cycles
-by under 5% (18.8k to 20.0k) and instructions by 1%. The collector is
-expensive because of how much it walks, not where the walk lands.
-
-## The core suite today
-
-`cargo gate run performance` on this branch: no case regressed against
-`benchmarks/core/baseline.x86_64.json`, thirteen improved, and tsllvm is
-ahead of bun on every case but `any_calls` (0.89x) and `map_dynamic` (0.96x).
-That table is the bar every step below keeps.
-
-## The comparison systems, from their source
-
-Pulled 2026-10-30: oven-sh/bun at `f7607a3d`, its engine half from
-oven-sh/WebKit at `8c6c963e` (`Source/JavaScriptCore/aot` and `heap`,
-sparse), PerryTS/perry at `5269b2c96`, vercel-labs/scriptc at `52d8161fe`,
-CanadaHonk/porffor at `0c135ce`.
-
-- **bun `--compile --aot`** is a real ahead-of-time compiler: its own checker
-  (`src/sema`), whole-program value flow, its own IR, code through
-  JavaScriptCore's B3 and Air back end. Memory is JavaScriptCore's tracing
-  collector: compiled code allocates inline from a `LocalAllocator`'s free
-  list (`codegen/AOTCellAllocationEmitter.cpp`) and emits write barriers
-  (`AOTBarrierEmitter.cpp`). What the compiler adds is allocation removal:
-  points-to and escape analysis (`analysis/AOTEscapeAnalysis.*`), objects,
-  closures, environments, arrays and rest arrays placed in frames and
-  materialised where they escape (`passes/AOTFrameAllocation*`), allocation
-  sinking and virtual objects (`AOTSinkAllocations*`, `AOTVirtualObject*`),
-  and borrowed parameters. Its guide's rule is "Allocate less" rather than
-  tuning the collector.
-- **perry** is a per-thread generational tracing collector: NaN-boxed values,
-  an eight-byte header, a copying nursery in 1 MiB blocks with precise roots
-  from LLVM statepoints (RS4GC), a remembered-set write barrier on every
-  generated heap store, mark-sweep for the old generation.
-- **scriptc** is reference counting with Bacon and Rajan's trial deletion over
-  three generations, a nursery trigger that adapts between 256 and 4,096
-  candidates, size-class slices of one reservation so a block's class is its
-  address, allocation inlined into emitted code, remote frees returned to the
-  owning arena, idle page trimming, and no freeing at exit.
-- **porffor** bumps and never frees by default; an optional tracing collector
-  uses headerless size-class pages.
-
-Each of those is evidence of what is achievable, and none is adopted from
-here. Where a design below resembles one of theirs, it is because both come
-from the same literature, and the source named is the literature.
-
-### Measured: where each one's speed comes from
-
-Second pass, same day: scriptc at `7f6951732` (npm 0.4.6), bun canary
-1.4.4-canary.1+da867c60b and its `-profile` build for symbols. Five programs,
-one memory pattern each, under `perf stat` and callgrind, with bun's own
-per-site counter (`BUN_JSC_aotCountsPath`) saying what it allocated.
-Instructions, and peak RSS:
-
-- trees, an acyclic tree built and dropped: tsllvm 412M, scriptc 246M, bun
-  216M; 6.9, 5.5 and 34.2 MB.
-- parents, a tree with parent links that is all garbage: 1,223M, 524M, 88M;
-  5.2, 2.3, 25.8 MB.
-- emitter, a request and a response with listener closures per call: 8,592M,
-  6,367M, 1,184M; 5.2, 2.1, 25.9 MB.
-- passing, small records returned from functions: 90M, 30M, 38M.
-- strings, split, join and concatenation: 717M, 742M, 862M.
-
-What that comes from:
-
-- **Bun allocates what tsllvm allocates** on trees, parents and emitter (its
-  counter: 1.0M `El`, and per call two maps, a request, a response and three
-  closures). Its 14x on parents and 7x on emitter is the collector model: a
-  trace costs what is live, and garbage is swept in bulk. The price is five
-  to ten times the memory. On passing it allocates 502 records in all, where
-  tsllvm allocates 3M: allocation sinking.
-- **scriptc does not allocate** on passing (result slots, `record-results.ts`)
-  and has no out-of-line allocator or free on trees (both inlined, the class
-  from the address). Its collector costs about 130 instructions per dead
-  cyclic object: precise emitted traces, a release that leaves a value alive
-  costing one sign test, and a component whose members all reach zero in the
-  trial decrement doomed in the same walk rather than scanned and collected.
-- **tsllvm's collector costs about 520 instructions per dead object**: 75% of
-  parents and 65% of emitter. Each dead object is walked three times (mark
-  gray, scan, collect white) and released in a fourth, and every edge pays a
-  kind switch, a bounds-checked table lookup and a push and pop.
-- **On node:http neither wins by its memory system.** Both implement the
-  request and response as native handles: scriptc makes about 25 allocations
-  and 40 retain or release calls a request and never runs its collector;
-  bun's collector and malloc are about 2% of its request.
-
-## The techniques, and what each costs
-
-Per allocation, per pointer copy and per free, what the language must give,
-and whether this closed world gives it.
-
-- **Rust ownership and drop elaboration.** Allocation is a call to the global
-  allocator, a copy is free (a move), a free is one call at scope end, with
-  static drop flags where a move is conditional. It needs affine types and
-  lifetimes the programmer writes. TypeScript gives neither, but the closed
-  world gives the same facts where they hold: a value used once is moved, and
-  a value whose every reader is known can be borrowed. This is the target
-  cost.
-- **Swift ARC with OSSA.** Every copy is a retain (atomic by default) and
-  every last use a release. The optimiser removes pairs by ownership SSA.
-  Parameters are `@guaranteed` by default (the caller lends) and `@owned`
-  where a callee consumes (initialisers, setters), and function signature
-  specialisation converts one to the other by what the callee does. Copy
-  propagation shrinks lifetimes to the last use, and objects and non-escaping
-  closure contexts are promoted to the stack. It needs only the type system. It fits
-  directly, minus the atomics, which the count encoding already avoids.
-- **Perceus, Koka and Lean.** Precise counting from liveness, owned
-  parameters by default with Lean's borrow inference ("Counting Immutable
-  Beans", Ullrich and de Moura) choosing borrowed parameters by a fixed point
-  over the call graph, drop specialisation, and reuse: a value that dies where
-  one of the same size is built is updated in place. A dup is a test and an
-  increment, a drop a test, a decrement and a branch. It needs no cycles,
-  which TypeScript cannot promise, so it is the counting half here and the
-  collector is the other.
-- **C++.** `unique_ptr` is free, `shared_ptr` is two atomic operations per
-  copy and destroy, PMR arenas make free a no-op inside a scope. Arenas need a
-  scope that bounds every allocation in them.
-- **Go.** Escape analysis puts non-escaping values on the stack; the heap is
-  a concurrent, non-moving mark-sweep with per-P size-class caches and a write
-  barrier that tests a flag on every pointer store. Allocation is about 20 to
-  30 ns with collection amortised. Escape analysis fits and is already here;
-  a tracing heap needs stack maps and barriers this compiler does not emit.
-- **V8 and JavaScriptCore.** Bump or free-list allocation inline, a
-  generational collector, a barrier on every pointer store, and allocation
-  sinking in the optimising tier. As above, a tracing heap is a different
-  compiler; allocation sinking is a compiler technique and fits.
-- **OCaml.** The minor heap is a pointer bump and a limit compare inlined at
-  each allocation, combined across adjacent allocations, with `caml_modify` on
-  mutable stores. Inline allocation with a constant size fits; the copying
-  minor heap needs precise roots.
-- **Allocators.** mimalloc (Leijen, Zorn, de Moura, "free list sharding"):
-  free lists per page rather than per class, a local and a thread-free list
-  per page, allocation of about seven instructions, page found by masking the
-  address. snmalloc: remote frees batched as messages to the owner. jemalloc:
-  thread caches over arenas and slabs. tcmalloc: per-CPU caches through
-  restartable sequences. rpmalloc: 64 KiB spans with a deferred cross-thread
-  list. The common lessons: the fast path is a pop with a constant class, a
-  freed block returns to the allocator that owns it, and locality comes from
-  allocating out of one page at a time.
-- **Regions** (Tofte and Talpin, MLKit; Cyclone). Allocation is a bump and
-  free is a whole region, but inference needs region-polymorphic functions,
-  and MLKit's experience is space leaks wherever a region is inferred too far
-  out, which a server's loop is exactly. An arena per request is the same idea
-  with a programmer's promise; node's semantics give no promise that nothing
-  allocated in a handler outlives it. Rejected as the heap; the frame
-  allocation that exists is the sound special case.
-- **Generational references** (Vale). A generation per allocation and one per
-  reference, compared at each dereference. Free with live references is an
-  error, which changes JavaScript's semantics. Rejected.
-- **Deferred and coalescing counting** (Deutsch and Bobrow; Levanoni and
-  Petrank). Stack references go uncounted and heap stores are logged and
-  coalesced, so counting moves to collection time. It needs stack scanning
-  and a write barrier on every pointer store. Liveness already removes most
-  stack counting here, and what remains is what R5 addresses statically.
-  Rejected.
-- **RC Immix, LXR and ulterior counting.** Counting for the mature space,
-  bump allocation into free lines, young objects uncounted until they
-  survive, and a backup trace for cycles. The highest-throughput counting
-  collectors measured, all on a managed runtime with barriers and stack maps.
-  The line-and-block layout is relevant to the allocator only.
-- **Biased counting** (Choi, Shull, Torrellas). The owner thread counts
-  without atomics and others atomically. It costs an owner test on every
-  operation; the sign encoding already makes an unshared value pay nothing,
-  because sharing here is explicit. Rejected.
-
-## The rewrite: storage and ownership decided while compiling
-
-Decided 2026-10-30, replacing the tuning of the existing collector below.
-Every reference system that is fast decides at compile time where an object
-lives and who frees it: Rust by ownership and drop, Swift by OSSA and stack
-promotion, Koka and Lean by Perceus with borrow inference and reuse, scriptc
-by result slots, stack objects and region groups, bun by points-to, frame
-allocation and allocation sinking. Counting every reference and finding
-cycles at run time is the fallback for what none of that can place, not the
-model.
-
-**One planner over the MIR.** A whole-program pass after building and
-inlining, before counting, replaces `infer/escape.rs`, `infer/groups.rs` and
-the parameter half of `rc.rs`. It solves allocation-site points-to,
-field-sensitive per layout and closure environment, interprocedurally with a
-summary per body, and from it gives every allocation site one storage class:
-
-1. **Scalar**: never allocated. The fields become locals where every use is
-   a field access after inlining (allocation sinking).
-2. **Frame**: an `alloca` in the frame its lifetime ends in, its fields
-   released with the frame, groups whose cycles pass through it included.
-3. **Slot**: storage the caller passes down, through any chain of calls that
-   answer it, a named local as well as a `new`.
-4. **Region**: a bump block whose lifetime is a frame or an owning object,
-   freed whole. Members carry no count; what they hold outside the region is
-   released when the region goes. A graph built in a loop with cycles among
-   its members is this (parents), and so is a request's graph, owned by the
-   request.
-5. **Unique**: one owner at every point, Rust's `Box`: moved, never counted,
-   freed where its owner drops it.
-6. **Shared**: counted, the only class the runtime counts. Only a shared
-   value of a layout that can cycle is the collector's.
-
-**Ownership across calls** is part of the same pass: borrowed or owned per
-parameter by Lean's fixed point, so a caller's last use moves into a callee
-that keeps it.
-
-**The runtime is reduced to** the size-class allocator with inline fast
-paths, region blocks, counting for the shared class, and a collector for the
-shared cyclic remainder.
-
-**Deleted**: `infer/escape.rs` and `infer/groups.rs`, the `stack_new`,
-`stack_call` and `out_bodies` outputs (the planner rewrites the MIR),
-`mark_borrowed_params` and the parameter rules in `rc.rs`, and the
-trial-deletion machinery the shared cyclic remainder no longer needs.
-
-**Order**: (1) the points-to solver and classes 1 to 3, deleting escape and
-groups; (2) regions; (3) unique ownership and owned parameters; (4) the
-collector cut down to the shared remainder. Each step lands only with
-conformance, `rc`, `leaks`, `sanitize` and `tsan` green, measured on
-`benchmarks/heap/` and the server against scriptc and bun `--aot`.
-
-### Progress on the rewrite
-
-- **Frame storage is the planner's** (`crates/tsllvm/src/plan.rs`, landed): a
-  summary per body over the MIR, solved over the call graph, before inlining,
-  placing every `new` and object literal nothing outside reaches. The AST
-  group pass is deleted; `escape.rs` now decides only result slots and rest
-  arrays. Emitter 8,592M to 2,879M across the steps, with no collection run.
-- **The collector no longer depends on order** (landed): open groups blacken
-  from what is held outside the walk and doom the rest. Server 54.9k to 54.0k.
-- **Owned parameters** are built (`wip/owned-params`) and held back: parents
-  575M to 489M, but the server pays about 2k more a request in the collector
-  with the same collections, traced and found counts. More groups stay open
-  after their own walk, which costs a restore walk each. Not landed until that
-  is explained.
-
-### Regions, as the next step
-
-What parents needs, and what each piece has to prove:
-
-- **Which graphs.** A body whose answer is one allocation (`return root`) and
-  whose whole group, cycles among loop-made members included, reaches nothing
-  else; or a call whose callee lets nothing it allocates out. Every member's
-  fields must hold only members, numbers, booleans or persistent values, since
-  a region member carries no count and so never releases what it holds.
-- **How allocation goes there.** A variant of each body reached (the builder,
-  `El`'s constructor for its `children` array, `add`) taking the region, its
-  group's allocations made in it with a count of zero, so every count
-  operation on them is the persistent no-op and the collector never sees one.
-- **How it dies.** The caller makes the region and drops it whole: at the
-  body's exit, as a frame group dies, or in a loop when the next iteration
-  makes the next one, which needs no local that may name the group to be live
-  across the back edge.
-- **What the runtime adds.** A bump region, arrays and maps that grow inside
-  the region they were made in, and a drop that frees the region's blocks.
-
-## The first decision, superseded by the rewrite above
-
-Counting stays, and so does synchronous trial deletion for cycles: both are
-the right family for an ahead-of-time compiler with no stack maps, deterministic
-release and a closed world, and scriptc's numbers show the family can be
-cheap. What changes is that the compiler decides at compile time everything
-that today is decided per operation at run time. Six mechanisms, in the
-order they compose:
-
-**M1. The collector traces only what can close a cycle.** Two changes to
-`cycle.rs` and the emitted traversals.
-
-- A closure node per function type instead of one for all closures. A slot
-  of type `F` reaches the environments of the lambdas whose type is assignable
-  to `F`, which `devirt.rs` and `Effects::universe` already enumerate.
-  Assignability rather than identity, because a lambda flows into a wider
-  function type through an adapter. `Function` and `any` keep reaching every
-  closure, as `unknown` does today.
-- Each emitted traversal pushes only the fields whose layouts are in the
-  owner's component, and the runtime walk filters nothing it did not need to.
-  A value of a layout outside every component is never traced, so "traced but
-  never buffered" disappears as a category. Garbage reachable from a cycle and
-  outside it is freed by counting when the doomed members release it, which is
-  what `release_white` already does for strings.
-
-Expected: candidates per request from 25 to the request objects that really
-close cycles, edges per pass from about 60 to the handful inside them. Target
-for the collector: 13.3k to under 2k instructions a request, with peak memory
-flat. The `TS_RECLAIM_WINDOW` scan in `tsi_cycle_free`, 1.85k a request for
-33 calls, goes with it if candidates fall as expected; otherwise a buffer
-index in the header replaces the scan.
-
-**M2. Ownership across calls** (Lean's borrow inference, Swift's
-owned-to-guaranteed specialisation, Perceus' owned parameters). A fixed point
-over the call graph assigns each counted parameter *borrowed* or *owned*:
-borrowed unless the body stores it, returns it or passes it to an owned
-position, which is what `mark_borrowed_params` asks of one body today, now
-asked through copies and calls with the effect summaries that exist. An owned
-parameter is consumed by the callee, so a caller's last use moves into it and
-neither side counts; a recursive call with a counted accumulator becomes a
-tail call. A function called both ways is compiled once with the convention
-the fixed point chose, and a call site with a value it keeps adapts with a dup
-at the call. The runtime table gains an `Owned` argument position, so
-`Map.set`, `push`, `ts_set_timeout` and every helper that keeps an argument
-says so and the caller's last use moves into it.
-
-**M3. Counting is emitted, and specialised by what is known at the site.**
-The dup and the non-final drop are emitted inline rather than called: a null
-test only where the type admits null and the dataflow has not ruled it out,
-the persistent test, the increment. A value the dataflow knows is a literal,
-null, or a frozen global's element on that path emits nothing. A drop that
-reaches zero calls the layout's release as now. Reuse, Perceus' third rule,
-lands here too: a drop that frees a block of the size class the next `new` in
-the same block asks for hands the block over instead of returning it to the
-list.
-
-Expected with M2: counting from about 9.6k to about 4k instructions a request,
-and on tsc-ts a large part of the 3.96G instructions that counting costs
-there.
-
-**M4. Allocation is emitted.** The compiler knows each layout's size, so the
-size class is a constant at the call. The emitted fast path reads the arena,
-pops the list for that class, and writes the header; the slow path (refill,
-large blocks, a thread's first allocation) stays a call. Fields are written
-by the constructor, so zeroing is kept only for the fields a constructor
-reads before it writes, which the builder knows. A release that frees pushes
-onto the constant class inline. Expected: 25 plus the `memset` per allocation
-to about eight, 27 per free to about four, the allocator from 8.4k to under
-3k instructions a request.
-
-**M5. Pages own their free lists** (the free-list sharding of mimalloc's
-paper, adopted only with the maintainer's agreement since it is an outside
-design, and argued from the measurement rather than from mimalloc). A chunk
-is cut into pages; each page holds blocks of one class, a local free list and
-an atomic list for frees from other threads; an arena allocates from one page
-per class until it is empty. That gives what the single list per class
-cannot: consecutive allocations from one page, an empty page returned to the
-OS, and a block freed on another thread returning to its owner, which ends
-the producer-consumer growth. The fast path of M4 is unchanged except that
-the list it pops belongs to the current page. This step is measured on its
-own and kept only if it costs no cycles on the core suite.
-
-**M6. Fewer allocations.** Escape analysis is extended to the values R6 names
-that it does not reach today. One is an environment and a closure whose every
-use is a call, or a handing to a callee whose summary keeps neither, which is
-Swift's stack promotion of non-escaping closure contexts. The other is an
-object literal handed to a callee that only reads it, which the `.out`
-storage already covers for results. Allocation sinking, rejected in `optimisations.md` when no workload
-needed it, is reconsidered only if the server's site profile after M1 to M5
-shows allocations that escape on one path and not others.
-
-**M7. An optional scalar is held in its own word.** `T | undefined` and
-`T | null` over a boolean, a 32-bit integer or any other scalar narrower than
-a word keep the absence in a value the scalar cannot take, as a number does
-in a NaN, and `opt_boxed` answers true only for what genuinely has no spare
-pattern. No box, no count, no load. This is a representation rule in
-`ty.rs`, `infer/repr.rs` and the emitter's conversions, and the persistent
-boxes `work/net-perf` added are deleted with it.
-
-What is deleted:
-
-- The single closure node and the "traced" category in `cycle.rs`.
-- The runtime filter in the walk for fields the compiler knows are out of the
-  component.
-- `tsi_bump_k_at` and `ts_free` on every emitted path, which remain the slow
-  path and the runtime's own entry, and the size rounding in `raw_free`.
-- `mark_borrowed_params`' one-body question, replaced by the fixed point.
-- The reclaim window, if M1 lands as expected.
-- The persistent boolean boxes, with M7.
-
-## Expected numbers
-
-On the server, per request, against today's honest 63.3k: collector under
-2k, allocator under 3k, counting about 4k, so about 41k after M1 to M4.
-`work/net-perf`'s latin1 write and boxed optional take about 6k more, so
-about 35k. That is still three times scriptc. The rest is the library: 207
-allocations and 18k instructions of generated code for one request is node's
-object graph per request (an `IncomingMessage` that is a `Readable`, a
-`ServerResponse` that is a `Writable`, an `EventEmitter` table on each, a
-closure per listener), and no memory system makes that free. It needs its own
-plan once these land, measured against bun's 18.2k and scriptc's 11.6k,
-which are both libraries that do less per request.
-
-On the core suite: no case slower in instructions, and `allocation_rc`,
-`generic_helpers`, `class_dispatch` and `closure_calls` expected to move with
-M2 to M4. On tsc-ts: the 3.96G of counting is M2 and M3's target, and the
-allocator's share of 12.14G moves with M4.
-
-Peak RSS on the server: flat at the 11.4 MB R1 gives, lower with M5 returning
-pages.
-
-## Where it stands
-
-Instructions on `benchmarks/heap/`, then per request on the server, after
-each step on this branch (scriptc and bun `--aot` for reference):
-
-- trees: 412M, then 275M after M4 (scriptc 246M, bun 216M).
-- parents: 1,223M, then 595M after M0 (524M, 88M).
-- emitter: 8,592M, then 4,950M after M0 and 2,879M after M8's frame
-  groups, with no collection run at all (6,367M, 1,184M).
-- passing: 90M, unchanged (30M, 38M).
-- strings: 717M, unchanged (742M, 862M).
-- server: 63.3k, then 59.4k after M0 and 54.8k after M8 (11.5k, 18.2k),
-  peak 11 MB flat.
-
-What the next three steps are, as measured on those programs:
-
-- **M2 removes most candidates.** Per emitter call the collector is offered
-  eight values, and every one is a value built, stored by a callee and then
-  dropped by the caller: three closures handed to `on`, three listener
-  arrays, the request and the response. A callee that keeps a parameter takes
-  it owned, so the caller's last use moves into the call and neither the
-  increment in the callee nor the release that buffered the value happens.
-  Only a function every call site of which is direct gets owned parameters;
-  one held as a value keeps the borrowed entry.
-- **M8 has landed for a group whose cycles all pass through a frame
-  object** (`infer/groups.rs`): emitter's request and response go in the
-  frame, and counting frees their tables and closures when the frame lets
-  go. It does not reach parents, whose children and grandchildren hold each
-  other on the heap: those cycles survive the frame and would point into
-  it, so the analysis refuses them, as it refuses a ring built in a loop.
-  What reaches them is a region variant of the building body, every
-  allocation of the group into one block freed whole, which is the rest
-  of M8.
-- **M8 is what beats a tracing collector on cyclic garbage.** Trial deletion
-  costs something per dead object however it is tuned (about 130 at scriptc's
-  best, about 140 here now); bun pays nothing per dead object. A call whose
-  callee is proved to leak nothing it allocates (`handle` in emitter) or whose
-  fresh result the caller only reads and drops (`build` in parents) frees its
-  graph whole.
-- **M6 for a reassigned accumulator.** `s = add(s, t)` is refused a result
-  slot because the slot is the local being read, which is only a hazard where
-  the callee writes a field before reading one. A callee that builds its
-  answer as a literal reads every input first, so the slot may alias one.
-  That is the 3M allocations of passing.
-
-The promise half of the collector is also still open: a task waiting on a
-promise and the promise holding the task are a cycle the walk does not
-follow, which `tests/extensions/deadlocked_group.reference.ts` shows as a
-leak at exit (on main too). It belongs with M1.
+# Memory: ownership and storage decided while compiling
+
+This is the plan for replacing the compiler's memory management, written
+before the replacement is built. It says what decides where a value lives,
+who lets go of it and when, what the runtime is reduced to, which part of the
+old system each piece replaces, and in what order the pieces land.
+
+The goal, as the maintainer set it: reference counting powered by the
+compiler, with zero or near-zero cost at run time, correct for all generic and
+complex code, so that adding a builtin type, a runtime helper or a surface
+never means revisiting memory management again. It is a rewrite. The counting
+pass, the frame planner, the AST escape analysis and the trial-deletion
+collector are replaced and deleted, not tuned.
+
+## What is being replaced, and why
+
+The old system is four mechanisms that grew one shape at a time.
+
+- `crates/tsllvm/src/rc.rs` and `rc/` (6,900 lines): Perceus-style liveness
+  placement of `Dup` and `Drop`, plus seventeen separate proofs that a local
+  needs no count of its own (`mark_borrowed_params`, `mark_element_borrows`,
+  `mark_slot_borrows`, `mark_frozen_field_borrows`, `mark_held_field_borrows`,
+  `mark_chain_borrows`, `mark_field_region_borrows`, `mark_global_borrows`,
+  `mark_frozen_element_borrows`, `mark_env_borrows`, `mark_sum_borrows`,
+  `mark_copy_borrows`, `mark_persistent_locals`, `mark_store_moves`,
+  `returns::mark_answers`, `cancel_pairs`, `sink_dups`). Each is one shape
+  whose soundness is one sentence, and each was added after a benchmark or a
+  leak. They are the same question asked seventeen ways: is the thing this
+  local was read out of kept alive, and left unchanged, for as long as the
+  local is read?
+- `crates/tsllvm/src/plan.rs`: whole-program points-to over the MIR placing a
+  `new` or an object literal in its frame. It covers only objects that live in
+  one call frame and have one source.
+- `crates/tsllvm/src/infer/escape.rs` and the builder's `.out` bodies: an
+  AST-level escape analysis for frame objects, result slots and rest arrays,
+  a second implementation of what `plan.rs` asks over the MIR.
+- `crates/tsllvm/src/cycle.rs` with `runtime/cycle.c`: Bacon and Rajan's trial
+  deletion over every layout in a cycle of the layout graph, with one graph
+  node for every closure in the program.
+
+Runtime helper ownership is hard-coded by name in three places
+(`plan.rs::helper`, the helper lists in `effects.rs`, `returns.rs`), and
+`READONLY` in the runtime table is the only declared fact about one.
+
+### Measurements at `work/memory` 87cab566
+
+Instructions, tsllvm / scriptc / bun `--aot`, from
+`benchmarks/heap/instructions.sh` and `benchmarks/server/instructions.sh`:
+
+- trees: 274.5M / 246M / 216M. Callgrind: 47% is `ts.drop.C.Node` freeing
+  node by node, recursively; 37% `ts.make`.
+- parents: 575M / 524M / 88M. About 70% is the collector
+  (`tsi_cycle_candidate` 284M, `ts.trace.C.El` 30M) finding a graph that is
+  garbage by construction.
+- emitter: 2,879M / 6,367M / 1,184M. Collector about 22%, `Emitter.on` 494M,
+  maps and arrays freed one by one.
+- passing: 90M / 30M / 38M. `s = add(s, scale(p, 0.5))` allocates a heap
+  `Point` per turn because the planner refuses a local with two sources.
+- strings: 721M / 742M / 862M.
+- server: 54.0k / 11.5k / 18.2k per request. Strings about 10.9k (owned by
+  `work/net-perf`), collector about 7.8k, allocation and maps about 4k.
+
+Binary size and peak memory are already better than bun's (trees: 38K and
+12.1 MB against 66.6 MB and 33.4 MB), and the rewrite keeps that.
+
+Each of the three rows the old system loses has the same cause: it decides per
+object at run time what the program decided once. A tree built by `make` and
+dropped after `check` is one graph with one lifetime, and is freed node by
+node. Every node of a `parents` tree dies at the same instant, and the
+collector walks each one three times to find that out. Two points summed in a
+loop are two numbers, and are a heap object each turn.
+
+## The literature, read from source
+
+Clones under `~/Workspace/vendor/memory-research/`, pulled 2026-10-31: koka at
+`d23ee7c`, lean4 at `842c518`, lobster at `6c1389c`, swift at `deddffe`, rust
+at `92b5b8c`, Nim at `9f4d568`, mlkit at `6adaef9`, verona-rt at `5cb8e8c`,
+Vale at `3e985c6`, and the papers in `papers/` beside them.
+
+- **Perceus** (Reinking, Xie, de Moura, Leijen, PLDI 2021;
+  `koka/src/Backend/C/Parc.hs`). Precise counting from liveness: owned
+  values, a `dup` where a value is used and still live, a `drop` where it
+  dies, garbage free for acyclic data. Drop specialisation inlines the
+  release of a known constructor; reuse (`ParcReuse.hs`) turns a drop
+  followed by an allocation of the same size into a reuse token, which is
+  in-place update when the count was one. Frame-limited reuse (Lorenzen and
+  Leijen, ICFP 2022) keeps tokens inside one frame so reuse never retains
+  memory across a call.
+- **Counting Immutable Beans** (Ullrich, de Moura, IFL 2019) and Lean 4's
+  current passes (`lean4/src/Lean/Compiler/LCNF/InferBorrow.lean`,
+  `ExplicitRC.lean`, `CoalesceRC.lean`, `ResetReuse.lean`). Parameters start
+  borrowed and are made owned by a fixed point over the call graph, each for
+  a named reason: stored in a constructor, returned, passed to an owned
+  parameter, a reset target, a self tail call that an owned argument would
+  otherwise break. A value projected out of a borrowed one is a "derived
+  borrow" and is not counted. Increments and decrements of one variable in a
+  basic block coalesce.
+- **Lobster** (`lobster/docs/memory_management.html`, `dev/src/lobster/`).
+  Every value has an ownership kind it gives and every consumer one it wants;
+  where they disagree an increment or a temporary owner is inserted. A
+  variable initialised from a variable, a field or an element borrows that
+  location for its scope, and if the location is written while the borrow is
+  live, the variable retroactively owns instead: the program means the same
+  and only the cost changes. Function specialisation by ownership. About 95% of
+  counting removed at compile time.
+- **Swift OSSA** (`swift/docs/SIL/Ownership.md`, `CopyPropagation.cpp`,
+  `SwiftCompilerSources/.../StackPromotion.swift`). Every operand edge carries
+  an ownership constraint: lifetime-ending (consuming) or not. Values are
+  `owned`, `guaranteed` (a borrow scoped inside an enclosing owned value), or
+  `none`. An interior pointer requires a guaranteed base, and every transitive
+  use of the pointer is a liveness use of the base. Copy propagation shrinks
+  each owned lifetime to its last use. A non-escaping object is promoted to
+  the stack with an immortal count, its release left in place as a no-op.
+- **Rust** (`rustc_mir_transform/src/elaborate_drops.rs`,
+  `rustc_mir_dataflow/src/move_paths/`, `rustc_borrowck/src/places_conflict.rs`,
+  `rustc_mir_transform/src/sroa.rs`). Drop elaboration over move paths: a drop
+  of a place that is maybe-initialised gets a flag, a partially moved one is
+  dropped field by field. NLL: a borrow is live at the points its reference
+  may be used, and an access to an overlapping place inside that set is a
+  conflict. SROA replaces an aggregate used only through its fields by its
+  fields.
+- **Nim ARC/ORC** (`compiler/injectdestructors.nim`, `varpartitions.nim`,
+  `types.nim::canFormAcycle`, `lib/system/orc.nim`). Move analysis with
+  `=sink`/`=destroy` hooks per type. Cursor inference partitions locals into
+  graphs by union-find (Steensgaard) and makes a local a cursor, uncounted,
+  when it owns nothing, is not conditionally reassigned, and its graph is not
+  mutated while it is alive. `canFormAcycle` decides from the type alone
+  whether a value can be on a cycle, and ORC only ever buffers those.
+- **Regions.** Tofte and Talpin's region inference in MLKit
+  (`mlkit/src/Compiler/Regions/`): region-polymorphic functions take the
+  regions they allocate into, `letregion` frees a region whole, and storage
+  mode analysis resets a region a loop reuses. Its known failure is a region
+  inferred too far out, which holds garbage until the scope ends. Verona
+  (`verona-rt/src/rt/region/`, and Arvidsson et al., "Reference Capabilities
+  for Flexible Memory Management", OOPSLA 2023): a region is an isolated
+  object graph entered through one `iso` object, internal references are not
+  counted, and the region is freed whole by an arena, a trace or counting
+  chosen per region. Vale (`vale/docs/`): a region frozen for the length of a
+  call needs no checks for references into it.
+- **ASAP** (Proust, Cambridge UCAM-CL-TR-908): heap liveness over access
+  paths ("zones") and a sharing analysis decide at compile time which blocks
+  become unreachable at each program point; where the analysis is exact the
+  free is emitted directly, and where it is not a scan of the described paths
+  runs first.
+- **Runtime counting.** Deferred counting (Deutsch and Bobrow, 1976) and
+  coalescing (Levanoni and Petrank, OOPSLA 2001) leave stack references
+  uncounted and log heap writes; RC Immix (Shahriyar, Blackburn, McKinley,
+  OOPSLA 2013) and LXR (Zhao, Blackburn, McKinley, PLDI 2022) bump allocate
+  into lines, treat young objects as implicitly dead until they survive, and
+  back counting with a trace for cycles. All of these need stack maps and a
+  barrier on every pointer store, which this compiler does not emit, and
+  their per-object savings are what static liveness and regions give here
+  without either. Biased counting (Choi, Shull, Torrellas, PACT 2018) is
+  what the existing sign encoding already gives for free: sharing is explicit
+  here, so the owner test is the sign test the count already pays.
+- **Type-directed cycle avoidance.** Bacon and Rajan mark statically acyclic
+  classes green and never buffer them; Nim's `canFormAcycle` is the same over
+  types with inheritance taken as possibly cyclic. A closed world can do
+  better than both: the edges of the layout graph come from where values
+  actually flow, not from what a field's declared type admits.
+
+bun and scriptc stay measuring sticks only, as `docs/development.md` says.
+
+## The design
+
+### One table says what every operation does with what it is handed
+
+Ownership is a property of an operand position, as in Swift's OSSA: an
+operation either consumes the reference it is handed, borrows it for an
+instant, or borrows it for as long as its result is used. A result is fresh
+(owned, count one), derived from one of the operands (borrowed from it, kept
+alive by it), persistent, or not a reference. Every pass that reasons about
+ownership reads these conventions from one place, `own::table`, and no pass
+names a helper.
+
+**MIR operations** have fixed conventions, written once:
+
+- Allocation (`New`, `Array`, `Object`, `Tuple`, a closure and its
+  environment items, `NewCell`, `Box`, `IfaceNew`, `ViewOf`): items consumed,
+  result fresh.
+- `Load` and `Use(Copy)` of a field, an element, a cell or a global: base
+  borrowed for the result's life, result derived from the base.
+- `SumGet`, `SumRetag`, a `SumNew` over a pointer slot, `IfaceIdentity`,
+  `Unbox`, `ToBits`: a view of the operand, the same allocation under another
+  type, derived.
+- `FromBits`: fresh, because a promise and a generator hand the reader a
+  reference of its own.
+- A store into a field, an element, a cell or a global consumes the value and
+  releases what the slot held.
+- `Return`, `Throw` and `Yield` consume.
+- A call to a program body uses the conventions inferred for that body
+  (below); a call through a closure, a vtable or a witness uses the entry
+  convention, which is borrowed arguments and a fresh result.
+
+**Runtime helpers** carry an `Own` row beside their signature in `rt/`:
+
+- which arguments the helper consumes (takes over the caller's reference),
+  and which it keeps beyond the call by taking a reference of its own;
+- which argument kept values are stored into;
+- what the result is: fresh, argument *i* itself, a slot inside argument *i*
+  (an interior pointer), an element read out of argument *i*, or nothing;
+- which arguments it may take elements or fields out of, and whether it runs
+  program code.
+
+The default for a helper with no row is the conservative one the runtime's
+convention already states: every argument borrowed, every pointer argument
+possibly kept, every container argument possibly changed, a fresh result.
+`READONLY` becomes the row that says none of those. `just abi` holds the
+rows to the signatures. `plan.rs::helper`, the helper lists in `effects.rs`
+and `returns::answers_borrowed` are the three name lists this replaces.
+
+**Types** declare once, in their `ty::BUILTINS` row or the layout tables, how
+a value is counted (the `dup`/`drop` pair, as now) and what it can hold
+references to, which is what the cycle graph and the release of a region
+member read. `mir::rc_managed`, `rc::runtime_counts` and
+`rc::counting_ops` become one function over that row.
+
+### The pipeline
+
+```
+build_all, devirt, generators, forward
+own::points, own::storage      decide storage per allocation site, per call scope
+inline
+fold, integer, fold
+own::scalar                     replace records used only through their fields
+coro::split
+own::effects                    what each body may write, program-wide
+own::borrow                     parameter and result conventions, fixed point
+per body: facts, own::count, own::unwind, verify
+coro::guard
+```
+
+Storage is decided before inlining, with a call as the scope a frame object
+or a region lives for. Inlining then carries each scope's end into the caller
+as an explicit statement at the end of the inlined copy, which is where a call
+made in a loop ends each turn. The old planner ran before inlining for the
+same reason, and its groups lived to the body's exit through reads appended
+before each `Return`, which `fold` had to be taught not to delete. Here the
+scope's end is a `Drop` of the frame object or the region handle, which
+`fold` already leaves alone.
+
+Counting runs last, over the graph that is emitted, after the coroutine split
+has made every value live across an `await` a frame field. `mir_text` and
+`build_via_mir` in `driver.rs` run this one sequence from one function, so
+the two cannot drift.
+
+### Points-to, summarised per body
+
+`own::points` is `plan.rs`'s walk widened to every allocation the MIR makes:
+abstract objects are allocation sites, a body's parameters and their insides,
+and `Out` for anything reachable from a module binding, another thread, a
+foreign function or a helper that keeps what it is handed. Each body is
+summarised relative to its parameters: which arguments outlive the call, which
+holds which, which the answer may be, whether the answer is fresh and what it
+holds. Summaries are solved optimistically to a fixed point over the call
+graph, so an escape three calls deep arrives. A call through a function value
+reads the join of every body that can be behind it, which the closed world
+enumerates (`Effects::universe`, by arity and type); a call through a vtable
+reads the join of the overrides.
+
+What is new against `plan.rs`: closures and environments are sites, so a
+closure whose every use is a call is placed like any object; a local may have
+any number of sources; rest arrays and tuples are sites, which retires
+`escape.rs`'s rest rules; and helper rows say what a helper keeps instead of
+a name list.
+
+### Storage classes
+
+Each allocation site gets one class, the cheapest whose condition holds.
+
+1. **Scalar.** The object never exists. Every use of every local that can
+   name it is a field read or write at a known index, nothing compares it by
+   identity, and no call is handed it after inlining. The fields become
+   locals, and a record carried around a loop becomes its fields carried
+   around the loop, which is Rust's SROA extended over the CFG: a local whose
+   every definition is a literal of one layout, or a copy of such a local, is
+   replaced as a whole. That is `passing`: once `add` and `scale` are inlined,
+   `s` is two doubles.
+2. **Frame.** The object does not outlive the call and is made a bounded
+   number of times per call: an `alloca` whose count is zero, which every
+   counting operation already reads as persistent, the way Swift's stack
+   promotion leaves an immortal count. Its fields are released where the scope
+   ends. Closures and their environments qualify like any object, which is
+   Swift's promotion of non-escaping closure contexts.
+3. **Slot.** The body answers a fresh object and the caller's own placement
+   puts the result in its frame or region: destination-passing style. The
+   body gets a variant, cloned in the MIR, that takes the destination as its
+   first parameter and builds into it. Every answering site writes into the
+   destination, so a branch, a hand-off to another slot body and an
+   accumulator all qualify. The one hazard is `s = add(s, t)` writing the
+   slot before reading its inputs. Dataflow over the variant answers it:
+   every read of a parameter-derived place precedes the first store into the
+   destination, or the call goes through a temporary. This replaces the
+   builder's `.out` bodies and `Analysis::stack_call`.
+4. **Region.** A graph built together and dropped together. The scope is a
+   call (the callee's fresh answer and everything it allocates that the
+   answer can reach) or a body (everything it allocates that does not outlive
+   it, loops and growing containers included). Members are bump allocated in
+   the region with a count of zero, so every count operation on them is
+   already the persistent no-op and the collector never sees one; references
+   between members are therefore free, cycles included. The region is freed
+   whole where the last local that can name a member dies. Section "Regions"
+   has the conditions.
+5. **Shared.** Allocated by the size-class allocator and counted. Only a
+   shared value of a layout that can be on a cycle is ever offered to the
+   collector.
+
+### Ownership across calls
+
+`own::borrow` is Lean's inference over the MIR. Every reference parameter
+starts borrowed; it becomes owned for a named reason, recorded so the reason
+can be printed: the body stores it, returns it, throws it, captures it,
+passes it to an owned parameter or a consuming helper argument, or passes it
+in a self tail call where the argument is owned. An owned parameter is
+consumed by the callee, so a caller's last use moves into the call and
+neither side counts it.
+
+The convention belongs to the body under its own name. A body reached
+through a function value, a vtable slot or a witness keeps the uniform entry
+convention (borrowed arguments); where its inferred convention differs, the
+entry is a thunk that takes the references the body expects, the way a
+closure thunk already adapts a named function's numbers. That is where
+`wip/owned-params` collided: its `.own` suffix met an existing name
+mechanism and broke 379 checks, and here no second body under a new name
+exists for direct calls at all.
+
+A result is fresh unless every `return` of the body answers a value derived
+from one borrowed parameter, in which case the convention says so and the
+caller holds the result as a borrow of that argument, under the same rule
+any borrow is held under below. That replaces `returns.rs`'s twin bodies.
+
+### Counting
+
+`own::count` gives every counted local one of two kinds, and then places
+operations Perceus' way.
+
+**Owned** locals hold a reference of their own. A consuming use while the
+local is still live afterwards takes a `Dup` first; the last use moves. Where
+it dies (a block's live-out lacks it, or an edge leads where it is not live)
+it gets a `Drop`, on that edge alone where only one successor drops it. A
+store releases what the slot held, read into a borrowed temporary before the
+store and released after it, so `a[i] = a[i]` holds. A local moved out on one
+path and not another gets a drop flag, which is Rust's drop elaboration and
+what `LocalDecl::drop_flag` already emits.
+
+**Borrowed** locals hold no reference. One rule decides them, replacing the
+seventeen proofs above. It is Lean's derived borrow, Nim's cursor and
+Lobster's L-value borrow, with Rust's notion of a conflict. A local is
+borrowed when all three hold:
+
+- every definition of the local gives a borrowed value (a load out of a
+  field, an element, a slot or a binding, a view, a borrowed parameter, a
+  borrowed result, a copy of another borrowed local) or a persistent one;
+- each such value has a **source**: the base local it was read from and the
+  abstract location it was read out of (a binding by name, a field by layout
+  root and index, an array's elements by element type, a cell, a map's
+  values by type, or the parameter itself);
+- at no point where the local is live is there a **conflict** with its
+  source: the base redefined, moved out or released; a store that may
+  overwrite the location; a call or a suspension whose effects may write or
+  remove the location (`own::effects`); a helper whose row says it may take
+  elements out of the base.
+
+The base is kept alive across every point the borrow is read, which is
+Swift's interior-pointer rule and what `LocalDecl::borrows` and
+`through_borrows` already do for a slot a helper hands back. A borrowed local
+that is consumed (returned, stored, captured) takes a `Dup` at that use and
+stays borrowed everywhere else. A local the rule refuses becomes owned with a
+`Dup` at each borrowed definition, which is Lobster's retroactive owner: the
+program means the same either way and only the cost moves.
+
+Every shape the seventeen proofs covered is an instance of it:
+
+- an element read in a straight run with no call (`mark_element_borrows`)
+  has no conflict in its range;
+- a module binding nothing writes after the initialiser (`stable_globals`,
+  `frozen_globals`) has no writer at all;
+- a field written only by a constructor (`mutable_fields`) has no writer
+  outside one;
+- an element borrowed across a call whose summary removes nothing of that
+  type (`effects.rs`) has no conflicting call;
+- a re-tag (`mark_sum_borrows`) is a view;
+- a parameter the body only reads (`mark_borrowed_params`) is a borrowed
+  parameter;
+- a parallel kernel's capture (`mark_env_borrows`) is a load from an
+  environment the lowering promises nothing writes.
+
+Conflicts are computed per block first, as the set of locations each block
+may write. A borrow's check is then a lookup per block it is live through,
+and a statement walk only in the blocks where it starts or ends. That keeps
+the pass linear in practice, which matters: on upm the old `rc` and verify
+took 414 seconds before it was fixed one shape at a time.
+
+The rest is structural, and any Perceus pass over this MIR needs it, so it
+moves from `rc.rs` into `own/unwind.rs` unchanged in behaviour. Liveness is
+measured before anything is rewritten. Releases a call earns are placed on
+its return and unwind edges, edge releases before those. An unwind edge that
+earned nothing is deleted and its block folded back, so a body with nothing
+to lose keeps `nounwind`. A coroutine's catch-all pad is exempt.
+
+### Regions
+
+The runtime piece: a region is a list of aligned blocks with a descriptor at
+the start of the first, so any member finds its region by masking its own
+address. Allocation is a bump in the current block, inline. An array or a map
+that is a member grows inside its region: the growth paths read the header
+bit that says the payload is a region's and take the new payload from it,
+abandoning the old one in place, which with doubling wastes at most what the
+final payload holds. Free returns the blocks to a per-thread cache.
+
+What the analysis proves for a site to be a member:
+
+- **Nothing outside the scope keeps a member.** No member reaches `Out`, a
+  parameter's inside, or an object outside the region that outlives the
+  scope. This is the points-to question the frame class already asks, without
+  the frame's bounded count.
+- **Members die with the scope.** A site is a member only where its objects
+  are held by the region's root (the answered object, or for a body scope a
+  frame or region local) until the scope ends, by the summaries' held-by
+  edges. A temporary made and dropped each turn of a loop stays out: it is
+  freed promptly by counting, where a region would hold every one of them
+  until the scope ends. That is MLKit's space leak, and the reason the
+  condition is reachability from the root rather than mere non-escape.
+- **What members hold outside the region is released.** A field holding a
+  shared value (a string, an object the caller passed in) takes its reference
+  as any store does, and the region's free releases it. Where no member layout
+  has such a field, which the analysis knows from the sites' layouts, free is
+  the blocks alone. Otherwise free walks the blocks: each member's header
+  carries its layout number, as the collector's numbering already does, and
+  the walk calls that layout's field release. That is a sequential pass at a
+  few instructions an object, against about 140 for a trial deletion and
+  about 30 for a free through the size classes.
+
+How allocation reaches the region: every body a region's scope reaches and
+that allocates a member gets a variant taking the region as a parameter,
+which is Tofte and Talpin's region polymorphism made concrete by cloning,
+before inlining, as the slot variants are. A thread-local "current region"
+was considered and rejected: a site that is a member in one caller and not in
+another would allocate into whatever region happened to be current.
+
+The caller holds the region in a local whose `Drop` frees it, placed by
+counting where no local that can name a member is live any more, which the
+points-to sets of the locals give. An unwind edge releases it like anything
+else live there.
+
+That is the whole of `trees` (`check(make(12))`: one region per turn, no
+per-node free), `parents` (`build(50)`: the parent links are references
+between members and never counted), and `emitter` (`handle`'s request,
+response, tables, arrays and closures die when it returns).
+
+The server's request graph is the case this does not reach: it lives across
+events, so no call bounds it. A region with a count of its own, Verona's
+`iso`, where every reference from outside counts the region and references
+between members do not, is the shape that would; it needs the analysis to
+prove that what holds a member from outside counts the region rather than the
+member. It is planned after the static regions land and the collector's
+remainder on the server is measured.
+
+### Cycles
+
+`own::cycles` builds the layout graph from the points-to result rather than
+from declared types: a field's edges go to the layouts of the sites that can
+flow into it, and a closure is a node per lambda whose edges are what that
+lambda's environment can hold. A value of a layout on no cycle of that graph
+can never be on a cycle at run time, and is released by its count alone; a
+frame object or a region member has a count of zero and is never offered.
+What remains is a shared value of a layout in a strongly connected component
+of the refined graph. The collector is Bacon and Rajan's over exactly those.
+Each emitted traversal pushes only the fields whose layouts are in the same
+component, because an edge leaving the component cannot close a cycle, and
+what it points at is freed by counting once the cycle's members release it.
+Cycles are still collected, and `just leaks` and the conformance suite hold
+that.
+
+Whether the collector can go entirely is a measurement after regions land:
+it can where every component of a program's refined graph is placed in
+frames or regions, and the emitter then has no `@tsi_trace_table` and the
+weak symbol folds the runtime walk away, as it does today for a program with
+no cyclic layout.
+
+### Reuse
+
+A `Drop` of an owned local whose layout matches the size class of an
+allocation later in the same body, with no call between that could need the
+block, becomes Perceus' reuse: release the fields and keep the block when the
+count is one, decrement otherwise, and the allocation takes the kept block if
+there is one. Limited to one frame, as Lorenzen and Leijen limit it, so reuse
+never holds memory across a call. Built after the rest, and kept only where a
+measured program gains.
+
+### What each construct needs
+
+- **Generic code** is monomorphic by the time it is MIR: every instance is a
+  body of its own, and the analysis reads concrete types.
+- **Closures**: captures are environment items, consumed into the
+  environment; the closure and its environment are sites.
+- **Classes with inheritance**: a field write is keyed by the hierarchy's
+  root and index, a call through a slot reads the join of the overrides, and
+  a release through a base type goes through the vtable as now.
+- **Unions and `unknown`**: a sum over a pointer slot is a view of the same
+  allocation; a boxed number or a described box is a site.
+- **Async functions and generators**: after the split, a value live across a
+  suspension is a field of the coroutine frame, stored and loaded like any
+  field, and a suspension is a call that may run any body. Nothing alive
+  across a suspension is placed in a frame or a region whose scope the
+  suspension leaves, since an `alloca` does not survive it.
+- **Iterators** are runtime values with helper rows.
+- **Exceptions**: a landing pad releases exactly what is owned and live at
+  the call, region handles and frame objects included; a body's `nounwind`
+  is computed as a fixed point (`mir::unwinding_bodies`), and a call that can
+  throw keeps its edge.
+- **Workers and `tsllvm:parallel`**: anything handed to another thread is
+  `Out` and keeps the shared, atomic count; a region never crosses a thread.
+  A parallel kernel's environment stays borrowed on the lowering's promise.
+- **FFI and N-API**: a foreign call borrows its arguments and returns an
+  owned value; anything handed to one is `Out`.
+- **WebAssembly targets**: the same MIR and the same decisions; region blocks
+  come from the same allocator in linear memory, and the inline integer tag
+  that a 32-bit word lacks changes nothing here.
+
+### What the runtime is reduced to
+
+- The size-class allocator, as now, for shared values.
+- Regions: the block list, inline bump allocation, growth of a member's
+  payload inside its region, and a free that walks only when a member layout
+  holds something outside.
+- Counting for shared values, with the encoding unchanged: positive is a
+  thread-local count, negative a shared atomic one, zero persistent, which
+  frame objects and region members are.
+- The collector, for shared values of layouts on a refined cycle only.
+
+## What each piece of the old system becomes
+
+- `rc.rs`'s placement (`insert`, `rewrite_block`, `insert_edge_drops`,
+  `place_after_call`, `seed_locals`) is `own::count`.
+- The seventeen borrow proofs and `rc/returns.rs` are the one borrow rule and
+  the result convention. Deleted.
+- `rc::Slots` is `own::count`'s slot types, unchanged in role.
+- `stable_globals`, `frozen_globals` and `mutable_fields` are writer sets in
+  `own::effects`. `hoist_stable_loads` and `apply_frozen_facts` are
+  optimisations rather than memory management and move to `facts.rs`,
+  reading the same sets.
+- `finish_unwind_edges`, `split_shared_pads`, `clear_unreachable` and
+  `pin_handler_doubles` move to `own/unwind.rs`.
+- `effects.rs` is `own::effects`, computed from the table and the points-to
+  result rather than from helper names.
+- `plan.rs` is `own::points` and `own::storage`.
+- `infer/escape.rs`, `Analysis::stack_new`, `stack_call`, `out_bodies`,
+  `stack_rest`, `rest_read_only` and the builder's `.out` bodies are
+  `own::storage`'s frame and slot classes over the MIR. Deleted.
+- `cycle.rs` is `own::cycles`; `runtime/cycle.c` keeps the trial deletion and
+  loses the traversal of edges that leave a component.
+- `LocalDecl`'s `borrowed`, `on_stack`, `group` and `frozen_of` become one
+  ownership field; `RValue`'s `on_stack` becomes a storage field naming the
+  frame, the slot or the region; `fold.rs`'s keep-alive of grouped locals and
+  `emit.rs`'s group release go, the scope's end being an ordinary `Drop`.
+- `docs/design/refcount.md` and the escape sections of `optimisations.md` are
+  rewritten as each step lands, describing what exists.
 
 ## Order, and how each step is held
 
-Decided by the maintainer on 2026-10-30, after the measurements above:
-counting with a collector rebuilt for cost per dead object, and every
-mechanism that keeps a value out of the heap, in the order of what each
-measured cost is. Each step is its own commit or series, measured on the
-five memory programs, the server, the core suite and tsc-ts, and kept only if
-conformance holds and the numbers improve. `cargo gate ready rc leaks
-sanitize tsan` and the `performance` group on every step; `live=` in
-`tests/leaks` flat.
+Each step replaces something whole and deletes it in the same change. Each
+lands with `just check` green, then `cargo gate ready rc leaks sanitize tsan
+conformance` and `just abi`, then the five heap benchmarks and the server
+measured with `benchmarks/heap/instructions.sh` and
+`benchmarks/server/instructions.sh` against freshly pulled scriptc and bun
+canary, and no row worse than the numbers above. One `just ready` on the
+final state.
 
-1. R1, the schedule, with the `--stats` counters. Landed on this branch.
-2. M0, the collector's algorithm. A component whose members all reach zero in
-   the trial decrement, with no edge into an earlier component, is doomed in
-   the walk that found it, so a dead cycle is walked once and released once.
-   Whether the walk follows a value becomes one header bit. Survivors of any
-   pass are promoted, not only of a full one.
-3. M1, collector precision, as above.
-4. M4, emitted allocation and free, the class a constant.
-5. M6, fewer allocations: result slots for fresh records, frame storage for
-   closures and environments whose every use is a call, then allocation
-   sinking where a value escapes on one path only.
-6. M8, regions for graphs that die together: a call whose callee is proved to
-   leak nothing it allocates, or whose fresh result the caller only reads,
-   allocates into an arena dropped as a whole, cycles included, with no
-   count or walk per object.
-7. M3, emitted and specialised counting, then M2, ownership across calls, and
-   reuse.
-8. M7, optional scalars in a word, after `work/net-perf` lands.
-9. M5, pages owning their free lists, measured on its own.
-10. The node:http request and response as native handles, measured against
-    the library's 207 allocations a request.
+1. This plan.
+2. `own::table` and `own::count` with `own::borrow` and `own::effects`,
+   replacing `rc.rs`, `rc/`, `effects.rs` and the helper name lists.
+3. `own::points` and `own::storage` (scalar, frame, slot), replacing
+   `plan.rs`, `infer/escape.rs` and the `.out` bodies.
+4. Regions: the runtime, the region class and region variants.
+5. `own::cycles`, the collector reduced to what remains.
+6. Scalar replacement of records carried through loops, if step 3's scalar
+   class has not already reached `passing`.
+7. Reuse, and the counted region for the server, each measured first.
 
-`benchmarks/server/` has the `node:http` hello and an `instructions.sh` that
-reports instructions, cycles and peak RSS per request for tsllvm, scriptc and
-bun `--aot` side by side, so each step is measured the same way.
+## Tried before and rejected
+
+- Tuning the trial-deletion collector (early doom of closed groups, inline
+  trace push, order-free survivors, cold free): took the server from 63.3k to
+  54k per request, and is constants on the mechanism being replaced.
+- Owned parameters as `.take` variants (`wip/owned-params`, b0e1404f): parents
+  575M to 489M, the server 2k a request worse in collector restore work, cause
+  not found; a `.own` suffix broke 379 checks.
+- An AST-level group pass, which did not model parameter properties and
+  recorded aliases in walk order.
+- A "published" test in the collector's traceable check, which misread
+  trial-decremented boxes and freed a live stream.
+- `noinline` on runtime helpers to shrink binaries: 2.8% more cycles.
+
+Considered here and rejected: deferred and coalescing counting, which need
+stack maps and a write barrier; generational references, which change what a
+dangling reference does; a thread-local current region, for the reason given
+above; and partial escape analysis, whose per-path materialisation the slot
+and region classes make unnecessary for every program measured.
