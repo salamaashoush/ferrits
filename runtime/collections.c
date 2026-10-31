@@ -311,18 +311,17 @@ static void array_region_release(void *p) {
 // Its payload is the region's, so an array whose elements are the region's
 // own members leaves nothing for the region's free to do.
 TsArray *ts_array_new_in(void *region, int64_t elem_size, int64_t len, const TsElemOps *eops, int32_t closed) {
-  TsArray *a = (TsArray *)(void *)((char *)ts_region_alloc(region, (int64_t)sizeof(TsArray) - TS_HDR) - TS_HDR);
+  // Room for the first pushes from the start, in the header's own block,
+  // which the region zeroes with it: growing out of nothing is a call.
+  const int64_t cap = len > 4 ? len : 4;
+  const int64_t payload = (int64_t)TS_ROUND((size_t)(cap * elem_size));
+  TsArray *a = (TsArray *)(void *)((char *)ts_region_alloc(region, (int64_t)sizeof(TsArray) - TS_HDR + payload) - TS_HDR);
   a->rc = TS_RC_PERSISTENT;
   a->kind = (int32_t)(TS_OBJ_ARRAY | TS_IN_REGION);
   a->len = len;
-  a->cap = len;
+  a->cap = cap;
   a->elem_size = elem_size;
-  if (len) {
-    a->data = tsi_region_raw(region, (size_t)(len * elem_size));
-    memset(a->data, 0, (size_t)(len * elem_size));
-  } else {
-    a->data = tsi_no_payload;
-  }
+  a->data = (char *)a + TS_ROUND(sizeof(TsArray));
   a->eops = eops;
   a->owner = NULL;
   if (!closed && eops && eops->drop) ts_region_adopt(region, a, array_region_release);
@@ -1537,10 +1536,12 @@ TsMap *ts_map_new_in(void *region, int32_t key_kind, const TsElemOps *kops, cons
   m->query = NULL;
   m->poisoned = 0;
   m->iterators = 0;
-  m->cap = 0;
-  m->entries = NULL;
-  m->index_cap = 1;
-  m->index = map_no_index;
+  // The region's bytes arrive zeroed, so the inline entries and the inline
+  // index are a table ready for its first keys with nothing to grow.
+  m->cap = TS_MAP_INLINE;
+  m->entries = m->inline_entries;
+  m->index_cap = 2 * TS_MAP_INLINE;
+  m->index = m->inline_index;
   m->kind = (int32_t)((uint32_t)m->kind | TS_IN_REGION);
   int counted = (kops && kops->drop) || (vops && vops->drop) || key_kind == TS_MAP_KEY_STR;
   if (!closed && counted) ts_region_adopt(region, m, map_region_release);

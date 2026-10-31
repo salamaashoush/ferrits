@@ -1997,7 +1997,11 @@ impl std::fmt::Display for Body {
                 Some(r) => format!(" in _{r}"),
                 None => String::new(),
             };
-            let frame = if l.on_stack { " frame" } else { "" };
+            let frame = match (l.on_stack, l.closed) {
+                (true, true) => " frame closed",
+                (true, false) => " frame",
+                _ => "",
+            };
             writeln!(f, "  {role} _{i}: {}{cell}{region}{frame}   // {n}", l.ty)?;
         }
         for (i, b) in self.blocks.iter().enumerate() {

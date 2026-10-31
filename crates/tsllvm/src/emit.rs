@@ -2186,6 +2186,11 @@ impl<'a> Emitter<'a> {
             return;
         }
         if names_local(b, o, |d| d.on_stack) {
+            // What its fields hold needs no release, which the planner
+            // proved: members of a region, other frame objects, constants.
+            if names_local(b, o, |d| d.closed) {
+                return;
+            }
             // No count to drop, but the fields it holds are still let
             // go here, which is where the local's life ends. A frame
             // array's are its elements.

@@ -1665,6 +1665,24 @@ fn sealing(body: &Body, sums: &HashMap<String, Summary>, a: &Analysis) -> Sealin
                             | RValue::Tuple { on_stack: true, .. }
                     ) {
                         s.frames.insert(n);
+                        // A frame object's fields are let go of where its
+                        // local dies, and need not be when they hold only
+                        // what needs no release.
+                        if let Some(fields) = field_types(&body.locals[*l as usize].ty) {
+                            s.sites.push((n, *l, fields, string_keyed(&body.locals[*l as usize].ty)));
+                        }
+                        let parts: Vec<&Operand> = match rv {
+                            RValue::New { args, .. } => args.iter().collect(),
+                            RValue::Object { fields, spread, .. } => fields.iter().chain(spread.iter().map(|(o, _)| o)).collect(),
+                            RValue::Array { items, .. } | RValue::Tuple { items, .. } => items.iter().collect(),
+                            _ => Vec::new(),
+                        };
+                        // A spread copies what its source holds, which no
+                        // edge names.
+                        let spreads = matches!(rv, RValue::Object { spread, .. } if !spread.is_empty());
+                        if spreads || !parts.iter().all(|o| known(o)) {
+                            s.unknown.insert(n);
+                        }
                     }
                     let in_region = body.locals[*l as usize].region.is_some_and(|r| regions.contains(&r));
                     if in_region && allocates(rv) {
@@ -1693,7 +1711,8 @@ fn sealing(body: &Body, sums: &HashMap<String, Summary>, a: &Analysis) -> Sealin
                             RValue::Closure { env, .. } => env.iter().collect(),
                             _ => Vec::new(),
                         };
-                        if !parts.iter().all(|o| known(o)) {
+                        let spreads = matches!(rv, RValue::Object { spread, .. } if !spread.is_empty());
+                        if spreads || !parts.iter().all(|o| known(o)) {
                             s.unknown.insert(n);
                         }
                     }
