@@ -2,7 +2,7 @@
 //! `on*` setters hand a listener, and the `EventTarget` they are dispatched
 //! at.
 
-use super::{Flag, Rt, f, rt};
+use super::{Flag, Rt, f, rt, Own};
 
 pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_event_dup", "void", &["ptr"], Flag::NOUNWIND),
@@ -54,7 +54,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // The two a program constructs itself. `bubbles` and `cancelable` are
     // stored rather than answered constant, `preventDefault` doing nothing
     // without the second and `dispatchEvent` answering whether it did.
-    rt("ts_event_new", "ptr", &["ptr", "i32", "i32", "i32"], Flag::NOUNWIND),
+    rt("ts_event_new", "ptr", &["ptr", "i32", "i32", "i32"], Flag::NOUNWIND).own(Own::UNTOUCHED),
     rt("ts_custom_event_new", "ptr", &["ptr", "i32", "i32", "i32", "ptr"],
        f(Flag::NOUNWIND, Flag::UNKNOWN)),
     rt("ts_error_event_new", "ptr",

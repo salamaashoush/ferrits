@@ -1,6 +1,6 @@
 //! Iterators, generators and async generators.
 
-use super::{Flag, Rt, f, rt};
+use super::{Flag, Rt, f, rt, Keeps, Own};
 
 pub(super) static MEMBERS: &[Rt] = &[
     // Driving a generator runs the program's own code, so it throws whatever
@@ -42,23 +42,23 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_agen_yield", "void", &["i64"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_agen_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_agen_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_iter_new", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_iter_new", "ptr", &["ptr"], Flag::NOUNWIND).own(Own::ADDS_ELEMENTS),
     rt("ts_gen_over_iter", "ptr", &["ptr", "ptr", "i32"], Flag::NOUNWIND),
     rt("ts_gen_resumable", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_iter_adapt", "ptr", &["ptr", "ptr", "ptr", "ptr", "ptr"], Flag::UNKNOWN),
     rt("ts_iter_close", "void", &["ptr"], Flag::LOOP),
     rt("ts_array_unknown_next", "i64", &["ptr", "i64", "ptr"], Flag::UNKNOWN),
-    rt("ts_array_unknown_at", "ptr", &["ptr", "i64"], Flag::UNKNOWN),
-    rt("ts_array_store_unknown", "void", &["ptr", "i64", "ptr"], Flag::NONE),
-    rt("ts_array_push_unknown", "void", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_array_unknown_at", "ptr", &["ptr", "i64"], Flag::UNKNOWN).own(Own::SLOT0),
+    rt("ts_array_store_unknown", "void", &["ptr", "i64", "ptr"], Flag::NONE).own(Own::DEFAULT.keeps(Keeps::Into(&[2]))),
+    rt("ts_array_push_unknown", "void", &["ptr", "ptr"], Flag::NONE).own(Own::DEFAULT.keeps(Keeps::Into(&[1]))),
     rt("ts_array_require_unknown_slots", "void", &["ptr"], Flag::NONE),
     rt("ts_array_holds", "void", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_not_iterable", "void", &[], Flag::NONE),
     rt("ts_map_iter", "ptr", &["ptr", "ptr", "ptr"], Flag::UNKNOWN),
     // The typed cursors `keys()`, `values()` and `entries()` answer, whose
     // callback builds the element the type names rather than an `unknown`.
-    rt("ts_map_iter_values", "ptr", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
-    rt("ts_map_iter_keys", "ptr", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_map_iter_values", "ptr", &["ptr", "ptr", "ptr"], Flag::NOUNWIND).own(Own::ADDS_VALUES),
+    rt("ts_map_iter_keys", "ptr", &["ptr", "ptr", "ptr"], Flag::NOUNWIND).own(Own::ADDS_VALUES),
     // The cursor for a callback reading a key or a value as an `unknown`,
     // which the table may not hold as one: it boxes by what the table holds.
     rt("ts_map_iter_boxed", "ptr", &["ptr", "ptr", "ptr", "i32", "i32"], f(Flag::NOUNWIND, Flag::UNKNOWN)),

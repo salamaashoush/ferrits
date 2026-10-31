@@ -21,6 +21,7 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::infer::Analysis;
 use crate::mir::{Body, Callee, Const, FieldOwner, LocalId, Operand, Place, RValue, StmtKind, Term};
+use crate::rt::Contents;
 use crate::ty::Ty;
 
 /// One way a call may take a value out of a container.
@@ -109,92 +110,6 @@ pub struct Effects {
     /// program is closed, so whichever body runs is one of these.
     universe: Summary,
 }
-
-/// Runtime helpers that may be handed an array and never take an element out
-/// of it: they read it, copy it or add to it.
-const KEEPS_ELEMENTS: &[&str] = &[
-    "ts_array_push_slot",
-    "ts_array_insert_slot",
-    "ts_array_ensure",
-    "ts_array_reserve",
-    "ts_array_join",
-    "ts_array_slice",
-    "ts_array_concat",
-    "ts_array_index_of",
-    "ts_array_includes",
-    "ts_array_dup",
-    "ts_array_lend",
-    "ts_array_own_rest",
-    "ts_iter_new",
-];
-
-/// Runtime helpers that write nothing a program's container or field holds
-/// and run none of its code before they return: they compare, read, print,
-/// make something new, or schedule work for later.
-const TOUCHES_NOTHING: &[&str] = &[
-    "ts_closure_identity",
-    "ts_sum_eq_str",
-    "ts_symbol_to_string",
-    "ts_fn_name",
-    "ts_signal_reason",
-    "ts_signal_aborted",
-    "ts_signal_add_abort",
-    "ts_argv",
-    "ts_log_begin",
-    "ts_log_str",
-    "ts_log_end",
-    "ts_emit_warning",
-    "ts_queue_microtask",
-    "ts_promise_closure",
-    "ts_promise_resolved_obj",
-    "ts_promise_rejected",
-    "ts_spawn_reaction",
-    "ts_event_new",
-    // An `unknown` read back as the array it holds, counted once more. Only
-    // an array made for `unknown` slots comes back; any other refuses.
-    "ts_unknown_array",
-];
-
-/// Runtime helpers whose only effect on what a program holds is the program's
-/// own code they run before returning: an executor, a getter, another task.
-const RUNS_PROGRAM_CODE: &[&str] = &[
-    "ts_promise_new_of",
-    "ts_map_property_get",
-    "ts_task_park",
-    "ts_await_value",
-    "ts_await_ready",
-];
-
-/// Runtime helpers that may be handed a `Map` and never replace or remove a
-/// value in it: they walk it, list it, or refuse a read the table cannot answer.
-const KEEPS_MAP_VALUES: &[&str] = &[
-    "ts_map_walk_open",
-    "ts_map_walk_close",
-    "ts_map_keys",
-    "ts_map_values",
-    "ts_map_own_names",
-    "ts_map_iter_values",
-    "ts_map_iter_keys",
-    "ts_map_missed_str",
-    "ts_map_whole",
-    "ts_map_dup",
-];
-
-/// And the ones that do, which is every write: a new value in a slot gives up
-/// the old one.
-const WRITES_MAP_VALUES: &[&str] = &[
-    "ts_map_set_value",
-    "ts_map_set_int",
-    "ts_map_set_f64",
-    "ts_map_set_str",
-    "ts_map_set_str_unknown",
-    "ts_map_insert",
-    "ts_map_delete",
-    "ts_map_clear",
-    "ts_map_extend",
-    "ts_map_poison_str",
-    "ts_map_narrow_values",
-];
 
 /// The functions the emitter writes with no body here that take nothing out of
 /// any container: a constructor it writes, which only fills in the object
@@ -587,32 +502,31 @@ impl Effects {
         if r.flags.has(crate::rt::Flag::PURE) || r.flags.has(crate::rt::Flag::READONLY) {
             return (Summary::default(), false);
         }
-        if TOUCHES_NOTHING.contains(&name) {
-            return (Summary::default(), false);
-        }
-        if RUNS_PROGRAM_CODE.contains(&name) {
-            return (Summary::default(), true);
-        }
-        if name == "ts_array_sort_by" {
-            let mut s = Summary::default();
-            for arg in args {
-                if let Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) = arg
-                    && let Ty::Array(e) = body.ty_of(*l).inner()
-                {
-                    s.effects.insert(Effect::Elements(self.elem_key(e)));
+        match r.own.contents {
+            Contents::Untouched => return (Summary::default(), false),
+            Contents::Runs => return (Summary::default(), true),
+            Contents::SortsBy => {
+                let mut s = Summary::default();
+                for arg in args {
+                    if let Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) = arg
+                        && let Ty::Array(e) = body.ty_of(*l).inner()
+                    {
+                        s.effects.insert(Effect::Elements(self.elem_key(e)));
+                    }
                 }
+                return (s, true);
             }
-            return (s, true);
+            Contents::ByType | Contents::AddsElements | Contents::AddsValues | Contents::WritesValues => {}
         }
         if !crate::rt::holds_no_program_code(name) {
             return (Summary::everything(), false);
         }
-        (self.runtime_args(body, name, args), false)
+        (self.runtime_args(body, r.own.contents, args), false)
     }
 
-    fn runtime_args(&self, body: &Body, name: &str, args: &[Operand]) -> Summary {
+    fn runtime_args(&self, body: &Body, contents: Contents, args: &[Operand]) -> Summary {
         let mut s = Summary::default();
-        let writes_map = WRITES_MAP_VALUES.contains(&name);
+        let writes_map = contents == Contents::WritesValues;
         for arg in args {
             let ty = match arg {
                 Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => body.ty_of(*l),
@@ -622,14 +536,14 @@ impl Effects {
             };
             match ty.inner() {
                 Ty::Array(e) => {
-                    if !KEEPS_ELEMENTS.contains(&name) {
+                    if contents != Contents::AddsElements {
                         s.effects.insert(Effect::Elements(self.elem_key(e)));
                     }
                 }
                 Ty::Map(_, v) | Ty::Dict(v) => {
                     if writes_map {
                         s.effects.insert(Effect::MapValues(self.elem_key(v)));
-                    } else if !KEEPS_MAP_VALUES.contains(&name) {
+                    } else if contents != Contents::AddsValues {
                         return Summary::everything();
                     }
                 }

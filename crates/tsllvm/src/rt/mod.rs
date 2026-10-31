@@ -150,6 +150,86 @@ pub struct Rt {
     pub ret: &'static str,
     pub params: &'static [&'static str],
     pub flags: Flag,
+    pub own: Own,
+}
+
+/// What a helper does with the references it is handed and with the one it
+/// answers, which is every pass's one source for it.
+///
+/// A helper with no row of its own is read the way the runtime's convention
+/// allows and no further: its arguments borrowed, any of them possibly kept,
+/// a container possibly changed according to its type, its answer the
+/// caller's. `READONLY` and `PURE` say the rest of what a lookup needs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Own {
+    pub answers: Answer,
+    pub keeps: Keeps,
+    pub contents: Contents,
+}
+
+/// What the answer is, as far as anything it points at goes. Whatever it is,
+/// the caller owns a reference to it unless it is a slot.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Answer {
+    Fresh,
+    /// Argument `i` itself, perhaps moved by growing.
+    Arg(u8),
+    /// An address inside argument `i`, through which the caller loads or
+    /// stores an element. Not a reference of its own.
+    Slot(u8),
+    /// A new container holding what argument `i` holds.
+    From(u8),
+}
+
+/// Which arguments outlive the call.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Keeps {
+    Any,
+    Nothing,
+    /// These arguments, stored inside argument 0.
+    Into(&'static [u8]),
+}
+
+/// What the helper may do to the containers it is handed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Contents {
+    /// Whatever an argument's type allows: an array's elements may be taken,
+    /// and a table handed to it may be anything.
+    ByType,
+    Untouched,
+    /// Reads, copies or adds to an array's elements and takes none away.
+    AddsElements,
+    /// The same for a table's values.
+    AddsValues,
+    /// Writes or removes a table's values.
+    WritesValues,
+    /// Touches nothing itself and may run any of the program's code.
+    Runs,
+    /// Reorders an array's elements by calling the program's comparator.
+    SortsBy,
+}
+
+impl Own {
+    pub const DEFAULT: Own = Own { answers: Answer::Fresh, keeps: Keeps::Any, contents: Contents::ByType };
+    pub const SLOT0: Own = Own { answers: Answer::Slot(0), keeps: Keeps::Nothing, contents: Contents::ByType };
+    pub const READS: Own = Own { answers: Answer::Fresh, keeps: Keeps::Nothing, contents: Contents::ByType };
+    pub const UNTOUCHED: Own = Own { answers: Answer::Fresh, keeps: Keeps::Any, contents: Contents::Untouched };
+    pub const RUNS: Own = Own { answers: Answer::Fresh, keeps: Keeps::Any, contents: Contents::Runs };
+    pub const ADDS_ELEMENTS: Own = Own { answers: Answer::Fresh, keeps: Keeps::Any, contents: Contents::AddsElements };
+    pub const ADDS_VALUES: Own = Own { answers: Answer::Fresh, keeps: Keeps::Any, contents: Contents::AddsValues };
+    pub const WRITES_VALUES: Own = Own { answers: Answer::Fresh, keeps: Keeps::Any, contents: Contents::WritesValues };
+
+    pub const fn keeps(self, keeps: Keeps) -> Own {
+        Own { keeps, ..self }
+    }
+
+    pub const fn answers(self, answers: Answer) -> Own {
+        Own { answers, ..self }
+    }
+
+    pub const fn contents(self, contents: Contents) -> Own {
+        Own { contents, ..self }
+    }
 }
 
 const fn rt(
@@ -158,7 +238,7 @@ const fn rt(
     params: &'static [&'static str],
     flags: Flag,
 ) -> Rt {
-    Rt { name, ret, params, flags }
+    Rt { name, ret, params, flags, own: Own::DEFAULT }
 }
 
 /// Whether a call to this helper can throw, which decides if it needs an
@@ -166,6 +246,10 @@ const fn rt(
 impl Rt {
     pub fn unwinds(&self) -> bool {
         !self.flags.has(Flag::NOUNWIND) && !self.flags.has(Flag::NORETURN)
+    }
+
+    const fn own(self, own: Own) -> Rt {
+        Rt { own, ..self }
     }
 }
 

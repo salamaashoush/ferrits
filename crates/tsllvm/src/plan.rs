@@ -28,7 +28,7 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::infer::Analysis;
 use crate::mir::*;
-use crate::rt::Flag;
+use crate::rt::{Answer, Flag, Keeps};
 
 /// A value a body's walk follows: something it was handed, something it
 /// built, or the sink everything that outlives the walk ends in.
@@ -134,46 +134,6 @@ impl Summary {
     fn flag(v: &[bool], i: usize) -> bool {
         v.get(i).copied().unwrap_or(false)
     }
-}
-
-/// How a runtime helper holds what it is handed, where it is one of the
-/// container operations the planner reads. A helper not listed and not
-/// read-only lets every argument go.
-enum Helper {
-    /// Answers a slot inside argument 0, through which the caller loads or
-    /// stores an element.
-    Slot,
-    /// Stores the listed arguments into argument 0.
-    Stores(&'static [usize]),
-    /// Answers argument 0 itself, perhaps grown.
-    Same,
-    /// Builds something new out of argument 0's elements.
-    From,
-    /// Reads what it is handed and keeps none of it.
-    Reads,
-}
-
-fn helper(name: &str) -> Option<Helper> {
-    Some(match name {
-        "ts_map_slot" | "ts_map_slot_str" | "ts_map_slot_int" | "ts_map_slot_f64" | "ts_map_slot_any_str"
-        | "ts_map_slot_any_int" | "ts_map_slot_any_f64" | "ts_array_push_slot" | "ts_array_pop_slot"
-        | "ts_array_shift_slot" | "ts_array_unshift_slot" | "ts_array_insert_slot" | "ts_array_unknown_at" => {
-            Helper::Slot
-        }
-        "ts_map_set_str" | "ts_map_set_str_unknown" => Helper::Stores(&[1, 2]),
-        "ts_map_set_f64" | "ts_map_set_int" => Helper::Stores(&[2]),
-        "ts_map_set_value" => Helper::Stores(&[2, 3]),
-        "ts_map_insert" => Helper::Stores(&[2]),
-        "ts_array_push_unknown" => Helper::Stores(&[1]),
-        "ts_array_store_unknown" => Helper::Stores(&[2]),
-        "ts_array_ensure" => Helper::Same,
-        "ts_array_slice" | "ts_array_concat" | "ts_array_flat" | "ts_array_splice" => Helper::From,
-        "ts_map_has_str" | "ts_map_size" | "ts_map_slot_holds_string" | "ts_map_delete" | "ts_map_clear"
-        | "ts_array_check_index" | "ts_array_set_length" | "ts_array_reverse" | "ts_array_splice_drop"
-        | "ts_array_join" | "ts_map_keys" | "ts_map_own_names" | "ts_array_dup" | "ts_array_drop" | "ts_map_dup"
-        | "ts_map_drop" | "ts_obj_dup" | "ts_obj_release" | "ts_array_new" | "ts_map_new" => Helper::Reads,
-        _ => return None,
-    })
 }
 
 /// One body's walk: what each local may name, and which value holds which.
@@ -453,32 +413,38 @@ impl<'x> Walk<'x> {
     }
 
     fn runtime(&mut self, name: &str, vals: &[Vec<Node>], at: Node) -> Vec<Node> {
+        let Some(r) = crate::rt::find(name) else {
+            for v in vals {
+                self.leave(v);
+            }
+            return Vec::new();
+        };
         let first = vals.first().cloned().unwrap_or_default();
-        match helper(name) {
-            Some(Helper::Slot) | Some(Helper::Same) => first,
-            Some(Helper::Stores(which)) => {
+        let quiet = r.flags.has(Flag::READONLY) || r.flags.has(Flag::PURE);
+        match r.own.keeps {
+            Keeps::Any if !quiet => {
+                for v in vals {
+                    self.leave(v);
+                }
+            }
+            Keeps::Into(which) => {
                 for &i in which {
-                    if let Some(v) = vals.get(i) {
+                    if let Some(v) = vals.get(i as usize) {
                         let v = v.clone();
                         self.hold(&v, &first);
                     }
                 }
-                Vec::new()
             }
-            Some(Helper::From) => {
-                self.hold(&first, &[at]);
+            Keeps::Any | Keeps::Nothing => {}
+        }
+        match r.own.answers {
+            Answer::Slot(i) | Answer::Arg(i) => vals.get(i as usize).cloned().unwrap_or_default(),
+            Answer::From(i) => {
+                let held = vals.get(i as usize).cloned().unwrap_or_default();
+                self.hold(&held, &[at]);
                 vec![at]
             }
-            Some(Helper::Reads) => Vec::new(),
-            None => {
-                let quiet = crate::rt::find(name).is_some_and(|r| r.flags.has(Flag::READONLY) || r.flags.has(Flag::PURE));
-                if !quiet {
-                    for v in vals {
-                        self.leave(v);
-                    }
-                }
-                Vec::new()
-            }
+            Answer::Fresh => Vec::new(),
         }
     }
 

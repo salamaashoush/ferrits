@@ -1,7 +1,7 @@
 //! Allocation, reference counting, and the exception path every other file
 //! unwinds through.
 
-use super::{Flag, Rt, f, f3, rt};
+use super::{Flag, Rt, f, f3, rt, Contents, Keeps, Own};
 
 pub(super) static MEMBERS: &[Rt] = &[
     // Reference counting. Neither can throw, and neither takes ownership of
@@ -16,19 +16,19 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_exc_unknown_of", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
     rt("ts_str_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_str_drop", "void", &["ptr"], Flag::NOUNWIND),
-    rt("ts_array_dup", "void", &["ptr"], Flag::NOUNWIND),
-    rt("ts_array_drop", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_array_dup", "void", &["ptr"], Flag::NOUNWIND).own(Own::DEFAULT.keeps(Keeps::Nothing).contents(Contents::AddsElements)),
+    rt("ts_array_drop", "void", &["ptr"], Flag::NOUNWIND).own(Own::READS),
     rt("ts_array_frame_release", "void", &["ptr"], Flag::NOUNWIND),
-    rt("ts_array_own_rest", "ptr", &["ptr"], Flag::NOUNWIND),
-    rt("ts_array_lend", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_array_own_rest", "ptr", &["ptr"], Flag::NOUNWIND).own(Own::ADDS_ELEMENTS),
+    rt("ts_array_lend", "ptr", &["ptr"], Flag::NOUNWIND).own(Own::ADDS_ELEMENTS),
     rt("ts_iter_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_iter_drop", "void", &["ptr"], Flag::NOUNWIND),
-    rt("ts_map_dup", "void", &["ptr"], Flag::NOUNWIND),
-    rt("ts_map_drop", "void", &["ptr"], Flag::NOUNWIND),
-    rt("ts_obj_dup", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_map_dup", "void", &["ptr"], Flag::NOUNWIND).own(Own::DEFAULT.keeps(Keeps::Nothing).contents(Contents::AddsValues)),
+    rt("ts_map_drop", "void", &["ptr"], Flag::NOUNWIND).own(Own::READS),
+    rt("ts_obj_dup", "void", &["ptr"], Flag::NOUNWIND).own(Own::READS),
     rt("ts_closure_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_box_drop", "void", &["ptr"], Flag::NOUNWIND),
-    rt("ts_obj_release", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_obj_release", "i32", &["ptr"], Flag::NOUNWIND).own(Own::READS),
     rt("ts_free", "void", &["ptr", "i64"], Flag::NOUNWIND),
     rt("ts_alloc", "ptr", &["i64"], Flag::NOUNWIND),
     rt("ts_alloc_raw", "ptr", &["i64", "i32"], Flag::NOUNWIND),
@@ -101,7 +101,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // that reaches a helper building an `unknown` calls it.
     rt("ts_set_unknown_layout", "void", &["ptr", "ptr", "ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_closure_new", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
-    rt("ts_closure_identity", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_closure_identity", "ptr", &["ptr"], Flag::NOUNWIND).own(Own::UNTOUCHED),
     // A family of functions over one environment: the release every member
     // carries, and one member as a value, which is the closure its slot
     // already holds or a new one. The arguments after the slot are what a
@@ -135,7 +135,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // whose equality is not their pointer's: a string compares by content and
     // a number lives in a cell whose address is fresh at every widening. The
     // tag is an argument because each sum numbers its members differently.
-    rt("ts_sum_eq_str", "i32", &["ptr", "ptr", "i32"], Flag::NOUNWIND),
+    rt("ts_sum_eq_str", "i32", &["ptr", "ptr", "i32"], Flag::NOUNWIND).own(Own::UNTOUCHED),
     rt("ts_sum_eq_num", "i32", &["ptr", "double", "i32"], Flag::NOUNWIND),
     rt("ts_num_of_word", "double", &["ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_method_absent", "void", &["ptr"], Flag::NONE),
@@ -149,7 +149,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // the two shapes it is and nothing about what is inside, so the container
     // is asked; one that reached the `unknown` from a typed value throws,
     // there being no reading of its slots as tagged words.
-    rt("ts_unknown_array", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_unknown_array", "ptr", &["ptr"], Flag::NONE).own(Own::UNTOUCHED),
     rt("ts_unknown_record", "ptr", &["ptr"], Flag::NONE),
     // A described box reaching a walk with no arm for what it holds. The
     // switch over the box's id is what removes this; until then a program

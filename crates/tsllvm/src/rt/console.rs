@@ -1,6 +1,6 @@
 //! `console` and the `util.inspect` behind it.
 
-use super::{Flag, Rt, f, rt};
+use super::{Flag, Rt, f, rt, Own};
 
 pub(super) static MEMBERS: &[Rt] = &[
     // `util.inspect`, as a stack of frames the compiler drives. The walk is
@@ -19,7 +19,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_error_inspect_header", "ptr", &["ptr", "ptr", "ptr", "ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_fn_inspect", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_fn_inspect_brief", "ptr", &["ptr"], Flag::NOUNWIND),
-    rt("ts_fn_name", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_fn_name", "ptr", &["ptr"], Flag::NOUNWIND).own(Own::UNTOUCHED),
     rt("ts_fn_length", "double", &["ptr"], Flag::NOUNWIND),
     rt("ts_fn_prototype_kind", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_fn_tag", "ptr", &["ptr"], Flag::NOUNWIND),
@@ -120,9 +120,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_log_raw_float", "void", &["double"], Flag::NOUNWIND),
     rt("ts_log_raw_i64", "void", &["i64"], Flag::NOUNWIND),
     rt("ts_log_raw_bool", "void", &["i32"], Flag::NOUNWIND),
-    rt("ts_log_begin", "void", &[], Flag::NOUNWIND),
-    rt("ts_log_end", "void", &[], Flag::NOUNWIND),
-    rt("ts_log_str", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_log_begin", "void", &[], Flag::NOUNWIND).own(Own::UNTOUCHED),
+    rt("ts_log_end", "void", &[], Flag::NOUNWIND).own(Own::UNTOUCHED),
+    rt("ts_log_str", "void", &["ptr"], Flag::NOUNWIND).own(Own::UNTOUCHED),
     rt("ts_log_num", "void", &["double"], Flag::NOUNWIND),
     rt("ts_log_int", "void", &["i64"], Flag::NOUNWIND),
     rt("ts_log_bool", "void", &["i32"], Flag::NOUNWIND),

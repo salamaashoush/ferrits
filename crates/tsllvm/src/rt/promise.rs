@@ -1,13 +1,13 @@
 //! Promises, `await`, cancellation, task groups and the loop that runs them.
 
-use super::{Flag, Rt, f, rt};
+use super::{Flag, Rt, f, rt, Own};
 
 pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_promise_new", "ptr", &[], f(Flag::NOUNWIND, Flag::LOOP)),
     // The value a promise settles with is the promise's until it is dropped,
     // so it is given the counting operations for that value up front, where
     // the type is known.
-    rt("ts_promise_new_of", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_promise_new_of", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)).own(Own::RUNS),
     rt("ts_promise_resolve", "void", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_promise_resolved", "ptr", &["i64", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_promise_all", "ptr", &["ptr", "ptr", "ptr", "ptr", "ptr"], Flag::LOOP),
@@ -15,11 +15,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     // knows those layouts, so the loop is emitted rather than called. These
     // are the three things it needs from the runtime: wait without throwing,
     // then take the value or the error, each with a reference already taken.
-    rt("ts_promise_resolved_obj", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_promise_resolved_obj", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)).own(Own::UNTOUCHED),
     rt("ts_promise_resolved_owned", "ptr", &["i64", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // A `then` reaction never runs in the turn that registered it, so the
     // task it becomes is queued rather than entered.
-    rt("ts_spawn_reaction", "ptr", &["ptr", "ptr", "ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_spawn_reaction", "ptr", &["ptr", "ptr", "ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)).own(Own::UNTOUCHED),
     // The same, for the callback half of `node:fs` and its neighbours, which
     // node runs in the poll phase rather than as a microtask: what the
     // difference decides is whether the tick queue is drained before the next
@@ -38,7 +38,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_promise_take_value", "i64", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_promise_take_error", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_promise_take_reason", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
-    rt("ts_promise_rejected", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_promise_rejected", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)).own(Own::UNTOUCHED),
     // The same, for a catch that cannot name what it caught. `Promise.try` is
     // the only caller and takes the reference the throw handed over.
     rt("ts_promise_reject_current", "ptr", &[], f(Flag::NOUNWIND, Flag::LOOP)),
@@ -51,12 +51,12 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_promise_settled", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // Whether an `await` may take its value without yielding, which only a
     // `then` reaction may: it was parked on this promise before its body ran.
-    rt("ts_await_ready", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_await_ready", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)).own(Own::RUNS),
     rt("ts_promise_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_promise_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_promise_closure", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_task_park", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_await_value", "i64", &["ptr"], Flag::LOOP),
+    rt("ts_promise_closure", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)).own(Own::UNTOUCHED),
+    rt("ts_task_park", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)).own(Own::RUNS),
+    rt("ts_await_value", "i64", &["ptr"], Flag::LOOP).own(Own::RUNS),
     rt("ts_promise_value_ops", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_promise_release_value", "void", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_promise_holds", "void", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
@@ -66,8 +66,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_signal_new", "ptr", &[], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_signal_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_signal_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_signal_aborted", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_signal_reason", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_signal_aborted", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)).own(Own::UNTOUCHED),
+    rt("ts_signal_reason", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)).own(Own::UNTOUCHED),
     // Not `NOUNWIND`: aborting runs the program's own `abort` listeners, and
     // one of those may throw. Claiming otherwise deletes the landing pad and
     // the releases on it from every frame between here and the handler.
@@ -86,7 +86,8 @@ pub(super) static MEMBERS: &[Rt] = &[
         "void",
         &["ptr", "ptr", "double", "ptr"],
         f(Flag::NOUNWIND, Flag::LOOP),
-    ),
+    )
+    .own(Own::UNTOUCHED),
     rt("ts_signal_check", "void", &["ptr"], Flag::LOOP),
     rt("ts_set_cancel_layout", "void", &["i64", "i64", "ptr", "ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
     // Structured concurrency. `collect` and `join` raise the first child
@@ -146,7 +147,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // The two callback queues, which are one queue each side of the promise
     // reactions: `queueMicrotask` joins them and `process.nextTick` runs ahead
     // of them.
-    rt("ts_queue_microtask", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_queue_microtask", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)).own(Own::UNTOUCHED),
     rt("ts_next_tick", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_resolve_f64", "void", &["ptr", "double", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
     // A `boolean` travels as itself. Through `ts_resolve_f64` its bits were
