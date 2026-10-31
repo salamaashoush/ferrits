@@ -381,6 +381,41 @@ collector cut down to the shared remainder. Each step lands only with
 conformance, `rc`, `leaks`, `sanitize` and `tsan` green, measured on
 `benchmarks/heap/` and the server against scriptc and bun `--aot`.
 
+### Progress on the rewrite
+
+- **Frame storage is the planner's** (`crates/tsllvm/src/plan.rs`, landed): a
+  summary per body over the MIR, solved over the call graph, before inlining,
+  placing every `new` and object literal nothing outside reaches. The AST
+  group pass is deleted; `escape.rs` now decides only result slots and rest
+  arrays. Emitter 8,592M to 2,879M across the steps, with no collection run.
+- **The collector no longer depends on order** (landed): open groups blacken
+  from what is held outside the walk and doom the rest. Server 54.9k to 54.0k.
+- **Owned parameters** are built (`wip/owned-params`) and held back: parents
+  575M to 489M, but the server pays about 2k more a request in the collector
+  with the same collections, traced and found counts. More groups stay open
+  after their own walk, which costs a restore walk each. Not landed until that
+  is explained.
+
+### Regions, as the next step
+
+What parents needs, and what each piece has to prove:
+
+- **Which graphs.** A body whose answer is one allocation (`return root`) and
+  whose whole group, cycles among loop-made members included, reaches nothing
+  else; or a call whose callee lets nothing it allocates out. Every member's
+  fields must hold only members, numbers, booleans or persistent values, since
+  a region member carries no count and so never releases what it holds.
+- **How allocation goes there.** A variant of each body reached (the builder,
+  `El`'s constructor for its `children` array, `add`) taking the region, its
+  group's allocations made in it with a count of zero, so every count
+  operation on them is the persistent no-op and the collector never sees one.
+- **How it dies.** The caller makes the region and drops it whole: at the
+  body's exit, as a frame group dies, or in a loop when the next iteration
+  makes the next one, which needs no local that may name the group to be live
+  across the back edge.
+- **What the runtime adds.** A bump region, arrays and maps that grow inside
+  the region they were made in, and a drop that frees the region's blocks.
+
 ## The first decision, superseded by the rewrite above
 
 Counting stays, and so does synchronous trial deletion for cycles: both are
