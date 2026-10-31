@@ -502,6 +502,9 @@ pub enum Ty {
     /// is what node does rather than keeping a second implementation for the
     /// global one.
     Console,
+    /// A region the compiler made for a graph built and dropped together:
+    /// its members carry no count, and releasing this frees all of them.
+    Region,
     /// A standard descriptor, as the stream object node exposes.
     ///
     /// One type for all three rather than node's three classes, which differ
@@ -1972,6 +1975,7 @@ impl Ty {
             | Ty::KeyObject
             | Ty::WasmMemory
             | Ty::Console
+            | Ty::Region
             | Ty::Stdio
             | Ty::Date
             | Ty::Stats
@@ -2226,6 +2230,7 @@ impl std::fmt::Display for Ty {
             Ty::Date => f.write_str("Date"),
             Ty::Stdio => f.write_str("WriteStream"),
             Ty::Console => f.write_str("Console"),
+            Ty::Region => f.write_str("Region"),
             Ty::FileHandle => f.write_str("FileHandle"),
             Ty::Socket => f.write_str("Socket"),
             Ty::Listener => f.write_str("Listener"),
@@ -2700,6 +2705,7 @@ impl CType {
 
 pub static BUILTINS: &[Builtin] = &[
     b(Ty::Console, Some("Console.prototype"), ("ts_console_dup", "ts_console_drop"), "@ts_elem_console"),
+    b(Ty::Region, None, ("ts_region_dup", "ts_region_free"), "@ts_elem_region"),
     b(Ty::Stdio, Some("WriteStream.prototype"), ("ts_stdio_dup", "ts_stdio_drop"), "@ts_elem_stdio"),
     b(Ty::Date, Some("Date.prototype"), ("ts_date_dup", "ts_date_drop"), "@ts_elem_date"),
     b(Ty::Stats, Some("Stats.prototype"), ("ts_stats_dup", "ts_stats_drop"), "@ts_elem_stats"),

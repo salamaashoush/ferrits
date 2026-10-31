@@ -334,6 +334,8 @@ typedef struct TsArena {
   char *bump_ptr;
   size_t bump_left;
   void *free_list[TS_NCLASS];
+  // Region blocks a freed region gave back, linked through their first word.
+  void *region_blocks;
   // Only ever set while this arena is on the retired list below, which is to
   // say while no thread is allocating from it.
   struct TsArena *next;
@@ -1208,6 +1210,139 @@ void ts_free(void *p, int64_t size) {
   tsi_bump_free((char *)p - TS_HDR, (size_t)size + TS_HDR);
 }
 
+// A region: objects built together and dropped together, which the compiler
+// proved nothing outside the region's scope can reach. Each is bumped out of
+// a block with a count of zero, so every count operation on it is the
+// persistent no-op and the collector never sees one, cycles among them
+// included. Freeing the region runs the finalizers its members registered,
+// which release what they hold outside it, and gives the blocks back whole.
+//
+// A block starts with the next block and its own size, then the bytes. The
+// region's own bookkeeping sits at the front of its first block.
+#define TS_REGION_BLOCK ((size_t)64 << 10)
+#define TS_REGION_HEAD (2 * sizeof(void *))
+
+typedef struct TsRegionFin {
+  void *obj;
+  void (*fin)(void *);
+} TsRegionFin;
+
+typedef struct TsRegion {
+  char *bump;
+  char *limit;
+  char *blocks;
+  TsRegionFin *fins;
+  uint32_t nfin;
+  uint32_t capfin;
+} TsRegion;
+
+static void region_set_size(char *b, size_t n) { memcpy(b + sizeof(void *), &n, sizeof n); }
+
+static char *region_block(size_t n) {
+  if (n == TS_REGION_BLOCK) {
+    TsArena *a = the_arena();
+    char *b = a->region_blocks;
+    if (b) {
+      a->region_blocks = ts_load_ptr(b);
+      tsi_stat_req_k(n, TS_K_MISC);
+      return b;
+    }
+  }
+  char *b = malloc(n);
+  if (!b) {
+    fputs("tsllvm: out of memory\n", stderr);
+    exit(1);
+  }
+  tsi_stat_reserve(n);
+  tsi_stat_req_k(n, TS_K_MISC);
+  return b;
+}
+
+void *ts_region_new(void) {
+  char *b = region_block(TS_REGION_BLOCK);
+  ts_store_ptr(b, NULL);
+  region_set_size(b, TS_REGION_BLOCK);
+  TsRegion *r = (TsRegion *)(void *)(b + TS_REGION_HEAD);
+  r->blocks = b;
+  r->bump = b + TS_REGION_HEAD + TS_ROUND(sizeof(TsRegion));
+  r->limit = b + TS_REGION_BLOCK;
+  r->fins = NULL;
+  r->nfin = 0;
+  r->capfin = 0;
+  return r;
+}
+
+__attribute__((noinline)) static void region_grow(TsRegion *r, size_t n) {
+  size_t size = n + TS_REGION_HEAD > TS_REGION_BLOCK ? n + TS_REGION_HEAD : TS_REGION_BLOCK;
+  char *b = region_block(size);
+  region_set_size(b, size);
+  ts_store_ptr(b, r->blocks);
+  r->blocks = b;
+  r->bump = b + TS_REGION_HEAD;
+  r->limit = b + size;
+}
+
+void *ts_region_alloc(void *region, int64_t size) {
+  TsRegion *r = region;
+  size_t n = TS_ROUND((size_t)size + TS_HDR);
+  if (n > (size_t)(r->limit - r->bump)) region_grow(r, n);
+  char *raw = r->bump;
+  r->bump += n;
+  memset(raw, 0, n);
+  TsHeader *h = ts_header(raw + TS_HDR);
+  h->rc = TS_RC_PERSISTENT;
+  h->kind = TS_OBJ_PLAIN;
+  return raw + TS_HDR;
+}
+
+// A member whose fields may hold something outside the region, or whose
+// payload is its own allocation, says so here, and the region's free runs
+// `fin` on it before the blocks go.
+void ts_region_adopt(void *region, void *obj, void (*fin)(void *)) {
+  TsRegion *r = region;
+  if (r->nfin == r->capfin) {
+    uint32_t cap = r->capfin ? r->capfin * 2 : 16;
+    TsRegionFin *fins = realloc(r->fins, cap * sizeof(TsRegionFin));
+    if (!fins) {
+      fputs("tsllvm: out of memory\n", stderr);
+      exit(1);
+    }
+    r->fins = fins;
+    r->capfin = cap;
+  }
+  r->fins[r->nfin++] = (TsRegionFin){obj, fin};
+}
+
+// A region has one owner, the local that made it, so taking a second
+// reference is the compiler's mistake rather than the program's.
+void ts_region_dup(void *region) {
+  if (!region) return;
+  fputs("tsllvm: a region was shared\n", stderr);
+  abort();
+}
+
+void ts_region_free(void *region) {
+  if (!region) return;
+  TsRegion *r = region;
+  for (uint32_t i = r->nfin; i-- > 0;) r->fins[i].fin(r->fins[i].obj);
+  free(r->fins);
+  TsArena *a = the_arena();
+  char *b = r->blocks;
+  while (b) {
+    char *next = ts_load_ptr(b);
+    size_t size;
+    memcpy(&size, b + sizeof(void *), sizeof size);
+    tsi_stat_release(size);
+    if (size == TS_REGION_BLOCK) {
+      ts_store_ptr(b, a->region_blocks);
+      a->region_blocks = b;
+    } else {
+      free(b);
+    }
+    b = next;
+  }
+}
+
 
 // Closure environments and boxed cells are counted like any other object; the
 // compiler emits their layout and only the count lives here.
@@ -1917,3 +2052,5 @@ void *ts_unknown_member(void *value, TsString *key) {
 // operation: `+` mixing a `bigint` with another type, or converting a symbol.
 [[noreturn]] void ts_type_error(TsString *message);
 [[noreturn]] void ts_type_error(TsString *message) { tsi_throw_named("TypeError", tsi_cstr(message)); }
+
+TS_ELEM_OPS(ts_elem_region, void, ts_region_dup, ts_region_free);

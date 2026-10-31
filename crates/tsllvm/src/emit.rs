@@ -212,6 +212,11 @@ pub struct Emitter<'a> {
     /// another: a class holding an object holding a string.
     drops: std::collections::BTreeMap<String, FieldOwner>,
     finalizes: std::collections::BTreeMap<String, FieldOwner>,
+    /// The region the allocation being emitted goes into, where its
+    /// destination names one.
+    into_region: Option<String>,
+    /// The allocation holds nothing outside its region.
+    region_closed: bool,
     /// Cell releases asked for, by the type each cell holds.
     cells: std::collections::BTreeMap<String, Ty>,
     /// Structured clones asked for, by the type each one copies. Written to a
@@ -450,6 +455,8 @@ impl<'a> Emitter<'a> {
             fast_math: false,
             drops: std::collections::BTreeMap::new(),
             finalizes: std::collections::BTreeMap::new(),
+            into_region: None,
+            region_closed: false,
             cells: std::collections::BTreeMap::new(),
             clones: std::collections::BTreeMap::new(),
             clone_roots: Vec::new(),
@@ -1241,8 +1248,8 @@ impl<'a> Emitter<'a> {
                 m.push_str(&text);
             }
             for (sym, owner) in fins {
+                let text = self.layout_finalize_body(&sym, &owner);
                 written.insert(sym);
-                let text = self.layout_finalize_body(&owner);
                 m.push_str(&text);
             }
             for (sym, inner) in cells {
@@ -2086,8 +2093,16 @@ impl<'a> Emitter<'a> {
                 if place_ty(b, place).is_none() && matches!(rv, RValue::Call { .. }) {
                     self.lands_in = Some(self.place_ll(b, place));
                 }
+                if let Place::Local(l) = place
+                    && let Some(r) = b.locals[*l as usize].region
+                {
+                    let (region, _) = self.operand(b, &Operand::Copy(Place::Local(r)));
+                    self.into_region = Some(region);
+                    self.region_closed = b.locals[*l as usize].closed;
+                }
                 let (v, ll) = self.rvalue(b, rv, place_ty(b, place));
                 self.lands_in = None;
+                self.into_region = None;
                 // A void local has no slot, so nothing can be written to it.
                 let void_dest = place_ty(b, place).is_some_and(|(t, _)| matches!(t, Ty::Void | Ty::Never));
                 if ll != "void" && !void_dest {
@@ -4295,6 +4310,34 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// The finaliser a region member of this layout registers, where the
+    /// layout has a counted field: what the fields hold, released, and the
+    /// block left to the region.
+    fn region_finalize(&mut self, owner: &FieldOwner) -> Option<String> {
+        let owner = &self.representative(owner);
+        if self.layout_fields(owner).0.is_empty() {
+            return None;
+        }
+        let sym = finalize_symbol(owner).replacen("ts.fin.", "ts.rfin.", 1);
+        self.finalizes.insert(sym.clone(), owner.clone());
+        Some(sym)
+    }
+
+    /// Allocate `size` bytes for a value of `owner` in the region this
+    /// assignment's destination names, and register its finaliser.
+    fn region_alloc(&mut self, region: &str, size: u64, owner: &FieldOwner) -> String {
+        self.rt_used("ts_region_alloc");
+        let obj = self.t();
+        self.line(format!("{obj} = call ptr @ts_region_alloc(ptr {region}, i64 {size})"));
+        if !self.region_closed
+            && let Some(fin) = self.region_finalize(owner)
+        {
+            self.rt_used("ts_region_adopt");
+            self.line(format!("call void @ts_region_adopt(ptr {region}, ptr {obj}, ptr @{fin})"));
+        }
+        obj
+    }
+
     /// The symbol for a layout's finaliser, which is its release with the
     /// count already known to have reached zero.
     fn layout_finalize(&mut self, owner: &FieldOwner) -> String {
@@ -4313,13 +4356,14 @@ impl<'a> Emitter<'a> {
     /// emitted at the release site; what is left for the vtable is the part
     /// that genuinely differs, and it runs once per object rather than once
     /// per reference.
-    fn layout_finalize_body(&mut self, owner: &FieldOwner) -> String {
-        let sym = finalize_symbol(owner);
+    fn layout_finalize_body(&mut self, sym: &str, owner: &FieldOwner) -> String {
+        // A region member's finaliser releases what its fields hold and
+        // leaves the block, which goes with the region.
+        let in_region = sym.starts_with("ts.rfin.");
         let (fields, size) = self.layout_fields(owner);
         let saved = std::mem::take(&mut self.body);
         let saved_tmp = std::mem::replace(&mut self.tmp, 0);
 
-        self.rt_used("ts_free");
         for (i, ty, cell) in fields {
             let fp = self.field_ptr("%p", i, owner);
             let v = self.t();
@@ -4330,7 +4374,10 @@ impl<'a> Emitter<'a> {
                 self.emit_release(&v, &ty);
             }
         }
-        self.line(format!("call void @ts_free(ptr %p, i64 {size})"));
+        if !in_region {
+            self.rt_used("ts_free");
+            self.line(format!("call void @ts_free(ptr %p, i64 {size})"));
+        }
         self.line("ret void");
 
         let body = std::mem::replace(&mut self.body, saved);
@@ -8095,6 +8142,9 @@ impl<'a> Emitter<'a> {
                     self.frame_allocas.push(format!("{raw} = alloca {ty}, align 16"));
                     self.frame_allocas.push(format!("store [8 x i8] zeroinitializer, ptr {raw}"));
                     self.line(format!("{obj} = getelementptr inbounds {ty}, ptr {raw}, i32 0, i32 1"));
+                } else if let Some(region) = self.into_region.take() {
+                    let made = self.region_alloc(&region, size, &FieldOwner::Shape(*shape));
+                    self.line(format!("{obj} = getelementptr inbounds i8, ptr {made}, i64 0"));
                 } else {
                     self.rt_used("ts_alloc");
                     self.line(format!("{obj} = call ptr @ts_alloc(i64 {size})"));
@@ -9003,6 +9053,20 @@ impl<'a> Emitter<'a> {
                 ));
                 self.frame_allocas.push(format!("store {field}, ptr {at}"));
             }
+        } else if let Some(region) = self.into_region.take() {
+            self.rt_used("ts_array_new_in");
+            self.line(format!(
+                "{arr} = call ptr @ts_array_new_in(ptr {region}, i64 {size}, i64 {}, ptr {eops}, i32 {})",
+                items.len(),
+                i32::from(self.region_closed)
+            ));
+            if !items.is_empty() {
+                let dp = self.t();
+                self.line(format!(
+                    "{dp} = getelementptr inbounds %TsArray, ptr {arr}, i32 0, i32 5"
+                ));
+                self.line(format!("{data} = load ptr, ptr {dp}"));
+            }
         } else {
             self.rt_used("ts_array_new");
             self.line(format!(
@@ -9066,8 +9130,16 @@ impl<'a> Emitter<'a> {
                 self.line(format!("store i32 {k}, ptr {kp}"));
             }
         } else {
-            self.rt_used("ts_alloc");
-            self.line(format!("{obj} = call ptr @ts_alloc(i64 {size})"));
+            match self.into_region.take() {
+                Some(region) => {
+                    let made = self.region_alloc(&region, size, &FieldOwner::Class(class.to_string()));
+                    self.line(format!("{obj} = getelementptr inbounds i8, ptr {made}, i64 0"));
+                }
+                None => {
+                    self.rt_used("ts_alloc");
+                    self.line(format!("{obj} = call ptr @ts_alloc(i64 {size})"));
+                }
+            }
             if let Some(k) = self.kind_word(&FieldOwner::Class(class.to_string())) {
                 let kp = self.t();
                 self.line(format!("{kp} = getelementptr inbounds i8, ptr {obj}, i64 -4"));

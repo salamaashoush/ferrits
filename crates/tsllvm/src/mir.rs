@@ -69,7 +69,7 @@ pub fn absent_witness(view: u32) -> String {
 
 /// A function body. Methods, lambdas and the module's top level are all one of
 /// these; nothing about the CFG cares which it came from.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Body {
     /// The LLVM symbol this becomes.
     pub name: String,
@@ -291,6 +291,8 @@ impl Body {
             pinned: false,
             drop_flag: None,
             group: None,
+            region: None,
+            closed: false,
         });
         id
     }
@@ -315,6 +317,8 @@ impl Body {
             pinned: false,
             drop_flag: None,
             group: None,
+            region: None,
+            closed: false,
         });
         id
     }
@@ -994,6 +998,12 @@ pub struct LocalDecl {
     /// names it, so a read of any member is a read of all of them, and the
     /// whole group's fields are let go of together.
     pub group: Option<u32>,
+    /// An allocation assigned to this local is made in the region the named
+    /// local holds, rather than on the heap.
+    pub region: Option<LocalId>,
+    /// What that allocation holds is the region's alone, so freeing the
+    /// region has nothing of it to release.
+    pub closed: bool,
 }
 
 /// One slot of a captured environment.
@@ -1846,6 +1856,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Date
         | Ty::Stdio
         | Ty::Console
+        | Ty::Region
         | Ty::FileHandle
         | Ty::Socket
         | Ty::Listener
@@ -2696,4 +2707,216 @@ pub fn dominates(idom: &[Option<BlockId>], a: BlockId, mut b: BlockId) -> bool {
             None => return false,
         }
     }
+}
+
+/// Every operand an rvalue reads, to rewrite. The mirror of `rvalue_reads`,
+/// with a place an rvalue loads from handed over as the operand naming it.
+pub(crate) fn rvalue_operands_mut(rv: &mut RValue, op: &mut impl FnMut(&mut Operand)) {
+    match rv {
+        RValue::FfiPool(_) | RValue::NativeNew { .. } | RValue::NapiExports(_) => {}
+        RValue::NapiFrom(x) => {
+            op(&mut x.0);
+            op(&mut x.3);
+        }
+        RValue::NapiInto(x) => op(&mut x.0),
+        RValue::NapiNew(x) => {
+            op(&mut x.0);
+            x.1.iter_mut().for_each(&mut *op);
+            op(&mut x.2);
+        }
+        RValue::NapiCall(x) => {
+            op(&mut x.0);
+            op(&mut x.1);
+            x.2.iter_mut().for_each(&mut *op);
+            op(&mut x.3);
+        }
+        RValue::Use(o)
+        | RValue::Unary(_, o)
+        | RValue::Len(o)
+        | RValue::Member { of: o, .. }
+        | RValue::IsInstance { value: o, .. }
+        | RValue::UnionTag { value: o, .. }
+        | RValue::UnionIndex(o)
+        | RValue::SumTag(o)
+        | RValue::DescIs { value: o, .. }
+        | RValue::DescWord(o)
+        | RValue::DescId(o)
+        | RValue::SumRetag { value: o, .. }
+        | RValue::SumGet { value: o, .. }
+        | RValue::SumNew { value: o, .. }
+        | RValue::IfaceNew { value: o, .. }
+        | RValue::ViewOf { value: o, .. }
+        | RValue::Recast { value: o, .. }
+        | RValue::IfaceIdentity(o)
+        | RValue::NewCell(o)
+        | RValue::Box(o, _)
+        | RValue::Unbox(o, _)
+        | RValue::ToBits(o)
+        | RValue::FromBits(o, _) => op(o),
+        RValue::Cast { val, .. } => op(val),
+        RValue::Binary(_, a, b) => {
+            op(a);
+            op(b);
+        }
+        RValue::Tuple { items, length, .. } => {
+            op(length);
+            items.iter_mut().for_each(&mut *op);
+        }
+        RValue::Object { fields, spread, .. } => {
+            fields.iter_mut().for_each(&mut *op);
+            for (word, _) in spread {
+                op(word);
+            }
+        }
+        RValue::New { args: xs, .. }
+        | RValue::Array { items: xs, .. }
+        | RValue::Closure { env: xs, .. }
+        | RValue::ConcatN(xs)
+        | RValue::Integer { args: xs, .. }
+        | RValue::AppendN(xs) => xs.iter_mut().for_each(&mut *op),
+        RValue::Call { func, args } => {
+            args.iter_mut().for_each(&mut *op);
+            callee_operands_mut(func, op);
+        }
+        RValue::Load(p) => place_operands_mut(p, op),
+    }
+}
+
+fn callee_operands_mut(func: &mut Callee, op: &mut impl FnMut(&mut Operand)) {
+    if let Callee::Virtual { recv, .. }
+    | Callee::Closure(recv)
+    | Callee::Foreign { ptr: recv, .. }
+    | Callee::Bound { witness: recv, .. }
+    | Callee::Lambda { closure: recv, .. } = func
+    {
+        op(recv);
+    }
+}
+
+/// The locals a place names, as operands to rewrite: its base, and an
+/// index's operand.
+fn place_operands_mut(p: &mut Place, op: &mut impl FnMut(&mut Operand)) {
+    match p {
+        Place::Local(l) | Place::Field { base: l, .. } | Place::Cell(l) => {
+            let mut o = Operand::Copy(Place::Local(*l));
+            op(&mut o);
+            if let Some(m) = o.local() {
+                *l = m;
+            }
+        }
+        Place::Index { base, index } => {
+            let mut o = Operand::Copy(Place::Local(*base));
+            op(&mut o);
+            if let Some(m) = o.local() {
+                *base = m;
+            }
+            op(index);
+        }
+        Place::Global(_) => {}
+    }
+}
+
+/// Renumber every local a body names through `f`.
+pub(crate) fn renumber_locals(body: &mut Body, f: &impl Fn(LocalId) -> LocalId) {
+    let mut op = |o: &mut Operand| {
+        if let Operand::Copy(p) | Operand::Move(p) = o {
+            match p {
+                Place::Local(l) | Place::Field { base: l, .. } | Place::Cell(l) => *l = f(*l),
+                Place::Index { base, index } => {
+                    *base = f(*base);
+                    if let Operand::Copy(Place::Local(i)) | Operand::Move(Place::Local(i)) = &mut **index {
+                        *i = f(*i);
+                    }
+                }
+                Place::Global(_) => {}
+            }
+        }
+    };
+    let place = |p: &mut Place| match p {
+        Place::Local(l) | Place::Field { base: l, .. } | Place::Cell(l) => *l = f(*l),
+        Place::Index { base, index } => {
+            *base = f(*base);
+            if let Operand::Copy(Place::Local(i)) | Operand::Move(Place::Local(i)) = &mut **index {
+                *i = f(*i);
+            }
+        }
+        Place::Global(_) => {}
+    };
+    for p in &mut body.params {
+        *p = f(*p);
+    }
+    if let Some(a) = &mut body.argc {
+        *a = f(*a);
+    }
+    for d in &mut body.locals {
+        for l in [&mut d.borrows, &mut d.drop_flag, &mut d.region].into_iter().flatten() {
+            *l = f(*l);
+        }
+    }
+    for blk in &mut body.blocks {
+        for st in &mut blk.stmts {
+            match &mut st.kind {
+                StmtKind::Assign(p, rv) => {
+                    place(p);
+                    match rv {
+                        RValue::Load(lp) => place(lp),
+                        _ => rvalue_operands_mut(rv, &mut op),
+                    }
+                }
+                StmtKind::Eval(rv) => match rv {
+                    RValue::Load(lp) => place(lp),
+                    _ => rvalue_operands_mut(rv, &mut op),
+                },
+                StmtKind::Dup(o) | StmtKind::Drop(o) => op(o),
+                StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => *l = f(*l),
+            }
+        }
+        match &mut blk.term {
+            Term::If { cond, .. } => op(cond),
+            Term::Switch { scrutinee, .. } => op(scrutinee),
+            Term::Call { func, args, dest, .. } => {
+                args.iter_mut().for_each(&mut op);
+                callee_operands_mut(func, &mut op);
+                if let Some(d) = dest {
+                    place(d);
+                }
+            }
+            Term::Await { promise, dest, .. } => {
+                op(promise);
+                if let Some(d) = dest {
+                    place(d);
+                }
+            }
+            Term::Return(Some(o)) | Term::Yield { value: o, .. } | Term::Throw { value: o, .. } => op(o),
+            _ => {}
+        }
+    }
+}
+
+/// Add a parameter after the existing ones. Parameters are the first
+/// locals, so every other local moves up by one.
+pub(crate) fn push_param(body: &mut Body, ty: Ty, repr: Repr, name: &str) -> LocalId {
+    let at = body.params.len() as LocalId;
+    renumber_locals(body, &|l| if l >= at { l + 1 } else { l });
+    let decl = LocalDecl {
+        ty,
+        repr,
+        name: Some(name.to_string()),
+        boxed: false,
+        is_temp: false,
+        borrows: None,
+        on_stack: false,
+        borrowed: false,
+        nonnull_elems: false,
+        frozen_of: None,
+        cell: false,
+        pinned: false,
+        drop_flag: None,
+        group: None,
+        region: None,
+        closed: false,
+    };
+    body.locals.insert(at as usize, decl);
+    body.params.push(at);
+    at
 }

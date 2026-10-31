@@ -4,6 +4,7 @@ use super::{Flag, Rt, f, rt, Answer, Contents, Keeps, Own};
 
 pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_array_new", "ptr", &["i64", "i64", "ptr"], Flag::NOUNWIND).own(Own::READS),
+    rt("ts_array_new_in", "ptr", &["ptr", "i64", "i64", "ptr", "i32"], Flag::NOUNWIND).own(Own::READS),
     rt("ts_array_ensure", "ptr", &["ptr", "i64"], Flag::NOUNWIND).own(Own::DEFAULT.answers(Answer::Arg(0)).keeps(Keeps::Nothing).contents(Contents::AddsElements)),
     // A length that is not one throws a `RangeError`.
     rt("ts_array_set_length", "void", &["ptr", "double"], Flag::NONE).own(Own::READS),

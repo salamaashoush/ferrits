@@ -104,6 +104,20 @@ pub fn mark(body: &mut Body) {
                 changed = true;
             }
         }
+        // A frame object copied into a local that also holds other values
+        // has no single owner either: the copy would carry it past the
+        // owner's release of its fields.
+        for i in 0..n {
+            if !heap[i] {
+                continue;
+            }
+            for &m in &copies[i] {
+                if owns[m as usize] && !heap[m as usize] {
+                    heap[m as usize] = true;
+                    changed = true;
+                }
+            }
+        }
         // One object, one release of what it holds. Every local but the one
         // the `new` was assigned to is an alias, and an alias this cannot name
         // a single owner for takes the whole group to the heap rather than

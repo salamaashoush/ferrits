@@ -292,6 +292,45 @@ __attribute__((noinline)) static void array_free(TsArray *a) {
 // itself is the frame's, a count of zero, and nothing frees it; what it was
 // packed with are references of their own, which `array_free` would have
 // released had the array been on the heap.
+// An array a region holds: its header is the region's and goes with it, so
+// what is let go here is what it holds and its payload, as `array_free` would.
+static void array_region_release(void *p) {
+  TsArray *a = p;
+  if (a->eops && a->eops->drop) {
+    void (*drop)(void *) = a->eops->drop;
+    const char *at = a->data;
+    for (int64_t i = 0, n = a->len; i < n; i++, at += a->elem_size) drop(ts_load_ptr(at));
+  }
+  if (a->owner) {
+    tsi_view_release(a->owner, a);
+    a->owner = NULL;
+    a->data = NULL;
+    return;
+  }
+  tsi_array_payload_free(a);
+}
+
+// The same for an array whose elements are the region's own members, which
+// nothing has to release: only the payload is the array's.
+static void array_region_payload(void *p) {
+  TsArray *a = p;
+  if (!a->owner) tsi_array_payload_free(a);
+}
+
+TsArray *ts_array_new_in(void *region, int64_t elem_size, int64_t len, const TsElemOps *eops, int32_t closed) {
+  TsArray *a = (TsArray *)(void *)((char *)ts_region_alloc(region, (int64_t)sizeof(TsArray) - TS_HDR) - TS_HDR);
+  a->rc = TS_RC_PERSISTENT;
+  a->kind = TS_OBJ_ARRAY;
+  a->len = len;
+  a->cap = len;
+  a->elem_size = elem_size;
+  a->data = len ? tsi_payload_alloc((size_t)(len * elem_size), 1) : tsi_no_payload;
+  a->eops = eops;
+  a->owner = NULL;
+  ts_region_adopt(region, a, closed ? array_region_payload : array_region_release);
+  return a;
+}
+
 void ts_array_frame_release(TsArray *a) {
   if (!a || !a->eops || !a->eops->drop) return;
   void (*drop)(void *) = a->eops->drop;

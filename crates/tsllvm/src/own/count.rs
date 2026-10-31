@@ -232,6 +232,9 @@ enum Loc {
     Identity,
     /// A location nothing writes while the program runs.
     Frozen,
+    /// A field only constructors write: a store to it in this body changes
+    /// it, a call cannot.
+    BuiltField(FieldKey),
     Field(FieldKey),
     Elements(ElemKey),
     MapValues(ElemKey),
@@ -262,7 +265,12 @@ struct Ctx<'a> {
 impl Ctx<'_> {
     fn field_loc(&self, owner: &FieldOwner, index: u32) -> Loc {
         match owner {
-            FieldOwner::Class(c) if self.program.facts.frozen_field(c, index) => Loc::Frozen,
+            // Written by no body but a constructor's own, so no call can
+            // change it; a store to it here, the constructor's own or one
+            // inlined, still does.
+            FieldOwner::Class(c) if self.program.facts.frozen_field(c, index) => {
+                Loc::BuiltField(self.program.effects.field_key(owner, index))
+            }
             FieldOwner::Class(_) | FieldOwner::Shape(_) | FieldOwner::Tuple(_) => {
                 Loc::Field(self.program.effects.field_key(owner, index))
             }
@@ -566,7 +574,12 @@ fn classify(cx: &Ctx<'_>, defs: &[Vec<Def>]) -> (Vec<Kind>, Vec<Vec<LocalId>>, V
             trusted[l] = true;
             continue;
         }
-        if d.on_stack || d.cell {
+        // A region member carries no count: the region it is in is what
+        // frees it, and reading the local keeps the region alive.
+        if d.region.is_some() {
+            continue;
+        }
+        if d.on_stack {
             kind[l] = Kind::Owned;
             continue;
         }
@@ -759,8 +772,8 @@ impl Ctx<'_> {
                 (_, Loc::Identity | Loc::Frozen) => false,
                 (Place::Local(_), _) => false,
                 (_, Loc::Opaque) => true,
-                (Place::Field { owner, index, .. }, Loc::Field(k)) => {
-                    matches!(self.field_loc(owner, *index), Loc::Field(j) if j == *k)
+                (Place::Field { owner, index, .. }, Loc::Field(k) | Loc::BuiltField(k)) => {
+                    matches!(self.field_loc(owner, *index), Loc::Field(j) | Loc::BuiltField(j) if j == *k)
                 }
                 (Place::Index { base, .. }, Loc::Elements(k)) => match body.ty_of(*base).inner() {
                     Ty::Array(e) => fx.elem_key(e) == *k,
@@ -781,9 +794,9 @@ impl Ctx<'_> {
                 // What a call does to a binding or a cell is not summarised,
                 // so only a call known to touch nothing leaves one alone.
                 Loc::Global | Loc::Cell | Loc::Opaque => !*quiet,
-                Loc::Identity | Loc::Frozen => false,
+                Loc::Identity | Loc::Frozen | Loc::BuiltField(_) => false,
             },
-            Hazard::Anything => !matches!(loc, Loc::Identity | Loc::Frozen),
+            Hazard::Anything => !matches!(loc, Loc::Identity | Loc::Frozen | Loc::BuiltField(_)),
         }
     }
 }
@@ -1268,6 +1281,7 @@ fn rewrite_block(body: &mut Body, b: BlockId, plan: &Plan, program: &Program, re
                 body.locals[tmp as usize].on_stack = body.locals[w as usize].on_stack;
                 body.locals[tmp as usize].boxed = body.locals[w as usize].boxed;
                 body.locals[tmp as usize].cell = body.locals[w as usize].cell;
+                body.locals[tmp as usize].region = body.locals[w as usize].region;
                 let StmtKind::Assign(_, rv) = std::mem::replace(&mut st.kind, StmtKind::StorageLive(0)) else {
                     unreachable!("matched an assignment")
                 };
@@ -1567,6 +1581,31 @@ fn count_neutral(place: &Place, rv: &RValue, aliases: &[LocalId]) -> bool {
     !reads_alias
 }
 
+/// Where a region is let go beside other values, it goes last: what those
+/// release may read the header of a member, which is the region's memory.
+fn regions_last(body: &mut Body) {
+    let is_region = |body: &Body, s: &Stmt| {
+        matches!(&s.kind, StmtKind::Drop(o) if o.local().is_some_and(|l| matches!(body.locals[l as usize].ty, Ty::Region)))
+    };
+    for b in 0..body.blocks.len() {
+        let stmts = std::mem::take(&mut body.blocks[b].stmts);
+        let mut out: Vec<Stmt> = Vec::with_capacity(stmts.len());
+        let mut held: Vec<Stmt> = Vec::new();
+        for st in stmts {
+            if is_region(body, &st) {
+                held.push(st);
+                continue;
+            }
+            if !matches!(st.kind, StmtKind::Drop(_)) {
+                out.append(&mut held);
+            }
+            out.push(st);
+        }
+        out.append(&mut held);
+        body.blocks[b].stmts = out;
+    }
+}
+
 /// Place every count operation in one body.
 pub fn count(body: &mut Body, program: &Program) -> Report {
     let mut report = Report { dups: 0, drops: 0, cancelled: 0 };
@@ -1606,6 +1645,7 @@ pub fn count(body: &mut Body, program: &Program) -> Report {
             body.locals[l].borrowed = true;
         }
     }
+    regions_last(body);
     coalesce(body, &mut report);
     report
 }

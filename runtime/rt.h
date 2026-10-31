@@ -1218,6 +1218,11 @@ static inline void *tsi_unknown(const void *p, int slot) {
 static inline int tsi_unknown_ready(void) { return tsi_unknown_ops != NULL; }
 
 void *ts_alloc(int64_t size);
+void *ts_region_new(void);
+void *ts_region_alloc(void *region, int64_t size);
+void ts_region_adopt(void *region, void *obj, void (*fin)(void *));
+void ts_region_free(void *region);
+void ts_region_dup(void *region);
 void *ts_alloc_raw(int64_t size, int32_t kind);
 void ts_free(void *p, int64_t size);
 void ts_obj_dup(void *p);

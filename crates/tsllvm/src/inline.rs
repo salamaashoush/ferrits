@@ -271,6 +271,11 @@ fn expand_flow(body: &mut Body, index: usize, flow: &Flow, out: &mut Vec<Stmt>) 
     let entry = body.blocks.len() as BlockId;
     let (subst, copies) = bind_params(body, &flow.locals, &flow.params, &flow.fixed, &args, offset);
     body.locals.extend(flow.locals.iter().cloned());
+    for decl in &mut body.locals[offset as usize..] {
+        if let Some(r) = &mut decl.region {
+            rename_local(r, offset, &subst);
+        }
+    }
     let rename = |o: &mut Operand| rename_operand(o, offset, &subst);
     for (local, arg) in copies {
         out.push(Stmt::new(StmtKind::Assign(Place::Local(local), RValue::Use(arg)), span));
@@ -325,6 +330,11 @@ fn expand(body: &mut Body, template: &Template, args: &[Operand], dest: Option<P
     let offset = body.locals.len() as LocalId;
     let (subst, copies) = bind_params(body, &template.locals, &template.params, &template.fixed, args, offset);
     body.locals.extend(template.locals.iter().cloned());
+    for decl in &mut body.locals[offset as usize..] {
+        if let Some(r) = &mut decl.region {
+            rename_local(r, offset, &subst);
+        }
+    }
     let rename = |o: &mut Operand| rename_operand(o, offset, &subst);
     let mut out = Vec::new();
     for (local, arg) in copies {

@@ -770,6 +770,7 @@ macro_rules! t {
     ($r:expr, Dir) => { Ty::Dir };
     ($r:expr, Stdio) => { Ty::Stdio };
     ($r:expr, Console) => { Ty::Console };
+    ($r:expr, Region) => { Ty::Region };
     ($r:expr, Date) => { Ty::Date };
     ($r:expr, FileHandle) => { Ty::FileHandle };
     ($r:expr, Socket) => { Ty::Socket };

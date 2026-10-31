@@ -84,6 +84,8 @@ struct Summary {
     /// Argument `i` is left held by objects that hold each other, which can
     /// outlive any frame it is in.
     cyclic: Vec<bool>,
+    /// The body leaves an object it made held by argument `i`.
+    fills: Vec<bool>,
 }
 
 impl Summary {
@@ -95,6 +97,7 @@ impl Summary {
             fresh: true,
             fresh_holds: vec![true; n],
             cyclic: vec![true; n],
+            fills: vec![true; n],
         }
     }
 
@@ -106,6 +109,7 @@ impl Summary {
             fresh: false,
             fresh_holds: vec![false; n],
             cyclic: vec![false; n],
+            fills: vec![false; n],
         }
     }
 
@@ -122,6 +126,7 @@ impl Summary {
         or(&mut self.answers, &o.answers);
         or(&mut self.fresh_holds, &o.fresh_holds);
         or(&mut self.cyclic, &o.cyclic);
+        or(&mut self.fills, &o.fills);
         self.fresh |= o.fresh;
         if self.held_by.len() < o.held_by.len() {
             self.held_by.resize(o.held_by.len(), Vec::new());
@@ -409,6 +414,12 @@ impl<'x> Walk<'x> {
             }
             answer.push(at);
         }
+        for (j, v) in vals.iter().enumerate() {
+            if Summary::flag(&s.fills, j) {
+                let v = v.clone();
+                self.hold(&[at], &v);
+            }
+        }
         answer
     }
 
@@ -542,6 +553,21 @@ impl<'x> Walk<'x> {
         }
         let all: Vec<Node> = self.pts.values().flatten().copied().collect();
         self.leave(&all);
+    }
+
+    /// Every object this body makes or a callee made for it.
+    fn made(&self) -> Vec<Node> {
+        let mut out: HashSet<Node> = HashSet::default();
+        for v in self.pts.values() {
+            out.extend(v.iter().copied().filter(|n| matches!(n, Node::Site(..))));
+        }
+        for &(a, b) in &self.edges {
+            out.extend([a, b].into_iter().filter(|n| matches!(n, Node::Site(..))));
+        }
+        out.extend(self.answers.iter().copied().filter(|n| matches!(n, Node::Site(..))));
+        let mut v: Vec<Node> = out.into_iter().collect();
+        v.sort();
+        v
     }
 
     /// Everything held, through any chain, by what has left.
@@ -707,6 +733,10 @@ fn summarise(body: &Body, sums: &HashMap<String, Summary>) -> Summary {
         s.answers[i] = w.answers.iter().any(|&a| a == me || w.reaches(me, a));
         s.cyclic[i] = outliving.contains(&me);
     }
+    let made: Vec<Node> = w.made();
+    for j in 0..n {
+        s.fills[j] = made.iter().any(|&m| w.reaches(m, Node::Param(j as u32)));
+    }
     let fresh: Vec<Node> = w.answers.iter().copied().filter(|a| matches!(a, Node::Site(..))).collect();
     s.fresh = !fresh.is_empty();
     for i in 0..n {
@@ -821,7 +851,7 @@ fn frame(k: &mut StmtKind) {
 /// Places what the program's bodies can keep in their frames, before
 /// counting. `first_group` numbers the groups so that no two bodies share
 /// one, inlining having already put callees' locals into their callers.
-pub fn run(bodies: &mut [Body], _a: &Analysis) {
+pub fn run(bodies: &mut Vec<Body>, _a: &Analysis) {
     let mut sums: HashMap<String, Summary> = HashMap::default();
     for body in bodies.iter() {
         sums.insert(body.name.clone(), Summary::empty(body.params.len()));
@@ -878,5 +908,352 @@ pub fn run(bodies: &mut [Body], _a: &Analysis) {
             }
         }
         group += 1;
+    }
+    regions(bodies, &sums, _a);
+}
+
+/// The suffix of a body's region variant: the same body taking, as its last
+/// parameter, the region the graph it answers is built in.
+const REGION: &str = ".region";
+
+/// A body that can have a region variant: called by name, its frame one a
+/// summary describes, and no count of arguments to keep last.
+fn regionable(body: &Body) -> bool {
+    !opaque(body)
+        && body.argc.is_none()
+        && body.env_shape.is_none()
+        && !body.is_entry
+        && !body.is_worker
+        && !body.is_teardown
+        && !body.returns_bits
+}
+
+/// A call by name: where it is, its callee, and the node the walk gives
+/// what it made.
+struct CallSite {
+    block: BlockId,
+    stmt: Option<usize>,
+    callee: String,
+    at: Node,
+}
+
+fn call_sites(body: &Body) -> Vec<CallSite> {
+    let mut out = Vec::new();
+    for (b, blk) in body.blocks.iter().enumerate() {
+        let b = b as BlockId;
+        for (i, st) in blk.stmts.iter().enumerate() {
+            if let StmtKind::Assign(_, RValue::Call { func: Callee::Static(n), .. })
+            | StmtKind::Eval(RValue::Call { func: Callee::Static(n), .. }) = &st.kind
+            {
+                out.push(CallSite { block: b, stmt: Some(i), callee: n.clone(), at: Node::Site(b, i) });
+            }
+        }
+        if let Term::Call { func: Callee::Static(n), .. } = &blk.term {
+            out.push(CallSite { block: b, stmt: None, callee: n.clone(), at: Node::Site(b, usize::MAX) });
+        }
+    }
+    out
+}
+
+/// The arguments of a call site, to read and to extend.
+fn site_args<'b>(body: &'b mut Body, site: &CallSite) -> Option<(&'b mut String, &'b mut Vec<Operand>)> {
+    let blk = &mut body.blocks[site.block as usize];
+    let (func, args) = match site.stmt {
+        Some(i) => match &mut blk.stmts[i].kind {
+            StmtKind::Assign(_, RValue::Call { func, args }) | StmtKind::Eval(RValue::Call { func, args }) => (func, args),
+            _ => return None,
+        },
+        None => match &mut blk.term {
+            Term::Call { func, args, .. } => (func, args),
+            _ => return None,
+        },
+    };
+    let Callee::Static(name) = func else { return None };
+    Some((name, args))
+}
+
+/// The locals live where a call site starts.
+fn live_at(body: &Body, live_out: &HashMap<BlockId, HashSet<LocalId>>, site: &CallSite) -> HashSet<LocalId> {
+    let blk = &body.blocks[site.block as usize];
+    let mut live = live_out.get(&site.block).cloned().unwrap_or_default();
+    let read = |live: &mut HashSet<LocalId>, ls: Vec<LocalId>| {
+        for l in crate::mir::through_borrows(body, ls) {
+            live.insert(l);
+        }
+    };
+    if let Some(w) = crate::mir::terminator_writes(&blk.term) {
+        live.remove(&w);
+    }
+    read(&mut live, crate::mir::terminator_reads(&blk.term));
+    let Some(at) = site.stmt else { return live };
+    for st in blk.stmts[at..].iter().rev() {
+        let (reads, writes) = crate::mir::statement_effects(&st.kind);
+        if let Some(w) = writes {
+            live.remove(&w);
+        }
+        read(&mut live, reads);
+    }
+    live
+}
+
+/// What a call made and everything it holds, as the walk saw them.
+fn graph_of(w: &Walk<'_>, at: Node) -> HashSet<Node> {
+    let mut out: HashSet<Node> = [at, at.inside()].into_iter().collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &(held, holder) in &w.edges {
+            if out.contains(&holder) && held != Node::Out && out.insert(held) {
+                changed = true;
+            }
+        }
+    }
+    out
+}
+
+/// A call whose answer is a graph the callee built and nothing outside the
+/// caller's own locals holds is given a region: the caller makes it just
+/// before the call, every local that can name the graph keeps it alive, and
+/// counting frees it whole where the last of them dies. The callee and what
+/// it calls to build the graph get variants that allocate into it.
+fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis) {
+    let mut index: HashMap<String, usize> =
+        bodies.iter().enumerate().map(|(i, b)| (b.name.clone(), i)).collect();
+    let mut variants: HashMap<String, String> = HashMap::default();
+    let mut pending: Vec<String> = Vec::new();
+    let want_variant = |name: &str, variants: &mut HashMap<String, String>, pending: &mut Vec<String>| -> String {
+        let bare = name.trim_start_matches('@');
+        let v = format!("{bare}{REGION}");
+        if variants.insert(bare.to_string(), v.clone()).is_none() {
+            pending.push(bare.to_string());
+        }
+        if name.starts_with('@') { format!("@{v}") } else { v }
+    };
+    let count = bodies.len();
+    for ci in 0..count {
+        if opaque(&bodies[ci]) || bodies[ci].name.ends_with(REGION) {
+            continue;
+        }
+        let chosen: Vec<(CallSite, Vec<LocalId>, Vec<LocalId>)> = {
+            let body = &bodies[ci];
+            let mut w = Walk::new(body, sums, false);
+            w.settle();
+            let answered = w.answers.clone();
+            w.leave(&answered);
+            let gone = w.gone();
+            let live_out = crate::mir::live_out_sets(body);
+            let mut claimed: HashSet<Node> = HashSet::default();
+            let mut chosen = Vec::new();
+            for site in call_sites(body) {
+                let bare = site.callee.trim_start_matches('@');
+                let Some(&fi) = index.get(bare) else { continue };
+                let Some(s) = sums.get(bare) else { continue };
+                if !regionable(&bodies[fi]) || !s.fresh || s.fills.iter().any(|f| *f) {
+                    continue;
+                }
+                let at = site.at;
+                if gone.contains(&at) {
+                    continue;
+                }
+                if w.edges.iter().any(|&(held, holder)| held == at && holder != at.inside() && holder != at) {
+                    continue;
+                }
+                let graph = graph_of(&w, at);
+                let tainted: Vec<LocalId> = (0..body.locals.len() as LocalId)
+                    .filter(|l| w.pts.get(l).is_some_and(|v| v.iter().any(|n| graph.contains(n))))
+                    .collect();
+                let holders: Vec<LocalId> = tainted
+                    .iter()
+                    .copied()
+                    .filter(|l| w.pts.get(l).is_some_and(|v| v.iter().all(|n| matches!(n, Node::Site(..)) && graph.contains(n))))
+                    .collect();
+                // A local still holding an earlier turn's graph where the call
+                // starts would outlive the region this turn replaces it with.
+                let live = live_at(body, &live_out, &site);
+                if tainted.iter().any(|l| live.contains(l)) {
+                    continue;
+                }
+                let args: Vec<Operand> = match site.stmt {
+                    Some(i) => match &body.blocks[site.block as usize].stmts[i].kind {
+                        StmtKind::Assign(_, RValue::Call { args, .. }) | StmtKind::Eval(RValue::Call { args, .. }) => args.clone(),
+                        _ => continue,
+                    },
+                    None => match &body.blocks[site.block as usize].term {
+                        Term::Call { args, .. } => args.clone(),
+                        _ => continue,
+                    },
+                };
+                if args.iter().any(|a| w.of(a).iter().any(|n| claimed.contains(n) || graph.contains(n))) {
+                    continue;
+                }
+                claimed.extend(graph);
+                chosen.push((site, tainted, holders));
+            }
+            chosen
+        };
+        if chosen.is_empty() {
+            continue;
+        }
+        let mut chosen = chosen;
+        // Later statements first, so an insertion leaves earlier indices alone.
+        chosen.sort_by(|a, b| (b.0.block, b.0.stmt.map_or(usize::MAX, |i| i)).cmp(&(a.0.block, a.0.stmt.map_or(usize::MAX, |i| i))));
+        for (site, tainted, holders) in chosen {
+            let body = &mut bodies[ci];
+            let r = body.new_temp(crate::ty::Ty::Region, crate::ty::Repr::F64);
+            let span = body.blocks[site.block as usize].span;
+            let make = Stmt::new(
+                StmtKind::Assign(Place::Local(r), RValue::Call { func: Callee::Runtime("ts_region_new"), args: Vec::new() }),
+                span,
+            );
+            let Some((name, args)) = site_args(body, &site) else { continue };
+            *name = want_variant(name, &mut variants, &mut pending);
+            args.push(Operand::Copy(Place::Local(r)));
+            match site.stmt {
+                Some(i) => body.blocks[site.block as usize].stmts.insert(i, make),
+                None => body.blocks[site.block as usize].stmts.push(make),
+            }
+            for l in tainted {
+                let d = &mut body.locals[l as usize];
+                if d.borrows.is_none() {
+                    d.borrows = Some(r);
+                }
+            }
+            for l in holders {
+                body.locals[l as usize].region = Some(r);
+            }
+        }
+    }
+    while let Some(bare) = pending.pop() {
+        let Some(&fi) = index.get(&bare) else { continue };
+        let mut v = bodies[fi].clone();
+        v.name = format!("{bare}{REGION}");
+        let r = crate::mir::push_param(&mut v, crate::ty::Ty::Region, crate::ty::Repr::F64, "region");
+        let (members, calls, holders) = {
+            let mut w = Walk::new(&v, sums, true);
+            w.settle();
+            let gone = w.gone();
+            let roots: Vec<Node> = w
+                .answers
+                .iter()
+                .copied()
+                .chain((0..v.params.len() as u32).map(Node::Param))
+                .collect();
+            let member = |n: Node| {
+                matches!(n, Node::Site(..))
+                    && !gone.contains(&n)
+                    && roots.iter().any(|&r| r == n || w.reaches(n, r))
+            };
+            // Whether everything a member holds is a member too: its counted
+            // fields are all of types the walk follows, and every value the
+            // walk saw stored into it is one.
+            let closed = |n: Node, ty: &crate::ty::Ty| -> bool {
+                let fields: Vec<crate::ty::Ty> = match ty.inner() {
+                    crate::ty::Ty::Class(c) => a.classes.get(c).map(|i| i.fields.iter().map(|f| f.ty.clone()).collect()).unwrap_or_default(),
+                    crate::ty::Ty::Shape(s) => a.shapes.get(*s as usize).map(|i| i.fields.iter().map(|f| f.ty.clone()).collect()).unwrap_or_default(),
+                    crate::ty::Ty::Array(e) => vec![(**e).clone()],
+                    _ => return false,
+                };
+                let tracked = fields.iter().all(|f| !crate::mir::rc_managed(f) || objectish(f));
+                tracked
+                    && w.edges.iter().all(|&(held, holder)| {
+                        (holder != n && holder != n.inside()) || held == n || held == n.inside() || member(held)
+                    })
+            };
+            let mut members: Vec<(BlockId, usize, Option<LocalId>, bool)> = Vec::new();
+            for (b, blk) in v.blocks.iter().enumerate() {
+                for (i, st) in blk.stmts.iter().enumerate() {
+                    let StmtKind::Assign(place, rv) = &st.kind else { continue };
+                    let l = match place {
+                        Place::Local(l) => Some(*l),
+                        _ => None,
+                    };
+                    let allocates = match rv {
+                        RValue::New { on_stack: false, .. } | RValue::Array { on_stack: false, .. } => true,
+                        RValue::Object { on_stack: false, spread, .. } => spread.is_empty(),
+                        _ => false,
+                    };
+                    if allocates && member(Node::Site(b as BlockId, i)) {
+                        let ty = match rv {
+                            RValue::New { class, .. } => crate::ty::Ty::Class(class.clone()),
+                            RValue::Object { shape, .. } => crate::ty::Ty::Shape(*shape),
+                            RValue::Array { elem, .. } => crate::ty::Ty::Array(std::sync::Arc::new(elem.clone())),
+                            _ => continue,
+                        };
+                        members.push((b as BlockId, i, l, closed(Node::Site(b as BlockId, i), &ty)));
+                    }
+                }
+            }
+            let mut calls: Vec<CallSite> = Vec::new();
+            for site in call_sites(&v) {
+                let bare = site.callee.trim_start_matches('@');
+                let (Some(&gi), Some(s)) = (index.get(bare), sums.get(bare)) else { continue };
+                if !regionable(&bodies[gi]) || !(s.fresh || s.fills.iter().any(|f| *f)) || !member(site.at) {
+                    continue;
+                }
+                let args: Vec<Operand> = match site.stmt {
+                    Some(i) => match &v.blocks[site.block as usize].stmts[i].kind {
+                        StmtKind::Assign(_, RValue::Call { args, .. }) | StmtKind::Eval(RValue::Call { args, .. }) => args.clone(),
+                        _ => continue,
+                    },
+                    None => match &v.blocks[site.block as usize].term {
+                        Term::Call { args, .. } => args.clone(),
+                        _ => continue,
+                    },
+                };
+                // What the callee leaves inside an argument has to be the
+                // region's too, so every argument it fills has to be.
+                let fills_members = args.iter().enumerate().all(|(j, a)| {
+                    !Summary::flag(&s.fills, j) || w.of(a).iter().all(|&n| member(n))
+                });
+                if fills_members {
+                    calls.push(site);
+                }
+            }
+            // A local that can only ever name members holds no count of its
+            // own: the region keeps what it names.
+            let holders: Vec<LocalId> = (0..v.locals.len() as LocalId)
+                .filter(|l| w.pts.get(l).is_some_and(|ns| !ns.is_empty() && ns.iter().all(|&n| member(n))))
+                .collect();
+            (members, calls, holders)
+        };
+        for site in calls {
+            let Some((name, args)) = site_args(&mut v, &site) else { continue };
+            *name = want_variant(name, &mut variants, &mut pending);
+            args.push(Operand::Copy(Place::Local(r)));
+        }
+        // Later statements first, so a split leaves earlier indices alone.
+        let mut members = members;
+        members.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+        for (b, i, l, sealed) in members {
+            let l = match l {
+                Some(l) => l,
+                // Built straight into a field: through a local of its own,
+                // which is what names the region the allocation goes into.
+                None => {
+                    let StmtKind::Assign(place, rv) = v.blocks[b as usize].stmts[i].kind.clone() else { continue };
+                    let ty = match &rv {
+                        RValue::New { class, .. } => crate::ty::Ty::Class(class.clone()),
+                        RValue::Object { shape, .. } => crate::ty::Ty::Shape(*shape),
+                        RValue::Array { elem, .. } => crate::ty::Ty::Array(std::sync::Arc::new(elem.clone())),
+                        _ => continue,
+                    };
+                    let tmp = v.new_temp(ty, crate::ty::Repr::F64);
+                    let span = v.blocks[b as usize].stmts[i].span;
+                    v.blocks[b as usize].stmts[i] = Stmt::new(StmtKind::Assign(Place::Local(tmp), rv), span);
+                    v.blocks[b as usize].stmts.insert(
+                        i + 1,
+                        Stmt::new(StmtKind::Assign(place, RValue::Use(Operand::Copy(Place::Local(tmp)))), span),
+                    );
+                    tmp
+                }
+            };
+            v.locals[l as usize].region = Some(r);
+            v.locals[l as usize].closed = sealed;
+        }
+        for l in holders {
+            v.locals[l as usize].region = Some(r);
+        }
+        index.insert(v.name.clone(), bodies.len());
+        bodies.push(v);
     }
 }
