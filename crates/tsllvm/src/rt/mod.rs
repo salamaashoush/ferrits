@@ -165,6 +165,9 @@ pub struct Own {
     pub answers: Answer,
     pub keeps: Keeps,
     pub contents: Contents,
+    /// The helper that makes the same value inside a region, taking the
+    /// region first, where the answer is one a region may hold.
+    pub region: Option<&'static str>,
 }
 
 /// What the answer is, as far as anything it points at goes. Whatever it is,
@@ -210,14 +213,14 @@ pub enum Contents {
 }
 
 impl Own {
-    pub const DEFAULT: Own = Own { answers: Answer::Fresh, keeps: Keeps::Any, contents: Contents::ByType };
-    pub const SLOT0: Own = Own { answers: Answer::Slot(0), keeps: Keeps::Nothing, contents: Contents::ByType };
-    pub const READS: Own = Own { answers: Answer::Fresh, keeps: Keeps::Nothing, contents: Contents::ByType };
-    pub const UNTOUCHED: Own = Own { answers: Answer::Fresh, keeps: Keeps::Any, contents: Contents::Untouched };
-    pub const RUNS: Own = Own { answers: Answer::Fresh, keeps: Keeps::Any, contents: Contents::Runs };
-    pub const ADDS_ELEMENTS: Own = Own { answers: Answer::Fresh, keeps: Keeps::Any, contents: Contents::AddsElements };
-    pub const ADDS_VALUES: Own = Own { answers: Answer::Fresh, keeps: Keeps::Any, contents: Contents::AddsValues };
-    pub const WRITES_VALUES: Own = Own { answers: Answer::Fresh, keeps: Keeps::Any, contents: Contents::WritesValues };
+    pub const DEFAULT: Own = Own { answers: Answer::Fresh, keeps: Keeps::Any, contents: Contents::ByType, region: None };
+    pub const SLOT0: Own = Own { answers: Answer::Slot(0), keeps: Keeps::Nothing, contents: Contents::ByType, region: None };
+    pub const READS: Own = Own { answers: Answer::Fresh, keeps: Keeps::Nothing, contents: Contents::ByType, region: None };
+    pub const UNTOUCHED: Own = Own { answers: Answer::Fresh, keeps: Keeps::Any, contents: Contents::Untouched, region: None };
+    pub const RUNS: Own = Own { answers: Answer::Fresh, keeps: Keeps::Any, contents: Contents::Runs, region: None };
+    pub const ADDS_ELEMENTS: Own = Own { answers: Answer::Fresh, keeps: Keeps::Any, contents: Contents::AddsElements, region: None };
+    pub const ADDS_VALUES: Own = Own { answers: Answer::Fresh, keeps: Keeps::Any, contents: Contents::AddsValues, region: None };
+    pub const WRITES_VALUES: Own = Own { answers: Answer::Fresh, keeps: Keeps::Any, contents: Contents::WritesValues, region: None };
 
     pub const fn keeps(self, keeps: Keeps) -> Own {
         Own { keeps, ..self }
@@ -229,6 +232,10 @@ impl Own {
 
     pub const fn contents(self, contents: Contents) -> Own {
         Own { contents, ..self }
+    }
+
+    pub const fn in_region(self, helper: &'static str) -> Own {
+        Own { region: Some(helper), ..self }
     }
 }
 

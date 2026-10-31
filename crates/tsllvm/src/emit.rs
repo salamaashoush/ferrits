@@ -7931,10 +7931,17 @@ impl<'a> Emitter<'a> {
                     self.line(format!("{value} = getelementptr inbounds {{ i32, i32, %TsClosure }}, ptr {at}, i32 0, i32 2"));
                     return (value, "ptr".into());
                 }
-                self.rt_used("ts_alloc");
-                let envp = self.t();
+                let region = self.into_region.take();
                 let n = self.layout_size(&FieldOwner::Env(*env_shape));
-                self.line(format!("{envp} = call ptr @ts_alloc(i64 {n})"));
+                let envp = match &region {
+                    Some(r) => self.region_alloc(r, n, &FieldOwner::Env(*env_shape)),
+                    None => {
+                        self.rt_used("ts_alloc");
+                        let envp = self.t();
+                        self.line(format!("{envp} = call ptr @ts_alloc(i64 {n})"));
+                        envp
+                    }
+                };
                 if let Some(k) = self.kind_word(&FieldOwner::Env(*env_shape)) {
                     let kp = self.t();
                     self.line(format!("{kp} = getelementptr inbounds i8, ptr {envp}, i64 -4"));
@@ -7950,9 +7957,20 @@ impl<'a> Emitter<'a> {
                     ));
                     self.line(format!("store {want} {v}, ptr {p}"));
                 }
-                let clo = self.t();
                 let clo_size = self.layout_size(&FieldOwner::Closure);
-                self.line(format!("{clo} = call ptr @ts_alloc(i64 {clo_size})"));
+                let clo = match &region {
+                    Some(r) => {
+                        self.rt_used("ts_region_alloc");
+                        let clo = self.t();
+                        self.line(format!("{clo} = call ptr @ts_region_alloc(ptr {r}, i64 {clo_size})"));
+                        clo
+                    }
+                    None => {
+                        let clo = self.t();
+                        self.line(format!("{clo} = call ptr @ts_alloc(i64 {clo_size})"));
+                        clo
+                    }
+                };
                 // What tells the collector this block is one it may walk, and
                 // what tells `ts_closure_drop` to offer it rather than free
                 // it. A closure the runtime builds carries neither, which is
@@ -9225,12 +9243,22 @@ impl<'a> Emitter<'a> {
                     );
                     return (t, "ptr".into());
                 }
-                let Some(sig) = rt::find(name) else {
+                let Some(mut sig) = rt::find(name) else {
                     panic!("internal: no runtime helper named `{name}`")
                 };
-                self.rt_used(sig.name);
                 let mut parts = Vec::new();
+                // A value the region its destination names is to hold comes
+                // from the helper's twin that builds it there.
+                if let Some(twin) = sig.own.region
+                    && let Some(region) = self.into_region.take()
+                {
+                    sig = rt::find(twin).unwrap_or_else(|| panic!("internal: no runtime helper named `{twin}`"));
+                    parts.push(format!("ptr {region}"));
+                }
+                let skip = parts.len();
+                self.rt_used(sig.name);
                 for (i, a) in args.iter().enumerate() {
+                    let i = i + skip;
                     let (v, ll) = self.operand(b, a);
                     let want_ll = sig.params.get(i).copied().unwrap_or(ll.as_str());
                     let v = self.coerce(&v, &ll, want_ll);

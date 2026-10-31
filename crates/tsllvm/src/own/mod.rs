@@ -5,5 +5,6 @@
 pub mod count;
 pub mod effects;
 pub mod frames;
+pub mod region;
 pub mod table;
 pub mod unwind;

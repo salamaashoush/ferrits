@@ -382,7 +382,7 @@ static TsArena *retired;
 
 void tsi_arena_retire(void) {
   TsArena *a = the_arena();
-  if (!a->bump_ptr) return;
+  if (!a->bump_ptr && !a->region_blocks) return;
   TsArena *keep = malloc(sizeof *keep);
   // Nothing is lost by giving up here: the chunk stays mapped and the blocks
   // in it stay valid, which is the same state a thread that never retired

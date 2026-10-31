@@ -455,6 +455,8 @@ impl<'x> Walk<'x> {
                 self.hold(&held, &[at]);
                 vec![at]
             }
+            // A container a region could hold is followed like any object
+            // the body makes; anything else a helper answers is its own.
             Answer::Fresh => Vec::new(),
         }
     }
@@ -1034,7 +1036,7 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis
         if opaque(&bodies[ci]) || bodies[ci].name.ends_with(REGION) {
             continue;
         }
-        let chosen: Vec<(CallSite, Vec<LocalId>, Vec<LocalId>)> = {
+        let chosen: Vec<(CallSite, Vec<LocalId>)> = {
             let body = &bodies[ci];
             let mut w = Walk::new(body, sums, false);
             w.settle();
@@ -1093,7 +1095,9 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis
                     }
                     frames_filled.extend(ns);
                 }
-                if !fills_ok {
+                // A frame object keeps one region alive, so one region call
+                // fills it.
+                if !fills_ok || frames_filled.iter().any(|f| claimed.contains(f)) {
                     continue;
                 }
                 if w.edges.iter().any(|&(held, holder)| {
@@ -1105,13 +1109,14 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis
                 for &f in &frames_filled {
                     graph.extend(graph_of(&w, f));
                 }
+                // Nothing from outside is ever stored into the graph: what the
+                // callee builds is all it holds, so what the variants prove
+                // about their own stores is all there is to know.
+                if stores_into(body, &w, sums, &graph, &site) {
+                    continue;
+                }
                 let tainted: Vec<LocalId> = (0..body.locals.len() as LocalId)
                     .filter(|l| w.pts.get(l).is_some_and(|v| v.iter().any(|n| graph.contains(n))))
-                    .collect();
-                let holders: Vec<LocalId> = tainted
-                    .iter()
-                    .copied()
-                    .filter(|l| w.pts.get(l).is_some_and(|v| v.iter().all(|n| matches!(n, Node::Site(..)) && graph.contains(n))))
                     .collect();
                 // A local still holding an earlier turn's graph where the call
                 // starts would outlive the region this turn replaces it with.
@@ -1149,7 +1154,7 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis
                     continue;
                 }
                 claimed.extend(graph);
-                chosen.push((site, tainted, holders));
+                chosen.push((site, tainted));
             }
             chosen
         };
@@ -1159,7 +1164,7 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis
         let mut chosen = chosen;
         // Later statements first, so an insertion leaves earlier indices alone.
         chosen.sort_by(|a, b| (b.0.block, b.0.stmt.map_or(usize::MAX, |i| i)).cmp(&(a.0.block, a.0.stmt.map_or(usize::MAX, |i| i))));
-        for (site, tainted, holders) in chosen {
+        for (site, tainted) in chosen {
             let body = &mut bodies[ci];
             let r = body.new_temp(crate::ty::Ty::Region, crate::ty::Repr::F64);
             let span = body.blocks[site.block as usize].span;
@@ -1180,9 +1185,6 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis
                     d.borrows = Some(r);
                 }
             }
-            for l in holders {
-                body.locals[l as usize].region = Some(r);
-            }
         }
     }
     while let Some(bare) = pending.pop() {
@@ -1190,7 +1192,7 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis
         let mut v = bodies[fi].clone();
         v.name = format!("{bare}{REGION}");
         let r = crate::mir::push_param(&mut v, crate::ty::Ty::Region, crate::ty::Repr::F64, "region");
-        let (members, calls, holders) = {
+        let (members, calls) = {
             let mut w = Walk::new(&v, sums, true);
             w.settle();
             let gone = w.gone();
@@ -1205,43 +1207,32 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis
                     && !gone.contains(&n)
                     && roots.iter().any(|&r| r == n || w.reaches(n, r))
             };
-            // Whether everything a member holds is a member too: its counted
-            // fields are all of types the walk follows, and every value the
-            // walk saw stored into it is one.
-            let closed = |n: Node, ty: &crate::ty::Ty| -> bool {
-                let fields: Vec<crate::ty::Ty> = match ty.inner() {
-                    crate::ty::Ty::Class(c) => a.classes.get(c).map(|i| i.fields.iter().map(|f| f.ty.clone()).collect()).unwrap_or_default(),
-                    crate::ty::Ty::Shape(s) => a.shapes.get(*s as usize).map(|i| i.fields.iter().map(|f| f.ty.clone()).collect()).unwrap_or_default(),
-                    crate::ty::Ty::Array(e) => vec![(**e).clone()],
-                    _ => return false,
-                };
-                let tracked = fields.iter().all(|f| !crate::mir::rc_managed(f) || objectish(f));
-                tracked
-                    && w.edges.iter().all(|&(held, holder)| {
-                        (holder != n && holder != n.inside()) || held == n || held == n.inside() || member(held)
-                    })
-            };
-            let mut members: Vec<(BlockId, usize, Option<LocalId>, bool)> = Vec::new();
+            // The allocations this body makes in the region: a member
+            // assigned to a local nothing else is assigned to, or one a split
+            // can give a local of its own.
+            let counts = def_counts(&v);
+            let mut placed: HashSet<Node> = HashSet::default();
             for (b, blk) in v.blocks.iter().enumerate() {
                 for (i, st) in blk.stmts.iter().enumerate() {
                     let StmtKind::Assign(place, rv) = &st.kind else { continue };
+                    let n = Node::Site(b as BlockId, i);
+                    let single = matches!(place, Place::Local(l) if counts[*l as usize] == 1);
+                    let splits = matches!(rv, RValue::New { .. } | RValue::Object { .. } | RValue::Array { .. });
+                    if allocates(rv) && member(n) && (single || splits) {
+                        placed.insert(n);
+                    }
+                }
+            }
+            let mut members: Vec<(BlockId, usize, Option<LocalId>)> = Vec::new();
+            for (b, blk) in v.blocks.iter().enumerate() {
+                for (i, st) in blk.stmts.iter().enumerate() {
+                    let StmtKind::Assign(place, _) = &st.kind else { continue };
                     let l = match place {
                         Place::Local(l) => Some(*l),
                         _ => None,
                     };
-                    let allocates = match rv {
-                        RValue::New { on_stack: false, .. } | RValue::Array { on_stack: false, .. } => true,
-                        RValue::Object { on_stack: false, spread, .. } => spread.is_empty(),
-                        _ => false,
-                    };
-                    if allocates && member(Node::Site(b as BlockId, i)) {
-                        let ty = match rv {
-                            RValue::New { class, .. } => crate::ty::Ty::Class(class.clone()),
-                            RValue::Object { shape, .. } => crate::ty::Ty::Shape(*shape),
-                            RValue::Array { elem, .. } => crate::ty::Ty::Array(std::sync::Arc::new(elem.clone())),
-                            _ => continue,
-                        };
-                        members.push((b as BlockId, i, l, closed(Node::Site(b as BlockId, i), &ty)));
+                    if placed.contains(&Node::Site(b as BlockId, i)) {
+                        members.push((b as BlockId, i, l));
                     }
                 }
             }
@@ -1273,10 +1264,7 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis
             }
             // A local that can only ever name members holds no count of its
             // own: the region keeps what it names.
-            let holders: Vec<LocalId> = (0..v.locals.len() as LocalId)
-                .filter(|l| w.pts.get(l).is_some_and(|ns| !ns.is_empty() && ns.iter().all(|&n| member(n))))
-                .collect();
-            (members, calls, holders)
+            (members, calls)
         };
         for site in calls {
             let Some((name, args)) = site_args(&mut v, &site) else { continue };
@@ -1286,12 +1274,14 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis
         // Later statements first, so a split leaves earlier indices alone.
         let mut members = members;
         members.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
-        for (b, i, l, sealed) in members {
+        let defs = def_counts(&v);
+        for (b, i, l) in members {
             let l = match l {
-                Some(l) => l,
-                // Built straight into a field: through a local of its own,
-                // which is what names the region the allocation goes into.
-                None => {
+                Some(l) if defs[l as usize] == 1 => l,
+                // Built straight into a field, or into a local something
+                // else is also assigned to: through a local of its own, which
+                // is what names the region the allocation goes into.
+                _ => {
                     let StmtKind::Assign(place, rv) = v.blocks[b as usize].stmts[i].kind.clone() else { continue };
                     let ty = match &rv {
                         RValue::New { class, .. } => crate::ty::Ty::Class(class.clone()),
@@ -1310,12 +1300,308 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis
                 }
             };
             v.locals[l as usize].region = Some(r);
-            v.locals[l as usize].closed = sealed;
         }
-        for l in holders {
-            v.locals[l as usize].region = Some(r);
-        }
+        mark_holders(&mut v, r);
         index.insert(v.name.clone(), bodies.len());
         bodies.push(v);
     }
+    seal(bodies, sums, a);
+}
+
+/// Whether an rvalue makes something a region can hold: an object, a literal
+/// written out a field at a time, or an array.
+fn allocates(rv: &RValue) -> bool {
+    match rv {
+        RValue::New { on_stack: false, .. } | RValue::Array { on_stack: false, .. } => true,
+        RValue::Object { on_stack: false, spread, .. } => spread.is_empty(),
+        _ => false,
+    }
+}
+
+/// How many times each local is assigned.
+fn def_counts(body: &Body) -> Vec<u32> {
+    let mut n = vec![0u32; body.locals.len()];
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            if let StmtKind::Assign(Place::Local(l), _) = &st.kind {
+                n[*l as usize] += 1;
+            }
+        }
+        if let Some(l) = crate::mir::terminator_writes(&blk.term) {
+            n[l as usize] += 1;
+        }
+    }
+    n
+}
+
+/// A local whose every assignment is an allocation into the region, or a
+/// copy of a local that is, names a member wherever it is read, and the
+/// region rather than a count keeps what it names.
+fn mark_holders(body: &mut Body, r: LocalId) {
+    let n = body.locals.len();
+    let mut defs: Vec<Vec<Option<LocalId>>> = vec![Vec::new(); n];
+    let mut other = vec![false; n];
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            let StmtKind::Assign(Place::Local(l), rv) = &st.kind else { continue };
+            match rv {
+                RValue::Use(Operand::Copy(Place::Local(m))) => defs[*l as usize].push(Some(*m)),
+                _ => defs[*l as usize].push(None),
+            }
+        }
+        if let Some(l) = crate::mir::terminator_writes(&blk.term) {
+            other[l as usize] = true;
+        }
+    }
+    let mut holder: Vec<bool> = (0..n).map(|l| body.locals[l].region == Some(r) && defs[l].len() == 1 && !other[l]).collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for l in 0..n {
+            if holder[l] || other[l] || defs[l].is_empty() || body.params.contains(&(l as LocalId)) {
+                continue;
+            }
+            if defs[l].iter().all(|d| d.is_some_and(|m| holder[m as usize])) {
+                holder[l] = true;
+                changed = true;
+            }
+        }
+    }
+    for l in 0..n {
+        if holder[l] {
+            body.locals[l].region = Some(r);
+        }
+    }
+}
+
+/// What one region variant says about its members, for `seal`.
+struct Sealing {
+    placed: HashSet<Node>,
+    calls: Vec<(Node, String)>,
+    answers: Vec<Node>,
+    edges: HashSet<(Node, Node)>,
+    /// Objects something was stored into whose source the walk cannot see.
+    unknown: HashSet<Node>,
+    sites: Vec<(Node, LocalId, crate::ty::Ty)>,
+    params: Vec<Node>,
+}
+
+fn sealing(body: &Body, sums: &HashMap<String, Summary>) -> Sealing {
+    let mut w = Walk::new(body, sums, true);
+    w.settle();
+    let region = body.params.last().copied();
+    // A pointer carried as bits is a number to its type and an object to
+    // whoever stores it, so a value defined that way is never known.
+    let bits: HashSet<LocalId> = body
+        .blocks
+        .iter()
+        .flat_map(|blk| blk.stmts.iter())
+        .filter_map(|st| match &st.kind {
+            StmtKind::Assign(Place::Local(l), RValue::ToBits(_)) => Some(*l),
+            _ => None,
+        })
+        .collect();
+    let objectish_local =
+        |l: LocalId| objectish(&body.locals[l as usize].ty) || body.locals[l as usize].boxed || bits.contains(&l);
+    let known = |o: &Operand| match o {
+        Operand::Const(_) => true,
+        _ => match o.local() {
+            Some(l) => !objectish_local(l) || w.pts.get(&l).is_some_and(|v| !v.is_empty()),
+            None => false,
+        },
+    };
+    let mut s = Sealing {
+        placed: HashSet::default(),
+        calls: Vec::new(),
+        answers: w.answers.clone(),
+        edges: w.edges.clone(),
+        unknown: HashSet::default(),
+        sites: Vec::new(),
+        params: (0..body.params.len() as u32).flat_map(|j| [Node::Param(j), Node::ParamInside(j)]).collect(),
+    };
+    for (b, blk) in body.blocks.iter().enumerate() {
+        for (i, st) in blk.stmts.iter().enumerate() {
+            let n = Node::Site(b as BlockId, i);
+            let StmtKind::Assign(place, rv) = &st.kind else { continue };
+            match place {
+                Place::Local(l) => {
+                    if region.is_some() && body.locals[*l as usize].region == region && allocates(rv) {
+                        s.placed.insert(n);
+                        let ty = body.locals[*l as usize].ty.clone();
+                        s.sites.push((n, *l, ty));
+                        let parts: Vec<&Operand> = match rv {
+                            RValue::New { args, .. } => args.iter().collect(),
+                            RValue::Object { fields, .. } => fields.iter().collect(),
+                            RValue::Array { items, .. } => items.iter().collect(),
+                            _ => Vec::new(),
+                        };
+                        if !parts.iter().all(|o| known(o)) {
+                            s.unknown.insert(n);
+                        }
+                    }
+                }
+                Place::Field { base, .. } | Place::Index { base, .. } | Place::Cell(base) => {
+                    let stored_known = match rv {
+                        RValue::Use(o) => known(o),
+                        _ => false,
+                    };
+                    if !stored_known {
+                        let holders = w.pts.get(base).cloned().unwrap_or_default();
+                        s.unknown.extend(holders.iter().flat_map(|h| [*h, h.inside()]));
+                    }
+                }
+                Place::Global(_) => {}
+            }
+        }
+    }
+    for blk in &body.blocks {
+        let mut visit = |func: &Callee, args: &[Operand]| match func {
+            Callee::Runtime(name) => {
+                if let Some(r) = crate::rt::find(name)
+                    && let crate::rt::Keeps::Into(which) = r.own.keeps
+                    && which.iter().any(|&j| args.get(j as usize).is_some_and(|a| !known(a)))
+                    && let Some(first) = args.first()
+                {
+                    s.unknown.extend(w.of(first).iter().flat_map(|h| [*h, h.inside()]));
+                }
+            }
+            Callee::Static(_) => {}
+            _ => {}
+        };
+        for st in &blk.stmts {
+            if let StmtKind::Assign(_, RValue::Call { func, args }) | StmtKind::Eval(RValue::Call { func, args }) = &st.kind {
+                visit(func, args);
+            }
+        }
+        if let Term::Call { func, args, .. } = &blk.term {
+            visit(func, args);
+        }
+    }
+    for site in call_sites(body) {
+        if site.callee.trim_start_matches('@').ends_with(REGION) {
+            s.calls.push((site.at, site.callee.trim_start_matches('@').to_string()));
+        }
+    }
+    s
+}
+
+/// Which region members hold only other members, so that freeing the region
+/// has nothing of theirs to release and registers no finaliser for them. A
+/// call to a variant counts as a member where every value that variant
+/// answers or leaves in an argument is one, which is a fixed point over the
+/// variants, started from every one of them pure: a variant that calls itself
+/// stays pure unless something else it does is not.
+fn seal(bodies: &mut [Body], sums: &HashMap<String, Summary>, a: &Analysis) {
+    let vs: Vec<usize> = (0..bodies.len()).filter(|&i| bodies[i].name.ends_with(REGION)).collect();
+    if vs.is_empty() {
+        return;
+    }
+    let facts: Vec<Sealing> = vs.iter().map(|&i| sealing(&bodies[i], sums)).collect();
+    let mut pure: HashMap<String, bool> = vs.iter().map(|&i| (bodies[i].name.clone(), true)).collect();
+    let ok = |f: &Sealing, pure: &HashMap<String, bool>, n: Node| {
+        f.placed.contains(&n) || f.calls.iter().any(|(at, c)| *at == n && pure.get(c).copied().unwrap_or(false))
+    };
+    loop {
+        let mut changed = false;
+        for (k, &vi) in vs.iter().enumerate() {
+            let f = &facts[k];
+            let name = &bodies[vi].name;
+            if !pure[name] {
+                continue;
+            }
+            let answers = f.answers.iter().all(|&n| ok(f, &pure, n));
+            let fills = f.edges.iter().all(|&(held, holder)| {
+                !f.params.contains(&holder) || f.params.contains(&held) || ok(f, &pure, held)
+            }) && !f.params.iter().any(|p| f.unknown.contains(p));
+            if !(answers && fills) {
+                pure.insert(name.clone(), false);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (k, &vi) in vs.iter().enumerate() {
+        let f = &facts[k];
+        let mut sealed: Vec<LocalId> = Vec::new();
+        for (n, l, ty) in &f.sites {
+            let fields: Vec<crate::ty::Ty> = match ty.inner() {
+                crate::ty::Ty::Class(c) => a.classes.get(c).map(|i| i.fields.iter().map(|f| f.ty.clone()).collect()).unwrap_or_default(),
+                crate::ty::Ty::Shape(s) => a.shapes.get(*s as usize).map(|i| i.fields.iter().map(|f| f.ty.clone()).collect()).unwrap_or_default(),
+                crate::ty::Ty::Array(e) => vec![(**e).clone()],
+                _ => continue,
+            };
+            let tracked = fields.iter().all(|t| !crate::mir::rc_managed(t) || objectish(t));
+            let inner = n.inside();
+            let holds_members = f.edges.iter().all(|&(held, holder)| {
+                (holder != *n && holder != inner) || held == *n || held == inner || ok(f, &pure, held)
+            });
+            if tracked && holds_members && !f.unknown.contains(n) && !f.unknown.contains(&inner) {
+                sealed.push(*l);
+            }
+        }
+        for l in sealed {
+            bodies[vi].locals[l as usize].closed = true;
+        }
+    }
+}
+
+/// Whether anything in the body but the call that builds the graph stores
+/// into it: a field, element or slot store whose base may name a member, or
+/// another call that stores into an argument that may.
+fn stores_into(body: &Body, w: &Walk<'_>, sums: &HashMap<String, Summary>, graph: &HashSet<Node>, site: &CallSite) -> bool {
+    let touches = |o: &Operand| w.of(o).iter().any(|n| graph.contains(n));
+    let names = |l: LocalId| w.pts.get(&l).is_some_and(|v| v.iter().any(|n| graph.contains(n)));
+    let call_stores = |func: &Callee, args: &[Operand]| -> bool {
+        match func {
+            Callee::Static(name) => match sums.get(name.trim_start_matches('@')) {
+                Some(s) => args.iter().enumerate().any(|(i, a)| {
+                    touches(a)
+                        && (Summary::flag(&s.fills, i)
+                            || s.held_by.iter().any(|row| Summary::flag(row, i)))
+                }),
+                None => args.iter().any(touches),
+            },
+            Callee::Runtime(name) => match crate::rt::find(name).map(|r| r.own) {
+                Some(own) => match own.keeps {
+                    crate::rt::Keeps::Into(_) => args.first().is_some_and(touches),
+                    crate::rt::Keeps::Nothing => false,
+                    crate::rt::Keeps::Any => args.iter().any(touches),
+                },
+                None => args.iter().any(touches),
+            },
+            Callee::Intrinsic(..) => false,
+            _ => args.iter().any(touches),
+        }
+    };
+    for (b, blk) in body.blocks.iter().enumerate() {
+        for (i, st) in blk.stmts.iter().enumerate() {
+            if b as BlockId == site.block && site.stmt == Some(i) {
+                continue;
+            }
+            match &st.kind {
+                StmtKind::Assign(Place::Field { base, .. } | Place::Index { base, .. } | Place::Cell(base), _)
+                    if names(*base) =>
+                {
+                    return true;
+                }
+                StmtKind::Assign(_, RValue::Call { func, args }) | StmtKind::Eval(RValue::Call { func, args })
+                    if call_stores(func, args) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if b as BlockId == site.block && site.stmt.is_none() {
+            continue;
+        }
+        if let Term::Call { func, args, .. } = &blk.term
+            && call_stores(func, args)
+        {
+            return true;
+        }
+    }
+    false
 }

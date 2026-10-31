@@ -1611,6 +1611,7 @@ pub fn count(body: &mut Body, program: &Program) -> Report {
     let mut report = Report { dups: 0, drops: 0, cancelled: 0 };
     materialize_slot_copies(body, program);
     crate::own::frames::mark(body);
+    crate::own::region::spread(body);
     // A body that owns nothing counted and overwrites nothing counted has
     // nothing to do, which is most of what makes this pass cheap.
     let any_counted = (0..body.locals.len() as LocalId).any(|l| counted(body, l));

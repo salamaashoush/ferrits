@@ -1494,6 +1494,41 @@ TsMap *ts_map_new(int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops
   return m;
 }
 
+// A table a region holds: what its entries hold and its entry and index
+// blocks are its own, and the header goes with the region.
+static void map_region_release(void *p) {
+  TsMap *m = p;
+  for (int64_t i = 0; i < m->used; i++) {
+    if (m->entries[i].live) map_release_entry(m, &m->entries[i]);
+    else map_drop_kept(&m->entries[i]);
+  }
+  if (m->entries && m->entries != m->inline_entries) tsi_bump_free(m->entries, sizeof(MapEntry) * (size_t)m->cap);
+  if (m->index != map_no_index && m->index != m->inline_index)
+    tsi_bump_free(m->index, sizeof *m->index * (size_t)m->index_cap);
+}
+
+TsMap *ts_map_new_in(void *region, int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops) {
+  TsMap *m = (TsMap *)(void *)((char *)ts_region_alloc(region, (int64_t)sizeof(TsMap) - TS_HDR) - TS_HDR);
+  m->len = 0;
+  m->used = 0;
+  m->rc = TS_RC_PERSISTENT;
+  m->kind = map_kind(key_kind, kops, vops);
+  m->key_kind = key_kind;
+  m->flags = 0;
+  m->kops = kops;
+  m->vops = vops;
+  m->property_get = NULL;
+  m->query = NULL;
+  m->poisoned = 0;
+  m->iterators = 0;
+  m->cap = 0;
+  m->entries = NULL;
+  m->index_cap = 1;
+  m->index = map_no_index;
+  ts_region_adopt(region, m, map_region_release);
+  return m;
+}
+
 static void map_reindex(TsMap *m, int64_t new_cap) {
   if (m->index == map_no_index) {
     if (new_cap <= 1) return;
