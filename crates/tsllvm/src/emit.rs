@@ -9236,11 +9236,18 @@ impl<'a> Emitter<'a> {
                 let mut parts = Vec::new();
                 // A value the region its destination names is to hold comes
                 // from the helper's twin that builds it there.
+                let mut closed = None;
                 if let Some(twin) = sig.own.region
                     && let Some(region) = self.into_region.take()
                 {
                     sig = rt::find(twin).unwrap_or_else(|| panic!("internal: no runtime helper named `{twin}`"));
                     parts.push(format!("ptr {region}"));
+                    // A twin taking one more than the region and the
+                    // arguments takes whether what it makes holds only
+                    // members, which leaves it nothing to finalise.
+                    if sig.params.len() == args.len() + 2 {
+                        closed = Some(self.region_closed);
+                    }
                 }
                 let skip = parts.len();
                 self.rt_used(sig.name);
@@ -9250,6 +9257,9 @@ impl<'a> Emitter<'a> {
                     let want_ll = sig.params.get(i).copied().unwrap_or(ll.as_str());
                     let v = self.coerce(&v, &ll, want_ll);
                     parts.push(format!("{want_ll} {v}"));
+                }
+                if let Some(closed) = closed {
+                    parts.push(format!("i32 {}", i32::from(closed)));
                 }
                 if sig.ret == "void" {
                     self.call_line("", &format!("void @{}({})", sig.name, parts.join(", ")));

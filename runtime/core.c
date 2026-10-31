@@ -1217,10 +1217,14 @@ void ts_free(void *p, int64_t size) {
 // included. Freeing the region runs the finalizers its members registered,
 // which release what they hold outside it, and gives the blocks back whole.
 //
-// A block starts with the next block and its own size, then the bytes. The
-// region's own bookkeeping sits at the front of its first block.
+// A block starts with the next block, its own size and the region it is
+// part of, then the bytes. The region's own bookkeeping sits at the front of
+// its first block. Blocks are aligned to their size, so a member finds its
+// region from its own address: a member's header is always in the first
+// block-sized stretch of its block, a block bigger than that holding one
+// allocation at its front.
 #define TS_REGION_BLOCK ((size_t)64 << 10)
-#define TS_REGION_HEAD (2 * sizeof(void *))
+#define TS_REGION_HEAD (4 * sizeof(void *))
 
 typedef struct TsRegionFin {
   void *obj;
@@ -1248,7 +1252,8 @@ static char *region_block(size_t n) {
       return b;
     }
   }
-  char *b = malloc(n);
+  size_t whole = (n + TS_REGION_BLOCK - 1) & ~(TS_REGION_BLOCK - 1);
+  char *b = aligned_alloc(TS_REGION_BLOCK, whole);
   if (!b) {
     fputs("tsllvm: out of memory\n", stderr);
     exit(1);
@@ -1258,11 +1263,19 @@ static char *region_block(size_t n) {
   return b;
 }
 
+static void region_set_owner(char *b, void *r) { ts_store_ptr(b + 2 * sizeof(void *), r); }
+
+void *tsi_region_of(const void *member) {
+  const char *b = (const char *)((uintptr_t)member & ~(uintptr_t)(TS_REGION_BLOCK - 1));
+  return ts_load_ptr(b + 2 * sizeof(void *));
+}
+
 void *ts_region_new(void) {
   char *b = region_block(TS_REGION_BLOCK);
   ts_store_ptr(b, NULL);
   region_set_size(b, TS_REGION_BLOCK);
   TsRegion *r = (TsRegion *)(void *)(b + TS_REGION_HEAD);
+  region_set_owner(b, r);
   r->blocks = b;
   r->bump = b + TS_REGION_HEAD + TS_ROUND(sizeof(TsRegion));
   r->limit = b + TS_REGION_BLOCK;
@@ -1276,6 +1289,7 @@ __attribute__((noinline)) static void region_grow(TsRegion *r, size_t n) {
   size_t size = n + TS_REGION_HEAD > TS_REGION_BLOCK ? n + TS_REGION_HEAD : TS_REGION_BLOCK;
   char *b = region_block(size);
   region_set_size(b, size);
+  region_set_owner(b, r);
   ts_store_ptr(b, r->blocks);
   r->blocks = b;
   r->bump = b + TS_REGION_HEAD;
@@ -1293,6 +1307,15 @@ void *ts_region_alloc(void *region, int64_t size) {
   h->rc = TS_RC_PERSISTENT;
   h->kind = TS_OBJ_PLAIN;
   return raw + TS_HDR;
+}
+
+void *tsi_region_raw(void *region, size_t size) {
+  TsRegion *r = region;
+  size_t n = TS_ROUND(size);
+  if (n > (size_t)(r->limit - r->bump)) region_grow(r, n);
+  char *raw = r->bump;
+  r->bump += n;
+  return raw;
 }
 
 // A member whose fields may hold something outside the region, or whose

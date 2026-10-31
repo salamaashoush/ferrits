@@ -4,7 +4,7 @@ use super::{Flag, Rt, f, rt, Contents, Keeps, Own};
 
 pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_map_new", "ptr", &["i32", "ptr", "ptr"], Flag::NOUNWIND).own(Own::READS.in_region("ts_map_new_in")),
-    rt("ts_map_new_in", "ptr", &["ptr", "i32", "ptr", "ptr"], Flag::NOUNWIND).own(Own::READS),
+    rt("ts_map_new_in", "ptr", &["ptr", "i32", "ptr", "ptr", "i32"], Flag::NOUNWIND).own(Own::READS),
     rt("ts_map_extend", "void", &["ptr", "ptr"], Flag::NOUNWIND).own(Own::WRITES_VALUES),
     rt("ts_map_slot", "ptr", &["ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::READONLY)).own(Own::SLOT0),
     rt("ts_map_slot_int", "ptr", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::READONLY)).own(Own::SLOT0),

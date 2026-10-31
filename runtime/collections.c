@@ -292,8 +292,8 @@ __attribute__((noinline)) static void array_free(TsArray *a) {
 // itself is the frame's, a count of zero, and nothing frees it; what it was
 // packed with are references of their own, which `array_free` would have
 // released had the array been on the heap.
-// An array a region holds: its header is the region's and goes with it, so
-// what is let go here is what it holds and its payload, as `array_free` would.
+// An array a region holds: its header and its payload are the region's and go
+// with it, so what is let go here is only what it holds.
 static void array_region_release(void *p) {
   TsArray *a = p;
   if (a->eops && a->eops->drop) {
@@ -305,29 +305,27 @@ static void array_region_release(void *p) {
     tsi_view_release(a->owner, a);
     a->owner = NULL;
     a->data = NULL;
-    return;
   }
-  tsi_array_payload_free(a);
 }
 
-// The same for an array whose elements are the region's own members, which
-// nothing has to release: only the payload is the array's.
-static void array_region_payload(void *p) {
-  TsArray *a = p;
-  if (!a->owner) tsi_array_payload_free(a);
-}
-
+// Its payload is the region's, so an array whose elements are the region's
+// own members leaves nothing for the region's free to do.
 TsArray *ts_array_new_in(void *region, int64_t elem_size, int64_t len, const TsElemOps *eops, int32_t closed) {
   TsArray *a = (TsArray *)(void *)((char *)ts_region_alloc(region, (int64_t)sizeof(TsArray) - TS_HDR) - TS_HDR);
   a->rc = TS_RC_PERSISTENT;
-  a->kind = TS_OBJ_ARRAY;
+  a->kind = (int32_t)(TS_OBJ_ARRAY | TS_IN_REGION);
   a->len = len;
   a->cap = len;
   a->elem_size = elem_size;
-  a->data = len ? tsi_payload_alloc((size_t)(len * elem_size), 1) : tsi_no_payload;
+  if (len) {
+    a->data = tsi_region_raw(region, (size_t)(len * elem_size));
+    memset(a->data, 0, (size_t)(len * elem_size));
+  } else {
+    a->data = tsi_no_payload;
+  }
   a->eops = eops;
   a->owner = NULL;
-  ts_region_adopt(region, a, closed ? array_region_payload : array_region_release);
+  if (!closed && eops && eops->drop) ts_region_adopt(region, a, array_region_release);
   return a;
 }
 
@@ -449,6 +447,15 @@ __attribute__((noinline, cold)) static void grow_to(TsArray *a, int64_t cap) {
   size_t carried = (size_t)(a->cap * a->elem_size);
   const size_t want = (size_t)(n * a->elem_size);
   char *d;
+  if ((uint32_t)a->kind & TS_IN_REGION) {
+    // The old payload stays where it is until the region goes.
+    d = tsi_region_raw(tsi_region_of(a), want);
+    if (carried) memcpy(d, a->data, carried);
+    memset(d + carried, 0, want - carried);
+    a->data = d;
+    a->cap = n;
+    return;
+  }
   if (want <= TS_PAYLOAD_SMALL) {
     d = carried ? tsi_bump_grow(a->data, carried, want, TS_K_ARRAY_DATA) : tsi_bump_k(want, TS_K_ARRAY_DATA);
   } else if (carried && carried <= TS_PAYLOAD_SMALL) {
@@ -460,9 +467,10 @@ __attribute__((noinline, cold)) static void grow_to(TsArray *a, int64_t cap) {
     if (!d) trap("out of memory");
     tsi_stat_req_k((size_t)((n - a->cap) * a->elem_size), TS_K_ARRAY_DATA);
     tsi_stat_reserve((size_t)((n - a->cap) * a->elem_size));
+    // Only a payload this big carries pages worth claiming.
+    claim_pages(d, carried);
   }
   memset(d + a->cap * a->elem_size, 0, (size_t)((n - a->cap) * a->elem_size));
-  claim_pages(d, carried);
   a->data = d;
   a->cap = n;
 }
@@ -1467,7 +1475,7 @@ void ts_map_adopt_values(TsMap *m, const TsElemOps *vops) {
   if (m->vops == vops) return;
   if (m->len != 0) trap("a record of nothing holds something");
   m->vops = vops;
-  m->kind = map_kind(m->key_kind, m->kops, vops);
+  m->kind = (int32_t)((uint32_t)map_kind(m->key_kind, m->kops, vops) | ((uint32_t)m->kind & TS_IN_REGION));
 }
 
 TsMap *ts_map_new(int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops) {
@@ -1494,20 +1502,28 @@ TsMap *ts_map_new(int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops
   return m;
 }
 
-// A table a region holds: what its entries hold and its entry and index
-// blocks are its own, and the header goes with the region.
+// A table's entry and index blocks: its region's where it is a member, which
+// are never given back on their own, and the size classes' otherwise.
+static void *map_block(TsMap *m, size_t n) {
+  if ((uint32_t)m->kind & TS_IN_REGION) return tsi_region_raw(tsi_region_of(m), n);
+  return tsi_bump_k(n, TS_K_MAP);
+}
+
+static void map_block_free(TsMap *m, void *p, size_t n) {
+  if (!((uint32_t)m->kind & TS_IN_REGION)) tsi_bump_free(p, n);
+}
+
+// A table a region holds: what its entries hold. Its blocks and its header
+// go with the region.
 static void map_region_release(void *p) {
   TsMap *m = p;
   for (int64_t i = 0; i < m->used; i++) {
     if (m->entries[i].live) map_release_entry(m, &m->entries[i]);
     else map_drop_kept(&m->entries[i]);
   }
-  if (m->entries && m->entries != m->inline_entries) tsi_bump_free(m->entries, sizeof(MapEntry) * (size_t)m->cap);
-  if (m->index != map_no_index && m->index != m->inline_index)
-    tsi_bump_free(m->index, sizeof *m->index * (size_t)m->index_cap);
 }
 
-TsMap *ts_map_new_in(void *region, int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops) {
+TsMap *ts_map_new_in(void *region, int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops, int32_t closed) {
   TsMap *m = (TsMap *)(void *)((char *)ts_region_alloc(region, (int64_t)sizeof(TsMap) - TS_HDR) - TS_HDR);
   m->len = 0;
   m->used = 0;
@@ -1525,7 +1541,9 @@ TsMap *ts_map_new_in(void *region, int32_t key_kind, const TsElemOps *kops, cons
   m->entries = NULL;
   m->index_cap = 1;
   m->index = map_no_index;
-  ts_region_adopt(region, m, map_region_release);
+  m->kind = (int32_t)((uint32_t)m->kind | TS_IN_REGION);
+  int counted = (kops && kops->drop) || (vops && vops->drop) || key_kind == TS_MAP_KEY_STR;
+  if (!closed && counted) ts_region_adopt(region, m, map_region_release);
   return m;
 }
 
@@ -1538,10 +1556,10 @@ static void map_reindex(TsMap *m, int64_t new_cap) {
     memset(m->index, 0, sizeof *m->index * (size_t)new_cap);
     goto refill;
   } else if (m->index != m->inline_index) {
-    tsi_bump_free(m->index, sizeof *m->index * (size_t)m->index_cap);
+    map_block_free(m, m->index, sizeof *m->index * (size_t)m->index_cap);
   }
   m->index_cap = new_cap;
-  m->index = new_cap <= 2 * TS_MAP_INLINE ? m->inline_index : tsi_bump_k(sizeof *m->index * (size_t)new_cap, TS_K_MAP);
+  m->index = new_cap <= 2 * TS_MAP_INLINE ? m->inline_index : map_block(m, sizeof *m->index * (size_t)new_cap);
   memset(m->index, 0, sizeof *m->index * (size_t)new_cap);
 refill:;
   for (int64_t i = 0; i < m->used; i++) {
@@ -2046,8 +2064,13 @@ __attribute__((noinline, cold)) static void map_grow(TsMap *m) {
         m->entries = m->inline_entries;
       } else if (m->entries == m->inline_entries) {
         m->cap = TS_MAP_FIRST;
-        MapEntry *block = tsi_bump_k(sizeof(MapEntry) * (size_t)m->cap, TS_K_MAP);
+        MapEntry *block = map_block(m, sizeof(MapEntry) * (size_t)m->cap);
         memcpy(block, m->inline_entries, sizeof(MapEntry) * (size_t)was);
+        m->entries = block;
+      } else if ((uint32_t)m->kind & TS_IN_REGION) {
+        m->cap = was * 2;
+        MapEntry *block = map_block(m, sizeof(MapEntry) * (size_t)m->cap);
+        memcpy(block, m->entries, sizeof(MapEntry) * (size_t)was);
         m->entries = block;
       } else {
         m->cap = was * 2;
@@ -2252,9 +2275,9 @@ void ts_map_drop(TsMap *m) {
 // The collector separates releasing children from freeing storage so every
 // child remains readable throughout the release pass.
 void tsi_map_free_blocks(TsMap *m) {
-  if (m->entries && m->entries != m->inline_entries) tsi_bump_free(m->entries, sizeof(MapEntry) * (size_t)m->cap);
+  if (m->entries && m->entries != m->inline_entries) map_block_free(m, m->entries, sizeof(MapEntry) * (size_t)m->cap);
   if (m->index != map_no_index && m->index != m->inline_index)
-    tsi_bump_free(m->index, sizeof *m->index * (size_t)m->index_cap);
+    map_block_free(m, m->index, sizeof *m->index * (size_t)m->index_cap);
   m->entries = NULL;
   m->index = NULL;
 #ifdef TS_RC_CHECK
@@ -3494,7 +3517,25 @@ void *ts_iter_next_slot(TsIter *it) {
 /// Replaces `dst`'s contents with `src`'s, used when building an array
 /// literal that contains a spread.
 void ts_array_adopt(TsArray *dst, TsArray *src) {
-  tsi_array_payload_free(dst);
+  // A payload moves only between two arrays that free it the same way: one
+  // a region holds is the region's, so it is copied into or out of one.
+  if (((uint32_t)dst->kind ^ (uint32_t)src->kind) & TS_IN_REGION) {
+    if (!((uint32_t)dst->kind & TS_IN_REGION)) tsi_array_payload_free(dst);
+    dst->data = tsi_no_payload;
+    dst->len = 0;
+    dst->cap = 0;
+    dst->elem_size = src->elem_size;
+    if (src->len) grow_to(dst, src->len);
+    memcpy(dst->data, src->data, (size_t)(src->len * src->elem_size));
+    dst->len = src->len;
+    array_set_eops(dst, src->eops);
+    if (!((uint32_t)src->kind & TS_IN_REGION)) tsi_array_payload_free(src);
+    src->data = NULL;
+    src->len = 0;
+    src->cap = 0;
+    return;
+  }
+  if (!((uint32_t)dst->kind & TS_IN_REGION)) tsi_array_payload_free(dst);
   dst->len = src->len;
   dst->cap = src->cap;
   dst->elem_size = src->elem_size;

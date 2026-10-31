@@ -172,6 +172,10 @@ static inline void tsi_rc_share(int32_t *rc) {
 // where a `string[]` does, so the release that frees it may be an array's,
 // which hands the blocks to `tsi_match_free_blocks` on seeing this.
 #define TS_ARRAY_MATCH (2u << TS_ID_SHIFT)
+// The third, on an array or a table, says it is a region's member and its
+// payload is the region's too: it grows inside the region and is never freed
+// on its own.
+#define TS_IN_REGION (4u << TS_ID_SHIFT)
 // Where the collector has got to with this object, in Bacon and Rajan's
 // colours: black is in use, gray is being trial-decremented, white is provably
 // garbage, and purple is a candidate waiting in the buffer.
@@ -1223,6 +1227,10 @@ void *ts_region_alloc(void *region, int64_t size);
 void ts_region_adopt(void *region, void *obj, void (*fin)(void *));
 void ts_region_free(void *region);
 void ts_region_dup(void *region);
+// The region a member was bumped out of, read off the block it sits in, and
+// bytes of the region's with no header, for a member's payload.
+void *tsi_region_of(const void *member);
+void *tsi_region_raw(void *region, size_t n);
 void *ts_alloc_raw(int64_t size, int32_t kind);
 void ts_free(void *p, int64_t size);
 void ts_obj_dup(void *p);
