@@ -578,6 +578,54 @@ final state.
    class has not already reached `passing`.
 7. Reuse, and the counted region for the server, each measured first.
 
+## Where the rewrite stands
+
+Measured against freshly pulled scriptc 0.4.7 and bun canary
+`1.4.4-canary.1+da867c60b` on 2026-10-31. Instructions on the heap rows,
+tsllvm before / now / scriptc / bun `--aot`:
+
+- trees: 274.5M / 261.0M / 225.6M / 204.4M
+- parents: 575.0M / 114.6M / 513.8M / 76.5M
+- emitter: 2,879.4M / 2,879.4M / 6,354.2M / 1,172.8M
+- passing: 90.5M / 90.5M / 30.3M / 26.8M
+- strings: 720.9M / 711.6M / 749.5M / 850.5M
+- server per request (before): 53,998 / scriptc 11,810 / bun 17,604
+
+Landed on `work/rc`:
+
+1. `450fa460`: every helper's ownership is a row (`rt::Own`), read by the
+   planner and the effect summaries instead of name lists.
+2. `9136cd72`: `own::count` with the one borrow rule replaces `rc.rs`, `rc/`
+   and `effects.rs` (moved to `own/effects.rs`, table-driven). A borrow needs
+   one dominating definition, or several reading one source; a consumed copy
+   of an owned local takes the value over; frozen fields stay open to a store
+   in the same body (`Loc::BuiltField`). `rc+verify` on tsc-ts is 9.6 s.
+3. `f609a1ca`: call-scoped regions in `plan.rs` (`regions`), `.region`
+   variants made by cloning the MIR (`mir::push_param`, `renumber_locals`),
+   `LocalDecl::region` and `closed`, `ts_region_*` in `runtime/core.c`,
+   `ts_array_new_in` in `runtime/collections.c`, `Ty::Region` as a builtin row
+   whose release is `ts_region_free`. Members are counted by nothing;
+   region releases are placed after every other release at one point
+   (`own::count::regions_last`).
+
+Next, in order:
+
+- trees: the `.out` body escape.rs gives `make` puts the root in the
+  caller's frame, so the subtrees' call results are held by a frame object and
+  `regions` refuses them. Either take the frame holder into the tainted set
+  with one region per frame object, or retire `.out` for a callee that can
+  have a region (step 3 below does the second).
+- emitter: body-scoped regions. A body whose allocations do not outlive it
+  (`handle`) makes a region at entry; maps (`ts_map_new_in`), closures and
+  environments (emitter `Closure` lowering) need region paths and finalizers,
+  as arrays have.
+- Array payloads grown inside their region rather than by `malloc`, which is
+  most of what parents still spends (`grow_to`, `array_region_payload`).
+- Step 3: `own::storage` taking over `escape.rs` and `.out` bodies, and
+  `plan.rs` moved under `own/`.
+- Step 5: the collector reduced to refined cycles; then scalar replacement
+  for passing (`add` is not inlined, so the record crosses a call).
+
 ## Tried before and rejected
 
 - Tuning the trial-deletion collector (early doom of closed groups, inline
