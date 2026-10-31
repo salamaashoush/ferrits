@@ -457,6 +457,9 @@ impl<'x> Walk<'x> {
             }
             // A container a region could hold is followed like any object
             // the body makes; anything else a helper answers is its own.
+            // A container a region could hold is followed like any object
+            // the body makes; anything else a helper answers is its own.
+            Answer::Fresh if r.own.region.is_some() => vec![at],
             Answer::Fresh => Vec::new(),
         }
     }
@@ -1187,6 +1190,7 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis
             }
         }
     }
+    body_regions(bodies, sums, &index, &mut variants, &mut pending);
     while let Some(bare) = pending.pop() {
         let Some(&fi) = index.get(&bare) else { continue };
         let mut v = bodies[fi].clone();
@@ -1309,18 +1313,177 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis
 }
 
 /// Whether an rvalue makes something a region can hold: an object, a literal
-/// written out a field at a time, or an array.
+/// written out a field at a time, an array, a closure and its environment, or
+/// a container a helper makes and has a twin for.
 fn allocates(rv: &RValue) -> bool {
     match rv {
         RValue::New { on_stack: false, .. } | RValue::Array { on_stack: false, .. } => true,
         RValue::Object { on_stack: false, spread, .. } => spread.is_empty(),
+        RValue::Closure { kind, .. } => matches!(kind, ClosureKind::Fresh | ClosureKind::Adapter),
+        RValue::Call { func: Callee::Runtime(name), .. } => {
+            crate::rt::find(name).is_some_and(|r| r.own.region.is_some())
+        }
         _ => false,
+    }
+}
+
+/// A body whose objects all die with it, built together and holding each
+/// other, makes one region where it starts and puts them there: an emitter
+/// and its listener tables and closures, built and dropped by one call.
+/// Only blocks no loop runs again qualify, since a region holds everything
+/// in it until the last local naming any of it dies.
+fn body_regions(
+    bodies: &mut [Body],
+    sums: &HashMap<String, Summary>,
+    index: &HashMap<String, usize>,
+    variants: &mut HashMap<String, String>,
+    pending: &mut Vec<String>,
+) {
+    for bi in 0..bodies.len() {
+        let body = &bodies[bi];
+        if opaque(body) || body.is_entry || body.is_worker || body.is_teardown || body.name.ends_with(REGION) {
+            continue;
+        }
+        let plan = {
+            let mut w = Walk::new(body, sums, false);
+            w.settle();
+            let answered = w.answers.clone();
+            w.leave(&answered);
+            let gone = w.gone();
+            let loops = looping(body);
+            let framed: HashSet<Node> = body
+                .blocks
+                .iter()
+                .enumerate()
+                .flat_map(|(b, blk)| {
+                    blk.stmts.iter().enumerate().filter_map(move |(i, st)| match &st.kind {
+                        StmtKind::Assign(_, RValue::New { on_stack: true, .. } | RValue::Object { on_stack: true, .. }) => {
+                            Some(Node::Site(b as BlockId, i))
+                        }
+                        _ => None,
+                    })
+                })
+                .collect();
+            let mut members: Vec<(BlockId, usize, LocalId)> = Vec::new();
+            for (b, blk) in body.blocks.iter().enumerate() {
+                if loops.contains(&(b as BlockId)) {
+                    continue;
+                }
+                for (i, st) in blk.stmts.iter().enumerate() {
+                    let StmtKind::Assign(Place::Local(l), rv) = &st.kind else { continue };
+                    let n = Node::Site(b as BlockId, i);
+                    if allocates(rv) && !gone.contains(&n) && !body.locals[*l as usize].borrows.is_some() {
+                        members.push((b as BlockId, i, *l));
+                    }
+                }
+            }
+            let member_nodes: HashSet<Node> = members.iter().map(|&(b, i, _)| Node::Site(b, i)).collect();
+            let mut calls: Vec<CallSite> = Vec::new();
+            for site in call_sites(body) {
+                if loops.contains(&site.block) || gone.contains(&site.at) {
+                    continue;
+                }
+                let bare = site.callee.trim_start_matches('@');
+                let (Some(&gi), Some(s)) = (index.get(bare), sums.get(bare)) else { continue };
+                if !regionable(&bodies[gi]) || !(s.fresh || s.fills.iter().any(|f| *f)) {
+                    continue;
+                }
+                let args: Vec<Operand> = match site.stmt {
+                    Some(i) => match &body.blocks[site.block as usize].stmts[i].kind {
+                        StmtKind::Assign(_, RValue::Call { args, .. }) | StmtKind::Eval(RValue::Call { args, .. }) => args.clone(),
+                        _ => continue,
+                    },
+                    None => match &body.blocks[site.block as usize].term {
+                        Term::Call { args, .. } => args.clone(),
+                        _ => continue,
+                    },
+                };
+                let fills_ours = args.iter().enumerate().all(|(j, a)| {
+                    !Summary::flag(&s.fills, j)
+                        || {
+                            let ns = w.of(a);
+                            !ns.is_empty() && ns.iter().all(|n| framed.contains(n) || member_nodes.contains(n))
+                        }
+                });
+                if fills_ours {
+                    calls.push(site);
+                }
+            }
+            if members.len() + calls.len() < 2 {
+                continue;
+            }
+            let mut graph: HashSet<Node> = HashSet::default();
+            for &n in member_nodes.iter().chain(calls.iter().map(|c| &c.at)).chain(framed.iter()) {
+                graph.extend(graph_of(&w, n));
+            }
+            let made: HashSet<Node> = member_nodes.iter().copied().chain(calls.iter().map(|c| c.at)).collect();
+            // Nothing outside this frame may hold a member.
+            if w.edges.iter().any(|&(held, holder)| made.contains(&held) && holder != held.inside() && !graph.contains(&holder) && holder != held) {
+                continue;
+            }
+            let tainted: Vec<LocalId> = (0..body.locals.len() as LocalId)
+                .filter(|l| w.pts.get(l).is_some_and(|v| v.iter().any(|n| graph.contains(n))))
+                .collect();
+            (members, calls, tainted)
+        };
+        let (members, calls, tainted) = plan;
+        let body = &mut bodies[bi];
+        let r = body.new_temp(crate::ty::Ty::Region, crate::ty::Repr::F64);
+        for site in &calls {
+            let Some((name, args)) = site_args(body, site) else { continue };
+            let bare = name.trim_start_matches('@').to_string();
+            let v = format!("{bare}{REGION}");
+            if variants.insert(bare.clone(), v.clone()).is_none() {
+                pending.push(bare);
+            }
+            *name = if name.starts_with('@') { format!("@{v}") } else { v };
+            args.push(Operand::Copy(Place::Local(r)));
+        }
+        let defs = def_counts(body);
+        let mut members = members;
+        members.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+        for (b, i, l) in members {
+            let l = if defs[l as usize] == 1 {
+                l
+            } else {
+                let StmtKind::Assign(place, rv) = body.blocks[b as usize].stmts[i].kind.clone() else { continue };
+                let ty = body.locals[l as usize].ty.clone();
+                let tmp = body.new_temp(ty, crate::ty::Repr::F64);
+                let span = body.blocks[b as usize].stmts[i].span;
+                body.blocks[b as usize].stmts[i] = Stmt::new(StmtKind::Assign(Place::Local(tmp), rv), span);
+                body.blocks[b as usize].stmts.insert(
+                    i + 1,
+                    Stmt::new(StmtKind::Assign(place, RValue::Use(Operand::Copy(Place::Local(tmp)))), span),
+                );
+                tmp
+            };
+            body.locals[l as usize].region = Some(r);
+        }
+        for l in tainted {
+            let d = &mut body.locals[l as usize];
+            if d.borrows.is_none() {
+                d.borrows = Some(r);
+            }
+        }
+        mark_holders(body, r);
+        let span = body.blocks[ENTRY as usize].span;
+        body.blocks[ENTRY as usize].stmts.insert(
+            0,
+            Stmt::new(
+                StmtKind::Assign(Place::Local(r), RValue::Call { func: Callee::Runtime("ts_region_new"), args: Vec::new() }),
+                span,
+            ),
+        );
     }
 }
 
 /// How many times each local is assigned.
 fn def_counts(body: &Body) -> Vec<u32> {
     let mut n = vec![0u32; body.locals.len()];
+    // A parameter arrives holding the caller's value.
+    for &p in &body.params {
+        n[p as usize] += 1;
+    }
     for blk in &body.blocks {
         for st in &blk.stmts {
             if let StmtKind::Assign(Place::Local(l), _) = &st.kind {

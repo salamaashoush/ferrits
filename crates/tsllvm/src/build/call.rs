@@ -3512,6 +3512,14 @@ impl<'a> Builder<'a> {
                 // widened and narrowed again on the way out.
                 let out_repr = if rt.ret == "i64" { Repr::Int } else { Repr::F64 };
                 let out = sig.ret.clone();
+                // A member answering its receiver through a helper that answers
+                // nothing: the call is a statement and the answer is the
+                // receiver read again, which takes no reference of its own.
+                if rt.ret == "void" && !matches!(out, Ty::Void | Ty::Undef) {
+                    let call = self.rt_call(rt.name, args, Ty::Void, Repr::F64);
+                    self.emit(StmtKind::Eval(call));
+                    return Ok(self.convert(RValue::Use(recv.clone()), out, Repr::F64, &ty, repr));
+                }
                 let rv = self.rt_call(rt.name, args, out.clone(), out_repr);
                 Ok(self.convert(rv, out, out_repr, &ty, repr))
             }
