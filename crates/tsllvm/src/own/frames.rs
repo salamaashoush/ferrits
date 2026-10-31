@@ -1,6 +1,7 @@
-//! Which locals own a frame object and which only name one, for the frame
-//! storage the planner and the escape analysis decided. One object has one
-//! owner, whose death releases the fields it holds; every other local
+//! Which locals own a frame object and which only name one.
+//!
+//! The planner and the escape analysis decided the frame storage. One object
+//! has one owner, whose death releases the fields it holds; every other local
 //! naming it borrows the owner.
 
 use rustc_hash::FxHashSet as HashSet;

@@ -1166,7 +1166,7 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis
         }
         let mut chosen = chosen;
         // Later statements first, so an insertion leaves earlier indices alone.
-        chosen.sort_by(|a, b| (b.0.block, b.0.stmt.map_or(usize::MAX, |i| i)).cmp(&(a.0.block, a.0.stmt.map_or(usize::MAX, |i| i))));
+        chosen.sort_by_key(|c| std::cmp::Reverse((c.0.block, c.0.stmt.unwrap_or(usize::MAX))));
         for (site, tainted) in chosen {
             let body = &mut bodies[ci];
             let r = body.new_temp(crate::ty::Ty::Region, crate::ty::Repr::F64);
@@ -1281,7 +1281,7 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis
         }
         // Later statements first, so a split leaves earlier indices alone.
         let mut members = members;
-        members.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+        members.sort_by_key(|m| std::cmp::Reverse((m.0, m.1)));
         let defs = def_counts(&v);
         for (b, i, l) in members {
             let l = match l {
@@ -1445,7 +1445,7 @@ fn body_regions(
         }
         let defs = def_counts(body);
         let mut members = members;
-        members.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+        members.sort_by_key(|m| std::cmp::Reverse((m.0, m.1)));
         for (b, i, l) in members {
             let l = if let Some(l) = l.filter(|l| defs[*l as usize] == 1) {
                 l
@@ -1534,9 +1534,9 @@ fn mark_holders(body: &mut Body, r: LocalId) {
             }
         }
     }
-    for l in 0..n {
-        if holder[l] {
-            body.locals[l].region = Some(r);
+    for (local, held) in body.locals.iter_mut().zip(&holder) {
+        if *held {
+            local.region = Some(r);
         }
     }
 }

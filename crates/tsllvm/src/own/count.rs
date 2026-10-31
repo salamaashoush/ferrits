@@ -394,7 +394,7 @@ impl Bits {
     }
     fn iter(&self) -> impl Iterator<Item = u32> + '_ {
         self.0.iter().enumerate().flat_map(|(w, &bits)| {
-            (0..64u32).filter(move |b| bits >> b & 1 != 0).map(move |b| w as u32 * 64 + b)
+            (0..64u32).filter(move |b| (bits >> b) & 1 != 0).map(move |b| w as u32 * 64 + b)
         })
     }
 }
@@ -553,9 +553,13 @@ fn written_locals(body: &Body) -> HashSet<LocalId> {
     out
 }
 
+/// Each local's kind, what each one's reads keep alive, and what each one's
+/// validity watches.
+type Classified = (Vec<Kind>, Vec<Vec<LocalId>>, Vec<Vec<(Option<LocalId>, Loc)>>);
+
 /// The first answer: every counted local the rule could make a borrow, with
 /// what each one's reads keep alive and what each one's validity watches.
-fn classify(cx: &Ctx<'_>, defs: &[Vec<Def>]) -> (Vec<Kind>, Vec<Vec<LocalId>>, Vec<Vec<(Option<LocalId>, Loc)>>) {
+fn classify(cx: &Ctx<'_>, defs: &[Vec<Def>]) -> Classified {
     let body = cx.body;
     let n = body.locals.len();
     let written = written_locals(body);

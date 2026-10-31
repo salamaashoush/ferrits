@@ -1,7 +1,9 @@
-//! What keeps a region alive once the code around it has moved. The planner
-//! marks the locals that can name a region's members where it decides the
-//! region; inlining and the passes after it make new locals that read those,
-//! and each of them has to keep the region alive as long as it is read.
+//! What keeps a region alive once the code around it has moved.
+//!
+//! The planner marks the locals that can name a region's members where it
+//! decides the region; inlining and the passes after it make new locals that
+//! read those, and each of them has to keep the region alive as long as it is
+//! read.
 
 use rustc_hash::FxHashSet as HashSet;
 
