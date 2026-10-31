@@ -17,7 +17,7 @@ use crate::runtime::objects::{
     base_cflags, icu_data_object, program_objects, runtime_objects, shard_count, IcuSlice,
 };
 use crate::toolchain::Toolchain;
-use crate::{build, coro, devirt, emit, fail, icu, infer, loader, mir, rc, shard, verify, wasm};
+use crate::{build, coro, devirt, emit, fail, icu, infer, loader, mir, shard, verify, wasm};
 use crate::mir::Callee;
 use rustc_hash::FxHashSet as HashSet;
 
@@ -223,7 +223,7 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
         devirt::run(body, &targets);
     }
     crate::generators::run(&mut all);
-    let mutable_fields = rc::mutable_fields(analysis, &all);
+    let mutable_fields = crate::facts::mutable_fields(analysis, &all);
     crate::forward::run(&mut all);
     crate::plan::run(&mut all, analysis);
     crate::inline::run(&mut all, analysis);
@@ -235,22 +235,20 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
     for body in &mut all {
         coro::split(body, &mut frames);
         crate::mir::clear_unreachable(body);
-        rc::split_shared_pads(body);
+        crate::own::unwind::split_shared_pads(body);
     }
     if analysis.arrays_widened.get() {
         all.iter_mut().for_each(crate::mir::ask_widened_arrays);
     }
-    let mut slots = rc::Slots::new(analysis, &b.envs, &frames, &b.global_types(), &all)
-        .with_mutable_fields(mutable_fields);
-    slots.borrowed_returns(&mut all);
+    let program = crate::own::count::Program::new(analysis, &b.envs, &frames, &b.global_types(), &all, mutable_fields);
     let unwinding = may_unwind(analysis, &all);
     let unwinds = |c: &Callee| unwinding.may_unwind(c);
     for body in &mut all {
-        rc::hoist_stable_loads(body, &slots);
-        rc::apply_frozen_facts(body, &slots);
-        rc::insert(body, &slots);
-        rc::finish_unwind_edges(body);
-        rc::pin_handler_doubles(body, &unwinds);
+        crate::facts::hoist_stable_loads(body, &program.facts);
+        crate::facts::apply_frozen_facts(body, &program.facts);
+        crate::own::count::count(body, &program);
+        crate::own::unwind::finish_unwind_edges(body);
+        crate::own::unwind::pin_handler_doubles(body, &unwinds);
     }
     let guards: Vec<_> = all.iter_mut().filter_map(coro::guard).collect();
     all.extend(guards);
@@ -1180,7 +1178,7 @@ fn build_via_mir(
     // before counting, which then sees a generator run in place as the
     // ordinary code it is.
     crate::generators::run(&mut bodies);
-    let mutable_fields = rc::mutable_fields(analysis, &bodies);
+    let mutable_fields = crate::facts::mutable_fields(analysis, &bodies);
     crate::forward::run(&mut bodies);
     crate::plan::run(&mut bodies, analysis);
     crate::inline::run(&mut bodies, analysis);
@@ -1201,7 +1199,7 @@ fn build_via_mir(
         coro::split(body, &mut frames);
         crate::mir::clear_unreachable(body);
         // Nested finally bodies can branch into a handler also reached by unwinding.
-        rc::split_shared_pads(body);
+        crate::own::unwind::split_shared_pads(body);
     }
     // What each container slot holds, so a store can release what it replaces.
     // Built after the split, because a coroutine frame grows a slot per local
@@ -1213,9 +1211,7 @@ fn build_via_mir(
     if analysis.arrays_widened.get() {
         bodies.iter_mut().for_each(crate::mir::ask_widened_arrays);
     }
-    let mut slots = rc::Slots::new(analysis, &b.envs, &frames, &b.global_types(), &bodies)
-        .with_mutable_fields(mutable_fields);
-    slots.borrowed_returns(&mut bodies);
+    let program = crate::own::count::Program::new(analysis, &b.envs, &frames, &b.global_types(), &bodies, mutable_fields);
     let unwinding = may_unwind(analysis, &bodies);
     let unwinds = |c: &Callee| unwinding.may_unwind(c);
     for (i, body) in bodies.iter_mut().enumerate() {
@@ -1229,14 +1225,14 @@ fn build_via_mir(
         // away takes an arm with it, and the counting pass reads the graph
         // that is left rather than one with a branch nothing reaches. The
         // hoist comes first, so the facts are marked on the read at entry.
-        rc::hoist_stable_loads(body, &slots);
-        rc::apply_frozen_facts(body, &slots);
-        let r = rc::insert(body, &slots);
+        crate::facts::hoist_stable_loads(body, &program.facts);
+        crate::facts::apply_frozen_facts(body, &program.facts);
+        let r = crate::own::count::count(body, &program);
         // Which unwind edges earned a landing pad is only answerable once the
         // releases are placed, so it is decided here rather than in the
         // builder, and the verifier below sees the graph that gets emitted.
-        rc::finish_unwind_edges(body);
-        rc::pin_handler_doubles(body, &unwinds);
+        crate::own::unwind::finish_unwind_edges(body);
+        crate::own::unwind::pin_handler_doubles(body, &unwinds);
         if std::env::var_os("TSLLVM_RC_STATS").is_some() {
             eprintln!(
                 "rc {}: {} dup, {} drop, {} cancelled, {} devirtualised",

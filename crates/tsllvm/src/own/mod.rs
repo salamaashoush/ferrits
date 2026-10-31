@@ -2,4 +2,8 @@
 //! which are borrowed, where each allocation lives and who lets go of it.
 //! `docs/plans/memory.md` is the design.
 
+pub mod count;
+pub mod effects;
+pub mod frames;
 pub mod table;
+pub mod unwind;

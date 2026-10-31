@@ -963,7 +963,7 @@ pub struct LocalDecl {
     pub borrowed: bool,
     /// The array this local names holds no null element and cannot come to,
     /// which makes an element load out of it `!nonnull` and the test `a[i]!`
-    /// compiles to fold. Only `rc::apply_frozen_facts` sets it, and only for a
+    /// compiles to fold. Only `facts::apply_frozen_facts` sets it, and only for a
     /// module-level binding whose contents the whole program cannot change.
     pub nonnull_elems: bool,
     /// The frozen module-level binding whose array this local names, in a
@@ -971,7 +971,7 @@ pub struct LocalDecl {
     /// payload pointer beside that read and every index through the local
     /// goes through it, rather than through a header that a call in the
     /// loop could have replaced as far as LLVM can tell. Only
-    /// `rc::apply_frozen_facts` sets it, and only where `rc::hoist_stable_loads`
+    /// `facts::apply_frozen_facts` sets it, and only where `facts::hoist_stable_loads`
     /// put the read at entry.
     pub frozen_of: Option<String>,
     /// The local holds a heap cell: a variable a closure captured and something
@@ -982,7 +982,7 @@ pub struct LocalDecl {
     /// Every read of it is volatile, so it stays a stack slot LLVM does not
     /// promote, while a store nothing can read before the next is still one
     /// LLVM may sink out of a loop: what a landing pad reads a double
-    /// through, see `rc::pin_handler_doubles`.
+    /// through, see `own::unwind::pin_handler_doubles`.
     pub pinned: bool,
     /// The flag saying whether this local owns what it holds, where some of
     /// its definitions are borrows of a parameter and others are values of
@@ -2635,4 +2635,65 @@ pub(crate) fn cycles(body: &Body) -> Vec<Vec<BlockId>> {
         }
     }
     out
+}
+
+/// Each block's immediate dominator, by Cooper, Harvey and Kennedy's
+/// iteration over reverse postorder. The entry and an unreachable block
+/// answer `None`.
+pub fn immediate_dominators(body: &Body) -> Vec<Option<BlockId>> {
+    let n = body.blocks.len();
+    let order = body.rpo();
+    let mut index = vec![usize::MAX; n];
+    for (i, &b) in order.iter().enumerate() {
+        index[b as usize] = i;
+    }
+    let preds = body.predecessors();
+    let mut idom: Vec<Option<BlockId>> = vec![None; n];
+    idom[ENTRY as usize] = Some(ENTRY);
+    let intersect = |idom: &[Option<BlockId>], mut a: BlockId, mut b: BlockId| -> BlockId {
+        while a != b {
+            while index[a as usize] > index[b as usize] {
+                a = idom[a as usize].unwrap_or(ENTRY);
+            }
+            while index[b as usize] > index[a as usize] {
+                b = idom[b as usize].unwrap_or(ENTRY);
+            }
+        }
+        a
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in order.iter().skip(1) {
+            let mut new: Option<BlockId> = None;
+            for &p in preds.get(&b).map(|v| v.as_slice()).unwrap_or(&[]) {
+                if idom[p as usize].is_none() || index[p as usize] == usize::MAX {
+                    continue;
+                }
+                new = Some(match new {
+                    None => p,
+                    Some(cur) => intersect(&idom, p, cur),
+                });
+            }
+            if new.is_some() && idom[b as usize] != new {
+                idom[b as usize] = new;
+                changed = true;
+            }
+        }
+    }
+    idom[ENTRY as usize] = None;
+    idom
+}
+
+/// Whether block `a` dominates block `b`, given `immediate_dominators`.
+pub fn dominates(idom: &[Option<BlockId>], a: BlockId, mut b: BlockId) -> bool {
+    loop {
+        if a == b {
+            return true;
+        }
+        match idom[b as usize] {
+            Some(up) => b = up,
+            None => return false,
+        }
+    }
 }

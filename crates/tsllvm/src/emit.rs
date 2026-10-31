@@ -1691,7 +1691,7 @@ impl<'a> Emitter<'a> {
         if self.has_pads {
             let _ = writeln!(entry, "  {EH_SLOT} = alloca {{ ptr, i32 }}");
         }
-        // A block nothing reaches has been emptied by `rc::finish_unwind_edges`,
+        // A block nothing reaches has been emptied by `own::unwind::finish_unwind_edges`,
         // so skipping it drops no code and nothing can branch to it: every
         // reference to one is in another unreachable block, which goes too.
         let reachable: HashSet<BlockId> = b.rpo().into_iter().collect();

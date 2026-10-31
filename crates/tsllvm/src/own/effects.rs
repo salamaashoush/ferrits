@@ -59,6 +59,9 @@ pub enum ElemKey {
 pub enum FieldKey {
     Class(String, u32),
     Layout(u32),
+    /// A closure environment's slot. No structural type widens one, so it is
+    /// never the same memory as a record's field of the same index.
+    Env(u32),
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
@@ -256,6 +259,7 @@ impl Effects {
                 Some(d) => FieldKey::Class(d.clone(), index),
                 None => FieldKey::Class(self.root_of(c), index),
             },
+            FieldOwner::Env(_) => FieldKey::Env(index),
             _ => FieldKey::Layout(index),
         }
     }
@@ -411,7 +415,7 @@ impl Effects {
             .by_name
             .get(name)
             .or_else(|| name.strip_suffix(".thunk").and_then(|f| self.by_name.get(f)))
-            .or_else(|| name.strip_suffix(crate::rc::returns::SUFFIX).and_then(|f| self.by_name.get(f)))
+            
         {
             return s.clone();
         }
