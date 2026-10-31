@@ -1042,23 +1042,69 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis
             w.leave(&answered);
             let gone = w.gone();
             let live_out = crate::mir::live_out_sets(body);
+            let framed: HashSet<Node> = body
+                .blocks
+                .iter()
+                .enumerate()
+                .flat_map(|(b, blk)| {
+                    blk.stmts.iter().enumerate().filter_map(move |(i, st)| match &st.kind {
+                        StmtKind::Assign(_, RValue::New { on_stack: true, .. } | RValue::Object { on_stack: true, .. }) => {
+                            Some(Node::Site(b as BlockId, i))
+                        }
+                        _ => None,
+                    })
+                })
+                .collect();
             let mut claimed: HashSet<Node> = HashSet::default();
             let mut chosen = Vec::new();
             for site in call_sites(body) {
                 let bare = site.callee.trim_start_matches('@');
                 let Some(&fi) = index.get(bare) else { continue };
                 let Some(s) = sums.get(bare) else { continue };
-                if !regionable(&bodies[fi]) || !s.fresh || s.fills.iter().any(|f| *f) {
+                let fills_any = s.fills.iter().any(|f| *f);
+                if !regionable(&bodies[fi]) || !(s.fresh || fills_any) {
                     continue;
                 }
                 let at = site.at;
                 if gone.contains(&at) {
                     continue;
                 }
-                if w.edges.iter().any(|&(held, holder)| held == at && holder != at.inside() && holder != at) {
+                let site_args: Vec<Operand> = match site.stmt {
+                    Some(i) => match &body.blocks[site.block as usize].stmts[i].kind {
+                        StmtKind::Assign(_, RValue::Call { args, .. }) | StmtKind::Eval(RValue::Call { args, .. }) => args.clone(),
+                        _ => continue,
+                    },
+                    None => match &body.blocks[site.block as usize].term {
+                        Term::Call { args, .. } => args.clone(),
+                        _ => continue,
+                    },
+                };
+                // What it fills has to be this frame's own objects, which die
+                // with the locals naming them and so join the graph.
+                let mut frames_filled: HashSet<Node> = HashSet::default();
+                let mut fills_ok = true;
+                for (j, a) in site_args.iter().enumerate() {
+                    if !Summary::flag(&s.fills, j) {
+                        continue;
+                    }
+                    let ns = w.of(a);
+                    if ns.is_empty() || !ns.iter().all(|n| framed.contains(n) && !gone.contains(n)) {
+                        fills_ok = false;
+                    }
+                    frames_filled.extend(ns);
+                }
+                if !fills_ok {
                     continue;
                 }
-                let graph = graph_of(&w, at);
+                if w.edges.iter().any(|&(held, holder)| {
+                    held == at && holder != at.inside() && holder != at && !frames_filled.contains(&holder)
+                }) {
+                    continue;
+                }
+                let mut graph = graph_of(&w, at);
+                for &f in &frames_filled {
+                    graph.extend(graph_of(&w, f));
+                }
                 let tainted: Vec<LocalId> = (0..body.locals.len() as LocalId)
                     .filter(|l| w.pts.get(l).is_some_and(|v| v.iter().any(|n| graph.contains(n))))
                     .collect();
@@ -1070,7 +1116,21 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis
                 // A local still holding an earlier turn's graph where the call
                 // starts would outlive the region this turn replaces it with.
                 let live = live_at(body, &live_out, &site);
-                if tainted.iter().any(|l| live.contains(l)) {
+                let names_filled = |l: &LocalId| {
+                    w.pts.get(l).is_some_and(|v| !v.is_empty() && v.iter().all(|n| frames_filled.contains(n)))
+                };
+                if tainted.iter().any(|l| live.contains(l) && !names_filled(l)) {
+                    continue;
+                }
+                // A frame object it fills is made afresh before the call, with
+                // nothing from an earlier turn still live where it is made.
+                let fresh_frames = frames_filled.iter().all(|f| {
+                    let Node::Site(fb, fi) = *f else { return false };
+                    let at_frame = CallSite { block: fb, stmt: Some(fi), callee: String::new(), at: *f };
+                    let before = live_at(body, &live_out, &at_frame);
+                    !tainted.iter().any(|l| before.contains(l))
+                });
+                if !fresh_frames {
                     continue;
                 }
                 let args: Vec<Operand> = match site.stmt {
@@ -1083,7 +1143,9 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis
                         _ => continue,
                     },
                 };
-                if args.iter().any(|a| w.of(a).iter().any(|n| claimed.contains(n) || graph.contains(n))) {
+                if args.iter().enumerate().any(|(j, a)| {
+                    !Summary::flag(&s.fills, j) && w.of(a).iter().any(|n| claimed.contains(n) || graph.contains(n))
+                }) {
                     continue;
                 }
                 claimed.extend(graph);
