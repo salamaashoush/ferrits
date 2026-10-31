@@ -130,6 +130,9 @@ struct Collector {
   // The walk's work list, kept from one collection to the next so that once
   // it has grown to the graph's width a collection allocates nothing for it.
   TsTrace walk;
+  // The members of every group the marking walk could not doom on its own,
+  // still gray, for the survivors' walk to sort out.
+  TsTrace open;
 
   int finish_registered;
 };
@@ -290,7 +293,7 @@ static inline int followed(const struct Collector *k, const TsCounted *h) {
 
 // Whether a child is itself on the doomed list, which is what a doomed value's
 // release asks of each one: a doomed child gave up the reference the trial
-// decrement took, and every other child is still owed it, `collect_white`
+// decrement took, and every other child is still owed it, `restore_edges`
 // having given back the count the walk took from a live one. Doomed is gray,
 // a colour no value keeps once the scan is over and only a value the walk
 // followed ever has, so the colour is the whole answer. Asking whether the
@@ -549,6 +552,7 @@ static int mark_gray(struct Collector *k, TsCounted *root) {
   k->traced += k->doomed_len - first;
   for (size_t i = first; i < k->doomed_len; i++) set_colour(k->doomed[i], TS_GRAY);
   if (closed && live == 0) return 1;
+  for (size_t i = first; i < k->doomed_len; i++) tsi_trace_push(&k->open, k->doomed[i]);
   k->doomed_len = first;
   return 0;
 }
@@ -563,9 +567,9 @@ static inline void blacken(const struct Collector *k, TsCounted *h) {
   if (!k->young) h->kind = (int32_t)((uint32_t)h->kind | TS_OLD);
 }
 
-// Everything reachable from a value the scan found alive, given back the
-// count the trial decrement took. It runs from inside the scan and shares its
-// list, so it takes off only what it put on.
+// Everything reachable from a value still referenced from outside the walk,
+// given back the count the trial decrement took. It shares the work list, so
+// it takes off only what it put on.
 static void scan_black(struct Collector *k, TsCounted *root) {
   TsTrace *t = &k->walk;
   const size_t base = t->len;
@@ -581,27 +585,6 @@ static void scan_black(struct Collector *k, TsCounted *root) {
   }
 }
 
-static void scan_value(struct Collector *k, TsCounted *h) {
-  if (colour_of(h) != TS_GRAY) return;
-  if (h->rc > 0) {
-    scan_black(k, h);
-    return;
-  }
-  set_colour(h, TS_WHITE);
-  children(h, &k->walk);
-}
-
-static void scan(struct Collector *k, TsCounted *root) {
-  TsTrace *t = &k->walk;
-  scan_value(k, root);
-  while (t->len) {
-    TsCounted *c = trace_pop(t);
-    if (followed(k, c)) scan_value(k, c);
-  }
-}
-
-// A value left off the list keeps a colour the next collection would misread,
-// so a list that cannot grow stops the program, as the work list does.
 static void doom(struct Collector *k, TsCounted *h) {
   if (k->doomed_len == k->doomed_cap) {
     size_t want = k->doomed_cap ? k->doomed_cap * 2 : 256;
@@ -616,27 +599,14 @@ static void doom(struct Collector *k, TsCounted *h) {
   k->doomed[k->doomed_len++] = h;
 }
 
-static void doom_white(struct Collector *k, TsCounted *h) {
-  if (colour_of(h) != TS_WHITE || buffered(h)) return;
-  set_colour(h, TS_GRAY);
-  doom(k, h);
-  children(h, &k->walk);
-}
-
-// Every child of a doomed value is doomed too, or alive, and a live one gets
-// back the count the trial decrement took for this edge: the doomed value's
-// release lets go of it like any other reference. Leaving the count taken
-// instead was Bacon and Rajan's way, and it let a live child reach zero
-// through some other release in the same sweep while a doomed value still
-// held it, and then had to read its header to learn it was not doomed.
-static void collect_white(struct Collector *k, TsCounted *root) {
+// The counts a doomed value's trial decrement took from the survivors it
+// points at, given back.
+static void restore_edges(struct Collector *k, TsCounted *h) {
   TsTrace *t = &k->walk;
-  doom_white(k, root);
+  children(h, t);
   while (t->len) {
     TsCounted *c = trace_pop(t);
-    if (!followed(k, c)) continue;
-    doom_white(k, c);
-    if (colour_of(c) != TS_GRAY) c->rc++;
+    if (followed(k, c) && colour_of(c) != TS_GRAY) c->rc++;
   }
 }
 
@@ -777,13 +747,26 @@ static void collect(int full) {
   }
   k->roots_len = kept;
 
-  for (size_t i = 0; i < k->roots_len; i++) scan(k, k->roots[i]);
-
-  // Collect. The buffered flag comes off first, because `collect_white`
-  // refuses a buffered value: one still in the list is a root of this pass and
-  // its own turn has not come.
+  // What the open groups hold that is alive is everything a member still
+  // referenced from outside reaches: the trial decrement took every edge
+  // among the walked values, so a count above zero now is a reference from
+  // outside them. Blackening from those restores exactly the survivors, in
+  // whatever order the groups were met, and what stays gray is garbage.
+  for (size_t i = 0; i < k->open.len; i++) {
+    TsCounted *h = k->open.data[i];
+    if (colour_of(h) == TS_GRAY && h->rc > 0) scan_black(k, h);
+  }
   for (size_t i = 0; i < k->roots_len; i++) set_buffered(k->roots[i], 0);
-  for (size_t i = 0; i < k->roots_len; i++) collect_white(k, k->roots[i]);
+  const size_t open_from = k->doomed_len;
+  for (size_t i = 0; i < k->open.len; i++) {
+    TsCounted *h = k->open.data[i];
+    if (colour_of(h) == TS_GRAY) doom(k, h);
+  }
+  k->open.len = 0;
+  // A doomed value's edge to a survivor was trial-decremented and is owed
+  // back before anything is released, so the survivor's count is its own
+  // again when the doomed value lets go of it.
+  for (size_t i = open_from; i < k->doomed_len; i++) restore_edges(k, k->doomed[i]);
   // The old ones go back, still purple and buffered. The buffer held them
   // before, so it has the room.
   if (old_kept) memcpy(k->roots, k->old_roots, old_kept * sizeof *k->roots);
@@ -871,4 +854,7 @@ void tsi_cycle_finish(void) {
   free(cc.walk.data);
   cc.walk.data = NULL;
   cc.walk.len = cc.walk.cap = 0;
+  free(cc.open.data);
+  cc.open.data = NULL;
+  cc.open.len = cc.open.cap = 0;
 }
