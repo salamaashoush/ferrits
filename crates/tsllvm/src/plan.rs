@@ -1541,22 +1541,63 @@ fn mark_holders(body: &mut Body, r: LocalId) {
     }
 }
 
-/// What one region variant says about its members, for `seal`.
+/// What one body holding a region says about its members, for `seal`.
 struct Sealing {
+    name: String,
     placed: HashSet<Node>,
+    /// Objects in the body's frame, whose count is the persistent no-op as a
+    /// member's is.
+    frames: HashSet<Node>,
     calls: Vec<(Node, String)>,
+    /// Each call to a variant, with what it was handed: `None` for an
+    /// argument the walk cannot see, otherwise the values it may be, a
+    /// constant being none at all.
+    handed: Vec<Handed>,
+    /// Each string a helper keeps inside an object, by the objects it may
+    /// keep it in: a table's key is let go of by the table's release, which a
+    /// constant's is not.
+    kept_strings: Vec<(Vec<Node>, Constant)>,
     answers: Vec<Node>,
     edges: HashSet<(Node, Node)>,
     /// Objects something was stored into whose source the walk cannot see.
     unknown: HashSet<Node>,
-    sites: Vec<(Node, LocalId, crate::ty::Ty)>,
+    /// Each member that may need nothing released, with the types of what
+    /// it holds and whether it is a table keyed by strings.
+    sites: Vec<(Node, LocalId, Vec<crate::ty::Ty>, bool)>,
     params: Vec<Node>,
 }
 
-fn sealing(body: &Body, sums: &HashMap<String, Summary>) -> Sealing {
+/// A call to a variant: its name, what it was handed, and which of its
+/// arguments are constants.
+type Handed = (String, Vec<Option<Vec<Node>>>, Vec<Constant>);
+
+/// Whether a string handed on is a constant: written in the program, or a
+/// parameter every caller hands one.
+#[derive(Clone, Copy, PartialEq)]
+enum Constant {
+    Yes,
+    Param(u32),
+    No,
+}
+
+fn sealing(body: &Body, sums: &HashMap<String, Summary>, a: &Analysis) -> Sealing {
     let mut w = Walk::new(body, sums, true);
     w.settle();
-    let region = body.params.last().copied();
+    // The regions this body holds: the one a variant is handed last, and any
+    // it makes itself.
+    let mut regions: HashSet<LocalId> = HashSet::default();
+    if body.name.ends_with(REGION)
+        && let Some(r) = body.params.last()
+    {
+        regions.insert(*r);
+    }
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            if let StmtKind::Assign(Place::Local(l), RValue::Call { func: Callee::Runtime("ts_region_new"), .. }) = &st.kind {
+                regions.insert(*l);
+            }
+        }
+    }
     // A pointer carried as bits is a number to its type and an object to
     // whoever stores it, so a value defined that way is never known.
     let bits: HashSet<LocalId> = body
@@ -1578,13 +1619,37 @@ fn sealing(body: &Body, sums: &HashMap<String, Summary>) -> Sealing {
         },
     };
     let mut s = Sealing {
+        name: body.name.clone(),
         placed: HashSet::default(),
+        frames: HashSet::default(),
         calls: Vec::new(),
+        handed: Vec::new(),
+        kept_strings: Vec::new(),
         answers: w.answers.clone(),
         edges: w.edges.clone(),
         unknown: HashSet::default(),
         sites: Vec::new(),
         params: (0..body.params.len() as u32).flat_map(|j| [Node::Param(j), Node::ParamInside(j)]).collect(),
+    };
+    let field_types = |ty: &crate::ty::Ty| -> Option<Vec<crate::ty::Ty>> {
+        use crate::ty::Ty;
+        Some(match ty.inner() {
+            Ty::Class(c) => a.classes.get(c).map(|i| i.fields.iter().map(|f| f.ty.clone()).collect()).unwrap_or_default(),
+            Ty::Shape(s) => a.shapes.get(*s as usize).map(|i| i.fields.iter().map(|f| f.ty.clone()).collect()).unwrap_or_default(),
+            Ty::Array(e) | Ty::Set(e) | Ty::Dict(e) => vec![(**e).clone()],
+            // A table's string keys are checked where they are kept.
+            Ty::Map(k, v) if k.is_str() => vec![(**v).clone()],
+            Ty::Map(k, v) => vec![(**k).clone(), (**v).clone()],
+            _ => return None,
+        })
+    };
+    let string_keyed = |ty: &crate::ty::Ty| matches!(ty.inner(), crate::ty::Ty::Map(k, _) if k.is_str());
+    let constant = |o: &Operand| match o {
+        Operand::Const(_) => Constant::Yes,
+        _ => match o.local().and_then(|l| body.params.iter().position(|p| *p == l)) {
+            Some(j) => Constant::Param(j as u32),
+            None => Constant::No,
+        },
     };
     for (b, blk) in body.blocks.iter().enumerate() {
         for (i, st) in blk.stmts.iter().enumerate() {
@@ -1592,14 +1657,40 @@ fn sealing(body: &Body, sums: &HashMap<String, Summary>) -> Sealing {
             let StmtKind::Assign(place, rv) = &st.kind else { continue };
             match place {
                 Place::Local(l) => {
-                    if region.is_some() && body.locals[*l as usize].region == region && allocates(rv) {
+                    if matches!(
+                        rv,
+                        RValue::New { on_stack: true, .. }
+                            | RValue::Object { on_stack: true, .. }
+                            | RValue::Array { on_stack: true, .. }
+                            | RValue::Tuple { on_stack: true, .. }
+                    ) {
+                        s.frames.insert(n);
+                    }
+                    let in_region = body.locals[*l as usize].region.is_some_and(|r| regions.contains(&r));
+                    if in_region && allocates(rv) {
                         s.placed.insert(n);
-                        let ty = body.locals[*l as usize].ty.clone();
-                        s.sites.push((n, *l, ty));
+                        // A closure holds what its environment captured,
+                        // and a captured cell is a block of its own that its
+                        // release frees.
+                        let fields = match rv {
+                            RValue::Closure { env, .. } => env
+                                .iter()
+                                .map(|o| match o.local() {
+                                    Some(x) if body.locals[x as usize].boxed => None,
+                                    Some(x) => Some(body.locals[x as usize].ty.clone()),
+                                    None => Some(crate::ty::Ty::Void),
+                                })
+                                .collect(),
+                            _ => field_types(&body.locals[*l as usize].ty),
+                        };
+                        if let Some(fields) = fields {
+                            s.sites.push((n, *l, fields, string_keyed(&body.locals[*l as usize].ty)));
+                        }
                         let parts: Vec<&Operand> = match rv {
                             RValue::New { args, .. } => args.iter().collect(),
                             RValue::Object { fields, .. } => fields.iter().collect(),
                             RValue::Array { items, .. } => items.iter().collect(),
+                            RValue::Closure { env, .. } => env.iter().collect(),
                             _ => Vec::new(),
                         };
                         if !parts.iter().all(|o| known(o)) {
@@ -1621,18 +1712,49 @@ fn sealing(body: &Body, sums: &HashMap<String, Summary>) -> Sealing {
             }
         }
     }
+    let handed = |args: &[Operand]| -> Vec<Option<Vec<Node>>> {
+        args.iter()
+            .map(|o| match o {
+                Operand::Const(_) => Some(Vec::new()),
+                _ => {
+                    let v = w.of(o);
+                    let opaque = o.local().is_some_and(objectish_local) && v.is_empty();
+                    (!opaque).then_some(v)
+                }
+            })
+            .collect()
+    };
     for blk in &body.blocks {
         let mut visit = |func: &Callee, args: &[Operand]| match func {
             Callee::Runtime(name) => {
-                if let Some(r) = crate::rt::find(name)
-                    && let crate::rt::Keeps::Into(which) = r.own.keeps
+                let own = crate::rt::find(name).map_or(crate::rt::Own::DEFAULT, |r| r.own);
+                if let crate::rt::Keeps::Into(which) = own.keeps
                     && which.iter().any(|&j| args.get(j as usize).is_some_and(|a| !known(a)))
                     && let Some(first) = args.first()
                 {
                     s.unknown.extend(w.of(first).iter().flat_map(|h| [*h, h.inside()]));
                 }
+                let keeps = |j: usize| match own.keeps {
+                    crate::rt::Keeps::Any => true,
+                    crate::rt::Keeps::Nothing => false,
+                    crate::rt::Keeps::Into(which) => which.iter().any(|&k| k as usize == j),
+                };
+                if let Some(first) = args.first() {
+                    let holders = w.of(first);
+                    for (j, arg) in args.iter().enumerate().skip(1) {
+                        let is_str = match arg {
+                            Operand::Const(Const::Str(_)) => true,
+                            _ => arg.local().is_some_and(|l| body.locals[l as usize].ty.is_str()),
+                        };
+                        if is_str && keeps(j) {
+                            s.kept_strings.push((holders.clone(), constant(arg)));
+                        }
+                    }
+                }
             }
-            Callee::Static(_) => {}
+            Callee::Static(name) if name.trim_start_matches('@').ends_with(REGION) => {
+                s.handed.push((name.trim_start_matches('@').to_string(), handed(args), args.iter().map(constant).collect()));
+            }
             _ => {}
         };
         for st in &blk.stmts {
@@ -1652,64 +1774,129 @@ fn sealing(body: &Body, sums: &HashMap<String, Summary>) -> Sealing {
     s
 }
 
-/// Which region members hold only other members, so that freeing the region
-/// has nothing of theirs to release and registers no finaliser for them. A
-/// call to a variant counts as a member where every value that variant
-/// answers or leaves in an argument is one, which is a fixed point over the
-/// variants, started from every one of them pure: a variant that calls itself
-/// stays pure unless something else it does is not.
+/// Which region members hold only values whose release is nothing, so that
+/// freeing the region has nothing of theirs to release and registers no
+/// finaliser for them. Those values are members, objects in a frame,
+/// constants, what a call to a variant answers or leaves in an argument
+/// where every value that variant makes so is one, and a variant's parameter
+/// where every call of it hands one. The last two are a fixed point over the
+/// variants and their callers, started from all of it holding: a variant
+/// that calls itself keeps what it has unless something else it does breaks
+/// it.
 fn seal(bodies: &mut [Body], sums: &HashMap<String, Summary>, a: &Analysis) {
-    let vs: Vec<usize> = (0..bodies.len()).filter(|&i| bodies[i].name.ends_with(REGION)).collect();
-    if vs.is_empty() {
+    let holders: Vec<usize> = (0..bodies.len())
+        .filter(|&i| {
+            bodies[i].name.ends_with(REGION)
+                || bodies[i].blocks.iter().flat_map(|b| b.stmts.iter()).any(|st| {
+                    matches!(&st.kind, StmtKind::Assign(_, RValue::Call { func: Callee::Runtime("ts_region_new"), .. }))
+                })
+        })
+        .collect();
+    if holders.is_empty() {
         return;
     }
-    let facts: Vec<Sealing> = vs.iter().map(|&i| sealing(&bodies[i], sums)).collect();
-    let mut pure: HashMap<String, bool> = vs.iter().map(|&i| (bodies[i].name.clone(), true)).collect();
-    let ok = |f: &Sealing, pure: &HashMap<String, bool>, n: Node| {
-        f.placed.contains(&n) || f.calls.iter().any(|(at, c)| *at == n && pure.get(c).copied().unwrap_or(false))
+    let facts: Vec<Sealing> = holders.iter().map(|&i| sealing(&bodies[i], sums, a)).collect();
+    let variants: Vec<usize> = (0..facts.len()).filter(|&k| facts[k].name.ends_with(REGION)).collect();
+    let mut pure: HashMap<String, bool> = variants.iter().map(|&k| (facts[k].name.clone(), true)).collect();
+    // Which parameters of each variant every caller hands a member.
+    let mut member: HashMap<String, Vec<bool>> =
+        variants.iter().map(|&k| (facts[k].name.clone(), vec![true; facts[k].params.len() / 2])).collect();
+    // Only a variant some caller here calls has callers to ask.
+    let called: HashSet<&str> = facts.iter().flat_map(|f| f.handed.iter().map(|(c, _, _)| c.as_str())).collect();
+    for (name, flags) in member.iter_mut() {
+        if !called.contains(name.as_str()) {
+            flags.fill(false);
+        }
+    }
+    // Which string parameters every caller hands a constant.
+    let mut constant: HashMap<String, Vec<bool>> = member.clone();
+    let ok = |f: &Sealing, pure: &HashMap<String, bool>, member: &HashMap<String, Vec<bool>>, n: Node| {
+        f.placed.contains(&n)
+            || f.frames.contains(&n)
+            || f.calls.iter().any(|(at, c)| *at == n && pure.get(c).copied().unwrap_or(false))
+            || matches!(n, Node::Param(j) if member.get(&f.name).and_then(|m| m.get(j as usize)).copied().unwrap_or(false))
     };
     loop {
         let mut changed = false;
-        for (k, &vi) in vs.iter().enumerate() {
+        for &k in &variants {
             let f = &facts[k];
-            let name = &bodies[vi].name;
-            if !pure[name] {
+            if !pure[&f.name] {
                 continue;
             }
-            let answers = f.answers.iter().all(|&n| ok(f, &pure, n));
+            let answers = f.answers.iter().all(|&n| ok(f, &pure, &member, n));
             let fills = f.edges.iter().all(|&(held, holder)| {
-                !f.params.contains(&holder) || f.params.contains(&held) || ok(f, &pure, held)
+                !f.params.contains(&holder) || f.params.contains(&held) || ok(f, &pure, &member, held)
             }) && !f.params.iter().any(|p| f.unknown.contains(p));
             if !(answers && fills) {
-                pure.insert(name.clone(), false);
+                pure.insert(f.name.clone(), false);
                 changed = true;
+            }
+        }
+        for f in &facts {
+            for (callee, _, consts) in &f.handed {
+                let Some(flags) = constant.get(callee).cloned() else { continue };
+                for (j, c) in consts.iter().enumerate() {
+                    if !flags.get(j).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    let held = match c {
+                        Constant::Yes => true,
+                        Constant::Param(p) => constant.get(&f.name).and_then(|m| m.get(*p as usize)).copied().unwrap_or(false),
+                        Constant::No => false,
+                    };
+                    if !held {
+                        constant.get_mut(callee).expect("a variant's flags")[j] = false;
+                        changed = true;
+                    }
+                }
+            }
+            for (callee, args, _) in &f.handed {
+                let Some(flags) = member.get(callee).cloned() else { continue };
+                for (j, arg) in args.iter().enumerate() {
+                    if !flags.get(j).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    let held = arg.as_ref().is_some_and(|v| v.iter().all(|&n| ok(f, &pure, &member, n)));
+                    if !held {
+                        member.get_mut(callee).expect("a variant's flags")[j] = false;
+                        changed = true;
+                    }
+                }
             }
         }
         if !changed {
             break;
         }
     }
-    for (k, &vi) in vs.iter().enumerate() {
+    for (k, &bi) in holders.iter().enumerate() {
         let f = &facts[k];
         let mut sealed: Vec<LocalId> = Vec::new();
-        for (n, l, ty) in &f.sites {
-            let fields: Vec<crate::ty::Ty> = match ty.inner() {
-                crate::ty::Ty::Class(c) => a.classes.get(c).map(|i| i.fields.iter().map(|f| f.ty.clone()).collect()).unwrap_or_default(),
-                crate::ty::Ty::Shape(s) => a.shapes.get(*s as usize).map(|i| i.fields.iter().map(|f| f.ty.clone()).collect()).unwrap_or_default(),
-                crate::ty::Ty::Array(e) => vec![(**e).clone()],
-                _ => continue,
-            };
+        let constant_key = |c: &Constant| match c {
+            Constant::Yes => true,
+            Constant::Param(p) => constant.get(&f.name).and_then(|m| m.get(*p as usize)).copied().unwrap_or(false),
+            Constant::No => false,
+        };
+        for (n, l, fields, string_keyed) in &f.sites {
             let tracked = fields.iter().all(|t| !crate::mir::rc_managed(t) || objectish(t));
+            // Every string kept in it is a constant, which a table's key has
+            // to be for its release to have nothing to let go of.
+            let strings = f
+                .kept_strings
+                .iter()
+                .all(|(holders, c)| !holders.iter().any(|h| h == n || *h == n.inside()) || constant_key(c));
+            if *string_keyed && !strings {
+                continue;
+            }
             let inner = n.inside();
             let holds_members = f.edges.iter().all(|&(held, holder)| {
-                (holder != *n && holder != inner) || held == *n || held == inner || ok(f, &pure, held)
+                (holder != *n && holder != inner) || held == *n || held == inner || ok(f, &pure, &member, held)
             });
             if tracked && holds_members && !f.unknown.contains(n) && !f.unknown.contains(&inner) {
                 sealed.push(*l);
             }
         }
         for l in sealed {
-            bodies[vi].locals[l as usize].closed = true;
+            bodies[bi].locals[l as usize].closed = true;
         }
     }
 }

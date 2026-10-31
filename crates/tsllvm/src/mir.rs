@@ -1992,7 +1992,13 @@ impl std::fmt::Display for Body {
             let n = l.name.clone().unwrap_or_else(|| format!("_{i}"));
             let role = if self.params.contains(&(i as LocalId)) { "arg" } else { "let" };
             let cell = if l.boxed { " cell" } else { "" };
-            writeln!(f, "  {role} _{i}: {}{cell}   // {n}", l.ty)?;
+            let region = match l.region {
+                Some(r) if l.closed => format!(" in _{r} closed"),
+                Some(r) => format!(" in _{r}"),
+                None => String::new(),
+            };
+            let frame = if l.on_stack { " frame" } else { "" };
+            writeln!(f, "  {role} _{i}: {}{cell}{region}{frame}   // {n}", l.ty)?;
         }
         for (i, b) in self.blocks.iter().enumerate() {
             writeln!(f, "\nbb{i}:")?;
