@@ -173,7 +173,7 @@ pub struct Emitter<'a> {
     pub fn_meta: Vec<(String, crate::build::FnMeta)>,
     /// The layouts a cycle can pass through, and the identifier each carries.
     /// Empty for a program whose data cannot be cyclic, which is most of them.
-    pub cyclic: crate::cycle::Cyclic,
+    pub cyclic: crate::own::cycles::Cyclic,
     /// The witness tables the program needs. See `Builder::witness`.
     pub witnesses: std::collections::BTreeMap<String, crate::mir::WitnessTable>,
     /// Per view, the tables a value may be read through it with, by the
@@ -441,7 +441,7 @@ impl<'a> Emitter<'a> {
             frames: Vec::new(),
             fn_thunks: BTreeSet::new(),
             fn_meta: Vec::new(),
-            cyclic: crate::cycle::Cyclic::default(),
+            cyclic: crate::own::cycles::Cyclic::default(),
             witnesses: std::collections::BTreeMap::new(),
             views: std::collections::BTreeMap::new(),
             recasts: std::collections::BTreeMap::new(),
@@ -595,8 +595,8 @@ impl<'a> Emitter<'a> {
         self.env_representative = crate::mir::env_representatives(&self.envs);
         self.desc_types = described_types(bodies, self.a);
         self.function_properties = reaches_helper(bodies, |name| name.starts_with("ts_function_property_"));
-        self.cyclic = crate::cycle::analyse(
-            self.a, &self.envs, &self.desc_types, &self.witnesses, self.function_properties,
+        self.cyclic = crate::own::cycles::analyse(
+            self.a, bodies, &self.envs, &self.desc_types, &self.witnesses, self.function_properties,
         );
     }
 
@@ -5696,19 +5696,13 @@ impl<'a> Emitter<'a> {
         self.line(format!("ret ptr {dst}"));
     }
 
-    /// The `kind` word a closure over this environment is allocated with.
-    ///
-    /// One node stands for every closure in the cycle graph, because a slot of
-    /// function type says nothing about which lambda it holds. A particular
-    /// closure is in a cycle only through what it holds, though, which is its
-    /// environment and, in a program that gives functions properties, those.
-    /// One over an environment from which no closure is reachable, in a
-    /// program that gives none, is released by its count alone and never offered to the
-    /// collector, as a closure the runtime builds already is: a listener that
-    /// captures a counter is added and removed without the collector seeing it.
-    fn closure_kind_word(&self, env_shape: u32) -> Option<u32> {
-        let env = self.representative(&FieldOwner::Env(env_shape));
-        if !self.function_properties && !self.cyclic.env_reaches_closure(&env) {
+    /// The `kind` word a closure of this lambda is allocated with: the
+    /// closure layout's number where the lambda is in a cycle component, and
+    /// none otherwise, so a listener that captures a counter is added and
+    /// removed without the collector seeing it, as a closure the runtime
+    /// builds already is.
+    fn closure_kind_word(&self, func: &str) -> Option<u32> {
+        if !self.cyclic.closure_traced(func) {
             return None;
         }
         self.kind_word(&FieldOwner::Closure)
@@ -5770,17 +5764,9 @@ impl<'a> Emitter<'a> {
         let obj = self.t();
         self.line(format!("{obj} = getelementptr inbounds i8, ptr %h, i64 {TS_HDR}"));
         for (i, ty, cell) in fields {
-            // A cell is a node of its own where what it holds can be in a
-            // cycle, and the walk goes through it to that.
-            let child = if cell {
-                if !self.cyclic.traced_cell(&ty) {
-                    continue;
-                }
-                crate::cycle::CHILD_OBJECT
-            } else {
-                let Some(child) = self.cyclic.traced_child(&ty) else { continue };
-                child
-            };
+            // Only a field that can hold a member of this layout's own
+            // component: an edge out of it closes no cycle.
+            let Some(child) = self.cyclic.followed_child(owner, i, &ty, cell) else { continue };
             let fp = self.field_ptr(&obj, i, owner);
             let v = self.t();
             self.line(format!("{v} = load ptr, ptr {fp}"));
@@ -5791,7 +5777,7 @@ impl<'a> Emitter<'a> {
             self.line(format!("br i1 {null}, label %{skip}, label %{go}"));
             let _ = writeln!(self.body, "{go}:");
             let hdr = self.child_header(&v, child);
-            self.trace_push(&hdr, child & 3 == crate::cycle::CHILD_TAGGED, &skip);
+            self.trace_push(&hdr, child & 3 == crate::own::cycles::CHILD_TAGGED, &skip);
             let _ = writeln!(self.body, "{skip}:");
         }
         self.line("ret void");
@@ -5892,7 +5878,8 @@ impl<'a> Emitter<'a> {
         let obj = self.t();
         self.line(format!("{obj} = getelementptr inbounds i8, ptr %h, i64 {TS_HDR}"));
         for (i, ty, cell) in fields {
-            if !cell && self.cyclic.traced_child(&ty).is_some() {
+            let followed = self.cyclic.followed_child(owner, i, &ty, cell).is_some();
+            if !cell && followed {
                 // The one slot whose value decides rather than its type. A
                 // closure the compiler made carries a layout number and the
                 // trial decrement took its reference; one the runtime made,
@@ -5908,7 +5895,7 @@ impl<'a> Emitter<'a> {
             }
             // A cell the walk goes through is on the same list when doomed,
             // and the trial decrement already took this value's reference.
-            if cell && self.cyclic.traced_cell(&ty) {
+            if cell && followed {
                 let fp = self.field_ptr(&obj, i, owner);
                 let v = self.t();
                 self.line(format!("{v} = load ptr, ptr {fp}"));
@@ -5935,8 +5922,8 @@ impl<'a> Emitter<'a> {
     /// Decode the collector's child metadata without a runtime call. Tagged
     /// values use the same two bits per tag as `tsi_child_of` in the runtime.
     fn child_header(&mut self, value: &str, child: u32) -> String {
-        if child == crate::cycle::CHILD_HEAD { return value.to_string(); }
-        if child == crate::cycle::CHILD_OBJECT {
+        if child == crate::own::cycles::CHILD_HEAD { return value.to_string(); }
+        if child == crate::own::cycles::CHILD_OBJECT {
             let header = self.t();
             self.line(format!("{header} = getelementptr inbounds i8, ptr {value}, i64 -{TS_HDR}"));
             return header;
@@ -5988,7 +5975,7 @@ impl<'a> Emitter<'a> {
             (h, false)
         } else {
             let child = self.cyclic.traced_child(ty).expect("a potentially traced child");
-            (self.child_header(v, child), child & 3 == crate::cycle::CHILD_TAGGED)
+            (self.child_header(v, child), child & 3 == crate::own::cycles::CHILD_TAGGED)
         };
         if tagged {
             let none = self.t();
@@ -7975,7 +7962,7 @@ impl<'a> Emitter<'a> {
                 // what tells `ts_closure_drop` to offer it rather than free
                 // it. A closure the runtime builds carries neither, which is
                 // what makes it the case the release above has to ask about.
-                if let Some(k) = self.closure_kind_word(*env_shape) {
+                if let Some(k) = self.closure_kind_word(func) {
                     let kp = self.t();
                     self.line(format!("{kp} = getelementptr inbounds i8, ptr {clo}, i64 -4"));
                     self.line(format!("store i32 {k}, ptr {kp}"));
@@ -8057,7 +8044,7 @@ impl<'a> Emitter<'a> {
                 // The environment's release is named so that it is emitted:
                 // the founder stored it, and nothing else in this body may.
                 self.layout_drop(&FieldOwner::Env(*env_shape));
-                let kind = self.closure_kind_word(*env_shape).unwrap_or(0);
+                let kind = self.closure_kind_word(func).unwrap_or(0);
                 let sym = func.trim_start_matches('@');
                 self.rt_used("ts_closure_member");
                 let clo = self.t();

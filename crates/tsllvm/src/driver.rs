@@ -1345,7 +1345,11 @@ fn build_via_mir(
     e.used_str_index = b.str_index_used;
     e.fast_math = fast_math;
     e.rc_check = rc_check;
+    let tc = std::time::Instant::now();
     e.analyse_cycles(&bodies);
+    if phase {
+        eprintln!("  cycles: {} ms", tc.elapsed().as_millis());
+    }
     if std::env::var_os("TSLLVM_CYCLES").is_some() {
         eprintln!(
             "cyclic: {} candidate, {} traced",

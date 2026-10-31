@@ -436,7 +436,7 @@ fn expand_bodies(bodies: &mut [Body]) {
         .map(|(index, body)| (body.name.as_str(), index)).collect();
     let edges: Vec<Vec<usize>> = bodies.iter().map(|body|
         static_calls(body).filter_map(|name| names.get(name).copied()).collect()).collect();
-    let cyclic = crate::cycle::cyclic_nodes(&edges);
+    let cyclic = crate::own::cycles::cyclic_nodes(&edges);
     let mut pending = vec![0; bodies.len()];
     let mut callers = vec![Vec::new(); bodies.len()];
     for (caller, callees) in edges.iter().enumerate() {

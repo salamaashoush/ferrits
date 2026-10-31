@@ -17,7 +17,6 @@ pub mod features;
 mod fold;
 mod generators;
 pub mod coro;
-pub mod cycle;
 pub mod devirt;
 pub mod driver;
 pub mod forward;

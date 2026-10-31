@@ -1,0 +1,1643 @@
+//! Which layouts can hold a reference that comes back to them, and which of
+//! their fields a cycle can pass through.
+//!
+//! Reference counting frees everything except a cycle, and TypeScript makes
+//! them freely: a parent pointer, a listener capturing the emitter it was
+//! registered on, a stream's callback capturing its controller. Bacon and
+//! Rajan's collector in `runtime/cycle.c` finds those, and what it costs is
+//! decided here, once for the whole program.
+//!
+//! **The graph is over layouts, and a closure is a node per lambda.** A
+//! field's edges go to the layouts its type admits, a class reaching every
+//! subclass and a container what it holds. A slot of function type is the one
+//! place the type says nothing: which lambda is in it is a question about the
+//! whole program, and a graph that answers it with one closure node reaching
+//! every environment puts nearly every class of a server in one component. So
+//! function values are followed through the program, Steensgaard's way: every
+//! local, field, environment, container type and return that can hold a
+//! function is a class of a union-find, an assignment or a call unifies the
+//! two sides, and a class's lambdas are the closures made into it. That is
+//! linear in the program, which a subset-based points-to over library code
+//! full of `any` is not. A slot's edges are then the lambdas of its class, and
+//! a lambda's edge is its own environment.
+//!
+//! An `unknown` holds whatever was ever stored as one. That is one set rather
+//! than a class every typed position it touches joins: a function stored into
+//! an `unknown` adds to it, and a function read out of one reads all of it,
+//! without the typed slots on either side becoming one class with each other.
+//!
+//! **What comes out is three sets.** A layout in a strongly connected
+//! component of that graph, or on a self-loop, is a **candidate**: its release
+//! buffers it when the count does not reach zero. A field is **followed** by
+//! its layout's traversal only where it can hold a layout of the same
+//! component, because an edge leaving the component cannot close a cycle and
+//! what it points at is freed by counting once the cycle's members let go of
+//! it. A lambda's closures carry a layout number only where the lambda is in
+//! a component, so a listener that captures a counter is added and removed
+//! without the collector ever seeing it.
+//!
+//! **Imprecision here can only leak, never free something alive.** Trial
+//! deletion over any subset of the edges is sound as long as every phase of a
+//! collection walks the same subset: a reference the walk does not follow is,
+//! to the collector, a reference from outside, and keeps its target alive.
+//! The traversal, the restoring walk and the release of a doomed value all
+//! read `followed_child` here, so they agree by construction. A flow this
+//! analysis missed costs a cycle left uncollected, which `just leaks` and the
+//! conformance suite are there to catch.
+
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+
+use crate::infer::Analysis;
+use crate::mir::*;
+use crate::rt::{Answer, Keeps};
+use crate::ty::Ty;
+
+/// The layouts a cycle can pass through, and the identifier each one carries.
+#[derive(Default)]
+pub struct Cyclic {
+    /// The layout identifier written into a value's `kind` word, by layout.
+    /// A layout that is not here carries none and is never walked.
+    pub id: HashMap<FieldOwner, u32>,
+    /// The layouts a release has to offer to the collector, because they can
+    /// reach themselves. A subset of `id`'s keys.
+    pub candidate: HashSet<FieldOwner>,
+    /// One entry per identifier, in identifier order, holding the layout that
+    /// identifier names. `None` where the number is a shape index nothing
+    /// traced uses, the table being indexed by the same number a discriminated
+    /// union already writes into its `kind` word.
+    pub table: Vec<Option<FieldOwner>>,
+    /// The fields each layout's traversal follows, by the layout's index.
+    followed: HashSet<(FieldOwner, u32)>,
+    /// The lambdas whose closures carry the closure's layout number.
+    lambdas: HashSet<String>,
+    /// What `Analysis` holds about tuples and unions, carried here so that
+    /// asking where a field keeps its count needs nothing else.
+    tagged: HashMap<Ty, Vec<(Ty, crate::ty::SumSlot, u8)>>,
+    tuple_of: HashMap<Vec<Ty>, u32>,
+    union_members: HashMap<u32, Vec<FieldOwner>>,
+}
+
+impl Cyclic {
+    pub fn of(&self, owner: &FieldOwner) -> Option<u32> {
+        self.id.get(owner).copied()
+    }
+
+    pub fn is_candidate(&self, owner: &FieldOwner) -> bool {
+        self.candidate.contains(owner)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.id.is_empty()
+    }
+
+    /// Whether a closure of this lambda is one the walk goes through.
+    pub fn closure_traced(&self, func: &str) -> bool {
+        self.lambdas.contains(func.trim_start_matches('@'))
+    }
+
+    /// Whether the walk goes through a cell holding this type, which is
+    /// whether the cell has a number of its own.
+    pub fn traced_cell(&self, held: &Ty) -> bool {
+        self.id.contains_key(&FieldOwner::Cell(held.clone()))
+    }
+
+    /// Where field `index` of `owner` keeps its count, for the layout's
+    /// traversal, or `None` where the traversal does not follow it. The one
+    /// question every phase of a collection asks of a field, so the walk, the
+    /// restoring walk and the release of a doomed value cannot disagree.
+    pub fn followed_child(&self, owner: &FieldOwner, index: u32, ty: &Ty, cell: bool) -> Option<u32> {
+        if !self.followed.contains(&(owner.clone(), index)) {
+            return None;
+        }
+        if cell {
+            return self.traced_cell(ty).then_some(CHILD_OBJECT);
+        }
+        self.traced_child(ty)
+    }
+
+    /// Where a value of this type keeps its count, for the collector, or
+    /// `None` where the walk cannot follow one. This is what an array's
+    /// element operations carry: an array's traversal is its runtime's, and
+    /// follows every element it holds.
+    pub fn traced_child(&self, ty: &Ty) -> Option<u32> {
+        self.traced_child_at(ty, 0)
+    }
+
+    /// The same, `depth` containers in. A type that holds itself, a JSON
+    /// document's record of its own union, would recurse without end, so past
+    /// a bound the answer is the conservative one: traced.
+    fn traced_child_at(&self, ty: &Ty, depth: u32) -> Option<u32> {
+        if depth > 16 {
+            return Some(match ty.inner() {
+                Ty::Array(_) | Ty::Dict(_) | Ty::Map(..) | Ty::Set(_) => CHILD_HEAD,
+                _ => CHILD_OBJECT,
+            });
+        }
+        let traced_child = |t: &Ty| self.traced_child_at(t, depth + 1);
+        match ty.inner() {
+            Ty::Unknown | Ty::Sum(_) => {
+                let slots = self.tagged.get(ty.inner())?;
+                let mut encoding = CHILD_TAGGED;
+                for (member, slot, tag) in slots {
+                    let child = match slot {
+                        crate::ty::SumSlot::Desc => Some(CHILD_OBJECT),
+                        crate::ty::SumSlot::Ptr => traced_child(member),
+                        _ => None,
+                    };
+                    if let Some(child) = child {
+                        encoding |= child << (2 + 2 * u32::from(*tag));
+                    }
+                }
+                (encoding != CHILD_TAGGED).then_some(encoding)
+            }
+            // A class over an `EventTarget` is the target, whose count is its
+            // first field, and the walk goes through it to the registrations
+            // and to the block of the class's own fields. One over an `Event`
+            // is an event, which the walk does not go through.
+            Ty::Class(c) if let Some(native) = crate::own::table::native_base(c) => match native {
+                Ty::EventTarget => (self.id.contains_key(&FieldOwner::Closure)
+                    || self.id.contains_key(&FieldOwner::Class(c.clone())))
+                    .then_some(CHILD_HEAD),
+                _ => None,
+            },
+            Ty::Class(c) => self
+                .id
+                .contains_key(&FieldOwner::Class(c.clone()))
+                .then_some(CHILD_OBJECT),
+            Ty::Iface(_) => Some(CHILD_OBJECT),
+            Ty::Shape(i) => self
+                .id
+                .contains_key(&FieldOwner::Shape(*i))
+                .then_some(CHILD_OBJECT),
+            Ty::Tuple(_) | Ty::Union(_) => {
+                // Both are a layout behind a pointer, and which one is decided
+                // at run time. Traced when every layout they may be is.
+                self.tagged_all_traced(ty).then_some(CHILD_OBJECT)
+            }
+            Ty::Array(e) => traced_child(e).map(|_| CHILD_HEAD),
+            // A container is walked through only where what it holds can be:
+            // a record of strings reaches no layout, so no cycle passes
+            // through it.
+            Ty::Dict(e) | Ty::Set(e) => traced_child(e).map(|_| CHILD_HEAD),
+            Ty::Map(k, v) => (traced_child(k).is_some() || traced_child(v).is_some()).then_some(CHILD_HEAD),
+            // A closure is a block the compiler laid out too, and the walk
+            // goes through it to the environment behind it. Which closure a
+            // slot of function type holds is decided per lambda, so this is
+            // the one child whose header the trace has to ask about rather
+            // than assume: a closure no component holds, or one the runtime
+            // made, carries no number, and its release is what still has to
+            // let go of it.
+            Ty::Fn(_) => self
+                .id
+                .contains_key(&FieldOwner::Closure)
+                .then_some(CHILD_OBJECT),
+            // An `EventTarget` holds its registrations and each of those holds
+            // a closure, so the walk goes through one exactly as it goes
+            // through an array: the value is the runtime's own layout and its
+            // count is its first field. A web stream over a source or a sink
+            // the program wrote holds that object's functions the same way,
+            // and so does a socket's handle, whose callbacks are the socket's.
+            Ty::EventTarget
+            | Ty::ReadableStream(_)
+            | Ty::StreamController(_)
+            | Ty::WritableStream(_)
+            | Ty::WritableController
+            | Ty::StreamWrap => self
+                .id
+                .contains_key(&FieldOwner::Closure)
+                .then_some(CHILD_HEAD),
+            _ => None,
+        }
+    }
+
+    fn tagged_all_traced(&self, ty: &Ty) -> bool {
+        match ty.inner() {
+            Ty::Tuple(items) => self
+                .tuple_of
+                .get(items.as_slice())
+                .is_some_and(|i| self.id.contains_key(&FieldOwner::Tuple(*i))),
+            Ty::Union(u) => self
+                .union_members
+                .get(u)
+                .is_some_and(|ms| !ms.is_empty() && ms.iter().all(|m| self.id.contains_key(m))),
+            _ => false,
+        }
+    }
+}
+
+/// Mirrors `TS_CHILD_OBJECT` and `TS_CHILD_HEAD` in `runtime/rt.h`: whether a
+/// value's count is the eight bytes in front of it or its first field.
+pub const CHILD_OBJECT: u32 = 1;
+pub const CHILD_HEAD: u32 = 2;
+pub const CHILD_TAGGED: u32 = 3;
+
+/// A set of positions that may hold a function, by what they are: a field, a
+/// captured environment, what a container type holds, a cell, a body's
+/// answer, a module binding.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+enum Key {
+    Field(FieldOwner, u32),
+    Env(u32),
+    Contents(Ty),
+    Cell(Ty),
+    Ret(u32),
+    Global(String),
+}
+
+const NONE: u32 = u32::MAX;
+/// The class every loosely typed position is: whatever was stored as an
+/// `unknown`.
+const LOOSE: u32 = 0;
+
+/// A type whose values say nothing about which function they are.
+fn loose(ty: &Ty) -> bool {
+    matches!(ty.inner(), Ty::Unknown | Ty::Sum(_) | Ty::Iface(_) | Ty::Described)
+}
+
+fn fn_typed(ty: &Ty) -> bool {
+    matches!(ty.inner(), Ty::Fn(_))
+}
+
+/// The runtime's containers, which hold what a helper row says they keep.
+fn container(ty: &Ty) -> Option<Ty> {
+    match ty.inner() {
+        t @ (Ty::Array(_) | Ty::Dict(_) | Ty::Set(_) | Ty::Map(..) | Ty::Promise(_) | Ty::Iter(_)) => Some(t.clone()),
+        // A controller is its stream, so the two are one position: a
+        // source's `start(c)` that keeps `c` holds what the stream holds.
+        Ty::ReadableStream(_) | Ty::StreamController(_) => Some(Ty::ReadableStream(std::sync::Arc::new(Ty::Unknown))),
+        Ty::WritableStream(_) | Ty::WritableController => Some(Ty::WritableStream(std::sync::Arc::new(Ty::Unknown))),
+        t @ (Ty::EventTarget | Ty::StreamWrap) => Some(t.clone()),
+        _ => None,
+    }
+}
+
+/// A container of the runtime's that holds a program's functions rather
+/// than its values: a target's listeners, a stream's source and sink.
+fn holds_functions(ty: &Ty) -> bool {
+    matches!(
+        ty.inner(),
+        Ty::EventTarget
+            | Ty::ReadableStream(_)
+            | Ty::StreamController(_)
+            | Ty::WritableStream(_)
+            | Ty::WritableController
+            | Ty::StreamWrap
+    )
+}
+
+/// What a container type holds that can be a function: an array's element,
+/// a table's value.
+fn held(ty: &Ty) -> Option<Ty> {
+    match ty.inner() {
+        Ty::Array(e) | Ty::Dict(e) | Ty::Set(e) | Ty::Promise(e) | Ty::Iter(e) => Some((**e).clone()),
+        Ty::Map(_, v) => Some((**v).clone()),
+        _ => None,
+    }
+}
+
+/// The locals of a scalar type that carry a pointer as its bits: what a
+/// `ToBits` writes and what a `FromBits` reads.
+fn bits_locals(b: &Body) -> HashSet<LocalId> {
+    let mut out = HashSet::default();
+    for block in &b.blocks {
+        for st in &block.stmts {
+            if let StmtKind::Assign(p, rv) = &st.kind {
+                match rv {
+                    RValue::ToBits(_) => {
+                        if let Place::Local(l) = p {
+                            out.insert(*l);
+                        }
+                    }
+                    RValue::FromBits(Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)), _) => {
+                        out.insert(*l);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+struct ClosureCall {
+    callee: u32,
+    args: Vec<u32>,
+    dest: u32,
+}
+
+/// A helper handed functions it may call later with the other arguments.
+struct RuntimeCall {
+    fns: Vec<u32>,
+    args: Vec<u32>,
+}
+
+/// Which lambdas each position that can hold a function may hold, as a
+/// union-find over those positions.
+struct Funcs<'a> {
+    a: &'a Analysis,
+    bodies: &'a [Body],
+    by_name: HashMap<&'a str, u32>,
+    local_base: Vec<u32>,
+    local_elem: Vec<u32>,
+    parent: Vec<u32>,
+    rank: Vec<u8>,
+    /// At a class's root: the functions made into it, by number.
+    fns: Vec<Vec<u32>>,
+    /// At a class's root: it also holds whatever the loose class holds.
+    reads_loose: Vec<bool>,
+    /// Classes whose functions were stored as an `unknown`.
+    to_loose: Vec<u32>,
+    keys: HashMap<Key, u32>,
+    names: Vec<String>,
+    name_id: HashMap<String, u32>,
+    /// A function's captured environment, by its representative layout.
+    env_of: HashMap<u32, u32>,
+    closure_calls: Vec<ClosureCall>,
+    runtime_calls: Vec<RuntimeCall>,
+    bound: HashSet<(u32, u32)>,
+    slots: HashMap<(String, u32), Vec<String>>,
+    witness_entries: HashMap<u32, Vec<String>>,
+    declaring: HashMap<(String, u32), String>,
+    shape_group: Vec<u32>,
+    env_rep: Vec<u32>,
+}
+
+impl<'a> Funcs<'a> {
+    fn new(
+        a: &'a Analysis,
+        bodies: &'a [Body],
+        envs: &[Vec<EnvSlot>],
+        witnesses: &std::collections::BTreeMap<String, WitnessTable>,
+    ) -> Funcs<'a> {
+        let by_name = bodies.iter().enumerate().map(|(i, b)| (b.name.as_str(), i as u32)).collect();
+        let mut local_base = Vec::with_capacity(bodies.len());
+        let mut total = 0u32;
+        for b in bodies {
+            local_base.push(total);
+            total += b.locals.len() as u32;
+        }
+        let mut f = Funcs {
+            a,
+            bodies,
+            by_name,
+            local_base,
+            local_elem: vec![NONE; total as usize],
+            parent: Vec::new(),
+            rank: Vec::new(),
+            fns: Vec::new(),
+            reads_loose: Vec::new(),
+            to_loose: Vec::new(),
+            keys: HashMap::default(),
+            names: Vec::new(),
+            name_id: HashMap::default(),
+            env_of: HashMap::default(),
+            closure_calls: Vec::new(),
+            runtime_calls: Vec::new(),
+            bound: HashSet::default(),
+            slots: HashMap::default(),
+            witness_entries: HashMap::default(),
+            declaring: HashMap::default(),
+            shape_group: Vec::new(),
+            env_rep: env_representatives(envs),
+        };
+        let loose = f.fresh();
+        debug_assert_eq!(loose, LOOSE);
+        for (bi, b) in bodies.iter().enumerate() {
+            let bits = bits_locals(b);
+            for (li, d) in b.locals.iter().enumerate() {
+                let e = if bits.contains(&(li as LocalId)) { LOOSE } else { f.elem_of(&d.ty) };
+                f.local_elem[f.local_base[bi] as usize + li] = e;
+            }
+        }
+        f.tables(witnesses);
+        f
+    }
+
+    /// The class hierarchy's dispatch and declaring classes, and the
+    /// witnesses' entries.
+    fn tables(&mut self, witnesses: &std::collections::BTreeMap<String, WitnessTable>) {
+        let a = self.a;
+        for (class, info) in &a.classes {
+            for (slot, vslot) in info.vslots.iter().enumerate() {
+                let mut impls = Vec::new();
+                for k in &a.class_order {
+                    if !crate::infer::Infer::derives_from(a, k, class) {
+                        continue;
+                    }
+                    let Some(sub) = a.classes.get(k) else { continue };
+                    if sub.abstract_members.contains(vslot) {
+                        continue;
+                    }
+                    if let Some(symbol) = a.slot_impl(k, vslot) {
+                        impls.push(symbol.trim_start_matches('@').to_string());
+                    }
+                }
+                self.slots.insert((class.clone(), slot as u32 + 2), impls);
+            }
+            // The class that put a field where it is: a field three classes
+            // up is one position whichever class below it is read through.
+            for (i, fd) in info.fields.iter().enumerate() {
+                let mut by = class.clone();
+                for _ in 0..=a.classes.len() {
+                    let Some(base) = a.classes.get(&by).and_then(|c| c.base.clone()) else { break };
+                    if !a.classes.get(&base).and_then(|b| b.fields.get(i)).is_some_and(|g| g.name == fd.name) {
+                        break;
+                    }
+                    by = base;
+                }
+                self.declaring.insert((class.clone(), i as u32), by);
+            }
+        }
+        for table in witnesses.values() {
+            for (slot, entry) in table.entries.iter().enumerate() {
+                if let Some(e) = entry {
+                    self.witness_entries.entry(slot as u32).or_default().push(e.trim_start_matches('@').to_string());
+                }
+            }
+        }
+        // A shape, its twins and the layouts it widens to are one position
+        // per field: a slot of one may hold any of them, prefix-compatible.
+        let n = a.shapes.len() as u32;
+        let mut parent: Vec<u32> = (0..n).collect();
+        fn root(parent: &mut [u32], x: u32) -> u32 {
+            let mut r = x;
+            while parent[r as usize] != r {
+                r = parent[r as usize];
+            }
+            parent[x as usize] = r;
+            r
+        }
+        let pairs = a
+            .layout_twins
+            .iter()
+            .enumerate()
+            .flat_map(|(i, ts)| ts.iter().map(move |t| (i as u32, *t)))
+            .chain(a.widened.iter().flat_map(|(i, ws)| ws.iter().map(move |w| (*i, *w))));
+        for (x, y) in pairs {
+            if x < n && y < n {
+                let (rx, ry) = (root(&mut parent, x), root(&mut parent, y));
+                if rx != ry {
+                    parent[rx.max(ry) as usize] = rx.min(ry);
+                }
+            }
+        }
+        self.shape_group = (0..n).map(|i| root(&mut parent, i)).collect();
+    }
+
+    fn fresh(&mut self) -> u32 {
+        let n = self.parent.len() as u32;
+        self.parent.push(n);
+        self.rank.push(0);
+        self.fns.push(Vec::new());
+        self.reads_loose.push(false);
+        n
+    }
+
+    fn elem_of(&mut self, ty: &Ty) -> u32 {
+        if loose(ty) {
+            LOOSE
+        } else if fn_typed(ty) {
+            self.fresh()
+        } else {
+            NONE
+        }
+    }
+
+    fn find(&mut self, x: u32) -> u32 {
+        let mut r = x;
+        while self.parent[r as usize] != r {
+            r = self.parent[r as usize];
+        }
+        let mut x = x;
+        while self.parent[x as usize] != r {
+            let next = self.parent[x as usize];
+            self.parent[x as usize] = r;
+            x = next;
+        }
+        r
+    }
+
+    fn union(&mut self, x: u32, y: u32) {
+        let (mut x, mut y) = (self.find(x), self.find(y));
+        if x == y {
+            return;
+        }
+        if self.rank[x as usize] < self.rank[y as usize] {
+            std::mem::swap(&mut x, &mut y);
+        }
+        if self.rank[x as usize] == self.rank[y as usize] {
+            self.rank[x as usize] += 1;
+        }
+        self.parent[y as usize] = x;
+        let moved = std::mem::take(&mut self.fns[y as usize]);
+        let into = &mut self.fns[x as usize];
+        for m in moved {
+            if !into.contains(&m) {
+                into.push(m);
+            }
+        }
+        self.reads_loose[x as usize] |= self.reads_loose[y as usize];
+    }
+
+    /// A value held at `from` is now held at `to` as well.
+    fn flow(&mut self, to: u32, from: u32) {
+        if to == NONE || from == NONE || (to == LOOSE && from == LOOSE) {
+            return;
+        }
+        if to == LOOSE {
+            self.to_loose.push(from);
+        } else if from == LOOSE {
+            let r = self.find(to);
+            self.reads_loose[r as usize] = true;
+        } else {
+            self.union(to, from);
+        }
+    }
+
+    fn func(&mut self, name: &str) -> u32 {
+        let name = name.trim_start_matches('@');
+        if let Some(i) = self.name_id.get(name) {
+            return *i;
+        }
+        let i = self.names.len() as u32;
+        self.names.push(name.to_string());
+        self.name_id.insert(name.to_string(), i);
+        i
+    }
+
+    fn make(&mut self, at: u32, func: u32) {
+        let at = if at == NONE { LOOSE } else { at };
+        let r = self.find(at);
+        if !self.fns[r as usize].contains(&func) {
+            self.fns[r as usize].push(func);
+        }
+    }
+
+    fn key(&mut self, k: Key, ty: Option<&Ty>) -> u32 {
+        if let Some(e) = self.keys.get(&k) {
+            return *e;
+        }
+        let e = match ty {
+            Some(t) if loose(t) => LOOSE,
+            _ => self.fresh(),
+        };
+        self.keys.insert(k, e);
+        e
+    }
+
+    fn local(&self, b: usize, l: LocalId) -> u32 {
+        self.local_elem.get(self.local_base[b] as usize + l as usize).copied().unwrap_or(NONE)
+    }
+
+    fn field_ty(&self, owner: &FieldOwner, index: u32) -> Option<Ty> {
+        let pick = |fs: &[crate::infer::Field]| fs.get(index as usize).map(|f| f.ty.clone());
+        match owner {
+            FieldOwner::Class(c) => self.a.classes.get(c).and_then(|i| pick(&i.fields)),
+            FieldOwner::Shape(i) | FieldOwner::Tuple(i) => self.a.shapes.get(*i as usize).and_then(|s| pick(&s.fields)),
+            _ => None,
+        }
+    }
+
+    /// The position a field is, which every class below the one that
+    /// declared it shares.
+    fn field(&mut self, owner: &FieldOwner, index: u32) -> u32 {
+        let ty = self.field_ty(owner, index);
+        if ty.as_ref().is_some_and(|t| !loose(t) && !fn_typed(t)) {
+            return NONE;
+        }
+        let k = match owner {
+            FieldOwner::Class(c) => {
+                let by = self.declaring.get(&(c.clone(), index)).cloned().unwrap_or_else(|| c.clone());
+                Key::Field(FieldOwner::Class(by), index)
+            }
+            FieldOwner::Shape(i) | FieldOwner::Tuple(i) => {
+                Key::Field(FieldOwner::Shape(self.shape_group.get(*i as usize).copied().unwrap_or(*i)), index)
+            }
+            FieldOwner::Env(i) => Key::Env(self.env_rep.get(*i as usize).copied().unwrap_or(*i)),
+            other => Key::Field(other.clone(), index),
+        };
+        self.key(k, ty.as_ref())
+    }
+
+    fn contents(&mut self, ty: &Ty) -> u32 {
+        let Some(c) = container(ty) else { return NONE };
+        let held = held(&c);
+        if held.as_ref().is_some_and(|t| !loose(t) && !fn_typed(t)) {
+            return NONE;
+        }
+        self.key(Key::Contents(c), held.as_ref())
+    }
+
+    fn cell(&mut self, ty: &Ty) -> u32 {
+        if !loose(ty) && !fn_typed(ty) {
+            return NONE;
+        }
+        self.key(Key::Cell(ty.clone()), Some(ty))
+    }
+
+    fn ret(&mut self, b: u32) -> u32 {
+        let body = &self.bodies[b as usize];
+        if body.is_async || body.is_generator || body.returns_bits {
+            return LOOSE;
+        }
+        let ty = body.ret.0.clone();
+        if !loose(&ty) && !fn_typed(&ty) {
+            return NONE;
+        }
+        self.key(Key::Ret(b), Some(&ty))
+    }
+
+    fn local_ty(&self, b: usize, l: LocalId) -> Ty {
+        self.bodies[b].locals[l as usize].ty.clone()
+    }
+
+    fn place(&mut self, b: usize, p: &Place) -> u32 {
+        match p {
+            Place::Local(l) => self.local(b, *l),
+            Place::Field { owner, index, .. } => self.field(owner, *index),
+            Place::Index { base, .. } => {
+                let ty = self.local_ty(b, *base);
+                self.contents(&ty)
+            }
+            Place::Cell(l) => {
+                let d = &self.bodies[b].locals[*l as usize];
+                match d.borrows {
+                    Some(c) if !d.cell => {
+                        let ty = self.local_ty(b, c);
+                        self.contents(&ty)
+                    }
+                    _ => {
+                        let ty = d.ty.clone();
+                        self.cell(&ty)
+                    }
+                }
+            }
+            Place::Global(name) => self.key(Key::Global(name.clone()), None),
+        }
+    }
+
+    fn place_ty(&self, b: usize, p: &Place) -> Ty {
+        match p {
+            Place::Local(l) | Place::Cell(l) => self.local_ty(b, *l),
+            Place::Field { owner, index, .. } => self.field_ty(owner, *index).unwrap_or(Ty::Unknown),
+            _ => Ty::Unknown,
+        }
+    }
+
+    fn operand(&mut self, b: usize, op: &Operand) -> u32 {
+        match op {
+            Operand::Copy(p) | Operand::Move(p) => self.place(b, p),
+            Operand::Const(Const::FnRef(name)) => {
+                let e = self.fresh();
+                let f = self.func(name);
+                self.make(e, f);
+                e
+            }
+            Operand::Const(_) => NONE,
+        }
+    }
+
+    fn operand_ty(&self, b: usize, op: &Operand) -> Ty {
+        match op {
+            Operand::Copy(p) | Operand::Move(p) => self.place_ty(b, p),
+            _ => Ty::Unknown,
+        }
+    }
+
+    fn bind(&mut self, args: &[u32], dest: u32, callee: u32, offset: usize) {
+        let body = &self.bodies[callee as usize];
+        let params: Vec<u32> = body.params.iter().map(|p| self.local(callee as usize, *p)).collect();
+        for (k, arg) in args.iter().enumerate() {
+            if let Some(p) = params.get(k + offset) {
+                self.flow(*p, *arg);
+            }
+        }
+        let ret = self.ret(callee);
+        self.flow(dest, ret);
+    }
+
+    fn rvalue(&mut self, b: usize, rv: &RValue, dst: u32, dst_ty: &Ty) {
+        match rv {
+            RValue::Use(op)
+            | RValue::Cast { val: op, .. }
+            | RValue::ViewOf { value: op, .. }
+            | RValue::Recast { value: op, .. }
+            | RValue::IfaceIdentity(op)
+            | RValue::SumNew { value: op, .. }
+            | RValue::SumGet { value: op, .. }
+            | RValue::SumRetag { value: op, .. }
+            | RValue::IfaceNew { value: op, .. }
+            | RValue::Box(op, _)
+            | RValue::Unbox(op, _)
+            | RValue::FromBits(op, _)
+            | RValue::ToBits(op) => {
+                let s = self.operand(b, op);
+                self.flow(dst, s);
+            }
+            RValue::Load(p) => {
+                let s = self.place(b, p);
+                self.flow(dst, s);
+            }
+            RValue::New { class, args, ctor: true, .. } => {
+                let mut nodes = vec![NONE];
+                for x in args {
+                    nodes.push(self.operand(b, x));
+                }
+                if let Some(c) = self.by_name.get(format!("ts.{class}.ctor").as_str()).copied() {
+                    self.bind(&nodes, NONE, c, 0);
+                }
+            }
+            RValue::Array { elem, items, .. } => {
+                let c = self.contents(&Ty::Array(std::sync::Arc::new(elem.clone())));
+                for x in items {
+                    let s = self.operand(b, x);
+                    self.flow(c, s);
+                }
+            }
+            RValue::Object { shape, fields, .. } => {
+                for (k, x) in fields.iter().enumerate() {
+                    let key = self.field(&FieldOwner::Shape(*shape), k as u32);
+                    let s = self.operand(b, x);
+                    self.flow(key, s);
+                }
+            }
+            RValue::Tuple { shape, items, .. } => {
+                for (k, x) in items.iter().enumerate() {
+                    let key = self.field(&FieldOwner::Tuple(*shape), k as u32);
+                    let s = self.operand(b, x);
+                    self.flow(key, s);
+                }
+            }
+            RValue::Closure { func, env, env_shape, kind, .. } => {
+                let f = self.func(func);
+                let rep = self.env_rep.get(*env_shape as usize).copied().unwrap_or(*env_shape);
+                if !env.is_empty() || matches!(kind, ClosureKind::Class | ClosureKind::Founder) {
+                    self.env_of.insert(f, rep);
+                }
+                self.make(dst, f);
+                let key = self.key(Key::Env(rep), None);
+                // A class constructor's environment names the constructor in
+                // its first slot, and a family's names each member, written
+                // by the emitter rather than captured.
+                if matches!(kind, ClosureKind::Class | ClosureKind::Founder) {
+                    self.make(key, f);
+                }
+                for x in env {
+                    let s = self.operand(b, x);
+                    self.flow(key, s);
+                }
+            }
+            RValue::Member { func, env_shape, .. } => {
+                let f = self.func(func);
+                let rep = self.env_rep.get(*env_shape as usize).copied().unwrap_or(*env_shape);
+                self.env_of.insert(f, rep);
+                self.make(dst, f);
+                let key = self.key(Key::Env(rep), None);
+                self.make(key, f);
+            }
+            RValue::NewCell(op) => {
+                let c = self.cell(dst_ty);
+                let s = self.operand(b, op);
+                self.flow(c, s);
+            }
+            RValue::Call { func, args } => self.call(b, func, args, dst, dst_ty),
+            _ => {}
+        }
+    }
+
+    fn call(&mut self, b: usize, func: &Callee, args: &[Operand], dest: u32, dest_ty: &Ty) {
+        let nodes: Vec<u32> = args.iter().map(|x| self.operand(b, x)).collect();
+        let by_name = |s: &Self, n: &str| s.by_name.get(n.trim_start_matches('@')).copied();
+        match func {
+            Callee::Static(name) => match by_name(self, name) {
+                Some(t) => self.bind(&nodes, dest, t, 0),
+                None => {
+                    if let Some(row) = crate::rt::find(name.trim_start_matches('@')) {
+                        self.helper(b, args, &nodes, dest, dest_ty, row.own);
+                    }
+                }
+            },
+            Callee::Virtual { class, slot, .. } => {
+                for name in self.slots.get(&(class.clone(), *slot)).cloned().unwrap_or_default() {
+                    if let Some(t) = by_name(self, &name) {
+                        self.bind(&nodes, dest, t, 0);
+                    }
+                }
+            }
+            Callee::Bound { slot, .. } => {
+                for name in self.witness_entries.get(slot).cloned().unwrap_or_default() {
+                    if let Some(t) = by_name(self, &name) {
+                        self.bind(&nodes, dest, t, 1);
+                    }
+                }
+            }
+            Callee::Lambda { func, .. } => {
+                if let Some(t) = by_name(self, func) {
+                    self.bind(&nodes, dest, t, 1);
+                }
+            }
+            Callee::Closure(op) => {
+                let callee = self.operand(b, op);
+                if callee != NONE {
+                    self.closure_calls.push(ClosureCall { callee, args: nodes, dest });
+                }
+            }
+            Callee::Runtime(name) => {
+                let own = crate::rt::find(name).map_or(crate::rt::Own::DEFAULT, |r| r.own);
+                self.helper(b, args, &nodes, dest, dest_ty, own);
+            }
+            Callee::Intrinsic(..) | Callee::Foreign { .. } => {}
+        }
+    }
+
+    /// A helper call, read through its row: what it keeps goes into the
+    /// containers it was handed, what it answers comes out of them, and a
+    /// function it was handed it may call with the rest.
+    /// The positions an object of this type keeps its functions in.
+    fn methods(&mut self, ty: &Ty) -> Vec<u32> {
+        let fields: Vec<(FieldOwner, usize)> = match ty.inner() {
+            Ty::Shape(i) => self.a.shapes.get(*i as usize).map_or(Vec::new(), |s| (0..s.fields.len()).map(|k| (FieldOwner::Shape(*i), k)).collect()),
+            Ty::Class(c) => self.a.classes.get(c).map_or(Vec::new(), |s| (0..s.fields.len()).map(|k| (FieldOwner::Class(c.clone()), k)).collect()),
+            _ => Vec::new(),
+        };
+        let fns: Vec<(FieldOwner, usize)> =
+            fields.into_iter().filter(|(o, k)| self.field_ty(o, *k as u32).is_some_and(|t| fn_typed(&t))).collect();
+        fns.into_iter().map(|(o, k)| self.field(&o, k as u32)).collect()
+    }
+
+    fn helper(&mut self, b: usize, args: &[Operand], nodes: &[u32], dest: u32, dest_ty: &Ty, own: crate::rt::Own) {
+        let a = self.a;
+        let tys: Vec<Ty> = args
+            .iter()
+            .map(|x| match self.operand_ty(b, x) {
+                Ty::Class(c) if crate::infer::Infer::native_of(a, &c) == Some(Ty::EventTarget) => Ty::EventTarget,
+                t => t,
+            })
+            .collect();
+        let held: Vec<u32> = tys.iter().map(|t| self.contents(t)).collect();
+        let keeps = |i: usize| match own.keeps {
+            Keeps::Any => true,
+            Keeps::Nothing => false,
+            Keeps::Into(list) => list.iter().any(|k| *k as usize == i),
+        };
+        for (c, held_c) in held.iter().enumerate() {
+            if *held_c == NONE || (matches!(own.keeps, Keeps::Into(_)) && c != 0) {
+                continue;
+            }
+            for (j, arg) in nodes.iter().enumerate() {
+                if j != c && keeps(j) {
+                    self.flow(*held_c, *arg);
+                }
+            }
+        }
+        // A container the helper makes holds what it keeps, and one that
+        // holds functions holds an object's methods rather than the object:
+        // `new ReadableStream({ start, pull })` keeps the two closures.
+        let made = match own.answers {
+            Answer::Fresh | Answer::From(_) => self.contents(dest_ty),
+            _ => NONE,
+        };
+        for (c, held_c) in held.iter().enumerate().map(|(c, h)| (Some(c), *h)).chain(std::iter::once((None, made))) {
+            let ty = match c {
+                Some(c) => tys[c].clone(),
+                None => dest_ty.clone(),
+            };
+            if held_c == NONE {
+                continue;
+            }
+            for (j, arg) in nodes.iter().enumerate() {
+                if Some(j) == c || !keeps(j) {
+                    continue;
+                }
+                if c.is_none() {
+                    self.flow(held_c, *arg);
+                }
+                if holds_functions(&ty) {
+                    for m in self.methods(&tys[j]) {
+                        self.flow(held_c, m);
+                    }
+                }
+            }
+        }
+        match own.answers {
+            Answer::Arg(i) | Answer::Slot(i) => {
+                if let Some(arg) = nodes.get(i as usize) {
+                    self.flow(dest, *arg);
+                }
+            }
+            Answer::Fresh | Answer::From(_) => {
+                for (c, held_c) in held.iter().enumerate() {
+                    let reads = match own.answers {
+                        Answer::From(k) => k as usize == c,
+                        _ => true,
+                    };
+                    if reads && *held_c != NONE {
+                        self.flow(dest, *held_c);
+                    }
+                }
+            }
+        }
+        let fns: Vec<u32> = nodes.iter().zip(&tys).filter(|(_, t)| fn_typed(t)).map(|(n, _)| *n).collect();
+        if !fns.is_empty() {
+            self.runtime_calls.push(RuntimeCall { fns, args: nodes.to_vec() });
+        }
+    }
+
+    fn read(&mut self) {
+        for (b, body) in self.bodies.iter().enumerate() {
+            for block in &body.blocks {
+                for st in &block.stmts {
+                    match &st.kind {
+                        StmtKind::Assign(p, rv) => {
+                            let ty = self.place_ty(b, p);
+                            let dst = self.place(b, p);
+                            self.rvalue(b, rv, dst, &ty);
+                        }
+                        StmtKind::Eval(rv) => self.rvalue(b, rv, NONE, &Ty::Unknown),
+                        _ => {}
+                    }
+                }
+                match &block.term {
+                    Term::Call { func, args, dest, .. } => {
+                        let dst = dest.as_ref().map_or(NONE, |p| self.place(b, p));
+                        let ty = dest.as_ref().map_or(Ty::Void, |p| self.place_ty(b, p));
+                        self.call(b, func, args, dst, &ty);
+                    }
+                    Term::Await { dest: Some(p), .. } => {
+                        let dst = self.place(b, p);
+                        self.flow(dst, LOOSE);
+                    }
+                    Term::Return(Some(op)) => {
+                        let ret = self.ret(b as u32);
+                        let s = self.operand(b, op);
+                        self.flow(ret, s);
+                    }
+                    Term::Yield { value: op, .. } | Term::Throw { value: op, .. } => {
+                        let s = self.operand(b, op);
+                        self.flow(LOOSE, s);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// What the loose class holds: every function stored as an `unknown`.
+    fn loose_fns(&mut self) -> Vec<u32> {
+        let root = self.find(LOOSE);
+        let mut out: Vec<u32> = self.fns[root as usize].clone();
+        let sources = self.to_loose.clone();
+        for s in sources {
+            let r = self.find(s);
+            for f in self.fns[r as usize].clone() {
+                if !out.contains(&f) {
+                    out.push(f);
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    fn fns_of(&mut self, e: u32, loose_fns: &[u32]) -> Vec<u32> {
+        if e == NONE {
+            return Vec::new();
+        }
+        if e == LOOSE {
+            return loose_fns.to_vec();
+        }
+        let r = self.find(e);
+        let mut out = self.fns[r as usize].clone();
+        if self.reads_loose[r as usize] {
+            out.extend_from_slice(loose_fns);
+            out.sort_unstable();
+            out.dedup();
+        }
+        out
+    }
+
+    /// The calls through a function value, to a fixed point: binding one
+    /// can bring more functions to another's callee.
+    fn settle(&mut self) {
+        loop {
+            let loose_fns = self.loose_fns();
+            let mut grew = false;
+            for i in 0..self.closure_calls.len() {
+                let callee = self.closure_calls[i].callee;
+                for f in self.fns_of(callee, &loose_fns) {
+                    let Some(t) = self.by_name.get(self.names[f as usize].as_str()).copied() else { continue };
+                    if !self.bound.insert((i as u32, t)) {
+                        continue;
+                    }
+                    grew = true;
+                    let (args, dest) = (self.closure_calls[i].args.clone(), self.closure_calls[i].dest);
+                    // A closure's entry takes its environment first.
+                    self.bind(&args, dest, t, 1);
+                }
+            }
+            let base = self.closure_calls.len() as u32;
+            for i in 0..self.runtime_calls.len() {
+                let fns = self.runtime_calls[i].fns.clone();
+                for e in fns {
+                    for f in self.fns_of(e, &loose_fns) {
+                        let Some(t) = self.by_name.get(self.names[f as usize].as_str()).copied() else { continue };
+                        if !self.bound.insert((base + i as u32, t)) {
+                            continue;
+                        }
+                        grew = true;
+                        let args = self.runtime_calls[i].args.clone();
+                        self.bind(&args, NONE, t, 1);
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+    }
+}
+
+/// A counted field by its index, its type, whether it is a cell, and the
+/// nodes it reaches.
+type FieldReach = (u32, Ty, bool, Vec<usize>);
+
+/// A node of the cycle graph: a layout, or the closures of one lambda.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+enum Node {
+    Layout(FieldOwner),
+    Lambda(u32),
+}
+
+struct Graph<'a, 'b> {
+    a: &'a Analysis,
+    f: &'b mut Funcs<'a>,
+    described: &'a [Ty],
+    receivers: HashMap<u32, Vec<Ty>>,
+    loose_fns: Vec<u32>,
+    lambdas: HashSet<u32>,
+    /// Each class and every class that derives from it.
+    descendants: HashMap<String, Vec<String>>,
+    memo: HashMap<(Ty, u32), Vec<Node>>,
+}
+
+impl Graph<'_, '_> {
+    /// The nodes a value of this type may be or hold, held at the position
+    /// `at` where it is a function.
+    fn reach(&mut self, t: &Ty, at: u32, out: &mut Vec<Node>, seen: &mut HashSet<(Ty, u32)>, depth: u32) {
+        // A type that holds itself, which a linked list is, would walk forever.
+        if depth > 24 || !seen.insert((t.clone(), at)) {
+            return;
+        }
+        let push = |n: Node, out: &mut Vec<Node>| {
+            if !out.contains(&n) {
+                out.push(n);
+            }
+        };
+        let a = self.a;
+        match t.inner() {
+            Ty::Unknown | Ty::Sum(_) => {
+                if let Some(members) = a.tagged_members(t.inner()) {
+                    for member in members {
+                        self.reach(&member, LOOSE, out, seen, depth + 1);
+                    }
+                }
+            }
+            Ty::Described => {
+                let described = self.described;
+                for member in described {
+                    self.reach(member, LOOSE, out, seen, depth + 1);
+                }
+            }
+            // The target reaches its registrations, as any target does, and
+            // the block of whichever class under this one was constructed.
+            // An event reaches nothing the walk can follow.
+            Ty::Class(c) if let Some(native) = crate::infer::Infer::native_of(a, c) => {
+                if native == Ty::EventTarget {
+                    let held = self.f.contents(&Ty::EventTarget);
+                    self.functions(held, out);
+                    for name in self.descendants.get(c).into_iter().flatten() {
+                        push(Node::Layout(FieldOwner::Class(name.clone())), out);
+                    }
+                }
+            }
+            Ty::Class(c) => {
+                for name in self.descendants.get(c).into_iter().flatten() {
+                    push(Node::Layout(FieldOwner::Class(name.clone())), out);
+                }
+            }
+            Ty::Iface(i) => {
+                // A witness owns its actual receiver, not fields of its view.
+                for receiver in self.receivers.get(i).cloned().unwrap_or_default() {
+                    self.reach(&receiver, LOOSE, out, seen, depth + 1);
+                }
+            }
+            Ty::Shape(i) => {
+                for twin in a.layout_twins.get(*i as usize).into_iter().flatten() {
+                    push(Node::Layout(FieldOwner::Shape(*twin)), out);
+                }
+                push(Node::Layout(FieldOwner::Shape(*i)), out);
+                // A structural slot can contain any recorded prefix-compatible
+                // allocation, including another index with the same fields.
+                for wider in a.widened.get(i).into_iter().flatten() {
+                    push(Node::Layout(FieldOwner::Shape(*wider)), out);
+                }
+            }
+            Ty::Tuple(items) => {
+                if let Some(i) = a.tuple_shape.get(items.as_slice()) {
+                    push(Node::Layout(FieldOwner::Tuple(*i)), out);
+                }
+                for x in items {
+                    self.reach(x, at, out, seen, depth + 1);
+                }
+            }
+            // A container owns what it holds, and a function in it is one of
+            // those its type's contents were ever handed.
+            Ty::Array(e) | Ty::Dict(e) | Ty::Set(e) => {
+                let held = self.f.contents(t);
+                self.reach(e, held, out, seen, depth + 1);
+            }
+            Ty::Map(key, value) => {
+                let held = self.f.contents(t);
+                self.reach(key, LOOSE, out, seen, depth + 1);
+                self.reach(value, held, out, seen, depth + 1);
+            }
+            Ty::Fn(_) => self.functions(at, out),
+            Ty::EventTarget
+            | Ty::ReadableStream(_)
+            | Ty::StreamController(_)
+            | Ty::WritableStream(_)
+            | Ty::WritableController
+            | Ty::StreamWrap => {
+                let held = self.f.contents(t);
+                self.functions(held, out);
+            }
+            Ty::Union(u) => {
+                if let Some(info) = a.unions.get(*u as usize) {
+                    for (_, owner) in &info.members {
+                        push(Node::Layout(owner.clone()), out);
+                    }
+                }
+            }
+            // Everything else the traversal cannot follow, so it is not an
+            // edge: leaving one out costs a cycle through it, and putting one
+            // in without a traversal would cost correctness.
+            _ => {}
+        }
+    }
+
+    /// The closures a position holding functions may hold.
+    fn functions(&mut self, at: u32, out: &mut Vec<Node>) {
+        let loose = std::mem::take(&mut self.loose_fns);
+        for f in self.f.fns_of(at, &loose) {
+            if self.lambdas.contains(&f) && !out.contains(&Node::Lambda(f)) {
+                out.push(Node::Lambda(f));
+            }
+        }
+        self.loose_fns = loose;
+    }
+
+    fn reach_field(&mut self, ty: &Ty, at: u32) -> Vec<Node> {
+        let at = if at == NONE || at == LOOSE { at } else { self.f.find(at) };
+        if let Some(hit) = self.memo.get(&(ty.clone(), at)) {
+            return hit.clone();
+        }
+        let mut out = Vec::new();
+        let mut seen = HashSet::default();
+        self.reach(ty, at, &mut out, &mut seen, 0);
+        self.memo.insert((ty.clone(), at), out.clone());
+        out
+    }
+}
+
+/// The functions followed, then the graph over what they found, then the
+/// components.
+pub fn analyse(
+    a: &Analysis,
+    bodies: &[Body],
+    envs: &[Vec<EnvSlot>],
+    described: &[Ty],
+    witnesses: &std::collections::BTreeMap<String, WitnessTable>,
+    function_properties: bool,
+) -> Cyclic {
+    let mut funcs = Funcs::new(a, bodies, envs, witnesses);
+    funcs.read();
+    funcs.settle();
+    let loose_fns = funcs.loose_fns();
+
+    let mut receivers: HashMap<u32, Vec<Ty>> = HashMap::default();
+    for table in witnesses.values() {
+        if let Some(view) = table.view {
+            receivers.entry(view).or_default().push(table.receiver.clone());
+        }
+    }
+    for types in receivers.values_mut() {
+        types.sort();
+        types.dedup();
+    }
+    // A closure is a node where its lambda is a body this program has; a
+    // function's address alone is nothing the collector walks.
+    let lambdas: HashSet<u32> = (0..funcs.names.len() as u32)
+        .filter(|f| funcs.by_name.get(funcs.names[*f as usize].as_str()).is_some_and(|b| bodies[*b as usize].env_shape.is_some()))
+        .collect();
+    let env_of = funcs.env_of.clone();
+    let names = funcs.names.clone();
+    let mut descendants: HashMap<String, Vec<String>> = HashMap::default();
+    for k in &a.class_order {
+        let mut c = Some(k.clone());
+        for _ in 0..=a.classes.len() {
+            let Some(name) = c else { break };
+            descendants.entry(name.clone()).or_default().push(k.clone());
+            c = a.classes.get(&name).and_then(|i| i.base.clone());
+        }
+    }
+    let mut g = Graph {
+        a,
+        f: &mut funcs,
+        described,
+        receivers,
+        loose_fns,
+        lambdas: lambdas.clone(),
+        descendants,
+        memo: HashMap::default(),
+    };
+
+    let mut nodes: Vec<Node> = Vec::new();
+    for c in &a.class_order {
+        nodes.push(Node::Layout(FieldOwner::Class(c.clone())));
+    }
+    for i in 0..a.shapes.len() as u32 {
+        nodes.push(Node::Layout(FieldOwner::Shape(i)));
+        nodes.push(Node::Layout(FieldOwner::Tuple(i)));
+    }
+    let reps = crate::mir::env_representatives(envs);
+    for (i, r) in reps.iter().enumerate() {
+        if *r == i as u32 {
+            nodes.push(Node::Layout(FieldOwner::Env(i as u32)));
+        }
+    }
+    let mut cells: Vec<Ty> = envs.iter().flatten().filter(|s| s.cell).map(|s| s.ty.clone()).collect();
+    cells.sort();
+    cells.dedup();
+    nodes.extend(cells.iter().map(|t| Node::Layout(FieldOwner::Cell(t.clone()))));
+    let mut ordered: Vec<u32> = lambdas.iter().copied().collect();
+    ordered.sort_unstable();
+    nodes.extend(ordered.iter().map(|f| Node::Lambda(*f)));
+    let index: HashMap<Node, usize> = nodes.iter().cloned().enumerate().map(|(i, n)| (n, i)).collect();
+
+    // Each node's edges, and for a layout what each counted field reaches.
+    let n = nodes.len();
+    let mut out: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut field_sets: Vec<Vec<FieldReach>> = vec![Vec::new(); n];
+    for x in 0..n {
+        let mut targets: Vec<Node> = Vec::new();
+        match nodes[x].clone() {
+            Node::Layout(owner @ FieldOwner::Env(r)) => {
+                let at = g.f.key(Key::Env(r), None);
+                for (i, ty, cell) in counted_fields(a, envs, &owner) {
+                    let reached = if cell {
+                        vec![Node::Layout(FieldOwner::Cell(ty.clone()))]
+                    } else {
+                        g.reach_field(&ty, at)
+                    };
+                    let ids: Vec<usize> = reached.iter().filter_map(|t| index.get(t).copied()).collect();
+                    targets.extend(reached);
+                    field_sets[x].push((i, ty, cell, ids));
+                }
+            }
+            Node::Layout(FieldOwner::Cell(t)) => {
+                let at = g.f.cell(&t);
+                let reached = g.reach_field(&t, at);
+                let ids: Vec<usize> = reached.iter().filter_map(|t| index.get(t).copied()).collect();
+                targets.extend(reached);
+                field_sets[x].push((0, t.clone(), false, ids));
+            }
+            Node::Layout(owner) => {
+                for (i, ty, cell) in counted_fields(a, envs, &owner) {
+                    let at = g.f.field(&owner, i);
+                    let reached = g.reach_field(&ty, at);
+                    let ids: Vec<usize> = reached.iter().filter_map(|t| index.get(t).copied()).collect();
+                    targets.extend(reached);
+                    field_sets[x].push((i, ty, cell, ids));
+                }
+            }
+            Node::Lambda(f) => {
+                if let Some(r) = env_of.get(&f) {
+                    targets.push(Node::Layout(FieldOwner::Env(*r)));
+                }
+                if function_properties {
+                    targets.extend(g.reach_field(&Ty::Unknown, LOOSE));
+                }
+            }
+        }
+        let mut ids: Vec<usize> = targets.iter().filter_map(|t| index.get(t).copied()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        out[x] = ids;
+    }
+    let comp = components(&out);
+    let cyclic: Vec<bool> = (0..n).map(|x| comp.size[comp.of[x]] > 1 || out[x].contains(&x)).collect();
+    let mut candidate: HashSet<FieldOwner> = HashSet::default();
+    let mut traced_lambdas: HashSet<String> = HashSet::default();
+    for (x, node) in nodes.iter().enumerate() {
+        if !cyclic[x] {
+            continue;
+        }
+        match node {
+            Node::Layout(o) => {
+                candidate.insert(o.clone());
+            }
+            Node::Lambda(f) => {
+                traced_lambdas.insert(names[*f as usize].clone());
+            }
+        }
+    }
+    if !traced_lambdas.is_empty() {
+        candidate.insert(FieldOwner::Closure);
+    }
+    // A candidate class makes its whole family one: an object is buffered by
+    // whichever release saw a count that did not reach zero, through its
+    // static type, and freed by whichever saw the last, through another.
+    let families: Vec<String> = candidate
+        .iter()
+        .filter_map(|o| match o {
+            FieldOwner::Class(c) => Some(c.clone()),
+            _ => None,
+        })
+        .collect();
+    for c in families {
+        let mut root = c;
+        while let Some(b) = a.classes.get(&root).and_then(|ci| ci.base.clone()) {
+            root = b;
+        }
+        for k in &a.class_order {
+            if crate::infer::Infer::derives_from(a, k, &root) {
+                candidate.insert(FieldOwner::Class(k.clone()));
+            }
+        }
+    }
+    let tagged = std::iter::once(Ty::Unknown)
+        .chain((0..a.sums.len() as u32).map(Ty::Sum))
+        .filter_map(|ty| a.tagged_slots(&ty).map(|slots| (ty, slots)))
+        .collect();
+    if candidate.is_empty() {
+        return Cyclic { tagged, ..Cyclic::default() };
+    }
+
+    // Which fields each traversal follows: those that may hold a node of the
+    // layout's own component.
+    let mut followed: HashSet<(FieldOwner, u32)> = HashSet::default();
+    let mut traced: HashSet<FieldOwner> = candidate.clone();
+    for x in 0..n {
+        if !cyclic[x] {
+            continue;
+        }
+        let owner = match &nodes[x] {
+            Node::Layout(o) => o.clone(),
+            Node::Lambda(f) => {
+                // The closure's traversal always goes on to its environment.
+                if let Some(r) = env_of.get(f) {
+                    traced.insert(FieldOwner::Env(*r));
+                }
+                continue;
+            }
+        };
+        for (i, ty, _, ids) in &field_sets[x] {
+            if !ids.iter().any(|t| cyclic[*t] && comp.of[*t] == comp.of[x]) {
+                continue;
+            }
+            followed.insert((owner.clone(), *i));
+            // A field of a tuple or a union type is followed only where every
+            // layout it may be carries a number, so those all do.
+            match ty.inner() {
+                Ty::Union(u) => {
+                    if let Some(info) = a.unions.get(*u as usize) {
+                        traced.extend(info.members.iter().map(|(_, m)| m.clone()));
+                    }
+                }
+                Ty::Tuple(items) => {
+                    if let Some(i) = a.tuple_shape.get(items.as_slice()) {
+                        traced.insert(FieldOwner::Tuple(*i));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // A shape keeps the number a discriminated union already writes into the
+    // `kind` word, so the tag and the trace table read the same field.
+    // Anything else takes a number past every shape.
+    let mut id: HashMap<FieldOwner, u32> = HashMap::default();
+    let mut next = a.layout_ids();
+    let mut rest: Vec<FieldOwner> = Vec::new();
+    for o in &traced {
+        match a.layout_id(o) {
+            Some(i) => {
+                id.insert(o.clone(), i);
+            }
+            None => rest.push(o.clone()),
+        }
+    }
+    // Sorted, so the numbers do not depend on hash iteration and
+    // `just reproducible` keeps holding.
+    rest.sort_by_key(owner_key);
+    for o in rest {
+        id.insert(o, next);
+        next += 1;
+    }
+    let mut table: Vec<Option<FieldOwner>> = vec![None; next as usize];
+    // A shape and a tuple over one index have the same fields and the same
+    // size, so they are one entry; the shape is the one it is written under.
+    let mut owners: Vec<(&FieldOwner, u32)> = id.iter().map(|(o, i)| (o, *i)).collect();
+    owners.sort_by_key(|(o, _)| owner_key(o));
+    for (o, i) in owners {
+        table[i as usize].get_or_insert_with(|| o.clone());
+    }
+    let union_members = a
+        .unions
+        .iter()
+        .enumerate()
+        .map(|(i, u)| (i as u32, u.members.iter().map(|(_, m)| m.clone()).collect()))
+        .collect();
+    Cyclic {
+        id,
+        candidate,
+        table,
+        followed,
+        lambdas: traced_lambdas,
+        tagged,
+        tuple_of: a.tuple_shape.clone(),
+        union_members,
+    }
+}
+
+
+/// The counted fields of a layout, by its own index, and whether each is a
+/// cell: what its traversal and its release read.
+fn counted_fields(a: &Analysis, envs: &[Vec<EnvSlot>], owner: &FieldOwner) -> Vec<(u32, Ty, bool)> {
+    let pick = |fs: &[crate::infer::Field]| -> Vec<(u32, Ty, bool)> {
+        fs.iter()
+            .enumerate()
+            .filter(|(_, f)| crate::own::table::runtime_counts(&f.ty))
+            .map(|(i, f)| (i as u32, f.ty.clone(), false))
+            .collect()
+    };
+    match owner {
+        FieldOwner::Class(c) => a.classes.get(c).map(|i| pick(&i.fields)).unwrap_or_default(),
+        FieldOwner::Tuple(i) => a.shapes.get(*i as usize).map(|s| pick(&s.fields)).unwrap_or_default(),
+        FieldOwner::Shape(i) => {
+            let mut fields = a.shapes.get(*i as usize).map(|s| pick(&s.fields)).unwrap_or_default();
+            if let Some(rest) = crate::infer::shape_rest_slot(a, *i) {
+                fields.push((rest, crate::infer::rest_ty(), false));
+            }
+            fields
+        }
+        FieldOwner::Env(i) => envs
+            .get(*i as usize)
+            .map(|fs| {
+                fs.iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.cell || crate::own::table::runtime_counts(&s.ty))
+                    .map(|(i, s)| (i as u32, s.ty.clone(), s.cell))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// A total order over layouts, so the identifiers are the same on every run.
+fn owner_key(o: &FieldOwner) -> (u8, u32, String) {
+    match o {
+        FieldOwner::Class(c) => (0, 0, c.clone()),
+        FieldOwner::Shape(i) => (1, *i, String::new()),
+        FieldOwner::Tuple(i) => (2, *i, String::new()),
+        FieldOwner::Env(i) => (3, *i, String::new()),
+        FieldOwner::Closure => (8, 0, String::new()),
+        FieldOwner::Frame(i) => (4, *i, String::new()),
+        FieldOwner::Union(i) => (5, *i, String::new()),
+        FieldOwner::Sum(i) => (6, *i, String::new()),
+        FieldOwner::Unknown => (7, 0, String::new()),
+        FieldOwner::Cell(t) => (9, 0, format!("{t:?}")),
+    }
+}
+
+struct Components {
+    of: Vec<usize>,
+    size: Vec<usize>,
+}
+
+/// Iterative Kosaraju traversal: each node's component and each component's
+/// size, in linear time and storage. Explicit stacks keep long type chains
+/// off the compiler's call stack.
+fn components(edges: &[Vec<usize>]) -> Components {
+    let n = edges.len();
+    let mut reverse = vec![Vec::new(); n];
+    for (node, children) in edges.iter().enumerate() {
+        for &child in children {
+            reverse[child].push(node);
+        }
+    }
+    let mut seen = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    let mut frames = Vec::new();
+    for root in 0..n {
+        if seen[root] {
+            continue;
+        }
+        seen[root] = true;
+        frames.push((root, 0));
+        while let Some(&(node, next)) = frames.last() {
+            if let Some(&child) = edges[node].get(next) {
+                frames.last_mut().expect("a pending traversal frame").1 += 1;
+                if !seen[child] {
+                    seen[child] = true;
+                    frames.push((child, 0));
+                }
+            } else {
+                frames.pop();
+                order.push(node);
+            }
+        }
+    }
+    seen.fill(false);
+    let mut of = vec![0; n];
+    let mut size = Vec::new();
+    let mut pending = Vec::new();
+    for root in order.into_iter().rev() {
+        if seen[root] {
+            continue;
+        }
+        let c = size.len();
+        size.push(0);
+        seen[root] = true;
+        pending.push(root);
+        while let Some(node) = pending.pop() {
+            of[node] = c;
+            size[c] += 1;
+            for &parent in &reverse[node] {
+                if !seen[parent] {
+                    seen[parent] = true;
+                    pending.push(parent);
+                }
+            }
+        }
+    }
+    Components { of, size }
+}
+
+/// Which nodes reach themselves: membership of a component of more than one
+/// node, or a self-edge.
+pub(crate) fn cyclic_nodes(edges: &[Vec<usize>]) -> Vec<bool> {
+    let c = components(edges);
+    (0..edges.len()).map(|x| c.size[c.of[x]] > 1 || edges[x].contains(&x)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cyclic_nodes;
+
+    // Independent reachability checks cover every directed graph on four
+    // vertices, including self-edges, disconnected components and shared tails.
+    #[test]
+    fn components_match_reachability() {
+        for bits in 0u32..1 << 16 {
+            let edges: Vec<Vec<usize>> = (0..4)
+                .map(|from| {
+                    (0..4)
+                        .filter(|to| bits & (1 << (4 * from + to)) != 0)
+                        .collect()
+                })
+                .collect();
+            let expected: Vec<bool> = (0..4)
+                .map(|start| {
+                    let mut seen = [false; 4];
+                    let mut pending = edges[start].clone();
+                    while let Some(node) = pending.pop() {
+                        if node == start {
+                            return true;
+                        }
+                        if !seen[node] {
+                            seen[node] = true;
+                            pending.extend(&edges[node]);
+                        }
+                    }
+                    false
+                })
+                .collect();
+            assert_eq!(cyclic_nodes(&edges), expected, "graph {bits:016b}");
+        }
+        assert!(cyclic_nodes(&[]).is_empty());
+    }
+
+    #[test]
+    fn long_chains_and_cycles_use_heap_stacks() {
+        let n = 100_000;
+        let mut edges: Vec<Vec<usize>> = (0..n)
+            .map(|i| if i + 1 < n { vec![i + 1] } else { Vec::new() })
+            .collect();
+        assert!(cyclic_nodes(&edges).iter().all(|cyclic| !cyclic));
+        edges[n - 1].push(0);
+        assert!(cyclic_nodes(&edges).iter().all(|cyclic| *cyclic));
+    }
+}

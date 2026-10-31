@@ -3,6 +3,7 @@
 //! `docs/plans/memory.md` is the design.
 
 pub mod count;
+pub mod cycles;
 pub mod effects;
 pub mod frames;
 pub mod region;
