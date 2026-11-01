@@ -1348,7 +1348,7 @@ void ts_region_free(void *region) {
   if (!region) return;
   TsRegion *r = region;
   for (uint32_t i = r->nfin; i-- > 0;) r->fins[i].fin(r->fins[i].obj);
-  free(r->fins);
+  if (r->fins) free(r->fins);
   TsArena *a = the_arena();
   char *b = r->blocks;
   while (b) {
