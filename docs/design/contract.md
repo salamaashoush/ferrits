@@ -637,16 +637,17 @@ died. A new word after the fields needs the same treatment at every reader.
 
 **The MIR and reference counting.** `Const::Null` is the `null` value and not a
 null pointer; a helper taking an optional pointer wants `Const::Undef`. Build
-with `Operand::Copy` and let `rc.rs` prove the moves, since a hand-written
+with `Operand::Copy` and let `own::count` prove the moves, since a hand-written
 `Move` leaves the source dropped as well. `RValue::ToBits` on a counted value
 makes the conversion its last read, so the release lands before whatever the
 bits were handed to takes its own reference; pass the pointer. Inside
-`rc::insert`, `insert_edge_drops` runs before `place_after_call`, because the
+`own::count`, `edge_drops` runs before `place_after`, because the
 second interposes blocks and the first measures liveness over the graph as it
 was. One frame object has one release of what it holds: the owner is the local
 the `new` was assigned to and every other local in the copy chain is an alias
-that counts nothing. A walk in `infer/escape.rs` whose last arm is `_ => {}`
-says every construct it forgot carries nothing out of the frame, which is a
+that counts nothing. A walk in `own::storage` whose last arm answers nothing
+says every construct it forgot holds nothing, so a forgotten one carries
+something out of the frame unseen, which is a
 stack address in a global; the arm to write marks everything the subtree
 names. A coroutine's `alloca` is a slot on whichever stack resumed it, so
 nothing the escape pass proves about a body that suspends survives an `await`.

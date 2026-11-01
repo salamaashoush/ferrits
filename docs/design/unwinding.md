@@ -142,7 +142,7 @@ round hides every edge whose target was just created, so a value live across a
 throwing call is released only on the way back. Where an edge has
 something to drop, the pass interposes a block of its own and that block
 becomes the edge's target; an edge still pointing straight at the fallback pad
-released nothing. `rc::finish_unwind_edges` (`crates/tsllvm/src/rc.rs`) reads
+released nothing. `own::unwind::finish_unwind_edges` (`crates/tsllvm/src/own/unwind.rs`) reads
 that back. It deletes every bare edge into a fallback pad that is neither a
 handler nor holds a drop, and fuses a call with no edge left back into its
 block so it stops being a terminator. It empties every block nothing reaches

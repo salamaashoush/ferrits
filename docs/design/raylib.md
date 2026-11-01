@@ -283,9 +283,9 @@ analysis also started every summary empty, which read as "keeps
 everything" in the first round; `keeps` only ever grows, so that stuck, and
 an argument handed on through any method was heap-allocated where the same
 argument to the function beneath was not. Both are fixed in
-`infer/escape.rs`, and `benchmarks/values/handed.ts` holds them. A `readonly` field read off `this`
+`own::storage`, and `benchmarks/values/handed.ts` holds them. A `readonly` field read off `this`
 and handed to a call was counted, an increment and a release around a value
-nothing could replace, nineteen instructions a sprite; `rc.rs` now borrows a
+nothing could replace, nineteen instructions a sprite; `own::count` borrows a
 field no body writes outside a constructor, off a parameter the body never
 assigns, and the same fixture holds the method's code to no count. And
 `GetFontDefault` was boxed on every `draw.text`, a malloc, a registry insert

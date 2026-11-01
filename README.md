@@ -12,13 +12,15 @@ No VM, no JIT, no bytecode: the output is an ordinary Mach-O/ELF binary.
    v
  the module graph
    |  infer.rs                      type check, representation fixpoint,
-   |                                bounds-check removal, escape analysis
+   |                                bounds-check removal
    v
  Analysis (NodeId -> Ty, Repr)
    |  crates/tsllvm/build.rs                      a control flow graph, no type logic
    v
  MIR (blocks, places, operands)
-   |  rc.rs                         reference counting, placed by liveness
+   |  own/storage.rs                frames, answer slots, regions
+   |  own/scalar.rs                 records kept as one local per field
+   |  own/count.rs                  reference counting, placed by liveness
    |  verify.rs                     the graph is still a graph
    v
  MIR + dup/drop
@@ -1300,13 +1302,14 @@ count of refused constructs rather than a share of programs that run.
 ```
 crates/tsllvm/src/ty.rs      Ty (the TypeScript type) and Repr (i64 or double)
 crates/tsllvm/src/loader.rs  module resolution, parsing, one id space, dependency order
-crates/tsllvm/src/infer/     type check, representation fixpoint, BCE, escape analysis;
+crates/tsllvm/src/infer/     type check, representation fixpoint, BCE;
                one file per pass
 crates/tsllvm/src/mir.rs     the mid-level representation
 crates/tsllvm/src/build/     AST to MIR; the only place that knows about syntax. One file
                per syntactic category, and lower/ for the members whose
                lowering is control flow, one file per surface
-crates/tsllvm/src/rc.rs      reference counting, placed by liveness
+crates/tsllvm/src/own/       where each allocation lives, what is counted and where,
+               and which layouts the cycle collector walks
 crates/tsllvm/src/verify.rs  invariants checked between passes
 crates/tsllvm/src/emit.rs    MIR to LLVM IR; contains no type inference
 crates/tsllvm/src/lib.rs     the compiler as a library; main.rs is the thin binary over it

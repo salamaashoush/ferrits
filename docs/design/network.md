@@ -822,10 +822,10 @@ compile time.
 What blocked this surface was the cycle, and the answer is that the collector
 goes through a closure. A listener that captures the target it is registered on
 is the same cycle every emitter makes, but an `EventTarget` has no terminal
-state at which to release its lists. `crates/tsllvm/src/cycle.rs` therefore has
-a node for every captured environment and one for the closure, whose edges are
-every environment there is, because a slot of function type says nothing about
-which lambda is in it. A closure the walk can follow must have an environment
+state at which to release its lists. `crates/tsllvm/src/own/cycles.rs`
+therefore follows what is handed to `addEventListener` into the target's
+contents, so a listener is a node of its own whose edge is the environment it
+captured. A closure the walk can follow must have an environment
 it can follow, or its release would let go of a reference the trial decrement
 had already taken. `runtime/cycle.c` walks a target's registrations, which
 makes it the second value the runtime lays out that the collector goes through,

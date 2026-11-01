@@ -5,10 +5,14 @@ decided while compiling rather than at run time. The shape is Perceus, from
 Reinking, Xie, de Moura and Leijen (*Perceus: Garbage Free Reference Counting
 with Reuse*, the scheme Koka and Lean 4 ship): ownership is passed rather than
 shared, a value read for the last time is moved into whatever consumes it, and
-liveness over the MIR is the whole analysis. `crates/tsllvm/src/rc.rs` is the
-pass, `runtime/core.c` is the allocator the counts hand blocks back to, and
-`crates/tsllvm/src/cycle.rs` with `runtime/cycle.c` is the collector for the
-one thing counting cannot free. There is no tracing collector, no flag to turn
+liveness over the MIR is the whole analysis. The passes are under
+`crates/tsllvm/src/own/`: `storage.rs` decides where each allocation lives
+(the frame, a caller's answer slot, a region, or the heap), `scalar.rs` takes
+apart records that never leave a body's locals, `count.rs` places the counts
+for what is left, and `cycles.rs` with `runtime/cycle.c` is the collector for
+the one thing counting cannot free. `runtime/core.c` is the allocator the
+counts and the regions hand blocks back to, and `docs/plans/memory.md` is the
+design these were built to and what each measured. There is no tracing collector, no flag to turn
 counting off, and no second path to compare against: the references are node,
 bun and `tsc --strict`, and a program that behaves differently under
 `--rc-check` than without it has a bug in the counting and never in the
@@ -118,7 +122,7 @@ map and an iterator keep them as their first two fields, because the runtime
 lays those out. Everything the *compiler* lays out keeps them in the eight
 bytes *before* the pointer. No field index, struct size or `getelementptr` in
 the emitter had to move when counts were added to classes and objects. And an
-object the escape analysis put in the frame reserves the same eight bytes
+object `own::storage` put in the frame reserves the same eight bytes
 zeroed, which reads as persistent, so releasing a stack object does nothing
 rather than freeing the frame. `rc::rc_before_pointer` answers which of the two
 a type is by asking which helper a retain would have called, so an increment
@@ -210,198 +214,62 @@ dangling pointer.
 ## Borrowing: what needs no count of its own
 
 Naive counting emits an increment for every borrowed store and a release at
-every last read, including the pairs that immediately cancel. Most of what
-`rc.rs` does beyond the three rules is proving that a local needs no reference
-of its own, and a local so marked (`LocalDecl::borrowed`) emits no counting at
-all. Each proof is narrow on purpose, and each is a shape whose soundness is
-one sentence.
+every last read. `own::count` decides per local whether it is **owned**,
+**borrowed** or not counted at all, and a borrowed local emits no counting.
+The rule is one, after Lean's borrow inference and Nim's cursors: a local is
+borrowed when every definition of it gives a borrowed value (a load out of a
+location, a copy of another borrowed local, an unwritten parameter), when one
+definition dominates the rest or all of them read one source, and when nothing
+between a definition and the local's last read can replace or release what it
+was read from. What can is a store into the location, a call whose effect
+summary (`own/effects.rs`, read off each helper's `rt::Own` row and each
+body's own stores) may write it, or a suspension. The locations are typed:
+an object's identity, a field only constructors write (`Loc::BuiltField`), an
+element, a table's value, a binding, a cell. A consumed copy of an owned local
+takes its value over, and a join of owners is owned. The seventeen separate
+proofs this replaced were each an instance of it.
 
-**A parameter arrives borrowed.** The caller holds it for the whole call and
-its own release lands where the call returns, so the callee needs no reference
-unless it keeps the value somewhere that outlives the call. Keeping it means a
-container store, an aggregate element, a box, a `return`, a `throw`, or a copy
-into a local that does any of those. `rc::mark_borrowed_params` asks
-`retained_locals` that question, and every counted parameter not in the answer
-is borrowed. Before this every counted parameter was incremented on entry and
-released on the way out, and on `benchmarks/suite/09_method_calls.ts`, ten
-million calls to a one-line method, that was 15 ms against 0.
+A frame object is not counted at all. `own::frames` makes one local the owner
+of each, whose death releases the fields it holds; every other local naming it
+borrows the owner, and a frame object copied into a local that also holds a
+heap value goes to the heap. A region member is not counted either, its count
+being the persistent zero.
 
-A copy keeps its source only where the copy is itself kept, which is a fixed
-point over the copies in the body. A copy into a counted local takes a
-reference of its own where it is made, so whatever the copy goes on to do is
-paid for there. Reading every copy as a keep counted two strings on every
-call of `whole` in `lib/global/temporal/duration.ts`, whose only keep is the
-message of the error it throws on its cold path, and the library calls it
-once per field of every duration it takes; the increments now sit on the
-throw arms alone. The copies of a parameter the body only reads are the same
-borrow under other names, joined by `close_borrow_group` exactly as a stable
-binding's copies are below.
+Two shapes are rewritten before counting because they are a move written as
+an increment and a release. A field read of a local after the store that
+hands the local to an element, across statements that call nothing and write
+no object, is read before the store, which then takes the local over
+(`read_before_handing_over`). And an increment of a copy, the store handing
+the copy on and the release of its owner in one block are one move
+(`hand_over`).
 
-A parameter the body writes is not borrowed at all. A borrowed local emits no
-counting, so an owned value assigned into one, `p = p + "x"`, was held by
-nothing and released by nobody: 128 bytes a turn, which
-`tests/leaks/reassigned_parameter.ts` holds flat. Counted, the write releases
-what the parameter held and the exit releases what it wrote.
+## Where an allocation lives
 
-**A frame object is not counted at all.** A local every one of whose values the
-escape analysis kept in the frame is marked `on_stack`; the mark is
-`RValue::New { on_stack: true }`, followed through the chain of temporaries the
-builder routes a `new` through. Nothing outlives the frame, so the count could
-only ever go from one to zero, and passing the slot's address to a helper is
-what stops LLVM promoting the object into registers. `09_method_calls` went
-from 0 ms to 16 ms on exactly that. What still happens where the local dies is
-releasing the fields it holds, and one object gets one such release: every
-other local naming it is an alias that borrows the owner, and a group with no
-single owner takes the heap instead, because two owners would each let the
-fields go. `pane.r` was released once an iteration and again after the loop
-before that rule. What the escape analysis itself decides is in
-[optimisations.md](optimisations.md).
+`own::storage` reads the MIR before inlining as a graph of which value holds
+which, with each body summarised relative to its parameters (what it keeps,
+answers, fills, may dirty unseen and may resize) and the summaries solved to a
+fixed point over the call graph.
 
-Copy sites are deduplicated by source local when counting frame owners. Cloning
-a loop can assign the same owner to the same alias on two mutually exclusive
-paths; that is still one owner. Distinct sources retain the conservative
-multiple-owner rule. `frame_copy_lifetime.ts` checks heap payloads, repeated
-construction, reassignment and reads after caught exceptions.
+- **The frame.** An allocation nothing outside the body reaches, and an
+  argument array or rest literal no callee keeps or changes, is placed with
+  `on_stack`.
+- **The caller's answer slot.** A body whose every answer is an object it
+  builds, hands on from another such body, or `undefined`, gets a `.out`
+  variant taking the storage last. A caller whose answer can live in its frame
+  calls the variant with a zeroed frame object. An answer that holds other
+  objects the body built is a graph and goes to a region instead.
+- **A region.** A call that builds a graph its caller drops whole, or a body
+  whose objects all die with it, puts them in a region: bump-allocated blocks
+  aligned to their size, members with the persistent count, a member's array
+  and table payloads grown inside it, freed at once. `seal` marks members
+  whose contents need no release, so freeing them runs nothing.
+- **Locals.** `own::scalar` keeps a record whose every use is a field read or
+  write as one local per field, once inlining has put its builder beside its
+  reader.
 
-**An element read out of a container borrows the container's reference.**
-`const p = ps[i]` reads a pointer the array already holds; counting it costs an
-increment and a release per turn of the loop around it and buys nothing while
-the array is alive and still holds that element. What makes it false is the
-array losing the element while the borrow is live, which is a store through an
-index, or any call, since a call may pop or splice or reassign. So
-`rc::mark_element_borrows` asks for a straight run of statements in one block
-with neither in it, and every local the element flows into by a bare copy joins
-the same borrow. The region may cross a call only where `rc::confined` proves
-nothing outside the body can name the container, which means every mention of
-it is the definition that made it, an index either way, its length, or an
-argument to a runtime helper. The last is the one worth stating: a helper that
-keeps a reference keeps it by storing through a slot, which is a store the test
-sees and refuses. That is the shape a hot loop has, where `xs[i].m()` was
-paying an increment and a decrement a turn for a reference the array held
-throughout. A call to a helper the runtime table marks `READONLY` does not end
-the run. Such a helper is a lookup, `ts_map_slot_str` and its siblings: it
-reads what it is handed, keeps none of it, answers nothing that is one of its
-arguments and writes nothing a program can reach, so it can neither take the
-element away nor hold on to it. `m.get(keys[i])` was the shape that paid for
-that, an increment and a decrement of a string the array held, on every turn of
-`benchmarks/core/map_string_keys.ts`.
-
-Branching readers can use the slot-borrow proof below. Every load in a joined
-group must come from the same array, and backward liveness tracks each alias
-separately: overwriting one alias does not end another's lifetime. An index
-store, container reassignment, opaque call or suspension while any alias is
-live prevents borrowing. A call's unreachable normal successor is not evidence
-of safety, because a callback can mutate the array and throw into a handler
-that still reads the element. `array_branch_borrow.ts` covers branches,
-replacement, callbacks, escaping elements and mixed-source assignments.
-
-**A call is opaque only where its effects are.** `crates/tsllvm/src/effects.rs`
-summarises, per body and solved to a fixed point over the call graph, what the
-body and everything it calls may take out of a container: an element removed
-from or overwritten in an array, keyed by the element's class root, and a field
-written, keyed by its class root and index. A closure called through a value, a
-witness, a foreign function, an `await` and a runtime helper handed a closure
-or an object are anything at all; a lookup and a pure helper are nothing; a
-helper handed an array may take its elements unless it only reads, copies or
-adds. A slot borrow, an element or a field, stands across a call, and may be
-handed to one, when the call's summary cannot take it out of its container and
-cannot take the container out of whatever holds it, followed back through
-copies and loads to a parameter or an owned local; a region whose container was
-read out of a field writes no field itself. That is Swift's side-effect
-analysis. `maybeTypeOfKind(u, kind)` over `typesOf(t)` paid an increment and a
-release of every element around its recursive call, and pays neither now;
-`borrow_across_calls.ts` holds the calls that pop, splice, overwrite the field
-or reach either through a method or a closure to keeping the count.
-
-**A value read out of a slot and consumed where it was read borrows the
-container.** `m.get(k) as number` on a `Map<K, any>` loads the cell the table
-holds and takes the number out of it; the value is the table's for as long as
-nothing touches the table, and a narrowing touches nothing. The seed is a load
-through an interior pointer whose `borrows` names the container, and
-`rc::mark_slot_borrows` makes the group of locals the value moves into a
-borrow of that container under three conditions. Every assignment into the
-group is the seed, a move within it or a null. Every read of it keeps nothing,
-which is the field reads and questions `borrow_use_is_safe` allows plus the
-tag, payload and identity questions a narrowing asks. And no statement the
-value is live across calls anything but a lookup or a throwing helper, stores
-through a cell or a global, or reassigns the container. Marking the group
-`borrows` is what keeps the container alive across every read, as it does for
-the slot itself. It is computed over liveness rather than reachability because
-the container is usually a module binding reloaded at the top of the loop,
-which reachability from the seed would have refused. Counting the value put an
-increment, a release and the two tag switches behind them on every lookup of
-`benchmarks/core/map_boxed_values.ts`, which was twice bun's time on a table
-that never changes.
-
-**A module binding nothing assigns again is stable, and a local read out of it
-borrows.** `rc::stable_globals` asks the whole program rather than one body,
-because the assignment that would make a binding unstable is usually in another
-one. A binding is stable when it has at most one assignment in the program,
-that assignment is in a module initialiser, and its block is not on a cycle. An
-initialiser is `main`'s body or a worker file's top level, which runs once
-before anything else on its thread. The cycle clause is there because `for (…)
-g = new T()` is one assignment written and many run. A binding nothing assigns
-at all is stable too: it holds null for the whole run. The worker clause
-mattered: reading `main` alone meant a global a worker's own file bound was
-never stable, and `benchmarks/threads/map.ts` paid a `ts_array_dup` and a
-`ts_array_drop` per element of eight million.
-
-**A frozen binding's elements are borrowed for the whole run.**
-`rc::frozen_globals` is the same question one level in: the array a stable
-binding holds still holds every element it was given, because nothing in the
-program stores through an index into it or hands it to a helper that pops,
-shifts, splices or truncates. Every local that may name what the binding holds
-has to be mentioned in one of the four shapes `confined` allows, in the
-*program* and not the body, because `const r = RECTS; r.pop()` mutates it
-through a name the binding never had. `rc::apply_frozen_facts` then reads what
-the literal that wrote it said: a `len` of it becomes a constant and an element
-load out of it is marked `!nonnull` where the element type admits no null.
-Neither is about the compare. LLVM will not hoist a load a branch guards, so
-`draw.rect(RECTS[i], colour)` four times a turn reloaded the payload pointer
-and all four elements every turn, each behind its own bounds check and its own
-`a[i]!`; folding both makes the loads unconditional, LICM lifts them out, and
-220 million instructions retired become 90 million and 38 ms become 29. Folding
-the bounds check alone reaches 170 million and no time at all, the null test
-still standing between the second element and the loop header. Getting the
-freeze wrong frees a value the array still points at rather than leaking one,
-which is what `--rc-check` poisons a block to catch.
-
-**A capture in a parallel body borrows the environment.** `Body::env_borrowed`
-is the lowering's promise that nothing the body can reach names the closure, so
-the closure holds the environment for the whole call and a value read out of it
-needs no reference. Only `lower::parallel` makes that promise, so only its
-kernels' callbacks are walked by `rc::mark_env_borrows`. Without it a `parFor`
-capturing an array ran `ts_array_dup` on one header from every slice at once,
-which is the non-atomic increment the whole design rests on never being shared;
-`--tsan` found it.
-
-**A narrowed name is the same object.** Narrowing a sum re-tags the value under
-another number, and `rc::mark_retag_borrows` makes the chain of temporaries and
-the narrowed name one borrow of the parameter it began at, where the parameter
-is never assigned. A chain that did not begin at a re-tag is left to
-`mark_borrowed_params`, because a plain copy of a parameter may be a value the
-body means to keep.
-
-**An interior pointer keeps its container alive.** Every helper that hands back
-a slot to fill (`push`, `Map.get`, `pop`) returns an address inside a counted
-object, and the load or store that follows dereferences it. Liveness has to see
-that as a read of the container, or the container's release lands between the
-two and the store writes into freed memory. `LocalDecl::borrows` records which
-local a slot points into, `rc::through_borrows` expands every read of the slot
-into a read of its base, and `Builder::slot_temp` in
-`crates/tsllvm/src/build/plumb.rs` is the only way to make such a local. An
-interior pointer is never moved, because moving it would leave nothing naming
-the container.
-
-`boxed` does not mean "a cell". A local marked `boxed` holds a pointer to a
-value rather than the value, and that is true both of a captured variable's
-cell and of the slot `push` or `Map.get` hands back. The first is an allocation
-to release; the second points inside one and releasing it corrupts the heap.
-`LocalDecl::cell` is the one that means an allocation, and the place decides
-what a store through it counts: `Place::Local(l)` and `Place::Cell(l)` report
-the same local, and taking a reference for a captured variable once incremented
-the *cell* as though it were the string inside it, landing on the first word of
-a value whose count is not there.
+A rest a body only reads stays the caller's: the builder always takes a rest
+over on entry, and `own::storage` turns that into a plain read where the
+body's summary says it neither keeps nor changes it.
 
 ## Ownership passing: the pairs that are never written
 
@@ -506,7 +374,7 @@ consequences of that were each wrong in a different pass.
 
 **A frame object cannot become a sum's payload.** Passing a class instance
 where a union is wanted lowers to `SumNew` over the pointer, and the sum's
-release frees what it points at. The escape analysis put the instance in the
+release frees what it points at. The planner put the instance in the
 frame, having read the callee and found nothing that keeps it, which is true
 of the *reference* and says nothing about the tagged copy of it. Releasing the
 sum then freed the caller's frame: `--rc-check` answered `dup of an object
@@ -543,8 +411,8 @@ after    live=240
 ```
 
 Only a frame that owns a counted value across a call that can throw gets a pad.
-`Builder::unwind_target` records an edge at every such call, `rc.rs` decides
-what dies on it, and `rc::finish_unwind_edges` deletes the edges that earned
+`Builder::unwind_target` records an edge at every such call, `own::count`
+decides what dies on it, and `own::unwind::finish_unwind_edges` deletes the edges that earned
 nothing and folds the block back together, so a function with nothing to lose
 emits what it emitted before and keeps `nounwind`. A coroutine's fallback pad
 is exempt from the pruning: it is the catch-all that turns anything escaping
@@ -664,8 +532,8 @@ that captured the object it was registered on is the shape every emitter makes.
 The plan at one point was an unannotated cycle as a compile error naming the
 field that closes it, which the closed world made possible. What was built
 instead is Bacon and Rajan's synchronous cycle collection, in
-`runtime/cycle.c`, over a graph `crates/tsllvm/src/cycle.rs` computes while
-compiling. The shapes that close a cycle are node's own idioms, and refusing
+`runtime/cycle.c`, over a graph `crates/tsllvm/src/own/cycles.rs` computes
+while compiling. The shapes that close a cycle are node's own idioms, and refusing
 them would refuse the programs the compatibility contract is for.
 
 The algorithm asks the question counting already almost answers. A release that
@@ -692,24 +560,33 @@ tell a cycle the collector would have taken from one it never could.
 Three things make it cheap, and all three come from the compiler knowing the
 whole program.
 
-**Nearly nothing is a candidate.** `cycle.rs` builds a graph over layouts,
+**Nearly nothing is a candidate.** `own::cycles` builds a graph over layouts,
 where an edge is "a counted field of this layout may hold one of that layout".
 A field of a class type reaches every subclass of it, an array reaches its
-elements, and a tuple and a union reach their members. There is one node for
-every closure, whose edges are every captured environment there is, because a
-slot of function type says nothing about which lambda is in it. A layout that
-belongs to a strongly connected component with several nodes, or has a
-self-edge, is a **candidate**: its release offers it to the buffer. Iterative
+elements, and a tuple and a union reach their members. A slot of function type
+is the one place the type says nothing, so function values are followed
+through the program by unification, Steensgaard's way: each lambda is a node
+of its own, a slot's edges are the lambdas its class may hold, and a lambda's
+edge is its own environment. An `unknown` holds whatever was ever stored as
+one, a set rather than a class the typed positions join, and a function a
+property helper may be handed, or one an `unknown` may hold, holds `unknown`s
+of its own, since `f.prototype.constructor` is a link the runtime makes. A
+layout that belongs to a strongly connected component with several nodes, or
+has a self-edge, is a **candidate**: its release offers it to the buffer, and
+a lambda in one is the only one whose closures carry a layout number. Iterative
 Kosaraju traversal computes these components in linear time and storage in the
 nodes and edges. It replaces the quadratic-storage transitive closure, and
 explicit traversal stacks handle long chains without compiler stack recursion.
 The graph tests compare every four-node directed graph against independent
 reachability checks and exercise a 100,000-node chain and cycle.
 
-A layout merely reachable from a candidate is
-**traced** but never buffered: the walk passes through it, and it can never be
-the root of anything. Everything else is untouched, which is nearly every
-layout in nearly every program. A `Particle { x: number; y: number }` can never
+A traversal follows only the fields that can hold a node of its own
+component (`Cyclic::followed_child`), because an edge leaving the component
+cannot close a cycle, and what it points at is freed by counting once the
+cycle's members let go of it. Trial deletion over any subset of the edges is
+sound while every phase walks the same subset, and the trace, the restoring
+walk and a doomed value's release all read that one answer. Everything else is
+untouched, which is nearly every layout in nearly every program. A `Particle { x: number; y: number }` can never
 be part of a cycle whatever the program does with it, so its release is exactly
 what it was. Of the two hundred and twenty-one programs in `examples/` and
 `benchmarks/` when the collector landed, four had a layout that can
@@ -955,7 +832,7 @@ live count came back to where it started, because the compiler cannot emit dup
 and drop correctly if the operations themselves are wrong. `just memory` is
 `benchmarks/memory.sh`, peak RSS and bytes live against bun and node. `just
 values` holds that value-style code allocates nothing at `--release`, which is
-the escape analysis and the frame rule above.
+`own::storage`, `own::scalar` and the frame rule above.
 
 There is no second lowering to compare against any more. `mir-test.sh` compared
 the direct AST-to-LLVM walk against the MIR path, and when the direct walk was

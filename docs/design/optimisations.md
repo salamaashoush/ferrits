@@ -929,21 +929,20 @@ for (let i = 0; i < N; i++) {
 }
 ```
 
-`p` never leaves the iteration. `crates/tsllvm/src/infer/escape.rs` marks a
-`const x = new C(...)` as non-escaping when no use of `x` carries it out of the
-frame, `Analysis::stack_new` holds the set by syntax node, and the builder then
-gives the object an `alloca` in the entry block rather than a heap allocation.
+`p` never leaves the iteration. `crates/tsllvm/src/own/storage.rs` marks a
+`new C(...)` in the MIR as `on_stack` when nothing that holds it outlives the
+frame, and the emitter then gives the object an `alloca` in the entry block
+rather than a heap allocation.
 LLVM's SROA promotes the fields to registers, the object disappears entirely,
 and on this benchmark the induction-variable pass then closes the whole loop
 into a formula.
 
 Nominal class types are what make this cheap. Because a `Point` is not
 structurally compatible with anything else and the set of operations that can
-apply to it is closed and known, what happens to it is decidable by inspection
-rather than by whole-program pointer analysis. The walk names every statement
-and expression form it models, `try`, `switch`, `do/while`, labelled
-statements and closures among them, and takes the conservative answer for the
-rest, which is what makes adding a case to it safe.
+apply to it is closed and known, what happens to it is decidable from each
+body's summary rather than by whole-program pointer analysis. The walk is over
+the MIR, so every statement form the builder lowers is already one it reads,
+and an rvalue it does not model answers nothing, which keeps what it holds.
 
 ### The same answer across a call
 
@@ -973,10 +972,9 @@ frame is gone before the caller reads it. What the analysis can see is that
 every `return` in `add` is a `new Vector2(...)` and nothing else: the object
 comes into existence at the point it leaves, so nothing in the body has had a
 chance to keep it, and it has no opinion about where it lives. The storage is
-then the caller's. Such a body is emitted a second time as
-`ts.Vector2.add.out`, taking that storage as its first parameter and
-constructing into it, and a call site that proved its own result frame-local
-calls that one. The ordinary signature is untouched, so a call site that stores
+then the caller's. Such a body gets a variant, `ts.Vector2.add.out`, made from
+its MIR, taking that storage as its last parameter and constructing into it,
+and a call site that proved its own result frame-local calls that one. The ordinary signature is untouched, so a call site that stores
 the result, a virtual call, and an exported one all compile to exactly what
 they did.
 
@@ -987,9 +985,10 @@ written in. So is a static, which has no receiver either.
 
 **An object literal is an answer built on the spot too.** `return { first,
 second }` is a shape rather than a class, and the storage-taking variant
-builds it into the caller's frame field by field, with the presence word
-written after them. Only a literal written out in full qualifies, since a
-spread or an accessor is not a literal that stores one field at a time. The frame
+builds it into the caller's frame field by field. Only a literal written out
+in full qualifies, of a layout with no presence words and no record of what
+the type does not declare, since a spread or an accessor is not a literal that
+stores one field at a time. The frame
 storage is `RValue::Object { on_stack: true }`, zeroed, on the same terms as
 a frame object of a class. `benchmarks/core/generic_helpers.ts` is that
 shape, and it was 6.7 ms against bun's 2.7 for an object read twice and
@@ -1003,8 +1002,8 @@ bodies under names the declaration's summary is not filed under. Each
 walked under the scope the checker typed it in, so `pair<number>` is read
 for what it does with numbers and `pair<string>` for what it does with
 strings, and a call the checker resolved to one reads that one's summary
-through `call_target`. The `.out` variant of an instance is emitted beside
-it exactly as a plain function's is.
+through `call_target`. An instance is a body in the MIR like any other, so it
+gets its `.out` variant the way a plain function does.
 
 **What counts as building the answer** is wider than one `new`, because a
 library of more than two methods is not written that way:
@@ -1087,10 +1086,11 @@ an emit against node's 3.2. V8 forwards the caller's frame instead
 (`ReduceCallOrConstructWithArrayLikeOrSpreadOfCreateArguments` in its
 `js-call-reducer.cc`). Here the list is handed over as it is, with a second
 reference held across the call (`ts_array_lend`), and the body on the far
-side decides: one escape analysis proved neither keeps nor writes its rest
-(`Analysis::rest_read_only`) reads it where it is, and every other one runs
-`ts_array_own_rest` on entry, which keeps an array the caller holds alone on
-the heap and copies anything else, a frame's or a lent one. A coroutine's
+side decides. Every body takes its rest over on entry with
+`ts_array_own_rest`, which keeps an array the caller holds alone on the heap
+and copies anything else, a frame's or a lent one, and `own::storage` turns
+that into a plain read where the body's summary says it neither keeps nor
+changes the rest. A coroutine's
 spawner always does, its frame outliving the call. That made the copy a
 callee's cost paid only where the rest is kept, which is the cost a caller
 building a fresh array had always paid; the hand-written emitter went to 7.4
@@ -1210,8 +1210,8 @@ replacement, escaping objects, captured mutation and exceptional exits.
 **Fusing the chain**, rewriting `a.add(b).scale(k)` into one expression with no
 intermediate. It covers exactly the methods whose body is a single expression
 and misses every one with a branch or a local in it, and it has to be decided
-per call site while `Analysis::stack_new` is keyed by the syntax node, so one
-method inlined at two call sites would need one answer for both. The
+per call site while a method's body is one MIR body, so one method inlined at
+two call sites would need one answer for both. The
 out-parameter puts the decision where it belongs, at the call.
 
 **Making `Vector2` and the rest of a graphics API compiler-known types**, as
