@@ -16,7 +16,7 @@ use crate::ty::Ty;
 /// what stops LLVM promoting the object into registers. `09_method_calls` went
 /// from 0 ms to 16 ms on exactly that. What still has to happen where the local
 /// dies is releasing the fields it holds.
-pub fn mark(body: &mut Body) {
+pub fn mark(body: &mut Body) -> bool {
     let n = body.locals.len();
     // A local is frame-only until something proves otherwise, and one copy from
     // a heap value is enough. The builder routes a `new` through a chain of
@@ -164,6 +164,7 @@ pub fn mark(body: &mut Body) {
     // would put the object in the frame and count it as though it were not.
     let demoted: Vec<LocalId> =
         (0..n).filter(|&i| owns[i] && heap[i]).map(|i| i as LocalId).collect();
+    let broke_trust = demoted.iter().any(|&l| body.locals[l as usize].trusted);
     if !demoted.is_empty() {
         for b in &mut body.blocks {
             for st in &mut b.stmts {
@@ -195,5 +196,17 @@ pub fn mark(body: &mut Body) {
         // outlives every use rather than only its own last one.
         body.locals[i].borrowed = true;
         body.locals[i].borrows = Some(copies[i][0]);
+    }
+    broke_trust
+}
+
+/// Every seal the planner made, undone: a frame object it trusted to stay in
+/// the frame went to the heap, and a member holding one, or a variant handed
+/// one, now holds something counted.
+pub fn unseal(bodies: &mut [Body]) {
+    for body in bodies {
+        for l in &mut body.locals {
+            l.closed = false;
+        }
     }
 }

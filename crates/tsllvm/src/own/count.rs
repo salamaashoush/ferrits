@@ -29,6 +29,9 @@ pub struct Report {
     /// Increment and release pairs a block gave back before anything could
     /// look at the count, removed after placement.
     pub cancelled: usize,
+    /// A frame object the planner trusted went to the heap, so what it
+    /// sealed on that promise no longer holds.
+    pub broke_trust: bool,
 }
 
 /// What every container slot holds, so a store can release what it
@@ -1612,9 +1615,9 @@ fn regions_last(body: &mut Body) {
 
 /// Place every count operation in one body.
 pub fn count(body: &mut Body, program: &Program) -> Report {
-    let mut report = Report { dups: 0, drops: 0, cancelled: 0 };
+    let mut report = Report { dups: 0, drops: 0, cancelled: 0, broke_trust: false };
     materialize_slot_copies(body, program);
-    crate::own::frames::mark(body);
+    report.broke_trust = crate::own::frames::mark(body);
     crate::own::region::spread(body);
     // A body that owns nothing counted and overwrites nothing counted has
     // nothing to do, which is most of what makes this pass cheap.

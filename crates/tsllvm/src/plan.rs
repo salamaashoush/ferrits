@@ -86,6 +86,10 @@ struct Summary {
     cyclic: Vec<bool>,
     /// The body leaves an object it made held by argument `i`.
     fills: Vec<bool>,
+    /// The body may store into argument `i` a value it cannot name, which
+    /// is what a helper's answer is: a frame object handed here may come
+    /// back holding something its release has to let go of.
+    dirties: Vec<bool>,
 }
 
 impl Summary {
@@ -98,6 +102,7 @@ impl Summary {
             fresh_holds: vec![true; n],
             cyclic: vec![true; n],
             fills: vec![true; n],
+            dirties: vec![true; n],
         }
     }
 
@@ -110,6 +115,7 @@ impl Summary {
             fresh_holds: vec![false; n],
             cyclic: vec![false; n],
             fills: vec![false; n],
+            dirties: vec![false; n],
         }
     }
 
@@ -127,6 +133,7 @@ impl Summary {
         or(&mut self.fresh_holds, &o.fresh_holds);
         or(&mut self.cyclic, &o.cyclic);
         or(&mut self.fills, &o.fills);
+        or(&mut self.dirties, &o.dirties);
         self.fresh |= o.fresh;
         if self.held_by.len() < o.held_by.len() {
             self.held_by.resize(o.held_by.len(), Vec::new());
@@ -716,7 +723,7 @@ fn opaque(body: &Body) -> bool {
     body.coroutine.is_some() || body.is_async || body.is_generator
 }
 
-fn summarise(body: &Body, sums: &HashMap<String, Summary>) -> Summary {
+fn summarise(body: &Body, sums: &HashMap<String, Summary>, a: &Analysis) -> Summary {
     let n = body.params.len();
     if opaque(body) {
         return Summary::unknown(n);
@@ -748,7 +755,167 @@ fn summarise(body: &Body, sums: &HashMap<String, Summary>) -> Summary {
         let me = Node::Param(i as u32);
         s.fresh_holds[i] = fresh.iter().any(|&f| w.reaches(me, f));
     }
+    for at in dirtied(body, &w, sums, a) {
+        if let Node::Param(j) | Node::ParamInside(j) = at
+            && let Some(d) = s.dirties.get_mut(j as usize)
+        {
+            *d = true;
+        }
+    }
     s
+}
+
+/// Whether the walk names what a call answers: a container a helper makes
+/// and could make in a region, an argument a helper hands back, or what a
+/// body answers where its summary says it answers objects it made or was
+/// handed.
+fn answer_named(func: &Callee, args: &[Operand], sums: &HashMap<String, Summary>, known: &dyn Fn(&Operand) -> bool) -> bool {
+    match func {
+        Callee::Runtime(name) => crate::rt::find(name).is_some_and(|r| match r.own.answers {
+            Answer::Fresh => r.own.region.is_some(),
+            Answer::Arg(i) | Answer::From(i) => args.get(i as usize).is_some_and(known),
+            Answer::Slot(_) => false,
+        }),
+        Callee::Static(name) => sums.get(name.trim_start_matches('@')).is_some_and(|s| s.fresh || s.answers.iter().any(|a| *a)),
+        _ => false,
+    }
+}
+
+/// The objects this body may store a value into that it cannot name: an
+/// answer of a call, a pointer carried as bits, anything a callee or a
+/// helper may leave there unseen.
+/// Whether a field can hold an object: one that cannot is never left holding
+/// one, whatever is stored into it.
+fn objectish_field(a: &Analysis, owner: &FieldOwner, index: u32) -> bool {
+    let pick = |fs: &[crate::infer::Field]| fs.get(index as usize).map(|f| f.ty.clone());
+    let ty = match owner {
+        FieldOwner::Class(c) => a.classes.get(c).and_then(|i| pick(&i.fields)),
+        FieldOwner::Shape(i) | FieldOwner::Tuple(i) => a.shapes.get(*i as usize).and_then(|s| pick(&s.fields)),
+        _ => None,
+    };
+    ty.is_none_or(|t| objectish(&t))
+}
+
+fn dirtied(body: &Body, w: &Walk<'_>, sums: &HashMap<String, Summary>, a: &Analysis) -> HashSet<Node> {
+    let bits: HashSet<LocalId> = body
+        .blocks
+        .iter()
+        .flat_map(|blk| blk.stmts.iter())
+        .filter_map(|st| match &st.kind {
+            StmtKind::Assign(Place::Local(l), RValue::ToBits(_)) => Some(*l),
+            _ => None,
+        })
+        .collect();
+    let objectish_local =
+        |l: LocalId| objectish(&body.locals[l as usize].ty) || body.locals[l as usize].boxed || bits.contains(&l);
+    let known = |o: &Operand| match o {
+        Operand::Const(_) => true,
+        _ => match o.local() {
+            Some(l) => !objectish_local(l) || w.pts.get(&l).is_some_and(|v| !v.is_empty()),
+            None => false,
+        },
+    };
+    let mut out: HashSet<Node> = HashSet::default();
+    let into = |base: LocalId, out: &mut HashSet<Node>| {
+        out.extend(w.pts.get(&base).into_iter().flatten().flat_map(|h| [*h, h.inside()]));
+    };
+    let visit = |func: &Callee, args: &[Operand], out: &mut HashSet<Node>| {
+        // Only an argument that can hold an object can be left holding one.
+        let handed = |out: &mut HashSet<Node>, which: &mut dyn FnMut(usize) -> bool| {
+            for (j, a) in args.iter().enumerate() {
+                if which(j) && !matches!(a, Operand::Const(_)) && a.local().is_none_or(objectish_local) {
+                    out.extend(w.of(a).into_iter().flat_map(|h| [h, h.inside()]));
+                }
+            }
+        };
+        match func {
+            // A variant's own stores are what `seal` reads as its purity.
+            Callee::Static(name) if name.trim_start_matches('@').ends_with(REGION) => {}
+            Callee::Static(name) => match sums.get(name.trim_start_matches('@')) {
+                Some(s) => {
+                    // An argument the callee keeps inside another, which this
+                    // body cannot name, leaves the holder holding it unseen.
+                    let unnamed: Vec<bool> = args.iter().map(|a| !known(a)).collect();
+                    handed(out, &mut |j| {
+                        Summary::flag(&s.dirties, j)
+                            || (0..args.len()).any(|i| unnamed[i] && s.held_by.get(i).is_some_and(|row| Summary::flag(row, j)))
+                    })
+                }
+                None => handed(out, &mut |_| true),
+            },
+            Callee::Runtime(name) => {
+                let own = crate::rt::find(name).map_or(crate::rt::Own::DEFAULT, |r| r.own);
+                match own.keeps {
+                    Keeps::Into(which) => {
+                        if which.iter().any(|&j| args.get(j as usize).is_some_and(|a| !known(a))) {
+                            handed(out, &mut |j| j == 0);
+                        }
+                    }
+                    Keeps::Any => {
+                        if !matches!(own.contents, crate::rt::Contents::Untouched) {
+                            handed(out, &mut |_| true);
+                        }
+                    }
+                    Keeps::Nothing => {}
+                }
+            }
+            Callee::Intrinsic(..) => {}
+            _ => handed(out, &mut |_| true),
+        }
+    };
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            match &st.kind {
+                StmtKind::Assign(Place::Field { owner, index, .. }, _) if !objectish_field(a, owner, *index) => {}
+                StmtKind::Assign(Place::Field { base, .. } | Place::Index { base, .. } | Place::Cell(base), rv) => {
+                    let stored_known = match rv {
+                        RValue::Use(o) => known(o),
+                        RValue::Call { func, args } => answer_named(func, args, sums, &known),
+                        _ => false,
+                    };
+                    if !stored_known {
+                        into(*base, &mut out);
+                    }
+                    if let RValue::Call { func, args } = rv {
+                        visit(func, args, &mut out);
+                    }
+                }
+                StmtKind::Assign(_, RValue::Call { func, args }) | StmtKind::Eval(RValue::Call { func, args }) => {
+                    visit(func, args, &mut out);
+                }
+                // A closure's body may store into what it captured, which
+                // its summary says of its environment.
+                StmtKind::Assign(_, RValue::Closure { func, env, .. })
+                    if sums.get(func.trim_start_matches('@')).is_none_or(|s| Summary::flag(&s.dirties, 0)) =>
+                {
+                    for o in env {
+                        out.extend(w.of(o).into_iter().flat_map(|h| [h, h.inside()]));
+                    }
+                }
+                StmtKind::Assign(_, RValue::Member { of, func, .. })
+                    if sums.get(func.trim_start_matches('@')).is_none_or(|s| Summary::flag(&s.dirties, 0)) =>
+                {
+                    out.extend(w.of(of).into_iter().flat_map(|h| [h, h.inside()]));
+                }
+                _ => {}
+            }
+        }
+        match &blk.term {
+            Term::Call { func, args, dest, .. } => {
+                visit(func, args, &mut out);
+                if let Some(Place::Field { base, .. } | Place::Index { base, .. } | Place::Cell(base)) = dest
+                    && !answer_named(func, args, sums, &known)
+                {
+                    into(*base, &mut out);
+                }
+            }
+            Term::Await { dest: Some(Place::Field { base, .. } | Place::Index { base, .. } | Place::Cell(base)), .. } => {
+                into(*base, &mut out);
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Blocks on a cycle of the control-flow graph: an allocation there is made
@@ -856,7 +1023,7 @@ fn frame(k: &mut StmtKind) {
 /// Places what the program's bodies can keep in their frames, before
 /// counting. `first_group` numbers the groups so that no two bodies share
 /// one, inlining having already put callees' locals into their callers.
-pub fn run(bodies: &mut Vec<Body>, _a: &Analysis) {
+pub fn run(bodies: &mut Vec<Body>, a: &Analysis) {
     let mut sums: HashMap<String, Summary> = HashMap::default();
     for body in bodies.iter() {
         sums.insert(body.name.clone(), Summary::empty(body.params.len()));
@@ -865,7 +1032,7 @@ pub fn run(bodies: &mut Vec<Body>, _a: &Analysis) {
     for _ in 0..64 {
         let mut changed = false;
         for body in bodies.iter() {
-            let s = summarise(body, &sums);
+            let s = summarise(body, &sums, a);
             let cur = sums.get_mut(&body.name).expect("a summary for every body");
             let mut next = cur.clone();
             next.join(&s);
@@ -914,7 +1081,7 @@ pub fn run(bodies: &mut Vec<Body>, _a: &Analysis) {
         }
         group += 1;
     }
-    regions(bodies, &sums, _a);
+    regions(bodies, &sums, a);
 }
 
 /// The suffix of a body's region variant: the same body taking, as its last
@@ -1548,6 +1715,7 @@ struct Sealing {
     /// Objects in the body's frame, whose count is the persistent no-op as a
     /// member's is.
     frames: HashSet<Node>,
+    frame_locals: Vec<LocalId>,
     calls: Vec<(Node, String)>,
     /// Each call to a variant, with what it was handed: `None` for an
     /// argument the walk cannot see, otherwise the values it may be, a
@@ -1622,6 +1790,7 @@ fn sealing(body: &Body, sums: &HashMap<String, Summary>, a: &Analysis) -> Sealin
         name: body.name.clone(),
         placed: HashSet::default(),
         frames: HashSet::default(),
+        frame_locals: Vec::new(),
         calls: Vec::new(),
         handed: Vec::new(),
         kept_strings: Vec::new(),
@@ -1665,6 +1834,7 @@ fn sealing(body: &Body, sums: &HashMap<String, Summary>, a: &Analysis) -> Sealin
                             | RValue::Tuple { on_stack: true, .. }
                     ) {
                         s.frames.insert(n);
+                        s.frame_locals.push(*l);
                         // A frame object's fields are let go of where its
                         // local dies, and need not be when they hold only
                         // what needs no release.
@@ -1717,9 +1887,11 @@ fn sealing(body: &Body, sums: &HashMap<String, Summary>, a: &Analysis) -> Sealin
                         }
                     }
                 }
+                Place::Field { owner, index, .. } if !objectish_field(a, owner, *index) => {}
                 Place::Field { base, .. } | Place::Index { base, .. } | Place::Cell(base) => {
                     let stored_known = match rv {
                         RValue::Use(o) => known(o),
+                        RValue::Call { func, args } => answer_named(func, args, sums, &known),
                         _ => false,
                     };
                     if !stored_known {
@@ -1729,6 +1901,19 @@ fn sealing(body: &Body, sums: &HashMap<String, Summary>, a: &Analysis) -> Sealin
                 }
                 Place::Global(_) => {}
             }
+        }
+        // A call's answer stored straight into an object is a value this
+        // body never names.
+        let stored = match &blk.term {
+            Term::Call { func, args, dest: Some(Place::Field { base, .. } | Place::Index { base, .. } | Place::Cell(base)), .. } => {
+                (!answer_named(func, args, sums, &known)).then_some(*base)
+            }
+            Term::Await { dest: Some(Place::Field { base, .. } | Place::Index { base, .. } | Place::Cell(base)), .. } => Some(*base),
+            _ => None,
+        };
+        if let Some(base) = stored {
+            let holders = w.pts.get(&base).cloned().unwrap_or_default();
+            s.unknown.extend(holders.iter().flat_map(|h| [*h, h.inside()]));
         }
     }
     let handed = |args: &[Operand]| -> Vec<Option<Vec<Node>>> {
@@ -1788,6 +1973,14 @@ fn sealing(body: &Body, sums: &HashMap<String, Summary>, a: &Analysis) -> Sealin
     for site in call_sites(body) {
         if site.callee.trim_start_matches('@').ends_with(REGION) {
             s.calls.push((site.at, site.callee.trim_start_matches('@').to_string()));
+        }
+    }
+    // A frame object something may fill with what this body cannot name
+    // keeps its release; a variant's own stores are read through its purity.
+    let dirty = dirtied(body, &w, sums, a);
+    for f in &s.frames {
+        if dirty.contains(f) || dirty.contains(&f.inside()) {
+            s.unknown.insert(*f);
         }
     }
     s
@@ -1889,6 +2082,11 @@ fn seal(bodies: &mut [Body], sums: &HashMap<String, Summary>, a: &Analysis) {
     }
     for (k, &bi) in holders.iter().enumerate() {
         let f = &facts[k];
+        // Every frame object here may be what a seal below or in a variant
+        // relied on.
+        for &l in &f.frame_locals {
+            bodies[bi].locals[l as usize].trusted = true;
+        }
         let mut sealed: Vec<LocalId> = Vec::new();
         let constant_key = |c: &Constant| match c {
             Constant::Yes => true,
@@ -1896,6 +2094,16 @@ fn seal(bodies: &mut [Body], sums: &HashMap<String, Summary>, a: &Analysis) {
             Constant::No => false,
         };
         for (n, l, fields, string_keyed) in &f.sites {
+            // A frame object handed to a variant that is not pure may come
+            // back holding what that variant made outside the region.
+            let handed_away = f.frames.contains(n)
+                && f.handed.iter().any(|(callee, args, _)| {
+                    !pure.get(callee).copied().unwrap_or(false)
+                        && args.iter().flatten().any(|v| v.iter().any(|h| h == n || *h == n.inside()))
+                });
+            if handed_away {
+                continue;
+            }
             let tracked = fields.iter().all(|t| !crate::mir::rc_managed(t) || objectish(t));
             // Every string kept in it is a constant, which a table's key has
             // to be for its release to have nothing to let go of.

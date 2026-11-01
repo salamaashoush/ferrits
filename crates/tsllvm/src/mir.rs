@@ -293,6 +293,7 @@ impl Body {
             group: None,
             region: None,
             closed: false,
+            trusted: false,
         });
         id
     }
@@ -319,6 +320,7 @@ impl Body {
             group: None,
             region: None,
             closed: false,
+            trusted: false,
         });
         id
     }
@@ -1004,6 +1006,9 @@ pub struct LocalDecl {
     /// What that allocation holds is the region's alone, so freeing the
     /// region has nothing of it to release.
     pub closed: bool,
+    /// A frame object the planner sealed something else on the promise of:
+    /// a member holding it needs no release only while it stays in the frame.
+    pub trusted: bool,
 }
 
 /// One slot of a captured environment.
@@ -2925,6 +2930,7 @@ pub(crate) fn push_param(body: &mut Body, ty: Ty, repr: Repr, name: &str) -> Loc
         group: None,
         region: None,
         closed: false,
+        trusted: false,
     };
     body.locals.insert(at as usize, decl);
     body.params.push(at);

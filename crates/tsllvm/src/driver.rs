@@ -243,12 +243,16 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
     let program = crate::own::count::Program::new(analysis, &b.envs, &frames, &b.global_types(), &all, mutable_fields);
     let unwinding = may_unwind(analysis, &all);
     let unwinds = |c: &Callee| unwinding.may_unwind(c);
+    let mut broke_trust = false;
     for body in &mut all {
         crate::facts::hoist_stable_loads(body, &program.facts);
         crate::facts::apply_frozen_facts(body, &program.facts);
-        crate::own::count::count(body, &program);
+        broke_trust |= crate::own::count::count(body, &program).broke_trust;
         crate::own::unwind::finish_unwind_edges(body);
         crate::own::unwind::pin_handler_doubles(body, &unwinds);
+    }
+    if broke_trust {
+        crate::own::frames::unseal(&mut all);
     }
     let guards: Vec<_> = all.iter_mut().filter_map(coro::guard).collect();
     all.extend(guards);
@@ -1214,6 +1218,7 @@ fn build_via_mir(
     let program = crate::own::count::Program::new(analysis, &b.envs, &frames, &b.global_types(), &bodies, mutable_fields);
     let unwinding = may_unwind(analysis, &bodies);
     let unwinds = |c: &Callee| unwinding.may_unwind(c);
+    let mut broke_trust = false;
     for (i, body) in bodies.iter_mut().enumerate() {
         if let Err(problems) = verify::verify(body) {
             for p in &problems {
@@ -1228,6 +1233,7 @@ fn build_via_mir(
         crate::facts::hoist_stable_loads(body, &program.facts);
         crate::facts::apply_frozen_facts(body, &program.facts);
         let r = crate::own::count::count(body, &program);
+        broke_trust |= r.broke_trust;
         // Which unwind edges earned a landing pad is only answerable once the
         // releases are placed, so it is decided here rather than in the
         // builder, and the verifier below sees the graph that gets emitted.
@@ -1247,6 +1253,9 @@ fn build_via_mir(
             }
             std::process::exit(1);
         }
+    }
+    if broke_trust {
+        crate::own::frames::unseal(&mut bodies);
     }
     if phase {
         eprintln!("  rc+verify: {} ms", tr.elapsed().as_millis());
