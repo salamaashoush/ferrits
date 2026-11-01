@@ -581,15 +581,19 @@ final state.
 ## Where the rewrite stands
 
 Measured against freshly pulled scriptc 0.4.7 and bun canary
-`1.4.4-canary.1+da867c60b` on 2026-10-31. Instructions on the heap rows,
-tsllvm before / now / scriptc / bun `--aot`:
+`1.4.4-canary.1+da867c60b` on 2026-10-31 and 2026-11-01. Instructions on the
+heap rows, tsllvm before the rewrite / now / scriptc / bun `--aot`:
 
 - trees: 274.5M / 142.7M / 225.6M / 204.4M
-- parents: 575.0M / 114.6M / 513.8M / 76.5M
-- emitter: 2,879.4M / 2,239.4M / 6,354.2M / 1,172.8M
-- passing: 90.5M / 90.5M / 30.3M / 26.8M
+- parents: 575.0M / 63.8M / 513.8M / 76.5M
+- emitter: 2,879.4M / 1,072.4M / 6,354.2M / 1,172.8M
+- passing: 90.5M / 14.7M / 30.3M / 26.8M
 - strings: 720.9M / 711.6M / 749.5M / 850.5M
-- server per request: 53,998 / 54,531 / 12,031 / 17,604
+- server per request: 53,998 / 52,900 / 12,031 / 17,604
+
+Every heap row is ahead of both. The server is not, and what is left of its
+cost is mostly not memory: string building, the parser, header maps and the
+emitter machinery in `lib/node/`.
 
 Landed on `work/rc`:
 
@@ -632,28 +636,50 @@ Landed on `work/rc`:
    receiver (`setRawMode` released the stream twice). The gate run on
    `d70c8e18` failed 20 checks, every one also failing on the baseline.
 
+5. `4b4eb2d5`, `81c813d7`, `63fb9f7b`: `own::cycles` replaces `cycle.rs`.
+   Function values are followed by unification (Steensgaard), so each lambda
+   is a node of its own and a slot's edges are the lambdas of its class; an
+   `unknown` is one sink rather than a class the typed positions join.
+   Traversals follow only fields that can hold a node of their own
+   component (`followed_child`), which the trace, the restoring walk and a
+   doomed value's release all read. A function a property helper may be
+   handed, or one an `unknown` may hold, is a node holding `unknown`s, since
+   `f.prototype.constructor` is a link the runtime makes. The server's
+   candidates went from 360 to 238 and its buffered roots from 514,836 to
+   371,874 for the same 361,120 collected; the analysis is 487 ms on tsc-ts,
+   where a subset-based points-to took 110 s.
+6. `0514e664`, `f1a88010`, `e67ecef3`, `2a6df5a6`: a region member's array
+   and table payloads live in the region (`TS_IN_REGION`, region blocks
+   aligned to their size and naming their region, `tsi_region_raw`), start
+   with their inline room, and need no finaliser when they hold only
+   members. `seal` reads every body holding a region, counts frame objects,
+   constants and a variant's parameters every caller hands a member as
+   needing no release, and seals closures, tables keyed by constant strings
+   and frame objects. A frame object a callee may fill unseen keeps its
+   release (`Summary::dirties`), and one `seal` trusted that inlining then
+   moved to the heap undoes every seal (`LocalDecl::trusted`,
+   `frames::unseal`).
+7. `f068d509`, `0ca1b75f`: `own::scalar` replaces `inline/scalar.rs`. The
+   inliner copies object literals, and a record whose every use is a field
+   read or write becomes one local per field, in loops too where no other
+   member is live at an allocation.
+
+The partial gate (conformance, rc, leaks, sanitize) on `f068d509` failed only
+`array_branch_borrow`, fixed in `0ca1b75f`, and `deadlocked_group`, which
+fails on the baseline too.
+
 Next, in order. The library code under `lib/node/` is optimised only once
 every step here is done.
 
-- server: regions do not reach it, the request graph living across events.
-  Its memory cost is the collector and counting. Next is `own::cycles`:
-  the cycle graph built from the points-to result (a closure node per
-  lambda, a field's edges only to layouts that flow into it), traversals
-  that push only fields inside the component, and frame objects and region
-  members never offered. Then a region with a count of its own for the
-  request, Verona's `iso`, measured against what the collector still costs.
-- emitter (2,239M against bun 1,173M): about 320 instructions a call are the
-  region's finalisers releasing arrays and closures that are themselves
-  members. `seal` cannot see that a variant's parameter is a member; carrying
-  "this argument is a member" from region call sites into the variant would
-  skip them. About 500 a call are map insertion, growth and reindexing.
-- parents: array payloads grown inside their region instead of `malloc`
-  (`grow_to`, `array_region_payload`).
-- passing: scalar replacement after inlining; `add` is not inlined, so the
-  record crosses a call, which a slot variant or inlining it answers.
-- Step 3: `own::storage` taking over `escape.rs` and the `.out` bodies, and
-  `plan.rs` moved under `own/`.
-- `just clippy` and `just ready` on the final state.
+- Step 3: `own::storage` taking over `escape.rs`, whose live outputs are the
+  `.out` bodies (`out_bodies`), rest arrays packed in the caller's frame
+  (`stack_rest`) and read-only rest parameters (`rest_read_only`);
+  `stack_new` is written and read by nothing. The `.out` variants are made
+  from the MIR the way `.region` ones are, and `plan.rs` moves under `own/`.
+- server: a region with a count of its own for the request, Verona's `iso`,
+  against the collector's remaining 9.8% of its cycles.
+- `just clippy` and `just ready` on the final state; `docs/design/refcount.md`
+  rewritten for `own::`.
 
 ## Tried before and rejected
 
