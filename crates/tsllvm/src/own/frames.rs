@@ -40,9 +40,6 @@ pub fn mark(body: &mut Body) -> bool {
                 | RValue::Array { on_stack: true, .. }
                 | RValue::Object { on_stack: true, .. }
                 | RValue::Tuple { on_stack: true, .. } => owns[i] = true,
-                // A local that is sometimes nothing names no other object:
-                // what an answer the callee may not have written leaves.
-                RValue::Use(Operand::Const(Const::Undef | Const::Null)) => {}
                 RValue::Use(o) => match o.place() {
                     Some(Place::Local(m)) => copies[i].push(*m),
                     _ => heap[i] = true,

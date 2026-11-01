@@ -1190,8 +1190,11 @@ fn answers_fresh(body: &Body, sums: &HashMap<String, Summary>, a: &Analysis) -> 
     if !regionable(body) || body.is_async || body.is_generator || body.name.ends_with(REGION) || body.name.ends_with(OUT) {
         return None;
     }
+    // An answer that may be absent only as `undefined`: `null` is a value of
+    // its own, which the caller's storage-or-`undefined` cannot be.
     let (ty, optional) = match &body.ret.0 {
-        crate::ty::Ty::Opt(inner, _) => ((**inner).clone(), true),
+        crate::ty::Ty::Opt(inner, n) if n.undef && !n.null => ((**inner).clone(), true),
+        crate::ty::Ty::Opt(..) => return None,
         t => (t.clone(), false),
     };
     if !slot_layout(a, &ty) {
@@ -1225,7 +1228,14 @@ fn answers_fresh(body: &Body, sums: &HashMap<String, Summary>, a: &Analysis) -> 
                     if !seen.insert(y) {
                         continue;
                     }
-                    for &(b, i) in defs.get(&y).into_iter().flatten() {
+                    // A local nothing here defines is a parameter or never
+                    // written: an answer the body did not build, `return this`
+                    // on one arm of `abs`.
+                    let ds = defs.get(&y).filter(|d| !d.is_empty())?;
+                    if body.params.contains(&y) {
+                        return None;
+                    }
+                    for &(b, i) in ds {
                         let copied = (i != usize::MAX)
                             .then(|| match &body.blocks[b as usize].stmts[i].kind {
                                 StmtKind::Assign(_, RValue::Use(Operand::Copy(Place::Local(z)) | Operand::Move(Place::Local(z)))) => Some(*z),
@@ -1248,7 +1258,7 @@ fn answers_fresh(body: &Body, sums: &HashMap<String, Summary>, a: &Analysis) -> 
                     let nothing = *i != usize::MAX
                         && matches!(
                             &body.blocks[*b as usize].stmts[*i].kind,
-                            StmtKind::Assign(_, RValue::Use(Operand::Const(Const::Undef | Const::Null)))
+                            StmtKind::Assign(_, RValue::Use(Operand::Const(Const::Undef)))
                         );
                     if nothing && optional {
                         continue;
@@ -1302,7 +1312,7 @@ fn answers_fresh(body: &Body, sums: &HashMap<String, Summary>, a: &Analysis) -> 
                     }
                 }
             }
-            Term::Return(Some(Operand::Const(Const::Undef | Const::Null))) if optional => {}
+            Term::Return(Some(Operand::Const(Const::Undef))) if optional => {}
             Term::Return(_) => return None,
             _ => {}
         }
@@ -1317,7 +1327,7 @@ fn answers_fresh(body: &Body, sums: &HashMap<String, Summary>, a: &Analysis) -> 
 
 /// A body's answer-slot variant: each answered allocation written into the
 /// slot instead, and nothing answered.
-fn out_variant(body: &Body, out: &Out) -> Body {
+fn out_variant(body: &Body, out: &Out, a: &Analysis) -> Body {
     let mut v = body.clone();
     v.name = format!("{}{OUT}", body.name);
     let slot = crate::mir::push_param(&mut v, out.ty.clone(), crate::ty::Repr::F64, "out");
@@ -1352,7 +1362,10 @@ fn out_variant(body: &Body, out: &Out) -> Body {
             }
             RValue::New { class, args, ctor, .. } => {
                 fill.push(to_slot(x, st.span));
-                if ctor {
+                // The constructor the allocation would have run, where the
+                // class has one: the storage already has its table and its
+                // absent numbers, written where the caller made it.
+                if ctor && a.classes.get(&class).is_some_and(|i| i.has_ctor) {
                     let mut given = vec![Operand::Copy(Place::Local(slot))];
                     given.extend(args);
                     let call = RValue::Call { func: Callee::Static(format!("ts.{class}.ctor")), args: given };
@@ -1462,8 +1475,12 @@ fn call_into_slot(body: &mut Body, a: &Analysis, at: (BlockId, Option<usize>, cr
             }
             body.blocks[b as usize].stmts.push(make);
             let take = |v: Operand| Stmt::new(StmtKind::Assign(Place::Local(d), RValue::Use(v)), span);
+            // A block of its own, which catches nothing whatever the call's
+            // block does.
             let mut after = body.blocks[b as usize].clone();
             after.stmts = Vec::new();
+            after.catches = false;
+            after.unlikely = false;
             match wrote {
                 // The storage where the callee wrote it, `undefined` where it
                 // answered with nothing.
@@ -1582,7 +1599,7 @@ pub fn run(bodies: &mut Vec<Body>, a: &Analysis) {
     names.sort();
     let variants: Vec<Body> = names
         .iter()
-        .filter_map(|n| bodies.iter().find(|b| &&b.name == n).map(|b| out_variant(b, &outs[*n])))
+        .filter_map(|n| bodies.iter().find(|b| &&b.name == n).map(|b| out_variant(b, &outs[*n], a)))
         .collect();
     for v in &variants {
         let s = summarise(v, &sums, a);
