@@ -1562,6 +1562,101 @@ fn coalesce(body: &mut Body, report: &mut Report) {
     }
 }
 
+/// An increment of a copy, the store that hands the copy on, and a release
+/// of the local it copied, all in one block: the owner's reference is the
+/// one stored, so all three are a move.
+///
+/// `const t = ps[i]; ...; ps[j] = t` keeps `t` as two locals where a path
+/// that throws still releases the first, so the store took a reference of
+/// its own and the owner dropped its own after it. The store comes first in
+/// the window, so the slot holds the value before anything between can let
+/// another reference go, and nothing between calls or reads either local.
+fn hand_over(body: &mut Body, report: &mut Report) {
+    let mut source: HashMap<LocalId, Vec<LocalId>> = HashMap::default();
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            if let StmtKind::Assign(Place::Local(to), rv) = &st.kind {
+                let from = match rv {
+                    RValue::Use(Operand::Copy(Place::Local(f)) | Operand::Move(Place::Local(f))) => Some(*f),
+                    _ => None,
+                };
+                source.entry(*to).or_default().push(from.unwrap_or(LocalId::MAX));
+            }
+        }
+        if let Some(l) = terminator_writes(&blk.term) {
+            source.entry(l).or_default().push(LocalId::MAX);
+        }
+    }
+    let owner_of = |x: LocalId| match source.get(&x).map(Vec::as_slice) {
+        Some([o]) if *o != LocalId::MAX => Some(*o),
+        _ => None,
+    };
+    for block in &mut body.blocks {
+        let mut i = 0;
+        while i < block.stmts.len() {
+            let StmtKind::Dup(Operand::Copy(Place::Local(x)) | Operand::Move(Place::Local(x))) = block.stmts[i].kind else {
+                i += 1;
+                continue;
+            };
+            let Some(owner) = owner_of(x) else {
+                i += 1;
+                continue;
+            };
+            let touches = |st: &Stmt, l: LocalId| {
+                let (reads, write) = statement_effects(&st.kind);
+                write == Some(l) || reads.contains(&l)
+            };
+            // The store handing the copy on, after nothing that moves a count.
+            let mut store = None;
+            for k in i + 1..block.stmts.len() {
+                match &block.stmts[k].kind {
+                    StmtKind::Assign(
+                        Place::Field { .. } | Place::Index { .. } | Place::Cell(_) | Place::Global(_),
+                        RValue::Use(Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l))),
+                    ) if *l == x => {
+                        store = Some(k);
+                        break;
+                    }
+                    StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
+                    StmtKind::Assign(place, rv) if count_neutral(place, rv, &[x, owner]) => {}
+                    _ => break,
+                }
+            }
+            let Some(k) = store else {
+                i += 1;
+                continue;
+            };
+            // The owner's release, after only releases of other values and
+            // reads that touch neither.
+            let mut release = None;
+            for m in k + 1..block.stmts.len() {
+                let st = &block.stmts[m];
+                match &st.kind {
+                    StmtKind::Drop(Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l))) if *l == owner => {
+                        release = Some(m);
+                        break;
+                    }
+                    StmtKind::Drop(_) | StmtKind::StorageLive(_) | StmtKind::StorageDead(_) if !touches(st, x) && !touches(st, owner) => {}
+                    StmtKind::Assign(place, rv) if count_neutral(place, rv, &[x, owner]) && !touches(st, x) && !touches(st, owner) => {}
+                    _ => break,
+                }
+            }
+            let Some(m) = release else {
+                i += 1;
+                continue;
+            };
+            block.stmts.remove(m);
+            if let StmtKind::Assign(_, RValue::Use(op)) = &mut block.stmts[k].kind {
+                *op = Operand::Move(Place::Local(x));
+            }
+            block.stmts.remove(i);
+            report.dups -= 1;
+            report.drops -= 1;
+            report.cancelled += 1;
+        }
+    }
+}
+
 /// A statement between an increment and its release that neither moves a
 /// count nor hands the value on: a lookup or pure helper writes nothing a
 /// program can reach, and a field read leaves the value where it is.
@@ -1724,5 +1819,6 @@ pub fn count(body: &mut Body, program: &Program) -> Report {
     }
     regions_last(body);
     coalesce(body, &mut report);
+    hand_over(body, &mut report);
     report
 }
