@@ -341,7 +341,7 @@ pub fn run(body: &mut Body, strings: &mut Vec<String>, ptr_bytes: u64) {
                 // either, and it was the one read keeping a discarded call
                 // answer's chain of copies alive into the counting pass. Not a
                 // read of a frame group's member, which is there to keep the
-                // whole group alive to the body's exit (`plan.rs`).
+                // whole group alive to the body's exit (`own::storage`).
                 let holds_group = matches!(&stmt.kind, StmtKind::Eval(RValue::Use(Operand::Copy(Place::Local(l)))) if locals[*l as usize].group.is_some());
                 let dead = matches!(&stmt.kind, StmtKind::Assign(Place::Local(l), rv) if !read[*l as usize] && (discardable(rv) || evaluate(rv, &facts, strings).is_ok()))
                     || (!holds_group && matches!(&stmt.kind, StmtKind::Eval(rv) if discardable(rv)));

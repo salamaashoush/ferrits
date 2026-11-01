@@ -2064,7 +2064,7 @@ impl<'a> Builder<'a> {
             return Ok((RValue::Use(obj), ty, Repr::F64));
         }
         let args = self.ctor_arguments(&info, n)?;
-        // Where the object lives is `plan.rs`'s to decide, once the whole
+        // Where the object lives is `own::storage`'s to decide, once the whole
         // program is MIR; every `new` starts on the heap.
         let on_stack = false;
         if !info.has_ctor {

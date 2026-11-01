@@ -2120,7 +2120,7 @@ impl<'a> Builder<'a> {
         if shape.ordered {
             written.log = Some(steps);
         }
-        // Where the literal lives is `plan.rs`'s to decide.
+        // Where the literal lives is `own::storage`'s to decide.
         let on_stack = false;
         let object = RValue::Object { shape: idx, fields, present: written, spread, on_stack };
         if keeps && self.brings_rest(&came) {

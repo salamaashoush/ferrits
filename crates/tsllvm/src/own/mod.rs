@@ -8,5 +8,6 @@ pub mod effects;
 pub mod frames;
 pub mod region;
 pub mod scalar;
+pub mod storage;
 pub mod table;
 pub mod unwind;
