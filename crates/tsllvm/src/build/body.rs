@@ -473,10 +473,6 @@ impl<'a> Builder<'a> {
                 }
                 let built = me.build_one(&sig, &f.params, LamBody::Block(fbody), f.span);
                 out.extend(me.kept(built));
-                if me.a.out_bodies.contains(&sig.ll_name) {
-                    let built = me.build_one_out(&sig, &f.params, LamBody::Block(fbody), f.span);
-                    out.extend(me.kept(built));
-                }
             }
             Ok(out)
         })?;
@@ -554,8 +550,6 @@ impl<'a> Builder<'a> {
         self.labels.clear();
         self.unwind.clear();
         self.unwind_entry.clear();
-        self.ret_slot = None;
-        self.ret_slot_optional = false;
 
         // A static extension has no receiver: `Date.epoch()` is a call to a
         // function and `this` inside it is what `this` in a `function` here
@@ -577,7 +571,7 @@ impl<'a> Builder<'a> {
             let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
             let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
             let l = self.bind_param(&rest.rest.argument, None, ty, repr);
-            self.own_rest_if_kept(&rest.rest.argument, l, &sig.ll_name);
+            self.own_rest(&rest.rest.argument, l);
         }
 
         let named = params.items.len() + usize::from(params.rest.is_some());
@@ -705,20 +699,9 @@ impl<'a> Builder<'a> {
                 Some(g) => g.body().map(|b| self.build_one(&sig, g.params(), b, g.span())),
                 None => None,
             };
-            // The storage-taking variant, where a caller was found to want
-            // one, exactly as a function without type parameters gets it.
-            let built_out = match found {
-                Some(g) if self.a.out_bodies.contains(&sig.ll_name) => {
-                    g.body().map(|b| self.build_one_out(&sig, g.params(), b, g.span()))
-                }
-                _ => None,
-            };
             self.file = save_file;
             self.scope = save_scope;
             if let Some(r) = built {
-                out.extend(self.kept(r));
-            }
-            if let Some(r) = built_out {
                 out.extend(self.kept(r));
             }
             // An `async` or generator instance needs its spawner too, which
@@ -1039,10 +1022,6 @@ impl<'a> Builder<'a> {
                         }
                         let built = self.build_method(&cname, &sig, &m.value.params, fbody, m.span);
                         out.extend(self.kept(built));
-                        if self.a.out_bodies.contains(&sig.ll_name) {
-                            let built = self.build_method_out(&cname, &sig, &m.value.params, fbody, m.span);
-                            out.extend(self.kept(built));
-                        }
                         self.method_decls.insert(
                             sig.ll_name.clone(),
                             MethodDecl { file: self.file, scope: self.scope, class: cname.clone(), member: mname.clone(), def: m },
@@ -1103,11 +1082,6 @@ impl<'a> Builder<'a> {
                 self.static_home = home.clone();
                 let built = self.build_one(&sig, &m.value.params, LamBody::Block(fbody), m.span);
                 out.extend(self.kept(built));
-                if self.a.out_bodies.contains(&sig.ll_name) {
-                    self.static_home = home.clone();
-                    let built = self.build_one_out(&sig, &m.value.params, LamBody::Block(fbody), m.span);
-                    out.extend(self.kept(built));
-                }
                 self.static_home = None;
                 // The spawner half of a coroutine, which `spawners_of` writes
                 // for a module's classes and never sees for one written in
@@ -1322,50 +1296,12 @@ impl<'a> Builder<'a> {
         fbody: &'a FunctionBody<'a>,
         span: Span,
     ) -> R<Body> {
-        self.build_method_maybe_out(cname, sig, params, fbody, span, false)
-    }
-
-    /// The same body again, taking the storage for its answer as a parameter.
-    ///
-    /// A method that answers with a `new` it built has no say in where that
-    /// object lives, and the call sites that do are the ones this exists for:
-    /// `a.add(b).scale(k)` wants both intermediates in the caller's frame and
-    /// a call site that stores the result wants neither. The signature the
-    /// analysis proved nothing about keeps the one it has, so a program that
-    /// reaches none of this compiles to exactly what it did.
-    fn build_method_out(
-        &mut self,
-        cname: &str,
-        sig: &FnSig,
-        params: &'a FormalParameters<'a>,
-        fbody: &'a FunctionBody<'a>,
-        span: Span,
-    ) -> R<Body> {
-        self.build_method_maybe_out(cname, sig, params, fbody, span, true)
-    }
-
-    fn build_method_maybe_out(
-        &mut self,
-        cname: &str,
-        sig: &FnSig,
-        params: &'a FormalParameters<'a>,
-        fbody: &'a FunctionBody<'a>,
-        span: Span,
-        out: bool,
-    ) -> R<Body> {
         let name = sig.ll_name.trim_start_matches('@').to_string();
         if sig.is_async || sig.is_generator {
             let name = if self.detached { format!("{name}.detached") } else { name };
             return self.build_coroutine(sig, &name, params, fbody, span, Some(cname), None);
         }
-        let optional = out && matches!(&sig.ret, Ty::Opt(..));
-        let (name, ret) = if out {
-            let answer =
-                if optional { (Ty::Bool, Repr::Int) } else { (Ty::Void, Repr::Int) };
-            (format!("{name}.out"), answer)
-        } else {
-            (name, (sig.ret.clone(), sig.ret_repr))
-        };
+        let ret = (sig.ret.clone(), sig.ret_repr);
         let name = if self.detached { format!("{name}.detached") } else { name };
         self.body = Body::new(name, ret);
         self.body.self_class = Some(cname.to_string());
@@ -1375,18 +1311,6 @@ impl<'a> Builder<'a> {
         self.labels.clear();
         self.unwind.clear();
         self.unwind_entry.clear();
-        self.ret_slot = None;
-
-        self.ret_slot_optional = optional;
-        if out {
-            let storage = sig.ret.inner().clone();
-            if !matches!(storage, Ty::Class(_) | Ty::Shape(_)) {
-                return err(self.file, span, "an out-parameter body must answer with a class or a layout");
-            }
-            let slot = self.body.new_local(storage, Repr::F64, Some("out".into()));
-            self.body.params.push(slot);
-            self.ret_slot = Some(slot);
-        }
 
         let this = self.body.new_local(
             Ty::Class(cname.to_string()),
@@ -1406,7 +1330,7 @@ impl<'a> Builder<'a> {
             let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
             let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
             let l = self.bind_param(&rest.rest.argument, None, ty, repr);
-            self.own_rest_if_kept(&rest.rest.argument, l, &sig.ll_name);
+            self.own_rest(&rest.rest.argument, l);
         }
 
         let named = params.items.len() + usize::from(params.rest.is_some());
@@ -1426,14 +1350,7 @@ impl<'a> Builder<'a> {
         }
         self.parameter_defaults(params, &sig.params, &sig.param_repr)?;
         self.scoped(&fbody.statements)?;
-        if out && optional {
-            let no = self.into_temp(
-                RValue::Use(Operand::Const(Const::Bool(false))),
-                Ty::Bool,
-                Repr::Int,
-            );
-            self.terminate(Term::Return(Some(no)));
-        } else if out || sig.ret == Ty::Void || (sig.is_generator && !sig.is_async) {
+        if sig.ret == Ty::Void || (sig.is_generator && !sig.is_async) {
             // A generator that runs off its end returns nothing, which the
             // step reporting its end reads as `undefined`.
             self.terminate(Term::Return(None));
@@ -1452,8 +1369,6 @@ impl<'a> Builder<'a> {
             self.terminate(Term::Unreachable);
         }
         self.this_local = None;
-        self.ret_slot = None;
-        self.ret_slot_optional = false;
         let _ = span;
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
     }
@@ -1478,29 +1393,6 @@ impl<'a> Builder<'a> {
         fbody: LamBody<'a>,
         span: Span,
     ) -> R<Body> {
-        self.build_one_maybe_out(sig, params, fbody, span, false)
-    }
-
-    /// The same body again, taking the storage for its answer as a parameter.
-    /// See `build_method_out`, which is the same thing with a receiver.
-    fn build_one_out(
-        &mut self,
-        sig: &FnSig,
-        params: &'a FormalParameters<'a>,
-        fbody: LamBody<'a>,
-        span: Span,
-    ) -> R<Body> {
-        self.build_one_maybe_out(sig, params, fbody, span, true)
-    }
-
-    fn build_one_maybe_out(
-        &mut self,
-        sig: &FnSig,
-        params: &'a FormalParameters<'a>,
-        fbody: LamBody<'a>,
-        span: Span,
-        out: bool,
-    ) -> R<Body> {
         let name = sig.ll_name.trim_start_matches('@').to_string();
         if sig.is_async || sig.is_generator {
             // A state machine is built from a statement list, and a concise
@@ -1516,14 +1408,7 @@ impl<'a> Builder<'a> {
             };
             return self.build_coroutine(sig, &name, params, fbody, span, None, sig.receiver.clone());
         }
-        let optional = out && matches!(&sig.ret, Ty::Opt(..));
-        let (name, ret) = if out {
-            let answer =
-                if optional { (Ty::Bool, Repr::Int) } else { (Ty::Void, Repr::Int) };
-            (format!("{name}.out"), answer)
-        } else {
-            (name, (sig.ret.clone(), sig.ret_repr))
-        };
+        let ret = (sig.ret.clone(), sig.ret_repr);
         self.body = Body::new(name, ret);
         self.body.is_async = sig.is_async;
         self.vars.clear();
@@ -1531,18 +1416,6 @@ impl<'a> Builder<'a> {
         self.labels.clear();
         self.unwind.clear();
         self.unwind_entry.clear();
-        self.ret_slot = None;
-
-        self.ret_slot_optional = optional;
-        if out {
-            let storage = sig.ret.inner().clone();
-            if !matches!(storage, Ty::Class(_) | Ty::Shape(_)) {
-                return err(self.file, span, "an out-parameter body must answer with a class or a layout");
-            }
-            let slot = self.body.new_local(storage, Repr::F64, Some("out".into()));
-            self.body.params.push(slot);
-            self.ret_slot = Some(slot);
-        }
 
         // The receiver a `this` parameter declared, ahead of the parameters
         // as a closure's entry takes it.
@@ -1565,7 +1438,7 @@ impl<'a> Builder<'a> {
             let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
             let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
             let l = self.bind_param(&rest.rest.argument, None, ty, repr);
-            self.own_rest_if_kept(&rest.rest.argument, l, &sig.ll_name);
+            self.own_rest(&rest.rest.argument, l);
         }
 
         let named = params.items.len() + usize::from(params.rest.is_some());
@@ -1612,8 +1485,6 @@ impl<'a> Builder<'a> {
                 let o = self.materialise(rv, t, r);
                 self.terminate(Term::Return(Some(o)));
             }
-            self.ret_slot = None;
-            self.ret_slot_optional = false;
             self.this_local = None;
             let _ = span;
             return Ok(std::mem::replace(
@@ -1624,14 +1495,7 @@ impl<'a> Builder<'a> {
         let LamBody::Block(fbody) = fbody else { unreachable!() };
         self.scoped(&fbody.statements)?;
         // Falling off the end is only legal when nothing was promised.
-        if out && optional {
-            let no = self.into_temp(
-                RValue::Use(Operand::Const(Const::Bool(false))),
-                Ty::Bool,
-                Repr::Int,
-            );
-            self.terminate(Term::Return(Some(no)));
-        } else if out || sig.ret == Ty::Void || (sig.is_generator && !sig.is_async) {
+        if sig.ret == Ty::Void || (sig.is_generator && !sig.is_async) {
             // A generator that runs off its end returns nothing, which the
             // step reporting its end reads as `undefined`.
             self.terminate(Term::Return(None));
@@ -1649,8 +1513,6 @@ impl<'a> Builder<'a> {
         } else {
             self.terminate(Term::Unreachable);
         }
-        self.ret_slot = None;
-        self.ret_slot_optional = false;
         self.this_local = None;
         let _ = span;
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))

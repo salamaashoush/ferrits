@@ -42,7 +42,6 @@ pub use expr::class_constructed;
 pub use expr::well_known_iteration;
 mod repr;
 mod bce;
-mod escape;
 mod closure;
 mod pgbind;
 mod ports;
@@ -410,20 +409,6 @@ impl VSlot {
             VSlot::Method(n) | VSlot::Get(n) | VSlot::Set(n) => n,
         }
     }
-}
-
-/// A call the caller builds the result of. See `Analysis::stack_call`.
-#[derive(Clone)]
-pub struct StackCall {
-    /// The body to call, which is the one named in `out_bodies` with `.out`
-    /// after it. Kept whole so the builder can check it against the callee it
-    /// resolved for itself and decline where the two disagree.
-    pub func: String,
-    /// The layout of the storage the caller supplies: a class or a shape.
-    pub storage: Ty,
-    /// The callee may answer with nothing, so it says whether it wrote and the
-    /// caller ends up holding either the storage or `undefined`.
-    pub optional: bool,
 }
 
 #[derive(Clone)]
@@ -2465,32 +2450,11 @@ pub struct Analysis {
     /// of the call. The set is what tells the global apart from a `Boolean` a
     /// program declared, which the checker resolved and this did not.
     pub boolean_preds: HashSet<NodeId>,
-    /// `new` expressions whose object provably does not escape its frame.
-    pub stack_new: HashSet<NodeId>,
-    /// Calls whose result provably does not escape the caller's frame, and
-    /// whose callee builds that result on the spot.
-    ///
-    /// The storage is then the caller's to place, which is the whole of what a
-    /// chained `a.add(b).scale(k)` needed: the intermediate is a fresh object
-    /// that nothing but the next link ever sees, and a callee cannot put it in
-    /// its own frame because its frame is gone by the time the caller reads it.
-    pub stack_call: HashMap<NodeId, StackCall>,
-    /// The bodies `stack_call` names, which are emitted a second time taking
-    /// that storage as their first parameter.
-    pub out_bodies: HashSet<String>,
     /// Methods read off a class as values whose bodies read `this`, by the
     /// class read through and the name. Every override of one under that
     /// class is emitted a second time as `<name>.detached`, the body a call
     /// with no receiver runs, so that it throws where node's does.
     pub detached_reads: HashSet<(String, String)>,
-    /// Calls whose rest array the callee neither keeps nor resizes, so the
-    /// caller packs it in its own frame rather than on the heap.
-    pub stack_rest: HashSet<NodeId>,
-    /// Bodies whose rest array escape analysis proved is neither kept nor
-    /// written, by `ll_name`. Every other body with a rest takes its array
-    /// over on entry, so a caller may hand one it still reads or one in its
-    /// frame.
-    pub rest_read_only: HashSet<String>,
     /// `f.apply(t, list)` on a function value, whose list is read and never
     /// kept: the lowering loads its elements into the call or copies them
     /// into the callee's own rest array.
@@ -4791,11 +4755,6 @@ pub struct Infer<'a> {
     /// type arguments name a class an instance of the same function made is
     /// one generation further.
     instance_generation: HashMap<u32, (FileId, String, u32)>,
-    /// The one implementation of a method a receiver class reaches, per
-    /// class and method, while `escape_all` runs: nothing it does changes a
-    /// class, and asking `method_impls` per call was a sixth of checking
-    /// tsc-ts.
-    escape_callees: std::cell::RefCell<HashMap<(String, String), Option<String>>>,
     type_container_depth: usize,
     shape_by_name: Vec<HashMap<String, u32>>,
     /// An interface whose whole body is a call signature, which is a function
@@ -5405,7 +5364,6 @@ fn typed<'a>(
         alias_sums: HashMap::default(),
         sum_index: HashMap::default(),
         instance_generation: HashMap::default(),
-        escape_callees: Default::default(),
         type_container_depth: 0,
         expanding: HashSet::default(),
         cells: 0,
@@ -6032,11 +5990,6 @@ fn analyze_once<'a>(
     }
     inf.a.viewed = viewed;
     inf.a.apply_views();
-    // Escape analysis, over the types the builder will read: a body answering
-    // with a layout that became a view hands back a witness, which a caller's
-    // frame has no storage for, so the views are settled before any answer is
-    // put in a frame.
-    inf.escape_all();
     // Every walk that names a class's methods or its constructor reads
     // `class_order`, which a class in a file nothing evaluates leaves: no
     // value of it exists to call anything on. Its layout is still a type's,

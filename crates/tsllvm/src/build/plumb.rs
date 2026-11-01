@@ -30,9 +30,6 @@ impl<'a> Builder<'a> {
             detached: false,
             absent_args: None,
             guarded: false,
-            ret_slot: None,
-            ret_slot_optional: false,
-            into_ret_slot: None,
             unwind: Vec::new(),
             unwind_entry: Vec::new(),
             ins_max_array: 100,
@@ -194,7 +191,6 @@ impl<'a> Builder<'a> {
             unwind: self.unwind.len(),
             unwind_entry: self.unwind_entry.len(),
             cleanups: self.cleanups.len(),
-            into_ret_slot: self.into_ret_slot,
         }
     }
 
@@ -212,7 +208,6 @@ impl<'a> Builder<'a> {
         self.unwind.truncate(m.unwind);
         self.unwind_entry.truncate(m.unwind_entry);
         self.cleanups.truncate(m.cleanups);
-        self.into_ret_slot = m.into_ret_slot;
         self.last_using = None;
         self.refused = None;
         let b = self.fresh();

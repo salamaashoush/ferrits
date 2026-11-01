@@ -1091,7 +1091,7 @@ impl<'a> Builder<'a> {
                     let ty = lam.params.get(i).cloned().unwrap_or(Ty::Void);
                     let repr = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
                     let l = self.bind_param(&rest.rest.argument, None, ty, repr);
-                    self.own_rest_if_kept(&rest.rest.argument, l, &lam.ll_name);
+                    self.own_rest(&rest.rest.argument, l);
                 }
                 // A callback routinely ignores trailing parameters and the
                 // type it was checked against keeps them, so the lifted
@@ -1742,12 +1742,11 @@ impl<'a> Builder<'a> {
 
     /// A rest array is the caller's: a frame it packed, or one it reads again
     /// after the call, as an `apply` handing its list to each listener does.
-    /// A body that keeps or writes its own takes it over on entry, and only a
-    /// body escape analysis proved does neither reads it where it is.
-    pub(in crate::build) fn own_rest_if_kept(&mut self, pattern: &'a BindingPattern<'a>, param: LocalId, key: &str) {
+    /// A body takes it over on entry, and `own::storage` makes that a plain
+    /// read where the body neither keeps nor changes it.
+    pub(in crate::build) fn own_rest(&mut self, pattern: &'a BindingPattern<'a>, param: LocalId) {
         if matches!(pattern, BindingPattern::BindingIdentifier(_))
             && matches!(self.body.locals[param as usize].ty.inner(), Ty::Array(_))
-            && !self.a.rest_read_only.contains(key)
         {
             self.owned_rest = Some(param);
         }
@@ -1812,9 +1811,6 @@ impl<'a> Builder<'a> {
             this_local: self.this_local.take(),
             detached: std::mem::take(&mut self.detached),
             arguments_local: self.arguments_local.take(),
-            ret_slot: self.ret_slot.take(),
-            ret_slot_optional: std::mem::take(&mut self.ret_slot_optional),
-            into_ret_slot: self.into_ret_slot.take(),
         }
     }
 
@@ -1830,9 +1826,6 @@ impl<'a> Builder<'a> {
         self.this_local = s.this_local;
         self.detached = s.detached;
         self.arguments_local = s.arguments_local;
-        self.ret_slot = s.ret_slot;
-        self.ret_slot_optional = s.ret_slot_optional;
-        self.into_ret_slot = s.into_ret_slot;
         self.reachable = s.reachable;
         self.dead = s.dead;
     }

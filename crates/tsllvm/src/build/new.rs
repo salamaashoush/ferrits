@@ -546,7 +546,7 @@ impl<'a> Builder<'a> {
                 };
                 let function = self.materialise(rv, fty, repr);
                 let reprs = vec![Repr::F64; sig.params.len()];
-                let packed = self.lower_arguments(&n.arguments, n.span, &sig.params, &reprs, sig.rest, false)?;
+                let packed = self.lower_arguments(&n.arguments, n.span, &sig.params, &reprs, sig.rest)?;
                 let mut args = packed.values;
                 self.pad_closure_args(&mut args, &sig.params);
                 if sig.this_param.is_some() {
@@ -577,7 +577,7 @@ impl<'a> Builder<'a> {
             let impure = self.rest_impure(n.arguments.iter().map(|a| a.as_expression()));
             let ctor = self.snapshot(ctor, &ty, repr, impure);
             let reprs = vec![Repr::F64; sig.params.len()];
-            let packed = self.lower_arguments(&n.arguments, n.span, &sig.params, &reprs, sig.rest, false)?;
+            let packed = self.lower_arguments(&n.arguments, n.span, &sig.params, &reprs, sig.rest)?;
             let mut args = packed.values;
             self.pad_closure_args(&mut args, &sig.params);
             let count = packed.count;
@@ -2148,7 +2148,7 @@ impl<'a> Builder<'a> {
         n: &'a NewExpression<'a>,
     ) -> R<Vec<Operand>> {
         let params = info.ctor.clone().unwrap_or_default();
-        let packed = self.lower_arguments(&n.arguments, n.span, &params, &info.ctor_repr, false, false)?;
+        let packed = self.lower_arguments(&n.arguments, n.span, &params, &info.ctor_repr, false)?;
         let mut args = packed.values;
         // A caller that left optional arguments off still has to pass slots for
         // them, plus the count, so the constructor can apply its defaults.
@@ -2187,69 +2187,6 @@ impl<'a> Builder<'a> {
             Repr::Int,
         );
         self.emit(StmtKind::Eval(call));
-        Ok(())
-    }
-
-
-    /// Every field of one object into another of the same class.
-    ///
-    /// The reads are borrowed and the stores are not, so `rc.rs` puts the
-    /// increment on each counted field exactly where storing into a place
-    /// always puts one. Only reached where a callee could not be told to build
-    /// into the slot in the first place.
-    pub(in crate::build) fn copy_fields_into(
-        &mut self,
-        slot: LocalId,
-        src: &Operand,
-        ty: &Ty,
-        span: Span,
-    ) -> R<()> {
-        let (owner, fields): (FieldOwner, Vec<(Ty, Repr)>) = match ty.inner().clone() {
-            Ty::Class(cname) => {
-                let Some(info) = self.a.classes.get(&cname).cloned() else {
-                    return err(self.file, span, format!("`{cname}` has no layout"));
-                };
-                (FieldOwner::Class(cname), info.fields.iter().map(|f| (f.ty.clone(), f.repr)).collect())
-            }
-            Ty::Shape(idx) => {
-                let Some(shape) = self.a.shapes.get(idx as usize).cloned() else {
-                    return err(self.file, span, "unknown object layout");
-                };
-                (FieldOwner::Shape(idx), shape.fields.iter().map(|f| (f.ty.clone(), f.repr)).collect())
-            }
-            _ => return err(self.file, span, "a result slot has to be a class or a layout"),
-        };
-        let Some(base) = src.local() else {
-            return err(self.file, span, "this answer is not supported yet in the MIR builder");
-        };
-        for (i, (fty, frepr)) in fields.iter().enumerate() {
-            let load = self.into_temp(
-                RValue::Load(Place::Field { base, index: i as u32, owner: owner.clone() }),
-                fty.clone(),
-                *frepr,
-            );
-            self.emit(StmtKind::Assign(
-                Place::Field { base: slot, index: i as u32, owner: owner.clone() },
-                RValue::Use(load),
-            ));
-        }
-        if let Some(first) = self.presence_of(&owner) {
-            let words = match &owner {
-                FieldOwner::Class(class) => self.a.classes[class].presence_words,
-                FieldOwner::Shape(shape) => crate::infer::shape_presence_words(self.a, *shape),
-                _ => 1,
-            };
-            for at in first..first + words {
-                let bits = self.into_temp(
-                    RValue::Load(Place::Field { base, index: at, owner: owner.clone() }),
-                    Ty::Num,
-                    Repr::Int,
-                );
-                self.emit(StmtKind::Assign(
-                    Place::Field { base: slot, index: at, owner: owner.clone() }, RValue::Use(bits),
-                ));
-            }
-        }
         Ok(())
     }
 

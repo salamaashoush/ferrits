@@ -259,7 +259,7 @@ impl<'a> Builder<'a> {
         if cx.call.arguments.iter().skip(1).any(|a| matches!(a, Argument::SpreadElement(_))) {
             let reprs = vec![Repr::F64; sig.params.len()];
             let packed =
-                self.lower_arguments(&cx.call.arguments[1..], cx.span, &sig.params, &reprs, sig.rest, false)?;
+                self.lower_arguments(&cx.call.arguments[1..], cx.span, &sig.params, &reprs, sig.rest)?;
             let mut args = packed.values;
             self.pad_closure_args(&mut args, &sig.params);
             if let Some(r) = receiver {

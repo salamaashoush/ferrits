@@ -30,19 +30,15 @@ struct ArgumentPack<'s> {
     dynamic: Option<(LocalId, Vec<LocalId>)>,
     // Inclusive bounds on reachable positions; MAX represents an unbounded array.
     positions: (usize, usize),
-    /// Escape analysis proved the callee neither keeps nor resizes the rest
-    /// array, so it may be the frame's rather than the heap's.
-    frame: bool,
 }
 
 impl<'s> ArgumentPack<'s> {
-    fn new(params: &'s [Ty], reprs: &'s [Repr], rest: bool, frame: bool) -> Self {
+    fn new(params: &'s [Ty], reprs: &'s [Repr], rest: bool) -> Self {
         Self {
             params, reprs, rest: rest.then(|| params.last()).flatten().map(Ty::inner),
             fixed: params.len() - usize::from(rest), index: 0,
             count: Operand::Const(Const::Int(0)),
             out: Vec::new(), items: Vec::new(), array: None, dynamic: None, positions: (0, 0),
-            frame,
         }
     }
 
@@ -209,19 +205,20 @@ impl<'s> ArgumentPack<'s> {
                 for ty in parts.iter().skip(self.items.len()) {
                     self.items.push(zero_of(ty, Repr::F64));
                 }
-                let on_stack = self.frame && self.dynamic.is_none();
-                b.into_temp(RValue::Tuple { shape, items: self.items, length, on_stack }, rest.clone(), Repr::F64)
+                // `own::storage` puts it in the frame where the callee
+                // neither keeps nor changes it.
+                b.into_temp(RValue::Tuple { shape, items: self.items, length, on_stack: false }, rest.clone(), Repr::F64)
             }
             Ty::Array(elem) => {
-                // The array is the frame's only where it is built here from
-                // the written arguments, whole: a spread has already made it
-                // on the heap and pushed into it. Counted elements are let go
-                // where the frame's local dies (`ts_array_frame_release`).
-                let array = if self.frame && self.array.is_none() && self.dynamic.is_none() {
+                // Built here from the written arguments, whole, it is one
+                // literal, which `own::storage` puts in the frame where the
+                // callee neither keeps nor changes it: a spread has already
+                // made it on the heap and pushed into it.
+                let array = if self.array.is_none() && self.dynamic.is_none() {
                     b.into_temp(
                         RValue::Array {
                             elem: (**elem).clone(), elem_repr: b.elem_r(elem),
-                            items: std::mem::take(&mut self.items), on_stack: true,
+                            items: std::mem::take(&mut self.items), on_stack: false,
                         },
                         Ty::Array(Arc::clone(elem)), Repr::F64,
                     )
@@ -610,8 +607,7 @@ impl<'a> Builder<'a> {
     /// packed into the rest array, which is the same array JavaScript builds
     /// for a rest parameter.
     pub(in crate::build) fn args_for(&mut self, c: &'a CallExpression<'a>, sig: &FnSig) -> R<Vec<Operand>> {
-        let frame = self.a.stack_rest.contains(&c.node_id());
-        let packed = self.lower_arguments(&c.arguments, c.span, &sig.params, &sig.param_repr, sig.rest, frame)?;
+        let packed = self.lower_arguments(&c.arguments, c.span, &sig.params, &sig.param_repr, sig.rest)?;
         Ok(self.named_arguments(packed, sig))
     }
 
@@ -629,7 +625,7 @@ impl<'a> Builder<'a> {
     pub(in crate::build) fn pack_operands(
         &mut self, values: Vec<(Operand, Ty, Repr)>, span: Span, params: &[Ty], reprs: &[Repr], rest: bool,
     ) -> R<PackedArguments> {
-        let mut pack = ArgumentPack::new(params, reprs, rest, false);
+        let mut pack = ArgumentPack::new(params, reprs, rest);
         for (value, ty, repr) in values {
             pack.add_count(self, Operand::Const(Const::Int(1)));
             let Some((want, wr)) = pack.expected(self) else { continue };
@@ -646,7 +642,7 @@ impl<'a> Builder<'a> {
     pub(in crate::build) fn pack_tuple(
         &mut self, tuple: Operand, parts: &crate::ty::TupleTy, span: Span, params: &[Ty], reprs: &[Repr], rest: bool,
     ) -> R<PackedArguments> {
-        let mut pack = ArgumentPack::new(params, reprs, rest, false);
+        let mut pack = ArgumentPack::new(params, reprs, rest);
         pack.spread_tuple(self, tuple, parts, span)?;
         pack.finish(self, span)
     }
@@ -658,9 +654,8 @@ impl<'a> Builder<'a> {
         params: &[Ty],
         reprs: &[Repr],
         rest: bool,
-        frame: bool,
     ) -> R<PackedArguments> {
-        let mut pack = ArgumentPack::new(params, reprs, rest, frame);
+        let mut pack = ArgumentPack::new(params, reprs, rest);
         for (i, arg) in arguments.iter().enumerate() {
             let later = self.rest_impure(arguments[i + 1..].iter().map(|a| a.as_expression()));
             if let Argument::SpreadElement(sp) = arg {
@@ -1930,7 +1925,7 @@ impl<'a> Builder<'a> {
         f: &crate::ty::FnTy,
     ) -> R<(Vec<Operand>, Operand)> {
         let reprs = vec![Repr::F64; f.params.len()];
-        let packed = self.lower_arguments(&c.arguments, c.span, &f.params, &reprs, f.rest, false)?;
+        let packed = self.lower_arguments(&c.arguments, c.span, &f.params, &reprs, f.rest)?;
         let mut args = packed.values;
         self.pad_closure_args(&mut args, &f.params);
         // An entry taking a receiver takes it first. A call that has none,
@@ -1985,10 +1980,6 @@ impl<'a> Builder<'a> {
         let args = self.args_for(c, sig)?;
         let ret = sig.call_result();
         let actual_repr = if sig.is_async || sig.is_generator { Repr::F64 } else { sig.ret_repr };
-        let func = Callee::Static(sig.ll_name.clone());
-        if let Some(rv) = self.call_into_frame(c, &func, &args)? {
-            return self.narrowed_call(c, rv, ret, actual_repr);
-        }
         let rv = self.user_call(sig.ll_name.clone(), args, ret.clone(), actual_repr);
         let (rv, got, got_repr) = self.narrowed_call(c, rv, ret, actual_repr)?;
         Ok(self.convert(rv, got, got_repr, &ty, repr))
@@ -2009,10 +2000,6 @@ impl<'a> Builder<'a> {
         args.extend(self.args_for(c, sig)?);
         let ret = sig.call_result();
         let actual_repr = if sig.is_async || sig.is_generator { Repr::F64 } else { sig.ret_repr };
-        let func = Callee::Static(sig.ll_name.clone());
-        if let Some(rv) = self.call_into_frame(c, &func, &args)? {
-            return self.narrowed_call(c, rv, ret, actual_repr);
-        }
         let rv = self.user_call(sig.ll_name.clone(), args, ret.clone(), actual_repr);
         let (rv, got, got_repr) = self.narrowed_call(c, rv, ret, actual_repr)?;
         Ok(self.convert(rv, got, got_repr, &ty, repr))
@@ -2057,13 +2044,13 @@ impl<'a> Builder<'a> {
         let (rrv, rty, rr) = self.expr(first)?;
         let recv = self.materialise(rrv, rty, rr);
         let packed = if how == "call" {
-            self.lower_arguments(&c.arguments[1..], c.span, &sig.params, &sig.param_repr, sig.rest, false)?
+            self.lower_arguments(&c.arguments[1..], c.span, &sig.params, &sig.param_repr, sig.rest)?
         } else {
             let Some(list) = c.arguments.get(1).and_then(|a| a.as_expression()) else { return Ok(None) };
             let (rv, ty, repr) = self.expr(list)?;
             let tuple = self.materialise(rv, ty.clone(), repr);
             let Ty::Tuple(items) = ty.inner() else { return Ok(None) };
-            let mut pack = ArgumentPack::new(&sig.params, &sig.param_repr, sig.rest, false);
+            let mut pack = ArgumentPack::new(&sig.params, &sig.param_repr, sig.rest);
             pack.spread_tuple(self, tuple, items, c.span)?;
             pack.finish(self, c.span)?
         };
@@ -4687,9 +4674,6 @@ impl<'a> Builder<'a> {
                     let (rv, t, r) = self.narrowed_call(c, rv, wide, wide_repr)?;
                     return Ok(self.convert(rv, t, r, &ty, repr));
                 }
-                if let Some(rv) = self.call_into_frame(c, &func, &args)? {
-                    return Ok((rv, ty, repr));
-                }
                 let rv = self.call_with(func, args, ty.clone(), repr);
                 return Ok((rv, ty, repr));
             }
@@ -4939,110 +4923,6 @@ impl<'a> Builder<'a> {
         }
         Ok(self.convert(rv, from.clone(), Repr::F64, ty, repr).0)
     }
-
-    /// A call whose result the escape analysis put in this frame.
-    ///
-    /// The storage is made here and handed over, so the callee builds its
-    /// answer in it rather than allocating one and handing back a reference.
-    /// `None` where the callee this builder resolved is not the one the
-    /// analysis read, which leaves the ordinary call to run.
-    fn call_into_frame(
-        &mut self,
-        c: &'a CallExpression<'a>,
-        func: &Callee,
-        args: &[Operand],
-    ) -> R<Option<RValue>> {
-        let Callee::Static(resolved) = func else { return Ok(None) };
-        // The enclosing body was given storage for its answer and this is the
-        // call that answers. Nothing is made here at all.
-        let handed = match self.into_ret_slot {
-            Some((node, slot)) if node == c.node_id() => {
-                let name = resolved.trim_start_matches('@').to_string();
-                if !self.a.out_bodies.contains(resolved)
-                    && !self.a.out_bodies.contains(&format!("@{name}"))
-                {
-                    return Ok(None);
-                }
-                self.into_ret_slot = None;
-                Some(Operand::Copy(Place::Local(slot)))
-            }
-            _ => None,
-        };
-        if let Some(o) = handed {
-            self.call_out(resolved, &o, args, false);
-            return Ok(Some(RValue::Use(o)));
-        }
-        let Some(sc) = self.a.stack_call.get(&c.node_id()).cloned() else { return Ok(None) };
-        if resolved.trim_start_matches('@') != sc.func.trim_start_matches('@') {
-            return Ok(None);
-        }
-        let ty = sc.storage.clone();
-        let Some(storage) = self.frame_storage(&ty) else { return Ok(None) };
-        let slot = self.into_temp(storage, ty.clone(), Repr::F64);
-        let wrote = self.call_out(resolved, &slot, args, sc.optional);
-        let Some(wrote) = wrote else { return Ok(Some(RValue::Use(slot))) };
-        // The callee may have written nothing, and what the caller holds then
-        // is `undefined` rather than the storage it offered.
-        let want = self.node_ty(c.node_id());
-        let answer = self.temp(want.clone(), Repr::F64);
-        let some = self.fresh();
-        let none = self.fresh();
-        let join = self.fresh();
-        self.terminate(Term::If { cond: wrote, then: some, else_: none });
-        self.start(some);
-        let (v, _, _) = self.convert(RValue::Use(slot), ty, Repr::F64, &want, Repr::F64);
-        self.emit(StmtKind::Assign(Place::Local(answer), v));
-        self.terminate(Term::Goto(join));
-        self.start(none);
-        self.emit(StmtKind::Assign(
-            Place::Local(answer),
-            RValue::Use(Operand::Const(Const::Undef)),
-        ));
-        self.terminate(Term::Goto(join));
-        self.start(join);
-        Ok(Some(RValue::Use(Operand::Copy(Place::Local(answer)))))
-    }
-
-    /// Frame storage for an answer of this layout, zeroed, for the callee to
-    /// build into: a class through `new` with no constructor run, a shape as
-    /// a literal with every field its zero and nothing present yet.
-    fn frame_storage(&self, ty: &Ty) -> Option<RValue> {
-        match ty {
-            Ty::Class(class) => Some(RValue::New {
-                class: class.clone(), args: Vec::new(), on_stack: true, ctor: false,
-            }),
-            Ty::Shape(idx) => {
-                let shape = self.a.shapes.get(*idx as usize)?;
-                let fields = shape.fields.iter().map(|f| zero_of(&f.ty, f.repr)).collect();
-                Some(RValue::Object {
-                    shape: *idx, fields, present: crate::mir::Presence::default(), spread: Vec::new(), on_stack: true,
-                })
-            }
-            _ => None,
-        }
-    }
-
-    /// The call that hands a body storage for its answer. Where that body may
-    /// answer with nothing, what comes back is the word saying whether it did.
-    fn call_out(
-        &mut self,
-        resolved: &str,
-        slot: &Operand,
-        args: &[Operand],
-        optional: bool,
-    ) -> Option<Operand> {
-        let mut cargs = vec![slot.clone()];
-        cargs.extend(args.iter().cloned());
-        let name = Callee::Static(format!("{}.out", resolved.trim_start_matches('@')));
-        if !optional {
-            let call = self.call_with(name, cargs, Ty::Void, Repr::Int);
-            self.emit(StmtKind::Eval(call));
-            return None;
-        }
-        let call = self.call_with(name, cargs, Ty::Bool, Repr::Int);
-        Some(self.into_temp(call, Ty::Bool, Repr::Int))
-    }
-
 }
 
 /// The helper's rest array in place of the one `table_args` built from the
