@@ -1222,7 +1222,16 @@ pub fn analyse(
     let mut funcs = Funcs::new(a, bodies, envs, witnesses);
     funcs.read();
     funcs.settle();
-    let loose_fns = funcs.loose_fns();
+    let mut loose_fns = funcs.loose_fns();
+    // A function's own properties are the runtime's: `f.prototype` is an
+    // object whose `constructor` is `f`, which nothing in the program
+    // writes. Where functions have properties, every function is one an
+    // `unknown` may hold.
+    if function_properties {
+        loose_fns = (0..funcs.names.len() as u32)
+            .filter(|f| funcs.by_name.contains_key(funcs.names[*f as usize].as_str()))
+            .collect();
+    }
 
     let mut receivers: HashMap<u32, Vec<Ty>> = HashMap::default();
     for table in witnesses.values() {
@@ -1237,7 +1246,12 @@ pub fn analyse(
     // A closure is a node where its lambda is a body this program has; a
     // function's address alone is nothing the collector walks.
     let lambdas: HashSet<u32> = (0..funcs.names.len() as u32)
-        .filter(|f| funcs.by_name.get(funcs.names[*f as usize].as_str()).is_some_and(|b| bodies[*b as usize].env_shape.is_some()))
+        .filter(|f| {
+            funcs
+                .by_name
+                .get(funcs.names[*f as usize].as_str())
+                .is_some_and(|b| function_properties || bodies[*b as usize].env_shape.is_some())
+        })
         .collect();
     let env_of = funcs.env_of.clone();
     let names = funcs.names.clone();
