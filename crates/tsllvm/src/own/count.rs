@@ -1614,8 +1614,77 @@ fn regions_last(body: &mut Body) {
 }
 
 /// Place every count operation in one body.
+/// A field read of a local that comes after the store handing that local to
+/// a container, moved to before the store.
+///
+/// `ring[i] = p; s += p.x` reads `p` after giving it away, so counting keeps
+/// a reference for the read and drops it after: two operations a turn for a
+/// field the store did not change. Read first, the store is `p`'s last use
+/// and takes it over. Only for a store into an element, a cell or a binding,
+/// and across statements that write no object and call nothing, which is
+/// what keeps the field the one the read would have seen.
+fn read_before_handing_over(body: &mut Body) {
+    let quiet = |k: &StmtKind| match k {
+        StmtKind::Assign(Place::Local(_), rv) => !matches!(rv, RValue::Call { .. }),
+        StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => true,
+        _ => false,
+    };
+    let names = |k: &StmtKind, l: LocalId| {
+        let (reads, write) = statement_effects(k);
+        write == Some(l) || reads.contains(&l)
+    };
+    for blk in &mut body.blocks {
+        let mut i = 0;
+        while i < blk.stmts.len() {
+            let handed = match &blk.stmts[i].kind {
+                // Into an element, a cell or a binding: never one of the
+                // object's own fields, which a field store may be through an
+                // alias, `p.self = p`.
+                StmtKind::Assign(
+                    Place::Index { base, .. } | Place::Cell(base),
+                    RValue::Use(Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l))),
+                ) if base != l => Some(*l),
+                StmtKind::Assign(Place::Global(_), RValue::Use(Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)))) => {
+                    Some(*l)
+                }
+                _ => None,
+            };
+            let Some(l) = handed else {
+                i += 1;
+                continue;
+            };
+            let mut at = i;
+            let mut j = i + 1;
+            while j < blk.stmts.len() {
+                let reads_field = match &blk.stmts[j].kind {
+                    StmtKind::Assign(Place::Local(t), RValue::Load(Place::Field { base, .. }))
+                    | StmtKind::Assign(Place::Local(t), RValue::Use(Operand::Copy(Place::Field { base, .. }))) => {
+                        (*base == l && *t != l).then_some(*t)
+                    }
+                    _ => None,
+                };
+                if let Some(t) = reads_field
+                    && !blk.stmts[at..j].iter().any(|st| names(&st.kind, t))
+                {
+                    let st = blk.stmts.remove(j);
+                    blk.stmts.insert(at, st);
+                    at += 1;
+                    j += 1;
+                    continue;
+                }
+                if !quiet(&blk.stmts[j].kind) || names(&blk.stmts[j].kind, l) {
+                    break;
+                }
+                j += 1;
+            }
+            i = at + 1;
+        }
+    }
+}
+
 pub fn count(body: &mut Body, program: &Program) -> Report {
     let mut report = Report { dups: 0, drops: 0, cancelled: 0, broke_trust: false };
+    read_before_handing_over(body);
     materialize_slot_copies(body, program);
     report.broke_trust = crate::own::frames::mark(body);
     crate::own::region::spread(body);
