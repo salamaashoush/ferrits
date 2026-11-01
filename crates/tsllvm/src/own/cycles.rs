@@ -354,6 +354,8 @@ struct Funcs<'a> {
     env_of: HashMap<u32, u32>,
     closure_calls: Vec<ClosureCall>,
     runtime_calls: Vec<RuntimeCall>,
+    /// What each function-property helper was handed as its function.
+    propertied: Vec<u32>,
     bound: HashSet<(u32, u32)>,
     slots: HashMap<(String, u32), Vec<String>>,
     witness_entries: HashMap<u32, Vec<String>>,
@@ -393,6 +395,7 @@ impl<'a> Funcs<'a> {
             env_of: HashMap::default(),
             closure_calls: Vec::new(),
             runtime_calls: Vec::new(),
+            propertied: Vec::new(),
             bound: HashSet::default(),
             slots: HashMap::default(),
             witness_entries: HashMap::default(),
@@ -843,6 +846,11 @@ impl<'a> Funcs<'a> {
                 }
             }
             Callee::Runtime(name) => {
+                if name.starts_with("ts_function_property_")
+                    && let Some(f) = nodes.first()
+                {
+                    self.propertied.push(*f);
+                }
                 let own = crate::rt::find(name).map_or(crate::rt::Own::DEFAULT, |r| r.own);
                 self.helper(b, args, &nodes, dest, dest_ty, own);
             }
@@ -1225,12 +1233,19 @@ pub fn analyse(
     let mut loose_fns = funcs.loose_fns();
     // A function's own properties are the runtime's: `f.prototype` is an
     // object whose `constructor` is `f`, which nothing in the program
-    // writes. Where functions have properties, every function is one an
-    // `unknown` may hold.
+    // writes. A function a property helper may be handed, or one held as an
+    // `unknown` that a dynamic store may give properties to, is one an
+    // `unknown` may hold, and holds `unknown`s of its own.
+    let mut propertied: HashSet<u32> = HashSet::default();
     if function_properties {
-        loose_fns = (0..funcs.names.len() as u32)
-            .filter(|f| funcs.by_name.contains_key(funcs.names[*f as usize].as_str()))
-            .collect();
+        for e in funcs.propertied.clone() {
+            propertied.extend(funcs.fns_of(e, &loose_fns));
+        }
+        propertied.extend(loose_fns.iter().copied());
+        propertied.retain(|f| funcs.by_name.contains_key(funcs.names[*f as usize].as_str()));
+        loose_fns.extend(propertied.iter().copied());
+        loose_fns.sort_unstable();
+        loose_fns.dedup();
     }
 
     let mut receivers: HashMap<u32, Vec<Ty>> = HashMap::default();
@@ -1250,7 +1265,7 @@ pub fn analyse(
             funcs
                 .by_name
                 .get(funcs.names[*f as usize].as_str())
-                .is_some_and(|b| function_properties || bodies[*b as usize].env_shape.is_some())
+                .is_some_and(|b| propertied.contains(f) || bodies[*b as usize].env_shape.is_some())
         })
         .collect();
     let env_of = funcs.env_of.clone();
@@ -1338,7 +1353,7 @@ pub fn analyse(
                 if let Some(r) = env_of.get(&f) {
                     targets.push(Node::Layout(FieldOwner::Env(*r)));
                 }
-                if function_properties {
+                if propertied.contains(&f) {
                     targets.extend(g.reach_field(&Ty::Unknown, LOOSE));
                 }
             }
