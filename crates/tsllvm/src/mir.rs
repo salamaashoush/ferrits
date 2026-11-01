@@ -1569,8 +1569,9 @@ pub enum RValue {
     /// A value of a type none of `unknown`'s other members name goes in a box
     /// of sixteen bytes instead, and `desc` is the type that box records. The
     /// number standing for it is the emitter's, which is where the whole
-    /// program's set of them is known.
-    SumNew { tag: u8, slot: crate::ty::SumSlot, value: Operand, desc: Option<Ty> },
+    /// program's set of them is known. `on_stack` puts that box in the
+    /// frame, which the planner does where nothing outlives it.
+    SumNew { tag: u8, slot: crate::ty::SumSlot, value: Operand, desc: Option<Ty>, on_stack: bool },
     /// Which member a sum holds, as an `i64` a test can compare.
     SumTag(Operand),
     /// Whether a tagged value is a described box holding a type that answers
@@ -2112,8 +2113,9 @@ impl std::fmt::Display for RValue {
             }
             RValue::UnionTag { value, union } => write!(f, "tag#{union}({value})"),
             RValue::UnionIndex(value) => write!(f, "layout {value}"),
-            RValue::SumNew { tag, value, desc: Some(d), .. } => {
-                write!(f, "sum {tag} <- {value} : {d}")
+            RValue::SumNew { tag, value, desc: Some(d), on_stack, .. } => {
+                let frame = if *on_stack { "frame " } else { "" };
+                write!(f, "{frame}sum {tag} <- {value} : {d}")
             }
             RValue::SumNew { tag, value, .. } => write!(f, "sum {tag} <- {value}"),
             RValue::DescIs { value, ask, .. } => match ask {
@@ -2935,4 +2937,51 @@ pub(crate) fn push_param(body: &mut Body, ty: Ty, repr: Repr, name: &str) -> Loc
     body.locals.insert(at as usize, decl);
     body.params.push(at);
     at
+}
+
+/// Every body the program reaches other than by calling it by name: a lifted
+/// lambda's closure, a function value, a coroutine handed to the runtime.
+pub fn taken_as_values(bodies: &[Body]) -> HashSet<String> {
+    let mut out: Vec<String> = Vec::new();
+    for body in bodies {
+        for blk in &body.blocks {
+            for st in &blk.stmts {
+                match &st.kind {
+                    StmtKind::Assign(p, rv) => {
+                        place_names(p, &mut out);
+                        if let RValue::Closure { func, .. } = rv {
+                            out.push(func.trim_start_matches('@').to_string());
+                        }
+                        rvalue_reads(rv, &mut |o| operand_names(o, &mut out));
+                    }
+                    StmtKind::Eval(rv) => {
+                        if let RValue::Closure { func, .. } = rv {
+                            out.push(func.trim_start_matches('@').to_string());
+                        }
+                        rvalue_reads(rv, &mut |o| operand_names(o, &mut out));
+                    }
+                    StmtKind::Dup(o) | StmtKind::Drop(o) => operand_names(o, &mut out),
+                    StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
+                }
+            }
+            match &blk.term {
+                Term::Call { func, args, .. } => {
+                    if let Callee::Lambda { closure, .. } = func {
+                        operand_names(closure, &mut out);
+                    }
+                    for a in args {
+                        operand_names(a, &mut out);
+                    }
+                }
+                Term::Await { promise, .. } => operand_names(promise, &mut out),
+                Term::If { cond, .. } => operand_names(cond, &mut out),
+                Term::Switch { scrutinee, .. } => operand_names(scrutinee, &mut out),
+                Term::Return(Some(o)) | Term::Yield { value: o, .. } | Term::Throw { value: o, .. } => {
+                    operand_names(o, &mut out)
+                }
+                _ => {}
+            }
+        }
+    }
+    out.into_iter().collect()
 }

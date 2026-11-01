@@ -44,6 +44,9 @@ enum Node {
     /// What a callee stored inside an allocation, which this walk saw only
     /// as the callee's summary.
     SiteInside(BlockId, usize),
+    /// What a callee made at that call and left somewhere other than its
+    /// answer, which its summary shows does not hold the answer.
+    Made(BlockId, usize),
     Out,
 }
 
@@ -63,6 +66,7 @@ impl Node {
         match self {
             Node::Param(i) | Node::ParamInside(i) => Node::ParamInside(i),
             Node::Site(b, i) | Node::SiteInside(b, i) => Node::SiteInside(b, i),
+            Node::Made(b, i) => Node::Made(b, i),
             Node::Out => Node::Out,
         }
     }
@@ -86,6 +90,10 @@ struct Summary {
     cyclic: Vec<bool>,
     /// The body leaves an object it made held by argument `i`.
     fills: Vec<bool>,
+    /// That object may be the answer itself. Where it is only something
+    /// else the body made, a value it caches on its receiver, the answer
+    /// stays the caller's alone.
+    fills_answer: Vec<bool>,
     /// The body may store into argument `i` a value it cannot name, which
     /// is what a helper's answer is: a frame object handed here may come
     /// back holding something its release has to let go of.
@@ -106,6 +114,7 @@ impl Summary {
             fresh_holds: vec![true; n],
             cyclic: vec![true; n],
             fills: vec![true; n],
+            fills_answer: vec![true; n],
             dirties: vec![true; n],
             grows: vec![true; n],
         }
@@ -120,6 +129,7 @@ impl Summary {
             fresh_holds: vec![false; n],
             cyclic: vec![false; n],
             fills: vec![false; n],
+            fills_answer: vec![false; n],
             dirties: vec![false; n],
             grows: vec![false; n],
         }
@@ -139,6 +149,7 @@ impl Summary {
         or(&mut self.fresh_holds, &o.fresh_holds);
         or(&mut self.cyclic, &o.cyclic);
         or(&mut self.fills, &o.fills);
+        or(&mut self.fills_answer, &o.fills_answer);
         or(&mut self.dirties, &o.dirties);
         or(&mut self.grows, &o.grows);
         self.fresh |= o.fresh;
@@ -320,6 +331,14 @@ impl<'x> Walk<'x> {
             RValue::Cast { val, .. } => self.of(val),
             RValue::ToBits(o) | RValue::FromBits(o, _) | RValue::Unbox(o, _) => self.of(o),
             RValue::SumGet { value, .. } | RValue::Recast { value, .. } => self.of(value),
+            // A described box is an allocation of its own, which the frame
+            // can hold where nothing keeps it. What it wraps it owns, and is
+            // released as itself, which a frame object cannot be.
+            RValue::SumNew { value: o, slot: crate::ty::SumSlot::Desc, .. } => {
+                let v = self.of(o);
+                self.leave(&v);
+                vec![at]
+            }
             // A box, a sum, a witness and a view each own the value they wrap
             // and are released as themselves, which a frame object cannot be.
             RValue::Box(o, _) | RValue::SumNew { value: o, .. } | RValue::IfaceNew { value: o, .. }
@@ -428,10 +447,21 @@ impl<'x> Walk<'x> {
             }
             answer.push(at);
         }
+        // What the callee made and left in an argument: its answer where the
+        // summary says so, and otherwise the rest of what it made, which the
+        // answer may hold and which does not hold the answer.
         for (j, v) in vals.iter().enumerate() {
-            if Summary::flag(&s.fills, j) {
+            if Summary::flag(&s.fills_answer, j) {
                 let v = v.clone();
                 self.hold(&[at], &v);
+            } else if Summary::flag(&s.fills, j) {
+                let v = v.clone();
+                let made = match at {
+                    Node::Site(b, i) => Node::Made(b, i),
+                    other => other.inside(),
+                };
+                self.hold(&[made], &v);
+                self.hold(&[made], &[at]);
             }
         }
         answer
@@ -578,10 +608,10 @@ impl<'x> Walk<'x> {
     fn made(&self) -> Vec<Node> {
         let mut out: HashSet<Node> = HashSet::default();
         for v in self.pts.values() {
-            out.extend(v.iter().copied().filter(|n| matches!(n, Node::Site(..))));
+            out.extend(v.iter().copied().filter(|n| matches!(n, Node::Site(..) | Node::Made(..))));
         }
         for &(a, b) in &self.edges {
-            out.extend([a, b].into_iter().filter(|n| matches!(n, Node::Site(..))));
+            out.extend([a, b].into_iter().filter(|n| matches!(n, Node::Site(..) | Node::Made(..))));
         }
         out.extend(self.answers.iter().copied().filter(|n| matches!(n, Node::Site(..))));
         let mut v: Vec<Node> = out.into_iter().collect();
@@ -663,7 +693,7 @@ impl<'x> Walk<'x> {
     /// objects on a cycle no frame object breaks, whatever such a cycle
     /// holds, and what a callee left held by one.
     fn outliving(&self, framed: &HashSet<Node>) -> HashSet<Node> {
-        let heap = |n: &Node| matches!(n, Node::Site(..)) && !framed.contains(n);
+        let heap = |n: &Node| matches!(n, Node::Site(..) | Node::Made(..)) && !framed.contains(n);
         let mut holders: HashMap<Node, Vec<Node>> = HashMap::default();
         let mut holds: HashMap<Node, Vec<Node>> = HashMap::default();
         for &(held, holder) in &self.edges {
@@ -758,6 +788,9 @@ fn summarise(body: &Body, sums: &HashMap<String, Summary>, a: &Analysis) -> Summ
     }
     let fresh: Vec<Node> = w.answers.iter().copied().filter(|a| matches!(a, Node::Site(..))).collect();
     s.fresh = !fresh.is_empty();
+    for j in 0..n {
+        s.fills_answer[j] = fresh.iter().any(|&f| w.reaches(f, Node::Param(j as u32)));
+    }
     for i in 0..n {
         let me = Node::Param(i as u32);
         s.fresh_holds[i] = fresh.iter().any(|&f| w.reaches(me, f));
@@ -1059,10 +1092,7 @@ fn place(body: &Body, sums: &HashMap<String, Summary>, outs: &HashMap<String, Ou
                 _ => None,
             },
         };
-        let fits = |d: LocalId| {
-            let t = &body.locals[d as usize].ty;
-            if out.optional { site.stmt.is_none() && matches!(t, crate::ty::Ty::Opt(inner, _) if **inner == out.ty) } else { *t == out.ty }
-        };
+        let fits = |d: LocalId| body.locals[d as usize].ty == out.ret;
         if dest.is_some_and(fits) && alone(site.at) {
             placed.calls.push((site.block, site.stmt, out.ty.clone()));
         }
@@ -1077,6 +1107,11 @@ fn place(body: &Body, sums: &HashMap<String, Summary>, outs: &HashMap<String, Ou
                 if alone(me) && !grows.contains(&me) {
                     placed.alone.push((b as BlockId, i));
                 }
+            }
+            if let StmtKind::Assign(Place::Local(_), RValue::SumNew { slot: crate::ty::SumSlot::Desc, on_stack: false, .. }) = &st.kind
+                && alone(Node::Site(b as BlockId, i))
+            {
+                placed.alone.push((b as BlockId, i));
             }
         }
     }
@@ -1135,7 +1170,11 @@ fn place(body: &Body, sums: &HashMap<String, Summary>, outs: &HashMap<String, Ou
 fn frame(k: &mut StmtKind) {
     if let StmtKind::Assign(
         _,
-        RValue::New { on_stack, .. } | RValue::Object { on_stack, .. } | RValue::Array { on_stack, .. } | RValue::Tuple { on_stack, .. },
+        RValue::New { on_stack, .. }
+        | RValue::Object { on_stack, .. }
+        | RValue::Array { on_stack, .. }
+        | RValue::Tuple { on_stack, .. }
+        | RValue::SumNew { on_stack, .. },
     ) = k
     {
         *on_stack = true;
@@ -1146,18 +1185,22 @@ fn frame(k: &mut StmtKind) {
 /// last parameter, the object its answer is built in.
 const OUT: &str = ".out";
 
-/// A body whose every answer is an object it builds on the spot and nothing
-/// else holds, so the storage can be its caller's.
+/// A body that builds an answer nothing else holds, so the storage can be
+/// its caller's.
 struct Out {
     ty: crate::ty::Ty,
+    /// What the body answers, which is what its caller's local holds.
+    ret: crate::ty::Ty,
     /// The allocations it answers, by where they are.
     sites: Vec<(BlockId, usize)>,
     /// The calls whose answer it hands on, by where they are: each callee
     /// has a variant of its own, which is handed the same storage.
     handed: Vec<(BlockId, Option<usize>)>,
-    /// It may answer with nothing, so its variant answers whether it wrote
-    /// the storage and its caller holds the storage or `undefined`.
-    optional: bool,
+    /// Some answer is not built in the storage: a constant, a parameter, an
+    /// object made elsewhere. The variant then answers what the body does,
+    /// the storage where it built there, and its caller holds that answer
+    /// and keeps the storage alive for as long as it does.
+    answers: bool,
     /// The bodies whose answers it hands on, each of which has to qualify
     /// with the same layout.
     needs: Vec<String>,
@@ -1190,12 +1233,10 @@ fn answers_fresh(body: &Body, sums: &HashMap<String, Summary>, a: &Analysis) -> 
     if !regionable(body) || body.is_async || body.is_generator || body.name.ends_with(REGION) || body.name.ends_with(OUT) {
         return None;
     }
-    // An answer that may be absent only as `undefined`: `null` is a value of
-    // its own, which the caller's storage-or-`undefined` cannot be.
-    let (ty, optional) = match &body.ret.0 {
-        crate::ty::Ty::Opt(inner, n) if n.undef && !n.null => ((**inner).clone(), true),
-        crate::ty::Ty::Opt(..) => return None,
-        t => (t.clone(), false),
+    let ret = body.ret.0.clone();
+    let ty = match &ret {
+        crate::ty::Ty::Opt(inner, _) => (**inner).clone(),
+        t => t.clone(),
     };
     if !slot_layout(a, &ty) {
         return None;
@@ -1217,123 +1258,113 @@ fn answers_fresh(body: &Body, sums: &HashMap<String, Summary>, a: &Analysis) -> 
     let mut sites = Vec::new();
     let mut handed = Vec::new();
     let mut needs: Vec<String> = Vec::new();
+    let mut answers = false;
     for blk in &body.blocks {
-        match &blk.term {
-            Term::Return(Some(Operand::Copy(Place::Local(x)) | Operand::Move(Place::Local(x)))) => {
-                // Through the copies a join of two branches makes.
-                let mut all: Vec<(BlockId, usize)> = Vec::new();
-                let mut seen: HashSet<LocalId> = HashSet::default();
-                let mut todo = vec![*x];
-                while let Some(y) = todo.pop() {
-                    if !seen.insert(y) {
-                        continue;
-                    }
-                    // A local nothing here defines is a parameter or never
-                    // written: an answer the body did not build, `return this`
-                    // on one arm of `abs`.
-                    let ds = defs.get(&y).filter(|d| !d.is_empty())?;
-                    if body.params.contains(&y) {
-                        return None;
-                    }
-                    for &(b, i) in ds {
-                        let copied = (i != usize::MAX)
-                            .then(|| match &body.blocks[b as usize].stmts[i].kind {
-                                StmtKind::Assign(_, RValue::Use(Operand::Copy(Place::Local(z)) | Operand::Move(Place::Local(z)))) => Some(*z),
-                                _ => None,
-                            })
-                            .flatten();
-                        match copied {
-                            Some(z) => todo.push(z),
-                            None => all.push((b, i)),
-                        }
-                    }
-                }
-                if all.is_empty() {
-                    return None;
-                }
-                // Every way the answer is defined is built here or handed on:
-                // a ternary answering one of two objects is two.
-                for (b, i) in all {
-                    let (b, i) = (&b, &i);
-                    let nothing = *i != usize::MAX
-                        && matches!(
-                            &body.blocks[*b as usize].stmts[*i].kind,
-                            StmtKind::Assign(_, RValue::Use(Operand::Const(Const::Undef)))
-                        );
-                    if nothing && optional {
-                        continue;
-                    }
-                    // An answer another body builds the same way, called here
-                    // and handed on: that body's variant can build it in the
-                    // storage this one was given.
-                    let call = match *i {
-                        usize::MAX => match &body.blocks[*b as usize].term {
-                            Term::Call { func: Callee::Static(n), .. } => Some(n.trim_start_matches('@')),
-                            _ => None,
-                        },
-                        i => match &body.blocks[*b as usize].stmts[i].kind {
-                            StmtKind::Assign(_, RValue::Call { func: Callee::Static(n), .. }) => Some(n.trim_start_matches('@')),
-                            _ => None,
-                        },
-                    };
-                    let me = Node::Site(*b, *i);
-                    let held = w.edges.iter().any(|&(h, holder)| h == me && holder != me.inside());
-                    if let Some(callee) = call {
-                        let pos = (*b, (*i != usize::MAX).then_some(*i));
-                        if callee == body.name || held || gone.contains(&me) {
-                            return None;
-                        }
-                        if !handed.contains(&pos) {
-                            handed.push(pos);
-                            needs.push(callee.to_string());
-                        }
-                        continue;
-                    }
-                    if *i == usize::MAX {
-                        return None;
-                    }
-                    let builds = match &body.blocks[*b as usize].stmts[*i].kind {
-                        StmtKind::Assign(_, RValue::New { class, on_stack: false, .. }) => ty == crate::ty::Ty::Class(class.clone()),
-                        StmtKind::Assign(_, RValue::Object { shape, on_stack: false, spread, .. }) => {
-                            spread.is_empty() && ty == crate::ty::Ty::Shape(*shape)
-                        }
-                        _ => false,
-                    };
-                    // An answer holding what this body built is a graph, which
-                    // a region the caller makes for the call frees whole.
-                    let graph = w.edges.iter().any(|&(h, holder)| {
-                        (holder == me || holder == me.inside()) && matches!(h, Node::Site(..) | Node::SiteInside(..)) && h != me && h != me.inside()
-                    });
-                    if !builds || graph || held || w.reaches_back(me) || w.cyclic.contains(&me) || gone.contains(&me) {
-                        return None;
-                    }
-                    if !sites.contains(&(*b, *i)) {
-                        sites.push((*b, *i));
-                    }
+        let x = match &blk.term {
+            Term::Return(Some(Operand::Copy(Place::Local(x)) | Operand::Move(Place::Local(x)))) => *x,
+            Term::Return(Some(_)) => {
+                answers = true;
+                continue;
+            }
+            Term::Return(None) => {
+                answers = true;
+                continue;
+            }
+            _ => continue,
+        };
+        // Through the copies a join of two branches makes. A parameter, or a
+        // local nothing here writes, is an answer the body did not build.
+        let mut all: Vec<(BlockId, usize)> = Vec::new();
+        let mut seen: HashSet<LocalId> = HashSet::default();
+        let mut todo = vec![x];
+        while let Some(y) = todo.pop() {
+            if !seen.insert(y) {
+                continue;
+            }
+            let ds = defs.get(&y).map(Vec::as_slice).unwrap_or_default();
+            if ds.is_empty() || body.params.contains(&y) {
+                answers = true;
+            }
+            for &(b, i) in ds {
+                let copied = (i != usize::MAX)
+                    .then(|| match &body.blocks[b as usize].stmts[i].kind {
+                        StmtKind::Assign(_, RValue::Use(Operand::Copy(Place::Local(z)) | Operand::Move(Place::Local(z)))) => Some(*z),
+                        _ => None,
+                    })
+                    .flatten();
+                match copied {
+                    Some(z) => todo.push(z),
+                    None => all.push((b, i)),
                 }
             }
-            Term::Return(Some(Operand::Const(Const::Undef))) if optional => {}
-            Term::Return(_) => return None,
-            _ => {}
+        }
+        // Each way the answer is defined is built here, handed on to a body
+        // that builds it the same way, or answered as it is.
+        for (b, i) in all {
+            let me = Node::Site(b, i);
+            let held = w.edges.iter().any(|&(h, holder)| h == me && holder != me.inside());
+            let call = match i {
+                usize::MAX => match &body.blocks[b as usize].term {
+                    Term::Call { func: Callee::Static(n), .. } => Some(n.trim_start_matches('@')),
+                    _ => None,
+                },
+                i => match &body.blocks[b as usize].stmts[i].kind {
+                    StmtKind::Assign(_, RValue::Call { func: Callee::Static(n), .. }) => Some(n.trim_start_matches('@')),
+                    _ => None,
+                },
+            };
+            if let Some(callee) = call {
+                let pos = (b, (i != usize::MAX).then_some(i));
+                if callee == body.name || held || gone.contains(&me) {
+                    answers = true;
+                    continue;
+                }
+                if !handed.contains(&pos) {
+                    handed.push(pos);
+                    needs.push(callee.to_string());
+                }
+                continue;
+            }
+            let builds = i != usize::MAX
+                && match &body.blocks[b as usize].stmts[i].kind {
+                    StmtKind::Assign(_, RValue::New { class, on_stack: false, .. }) => ty == crate::ty::Ty::Class(class.clone()),
+                    StmtKind::Assign(_, RValue::Object { shape, on_stack: false, spread, .. }) => {
+                        spread.is_empty() && ty == crate::ty::Ty::Shape(*shape)
+                    }
+                    _ => false,
+                };
+            // An answer holding what this body built is a graph, and its
+            // storage is a region the caller makes for the call, which frees
+            // it whole: a slot would hold its root alone.
+            let graph = w.edges.iter().any(|&(h, holder)| {
+                (holder == me || holder == me.inside()) && matches!(h, Node::Site(..) | Node::SiteInside(..)) && h != me && h != me.inside()
+            });
+            if graph {
+                return None;
+            }
+            if !builds || held || w.reaches_back(me) || w.cyclic.contains(&me) || gone.contains(&me) {
+                answers = true;
+                continue;
+            }
+            if !sites.contains(&(b, i)) {
+                sites.push((b, i));
+            }
         }
     }
-    // A handed-on answer is the callee's to write, which an optional body
-    // cannot promise for every path.
-    if optional && !handed.is_empty() {
-        return None;
-    }
-    (!sites.is_empty() || !handed.is_empty()).then_some(Out { ty, sites, handed, optional, needs })
+    (!sites.is_empty() || !handed.is_empty()).then_some(Out { ty, ret, sites, handed, answers, needs })
 }
 
 /// A body's answer-slot variant: each answered allocation written into the
-/// slot instead, and nothing answered.
-fn out_variant(body: &Body, out: &Out, a: &Analysis) -> Body {
+/// slot instead. A body whose every answer is built there answers nothing,
+/// the caller knowing it already; one with other answers answers as it did.
+fn out_variant(body: &Body, out: &Out, outs: &HashMap<String, Out>, a: &Analysis) -> Body {
     let mut v = body.clone();
     v.name = format!("{}{OUT}", body.name);
     let slot = crate::mir::push_param(&mut v, out.ty.clone(), crate::ty::Repr::F64, "out");
     let to_slot = |dest: LocalId, span| {
         Stmt::new(StmtKind::Assign(Place::Local(dest), RValue::Use(Operand::Copy(Place::Local(slot)))), span)
     };
+    let answering = |n: &str| outs.get(n.trim_start_matches('@')).is_some_and(|o| o.answers);
     // Every edit by position, the last first, so none moves another; a
     // handed-on call ending a block goes last, writing at its successor's
     // head.
@@ -1343,11 +1374,18 @@ fn out_variant(body: &Body, out: &Out, a: &Analysis) -> Body {
     for (b, i, call) in edits {
         let st = v.blocks[b as usize].stmts[i].clone();
         if call {
-            // A handed-on call takes the storage too, and its answer is it.
+            // A handed-on call takes the storage too, and its answer is the
+            // storage or whatever that body answers.
             let StmtKind::Assign(Place::Local(x), RValue::Call { func: Callee::Static(n), mut args }) = st.kind else { continue };
             args.push(Operand::Copy(Place::Local(slot)));
+            let answers = answering(&n);
             let call = RValue::Call { func: Callee::Static(format!("{}{OUT}", n.trim_start_matches('@'))), args };
-            v.blocks[b as usize].stmts.splice(i..=i, [Stmt::new(StmtKind::Eval(call), st.span), to_slot(x, st.span)]);
+            let made = if answers {
+                vec![Stmt::new(StmtKind::Assign(Place::Local(x), call), st.span)]
+            } else {
+                vec![Stmt::new(StmtKind::Eval(call), st.span), to_slot(x, st.span)]
+            };
+            v.blocks[b as usize].stmts.splice(i..=i, made);
             continue;
         }
         let StmtKind::Assign(Place::Local(x), rv) = st.kind else { continue };
@@ -1362,10 +1400,9 @@ fn out_variant(body: &Body, out: &Out, a: &Analysis) -> Body {
             }
             RValue::New { class, args, ctor, .. } => {
                 fill.push(to_slot(x, st.span));
-                // The constructor the allocation would have run, where the
-                // class has one: the storage already has its table and its
-                // absent numbers, written where the caller made it.
-                if ctor && a.classes.get(&class).is_some_and(|i| i.has_ctor) {
+                // What the allocation would have run on the storage: the
+                // caller's `new` already wrote its table and absent numbers.
+                if crate::infer::Infer::runs_ctor(a, &class, ctor) {
                     let mut given = vec![Operand::Copy(Place::Local(slot))];
                     given.extend(args);
                     let call = RValue::Call { func: Callee::Static(format!("ts.{class}.ctor")), args: given };
@@ -1382,37 +1419,24 @@ fn out_variant(body: &Body, out: &Out, a: &Analysis) -> Body {
         }
         let span = v.blocks[b as usize].span;
         let Term::Call { func: Callee::Static(n), args, dest, ret, .. } = &mut v.blocks[b as usize].term else { continue };
-        let Some(Place::Local(x)) = dest.take() else { continue };
-        *n = format!("{}{OUT}", n.trim_start_matches('@'));
         args.push(Operand::Copy(Place::Local(slot)));
+        let answers = answering(n);
+        *n = format!("{}{OUT}", n.trim_start_matches('@'));
+        if answers {
+            continue;
+        }
+        let Some(Place::Local(x)) = dest.take() else { continue };
         let ret = *ret;
         v.blocks[ret as usize].stmts.insert(0, to_slot(x, span));
     }
-    // The sites were found before any was expanded, so a block holding two
-    // answers is never one: each answers through its own return.
-    let mut asks: Vec<(usize, Operand)> = Vec::new();
-    for (k, blk) in v.blocks.iter_mut().enumerate() {
-        if let Term::Return(Some(o)) = &blk.term {
-            match (out.optional, o) {
-                (true, Operand::Const(c)) => {
-                    let wrote = !matches!(c, Const::Undef | Const::Null);
-                    blk.term = Term::Return(Some(Operand::Const(Const::Bool(wrote))));
-                }
-                // The answer is the storage on the paths that wrote it and
-                // nothing on the rest, which is what is asked of it here.
-                (true, o) => asks.push((k, o.clone())),
-                (false, _) => blk.term = Term::Return(None),
+    if !out.answers {
+        for blk in &mut v.blocks {
+            if let Term::Return(Some(_)) = blk.term {
+                blk.term = Term::Return(None);
             }
         }
+        v.ret = (crate::ty::Ty::Void, crate::ty::Repr::Int);
     }
-    for (k, o) in asks {
-        let w = v.new_local(crate::ty::Ty::Bool, crate::ty::Repr::Int, None);
-        let span = v.blocks[k].span;
-        let ask = RValue::Binary(BinOp::Ne, o, Operand::Const(Const::Undef));
-        v.blocks[k].stmts.push(Stmt::new(StmtKind::Assign(Place::Local(w), ask), span));
-        v.blocks[k].term = Term::Return(Some(Operand::Copy(Place::Local(w))));
-    }
-    v.ret = if out.optional { (crate::ty::Ty::Bool, crate::ty::Repr::Int) } else { (crate::ty::Ty::Void, crate::ty::Repr::Int) };
     v
 }
 
@@ -1441,8 +1465,10 @@ fn slot_storage(a: &Analysis, ty: &crate::ty::Ty) -> Option<RValue> {
 }
 
 /// A call whose answer this frame holds, made to the callee's variant with
-/// the storage handed over.
-fn call_into_slot(body: &mut Body, a: &Analysis, at: (BlockId, Option<usize>, crate::ty::Ty), optional: bool) {
+/// the storage handed over. A callee answering nothing answers the storage;
+/// one that answers is held as it answers, and what holds it keeps the
+/// storage alive, since that is what it may name.
+fn call_into_slot(body: &mut Body, a: &Analysis, at: (BlockId, Option<usize>, crate::ty::Ty), answers: bool) {
     let (b, stmt, ty) = at;
     let Some(storage) = slot_storage(a, &ty) else { return };
     let slot = body.new_local(ty, crate::ty::Repr::F64, None);
@@ -1454,56 +1480,45 @@ fn call_into_slot(body: &mut Body, a: &Analysis, at: (BlockId, Option<usize>, cr
         }
         args.push(Operand::Copy(Place::Local(slot)));
     };
-    match stmt {
+    let take = |d: LocalId, span| Stmt::new(StmtKind::Assign(Place::Local(d), RValue::Use(Operand::Copy(Place::Local(slot)))), span);
+    let d = match stmt {
         Some(i) => {
             let st = body.blocks[b as usize].stmts[i].clone();
             let StmtKind::Assign(Place::Local(d), RValue::Call { mut func, mut args }) = st.kind else { return };
             hand(&mut func, &mut args);
-            let take = Stmt::new(StmtKind::Assign(Place::Local(d), RValue::Use(Operand::Copy(Place::Local(slot)))), st.span);
-            let call = Stmt::new(StmtKind::Eval(RValue::Call { func, args }), st.span);
-            body.blocks[b as usize].stmts.splice(i..=i, [make, call, take]);
+            let made = if answers {
+                vec![make, Stmt::new(StmtKind::Assign(Place::Local(d), RValue::Call { func, args }), st.span)]
+            } else {
+                vec![make, Stmt::new(StmtKind::Eval(RValue::Call { func, args }), st.span), take(d, st.span)]
+            };
+            body.blocks[b as usize].stmts.splice(i..=i, made);
+            d
         }
         None => {
             let next = body.blocks.len() as BlockId;
-            let wrote = optional.then(|| body.new_local(crate::ty::Ty::Bool, crate::ty::Repr::Int, None));
             let Term::Call { func, args, dest: Some(Place::Local(d)), ret, .. } = &mut body.blocks[b as usize].term else { return };
             hand(func, args);
             let d = *d;
-            let ret = std::mem::replace(ret, next);
-            if let Term::Call { dest, .. } = &mut body.blocks[b as usize].term {
-                *dest = wrote.map(Place::Local);
-            }
+            let ret = if answers { None } else { Some(std::mem::replace(ret, next)) };
             body.blocks[b as usize].stmts.push(make);
-            let take = |v: Operand| Stmt::new(StmtKind::Assign(Place::Local(d), RValue::Use(v)), span);
-            // A block of its own, which catches nothing whatever the call's
-            // block does.
-            let mut after = body.blocks[b as usize].clone();
-            after.stmts = Vec::new();
-            after.catches = false;
-            after.unlikely = false;
-            match wrote {
-                // The storage where the callee wrote it, `undefined` where it
-                // answered with nothing.
-                Some(w) => {
-                    let (some, none) = (next + 1, next + 2);
-                    after.term = Term::If { cond: Operand::Copy(Place::Local(w)), then: some, else_: none };
-                    let mut yes = after.clone();
-                    yes.stmts = vec![take(Operand::Copy(Place::Local(slot)))];
-                    yes.term = Term::Goto(ret);
-                    let mut no = after.clone();
-                    no.stmts = vec![take(Operand::Const(Const::Undef))];
-                    no.term = Term::Goto(ret);
-                    body.blocks.push(after);
-                    body.blocks.push(yes);
-                    body.blocks.push(no);
+            if let Some(ret) = ret {
+                if let Term::Call { dest, .. } = &mut body.blocks[b as usize].term {
+                    *dest = None;
                 }
-                None => {
-                    after.stmts = vec![take(Operand::Copy(Place::Local(slot)))];
-                    after.term = Term::Goto(ret);
-                    body.blocks.push(after);
-                }
+                // A block of its own, which catches nothing whatever the
+                // call's block does.
+                let mut after = body.blocks[b as usize].clone();
+                after.catches = false;
+                after.unlikely = false;
+                after.stmts = vec![take(d, span)];
+                after.term = Term::Goto(ret);
+                body.blocks.push(after);
             }
+            d
         }
+    };
+    if answers {
+        body.locals[d as usize].borrows = Some(slot);
     }
 }
 
@@ -1591,15 +1606,56 @@ pub fn run(bodies: &mut Vec<Body>, a: &Analysis) {
         for (name, out) in ready {
             outs.insert(name, out);
         }
-        if pending.len() == before {
+        if pending.len() != before {
+            continue;
+        }
+        // What is left waits on bodies that never qualify, or on each other.
+        // A hand-off to one with no variant is an answer this body did not
+        // build, answered as it is; a ring of hand-offs proves nothing, so
+        // each of its calls is too. A body left building nothing goes.
+        if pending.is_empty() {
             break;
+        }
+        let waiting: HashSet<String> = pending.iter().map(|(n, _)| n.clone()).collect();
+        let stuck_on_each_other = pending.iter().all(|(_, o)| {
+            o.needs.iter().all(|n| outs.get(n).is_some_and(|q| q.ty == o.ty) || waiting.contains(n))
+        });
+        for (_, o) in &mut pending {
+            let keep: Vec<bool> = o
+                .needs
+                .iter()
+                .map(|n| outs.get(n).is_some_and(|q| q.ty == o.ty) || (!stuck_on_each_other && waiting.contains(n)))
+                .collect();
+            if keep.iter().all(|k| *k) {
+                continue;
+            }
+            o.answers = true;
+            let mut k = keep.iter();
+            o.handed.retain(|_| *k.next().expect("one need per hand-off"));
+            let mut k = keep.iter();
+            o.needs.retain(|_| *k.next().expect("one need per hand-off"));
+        }
+        pending.retain(|(_, o)| !o.sites.is_empty() || !o.handed.is_empty());
+    }
+    // A body handing on another's answer answers whatever that one does.
+    loop {
+        let more: Vec<String> = outs
+            .iter()
+            .filter(|(_, o)| !o.answers && o.needs.iter().any(|n| outs[n].answers))
+            .map(|(n, _)| n.clone())
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        for n in more {
+            outs.get_mut(&n).expect("named above").answers = true;
         }
     }
     let mut names: Vec<&String> = outs.keys().collect();
     names.sort();
     let variants: Vec<Body> = names
         .iter()
-        .filter_map(|n| bodies.iter().find(|b| &&b.name == n).map(|b| out_variant(b, &outs[*n], a)))
+        .filter_map(|n| bodies.iter().find(|b| &&b.name == n).map(|b| out_variant(b, &outs[*n], &outs, a)))
         .collect();
     for v in &variants {
         let s = summarise(v, &sums, a);
@@ -1626,12 +1682,18 @@ pub fn run(bodies: &mut Vec<Body>, a: &Analysis) {
             if c.1.is_some() && framed_block.contains(&c.0) {
                 continue;
             }
-            let optional = body.blocks[c.0 as usize].term.clone();
-            let optional = match optional {
-                Term::Call { func: Callee::Static(n), .. } if c.1.is_none() => outs.get(n.trim_start_matches('@')).is_some_and(|o| o.optional),
-                _ => false,
+            let callee = match c.1 {
+                Some(i) => match &body.blocks[c.0 as usize].stmts[i].kind {
+                    StmtKind::Assign(_, RValue::Call { func: Callee::Static(n), .. }) => Some(n.clone()),
+                    _ => None,
+                },
+                None => match &body.blocks[c.0 as usize].term {
+                    Term::Call { func: Callee::Static(n), .. } => Some(n.clone()),
+                    _ => None,
+                },
             };
-            call_into_slot(body, a, c, optional);
+            let answers = callee.is_some_and(|n| outs.get(n.trim_start_matches('@')).is_some_and(|o| o.answers));
+            call_into_slot(body, a, c, answers);
         }
         if placed.grouped.is_empty() {
             continue;
@@ -1955,7 +2017,7 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis
                 .chain((0..v.params.len() as u32).map(Node::Param))
                 .collect();
             let member = |n: Node| {
-                matches!(n, Node::Site(..))
+                matches!(n, Node::Site(..) | Node::Made(..))
                     && !gone.contains(&n)
                     && roots.iter().any(|&r| r == n || w.reaches(n, r))
             };
@@ -1993,7 +2055,15 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis
             for site in call_sites(&v) {
                 let bare = site.callee.trim_start_matches('@');
                 let (Some(&gi), Some(s)) = (index.get(bare), sums.get(bare)) else { continue };
-                if !regionable(&bodies[gi]) || !(s.fresh || s.fills.iter().any(|f| *f)) || !member(site.at) {
+                // What the callee makes is its answer and whatever else it
+                // leaves in an argument, and the region holds both or neither.
+                let made = match site.at {
+                    Node::Site(b, i) => Node::Made(b, i),
+                    other => other,
+                };
+                let answered = s.fresh && member(site.at);
+                let left = s.fills.iter().any(|f| *f) && member(made);
+                if !regionable(&bodies[gi]) || !(answered || left) || (s.fresh && !member(site.at)) {
                     continue;
                 }
                 let args: Vec<Operand> = match site.stmt {

@@ -2202,22 +2202,45 @@ impl<'a> Emitter<'a> {
                 self.line(format!("call void @ts_array_frame_release(ptr {v})"));
                 return;
             }
+            // A described box in the frame: what it holds goes where its
+            // owner dies. The owner holds the box or a constant, which the
+            // tag tells apart.
+            if let Some(tag) = self
+                .a
+                .tagged_slots(ty.inner())
+                .and_then(|slots| slots.into_iter().find(|(_, slot, _)| *slot == crate::ty::SumSlot::Desc))
+                .map(|(_, _, tag)| tag)
+            {
+                let (v, _) = self.operand(b, o);
+                let n = self.tmp;
+                let z = self.t();
+                self.line(format!("{z} = ptrtoint ptr {v} to i64"));
+                let t = self.t();
+                self.line(format!("{t} = and i64 {z}, 7"));
+                let held = self.t();
+                self.line(format!("{held} = icmp eq i64 {t}, {tag}"));
+                self.line(format!("br i1 {held}, label %fbr{n}, label %fbd{n}"));
+                let _ = writeln!(self.body, "fbr{n}:");
+                let bare = self.untag(&v);
+                self.line(format!("call void @ts.desc.let_go(ptr {bare})"));
+                self.line(format!("br label %fbd{n}"));
+                let _ = writeln!(self.body, "fbd{n}:");
+                return;
+            }
             let Some(owner) = self.layout_of(&ty) else { return };
             let (fields, _) = self.layout_fields(&owner);
             if fields.is_empty() {
                 return;
             }
             let (v, _) = self.operand(b, o);
-            // A group member lives to the body's exit, which a path that
-            // never built it reaches with the local still null.
-            let grouped = names_local(b, o, |d| d.group.is_some());
+            // The owner holds its storage or nothing: a path that never ran
+            // the allocation reaches here with the local still null. Where
+            // every path built it the pointer is an alloca and the test folds.
             let n = self.tmp;
-            if grouped {
-                let none = self.t();
-                self.line(format!("{none} = icmp eq ptr {v}, null"));
-                self.line(format!("br i1 {none}, label %fgd{n}, label %fgr{n}"));
-                let _ = writeln!(self.body, "fgr{n}:");
-            }
+            let none = self.t();
+            self.line(format!("{none} = icmp eq ptr {v}, null"));
+            self.line(format!("br i1 {none}, label %fgd{n}, label %fgr{n}"));
+            let _ = writeln!(self.body, "fgr{n}:");
             for (i, fty, cell) in fields {
                 let fp = self.field_ptr(&v, i, &owner);
                 let fv = self.t();
@@ -2228,10 +2251,8 @@ impl<'a> Emitter<'a> {
                     self.emit_release(&fv, &fty);
                 }
             }
-            if grouped {
-                self.line(format!("br label %fgd{n}"));
-                let _ = writeln!(self.body, "fgd{n}:");
-            }
+            self.line(format!("br label %fgd{n}"));
+            let _ = writeln!(self.body, "fgd{n}:");
             return;
         }
         let (v, _) = self.operand(b, o);
@@ -4218,13 +4239,6 @@ impl<'a> Emitter<'a> {
     fn desc_drop_body(&mut self) -> String {
         let saved = std::mem::take(&mut self.body);
         let saved_tmp = std::mem::replace(&mut self.tmp, 0);
-        let live: Vec<(usize, Ty)> = self
-            .desc_types
-            .iter()
-            .cloned()
-            .enumerate()
-            .filter(|(_, t)| crate::mir::rc_managed(t))
-            .collect();
         self.rt_used("ts_obj_release");
         let dead = self.t();
         self.line(format!("{dead} = call i32 @ts_obj_release(ptr %p)"));
@@ -4243,15 +4257,35 @@ impl<'a> Emitter<'a> {
         self.line("call void @tsi_cycle_candidate(ptr %header)");
         self.line("br label %done");
         self.body.push_str("free:\n");
-        if live.is_empty() {
-            self.line("br label %gone");
-        } else {
+        self.line("call void @ts.desc.let_go(ptr %p)");
+        self.line("call void @tsi_cycle_free(ptr %header)");
+        self.line("br label %done");
+        self.body.push_str("done:\n");
+        self.line("ret void");
+        let body = std::mem::replace(&mut self.body, saved);
+        self.tmp = saved_tmp;
+        let drop = format!("\ndefine internal void @ts.desc.drop(ptr %p) #0 {{\nentry:\n{body}}}\n");
+        drop + &self.desc_let_go_body()
+    }
+
+    /// What a described box holds, let go: the release its id names. The
+    /// box's own drop runs it where the count reaches zero, and a box in the
+    /// frame, which has no count, where its owner dies.
+    fn desc_let_go_body(&mut self) -> String {
+        let saved = std::mem::take(&mut self.body);
+        let saved_tmp = std::mem::replace(&mut self.tmp, 0);
+        let live: Vec<(usize, Ty)> = self
+            .desc_types
+            .iter()
+            .cloned()
+            .enumerate()
+            .filter(|(_, t)| crate::mir::rc_managed(t))
+            .collect();
+        if !live.is_empty() {
             let id = self.t();
             self.line(format!("{id} = load i64, ptr %p"));
-            let _ = &id;
-            let arms: Vec<String> =
-                live.iter().map(|(i, _)| format!("i64 {i}, label %held{i}")).collect();
-            self.line(format!("switch i64 {id}, label %gone [ {} ]", arms.join(" ")));
+            let arms: Vec<String> = live.iter().map(|(i, _)| format!("i64 {i}, label %held{i}")).collect();
+            self.line(format!("switch i64 {id}, label %done [ {} ]", arms.join(" ")));
             for (i, t) in &live {
                 let _ = writeln!(self.body, "held{i}:");
                 let slot = self.t();
@@ -4259,17 +4293,16 @@ impl<'a> Emitter<'a> {
                 let v = self.t();
                 self.line(format!("{v} = load ptr, ptr {slot}"));
                 self.emit_release(&v, t);
-                self.line("br label %gone");
+                self.line("br label %done");
             }
+        } else {
+            self.line("br label %done");
         }
-        self.body.push_str("gone:\n");
-        self.line("call void @tsi_cycle_free(ptr %header)");
-        self.line("br label %done");
         self.body.push_str("done:\n");
         self.line("ret void");
         let body = std::mem::replace(&mut self.body, saved);
         self.tmp = saved_tmp;
-        format!("\ndefine internal void @ts.desc.drop(ptr %p) #0 {{\nentry:\n{body}}}\n")
+        format!("\ndefine internal void @ts.desc.let_go(ptr %p) #0 {{\nentry:\n{body}}}\n")
     }
 
     /// `CancellationError`'s layout, when the program can reach one.
@@ -8320,7 +8353,7 @@ impl<'a> Emitter<'a> {
             // every block the allocator hands out is sixteen-byte aligned and
             // every payload eight past one. Only a `number` keeps a cell,
             // needing all sixty-four bits.
-            RValue::SumNew { tag, slot, value, desc } => {
+            RValue::SumNew { tag, slot, value, desc, on_stack } => {
                 let (v, ll) = self.operand(b, value);
                 let t = i64::from(*tag);
                 let word = match slot {
@@ -8369,11 +8402,24 @@ impl<'a> Emitter<'a> {
                         } else {
                             id.to_string()
                         };
-                        self.rt_used("ts_alloc_raw");
                         let p = self.t();
-                        self.line(format!(
-                            "{p} = call ptr @ts_alloc_raw(i64 16, i32 {TS_OBJ_DESC})"
-                        ));
+                        if *on_stack {
+                            // The frame's, header written once in the entry
+                            // block: a count of zero reads as persistent, and
+                            // its owner lets go of what it holds.
+                            let raw = self.t();
+                            self.frame_allocas.push(format!("{raw} = alloca [24 x i8], align 16"));
+                            self.frame_allocas.push(format!("store i32 0, ptr {raw}"));
+                            let kp = self.t();
+                            self.frame_allocas.push(format!("{kp} = getelementptr inbounds i8, ptr {raw}, i64 4"));
+                            self.frame_allocas.push(format!("store i32 {TS_OBJ_DESC}, ptr {kp}"));
+                            self.line(format!("{p} = getelementptr inbounds i8, ptr {raw}, i64 8"));
+                        } else {
+                            self.rt_used("ts_alloc_raw");
+                            self.line(format!(
+                                "{p} = call ptr @ts_alloc_raw(i64 16, i32 {TS_OBJ_DESC})"
+                            ));
+                        }
                         self.line(format!("store i64 {id}, ptr {p}"));
                         let slot = self.t();
                         self.line(format!(
@@ -9189,7 +9235,7 @@ impl<'a> Emitter<'a> {
             let p = self.field_ptr(&obj, idx, &FieldOwner::Class(class.to_string()));
             self.line(format!("store double 0x{bits:X}, ptr {p}"));
         }
-        if ctor && info.as_ref().is_some_and(|i| i.has_ctor) {
+        if crate::infer::Infer::runs_ctor(self.a, class, ctor) {
             let mut parts = vec![format!("ptr {obj}")];
             for a in args {
                 let (v, ll) = self.operand(b, a);

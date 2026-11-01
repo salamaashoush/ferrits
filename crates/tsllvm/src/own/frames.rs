@@ -39,7 +39,12 @@ pub fn mark(body: &mut Body) -> bool {
                 RValue::New { on_stack: true, .. }
                 | RValue::Array { on_stack: true, .. }
                 | RValue::Object { on_stack: true, .. }
-                | RValue::Tuple { on_stack: true, .. } => owns[i] = true,
+                | RValue::Tuple { on_stack: true, .. }
+                | RValue::SumNew { on_stack: true, .. } => owns[i] = true,
+                // A constant names no object, so a local that is sometimes
+                // `undefined` still names one frame object or nothing, and
+                // its owner's release tests for nothing.
+                RValue::Use(Operand::Const(_)) => {}
                 RValue::Use(o) => match o.place() {
                     Some(Place::Local(m)) => copies[i].push(*m),
                     _ => heap[i] = true,
@@ -84,9 +89,10 @@ pub fn mark(body: &mut Body) -> bool {
             boxed.push(i as LocalId);
         }
     }
+    let mut visited = vec![false; n];
     while let Some(l) = boxed.pop() {
         let i = l as usize;
-        if heap[i] {
+        if std::mem::replace(&mut visited[i], true) {
             continue;
         }
         heap[i] = true;
@@ -96,27 +102,41 @@ pub fn mark(body: &mut Body) -> bool {
     let mut changed = true;
     while changed {
         changed = false;
-        for i in 0..n {
-            if heap[i] {
-                continue;
-            }
-            if copies[i].iter().any(|&m| heap[m as usize] || !assigned[m as usize]) {
-                heap[i] = true;
-                changed = true;
+        // Whatever copies a heap value is on the heap, settled before any
+        // rule below reads a local as frame-only.
+        let mut spreading = true;
+        while spreading {
+            spreading = false;
+            for i in 0..n {
+                if heap[i] {
+                    continue;
+                }
+                if copies[i].iter().any(|&m| heap[m as usize] || !assigned[m as usize]) {
+                    heap[i] = true;
+                    spreading = true;
+                    changed = true;
+                }
             }
         }
-        // A frame object copied into a local that also holds other values
-        // has no single owner either: the copy would carry it past the
-        // owner's release of its fields.
+        // A local that also holds other values is counted, and where it may
+        // name one frame object it keeps that object's owner alive, the
+        // count being a no-op on the object's persistent header. One that
+        // may name two frame objects, or keeps something else already,
+        // cannot keep both, so they take the heap.
         for i in 0..n {
             if !heap[i] {
                 continue;
             }
-            for &m in &copies[i] {
-                if owns[m as usize] && !heap[m as usize] {
+            let framed: Vec<LocalId> = copies[i].iter().copied().filter(|&m| !heap[m as usize]).collect();
+            let mut objects: Vec<LocalId> = framed.iter().map(|&m| object_of(&copies, &owns, m)).collect();
+            objects.sort_unstable();
+            objects.dedup();
+            let keeps_other = body.locals[i].borrows.is_some_and(|b| !objects.contains(&object_of(&copies, &owns, b)));
+            if objects.len() > 1 || (keeps_other && !framed.is_empty()) || (!framed.is_empty() && body.params.contains(&(i as LocalId))) {
+                for m in framed {
                     heap[m as usize] = true;
-                    changed = true;
                 }
+                changed = true;
             }
         }
         // One object, one release of what it holds. Every local but the one
@@ -176,7 +196,8 @@ pub fn mark(body: &mut Body) -> bool {
                     RValue::New { on_stack, .. }
                     | RValue::Array { on_stack, .. }
                     | RValue::Object { on_stack, .. }
-                    | RValue::Tuple { on_stack, .. } => *on_stack = false,
+                    | RValue::Tuple { on_stack, .. }
+                    | RValue::SumNew { on_stack, .. } => *on_stack = false,
                     _ => {}
                 }
             }
@@ -197,7 +218,26 @@ pub fn mark(body: &mut Body) -> bool {
         body.locals[i].borrowed = true;
         body.locals[i].borrows = Some(copies[i][0]);
     }
+    for i in 0..n {
+        if !heap[i] || body.locals[i].borrows.is_some() {
+            continue;
+        }
+        if let Some(&m) = copies[i].iter().find(|&&m| !heap[m as usize]) {
+            body.locals[i].borrows = Some(m);
+        }
+    }
     broke_trust
+}
+
+/// The frame object a local names, through the aliases between them.
+fn object_of(copies: &[Vec<LocalId>], owns: &[bool], mut l: LocalId) -> LocalId {
+    for _ in 0..copies.len() {
+        if owns[l as usize] || copies[l as usize].len() != 1 {
+            break;
+        }
+        l = copies[l as usize][0];
+    }
+    l
 }
 
 /// Every seal the planner made, undone: a frame object it trusted to stay in

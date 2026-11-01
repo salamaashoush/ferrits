@@ -1269,10 +1269,10 @@ impl<'a> Builder<'a> {
                         // no reader has an arm for.
                         if *ty.inner() == Ty::Described {
                             let slot = crate::ty::SumSlot::Ptr;
-                            return (RValue::SumNew { tag, slot, value: o, desc: None }, want.clone(), wr);
+                            return (RValue::SumNew { tag, slot, value: o, desc: None, on_stack: false }, want.clone(), wr);
                         }
                         let desc = Some(ty.inner().clone());
-                        return (RValue::SumNew { tag, slot, value: o, desc }, want.clone(), wr);
+                        return (RValue::SumNew { tag, slot, value: o, desc, on_stack: false }, want.clone(), wr);
                     }
                     // The boolean slot holds the singleton the value picks,
                     // so what goes in is the bit rather than the box a
@@ -1289,7 +1289,7 @@ impl<'a> Builder<'a> {
                     let (rv, ty, repr) = self.convert(rv, ty, repr, &m, mr);
                     let o = self.materialise(rv, ty, repr);
                     return (
-                        RValue::SumNew { tag, slot, value: o, desc: None },
+                        RValue::SumNew { tag, slot, value: o, desc: None, on_stack: false },
                         want.clone(),
                         wr,
                     );
@@ -1325,7 +1325,7 @@ impl<'a> Builder<'a> {
                         let (here, next) = (self.fresh(), self.fresh());
                         self.terminate(Term::If { cond: is, then: here, else_: next });
                         self.start(here);
-                        self.emit(StmtKind::Assign(Place::Local(out), RValue::SumNew { tag, slot, value: o.clone(), desc: None }));
+                        self.emit(StmtKind::Assign(Place::Local(out), RValue::SumNew { tag, slot, value: o.clone(), desc: None, on_stack: false }));
                         self.terminate(Term::Goto(join));
                         self.start(next);
                     }
@@ -2919,7 +2919,7 @@ impl<'a> Builder<'a> {
                     return (RValue::Use(Operand::Const(Const::Bool(!eq))), Ty::Bool, Repr::Int);
                 };
                 let w = self.into_temp(
-                    RValue::SumNew { tag: tagn, slot, value: o, desc: None },
+                    RValue::SumNew { tag: tagn, slot, value: o, desc: None, on_stack: false },
                     of,
                     Repr::F64,
                 );

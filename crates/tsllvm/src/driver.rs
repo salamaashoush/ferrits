@@ -240,7 +240,8 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
     if analysis.arrays_widened.get() {
         all.iter_mut().for_each(crate::mir::ask_widened_arrays);
     }
-    let program = crate::own::count::Program::new(analysis, &b.envs, &frames, &b.global_types(), &all, mutable_fields);
+    let mut program = crate::own::count::Program::new(analysis, &b.envs, &frames, &b.global_types(), &all, mutable_fields);
+    program.infer_answers(&all, &crate::own::count::indirect_entries(analysis, &all, &b.witnesses));
     let unwinding = may_unwind(analysis, &all);
     let unwinds = |c: &Callee| unwinding.may_unwind(c);
     let mut broke_trust = false;
@@ -1215,7 +1216,8 @@ fn build_via_mir(
     if analysis.arrays_widened.get() {
         bodies.iter_mut().for_each(crate::mir::ask_widened_arrays);
     }
-    let program = crate::own::count::Program::new(analysis, &b.envs, &frames, &b.global_types(), &bodies, mutable_fields);
+    let mut program = crate::own::count::Program::new(analysis, &b.envs, &frames, &b.global_types(), &bodies, mutable_fields);
+    program.infer_answers(&bodies, &crate::own::count::indirect_entries(analysis, &bodies, &b.witnesses));
     let unwinding = may_unwind(analysis, &bodies);
     let unwinds = |c: &Callee| unwinding.may_unwind(c);
     let mut broke_trust = false;

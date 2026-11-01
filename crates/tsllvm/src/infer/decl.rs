@@ -10806,6 +10806,12 @@ impl<'a> Infer<'a> {
     /// A polymorphic class with no descendant carries a vtable because its
     /// base has one, and a value of that exact type still needs no dispatch:
     /// there is one layout it can be and one release that can run.
+    /// Whether a `new` of the class calls `ts.<class>.ctor`: one asked for,
+    /// of a class that has one to call.
+    pub fn runs_ctor(a: &Analysis, class: &str, asked: bool) -> bool {
+        asked && a.classes.get(class).is_some_and(|i| i.has_ctor)
+    }
+
     pub fn has_descendant(a: &Analysis, class: &str) -> bool {
         a.class_order
             .iter()
