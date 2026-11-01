@@ -71,6 +71,11 @@ fn fold_param_copies(locals: &[LocalDecl], params: &[LocalId], fixed: &[bool], b
                 let (decl, want) = (&locals[*t as usize], &locals[root as usize]);
                 let same = decl.ty == want.ty || matches!((&decl.ty, &want.ty), (Ty::Class(_), Ty::Class(_)));
                 if decl.boxed || decl.cell || !same { continue; }
+                // A local that keeps another alive, or that another keeps,
+                // is the name the relation is written against.
+                if decl.borrows.is_some() || decl.region.is_some() || locals.iter().any(|d| d.borrows == Some(*t) || d.region == Some(*t)) {
+                    continue;
+                }
                 alias.insert(*t, root);
                 grew = true;
             }
@@ -146,7 +151,7 @@ fn eligible(body: &Body) -> bool {
     !body.is_entry && !body.is_worker && !body.is_teardown && !body.is_async && !body.is_generator
         && !body.returns_bits && body.argc.is_none() && body.env_shape.is_none() && body.coroutine.is_none()
         && body.locals.len() <= MAX_LOCALS
-        && !body.locals.iter().any(|l| l.boxed || l.cell || l.borrows.is_some())
+        && !body.locals.iter().any(|l| l.boxed || l.cell)
 }
 
 fn simple(o: &Operand) -> bool {
@@ -284,7 +289,7 @@ fn expand_flow(body: &mut Body, index: usize, flow: &Flow, out: &mut Vec<Stmt>) 
     let (subst, copies) = bind_params(body, &flow.locals, &flow.params, &flow.fixed, &args, offset);
     body.locals.extend(flow.locals.iter().cloned());
     for decl in &mut body.locals[offset as usize..] {
-        if let Some(r) = &mut decl.region {
+        for r in [&mut decl.region, &mut decl.borrows].into_iter().flatten() {
             rename_local(r, offset, &subst);
         }
     }
@@ -343,7 +348,7 @@ fn expand(body: &mut Body, template: &Template, args: &[Operand], dest: Option<P
     let (subst, copies) = bind_params(body, &template.locals, &template.params, &template.fixed, args, offset);
     body.locals.extend(template.locals.iter().cloned());
     for decl in &mut body.locals[offset as usize..] {
-        if let Some(r) = &mut decl.region {
+        for r in [&mut decl.region, &mut decl.borrows].into_iter().flatten() {
             rename_local(r, offset, &subst);
         }
     }
