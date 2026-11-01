@@ -7,5 +7,6 @@ pub mod cycles;
 pub mod effects;
 pub mod frames;
 pub mod region;
+pub mod scalar;
 pub mod table;
 pub mod unwind;

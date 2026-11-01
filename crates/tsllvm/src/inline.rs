@@ -3,7 +3,6 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use crate::mir::*;
 use crate::ty::Ty;
 
-mod scalar;
 mod unswitch;
 #[cfg(test)]
 mod tests;
@@ -231,6 +230,11 @@ fn operands(rv: &mut RValue, mut visit: impl FnMut(&mut Operand)) -> bool {
         }
         // Constructors that can run user code need a separate call with its own unwind edge.
         RValue::New { args, ctor: false, .. } if args.is_empty() => {}
+        // A record built a field at a time, which the caller may take apart
+        // once it is the caller's.
+        RValue::Object { fields, spread, .. } if spread.is_empty() => {
+            for field in fields { visit(field); }
+        }
         _ => return false,
     }
     true
@@ -472,5 +476,5 @@ fn expand_bodies(bodies: &mut [Body]) {
 pub fn run(bodies: &mut [Body], analysis: &crate::infer::Analysis) {
     expand_bodies(bodies);
     for body in bodies.iter_mut() { unswitch::run(body); unswitch::masked(body); }
-    for body in bodies { scalar::run(body, analysis); }
+    for body in bodies { crate::own::scalar::run(body, analysis); }
 }
