@@ -217,6 +217,14 @@ fn flow(body: &Body) -> Option<Flow> {
 fn operands(rv: &mut RValue, mut visit: impl FnMut(&mut Operand)) -> bool {
     match rv {
         RValue::Use(o) | RValue::Unary(_, o) | RValue::Cast { val: o, .. } => visit(o),
+        // A view of the same value under another type, which a conversion
+        // helper is nothing but: inlined, the caller reads what it was handed.
+        RValue::SumGet { value: o, .. }
+        | RValue::SumTag(o)
+        | RValue::Recast { value: o, .. }
+        | RValue::ViewOf { value: o, .. }
+        | RValue::IfaceIdentity(o)
+        | RValue::Unbox(o, _) => visit(o),
         RValue::Load(place @ (Place::Global(_) | Place::Local(_) | Place::Field { .. })) => {
             let mut operand = Operand::Copy(place.clone());
             visit(&mut operand);
