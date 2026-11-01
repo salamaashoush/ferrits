@@ -1158,6 +1158,9 @@ struct Out {
     /// It may answer with nothing, so its variant answers whether it wrote
     /// the storage and its caller holds the storage or `undefined`.
     optional: bool,
+    /// The bodies whose answers it hands on, each of which has to qualify
+    /// with the same layout.
+    needs: Vec<String>,
 }
 
 /// A layout a frame can hold an answer of with nothing about it but its
@@ -1183,7 +1186,7 @@ fn slot_layout(a: &Analysis, ty: &crate::ty::Ty) -> bool {
     }
 }
 
-fn answers_fresh(body: &Body, sums: &HashMap<String, Summary>, a: &Analysis, outs: &HashMap<String, Out>) -> Option<Out> {
+fn answers_fresh(body: &Body, sums: &HashMap<String, Summary>, a: &Analysis) -> Option<Out> {
     if !regionable(body) || body.is_async || body.is_generator || body.name.ends_with(REGION) || body.name.ends_with(OUT) {
         return None;
     }
@@ -1210,6 +1213,7 @@ fn answers_fresh(body: &Body, sums: &HashMap<String, Summary>, a: &Analysis, out
     let gone = w.gone();
     let mut sites = Vec::new();
     let mut handed = Vec::new();
+    let mut needs: Vec<String> = Vec::new();
     for blk in &body.blocks {
         match &blk.term {
             Term::Return(Some(Operand::Copy(Place::Local(x)) | Operand::Move(Place::Local(x)))) => {
@@ -1266,11 +1270,12 @@ fn answers_fresh(body: &Body, sums: &HashMap<String, Summary>, a: &Analysis, out
                     let held = w.edges.iter().any(|&(h, holder)| h == me && holder != me.inside());
                     if let Some(callee) = call {
                         let pos = (*b, (*i != usize::MAX).then_some(*i));
-                        if callee == body.name || !outs.get(callee).is_some_and(|o| o.ty == ty) || held || gone.contains(&me) {
+                        if callee == body.name || held || gone.contains(&me) {
                             return None;
                         }
                         if !handed.contains(&pos) {
                             handed.push(pos);
+                            needs.push(callee.to_string());
                         }
                         continue;
                     }
@@ -1307,7 +1312,7 @@ fn answers_fresh(body: &Body, sums: &HashMap<String, Summary>, a: &Analysis, out
     if optional && !handed.is_empty() {
         return None;
     }
-    (!sites.is_empty() || !handed.is_empty()).then_some(Out { ty, sites, handed, optional })
+    (!sites.is_empty() || !handed.is_empty()).then_some(Out { ty, sites, handed, optional, needs })
 }
 
 /// A body's answer-slot variant: each answered allocation written into the
@@ -1556,20 +1561,20 @@ pub fn run(bodies: &mut Vec<Body>, a: &Analysis) {
     // The bodies whose answer can be built in their caller's frame, each
     // with its variant taking the storage.
     let mut outs: HashMap<String, Out> = HashMap::default();
-    // A body handing on another's answer qualifies once that one does, so
-    // this runs until nothing more does.
+    // Each body read once; one handing on another's answer qualifies once
+    // that one does, which runs over the names until nothing more does.
+    let mut pending: Vec<(String, Out)> =
+        bodies.iter().filter_map(|b| answers_fresh(b, &sums, a).map(|o| (b.name.clone(), o))).collect();
     loop {
-        let mut grew = false;
-        for body in bodies.iter() {
-            if outs.contains_key(&body.name) {
-                continue;
-            }
-            if let Some(out) = answers_fresh(body, &sums, a, &outs) {
-                outs.insert(body.name.clone(), out);
-                grew = true;
-            }
+        let before = pending.len();
+        let (ready, rest): (Vec<_>, Vec<_>) = pending
+            .into_iter()
+            .partition(|(_, o)| o.needs.iter().all(|n| outs.get(n).is_some_and(|q| q.ty == o.ty)));
+        pending = rest;
+        for (name, out) in ready {
+            outs.insert(name, out);
         }
-        if !grew {
+        if pending.len() == before {
             break;
         }
     }
