@@ -585,8 +585,8 @@ Measured against freshly pulled scriptc 0.4.7 and bun canary
 heap rows, tsllvm before the rewrite / now / scriptc / bun `--aot`:
 
 - trees: 274.5M / 142.7M / 225.6M / 204.4M
-- parents: 575.0M / 63.8M / 513.8M / 76.5M
-- emitter: 2,879.4M / 1,072.4M / 6,354.2M / 1,172.8M
+- parents: 575.0M / 63.6M / 513.8M / 76.5M
+- emitter: 2,879.4M / 1,069.4M / 6,354.2M / 1,172.8M
 - passing: 90.5M / 14.7M / 30.3M / 26.8M
 - strings: 720.9M / 711.6M / 749.5M / 850.5M
 - server per request: 53,998 / 52,900 / 12,031 / 17,604
@@ -668,18 +668,82 @@ The partial gate (conformance, rc, leaks, sanitize) on `f068d509` failed only
 `array_branch_borrow`, fixed in `0ca1b75f`, and `deadlocked_group`, which
 fails on the baseline too.
 
-Next, in order. The library code under `lib/node/` is optimised only once
-every step here is done.
+8. `0dc4db90`, `058bd54c`, `46ecbf08`: step 3. `plan.rs` is `own/storage.rs`,
+   and `infer/escape.rs` and the builder's out mode are deleted. A body that
+   builds an answer nothing else holds gets a `.out` variant made from its
+   MIR, and a caller whose answer can live in its frame calls it with zeroed
+   frame storage. An answer holding other objects the body built is a graph
+   and is left to regions. Argument arrays and rest literals no callee keeps
+   or changes go in the frame (`Summary::grows`), and every body takes its
+   rest over on entry unless its summary says it only reads it.
+9. `135e5ff2`, `7e837ede`, `1a94667a`: regressions the comparison against the
+   old compiler found outside the heap rows, each fixed in the counting: a
+   conversion helper that only views its operand now inlines, a field read
+   after a store handing its object to an element moves above the store
+   (`alloc` 2,400M to 1,550M against 1,650M), and an increment, the store
+   handing the copy on and the owner's release in one block are one move
+   (`scattered` 1,097M to 1,022M, equal).
+10. The release gate on `1e7298aa` found four wrong answers in the slots, and
+    that commit answered them with refusals. They are replaced by the rules
+    the cases broke:
+    - A frame owner holds its storage or nothing, so its release tests for
+      nothing on every path, and a constant names no object: a local that is
+      sometimes `undefined` aliases a frame object (`message_channel` crashed
+      because the release read fields through null on the path that never
+      built the object).
+    - A `.out` variant answers what its body answers wherever some answer is
+      not built in the slot (`this`, a parameter, `null`, a hand-off to a body
+      with no variant), and the caller's local keeps the slot alive
+      (`borrows`). A body every answer of which is built answers nothing.
+    - `Infer::runs_ctor` is the one rule for whether a `new` calls the
+      constructor, read by the emitter and the variant alike.
+    - A local that sometimes names one frame object and sometimes other
+      values is counted and keeps the owner alive; only one that may name two
+      frame objects demotes them. `region::spread` carries the keeping to
+      every local of the object's type a value can flow into.
+11. What the comparison found after that, each fixed where the model was
+    wrong:
+    - A described box an `unknown` parameter only reads lives in the frame
+      (`SumNew { on_stack }`, `ts.desc.let_go`): `map_dynamic` 408.5M to
+      400.5M, equal.
+    - A borrowed copy handed on hands on what it copies, and a copy into an
+      owner is a consuming use: `await` 283.4M to 265.4M, `spawn` 57.8M to
+      54.0M, both equal.
+    - A region is made where it is first needed (`region::sink`), and
+      `ts_region_free` skips `free` with no finalisers.
+    - The inliner renames `borrows` and stops refusing bodies that carry it,
+      which every region and slot caller did.
+    - A callee's summary tells its answer apart from what else it leaves in
+      an argument (`fills_answer`, `Node::Made`), so a method caching a value
+      on `this` no longer makes its answer escape.
+    - `own::borrow`'s result convention: a body every return of which is a
+      borrow of one borrowed parameter answers at +0, and its caller holds the
+      answer as a read of that argument. Bodies reached through a vtable, a
+      witness or a function value keep the entry convention.
+    - A borrow conflicts with a write to its source only while it holds a
+      value read from it (`holding`), not while it still holds the constant
+      it started with.
+    - A hand-off to a body with no variant is answered as a value, so the body
+      keeps its slot for what it builds; and heap propagation in
+      `frames::mark` settles before a local is judged frame-only.
 
-- Step 3: `own::storage` taking over `escape.rs`, whose live outputs are the
-  `.out` bodies (`out_bodies`), rest arrays packed in the caller's frame
-  (`stack_rest`) and read-only rest parameters (`rest_read_only`);
-  `stack_new` is written and read by nothing. The `.out` variants are made
-  from the MIR the way `.region` ones are, and `plan.rs` moves under `own/`.
-- server: a region with a count of its own for the request, Verona's `iso`,
-  against the collector's remaining 9.8% of its cycles.
-- `just clippy` and `just ready` on the final state; `docs/design/refcount.md`
-  rewritten for `own::`.
+Measured against the old compiler on the final state, instructions: trees
+142.7M against 274.5M, parents 63.6M against 575.0M, emitter 1,069.4M against
+2,879.4M, passing 14.7M against 90.5M, strings 711.6M against 720.9M, written
+200.3M against 235.3M, temporal 2,782.1M against 2,811.7M, map_dynamic,
+await and spawn equal. One row of `core`, `objects`, `dispatch`, `suite`,
+`micro`, `values` and `heap` is above it, `allocation_rc` at 106.0M against
+105.9M, and is the next thing to find. The fixtures under `--rc-check` and
+`--sanitize` fail only where the old compiler fails too.
+
+Not built: a region with a count of its own for the server's request,
+Verona's `iso`. The request graph is built across the parser, the server and
+the response in `lib/node/`, held from the socket, the parser and the
+connection's queues, and lives across events, so nothing here shows
+statically that whatever holds a member from outside counts the region rather
+than the member. The collector it would replace is 9.8% of the server's
+cycles; the rest of its 52.9k instructions a request is library code, which
+is the next step.
 
 ## Tried before and rejected
 

@@ -250,14 +250,20 @@ which, with each body summarised relative to its parameters (what it keeps,
 answers, fills, may dirty unseen and may resize) and the summaries solved to a
 fixed point over the call graph.
 
-- **The frame.** An allocation nothing outside the body reaches, and an
-  argument array or rest literal no callee keeps or changes, is placed with
-  `on_stack`.
-- **The caller's answer slot.** A body whose every answer is an object it
-  builds, hands on from another such body, or `undefined`, gets a `.out`
-  variant taking the storage last. A caller whose answer can live in its frame
-  calls the variant with a zeroed frame object. An answer that holds other
-  objects the body built is a graph and goes to a region instead.
+- **The frame.** An allocation nothing outside the body reaches, a described
+  box an `unknown` parameter only reads included, and an argument array or
+  rest literal no callee keeps or changes, is placed with `on_stack`. One
+  local owns it, and every other local naming it, a constant on some paths
+  allowed, borrows the owner. The owner's release lets go of what the storage
+  holds where the storage exists, which a path that never built it skips.
+- **The caller's answer slot.** A body that builds an answer nothing else
+  holds, or hands one on from another such body, gets a `.out` variant taking
+  the storage last. Where every answer is built there the variant answers
+  nothing and the caller holds the storage. Where some answer is not, a
+  constant, a parameter or an object made elsewhere, the variant answers what
+  the body does, and the caller's local keeps the storage alive (`borrows`)
+  for as long as it may name it. A body that answers a graph of objects it
+  built gets no slot: that answer goes to a region.
 - **A region.** A call that builds a graph its caller drops whole, or a body
   whose objects all die with it, puts them in a region: bump-allocated blocks
   aligned to their size, members with the persistent count, a member's array

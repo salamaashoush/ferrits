@@ -1014,11 +1014,10 @@ library of more than two methods is not written that way:
   passed straight through to the body that does build. That makes freshness
   recursive, so it is settled in the same fixpoint the receiver question is,
   starting from nothing proved rather than everything assumed
-- an answer that may be absent, `T | undefined`, where the variant answers
-  whether it wrote and the caller ends up holding the storage or `undefined`.
-  Only where the class owns nothing: a local that is sometimes an object is not
-  one the release walk can read fields out of, and where there are no fields to
-  release the question does not arise
+- an answer the body does not build on every path, `T | undefined`, `T |
+  null` or `return this` on one arm, where the variant answers what the body
+  answers, the storage where it built there, and the caller's local keeps the
+  storage alive for as long as it may name it
 
 **A getter is a call and is read like one.** `p.area` used to put `p` on the
 heap, because reading through an accessor is not reading a field. Its body is
