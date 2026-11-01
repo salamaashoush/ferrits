@@ -181,7 +181,7 @@ pub fn run(body: &mut Body, a: &Analysis) {
                     {
                         continue;
                     }
-                    let (owner, len) = owner_of(g).expect("a member's layout");
+                    let (owner, len) = owner_of(*l as usize).expect("a member's layout");
                     if builds(rv, &owner, len) {
                         built[g] = true;
                         let mut rv = rv.clone();
