@@ -173,6 +173,9 @@ struct Walk<'x> {
     params: HashMap<LocalId, u32>,
     pts: HashMap<LocalId, Vec<Node>>,
     edges: HashSet<(Node, Node)>,
+    /// Adjacency indices over `edges` so lookups are O(degree) rather than O(|edges|).
+    by_holder: HashMap<Node, Vec<Node>>,
+    by_held: HashMap<Node, Vec<Node>>,
     answers: Vec<Node>,
     /// Values a callee left held by a cycle of heap objects.
     cyclic: HashSet<Node>,
@@ -186,6 +189,8 @@ impl<'x> Walk<'x> {
             params: HashMap::default(),
             pts: HashMap::default(),
             edges: HashSet::default(),
+            by_holder: HashMap::default(),
+            by_held: HashMap::default(),
             answers: Vec::new(),
             cyclic: HashSet::default(),
         };
@@ -198,23 +203,35 @@ impl<'x> Walk<'x> {
         w
     }
 
+    fn add_edge(&mut self, held: Node, holder: Node) {
+        if self.edges.insert((held, holder)) {
+            self.by_holder.entry(holder).or_default().push(held);
+            self.by_held.entry(held).or_default().push(holder);
+        }
+    }
+
     fn of(&self, o: &Operand) -> Vec<Node> {
         match o.place() {
             Some(Place::Local(l)) => self.pts.get(l).cloned().unwrap_or_default(),
             // A read out of an object is what was stored into it where this
             // walk saw, and its interior for what it did not.
             Some(Place::Field { base, .. }) | Some(Place::Index { base, .. }) | Some(Place::Cell(base)) => {
-                let of = self.pts.get(base).cloned().unwrap_or_default();
-                let mut v: Vec<Node> = Vec::new();
-                for &o in &of {
+                let Some(of) = self.pts.get(base) else { return Vec::new() };
+                let mut v: Vec<Node> = Vec::with_capacity(of.len());
+                let mut seen: HashSet<Node> = HashSet::default();
+                for &o in of {
                     let inner = o.inside();
-                    if !v.contains(&inner) {
+                    if seen.insert(inner) {
                         v.push(inner);
                     }
-                }
-                for &(held, holder) in &self.edges {
-                    if of.contains(&holder) && holder.owner().is_none() && !v.contains(&held) {
-                        v.push(held);
+                    if o.owner().is_none()
+                        && let Some(helds) = self.by_holder.get(&o)
+                    {
+                        for &held in helds {
+                            if seen.insert(held) {
+                                v.push(held);
+                            }
+                        }
                     }
                 }
                 v
@@ -244,8 +261,8 @@ impl<'x> Walk<'x> {
     /// interior that leaves takes its object with it.
     fn own(&mut self, n: Node) {
         if let Some(o) = n.owner() {
-            self.edges.insert((n, o));
-            self.edges.insert((o, n));
+            self.add_edge(n, o);
+            self.add_edge(o, n);
         }
     }
 
@@ -255,20 +272,20 @@ impl<'x> Walk<'x> {
         }
         if holders.is_empty() {
             for &h in held {
-                self.edges.insert((h, Node::Out));
+                self.add_edge(h, Node::Out);
             }
             return;
         }
         for &h in held {
             for &holder in holders {
-                self.edges.insert((h, holder));
+                self.add_edge(h, holder);
             }
         }
     }
 
     fn leave(&mut self, v: &[Node]) {
         for &h in v {
-            self.edges.insert((h, Node::Out));
+            self.add_edge(h, Node::Out);
         }
     }
 
@@ -621,15 +638,11 @@ impl<'x> Walk<'x> {
 
     /// Everything held, through any chain, by what has left.
     fn gone(&self) -> HashSet<Node> {
-        let mut holds: HashMap<Node, Vec<Node>> = HashMap::default();
-        for &(held, holder) in &self.edges {
-            holds.entry(holder).or_default().push(held);
-        }
         let mut out: HashSet<Node> = HashSet::default();
         out.insert(Node::Out);
         let mut work = vec![Node::Out];
         while let Some(n) = work.pop() {
-            for &h in holds.get(&n).map(Vec::as_slice).unwrap_or_default() {
+            for &h in self.by_holder.get(&n).map(Vec::as_slice).unwrap_or_default() {
                 if out.insert(h) {
                     work.push(h);
                 }
@@ -649,10 +662,8 @@ impl<'x> Walk<'x> {
             if !seen.insert(n) {
                 continue;
             }
-            for &(held, holder) in &self.edges {
-                if held == n {
-                    work.push(holder);
-                }
+            if let Some(holders) = self.by_held.get(&n) {
+                work.extend(holders.iter().copied());
             }
         }
         false
@@ -663,10 +674,11 @@ impl<'x> Walk<'x> {
     /// this question: what the interior lets out is `gone`'s to answer.
     fn reaches_back(&self, n: Node) -> bool {
         let inner = n.inside();
-        self.edges
-            .iter()
-            .any(|&(held, holder)| holder == n && held != n && held != inner && self.reaches_outside(n, held, inner))
-            || self.edges.contains(&(n, n))
+        self.edges.contains(&(n, n))
+            || self
+                .by_holder
+                .get(&n)
+                .is_some_and(|helds| helds.iter().any(|&held| held != n && held != inner && self.reaches_outside(n, held, inner)))
     }
 
     /// `reaches`, not through `n`'s own interior.
@@ -680,10 +692,8 @@ impl<'x> Walk<'x> {
             if m == skip || !seen.insert(m) {
                 continue;
             }
-            for &(held, holder) in &self.edges {
-                if held == m {
-                    work.push(holder);
-                }
+            if let Some(holders) = self.by_held.get(&m) {
+                work.extend(holders.iter().copied());
             }
         }
         false
@@ -1556,22 +1566,61 @@ pub fn run(bodies: &mut Vec<Body>, a: &Analysis) {
     for body in bodies.iter() {
         sums.insert(body.name.clone(), Summary::empty(body.params.len()));
     }
-    let mut settled = false;
-    for _ in 0..64 {
-        let mut changed = false;
-        for body in bodies.iter() {
-            let s = summarise(body, &sums, a);
-            let cur = sums.get_mut(&body.name).expect("a summary for every body");
-            let mut next = cur.clone();
-            next.join(&s);
-            if next != *cur {
-                *cur = next;
-                changed = true;
+    // Reverse dependency graph: which bodies read a callee's summary, so the
+    // fixed point only re-summarises bodies whose dependencies changed.
+    let mut callers: HashMap<String, Vec<usize>> = HashMap::default();
+    for (bi, body) in bodies.iter().enumerate() {
+        let mut seen: HashSet<String> = HashSet::default();
+        let mut dep = |name: &str| {
+            let bare = name.trim_start_matches('@');
+            if sums.contains_key(bare) && seen.insert(bare.to_string()) {
+                callers.entry(bare.to_string()).or_default().push(bi);
+            }
+        };
+        for blk in &body.blocks {
+            for st in &blk.stmts {
+                let rv = match &st.kind {
+                    StmtKind::Assign(_, rv) | StmtKind::Eval(rv) => rv,
+                    _ => continue,
+                };
+                match rv {
+                    RValue::Call { func: Callee::Static(n), .. }
+                    | RValue::Closure { func: n, .. }
+                    | RValue::Member { func: n, .. } => dep(n),
+                    _ => {}
+                }
+            }
+            if let Term::Call { func: Callee::Static(n), .. } = &blk.term {
+                dep(n);
             }
         }
-        if !changed {
-            settled = true;
+    }
+    let mut work: std::collections::VecDeque<usize> = (0..bodies.len()).collect();
+    let mut queued = vec![true; bodies.len()];
+    let mut visits = vec![0u32; bodies.len()];
+    let mut settled = true;
+    while let Some(bi) = work.pop_front() {
+        queued[bi] = false;
+        if visits[bi] >= 64 {
+            settled = false;
             break;
+        }
+        visits[bi] += 1;
+        let body = &bodies[bi];
+        let s = summarise(body, &sums, a);
+        let cur = sums.get_mut(&body.name).expect("a summary for every body");
+        let mut next = cur.clone();
+        next.join(&s);
+        if next != *cur {
+            *cur = next;
+            if let Some(cs) = callers.get(&body.name) {
+                for &ci in cs {
+                    if !queued[ci] {
+                        queued[ci] = true;
+                        work.push_back(ci);
+                    }
+                }
+            }
         }
     }
     if !settled {
