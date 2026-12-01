@@ -9,10 +9,16 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use crate::runtime::objects::{node_version_define, version_define, C_FEATURE_MACROS};
-use crate::runtime::pack::{locate_runtime, locate_vendor_cxx, vendor_include};
+use crate::runtime::pack::{locate_runtime, locate_vendor_cxx, runtime_dir, vendor_include};
 use crate::runtime::units::{RUNTIME_UNITS, SQLITE_DEFINES};
 use crate::toolchain::clang;
 use crate::{api, emit, fail, rt};
+
+/// Ratchet ceiling on the number of C translation units in `RUNTIME_UNITS`.
+///
+/// New Node/Web/ECMA surfaces belong in TypeScript under `lib/` (`docs/design/runtime.md`),
+/// not in `runtime/*.c`. Lower this ceiling whenever a C unit is migrated to `lib/`.
+pub const MAX_RUNTIME_C_UNITS: usize = 133;
 
 /// What the four checks agree on, for the report.
 pub struct Agreed {
@@ -97,6 +103,10 @@ pub fn check() -> Result<Agreed, Vec<String>> {
     // And every event's listener helper, which is the same join one rung up:
     // an event is a member whose signature the literal at the call decides.
     problems.extend(api::event::check());
+    // Runtime hygiene: enforce the TypeScript-first C-unit ratchet, verify no
+    // orphaned top-level `.c` files linger in `runtime/`, and verify every
+    // `lib/` module registered in `api::libs` is packed.
+    problems.extend(check_runtime_hygiene());
     if problems.is_empty() {
         return Ok(Agreed {
             helpers: rt::count(),
@@ -107,4 +117,50 @@ pub fn check() -> Result<Agreed, Vec<String>> {
         });
     }
     Err(problems)
+}
+
+fn check_runtime_hygiene() -> Vec<String> {
+    let mut problems = Vec::new();
+    if RUNTIME_UNITS.len() > MAX_RUNTIME_C_UNITS {
+        problems.push(format!(
+            "RUNTIME_UNITS has {} C units (ratchet ceiling is {MAX_RUNTIME_C_UNITS}); \
+             write new high-level Node/Web/ECMA surfaces in TypeScript under `lib/` \
+             (see docs/design/runtime.md) rather than adding `runtime/*.c` units",
+            RUNTIME_UNITS.len()
+        ));
+    }
+    let dir = runtime_dir();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        let registered: std::collections::HashSet<&str> = RUNTIME_UNITS.iter().copied().collect();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("c") {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            // `sme.c` is the aarch64-only streaming-SVE helper compiled separately on ARM64.
+            if name == "sme.c" {
+                continue;
+            }
+            if !registered.contains(name) {
+                problems.push(format!(
+                    "orphaned C file `runtime/{name}` is packed but not listed in RUNTIME_UNITS; \
+                     delete it if migrated to `lib/` or register it in `runtime/units.rs`"
+                ));
+            }
+        }
+    }
+    for (spec, rel) in api::libs::NODE_SOURCES
+        .iter()
+        .chain(api::libs::NODE_OVERLAYS.iter())
+        .chain(api::libs::GLOBAL_SOURCES.iter())
+    {
+        let full = dir.join(rel);
+        if !full.is_file() {
+            problems.push(format!(
+                "library entry `{spec}` points to `{rel}`, which is missing from the packed `lib/` tree"
+            ));
+        }
+    }
+    problems
 }

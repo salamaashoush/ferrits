@@ -69,6 +69,11 @@ unit:
 conformance:
     cargo gate run conformance tsc
 
+[group("checks")]
+[doc("Real-world TypeScript corpus (upm, std-env, hono-app, zod-mini) zero-regression check")]
+corpus:
+    cargo gate run corpus
+
 alias test := conformance
 
 [group("checks")]

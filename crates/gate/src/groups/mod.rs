@@ -6,6 +6,7 @@ pub mod audio;
 pub mod browser;
 pub mod canvas;
 pub mod conformance;
+pub mod corpus;
 pub mod ir;
 pub mod leaks;
 pub mod media;

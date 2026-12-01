@@ -97,6 +97,34 @@ between the crates wherever that leaves one owner. infer's own typing
 `decl.rs`) is being replaced this way one area at a time, each step measured
 on upm's refusals. `docs/design/checker.md` has the order.
 
+**Do not expand `infer/decl.rs`'s mutable multi-pass state machine.**
+`infer/decl.rs` is being retired in favour of `crates/checker`. Never add
+new coupled Pass-1/Pass-2 mutation state to `infer/decl.rs` without verifying
+cycle invalidation invariants, and **always run `just corpus`** (`upm`,
+`std-env`, `hono-app`, `zod`) before committing any change to `crates/checker`,
+`infer/`, `build/`, or `emit.rs`. Breaking `upm` while fixing another repo is
+a hard failure.
+
+## Runtime layering: TypeScript first, minimal native core
+
+Read `docs/design/runtime.md` before adding any runtime code.
+
+- **Default to TypeScript under `lib/`.** Any new Node, Web, or ECMAScript
+  surface that is a data structure, state machine, option parser, formatter,
+  iterator, or wrapper over existing primitives MUST be written in TypeScript
+  under `lib/node/` (`NODE_SOURCES` or `NODE_OVERLAYS` over
+  `tsllvm:internal/<mod>`) or `lib/global/` (`GLOBAL_SOURCES`), **not** in C.
+- **Native C (`runtime/*.c`) is strictly Tier 1**: allocator/RC, event loop,
+  pthreads/atomics, unwinding, thin OS syscall wrappers, hot SIMD/byte kernels
+  (`text`, `json`, `http_parser`, `bytes`, `collections`, `regexp`, `bigint`),
+  and thin shims over vendored C libraries.
+- **Thin-syscall + TS overlay**: when a surface needs an OS syscall, expose
+  only the minimal raw primitive in C and shape JS objects, discriminated
+  unions, option validation, and errors in `lib/node/<mod>.ts`.
+- **Enforced by `just abi`**: `crates/tsllvm/src/abi.rs` verifies every `lib/`
+  entry exists, rejects orphaned `runtime/*.c` files, and ratchets
+  `MAX_RUNTIME_C_UNITS` down as C units migrate to `lib/`.
+
 **Not this work:** matching `tsc`'s printed types (`typeToString`, annotation
 reuse, renamed type parameters), raising a score on `tsc`'s own test corpus,
 or a harness, a hook or an environment variable that runs the checker beside

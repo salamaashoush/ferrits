@@ -35,6 +35,17 @@ or a harness beside the compiler is not progress.
   compile, read the failure as a compiler bug first. Go straight to the cause;
   running an old binary to see who introduced it is wasted time unless a
   bisect is the fastest route to the cause.
+- **TypeScript first for runtime surfaces (`docs/design/runtime.md`).** Write
+  new Node/Web/ECMA APIs in TypeScript under `lib/node/` (`NODE_SOURCES` or
+  `NODE_OVERLAYS`) or `lib/global/` instead of adding C + `api/*.rs` +
+  `rt/*.rs` + `TsRec*` boilerplate. Only raw OS syscalls, allocator/RC/loop,
+  pthreads/atomics, hot SIMD kernels, and vendored C shims belong in
+  `runtime/*.c`. `just abi` ratchets `MAX_RUNTIME_C_UNITS` to enforce this.
+- **Never regress the real-world corpus (`just corpus`).** Before committing
+  any change to `crates/checker/`, `infer/`, `build/`, or `emit.rs`, run
+  `just corpus` (which runs automatically inside `just check` and `just ready`
+  when `~/Workspace/vendor/` is present). `unjs/upm`, `std-env`, and `hono-app`
+  must stay at 0 errors, and `zod/mini` must never exceed its ratcheted count.
 - **Biggest rule first, by mechanism.** Start from the top row of
   `just refusals` over the corpus, split it by message shape, fix the largest
   cause, re-run and report the delta. Check first whether the top rule is a
