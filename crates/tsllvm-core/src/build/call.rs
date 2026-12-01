@@ -2359,6 +2359,17 @@ impl<'a> Builder<'a> {
             }
             Ty::Str => Ty::Array(Arc::new(Ty::Str)),
             Ty::TypedArray(p) => Ty::Array(Arc::new(p.elem_ty())),
+            Ty::Unknown => Ty::Array(Arc::new(Ty::Unknown)),
+            Ty::Tuple(_) if mapper.is_some() => {
+                let param = mapper
+                    .and_then(|cb| self.node_ty_opt(cb.node_id()))
+                    .and_then(|t| match t.inner() {
+                        Ty::Fn(f) => f.params.first().cloned(),
+                        _ => None,
+                    })
+                    .unwrap_or(Ty::Unknown);
+                Ty::Array(Arc::new(param))
+            }
             _ => ty.clone(),
         };
         let built = if mapper.is_some() { &src_ty } else { &ty };
@@ -2366,6 +2377,46 @@ impl<'a> Builder<'a> {
         let rv = match at.inner() {
             Ty::Str => self.rt_call("ts_str_chars", vec![o], ty.clone(), repr),
             Ty::Array(_) => RValue::Use(o),
+            Ty::Null | Ty::Undef | Ty::Void => {
+                let throws = self.rt_call("ts_keys_of_nothing", vec![], Ty::Array(Arc::new(Ty::Str)), Repr::F64);
+                self.emit(StmtKind::Eval(throws));
+                let elem = match ty.inner() {
+                    Ty::Array(e) => (**e).clone(),
+                    _ => Ty::Unknown,
+                };
+                RValue::Array { elem, elem_repr: Repr::F64, items: vec![], on_stack: false }
+            }
+            Ty::Unknown => self.array_from_unknown(o, ty.clone(), span)?,
+            Ty::Tuple(parts) => {
+                let parts = parts.clone();
+                let Some(&tshape) = self.a.tuple_shape.get(parts.as_slice()) else {
+                    return err(self.file, span, "unknown tuple layout");
+                };
+                let Ty::Array(elem) = ty.inner().clone() else {
+                    return err(self.file, span, "`Array.from` should answer an array");
+                };
+                let elem = (*elem).clone();
+                let er = self.elem_r(&elem);
+                let arr = self.into_temp(
+                    RValue::Array { elem: elem.clone(), elem_repr: er, items: vec![], on_stack: false },
+                    ty.clone(),
+                    Repr::F64,
+                );
+                let Some(base) = o.local() else {
+                    return err(self.file, span, "`Array.from` needs its tuple in a local");
+                };
+                for (index, part) in parts.iter().enumerate() {
+                    let load = RValue::Load(Place::Field {
+                        base,
+                        index: index as u32,
+                        owner: FieldOwner::Tuple(tshape),
+                    });
+                    let (rv, t, r) = self.convert(load, part.clone(), Repr::F64, &elem, er);
+                    let item = self.materialise(rv, t, r);
+                    self.push_array(&arr, item, &elem, er);
+                }
+                RValue::Use(arr)
+            }
             Ty::Iter(el) => {
                 self.runtime_array(el, "Array.from", span)?;
                 self.rt_call("ts_iter_rest", vec![o], ty.clone(), repr)

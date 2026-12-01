@@ -27,6 +27,94 @@ impl<'a> Builder<'a> {
         Ok(self.into_temp(RValue::Call { func: Callee::Static(name), args: vec![value] }, result, Repr::F64))
     }
 
+    /// `Array.from(value)` over an `unknown`/`any` value: throws `TypeError`
+    /// on `null`/`undefined`, drains any boxed iterable via `boxed_iterator`,
+    /// and returns an empty array for non-iterable values, matching Node.
+    pub(in crate::build) fn array_from_unknown(&mut self, value: Operand, ty: Ty, _span: Span) -> R<RValue> {
+        let out = self.temp(ty.clone(), Repr::F64);
+        let done = self.fresh();
+        let iter_b = self.fresh();
+        let empty_b = self.fresh();
+
+        // Check for null/undefined (tag 0).
+        let tag = self.into_temp(RValue::SumTag(value.clone()), Ty::Num, Repr::Int);
+        let null_tag = self.a.slot_of(&Ty::Unknown, &Ty::Null).map(|(_, t)| i64::from(t)).unwrap_or(0);
+        let is_null = self.into_temp(
+            RValue::Binary(BinOp::Eq, tag.clone(), Operand::Const(Const::Int(null_tag))),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let null_b = self.fresh();
+        let non_null = self.fresh();
+        self.terminate(Term::If { cond: is_null, then: null_b, else_: non_null });
+
+        self.start(null_b);
+        let throws = self.rt_call("ts_keys_of_nothing", vec![], Ty::Array(Arc::new(Ty::Str)), Repr::F64);
+        self.emit(StmtKind::Eval(throws));
+        self.terminate(Term::Goto(empty_b));
+
+        self.start(non_null);
+        // Str and Array(Unknown) are directly iterable.
+        for direct in [Ty::Str, Ty::Array(Arc::new(Ty::Unknown))] {
+            if let Some((_, t)) = self.a.slot_of(&Ty::Unknown, &direct) {
+                let cond = self.into_temp(
+                    RValue::Binary(BinOp::Eq, tag.clone(), Operand::Const(Const::Int(i64::from(t)))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let next = self.fresh();
+                self.terminate(Term::If { cond, then: iter_b, else_: next });
+                self.start(next);
+            }
+        }
+        // Described iterable types (Tuple, Gen, Iter, Map, Set, iterable Class, TypedArray).
+        let desc_iterables: Vec<Ty> = self
+            .a
+            .described
+            .iter()
+            .filter(|ty| match ty {
+                Ty::Tuple(_) | Ty::Gen(..) | Ty::Iter(_) | Ty::Map(..) | Ty::Set(_) | Ty::TypedArray(_) => true,
+                Ty::Class(name) => self
+                    .a
+                    .classes
+                    .get(name)
+                    .is_some_and(|class| class.methods.contains_key(crate::infer::ITERATOR)),
+                _ => false,
+            })
+            .cloned()
+            .collect();
+        for dty in desc_iterables {
+            let test = RValue::DescIs {
+                value: value.clone(),
+                ask: DescAsk::Exact(dty),
+                tag: self.desc_tag(&Ty::Unknown),
+            };
+            let cond = self.into_temp(test, Ty::Bool, Repr::Int);
+            let next = self.fresh();
+            self.terminate(Term::If { cond, then: iter_b, else_: next });
+            self.start(next);
+        }
+        self.terminate(Term::Goto(empty_b));
+
+        self.start(iter_b);
+        let it = self.boxed_iterator(value)?;
+        let drained = self.rt_call("ts_iter_rest", vec![it], ty.clone(), Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(out), drained));
+        self.terminate(Term::Goto(done));
+
+        self.start(empty_b);
+        let elem = match ty.inner() {
+            Ty::Array(e) => (**e).clone(),
+            _ => Ty::Unknown,
+        };
+        let empty = RValue::Array { elem, elem_repr: Repr::F64, items: vec![], on_stack: false };
+        self.emit(StmtKind::Assign(Place::Local(out), empty));
+        self.terminate(Term::Goto(done));
+
+        self.start(done);
+        Ok(RValue::Use(Operand::Copy(Place::Local(out))))
+    }
+
     fn boxed_iterator_body(&mut self, value: Operand) -> R<()> {
         let mut types = vec![Ty::Str, Ty::Array(Arc::new(Ty::Unknown))];
         types.extend(self.a.described.iter().filter(|ty| matches!(ty,

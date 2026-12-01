@@ -6909,7 +6909,21 @@ impl<'a> Infer<'a> {
             // The `{ length: n }` form has no values in it: node hands the
             // callback `undefined` and the index, which is what makes the
             // idiom a range rather than a map.
-            let value = self.sync_iterable_elem(&t).unwrap_or(Ty::Undef);
+            let value = if matches!(t.inner(), Ty::Unknown) {
+                if matches!(t, Ty::Any) { Ty::Any } else { Ty::Unknown }
+            } else if let Ty::Tuple(parts) = t.inner() {
+                if parts.is_empty() {
+                    Ty::Never
+                } else {
+                    let mut up = super::UnionParts::default();
+                    for p in parts.iter() {
+                        self.collect_member(p.clone(), &mut up);
+                    }
+                    self.assemble_union(e.span(), up)
+                }
+            } else {
+                self.sync_iterable_elem(&t).unwrap_or(Ty::Undef)
+            };
             // What the map answers is the element the position
             // wants, where it says: `const bins: Bin[] =
             // Array.from({ length }, () => ({ data: [] }))`.
@@ -6964,6 +6978,22 @@ impl<'a> Infer<'a> {
             // A source that never arrives, a branch the narrowing
             // ruled out, makes no array either.
             Ty::Never => Ty::Never,
+            Ty::Unknown => Ty::Array(Arc::new(if matches!(t, Ty::Any) { Ty::Any } else { Ty::Unknown })),
+            Ty::Tuple(parts) => {
+                let elem = if parts.is_empty() {
+                    match hint.map(Ty::inner) {
+                        Some(Ty::Array(x)) => (**x).clone(),
+                        _ => Ty::Never,
+                    }
+                } else {
+                    let mut up = super::UnionParts::default();
+                    for p in parts.iter() {
+                        self.collect_member(p.clone(), &mut up);
+                    }
+                    self.assemble_union(e.span(), up)
+                };
+                Ty::Array(Arc::new(elem))
+            }
             _ if let Some(elem) = self.sync_iterable_elem(&t) => Ty::Array(Arc::new(elem)),
             other => {
                 self.err(e.span(), format!("`Array.from` cannot take a `{}`", self.a.show(other)));

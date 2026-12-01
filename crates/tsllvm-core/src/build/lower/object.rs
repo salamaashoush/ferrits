@@ -574,11 +574,53 @@ impl<'a> Builder<'a> {
             };
             return Ok((rv, ty, repr));
         }
-        if prop == "keys" && !own_names && matches!(at.inner(), Ty::Sum(_) | Ty::Union(_)) {
-            return self.dispatch_members(o, at.inner(), ty, repr, c.span, |b, member, mt| {
-                let keys = b.own_keys(&member, &mt, c.span)?;
-                Ok((RValue::Use(keys), Ty::Array(Arc::new(Ty::Str)), Repr::F64))
-            });
+        if prop == "keys"
+            && !own_names
+            && matches!(
+                at.inner(),
+                Ty::Unknown
+                    | Ty::Sum(_)
+                    | Ty::Union(_)
+                    | Ty::Array(_)
+                    | Ty::Tuple(_)
+                    | Ty::TypedArray(_)
+                    | Ty::Str
+                    | Ty::StrLit(_)
+                    | Ty::StrSet(_)
+                    | Ty::Null
+                    | Ty::Undef
+                    | Ty::Void
+            )
+        {
+            let keys = self.own_keys(&o, &at, c.span)?;
+            return Ok((RValue::Use(keys), ty, Repr::F64));
+        }
+        if matches!(prop, "values" | "entries") && !own_names {
+            if matches!(at.inner(), Ty::Null | Ty::Undef | Ty::Void) {
+                let throws = self.rt_call("ts_keys_of_nothing", vec![], Ty::Array(Arc::new(Ty::Str)), Repr::F64);
+                self.emit(StmtKind::Eval(throws));
+                let elem = match ty.inner() {
+                    Ty::Array(e) => (**e).clone(),
+                    _ => Ty::Unknown,
+                };
+                let er = self.elem_r(&elem);
+                return Ok((RValue::Array { elem, elem_repr: er, items: vec![], on_stack: false }, ty, Repr::F64));
+            }
+            if matches!(at.inner(), Ty::Unknown | Ty::Sum(_) | Ty::Union(_)) {
+                let rv = self.enum_unknown_or_union(prop, o, &at, ty.clone(), c.span)?;
+                return Ok((rv, ty, Repr::F64));
+            }
+            if matches!(
+                at.inner(),
+                Ty::Array(_) | Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::TypedArray(_)
+            ) {
+                let rv = self.enum_indexed(prop, o, &at, ty.clone(), c.span)?;
+                return Ok((rv, ty, Repr::F64));
+            }
+            if let Ty::Class(class) = at.inner().clone() {
+                let rv = self.enum_class(prop, &o, &class, ty.clone(), c.span)?;
+                return Ok((rv, ty, Repr::F64));
+            }
         }
         if let Ty::Class(class) = at.inner()
             && prop == "keys" && !own_names
@@ -679,9 +721,13 @@ impl<'a> Builder<'a> {
             Ty::Fn(_) => self.rt_call("ts_function_property_keys", vec![o.clone()], names.clone(), Repr::F64),
             Ty::Dict(_) => self.rt_call("ts_record_keys", vec![o.clone()], names.clone(), Repr::F64),
             // An array's own properties are its indices, as strings, and so
-            // are a typed array's and a string's.
+            // are a typed array's, a tuple's and a string's.
             Ty::Array(_) | Ty::TypedArray(_) | Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
                 let length = self.into_temp(RValue::Len(o.clone()), Ty::Num, Repr::Int);
+                self.rt_call("ts_index_keys", vec![length], names.clone(), Repr::F64)
+            }
+            Ty::Tuple(parts) => {
+                let length = Operand::Const(Const::Int(parts.len() as i64));
                 self.rt_call("ts_index_keys", vec![length], names.clone(), Repr::F64)
             }
             // A value that is one of several is asked which, and answers as
@@ -694,8 +740,24 @@ impl<'a> Builder<'a> {
                         let (rv, t, r) = b.convert(RValue::Use(whole.clone()), of.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
                         let cell = b.materialise(rv, t, r);
                         let fields = b.boxed_fields(&cell);
+                        let given = b.into_temp(
+                            RValue::Binary(BinOp::Ne, fields.clone(), Operand::Const(Const::Undef)),
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        let out = b.temp(Ty::Array(Arc::new(Ty::Str)), Repr::F64);
+                        let (hit, empty, done) = (b.fresh(), b.fresh(), b.fresh());
+                        b.terminate(Term::If { cond: given, then: hit, else_: empty });
+                        b.start(hit);
                         let keys = b.rt_call("ts_record_keys", vec![fields], Ty::Array(Arc::new(Ty::Str)), Repr::F64);
-                        return Ok((keys, Ty::Array(Arc::new(Ty::Str)), Repr::F64));
+                        b.emit(StmtKind::Assign(Place::Local(out), keys));
+                        b.terminate(Term::Goto(done));
+                        b.start(empty);
+                        let none = b.rt_call("ts_index_keys", vec![Operand::Const(Const::Int(0))], Ty::Array(Arc::new(Ty::Str)), Repr::F64);
+                        b.emit(StmtKind::Assign(Place::Local(out), none));
+                        b.terminate(Term::Goto(done));
+                        b.start(done);
+                        return Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Array(Arc::new(Ty::Str)), Repr::F64));
                     }
                     let keys = b.own_keys(&member, &mt, span)?;
                     Ok((RValue::Use(keys), Ty::Array(Arc::new(Ty::Str)), Repr::F64))
@@ -1405,6 +1467,263 @@ impl<'a> Builder<'a> {
         Ok(RValue::Use(Operand::Copy(Place::Local(out))))
     }
 
+    fn enum_indexed(&mut self, prop: &str, o: Operand, at: &Ty, ty: Ty, span: Span) -> R<RValue> {
+        let Ty::Array(elem) = ty.inner() else {
+            return err(self.file, span, format!("`Object.{prop}` should produce an array"));
+        };
+        let elem = (**elem).clone();
+        let er = self.elem_r(&elem);
+        let pair = match (prop, elem.inner()) {
+            ("entries", Ty::Tuple(parts)) => {
+                let Some(&tshape) = self.a.tuple_shape.get(parts.as_slice()) else {
+                    return err(self.file, span, "this tuple type has no layout");
+                };
+                Some((tshape, parts.get(1).cloned().unwrap_or(Ty::Unknown)))
+            }
+            ("entries", _) => return err(self.file, span, "`Object.entries` should produce pairs"),
+            _ => None,
+        };
+        let want = pair.as_ref().map_or(&elem, |(_, v)| v).clone();
+        let want_repr = if pair.is_some() { Repr::F64 } else { er };
+        let arr = self.into_temp(
+            RValue::Array { elem: elem.clone(), elem_repr: er, items: vec![], on_stack: false },
+            ty.clone(),
+            Repr::F64,
+        );
+        match at.inner().clone() {
+            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
+                let chars_ty = Ty::Array(Arc::new(Ty::Str));
+                let chars = self.rt_call("ts_str_chars", vec![o], chars_ty.clone(), Repr::F64);
+                let chars = self.into_temp(chars, chars_ty, Repr::F64);
+                let base = chars.local().expect("a temporary is a local");
+                self.each_index(&chars, |b, index| {
+                    let ch = RValue::Load(Place::Index { base, index: Box::new(index.clone()) });
+                    let (rv, t, r) = b.convert(ch, Ty::Str, Repr::F64, &want, want_repr);
+                    let held = b.materialise(rv, t, r);
+                    let item = match &pair {
+                        Some((tshape, _)) => {
+                            let key = b.rt_call("ts_int_to_str", vec![index], Ty::Str, Repr::F64);
+                            let key = b.into_temp(key, Ty::Str, Repr::F64);
+                            b.into_temp(RValue::tuple(*tshape, vec![key, held]), elem.clone(), Repr::F64)
+                        }
+                        None => held,
+                    };
+                    b.push_array(&arr, item, &elem, er);
+                    Ok(())
+                })?;
+            }
+            Ty::Array(src_el) => {
+                let src_el = (*src_el).clone();
+                let src_er = self.elem_r(&src_el);
+                let base = o.local().expect("array in local");
+                self.each_index(&o, |b, index| {
+                    let load = RValue::Load(Place::Index { base, index: Box::new(index.clone()) });
+                    let (rv, t, r) = b.convert(load, src_el.clone(), src_er, &want, want_repr);
+                    let held = b.materialise(rv, t, r);
+                    let item = match &pair {
+                        Some((tshape, _)) => {
+                            let key = b.rt_call("ts_int_to_str", vec![index], Ty::Str, Repr::F64);
+                            let key = b.into_temp(key, Ty::Str, Repr::F64);
+                            b.into_temp(RValue::tuple(*tshape, vec![key, held]), elem.clone(), Repr::F64)
+                        }
+                        None => held,
+                    };
+                    b.push_array(&arr, item, &elem, er);
+                    Ok(())
+                })?;
+            }
+            Ty::TypedArray(p) => {
+                let src_el = p.elem_ty();
+                let src_er = if p.is_float() { Repr::F64 } else { Repr::Int };
+                let base = o.local().expect("typed array in local");
+                self.each_index(&o, |b, index| {
+                    let load = RValue::Load(Place::Index { base, index: Box::new(index.clone()) });
+                    let (rv, t, r) = b.convert(load, src_el.clone(), src_er, &want, want_repr);
+                    let held = b.materialise(rv, t, r);
+                    let item = match &pair {
+                        Some((tshape, _)) => {
+                            let key = b.rt_call("ts_int_to_str", vec![index], Ty::Str, Repr::F64);
+                            let key = b.into_temp(key, Ty::Str, Repr::F64);
+                            b.into_temp(RValue::tuple(*tshape, vec![key, held]), elem.clone(), Repr::F64)
+                        }
+                        None => held,
+                    };
+                    b.push_array(&arr, item, &elem, er);
+                    Ok(())
+                })?;
+            }
+            other => {
+                return err(self.file, span, format!("`Object.{prop}` over {other} is not supported yet in the MIR builder"));
+            }
+        }
+        Ok(RValue::Use(arr))
+    }
+
+    fn enum_class(&mut self, prop: &str, o: &Operand, class: &str, ty: Ty, span: Span) -> R<RValue> {
+        let Ty::Array(elem) = ty.inner() else {
+            return err(self.file, span, format!("`Object.{prop}` should produce an array"));
+        };
+        let elem = (**elem).clone();
+        let er = self.elem_r(&elem);
+        let pair = match (prop, elem.inner()) {
+            ("entries", Ty::Tuple(parts)) => {
+                let Some(&tshape) = self.a.tuple_shape.get(parts.as_slice()) else {
+                    return err(self.file, span, "this tuple type has no layout");
+                };
+                Some((tshape, parts.get(1).cloned().unwrap_or(Ty::Unknown)))
+            }
+            ("entries", _) => return err(self.file, span, "`Object.entries` should produce pairs"),
+            _ => None,
+        };
+        let want = pair.as_ref().map_or(&elem, |(_, v)| v).clone();
+        let want_repr = if pair.is_some() { Repr::F64 } else { er };
+        let Some(base) = o.local() else {
+            return err(self.file, span, format!("`Object.{prop}` needs a class local"));
+        };
+        let arr = self.into_temp(
+            RValue::Array { elem: elem.clone(), elem_repr: er, items: vec![], on_stack: false },
+            ty.clone(),
+            Repr::F64,
+        );
+        self.each_class_layout(o, class, false, |b, held| {
+            let owner = FieldOwner::Class(held.to_string());
+            let all_fields = b.a.classes[held].fields.clone();
+            let order: Vec<usize> = b
+                .a
+                .enumerable_fields(&Ty::Class(held.to_string()))
+                .unwrap_or_default()
+                .iter()
+                .filter(|f| !f.name.starts_with("@@"))
+                .filter_map(|f| all_fields.iter().position(|af| af.name == f.name))
+                .collect();
+            for idx in order {
+                let field = &all_fields[idx];
+                let present = b.is_present(base, &owner, idx as u32);
+                let after = if let Some(cond) = present {
+                    let (push_b, skip_b) = (b.fresh(), b.fresh());
+                    b.terminate(Term::If { cond, then: push_b, else_: skip_b });
+                    b.start(push_b);
+                    Some(skip_b)
+                } else {
+                    None
+                };
+                let load = RValue::Load(Place::Field {
+                    base,
+                    index: idx as u32,
+                    owner: owner.clone(),
+                });
+                let (rv, t, r) = b.convert(load, field.ty.clone(), field.repr, &want, want_repr);
+                let val = b.materialise(rv, t, r);
+                let item = match &pair {
+                    Some((tshape, _)) => {
+                        let key = Operand::Const(Const::Str(b.intern(&field.name)));
+                        b.into_temp(RValue::tuple(*tshape, vec![key, val]), elem.clone(), Repr::F64)
+                    }
+                    None => val,
+                };
+                b.push_array(&arr, item, &elem, er);
+                if let Some(skip_b) = after {
+                    b.terminate(Term::Goto(skip_b));
+                    b.start(skip_b);
+                }
+            }
+            Ok(())
+        })?;
+        Ok(RValue::Use(arr))
+    }
+
+    fn enum_unknown_or_union(&mut self, prop: &str, o: Operand, at: &Ty, ty: Ty, span: Span) -> R<RValue> {
+        let Ty::Array(elem) = ty.inner() else {
+            return err(self.file, span, format!("`Object.{prop}` should produce an array"));
+        };
+        let elem = (**elem).clone();
+        let er = self.elem_r(&elem);
+        let pair_val = match (prop, elem.inner()) {
+            ("entries", Ty::Tuple(parts)) => Some(parts.get(1).cloned().unwrap_or(Ty::Unknown)),
+            ("entries", _) => return err(self.file, span, "`Object.entries` should produce pairs"),
+            _ => None,
+        };
+        let whole = o.clone();
+        let of = at.inner().clone();
+        let (rv, _, _) = self.dispatch_members(o, at.inner(), ty.clone(), Repr::F64, span, |b, member, mt| {
+            let empty_arr = || -> R<(RValue, Ty, Repr)> {
+                Ok((
+                    RValue::Array { elem: elem.clone(), elem_repr: er, items: vec![], on_stack: false },
+                    ty.clone(),
+                    Repr::F64,
+                ))
+            };
+            match mt.inner().clone() {
+                Ty::Described => {
+                    let (rv, t, r) = b.convert(RValue::Use(whole.clone()), of.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
+                    let cell = b.materialise(rv, t, r);
+                    let fields = b.boxed_fields(&cell);
+                    let given = b.into_temp(
+                        RValue::Binary(BinOp::Ne, fields.clone(), Operand::Const(Const::Undef)),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let out = b.temp(ty.clone(), Repr::F64);
+                    let (hit, empty, done) = (b.fresh(), b.fresh(), b.fresh());
+                    b.terminate(Term::If { cond: given, then: hit, else_: empty });
+                    b.start(hit);
+                    let hit_rv = if prop == "values" {
+                        b.rt_call("ts_record_values", vec![fields], ty.clone(), Repr::F64)
+                    } else {
+                        let vty = pair_val.clone().unwrap_or(Ty::Unknown);
+                        b.zip_entries(fields, "ts_record_keys", "ts_record_values", &Ty::Str, &vty, span)?
+                    };
+                    b.emit(StmtKind::Assign(Place::Local(out), hit_rv));
+                    b.terminate(Term::Goto(done));
+                    b.start(empty);
+                    let (emp_rv, _, _) = empty_arr()?;
+                    b.emit(StmtKind::Assign(Place::Local(out), emp_rv));
+                    b.terminate(Term::Goto(done));
+                    b.start(done);
+                    Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty.clone(), Repr::F64))
+                }
+                Ty::Dict(_) => {
+                    let rv = if prop == "values" {
+                        b.rt_call("ts_record_values", vec![member], ty.clone(), Repr::F64)
+                    } else {
+                        let vty = pair_val.clone().unwrap_or(Ty::Unknown);
+                        b.zip_entries(member, "ts_record_keys", "ts_record_values", &Ty::Str, &vty, span)?
+                    };
+                    Ok((rv, ty.clone(), Repr::F64))
+                }
+                Ty::Array(_) | Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::TypedArray(_) => {
+                    let rv = b.enum_indexed(prop, member, &mt, ty.clone(), span)?;
+                    Ok((rv, ty.clone(), Repr::F64))
+                }
+                Ty::Shape(idx) => b.shape_enumeration(prop, &member, idx, ty.clone(), span),
+                Ty::Class(cls) => {
+                    let rv = b.enum_class(prop, &member, &cls, ty.clone(), span)?;
+                    Ok((rv, ty.clone(), Repr::F64))
+                }
+                Ty::Iface(view) => {
+                    let rv = b.view_enumeration(prop, member, view, ty.clone(), span)?;
+                    Ok((rv, ty.clone(), Repr::F64))
+                }
+                Ty::Fn(_) => {
+                    let rv = if prop == "values" {
+                        b.rt_call("ts_function_property_values", vec![member], ty.clone(), Repr::F64)
+                    } else {
+                        let vty = pair_val.clone().unwrap_or(Ty::Any);
+                        b.zip_entries(member, "ts_function_property_keys", "ts_function_property_values", &Ty::Str, &vty, span)?
+                    };
+                    Ok((rv, ty.clone(), Repr::F64))
+                }
+                Ty::Null | Ty::Undef | Ty::Void => {
+                    let throws = b.rt_call("ts_keys_of_nothing", vec![], Ty::Array(Arc::new(Ty::Str)), Repr::F64);
+                    b.emit(StmtKind::Eval(throws));
+                    empty_arr()
+                }
+                _ => empty_arr(),
+            }
+        })?;
+        Ok(rv)
+    }
+
     fn object_has_own(
         &mut self,
         c: &'a CallExpression<'a>,
@@ -1422,7 +1741,12 @@ impl<'a> Builder<'a> {
         let o = self.snapshot(o, &at, ar, self.rest_impure(std::iter::once(Some(ke))));
         let (krv, kt, kr) = self.expr_as(ke, &Ty::Str, Repr::F64)?;
         let key = self.materialise(krv, kt, kr);
-        self.require_property_receiver(o.clone());
+        if !matches!(
+            at.inner(),
+            Ty::Unknown | Ty::Sum(_) | Ty::Num | Ty::Bool | Ty::BigInt | Ty::Null | Ty::Undef | Ty::Void
+        ) {
+            self.require_property_receiver(o.clone());
+        }
         let rv = self.object_has_property(o, &at, key, false)?;
         let _ = (ty, repr);
         Ok((rv, Ty::Bool, Repr::Int))

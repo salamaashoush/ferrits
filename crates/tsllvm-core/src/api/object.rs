@@ -317,17 +317,31 @@ fn dict_value(r: &dyn Ret) -> Option<Ty> {
 /// the values rather than the names. A layout whose fields disagree is `any`,
 /// which is `tsc`'s answer for an interface: its declaration has no index
 /// signature for the values to be read through.
-fn one_field_ty(r: &dyn Ret, what: &str) -> Result<Ty, String> {
+fn one_field_ty(r: &mut dyn Ret, what: &str) -> Result<Ty, String> {
     if let Some(v) = dict_value(r) {
         return Ok(v);
     }
     if open_arg(r) {
         return Ok(Ty::Unknown);
     }
-    // A function's own properties are whatever a program set on it, which is
-    // `tsc`'s `any` too.
-    if matches!(r.args().first().map(Ty::inner), Some(Ty::Fn(_))) {
-        return Ok(Ty::Any);
+    match r.args().first().map(Ty::inner) {
+        Some(Ty::Unknown) => {
+            return Ok(if matches!(r.args().first(), Some(Ty::Any)) { Ty::Any } else { Ty::Unknown });
+        }
+        // A function's own properties are whatever a program set on it, which is
+        // `tsc`'s `any` too. An interface view holds whatever its backing value does.
+        Some(Ty::Fn(_) | Ty::Iface(_)) => return Ok(Ty::Any),
+        Some(Ty::Array(e)) => return Ok((**e).clone()),
+        Some(Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) => return Ok(Ty::Str),
+        Some(Ty::TypedArray(p)) => return Ok(p.elem_ty()),
+        Some(Ty::Class(name)) => {
+            let name = name.clone();
+            if r.has_class(&name) {
+                r.observe_class_properties(&name);
+                return Ok(Ty::Any);
+            }
+        }
+        _ => {}
     }
     let fields = shape_of(r, what)?;
     match fields.first().map(|f| f.ty.clone()) {
@@ -342,7 +356,22 @@ fn one_field_ty(r: &dyn Ret, what: &str) -> Result<Ty, String> {
 
 fn has_own_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     match r.args().first().map(Ty::inner) {
-        Some(Ty::Shape(_) | Ty::Iface(_) | Ty::Dict(_) | Ty::Fn(_) | Ty::Union(_) | Ty::Sum(_)) => Ok(Ty::Bool),
+        Some(
+            Ty::Shape(_)
+            | Ty::Iface(_)
+            | Ty::Dict(_)
+            | Ty::Fn(_)
+            | Ty::Union(_)
+            | Ty::Sum(_)
+            | Ty::Unknown
+            | Ty::Class(_)
+            | Ty::Array(_)
+            | Ty::Tuple(_)
+            | Ty::Str
+            | Ty::StrLit(_)
+            | Ty::StrSet(_)
+            | Ty::TypedArray(_),
+        ) => Ok(Ty::Bool),
         // A `Map` is not an object with those keys as properties, and node
         // answers `false` for every one of them. Refusing says so; answering
         // would be the wrong half of a divergence nobody would look for.
@@ -427,16 +456,32 @@ fn keys_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     if open_arg(r) || union_of_objects(r) {
         return Ok(Ty::Array(Arc::new(Ty::Str)));
     }
-    let class = if let Some(Ty::Class(name)) = r.args().first().map(Ty::inner).cloned() {
-        if r.has_class(&name) {
-            r.observe_class_properties(&name);
-            true
-        } else { false }
-    } else { false };
-    let function = matches!(r.args().first().map(Ty::inner), Some(Ty::Fn(_)));
-    if dict_value(r).is_none() && !class && !function {
-        shape_of(r, "keys")?;
+    match r.args().first().map(Ty::inner) {
+        Some(
+            Ty::Unknown
+            | Ty::Iface(_)
+            | Ty::Fn(_)
+            | Ty::Dict(_)
+            | Ty::Array(_)
+            | Ty::Tuple(_)
+            | Ty::TypedArray(_)
+            | Ty::Str
+            | Ty::StrLit(_)
+            | Ty::StrSet(_)
+            | Ty::Sum(_),
+        ) => {
+            return Ok(Ty::Array(Arc::new(Ty::Str)));
+        }
+        Some(Ty::Class(name)) => {
+            let name = name.clone();
+            if r.has_class(&name) {
+                r.observe_class_properties(&name);
+                return Ok(Ty::Array(Arc::new(Ty::Str)));
+            }
+        }
+        _ => {}
     }
+    shape_of(r, "keys")?;
     Ok(Ty::Array(Arc::new(Ty::Str)))
 }
 
