@@ -5472,6 +5472,7 @@ impl<'a> Infer<'a> {
                             let parts = vec![Ty::Str, held];
                             let shape = self.tuple_shape(&parts);
                             self.a.tuple_shape.insert(parts.clone(), shape);
+                            self.a.tuple_shape_ids.insert(shape);
                             Ty::Array(Arc::new(Ty::Tuple(crate::ty::TupleTy::required(parts))))
                         }
                     };

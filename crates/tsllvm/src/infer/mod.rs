@@ -382,7 +382,7 @@ pub fn shape_presence_words(a: &Analysis, i: u32) -> u32 {
 /// for `[string, number | undefined]`, so `%T.n` was two words and its release
 /// handed back three.
 pub fn shape_tracks_presence(a: &Analysis, i: u32) -> bool {
-    if a.tuple_shape.values().any(|t| *t == i) {
+    if a.tuple_shape_ids.contains(&i) {
         return false;
     }
     a.shapes.get(i as usize).is_some_and(|sh| tracks_presence(&sh.fields))
@@ -2551,6 +2551,8 @@ pub struct Analysis {
     pub target: crate::target::Target,
     /// Layout index for each tuple type that appears in the program.
     pub tuple_shape: HashMap<Vec<Ty>, u32>,
+    /// O(1) index of values in `tuple_shape` for `shape_tracks_presence`.
+    pub tuple_shape_ids: HashSet<u32>,
     /// Structural object layouts, indexed by `Ty::Shape`.
     pub shapes: Vec<Shape>,
     /// What sqlite said the result columns of a `db.prepare(...)` are, by the

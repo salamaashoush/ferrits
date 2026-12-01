@@ -6447,6 +6447,7 @@ impl<'a> Infer<'a> {
             {
                 let idx = self.tuple_shape(es);
                 self.a.tuple_shape.insert(es.to_vec(), idx);
+                self.a.tuple_shape_ids.insert(idx);
             }
         }
     }
@@ -10773,7 +10774,16 @@ impl<'a> Infer<'a> {
     }
 
     pub fn derives_from(a: &Analysis, sub: &str, base: &str) -> bool {
-        let mut cur = Some(sub);
+        if sub == base {
+            return true;
+        }
+        if !a.class_subtree.is_empty() {
+            return matches!(
+                (a.union_class_ids.get(sub), a.class_subtree.get(base)),
+                (Some(&id), Some(&(lo, hi))) if id >= lo && id <= hi
+            );
+        }
+        let mut cur = a.classes.get(sub).and_then(|c| c.base.as_deref());
         for _ in 0..=a.classes.len() {
             let Some(n) = cur else { return false };
             if n == base {

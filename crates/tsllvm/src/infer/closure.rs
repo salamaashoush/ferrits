@@ -725,6 +725,7 @@ impl<'a> Infer<'a> {
                         let parts: Vec<Ty> = f.params.iter().skip(ptys.len()).cloned().collect();
                         let shape = self.tuple_shape(&parts);
                         self.a.tuple_shape.insert(parts.clone(), shape);
+                        self.a.tuple_shape_ids.insert(shape);
                         spread = Some(parts.len());
                         Ty::Tuple(crate::ty::TupleTy::required(parts))
                     }
@@ -747,6 +748,7 @@ impl<'a> Infer<'a> {
             {
                 let shape = self.tuple_shape(parts);
                 self.a.tuple_shape.insert(parts.to_vec(), shape);
+                self.a.tuple_shape_ids.insert(shape);
                 spread = Some(parts.len());
             }
             binds.push(t.clone());

@@ -382,44 +382,46 @@ impl Effects {
     }
 
     /// What a call does, as far as a borrow across it is concerned.
-    pub fn of_call(&self, body: &Body, callee: &Callee, args: &[Operand]) -> Summary {
+    pub fn of_call(&self, body: &Body, callee: &Callee, args: &[Operand]) -> std::borrow::Cow<'_, Summary> {
+        use std::borrow::Cow;
         match callee {
             Callee::Static(name) => self.of_name(name),
             Callee::Lambda { func, .. } => self.of_name(func),
             Callee::Virtual { class, slot, .. } => match self.slots.get(&(class.clone(), *slot)) {
+                Some(impls) if impls.len() == 1 => self.of_name(&impls[0]),
                 Some(impls) => {
                     let mut s = Summary::default();
                     for f in impls {
                         s.join(&self.of_name(f));
                     }
-                    s
+                    Cow::Owned(s)
                 }
-                None => Summary::everything(),
+                None => Cow::Owned(Summary::everything()),
             },
             Callee::Runtime(name) => {
                 let (mut r, runs) = self.runtime(body, name, args);
                 if runs {
                     r.join(&self.universe);
                 }
-                r
+                Cow::Owned(r)
             }
-            Callee::Intrinsic(..) => Summary::default(),
-            Callee::Closure(_) | Callee::Bound { .. } => self.universe.clone(),
-            Callee::Foreign { .. } => Summary::everything(),
+            Callee::Intrinsic(..) => Cow::Owned(Summary::default()),
+            Callee::Closure(_) | Callee::Bound { .. } => Cow::Borrowed(&self.universe),
+            Callee::Foreign { .. } => Cow::Owned(Summary::everything()),
         }
     }
 
-    fn of_name(&self, name: &str) -> Summary {
+    fn of_name(&self, name: &str) -> std::borrow::Cow<'_, Summary> {
+        use std::borrow::Cow;
         let name = name.trim_start_matches('@');
         if let Some(s) = self
             .by_name
             .get(name)
             .or_else(|| name.strip_suffix(".thunk").and_then(|f| self.by_name.get(f)))
-            
         {
-            return s.clone();
+            return Cow::Borrowed(s);
         }
-        if emitted_alone(name) { Summary::default() } else { Summary::everything() }
+        Cow::Owned(if emitted_alone(name) { Summary::default() } else { Summary::everything() })
     }
 
     fn direct(&self, body: &Body) -> Direct {

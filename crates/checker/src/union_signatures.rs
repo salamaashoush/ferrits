@@ -131,6 +131,7 @@ impl Checker<'_> {
             return Some(vec![signature]);
         }
         let mut result: Vec<SignatureId> = Vec::new();
+        let mut seen: Option<rustc_hash::FxHashSet<SignatureId>> = None;
         for (i, list) in lists.iter().enumerate() {
             let matched = if i == list_index {
                 Some(signature)
@@ -138,8 +139,15 @@ impl Checker<'_> {
                 self.find_matching_signature(list, signature, false, false, true).or_else(|| self.find_matching_signature(list, signature, true, false, true))
             };
             let m = matched?;
-            if !result.contains(&m) {
+            if let Some(s) = seen.as_mut() {
+                if s.insert(m) {
+                    result.push(m);
+                }
+            } else if !result.contains(&m) {
                 result.push(m);
+                if result.len() > 8 {
+                    seen = Some(result.iter().copied().collect());
+                }
             }
         }
         Some(result)

@@ -121,6 +121,18 @@ fn bounds_with(body: &Body, returns: &Returns, field: FieldWidth) -> Vec<Option<
 /// `doubles` follows a `number` held as a double where it carries an integer
 /// exactly, which only the field proof asks for.
 fn bounds_params(body: &Body, returns: &Returns, field: FieldWidth, params: &[Option<Width>], doubles: bool) -> Vec<Option<Width>> {
+    let uninit: Vec<LocalId> = uninitialised_reads(body).into_iter().collect();
+    bounds_params_with_uninit(body, returns, field, params, doubles, &uninit)
+}
+
+fn bounds_params_with_uninit(
+    body: &Body,
+    returns: &Returns,
+    field: FieldWidth,
+    params: &[Option<Width>],
+    doubles: bool,
+    uninit: &[LocalId],
+) -> Vec<Option<Width>> {
     let mut widths: Vec<Option<Width>> = body.locals.iter().map(|l| {
         if l.ty.is_num() && (doubles || l.repr == Repr::Int) && !l.boxed && !l.cell && l.borrows.is_none() { None }
         else { Some(FULL) }
@@ -133,11 +145,11 @@ fn bounds_params(body: &Body, returns: &Returns, field: FieldWidth, params: &[Op
     for (i, &l) in body.params.iter().enumerate() {
         widths[l as usize] = Some(params.get(i).copied().flatten().unwrap_or(FULL));
     }
-    for l in uninitialised_reads(body) { widths[l as usize] = Some(FULL); }
+    for &l in uninit { widths[l as usize] = Some(FULL); }
     for finish_cycles in [false, true] {
         if finish_cycles { for width in &mut widths { if width.is_none() { *width = Some(FULL); } } }
         loop {
-            let mut next = widths.clone();
+            let mut changed = false;
             for block in &body.blocks {
                 for stmt in &block.stmts {
                     if let StmtKind::Assign(Place::Local(l), rv) = &stmt.kind
@@ -145,40 +157,94 @@ fn bounds_params(body: &Body, returns: &Returns, field: FieldWidth, params: &[Op
                             else if body.locals[*l as usize].repr == Repr::F64 && !exact(rv) { Some(FULL) }
                             else { value_with(rv, &widths, field) }
                     {
-                        next[*l as usize] = Some(next[*l as usize].map_or(width, |old| old.join(width)));
+                        let slot = &mut widths[*l as usize];
+                        let joined = Some(slot.map_or(width, |old| old.join(width)));
+                        if *slot != joined {
+                            *slot = joined;
+                            changed = true;
+                        }
                     }
                 }
                 if let Some(l) = crate::mir::terminator_writes(&block.term) {
                     let width = if let Term::Call { func, .. } = &block.term { call_width(func, returns) } else { FULL };
-                    next[l as usize] = Some(next[l as usize].map_or(width, |old| old.join(width)));
+                    let slot = &mut widths[l as usize];
+                    let joined = Some(slot.map_or(width, |old| old.join(width)));
+                    if *slot != joined {
+                        *slot = joined;
+                        changed = true;
+                    }
                 }
             }
-            if next == widths { break; }
-            widths = next;
+            if !changed { break; }
         }
     }
     widths
 }
 
 pub fn returns(bodies: &[Body]) -> Returns {
-    let mut returns: Returns = bodies.iter().filter(|b| b.ret.0.is_num() && b.ret.1 == Repr::Int && !b.returns_bits)
-        .map(|b| (b.name.clone(), FULL)).collect();
-    loop {
-        let mut next = returns.clone();
-        for body in bodies.iter().filter(|b| returns.contains_key(&b.name)) {
-            let widths = bounds(body, &returns);
-            let mut result: Option<Width> = None;
-            for block in &body.blocks {
-                if let Term::Return(value) = &block.term {
-                    let width = value.as_ref().and_then(|v| operand(v, &widths)).unwrap_or(FULL);
-                    result = Some(result.map_or(width, |old| old.join(width)));
+    let candidates: Vec<usize> = bodies
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.ret.0.is_num() && b.ret.1 == Repr::Int && !b.returns_bits)
+        .map(|(i, _)| i)
+        .collect();
+    let mut returns: Returns = candidates.iter().map(|&i| (bodies[i].name.clone(), FULL)).collect();
+    if candidates.is_empty() {
+        return returns;
+    }
+    let mut callers: HashMap<&str, Vec<usize>> = HashMap::default();
+    let mut uninits: Vec<Vec<LocalId>> = Vec::with_capacity(candidates.len());
+    for (ci, &bi) in candidates.iter().enumerate() {
+        let body = &bodies[bi];
+        uninits.push(uninitialised_reads(body).into_iter().collect());
+        for block in &body.blocks {
+            for stmt in &block.stmts {
+                if let StmtKind::Assign(_, RValue::Call { func: Callee::Static(n), .. })
+                    | StmtKind::Eval(RValue::Call { func: Callee::Static(n), .. }) = &stmt.kind
+                {
+                    let target = n.trim_start_matches('@');
+                    if returns.contains_key(target) {
+                        callers.entry(target).or_default().push(ci);
+                    }
                 }
             }
-            next.insert(body.name.clone(), result.unwrap_or(FULL));
+            if let Term::Call { func: Callee::Static(n), .. } = &block.term {
+                let target = n.trim_start_matches('@');
+                if returns.contains_key(target) {
+                    callers.entry(target).or_default().push(ci);
+                }
+            }
         }
-        if next == returns { return returns; }
-        returns = next;
     }
+    let mut in_queue = vec![true; candidates.len()];
+    let mut work: std::collections::VecDeque<usize> = (0..candidates.len()).collect();
+    let no_field = |_: &FieldOwner, _: u32| None;
+    while let Some(ci) = work.pop_front() {
+        in_queue[ci] = false;
+        let body = &bodies[candidates[ci]];
+        let widths = bounds_params_with_uninit(body, &returns, &no_field, &[], false, &uninits[ci]);
+        let mut result: Option<Width> = None;
+        for block in &body.blocks {
+            if let Term::Return(value) = &block.term {
+                let width = value.as_ref().and_then(|v| operand(v, &widths)).unwrap_or(FULL);
+                result = Some(result.map_or(width, |old| old.join(width)));
+            }
+        }
+        let next = result.unwrap_or(FULL);
+        let prev = returns.get(&body.name).copied().unwrap_or(FULL);
+        if next != prev {
+            returns.insert(body.name.clone(), next);
+            if let Some(cs) = callers.get(body.name.as_str()) {
+                for &caller in cs {
+                    if !in_queue[caller] {
+                        in_queue[caller] = true;
+                        work.push_back(caller);
+                    }
+                }
+            }
+        }
+    }
+    returns
 }
 
 pub fn locals(body: &Body, returns: &Returns) -> Vec<Option<Width>> {
@@ -381,6 +447,8 @@ pub fn fields(
         }
     }
     let mut dirty = vec![true; bodies.len()];
+    let uninit_cache: Vec<std::cell::OnceCell<Vec<LocalId>>> =
+        std::iter::repeat_with(std::cell::OnceCell::new).take(bodies.len()).collect();
     loop {
         let mut rets: Returns = returns.clone();
         for name in &answers {
@@ -403,7 +471,11 @@ pub fn fields(
             // Most bodies store no claimed field and call nothing claimed, and
             // the dataflow is the cost of each round: run only where read.
             let widths = std::cell::OnceCell::new();
-            let widths = || widths.get_or_init(|| bounds_params(body, returns, &field, &own, true));
+            let uninit_slot = &uninit_cache[at];
+            let widths = || widths.get_or_init(|| {
+                let uninit = uninit_slot.get_or_init(|| uninitialised_reads(body).into_iter().collect());
+                bounds_params_with_uninit(body, returns, &field, &own, true, uninit)
+            });
             if answers.contains(&body.name) {
                 for block in &body.blocks {
                     if let Term::Return(value) = &block.term

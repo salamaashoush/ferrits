@@ -1670,7 +1670,7 @@ impl<'a> Infer<'a> {
                 let members: Vec<Ty> = match got.inner() {
                     Ty::Union(i) => match self.a.unions.get(*i as usize) {
                         Some(info) => {
-                            info.members.clone().iter().map(|(_, o)| self.a.member_ty(o)).collect()
+                            info.members.iter().map(|(_, o)| self.a.member_ty(o)).collect()
                         }
                         None => return,
                     },

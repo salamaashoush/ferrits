@@ -198,7 +198,7 @@ impl Program {
     /// The parameter every return of this body is a borrow of, and what in
     /// it, under the borrow rule with its returns taken as reads.
     fn answer_of(&self, body: &Body) -> Option<(u32, Loc)> {
-        let cx = Ctx { body, program: self, answers_borrow: true };
+        let cx = Ctx::new(body, self, true);
         let defs = defs(&cx);
         let plan = settle(&cx);
         let mut found: Option<(u32, Loc)> = None;
@@ -441,9 +441,18 @@ struct Ctx<'a> {
     program: &'a Program,
     /// This body's own returns hand back a borrow rather than a reference.
     answers_borrow: bool,
+    /// Cached once per body: whether any statement writes an `Env` field.
+    writes_env: bool,
 }
 
-impl Ctx<'_> {
+impl<'a> Ctx<'a> {
+    fn new(body: &'a Body, program: &'a Program, answers_borrow: bool) -> Self {
+        let writes_env = body.env_shape.is_some()
+            && body.blocks.iter().any(|blk| {
+                blk.stmts.iter().any(|st| matches!(&st.kind, StmtKind::Assign(Place::Field { owner: FieldOwner::Env(_), .. }, _)))
+            });
+        Self { body, program, answers_borrow, writes_env }
+    }
     fn field_loc(&self, owner: &FieldOwner, index: u32) -> Loc {
         match owner {
             // Written by no body but a constructor's own, so no call can
@@ -476,9 +485,7 @@ impl Ctx<'_> {
             && body.coroutine.is_none()
             && !body.is_async
             && body.params.first() == Some(&base)
-            && !body.blocks.iter().any(|blk| {
-                blk.stmts.iter().any(|st| matches!(&st.kind, StmtKind::Assign(Place::Field { owner: FieldOwner::Env(_), .. }, _)))
-            })
+            && !self.writes_env
     }
 
     fn read_of(&self, p: &Place) -> Def {
@@ -578,7 +585,30 @@ impl Bits {
     }
     fn iter(&self) -> impl Iterator<Item = u32> + '_ {
         self.0.iter().enumerate().flat_map(|(w, &bits)| {
-            (0..64u32).filter(move |b| (bits >> b) & 1 != 0).map(move |b| w as u32 * 64 + b)
+            let mut rem = bits;
+            let base = (w as u32) * 64;
+            std::iter::from_fn(move || {
+                if rem == 0 {
+                    return None;
+                }
+                let tz = rem.trailing_zeros();
+                rem &= rem - 1;
+                Some(base + tz)
+            })
+        })
+    }
+    fn iter_intersect<'a>(&'a self, other: &'a Bits) -> impl Iterator<Item = u32> + 'a {
+        self.0.iter().zip(&other.0).enumerate().flat_map(|(w, (&a, &b))| {
+            let mut rem = a & b;
+            let base = (w as u32) * 64;
+            std::iter::from_fn(move || {
+                if rem == 0 {
+                    return None;
+                }
+                let tz = rem.trailing_zeros();
+                rem &= rem - 1;
+                Some(base + tz)
+            })
         })
     }
 }
@@ -1240,13 +1270,13 @@ enum Hazard<'a> {
     Store(&'a Place),
     /// A call, with what its callee may do and whether it is known to touch
     /// nothing a program can see.
-    Call(crate::own::effects::Summary, bool),
+    Call(std::borrow::Cow<'a, crate::own::effects::Summary>, bool),
     /// Any of the program's code may run: a suspension.
     Anything,
 }
 
-impl Ctx<'_> {
-    fn call(&self, func: &Callee, args: &[Operand]) -> Hazard<'static> {
+impl<'a> Ctx<'a> {
+    fn call(&self, func: &Callee, args: &[Operand]) -> Hazard<'a> {
         Hazard::Call(self.program.effects.of_call(self.body, func, args), quiet(func))
     }
 
@@ -1300,7 +1330,7 @@ fn quiet(c: &Callee) -> bool {
     }
 }
 
-fn hazards_of_stmt<'k>(cx: &Ctx<'_>, k: &'k StmtKind) -> Vec<Hazard<'k>> {
+fn hazards_of_stmt<'a>(cx: &Ctx<'a>, k: &'a StmtKind) -> Vec<Hazard<'a>> {
     let mut out = Vec::new();
     match k {
         StmtKind::Assign(place, rv) => {
@@ -1317,7 +1347,7 @@ fn hazards_of_stmt<'k>(cx: &Ctx<'_>, k: &'k StmtKind) -> Vec<Hazard<'k>> {
     out
 }
 
-fn hazards_of_term<'t>(cx: &Ctx<'_>, t: &'t Term) -> Vec<Hazard<'t>> {
+fn hazards_of_term<'a>(cx: &Ctx<'a>, t: &'a Term) -> Vec<Hazard<'a>> {
     match t {
         Term::Call { func, args, .. } => vec![cx.call(func, args)],
         Term::Await { .. } | Term::Yield { .. } => vec![Hazard::Anything],
@@ -1383,6 +1413,7 @@ fn settle(cx: &Ctx<'_>) -> Plan {
     let defs = defs(cx);
     let (mut kind, keeps, watch) = classify(cx, &defs);
     let n = body.locals.len();
+    let mut holds_in_cache: Option<Vec<Bits>> = None;
     loop {
         let effective: Vec<Vec<LocalId>> = (0..n)
             .map(|l| if kind[l] == Kind::Borrowed || body.locals[l].borrows.is_some() { keeps[l].clone() } else { Vec::new() })
@@ -1398,7 +1429,7 @@ fn settle(cx: &Ctx<'_>) -> Plan {
             for &l in &checked {
                 watched.set(l);
             }
-            let holds_in = holding(cx);
+            let holds_in = holds_in_cache.get_or_insert_with(|| holding(cx));
             for (b, blk) in body.blocks.iter().enumerate() {
                 let mut live = live_out[b].clone();
                 // Whether each local holds what it read before each
@@ -1412,8 +1443,8 @@ fn settle(cx: &Ctx<'_>) -> Plan {
                 }
                 held.push(h);
                 let test = |held: &Bits, live_in_here: &Bits, live_out_here: &Bits, hazards: &[Hazard<'_>], writes: Option<LocalId>, failed: &mut HashSet<LocalId>| {
-                    for l in checked.iter().copied() {
-                        if failed.contains(&l) || !held.get(l) {
+                    for l in held.iter_intersect(&watched) {
+                        if failed.contains(&l) {
                             continue;
                         }
                         for (base, loc) in &watch[l as usize] {
@@ -2429,7 +2460,7 @@ pub fn count_prepared(body: &mut Body, program: &Program) -> Report {
         return report;
     }
     let plan = {
-        let cx = Ctx { body, program, answers_borrow: program.answers.contains_key(&body.name) };
+        let cx = Ctx::new(body, program, program.answers.contains_key(&body.name));
         settle(&cx)
     };
     let mut pending: Vec<(BlockId, Post)> = Vec::new();

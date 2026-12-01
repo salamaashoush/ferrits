@@ -60,6 +60,24 @@ impl Node {
         }
     }
 
+    /// Pack `Node` into a collision-free `u64` for fast hashing in `Walk`.
+    #[inline]
+    fn pack(self) -> u64 {
+        match self {
+            Node::Out => 0,
+            Node::Param(i) => (1u64 << 61) | i as u64,
+            Node::ParamInside(i) => (2u64 << 61) | i as u64,
+            Node::Site(b, i) => (3u64 << 61) | ((b as u64 & 0x1fff_ffff) << 32) | (i.min(u32::MAX as usize) as u64),
+            Node::SiteInside(b, i) => (4u64 << 61) | ((b as u64 & 0x1fff_ffff) << 32) | (i.min(u32::MAX as usize) as u64),
+            Node::Made(b, i) => (5u64 << 61) | ((b as u64 & 0x1fff_ffff) << 32) | (i.min(u32::MAX as usize) as u64),
+        }
+    }
+
+    #[inline]
+    fn edge_key(held: Node, holder: Node) -> u128 {
+        ((held.pack() as u128) << 64) | (holder.pack() as u128)
+    }
+
     /// What a read out of this object may answer besides what was stored
     /// into it where this walk could see.
     fn inside(self) -> Node {
@@ -171,11 +189,12 @@ struct Walk<'x> {
     body: &'x Body,
     sums: &'x HashMap<String, Summary>,
     params: HashMap<LocalId, u32>,
-    pts: HashMap<LocalId, Vec<Node>>,
-    edges: HashSet<(Node, Node)>,
-    /// Adjacency indices over `edges` so lookups are O(degree) rather than O(|edges|).
-    by_holder: HashMap<Node, Vec<Node>>,
-    by_held: HashMap<Node, Vec<Node>>,
+    pts: Vec<Vec<Node>>,
+    edge_keys: HashSet<u128>,
+    edges: Vec<(Node, Node)>,
+    /// Adjacency indices over `edges` keyed by packed `Node` for O(degree) lookups.
+    by_holder: HashMap<u64, Vec<Node>>,
+    by_held: HashMap<u64, Vec<Node>>,
     answers: Vec<Node>,
     /// Values a callee left held by a cycle of heap objects.
     cyclic: HashSet<Node>,
@@ -187,8 +206,9 @@ impl<'x> Walk<'x> {
             body,
             sums,
             params: HashMap::default(),
-            pts: HashMap::default(),
-            edges: HashSet::default(),
+            pts: vec![Vec::new(); body.locals.len()],
+            edge_keys: HashSet::default(),
+            edges: Vec::new(),
             by_holder: HashMap::default(),
             by_held: HashMap::default(),
             answers: Vec::new(),
@@ -197,40 +217,57 @@ impl<'x> Walk<'x> {
         if params {
             for (i, &p) in body.params.iter().enumerate() {
                 w.params.insert(p, i as u32);
-                w.pts.insert(p, vec![Node::Param(i as u32)]);
+                w.pts[p as usize].push(Node::Param(i as u32));
             }
         }
         w
     }
 
+    #[inline]
+    fn pts_of(&self, l: LocalId) -> &[Node] {
+        self.pts.get(l as usize).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    #[inline]
     fn add_edge(&mut self, held: Node, holder: Node) {
-        if self.edges.insert((held, holder)) {
-            self.by_holder.entry(holder).or_default().push(held);
-            self.by_held.entry(held).or_default().push(holder);
+        if self.edge_keys.insert(Node::edge_key(held, holder)) {
+            self.edges.push((held, holder));
+            self.by_holder.entry(holder.pack()).or_default().push(held);
+            self.by_held.entry(held.pack()).or_default().push(holder);
         }
     }
 
     fn of(&self, o: &Operand) -> Vec<Node> {
         match o.place() {
-            Some(Place::Local(l)) => self.pts.get(l).cloned().unwrap_or_default(),
+            Some(Place::Local(l)) => self.pts_of(*l).to_vec(),
             // A read out of an object is what was stored into it where this
             // walk saw, and its interior for what it did not.
             Some(Place::Field { base, .. }) | Some(Place::Index { base, .. }) | Some(Place::Cell(base)) => {
-                let Some(of) = self.pts.get(base) else { return Vec::new() };
-                let mut v: Vec<Node> = Vec::with_capacity(of.len());
-                let mut seen: HashSet<Node> = HashSet::default();
-                for &o in of {
-                    let inner = o.inside();
-                    if seen.insert(inner) {
-                        v.push(inner);
+                let of = self.pts_of(*base);
+                if of.is_empty() {
+                    return Vec::new();
+                }
+                let mut v: Vec<Node> = Vec::with_capacity(of.len() * 2);
+                let mut seen: Option<HashSet<u64>> = None;
+                let mut push_unique = |n: Node| {
+                    if let Some(s) = seen.as_mut() {
+                        if s.insert(n.pack()) {
+                            v.push(n);
+                        }
+                    } else if !v.contains(&n) {
+                        v.push(n);
+                        if v.len() > 16 {
+                            seen = Some(v.iter().map(|x| x.pack()).collect());
+                        }
                     }
+                };
+                for &o in of {
+                    push_unique(o.inside());
                     if o.owner().is_none()
-                        && let Some(helds) = self.by_holder.get(&o)
+                        && let Some(helds) = self.by_holder.get(&o.pack())
                     {
                         for &held in helds {
-                            if seen.insert(held) {
-                                v.push(held);
-                            }
+                            push_unique(held);
                         }
                     }
                 }
@@ -243,10 +280,13 @@ impl<'x> Walk<'x> {
     }
 
     fn point(&mut self, l: LocalId, v: &[Node]) -> bool {
+        if v.is_empty() {
+            return false;
+        }
         for &n in v {
             self.own(n);
         }
-        let set = self.pts.entry(l).or_default();
+        let set = &mut self.pts[l as usize];
         let before = set.len();
         for &n in v {
             if !set.contains(&n) {
@@ -259,6 +299,7 @@ impl<'x> Walk<'x> {
     /// An interior is held by its object, and may hold it back: what a
     /// constructor builds inside `this` often points at `this`, so an
     /// interior that leaves takes its object with it.
+    #[inline]
     fn own(&mut self, n: Node) {
         if let Some(o) = n.owner() {
             self.add_edge(n, o);
@@ -267,6 +308,9 @@ impl<'x> Walk<'x> {
     }
 
     fn hold(&mut self, held: &[Node], holders: &[Node]) {
+        if held.is_empty() {
+            return;
+        }
         for &n in held.iter().chain(holders) {
             self.own(n);
         }
@@ -404,13 +448,13 @@ impl<'x> Walk<'x> {
         let vals: Vec<Vec<Node>> = args.iter().map(|a| self.of(a)).collect();
         match func {
             Callee::Static(name) => {
-                let Some(s) = self.sums.get(name.trim_start_matches('@')).cloned() else {
+                let Some(s) = self.sums.get(name.trim_start_matches('@')) else {
                     for v in &vals {
                         self.leave(v);
                     }
                     return Vec::new();
                 };
-                self.apply(&s, &vals, at)
+                self.apply(s, &vals, at)
             }
             Callee::Runtime(name) => self.runtime(name, &vals, at),
             Callee::Intrinsic(..) => Vec::new(),
@@ -445,8 +489,7 @@ impl<'x> Walk<'x> {
             }
             for j in 0..n {
                 if s.held_by.get(i).is_some_and(|row| Summary::flag(row, j)) {
-                    let holders = vals[j].clone();
-                    self.hold(&vals[i], &holders);
+                    self.hold(&vals[i], &vals[j]);
                 }
             }
             if Summary::flag(&s.cyclic, i) {
@@ -558,7 +601,7 @@ impl<'x> Walk<'x> {
                                 }
                             }
                             Place::Field { base, .. } | Place::Index { base, .. } | Place::Cell(base) => {
-                                let holders = self.pts.get(base).cloned().unwrap_or_default();
+                                let holders = self.pts_of(*base).to_vec();
                                 self.hold(&v, &holders);
                             }
                             Place::Global(_) => self.leave(&v),
@@ -582,7 +625,7 @@ impl<'x> Walk<'x> {
                     match dest {
                         Some(Place::Local(l)) if !self.params.contains_key(l) => grew |= self.point(*l, &v),
                         Some(Place::Field { base, .. }) | Some(Place::Index { base, .. }) | Some(Place::Cell(base)) => {
-                            let holders = self.pts.get(base).cloned().unwrap_or_default();
+                            let holders = self.pts_of(*base).to_vec();
                             self.hold(&v, &holders);
                         }
                         Some(_) => self.leave(&v),
@@ -617,14 +660,14 @@ impl<'x> Walk<'x> {
                 return;
             }
         }
-        let all: Vec<Node> = self.pts.values().flatten().copied().collect();
+        let all: Vec<Node> = self.pts.iter().flatten().copied().collect();
         self.leave(&all);
     }
 
     /// Every object this body makes or a callee made for it.
     fn made(&self) -> Vec<Node> {
         let mut out: HashSet<Node> = HashSet::default();
-        for v in self.pts.values() {
+        for v in &self.pts {
             out.extend(v.iter().copied().filter(|n| matches!(n, Node::Site(..) | Node::Made(..))));
         }
         for &(a, b) in &self.edges {
@@ -642,7 +685,7 @@ impl<'x> Walk<'x> {
         out.insert(Node::Out);
         let mut work = vec![Node::Out];
         while let Some(n) = work.pop() {
-            for &h in self.by_holder.get(&n).map(Vec::as_slice).unwrap_or_default() {
+            for &h in self.by_holder.get(&n.pack()).map(Vec::as_slice).unwrap_or_default() {
                 if out.insert(h) {
                     work.push(h);
                 }
@@ -653,16 +696,16 @@ impl<'x> Walk<'x> {
 
     /// Whether `from` is held, through any chain, by `to`.
     fn reaches(&self, from: Node, to: Node) -> bool {
-        let mut seen: HashSet<Node> = HashSet::default();
+        let mut seen: HashSet<u64> = HashSet::default();
         let mut work = vec![from];
         while let Some(n) = work.pop() {
             if n == to {
                 return true;
             }
-            if !seen.insert(n) {
+            if !seen.insert(n.pack()) {
                 continue;
             }
-            if let Some(holders) = self.by_held.get(&n) {
+            if let Some(holders) = self.by_held.get(&n.pack()) {
                 work.extend(holders.iter().copied());
             }
         }
@@ -674,25 +717,25 @@ impl<'x> Walk<'x> {
     /// this question: what the interior lets out is `gone`'s to answer.
     fn reaches_back(&self, n: Node) -> bool {
         let inner = n.inside();
-        self.edges.contains(&(n, n))
+        self.edge_keys.contains(&Node::edge_key(n, n))
             || self
                 .by_holder
-                .get(&n)
+                .get(&n.pack())
                 .is_some_and(|helds| helds.iter().any(|&held| held != n && held != inner && self.reaches_outside(n, held, inner)))
     }
 
     /// `reaches`, not through `n`'s own interior.
     fn reaches_outside(&self, from: Node, to: Node, skip: Node) -> bool {
-        let mut seen: HashSet<Node> = HashSet::default();
+        let mut seen: HashSet<u64> = HashSet::default();
         let mut work = vec![from];
         while let Some(m) = work.pop() {
             if m == to {
                 return true;
             }
-            if m == skip || !seen.insert(m) {
+            if m == skip || !seen.insert(m.pack()) {
                 continue;
             }
-            if let Some(holders) = self.by_held.get(&m) {
+            if let Some(holders) = self.by_held.get(&m.pack()) {
                 work.extend(holders.iter().copied());
             }
         }
@@ -920,7 +963,7 @@ fn grown(body: &Body, w: &Walk<'_>, sums: &HashMap<String, Summary>) -> HashSet<
             match &st.kind {
                 StmtKind::Assign(place, rv) => {
                     if let Place::Index { base, .. } | Place::Cell(base) = place {
-                        out.extend(w.pts.get(base).into_iter().flatten().copied());
+                        out.extend(w.pts_of(*base).iter().copied());
                     }
                     if let RValue::Call { func, args } = rv {
                         visit(func, args, &mut out);
@@ -983,13 +1026,13 @@ fn dirtied(body: &Body, w: &Walk<'_>, sums: &HashMap<String, Summary>, a: &Analy
     let known = |o: &Operand| match o {
         Operand::Const(_) => true,
         _ => match o.local() {
-            Some(l) => !objectish_local(l) || w.pts.get(&l).is_some_and(|v| !v.is_empty()),
+            Some(l) => !objectish_local(l) || !w.pts_of(l).is_empty(),
             None => false,
         },
     };
     let mut out: HashSet<Node> = HashSet::default();
     let into = |base: LocalId, out: &mut HashSet<Node>| {
-        out.extend(w.pts.get(&base).into_iter().flatten().flat_map(|h| [*h, h.inside()]));
+        out.extend(w.pts_of(base).iter().flat_map(|h| [*h, h.inside()]));
     };
     let visit = |func: &Callee, args: &[Operand], out: &mut HashSet<Node>| {
         // Only an argument that can hold an object can be left holding one.
@@ -1122,7 +1165,7 @@ fn place(body: &Body, sums: &HashMap<String, Summary>, outs: &HashMap<String, Ou
     let loops = looping(body);
     let alone = |me: Node| {
         !gone.contains(&me)
-            && !w.pts.values().any(|v| v.contains(&me) && v.len() > 1)
+            && !w.pts.iter().any(|v| v.contains(&me) && v.len() > 1)
             && !w.edges.iter().any(|&(h, holder)| h == me && holder != me.inside())
             && !w.reaches_back(me)
             && !w.cyclic.contains(&me)
@@ -1187,7 +1230,7 @@ fn place(body: &Body, sums: &HashMap<String, Summary>, outs: &HashMap<String, Ou
             // sometimes this object and sometimes another is one the counting
             // pass keeps on the heap, and a counted local holding a frame
             // object reads its fields after the frame let go of them.
-            if w.pts.values().any(|v| v.contains(&me) && v.len() > 1) {
+            if w.pts.iter().any(|v| v.contains(&me) && v.len() > 1) {
                 continue;
             }
             // Held by nothing but its own interior, and holding nothing that
@@ -1907,7 +1950,7 @@ fn graph_of(w: &Walk<'_>, at: Node) -> HashSet<Node> {
     let mut out: HashSet<Node> = [at, at.inside()].into_iter().collect();
     let mut work: Vec<Node> = vec![at, at.inside()];
     while let Some(holder) = work.pop() {
-        if let Some(helds) = w.by_holder.get(&holder) {
+        if let Some(helds) = w.by_holder.get(&holder.pack()) {
             for &held in helds {
                 if held != Node::Out && out.insert(held) {
                     work.push(held);
@@ -2021,13 +2064,13 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis
                     continue;
                 }
                 let tainted: Vec<LocalId> = (0..body.locals.len() as LocalId)
-                    .filter(|l| w.pts.get(l).is_some_and(|v| v.iter().any(|n| graph.contains(n))))
+                    .filter(|l| w.pts_of(*l).iter().any(|n| graph.contains(n)))
                     .collect();
                 // A local still holding an earlier turn's graph where the call
                 // starts would outlive the region this turn replaces it with.
                 let live = live_at(body, &live_out, &site);
                 let names_filled = |l: &LocalId| {
-                    w.pts.get(l).is_some_and(|v| !v.is_empty() && v.iter().all(|n| frames_filled.contains(n)))
+                    !w.pts_of(*l).is_empty() && w.pts_of(*l).iter().all(|n| frames_filled.contains(n))
                 };
                 if tainted.iter().any(|l| live.contains(l) && !names_filled(l)) {
                     continue;
@@ -2337,7 +2380,7 @@ fn body_regions(
                 continue;
             }
             let tainted: Vec<LocalId> = (0..body.locals.len() as LocalId)
-                .filter(|l| w.pts.get(l).is_some_and(|v| v.iter().any(|n| graph.contains(n))))
+                .filter(|l| w.pts_of(*l).iter().any(|n| graph.contains(n)))
                 .collect();
             (members, calls, tainted)
         };
@@ -2494,7 +2537,7 @@ fn reset_regions(bodies: &mut [Body], sums: &HashMap<String, Summary>, a: &Analy
                     unite(&mut parent, u, v);
                 }
             }
-            for pts in w.pts.values() {
+            for pts in &w.pts {
                 let mut first = None;
                 for &n in pts {
                     if let Some(u) = base_site(n) {
@@ -2538,7 +2581,7 @@ fn reset_regions(bodies: &mut [Body], sums: &HashMap<String, Summary>, a: &Analy
                     continue;
                 }
                 let tainted: Vec<LocalId> = (0..body.locals.len() as LocalId)
-                    .filter(|l| w.pts.get(l).is_some_and(|v| v.iter().any(|n| graph.contains(n))))
+                    .filter(|l| w.pts_of(*l).iter().any(|n| graph.contains(n)))
                     .collect();
                 let tainted_set: HashSet<LocalId> = tainted.iter().copied().collect();
                 if tainted.iter().any(|&l| {
@@ -2798,7 +2841,7 @@ struct Sealing {
     /// constant's is not.
     kept_strings: Vec<(Vec<Node>, Constant)>,
     answers: Vec<Node>,
-    edges: HashSet<(Node, Node)>,
+    edges: Vec<(Node, Node)>,
     /// Objects something was stored into whose source the walk cannot see.
     unknown: HashSet<Node>,
     /// Each member that may need nothing released, with the types of what
@@ -2854,7 +2897,7 @@ fn sealing(body: &Body, sums: &HashMap<String, Summary>, a: &Analysis) -> Sealin
     let known = |o: &Operand| match o {
         Operand::Const(_) => true,
         _ => match o.local() {
-            Some(l) => !objectish_local(l) || w.pts.get(&l).is_some_and(|v| !v.is_empty()),
+            Some(l) => !objectish_local(l) || !w.pts_of(l).is_empty(),
             None => false,
         },
     };
@@ -2967,7 +3010,7 @@ fn sealing(body: &Body, sums: &HashMap<String, Summary>, a: &Analysis) -> Sealin
                         _ => false,
                     };
                     if !stored_known {
-                        let holders = w.pts.get(base).cloned().unwrap_or_default();
+                        let holders = w.pts_of(*base).to_vec();
                         s.unknown.extend(holders.iter().flat_map(|h| [*h, h.inside()]));
                     }
                 }
@@ -2984,7 +3027,7 @@ fn sealing(body: &Body, sums: &HashMap<String, Summary>, a: &Analysis) -> Sealin
             _ => None,
         };
         if let Some(base) = stored {
-            let holders = w.pts.get(&base).cloned().unwrap_or_default();
+            let holders = w.pts_of(base).to_vec();
             s.unknown.extend(holders.iter().flat_map(|h| [*h, h.inside()]));
         }
     }
@@ -3205,7 +3248,7 @@ fn seal(bodies: &mut [Body], sums: &HashMap<String, Summary>, a: &Analysis) {
 /// another call that stores into an argument that may.
 fn stores_into(body: &Body, w: &Walk<'_>, sums: &HashMap<String, Summary>, graph: &HashSet<Node>, site: &CallSite) -> bool {
     let touches = |o: &Operand| w.of(o).iter().any(|n| graph.contains(n));
-    let names = |l: LocalId| w.pts.get(&l).is_some_and(|v| v.iter().any(|n| graph.contains(n)));
+    let names = |l: LocalId| w.pts_of(l).iter().any(|n| graph.contains(n));
     let call_stores = |func: &Callee, args: &[Operand]| -> bool {
         match func {
             Callee::Static(name) => match sums.get(name.trim_start_matches('@')) {
