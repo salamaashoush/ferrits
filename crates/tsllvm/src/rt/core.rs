@@ -34,6 +34,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_region_new", "ptr", &[], Flag::NOUNWIND).own(Own::READS),
     rt("ts_region_alloc", "ptr", &["ptr", "i64"], Flag::NOUNWIND).own(Own::READS),
     rt("ts_region_adopt", "void", &["ptr", "ptr", "ptr"], Flag::NOUNWIND).own(Own::READS),
+    rt("ts_region_reset", "void", &["ptr"], Flag::NOUNWIND).own(Own::READS),
     rt("ts_region_free", "void", &["ptr"], Flag::NOUNWIND).own(Own::READS),
     rt("ts_region_dup", "void", &["ptr"], Flag::NOUNWIND).own(Own::READS),
     rt("ts_alloc_raw", "ptr", &["i64", "i32"], Flag::NOUNWIND),

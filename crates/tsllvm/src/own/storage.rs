@@ -2093,6 +2093,7 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis
         }
     }
     body_regions(bodies, sums, a, &index, &mut variants, &mut pending);
+    reset_regions(bodies, sums, a);
     while let Some(bare) = pending.pop() {
         let Some(&fi) = index.get(&bare) else { continue };
         let mut v = bodies[fi].clone();
@@ -2391,6 +2392,331 @@ fn body_regions(
     }
 }
 
+/// MLKit-style resettable loop regions: a non-escaping cluster of allocations
+/// (such as a batch container and the objects pushed into it) whose owning
+/// locals all become dead at an in-loop re-initialisation point (`values = []`)
+/// lives in one region reset in O(1) via `ts_region_reset` at every reset site.
+fn reset_regions(bodies: &mut [Body], sums: &HashMap<String, Summary>, a: &Analysis) {
+    for body in bodies.iter_mut() {
+        if opaque(body)
+            || body.small
+            || body.is_entry
+            || body.is_worker
+            || body.is_teardown
+            || body.coroutine.is_some()
+            || body.name.ends_with(REGION)
+        {
+            continue;
+        }
+        let loops = looping(body);
+        if loops.is_empty() {
+            continue;
+        }
+        struct ResetPlan {
+            members: Vec<(BlockId, usize, Option<LocalId>)>,
+            tainted: Vec<LocalId>,
+            resets: Vec<(BlockId, usize)>,
+        }
+        let plans: Vec<ResetPlan> = {
+            let mut w = Walk::new(body, sums, false);
+            w.settle();
+            let answered = w.answers.clone();
+            w.leave(&answered);
+            let gone = w.gone();
+            let mut sites: Vec<(BlockId, usize, Option<LocalId>)> = Vec::new();
+            for (b, blk) in body.blocks.iter().enumerate() {
+                for (i, st) in blk.stmts.iter().enumerate() {
+                    let StmtKind::Assign(place, rv) = &st.kind else { continue };
+                    if matches!(
+                        rv,
+                        RValue::New { on_stack: true, .. }
+                            | RValue::Object { on_stack: true, .. }
+                            | RValue::Array { on_stack: true, .. }
+                            | RValue::Tuple { on_stack: true, .. }
+                    ) {
+                        continue;
+                    }
+                    let n = Node::Site(b as BlockId, i);
+                    let placed_local = matches!(
+                        place,
+                        Place::Local(l)
+                            if body.locals[*l as usize].borrows.is_some()
+                                || body.locals[*l as usize].region.is_some()
+                                || body.locals[*l as usize].on_stack
+                    );
+                    if allocates(rv)
+                        && !gone.contains(&n)
+                        && !placed_local
+                        && stored_ty(a, body, place, rv).is_some()
+                    {
+                        sites.push((
+                            b as BlockId,
+                            i,
+                            match place {
+                                Place::Local(l) => Some(*l),
+                                _ => None,
+                            },
+                        ));
+                    }
+                }
+            }
+            if !sites.iter().any(|(b, _, _)| loops.contains(b)) {
+                continue;
+            }
+            let site_idx: HashMap<Node, usize> = sites
+                .iter()
+                .enumerate()
+                .map(|(k, &(b, i, _))| (Node::Site(b, i), k))
+                .collect();
+            let mut parent: Vec<usize> = (0..sites.len()).collect();
+            fn find(parent: &mut [usize], mut x: usize) -> usize {
+                while parent[x] != x {
+                    parent[x] = parent[parent[x]];
+                    x = parent[x];
+                }
+                x
+            }
+            let unite = |parent: &mut [usize], x: usize, y: usize| {
+                let rx = find(parent, x);
+                let ry = find(parent, y);
+                if rx != ry {
+                    parent[rx] = ry;
+                }
+            };
+            let base_site = |n: Node| -> Option<usize> {
+                match n {
+                    Node::Site(b, i) | Node::SiteInside(b, i) => site_idx.get(&Node::Site(b, i)).copied(),
+                    _ => None,
+                }
+            };
+            for &(held, holder) in &w.edges {
+                if let (Some(u), Some(v)) = (base_site(held), base_site(holder)) {
+                    unite(&mut parent, u, v);
+                }
+            }
+            for pts in w.pts.values() {
+                let mut first = None;
+                for &n in pts {
+                    if let Some(u) = base_site(n) {
+                        if let Some(f) = first {
+                            unite(&mut parent, f, u);
+                        } else {
+                            first = Some(u);
+                        }
+                    }
+                }
+            }
+            let mut comps: HashMap<usize, Vec<(BlockId, usize, Option<LocalId>)>> = HashMap::default();
+            for (k, &s) in sites.iter().enumerate() {
+                let root = find(&mut parent, k);
+                comps.entry(root).or_default().push(s);
+            }
+            let live_out = crate::mir::live_out_sets(body);
+            let mut out = Vec::new();
+            let mut claimed_locals: HashSet<LocalId> = HashSet::default();
+            let mut comp_list: Vec<_> = comps.into_values().collect();
+            comp_list.sort_by_key(|c| c.first().map(|&(b, i, _)| (b, i)).unwrap_or((0, 0)));
+            for comp in comp_list {
+                if comp.len() < 2 || !comp.iter().any(|(b, _, _)| loops.contains(b)) {
+                    continue;
+                }
+                let comp_nodes: HashSet<Node> = comp.iter().map(|&(b, i, _)| Node::Site(b, i)).collect();
+                let mut graph: HashSet<Node> = HashSet::default();
+                for &n in &comp_nodes {
+                    graph.extend(graph_of(&w, n));
+                }
+                // No foreign site may be pulled into the graph, and nothing outside may hold a member.
+                if graph.iter().any(|n| matches!(n, Node::Site(..)) && !comp_nodes.contains(n)) {
+                    continue;
+                }
+                if w.edges.iter().any(|&(held, holder)| {
+                    comp_nodes.contains(&held)
+                        && holder != held
+                        && holder != held.inside()
+                        && !graph.contains(&holder)
+                }) {
+                    continue;
+                }
+                let tainted: Vec<LocalId> = (0..body.locals.len() as LocalId)
+                    .filter(|l| w.pts.get(l).is_some_and(|v| v.iter().any(|n| graph.contains(n))))
+                    .collect();
+                let tainted_set: HashSet<LocalId> = tainted.iter().copied().collect();
+                if tainted.iter().any(|&l| {
+                    let d = &body.locals[l as usize];
+                    body.params.contains(&l)
+                        || d.borrows.is_some_and(|b| !tainted_set.contains(&b))
+                        || d.region.is_some()
+                        || d.on_stack
+                        || claimed_locals.contains(&l)
+                }) {
+                    continue;
+                }
+                // Check which tainted locals will be region holders vs pure borrowed reads so
+                // `own::count` never emits a `drop` on a stale pointer after `ts_region_reset`.
+                let defs = def_counts(body);
+                let mut holder_seed: HashSet<LocalId> = comp
+                    .iter()
+                    .filter_map(|&(_, _, l)| l.filter(|&l| defs[l as usize] == 1))
+                    .collect();
+                let mut local_defs: HashMap<LocalId, Vec<Option<LocalId>>> = HashMap::default();
+                let mut term_written: HashSet<LocalId> = HashSet::default();
+                let mut moved_set: HashSet<LocalId> = HashSet::default();
+                for (bi, blk) in body.blocks.iter().enumerate() {
+                    for (si, st) in blk.stmts.iter().enumerate() {
+                        if let StmtKind::Assign(Place::Local(l), rv) = &st.kind {
+                            if comp_nodes.contains(&Node::Site(bi as BlockId, si)) {
+                                // Site in `comp` becomes a region-allocated temp copied into `l`.
+                                local_defs.entry(*l).or_default().push(Some(*l));
+                            } else {
+                                match rv {
+                                    RValue::Use(Operand::Copy(Place::Local(m)) | Operand::Move(Place::Local(m))) => {
+                                        local_defs.entry(*l).or_default().push(Some(*m));
+                                    }
+                                    RValue::Use(Operand::Const(Const::Undef)) => {}
+                                    _ => local_defs.entry(*l).or_default().push(None),
+                                }
+                            }
+                        }
+                        if let StmtKind::Assign(_, rv) | StmtKind::Eval(rv) = &st.kind {
+                            crate::mir::rvalue_reads(rv, &mut |o| {
+                                if let Operand::Move(Place::Local(l)) = o {
+                                    moved_set.insert(*l);
+                                }
+                            });
+                        }
+                    }
+                    if let Some(l) = crate::mir::terminator_writes(&blk.term) {
+                        term_written.insert(l);
+                    }
+                }
+                let mut changed = true;
+                while changed {
+                    changed = false;
+                    for &l in &tainted {
+                        if holder_seed.contains(&l) || term_written.contains(&l) {
+                            continue;
+                        }
+                        if let Some(ds) = local_defs.get(&l)
+                            && !ds.is_empty()
+                            && ds.iter().all(|d| d.is_some_and(|m| m == l || holder_seed.contains(&m)))
+                        {
+                            holder_seed.insert(l);
+                            changed = true;
+                        }
+                    }
+                }
+                let safe_tainted = tainted.iter().all(|&l| {
+                    let d = &body.locals[l as usize];
+                    if holder_seed.contains(&l)
+                        || !(crate::mir::rc_managed(&d.ty) && crate::own::table::runtime_counts(&d.ty))
+                    {
+                        return true;
+                    }
+                    // Otherwise must be a single non-moved borrowed read out of a tainted container.
+                    defs[l as usize] == 1 && !moved_set.contains(&l) && !term_written.contains(&l)
+                });
+                if !safe_tainted {
+                    continue;
+                }
+                let mut resets: Vec<(BlockId, usize)> = Vec::new();
+                for &(b, i, _) in &comp {
+                    if !loops.contains(&b) {
+                        continue;
+                    }
+                    let fake = CallSite { block: b, stmt: Some(i), callee: String::new(), at: Node::Site(b, i) };
+                    let live = live_at(body, &live_out, &fake);
+                    if !live.iter().any(|l| tainted_set.contains(l)) {
+                        resets.push((b, i));
+                    }
+                }
+                if resets.is_empty() {
+                    continue;
+                }
+                claimed_locals.extend(&tainted);
+                out.push(ResetPlan { members: comp, tainted, resets });
+            }
+            out
+        };
+        if plans.is_empty() {
+            continue;
+        }
+        // Apply plans in reverse statement order per block so insertion indices stay valid.
+        let mut r_locals: Vec<(LocalId, Vec<(BlockId, usize)>)> = Vec::new();
+        for ResetPlan { members, tainted, resets } in plans {
+            let r = body.new_temp(crate::ty::Ty::Region, crate::ty::Repr::F64);
+            let defs = def_counts(body);
+            let mut members = members;
+            members.sort_by_key(|m| std::cmp::Reverse((m.0, m.1)));
+            // Track resets adjusted if any split inserts a statement before a reset in the same block.
+            let mut adj_resets = resets;
+            for (b, i, l) in members {
+                let l = if let Some(l) = l.filter(|l| defs[*l as usize] == 1) {
+                    l
+                } else {
+                    let StmtKind::Assign(place, rv) = body.blocks[b as usize].stmts[i].kind.clone() else { continue };
+                    let Some(ty) = stored_ty(a, body, &place, &rv) else { continue };
+                    let tmp = body.new_temp(ty, crate::ty::Repr::F64);
+                    let span = body.blocks[b as usize].stmts[i].span;
+                    body.blocks[b as usize].stmts[i] = Stmt::new(StmtKind::Assign(Place::Local(tmp), rv), span);
+                    body.blocks[b as usize].stmts.insert(
+                        i + 1,
+                        Stmt::new(StmtKind::Assign(place, RValue::Use(Operand::Copy(Place::Local(tmp)))), span),
+                    );
+                    for (rb, ri) in &mut adj_resets {
+                        if *rb == b && *ri > i {
+                            *ri += 1;
+                        }
+                    }
+                    tmp
+                };
+                body.locals[l as usize].region = Some(r);
+            }
+            for &l in &tainted {
+                let d = &mut body.locals[l as usize];
+                if d.borrows.is_none() {
+                    d.borrows = Some(r);
+                }
+            }
+            mark_holders(body, r);
+            r_locals.push((r, adj_resets));
+        }
+        // Insert `ts_region_reset(r)` before each reset point (sorted descending per block).
+        let mut all_resets: Vec<(BlockId, usize, LocalId)> = Vec::new();
+        for (r, resets) in &r_locals {
+            for &(b, i) in resets {
+                all_resets.push((b, i, *r));
+            }
+        }
+        all_resets.sort_by_key(|&(b, i, _)| std::cmp::Reverse((b, i)));
+        for (b, i, r) in all_resets {
+            let span = body.blocks[b as usize].stmts[i].span;
+            body.blocks[b as usize].stmts.insert(
+                i,
+                Stmt::new(
+                    StmtKind::Eval(RValue::Call {
+                        func: Callee::Runtime("ts_region_reset"),
+                        args: vec![Operand::Copy(Place::Local(r))],
+                    }),
+                    span,
+                ),
+            );
+        }
+        let span = body.blocks[ENTRY as usize].span;
+        for (r, _) in r_locals {
+            body.blocks[ENTRY as usize].stmts.insert(
+                0,
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(r),
+                        RValue::Call { func: Callee::Runtime("ts_region_new"), args: Vec::new() },
+                    ),
+                    span,
+                ),
+            );
+        }
+    }
+}
+
 /// How many times each local is assigned.
 fn def_counts(body: &Body) -> Vec<u32> {
     let mut n = vec![0u32; body.locals.len()];
@@ -2422,7 +2748,10 @@ fn mark_holders(body: &mut Body, r: LocalId) {
         for st in &blk.stmts {
             let StmtKind::Assign(Place::Local(l), rv) = &st.kind else { continue };
             match rv {
-                RValue::Use(Operand::Copy(Place::Local(m))) => defs[*l as usize].push(Some(*m)),
+                RValue::Use(Operand::Copy(Place::Local(m)) | Operand::Move(Place::Local(m))) => {
+                    defs[*l as usize].push(Some(*m));
+                }
+                RValue::Use(Operand::Const(Const::Undef)) => {}
                 _ => defs[*l as usize].push(None),
             }
         }

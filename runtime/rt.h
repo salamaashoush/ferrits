@@ -1236,6 +1236,7 @@ void *ts_alloc(int64_t size);
 void *ts_region_new(void);
 void *ts_region_alloc(void *region, int64_t size);
 void ts_region_adopt(void *region, void *obj, void (*fin)(void *));
+void ts_region_reset(void *region);
 void ts_region_free(void *region);
 void ts_region_dup(void *region);
 // The region a member was bumped out of, read off the block it sits in, and

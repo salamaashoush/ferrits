@@ -1344,6 +1344,35 @@ void ts_region_dup(void *region) {
   abort();
 }
 
+void ts_region_reset(void *region) {
+  if (!region) return;
+  TsRegion *r = region;
+  for (uint32_t i = r->nfin; i-- > 0;) r->fins[i].fin(r->fins[i].obj);
+  r->nfin = 0;
+  char *base = (char *)r - TS_REGION_HEAD;
+  char *b = r->blocks;
+  if (b != base) {
+    TsArena *a = the_arena();
+    while (b && b != base) {
+      char *next = ts_load_ptr(b);
+      size_t size;
+      memcpy(&size, b + sizeof(void *), sizeof size);
+      tsi_stat_release(size);
+      if (size == TS_REGION_BLOCK) {
+        ts_store_ptr(b, a->region_blocks);
+        a->region_blocks = b;
+      } else {
+        free(b);
+      }
+      b = next;
+    }
+    r->blocks = base;
+    ts_store_ptr(base, NULL);
+  }
+  r->bump = base + TS_REGION_HEAD + TS_ROUND(sizeof(TsRegion));
+  r->limit = base + TS_REGION_BLOCK;
+}
+
 void ts_region_free(void *region) {
   if (!region) return;
   TsRegion *r = region;
