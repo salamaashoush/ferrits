@@ -43,6 +43,7 @@ impl<'a> Builder<'a> {
             container_readers: HashMap::default(),
             boxed_fields_readers: HashMap::default(),
             instance_props_reader: None,
+            ctor_of_helpers: HashMap::default(),
             layout_copiers: HashMap::default(),
             described_readers: HashMap::default(),
             stringing: HashSet::default(),

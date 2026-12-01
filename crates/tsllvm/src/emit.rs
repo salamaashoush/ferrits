@@ -195,6 +195,12 @@ pub struct Emitter<'a> {
     /// `null` rather than referencing pruned bodies, and virtual call
     /// speculation considers only live implementations.
     pub live_bodies: rustc_hash::FxHashSet<String>,
+    /// Live opaque builtin types constructed anywhere in reachable code;
+    /// retain/release of unconstructed builtins is a no-op (always null).
+    pub live_builtins: Option<rustc_hash::FxHashSet<Ty>>,
+    /// Live descriptor ids that can be boxed in reachable code; dead ids omit
+    /// `eops` entries and `desc_let_go` / `desc_is` switch arms.
+    pub live_descs: Option<rustc_hash::FxHashSet<i64>>,
     /// The types a described `unknown` box holds anywhere in this program, in
     /// the order their ids are handed out.
     ///
@@ -451,6 +457,8 @@ impl<'a> Emitter<'a> {
             recasts: std::collections::BTreeMap::new(),
             live_classes: rustc_hash::FxHashSet::default(),
             live_bodies: rustc_hash::FxHashSet::default(),
+            live_builtins: None,
+            live_descs: None,
             desc_types: Vec::new(),
             desc_tests: BTreeSet::new(),
             static_strings: std::collections::BTreeMap::new(),
@@ -624,8 +632,14 @@ impl<'a> Emitter<'a> {
             matches!(n, "ts_port_receive_num" | "ts_port_receive_ptr" | "ts_port_has_message")
         });
         self.starts_worker_by_value = reaches_helper(bodies, |n| n == "ts_worker_new_at");
-        let desc_ops: Vec<_> = self.desc_types.clone().iter()
-            .map(|ty| format!("ptr {}", self.elem_ops_symbol(ty))).collect();
+        let desc_ops: Vec<_> = self.desc_types.clone().iter().enumerate()
+            .map(|(i, ty)| {
+                if self.desc_live(i as i64) {
+                    format!("ptr {}", self.elem_ops_symbol(ty))
+                } else {
+                    "ptr null".to_string()
+                }
+            }).collect();
         let mut m = String::new();
         let _ = writeln!(m, "; ModuleID = '{module_name}'");
         m.push_str(PRELUDE);
@@ -1004,7 +1018,8 @@ impl<'a> Emitter<'a> {
         let mut virtual_drops = std::collections::BTreeSet::new();
         let mut value_callbacks = std::collections::BTreeSet::new();
         for (sym, ty) in self.eops.clone() {
-            let counts = crate::own::table::counting_ops(&ty);
+            let dead_b = self.dead_builtin(&ty);
+            let counts = if dead_b { None } else { crate::own::table::counting_ops(&ty) };
             // C ownership functions take typed pointers; table callbacks
             // require void *, which is a different function type under UBSan.
             if let Some((dup, drop)) = counts {
@@ -1018,6 +1033,7 @@ impl<'a> Emitter<'a> {
                 }
             }
             let drop = match (ty.inner(), counts) {
+                (_, _) if dead_b => "null".into(),
                 (_, Some((_, drop))) => {
                     format!("@ts.value.{drop}")
                 }
@@ -1039,6 +1055,7 @@ impl<'a> Emitter<'a> {
             // array of them cannot share the one increment everything else
             // the compiler lays out uses.
             let dup = match (counts, self.tagged_retain(&ty)) {
+                _ if dead_b => "null".into(),
                 (Some((dup, _)), _) => {
                     format!("@ts.value.{dup}")
                 }
@@ -4106,11 +4123,16 @@ impl<'a> Emitter<'a> {
     /// A base-class operand still owns the derived allocation. Resolve its
     /// descriptor from the shared layout number before either emitted code or
     /// a runtime helper boxes it. Non-class descriptors never inspect a header.
+    fn desc_live(&self, id: i64) -> bool {
+        self.live_descs.as_ref().is_none_or(|live| live.contains(&id))
+    }
+
     fn desc_resolve_body(&self) -> String {
         let mut input = Vec::new();
         let mut layouts = Vec::new();
         let mut results = String::new();
         for (id, ty) in self.desc_types.iter().enumerate() {
+            if !self.desc_live(id as i64) { continue; }
             let Ty::Class(class) = ty else { continue };
             if self.a.classes.get(class).is_some_and(|c| c.polymorphic) {
                 input.push(format!("i64 {id}, label %class"));
@@ -4133,6 +4155,7 @@ impl<'a> Emitter<'a> {
         let mut cases = Vec::new();
         let mut bodies = String::new();
         for (id, ty) in self.desc_types.clone().iter().enumerate() {
+            if !self.desc_live(id as i64) { continue; }
             let helper = match ty {
                 Ty::Fn(_) => "ts_closure_identity",
                 Ty::Iface(_) => "ts_iface_identity",
@@ -4213,7 +4236,7 @@ impl<'a> Emitter<'a> {
             .desc_types
             .iter()
             .enumerate()
-            .filter(|(_, t)| match ask {
+            .filter(|(i, t)| self.desc_live(*i as i64) && match ask {
                 crate::mir::DescAsk::Class(class) => match t {
                     Ty::Class(c) => crate::infer::Infer::derives_from(self.a, c, class),
                     _ => false,
@@ -4289,7 +4312,7 @@ impl<'a> Emitter<'a> {
             .iter()
             .cloned()
             .enumerate()
-            .filter(|(_, t)| crate::mir::rc_managed(t))
+            .filter(|(i, t)| self.desc_live(*i as i64) && crate::mir::rc_managed(t))
             .collect();
         if !live.is_empty() {
             let id = self.t();
@@ -6527,8 +6550,24 @@ impl<'a> Emitter<'a> {
     ///
     /// The mirror of `emit_release`, and the reason it exists is the tagged
     /// sum: a retain used to be one increment for everything the compiler laid
+    /// Whether `ty` is an opaque runtime builtin type that no reachable code
+    /// constructs, so every slot holding it is guaranteed null.
+    fn dead_builtin(&self, ty: &Ty) -> bool {
+        let Some(live) = &self.live_builtins else { return false };
+        let inner = ty.inner();
+        let base = match inner {
+            Ty::Class(c) => crate::own::table::native_base(c),
+            _ => None,
+        };
+        let check = base.as_ref().unwrap_or(inner);
+        crate::ty::builtin(check).is_some() && !live.contains(check)
+    }
+
     /// out, and a sum is now whichever member it holds.
     fn emit_retain(&mut self, v: &str, ty: &Ty) {
+        if self.dead_builtin(ty) {
+            return;
+        }
         if let Some(sym) = self.tagged_retain(ty) {
             self.line(format!("call void @{sym}(ptr {v})"));
             return;
@@ -6658,6 +6697,9 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_release(&mut self, v: &str, ty: &Ty) {
+        if self.dead_builtin(ty) {
+            return;
+        }
         if drop_is(ty, "ts_closure_drop") && !self.rc_check {
             return self.emit_closure_release(v);
         }
@@ -7822,6 +7864,22 @@ impl<'a> Emitter<'a> {
                 let out = self.t();
                 self.line(format!("{out} = load ptr, ptr {slot}"));
                 (out, "ptr".into())
+            }
+            RValue::IsExactClass { value, base, class } => {
+                if !self.live_classes.is_empty() && !self.live_classes.contains(class) {
+                    return ("0".into(), "i1".into());
+                }
+                let (obj, _) = self.operand(b, value);
+                let tag = self.tbaa(&format!("ts.vtable.{base}"));
+                let vp = self.t();
+                self.line(format!(
+                    "{vp} = getelementptr inbounds %C.{base}, ptr {obj}, i32 0, i32 0"
+                ));
+                let vt = self.t();
+                self.line(format!("{vt} = load ptr, ptr {vp}{tag}"));
+                let eq = self.t();
+                self.line(format!("{eq} = icmp eq ptr {vt}, @vt.{class}"));
+                (eq, "i1".into())
             }
             RValue::IsInstance { value, base, class } => {
                 let (obj, _) = self.operand(b, value);

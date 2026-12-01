@@ -174,6 +174,13 @@ pub struct Body {
     /// does is dispatch and call, and inlining into it and unrolling it only
     /// multiplies a program's thousands of them.
     pub small: bool,
+    /// Demand-driven module initialiser for a pure embedded `lib/node/` module.
+    /// Calls to this body from `main` are deferred until live code reads at
+    /// least one global it writes, and deleted otherwise.
+    pub lazy_init: bool,
+    /// Compiler-generated per-class helper (such as `ts.inspect.class.*`) that
+    /// is only reachable if some live class derives from this class.
+    pub requires_class: Option<String>,
     /// Where a call that is not inside any `try` unwinds to: one block per
     /// body, holding nothing but a `Resume`, created the first time something
     /// needs it. Whether it earns a landing pad is not knowable until `rc.rs`
@@ -270,6 +277,8 @@ impl Body {
             cold: false,
             noinline: false,
             small: false,
+            lazy_init: false,
+            requires_class: None,
             fallback_pad: None,
         }
     }
@@ -528,29 +537,109 @@ pub type Recasts = std::collections::BTreeMap<(u32, u32), (Vec<(String, String)>
 /// Being wrong the other way is a symbol the module names and does not define,
 /// which is a link error rather than a wrong answer, and that asymmetry is
 /// what makes the conservative choices below the right ones.
-pub fn reachable_bodies(
-    bodies: &[Body],
-    roots: &std::collections::BTreeSet<String>,
-    class_roots: &std::collections::BTreeSet<String>,
-    extra: &HashMap<String, Vec<String>>,
-    desc_classes: &HashMap<i64, String>,
-    dispatch: &dyn Fn(&str, &str, u32) -> Option<String>,
-    derives: &dyn Fn(&str, &str) -> bool,
-) -> Reached {
+/// Inputs for whole-program MIR reachability (RTA + CFG guard + lazy init +
+/// live builtins + live described ids).
+pub struct ReachInput<'a> {
+    pub roots: &'a std::collections::BTreeSet<String>,
+    pub class_roots: &'a std::collections::BTreeSet<String>,
+    pub extra: &'a HashMap<String, Vec<String>>,
+    pub witness_receivers: &'a HashMap<String, Ty>,
+    pub desc_ids: &'a HashMap<Ty, i64>,
+    pub desc_classes: &'a HashMap<i64, String>,
+    pub desc_roots: &'a HashSet<i64>,
+    pub global_tys: &'a HashMap<String, Ty>,
+    pub dispatch: &'a dyn Fn(&str, &str, u32) -> Option<String>,
+    pub derives: &'a dyn Fn(&str, &str) -> bool,
+    pub collect_builtins: &'a dyn Fn(&Ty, &mut HashSet<Ty>),
+}
+
+type PureLocalCheck<'a> = dyn Fn(LocalId, &mut Vec<(BlockId, usize)>) -> bool + 'a;
+type WaitingInits = HashMap<String, Vec<(String, Option<(usize, BlockId)>)>>;
+
+/// Whether `rv` on the RHS of a top-level global store is a pure single-use
+/// tree of static closures / constants / aggregates (with no side effects).
+fn is_pure_global_rhs(
+    rv: &RValue,
+    is_pure_local: &PureLocalCheck<'_>,
+    chain: &mut Vec<(BlockId, usize)>,
+) -> bool {
+    match rv {
+        RValue::Closure { kind: ClosureKind::Static, env, .. } if env.is_empty() => true,
+        RValue::Use(Operand::Const(_)) => true,
+        RValue::Use(Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src))) => {
+            is_pure_local(*src, chain)
+        }
+        RValue::Object { fields, spread, .. } if spread.is_empty() => fields.iter().all(|f| match f {
+            Operand::Const(_) => true,
+            Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)) => is_pure_local(*src, chain),
+            _ => false,
+        }),
+        RValue::Array { items, .. } | RValue::Tuple { items, .. } => items.iter().all(|item| match item {
+            Operand::Const(_) => true,
+            Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)) => is_pure_local(*src, chain),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+fn operand_ty_of<'a>(body: &'a Body, op: &Operand, global_tys: &'a HashMap<String, Ty>) -> Option<&'a Ty> {
+    match op {
+        Operand::Copy(p) | Operand::Move(p) => place_ty_of(body, p, global_tys),
+        Operand::Const(Const::Str(_)) => None,
+        _ => None,
+    }
+}
+
+fn place_ty_of<'a>(body: &'a Body, place: &Place, global_tys: &'a HashMap<String, Ty>) -> Option<&'a Ty> {
+    match place {
+        Place::Local(l) => body.locals.get(*l as usize).map(|d| &d.ty),
+        Place::Global(g) => global_tys.get(g),
+        _ => None,
+    }
+}
+
+pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
     let by_name: HashMap<&str, usize> = bodies
         .iter()
         .enumerate()
         .map(|(i, b)| (b.name.trim_start_matches('@'), i))
         .collect();
 
-    // In `main` / worker entry bodies, pure global initialisers (empty-env
-    // static closures, or pure single-use `Object`/`Array`/`Tuple` trees of
-    // them such as `stream.promises`) have no observable effect unless some
-    // live block reads that global. Defer their edges until the global is read.
+    // Map each `lazy_init` body to the module globals it writes.
+    let mut lazy_inits: HashMap<&str, Vec<String>> = HashMap::default();
+    for body in bodies {
+        if !body.lazy_init {
+            continue;
+        }
+        let mut written: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::default();
+        for blk in &body.blocks {
+            for st in &blk.stmts {
+                if let StmtKind::Assign(Place::Global(g), _) = &st.kind
+                    && seen.insert(g.clone())
+                {
+                    written.push(g.clone());
+                }
+            }
+            if let Term::Call { dest: Some(Place::Global(g)), .. }
+                | Term::Await { dest: Some(Place::Global(g)), .. } = &blk.term
+                && seen.insert(g.clone())
+            {
+                written.push(g.clone());
+            }
+        }
+        lazy_inits.insert(body.name.trim_start_matches('@'), written);
+    }
+
+    // In `main` / worker / `lazy_init` bodies, pure global initialisers
+    // (empty-env static closures, or pure single-use `Object`/`Array`/`Tuple`
+    // trees of them such as `stream.promises`) have no observable effect unless
+    // some live block reads that global. Defer their edges until the global is read.
     let mut deferred_stmts: HashMap<(usize, BlockId, usize), String> = HashMap::default();
     let mut skip_old_reads: HashSet<(usize, BlockId, usize)> = HashSet::default();
     for (bi, body) in bodies.iter().enumerate() {
-        if !(body.is_entry || body.is_worker) {
+        if !(body.is_entry || body.is_worker || body.lazy_init) {
             continue;
         }
         let mut use_count: Vec<u32> = vec![0; body.locals.len()];
@@ -633,14 +722,7 @@ pub fn reachable_bodies(
             for (i, st) in blk.stmts.iter().enumerate() {
                 let StmtKind::Assign(Place::Global(g), rv) = &st.kind else { continue };
                 let mut chain: Vec<(BlockId, usize)> = Vec::new();
-                let pure = match rv {
-                    RValue::Closure { kind: ClosureKind::Static, env, .. } if env.is_empty() => true,
-                    RValue::Use(Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src))) => {
-                        is_pure_local(*src, &mut chain)
-                    }
-                    _ => false,
-                };
-                if pure {
+                if is_pure_global_rhs(rv, &is_pure_local, &mut chain) {
                     deferred_stmts.insert((bi, b, i), g.clone());
                     for (cb, ci) in chain {
                         deferred_stmts.insert((bi, cb, ci), g.clone());
@@ -676,28 +758,43 @@ pub fn reachable_bodies(
     // - A `then` branch guarded by `IsInstance { class: k }` or
     //   `DescIs { ask: DescAsk::Class(k) }` is entered only once some live
     //   class derives from `k`.
-    // - Pure static-closure stores into module globals in entry/worker bodies
-    //   are deferred until some live block reads that global.
+    // - A `DescId` switch arm is entered only once that descriptor id is boxed
+    //   in live code (and, for a class arm, once a live class derives from it).
+    // - Pure global initialisers and `lazy_init` node stdlib module initialisers
+    //   are deferred until some live block reads a global they write.
     let mut live: HashSet<String> = HashSet::default();
     let mut classes: HashSet<String> = HashSet::default();
     let mut live_globals: HashSet<String> = HashSet::default();
+    let mut builtins: HashSet<Ty> = HashSet::default();
+    let mut live_descs: HashSet<i64> = HashSet::default();
+    let mut boxed_class_bases: HashSet<String> = HashSet::default();
     let mut vslots: HashSet<(String, u32)> = HashSet::default();
     let mut visited: Vec<Vec<bool>> = bodies.iter().map(|b| vec![false; b.blocks.len()]).collect();
     let mut queue: Vec<String> = Vec::new();
     let mut block_queue: Vec<(usize, BlockId)> = Vec::new();
     let mut pending_classes: Vec<String> = Vec::new();
     let mut pending_vslots: Vec<(String, u32)> = Vec::new();
+    let mut pending_descs: Vec<i64> = Vec::new();
     let mut waiting_class: HashMap<String, Vec<(usize, BlockId)>> = HashMap::default();
+    let mut waiting_exact_class: HashMap<String, Vec<(usize, BlockId)>> = HashMap::default();
+    let mut waiting_desc: HashMap<i64, Vec<(usize, BlockId)>> = HashMap::default();
     let mut waiting_global: HashMap<String, Vec<(usize, BlockId, usize)>> = HashMap::default();
+    let mut waiting_init: WaitingInits = HashMap::default();
+    let mut callback_checked: HashSet<String> = HashSet::default();
 
-    for r in roots {
+    for r in input.roots {
         if live.insert(r.clone()) {
             queue.push(r.clone());
         }
     }
-    for c in class_roots {
+    for c in input.class_roots {
         if classes.insert(c.clone()) {
             pending_classes.push(c.clone());
+        }
+    }
+    for &id in input.desc_roots {
+        if live_descs.insert(id) {
+            pending_descs.push(id);
         }
     }
 
@@ -714,84 +811,287 @@ pub fn reachable_bodies(
             bq.push((bi, b));
         }
     };
-
-    let scan_stmt = |st: &Stmt,
-                     skip_global_read: bool,
-                     live: &mut HashSet<String>,
-                     queue: &mut Vec<String>,
-                     classes: &mut HashSet<String>,
-                     pending_classes: &mut Vec<String>,
-                     vslots: &mut HashSet<(String, u32)>,
-                     pending_vslots: &mut Vec<(String, u32)>,
-                     live_globals: &mut HashSet<String>,
-                     waiting_global: &mut HashMap<String, Vec<(usize, BlockId, usize)>>,
-                     woken_stmts: &mut Vec<(usize, BlockId, usize)>| {
-        let mut names = Vec::new();
-        let mut vcs = Vec::new();
-        let mut greads = Vec::new();
-        match &st.kind {
-            StmtKind::Assign(p, rv) => {
-                place_names(p, &mut names);
-                if !skip_global_read {
-                    place_global_reads(p, false, &mut greads);
-                    rvalue_global_reads(rv, &mut greads);
-                }
-                rvalue_names(rv, &mut names, &mut vcs);
-                if let RValue::New { class, .. } | RValue::NativeNew { class } = rv
-                    && classes.insert(class.clone())
-                {
-                    pending_classes.push(class.clone());
+    let mark_callback = |sym: &str,
+                         callback_checked: &mut HashSet<String>,
+                         builtins: &mut HashSet<Ty>| {
+        let bare = sym.trim_start_matches('@');
+        if !callback_checked.insert(bare.to_string()) {
+            return;
+        }
+        if let Some(&bi) = by_name.get(bare) {
+            let b = &bodies[bi];
+            for &p in &b.params {
+                if let Some(decl) = b.locals.get(p as usize) {
+                    (input.collect_builtins)(&decl.ty, builtins);
                 }
             }
-            StmtKind::Eval(rv) => {
-                rvalue_names(rv, &mut names, &mut vcs);
-                rvalue_global_reads(rv, &mut greads);
-                if let RValue::New { class, .. } | RValue::NativeNew { class } = rv
-                    && classes.insert(class.clone())
-                {
-                    pending_classes.push(class.clone());
-                }
-            }
-            StmtKind::Dup(o) | StmtKind::Drop(o) => {
-                operand_names(o, &mut names);
-                operand_global_reads(o, &mut greads);
-            }
-            StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
         }
-        for n in names {
-            push_sym(n, live, queue);
+    };
+    let mark_desc_id = |id: i64, live_descs: &mut HashSet<i64>, pending_descs: &mut Vec<i64>| {
+        if id >= 0 && live_descs.insert(id) {
+            pending_descs.push(id);
         }
-        for vc in vcs {
-            if vslots.insert(vc.clone()) {
-                pending_vslots.push(vc);
+    };
+    let mark_desc_ty = |ty: &Ty,
+                        classes: &HashSet<String>,
+                        boxed_class_bases: &mut HashSet<String>,
+                        live_descs: &mut HashSet<i64>,
+                        pending_descs: &mut Vec<i64>| {
+        let mut stack = vec![ty.clone()];
+        while let Some(t) = stack.pop() {
+            if let Some(&id) = input.desc_ids.get(&t) {
+                mark_desc_id(id, live_descs, pending_descs);
             }
-        }
-        for g in greads {
-            if live_globals.insert(g.clone())
-                && let Some(ws) = waiting_global.remove(&g)
+            let inner = t.inner();
+            if let Some(&id) = input.desc_ids.get(inner) {
+                mark_desc_id(id, live_descs, pending_descs);
+            }
+            if let Ty::Class(base) = inner
+                && boxed_class_bases.insert(base.clone())
             {
-                woken_stmts.extend(ws);
+                for c in classes {
+                    if (input.derives)(c, base)
+                        && let Some(&id) = input.desc_ids.get(&Ty::Class(c.clone()))
+                    {
+                        mark_desc_id(id, live_descs, pending_descs);
+                    }
+                }
             }
+        }
+    };
+    let mark_container_descs = |ty: &Ty,
+                                classes: &HashSet<String>,
+                                boxed_class_bases: &mut HashSet<String>,
+                                live_descs: &mut HashSet<i64>,
+                                pending_descs: &mut Vec<i64>| {
+        match ty.inner() {
+            Ty::Array(e)
+            | Ty::Dict(e)
+            | Ty::Set(e)
+            | Ty::Promise(e)
+            | Ty::AsyncGen(e)
+            | Ty::Iter(e)
+            | Ty::ReadableStream(e)
+            | Ty::WritableStream(e)
+            | Ty::Awaitable(e) => {
+                mark_desc_ty(e, classes, boxed_class_bases, live_descs, pending_descs);
+            }
+            Ty::Map(k, v) | Ty::TransformStream(k, v) => {
+                mark_desc_ty(k, classes, boxed_class_bases, live_descs, pending_descs);
+                mark_desc_ty(v, classes, boxed_class_bases, live_descs, pending_descs);
+            }
+            Ty::Gen(y, r, n) => {
+                mark_desc_ty(y, classes, boxed_class_bases, live_descs, pending_descs);
+                mark_desc_ty(r, classes, boxed_class_bases, live_descs, pending_descs);
+                mark_desc_ty(n, classes, boxed_class_bases, live_descs, pending_descs);
+            }
+            _ => {}
+        }
+    };
+
+    let collect_const_meta = |c: &Const,
+                                  classes: &HashSet<String>,
+                                  boxed_class_bases: &mut HashSet<String>,
+                                  live_descs: &mut HashSet<i64>,
+                                  pending_descs: &mut Vec<i64>,
+                                  builtins: &mut HashSet<Ty>,
+                                  callback_checked: &mut HashSet<String>| {
+        match c {
+            Const::ValueOps(t) | Const::ElemOps(t) => {
+                mark_desc_ty(t, classes, boxed_class_bases, live_descs, pending_descs);
+                mark_container_descs(t, classes, boxed_class_bases, live_descs, pending_descs);
+                (input.collect_builtins)(t, builtins);
+            }
+            Const::FnRef(f) => mark_callback(f, callback_checked, builtins),
+            _ => {}
+        }
+    };
+
+    let scan_operand_meta = |op: &Operand,
+                                 classes: &HashSet<String>,
+                                 boxed_class_bases: &mut HashSet<String>,
+                                 live_descs: &mut HashSet<i64>,
+                                 pending_descs: &mut Vec<i64>,
+                                 builtins: &mut HashSet<Ty>,
+                                 callback_checked: &mut HashSet<String>| {
+        if let Operand::Const(c) = op {
+            collect_const_meta(c, classes, boxed_class_bases, live_descs, pending_descs, builtins, callback_checked);
         }
     };
 
     let mut woken_stmts: Vec<(usize, BlockId, usize)> = Vec::new();
+    let wake_global = |g: &str,
+                       live_globals: &mut HashSet<String>,
+                       waiting_global: &mut HashMap<String, Vec<(usize, BlockId, usize)>>,
+                       waiting_init: &mut WaitingInits,
+                       woken_stmts: &mut Vec<(usize, BlockId, usize)>,
+                       live: &mut HashSet<String>,
+                       queue: &mut Vec<String>,
+                       visited: &mut [Vec<bool>],
+                       block_queue: &mut Vec<(usize, BlockId)>,
+                       builtins: &mut HashSet<Ty>| {
+        if live_globals.insert(g.to_string()) {
+            if let Some(gty) = input.global_tys.get(g) {
+                (input.collect_builtins)(gty, builtins);
+            }
+            if let Some(ws) = waiting_global.remove(g) {
+                woken_stmts.extend(ws);
+            }
+            if let Some(inits) = waiting_init.remove(g) {
+                for (init_name, unwind) in inits {
+                    push_sym(init_name, live, queue);
+                    if let Some((ubi, ub)) = unwind {
+                        push_block(ubi, ub, visited, block_queue);
+                    }
+                }
+            }
+        }
+    };
+
+    macro_rules! scan_one_stmt {
+        ($bi:expr, $st:expr, $skip_read:expr) => {{
+            let body = &bodies[$bi];
+            let mut names = Vec::new();
+            let mut vcs = Vec::new();
+            let mut greads = Vec::new();
+            let mut check_rv = |rv: &RValue, dest: Option<&Place>| {
+                match rv {
+                    RValue::New { class, .. } | RValue::NativeNew { class } => {
+                        if classes.insert(class.clone()) {
+                            pending_classes.push(class.clone());
+                        }
+                    }
+                    RValue::SumNew { desc: Some(t), value, .. } => {
+                        mark_desc_ty(t, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
+                        scan_operand_meta(value, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
+                    }
+                    RValue::Closure { func, env, function_kind, .. } => {
+                        mark_callback(func, &mut callback_checked, &mut builtins);
+                        for o in env {
+                            scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
+                        }
+                        if matches!(function_kind, crate::ty::FunctionKind::Ordinary)
+                            && let Some(p) = dest
+                            && let Some(pt) = place_ty_of(body, p, input.global_tys)
+                        {
+                            mark_desc_ty(pt, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
+                        }
+                    }
+                    RValue::Member { func, of, function_kind, .. } => {
+                        mark_callback(func, &mut callback_checked, &mut builtins);
+                        scan_operand_meta(of, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
+                        if matches!(function_kind, crate::ty::FunctionKind::Ordinary)
+                            && let Some(p) = dest
+                            && let Some(pt) = place_ty_of(body, p, input.global_tys)
+                        {
+                            mark_desc_ty(pt, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
+                        }
+                    }
+                    RValue::Array { items, .. } => {
+                        for o in items {
+                            scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
+                        }
+                        if let Some(p) = dest
+                            && let Some(pt) = place_ty_of(body, p, input.global_tys)
+                        {
+                            mark_container_descs(pt, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
+                        }
+                    }
+                    RValue::Call { func, args } => {
+                        for o in args {
+                            scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
+                        }
+                        if matches!(func, Callee::Runtime(_) | Callee::Foreign { .. })
+                            && let Some(p) = dest
+                            && let Some(pt) = place_ty_of(body, p, input.global_tys)
+                        {
+                            (input.collect_builtins)(pt, &mut builtins);
+                            mark_container_descs(pt, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
+                            if *pt.inner() == Ty::BigInt {
+                                mark_desc_ty(&Ty::BigInt, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
+                            }
+                        }
+                    }
+                    RValue::Use(o) => {
+                        scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
+                    }
+                    RValue::Object { fields, spread, .. } => {
+                        for o in fields.iter().chain(spread.iter().map(|(o, _)| o)) {
+                            scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
+                        }
+                    }
+                    RValue::Tuple { items, .. } => {
+                        for o in items {
+                            scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
+                        }
+                    }
+                    _ => {}
+                }
+            };
+            match &$st.kind {
+                StmtKind::Assign(p, rv) => {
+                    place_names(p, &mut names);
+                    if !$skip_read {
+                        place_global_reads(p, false, &mut greads);
+                        rvalue_global_reads(rv, &mut greads);
+                    }
+                    rvalue_names(rv, &mut names, &mut vcs);
+                    check_rv(rv, Some(p));
+                }
+                StmtKind::Eval(rv) => {
+                    if body.is_entry
+                        && let RValue::Call { func: Callee::Static(cname), .. } = rv
+                        && let Some(written) = lazy_inits.get(cname.trim_start_matches('@'))
+                    {
+                        let bare = cname.trim_start_matches('@');
+                        if written.iter().any(|g| live_globals.contains(g)) {
+                            push_sym(bare.to_string(), &mut live, &mut queue);
+                        } else {
+                            for g in written {
+                                waiting_init.entry(g.clone()).or_default().push((bare.to_string(), None));
+                            }
+                        }
+                    } else {
+                        rvalue_names(rv, &mut names, &mut vcs);
+                        rvalue_global_reads(rv, &mut greads);
+                        check_rv(rv, None);
+                    }
+                }
+                StmtKind::Dup(o) | StmtKind::Drop(o) => {
+                    operand_names(o, &mut names);
+                    operand_global_reads(o, &mut greads);
+                }
+                StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
+            }
+            for n in names {
+                push_sym(n, &mut live, &mut queue);
+            }
+            for vc in vcs {
+                if vslots.insert(vc.clone()) {
+                    pending_vslots.push(vc);
+                }
+            }
+            for g in greads {
+                wake_global(
+                    &g,
+                    &mut live_globals,
+                    &mut waiting_global,
+                    &mut waiting_init,
+                    &mut woken_stmts,
+                    &mut live,
+                    &mut queue,
+                    &mut visited,
+                    &mut block_queue,
+                    &mut builtins,
+                );
+            }
+        }};
+    }
+
     loop {
         if let Some((bi, b, i)) = woken_stmts.pop() {
             let st = &bodies[bi].blocks[b as usize].stmts[i];
-            scan_stmt(
-                st,
-                false,
-                &mut live,
-                &mut queue,
-                &mut classes,
-                &mut pending_classes,
-                &mut vslots,
-                &mut pending_vslots,
-                &mut live_globals,
-                &mut waiting_global,
-                &mut woken_stmts,
-            );
+            scan_one_stmt!(bi, st, false);
             continue;
         }
         if let Some((bi, b)) = block_queue.pop() {
@@ -805,34 +1105,53 @@ pub fn reachable_bodies(
                     continue;
                 }
                 let skip_read = skip_old_reads.contains(&(bi, b, i));
-                scan_stmt(
-                    st,
-                    skip_read,
-                    &mut live,
-                    &mut queue,
-                    &mut classes,
-                    &mut pending_classes,
-                    &mut vslots,
-                    &mut pending_vslots,
-                    &mut live_globals,
-                    &mut waiting_global,
-                    &mut woken_stmts,
-                );
+                scan_one_stmt!(bi, st, skip_read);
             }
             let mut names = Vec::new();
             let mut vcs = Vec::new();
             let mut greads = Vec::new();
+            let mut deferred_lazy_call = false;
             match &blk.term {
-                Term::Call { func, args, dest, .. } => {
-                    callee_names(func, &mut names, &mut vcs);
-                    callee_global_reads(func, &mut greads);
-                    for a in args {
-                        operand_names(a, &mut names);
-                        operand_global_reads(a, &mut greads);
-                    }
-                    if let Some(p) = dest {
-                        place_names(p, &mut names);
-                        place_global_reads(p, false, &mut greads);
+                Term::Call { func, args, dest, ret, unwind } => {
+                    if body.is_entry
+                        && let Callee::Static(cname) = func
+                        && let Some(written) = lazy_inits.get(cname.trim_start_matches('@'))
+                    {
+                        let bare = cname.trim_start_matches('@');
+                        if written.iter().any(|g| live_globals.contains(g)) {
+                            push_sym(bare.to_string(), &mut live, &mut queue);
+                            if let Some(u) = unwind {
+                                push_block(bi, *u, &mut visited, &mut block_queue);
+                            }
+                        } else {
+                            let u = unwind.map(|ub| (bi, ub));
+                            for g in written {
+                                waiting_init.entry(g.clone()).or_default().push((bare.to_string(), u));
+                            }
+                        }
+                        push_block(bi, *ret, &mut visited, &mut block_queue);
+                        deferred_lazy_call = true;
+                    } else {
+                        callee_names(func, &mut names, &mut vcs);
+                        callee_global_reads(func, &mut greads);
+                        for a in args {
+                            operand_names(a, &mut names);
+                            operand_global_reads(a, &mut greads);
+                            scan_operand_meta(a, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
+                        }
+                        if let Some(p) = dest {
+                            place_names(p, &mut names);
+                            place_global_reads(p, false, &mut greads);
+                            if matches!(func, Callee::Runtime(_) | Callee::Foreign { .. })
+                                && let Some(pt) = place_ty_of(body, p, input.global_tys)
+                            {
+                                (input.collect_builtins)(pt, &mut builtins);
+                                mark_container_descs(pt, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
+                                if *pt.inner() == Ty::BigInt {
+                                    mark_desc_ty(&Ty::BigInt, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
+                                }
+                            }
+                        }
                     }
                 }
                 Term::Await { promise, dest, .. } => {
@@ -854,9 +1173,18 @@ pub fn reachable_bodies(
                         const_names(c, &mut names);
                     }
                 }
-                Term::Return(Some(o)) | Term::Yield { value: o, .. } | Term::Throw { value: o, .. } => {
+                Term::Throw { value: o, .. } => {
                     operand_names(o, &mut names);
                     operand_global_reads(o, &mut greads);
+                    scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
+                    if let Some(ot) = operand_ty_of(body, o, input.global_tys) {
+                        mark_desc_ty(ot, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
+                    }
+                }
+                Term::Return(Some(o)) | Term::Yield { value: o, .. } => {
+                    operand_names(o, &mut names);
+                    operand_global_reads(o, &mut greads);
+                    scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
                 }
                 Term::Return(None) | Term::Goto(_) | Term::Park | Term::Resume | Term::Unreachable => {}
             }
@@ -869,32 +1197,72 @@ pub fn reachable_bodies(
                 }
             }
             for g in greads {
-                if live_globals.insert(g.clone())
-                    && let Some(ws) = waiting_global.remove(&g)
-                {
-                    woken_stmts.extend(ws);
-                }
+                wake_global(
+                    &g,
+                    &mut live_globals,
+                    &mut waiting_global,
+                    &mut waiting_init,
+                    &mut woken_stmts,
+                    &mut live,
+                    &mut queue,
+                    &mut visited,
+                    &mut block_queue,
+                    &mut builtins,
+                );
+            }
+            if deferred_lazy_call {
+                continue;
             }
             if let Term::If { cond, then, else_ } = &blk.term
-                && let Some(guard_class) = block_class_guard(blk, cond)
+                && let Some(guard) = block_guard(blk, cond)
             {
                 push_block(bi, *else_, &mut visited, &mut block_queue);
-                if classes.iter().any(|c| derives(c, guard_class)) {
-                    push_block(bi, *then, &mut visited, &mut block_queue);
-                } else {
-                    waiting_class.entry(guard_class.to_string()).or_default().push((bi, *then));
+                match guard {
+                    BlockGuard::Class(guard_class) => {
+                        if classes.iter().any(|c| (input.derives)(c, guard_class)) {
+                            push_block(bi, *then, &mut visited, &mut block_queue);
+                        } else {
+                            waiting_class.entry(guard_class.to_string()).or_default().push((bi, *then));
+                        }
+                    }
+                    BlockGuard::ExactClass(guard_class) => {
+                        if classes.contains(guard_class) {
+                            push_block(bi, *then, &mut visited, &mut block_queue);
+                        } else {
+                            waiting_exact_class.entry(guard_class.to_string()).or_default().push((bi, *then));
+                        }
+                    }
+                    BlockGuard::DescExact(ty) => {
+                        if let Some(&id) = input.desc_ids.get(ty) {
+                            let desc_ok = live_descs.contains(&id);
+                            let class_ok = input.desc_classes.get(&id).is_none_or(|cls| {
+                                classes.iter().any(|live_c| (input.derives)(live_c, cls))
+                            });
+                            if desc_ok && class_ok {
+                                push_block(bi, *then, &mut visited, &mut block_queue);
+                            } else if !desc_ok {
+                                waiting_desc.entry(id).or_default().push((bi, *then));
+                            } else if let Some(cls) = input.desc_classes.get(&id) {
+                                waiting_class.entry(cls.clone()).or_default().push((bi, *then));
+                            }
+                        }
+                    }
                 }
             } else if let Term::Switch { scrutinee, arms, default } = &blk.term
                 && block_is_desc_id(blk, scrutinee)
             {
                 push_block(bi, *default, &mut visited, &mut block_queue);
                 for (c, target) in arms {
-                    if let Const::Int(id) = c
-                        && let Some(cls) = desc_classes.get(id)
-                    {
-                        if classes.iter().any(|live_c| derives(live_c, cls)) {
+                    if let Const::Int(id) = c {
+                        let desc_ok = live_descs.contains(id);
+                        let class_ok = input.desc_classes.get(id).is_none_or(|cls| {
+                            classes.iter().any(|live_c| (input.derives)(live_c, cls))
+                        });
+                        if desc_ok && class_ok {
                             push_block(bi, *target, &mut visited, &mut block_queue);
-                        } else {
+                        } else if !desc_ok {
+                            waiting_desc.entry(*id).or_default().push((bi, *target));
+                        } else if let Some(cls) = input.desc_classes.get(id) {
                             waiting_class.entry(cls.clone()).or_default().push((bi, *target));
                         }
                     } else {
@@ -910,19 +1278,59 @@ pub fn reachable_bodies(
         }
         if let Some(name) = queue.pop() {
             if let Some(&bi) = by_name.get(name.as_str()) {
-                push_block(bi, 0, &mut visited, &mut block_queue);
+                if let Some(req) = &bodies[bi].requires_class {
+                    if classes.iter().any(|c| (input.derives)(c, req)) {
+                        push_block(bi, 0, &mut visited, &mut block_queue);
+                    } else {
+                        waiting_class.entry(req.clone()).or_default().push((bi, 0));
+                    }
+                } else {
+                    push_block(bi, 0, &mut visited, &mut block_queue);
+                }
             }
-            if let Some(names) = extra.get(name.as_str()) {
+            if let Some(recv) = input.witness_receivers.get(name.as_str()) {
+                mark_desc_ty(recv, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
+            }
+            if let Some(names) = input.extra.get(name.as_str()) {
                 for n in names {
+                    mark_callback(n, &mut callback_checked, &mut builtins);
                     push_sym(n.clone(), &mut live, &mut queue);
                 }
             }
             continue;
         }
+        if let Some(id) = pending_descs.pop() {
+            if let Some(blks) = waiting_desc.remove(&id) {
+                let class_ok = input.desc_classes.get(&id).is_none_or(|cls| {
+                    classes.iter().any(|live_c| (input.derives)(live_c, cls))
+                });
+                if class_ok {
+                    for (bi, b) in blks {
+                        push_block(bi, b, &mut visited, &mut block_queue);
+                    }
+                } else if let Some(cls) = input.desc_classes.get(&id) {
+                    waiting_class.entry(cls.clone()).or_default().extend(blks);
+                }
+            }
+            continue;
+        }
         if let Some(class) = pending_classes.pop() {
+            if let Some(base) = crate::own::table::native_base(&class) {
+                (input.collect_builtins)(&base, &mut builtins);
+            }
+            if let Some(blks) = waiting_exact_class.remove(&class) {
+                for (bi, b) in blks {
+                    push_block(bi, b, &mut visited, &mut block_queue);
+                }
+            }
+            if boxed_class_bases.iter().any(|base| (input.derives)(&class, base))
+                && let Some(&id) = input.desc_ids.get(&Ty::Class(class.clone()))
+            {
+                mark_desc_id(id, &mut live_descs, &mut pending_descs);
+            }
             let woken_keys: Vec<String> = waiting_class
                 .keys()
-                .filter(|k| derives(&class, k))
+                .filter(|k| (input.derives)(&class, k))
                 .cloned()
                 .collect();
             for k in woken_keys {
@@ -933,7 +1341,7 @@ pub fn reachable_bodies(
                 }
             }
             for (base, slot) in &vslots {
-                if let Some(sym) = dispatch(&class, base, *slot) {
+                if let Some(sym) = (input.dispatch)(&class, base, *slot) {
                     push_sym(sym.trim_start_matches('@').to_string(), &mut live, &mut queue);
                 }
             }
@@ -941,17 +1349,29 @@ pub fn reachable_bodies(
         }
         let Some((base, slot)) = pending_vslots.pop() else { break };
         for class in &classes {
-            if let Some(sym) = dispatch(class, &base, slot) {
+            if let Some(sym) = (input.dispatch)(class, &base, slot) {
                 push_sym(sym.trim_start_matches('@').to_string(), &mut live, &mut queue);
             }
         }
     }
-    Reached { bodies: live, classes, globals: live_globals }
+    // Bodies with `requires_class` whose entry block was never reached are dead.
+    for (bi, body) in bodies.iter().enumerate() {
+        if body.requires_class.is_some() && !visited[bi].first().copied().unwrap_or(false) {
+            live.remove(body.name.trim_start_matches('@'));
+        }
+    }
+    Reached { bodies: live, classes, globals: live_globals, builtins, descs: live_descs }
 }
 
-/// If `cond` is a local whose last definition in `blk` is an `IsInstance` or
-/// `DescIs(Class)` test, return the tested class name.
-fn block_class_guard<'a>(blk: &'a Block, cond: &Operand) -> Option<&'a str> {
+enum BlockGuard<'a> {
+    Class(&'a str),
+    ExactClass(&'a str),
+    DescExact(&'a Ty),
+}
+
+/// If `cond` is a local whose last definition in `blk` is a guard test whose
+/// truth can be decided from whole-program reachability, return that guard.
+fn block_guard<'a>(blk: &'a Block, cond: &Operand) -> Option<BlockGuard<'a>> {
     let target = cond.local()?;
     for st in blk.stmts.iter().rev() {
         let StmtKind::Assign(Place::Local(l), rv) = &st.kind else { continue };
@@ -959,8 +1379,10 @@ fn block_class_guard<'a>(blk: &'a Block, cond: &Operand) -> Option<&'a str> {
             continue;
         }
         return match rv {
-            RValue::IsInstance { class, .. } => Some(class.as_str()),
-            RValue::DescIs { ask: DescAsk::Class(class), .. } => Some(class.as_str()),
+            RValue::IsInstance { class, .. } => Some(BlockGuard::Class(class.as_str())),
+            RValue::DescIs { ask: DescAsk::Class(class), .. } => Some(BlockGuard::Class(class.as_str())),
+            RValue::IsExactClass { class, .. } => Some(BlockGuard::ExactClass(class.as_str())),
+            RValue::DescIs { ask: DescAsk::Exact(ty), .. } => Some(BlockGuard::DescExact(ty)),
             _ => None,
         };
     }
@@ -1021,16 +1443,22 @@ fn block_is_desc_id(blk: &Block, scrutinee: &Operand) -> bool {
 pub fn prune_dead_guards(
     bodies: &mut [Body],
     live: &Reached,
+    desc_ids: &HashMap<Ty, i64>,
     desc_classes: &HashMap<i64, String>,
     derives: &dyn Fn(&str, &str) -> bool,
 ) {
     let class_live = |k: &str| live.classes.iter().any(|c| derives(c, k));
+    let desc_exact_live = |ty: &Ty| {
+        desc_ids.get(ty).is_some_and(|id| {
+            live.descs.contains(id) && desc_classes.get(id).is_none_or(|cls| class_live(cls))
+        })
+    };
     for body in bodies.iter_mut() {
         let mut folded_branch = false;
-        // Identify dead pure local chains feeding unread globals in entry/worker
-        // bodies (before RC inserts Dup/Drop) as well as bare static closures.
+        // Identify dead pure local chains feeding unread globals in entry/worker/
+        // lazy_init bodies (before RC inserts Dup/Drop) as well as bare static closures.
         let mut dead_stmts: HashSet<(BlockId, usize)> = HashSet::default();
-        if body.is_entry || body.is_worker {
+        if body.is_entry || body.is_worker || body.lazy_init {
             let mut use_count: Vec<u32> = vec![0; body.locals.len()];
             let mut def_loc: Vec<Option<(BlockId, usize)>> = vec![None; body.locals.len()];
             let mut def_count: Vec<u32> = vec![0; body.locals.len()];
@@ -1107,19 +1535,19 @@ pub fn prune_dead_guards(
             for (b, blk) in body.blocks.iter().enumerate() {
                 let b = b as BlockId;
                 for (i, st) in blk.stmts.iter().enumerate() {
+                    if body.is_entry
+                        && let StmtKind::Eval(RValue::Call { func: Callee::Static(cname), .. }) = &st.kind
+                        && !live.bodies.contains(cname.trim_start_matches('@'))
+                    {
+                        dead_stmts.insert((b, i));
+                        continue;
+                    }
                     let StmtKind::Assign(Place::Global(g), rv) = &st.kind else { continue };
                     if live.globals.contains(g) {
                         continue;
                     }
                     let mut chain = Vec::new();
-                    let pure = match rv {
-                        RValue::Closure { kind: ClosureKind::Static, env, .. } if env.is_empty() => true,
-                        RValue::Use(Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src))) => {
-                            is_pure_local(*src, &mut chain)
-                        }
-                        _ => false,
-                    };
-                    if pure {
+                    if is_pure_global_rhs(rv, &is_pure_local, &mut chain) {
                         dead_stmts.insert((b, i));
                         dead_stmts.extend(chain);
                     }
@@ -1136,19 +1564,43 @@ pub fn prune_dead_guards(
                     keep
                 });
             }
+            // Drop void calls to pruned `lazy_init` / `requires_class` helpers.
+            blk.stmts.retain(|st| {
+                !matches!(
+                    &st.kind,
+                    StmtKind::Eval(RValue::Call { func: Callee::Static(cname), .. })
+                        if !live.bodies.contains(cname.trim_start_matches('@'))
+                )
+            });
+            if let Term::Call { func: Callee::Static(cname), ret, dest: None, .. } = &blk.term
+                && !live.bodies.contains(cname.trim_start_matches('@'))
+            {
+                blk.term = Term::Goto(*ret);
+                folded_branch = true;
+                continue;
+            }
             let dead_guard = if let Term::If { cond, .. } = &blk.term {
-                block_class_guard(blk, cond).is_some_and(|k| !class_live(k))
+                block_guard(blk, cond).is_some_and(|g| match g {
+                    BlockGuard::Class(k) => !class_live(k),
+                    BlockGuard::ExactClass(k) => !live.classes.contains(k),
+                    BlockGuard::DescExact(ty) => !desc_exact_live(ty),
+                })
             } else {
                 false
             };
             let is_desc = matches!(&blk.term, Term::Switch { scrutinee, .. } if block_is_desc_id(blk, scrutinee));
             for st in &mut blk.stmts {
-                if let StmtKind::Assign(_, rv) = &mut st.kind
-                    && let RValue::IsInstance { class, .. }
-                    | RValue::DescIs { ask: DescAsk::Class(class), .. } = rv
-                    && !class_live(class)
-                {
-                    *rv = RValue::Use(Operand::Const(Const::Bool(false)));
+                if let StmtKind::Assign(_, rv) = &mut st.kind {
+                    let dead = match rv {
+                        RValue::IsInstance { class, .. }
+                        | RValue::DescIs { ask: DescAsk::Class(class), .. } => !class_live(class),
+                        RValue::IsExactClass { class, .. } => !live.classes.contains(class),
+                        RValue::DescIs { ask: DescAsk::Exact(ty), .. } => !desc_exact_live(ty),
+                        _ => false,
+                    };
+                    if dead {
+                        *rv = RValue::Use(Operand::Const(Const::Bool(false)));
+                    }
                 }
             }
             if dead_guard
@@ -1161,7 +1613,12 @@ pub fn prune_dead_guards(
             {
                 let before = arms.len();
                 arms.retain(|(c, _)| {
-                    !matches!(c, Const::Int(id) if desc_classes.get(id).is_some_and(|cls| !class_live(cls)))
+                    !matches!(
+                        c,
+                        Const::Int(id)
+                            if !live.descs.contains(id)
+                                || desc_classes.get(id).is_some_and(|cls| !class_live(cls))
+                    )
                 });
                 if arms.len() != before {
                     folded_branch = true;
@@ -1175,16 +1632,14 @@ pub fn prune_dead_guards(
 }
 
 /// What a program can reach: the bodies it can enter, the classes it can
-/// build, and the module globals live code reads.
-///
-/// The second is what decides which vtables the module carries. A class
-/// nothing constructs can be the dynamic type of no value, so its table is
-/// stored nowhere, compared against nothing, and every method under it is
-/// dead however many other classes derive from it.
+/// build, the module globals live code reads, the builtins it can construct,
+/// and the descriptor ids it can box.
 pub struct Reached {
     pub bodies: HashSet<String>,
     pub classes: HashSet<String>,
     pub globals: HashSet<String>,
+    pub builtins: HashSet<Ty>,
+    pub descs: HashSet<i64>,
 }
 
 /// The classes one body allocates.
@@ -1324,7 +1779,9 @@ fn rvalue_names(rv: &RValue, out: &mut Vec<String>, vcalls: &mut Vec<(String, u3
             out.push(func.trim_start_matches('@').to_string());
             operand_names(of, out);
         }
-        RValue::IsInstance { value, .. } | RValue::UnionTag { value, .. }
+        RValue::IsInstance { value, .. }
+        | RValue::IsExactClass { value, .. }
+        | RValue::UnionTag { value, .. }
         | RValue::DescIs { value, .. } | RValue::SumGet { value, .. }
         | RValue::SumRetag { value, .. } => {
             operand_names(value, out);
@@ -2098,6 +2555,10 @@ pub enum RValue {
     /// this is an identity test against the vtables of `C` and everything
     /// deriving from it, not a walk up a chain.
     IsInstance { value: Operand, base: String, class: String },
+    /// Exact dynamic class identity check (`obj->vtable == @vt.<class>`), used
+    /// by `x.constructor` dispatch so a constructed subclass does not keep its
+    /// unconstructed base class's constructor alive.
+    IsExactClass { value: Operand, base: String, class: String },
     /// The discriminant of a discriminated union, as the string it holds.
     ///
     /// Which member a union holds lives in the `kind` word of the header, next
@@ -2689,6 +3150,7 @@ impl std::fmt::Display for RValue {
             RValue::Len(o) => write!(f, "len {o}"),
             RValue::Member { of, func, slot, .. } => write!(f, "member {func}[{slot}] of {of}"),
             RValue::IsInstance { value, class, .. } => write!(f, "{value} instanceof {class}"),
+            RValue::IsExactClass { value, class, .. } => write!(f, "{value} exact {class}"),
             RValue::Closure { func, env, .. } => write!(f, "closure {func}[{}]", join(env)),
             RValue::NewCell(o) => write!(f, "cell {o}"),
             RValue::Box(o, t) => write!(f, "box {o} as {t}"),
@@ -2896,6 +3358,7 @@ pub(crate) fn rvalue_reads(rv: &RValue, op: &mut impl FnMut(&Operand)) {
         | RValue::Len(o)
         | RValue::Member { of: o, .. }
         | RValue::IsInstance { value: o, .. }
+        | RValue::IsExactClass { value: o, .. }
         | RValue::UnionTag { value: o, .. }
         | RValue::UnionIndex(o)
         | RValue::SumTag(o)
@@ -3302,6 +3765,7 @@ pub(crate) fn rvalue_operands_mut(rv: &mut RValue, op: &mut impl FnMut(&mut Oper
         | RValue::Len(o)
         | RValue::Member { of: o, .. }
         | RValue::IsInstance { value: o, .. }
+        | RValue::IsExactClass { value: o, .. }
         | RValue::UnionTag { value: o, .. }
         | RValue::UnionIndex(o)
         | RValue::SumTag(o)

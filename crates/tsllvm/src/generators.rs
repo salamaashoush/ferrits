@@ -571,6 +571,7 @@ fn rvalue(rv: &mut RValue, visit: &mut impl FnMut(&mut Place)) {
         | RValue::ToBits(o)
         | RValue::FromBits(o, _)
         | RValue::IsInstance { value: o, .. }
+        | RValue::IsExactClass { value: o, .. }
         | RValue::UnionTag { value: o, .. }
         | RValue::UnionIndex(o)
         | RValue::SumNew { value: o, .. }

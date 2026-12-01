@@ -1187,8 +1187,12 @@ fn prune_unreachable(
                 .push(sig.ll_name.trim_start_matches('@').to_string());
         }
     }
+    let mut witness_receivers: rustc_hash::FxHashMap<String, crate::ty::Ty> =
+        rustc_hash::FxHashMap::default();
     for (sym, table) in &b.witnesses {
-        let edges = extra.entry(sym.trim_start_matches('@').to_string()).or_default();
+        let key = sym.trim_start_matches('@').to_string();
+        witness_receivers.insert(key.clone(), table.receiver.clone());
+        let edges = extra.entry(key).or_default();
         edges.extend(table.value.iter().map(|n| n.trim_start_matches('@').to_string()));
         edges.extend(
             table
@@ -1212,8 +1216,13 @@ fn prune_unreachable(
             edges.push(dst.trim_start_matches('@').to_string());
         }
     }
-    let desc_classes: rustc_hash::FxHashMap<i64, String> = analysis
-        .described_ids()
+    let described = analysis.described_ids();
+    let desc_ids: rustc_hash::FxHashMap<crate::ty::Ty, i64> = described
+        .iter()
+        .enumerate()
+        .map(|(i, ty)| (ty.clone(), i as i64))
+        .collect();
+    let desc_classes: rustc_hash::FxHashMap<i64, String> = described
         .into_iter()
         .enumerate()
         .filter_map(|(i, ty)| match ty {
@@ -1221,6 +1230,116 @@ fn prune_unreachable(
             _ => None,
         })
         .collect();
+    let mut desc_roots: HashSet<i64> = HashSet::default();
+    for root_ty in [
+        crate::ty::Ty::Str,
+        crate::ty::Ty::Dict(std::sync::Arc::new(crate::ty::Ty::Unknown)),
+        crate::ty::Ty::Array(std::sync::Arc::new(crate::ty::Ty::Unknown)),
+    ] {
+        if let Some(&id) = desc_ids.get(&root_ty) {
+            desc_roots.insert(id);
+        }
+    }
+    for c in &class_roots {
+        if let Some(&id) = desc_ids.get(&crate::ty::Ty::Class(c.clone())) {
+            desc_roots.insert(id);
+        }
+    }
+    let global_tys: rustc_hash::FxHashMap<String, crate::ty::Ty> = b
+        .global_types()
+        .into_iter()
+        .collect();
+    let collect_builtins = |root: &crate::ty::Ty, out: &mut HashSet<crate::ty::Ty>| {
+        let mut stack: Vec<crate::ty::Ty> = vec![root.clone()];
+        let mut seen_shapes: HashSet<u32> = HashSet::default();
+        let mut seen_sums: HashSet<u32> = HashSet::default();
+        let mut seen_unions: HashSet<u32> = HashSet::default();
+        while let Some(ty) = stack.pop() {
+            let inner = ty.inner();
+            if crate::ty::builtin(inner).is_some() {
+                out.insert(inner.clone());
+                continue;
+            }
+            match inner {
+                crate::ty::Ty::Class(c) => {
+                    if let Some(base) = crate::own::table::native_base(c) {
+                        stack.push(base);
+                    }
+                }
+                crate::ty::Ty::Array(e)
+                | crate::ty::Ty::Dict(e)
+                | crate::ty::Ty::Set(e)
+                | crate::ty::Ty::Iter(e)
+                | crate::ty::Ty::Promise(e)
+                | crate::ty::Ty::AsyncGen(e)
+                | crate::ty::Ty::ReadableStream(e)
+                | crate::ty::Ty::StreamReader(e)
+                | crate::ty::Ty::StreamController(e)
+                | crate::ty::Ty::WritableStream(e)
+                | crate::ty::Ty::StreamWriter(e)
+                | crate::ty::Ty::TransformController(e)
+                | crate::ty::Ty::Statement(e)
+                | crate::ty::Ty::PgStatement(e)
+                | crate::ty::Ty::RowIter(e)
+                | crate::ty::Ty::Group(e)
+                | crate::ty::Ty::AsyncLocalStorage(e)
+                | crate::ty::Ty::PortEvent(e)
+                | crate::ty::Ty::Channel(e)
+                | crate::ty::Ty::TracingChannel(e)
+                | crate::ty::Ty::Awaitable(e) => stack.push((**e).clone()),
+                crate::ty::Ty::Map(k, v)
+                | crate::ty::Ty::TransformStream(k, v)
+                | crate::ty::Ty::Worker(k, v)
+                | crate::ty::Ty::MessageChannel(k, v)
+                | crate::ty::Ty::MessagePort(k, v) => {
+                    stack.push((**k).clone());
+                    stack.push((**v).clone());
+                }
+                crate::ty::Ty::Gen(y, r, n) => {
+                    stack.push((**y).clone());
+                    stack.push((**r).clone());
+                    stack.push((**n).clone());
+                }
+                crate::ty::Ty::Tuple(ts) => {
+                    for t in ts.iter() {
+                        stack.push(t.clone());
+                    }
+                }
+                crate::ty::Ty::Union(u) => {
+                    if seen_unions.insert(*u)
+                        && let Some(info) = analysis.unions.get(*u as usize)
+                    {
+                        for (_, owner) in &info.members {
+                            match owner {
+                                crate::mir::FieldOwner::Shape(s) => stack.push(crate::ty::Ty::Shape(*s)),
+                                crate::mir::FieldOwner::Class(c) => stack.push(crate::ty::Ty::Class(c.clone())),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                crate::ty::Ty::Sum(i) => {
+                    if seen_sums.insert(*i)
+                        && let Some(sum) = analysis.sums.get(*i as usize)
+                    {
+                        for m in &sum.members {
+                            stack.push(m.clone());
+                        }
+                    }
+                }
+                crate::ty::Ty::Shape(s) => {
+                    if seen_shapes.insert(*s)
+                        && let Some(sh) = analysis.shapes.get(*s as usize)
+                    {
+                        for f in &sh.fields {
+                            stack.push(f.ty.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
     let dispatch = |concrete: &str, base: &str, slot: u32| -> Option<String> {
         if !crate::infer::Infer::derives_from(analysis, concrete, base) {
             return None;
@@ -1234,10 +1353,23 @@ fn prune_unreachable(
         analysis.slot_impl(concrete, m)
     };
     let derives = |sub: &str, base: &str| crate::infer::Infer::derives_from(analysis, sub, base);
-    let live = mir::reachable_bodies(bodies, &roots, &class_roots, &extra, &desc_classes, &dispatch, &derives);
+    let reach_in = mir::ReachInput {
+        roots: &roots,
+        class_roots: &class_roots,
+        extra: &extra,
+        witness_receivers: &witness_receivers,
+        desc_ids: &desc_ids,
+        desc_classes: &desc_classes,
+        desc_roots: &desc_roots,
+        global_tys: &global_tys,
+        dispatch: &dispatch,
+        derives: &derives,
+        collect_builtins: &collect_builtins,
+    };
+    let live = mir::reachable_bodies(bodies, &reach_in);
     let before = bodies.len();
     bodies.retain(|b| live.bodies.contains(b.name.trim_start_matches('@')));
-    mir::prune_dead_guards(bodies, &live, &desc_classes, &derives);
+    mir::prune_dead_guards(bodies, &live, &desc_ids, &desc_classes, &derives);
     b.fn_thunks.retain(|k| wasm_thunks.contains(k) || live.bodies.contains(&format!("ts.{k}.thunk")));
     b.witnesses.retain(|sym, _| live.bodies.contains(sym.trim_start_matches('@')));
     b.views.retain(|view, _| live.bodies.contains(&format!("ts.view.{view}")));
@@ -1407,6 +1539,8 @@ fn build_via_mir(
     e.recasts = std::mem::take(&mut b.recasts);
     e.used_str_index = b.str_index_used;
     e.live_bodies = live.bodies;
+    e.live_builtins = Some(live.builtins);
+    e.live_descs = Some(live.descs);
     e.fast_math = fast_math;
     e.rc_check = rc_check;
     let tc = std::time::Instant::now();

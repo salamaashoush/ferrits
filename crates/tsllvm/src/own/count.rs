@@ -292,6 +292,7 @@ fn produces_owned(body: &Body, rv: &RValue) -> bool {
         | RValue::Cast { .. }
         | RValue::Integer { .. }
         | RValue::IsInstance { .. }
+        | RValue::IsExactClass { .. }
         | RValue::SumTag(_)
         | RValue::SumGet { .. }
         | RValue::SumRetag { .. }

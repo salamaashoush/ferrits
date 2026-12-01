@@ -1006,30 +1006,55 @@ impl<'a> Builder<'a> {
                 let (rv, made, r) = self.constructor_value(class, span)?;
                 return Ok(self.convert(rv, made, r, ty, repr));
             }
-            let out = self.temp(ty.clone(), repr);
-            let join = self.fresh();
-            let last = family.len() - 1;
-            for (i, k) in family.iter().enumerate() {
-                if i < last {
-                    let test = RValue::IsInstance { value: object.clone(), base: class.clone(), class: k.clone() };
+            let key = (class.clone(), ty.clone(), repr);
+            let helper = if let Some(name) = self.ctor_of_helpers.get(&key) {
+                name.clone()
+            } else {
+                let name = format!("ts.ctor_of.{}.{}", crate::build::sanitise(class), self.ctor_of_helpers.len());
+                let saved = self.swap_out();
+                self.body = Body::new(name.clone(), (ty.clone(), repr));
+                self.body.small = true;
+                let input = self.body.new_local(Ty::Class(class.clone()), Repr::F64, None);
+                self.body.params.push(input);
+                let entry = self.fresh();
+                self.start_entry(entry);
+                let recv = Operand::Copy(Place::Local(input));
+                let out = self.temp(ty.clone(), repr);
+                let join = self.fresh();
+                let mut res: R<()> = Ok(());
+                for k in &family {
+                    let test = RValue::IsExactClass { value: recv.clone(), base: class.clone(), class: k.clone() };
                     let hit = self.into_temp(test, Ty::Bool, Repr::Int);
                     let (yes, no) = (self.fresh(), self.fresh());
                     self.terminate(Term::If { cond: hit, then: yes, else_: no });
                     self.start(yes);
-                    let (rv, made, r) = self.constructor_value(k, span)?;
-                    let (rv, _, _) = self.convert(rv, made, r, ty, repr);
-                    self.emit(StmtKind::Assign(Place::Local(out), rv));
-                    self.terminate(Term::Goto(join));
+                    match self.constructor_value(k, span) {
+                        Ok((rv, made, r)) => {
+                            let (rv, _, _) = self.convert(rv, made, r, ty, repr);
+                            self.emit(StmtKind::Assign(Place::Local(out), rv));
+                            self.terminate(Term::Goto(join));
+                        }
+                        Err(e) => {
+                            res = Err(e);
+                            break;
+                        }
+                    }
                     self.start(no);
-                } else {
-                    let (rv, made, r) = self.constructor_value(k, span)?;
-                    let (rv, _, _) = self.convert(rv, made, r, ty, repr);
-                    self.emit(StmtKind::Assign(Place::Local(out), rv));
-                    self.terminate(Term::Goto(join));
                 }
-            }
-            self.start(join);
-            return Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty.clone(), repr));
+                if res.is_ok() {
+                    self.terminate(Term::Unreachable);
+                    self.start(join);
+                    self.terminate(Term::Return(Some(Operand::Copy(Place::Local(out)))));
+                }
+                let built = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+                self.swap_in(saved);
+                res?;
+                self.extra.push(built);
+                self.ctor_of_helpers.insert(key, name.clone());
+                name
+            };
+            let call = self.user_call(helper, vec![object], ty.clone(), repr);
+            return Ok((call, ty.clone(), repr));
         }
         let stop = self.rt_call("ts_constructor_unbuilt", vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(stop));

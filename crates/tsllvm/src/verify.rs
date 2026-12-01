@@ -313,6 +313,7 @@ fn check_rvalue(body: &Body, rv: &RValue, n: LocalId, at: &str, p: &mut Vec<Prob
         | RValue::Len(o)
         | RValue::Member { of: o, .. }
         | RValue::IsInstance { value: o, .. }
+        | RValue::IsExactClass { value: o, .. }
         | RValue::UnionTag { value: o, .. }
         | RValue::UnionIndex(o)
         | RValue::SumTag(o)
@@ -509,6 +510,7 @@ fn reads_of_rvalue(rv: &RValue, op: &mut impl FnMut(&Operand)) {
         | RValue::Len(o)
         | RValue::Member { of: o, .. }
         | RValue::IsInstance { value: o, .. }
+        | RValue::IsExactClass { value: o, .. }
         | RValue::UnionTag { value: o, .. }
         | RValue::UnionIndex(o)
         | RValue::SumTag(o)

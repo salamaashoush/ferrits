@@ -1707,6 +1707,7 @@ impl<'a> Builder<'a> {
             let saved = self.swap_out();
             self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
             self.body.small = true;
+            self.body.requires_class = Some(class.to_string());
             let input = self.body.new_local(Ty::Class(class.to_string()), Repr::F64, None);
             self.body.params.push(input);
             let entry = self.fresh();

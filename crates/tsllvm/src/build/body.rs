@@ -26,13 +26,16 @@ impl<'a> Builder<'a> {
         }
         for f in self.code_files() {
             self.file = f;
+            let lazy_lib = self.is_pure_node_lib(f);
             let body = &self.graph.unit(f).program.body;
             for stmt in crate::loader::top_level(body) {
                 let Some(Statement::VariableDeclaration(decl)) = stmt.as_stmt() else { continue };
                 for d in &decl.declarations {
                     let BindingPattern::BindingIdentifier(id) = &d.id else { continue };
                     let Some(sym) = self.sym_of(id) else { continue };
-                    if !self.a.captured.contains(&sym) || self.globals.contains_key(&sym) {
+                    let exported = lazy_lib
+                        && self.a.exports.get(f as usize).is_some_and(|e| e.values().any(|ex| ex.var == Some(sym)));
+                    if (!self.a.captured.contains(&sym) && !exported) || self.globals.contains_key(&sym) {
                         continue;
                     }
                     if decl.kind == VariableDeclarationKind::Const
@@ -329,77 +332,156 @@ impl<'a> Builder<'a> {
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
     }
 
+    /// Whether `f` is an embedded `lib/node/` module whose top level consists
+    /// purely of declarations (no bare statements or static blocks), so its
+    /// top-level initialisers can be split into a demand-driven `lazy_init`
+    /// body and skipped when no live code reads any binding it initialises.
+    fn is_pure_node_lib(&self, f: FileId) -> bool {
+        let unit = self.graph.unit(f);
+        let node_dir = crate::runtime_dir().join("lib/node");
+        if !unit.path.starts_with(&node_dir) {
+            return false;
+        }
+        if self.a.wasm.iter().any(|w| w.importer == Some(f)) {
+            return false;
+        }
+        let pure_class = |c: &oxc_ast::ast::Class<'_>| {
+            c.body.body.iter().all(|el| !matches!(el, oxc_ast::ast::ClassElement::StaticBlock(_)))
+        };
+        let pure_var = |v: &oxc_ast::ast::VariableDeclaration<'_>| {
+            v.declarations.iter().all(|d| matches!(d.id, BindingPattern::BindingIdentifier(_)))
+        };
+        for top in crate::loader::top_level(&unit.program.body) {
+            if let Some((c, _)) = top.as_class() {
+                if !pure_class(c) {
+                    return false;
+                }
+                continue;
+            }
+            let Some(stmt) = top.as_stmt() else { continue };
+            match stmt {
+                Statement::ImportDeclaration(_)
+                | Statement::ExportNamedDeclaration(_)
+                | Statement::ExportFromDeclaration(_)
+                | Statement::ExportAllDeclaration(_)
+                | Statement::ExportDefaultDeclaration(_)
+                | Statement::FunctionDeclaration(_)
+                | Statement::TSTypeAliasDeclaration(_)
+                | Statement::TSInterfaceDeclaration(_)
+                | Statement::TSEnumDeclaration(_)
+                | Statement::TSNamespaceDeclaration(_)
+                | Statement::TSGlobalDeclaration(_)
+                | Statement::TSExternalModuleDeclaration(_) => {}
+                Statement::VariableDeclaration(v) if pure_var(v) => {}
+                Statement::ClassDeclaration(c) if pure_class(c) => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Emit the top-level statements of one file into `self.body`.
+    fn emit_file_top_level(&mut self, f: FileId) -> R<()> {
+        self.file = f;
+        self.instantiate_wasm_at(f)?;
+        let body = &self.graph.unit(f).program.body;
+        for top in crate::loader::top_level(body) {
+            // A class body is evaluated where it is written, and what that
+            // runs is its static initialisers.
+            if let Some((class, name)) = top.as_class() {
+                // A generic class runs its static initialisers once, into
+                // the instantiation that holds them for every other.
+                let home = || {
+                    let decl = self.a.generic_class_decls.get(f as usize)?.get(name)?;
+                    self.a.static_home.get(decl).cloned()
+                };
+                let Some(key) = self.class_key(name).cloned().or_else(home) else { continue };
+                if self.a.class_closures.get(&key).is_some_and(|local| local.global) {
+                    let (value, _, _) = self.constructor_definition(&key, class.span)?;
+                    self.emit(StmtKind::Assign(Place::Global(Self::constructor_global(&key)), value));
+                }
+                self.static_inits(class, &key, None)?;
+                continue;
+            }
+            // Declarations are emitted as their own bodies elsewhere.
+            let Some(stmt) = top.as_stmt() else { continue };
+            if matches!(
+                stmt,
+                Statement::ImportDeclaration(_)
+                    | Statement::ExportNamedDeclaration(_)
+                    | Statement::ExportFromDeclaration(_)
+                    | Statement::ExportAllDeclaration(_)
+                    | Statement::ExportDefaultDeclaration(_)
+                    | Statement::TSTypeAliasDeclaration(_)
+                    | Statement::TSInterfaceDeclaration(_)
+                    | Statement::TSEnumDeclaration(_)
+            ) {
+                continue;
+            }
+            // Use the checker's erasure rule for ordinary and ambient namespaces.
+            if matches!(stmt, Statement::TSNamespaceDeclaration(m) if crate::loader::namespace_is_erased(m))
+                || matches!(stmt, Statement::TSGlobalDeclaration(g) if g.declare)
+                || matches!(stmt, Statement::TSExternalModuleDeclaration(_))
+            {
+                continue;
+            }
+            // A scope is what a `using` disposes at the end of, and the
+            // top level of a module is not one this builder walks as a
+            // list: the statements come from several files and the
+            // declarations among them are emitted as bodies of their own.
+            // A block is, and wrapping the declaration in one is what says
+            // where the disposal belongs.
+            if crate::build::is_using(stmt) {
+                return err(
+                    self.file,
+                    stmt.span(),
+                    "`using` at the top level of a module is not built; put it in a \
+                     block, whose closing brace is then where it is disposed",
+                );
+            }
+            // A top-level declaration that was refused binds nothing, and
+            // the rest of its module reads what it would have bound; the
+            // next module is another program's worth of statements.
+            let mark = self.mark();
+            if let Err(e) = self.stmt(stmt) {
+                self.record(e);
+                self.rewind(mark);
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Every module body in `files`, in dependency order, into the body
     /// being built.
     fn top_level_statements(&mut self, files: &[FileId]) -> R<()> {
+        let split_node = self.body.is_entry && !self.a.target.browser;
         for f in files.iter().copied() {
-            self.file = f;
-            self.instantiate_wasm_at(f)?;
-            let body = &self.graph.unit(f).program.body;
-            for top in crate::loader::top_level(body) {
-                // A class body is evaluated where it is written, and what that
-                // runs is its static initialisers.
-                if let Some((class, name)) = top.as_class() {
-                    // A generic class runs its static initialisers once, into
-                    // the instantiation that holds them for every other.
-                    let home = || {
-                        let decl = self.a.generic_class_decls.get(f as usize)?.get(name)?;
-                        self.a.static_home.get(decl).cloned()
-                    };
-                    let Some(key) = self.class_key(name).cloned().or_else(home) else { continue };
-                    if self.a.class_closures.get(&key).is_some_and(|local| local.global) {
-                        let (value, _, _) = self.constructor_definition(&key, class.span)?;
-                        self.emit(StmtKind::Assign(Place::Global(Self::constructor_global(&key)), value));
-                    }
-                    self.static_inits(class, &key, None)?;
-                    continue;
+            if split_node && self.is_pure_node_lib(f) {
+                let init_name = format!("ts.init.node.{f}");
+                let saved = self.swap_out();
+                self.body = Body::new(init_name.clone(), (Ty::Void, Repr::Int));
+                self.body.lazy_init = true;
+                let entry = self.fresh();
+                self.start_entry(entry);
+                let res = self.emit_file_top_level(f);
+                let empty = self.body.blocks.len() == 1
+                    && self.body.blocks[0].stmts.is_empty()
+                    && !self.dead;
+                if !self.dead {
+                    self.terminate(Term::Return(None));
                 }
-                // Declarations are emitted as their own bodies elsewhere.
-                let Some(stmt) = top.as_stmt() else { continue };
-                if matches!(
-                    stmt,
-                    Statement::ImportDeclaration(_)
-                        | Statement::ExportNamedDeclaration(_)
-                        | Statement::ExportFromDeclaration(_)
-                        | Statement::ExportAllDeclaration(_)
-                        | Statement::ExportDefaultDeclaration(_)
-                        | Statement::TSTypeAliasDeclaration(_)
-                        | Statement::TSInterfaceDeclaration(_)
-                        | Statement::TSEnumDeclaration(_)
-                ) {
-                    continue;
+                let built = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+                self.swap_in(saved);
+                res?;
+                if !empty {
+                    self.extra.push(built);
+                    let call = self.user_call(init_name, vec![], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(call));
                 }
-                // Use the checker's erasure rule for ordinary and ambient namespaces.
-                if matches!(stmt, Statement::TSNamespaceDeclaration(m) if crate::loader::namespace_is_erased(m))
-                    || matches!(stmt, Statement::TSGlobalDeclaration(g) if g.declare)
-                    || matches!(stmt, Statement::TSExternalModuleDeclaration(_))
-                {
-                    continue;
-                }
-                // A scope is what a `using` disposes at the end of, and the
-                // top level of a module is not one this builder walks as a
-                // list: the statements come from several files and the
-                // declarations among them are emitted as bodies of their own.
-                // A block is, and wrapping the declaration in one is what says
-                // where the disposal belongs.
-                if crate::build::is_using(stmt) {
-                    return err(
-                        self.file,
-                        stmt.span(),
-                        "`using` at the top level of a module is not built; put it in a \
-                         block, whose closing brace is then where it is disposed",
-                    );
-                }
-                // A top-level declaration that was refused binds nothing, and
-                // the rest of its module reads what it would have bound; the
-                // next module is another program's worth of statements.
-                let mark = self.mark();
-                if let Err(e) = self.stmt(stmt) {
-                    self.record(e);
-                    self.rewind(mark);
-                    break;
-                }
+                continue;
             }
+            self.emit_file_top_level(f)?;
         }
         Ok(())
     }
