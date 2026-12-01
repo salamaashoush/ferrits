@@ -627,6 +627,39 @@ impl<'a> Builder<'a> {
         let _ty = self.node_ty(node);
         let _repr = self.node_repr(node);
         let prop = m.property.name.as_str();
+        // `x.constructor.name`: answer the runtime class name directly instead
+        // of materialising a callable constructor closure for every subclass.
+        if prop == "name"
+            && let Expression::StaticMemberExpression(inner) = m.object.without_parentheses()
+            && !inner.optional
+            && inner.property.name == "constructor"
+            && matches!(self.node_ty(inner.node_id()).inner(), Ty::Fn(_))
+        {
+            let recv_ty = if matches!(inner.object.without_parentheses(), Expression::ThisExpression(_)) {
+                self.body.self_class.clone().map(Ty::Class)
+            } else {
+                Some(self.node_ty(inner.object.node_id()))
+            };
+            if let Some(Ty::Class(class)) = recv_ty
+                && self.a.classes.contains_key(&class)
+                && crate::infer::Infer::native_of(self.a, &class).is_none()
+                && !self
+                    .a
+                    .data_member(&Ty::Class(class.clone()), "constructor")
+                    .is_some_and(|declared| matches!(declared.inner(), Ty::Fn(_)))
+                && self.a.class_values(&class).iter().all(|k| {
+                    !self.a.class_closures.contains_key(k)
+                        && self.a.classes.get(k).is_none_or(|ci| {
+                            ci.statics.iter().all(|f| f.name != "name")
+                                && !ci.static_getters.contains_key("name")
+                        })
+                })
+            {
+                let (rv, ot, or) = self.expr(&inner.object)?;
+                let object = self.materialise(rv, ot, or);
+                return Ok(self.constructor_name_of(object, &class, &_ty, _repr));
+            }
+        }
         if let Some(read) = self.field_through_downcast(m)? {
             return Ok(read);
         }
@@ -1062,6 +1095,65 @@ impl<'a> Builder<'a> {
         let dead = self.fresh();
         self.start(dead);
         Ok((RValue::Use(Operand::Const(Const::Undef)), ty.clone(), repr))
+    }
+
+    /// `x.constructor.name`: dispatch directly to the class's source name
+    /// without constructing callable constructor closures or adapters.
+    fn constructor_name_of(&mut self, object: Operand, class: &str, ty: &Ty, repr: Repr) -> (RValue, Ty, Repr) {
+        let depth = |k: &str| {
+            let mut n = 0usize;
+            let mut at = self.a.classes.get(k).and_then(|ci| ci.base.clone());
+            while let Some(b) = at {
+                n += 1;
+                at = self.a.classes.get(&b).and_then(|ci| ci.base.clone());
+            }
+            n
+        };
+        let mut family = self.a.class_values(class);
+        family.sort_by_key(|k| std::cmp::Reverse(depth(k)));
+        if family.len() <= 1 {
+            let js_name = self.class_js_name(class);
+            let id = self.intern(&js_name);
+            let rv = RValue::Use(Operand::Const(Const::Str(id)));
+            return self.convert(rv, Ty::Str, Repr::F64, ty, repr);
+        }
+        let helper = if let Some(name) = self.ctor_name_helpers.get(class) {
+            name.clone()
+        } else {
+            let name = format!("ts.ctor_name.{}.{}", crate::build::sanitise(class), self.ctor_name_helpers.len());
+            let saved = self.swap_out();
+            self.body = Body::new(name.clone(), (Ty::Str, Repr::F64));
+            self.body.small = true;
+            let input = self.body.new_local(Ty::Class(class.to_string()), Repr::F64, None);
+            self.body.params.push(input);
+            let entry = self.fresh();
+            self.start_entry(entry);
+            let recv = Operand::Copy(Place::Local(input));
+            let out = self.temp(Ty::Str, Repr::F64);
+            let join = self.fresh();
+            for k in &family {
+                let test = RValue::IsExactClass { value: recv.clone(), base: class.to_string(), class: k.clone() };
+                let hit = self.into_temp(test, Ty::Bool, Repr::Int);
+                let (yes, no) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: hit, then: yes, else_: no });
+                self.start(yes);
+                let js_name = self.class_js_name(k);
+                let id = self.intern(&js_name);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Str(id)))));
+                self.terminate(Term::Goto(join));
+                self.start(no);
+            }
+            self.terminate(Term::Unreachable);
+            self.start(join);
+            self.terminate(Term::Return(Some(Operand::Copy(Place::Local(out)))));
+            let built = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+            self.swap_in(saved);
+            self.extra.push(built);
+            self.ctor_name_helpers.insert(class.to_string(), name.clone());
+            name
+        };
+        let call = self.user_call(helper, vec![object], Ty::Str, Repr::F64);
+        self.convert(call, Ty::Str, Repr::F64, ty, repr)
     }
 
     /// A property of a function as a program reads it: the entry of that

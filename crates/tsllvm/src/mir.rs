@@ -543,7 +543,7 @@ pub struct ReachInput<'a> {
     pub roots: &'a std::collections::BTreeSet<String>,
     pub class_roots: &'a std::collections::BTreeSet<String>,
     pub extra: &'a HashMap<String, Vec<String>>,
-    pub witness_receivers: &'a HashMap<String, Ty>,
+    pub witnesses: &'a std::collections::BTreeMap<String, WitnessTable>,
     pub desc_ids: &'a HashMap<Ty, i64>,
     pub desc_classes: &'a HashMap<i64, String>,
     pub desc_roots: &'a HashSet<i64>,
@@ -920,6 +920,62 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
     };
 
     let mut woken_stmts: Vec<(usize, BlockId, usize)> = Vec::new();
+    let mut live_witness_syms: Vec<String> = Vec::new();
+    let mut live_witnesses_by_view: HashMap<u32, Vec<String>> = HashMap::default();
+    let mut live_bound_slots: HashSet<(Option<u32>, u32)> = HashSet::default();
+    let mut iface_value_live = false;
+    let wake_witness_slot = |sym: &str,
+                             slot: u32,
+                             live: &mut HashSet<String>,
+                             queue: &mut Vec<String>| {
+        let Some(table) = input.witnesses.get(sym) else { return };
+        let idx = slot as usize;
+        let entry = if idx < table.entries.len() {
+            table.entries.get(idx).and_then(|e| e.as_deref())
+        } else {
+            table.properties.get(idx - table.entries.len()).and_then(|e| e.as_deref())
+        };
+        if let Some(name) = entry {
+            push_sym(name.trim_start_matches('@').to_string(), live, queue);
+        }
+    };
+    let note_callee_witness = |body: &Body,
+                               func: &Callee,
+                               iface_value_live: &mut bool,
+                               live_witness_syms: &[String],
+                               live_witnesses_by_view: &HashMap<u32, Vec<String>>,
+                               live_bound_slots: &mut HashSet<(Option<u32>, u32)>,
+                               live: &mut HashSet<String>,
+                               queue: &mut Vec<String>| {
+        match func {
+            Callee::Runtime(rt) if *rt == "ts_iface_value" && !*iface_value_live => {
+                *iface_value_live = true;
+                for sym in live_witness_syms {
+                    if let Some(val) = input.witnesses.get(sym.as_str()).and_then(|t| t.value.as_deref()) {
+                        push_sym(val.trim_start_matches('@').to_string(), live, queue);
+                    }
+                }
+            }
+            Callee::Bound { witness, slot } => {
+                let view = operand_ty_of(body, witness, input.global_tys)
+                    .and_then(|t| match t.inner() { Ty::Iface(v) => Some(*v), _ => None });
+                if live_bound_slots.insert((view, *slot)) {
+                    if let Some(v) = view {
+                        if let Some(syms) = live_witnesses_by_view.get(&v) {
+                            for sym in syms {
+                                wake_witness_slot(sym, *slot, live, queue);
+                            }
+                        }
+                    } else {
+                        for sym in live_witness_syms {
+                            wake_witness_slot(sym, *slot, live, queue);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    };
     let wake_global = |g: &str,
                        live_globals: &mut HashSet<String>,
                        waiting_global: &mut HashMap<String, Vec<(usize, BlockId, usize)>>,
@@ -998,6 +1054,16 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                         }
                     }
                     RValue::Call { func, args } => {
+                        note_callee_witness(
+                            body,
+                            func,
+                            &mut iface_value_live,
+                            &live_witness_syms,
+                            &live_witnesses_by_view,
+                            &mut live_bound_slots,
+                            &mut live,
+                            &mut queue,
+                        );
                         for o in args {
                             scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
                         }
@@ -1132,6 +1198,16 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                         push_block(bi, *ret, &mut visited, &mut block_queue);
                         deferred_lazy_call = true;
                     } else {
+                        note_callee_witness(
+                            body,
+                            func,
+                            &mut iface_value_live,
+                            &live_witness_syms,
+                            &live_witnesses_by_view,
+                            &mut live_bound_slots,
+                            &mut live,
+                            &mut queue,
+                        );
                         callee_names(func, &mut names, &mut vcs);
                         callee_global_reads(func, &mut greads);
                         for a in args {
@@ -1288,8 +1364,26 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                     push_block(bi, 0, &mut visited, &mut block_queue);
                 }
             }
-            if let Some(recv) = input.witness_receivers.get(name.as_str()) {
-                mark_desc_ty(recv, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
+            if let Some(table) = input.witnesses.get(name.as_str()) {
+                mark_desc_ty(&table.receiver, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
+                live_witness_syms.push(name.clone());
+                if let Some(v) = table.view {
+                    live_witnesses_by_view.entry(v).or_default().push(name.clone());
+                }
+                if iface_value_live
+                    && let Some(val) = table.value.as_deref()
+                {
+                    push_sym(val.trim_start_matches('@').to_string(), &mut live, &mut queue);
+                }
+                let slots: Vec<u32> = live_bound_slots
+                    .iter()
+                    .filter_map(|&(opt_v, slot)| {
+                        (opt_v.is_none() || opt_v == table.view).then_some(slot)
+                    })
+                    .collect();
+                for slot in slots {
+                    wake_witness_slot(&name, slot, &mut live, &mut queue);
+                }
             }
             if let Some(names) = input.extra.get(name.as_str()) {
                 for n in names {

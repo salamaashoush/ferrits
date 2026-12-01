@@ -1200,22 +1200,6 @@ fn prune_unreachable(
                 .push(sig.ll_name.trim_start_matches('@').to_string());
         }
     }
-    let mut witness_receivers: rustc_hash::FxHashMap<String, crate::ty::Ty> =
-        rustc_hash::FxHashMap::default();
-    for (sym, table) in &b.witnesses {
-        let key = sym.trim_start_matches('@').to_string();
-        witness_receivers.insert(key.clone(), table.receiver.clone());
-        let edges = extra.entry(key).or_default();
-        edges.extend(table.value.iter().map(|n| n.trim_start_matches('@').to_string()));
-        edges.extend(
-            table
-                .entries
-                .iter()
-                .chain(&table.properties)
-                .flatten()
-                .map(|n| n.trim_start_matches('@').to_string()),
-        );
-    }
     for (view, arms) in &b.views {
         let edges = extra.entry(format!("ts.view.{view}")).or_default();
         edges.push(crate::mir::absent_witness(*view));
@@ -1370,7 +1354,7 @@ fn prune_unreachable(
         roots: &roots,
         class_roots: &class_roots,
         extra: &extra,
-        witness_receivers: &witness_receivers,
+        witnesses: &b.witnesses,
         desc_ids: &desc_ids,
         desc_classes: &desc_classes,
         desc_roots: &desc_roots,
@@ -1385,6 +1369,20 @@ fn prune_unreachable(
     mir::prune_dead_guards(bodies, &live, &desc_ids, &desc_classes, &derives);
     b.fn_thunks.retain(|k| wasm_thunks.contains(k) || live.bodies.contains(&format!("ts.{k}.thunk")));
     b.witnesses.retain(|sym, _| live.bodies.contains(sym.trim_start_matches('@')));
+    for table in b.witnesses.values_mut() {
+        if let Some(v) = &table.value
+            && !live.bodies.contains(v.trim_start_matches('@'))
+        {
+            table.value = None;
+        }
+        for slot in table.entries.iter_mut().chain(&mut table.properties) {
+            if let Some(n) = slot
+                && !live.bodies.contains(n.trim_start_matches('@'))
+            {
+                *slot = None;
+            }
+        }
+    }
     b.views.retain(|view, _| live.bodies.contains(&format!("ts.view.{view}")));
     b.recasts.retain(|(from, to), _| live.bodies.contains(&format!("ts.recast.{from}.{to}")));
     if phase {

@@ -535,6 +535,8 @@ pub struct Builder<'a> {
     instance_props_reader: Option<String>,
     /// Outlined `x.constructor` dispatchers per polymorphic base class and result type.
     ctor_of_helpers: HashMap<(String, Ty, Repr), String>,
+    /// Outlined `x.constructor.name` dispatchers per polymorphic base class.
+    ctor_name_helpers: HashMap<String, String>,
     /// The family the next lambda built is a member of: see `Family`.
     family: Option<std::rc::Rc<Family>>,
     /// The cells made for bindings a closure captured above their
