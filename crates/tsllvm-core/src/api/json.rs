@@ -40,6 +40,14 @@ pub fn holder_callback() -> Ty {
     Ty::Fn(Arc::new(f))
 }
 
+/// Reviver callback carrying ES2026's third `context: { source?: string }`
+/// parameter, accepting 0, 1, 2, or 3 parameters.
+pub fn holder_callback_with_ctx(ctx_shape: u32) -> Ty {
+    let mut f = crate::ty::FnTy::new(vec![Ty::Str, Ty::Unknown, Ty::Shape(ctx_shape)], Ty::Unknown);
+    f.this_param = Some(Arc::new(Ty::Unknown));
+    Ty::Fn(Arc::new(f))
+}
+
 fn reviver_params(_: &[Ty], _: &[Ty], _: Option<&Ty>) -> Vec<Ty> {
     vec![Ty::Str, holder_callback()]
 }

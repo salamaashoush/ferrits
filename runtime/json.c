@@ -1049,6 +1049,8 @@ void ts_json_at(void *w, int64_t index) {
 typedef struct {
   // The `TsArray` or `TsMap` being filled.
   void *box;
+  // Parallel source tree container when parsing for a reviver with context.
+  void *src_box;
   // The property name read but not yet stored, which is the one thing a
   // half-built object holds that is not in the box.
   TsString *key;
@@ -1084,9 +1086,11 @@ static void json_release(JsonR *r) {
     JsonFrame *f = &r->st[i];
     if (f->is_obj) {
       ts_map_drop(f->box);
+      if (f->src_box) ts_map_drop(f->src_box);
       if (f->key) ts_str_drop(f->key);
     } else {
       ts_array_drop(f->box);
+      if (f->src_box) ts_array_drop(f->src_box);
     }
   }
   r->n = 0;
@@ -1664,6 +1668,7 @@ static void json_push(JsonR *r, void *box, int is_obj) {
     r->cap = cap;
   }
   r->st[r->n].box = box;
+  r->st[r->n].src_box = NULL;
   r->st[r->n].key = NULL;
   r->st[r->n].is_obj = is_obj;
   r->n++;
@@ -1873,6 +1878,226 @@ static void *json_parse_with(TsString *text, jmp_buf *bail, char *err,
 
 void *ts_json_parse(TsString *text) {
   return json_parse_with(text, NULL, NULL, 0);
+}
+
+static void *json_src_slice(const char *start, const char *end) {
+  int64_t len = end - start;
+  char *b = tsi_bump_k((size_t)len + 1, TS_K_STR_DATA);
+  if (len > 0) memcpy(b, start, (size_t)len);
+  b[len] = '\0';
+  return tsi_unknown(tsi_str_alloc(b, len), TSI_UNK_STR);
+}
+
+// Parse JSON while recording the exact source text slice of every primitive
+// token into a parallel unknown tree (ES2026 `JSON.parse` reviver context).
+// Returns a 2-element unknown array `[root_value, root_source_tree]`.
+TsArray *ts_json_parse_sources(TsString *text) {
+  if (!tsi_unknown_ready()) {
+    trap("the `unknown` encoding was never handed over: `ts_json_parse_sources` needs "
+         "`Flag::UNKNOWN` in `crates/tsllvm-core/src/rt/json.rs`");
+  }
+  JsonR r;
+  r.base = tsi_bytes(text);
+  r.p = r.base;
+  r.end = r.base + text->len;
+  r.src = text;
+  r.st = r.small;
+  r.n = 0;
+  r.cap = (int64_t)(sizeof r.small / sizeof r.small[0]);
+  r.bail = NULL;
+  r.bail_msg = NULL;
+  r.bail_cap = 0;
+
+  const char *p = r.p;
+  const char *const end = r.end;
+#define JSRC_ENTER() (r.p = p)
+#define JSRC_LEAVE() (p = r.p)
+#define JSRC_SKIP() do { while (p < end && json_ws(*p)) p++; } while (0)
+
+  JSRC_SKIP();
+  if (p == end) {
+    r.p = p;
+    json_fail(&r, "Unexpected end of JSON input");
+  }
+
+  void *value = NULL;
+  void *src_val = NULL;
+  int have = 0;
+  for (;;) {
+    if (!have) {
+      JSRC_SKIP();
+      if (p == end) {
+        r.p = p;
+        json_fail(&r, "Unexpected end of JSON input");
+      }
+      const char *tok_start = p;
+      char c = *p;
+      if (c == '{') {
+        p++;
+        JSRC_ENTER();
+        json_push(&r, ts_map_new(1, NULL, tsi_unknown_ops), 1);
+        r.st[r.n - 1].src_box = ts_map_new(1, NULL, tsi_unknown_ops);
+        JSRC_SKIP();
+        if (p < end && *p == '}') {
+          p++;
+          r.n--;
+          value = tsi_unknown(r.st[r.n].box, TSI_UNK_REC);
+          src_val = tsi_unknown(r.st[r.n].src_box, TSI_UNK_REC);
+          have = 1;
+        } else {
+          JSRC_ENTER();
+          json_member(&r, "Expected property name or '}' in JSON");
+          JSRC_LEAVE();
+          continue;
+        }
+      } else if (c == '[') {
+        p++;
+        JSRC_ENTER();
+        json_push(&r, ts_array_new(TS_PTR, 0, tsi_unknown_ops), 0);
+        r.st[r.n - 1].src_box = ts_array_new(TS_PTR, 0, tsi_unknown_ops);
+        JSRC_SKIP();
+        if (p < end && *p == ']') {
+          p++;
+          r.n--;
+          value = tsi_unknown(r.st[r.n].box, TSI_UNK_ARR);
+          src_val = tsi_unknown(r.st[r.n].src_box, TSI_UNK_ARR);
+          have = 1;
+        } else {
+          continue;
+        }
+      } else if (c == '"') {
+        JSRC_ENTER();
+        value = tsi_unknown(json_string(&r, 0), TSI_UNK_STR);
+        JSRC_LEAVE();
+        src_val = json_src_slice(tok_start, p);
+        have = 1;
+      } else if (c == '-' || (c >= '0' && c <= '9')) {
+        JSRC_ENTER();
+        double v = json_number(&r);
+        JSRC_LEAVE();
+        value = tsi_num_put(v, tsi_unknown_tag[TSI_UNK_NUM]);
+        src_val = json_src_slice(tok_start, p);
+        have = 1;
+      } else if (c == 't') {
+        JSRC_ENTER();
+        json_word(&r, "true", 4);
+        JSRC_LEAVE();
+        value = tsi_unknown(tsi_unknown_true, TSI_UNK_BOOL);
+        src_val = json_src_slice(tok_start, p);
+        have = 1;
+      } else if (c == 'f') {
+        JSRC_ENTER();
+        json_word(&r, "false", 5);
+        JSRC_LEAVE();
+        value = tsi_unknown(tsi_unknown_false, TSI_UNK_BOOL);
+        src_val = json_src_slice(tok_start, p);
+        have = 1;
+      } else if (c == 'n') {
+        JSRC_ENTER();
+        json_word(&r, "null", 4);
+        JSRC_LEAVE();
+        value = tsi_unknown(tsi_null, TSI_UNK_NULL);
+        src_val = json_src_slice(tok_start, p);
+        have = 1;
+      } else {
+        r.p = p;
+        json_token(&r, p);
+      }
+    }
+
+    if (r.n == 0) break;
+    JsonFrame *f = &r.st[r.n - 1];
+    if (f->is_obj) {
+      uint64_t *slot = ts_map_insert(f->box, 0, f->key);
+      memcpy(slot, &value, sizeof value);
+      uint64_t *sslot = ts_map_insert(f->src_box, 0, f->key);
+      memcpy(sslot, &src_val, sizeof src_val);
+      ts_str_drop(f->key);
+      f->key = NULL;
+      JSRC_SKIP();
+      if (p < end && *p == ',') {
+        p++;
+        JSRC_SKIP();
+        JSRC_ENTER();
+        json_member(&r, "Expected double-quoted property name in JSON");
+        JSRC_LEAVE();
+        have = 0;
+        continue;
+      }
+      if (p == end || *p != '}') {
+        r.p = p;
+        json_at(&r, p, "Expected ',' or '}' after property value in JSON");
+      }
+      p++;
+      value = tsi_unknown(f->box, TSI_UNK_REC);
+      src_val = tsi_unknown(f->src_box, TSI_UNK_REC);
+    } else {
+      memcpy(ts_array_push_slot(f->box), &value, sizeof value);
+      memcpy(ts_array_push_slot(f->src_box), &src_val, sizeof src_val);
+      JSRC_SKIP();
+      if (p < end && *p == ',') {
+        p++;
+        have = 0;
+        continue;
+      }
+      if (p == end || *p != ']') {
+        r.p = p;
+        json_at(&r, p, "Expected ',' or ']' after array element in JSON");
+      }
+      p++;
+      value = tsi_unknown(f->box, TSI_UNK_ARR);
+      src_val = tsi_unknown(f->src_box, TSI_UNK_ARR);
+    }
+    r.n--;
+  }
+
+  r.p = p;
+  JSRC_SKIP();
+  if (p != end) {
+    tsi_unknown_ops->drop(value);
+    tsi_unknown_ops->drop(src_val);
+    r.p = p;
+    json_at(&r, p, "Unexpected non-whitespace character after JSON");
+  }
+  if (r.st != r.small) free(r.st);
+#undef JSRC_ENTER
+#undef JSRC_LEAVE
+#undef JSRC_SKIP
+
+  TsArray *pair = ts_array_new(TS_PTR, 2, tsi_unknown_ops);
+  ts_store_ptr(pair->data + 0 * TS_PTR, value);
+  ts_store_ptr(pair->data + 1 * TS_PTR, src_val);
+  return pair;
+}
+
+void *ts_json_src_at(void *src, int64_t idx) {
+  if (!src) return NULL;
+  if (((uintptr_t)src & 7u) != tsi_unknown_tag[TSI_UNK_ARR]) return NULL;
+  TsArray *a = (TsArray *)((uintptr_t)src & ~(uintptr_t)7u);
+  if (!a || idx < 0 || idx >= a->len) return NULL;
+  void *elem = ts_load_ptr(a->data + idx * TS_PTR);
+  if (elem) tsi_unknown_ops->dup(elem);
+  return elem;
+}
+
+void *ts_json_src_get(void *src, TsString *key) {
+  if (!src || !key) return NULL;
+  if (((uintptr_t)src & 7u) != tsi_unknown_tag[TSI_UNK_REC]) return NULL;
+  TsMap *m = (TsMap *)((uintptr_t)src & ~(uintptr_t)7u);
+  if (!m) return NULL;
+  uint64_t *slot = ts_map_slot(m, 0, key);
+  if (!slot) return NULL;
+  void *val = (void *)(uintptr_t)*slot;
+  if (val) tsi_unknown_ops->dup(val);
+  return val;
+}
+
+TsString *ts_json_src_str(void *src) {
+  if (!src) return NULL;
+  if (((uintptr_t)src & 7u) != tsi_unknown_tag[TSI_UNK_STR]) return NULL;
+  TsString *s = (TsString *)((uintptr_t)src & ~(uintptr_t)7u);
+  if (s) ts_str_dup(s);
+  return s;
 }
 
 // The same parse, answering rather than raising.

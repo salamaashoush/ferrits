@@ -8624,6 +8624,17 @@ impl<'a> Infer<'a> {
         self.intern_shape(vec![Field { optional: false, name: "cause".into(), ty: Ty::Unknown, repr: Repr::F64 }])
     }
 
+    pub(super) fn json_reviver_context_shape(&mut self) -> u32 {
+        let s = self.intern_shape(vec![Field {
+            optional: true,
+            name: "source".into(),
+            ty: Ty::Str.opt_with(crate::ty::Nullish::UNDEF),
+            repr: Repr::F64,
+        }]);
+        self.a.json_reviver_ctx_shape = Some(s);
+        s
+    }
+
     fn event_init_shape(&mut self) -> u32 {
         let flag = |name: &str| Field {
             optional: true,

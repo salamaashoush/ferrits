@@ -62,6 +62,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     // throws on anything that is not JSON, so it is the only member of this
     // table that can unwind.
     rt("ts_json_parse", "ptr", &["ptr"], Flag::UNKNOWN),
+    rt("ts_json_parse_sources", "ptr", &["ptr"], Flag::UNKNOWN),
+    rt("ts_json_src_at", "ptr", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
+    rt("ts_json_src_get", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
+    rt("ts_json_src_str", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
     // `JSON.parse` at a type: the cursor the emitted reader drives, a call a
     // token. Every one can throw, the document being whatever it is.
     rt("ts_json_read_begin", "ptr", &["ptr"], Flag::NOUNWIND),

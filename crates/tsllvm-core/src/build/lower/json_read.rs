@@ -577,6 +577,42 @@ impl<'a> Builder<'a> {
     /// which is the standard's `InternalizeJSONProperty`. What it answers takes
     /// the value's place, and `undefined` takes the property away.
     pub(in crate::build) fn json_parse_revived(&mut self, text: Operand, reviver: &'a Expression<'a>) -> R<(RValue, Ty, Repr)> {
+        let reviver_ty = self.node_ty(reviver.node_id());
+        let takes_ctx = matches!(reviver_ty.inner(), Ty::Fn(f) if f.params.len() >= 3);
+        if takes_ctx
+            && let Some(ctx_shape) = self.a.json_reviver_ctx_shape
+        {
+            let signature = crate::api::json::holder_callback_with_ctx(ctx_shape);
+            let (rv, ty, repr) = self.expr_as(reviver, &signature, Repr::F64)?;
+            let reviver = self.materialise(rv, ty, repr);
+            let slots = Ty::Array(Arc::new(Ty::Unknown));
+            let pair = self.rt_call("ts_json_parse_sources", vec![text], slots.clone(), Repr::F64);
+            let pair = self.into_temp(pair, slots, Repr::F64);
+            let base = pair.local().expect("`into_temp` answers a local");
+            let root = self.into_temp(
+                RValue::Load(Place::Index { base, index: Box::new(Operand::Const(Const::Int(0))) }),
+                Ty::Unknown,
+                Repr::F64,
+            );
+            let root_src = self.into_temp(
+                RValue::Load(Place::Index { base, index: Box::new(Operand::Const(Const::Int(1))) }),
+                Ty::Unknown,
+                Repr::F64,
+            );
+            let walk = self.json_reviver_ctx_walk(&signature, ctx_shape)?;
+            let key = Operand::Const(Const::Str(self.intern("")));
+            let table = Ty::Dict(Arc::new(Ty::Unknown));
+            let wrapper = self.dict_new(&Ty::Unknown, table.clone());
+            let wrapper = self.into_temp(wrapper, table.clone(), Repr::F64);
+            self.dict_set(wrapper.clone(), key.clone(), root.clone());
+            let (holder, _, _) = self.convert(RValue::Use(wrapper), table, Repr::F64, &Ty::Unknown, Repr::F64);
+            let holder = self.into_temp(holder, Ty::Unknown, Repr::F64);
+            return Ok((
+                self.user_call(walk, vec![root, key, reviver, holder, root_src], Ty::Unknown, Repr::F64),
+                Ty::Unknown,
+                Repr::F64,
+            ));
+        }
         let signature = crate::api::json::holder_callback();
         let (rv, ty, repr) = self.expr_as(reviver, &signature, Repr::F64)?;
         let reviver = self.materialise(rv, ty, repr);
@@ -593,6 +629,173 @@ impl<'a> Builder<'a> {
         let (holder, _, _) = self.convert(RValue::Use(wrapper), table, Repr::F64, &Ty::Unknown, Repr::F64);
         let holder = self.into_temp(holder, Ty::Unknown, Repr::F64);
         Ok((self.user_call(walk, vec![root, key, reviver, holder], Ty::Unknown, Repr::F64), Ty::Unknown, Repr::F64))
+    }
+
+    fn json_reviver_ctx_walk(&mut self, signature: &Ty, ctx_shape: u32) -> R<String> {
+        if let Some(name) = &self.json_reviver_ctx {
+            return Ok(name.clone());
+        }
+        let name = "ts.json.revive.ctx".to_string();
+        self.json_reviver_ctx = Some(name.clone());
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), (Ty::Unknown, Repr::F64));
+        let value = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        let key = self.body.new_local(Ty::Str, Repr::F64, None);
+        let reviver = self.body.new_local(signature.clone(), Repr::F64, None);
+        let holder = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        let src = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        self.body.params.extend([value, key, reviver, holder, src]);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let built = self.json_reviver_ctx_body(&name, value, key, reviver, holder, src, ctx_shape);
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        built?;
+        self.extra.push(body);
+        Ok(name)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn json_reviver_ctx_body(
+        &mut self,
+        name: &str,
+        value: LocalId,
+        key: LocalId,
+        reviver: LocalId,
+        holder: LocalId,
+        src: LocalId,
+        ctx_shape: u32,
+    ) -> R<()> {
+        let held = Operand::Copy(Place::Local(value));
+        let reviver = Operand::Copy(Place::Local(reviver));
+        let src_op = Operand::Copy(Place::Local(src));
+        let slots = Ty::Array(Arc::new(Ty::Unknown));
+        let table = Ty::Dict(Arc::new(Ty::Unknown));
+        let (array, other, record, call) = (self.fresh(), self.fresh(), self.fresh(), self.fresh());
+        let Some(is_array) = self.narrow_test(&held, &Ty::Unknown, &slots) else {
+            return err(self.file, self.span, "this program's `unknown` has no array for a reviver to walk");
+        };
+        self.terminate(Term::If { cond: is_array, then: array, else_: other });
+
+        self.start(array);
+        let items = self.rt_call("ts_unknown_array", vec![held.clone()], slots.clone(), Repr::F64);
+        let items = self.into_temp(items, slots, Repr::F64);
+        let base = items.local().expect("`into_temp` answers a local");
+        self.each_index(&items, |b, index| {
+            let item = b.into_temp(RValue::Load(Place::Index { base, index: Box::new(index.clone()) }), Ty::Unknown, Repr::F64);
+            let child_src = b.rt_call("ts_json_src_at", vec![src_op.clone(), index.clone()], Ty::Unknown, Repr::F64);
+            let child_src = b.into_temp(child_src, Ty::Unknown, Repr::F64);
+            let at = b.rt_call("ts_int_to_str", vec![index.clone()], Ty::Str, Repr::F64);
+            let at = b.into_temp(at, Ty::Str, Repr::F64);
+            let revived = b.user_call(
+                name.to_string(),
+                vec![item, at, reviver.clone(), held.clone(), child_src],
+                Ty::Unknown,
+                Repr::F64,
+            );
+            let revived = b.into_temp(revived, Ty::Unknown, Repr::F64);
+            b.emit(StmtKind::Assign(Place::Index { base, index: Box::new(index) }, RValue::Use(revived)));
+            Ok(())
+        })?;
+        self.terminate(Term::Goto(call));
+
+        self.start(other);
+        let Some(is_record) = self.narrow_test(&held, &Ty::Unknown, &table) else {
+            return err(self.file, self.span, "this program's `unknown` has no record for a reviver to walk");
+        };
+        self.terminate(Term::If { cond: is_record, then: record, else_: call });
+
+        self.start(record);
+        let members = self.rt_call("ts_unknown_record", vec![held.clone()], table.clone(), Repr::F64);
+        let members = self.into_temp(members, table, Repr::F64);
+        let names = Ty::Array(Arc::new(Ty::Str));
+        let keys = self.rt_call("ts_record_keys", vec![members.clone()], names.clone(), Repr::F64);
+        let keys = self.into_temp(keys, names, Repr::F64);
+        let key_base = keys.local().expect("`into_temp` answers a local");
+        self.each_index(&keys, |b, index| {
+            let at = b.into_temp(RValue::Load(Place::Index { base: key_base, index: Box::new(index) }), Ty::Str, Repr::F64);
+            let item = b.dict_get(members.clone(), at.clone(), &Ty::Unknown, Ty::Unknown, Repr::F64);
+            let item = b.into_temp(item, Ty::Unknown, Repr::F64);
+            let child_src = b.rt_call("ts_json_src_get", vec![src_op.clone(), at.clone()], Ty::Unknown, Repr::F64);
+            let child_src = b.into_temp(child_src, Ty::Unknown, Repr::F64);
+            let revived = b.user_call(
+                name.to_string(),
+                vec![item, at.clone(), reviver.clone(), held.clone(), child_src],
+                Ty::Unknown,
+                Repr::F64,
+            );
+            let revived = b.into_temp(revived, Ty::Unknown, Repr::F64);
+            let gone = b.into_temp(RValue::Binary(BinOp::Eq, revived.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+            let (remove, keep, next) = (b.fresh(), b.fresh(), b.fresh());
+            b.terminate(Term::If { cond: gone, then: remove, else_: keep });
+            b.start(remove);
+            let removed = b.rt_call("ts_map_delete", vec![members.clone(), Operand::Const(Const::F64(0)), at.clone()], Ty::Bool, Repr::Int);
+            b.emit(StmtKind::Eval(removed));
+            b.terminate(Term::Goto(next));
+            b.start(keep);
+            b.dict_set(members.clone(), at, revived);
+            b.terminate(Term::Goto(next));
+            b.start(next);
+            Ok(())
+        })?;
+        self.terminate(Term::Goto(call));
+
+        self.start(call);
+        let opt_str = Ty::Str.opt_with(crate::ty::Nullish::UNDEF);
+        let src_str = self.rt_call("ts_json_src_str", vec![src_op], opt_str.clone(), Repr::F64);
+        let src_str = self.into_temp(src_str, opt_str, Repr::F64);
+        let has_src = self.into_temp(
+            RValue::Binary(BinOp::Ne, src_str.clone(), Operand::Const(Const::Undef)),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let ctx_ty = Ty::Shape(ctx_shape);
+        let ctx = self.temp(ctx_ty.clone(), Repr::F64);
+        let (with_src, no_src, invoke) = (self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: has_src, then: with_src, else_: no_src });
+
+        self.start(with_src);
+        self.emit(StmtKind::Assign(
+            Place::Local(ctx),
+            RValue::Object {
+                shape: ctx_shape,
+                fields: vec![src_str],
+                on_stack: false,
+                present: Presence::all(),
+                spread: Vec::new(),
+            },
+        ));
+        self.terminate(Term::Goto(invoke));
+
+        self.start(no_src);
+        self.emit(StmtKind::Assign(
+            Place::Local(ctx),
+            RValue::Object {
+                shape: ctx_shape,
+                fields: vec![Operand::Const(Const::Undef)],
+                on_stack: false,
+                present: Presence::default(),
+                spread: Vec::new(),
+            },
+        ));
+        self.terminate(Term::Goto(invoke));
+
+        self.start(invoke);
+        let answer = self.closure_call(
+            Callee::Closure(reviver),
+            vec![
+                Operand::Copy(Place::Local(holder)),
+                Operand::Copy(Place::Local(key)),
+                held,
+                Operand::Copy(Place::Local(ctx)),
+            ],
+            3,
+            Ty::Unknown,
+            Repr::F64,
+        );
+        let answer = self.into_temp(answer, Ty::Unknown, Repr::F64);
+        self.terminate(Term::Return(Some(answer)));
+        Ok(())
     }
 
     fn json_reviver_walk(&mut self, signature: &Ty) -> R<String> {

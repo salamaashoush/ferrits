@@ -494,6 +494,8 @@ pub struct Builder<'a> {
     global_resolvers: HashMap<Ty, String>,
     /// The walk a `JSON.parse` reviver is called from, once there is one.
     json_reviver: Option<String>,
+    /// The walk a 3-argument `JSON.parse` reviver (with `{ source?: string }`) uses.
+    json_reviver_ctx: Option<String>,
     /// The function that builds each object layout, keyed by whether it reads
     /// an `unknown` or the document `JSON.parse` is given.
     layout_readers: HashMap<(u32, bool), String>,

@@ -5399,6 +5399,25 @@ impl<'a> Infer<'a> {
                 // table: this checks the argument is a type the walk can
                 // write, and `build.rs` emits the walk.
                 "JSON" if prop == "stringify" => return self.json_stringify(c, m.span, hint),
+                "JSON" if prop == "parse" => {
+                    if c.arguments.is_empty() || c.arguments.len() > 2 {
+                        self.err(
+                            c.span,
+                            format!("`JSON.parse` expects 1 or 2 argument(s), got {}", c.arguments.len()),
+                        );
+                    }
+                    if let Some(arg0) = c.arguments.first().and_then(|a| a.as_expression()) {
+                        let got = self.tc_expr(arg0, Some(&Ty::Str));
+                        self.check_assign(arg0.span(), &got, &Ty::Str);
+                    }
+                    if let Some(arg1) = c.arguments.get(1).and_then(|a| a.as_expression()) {
+                        let ctx_shape = self.json_reviver_context_shape();
+                        let want = crate::api::json::holder_callback_with_ctx(ctx_shape);
+                        let got = self.tc_expr(arg1, Some(&want));
+                        self.check_assign(arg1.span(), &got, &want);
+                    }
+                    return Ty::Unknown;
+                }
                 // The same reading `import { dlopen }` reaches, under the
                 // other spelling. What it answers is a record of the
                 // symbols the call wrote, which no signature can describe.

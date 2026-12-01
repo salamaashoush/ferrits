@@ -26,5 +26,6 @@ members! {
         prop description() -> (Opt<Str>) =
             Lower::Rt("ts_symbol_description", &[Arg::Recv]);
         fn toString() -> Str = Lower::Rt("ts_symbol_to_string", &[Arg::Recv]);
+        fn valueOf() -> Symbol = Lower::Custom(crate::build::lower::number::identity);
     }
 }

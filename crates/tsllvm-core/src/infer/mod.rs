@@ -2893,6 +2893,8 @@ pub struct Analysis {
     /// `#x in obj` private brand checks, by `(scope, node)`: the enclosing
     /// class (or generic declaration) that owns `#x` and whether `#x` is static.
     pub private_in_targets: HashMap<(u32, NodeId), PrivateInTarget>,
+    /// Interned `{ source?: string }` shape for ES2026 `JSON.parse` revivers.
+    pub json_reviver_ctx_shape: Option<u32>,
     /// `Object.assign(C.prototype, source)` calls, by node: the class and
     /// the names copied, for the builder to store into the slots.
     pub proto_assigns: HashMap<(u32, NodeId), (String, Vec<String>)>,
