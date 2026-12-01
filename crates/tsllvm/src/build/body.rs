@@ -462,6 +462,7 @@ impl<'a> Builder<'a> {
                 let saved = self.swap_out();
                 self.body = Body::new(init_name.clone(), (Ty::Void, Repr::Int));
                 self.body.lazy_init = true;
+                self.body.small = true;
                 let entry = self.fresh();
                 self.start_entry(entry);
                 let res = self.emit_file_top_level(f);

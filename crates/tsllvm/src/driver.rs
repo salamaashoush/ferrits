@@ -502,6 +502,13 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
         Lto::Fat => asm_flags.push("-flto".into()),
     }
     let mut program_flags = asm_flags.clone();
+    // Only `#1` (unwinding) functions carry explicit `uwtable` in LLVM IR;
+    // suppress unwind tables on `#0` (`nounwind`) functions so `.eh_frame`
+    // is emitted only where exceptions can actually unwind.
+    if !sanitize {
+        program_flags.push("-fno-asynchronous-unwind-tables".into());
+        program_flags.push("-fno-unwind-tables".into());
+    }
     if opt == "-O3" {
         // Hoist invariant Number bounds before early vectorization obscures
         // the integer reductions. The default budget rejects moderate loops.
@@ -638,6 +645,12 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
             // linker here defaults to on Linux: 8 KB of padding in a 43 KB
             // hello world, and the same few pages in any program.
             (false, false) => &["-Wl,--gc-sections", "-Wl,--as-needed", "-Wl,-z,noseparate-code"][..],
+        })
+        // Safe Identical Code Folding merges byte-identical drops, views,
+        // thunks, and layout helpers without breaking address-taken identity.
+        .args(match (!tc.cross() && cfg!(target_os = "macos"), sanitize, linker.as_deref()) {
+            (false, false, Some("lld" | "gold")) => &["-Wl,--icf=safe"][..],
+            _ => &[][..],
         })
         // The symbol table, which is a tenth to a fifth of every binary here
         // and which nothing at run time reads. The one thing that would is

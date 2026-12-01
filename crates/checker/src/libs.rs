@@ -82,8 +82,10 @@ impl CachedFile {
     }
 }
 
+type LibKey = (Option<String>, Vec<String>);
+
 thread_local! {
-    static LIB_CACHE: std::cell::RefCell<rustc_hash::FxHashMap<(Option<String>, Vec<String>), Vec<CachedFile>>> =
+    static LIB_CACHE: std::cell::RefCell<rustc_hash::FxHashMap<LibKey, Vec<CachedFile>>> =
         std::cell::RefCell::new(rustc_hash::FxHashMap::default());
     static NODE_TYPES_CACHE: std::cell::RefCell<Option<Vec<CachedFile>>> =
         const { std::cell::RefCell::new(None) };
@@ -115,8 +117,9 @@ pub fn parse_libs(target: Option<&str>, libs: &[String]) -> Vec<crate::SourceFil
 /// relative import between them resolves among them.
 pub const TYPES_ROOT: &str = "/@tsllvm/types";
 
-/// Node's declarations, `@types/node` and the `undici-types` it imports,
-/// parsed once per thread and cached for the life of the process. Read for
+/// Node's declarations, `@types/node` and the `undici-types` it imports.
+///
+/// Parsed once per thread and cached for the life of the process. Read for
 /// types only: the compiler's own table decides how each member is compiled.
 pub fn parse_node_types() -> Vec<crate::SourceFile<'static>> {
     NODE_TYPES_CACHE.with(|cache| {

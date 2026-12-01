@@ -201,6 +201,9 @@ pub struct Emitter<'a> {
     /// Live descriptor ids that can be boxed in reachable code; dead ids omit
     /// `eops` entries and `desc_let_go` / `desc_is` switch arms.
     pub live_descs: Option<rustc_hash::FxHashSet<i64>>,
+    /// Emit compact single-call releases instead of multi-block inline RC fast
+    /// paths while inside cold/small bodies, drop helpers, and unwind pads.
+    compact_rc: bool,
     /// The types a described `unknown` box holds anywhere in this program, in
     /// the order their ids are handed out.
     ///
@@ -459,6 +462,7 @@ impl<'a> Emitter<'a> {
             live_bodies: rustc_hash::FxHashSet::default(),
             live_builtins: None,
             live_descs: None,
+            compact_rc: false,
             desc_types: Vec::new(),
             desc_tests: BTreeSet::new(),
             static_strings: std::collections::BTreeMap::new(),
@@ -1749,10 +1753,13 @@ impl<'a> Emitter<'a> {
                     let _ = writeln!(self.body, "{}.body:", label(id));
                 }
             }
+            let prev_compact = self.compact_rc;
+            self.compact_rc = b.small || b.cold || b.lazy_init || pads.contains(&id) || matches!(blk.term, Term::Resume);
             for s in &blk.stmts {
                 self.stmt(b, &s.kind);
             }
             self.terminator(b, &blk.term);
+            self.compact_rc = prev_compact;
             let _ = fast;
         }
         for a in std::mem::take(&mut self.frame_allocas) {
@@ -4297,7 +4304,7 @@ impl<'a> Emitter<'a> {
         self.line("ret void");
         let body = std::mem::replace(&mut self.body, saved);
         self.tmp = saved_tmp;
-        let drop = format!("\ndefine internal void @ts.desc.drop(ptr %p) #0 {{\nentry:\n{body}}}\n");
+        let drop = format!("\ndefine internal void @ts.desc.drop(ptr %p) optsize minsize #0 {{\nentry:\n{body}}}\n");
         drop + &self.desc_let_go_body()
     }
 
@@ -4307,6 +4314,7 @@ impl<'a> Emitter<'a> {
     fn desc_let_go_body(&mut self) -> String {
         let saved = std::mem::take(&mut self.body);
         let saved_tmp = std::mem::replace(&mut self.tmp, 0);
+        let prev_compact = std::mem::replace(&mut self.compact_rc, true);
         let live: Vec<(usize, Ty)> = self
             .desc_types
             .iter()
@@ -4335,7 +4343,8 @@ impl<'a> Emitter<'a> {
         self.line("ret void");
         let body = std::mem::replace(&mut self.body, saved);
         self.tmp = saved_tmp;
-        format!("\ndefine internal void @ts.desc.let_go(ptr %p) #0 {{\nentry:\n{body}}}\n")
+        self.compact_rc = prev_compact;
+        format!("\ndefine internal void @ts.desc.let_go(ptr %p) optsize minsize #0 {{\nentry:\n{body}}}\n")
     }
 
     /// `CancellationError`'s layout, when the program can reach one.
@@ -4434,6 +4443,7 @@ impl<'a> Emitter<'a> {
         let (fields, size) = self.layout_fields(owner);
         let saved = std::mem::take(&mut self.body);
         let saved_tmp = std::mem::replace(&mut self.tmp, 0);
+        let prev_compact = std::mem::replace(&mut self.compact_rc, true);
 
         for (i, ty, cell) in fields {
             let fp = self.field_ptr("%p", i, owner);
@@ -4453,7 +4463,8 @@ impl<'a> Emitter<'a> {
 
         let body = std::mem::replace(&mut self.body, saved);
         self.tmp = saved_tmp;
-        format!("\ndefine internal void @{sym}(ptr %p) #0 {{\nentry:\n{body}}}\n")
+        self.compact_rc = prev_compact;
+        format!("\ndefine internal void @{sym}(ptr %p) optsize minsize #0 {{\nentry:\n{body}}}\n")
     }
 
     /// Release every counted field, then hand the block back.
@@ -4673,6 +4684,8 @@ impl<'a> Emitter<'a> {
             self.line("br label %done");
         }
         self.body.push_str("free:\n");
+        let field_count = fields.len();
+        let prev_compact = std::mem::replace(&mut self.compact_rc, true);
         for (i, ty, cell) in fields {
             let fp = self.field_ptr("%p", i, owner);
             let v = self.t();
@@ -4683,6 +4696,7 @@ impl<'a> Emitter<'a> {
                 self.emit_release(&v, &ty);
             }
         }
+        self.compact_rc = prev_compact;
         // A closure's environment a frame keeps, which no type names.
         let kept: Vec<(u32, u32)> = match owner {
             FieldOwner::Frame(frame) => self
@@ -4730,7 +4744,12 @@ impl<'a> Emitter<'a> {
 
         let body = std::mem::replace(&mut self.body, saved);
         self.tmp = saved_tmp;
-        format!("\ndefine internal void @{sym}(ptr %p) #0 {{\nentry:\n{body}}}\n")
+        let drop_attrs = if field_count >= 3 || self.cyclic.is_candidate(owner) {
+            "optsize minsize noinline #0"
+        } else {
+            "#0"
+        };
+        format!("\ndefine internal void @{sym}(ptr %p) {drop_attrs} {{\nentry:\n{body}}}\n")
     }
 
     /// The function that structured-clones a value of this type, as an
@@ -5855,7 +5874,7 @@ impl<'a> Emitter<'a> {
 
         let body = std::mem::replace(&mut self.body, saved);
         self.tmp = saved_tmp;
-        format!("\ndefine internal void @{sym}(ptr %h, ptr %t) #0 {{\nentry:\n{body}}}\n")
+        format!("\ndefine internal void @{sym}(ptr %h, ptr %t) optsize minsize cold #0 {{\nentry:\n{body}}}\n")
     }
 
     /// Adds a child's count to the work list `%t`, `TsTrace` in
@@ -5921,7 +5940,7 @@ impl<'a> Emitter<'a> {
         self.line("ret void");
         let body = std::mem::replace(&mut self.body, saved);
         self.tmp = saved_tmp;
-        format!("\ndefine internal void @{sym}(ptr %h) #0 {{\nentry:\n{body}}}\n")
+        format!("\ndefine internal void @{sym}(ptr %h) optsize minsize cold #0 {{\nentry:\n{body}}}\n")
     }
 
     /// What a value the collector proved unreachable still has to let go of.
@@ -5944,6 +5963,7 @@ impl<'a> Emitter<'a> {
         let (fields, size) = self.layout_fields(owner);
         let saved = std::mem::take(&mut self.body);
         let saved_tmp = std::mem::replace(&mut self.tmp, 0);
+        let prev_compact = std::mem::replace(&mut self.compact_rc, true);
 
         self.rt_used("ts_free");
         let obj = self.t();
@@ -5987,7 +6007,8 @@ impl<'a> Emitter<'a> {
 
         let body = std::mem::replace(&mut self.body, saved);
         self.tmp = saved_tmp;
-        format!("\ndefine internal void @{sym}(ptr %h) #0 {{\nentry:\n{body}}}\n")
+        self.compact_rc = prev_compact;
+        format!("\ndefine internal void @{sym}(ptr %h) optsize minsize cold #0 {{\nentry:\n{body}}}\n")
     }
 
     /// Decode the collector's child metadata without a runtime call. Tagged
@@ -6163,7 +6184,7 @@ impl<'a> Emitter<'a> {
 
         let body = std::mem::replace(&mut self.body, saved);
         self.tmp = saved_tmp;
-        format!("\ndefine internal void @{sym}(ptr %p) #0 {{\nentry:\n{body}}}\n")
+        format!("\ndefine internal void @{sym}(ptr %p) optsize minsize #0 {{\nentry:\n{body}}}\n")
     }
 
     /// Releasing a sum is releasing whatever is in its cell and then handing
@@ -6411,7 +6432,7 @@ impl<'a> Emitter<'a> {
 
         let body = std::mem::replace(&mut self.body, saved);
         self.tmp = saved_tmp;
-        format!("\ndefine internal void @{sym}(ptr %p) #0 {{\nentry:\n{body}}}\n")
+        format!("\ndefine internal void @{sym}(ptr %p) optsize minsize #0 {{\nentry:\n{body}}}\n")
     }
 
     /// A class in a hierarchy released through a function pointer needs one
@@ -6426,7 +6447,7 @@ impl<'a> Emitter<'a> {
         self.line("ret void");
         let body = std::mem::replace(&mut self.body, saved);
         self.tmp = saved_tmp;
-        format!("\ndefine internal void @ts.vdrop.C.{class}(ptr %p) #0 {{\nentry:\n{body}}}\n")
+        format!("\ndefine internal void @ts.vdrop.C.{class}(ptr %p) optsize minsize #0 {{\nentry:\n{body}}}\n")
     }
 
     /// The counted fields of a layout, by index, and the layout's size.
@@ -6526,7 +6547,7 @@ impl<'a> Emitter<'a> {
         self.line("ret void");
         let body = std::mem::replace(&mut self.body, saved);
         self.tmp = saved_tmp;
-        format!("\ndefine internal void @{sym}(ptr %p) #0 {{\nentry:\n{body}}}\n")
+        format!("\ndefine internal void @{sym}(ptr %p) optsize minsize #0 {{\nentry:\n{body}}}\n")
     }
 
     /// One release of a cell already loaded into `v`.
@@ -6701,15 +6722,24 @@ impl<'a> Emitter<'a> {
             return;
         }
         if drop_is(ty, "ts_closure_drop") && !self.rc_check {
+            if self.compact_rc {
+                self.rt_used("ts_closure_drop");
+                self.line(format!("call void @ts_closure_drop(ptr {v})"));
+                return;
+            }
             return self.emit_closure_release(v);
         }
         if let Some((_, drop)) = crate::own::table::counting_ops(ty) {
+            self.rt_used(drop);
+            if self.compact_rc {
+                self.line(format!("call void @{drop}(ptr {v})"));
+                return;
+            }
             // An empty slot is the null pointer, and every one of these takes
             // it and does nothing. Asked here instead: a constructor storing
             // into fields its allocation left empty, and a release of an
             // object whose function fields were never filled, made fifteen
             // calls apiece that did nothing.
-            self.rt_used(drop);
             let n = self.tmp;
             let (call, done) = (format!("rn{n}"), format!("rz{n}"));
             let null = self.t();
@@ -6805,7 +6835,7 @@ impl<'a> Emitter<'a> {
         // and only the last release and a first offer to the collector call.
         // A count of zero or below, persistent or shared, takes the call as
         // well, the function being where those are told apart.
-        if self.cyclic.is_candidate(&owner) && !self.rc_check {
+        if self.cyclic.is_candidate(&owner) && !self.rc_check && !self.compact_rc {
             let n = self.tmp;
             let (check, fast, offer, slow, done) =
                 (format!("rc{n}"), format!("rf{n}"), format!("ro{n}"), format!("rs{n}"), format!("rd{n}"));
