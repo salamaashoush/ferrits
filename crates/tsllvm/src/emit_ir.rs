@@ -1,0 +1,1608 @@
+//! Direct MIR to LLVM IR emission via `llvm_backend::ir::Builder` (`LLVMBuilderRef`).
+//!
+//! Compiles eligible programs straight from MIR into an in-memory `LLVMModuleRef`
+//! and runs the New Pass Manager + `TargetMachine` pipeline with `0 us` of text
+//! IR formatting or `llvm::parseIR` reparsing. Programs using features not yet
+//! ported to this builder cleanly fall back to `emit.rs`.
+
+#![cfg(tsllvm_has_llvm)]
+
+use std::path::Path;
+
+use rustc_hash::FxHashMap as HashMap;
+
+use llvm_backend::ir::{
+    ATTR_FN_INDEX, BasicBlock, Builder, Context, FAST_MATH_ALL, Function, Global, IntPred, Linkage,
+    Module, RealPred, ThreadLocalMode, Type, UnnamedAddr, Value,
+};
+
+use crate::infer::Analysis;
+use crate::mir::*;
+use crate::rt;
+use crate::ty::{Repr, Ty};
+
+/// Everything `emit_ir` needs from the driver to decide eligibility and compile directly.
+pub struct DirectInput<'a> {
+    pub analysis: &'a Analysis,
+    pub strings: &'a [String],
+    pub bodies: &'a [Body],
+    pub global_defs: &'a [(String, &'static str, String, bool)],
+    pub module_name: &'a str,
+    pub target_attributes: &'a str,
+    pub fast_math: bool,
+    pub rc_check: bool,
+    pub drains_loop: bool,
+    pub sets_exit_code: bool,
+    /// True when the program uses module-level features still handled by `emit.rs`
+    /// (wasm, napi, regexes, worklets, witnesses, views, recasts, fn_thunks, fn_meta,
+    /// str_index/char_code_at thunks, cyclic tables, desc_types, errors, unknown/sqlcell).
+    pub has_unported_features: bool,
+}
+
+/// Checks in a fast linear scan whether every construct in `input` is supported
+/// by the direct `LLVMBuilderRef` emitter without approximation.
+pub fn can_emit_direct(input: &DirectInput<'_>) -> bool {
+    if std::env::var_os("TSLLVM_NO_DIRECT_IR").is_some() {
+        return false;
+    }
+    if input.has_unported_features || input.analysis.target.wasm || input.analysis.target.browser {
+        return false;
+    }
+    if input.bodies.is_empty() {
+        return false;
+    }
+    for (_, ll, zero, _) in input.global_defs {
+        if !matches!(*ll, "i1" | "i8" | "i16" | "i32" | "i64" | "float" | "double" | "ptr")
+            || !matches!(zero.as_str(), "0" | "0.0" | "false" | "null" | "zeroinitializer")
+        {
+            return false;
+        }
+    }
+    for b in input.bodies {
+        if b.is_async
+            || b.is_generator
+            || b.coroutine.is_some()
+            || b.returns_bits
+            || b.is_worker
+            || b.env_shape.is_some()
+            || b.argc.is_some()
+        {
+            return false;
+        }
+        if !ty_supported(input.analysis, &b.ret.0) {
+            return false;
+        }
+        for d in &b.locals {
+            if d.boxed
+                || d.cell
+                || d.on_stack
+                || d.region.is_some()
+                || d.drop_flag.is_some()
+                || d.frozen_of.is_some()
+                || d.nonnull_elems
+                || !ty_supported(input.analysis, &d.ty)
+            {
+                return false;
+            }
+        }
+        for blk in &b.blocks {
+            if blk.catches {
+                return false;
+            }
+            for s in &blk.stmts {
+                if !stmt_supported(input.analysis, b, &s.kind) {
+                    return false;
+                }
+            }
+            if !term_supported(input.analysis, b, &blk.term) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn ty_supported(a: &Analysis, ty: &Ty) -> bool {
+    match ty {
+        Ty::Num
+        | Ty::NumSet(_)
+        | Ty::Bool
+        | Ty::Str
+        | Ty::StrLit(_)
+        | Ty::StrSet(_)
+        | Ty::Void
+        | Ty::Never
+        | Ty::Null
+        | Ty::Undef => true,
+        Ty::Array(elem) => scalar_or_str(elem),
+        Ty::Shape(id) => {
+            let Some(sh) = a.shapes.get(*id as usize) else { return false };
+            crate::infer::shape_presence_words(a, *id) == 0
+                && crate::infer::shape_order_slot(a, *id).is_none()
+                && crate::infer::shape_log(a, *id).is_none()
+                && crate::infer::shape_rest_slot(a, *id).is_none()
+                && sh.fields.iter().all(|f| scalar_or_str_or_array(&f.ty))
+        }
+        Ty::Class(name) => {
+            let Some(info) = a.classes.get(name) else { return false };
+            !info.polymorphic
+                && info.presence_words == 0
+                && crate::infer::Infer::native_of(a, name).is_none()
+                && info.fields.iter().all(|f| scalar_or_str_or_array(&f.ty))
+        }
+        _ => false,
+    }
+}
+
+fn scalar_or_str(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Void
+    )
+}
+
+fn scalar_or_str_or_array(ty: &Ty) -> bool {
+    match ty {
+        Ty::Array(e) => scalar_or_str(e),
+        other => scalar_or_str(other),
+    }
+}
+
+fn place_supported(a: &Analysis, b: &Body, p: &Place) -> bool {
+    match p {
+        Place::Local(_) | Place::Global(_) => true,
+        Place::Field { owner: FieldOwner::Class(c), .. } => {
+            a.classes.get(c).is_some_and(|i| !i.polymorphic && i.presence_words == 0)
+        }
+        Place::Field { owner: FieldOwner::Shape(id), .. } => {
+            crate::infer::shape_presence_words(a, *id) == 0
+                && crate::infer::shape_order_slot(a, *id).is_none()
+                && crate::infer::shape_log(a, *id).is_none()
+                && crate::infer::shape_rest_slot(a, *id).is_none()
+        }
+        Place::Index { base, index } => {
+            matches!(b.locals[*base as usize].ty.inner(), Ty::Array(e) if scalar_or_str(e))
+                && operand_supported(a, b, index)
+        }
+        _ => false,
+    }
+}
+
+fn const_supported(c: &Const) -> bool {
+    match c {
+        Const::Int(_)
+        | Const::F64(_)
+        | Const::Bool(_)
+        | Const::Str(_)
+        | Const::Null
+        | Const::Undef
+        | Const::Global(_) => true,
+        Const::ElemOps(t) | Const::AnyOps(t) => scalar_or_str(t),
+        _ => false,
+    }
+}
+
+fn operand_supported(a: &Analysis, b: &Body, o: &Operand) -> bool {
+    match o {
+        Operand::Copy(p) | Operand::Move(p) => place_supported(a, b, p),
+        Operand::Const(c) => const_supported(c),
+    }
+}
+
+fn callee_supported(c: &Callee) -> bool {
+    match c {
+        Callee::Static(_) | Callee::Runtime(_) => true,
+        Callee::Intrinsic(name, ret) => matches!(*ret, "double" | "i64" | "i32" | "i1" | "void") && !name.is_empty(),
+        _ => false,
+    }
+}
+
+fn rvalue_supported(a: &Analysis, b: &Body, rv: &RValue) -> bool {
+    match rv {
+        RValue::Len(o) => !matches!(o.place(), Some(Place::Global(_))) && operand_supported(a, b, o),
+        RValue::Use(o) | RValue::Unary(_, o) | RValue::Cast { val: o, .. } => {
+            operand_supported(a, b, o)
+        }
+        RValue::Load(p) => place_supported(a, b, p),
+        RValue::Binary(_, l, r) => operand_supported(a, b, l) && operand_supported(a, b, r),
+        RValue::Call { func, args } => {
+            callee_supported(func) && args.iter().all(|arg| operand_supported(a, b, arg))
+        }
+        RValue::Array { elem, items, on_stack, .. } => {
+            !*on_stack && scalar_or_str(elem) && items.iter().all(|it| operand_supported(a, b, it))
+        }
+        RValue::New { class, args, on_stack, .. } => {
+            !*on_stack
+                && ty_supported(a, &Ty::Class(class.clone()))
+                && args.iter().all(|arg| operand_supported(a, b, arg))
+        }
+        RValue::Object { shape, fields, spread, on_stack, .. } => {
+            !*on_stack
+                && spread.is_empty()
+                && ty_supported(a, &Ty::Shape(*shape))
+                && fields.iter().all(|f| operand_supported(a, b, f))
+        }
+        RValue::ConcatN(parts) | RValue::AppendN(parts) => {
+            parts.iter().all(|p| operand_supported(a, b, p))
+        }
+        _ => false,
+    }
+}
+
+fn stmt_supported(a: &Analysis, b: &Body, s: &StmtKind) -> bool {
+    match s {
+        StmtKind::Assign(p, rv) => place_supported(a, b, p) && rvalue_supported(a, b, rv),
+        StmtKind::Eval(rv) => rvalue_supported(a, b, rv),
+        StmtKind::Dup(o) | StmtKind::Drop(o) => {
+            !matches!(o.place(), Some(Place::Global(_))) && operand_supported(a, b, o)
+        }
+        StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => true,
+    }
+}
+
+fn term_supported(a: &Analysis, b: &Body, t: &Term) -> bool {
+    match t {
+        Term::Goto(_) | Term::Unreachable => true,
+        Term::If { cond, .. } => operand_supported(a, b, cond),
+        Term::Switch { scrutinee, arms, .. } => {
+            operand_supported(a, b, scrutinee) && arms.iter().all(|(c, _)| matches!(c, Const::Int(_)))
+        }
+        Term::Call { func, args, dest, unwind, .. } => {
+            unwind.is_none()
+                && callee_supported(func)
+                && args.iter().all(|arg| operand_supported(a, b, arg))
+                && dest.as_ref().is_none_or(|p| place_supported(a, b, p))
+        }
+        Term::Return(opt) => opt.as_ref().is_none_or(|o| operand_supported(a, b, o)),
+        _ => false,
+    }
+}
+
+/// Emits MIR directly via `LLVMBuilderRef` and compiles straight to `out_path`
+/// (native `.o` or LTO `.bc`) with zero textual `.ll` formatting or parsing.
+pub fn compile_direct(
+    input: &DirectInput<'_>,
+    out_path: &Path,
+    opts: &llvm_backend::CodegenOpts,
+) -> Result<llvm_backend::CompileStats, String> {
+    let ctx = Context::new();
+    let module = ctx.create_module(input.module_name);
+    let b = ctx.create_builder();
+    {
+        let mut emitter = DirectEmitter::new(input, &ctx, &module, &b);
+        emitter.emit_all();
+    }
+    if cfg!(debug_assertions) || std::env::var_os("TSLLVM_VERIFY_DIRECT_IR").is_some() {
+        module.verify()?;
+    }
+    ctx.set_discard_value_names(true);
+    module.compile(out_path, opts)
+}
+
+/// Emits MIR directly via `LLVMBuilderRef` and prints textual LLVM IR via
+/// `LLVMPrintModuleToString` (for `--emit llvm-ir` or testing).
+pub fn emit_direct_text(input: &DirectInput<'_>) -> Result<String, String> {
+    let ctx = Context::new();
+    let module = ctx.create_module(input.module_name);
+    let b = ctx.create_builder();
+    {
+        let mut emitter = DirectEmitter::new(input, &ctx, &module, &b);
+        emitter.emit_all();
+    }
+    module.verify()?;
+    Ok(module.print_to_string())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ScalarTy {
+    Void,
+    I1,
+    I8,
+    I16,
+    I32,
+    I64,
+    F32,
+    F64,
+    Ptr,
+}
+
+impl ScalarTy {
+    fn from_ll(ll: &str) -> Self {
+        match ll {
+            "void" => Self::Void,
+            "i1" => Self::I1,
+            "i8" => Self::I8,
+            "i16" => Self::I16,
+            "i32" => Self::I32,
+            "i64" => Self::I64,
+            "float" => Self::F32,
+            "double" => Self::F64,
+            "ptr" => Self::Ptr,
+            other => unreachable!("unsupported scalar LLVM type in emit_ir: {other}"),
+        }
+    }
+
+    fn to_llvm<'ctx>(self, ctx: &'ctx Context) -> Type<'ctx> {
+        match self {
+            Self::Void => ctx.void_ty(),
+            Self::I1 => ctx.i1_ty(),
+            Self::I8 => ctx.i8_ty(),
+            Self::I16 => ctx.i16_ty(),
+            Self::I32 => ctx.i32_ty(),
+            Self::I64 => ctx.i64_ty(),
+            Self::F32 => ctx.f32_ty(),
+            Self::F64 => ctx.f64_ty(),
+            Self::Ptr => ctx.ptr_ty(),
+        }
+    }
+}
+
+struct DirectEmitter<'a, 'ctx> {
+    in_: &'a DirectInput<'a>,
+    ctx: &'ctx Context,
+    m: &'a Module<'ctx>,
+    b: &'a Builder<'ctx>,
+
+    ts_string_ty: Type<'ctx>,
+    ts_array_ty: Type<'ctx>,
+    ts_elem_ops_ty: Type<'ctx>,
+    null_blk_ty: Type<'ctx>,
+    null_blk: Global<'ctx>,
+
+    str_globals: Vec<Global<'ctx>>,
+    shape_tys: Vec<Type<'ctx>>,
+    class_tys: HashMap<String, Type<'ctx>>,
+    global_vars: HashMap<String, (Global<'ctx>, ScalarTy)>,
+    fn_sigs: HashMap<String, (Function<'ctx>, Type<'ctx>, ScalarTy, Vec<ScalarTy>)>,
+    rt_fns: HashMap<&'static str, (Function<'ctx>, Type<'ctx>, ScalarTy, Vec<ScalarTy>)>,
+    eops_globals: HashMap<&'static str, Global<'ctx>>,
+    drop_helpers: HashMap<FieldOwner, Function<'ctx>>,
+    pending_drops: Vec<FieldOwner>,
+    target_attrs: Vec<(String, String)>,
+}
+
+impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
+    fn new(
+        in_: &'a DirectInput<'a>,
+        ctx: &'ctx Context,
+        m: &'a Module<'ctx>,
+        b: &'a Builder<'ctx>,
+    ) -> Self {
+        let i32_t = ctx.i32_ty();
+        let i64_t = ctx.i64_ty();
+        let i8_t = ctx.i8_ty();
+        let ptr_t = ctx.ptr_ty();
+
+        // %TsString = type { i32, i32, i64, ptr, ptr, ptr, i64, i32, i32 }
+        let ts_string_ty = ctx.named_struct_ty("TsString");
+        ctx.set_struct_body(
+            ts_string_ty,
+            &[i32_t, i32_t, i64_t, ptr_t, ptr_t, ptr_t, i64_t, i32_t, i32_t],
+            false,
+        );
+
+        // %TsArray = type { i32, i32, i64, i64, i64, ptr, ptr, ptr }
+        let ts_array_ty = ctx.named_struct_ty("TsArray");
+        ctx.set_struct_body(
+            ts_array_ty,
+            &[i32_t, i32_t, i64_t, i64_t, i64_t, ptr_t, ptr_t, ptr_t],
+            false,
+        );
+
+        // %TsElemOps = type { ptr, ptr, i32, i32, i64, i64 }
+        let ts_elem_ops_ty = ctx.named_struct_ty("TsElemOps");
+        ctx.set_struct_body(ts_elem_ops_ty, &[ptr_t, ptr_t, i32_t, i32_t, i64_t, i64_t], false);
+
+        // @ts.null.blk = internal unnamed_addr global { [8 x i8], %TsString } zeroinitializer, align 16
+        let null_blk_ty = ctx.struct_ty(&[ctx.array_ty(i8_t, 8), ts_string_ty], false);
+        let null_blk = m
+            .add_global(null_blk_ty, "ts.null.blk")
+            .set_linkage(Linkage::Internal)
+            .set_unnamed_addr(UnnamedAddr::Global)
+            .set_alignment(16)
+            .set_initializer(ctx.const_null(null_blk_ty));
+
+        let target_attrs = parse_target_attrs(in_.target_attributes);
+
+        Self {
+            in_,
+            ctx,
+            m,
+            b,
+            ts_string_ty,
+            ts_array_ty,
+            ts_elem_ops_ty,
+            null_blk_ty,
+            null_blk,
+            str_globals: Vec::with_capacity(in_.strings.len()),
+            shape_tys: Vec::with_capacity(in_.analysis.shapes.len()),
+            class_tys: HashMap::default(),
+            global_vars: HashMap::default(),
+            fn_sigs: HashMap::default(),
+            rt_fns: HashMap::default(),
+            eops_globals: HashMap::default(),
+            drop_helpers: HashMap::default(),
+            pending_drops: Vec::new(),
+            target_attrs,
+        }
+    }
+
+    fn null_value(&self) -> Value<'ctx> {
+        self.ctx.const_inbounds_gep(
+            self.null_blk_ty,
+            self.null_blk.as_value(),
+            &[self.ctx.const_i32(0), self.ctx.const_i32(1)],
+        )
+    }
+
+    fn apply_fn_attrs(&self, func: Function<'ctx>, nounwind: bool, cold: bool, optsize: bool) {
+        if nounwind {
+            self.ctx.add_enum_attr(func, ATTR_FN_INDEX, "nounwind", 0);
+        }
+        if cold {
+            self.ctx.add_enum_attr(func, ATTR_FN_INDEX, "cold", 0);
+        }
+        if optsize {
+            self.ctx.add_enum_attr(func, ATTR_FN_INDEX, "optsize", 0);
+        }
+        for (k, v) in &self.target_attrs {
+            self.ctx.add_str_attr(func, ATTR_FN_INDEX, k, v);
+        }
+    }
+
+    fn emit_all(&mut self) {
+        self.emit_desc_stubs();
+        self.emit_strings();
+        self.emit_types();
+        self.emit_globals();
+        self.declare_bodies();
+        for body in self.in_.bodies {
+            self.emit_body(body);
+        }
+        // Emit generated drop helpers until fixpoint (dropping a layout may ask for another).
+        while let Some(owner) = self.pending_drops.pop() {
+            self.emit_drop_helper(&owner);
+        }
+    }
+
+    fn emit_desc_stubs(&mut self) {
+        let i32_t = self.ctx.i32_ty();
+        let ptr_t = self.ctx.ptr_ty();
+        let empty_arr_t = self.ctx.array_ty(ptr_t, 0);
+        self.m
+            .add_global(i32_t, "tsi_desc_count")
+            .set_constant(true)
+            .set_initializer(self.ctx.const_i32(0));
+        self.m
+            .add_global(empty_arr_t, "tsi_desc_ops")
+            .set_constant(true)
+            .set_initializer(self.ctx.const_array(ptr_t, &[]));
+
+        // `i64 @tsi_desc_resolve(ptr %value, i64 %id) { ret i64 0 }`
+        let i64_t = self.ctx.i64_ty();
+        let res_ty = self.ctx.fn_ty(i64_t, &[ptr_t, i64_t], false);
+        let res_fn = self.m.add_function("tsi_desc_resolve", res_ty);
+        self.apply_fn_attrs(res_fn, true, false, false);
+        let bb = self.ctx.append_block(res_fn, "entry");
+        self.b.position_at_end(bb);
+        self.b.ret(self.ctx.const_i64(0));
+
+        // `ptr @tsi_desc_identity(ptr %value, i64 %id) { ret ptr %value }`
+        let id_ty = self.ctx.fn_ty(ptr_t, &[ptr_t, i64_t], false);
+        let id_fn = self.m.add_function("tsi_desc_identity", id_ty);
+        self.apply_fn_attrs(id_fn, true, false, false);
+        let bb = self.ctx.append_block(id_fn, "entry");
+        self.b.position_at_end(bb);
+        self.b.ret(id_fn.param(0));
+
+        // `i32 @tsi_ops_is_error(ptr %ops) { ret i32 0 }`
+        let err_ty = self.ctx.fn_ty(i32_t, &[ptr_t], false);
+        let err_fn = self.m.add_function("tsi_ops_is_error", err_ty);
+        self.apply_fn_attrs(err_fn, true, false, false);
+        let bb = self.ctx.append_block(err_fn, "entry");
+        self.b.position_at_end(bb);
+        self.b.ret(self.ctx.const_i32(0));
+    }
+
+    fn emit_strings(&mut self) {
+        let i8_t = self.ctx.i8_ty();
+        let null_ptr = self.ctx.const_null_ptr();
+        for (i, s) in self.in_.strings.iter().enumerate() {
+            let (bytes, units) = crate::ty::wtf8(s);
+            let data_ty = self.ctx.array_ty(i8_t, (bytes.len() + 1) as u64);
+            let data_val = self.ctx.const_bytes(&bytes, true);
+            let data_gv = self
+                .m
+                .add_global(data_ty, &format!(".sdata.{i}"))
+                .set_linkage(Linkage::Private)
+                .set_unnamed_addr(UnnamedAddr::Global)
+                .set_constant(true)
+                .set_initializer(data_val);
+
+            let hash = crate::emit::str_hash(&bytes) as i32;
+            let str_init = self.ctx.const_named_struct(
+                self.ts_string_ty,
+                &[
+                    self.ctx.const_i32(0),
+                    self.ctx.const_i32(0),
+                    self.ctx.const_i64(bytes.len() as i64),
+                    data_gv.as_value(),
+                    null_ptr,
+                    null_ptr,
+                    self.ctx.const_i64(units as i64),
+                    self.ctx.const_i32(hash),
+                    self.ctx.const_i32(0),
+                ],
+            );
+            let str_gv = self
+                .m
+                .add_global(self.ts_string_ty, &format!(".str.{i}"))
+                .set_linkage(Linkage::Private)
+                .set_unnamed_addr(UnnamedAddr::Global)
+                .set_constant(true)
+                .set_alignment(16)
+                .set_initializer(str_init);
+            self.str_globals.push(str_gv);
+        }
+    }
+
+    fn emit_types(&mut self) {
+        for (i, sh) in self.in_.analysis.shapes.iter().enumerate() {
+            let st = self.ctx.named_struct_ty(&format!("S.{i}"));
+            let fields: Vec<Type<'ctx>> = sh
+                .fields
+                .iter()
+                .map(|f| ScalarTy::from_ll(f.ty.ll_held(f.repr)).to_llvm(self.ctx))
+                .collect();
+            self.ctx.set_struct_body(st, &fields, false);
+            self.shape_tys.push(st);
+        }
+        for name in &self.in_.analysis.layout_order {
+            let c = &self.in_.analysis.classes[name];
+            if c.polymorphic || c.presence_words != 0 {
+                continue;
+            }
+            let st = self.ctx.named_struct_ty(&format!("C.{}", c.name));
+            let fields: Vec<Type<'ctx>> = c
+                .fields
+                .iter()
+                .map(|f| ScalarTy::from_ll(f.ty.ll_held(f.repr)).to_llvm(self.ctx))
+                .collect();
+            self.ctx.set_struct_body(st, &fields, false);
+            self.class_tys.insert(c.name.clone(), st);
+        }
+    }
+
+    fn emit_globals(&mut self) {
+        for (name, ll, _, per_thread) in self.in_.global_defs {
+            let st = ScalarTy::from_ll(ll);
+            let lt = st.to_llvm(self.ctx);
+            let gv = self
+                .m
+                .add_global(lt, name)
+                .set_linkage(Linkage::Internal)
+                .set_initializer(self.ctx.const_null(lt));
+            if *per_thread {
+                gv.set_thread_local(ThreadLocalMode::LocalExec);
+            }
+            self.global_vars.insert(name.clone(), (gv, st));
+        }
+    }
+
+    fn declare_bodies(&mut self) {
+        for body in self.in_.bodies {
+            let (ret_st, param_sts) = if body.is_entry {
+                (ScalarTy::I32, vec![ScalarTy::I32, ScalarTy::Ptr])
+            } else {
+                let ret_st = ScalarTy::from_ll(body.ret.0.ll_ret_repr(body.ret.1));
+                let param_sts: Vec<ScalarTy> = body
+                    .params
+                    .iter()
+                    .map(|&p| ScalarTy::from_ll(body.locals[p as usize].ty.ll_repr(body.repr_of(p))))
+                    .collect();
+                (ret_st, param_sts)
+            };
+            let param_ll: Vec<Type<'ctx>> = param_sts.iter().map(|s| s.to_llvm(self.ctx)).collect();
+            let fn_ty = self.ctx.fn_ty(ret_st.to_llvm(self.ctx), &param_ll, false);
+            let sym = if body.is_entry { "main" } else { body.name.trim_start_matches('@') };
+            let func = self.m.add_function(sym, fn_ty);
+            if !body.is_entry {
+                func.set_linkage(Linkage::Internal);
+            }
+            self.apply_fn_attrs(func, true, body.cold, body.small);
+            if body.noinline {
+                self.ctx.add_enum_attr(func, ATTR_FN_INDEX, "noinline", 0);
+            }
+            self.fn_sigs.insert(body.name.trim_start_matches('@').to_string(), (func, fn_ty, ret_st, param_sts));
+        }
+    }
+
+    fn get_rt(&mut self, name: &'static str) -> (Function<'ctx>, Type<'ctx>, ScalarTy, Vec<ScalarTy>) {
+        if let Some(cached) = self.rt_fns.get(name) {
+            return cached.clone();
+        }
+        let info = rt::find(name).unwrap_or_else(|| panic!("unknown runtime helper in emit_ir: {name}"));
+        let ret_st = ScalarTy::from_ll(info.ret);
+        let param_sts: Vec<ScalarTy> = info.params.iter().map(|p| ScalarTy::from_ll(p)).collect();
+        let param_ll: Vec<Type<'ctx>> = param_sts.iter().map(|s| s.to_llvm(self.ctx)).collect();
+        let fn_ty = self.ctx.fn_ty(ret_st.to_llvm(self.ctx), &param_ll, false);
+        let func = self.m.get_or_add_function(info.name, fn_ty);
+        if info.flags.has(rt::Flag::NOUNWIND) {
+            self.ctx.add_enum_attr(func, ATTR_FN_INDEX, "nounwind", 0);
+        }
+        if info.flags.has(rt::Flag::NORETURN) {
+            self.ctx.add_enum_attr(func, ATTR_FN_INDEX, "noreturn", 0);
+        }
+        if info.flags.has(rt::Flag::COLD) {
+            self.ctx.add_enum_attr(func, ATTR_FN_INDEX, "cold", 0);
+        }
+        if info.flags.has(rt::Flag::PURE) {
+            self.ctx.add_enum_attr(func, ATTR_FN_INDEX, "willreturn", 0);
+        }
+        let entry = (func, fn_ty, ret_st, param_sts);
+        self.rt_fns.insert(name, entry.clone());
+        entry
+    }
+
+    fn get_rt_eops(&mut self, sym: &'static str) -> Value<'ctx> {
+        let name = sym.trim_start_matches('@');
+        if let Some(&g) = self.eops_globals.get(name) {
+            return g.as_value();
+        }
+        let g = self.m.add_global(self.ts_elem_ops_ty, name).set_constant(true);
+        self.eops_globals.insert(name, g);
+        g.as_value()
+    }
+
+    fn elem_ops_val(&mut self, ty: &Ty, any_kind: bool) -> Value<'ctx> {
+        if crate::own::table::runtime_counts(ty) {
+            return match ty.inner() {
+                Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => self.get_rt_eops("@ts_elem_str"),
+                Ty::Array(_) => self.get_rt_eops("@ts_elem_array"),
+                _ => self.ctx.const_null_ptr(),
+            };
+        }
+        if !any_kind {
+            return self.ctx.const_null_ptr();
+        }
+        match rt::any_kind(ty, self.in_.analysis.elem_repr(ty) == Repr::Int) {
+            3 => self.get_rt_eops("@ts_elem_f64"),
+            4 => self.get_rt_eops("@ts_elem_int"),
+            5 => self.get_rt_eops("@ts_elem_bool"),
+            1 => self.get_rt_eops("@ts_elem_nothing"),
+            _ => self.ctx.const_null_ptr(),
+        }
+    }
+
+    fn layout_size(&self, owner: &FieldOwner) -> u64 {
+        let target = self.in_.analysis.target;
+        let fields: Vec<(u64, u64)> = match owner {
+            FieldOwner::Shape(id) => self.in_.analysis.shapes[*id as usize]
+                .fields
+                .iter()
+                .map(|f| ll_size_align(f.ty.ll_held(f.repr), target.ptr_bytes))
+                .collect(),
+            FieldOwner::Class(c) => self.in_.analysis.classes[c]
+                .fields
+                .iter()
+                .map(|f| ll_size_align(f.ty.ll_held(f.repr), target.ptr_bytes))
+                .collect(),
+            _ => return 8,
+        };
+        struct_size(fields)
+    }
+
+    fn drop_helper(&mut self, owner: &FieldOwner) -> Function<'ctx> {
+        if let Some(&f) = self.drop_helpers.get(owner) {
+            return f;
+        }
+        let name = match owner {
+            FieldOwner::Shape(id) => format!("ts.drop.S.{id}"),
+            FieldOwner::Class(c) => format!("ts.drop.C.{c}"),
+            other => unreachable!("unsupported drop owner in emit_ir: {other:?}"),
+        };
+        let fn_ty = self.ctx.fn_ty(self.ctx.void_ty(), &[self.ctx.ptr_ty()], false);
+        let f = self.m.add_function(&name, fn_ty).set_linkage(Linkage::Internal);
+        self.apply_fn_attrs(f, true, false, true);
+        self.drop_helpers.insert(owner.clone(), f);
+        self.pending_drops.push(owner.clone());
+        f
+    }
+
+    fn emit_drop_helper(&mut self, owner: &FieldOwner) {
+        let func = self.drop_helpers[owner];
+        let entry = self.ctx.append_block(func, "entry");
+        let check = self.ctx.append_block(func, "check");
+        let dec = self.ctx.append_block(func, "dec");
+        let free_bb = self.ctx.append_block(func, "free");
+        let done = self.ctx.append_block(func, "done");
+
+        let p = func.param(0);
+        self.b.position_at_end(entry);
+        let is_null = self.b.icmp(IntPred::Eq, p, self.ctx.const_null_ptr());
+        self.b.cond_br(is_null, done, check);
+
+        self.b.position_at_end(check);
+        let rcp = self.b.inbounds_gep(self.ctx.i8_ty(), p, &[self.ctx.const_i64(-8)]);
+        let rc = self.b.load(self.ctx.i32_ty(), rcp);
+        let persist = self.b.icmp(IntPred::Eq, rc, self.ctx.const_i32(0));
+        self.b.cond_br(persist, done, dec);
+
+        self.b.position_at_end(dec);
+        let next = self.b.sub(rc, self.ctx.const_i32(1));
+        self.b.store(next, rcp);
+        let zero = self.b.icmp(IntPred::Eq, next, self.ctx.const_i32(0));
+        self.b.cond_br(zero, free_bb, done);
+
+        self.b.position_at_end(free_bb);
+        let (struct_ty, fields): (Type<'ctx>, Vec<(u32, Ty)>) = match owner {
+            FieldOwner::Shape(id) => (
+                self.shape_tys[*id as usize],
+                self.in_.analysis.shapes[*id as usize]
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| crate::own::table::runtime_counts(&f.ty))
+                    .map(|(i, f)| (i as u32, f.ty.clone()))
+                    .collect(),
+            ),
+            FieldOwner::Class(c) => (
+                self.class_tys[c],
+                self.in_.analysis.classes[c]
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| crate::own::table::runtime_counts(&f.ty))
+                    .map(|(i, f)| (i as u32, f.ty.clone()))
+                    .collect(),
+            ),
+            _ => unreachable!(),
+        };
+        for (idx, fty) in fields {
+            let fp = self.b.struct_gep(struct_ty, p, idx);
+            let fv = self.b.load(self.ctx.ptr_ty(), fp);
+            self.emit_release(fv, &fty);
+        }
+        let size = self.layout_size(owner);
+        let (free_fn, free_ty, _, _) = self.get_rt("ts_free");
+        self.b.call(free_ty, free_fn.as_value(), &[p, self.ctx.const_i64(size as i64)]);
+        self.b.br(done);
+
+        self.b.position_at_end(done);
+        self.b.ret_void();
+    }
+
+    fn emit_release(&mut self, val: Value<'ctx>, ty: &Ty) {
+        if !crate::own::table::runtime_counts(ty) {
+            return;
+        }
+        match ty.inner() {
+            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
+                let (f, ft, _, _) = self.get_rt("ts_str_drop");
+                self.b.call(ft, f.as_value(), &[val]);
+            }
+            Ty::Array(_) => {
+                let (f, ft, _, _) = self.get_rt("ts_array_drop");
+                self.b.call(ft, f.as_value(), &[val]);
+            }
+            Ty::Shape(id) => {
+                let f = self.drop_helper(&FieldOwner::Shape(*id));
+                let ft = self.ctx.fn_ty(self.ctx.void_ty(), &[self.ctx.ptr_ty()], false);
+                self.b.call(ft, f.as_value(), &[val]);
+            }
+            Ty::Class(c) => {
+                let f = self.drop_helper(&FieldOwner::Class(c.clone()));
+                let ft = self.ctx.fn_ty(self.ctx.void_ty(), &[self.ctx.ptr_ty()], false);
+                self.b.call(ft, f.as_value(), &[val]);
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_body(&mut self, body: &Body) {
+        let key = body.name.trim_start_matches('@');
+        let (func, _, _, _) = self.fn_sigs[key];
+
+        let entry_bb = self.ctx.append_block(func, "entry");
+        let bbs: Vec<BasicBlock<'ctx>> = (0..body.blocks.len())
+            .map(|i| self.ctx.append_block(func, &format!("bb{i}")))
+            .collect();
+
+        // Entry block: allocas + parameter stores + main prologue.
+        self.b.position_at_end(entry_bb);
+        let mut slots: Vec<Option<(Value<'ctx>, ScalarTy)>> = Vec::with_capacity(body.locals.len());
+        for d in &body.locals {
+            if d.ty == Ty::Void {
+                slots.push(None);
+                continue;
+            }
+            let st = ScalarTy::from_ll(d.ty.ll_repr(d.repr));
+            let alloca = self.b.alloca(st.to_llvm(self.ctx));
+            slots.push(Some((alloca, st)));
+        }
+        if !body.is_entry {
+            for (idx, &p) in body.params.iter().enumerate() {
+                if let Some((slot_ptr, _)) = slots[p as usize] {
+                    self.b.store(func.param(idx as u32), slot_ptr);
+                }
+            }
+        } else {
+            let (init_argv, init_argv_ty, _, _) = self.get_rt("ts_init_argv");
+            self.b.call(init_argv_ty, init_argv.as_value(), &[func.param(0), func.param(1)]);
+
+            let (set_null, set_null_ty, _, _) = self.get_rt("ts_set_null");
+            self.b.call(set_null_ty, set_null.as_value(), &[self.null_value()]);
+
+            let (set_err, set_err_ty, _, _) = self.get_rt("ts_set_error_layout");
+            let z64 = self.ctx.const_i64(0);
+            let nptr = self.ctx.const_null_ptr();
+            self.b.call(set_err_ty, set_err.as_value(), &[z64, z64, z64, nptr, nptr, z64]);
+        }
+        self.b.br(bbs[0]);
+
+        for (i, blk) in body.blocks.iter().enumerate() {
+            self.b.position_at_end(bbs[i]);
+            for s in &blk.stmts {
+                self.emit_stmt(body, func, &slots, &s.kind);
+            }
+            self.emit_term(body, func, &slots, &bbs, &blk.term);
+        }
+    }
+
+    fn emit_stmt(
+        &mut self,
+        body: &Body,
+        func: Function<'ctx>,
+        slots: &[Option<(Value<'ctx>, ScalarTy)>],
+        kind: &StmtKind,
+    ) {
+        match kind {
+            StmtKind::Assign(place, rv) => {
+                let want = self.place_scalar(body, place);
+                let (val, got) = self.emit_rvalue(body, slots, rv, Some(want));
+                if want != ScalarTy::Void {
+                    let v = self.coerce(val, got, want);
+                    self.store_place(body, slots, place, v, want);
+                }
+            }
+            StmtKind::Eval(rv) => {
+                let _ = self.emit_rvalue(body, slots, rv, None);
+            }
+            StmtKind::Dup(o) => {
+                let ty = self.operand_ty(body, o);
+                if crate::own::table::runtime_counts(&ty) {
+                    let (v, _) = self.emit_operand(body, slots, o);
+                    self.emit_retain_in(func, v, &ty);
+                }
+            }
+            StmtKind::Drop(o) => {
+                let ty = self.operand_ty(body, o);
+                if crate::own::table::runtime_counts(&ty) {
+                    let (v, _) = self.emit_operand(body, slots, o);
+                    self.emit_release(v, &ty);
+                }
+            }
+            StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
+        }
+    }
+
+    fn emit_retain_in(&mut self, func: Function<'ctx>, val: Value<'ctx>, ty: &Ty) {
+        match ty.inner() {
+            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
+                let (f, ft, _, _) = self.get_rt("ts_str_dup");
+                self.b.call(ft, f.as_value(), &[val]);
+            }
+            Ty::Array(_) => {
+                let (f, ft, _, _) = self.get_rt("ts_array_dup");
+                self.b.call(ft, f.as_value(), &[val]);
+            }
+            Ty::Shape(_) | Ty::Class(_) => {
+                let check = self.ctx.append_block(func, "ret.chk");
+                let inc = self.ctx.append_block(func, "ret.inc");
+                let done = self.ctx.append_block(func, "ret.done");
+                let is_null = self.b.icmp(IntPred::Eq, val, self.ctx.const_null_ptr());
+                self.b.cond_br(is_null, done, check);
+                self.b.position_at_end(check);
+                let rcp = self.b.inbounds_gep(self.ctx.i8_ty(), val, &[self.ctx.const_i64(-8)]);
+                let rc = self.b.load(self.ctx.i32_ty(), rcp);
+                let persist = self.b.icmp(IntPred::Eq, rc, self.ctx.const_i32(0));
+                self.b.cond_br(persist, done, inc);
+                self.b.position_at_end(inc);
+                let next = self.b.add(rc, self.ctx.const_i32(1));
+                self.b.store(next, rcp);
+                self.b.br(done);
+                self.b.position_at_end(done);
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_term(
+        &mut self,
+        body: &Body,
+        _func: Function<'ctx>,
+        slots: &[Option<(Value<'ctx>, ScalarTy)>],
+        bbs: &[BasicBlock<'ctx>],
+        term: &Term,
+    ) {
+        match term {
+            Term::Goto(target) => {
+                self.b.br(bbs[*target as usize]);
+            }
+            Term::If { cond, then, else_ } => {
+                let (v, st) = self.emit_operand(body, slots, cond);
+                let c = self.coerce(v, st, ScalarTy::I1);
+                let br = self.b.cond_br(c, bbs[*then as usize], bbs[*else_ as usize]);
+                if body.blocks[*then as usize].unlikely && !body.blocks[*else_ as usize].unlikely {
+                    br.attach_branch_weights(&[1, 2000]);
+                } else if body.blocks[*else_ as usize].unlikely && !body.blocks[*then as usize].unlikely {
+                    br.attach_branch_weights(&[2000, 1]);
+                }
+            }
+            Term::Switch { scrutinee, arms, default } => {
+                let (v, st) = self.emit_operand(body, slots, scrutinee);
+                let sv = self.coerce(v, st, ScalarTy::I64);
+                let sw = self.b.switch(sv, bbs[*default as usize], arms.len() as u32);
+                for (c, target) in arms {
+                    let Const::Int(n) = c else { unreachable!("only integer switch arms supported") };
+                    sw.add_case(self.ctx.const_i64(*n), bbs[*target as usize]);
+                }
+            }
+            Term::Call { func: callee, args, dest, ret, .. } => {
+                let want = dest.as_ref().map(|p| self.place_scalar(body, p));
+                let (val, got) = self.emit_call(body, slots, callee, args, want);
+                if let Some(p) = dest {
+                    let w = want.unwrap_or(ScalarTy::Void);
+                    if w != ScalarTy::Void {
+                        let v = self.coerce(val, got, w);
+                        self.store_place(body, slots, p, v, w);
+                    }
+                }
+                self.b.br(bbs[*ret as usize]);
+            }
+            Term::Return(None) => {
+                if body.is_entry {
+                    if self.in_.drains_loop {
+                        let (f, ft, _, _) = self.get_rt("ts_run_loop");
+                        self.b.call(ft, f.as_value(), &[]);
+                    }
+                    if self.in_.sets_exit_code {
+                        let (f, ft, _, _) = self.get_rt("ts_exit_status");
+                        let status = self.b.call(ft, f.as_value(), &[]);
+                        self.b.ret(status);
+                    } else {
+                        self.b.ret(self.ctx.const_i32(0));
+                    }
+                } else if matches!(body.ret.0, Ty::Void | Ty::Never) {
+                    self.b.ret_void();
+                } else {
+                    let st = ScalarTy::from_ll(body.ret.0.ll_repr(body.ret.1));
+                    self.b.ret(self.ctx.const_null(st.to_llvm(self.ctx)));
+                }
+            }
+            Term::Return(Some(_)) if !body.is_entry && body.ret.0 == Ty::Void => {
+                self.b.ret_void();
+            }
+            Term::Return(Some(_)) if !body.is_entry && body.ret.0 == Ty::Never => {
+                self.b.unreachable();
+            }
+            Term::Return(Some(o)) => {
+                let (v, st) = self.emit_operand(body, slots, o);
+                let want = ScalarTy::from_ll(body.ret.0.ll_ret_repr(body.ret.1));
+                let coerced = self.coerce(v, st, want);
+                self.b.ret(coerced);
+            }
+            Term::Unreachable => {
+                self.b.unreachable();
+            }
+            other => unreachable!("unsupported terminator in emit_ir: {other:?}"),
+        }
+    }
+
+    fn place_scalar(&self, body: &Body, p: &Place) -> ScalarTy {
+        match p {
+            Place::Local(l) => {
+                let d = &body.locals[*l as usize];
+                if d.ty == Ty::Void { ScalarTy::Void } else { ScalarTy::from_ll(d.ty.ll_repr(d.repr)) }
+            }
+            Place::Global(g) => self.global_vars.get(g).map_or(ScalarTy::Ptr, |(_, st)| *st),
+            Place::Field { owner, index, .. } => self.field_scalar(owner, *index),
+            Place::Index { base, .. } => self.elem_scalar(body, *base),
+            _ => ScalarTy::Ptr,
+        }
+    }
+
+    fn field_scalar(&self, owner: &FieldOwner, index: u32) -> ScalarTy {
+        match owner {
+            FieldOwner::Shape(id) => {
+                let f = &self.in_.analysis.shapes[*id as usize].fields[index as usize];
+                ScalarTy::from_ll(f.ty.ll_held(f.repr))
+            }
+            FieldOwner::Class(c) => {
+                let f = &self.in_.analysis.classes[c].fields[index as usize];
+                ScalarTy::from_ll(f.ty.ll_held(f.repr))
+            }
+            _ => ScalarTy::Ptr,
+        }
+    }
+
+    fn elem_scalar(&self, body: &Body, base: LocalId) -> ScalarTy {
+        match body.locals[base as usize].ty.inner() {
+            Ty::Array(e) if **e == Ty::Void => ScalarTy::Ptr,
+            Ty::Array(e) => {
+                let repr = self.in_.analysis.elem_repr(e);
+                ScalarTy::from_ll(e.ll_repr(repr))
+            }
+            _ => ScalarTy::Ptr,
+        }
+    }
+
+    fn operand_ty(&self, body: &Body, o: &Operand) -> Ty {
+        match o {
+            Operand::Copy(p) | Operand::Move(p) => match p {
+                Place::Local(l) => body.locals[*l as usize].ty.clone(),
+                Place::Global(_) => Ty::Unknown,
+                Place::Field { owner: FieldOwner::Shape(id), index, .. } => {
+                    self.in_.analysis.shapes[*id as usize].fields[*index as usize].ty.clone()
+                }
+                Place::Field { owner: FieldOwner::Class(c), index, .. } => {
+                    self.in_.analysis.classes[c].fields[*index as usize].ty.clone()
+                }
+                Place::Index { base, .. } => match body.locals[*base as usize].ty.inner() {
+                    Ty::Array(e) => (**e).clone(),
+                    _ => Ty::Unknown,
+                },
+                _ => Ty::Unknown,
+            },
+            Operand::Const(c) => match c {
+                Const::Int(_) | Const::F64(_) => Ty::Num,
+                Const::Bool(_) => Ty::Bool,
+                Const::Str(_) => Ty::Str,
+                Const::Null => Ty::Null,
+                Const::Undef => Ty::Undef,
+                _ => Ty::Unknown,
+            },
+        }
+    }
+
+    fn load_place(
+        &mut self,
+        body: &Body,
+        slots: &[Option<(Value<'ctx>, ScalarTy)>],
+        p: &Place,
+    ) -> (Value<'ctx>, ScalarTy) {
+        match p {
+            Place::Local(l) => match slots[*l as usize] {
+                Some((ptr, st)) => (self.b.load(st.to_llvm(self.ctx), ptr), st),
+                None => (self.ctx.const_null_ptr(), ScalarTy::Void),
+            },
+            Place::Global(g) => {
+                let (gv, st) = self.global_vars[g];
+                (self.b.load(st.to_llvm(self.ctx), gv.as_value()), st)
+            }
+            Place::Field { base, index, owner } => {
+                let (obj, _) = self.load_place(body, slots, &Place::Local(*base));
+                let struct_ty = self.owner_struct_ty(owner);
+                let fp = self.b.struct_gep(struct_ty, obj, *index);
+                let st = self.field_scalar(owner, *index);
+                (self.b.load(st.to_llvm(self.ctx), fp), st)
+            }
+            Place::Index { base, index } => {
+                if matches!(body.locals[*base as usize].ty.inner(), Ty::Array(e) if **e == Ty::Void) {
+                    return (self.ctx.const_null_ptr(), ScalarTy::Ptr);
+                }
+                let (arr, _) = self.load_place(body, slots, &Place::Local(*base));
+                let (idx_v, idx_st) = self.emit_operand(body, slots, index);
+                let idx = self.coerce(idx_v, idx_st, ScalarTy::I64);
+                let st = self.elem_scalar(body, *base);
+                let dp = self.b.struct_gep(self.ts_array_ty, arr, 5);
+                let data = self.b.load(self.ctx.ptr_ty(), dp);
+                let ep = self.b.inbounds_gep(st.to_llvm(self.ctx), data, &[idx]);
+                (self.b.load(st.to_llvm(self.ctx), ep), st)
+            }
+            other => unreachable!("unsupported place load in emit_ir: {other:?}"),
+        }
+    }
+
+    fn store_place(
+        &mut self,
+        body: &Body,
+        slots: &[Option<(Value<'ctx>, ScalarTy)>],
+        p: &Place,
+        val: Value<'ctx>,
+        st: ScalarTy,
+    ) {
+        match p {
+            Place::Local(l) => {
+                if let Some((ptr, _)) = slots[*l as usize] {
+                    self.b.store(val, ptr);
+                }
+            }
+            Place::Global(g) => {
+                let (gv, _) = self.global_vars[g];
+                self.b.store(val, gv.as_value());
+            }
+            Place::Field { base, index, owner } => {
+                let (obj, _) = self.load_place(body, slots, &Place::Local(*base));
+                let struct_ty = self.owner_struct_ty(owner);
+                let fp = self.b.struct_gep(struct_ty, obj, *index);
+                self.b.store(val, fp);
+            }
+            Place::Index { base, index } => {
+                if matches!(body.locals[*base as usize].ty.inner(), Ty::Array(e) if **e == Ty::Void) {
+                    return;
+                }
+                let (arr, _) = self.load_place(body, slots, &Place::Local(*base));
+                let (idx_v, idx_st) = self.emit_operand(body, slots, index);
+                let idx = self.coerce(idx_v, idx_st, ScalarTy::I64);
+                let dp = self.b.struct_gep(self.ts_array_ty, arr, 5);
+                let data = self.b.load(self.ctx.ptr_ty(), dp);
+                let ep = self.b.inbounds_gep(st.to_llvm(self.ctx), data, &[idx]);
+                self.b.store(val, ep);
+            }
+            other => unreachable!("unsupported place store in emit_ir: {other:?}"),
+        }
+    }
+
+    fn owner_struct_ty(&self, owner: &FieldOwner) -> Type<'ctx> {
+        match owner {
+            FieldOwner::Shape(id) => self.shape_tys[*id as usize],
+            FieldOwner::Class(c) => self.class_tys[c],
+            other => unreachable!("unsupported FieldOwner in emit_ir: {other:?}"),
+        }
+    }
+
+    fn emit_operand(
+        &mut self,
+        body: &Body,
+        slots: &[Option<(Value<'ctx>, ScalarTy)>],
+        o: &Operand,
+    ) -> (Value<'ctx>, ScalarTy) {
+        match o {
+            Operand::Copy(p) | Operand::Move(p) => self.load_place(body, slots, p),
+            Operand::Const(c) => self.emit_const(c),
+        }
+    }
+
+    fn emit_const(&mut self, c: &Const) -> (Value<'ctx>, ScalarTy) {
+        match c {
+            Const::Int(n) => (self.ctx.const_i64(*n), ScalarTy::I64),
+            Const::F64(bits) => (self.ctx.const_f64(f64::from_bits(*bits)), ScalarTy::F64),
+            Const::Bool(v) => (self.ctx.const_i1(*v), ScalarTy::I1),
+            Const::Str(i) => (self.str_globals[*i as usize].as_value(), ScalarTy::Ptr),
+            Const::Null => (self.null_value(), ScalarTy::Ptr),
+            Const::Undef => (self.ctx.const_null_ptr(), ScalarTy::Ptr),
+            Const::Global(name) => {
+                if let Some(info) = rt::find(name) {
+                    let (f, _, _, _) = self.get_rt(info.name);
+                    return (f.as_value(), ScalarTy::Ptr);
+                }
+                let gv = self
+                    .m
+                    .get_global(name)
+                    .unwrap_or_else(|| self.m.add_global(self.ctx.i8_ty(), name));
+                (gv.as_value(), ScalarTy::Ptr)
+            }
+            Const::ElemOps(t) => (self.elem_ops_val(t, false), ScalarTy::Ptr),
+            Const::AnyOps(t) => (self.elem_ops_val(t, true), ScalarTy::Ptr),
+            other => unreachable!("unsupported const in emit_ir: {other:?}"),
+        }
+    }
+
+    fn coerce(&self, val: Value<'ctx>, got: ScalarTy, want: ScalarTy) -> Value<'ctx> {
+        if got == want || want == ScalarTy::Void {
+            return val;
+        }
+        match (got, want) {
+            (ScalarTy::I64, ScalarTy::F64) => self.b.sitofp(val, self.ctx.f64_ty()),
+            (ScalarTy::F64, ScalarTy::I64) => self.b.fptosi(val, self.ctx.i64_ty()),
+            (ScalarTy::I64, ScalarTy::I32) => self.b.trunc(val, self.ctx.i32_ty()),
+            (ScalarTy::I32, ScalarTy::I64) => self.b.sext(val, self.ctx.i64_ty()),
+            (ScalarTy::I1, ScalarTy::I32) => self.b.zext(val, self.ctx.i32_ty()),
+            (ScalarTy::I1, ScalarTy::I64) => self.b.zext(val, self.ctx.i64_ty()),
+            (ScalarTy::I32, ScalarTy::I1) => self.b.icmp(IntPred::Ne, val, self.ctx.const_i32(0)),
+            (ScalarTy::I64, ScalarTy::I1) => self.b.icmp(IntPred::Ne, val, self.ctx.const_i64(0)),
+            (ScalarTy::Ptr, ScalarTy::I1) => self.b.icmp(IntPred::Ne, val, self.ctx.const_null_ptr()),
+            (ScalarTy::F64, ScalarTy::I1) => self.b.fcmp(RealPred::One, val, self.ctx.const_f64(0.0)),
+            (ScalarTy::I1, ScalarTy::F64) => self.b.uitofp(val, self.ctx.f64_ty()),
+            (ScalarTy::I32, ScalarTy::F64) => self.b.sitofp(val, self.ctx.f64_ty()),
+            (ScalarTy::F64, ScalarTy::I32) => self.b.fptosi(val, self.ctx.i32_ty()),
+            (ScalarTy::I64, ScalarTy::I8) => self.b.trunc(val, self.ctx.i8_ty()),
+            (ScalarTy::I8, ScalarTy::I64) => self.b.zext(val, self.ctx.i64_ty()),
+            _ => val,
+        }
+    }
+
+    fn emit_rvalue(
+        &mut self,
+        body: &Body,
+        slots: &[Option<(Value<'ctx>, ScalarTy)>],
+        rv: &RValue,
+        want: Option<ScalarTy>,
+    ) -> (Value<'ctx>, ScalarTy) {
+        match rv {
+            RValue::Use(o) => self.emit_operand(body, slots, o),
+            RValue::Load(p) => self.load_place(body, slots, p),
+            RValue::Binary(op, l, r) => self.emit_binary(body, slots, *op, l, r),
+            RValue::Unary(op, o) => self.emit_unary(body, slots, *op, o),
+            RValue::Cast { op, val } => {
+                let (v, st) = self.emit_operand(body, slots, val);
+                match op {
+                    CastOp::IntToF64 => (self.coerce(v, st, ScalarTy::F64), ScalarTy::F64),
+                    CastOp::F64ToInt => (self.coerce(v, st, ScalarTy::I64), ScalarTy::I64),
+                }
+            }
+            RValue::Len(o) => {
+                let ty = self.operand_ty(body, o);
+                let (v, _) = self.emit_operand(body, slots, o);
+                match ty.inner() {
+                    Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
+                        let lp = self.b.struct_gep(self.ts_string_ty, v, 6);
+                        (self.b.load(self.ctx.i64_ty(), lp), ScalarTy::I64)
+                    }
+                    Ty::Array(_) => {
+                        let lp = self.b.struct_gep(self.ts_array_ty, v, 2);
+                        (self.b.load(self.ctx.i64_ty(), lp), ScalarTy::I64)
+                    }
+                    other => unreachable!("unsupported Len target in emit_ir: {other:?}"),
+                }
+            }
+            RValue::Array { elem, elem_repr, items, .. } => {
+                let (elem_size, _) = elem.layout(*elem_repr, self.in_.analysis.target);
+                let eops = self.elem_ops_val(elem, true);
+                let (new_fn, new_ty, _, _) = self.get_rt("ts_array_new");
+                let arr = self.b.call(
+                    new_ty,
+                    new_fn.as_value(),
+                    &[self.ctx.const_i64(elem_size as i64), self.ctx.const_i64(items.len() as i64), eops],
+                );
+                if !items.is_empty() {
+                    let dp = self.b.struct_gep(self.ts_array_ty, arr, 5);
+                    let data = self.b.load(self.ctx.ptr_ty(), dp);
+                    let st = if *elem == Ty::Void { ScalarTy::I64 } else { ScalarTy::from_ll(elem.ll_repr(*elem_repr)) };
+                    let lt = st.to_llvm(self.ctx);
+                    for (i, it) in items.iter().enumerate() {
+                        let (v, vst) = self.emit_operand(body, slots, it);
+                        let cv = if *elem == Ty::Void { self.ctx.const_i64(0) } else { self.coerce(v, vst, st) };
+                        let ep = self.b.inbounds_gep(lt, data, &[self.ctx.const_i64(i as i64)]);
+                        self.b.store(cv, ep);
+                    }
+                }
+                (arr, ScalarTy::Ptr)
+            }
+            RValue::Object { shape, fields, .. } => {
+                let owner = FieldOwner::Shape(*shape);
+                let size = self.layout_size(&owner);
+                let (alloc_fn, alloc_ty, _, _) = self.get_rt("ts_alloc");
+                let obj = self.b.call(alloc_ty, alloc_fn.as_value(), &[self.ctx.const_i64(size as i64)]);
+                let st_ty = self.shape_tys[*shape as usize];
+                for (i, fop) in fields.iter().enumerate() {
+                    let (v, vst) = self.emit_operand(body, slots, fop);
+                    let want_st = self.field_scalar(&owner, i as u32);
+                    let cv = self.coerce(v, vst, want_st);
+                    let fp = self.b.struct_gep(st_ty, obj, i as u32);
+                    self.b.store(cv, fp);
+                }
+                (obj, ScalarTy::Ptr)
+            }
+            RValue::New { class, args, ctor, .. } => {
+                let owner = FieldOwner::Class(class.clone());
+                let size = self.layout_size(&owner);
+                let (alloc_fn, alloc_ty, _, _) = self.get_rt("ts_alloc");
+                let obj = self.b.call(alloc_ty, alloc_fn.as_value(), &[self.ctx.const_i64(size as i64)]);
+                if *ctor {
+                    let ctor_sym = format!("ts.{class}.ctor");
+                    if let Some((f, ft, _, param_sts)) = self.fn_sigs.get(&ctor_sym).cloned() {
+                        let mut call_args = Vec::with_capacity(args.len() + 1);
+                        call_args.push(obj);
+                        for (i, aop) in args.iter().enumerate() {
+                            let (v, vst) = self.emit_operand(body, slots, aop);
+                            let pst = param_sts.get(i + 1).copied().unwrap_or(vst);
+                            call_args.push(self.coerce(v, vst, pst));
+                        }
+                        self.b.call(ft, f.as_value(), &call_args);
+                    }
+                }
+                (obj, ScalarTy::Ptr)
+            }
+            RValue::Call { func, args } => self.emit_call(body, slots, func, args, want),
+            RValue::ConcatN(parts) | RValue::AppendN(parts) => {
+                let helper = if matches!(rv, RValue::AppendN(_)) {
+                    "ts_str_append_n"
+                } else {
+                    "ts_str_concat_n"
+                };
+                let arr_ty = self.ctx.array_ty(self.ctx.ptr_ty(), parts.len().max(1) as u64);
+                let buf = self.b.alloca(arr_ty);
+                for (i, p) in parts.iter().enumerate() {
+                    let (v, _) = self.emit_operand(body, slots, p);
+                    let ep = self.b.inbounds_gep(self.ctx.ptr_ty(), buf, &[self.ctx.const_i64(i as i64)]);
+                    self.b.store(v, ep);
+                }
+                let (f, ft, _, _) = self.get_rt(helper);
+                let r = self.b.call(ft, f.as_value(), &[buf, self.ctx.const_i64(parts.len() as i64)]);
+                (r, ScalarTy::Ptr)
+            }
+            other => unreachable!("unsupported RValue in emit_ir: {other:?}"),
+        }
+    }
+
+    fn emit_binary(
+        &mut self,
+        body: &Body,
+        slots: &[Option<(Value<'ctx>, ScalarTy)>],
+        op: BinOp,
+        l: &Operand,
+        r: &Operand,
+    ) -> (Value<'ctx>, ScalarTy) {
+        if op == BinOp::Concat {
+            let (lv, _) = self.emit_operand(body, slots, l);
+            let (rv, _) = self.emit_operand(body, slots, r);
+            let (f, ft, _, _) = self.get_rt("ts_str_concat");
+            return (self.b.call(ft, f.as_value(), &[lv, rv]), ScalarTy::Ptr);
+        }
+        let (lv, lst) = self.emit_operand(body, slots, l);
+        let (rv, rst) = self.emit_operand(body, slots, r);
+
+        // String comparisons
+        let lty = self.operand_ty(body, l);
+        let rty = self.operand_ty(body, r);
+        if matches!(lty.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
+            && matches!(rty.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
+            && matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+        {
+            return match op {
+                BinOp::Eq | BinOp::Ne => {
+                    let (f, ft, _, _) = self.get_rt("ts_str_eq");
+                    let eq = self.b.call(ft, f.as_value(), &[lv, rv]);
+                    let b = self.b.icmp(if op == BinOp::Eq { IntPred::Ne } else { IntPred::Eq }, eq, self.ctx.const_i32(0));
+                    (b, ScalarTy::I1)
+                }
+                _ => {
+                    let (f, ft, _, _) = self.get_rt("ts_str_cmp");
+                    let cmp = self.b.call(ft, f.as_value(), &[lv, rv]);
+                    let pred = match op {
+                        BinOp::Lt => IntPred::Slt,
+                        BinOp::Le => IntPred::Sle,
+                        BinOp::Gt => IntPred::Sgt,
+                        BinOp::Ge => IntPred::Sge,
+                        _ => unreachable!(),
+                    };
+                    (self.b.icmp(pred, cmp, self.ctx.const_i32(0)), ScalarTy::I1)
+                }
+            };
+        }
+
+        // Bitwise ops always run in i32 (JS ToInt32 / ToUint32) -> i64
+        if matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::UShr) {
+            let li = self.coerce(lv, lst, ScalarTy::I64);
+            let ri = self.coerce(rv, rst, ScalarTy::I64);
+            let l32 = self.b.trunc(li, self.ctx.i32_ty());
+            let r32 = self.b.trunc(ri, self.ctx.i32_ty());
+            let shift_mask = self.b.and(r32, self.ctx.const_i32(31));
+            let res32 = match op {
+                BinOp::BitAnd => self.b.and(l32, r32),
+                BinOp::BitOr => self.b.or(l32, r32),
+                BinOp::BitXor => self.b.xor(l32, r32),
+                BinOp::Shl => self.b.shl(l32, shift_mask),
+                BinOp::Shr => self.b.ashr(l32, shift_mask),
+                BinOp::UShr => self.b.lshr(l32, shift_mask),
+                _ => unreachable!(),
+            };
+            let res64 = if op == BinOp::UShr {
+                self.b.zext(res32, self.ctx.i64_ty())
+            } else {
+                self.b.sext(res32, self.ctx.i64_ty())
+            };
+            return (res64, ScalarTy::I64);
+        }
+
+        // Pointer or Bool equality
+        if lst == ScalarTy::Ptr && rst == ScalarTy::Ptr {
+            let pred = if op == BinOp::Eq { IntPred::Eq } else { IntPred::Ne };
+            return (self.b.icmp(pred, lv, rv), ScalarTy::I1);
+        }
+        if lst == ScalarTy::I1 && rst == ScalarTy::I1 {
+            let pred = match op {
+                BinOp::Eq => IntPred::Eq,
+                BinOp::Ne => IntPred::Ne,
+                BinOp::Lt => IntPred::Ult,
+                BinOp::Le => IntPred::Ule,
+                BinOp::Gt => IntPred::Ugt,
+                BinOp::Ge => IntPred::Uge,
+                _ => unreachable!(),
+            };
+            return (self.b.icmp(pred, lv, rv), ScalarTy::I1);
+        }
+
+        // Integer arithmetic & comparisons when both operands are i64
+        if lst == ScalarTy::I64 && rst == ScalarTy::I64 {
+            return match op {
+                BinOp::Add => (self.b.nsw_add(lv, rv), ScalarTy::I64),
+                BinOp::Sub => (self.b.nsw_sub(lv, rv), ScalarTy::I64),
+                BinOp::Mul => (self.b.nsw_mul(lv, rv), ScalarTy::I64),
+                BinOp::Div => {
+                    let ld = self.b.sitofp(lv, self.ctx.f64_ty());
+                    let rd = self.b.sitofp(rv, self.ctx.f64_ty());
+                    let v = self.b.fdiv(ld, rd);
+                    if self.in_.fast_math {
+                        v.set_fast_math(FAST_MATH_ALL);
+                    }
+                    (v, ScalarTy::F64)
+                }
+                BinOp::Rem => (self.b.srem(lv, rv), ScalarTy::I64),
+                BinOp::Lt => (self.b.icmp(IntPred::Slt, lv, rv), ScalarTy::I1),
+                BinOp::Le => (self.b.icmp(IntPred::Sle, lv, rv), ScalarTy::I1),
+                BinOp::Gt => (self.b.icmp(IntPred::Sgt, lv, rv), ScalarTy::I1),
+                BinOp::Ge => (self.b.icmp(IntPred::Sge, lv, rv), ScalarTy::I1),
+                BinOp::Eq => (self.b.icmp(IntPred::Eq, lv, rv), ScalarTy::I1),
+                BinOp::Ne => (self.b.icmp(IntPred::Ne, lv, rv), ScalarTy::I1),
+                _ => unreachable!(),
+            };
+        }
+
+        // Floating-point arithmetic & comparisons
+        let ld = self.coerce(lv, lst, ScalarTy::F64);
+        let rd = self.coerce(rv, rst, ScalarTy::F64);
+        match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                let v = match op {
+                    BinOp::Add => self.b.fadd(ld, rd),
+                    BinOp::Sub => self.b.fsub(ld, rd),
+                    BinOp::Mul => self.b.fmul(ld, rd),
+                    BinOp::Div => self.b.fdiv(ld, rd),
+                    BinOp::Rem => self.b.frem(ld, rd),
+                    _ => unreachable!(),
+                };
+                if self.in_.fast_math {
+                    v.set_fast_math(FAST_MATH_ALL);
+                }
+                (v, ScalarTy::F64)
+            }
+            BinOp::Lt => (self.b.fcmp(RealPred::Olt, ld, rd), ScalarTy::I1),
+            BinOp::Le => (self.b.fcmp(RealPred::Ole, ld, rd), ScalarTy::I1),
+            BinOp::Gt => (self.b.fcmp(RealPred::Ogt, ld, rd), ScalarTy::I1),
+            BinOp::Ge => (self.b.fcmp(RealPred::Oge, ld, rd), ScalarTy::I1),
+            BinOp::Eq => (self.b.fcmp(RealPred::Oeq, ld, rd), ScalarTy::I1),
+            BinOp::Ne => (self.b.fcmp(RealPred::Une, ld, rd), ScalarTy::I1),
+            _ => unreachable!(),
+        }
+    }
+
+    fn emit_unary(
+        &mut self,
+        body: &Body,
+        slots: &[Option<(Value<'ctx>, ScalarTy)>],
+        op: UnOp,
+        o: &Operand,
+    ) -> (Value<'ctx>, ScalarTy) {
+        let (v, st) = self.emit_operand(body, slots, o);
+        match op {
+            UnOp::Neg => {
+                if st == ScalarTy::I64 {
+                    (self.b.nsw_sub(self.ctx.const_i64(0), v), ScalarTy::I64)
+                } else {
+                    let d = self.coerce(v, st, ScalarTy::F64);
+                    (self.b.fneg(d), ScalarTy::F64)
+                }
+            }
+            UnOp::Not => {
+                let b = self.coerce(v, st, ScalarTy::I1);
+                (self.b.xor(b, self.ctx.const_i1(true)), ScalarTy::I1)
+            }
+            UnOp::BitNot => {
+                let i = self.coerce(v, st, ScalarTy::I64);
+                let i32v = self.b.trunc(i, self.ctx.i32_ty());
+                let inv = self.b.xor(i32v, self.ctx.const_i32(-1));
+                (self.b.sext(inv, self.ctx.i64_ty()), ScalarTy::I64)
+            }
+            UnOp::Trunc32 => {
+                let i = self.coerce(v, st, ScalarTy::I64);
+                let i32v = self.b.trunc(i, self.ctx.i32_ty());
+                (self.b.sext(i32v, self.ctx.i64_ty()), ScalarTy::I64)
+            }
+            UnOp::ToUint32 => {
+                let i = self.coerce(v, st, ScalarTy::I64);
+                let i32v = self.b.trunc(i, self.ctx.i32_ty());
+                (self.b.zext(i32v, self.ctx.i64_ty()), ScalarTy::I64)
+            }
+        }
+    }
+
+    fn emit_call(
+        &mut self,
+        body: &Body,
+        slots: &[Option<(Value<'ctx>, ScalarTy)>],
+        callee: &Callee,
+        args: &[Operand],
+        _want: Option<ScalarTy>,
+    ) -> (Value<'ctx>, ScalarTy) {
+        match callee {
+            Callee::Static(name) => {
+                let sym = name.trim_start_matches('@');
+                let (f, ft, ret_st, param_sts) = self.fn_sigs[sym].clone();
+                let mut vals = Vec::with_capacity(args.len());
+                for (i, aop) in args.iter().enumerate() {
+                    let (v, st) = self.emit_operand(body, slots, aop);
+                    let pst = param_sts.get(i).copied().unwrap_or(st);
+                    vals.push(self.coerce(v, st, pst));
+                }
+                let res = self.b.call(ft, f.as_value(), &vals);
+                (res, ret_st)
+            }
+            Callee::Runtime(name) => {
+                let (f, ft, ret_st, param_sts) = self.get_rt(name);
+                let mut vals = Vec::with_capacity(args.len());
+                for (i, aop) in args.iter().enumerate() {
+                    let (v, st) = self.emit_operand(body, slots, aop);
+                    let pst = param_sts.get(i).copied().unwrap_or(st);
+                    vals.push(self.coerce(v, st, pst));
+                }
+                let res = self.b.call(ft, f.as_value(), &vals);
+                (res, ret_st)
+            }
+            Callee::Intrinsic(name, ret_ll) => {
+                let ret_st = ScalarTy::from_ll(ret_ll);
+                let base_name = name.trim_start_matches('@');
+                // Intrinsic names in MIR are full LLVM names like `llvm.sqrt.f64` or `llvm.pow.f64`.
+                let mut arg_vals = Vec::with_capacity(args.len());
+                let mut param_tys = Vec::with_capacity(args.len());
+                for aop in args {
+                    let (v, st) = self.emit_operand(body, slots, aop);
+                    let target_st = if *ret_ll == "double" { ScalarTy::F64 } else { st };
+                    arg_vals.push(self.coerce(v, st, target_st));
+                    param_tys.push(target_st.to_llvm(self.ctx));
+                }
+                let fn_ty = self.ctx.fn_ty(ret_st.to_llvm(self.ctx), &param_tys, false);
+                let f = self.m.get_or_add_function(base_name, fn_ty);
+                let res = self.b.call(fn_ty, f.as_value(), &arg_vals);
+                (res, ret_st)
+            }
+            other => unreachable!("unsupported callee in emit_ir: {other:?}"),
+        }
+    }
+}
+
+fn ll_size_align(ll: &str, ptr_bytes: u64) -> (u64, u64) {
+    match ll {
+        "double" | "i64" => (8, 8),
+        "i32" | "float" => (4, 4),
+        "i16" => (2, 2),
+        "i1" | "i8" => (1, 1),
+        "ptr" => (ptr_bytes, ptr_bytes),
+        _ => (8, 8),
+    }
+}
+
+fn struct_size(fields: impl IntoIterator<Item = (u64, u64)>) -> u64 {
+    let mut size = 0u64;
+    let mut align = 1u64;
+    for (s, a) in fields {
+        size = size.div_ceil(a) * a;
+        size += s;
+        align = align.max(a);
+    }
+    (size.div_ceil(align) * align).max(1)
+}
+
+/// Extracts `"key"="value"` pairs from `cpu::Config::function_attributes` (e.g.
+/// `"target-cpu"="znver4" "target-features"="+avx2,..."`).
+fn parse_target_attrs(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut rest = raw.trim();
+    while !rest.is_empty() {
+        let Some(after_q1) = rest.strip_prefix('"') else {
+            rest = rest.split_once(' ').map_or("", |(_, r)| r.trim_start());
+            continue;
+        };
+        let Some((k, after_k)) = after_q1.split_once('"') else { break };
+        let Some(after_eq) = after_k.strip_prefix("=\"") else {
+            rest = after_k.trim_start();
+            continue;
+        };
+        let Some((v, after_v)) = after_eq.split_once('"') else { break };
+        out.push((k.to_string(), v.to_string()));
+        rest = after_v.trim_start();
+    }
+    out
+}

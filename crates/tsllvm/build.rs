@@ -27,6 +27,10 @@ use std::io::Write;
 mod content_key;
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(tsllvm_has_llvm)");
+    if std::env::var_os("DEP_TSLLVM_LLVM_HAS_LLVM").is_some() {
+        println!("cargo:rustc-cfg=tsllvm_has_llvm");
+    }
     registry("src/api", "api_registry.rs", Some("Member"));
     registry("src/rt", "rt_registry.rs", Some("Rt"));
     registry("src/build/lower", "lower_registry.rs", None);

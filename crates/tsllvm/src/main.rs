@@ -285,7 +285,7 @@ impl Run for Build {
             }
             return;
         }
-        let module = driver::module(&graph, &analysis, &self.file, &opts);
+        let module = driver::module_for_link(&graph, &analysis, &self.file, &opts, &tc);
         let exe = driver::exe_path(&self.file, self.output.as_deref(), false, tc.wasm.is_some());
         driver::link(&module, &opts, &tc, &exe);
         eprintln!("wrote {}", exe.display());
@@ -319,7 +319,7 @@ impl Run for RunProgram {
         let graph = driver::load(&self.file, &allocator, &opts);
         let tc = Toolchain::select(graph.compilation.target.triple.clone());
         let analysis = driver::analyze(&graph, &opts);
-        let module = driver::module(&graph, &analysis, &self.file, &opts);
+        let module = driver::module_for_link(&graph, &analysis, &self.file, &opts, &tc);
         let exe = driver::exe_path(&self.file, None, true, tc.wasm.is_some());
         driver::link(&module, &opts, &tc, &exe);
         driver::run(&exe, &self.args, &tc);
@@ -559,7 +559,7 @@ impl Run for Test {
         }
 
         let analysis = driver::analyze(&graph, &opts);
-        let module = driver::module(&graph, &analysis, &entry, &opts);
+        let module = driver::module_for_link(&graph, &analysis, &entry, &opts, &tc);
         // The binary is shared by every `tsllvm test` over the same files,
         // and one of those decides whether to build by whether the file
         // exists. Linked straight to its name, the file existed while the

@@ -108,6 +108,7 @@ fn main() {
     assert!(status.success(), "{ar} failed creating libtsllvm_backend.a");
 
     println!("cargo:rustc-cfg=tsllvm_has_llvm");
+    println!("cargo:has_llvm=1");
     println!("cargo:rustc-env=TSLLVM_LLVM_VERSION={version}");
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-search=native={}", libdir.display());

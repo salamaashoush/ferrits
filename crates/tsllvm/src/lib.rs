@@ -21,6 +21,8 @@ pub mod devirt;
 pub mod driver;
 pub mod forward;
 pub mod emit;
+#[cfg(tsllvm_has_llvm)]
+pub mod emit_ir;
 pub mod icu;
 pub mod infer;
 mod inline;

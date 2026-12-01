@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+links = "tsllvm_llvm"
 
 # Direct in-process LLVM codegen and LLD linking behind a safe Rust API,
 # following the same crate boundary pattern as `sqlcheck` and `pgcheck` so

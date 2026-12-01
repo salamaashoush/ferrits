@@ -108,11 +108,23 @@ pub struct Options {
     pub read_only: bool,
 }
 
+/// An object file emitted directly via `LLVMBuilderRef` and deleted on drop.
+pub struct DirectObject(pub PathBuf);
+
+impl Drop for DirectObject {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// The module the emitter wrote for a program, and what the link needs to
 /// know about the program beyond it.
 pub struct Module {
     pub cpu: crate::cpu::Config,
     pub ir: String,
+    /// When the direct `LLVMBuilderRef` emitter compiled the module straight
+    /// from MIR without generating textual `.ll`, this holds the emitted `.o`.
+    pub direct_object: Option<DirectObject>,
     /// What `tsllvm.toml`'s `[build]` said, for `link` to resolve the
     /// command line against.
     pub config: crate::config::Build,
@@ -329,10 +341,59 @@ pub fn module(
     input: &Path,
     opts: &Options,
 ) -> Module {
+    module_impl(graph, analysis, input, opts, None)
+}
+
+/// Like [`module`], allowing eligible programs to bypass textual `.ll`
+/// emission and compile straight from MIR via `LLVMBuilderRef` (`emit_ir`).
+pub fn module_for_link(
+    graph: &loader::Graph<'_>,
+    analysis: &infer::Analysis,
+    input: &Path,
+    opts: &Options,
+    tc: &Toolchain,
+) -> Module {
+    let build = &graph.config.build;
+    let opt = opts
+        .opt
+        .clone()
+        .or_else(|| build.opt.clone())
+        .unwrap_or_else(|| if opts.release { "-O3" } else { "-O1" }.to_string());
+    let lto = opts.lto.or(build.lto).unwrap_or(if opts.release { Lto::Fat } else { Lto::Off });
+    let cflags_user = &graph.compilation.cpu.flags;
+    let debug_symbols = cflags_user
+        .iter()
+        .rev()
+        .find_map(|flag| match flag.as_str() {
+            "-g0" | "-ggdb0" => Some(false),
+            "-g" | "-g1" | "-g2" | "-g3" | "-ggdb" | "-ggdb1" | "-ggdb2" | "-ggdb3"
+            | "-gline-tables-only" | "-gline-directives-only" => Some(true),
+            _ => None,
+        })
+        .unwrap_or(false);
+    let sanitize = opts.sanitize || opts.tsan;
+    let cg = direct_llvm_opts(&opt, lto, sanitize, debug_symbols, cflags_user, tc);
+    module_impl(graph, analysis, input, opts, cg.as_ref())
+}
+
+fn module_impl(
+    graph: &loader::Graph<'_>,
+    analysis: &infer::Analysis,
+    input: &Path,
+    opts: &Options,
+    direct_cg: Option<&llvm_backend::CodegenOpts>,
+) -> Module {
     let module_name = input.file_name().unwrap().to_string_lossy().to_string();
     let t1 = std::time::Instant::now();
-    let (ir, icu) = match build_via_mir(graph, analysis, &module_name, opts.fast_math, opts.rc_check) {
-        Ok(pair) => pair,
+    let (ir, direct_object, icu) = match build_via_mir(
+        graph,
+        analysis,
+        &module_name,
+        opts.fast_math,
+        opts.rc_check,
+        direct_cg,
+    ) {
+        Ok(triple) => triple,
         Err(unreported) => {
             for e in &unreported {
                 report(graph, e);
@@ -343,7 +404,14 @@ pub fn module(
     if std::env::var_os("TSLLVM_PHASES").is_some() {
         eprintln!("total mir and ir: {} ms", t1.elapsed().as_millis());
     }
-    Module { cpu: graph.compilation.cpu.clone(), ir, icu, napi: napi_link(graph), config: graph.config.build.clone() }
+    Module {
+        cpu: graph.compilation.cpu.clone(),
+        ir,
+        direct_object: direct_object.map(DirectObject),
+        icu,
+        napi: napi_link(graph),
+        config: graph.config.build.clone(),
+    }
 }
 
 /// Where a build goes. `run` builds into a cache directory so repeated runs do
@@ -541,23 +609,28 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     // Import small callees for optimization while emitting each symbol once;
     // splitting must not hide their bodies from pre-link vectorization.
     let phase = std::env::var_os("TSLLVM_PHASES").is_some();
-    let direct_cg = direct_llvm_opts(opt, lto, sanitize, debug_symbols, cflags_user, tc);
-    let n_shards = if direct_cg.is_some() { shard_count_llvm(ir) } else { shard_count(ir) };
-    let t_split = std::time::Instant::now();
-    let chunks = shard::split(ir, n_shards);
-    if phase {
-        eprintln!("shard ({} shards): {} ms", chunks.len(), t_split.elapsed().as_millis());
-    }
-    let t_cg = std::time::Instant::now();
-    let mut objects = if let Some(ref cg_opts) = direct_cg {
-        program_objects_llvm(&chunks, cg_opts)
+    let mut objects = if let Some(ref direct_obj) = module.direct_object {
+        vec![direct_obj.0.clone()]
     } else {
-        program_objects(&dir, &chunks, &program_flags, tc)
+        let direct_cg = direct_llvm_opts(opt, lto, sanitize, debug_symbols, cflags_user, tc);
+        let n_shards = if direct_cg.is_some() { shard_count_llvm(ir) } else { shard_count(ir) };
+        let t_split = std::time::Instant::now();
+        let chunks = shard::split(ir, n_shards);
+        if phase {
+            eprintln!("shard ({} shards): {} ms", chunks.len(), t_split.elapsed().as_millis());
+        }
+        let t_cg = std::time::Instant::now();
+        let objs = if let Some(ref cg_opts) = direct_cg {
+            program_objects_llvm(&chunks, cg_opts)
+        } else {
+            program_objects(&dir, &chunks, &program_flags, tc)
+        };
+        if phase {
+            let via = if direct_cg.is_some() { "llvm" } else { "clang" };
+            eprintln!("codegen ({via}, {} shards): {} ms", chunks.len(), t_cg.elapsed().as_millis());
+        }
+        objs
     };
-    if phase {
-        let via = if direct_cg.is_some() { "llvm" } else { "clang" };
-        eprintln!("codegen ({via}, {} shards): {} ms", chunks.len(), t_cg.elapsed().as_millis());
-    }
     // The locale data this program reaches, sliced to it and compiled beside
     // its own object rather than shared. `NEXT-ICU.md` has the two axes; this
     // is the one worth 31.6 MB.
@@ -1693,7 +1766,8 @@ fn build_via_mir(
     module_name: &str,
     fast_math: bool,
     rc_check: bool,
-) -> Result<(String, icu::Needs), Vec<infer::Error>> {
+    direct_cg: Option<&llvm_backend::CodegenOpts>,
+) -> Result<(String, Option<PathBuf>, icu::Needs), Vec<infer::Error>> {
     let tp = std::time::Instant::now();
     let phase = std::env::var_os("TSLLVM_PHASES").is_some();
     let mut b = build::Builder::new(analysis, graph);
@@ -2001,12 +2075,81 @@ fn build_via_mir(
     }
     e.set_wasm(wasm, wasm_inits);
     e.live_classes = live.classes;
-    e.globals_of(&b.global_defs());
+    let global_defs = b.global_defs();
+    e.globals_of(&global_defs);
+
+    #[cfg(tsllvm_has_llvm)]
+    if let Some(cg_opts) = direct_cg {
+        let drains_loop = emit::drains_loop(&bodies);
+        let sets_exit_code = emit::reaches_helper(&bodies, |n| n == "ts_set_exit_code");
+        let used_str_char_code_at = emit::reaches_helper(&bodies, |n| n == "ts_str_char_code_at");
+        let drains_port = emit::reaches_helper(&bodies, |n| {
+            matches!(n, "ts_port_receive_num" | "ts_port_receive_ptr" | "ts_port_has_message")
+        });
+        let starts_worker_by_value = emit::reaches_helper(&bodies, |n| n == "ts_worker_new_at");
+        let builds_unknown = emit::builds_unknown(&bodies);
+        let builds_sql_cell = emit::builds_sql_cell(&bodies);
+        let has_unported_features = !analysis.wasm.is_empty()
+            || !graph.addons.is_empty()
+            || !analysis.regexes.is_empty()
+            || !analysis.worklet_modules.is_empty()
+            || !analysis.worker_files.is_empty()
+            || !analysis.synth_errors.is_empty()
+            || !e.witnesses.is_empty()
+            || !e.views.is_empty()
+            || !e.recasts.is_empty()
+            || !e.fn_thunks.is_empty()
+            || !e.fn_meta.is_empty()
+            || e.used_str_index
+            || used_str_char_code_at
+            || !e.cyclic.id.is_empty()
+            || !analysis.described.is_empty()
+            || drains_port
+            || starts_worker_by_value
+            || builds_unknown
+            || builds_sql_cell;
+        let direct_in = crate::emit_ir::DirectInput {
+            analysis,
+            strings: &strings,
+            bodies: &bodies,
+            global_defs: &global_defs,
+            module_name,
+            target_attributes: &e.target_attributes,
+            fast_math,
+            rc_check,
+            drains_loop,
+            sets_exit_code,
+            has_unported_features,
+        };
+        if crate::emit_ir::can_emit_direct(&direct_in) {
+            let out_dir = cache_root().join("direct");
+            let _ = std::fs::create_dir_all(&out_dir);
+            let obj_path = out_dir.join(format!("direct-{}.o", std::process::id()));
+            match crate::emit_ir::compile_direct(&direct_in, &obj_path, cg_opts) {
+                Ok(stats) => {
+                    if phase {
+                        eprintln!(
+                            "  emit+codegen (direct IRBuilder): {} ms (parse={} us, opt={} ms, emit={} ms)",
+                            te.elapsed().as_millis(),
+                            stats.parse_us,
+                            stats.opt_us / 1000,
+                            stats.emit_us / 1000,
+                        );
+                    }
+                    return Ok((String::new(), Some(obj_path), b.icu.clone()));
+                }
+                Err(err_msg) => fail(&format!("direct LLVM IRBuilder failed: {err_msg}")),
+            }
+        }
+    }
+    #[cfg(not(tsllvm_has_llvm))]
+    let _ = direct_cg;
+
     let ir = e.module(&bodies, module_name);
     if phase {
         eprintln!("  emit: {} ms ({} bytes)", te.elapsed().as_millis(), ir.len());
     }
-    Ok((ir, b.icu.clone()))
+    Ok((ir, None, b.icu.clone()))
 }
 
 /// What linking raylib needs, and only where the program reached it.

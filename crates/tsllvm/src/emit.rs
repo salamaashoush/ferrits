@@ -10526,7 +10526,7 @@ fn const_ll(c: &Const) -> String {
 /// the loop until somebody has looked at it. The cost of being wrong the other
 /// way is a program that exits before its callback runs, which is a divergence
 /// rather than a slow build.
-fn drains_loop(bodies: &[Body]) -> bool {
+pub(crate) fn drains_loop(bodies: &[Body]) -> bool {
     // A coroutine parks and is resumed by the loop, so its presence settles it
     // whatever the body calls. So does a generator, which is driven the same
     // way.
@@ -10703,7 +10703,7 @@ fn desc_is_symbol(ask: &crate::mir::DescAsk, tag: u8) -> String {
     }
 }
 
-fn builds_unknown(bodies: &[Body]) -> bool {
+pub(crate) fn builds_unknown(bodies: &[Body]) -> bool {
     reaches_helper(bodies, |n| {
         crate::rt::find(n).is_some_and(|r| r.flags.has(crate::rt::Flag::UNKNOWN))
     })
@@ -10711,7 +10711,7 @@ fn builds_unknown(bodies: &[Body]) -> bool {
 
 /// Whether the program registers a closure `node:sqlite` will call back into,
 /// which is the one thing that needs the cell encoding at run time.
-fn builds_sql_cell(bodies: &[Body]) -> bool {
+pub(crate) fn builds_sql_cell(bodies: &[Body]) -> bool {
     reaches_helper(bodies, |n| {
         crate::rt::find(n).is_some_and(|r| r.flags.has(crate::rt::Flag::SQLCELL))
     })
@@ -10753,7 +10753,7 @@ fn clone_roots_in(bodies: &[Body]) -> Vec<Ty> {
 /// Three questions have the same shape -- does the program build an
 /// `unknown`, does it set `process.exitCode`, does it leave work on the loop
 /// -- and each used to walk the blocks itself.
-fn reaches_helper(bodies: &[Body], want: impl Fn(&str) -> bool) -> bool {
+pub(crate) fn reaches_helper(bodies: &[Body], want: impl Fn(&str) -> bool) -> bool {
     bodies.iter().any(|body| {
         body.blocks.iter().any(|blk| {
             blk.stmts
