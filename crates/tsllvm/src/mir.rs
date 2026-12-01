@@ -3573,12 +3573,52 @@ pub(crate) fn terminator_writes(t: &Term) -> Option<LocalId> {
     }
 }
 
-/// Backward liveness: which counted locals are still wanted on the way out of
-/// each block.
-pub(crate) fn live_out_sets(body: &Body) -> HashMap<BlockId, HashSet<LocalId>> {
+/// Bitset-based backward liveness: returns `(words, live_in, live_out)` where
+/// each block occupies `words` consecutive `u64`s.
+fn live_bitsets(body: &Body) -> (usize, Vec<u64>, Vec<u64>) {
     let n = body.blocks.len();
-    let mut live_in: Vec<HashSet<LocalId>> = vec![HashSet::default(); n];
-    let mut live_out: Vec<HashSet<LocalId>> = vec![HashSet::default(); n];
+    let locals = body.locals.len();
+    let words = locals.div_ceil(64).max(1);
+    if n == 0 || locals == 0 {
+        return (words, vec![0u64; n * words], vec![0u64; n * words]);
+    }
+    let mut gen_bits = vec![0u64; n * words];
+    let mut kill_bits = vec![0u64; n * words];
+    let succs: Vec<Vec<BlockId>> = (0..n as BlockId).map(|b| body.successors(b)).collect();
+
+    for (b, blk) in body.blocks.iter().enumerate() {
+        let base = b * words;
+        for st in &blk.stmts {
+            let (reads, writes) = statement_effects(&st.kind);
+            for l in through_borrows(body, reads) {
+                let li = l as usize;
+                let w = li / 64;
+                let bit = 1u64 << (li % 64);
+                if (kill_bits[base + w] & bit) == 0 {
+                    gen_bits[base + w] |= bit;
+                }
+            }
+            if let Some(wr) = writes {
+                let li = wr as usize;
+                kill_bits[base + li / 64] |= 1u64 << (li % 64);
+            }
+        }
+        for l in through_borrows(body, terminator_reads(&blk.term)) {
+            let li = l as usize;
+            let w = li / 64;
+            let bit = 1u64 << (li % 64);
+            if (kill_bits[base + w] & bit) == 0 {
+                gen_bits[base + w] |= bit;
+            }
+        }
+        if let Some(wr) = terminator_writes(&blk.term) {
+            let li = wr as usize;
+            kill_bits[base + li / 64] |= 1u64 << (li % 64);
+        }
+    }
+
+    let mut live_in = vec![0u64; n * words];
+    let mut live_out = vec![0u64; n * words];
 
     // Reverse postorder reversed is a good order for a backward analysis, and
     // the loop runs to a fixed point regardless.
@@ -3589,70 +3629,55 @@ pub(crate) fn live_out_sets(body: &Body) -> HashMap<BlockId, HashSet<LocalId>> {
     while changed {
         changed = false;
         for &b in &order {
-            let mut out = HashSet::default();
-            for s in body.successors(b) {
-                out.extend(live_in[s as usize].iter().copied());
-            }
-            let mut cur = out.clone();
-
-            let blk = &body.blocks[b as usize];
-            if let Some(w) = terminator_writes(&blk.term) {
-                cur.remove(&w);
-            }
-            for l in through_borrows(body, terminator_reads(&blk.term)) {
-                cur.insert(l);
-            }
-            for st in blk.stmts.iter().rev() {
-                let (reads, writes) = statement_effects(&st.kind);
-                if let Some(w) = writes {
-                    cur.remove(&w);
+            let bi = b as usize;
+            let base = bi * words;
+            let mut block_changed = false;
+            for w in 0..words {
+                let mut out_w = 0u64;
+                for &s in &succs[bi] {
+                    out_w |= live_in[s as usize * words + w];
                 }
-                for l in through_borrows(body, reads) {
-                    cur.insert(l);
+                let in_w = gen_bits[base + w] | (out_w & !kill_bits[base + w]);
+                if out_w != live_out[base + w] || in_w != live_in[base + w] {
+                    live_out[base + w] = out_w;
+                    live_in[base + w] = in_w;
+                    block_changed = true;
                 }
             }
-
-            if cur != live_in[b as usize] || out != live_out[b as usize] {
-                live_in[b as usize] = cur;
-                live_out[b as usize] = out;
-                changed = true;
-            }
+            changed |= block_changed;
         }
     }
+    (words, live_in, live_out)
+}
 
-    live_in
-        .iter()
-        .enumerate()
-        .map(|(i, _)| (i as BlockId, live_out[i].clone()))
-        .collect()
+fn bitsets_to_map(n: usize, words: usize, bits: &[u64]) -> HashMap<BlockId, HashSet<LocalId>> {
+    let mut map = HashMap::with_capacity_and_hasher(n, Default::default());
+    for b in 0..n {
+        let mut set = HashSet::default();
+        let base = b * words;
+        for w in 0..words {
+            let mut word = bits[base + w];
+            while word != 0 {
+                let tz = word.trailing_zeros();
+                set.insert((w * 64 + tz as usize) as LocalId);
+                word &= word - 1;
+            }
+        }
+        map.insert(b as BlockId, set);
+    }
+    map
+}
+
+/// Backward liveness: which counted locals are still wanted on the way out of
+/// each block.
+pub(crate) fn live_out_sets(body: &Body) -> HashMap<BlockId, HashSet<LocalId>> {
+    let (words, _, live_out) = live_bitsets(body);
+    bitsets_to_map(body.blocks.len(), words, &live_out)
 }
 
 pub(crate) fn live_in_sets(body: &Body) -> HashMap<BlockId, HashSet<LocalId>> {
-    // Recomputing the in-sets from the out-sets is one more backward sweep and
-    // keeps the two definitions in one place.
-    let out = live_out_sets(body);
-    let mut ins = HashMap::default();
-    for b in 0..body.blocks.len() as BlockId {
-        let mut cur = out[&b].clone();
-        let blk = &body.blocks[b as usize];
-        if let Some(w) = terminator_writes(&blk.term) {
-            cur.remove(&w);
-        }
-        for l in through_borrows(body, terminator_reads(&blk.term)) {
-            cur.insert(l);
-        }
-        for st in blk.stmts.iter().rev() {
-            let (reads, writes) = statement_effects(&st.kind);
-            if let Some(w) = writes {
-                cur.remove(&w);
-            }
-            for l in through_borrows(body, reads) {
-                cur.insert(l);
-            }
-        }
-        ins.insert(b, cur);
-    }
-    ins
+    let (words, live_in, _) = live_bitsets(body);
+    bitsets_to_map(body.blocks.len(), words, &live_in)
 }
 
 /// A block nothing reaches any more still gets emitted, so empty it. Left

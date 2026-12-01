@@ -1415,6 +1415,9 @@ fn build_via_mir(
     // of them here has been said already.
     b.announce = true;
     let Ok(mut bodies) = b.build_all() else { return Err(Vec::new()) };
+    if phase {
+        eprintln!("  build_all: {} ms ({} bodies)", tp.elapsed().as_millis(), bodies.len());
+    }
     // Prune unreachable bodies, dead class guards and dead pure global
     // initialisers BEFORE devirtualisation, storage planning, inlining and
     // counting: dead closures must not become speculative targets in `devirt`,
@@ -1441,16 +1444,32 @@ fn build_via_mir(
     // generator a state machine, either of which leaves nothing to copy; and
     // before counting, which then sees a generator run in place as the
     // ordinary code it is.
+    let ts = std::time::Instant::now();
     crate::generators::run(&mut bodies);
     let mutable_fields = crate::facts::mutable_fields(analysis, &bodies);
     crate::forward::run(&mut bodies);
+    if phase {
+        eprintln!("  gen+fwd: {} ms", ts.elapsed().as_millis());
+    }
+    let ts = std::time::Instant::now();
     crate::own::storage::run(&mut bodies, analysis);
+    if phase {
+        eprintln!("  storage: {} ms", ts.elapsed().as_millis());
+    }
+    let ts = std::time::Instant::now();
     crate::inline::run(&mut bodies, analysis);
+    if phase {
+        eprintln!("  inline: {} ms", ts.elapsed().as_millis());
+    }
+    let ts = std::time::Instant::now();
     for body in &mut bodies { crate::fold::run(body, &mut b.strings, analysis.target.ptr_bytes); }
     crate::fold::globals(&mut bodies, &mut b.strings, analysis.target.ptr_bytes);
     crate::integer::run(&mut bodies, &b.strings);
     direct.resize(bodies.len(), 0);
     for body in &mut bodies { crate::fold::run(body, &mut b.strings, analysis.target.ptr_bytes); }
+    if phase {
+        eprintln!("  fold+int: {} ms", ts.elapsed().as_millis());
+    }
     // Before counting, because the spill of a live local into the frame is an
     // ordinary field store and the release pass has to see it as one. That is
     // what makes a dropped task release what it was holding.

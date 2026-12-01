@@ -1067,7 +1067,7 @@ impl<'a> Funcs<'a> {
 
 /// A counted field by its index, its type, whether it is a cell, and the
 /// nodes it reaches.
-type FieldReach = (u32, Ty, bool, Vec<usize>);
+type FieldReach = (u32, Ty, bool, std::rc::Rc<[usize]>);
 
 /// A node of the cycle graph: a layout, or the closures of one lambda.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -1082,26 +1082,28 @@ struct Graph<'a, 'b> {
     described: &'a [Ty],
     receivers: HashMap<u32, Vec<Ty>>,
     loose_fns: Vec<u32>,
-    lambdas: HashSet<u32>,
-    /// Each class and every class that derives from it.
-    descendants: HashMap<String, Vec<String>>,
-    memo: HashMap<(Ty, u32), Vec<Node>>,
+    lambda_ids: HashMap<u32, usize>,
+    index: &'a HashMap<Node, usize>,
+    /// Each class and every class that derives from it, as graph node indices.
+    descendants: HashMap<String, Vec<usize>>,
+    memo: HashMap<(Ty, u32), std::rc::Rc<[usize]>>,
 }
 
 impl Graph<'_, '_> {
-    /// The nodes a value of this type may be or hold, held at the position
-    /// `at` where it is a function.
-    fn reach(&mut self, t: &Ty, at: u32, out: &mut Vec<Node>, seen: &mut HashSet<(Ty, u32)>, depth: u32) {
+    /// The node indices a value of this type may be or hold, held at the
+    /// position `at` where it is a function.
+    fn reach(&mut self, t: &Ty, at: u32, out: &mut HashSet<usize>, seen: &mut HashSet<(Ty, u32)>, depth: u32) {
         // A type that holds itself, which a linked list is, would walk forever.
         if depth > 24 || !seen.insert((t.clone(), at)) {
             return;
         }
-        let push = |n: Node, out: &mut Vec<Node>| {
-            if !out.contains(&n) {
-                out.push(n);
+        let a = self.a;
+        let index = self.index;
+        let push = |n: Node, out: &mut HashSet<usize>| {
+            if let Some(&id) = index.get(&n) {
+                out.insert(id);
             }
         };
-        let a = self.a;
         match t.inner() {
             Ty::Unknown | Ty::Sum(_) => {
                 if let Some(members) = a.tagged_members(t.inner()) {
@@ -1123,14 +1125,14 @@ impl Graph<'_, '_> {
                 if native == Ty::EventTarget {
                     let held = self.f.contents(&Ty::EventTarget);
                     self.functions(held, out);
-                    for name in self.descendants.get(c).into_iter().flatten() {
-                        push(Node::Layout(FieldOwner::Class(name.clone())), out);
+                    if let Some(ids) = self.descendants.get(c) {
+                        out.extend(ids.iter().copied());
                     }
                 }
             }
             Ty::Class(c) => {
-                for name in self.descendants.get(c).into_iter().flatten() {
-                    push(Node::Layout(FieldOwner::Class(name.clone())), out);
+                if let Some(ids) = self.descendants.get(c) {
+                    out.extend(ids.iter().copied());
                 }
             }
             Ty::Iface(i) => {
@@ -1194,26 +1196,29 @@ impl Graph<'_, '_> {
     }
 
     /// The closures a position holding functions may hold.
-    fn functions(&mut self, at: u32, out: &mut Vec<Node>) {
+    fn functions(&mut self, at: u32, out: &mut HashSet<usize>) {
         let loose = std::mem::take(&mut self.loose_fns);
         for f in self.f.fns_of(at, &loose) {
-            if self.lambdas.contains(&f) && !out.contains(&Node::Lambda(f)) {
-                out.push(Node::Lambda(f));
+            if let Some(&id) = self.lambda_ids.get(&f) {
+                out.insert(id);
             }
         }
         self.loose_fns = loose;
     }
 
-    fn reach_field(&mut self, ty: &Ty, at: u32) -> Vec<Node> {
+    fn reach_field(&mut self, ty: &Ty, at: u32) -> std::rc::Rc<[usize]> {
         let at = if at == NONE || at == LOOSE { at } else { self.f.find(at) };
         if let Some(hit) = self.memo.get(&(ty.clone(), at)) {
-            return hit.clone();
+            return std::rc::Rc::clone(hit);
         }
-        let mut out = Vec::new();
+        let mut set = HashSet::default();
         let mut seen = HashSet::default();
-        self.reach(ty, at, &mut out, &mut seen, 0);
-        self.memo.insert((ty.clone(), at), out.clone());
-        out
+        self.reach(ty, at, &mut set, &mut seen, 0);
+        let mut out: Vec<usize> = set.into_iter().collect();
+        out.sort_unstable();
+        let rc: std::rc::Rc<[usize]> = std::rc::Rc::from(out);
+        self.memo.insert((ty.clone(), at), std::rc::Rc::clone(&rc));
+        rc
     }
 }
 
@@ -1270,26 +1275,6 @@ pub fn analyse(
         .collect();
     let env_of = funcs.env_of.clone();
     let names = funcs.names.clone();
-    let mut descendants: HashMap<String, Vec<String>> = HashMap::default();
-    for k in &a.class_order {
-        let mut c = Some(k.clone());
-        for _ in 0..=a.classes.len() {
-            let Some(name) = c else { break };
-            descendants.entry(name.clone()).or_default().push(k.clone());
-            c = a.classes.get(&name).and_then(|i| i.base.clone());
-        }
-    }
-    let mut g = Graph {
-        a,
-        f: &mut funcs,
-        described,
-        receivers,
-        loose_fns,
-        lambdas: lambdas.clone(),
-        descendants,
-        memo: HashMap::default(),
-    };
-
     let mut nodes: Vec<Node> = Vec::new();
     for c in &a.class_order {
         nodes.push(Node::Layout(FieldOwner::Class(c.clone())));
@@ -1313,52 +1298,80 @@ pub fn analyse(
     nodes.extend(ordered.iter().map(|f| Node::Lambda(*f)));
     let index: HashMap<Node, usize> = nodes.iter().cloned().enumerate().map(|(i, n)| (n, i)).collect();
 
+    let lambda_ids: HashMap<u32, usize> = ordered
+        .iter()
+        .filter_map(|&f| index.get(&Node::Lambda(f)).map(|&id| (f, id)))
+        .collect();
+    let mut descendants_names: HashMap<String, Vec<String>> = HashMap::default();
+    let mut descendants: HashMap<String, Vec<usize>> = HashMap::default();
+    for k in &a.class_order {
+        let kid = index.get(&Node::Layout(FieldOwner::Class(k.clone()))).copied();
+        let mut c = Some(k.clone());
+        for _ in 0..=a.classes.len() {
+            let Some(name) = c else { break };
+            descendants_names.entry(name.clone()).or_default().push(k.clone());
+            if let Some(id) = kid {
+                descendants.entry(name.clone()).or_default().push(id);
+            }
+            c = a.classes.get(&name).and_then(|i| i.base.clone());
+        }
+    }
+    let mut g = Graph {
+        a,
+        f: &mut funcs,
+        described,
+        receivers,
+        loose_fns,
+        lambda_ids,
+        index: &index,
+        descendants,
+        memo: HashMap::default(),
+    };
+
     // Each node's edges, and for a layout what each counted field reaches.
     let n = nodes.len();
     let mut out: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut field_sets: Vec<Vec<FieldReach>> = vec![Vec::new(); n];
     for x in 0..n {
-        let mut targets: Vec<Node> = Vec::new();
+        let mut ids: Vec<usize> = Vec::new();
         match nodes[x].clone() {
             Node::Layout(owner @ FieldOwner::Env(r)) => {
                 let at = g.f.key(Key::Env(r), None);
                 for (i, ty, cell) in counted_fields(a, envs, &owner) {
-                    let reached = if cell {
-                        vec![Node::Layout(FieldOwner::Cell(ty.clone()))]
+                    let reached: std::rc::Rc<[usize]> = if cell {
+                        std::rc::Rc::from(index.get(&Node::Layout(FieldOwner::Cell(ty.clone()))).copied().into_iter().collect::<Vec<_>>())
                     } else {
                         g.reach_field(&ty, at)
                     };
-                    let ids: Vec<usize> = reached.iter().filter_map(|t| index.get(t).copied()).collect();
-                    targets.extend(reached);
-                    field_sets[x].push((i, ty, cell, ids));
+                    ids.extend(reached.iter().copied());
+                    field_sets[x].push((i, ty, cell, reached));
                 }
             }
             Node::Layout(FieldOwner::Cell(t)) => {
                 let at = g.f.cell(&t);
                 let reached = g.reach_field(&t, at);
-                let ids: Vec<usize> = reached.iter().filter_map(|t| index.get(t).copied()).collect();
-                targets.extend(reached);
-                field_sets[x].push((0, t.clone(), false, ids));
+                ids.extend(reached.iter().copied());
+                field_sets[x].push((0, t.clone(), false, reached));
             }
             Node::Layout(owner) => {
                 for (i, ty, cell) in counted_fields(a, envs, &owner) {
                     let at = g.f.field(&owner, i);
                     let reached = g.reach_field(&ty, at);
-                    let ids: Vec<usize> = reached.iter().filter_map(|t| index.get(t).copied()).collect();
-                    targets.extend(reached);
-                    field_sets[x].push((i, ty, cell, ids));
+                    ids.extend(reached.iter().copied());
+                    field_sets[x].push((i, ty, cell, reached));
                 }
             }
             Node::Lambda(f) => {
-                if let Some(r) = env_of.get(&f) {
-                    targets.push(Node::Layout(FieldOwner::Env(*r)));
+                if let Some(r) = env_of.get(&f)
+                    && let Some(&id) = index.get(&Node::Layout(FieldOwner::Env(*r)))
+                {
+                    ids.push(id);
                 }
                 if propertied.contains(&f) {
-                    targets.extend(g.reach_field(&Ty::Unknown, LOOSE));
+                    ids.extend(g.reach_field(&Ty::Unknown, LOOSE).iter().copied());
                 }
             }
         }
-        let mut ids: Vec<usize> = targets.iter().filter_map(|t| index.get(t).copied()).collect();
         ids.sort_unstable();
         ids.dedup();
         out[x] = ids;
@@ -1393,13 +1406,16 @@ pub fn analyse(
             _ => None,
         })
         .collect();
+    let mut roots: HashSet<String> = HashSet::default();
     for c in families {
         let mut root = c;
         while let Some(b) = a.classes.get(&root).and_then(|ci| ci.base.clone()) {
             root = b;
         }
-        for k in &a.class_order {
-            if crate::infer::Infer::derives_from(a, k, &root) {
+        if roots.insert(root.clone())
+            && let Some(kids) = descendants_names.get(&root)
+        {
+            for k in kids {
                 candidate.insert(FieldOwner::Class(k.clone()));
             }
         }

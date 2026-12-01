@@ -190,6 +190,16 @@ struct Walk<'x> {
     sums: &'x HashMap<String, Summary>,
     params: HashMap<LocalId, u32>,
     pts: Vec<Vec<Node>>,
+    /// Lazily allocated hash sets for locals whose `pts[l]` exceeds 16 nodes.
+    pts_set: Vec<Option<HashSet<u64>>>,
+    /// Last `pass_id` on which `pts[l]` grew (0 = never).
+    pts_ver: Vec<u32>,
+    /// Last `pass_id` on which a new edge `(held, holder)` was inserted for `holder.pack()`.
+    holder_ver: HashMap<u64, u32>,
+    /// Current pass number (1-based).
+    pass_id: u32,
+    /// RPO block order with pre-filtered active statement indices per block.
+    rpo: Vec<(BlockId, Vec<usize>)>,
     edge_keys: HashSet<u128>,
     edges: Vec<(Node, Node)>,
     /// Adjacency indices over `edges` keyed by packed `Node` for O(degree) lookups.
@@ -200,13 +210,114 @@ struct Walk<'x> {
     cyclic: HashSet<Node>,
 }
 
+fn rvalue_may_act(rv: &RValue) -> bool {
+    matches!(
+        rv,
+        RValue::Use(_)
+            | RValue::Load(_)
+            | RValue::New { .. }
+            | RValue::Array { .. }
+            | RValue::Tuple { .. }
+            | RValue::Object { .. }
+            | RValue::NewCell(_)
+            | RValue::Closure { .. }
+            | RValue::Cast { .. }
+            | RValue::ToBits(_)
+            | RValue::FromBits(..)
+            | RValue::Unbox(..)
+            | RValue::SumGet { .. }
+            | RValue::Recast { .. }
+            | RValue::SumNew { .. }
+            | RValue::Box(..)
+            | RValue::IfaceNew { .. }
+            | RValue::ViewOf { .. }
+            | RValue::Call { .. }
+            | RValue::Member { .. }
+            | RValue::NapiFrom(_)
+            | RValue::NapiInto(_)
+            | RValue::NapiCall(_)
+            | RValue::NapiNew(_)
+    )
+}
+
+fn rvalue_has_side_effect(rv: &RValue) -> bool {
+    matches!(
+        rv,
+        RValue::New { .. }
+            | RValue::Array { .. }
+            | RValue::Tuple { .. }
+            | RValue::Object { .. }
+            | RValue::NewCell(_)
+            | RValue::Closure { .. }
+            | RValue::SumNew { .. }
+            | RValue::Box(..)
+            | RValue::IfaceNew { .. }
+            | RValue::ViewOf { .. }
+            | RValue::Call { .. }
+            | RValue::Member { .. }
+            | RValue::NapiFrom(_)
+            | RValue::NapiInto(_)
+            | RValue::NapiCall(_)
+            | RValue::NapiNew(_)
+    )
+}
+
 impl<'x> Walk<'x> {
     fn new(body: &'x Body, sums: &'x HashMap<String, Summary>, params: bool) -> Self {
+        let mut rpo_blocks = body.rpo();
+        // Include unreachable blocks if any exist so behaviour matches iterating `0..blocks.len()`.
+        if rpo_blocks.len() < body.blocks.len() {
+            let mut seen = vec![false; body.blocks.len()];
+            for &b in &rpo_blocks {
+                seen[b as usize] = true;
+            }
+            for (b, was_seen) in seen.iter().enumerate() {
+                if !was_seen {
+                    rpo_blocks.push(b as BlockId);
+                }
+            }
+        }
+        let rpo: Vec<(BlockId, Vec<usize>)> = rpo_blocks
+            .into_iter()
+            .map(|b| {
+                let blk = &body.blocks[b as usize];
+                let mut active = Vec::new();
+                for (i, st) in blk.stmts.iter().enumerate() {
+                    match &st.kind {
+                        StmtKind::Assign(place, rv) => {
+                            if !rvalue_may_act(rv) {
+                                continue;
+                            }
+                            if matches!(rv, RValue::Use(Operand::Const(_))) {
+                                continue;
+                            }
+                            if let Place::Local(l) = place
+                                && scalar(&body.locals[*l as usize])
+                                && derived_or_answer(rv)
+                                && !rvalue_has_side_effect(rv)
+                            {
+                                continue;
+                            }
+                            active.push(i);
+                        }
+                        StmtKind::Eval(rv) if rvalue_has_side_effect(rv) => active.push(i),
+                        _ => {}
+                    }
+                }
+                (b, active)
+            })
+            .collect();
+        let nlocals = body.locals.len();
         let mut w = Walk {
             body,
             sums,
             params: HashMap::default(),
-            pts: vec![Vec::new(); body.locals.len()],
+            pts: vec![Vec::new(); nlocals],
+            pts_set: vec![None; nlocals],
+            pts_ver: vec![0; nlocals],
+            holder_ver: HashMap::default(),
+            pass_id: 0,
+            rpo,
             edge_keys: HashSet::default(),
             edges: Vec::new(),
             by_holder: HashMap::default(),
@@ -218,6 +329,7 @@ impl<'x> Walk<'x> {
             for (i, &p) in body.params.iter().enumerate() {
                 w.params.insert(p, i as u32);
                 w.pts[p as usize].push(Node::Param(i as u32));
+                w.pts_ver[p as usize] = 1;
             }
         }
         w
@@ -232,17 +344,26 @@ impl<'x> Walk<'x> {
     fn add_edge(&mut self, held: Node, holder: Node) {
         if self.edge_keys.insert(Node::edge_key(held, holder)) {
             self.edges.push((held, holder));
-            self.by_holder.entry(holder.pack()).or_default().push(held);
+            let hp = holder.pack();
+            self.by_holder.entry(hp).or_default().push(held);
             self.by_held.entry(held.pack()).or_default().push(holder);
+            self.holder_ver.insert(hp, self.pass_id);
         }
     }
 
     fn of(&self, o: &Operand) -> Vec<Node> {
         match o.place() {
-            Some(Place::Local(l)) => self.pts_of(*l).to_vec(),
+            Some(p) => self.of_place(p),
+            None => Vec::new(),
+        }
+    }
+
+    fn of_place(&self, p: &Place) -> Vec<Node> {
+        match p {
+            Place::Local(l) => self.pts_of(*l).to_vec(),
             // A read out of an object is what was stored into it where this
             // walk saw, and its interior for what it did not.
-            Some(Place::Field { base, .. }) | Some(Place::Index { base, .. }) | Some(Place::Cell(base)) => {
+            Place::Field { base, .. } | Place::Index { base, .. } | Place::Cell(base) => {
                 let of = self.pts_of(*base);
                 if of.is_empty() {
                     return Vec::new();
@@ -274,8 +395,7 @@ impl<'x> Walk<'x> {
                 v
             }
             // A module binding is reachable from anywhere.
-            Some(Place::Global(_)) => vec![Node::Out],
-            None => Vec::new(),
+            Place::Global(_) => vec![Node::Out],
         }
     }
 
@@ -286,14 +406,40 @@ impl<'x> Walk<'x> {
         for &n in v {
             self.own(n);
         }
-        let set = &mut self.pts[l as usize];
+        let idx = l as usize;
+        let set = &mut self.pts[idx];
         let before = set.len();
-        for &n in v {
-            if !set.contains(&n) {
-                set.push(n);
+        if let Some(hash) = self.pts_set[idx].as_mut() {
+            for &n in v {
+                if hash.insert(n.pack()) {
+                    set.push(n);
+                }
+            }
+        } else {
+            for &n in v {
+                if !set.contains(&n) {
+                    set.push(n);
+                    if set.len() > 16 {
+                        let hash: HashSet<u64> = set.iter().map(|x| x.pack()).collect();
+                        self.pts_set[idx] = Some(hash);
+                        break;
+                    }
+                }
+            }
+            if let Some(hash) = self.pts_set[idx].as_mut() {
+                for &n in v {
+                    if hash.insert(n.pack()) {
+                        set.push(n);
+                    }
+                }
             }
         }
-        set.len() != before
+        if set.len() != before {
+            self.pts_ver[idx] = self.pass_id;
+            true
+        } else {
+            false
+        }
     }
 
     /// An interior is held by its object, and may hold it back: what a
@@ -338,7 +484,7 @@ impl<'x> Walk<'x> {
     fn rvalue(&mut self, rv: &RValue, at: Node) -> Vec<Node> {
         match rv {
             RValue::Use(o) => self.of(o),
-            RValue::Load(p) => self.of(&Operand::Copy(p.clone())),
+            RValue::Load(p) => self.of_place(p),
             RValue::New { args, .. } => {
                 for a in args {
                     let v = self.of(a);
@@ -512,15 +658,13 @@ impl<'x> Walk<'x> {
         // answer may hold and which does not hold the answer.
         for (j, v) in vals.iter().enumerate() {
             if Summary::flag(&s.fills_answer, j) {
-                let v = v.clone();
-                self.hold(&[at], &v);
+                self.hold(&[at], v);
             } else if Summary::flag(&s.fills, j) {
-                let v = v.clone();
                 let made = match at {
                     Node::Site(b, i) => Node::Made(b, i),
                     other => other.inside(),
                 };
-                self.hold(&[made], &v);
+                self.hold(&[made], v);
                 self.hold(&[made], &[at]);
             }
         }
@@ -534,7 +678,6 @@ impl<'x> Walk<'x> {
             }
             return Vec::new();
         };
-        let first = vals.first().cloned().unwrap_or_default();
         let quiet = r.flags.has(Flag::READONLY) || r.flags.has(Flag::PURE);
         match r.own.keeps {
             Keeps::Any if !quiet => {
@@ -543,10 +686,10 @@ impl<'x> Walk<'x> {
                 }
             }
             Keeps::Into(which) => {
+                let first = vals.first().map(Vec::as_slice).unwrap_or_default();
                 for &i in which {
                     if let Some(v) = vals.get(i as usize) {
-                        let v = v.clone();
-                        self.hold(&v, &first);
+                        self.hold(v, first);
                     }
                 }
             }
@@ -555,8 +698,9 @@ impl<'x> Walk<'x> {
         match r.own.answers {
             Answer::Slot(i) | Answer::Arg(i) => vals.get(i as usize).cloned().unwrap_or_default(),
             Answer::From(i) => {
-                let held = vals.get(i as usize).cloned().unwrap_or_default();
-                self.hold(&held, &[at]);
+                if let Some(held) = vals.get(i as usize) {
+                    self.hold(held, &[at]);
+                }
                 vec![at]
             }
             // A container a region could hold is followed like any object
@@ -568,17 +712,107 @@ impl<'x> Walk<'x> {
         }
     }
 
+    #[inline]
+    fn place_changed(&self, p: &Place, prev: u32) -> bool {
+        match p {
+            Place::Local(l) => self.pts_ver[*l as usize] >= prev,
+            Place::Field { base, .. } | Place::Index { base, .. } | Place::Cell(base) => {
+                self.pts_ver[*base as usize] >= prev
+                    || self.pts_of(*base).iter().any(|o| {
+                        o.owner().is_none()
+                            && self.holder_ver.get(&o.pack()).copied().unwrap_or(0) >= prev
+                    })
+            }
+            Place::Global(_) => false,
+        }
+    }
+
+    #[inline]
+    fn operand_changed(&self, o: &Operand, prev: u32) -> bool {
+        o.place().is_some_and(|p| self.place_changed(p, prev))
+    }
+
+    #[inline]
+    fn dest_changed(&self, p: &Place, prev: u32) -> bool {
+        match p {
+            Place::Field { base, .. } | Place::Index { base, .. } | Place::Cell(base) => {
+                self.pts_ver[*base as usize] >= prev
+            }
+            Place::Local(_) | Place::Global(_) => false,
+        }
+    }
+
+    fn call_changed(&self, func: &Callee, args: &[Operand], prev: u32) -> bool {
+        let recv_changed = match func {
+            Callee::Virtual { recv, .. } | Callee::Bound { witness: recv, .. } | Callee::Foreign { ptr: recv, .. } => {
+                self.operand_changed(recv, prev)
+            }
+            _ => false,
+        };
+        recv_changed || args.iter().any(|a| self.operand_changed(a, prev))
+    }
+
+    fn rvalue_changed(&self, rv: &RValue, prev: u32) -> bool {
+        match rv {
+            RValue::Use(o)
+            | RValue::NewCell(o)
+            | RValue::Cast { val: o, .. }
+            | RValue::ToBits(o)
+            | RValue::FromBits(o, _)
+            | RValue::Unbox(o, _)
+            | RValue::SumGet { value: o, .. }
+            | RValue::Recast { value: o, .. }
+            | RValue::SumNew { value: o, .. }
+            | RValue::Box(o, _)
+            | RValue::IfaceNew { value: o, .. }
+            | RValue::ViewOf { value: o, .. }
+            | RValue::Member { of: o, .. } => self.operand_changed(o, prev),
+            RValue::Load(p) => self.place_changed(p, prev),
+            RValue::New { args, .. } | RValue::Array { items: args, .. } | RValue::Tuple { items: args, .. } => {
+                args.iter().any(|a| self.operand_changed(a, prev))
+            }
+            RValue::Object { fields, spread, .. } => {
+                fields.iter().any(|a| self.operand_changed(a, prev))
+                    || spread.iter().any(|(o, _)| self.operand_changed(o, prev))
+            }
+            RValue::Closure { env, .. } => env.iter().any(|a| self.operand_changed(a, prev)),
+            RValue::Call { func, args } => self.call_changed(func, args, prev),
+            RValue::NapiFrom(b) => self.operand_changed(&b.0, prev),
+            RValue::NapiInto(b) => self.operand_changed(&b.0, prev),
+            RValue::NapiCall(b) => {
+                self.operand_changed(&b.0, prev)
+                    || self.operand_changed(&b.1, prev)
+                    || b.2.iter().any(|o| self.operand_changed(o, prev))
+                    || self.operand_changed(&b.3, prev)
+            }
+            RValue::NapiNew(b) => {
+                self.operand_changed(&b.0, prev)
+                    || b.1.iter().any(|o| self.operand_changed(o, prev))
+                    || self.operand_changed(&b.2, prev)
+            }
+            _ => false,
+        }
+    }
+
     /// One pass over the body. Answers whether any local came to name more.
     fn pass(&mut self) -> bool {
+        self.pass_id += 1;
+        let incremental = self.pass_id > 1;
+        let prev = self.pass_id - 1;
         let edges_before = self.edges.len();
         let mut grew = false;
         let body = self.body;
-        for (b, blk) in body.blocks.iter().enumerate() {
-            let b = b as BlockId;
-            for (i, st) in blk.stmts.iter().enumerate() {
+        let rpo = std::mem::take(&mut self.rpo);
+        for &(b, ref active) in &rpo {
+            let blk = &body.blocks[b as usize];
+            for &i in active {
+                let st = &blk.stmts[i];
                 let at = Node::Site(b, i);
                 match &st.kind {
                     StmtKind::Assign(place, rv) => {
+                        if incremental && !self.rvalue_changed(rv, prev) && !self.dest_changed(place, prev) {
+                            continue;
+                        }
                         let mut v = self.rvalue(rv, at);
                         // A number, a boolean or a string read out of an
                         // object, or answered by a call, is not an object and
@@ -601,13 +835,18 @@ impl<'x> Walk<'x> {
                                 }
                             }
                             Place::Field { base, .. } | Place::Index { base, .. } | Place::Cell(base) => {
-                                let holders = self.pts_of(*base).to_vec();
-                                self.hold(&v, &holders);
+                                if !v.is_empty() {
+                                    let holders = self.pts_of(*base).to_vec();
+                                    self.hold(&v, &holders);
+                                }
                             }
                             Place::Global(_) => self.leave(&v),
                         }
                     }
                     StmtKind::Eval(rv) => {
+                        if incremental && !self.rvalue_changed(rv, prev) {
+                            continue;
+                        }
                         self.rvalue(rv, at);
                     }
                     StmtKind::Dup(_) | StmtKind::Drop(_) | StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
@@ -616,6 +855,12 @@ impl<'x> Walk<'x> {
             let at = Node::Site(b, usize::MAX);
             match &blk.term {
                 Term::Call { func, args, dest, .. } => {
+                    if incremental
+                        && !self.call_changed(func, args, prev)
+                        && !dest.as_ref().is_some_and(|p| self.dest_changed(p, prev))
+                    {
+                        continue;
+                    }
                     let mut v = self.call(func, args, at);
                     if let Some(Place::Local(l)) = dest
                         && scalar(&body.locals[*l as usize])
@@ -625,14 +870,19 @@ impl<'x> Walk<'x> {
                     match dest {
                         Some(Place::Local(l)) if !self.params.contains_key(l) => grew |= self.point(*l, &v),
                         Some(Place::Field { base, .. }) | Some(Place::Index { base, .. }) | Some(Place::Cell(base)) => {
-                            let holders = self.pts_of(*base).to_vec();
-                            self.hold(&v, &holders);
+                            if !v.is_empty() {
+                                let holders = self.pts_of(*base).to_vec();
+                                self.hold(&v, &holders);
+                            }
                         }
                         Some(_) => self.leave(&v),
                         None => {}
                     }
                 }
                 Term::Return(Some(o)) => {
+                    if incremental && !self.operand_changed(o, prev) {
+                        continue;
+                    }
                     let v = self.of(o);
                     for n in v {
                         if !self.answers.contains(&n) {
@@ -641,16 +891,23 @@ impl<'x> Walk<'x> {
                     }
                 }
                 Term::Throw { value, .. } | Term::Yield { value, .. } => {
+                    if incremental && !self.operand_changed(value, prev) {
+                        continue;
+                    }
                     let v = self.of(value);
                     self.leave(&v);
                 }
                 Term::Await { promise, .. } => {
+                    if incremental && !self.operand_changed(promise, prev) {
+                        continue;
+                    }
                     let v = self.of(promise);
                     self.leave(&v);
                 }
                 _ => {}
             }
         }
+        self.rpo = rpo;
         grew || self.edges.len() != edges_before
     }
 
@@ -688,6 +945,27 @@ impl<'x> Walk<'x> {
             for &h in self.by_holder.get(&n.pack()).map(Vec::as_slice).unwrap_or_default() {
                 if out.insert(h) {
                     work.push(h);
+                }
+            }
+        }
+        out
+    }
+
+    /// All nodes (packed) that are held, through any chain, by any node in `targets`.
+    fn reached_by(&self, targets: &[Node]) -> HashSet<u64> {
+        let mut out: HashSet<u64> = HashSet::default();
+        let mut work: Vec<Node> = Vec::with_capacity(targets.len());
+        for &t in targets {
+            if out.insert(t.pack()) {
+                work.push(t);
+            }
+        }
+        while let Some(n) = work.pop() {
+            if let Some(helds) = self.by_holder.get(&n.pack()) {
+                for &h in helds {
+                    if out.insert(h.pack()) {
+                        work.push(h);
+                    }
                 }
             }
         }
@@ -878,30 +1156,31 @@ fn summarise(body: &Body, sums: &HashMap<String, Summary>, a: &Analysis) -> Summ
     let gone = w.gone();
     let outliving = w.outliving(&HashSet::default());
     let mut s = Summary::empty(n);
+    let made: Vec<Node> = w.made();
+    let fresh: Vec<Node> = w.answers.iter().copied().filter(|a| matches!(a, Node::Site(..))).collect();
+    s.fresh = !fresh.is_empty();
+    let ans_reach = w.reached_by(&w.answers);
+    let fresh_reach = if fresh.is_empty() { HashSet::default() } else { w.reached_by(&fresh) };
     for i in 0..n {
         let me = Node::Param(i as u32);
         s.keeps[i] = gone.contains(&me);
-        for j in 0..n {
-            let holder = &body.locals[body.params[j] as usize].ty;
-            if i != j && objectish(holder) && w.reaches(me, Node::Param(j as u32)) {
-                s.held_by[i][j] = true;
+        s.answers[i] = ans_reach.contains(&me.pack());
+        s.cyclic[i] = outliving.contains(&me);
+        s.fresh_holds[i] = fresh_reach.contains(&me.pack());
+    }
+    for j in 0..n {
+        let param_j = Node::Param(j as u32);
+        let held_by_j = w.reached_by(&[param_j]);
+        let holder = &body.locals[body.params[j] as usize].ty;
+        if objectish(holder) {
+            for i in 0..n {
+                if i != j && held_by_j.contains(&Node::Param(i as u32).pack()) {
+                    s.held_by[i][j] = true;
+                }
             }
         }
-        s.answers[i] = w.answers.iter().any(|&a| a == me || w.reaches(me, a));
-        s.cyclic[i] = outliving.contains(&me);
-    }
-    let made: Vec<Node> = w.made();
-    for j in 0..n {
-        s.fills[j] = made.iter().any(|&m| w.reaches(m, Node::Param(j as u32)));
-    }
-    let fresh: Vec<Node> = w.answers.iter().copied().filter(|a| matches!(a, Node::Site(..))).collect();
-    s.fresh = !fresh.is_empty();
-    for j in 0..n {
-        s.fills_answer[j] = fresh.iter().any(|&f| w.reaches(f, Node::Param(j as u32)));
-    }
-    for i in 0..n {
-        let me = Node::Param(i as u32);
-        s.fresh_holds[i] = fresh.iter().any(|&f| w.reaches(me, f));
+        s.fills[j] = made.iter().any(|&m| held_by_j.contains(&m.pack()));
+        s.fills_answer[j] = fresh.iter().any(|&f| held_by_j.contains(&f.pack()));
     }
     for at in dirtied(body, &w, sums, a) {
         if let Node::Param(j) | Node::ParamInside(j) = at
@@ -1155,6 +1434,31 @@ fn place(body: &Body, sums: &HashMap<String, Summary>, outs: &HashMap<String, Ou
     if opaque(body) {
         return placed;
     }
+    // Fast pre-check: skip the fixed-point Walk if the body has neither
+    // heap allocations eligible for stack placement nor calls to `outs`.
+    let has_candidate = body.blocks.iter().any(|blk| {
+        blk.stmts.iter().any(|st| match &st.kind {
+            StmtKind::Assign(
+                Place::Local(_),
+                RValue::Array { on_stack: false, .. }
+                | RValue::Tuple { on_stack: false, .. }
+                | RValue::New { on_stack: false, .. }
+                | RValue::Object { on_stack: false, .. }
+                | RValue::SumNew { slot: crate::ty::SumSlot::Desc, on_stack: false, .. },
+            ) => true,
+            StmtKind::Assign(Place::Local(_), RValue::Call { func: Callee::Static(n), .. }) => {
+                outs.contains_key(n.trim_start_matches('@'))
+            }
+            _ => false,
+        }) || matches!(
+            &blk.term,
+            Term::Call { func: Callee::Static(n), dest: Some(Place::Local(_)), .. }
+                if outs.contains_key(n.trim_start_matches('@'))
+        )
+    });
+    if !has_candidate {
+        return placed;
+    }
     let mut w = Walk::new(body, sums, false);
     w.settle();
     // What the body answers belongs to its caller, and its parameters are
@@ -1163,10 +1467,19 @@ fn place(body: &Body, sums: &HashMap<String, Summary>, outs: &HashMap<String, Ou
     w.leave(&answered);
     let gone = w.gone();
     let loops = looping(body);
+    let mut shared_pts: HashSet<u64> = HashSet::default();
+    for v in &w.pts {
+        if v.len() > 1 {
+            for &n in v {
+                shared_pts.insert(n.pack());
+            }
+        }
+    }
     let alone = |me: Node| {
+        let pack = me.pack();
         !gone.contains(&me)
-            && !w.pts.iter().any(|v| v.contains(&me) && v.len() > 1)
-            && !w.edges.iter().any(|&(h, holder)| h == me && holder != me.inside())
+            && !shared_pts.contains(&pack)
+            && !w.by_held.get(&pack).is_some_and(|hs| hs.iter().any(|&holder| holder != me.inside()))
             && !w.reaches_back(me)
             && !w.cyclic.contains(&me)
     };
@@ -1643,20 +1956,29 @@ fn read_rests(bodies: &mut [Body]) -> Vec<(usize, BlockId, usize, RValue, u32)> 
 /// that no two bodies share one, inlining having already put callees' locals
 /// into their callers.
 pub fn run(bodies: &mut Vec<Body>, a: &Analysis) {
+    let phase = std::env::var_os("TSLLVM_PHASES").is_some();
+    let t0 = std::time::Instant::now();
     let rests = read_rests(bodies);
     let mut sums: HashMap<String, Summary> = HashMap::default();
     for body in bodies.iter() {
         sums.insert(body.name.clone(), Summary::empty(body.params.len()));
     }
-    // Reverse dependency graph: which bodies read a callee's summary, so the
-    // fixed point only re-summarises bodies whose dependencies changed.
-    let mut callers: HashMap<String, Vec<usize>> = HashMap::default();
+    // Call graph in both directions so we process SCCs bottom-up (callees
+    // before callers): non-recursive functions settle on their first visit.
+    let name_to_idx: HashMap<&str, usize> =
+        bodies.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+    let n_bodies = bodies.len();
+    let mut callees: Vec<Vec<usize>> = vec![Vec::new(); n_bodies];
+    let mut callers: Vec<Vec<usize>> = vec![Vec::new(); n_bodies];
     for (bi, body) in bodies.iter().enumerate() {
-        let mut seen: HashSet<String> = HashSet::default();
+        let mut seen: HashSet<usize> = HashSet::default();
         let mut dep = |name: &str| {
             let bare = name.trim_start_matches('@');
-            if sums.contains_key(bare) && seen.insert(bare.to_string()) {
-                callers.entry(bare.to_string()).or_default().push(bi);
+            if let Some(&ti) = name_to_idx.get(bare)
+                && seen.insert(ti)
+            {
+                callees[bi].push(ti);
+                callers[ti].push(bi);
             }
         };
         for blk in &body.blocks {
@@ -1677,32 +1999,97 @@ pub fn run(bodies: &mut Vec<Body>, a: &Analysis) {
             }
         }
     }
-    let mut work: std::collections::VecDeque<usize> = (0..bodies.len()).collect();
-    let mut queued = vec![true; bodies.len()];
-    let mut visits = vec![0u32; bodies.len()];
-    let mut settled = true;
-    while let Some(bi) = work.pop_front() {
-        queued[bi] = false;
-        if visits[bi] >= 64 {
-            settled = false;
-            break;
+    // Iterative Tarjan SCC on `callees`: emits components in reverse
+    // topological order (callees before callers).
+    let mut scc_id = vec![usize::MAX; n_bodies];
+    let mut sccs: Vec<Vec<usize>> = Vec::new();
+    {
+        let mut index = vec![usize::MAX; n_bodies];
+        let mut low = vec![0usize; n_bodies];
+        let mut on_stack = vec![false; n_bodies];
+        let mut stack: Vec<usize> = Vec::new();
+        let mut frames: Vec<(usize, usize)> = Vec::new();
+        let mut next_idx = 0usize;
+        for start in 0..n_bodies {
+            if index[start] != usize::MAX {
+                continue;
+            }
+            index[start] = next_idx;
+            low[start] = next_idx;
+            next_idx += 1;
+            stack.push(start);
+            on_stack[start] = true;
+            frames.push((start, 0));
+            while let Some((v, ei)) = frames.last_mut() {
+                let v = *v;
+                if *ei < callees[v].len() {
+                    let w = callees[v][*ei];
+                    *ei += 1;
+                    if index[w] == usize::MAX {
+                        index[w] = next_idx;
+                        low[w] = next_idx;
+                        next_idx += 1;
+                        stack.push(w);
+                        on_stack[w] = true;
+                        frames.push((w, 0));
+                    } else if on_stack[w] {
+                        low[v] = low[v].min(index[w]);
+                    }
+                } else {
+                    if low[v] == index[v] {
+                        let cid = sccs.len();
+                        let mut comp = Vec::new();
+                        while let Some(w) = stack.pop() {
+                            on_stack[w] = false;
+                            scc_id[w] = cid;
+                            comp.push(w);
+                            if w == v {
+                                break;
+                            }
+                        }
+                        sccs.push(comp);
+                    }
+                    frames.pop();
+                    if let Some((parent, _)) = frames.last() {
+                        low[*parent] = low[*parent].min(low[v]);
+                    }
+                }
+            }
         }
-        visits[bi] += 1;
-        let body = &bodies[bi];
-        let s = summarise(body, &sums, a);
-        let cur = sums.get_mut(&body.name).expect("a summary for every body");
-        let mut next = cur.clone();
-        next.join(&s);
-        if next != *cur {
-            *cur = next;
-            if let Some(cs) = callers.get(&body.name) {
-                for &ci in cs {
-                    if !queued[ci] {
+    }
+    let mut queued = vec![false; n_bodies];
+    let mut visits = vec![0u32; n_bodies];
+    let mut settled = true;
+    let mut work: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+    for (cid, comp) in sccs.iter().enumerate() {
+        for &bi in comp {
+            queued[bi] = true;
+            work.push_back(bi);
+        }
+        while let Some(bi) = work.pop_front() {
+            queued[bi] = false;
+            if visits[bi] >= 64 {
+                settled = false;
+                break;
+            }
+            visits[bi] += 1;
+            let body = &bodies[bi];
+            let s = summarise(body, &sums, a);
+            let cur = sums.get_mut(&body.name).expect("a summary for every body");
+            let mut next = cur.clone();
+            next.join(&s);
+            if next != *cur {
+                *cur = next;
+                for &ci in &callers[bi] {
+                    if scc_id[ci] == cid && !queued[ci] {
                         queued[ci] = true;
                         work.push_back(ci);
                     }
                 }
             }
+        }
+        if !settled {
+            break;
         }
     }
     if !settled {
@@ -1721,6 +2108,12 @@ pub fn run(bodies: &mut Vec<Body>, a: &Analysis) {
             *rv = call;
         }
     }
+    if phase {
+        let total_visits: u32 = visits.iter().sum();
+        let max_visits: u32 = visits.iter().copied().max().unwrap_or(0);
+        eprintln!("    storage.fixpt: {} ms (visits={total_visits}, max={max_visits}, settled={settled})", t0.elapsed().as_millis());
+    }
+    let t1 = std::time::Instant::now();
     // The bodies whose answer can be built in their caller's frame, each
     // with its variant taking the storage.
     let mut outs: HashMap<String, Out> = HashMap::default();
@@ -1793,6 +2186,10 @@ pub fn run(bodies: &mut Vec<Body>, a: &Analysis) {
         sums.insert(v.name.clone(), s);
     }
     bodies.extend(variants);
+    if phase {
+        eprintln!("    storage.outs: {} ms", t1.elapsed().as_millis());
+    }
+    let t2 = std::time::Instant::now();
     let mut group: u32 = 0;
     for body in bodies.iter_mut() {
         let placed = place(body, &sums, &outs);
@@ -1852,7 +2249,14 @@ pub fn run(bodies: &mut Vec<Body>, a: &Analysis) {
         }
         group += 1;
     }
+    if phase {
+        eprintln!("    storage.place: {} ms", t2.elapsed().as_millis());
+    }
+    let t3 = std::time::Instant::now();
     regions(bodies, &sums, a);
+    if phase {
+        eprintln!("    storage.regions: {} ms", t3.elapsed().as_millis());
+    }
 }
 
 /// The suffix of a body's region variant: the same body taking, as its last
@@ -1986,6 +2390,17 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis
         }
         let chosen: Vec<(CallSite, Vec<LocalId>)> = {
             let body = &bodies[ci];
+            let sites = call_sites(body);
+            let has_region_call = sites.iter().any(|site| {
+                let bare = site.callee.trim_start_matches('@');
+                index.get(bare).is_some_and(|&fi| {
+                    regionable(&bodies[fi])
+                        && sums.get(bare).is_some_and(|s| s.fresh || s.fills.iter().any(|f| *f))
+                })
+            });
+            if !has_region_call {
+                continue;
+            }
             let mut w = Walk::new(body, sums, false);
             w.settle();
             let answered = w.answers.clone();
@@ -2007,7 +2422,7 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis
                 .collect();
             let mut claimed: HashSet<Node> = HashSet::default();
             let mut chosen = Vec::new();
-            for site in call_sites(body) {
+            for site in sites {
                 let bare = site.callee.trim_start_matches('@');
                 let Some(&fi) = index.get(bare) else { continue };
                 let Some(s) = sums.get(bare) else { continue };
@@ -2299,6 +2714,49 @@ fn body_regions(
             continue;
         }
         let plan = {
+            // Fast pre-check: `body_regions` requires at least 2 candidate
+            // non-loop allocations or regionable calls.
+            let mut potential = 0usize;
+            for blk in &body.blocks {
+                for st in &blk.stmts {
+                    if let StmtKind::Assign(place, rv) = &st.kind
+                        && allocates(rv)
+                        && stored_ty(a, body, place, rv).is_some()
+                    {
+                        potential += 1;
+                    } else if let StmtKind::Assign(_, RValue::Call { func: Callee::Static(n), .. })
+                        | StmtKind::Eval(RValue::Call { func: Callee::Static(n), .. }) = &st.kind
+                    {
+                        let bare = n.trim_start_matches('@');
+                        if index.get(bare).is_some_and(|&gi| {
+                            regionable(&bodies[gi])
+                                && sums.get(bare).is_some_and(|s| s.fresh || s.fills.iter().any(|f| *f))
+                        }) {
+                            potential += 1;
+                        }
+                    }
+                    if potential >= 2 {
+                        break;
+                    }
+                }
+                if potential < 2
+                    && let Term::Call { func: Callee::Static(n), .. } = &blk.term
+                {
+                    let bare = n.trim_start_matches('@');
+                    if index.get(bare).is_some_and(|&gi| {
+                        regionable(&bodies[gi])
+                            && sums.get(bare).is_some_and(|s| s.fresh || s.fills.iter().any(|f| *f))
+                    }) {
+                        potential += 1;
+                    }
+                }
+                if potential >= 2 {
+                    break;
+                }
+            }
+            if potential < 2 {
+                continue;
+            }
             let mut w = Walk::new(body, sums, false);
             w.settle();
             let answered = w.answers.clone();
@@ -2461,6 +2919,22 @@ fn reset_regions(bodies: &mut [Body], sums: &HashMap<String, Summary>, a: &Analy
             resets: Vec<(BlockId, usize)>,
         }
         let plans: Vec<ResetPlan> = {
+            let has_alloc = body.blocks.iter().any(|blk| {
+                blk.stmts.iter().any(|st| {
+                    let StmtKind::Assign(place, rv) = &st.kind else { return false };
+                    !matches!(
+                        rv,
+                        RValue::New { on_stack: true, .. }
+                            | RValue::Object { on_stack: true, .. }
+                            | RValue::Array { on_stack: true, .. }
+                            | RValue::Tuple { on_stack: true, .. }
+                    ) && allocates(rv)
+                        && stored_ty(a, body, place, rv).is_some()
+                })
+            });
+            if !has_alloc {
+                continue;
+            }
             let mut w = Walk::new(body, sums, false);
             w.settle();
             let answered = w.answers.clone();
