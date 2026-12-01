@@ -29,4 +29,6 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_http_parser_error_reason", "ptr", &["ptr"], R),
     rt("ts_http_parser_dup", "void", &["ptr"], R),
     rt("ts_http_parser_drop", "void", &["ptr"], R),
+    rt("ts_http_is_token", "i32", &["ptr"], R),
+    rt("ts_http_invalid_header_char", "i32", &["ptr", "i32"], R),
 ];

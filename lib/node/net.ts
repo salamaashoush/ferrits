@@ -765,6 +765,38 @@ export class Socket extends Duplex<string | Buffer, Buffer> {
 
   /// Fast single-string write bypassing Writable buffering when the socket is
   /// completely idle; returns false to fall back to `this.write(...)`.
+  // Like `_writeDirect`, but returns the synchronous status without requiring
+  // a per-call callback closure: `0` = fully written, `< 0` = destroyed with
+  // errno (caller receives error via `_lastDirectError`), `1` = not eligible
+  // or partial write (caller should fall back to `_writeDirect` / `write`).
+  _writeDirectSync(data: string, isLatin1: boolean): number {
+    if (this.connecting || this.destroyed || this.#peerEnded || this.writableEnded) return 1;
+    const handle = this.#handle;
+    if (!handle || this.#writing !== null) return 1;
+    const ws = this._writableState;
+    if (ws.length !== 0 || ws.writing || ws.corked || ws.ending || ws.needDrain) return 1;
+    this._unrefTimer();
+    const ret = isLatin1 ? handle.writeLatin1String(data) : handle.writeUtf8String(data);
+    if (ret === 0) return 0;
+    if (ret < 0) return ret;
+    this.cork();
+    this.#lastWriteQueueSize = handle.writeQueueSize;
+    return 2;
+  }
+
+  _attachDirectPending(cb: Callback): void {
+    this.#writing = (err?: Error | null) => {
+      cb(err);
+      this.uncork();
+    };
+  }
+
+  _failDirect(errno: number, cb: Callback): void {
+    const er = uv.errnoException(errno, "write");
+    process.nextTick(() => cb(er));
+    this.destroy(er);
+  }
+
   _writeDirect(data: string, isLatin1: boolean, cb: Callback): boolean {
     if (this.connecting || this.destroyed || this.#peerEnded || this.writableEnded) return false;
     const handle = this.#handle;

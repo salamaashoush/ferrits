@@ -544,7 +544,7 @@ export class OutgoingMessage extends Stream {
 
   #storeHeader(state: HeaderState, key: string, value: string, validate: boolean): void {
     if (validate) validateHeaderValue(key, value);
-    state.header += key + ": " + value + crlf;
+    state.header = `${state.header}${key}: ${value}\r\n`;
     const len = key.length;
     if (len !== 4 && len !== 6 && len !== 7 && len !== 10 && len !== 14 && len !== 17) return;
     switch (key.toLowerCase()) {
@@ -825,16 +825,24 @@ export class OutgoingMessage extends Stream {
         if (this._header !== null && this._hasBody && (isLatin1 || len === data.length)) {
           const payload = this.chunkedEncoding
             ? (len > 0
-                ? this._header + len.toString(16) + crlf + data + "\r\n0\r\n" + this._trailer + crlf
-                : this._header + "0\r\n" + this._trailer + crlf)
+                ? (this._trailer === ""
+                    ? `${this._header}${len.toString(16)}\r\n${data}\r\n0\r\n\r\n`
+                    : `${this._header}${len.toString(16)}\r\n${data}\r\n0\r\n${this._trailer}\r\n`)
+                : `${this._header}0\r\n${this._trailer}\r\n`)
             : this._header + data;
           if (callback) this.#queueEndCallback(callback);
           this._headerSent = true;
           this.#bytesWritten += len;
           this.finished = true;
-          const done: Callback = (err) => this.#onFinish(err);
-          if (!socket._writeDirect(payload, true, done)) {
-            writeTo(socket, payload, "latin1", done);
+          const status = socket._writeDirectSync(payload, true);
+          if (status === 0) {
+            scheduleOutgoingFinish(this);
+          } else if (status === 2) {
+            socket._attachDirectPending((err) => this._completeFinish(err));
+          } else if (status < 0) {
+            socket._failDirect(status, (err) => this._completeFinish(err));
+          } else {
+            writeTo(socket, payload, "latin1", (err) => this._completeFinish(err));
           }
           this._finish();
           return this;
@@ -914,6 +922,10 @@ export class OutgoingMessage extends Stream {
     (this.#endCallbacks ??= []).push(callback);
   }
 
+  _completeFinish(err?: Error | null): void {
+    this.#onFinish(err);
+  }
+
   #onFinish(err?: Error | null): void {
     const socket = this.#socket;
     if (err || this.#errored || socket?.errored) {
@@ -985,6 +997,37 @@ function writeTo(socket: Socket, data: string | Uint8Array, encoding: BufferEnco
   if (typeof data !== "string") return socket.write(data, cb);
   if (encoding) return socket.write(data, encoding, cb);
   return socket.write(data, cb);
+}
+
+const pendingFinish: OutgoingMessage[] = [];
+let pendingFinishHead = 0;
+let finishScheduled = false;
+
+function flushOutgoingFinish(): void {
+  finishScheduled = false;
+  try {
+    while (pendingFinishHead < pendingFinish.length) {
+      const msg = pendingFinish[pendingFinishHead++]!;
+      if (pendingFinishHead === pendingFinish.length) {
+        pendingFinish.length = 0;
+        pendingFinishHead = 0;
+      }
+      msg._completeFinish(null);
+    }
+  } finally {
+    if (pendingFinishHead < pendingFinish.length && !finishScheduled) {
+      finishScheduled = true;
+      process.nextTick(flushOutgoingFinish);
+    }
+  }
+}
+
+function scheduleOutgoingFinish(msg: OutgoingMessage): void {
+  pendingFinish.push(msg);
+  if (!finishScheduled) {
+    finishScheduled = true;
+    process.nextTick(flushOutgoingFinish);
+  }
 }
 
 function headersSentError(action: string): NodeError {

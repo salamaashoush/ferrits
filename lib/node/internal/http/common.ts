@@ -196,40 +196,16 @@ export function freeParser(parser: HTTPParser | null, req?: { parser: HTTPParser
   if (socket) socket.parser = null;
 }
 
-const validTokenChars: readonly boolean[] = (() => {
-  const t: boolean[] = [];
-  for (let c = 0; c < 256; c++) {
-    const ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
-      "!#$%&'*+-.^_`|~".includes(String.fromCharCode(c));
-    t.push(ok);
-  }
-  return t;
-})();
-
 // RFC 7230's token, which a method and a header name are.
 export function checkIsHttpToken(val: string): boolean {
-  const len = val.length;
-  if (len === 0) return false;
-  for (let i = 0; i < len; i++) {
-    const c = val.charCodeAt(i);
-    if ((c >= 97 && c <= 122) || c === 45 || (c >= 65 && c <= 90) || (c >= 48 && c <= 57)) continue;
-    if (c > 255 || !validTokenChars[c]) return false;
-  }
-  return true;
+  return binding.isToken(val);
 }
 
 // A header value may hold a tab and anything from a space up, but no other
 // control character and nothing past latin1. `lenient` is node's relaxed
 // rule, which refuses only NUL, CR, LF and what latin1 cannot hold.
 export function checkInvalidHeaderChar(val: string, lenient = false): boolean {
-  const len = val.length;
-  for (let i = 0; i < len; i++) {
-    const c = val.charCodeAt(i);
-    if (c >= 32 && c <= 126) continue;
-    if (c > 255) return true;
-    if (lenient ? c === 0 || c === 10 || c === 13 : (c < 32 && c !== 9) || c === 127) return true;
-  }
-  return false;
+  return binding.invalidHeaderChar(val, lenient);
 }
 
 export function isLenient(): boolean {

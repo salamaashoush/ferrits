@@ -10,6 +10,8 @@ members! {
     // lenient)` in one: 1 is a request parser and 2 a response parser.
     "tsllvm:internal/http_parser" {
         fn create(Num, Num, Num) -> HttpParser = Lower::Rt("ts_http_parser_new", &[At(0), At(1), At(2)]);
+        fn isToken(Str) -> Bool = Lower::Rt("ts_http_is_token", &[At(0)]);
+        fn invalidHeaderChar(Str, Bool) -> Bool = Lower::Rt("ts_http_invalid_header_char", &[At(0), At(1)]);
     }
 
     "HTTPParser.prototype" {

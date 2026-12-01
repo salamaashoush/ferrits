@@ -632,3 +632,63 @@ TsString *ts_http_parser_error_code(TsHttpParser *p) {
 TsString *ts_http_parser_error_reason(TsHttpParser *p) {
   return ts_str_new_lit(p->error_reason ? p->error_reason : "");
 }
+
+// RFC 7230 token characters (all ASCII < 128).
+static const uint8_t hp_token_table[256] = {
+    ['!'] = 1, ['#'] = 1, ['$'] = 1, ['%'] = 1, ['&'] = 1, ['\''] = 1, ['*'] = 1, ['+'] = 1,
+    ['-'] = 1, ['.'] = 1, ['0'] = 1, ['1'] = 1, ['2'] = 1, ['3'] = 1,  ['4'] = 1, ['5'] = 1,
+    ['6'] = 1, ['7'] = 1, ['8'] = 1, ['9'] = 1, ['A'] = 1, ['B'] = 1,  ['C'] = 1, ['D'] = 1,
+    ['E'] = 1, ['F'] = 1, ['G'] = 1, ['H'] = 1, ['I'] = 1, ['J'] = 1,  ['K'] = 1, ['L'] = 1,
+    ['M'] = 1, ['N'] = 1, ['O'] = 1, ['P'] = 1, ['Q'] = 1, ['R'] = 1,  ['S'] = 1, ['T'] = 1,
+    ['U'] = 1, ['V'] = 1, ['W'] = 1, ['X'] = 1, ['Y'] = 1, ['Z'] = 1,  ['^'] = 1, ['_'] = 1,
+    ['`'] = 1, ['a'] = 1, ['b'] = 1, ['c'] = 1, ['d'] = 1, ['e'] = 1,  ['f'] = 1, ['g'] = 1,
+    ['h'] = 1, ['i'] = 1, ['j'] = 1, ['k'] = 1, ['l'] = 1, ['m'] = 1,  ['n'] = 1, ['o'] = 1,
+    ['p'] = 1, ['q'] = 1, ['r'] = 1, ['s'] = 1, ['t'] = 1, ['u'] = 1,  ['v'] = 1, ['w'] = 1,
+    ['x'] = 1, ['y'] = 1, ['z'] = 1, ['|'] = 1, ['~'] = 1,
+};
+
+int32_t ts_http_is_token(TsString *s) {
+  if (!s || s->len == 0) return 0;
+  const uint8_t *p = (const uint8_t *)ts_str_flatten(s);
+  const int64_t n = s->len;
+  for (int64_t i = 0; i < n; i++) {
+    if (!hp_token_table[p[i]]) return 0;
+  }
+  return 1;
+}
+
+int32_t ts_http_invalid_header_char(TsString *s, int32_t lenient) {
+  if (!s || s->len == 0) return 0;
+  const uint8_t *p = (const uint8_t *)ts_str_flatten(s);
+  const int64_t n = s->len;
+  if (!lenient) {
+    for (int64_t i = 0; i < n; i++) {
+      uint8_t c = p[i];
+      if (c >= 32 && c <= 126) continue;
+      if (c == 9) continue;
+      if (c == 0xC2 || c == 0xC3) {
+        if (i + 1 < n && (p[i + 1] & 0xC0) == 0x80) {
+          i++;
+          continue;
+        }
+      }
+      return 1;
+    }
+    return 0;
+  }
+  for (int64_t i = 0; i < n; i++) {
+    uint8_t c = p[i];
+    if (c < 0x80) {
+      if (c == 0 || c == 10 || c == 13) return 1;
+      continue;
+    }
+    if (c == 0xC2 || c == 0xC3) {
+      if (i + 1 < n && (p[i + 1] & 0xC0) == 0x80) {
+        i++;
+        continue;
+      }
+    }
+    return 1;
+  }
+  return 0;
+}
