@@ -704,26 +704,81 @@ impl<'x> Walk<'x> {
     /// holds, and what a callee left held by one.
     fn outliving(&self, framed: &HashSet<Node>) -> HashSet<Node> {
         let heap = |n: &Node| matches!(n, Node::Site(..) | Node::Made(..)) && !framed.contains(n);
-        let mut holders: HashMap<Node, Vec<Node>> = HashMap::default();
+        let mut nodes: Vec<Node> = Vec::new();
+        let mut idx_of: HashMap<Node, usize> = HashMap::default();
         let mut holds: HashMap<Node, Vec<Node>> = HashMap::default();
         for &(held, holder) in &self.edges {
             holds.entry(holder).or_default().push(held);
             if heap(&held) && heap(&holder) {
-                holders.entry(held).or_default().push(holder);
+                for n in [held, holder] {
+                    idx_of.entry(n).or_insert_with(|| {
+                        let id = nodes.len();
+                        nodes.push(n);
+                        id
+                    });
+                }
             }
         }
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+        for &(held, holder) in &self.edges {
+            if let (Some(&u), Some(&v)) = (idx_of.get(&held), idx_of.get(&holder)) {
+                adj[u].push(v);
+            }
+        }
+        // O(V + E) iterative Tarjan SCC to find every heap node on a cycle.
+        let n = nodes.len();
+        let mut index = vec![usize::MAX; n];
+        let mut low = vec![0usize; n];
+        let mut on_stack = vec![false; n];
+        let mut tarjan_stack: Vec<usize> = Vec::new();
+        let mut call_stack: Vec<(usize, usize)> = Vec::new();
+        let mut next_idx = 0usize;
         let mut out: HashSet<Node> = HashSet::default();
-        let nodes: HashSet<Node> = self.edges.iter().flat_map(|&(a, b)| [a, b]).filter(heap).collect();
-        for &n in &nodes {
-            let mut seen: HashSet<Node> = HashSet::default();
-            let mut work: Vec<Node> = holders.get(&n).cloned().unwrap_or_default();
-            while let Some(m) = work.pop() {
-                if m == n {
-                    out.insert(n);
-                    break;
-                }
-                if seen.insert(m) {
-                    work.extend(holders.get(&m).cloned().unwrap_or_default());
+        for start in 0..n {
+            if index[start] != usize::MAX {
+                continue;
+            }
+            index[start] = next_idx;
+            low[start] = next_idx;
+            next_idx += 1;
+            tarjan_stack.push(start);
+            on_stack[start] = true;
+            call_stack.push((start, 0));
+            while let Some((v, ei)) = call_stack.last_mut() {
+                let v = *v;
+                if *ei < adj[v].len() {
+                    let w = adj[v][*ei];
+                    *ei += 1;
+                    if index[w] == usize::MAX {
+                        index[w] = next_idx;
+                        low[w] = next_idx;
+                        next_idx += 1;
+                        tarjan_stack.push(w);
+                        on_stack[w] = true;
+                        call_stack.push((w, 0));
+                    } else if on_stack[w] {
+                        low[v] = low[v].min(index[w]);
+                    }
+                } else {
+                    if low[v] == index[v] {
+                        let mut comp: Vec<usize> = Vec::new();
+                        while let Some(w) = tarjan_stack.pop() {
+                            on_stack[w] = false;
+                            comp.push(w);
+                            if w == v {
+                                break;
+                            }
+                        }
+                        if comp.len() > 1 || adj[v].contains(&v) {
+                            for u in comp {
+                                out.insert(nodes[u]);
+                            }
+                        }
+                    }
+                    call_stack.pop();
+                    if let Some((parent, _)) = call_stack.last() {
+                        low[*parent] = low[*parent].min(low[v]);
+                    }
                 }
             }
         }
@@ -1038,23 +1093,7 @@ fn dirtied(body: &Body, w: &Walk<'_>, sums: &HashMap<String, Summary>, a: &Analy
 /// Blocks on a cycle of the control-flow graph: an allocation there is made
 /// once per turn into the same frame slot.
 fn looping(body: &Body) -> HashSet<BlockId> {
-    let n = body.blocks.len();
-    let succ: Vec<Vec<BlockId>> = body.blocks.iter().map(|b| b.term.successors()).collect();
-    let mut out: HashSet<BlockId> = HashSet::default();
-    for start in 0..n as BlockId {
-        let mut seen: HashSet<BlockId> = HashSet::default();
-        let mut work: Vec<BlockId> = succ[start as usize].clone();
-        while let Some(b) = work.pop() {
-            if b == start {
-                out.insert(start);
-                break;
-            }
-            if (b as usize) < n && seen.insert(b) {
-                work.extend(succ[b as usize].iter().copied());
-            }
-        }
-    }
-    out
+    crate::mir::blocks_on_a_cycle(body)
 }
 
 /// The `new`s of a body to place in its frame: those that die with others
@@ -1866,12 +1905,13 @@ fn live_at(body: &Body, live_out: &HashMap<BlockId, HashSet<LocalId>>, site: &Ca
 /// What a call made and everything it holds, as the walk saw them.
 fn graph_of(w: &Walk<'_>, at: Node) -> HashSet<Node> {
     let mut out: HashSet<Node> = [at, at.inside()].into_iter().collect();
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &(held, holder) in &w.edges {
-            if out.contains(&holder) && held != Node::Out && out.insert(held) {
-                changed = true;
+    let mut work: Vec<Node> = vec![at, at.inside()];
+    while let Some(holder) = work.pop() {
+        if let Some(helds) = w.by_holder.get(&holder) {
+            for &held in helds {
+                if held != Node::Out && out.insert(held) {
+                    work.push(held);
+                }
             }
         }
     }

@@ -64,19 +64,51 @@ pub fn default_libs(target: Option<&str>, libs: &[String]) -> Vec<(&'static str,
     closure(&entry)
 }
 
-/// The library files `default_libs` names, parsed and kept for the life of
-/// the process, which is how long a compilation reads them.
-pub fn parse_libs(target: Option<&str>, libs: &[String]) -> Vec<crate::SourceFile<'static>> {
-    let mut out = Vec::new();
-    for (name, text) in default_libs(target, libs) {
-        let alloc: &'static oxc_allocator::Allocator = Box::leak(Box::default());
-        let parsed = oxc_parser::Parser::new(alloc, text, oxc_span::SourceType::d_ts()).parse();
-        let program: &'static oxc_ast::ast::Program<'static> = alloc.alloc(parsed.program);
-        let semantic = oxc_semantic::SemanticBuilder::new().with_build_nodes(true).build(program).semantic;
-        let semantic: &'static oxc_semantic::Semantic<'static> = Box::leak(Box::new(semantic));
-        out.push(crate::SourceFile { name: format!("lib.{name}.d.ts"), program, semantic, node_base: 0, force_module: false });
+struct CachedFile {
+    name: String,
+    program: &'static oxc_ast::ast::Program<'static>,
+    semantic: &'static oxc_semantic::Semantic<'static>,
+}
+
+impl CachedFile {
+    fn to_source(&self) -> crate::SourceFile<'static> {
+        crate::SourceFile {
+            name: self.name.clone(),
+            program: self.program,
+            semantic: self.semantic,
+            node_base: 0,
+            force_module: false,
+        }
     }
-    out
+}
+
+thread_local! {
+    static LIB_CACHE: std::cell::RefCell<rustc_hash::FxHashMap<(Option<String>, Vec<String>), Vec<CachedFile>>> =
+        std::cell::RefCell::new(rustc_hash::FxHashMap::default());
+    static NODE_TYPES_CACHE: std::cell::RefCell<Option<Vec<CachedFile>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The library files `default_libs` names, parsed once per thread and cached
+/// for the life of the process so repeated analyses never re-parse or re-leak.
+pub fn parse_libs(target: Option<&str>, libs: &[String]) -> Vec<crate::SourceFile<'static>> {
+    let key = (target.map(str::to_string), libs.to_vec());
+    LIB_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        let entry = map.entry(key).or_insert_with(|| {
+            let mut out = Vec::new();
+            for (name, text) in default_libs(target, libs) {
+                let alloc: &'static oxc_allocator::Allocator = Box::leak(Box::default());
+                let parsed = oxc_parser::Parser::new(alloc, text, oxc_span::SourceType::d_ts()).parse();
+                let program: &'static oxc_ast::ast::Program<'static> = alloc.alloc(parsed.program);
+                let semantic = oxc_semantic::SemanticBuilder::new().with_build_nodes(true).build(program).semantic;
+                let semantic: &'static oxc_semantic::Semantic<'static> = Box::leak(Box::new(semantic));
+                out.push(CachedFile { name: format!("lib.{name}.d.ts"), program, semantic });
+            }
+            out
+        });
+        entry.iter().map(CachedFile::to_source).collect()
+    })
 }
 
 /// Where the bundled declarations of node's surface are named from, so a
@@ -84,17 +116,23 @@ pub fn parse_libs(target: Option<&str>, libs: &[String]) -> Vec<crate::SourceFil
 pub const TYPES_ROOT: &str = "/@tsllvm/types";
 
 /// Node's declarations, `@types/node` and the `undici-types` it imports,
-/// parsed and kept for the life of the process. Read for types only: the
-/// compiler's own table decides how each member is compiled.
+/// parsed once per thread and cached for the life of the process. Read for
+/// types only: the compiler's own table decides how each member is compiled.
 pub fn parse_node_types() -> Vec<crate::SourceFile<'static>> {
-    let mut out = Vec::new();
-    for (rel, text) in TYPES {
-        let alloc: &'static oxc_allocator::Allocator = Box::leak(Box::default());
-        let parsed = oxc_parser::Parser::new(alloc, text, oxc_span::SourceType::d_ts()).parse();
-        let program: &'static oxc_ast::ast::Program<'static> = alloc.alloc(parsed.program);
-        let semantic = oxc_semantic::SemanticBuilder::new().with_build_nodes(true).build(program).semantic;
-        let semantic: &'static oxc_semantic::Semantic<'static> = Box::leak(Box::new(semantic));
-        out.push(crate::SourceFile { name: format!("{TYPES_ROOT}/{rel}"), program, semantic, node_base: 0, force_module: false });
-    }
-    out
+    NODE_TYPES_CACHE.with(|cache| {
+        let mut slot = cache.borrow_mut();
+        let files = slot.get_or_insert_with(|| {
+            let mut out = Vec::new();
+            for (rel, text) in TYPES {
+                let alloc: &'static oxc_allocator::Allocator = Box::leak(Box::default());
+                let parsed = oxc_parser::Parser::new(alloc, text, oxc_span::SourceType::d_ts()).parse();
+                let program: &'static oxc_ast::ast::Program<'static> = alloc.alloc(parsed.program);
+                let semantic = oxc_semantic::SemanticBuilder::new().with_build_nodes(true).build(program).semantic;
+                let semantic: &'static oxc_semantic::Semantic<'static> = Box::leak(Box::new(semantic));
+                out.push(CachedFile { name: format!("{TYPES_ROOT}/{rel}"), program, semantic });
+            }
+            out
+        });
+        files.iter().map(CachedFile::to_source).collect()
+    })
 }

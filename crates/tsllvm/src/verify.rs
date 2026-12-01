@@ -92,13 +92,13 @@ pub fn verify(body: &Body) -> Result<(), Vec<Problem>> {
 
     for (i, b) in body.blocks.iter().enumerate() {
         let bid = i as BlockId;
-        let at = format!("bb{i}");
+        let at_blk = At::Block(i);
 
         // A block reached by control flow must say where control goes next.
         // `Unreachable` is legal only where the builder proved it.
         for s in body.successors(bid) {
             if s >= nblocks {
-                p.push(problem(body, &at, &format!("jumps to bb{s}, which does not exist")));
+                p.push(problem_at(body, at_blk, &format!("jumps to bb{s}, which does not exist")));
             }
         }
         // A landing pad is entered by the unwinder, not by a branch, so LLVM
@@ -106,23 +106,23 @@ pub fn verify(body: &Body) -> Result<(), Vec<Problem>> {
         // that fails the verifier rather than a wrong answer, and the pass
         // that separates them runs after the release pass, so check it here.
         if pads.contains(&bid) && plain_preds.contains(&bid) {
-            p.push(problem(
+            p.push(problem_at(
                 body,
-                &at,
+                at_blk,
                 "is both a landing pad and an ordinary branch target",
             ));
         }
 
         for (j, st) in b.stmts.iter().enumerate() {
-            let at = format!("bb{i}[{j}]");
+            let at = At::Stmt(i, j);
             match &st.kind {
                 StmtKind::Assign(place, rv) => {
-                    check_place(body, place, nlocals, &at, &mut p);
-                    check_rvalue(body, rv, nlocals, &at, &mut p);
+                    check_place(body, place, nlocals, at, &mut p);
+                    check_rvalue(body, rv, nlocals, at, &mut p);
                 }
-                StmtKind::Eval(rv) => check_rvalue(body, rv, nlocals, &at, &mut p),
+                StmtKind::Eval(rv) => check_rvalue(body, rv, nlocals, at, &mut p),
                 StmtKind::Dup(o) | StmtKind::Drop(o) => {
-                    check_operand(body, o, nlocals, &at, &mut p);
+                    check_operand(body, o, nlocals, at, &mut p);
                     // Counting a value that is not counted is always a bug: it
                     // means the pass decided a number or a boolean was a heap
                     // reference.
@@ -131,9 +131,9 @@ pub fn verify(body: &Body) -> Result<(), Vec<Problem>> {
                         // whatever it holds, so its own type says nothing.
                         let boxed = l < nlocals && body.locals[l as usize].cell;
                         if l < nlocals && !boxed && !rc_managed(body.ty_of(l)) {
-                            p.push(problem(
+                            p.push(problem_at(
                                 body,
-                                &at,
+                                at,
                                 &format!(
                                     "reference counts _{l}, which is {} and not counted",
                                     body.ty_of(l)
@@ -144,40 +144,45 @@ pub fn verify(body: &Body) -> Result<(), Vec<Problem>> {
                 }
                 StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => {
                     if *l >= nlocals {
-                        p.push(problem(body, &at, &format!("names _{l}, which does not exist")));
+                        p.push(problem_at(body, at, &format!("names _{l}, which does not exist")));
                     }
                 }
             }
         }
 
-        let at = format!("bb{i}.term");
+        let at = At::Term(i);
         match &b.term {
-            Term::If { cond, .. } => check_operand(body, cond, nlocals, &at, &mut p),
+            Term::If { cond, .. } => check_operand(body, cond, nlocals, at, &mut p),
             Term::Switch { scrutinee, arms, .. } => {
-                check_operand(body, scrutinee, nlocals, &at, &mut p);
-                let mut seen = HashSet::default();
+                check_operand(body, scrutinee, nlocals, at, &mut p);
+                let mut seen_ints: HashSet<i64> = HashSet::default();
+                let mut seen_other: HashSet<String> = HashSet::default();
                 for (c, _) in arms {
-                    if !seen.insert(format!("{c}")) {
-                        p.push(problem(body, &at, &format!("switches on {c} twice")));
+                    let dup = match c {
+                        Const::Int(v) => !seen_ints.insert(*v),
+                        _ => !seen_other.insert(format!("{c}")),
+                    };
+                    if dup {
+                        p.push(problem_at(body, at, &format!("switches on {c} twice")));
                     }
                 }
             }
             Term::Call { args, dest, .. } => {
                 for a in args {
-                    check_operand(body, a, nlocals, &at, &mut p);
+                    check_operand(body, a, nlocals, at, &mut p);
                 }
                 if let Some(d) = dest {
-                    check_place(body, d, nlocals, &at, &mut p);
+                    check_place(body, d, nlocals, at, &mut p);
                 }
             }
             Term::Await { promise, dest, .. } => {
-                check_operand(body, promise, nlocals, &at, &mut p);
+                check_operand(body, promise, nlocals, at, &mut p);
                 if let Some(d) = dest {
-                    check_place(body, d, nlocals, &at, &mut p);
+                    check_place(body, d, nlocals, at, &mut p);
                 }
             }
             Term::Return(Some(o)) | Term::Throw { value: o, .. } | Term::Yield { value: o, .. } => {
-                check_operand(body, o, nlocals, &at, &mut p)
+                check_operand(body, o, nlocals, at, &mut p)
             }
             Term::Goto(_) | Term::Return(None) | Term::Resume | Term::Park
             | Term::Unreachable => {}
@@ -212,13 +217,34 @@ pub fn verify(body: &Body) -> Result<(), Vec<Problem>> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum At {
+    Block(usize),
+    Stmt(usize, usize),
+    Term(usize),
+}
+
+impl At {
+    fn format(self) -> String {
+        match self {
+            At::Block(i) => format!("bb{i}"),
+            At::Stmt(i, j) => format!("bb{i}[{j}]"),
+            At::Term(i) => format!("bb{i}.term"),
+        }
+    }
+}
+
+fn problem_at(body: &Body, where_: At, msg: &str) -> Problem {
+    Problem { body: body.name.clone(), where_: where_.format(), msg: msg.into() }
+}
+
 fn problem(body: &Body, where_: &str, msg: &str) -> Problem {
     Problem { body: body.name.clone(), where_: where_.into(), msg: msg.into() }
 }
 
-fn check_place(body: &Body, place: &Place, n: LocalId, at: &str, p: &mut Vec<Problem>) {
+fn check_place(body: &Body, place: &Place, n: LocalId, at: At, p: &mut Vec<Problem>) {
     let bad = |l: LocalId, p: &mut Vec<Problem>| {
-        p.push(problem(body, at, &format!("names _{l}, which does not exist")));
+        p.push(problem_at(body, at, &format!("names _{l}, which does not exist")));
     };
     match place {
         Place::Local(l) | Place::Cell(l) => {
@@ -241,7 +267,7 @@ fn check_place(body: &Body, place: &Place, n: LocalId, at: &str, p: &mut Vec<Pro
     }
 }
 
-fn check_operand(body: &Body, o: &Operand, n: LocalId, at: &str, p: &mut Vec<Problem>) {
+fn check_operand(body: &Body, o: &Operand, n: LocalId, at: At, p: &mut Vec<Problem>) {
     if let Some(place) = o.place() {
         check_place(body, place, n, at, p);
     }
@@ -277,11 +303,11 @@ fn integer_valid(expr: &IntegerExpr, args: usize) -> bool {
     }
 }
 
-fn check_rvalue(body: &Body, rv: &RValue, n: LocalId, at: &str, p: &mut Vec<Problem>) {
+fn check_rvalue(body: &Body, rv: &RValue, n: LocalId, at: At, p: &mut Vec<Problem>) {
     match rv {
         RValue::Integer { expr, args, .. } => {
             if expr.width > 64 || !integer_valid(expr, args.len()) {
-                p.push(problem(body, at, "invalid integer expression width, operation or argument"));
+                p.push(problem_at(body, at, "invalid integer expression width, operation or argument"));
             }
             for arg in args { check_operand(body, arg, n, at, p); }
         }

@@ -72,7 +72,7 @@ impl Facts {
 /// the answer is filed under the whole hierarchy so a read through the base
 /// type sees a store through the subclass.
 pub(crate) fn mutable_fields(a: &crate::infer::Analysis, bodies: &[Body]) -> HashSet<(String, u32)> {
-    let mut out: HashSet<(String, u32)> = HashSet::default();
+    let mut raw: HashSet<(String, u32)> = HashSet::default();
     for body in bodies {
         let this = if body.name.ends_with(".ctor") { body.params.first().copied() } else { None };
         let mut wrote = |place: &Place| {
@@ -80,11 +80,7 @@ pub(crate) fn mutable_fields(a: &crate::infer::Analysis, bodies: &[Body]) -> Has
             if this == Some(*base) {
                 return;
             }
-            for name in a.classes.keys() {
-                if crate::infer::Infer::derives_from(a, name, c) || crate::infer::Infer::derives_from(a, c, name) {
-                    out.insert((name.clone(), *index));
-                }
-            }
+            raw.insert((c.clone(), *index));
         };
         for blk in &body.blocks {
             for st in &blk.stmts {
@@ -94,6 +90,14 @@ pub(crate) fn mutable_fields(a: &crate::infer::Analysis, bodies: &[Body]) -> Has
             }
             if let Term::Call { dest: Some(p), .. } | Term::Await { dest: Some(p), .. } = &blk.term {
                 wrote(p);
+            }
+        }
+    }
+    let mut out: HashSet<(String, u32)> = HashSet::default();
+    for (c, index) in raw {
+        for name in a.classes.keys() {
+            if crate::infer::Infer::derives_from(a, name, &c) || crate::infer::Infer::derives_from(a, &c, name) {
+                out.insert((name.clone(), index));
             }
         }
     }
