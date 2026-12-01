@@ -457,7 +457,7 @@ impl<'a> Builder<'a> {
                 // entry can hand over: a run that asks one stops by name.
                 other if crate::ty::builtin(other).is_some()
                     || crate::ty::has_own_length(other)
-                    || matches!(other, Ty::Map(..) | Ty::Set(_) | Ty::Promise(_) | Ty::Date | Ty::Num | Ty::Bool | Ty::BigInt) =>
+                    || matches!(other, Ty::Map(..) | Ty::Set(_) | Ty::Promise(_) | Ty::Date | Ty::Iter(_) | Ty::AsyncGen(_) | Ty::Num | Ty::Bool | Ty::BigInt) =>
                 {
                     let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
                     self.emit(StmtKind::Eval(refuse));
@@ -708,7 +708,7 @@ impl<'a> Builder<'a> {
             // keeps what it holds behind its methods and has no property of
             // its own to list, which is what node answers for each.
             other if crate::ty::builtin(other).is_some()
-                || matches!(other, Ty::Map(..) | Ty::Set(_) | Ty::Promise(_) | Ty::Date | Ty::Num | Ty::Bool | Ty::BigInt) =>
+                || matches!(other, Ty::Map(..) | Ty::Set(_) | Ty::Promise(_) | Ty::Date | Ty::Iter(_) | Ty::AsyncGen(_) | Ty::Num | Ty::Bool | Ty::BigInt) =>
             {
                 self.rt_call("ts_index_keys", vec![Operand::Const(Const::Int(0))], names.clone(), Repr::F64)
             }
@@ -1253,7 +1253,7 @@ impl<'a> Builder<'a> {
             // `TypeError`, which nothing here has the words of, so that one
             // stops by name.
             other if crate::ty::builtin(other).is_some()
-                || matches!(other, Ty::Map(..) | Ty::Set(_) | Ty::Promise(_) | Ty::Date | Ty::Num | Ty::Bool | Ty::BigInt) =>
+                || matches!(other, Ty::Map(..) | Ty::Set(_) | Ty::Promise(_) | Ty::Date | Ty::Iter(_) | Ty::AsyncGen(_) | Ty::Num | Ty::Bool | Ty::BigInt) =>
             {
                 if inherited && matches!(other, Ty::Num | Ty::Bool | Ty::BigInt) {
                     let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
@@ -1447,7 +1447,7 @@ impl<'a> Builder<'a> {
             variants.push((FieldOwner::Class(candidate.clone()), fields, order));
         }
         if variants.is_empty() {
-            return err(self.file, span, format!("Object.keys has no reachable instance of `{class}`"));
+            return Ok(self.rt_call("ts_index_keys", vec![Operand::Const(Const::Int(0))], ty, Repr::F64));
         }
         let names = |fields: &[crate::infer::Field], order: &[usize]| {
             order.iter().map(|&i| (fields[i].name.clone(), fields[i].may_be_absent())).collect::<Vec<_>>()

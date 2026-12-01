@@ -3261,7 +3261,15 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
     /// it is not in `values` and imposes no order on the bodies. It is still a
     /// dependency, because the name on the right is resolved in that file.
     fn visit_ts_import_type(&mut self, it: &TSImportType<'a>) {
-        self.out.push((it.source.value.to_string(), it.source.span));
+        let spec = it.source.value.to_string();
+        // `typeof import("node:zlib")` (no qualifier) names the module object
+        // itself, e.g. as the type of a `process.getBuiltinModule` cache: if
+        // the builtin is a `lib/node/` source file, its body and exports must
+        // be compiled so calls through the typed module resolve at link time.
+        if it.qualifier.is_none() && crate::api::libs::node_source(&spec).is_some() {
+            self.values.insert(spec.clone());
+        }
+        self.out.push((spec, it.source.span));
         walk::walk_ts_import_type(self, it);
     }
 

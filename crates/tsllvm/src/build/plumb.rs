@@ -547,9 +547,18 @@ impl<'a> Builder<'a> {
 
     /// The class an expression names, when it is the class itself rather than
     /// an instance of one.
-    pub(in crate::build) fn class_value(&self, e: &Expression<'_>) -> Option<String> {
-        self.a.class_value(e, self.file, |id| self.sym_of_ref(id), |namespace, name| {
-            let export = self.a.exports[self.namespace_file(namespace)? as usize].get(name)?;
+    pub(in crate::build) fn class_value(&self, e: &'a Expression<'a>) -> Option<String> {
+        self.a.class_value(e, self.file, |id| self.sym_of_ref(id), |object, name| {
+            let file = match object {
+                Expression::Identifier(namespace) => self.namespace_file(namespace),
+                _ => None,
+            }
+            .or_else(|| match self.module_of(object) {
+                Some(Dep::File(f)) => Some(f),
+                Some(Dep::Builtin(m)) => crate::infer::overlay_member(self.a, self.file, m, name),
+                _ => None,
+            })?;
+            let export = self.a.exports[file as usize].get(name)?;
             export.class.clone()
                 .or_else(|| self.a.ctor_values.get(&export.var?).cloned())
                 .or_else(|| self.a.static_home.get(&export.generic_class?).cloned())

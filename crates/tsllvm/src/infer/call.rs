@@ -4705,6 +4705,7 @@ impl<'a> Infer<'a> {
             .map(|(span, answer, handler)| {
                 let answer = match answer {
                     Ty::Promise(r) => Arc::unwrap_or_clone(r),
+                    t if t.inner() == &Ty::Void && settled == Ty::Void => Ty::Void,
                     t if t.inner() == &Ty::Void && settled != Ty::Void => Ty::Undef,
                     // A handler answering a value on one path and a promise
                     // of one on another, `(v) => (ok ? v : again())`: the
@@ -5292,6 +5293,9 @@ impl<'a> Infer<'a> {
                 },
             }
         }
+        if let Some(dep) = self.module_of(&m.object) {
+            return self.tc_module_member_call(dep, &prop, c, m, hint);
+        }
         // `util.types.isDate(x)`, whose object is a namespace inside a
         // module rather than a module. The surface is named for the whole
         // path, so nothing else has to know it is nested, and the chain is
@@ -5302,9 +5306,6 @@ impl<'a> Infer<'a> {
             && let Some(nested) = self.namespace_of(&m.object)
         {
             return self.tc_surface_call(nested, &prop, c, m.span);
-        }
-        if let Some(dep) = self.module_of(&m.object) {
-            return self.tc_module_member_call(dep, &prop, c, m, hint);
         }
         if let Some(cls) = self.class_value(&m.object) {
             if let Some(answered) = self.tc_static_call(&cls, &prop, c, hint) {

@@ -662,20 +662,20 @@ impl Analysis {
     /// inference, so the caller supplies that lookup from its current table.
     pub fn class_value<'a>(
         &self,
-        expression: &Expression<'a>,
+        expression: &'a Expression<'a>,
         file: FileId,
         symbol: impl Fn(&IdentifierReference<'a>) -> Option<SymbolId>,
-        exported_class: impl Fn(&IdentifierReference<'a>, &str) -> Option<String>,
+        exported_class: impl Fn(&'a Expression<'a>, &str) -> Option<String>,
     ) -> Option<String> {
         match expression.without_parentheses() {
             Expression::StaticMemberExpression(member) => {
-                let Expression::Identifier(namespace) = &member.object else { return None };
                 // `globalThis.Error`, which is how a module that declares an
                 // `Error` of its own still names node's: the synthesised
                 // class, under the one namespace that is not a file. Only
                 // the classes node keeps on the global object answer here;
                 // a class of the program's own is not one of them.
-                if matches!(namespace.name.as_str(), "globalThis" | "global")
+                if let Expression::Identifier(namespace) = &member.object
+                    && matches!(namespace.name.as_str(), "globalThis" | "global")
                     && symbol(namespace).is_none()
                 {
                     let name = member.property.name.as_str();
@@ -685,7 +685,7 @@ impl Analysis {
                             || self.synth_errors.iter().any(|s| s == name && s != decl::ERRNO_ERROR));
                     return global.then(|| name.to_string()).filter(|n| self.classes.contains_key(n));
                 }
-                exported_class(namespace, member.property.name.as_str())
+                exported_class(&member.object, member.property.name.as_str())
             }
             Expression::CallExpression(c) => self.class_inits.get(&c.node_id()).cloned(),
             Expression::Identifier(id) => {

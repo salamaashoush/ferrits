@@ -2507,6 +2507,16 @@ impl<'a> Builder<'a> {
             let rv = self.user_call(callee, args, ty.clone(), repr);
             return Ok((rv, ty, repr));
         }
+        if let Some(module) = self.module_of(&m.object) {
+            // A `const` holding a function is a value in a module slot, so
+            // the call is the indirect one below rather than the direct
+            // one a declaration takes. `infer` decides that with the same
+            // helper, so the two cannot disagree about which it is.
+            if crate::infer::module_value_fn(self.a, module, &prop) {
+                return self.value_call(c);
+            }
+            return self.module_call(module, &prop, c, ty, repr);
+        }
         // `util.types.isDate(x)` and `path.posix.join(a, b)`: a namespace
         // inside a module, which the table names for the whole path. It
         // goes through the same call as a module's own member rather than
@@ -2518,16 +2528,6 @@ impl<'a> Builder<'a> {
             && let Some(nested) = self.namespace_of(&m.object)
         {
             return self.module_call(Dep::Builtin(nested), &prop, c, ty, repr);
-        }
-        if let Some(module) = self.module_of(&m.object) {
-            // A `const` holding a function is a value in a module slot, so
-            // the call is the indirect one below rather than the direct
-            // one a declaration takes. `infer` decides that with the same
-            // helper, so the two cannot disagree about which it is.
-            if crate::infer::module_value_fn(self.a, module, &prop) {
-                return self.value_call(c);
-            }
-            return self.module_call(module, &prop, c, ty, repr);
         }
         if let Some(cls) = self.class_value(&m.object) {
             // A generic static is one body per set of type arguments, so
@@ -3981,7 +3981,12 @@ impl<'a> Builder<'a> {
         let Some(Expression::StringLiteral(spec)) = c.arguments.first().and_then(|a| a.as_expression()) else {
             return None;
         };
-        crate::api::normalise_specifier(spec.value.as_str()).map(Dep::Builtin)
+        let spec = spec.value.as_str();
+        self.graph
+            .unit(self.file)
+            .dep(spec)
+            .filter(|d| matches!(d, Dep::File(_) | Dep::Builtin(_)))
+            .or_else(|| crate::api::normalise_specifier(spec).map(Dep::Builtin))
     }
 
     /// The surface a chain of names reaches, as `infer` resolved the same

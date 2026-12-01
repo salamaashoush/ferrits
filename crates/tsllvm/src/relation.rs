@@ -1045,6 +1045,15 @@ impl TypeRelation<'_> {
                     .collect();
                 (!members.is_empty()).then_some(Asserted::Members(members))
             }
+            // A class or layout asserted to a view whose fields narrow what
+            // the object holds (e.g. `Error` as `{ code?: string }` when
+            // `Error.code` widened to `unknown`): the witness getter checks
+            // each narrowed field on read.
+            (Ty::Class(_) | Ty::Shape(_) | Ty::Iface(_), Ty::Shape(_) | Ty::Iface(_))
+                if self.narrowing_view(got, want) =>
+            {
+                Some(Asserted::Widened)
+            }
             _ => None,
         }
     }

@@ -206,7 +206,7 @@ function writeOptions(options: BufferEncoding | WriteStreamOptions | undefined):
   return { ...options };
 }
 
-export class ReadStream extends Readable<string | Buffer> {
+export class ReadStream<T = Buffer> extends Readable<T> {
   fd: number | null;
   path: string | Buffer | null = null;
   flags: string = "r";
@@ -490,8 +490,19 @@ export class WriteStream extends Writable {
   }
 }
 
-export function createReadStream(path: string | Buffer, options?: BufferEncoding | ReadStreamOptions): ReadStream {
-  return new ReadStream(path, options);
+type ReadStreamChunk<O> = O extends BufferEncoding
+  ? string
+  : O extends { encoding: BufferEncoding }
+    ? string
+    : "encoding" extends keyof O
+      ? string | Buffer
+      : Buffer;
+
+export function createReadStream<O extends BufferEncoding | ReadStreamOptions | undefined = undefined>(
+  path: string | Buffer,
+  options?: O,
+): ReadStream<ReadStreamChunk<O>> {
+  return new ReadStream<ReadStreamChunk<O>>(path, options);
 }
 
 export function createWriteStream(path: string | Buffer, options?: BufferEncoding | WriteStreamOptions): WriteStream {

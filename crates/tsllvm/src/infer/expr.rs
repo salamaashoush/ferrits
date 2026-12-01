@@ -4835,9 +4835,18 @@ impl<'a> Infer<'a> {
 
     /// The class an expression names, when it is the class itself rather than
     /// an instance of one.
-    pub(super) fn class_value(&self, e: &Expression<'a>) -> Option<String> {
-        self.a.class_value(e, self.file, |id| self.sym_of(id), |namespace, name| {
-            let export = self.exports[self.namespace_file(namespace)? as usize].get(name)?;
+    pub(super) fn class_value(&self, e: &'a Expression<'a>) -> Option<String> {
+        self.a.class_value(e, self.file, |id| self.sym_of(id), |object, name| {
+            let file = match object {
+                Expression::Identifier(namespace) => self.namespace_file(namespace),
+                _ => None,
+            }
+            .or_else(|| match self.module_of(object) {
+                Some(Dep::File(f)) => Some(f),
+                Some(Dep::Builtin(m)) => self.overlay_member(m, name),
+                _ => None,
+            })?;
+            let export = self.exports[file as usize].get(name)?;
             export.class.clone()
                 .or_else(|| self.a.ctor_values.get(&export.var?).cloned())
                 .or_else(|| {
@@ -5389,7 +5398,15 @@ impl<'a> Infer<'a> {
             let k = self.tc_expr(&m.expression, Some(&Ty::Str));
             let (names, exhaustive): (Vec<String>, bool) = match k.inner() {
                 Ty::StrLit(s) => (vec![s.clone()], true),
-                Ty::StrSet(set) => (set.clone(), true),
+                Ty::StrSet(set) => {
+                    // A union of platform names (e.g. `NodeJS.Signals`) may
+                    // include names absent on the target OS alongside names
+                    // that are present: where at least one name exists on the
+                    // surface, absent names yield `undefined` at runtime.
+                    let all_present = set.iter().all(|n| members.iter().any(|member| member.name == n.as_str()));
+                    let any_present = set.iter().any(|n| members.iter().any(|member| member.name == n.as_str()));
+                    (set.clone(), all_present || !any_present)
+                }
                 Ty::Str => (members.iter().map(|member| member.name.to_string()).collect(), false),
                 other => {
                     self.err(m.expression.span(), format!("`{surface}` is read by a name, and this is a `{}`", self.a.show(other)));

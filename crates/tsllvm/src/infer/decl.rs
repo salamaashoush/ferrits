@@ -1409,7 +1409,12 @@ impl<'a> Infer<'a> {
         let Some(Expression::StringLiteral(spec)) = c.arguments.first().and_then(|a| a.as_expression()) else {
             return None;
         };
-        crate::api::normalise_specifier(spec.value.as_str()).map(Dep::Builtin)
+        let spec = spec.value.as_str();
+        self.graph
+            .unit(self.file)
+            .dep(spec)
+            .filter(|d| matches!(d, Dep::File(_) | Dep::Builtin(_)))
+            .or_else(|| crate::api::normalise_specifier(spec).map(Dep::Builtin))
     }
 
     /// The surface a chain of names reaches, where the table has one.
@@ -7289,19 +7294,21 @@ impl<'a> Infer<'a> {
                 }
             }
             TSType::TSTypeQuery(q) => {
-                // `typeof import("node:fs")`, the module itself as a value.
+                // `typeof import("./m.ts")` or `typeof import("node:zlib")`:
+                // check the loader's resolved dependency first so `NODE_SOURCES`
+                // modules resolve to their `Dep::File` rather than a bare table.
+                if let TSTypeQueryExprName::TSImportType(it) = &q.expr_name
+                    && it.qualifier.is_none()
+                    && let Some(dep @ (Dep::File(_) | Dep::Builtin(_))) = self.graph.unit(self.file).dep(it.source.value.as_str())
+                {
+                    return Ty::Module(dep);
+                }
+                // `typeof import("node:fs")`, fallback when no dependency edge was recorded.
                 if let TSTypeQueryExprName::TSImportType(it) = &q.expr_name
                     && it.qualifier.is_none()
                     && let Some(m) = crate::api::normalise_specifier(it.source.value.as_str())
                 {
                     return Ty::Module(Dep::Builtin(m));
-                }
-                // `typeof import("./m.ts")`, a file's namespace.
-                if let TSTypeQueryExprName::TSImportType(it) = &q.expr_name
-                    && it.qualifier.is_none()
-                    && let Some(dep @ Dep::File(_)) = self.graph.unit(self.file).dep(it.source.value.as_str())
-                {
-                    return Ty::Module(dep);
                 }
                 // `typeof ns` for an `import * as ns`.
                 if let TSTypeQueryExprName::IdentifierReference(id) = &q.expr_name
@@ -7349,9 +7356,12 @@ impl<'a> Infer<'a> {
                         && let Some(TSImportTypeQualifier::Identifier(member)) = &it.qualifier
                     {
                         let spec = it.source.value.as_str();
-                        let dep = crate::api::normalise_specifier(spec)
-                            .map(Dep::Builtin)
-                            .or_else(|| self.graph.unit(self.file).dep(spec).filter(|d| matches!(d, Dep::File(_))));
+                        let dep = self
+                            .graph
+                            .unit(self.file)
+                            .dep(spec)
+                            .filter(|d| matches!(d, Dep::File(_) | Dep::Builtin(_)))
+                            .or_else(|| crate::api::normalise_specifier(spec).map(Dep::Builtin));
                         if let Some(dep) = dep
                             && let Some(t) = self.module_member_query(dep, member.name.as_str(), q.span)
                         {
