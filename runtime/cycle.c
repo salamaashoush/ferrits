@@ -329,10 +329,23 @@ static inline void check_traceable(const TsCounted *h) { (void)h; }
 // turned out to be: a class the escape analysis put in a frame has a zeroed
 // header and no layout number, and it arrives here through a field of exactly
 // the type that does.
+static inline void trace_entry(const TsTraceEntry *e, TsCounted *h, TsTrace *t) {
+  if (e->trace) {
+    e->trace(h, t);
+    return;
+  }
+  const char *obj = (const char *)h + TS_HDR;
+  const TsTraceField *f = e->fields;
+  for (uint32_t i = 0, n = e->field_count; i < n; i++) {
+    void *v = ts_load_ptr(obj + f[i].offset);
+    if (v) tsi_trace_push(t, tsi_child_of(v, (int32_t)f[i].child));
+  }
+}
+
 static void children(TsCounted *h, TsTrace *t) {
   const TsTraceEntry *layout = layout_of(h);
   if (layout) {
-    layout->trace(h, t);
+    trace_entry(layout, h, t);
     return;
   }
   switch (h->kind & TS_KIND_MASK) {
@@ -357,7 +370,7 @@ static void children(TsCounted *h, TsTrace *t) {
 #endif
   default: {
     const TsTraceEntry *e = entry_of(h);
-    if (e) e->trace(h, t);
+    if (e) trace_entry(e, h, t);
   }
   }
 }

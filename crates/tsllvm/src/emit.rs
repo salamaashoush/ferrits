@@ -204,6 +204,8 @@ pub struct Emitter<'a> {
     /// Emit compact single-call releases instead of multi-block inline RC fast
     /// paths while inside cold/small bodies, drop helpers, and unwind pads.
     compact_rc: bool,
+    /// Polymorphic class virtual drop helpers (`@ts.vdrop.C.<class>`).
+    vdrops: BTreeSet<String>,
     /// The types a described `unknown` box holds anywhere in this program, in
     /// the order their ids are handed out.
     ///
@@ -463,6 +465,7 @@ impl<'a> Emitter<'a> {
             live_builtins: None,
             live_descs: None,
             compact_rc: false,
+            vdrops: BTreeSet::new(),
             desc_types: Vec::new(),
             desc_tests: BTreeSet::new(),
             static_strings: std::collections::BTreeMap::new(),
@@ -1019,7 +1022,6 @@ impl<'a> Emitter<'a> {
         // An array of objects walks its payload through a constant naming the
         // element's release, so those are resolved first: each one asks for a
         // release that the loop below then writes.
-        let mut virtual_drops = std::collections::BTreeSet::new();
         let mut value_callbacks = std::collections::BTreeSet::new();
         for (sym, ty) in self.eops.clone() {
             let dead_b = self.dead_builtin(&ty);
@@ -1043,10 +1045,7 @@ impl<'a> Emitter<'a> {
                 }
                 (_, None) if !crate::own::table::runtime_counts(&ty) => "null".into(),
                 (Ty::Class(c), _) if self.a.classes.get(c).is_some_and(|i| i.polymorphic) => {
-                    if virtual_drops.insert(c.clone()) {
-                        let text = self.vdrop_body(c);
-                        m.push_str(&text);
-                    }
+                    self.vdrops.insert(c.clone());
                     self.layout_drop(&FieldOwner::Class(c.clone()));
                     format!("@ts.vdrop.C.{c}")
                 }
@@ -1225,9 +1224,16 @@ impl<'a> Emitter<'a> {
                 .filter(|(k, _)| !written.contains(*k))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
+            let vdrops: Vec<String> = self
+                .vdrops
+                .iter()
+                .filter(|c| !written.contains(&format!("ts.vdrop.C.{c}")))
+                .cloned()
+                .collect();
             if pending.is_empty()
                 && cells.is_empty()
                 && fins.is_empty()
+                && vdrops.is_empty()
                 && clones.is_empty()
                 && shares.is_empty()
                 && exacts.is_empty()
@@ -1236,6 +1242,11 @@ impl<'a> Emitter<'a> {
                 && refusals.is_empty()
             {
                 break;
+            }
+            for c in vdrops {
+                written.insert(format!("ts.vdrop.C.{c}"));
+                let text = self.vdrop_body(&c);
+                m.push_str(&text);
             }
             for (sym, message) in refusals {
                 written.insert(sym.clone());
@@ -1733,6 +1744,7 @@ impl<'a> Emitter<'a> {
         // so skipping it drops no code and nothing can branch to it: every
         // reference to one is in another unreachable block, which goes too.
         let reachable: HashSet<BlockId> = b.rpo().into_iter().collect();
+        let can_return = can_reach_normal_exit(b);
         for (i, blk) in b.blocks.iter().enumerate() {
             let id = i as BlockId;
             if !reachable.contains(&id)
@@ -1754,7 +1766,7 @@ impl<'a> Emitter<'a> {
                 }
             }
             let prev_compact = self.compact_rc;
-            self.compact_rc = b.small || b.cold || b.lazy_init || pads.contains(&id) || matches!(blk.term, Term::Resume);
+            self.compact_rc = b.small || b.cold || b.lazy_init || pads.contains(&id) || !can_return[i];
             for s in &blk.stmts {
                 self.stmt(b, &s.kind);
             }
@@ -5834,88 +5846,6 @@ impl<'a> Emitter<'a> {
         Some(TS_OBJ_PLAIN | (id << 8) | flag)
     }
 
-    /// One layout's traversal: every child the collector can follow, added to
-    /// the work list it was given.
-    ///
-    /// The value arrives as its count rather than as itself, because that is
-    /// what the collector holds and what a child's own traversal will be handed
-    /// in turn. Which of the two shapes a child is, the compiler knows from the
-    /// field's type: a value it laid out keeps its count in the eight bytes in
-    /// front, and an array keeps it in its first field.
-    fn layout_trace_body(&mut self, owner: &FieldOwner) -> String {
-        if matches!(owner, FieldOwner::Closure) {
-            return self.closure_trace_body();
-        }
-        let sym = trace_symbol(owner);
-        let (fields, _) = self.layout_fields(owner);
-        let saved = std::mem::take(&mut self.body);
-        let saved_tmp = std::mem::replace(&mut self.tmp, 0);
-
-        let obj = self.t();
-        self.line(format!("{obj} = getelementptr inbounds i8, ptr %h, i64 {TS_HDR}"));
-        for (i, ty, cell) in fields {
-            // Only a field that can hold a member of this layout's own
-            // component: an edge out of it closes no cycle.
-            let Some(child) = self.cyclic.followed_child(owner, i, &ty, cell) else { continue };
-            let fp = self.field_ptr(&obj, i, owner);
-            let v = self.t();
-            self.line(format!("{v} = load ptr, ptr {fp}"));
-            let null = self.t();
-            self.line(format!("{null} = icmp eq ptr {v}, null"));
-            let skip = format!("tn{}", self.tmp);
-            let go = format!("tg{}", self.tmp);
-            self.line(format!("br i1 {null}, label %{skip}, label %{go}"));
-            let _ = writeln!(self.body, "{go}:");
-            let hdr = self.child_header(&v, child);
-            self.trace_push(&hdr, child & 3 == crate::own::cycles::CHILD_TAGGED, &skip);
-            let _ = writeln!(self.body, "{skip}:");
-        }
-        self.line("ret void");
-
-        let body = std::mem::replace(&mut self.body, saved);
-        self.tmp = saved_tmp;
-        format!("\ndefine internal void @{sym}(ptr %h, ptr %t) optsize minsize cold #0 {{\nentry:\n{body}}}\n")
-    }
-
-    /// Adds a child's count to the work list `%t`, `TsTrace` in
-    /// `runtime/rt.h`, in line: a store and an increment, with the runtime's
-    /// push left for the list that has to grow. A tagged child may decode to
-    /// no count at all, which the list never holds.
-    fn trace_push(&mut self, hdr: &str, tagged: bool, done: &str) {
-        let n = self.tmp;
-        if tagged {
-            let none = self.t();
-            self.line(format!("{none} = icmp eq ptr {hdr}, null"));
-            self.line(format!("br i1 {none}, label %{done}, label %tp{n}"));
-            let _ = writeln!(self.body, "tp{n}:");
-        }
-        let (word, size) = if self.a.target.ptr_bytes == 8 { ("i64", 8) } else { ("i32", 4) };
-        let lp = self.t();
-        self.line(format!("{lp} = getelementptr inbounds i8, ptr %t, i64 {size}"));
-        let len = self.t();
-        self.line(format!("{len} = load {word}, ptr {lp}"));
-        let cp = self.t();
-        self.line(format!("{cp} = getelementptr inbounds i8, ptr %t, i64 {}", 2 * size));
-        let cap = self.t();
-        self.line(format!("{cap} = load {word}, ptr {cp}"));
-        let full = self.t();
-        self.line(format!("{full} = icmp eq {word} {len}, {cap}"));
-        self.line(format!("br i1 {full}, label %tg{n}x, label %ts{n}"));
-        let _ = writeln!(self.body, "tg{n}x:");
-        self.line(format!("call void @tsi_trace_push(ptr %t, ptr {hdr})"));
-        self.line(format!("br label %{done}"));
-        let _ = writeln!(self.body, "ts{n}:");
-        let data = self.t();
-        self.line(format!("{data} = load ptr, ptr %t"));
-        let slot = self.t();
-        self.line(format!("{slot} = getelementptr inbounds ptr, ptr {data}, {word} {len}"));
-        self.line(format!("store ptr {hdr}, ptr {slot}"));
-        let next = self.t();
-        self.line(format!("{next} = add {word} {len}, 1"));
-        self.line(format!("store {word} {next}, ptr {lp}"));
-        self.line(format!("br label %{done}"));
-    }
-
     /// A closure's one traced child: the environment it captured.
     ///
     /// Read through `%TsClosure` rather than from a field list, because the
@@ -6106,24 +6036,85 @@ impl<'a> Emitter<'a> {
         }
         let table = self.cyclic.table.clone();
         let mut bodies = String::new();
-        let mut rows: Vec<String> = Vec::new();
+        let mut field_descs: Vec<String> = Vec::new();
+        struct TraceMeta {
+            trace_fn: Option<String>,
+            crel: String,
+            size: u64,
+            start: usize,
+            count: usize,
+        }
+        let mut meta: Vec<Option<TraceMeta>> = Vec::new();
         for slot in &table {
             match slot {
                 Some(owner) => {
-                    bodies.push_str(&self.layout_trace_body(owner));
                     bodies.push_str(&self.layout_cyclic_release_body(owner));
-                    let (_, size) = self.layout_fields(owner);
-                    rows.push(format!(
-                        "{{ ptr, ptr, i64 }} {{ ptr @{}, ptr @{}, i64 {size} }}",
-                        trace_symbol(owner),
-                        crelease_symbol(owner)
-                    ));
+                    let (fields, size) = self.layout_fields(owner);
+                    if matches!(owner, FieldOwner::Closure) {
+                        bodies.push_str(&self.closure_trace_body());
+                        meta.push(Some(TraceMeta {
+                            trace_fn: Some(trace_symbol(owner)),
+                            crel: crelease_symbol(owner),
+                            size,
+                            start: 0,
+                            count: 0,
+                        }));
+                    } else {
+                        let start = field_descs.len();
+                        let ll_ty = self.layout_name(owner);
+                        for (i, ty, cell) in fields {
+                            let Some(child) = self.cyclic.followed_child(owner, i, &ty, cell) else { continue };
+                            let idx = i + self.field_bias(owner);
+                            field_descs.push(format!(
+                                "{{ i32, i32 }} {{ i32 ptrtoint (ptr getelementptr inbounds ({ll_ty}, ptr null, i32 0, i32 {idx}) to i32), i32 {child} }}"
+                            ));
+                        }
+                        let count = field_descs.len() - start;
+                        meta.push(Some(TraceMeta {
+                            trace_fn: None,
+                            crel: crelease_symbol(owner),
+                            size,
+                            start,
+                            count,
+                        }));
+                    }
                 }
-                None => rows.push("{ ptr, ptr, i64 } zeroinitializer".to_string()),
+                None => meta.push(None),
             }
         }
+        let total_fields = field_descs.len();
+        let mut rows: Vec<String> = Vec::with_capacity(meta.len());
+        for entry in meta {
+            match entry {
+                Some(TraceMeta { trace_fn, crel, size, start, count }) => {
+                    let trace_ptr = match trace_fn {
+                        Some(sym) => format!("ptr @{sym}"),
+                        None => "ptr null".to_string(),
+                    };
+                    let fields_ptr = if count == 0 {
+                        "ptr null".to_string()
+                    } else {
+                        format!(
+                            "ptr getelementptr inbounds ([{total_fields} x {{ i32, i32 }}], ptr @tsi_trace_fields, i64 0, i64 {start})"
+                        )
+                    };
+                    rows.push(format!(
+                        "{{ ptr, ptr, i64, ptr, i32 }} {{ {trace_ptr}, ptr @{crel}, i64 {size}, {fields_ptr}, i32 {count} }}"
+                    ));
+                }
+                None => rows.push("{ ptr, ptr, i64, ptr, i32 } zeroinitializer".to_string()),
+            }
+        }
+        let fields_global = if total_fields == 0 {
+            String::new()
+        } else {
+            format!(
+                "\n@tsi_trace_fields = internal constant [{total_fields} x {{ i32, i32 }}] [{}]\n",
+                field_descs.join(", ")
+            )
+        };
         format!(
-            "{bodies}\n@tsi_trace_table = constant [{n} x {{ ptr, ptr, i64 }}] [{rows}]\n\
+            "{bodies}{fields_global}\n@tsi_trace_table = constant [{n} x {{ ptr, ptr, i64, ptr, i32 }}] [{rows}]\n\
              @tsi_trace_count = constant i32 {n}\n",
             n = rows.len(),
             rows = rows.join(", ")
@@ -6350,6 +6341,7 @@ impl<'a> Emitter<'a> {
 
         let saved = std::mem::take(&mut self.body);
         let saved_tmp = std::mem::replace(&mut self.tmp, 0);
+        let prev_compact = std::mem::replace(&mut self.compact_rc, !retain);
 
         // A retain is one increment whatever member is inside, so it does not
         // need the switch a release does. Every `dup` in the runtime is the
@@ -6361,6 +6353,7 @@ impl<'a> Emitter<'a> {
             let text = self.tagged_retain_body(sym, &all);
             self.body = saved;
             self.tmp = saved_tmp;
+            self.compact_rc = prev_compact;
             return text;
         }
 
@@ -6432,6 +6425,7 @@ impl<'a> Emitter<'a> {
 
         let body = std::mem::replace(&mut self.body, saved);
         self.tmp = saved_tmp;
+        self.compact_rc = prev_compact;
         format!("\ndefine internal void @{sym}(ptr %p) optsize minsize #0 {{\nentry:\n{body}}}\n")
     }
 
@@ -6441,12 +6435,14 @@ impl<'a> Emitter<'a> {
     fn vdrop_body(&mut self, class: &str) -> String {
         let saved = std::mem::take(&mut self.body);
         let saved_tmp = std::mem::replace(&mut self.tmp, 0);
+        let prev_compact = std::mem::replace(&mut self.compact_rc, false);
         let v = "%p".to_string();
         let ty = Ty::Class(class.to_string());
         self.emit_release(&v, &ty);
         self.line("ret void");
         let body = std::mem::replace(&mut self.body, saved);
         self.tmp = saved_tmp;
+        self.compact_rc = prev_compact;
         format!("\ndefine internal void @ts.vdrop.C.{class}(ptr %p) optsize minsize #0 {{\nentry:\n{body}}}\n")
     }
 
@@ -6528,6 +6524,7 @@ impl<'a> Emitter<'a> {
     fn cell_drop_body(&mut self, sym: &str, inner: &Ty) -> String {
         let saved = std::mem::take(&mut self.body);
         let saved_tmp = std::mem::replace(&mut self.tmp, 0);
+        let prev_compact = std::mem::replace(&mut self.compact_rc, true);
         self.rt_used("ts_obj_release");
         self.rt_used("ts_free");
         let dead = self.t();
@@ -6547,6 +6544,7 @@ impl<'a> Emitter<'a> {
         self.line("ret void");
         let body = std::mem::replace(&mut self.body, saved);
         self.tmp = saved_tmp;
+        self.compact_rc = prev_compact;
         format!("\ndefine internal void @{sym}(ptr %p) optsize minsize #0 {{\nentry:\n{body}}}\n")
     }
 
@@ -6767,6 +6765,11 @@ impl<'a> Emitter<'a> {
                 && !self.cyclic.is_candidate(&owner)
                 && !self.a.deferred_targets.contains(c)
             {
+                if self.compact_rc {
+                    self.vdrops.insert(c.clone());
+                    self.line(format!("call void @ts.vdrop.C.{c}(ptr {v})"));
+                    return;
+                }
                 // The decrement first, and inline. It is the same instruction
                 // for every class in the hierarchy, so putting it behind the
                 // call cost every release an indirect jump the optimiser
@@ -10290,6 +10293,35 @@ fn drains_loop(bodies: &[Body]) -> bool {
 /// to be known before the first one is written. That is what makes the
 /// dispatch a switch the optimiser can see through rather than a table the
 /// runtime walks.
+/// Which blocks in `b` can reach a normal exit (`Return`, `Park`, `Yield`)
+/// rather than only terminating in `Throw`, `Resume`, or `Unreachable`.
+fn can_reach_normal_exit(b: &Body) -> Vec<bool> {
+    let n = b.blocks.len();
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut can = vec![false; n];
+    let mut work: Vec<usize> = Vec::new();
+    for (i, blk) in b.blocks.iter().enumerate() {
+        if matches!(blk.term, Term::Return(_) | Term::Park | Term::Yield { .. }) {
+            can[i] = true;
+            work.push(i);
+        }
+        for s in blk.term.successors() {
+            if (s as usize) < n {
+                preds[s as usize].push(i);
+            }
+        }
+    }
+    while let Some(cur) = work.pop() {
+        for &p in &preds[cur] {
+            if !can[p] {
+                can[p] = true;
+                work.push(p);
+            }
+        }
+    }
+    can
+}
+
 fn described_types(bodies: &[Body], a: &crate::infer::Analysis) -> Vec<Ty> {
     // The checker's set as well as the emitted widenings. The two differ over
     // a value that reaches a box without a `SumNew` writing it, which is what

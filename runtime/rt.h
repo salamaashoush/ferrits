@@ -757,10 +757,19 @@ typedef struct TsTrace {
 // need not test for it first.
 void tsi_trace_push(TsTrace *t, TsCounted *c);
 
+// One traced pointer field of a compiler-owned layout, in bytes from the
+// object payload (past `TS_HDR`). `child` is `TS_CHILD_*`.
+typedef struct TsTraceField {
+  uint32_t offset;
+  uint32_t child;
+} TsTraceField;
+
 // One layout the cycle collector can walk, written by the emitter.
 //
-// `trace` adds every traced child to the list. `release` lets go of the
-// children `trace` did *not* hand over and gives the block back, which is the
+// `trace` adds every traced child to the list for special runtime-shaped
+// layouts (closures); ordinary layouts leave `trace` null and describe their
+// traced pointer fields in `fields[0..field_count]`. `release` lets go of the
+// children tracing did *not* hand over and gives the block back, which is the
 // ordinary finaliser minus the part the trial decrement already accounted for.
 typedef struct TsTraceEntry {
   void (*trace)(TsCounted *h, TsTrace *t);
@@ -769,6 +778,8 @@ typedef struct TsTraceEntry {
   // `release`: a value whose own count reached zero while it was waiting in
   // the buffer has had its children released already.
   int64_t size;
+  const TsTraceField *fields;
+  uint32_t field_count;
 } TsTraceEntry;
 
 // The count of a child, or null where the walk cannot follow it.
