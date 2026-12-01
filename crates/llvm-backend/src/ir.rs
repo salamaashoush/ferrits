@@ -432,6 +432,7 @@ unsafe extern "C" {
     fn LLVMBuildFRem(b: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: *const c_char) -> LLVMValueRef;
     fn LLVMBuildFNeg(b: LLVMBuilderRef, v: LLVMValueRef, name: *const c_char) -> LLVMValueRef;
     fn LLVMSetFastMathFlags(fp_math_inst: LLVMValueRef, fmf: c_uint);
+    fn LLVMCanValueUseFastMathFlags(inst: LLVMValueRef) -> LLVMBool;
 
     // Casts
     fn LLVMBuildTrunc(b: LLVMBuilderRef, val: LLVMValueRef, dest_ty: LLVMTypeRef, name: *const c_char) -> LLVMValueRef;
@@ -1020,8 +1021,13 @@ impl<'ctx> Value<'ctx> {
     }
 
     pub fn set_fast_math(self, flags: c_uint) -> Self {
-        // SAFETY: `self.raw` is a floating-point instruction.
-        unsafe { LLVMSetFastMathFlags(self.raw, flags) };
+        // SAFETY: `LLVMCanValueUseFastMathFlags` guards against constant-folded
+        // FP operations (`ConstantFP`), which cannot accept fast-math flags.
+        unsafe {
+            if LLVMCanValueUseFastMathFlags(self.raw) != 0 {
+                LLVMSetFastMathFlags(self.raw, flags);
+            }
+        }
         self
     }
 
