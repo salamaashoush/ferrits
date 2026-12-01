@@ -1761,10 +1761,12 @@ impl<'a> Builder<'a> {
                     b.terminate(Term::If { cond: given, then: hit, else_: empty });
                     b.start(hit);
                     let hit_rv = if prop == "values" {
-                        b.rt_call("ts_record_values", vec![fields], ty.clone(), Repr::F64)
+                        let helper = b.record_values(&fields, &elem);
+                        b.rt_call(helper, vec![fields], ty.clone(), Repr::F64)
                     } else {
                         let vty = pair_val.clone().unwrap_or(Ty::Unknown);
-                        b.zip_entries(fields, "ts_record_keys", "ts_record_values", &Ty::Str, &vty, span)?
+                        let helper = b.record_values(&fields, &vty);
+                        b.zip_entries(fields, "ts_record_keys", helper, &Ty::Str, &vty, span)?
                     };
                     b.emit(StmtKind::Assign(Place::Local(out), hit_rv));
                     b.terminate(Term::Goto(done));
@@ -1777,10 +1779,12 @@ impl<'a> Builder<'a> {
                 }
                 Ty::Dict(_) => {
                     let rv = if prop == "values" {
-                        b.rt_call("ts_record_values", vec![member], ty.clone(), Repr::F64)
+                        let helper = b.record_values(&member, &elem);
+                        b.rt_call(helper, vec![member], ty.clone(), Repr::F64)
                     } else {
                         let vty = pair_val.clone().unwrap_or(Ty::Unknown);
-                        b.zip_entries(member, "ts_record_keys", "ts_record_values", &Ty::Str, &vty, span)?
+                        let helper = b.record_values(&member, &vty);
+                        b.zip_entries(member, "ts_record_keys", helper, &Ty::Str, &vty, span)?
                     };
                     Ok((rv, ty.clone(), Repr::F64))
                 }

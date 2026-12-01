@@ -48,11 +48,14 @@ impl TypeRelation<'_> {
             // A sum crossing in carries its members across with it, so a
             // record or an array among them is widened as one alone is.
             let crossing: Vec<Ty> = match got.inner() {
-                Ty::Sum(_) if *want == Ty::Unknown => self.a.tagged_members(got.inner()).unwrap_or_default(),
+                Ty::Sum(_) if matches!(want.inner(), Ty::Unknown | Ty::Any) => {
+                    self.a.tagged_members(got.inner()).unwrap_or_default()
+                }
                 other => vec![other.clone()],
             };
             for got in &crossing {
-                if let (Ty::Dict(held), Ty::Unknown) = (got, want)
+                if let Ty::Dict(held) = got
+                    && matches!(want.inner(), Ty::Unknown | Ty::Any)
                     && !matches!(**held, Ty::Unknown | Ty::Any)
                     && (2..=8).contains(&crate::rt::any_kind(held.inner(), false))
                 {

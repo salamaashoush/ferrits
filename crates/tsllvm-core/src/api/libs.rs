@@ -61,6 +61,8 @@ pub static NODE_SOURCES: &[(&str, &str)] = &[
     ("node:quic", "lib/node/quic.ts"),
     ("node:diagnostics_channel", "lib/node/diagnostics_channel.ts"),
     ("diagnostics_channel", "lib/node/diagnostics_channel.ts"),
+    ("node:querystring", "lib/node/querystring.ts"),
+    ("querystring", "lib/node/querystring.ts"),
 ];
 
 /// The node modules that are a table and a file over it.

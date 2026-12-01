@@ -509,7 +509,6 @@ pub fn holds_no_program_code(name: &str) -> bool {
             self::math::MEMBERS,
             self::order::MEMBERS,
             self::path::MEMBERS,
-            self::querystring::MEMBERS,
             self::regex::MEMBERS,
             self::string::MEMBERS,
             self::symbol::MEMBERS,
