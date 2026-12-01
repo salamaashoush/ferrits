@@ -114,12 +114,19 @@ static void nonblock(int fd) {
   if (fl >= 0) fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
 }
 
+static void procsig_poll_event(void *tag, int32_t what, int32_t err) {
+  (void)err;
+  tsi_procsig_ready(tag, what);
+}
+
 static void watch_sync(void) {
   int any = 0;
   for (int s = 1; s < PROCSIG_MAX; s++) any |= signal_caught[s];
   int want = any ? TS_POLL_READ : 0;
   int was = signal_watching ? TS_POLL_READ : 0;
   if (want == was || signal_pipe[0] < 0) return;
+  static const TsPollTagOps procsig_poll_ops = { NULL, NULL, procsig_poll_event };
+  if (want) tsi_loop_register_tag(TS_OBJ_PROC_SIGNAL, &procsig_poll_ops);
   if (tsi_loop_watch_weak(signal_pipe[0], was, want, &signal_wait)) signal_watching = want ? 1 : 0;
 }
 

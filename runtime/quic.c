@@ -1065,11 +1065,18 @@ static void qe_hold(TsQuicEndpoint *e, int32_t active) {
   else tsi_loop_unref();
 }
 
+static void quic_poll_event(void *tag, int32_t what, int32_t err) {
+  (void)err;
+  tsi_quic_ready(tag, what);
+}
+
 static void qe_sync(TsQuicEndpoint *e) {
   int want = e->fd >= 0 && !e->closed && (e->server_ctx || e->sessions) ? TS_POLL_READ : 0;
   qe_hold(e, want != 0);
   if (want == e->mask) return;
   int was = e->mask;
+  static const TsPollTagOps quic_poll_ops = { ts_quic_endpoint_dup, ts_quic_endpoint_drop, quic_poll_event };
+  if (!was && want) tsi_loop_register_tag(TS_OBJ_QUIC_ENDPOINT, &quic_poll_ops);
   if (!tsi_loop_watch_weak(e->fd, was, want, e)) return;
   e->mask = want;
   if (!was) ts_quic_endpoint_dup(e);

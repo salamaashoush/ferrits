@@ -22,6 +22,17 @@ TsQueue *tsi_loop_queue(void);
 int tsi_loop_watch(int fd, int was, int mask, void *tag);
 // The same for a descriptor that wakes the loop and does not keep it up.
 int tsi_loop_watch_weak(int fd, int was, int mask, void *tag);
+
+// Operations for one polled tag kind, registered by the subsystem that owns it
+// so the event loop does not statically link every network/IO subsystem.
+typedef struct {
+  void (*dup)(void *);
+  void (*drop)(void *);
+  void (*event)(void *, int32_t what, int32_t err);
+} TsPollTagOps;
+
+void tsi_loop_register_tag(uint8_t kind, const TsPollTagOps *ops);
+void tsi_loop_register_pre_poll(void (*fn)(void));
 // A signal arrived for a `process.on` listener: see `runtime/procsig.c`.
 void tsi_procsig_ready(void *tag, int32_t what);
 // `fs.watch`'s descriptor, which `runtime/fs.c` reads.

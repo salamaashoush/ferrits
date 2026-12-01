@@ -626,6 +626,8 @@ static void child_nonblock(int fd) {
 // loop up, or one that only wakes it, which is every live child `unref`'d.
 static int32_t child_watching;
 
+static void child_poll_event(void *tag, int32_t what, int32_t err);
+
 static void child_watch_sync(void) {
   int want = 0;
   for (TsProcess *c = child_live; c; c = c->next) {
@@ -633,6 +635,8 @@ static void child_watch_sync(void) {
     if (want == 2) break;
   }
   if (want == child_watching || child_signal_pipe[0] < 0) return;
+  static const TsPollTagOps child_poll_ops = { NULL, NULL, child_poll_event };
+  if (want) tsi_loop_register_tag(TS_OBJ_CHILD_WAIT, &child_poll_ops);
   int fd = child_signal_pipe[0];
   if (child_watching == 2) tsi_loop_watch(fd, TS_POLL_READ, 0, &child_wait);
   if (child_watching == 1) tsi_loop_watch_weak(fd, TS_POLL_READ, 0, &child_wait);
@@ -665,6 +669,11 @@ static int child_watch_ready(void) {
 //
 // The walk starts again after every exit, because `onexit` runs a program's
 // code and that may spawn, close or let go of any child on the list.
+static void child_poll_event(void *tag, int32_t what, int32_t err) {
+  (void)err;
+  tsi_child_reap(tag, what);
+}
+
 void tsi_child_reap(void *tag, int32_t what) {
   (void)tag;
   (void)what;

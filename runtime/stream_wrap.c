@@ -260,6 +260,11 @@ static void sw_hold(TsStreamWrap *h, int32_t active) {
   else tsi_loop_unref();
 }
 
+static void sw_poll_event(void *tag, int32_t what, int32_t err) {
+  (void)err;
+  tsi_stream_wrap_ready(tag, what);
+}
+
 static void sw_sync(TsStreamWrap *h) {
   int want = 0;
   if (h->fd >= 0 && !h->closed) {
@@ -270,6 +275,8 @@ static void sw_sync(TsStreamWrap *h) {
   sw_hold(h, want != 0);
   if (want == h->mask) return;
   int was = h->mask;
+  static const TsPollTagOps sw_poll_ops = { ts_stream_wrap_dup, ts_stream_wrap_drop, sw_poll_event };
+  if (!was && want) tsi_loop_register_tag(TS_OBJ_STREAM_WRAP, &sw_poll_ops);
   if (!tsi_loop_watch_weak(h->fd >= 0 ? h->fd : 0, was, want, h)) return;
   h->mask = want;
   if (!was) ts_stream_wrap_dup(h);

@@ -128,6 +128,11 @@ TS_ELEM_OPS(ts_elem_readline, void, ts_readline_dup, ts_readline_drop);
 
 // What the poller should hold: readable, and only while something is waiting
 // for a line and the input has not ended.
+static void rl_poll_event(void *tag, int32_t what, int32_t err) {
+  (void)err;
+  tsi_readline_ready(tag, what);
+}
+
 static void rl_sync(TsReadline *r) {
   int live = r->nwaiters > 0 || tsi_listening(r->on_line);
   int want = (r->fd >= 0 && !r->ended && !r->paused && live) ? TS_POLL_READ : 0;
@@ -144,6 +149,8 @@ static void rl_sync(TsReadline *r) {
   }
   int was = r->interest;
   if (want == was) return;
+  static const TsPollTagOps rl_poll_ops = { ts_readline_dup, ts_readline_drop, rl_poll_event };
+  if (!was && want) tsi_loop_register_tag(TS_OBJ_READLINE, &rl_poll_ops);
   if (!tsi_loop_watch(r->fd, was, want, r)) return;
   r->interest = want;
   if (!was) ts_readline_dup(r);

@@ -1206,6 +1206,8 @@ void tsi_pg_event(void *cv, int32_t what, int32_t err) {
 
 static void pg_watch(TsPgConn *c, int32_t want) {
   if (c->interest == want) return;
+  static const TsPollTagOps pg_poll_ops = { ts_pg_dup, ts_pg_drop, tsi_pg_event };
+  if (!c->interest && want) tsi_loop_register_tag(TS_OBJ_PG, &pg_poll_ops);
   if (!tsi_loop_watch(c->fd, c->interest, want, c)) return;
   c->interest = want;
 }

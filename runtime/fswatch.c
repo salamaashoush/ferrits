@@ -157,6 +157,8 @@ enum { HUB_OFF, HUB_STRONG, HUB_WEAK };
 
 static _Thread_local FsWatchHub fs_hub = {TS_RC_PERSISTENT, TS_OBJ_FSWATCH_HUB, -1, HUB_OFF, NULL};
 
+static void fswatch_poll_event(void *tag, int32_t what, int32_t err);
+
 static void hub_sync(void) {
   int want = HUB_OFF;
   for (TsFsWatcher *w = fs_hub.open; w; w = w->next) {
@@ -167,6 +169,8 @@ static void hub_sync(void) {
     want = HUB_WEAK;
   }
   if (want == fs_hub.mode || fs_hub.fd < 0) return;
+  static const TsPollTagOps fswatch_poll_ops = { NULL, NULL, fswatch_poll_event };
+  if (want != HUB_OFF) tsi_loop_register_tag(TS_OBJ_FSWATCH_HUB, &fswatch_poll_ops);
   if (fs_hub.mode == HUB_STRONG) tsi_loop_watch(fs_hub.fd, TS_POLL_READ, 0, &fs_hub);
   if (fs_hub.mode == HUB_WEAK) tsi_loop_watch_weak(fs_hub.fd, TS_POLL_READ, 0, &fs_hub);
   fs_hub.mode = HUB_OFF;
@@ -206,6 +210,11 @@ static void hub_event(const struct inotify_event *e, const char *named) {
     ts_fswatcher_drop(w);
   }
   if (held != few) free(held);
+}
+
+static void fswatch_poll_event(void *tag, int32_t what, int32_t err) {
+  (void)err;
+  tsi_fswatch_ready(tag, what);
 }
 
 void tsi_fswatch_ready(void *tag, int32_t what) {

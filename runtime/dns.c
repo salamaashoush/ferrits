@@ -849,6 +849,8 @@ TS_ELEM_OPS(tsi_elem_dnsq, void, tsi_dnsq_dup, tsi_dnsq_drop);
 static void sock_sync(TsDnsSock *s) {
   int want = (s->fd >= 0 && s->queries) ? TS_POLL_READ : 0;
   if (want == s->interest) return;
+  static const TsPollTagOps dns_poll_ops = { tsi_dnsq_dup, tsi_dnsq_drop, tsi_dns_event };
+  if (!s->interest && want) tsi_loop_register_tag(TS_OBJ_DNSQ, &dns_poll_ops);
   if (!tsi_loop_watch(s->fd, s->interest, want, s)) return;
   s->interest = (int32_t)want;
 }

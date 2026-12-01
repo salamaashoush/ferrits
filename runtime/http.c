@@ -424,6 +424,11 @@ static int http_arm(TsHttp *h, int mask) {
   if (h->fd < 0) mask = 0;
   int was = h->interest;
   if (mask == was) return 1;
+  static const TsPollTagOps http_poll_ops = { ts_http_dup, ts_http_drop, tsi_http_event };
+  if (!was && mask) {
+    tsi_loop_register_tag(TS_OBJ_HTTP, &http_poll_ops);
+    tsi_loop_register_pre_poll(tsi_http_flush_held);
+  }
   if (!tsi_loop_watch(h->fd, was, mask, h)) return 0;
   h->interest = mask;
   if (!was) ts_http_dup(h);

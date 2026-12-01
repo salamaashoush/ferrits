@@ -2185,41 +2185,31 @@ int tsi_loop_watch_weak(int fd, int was, int mask, void *tag) {
 // every value the runtime lays out is what tells them apart, which is why the
 // routing is here rather than in either of them: the loop owns the poller, so
 // the loop is what knows the list.
+// Operations registered per `TS_OBJ_*` tag kind by whichever subsystems the
+// program actually uses. Keeping this table dynamic instead of a hardcoded
+// switch over every subsystem avoids pulling HTTP/3, BoringSSL, WebSockets,
+// Postgres, etc. into binaries that only use timers, files, or TCP.
+static _Atomic(const TsPollTagOps *) poll_tag_ops[256];
+static _Atomic(void (*)(void)) loop_pre_poll_hook;
+
+void tsi_loop_register_tag(uint8_t kind, const TsPollTagOps *ops) {
+  atomic_store_explicit(&poll_tag_ops[kind], ops, memory_order_release);
+}
+
+void tsi_loop_register_pre_poll(void (*fn)(void)) {
+  atomic_store_explicit(&loop_pre_poll_hook, fn, memory_order_release);
+}
+
 static void tag_dup(void *t) {
-  switch (((const TsCounted *)t)->kind & TS_KIND_MASK) {
-#if TS_HAS_SOCKETS
-    case TS_OBJ_HTTP: ts_http_dup(t); break;
-    case TS_OBJ_UDP: ts_udp_dup(t); break;
-    case TS_OBJ_DNSQ: tsi_dnsq_dup(t); break;
-    // A postgres connection that is listening, which the loop reads for
-    // notifications nobody asked for. `runtime/pg.c` says why it is a
-    // connection of its own.
-    case TS_OBJ_PG: ts_pg_dup(t); break;
-    default: ts_watch_dup(t); break;
-#endif
-    case TS_OBJ_READLINE: ts_readline_dup(t); break;
-#if TS_HAS_SOCKETS
-    case TS_OBJ_STREAM_WRAP: ts_stream_wrap_dup(t); break;
-    case TS_OBJ_QUIC_ENDPOINT: ts_quic_endpoint_dup(t); break;
-#endif
-  }
+  uint8_t kind = (uint8_t)(((const TsCounted *)t)->kind & TS_KIND_MASK);
+  const TsPollTagOps *ops = atomic_load_explicit(&poll_tag_ops[kind], memory_order_acquire);
+  if (ops && ops->dup) ops->dup(t);
 }
 
 static void tag_drop(void *t) {
-  switch (((const TsCounted *)t)->kind & TS_KIND_MASK) {
-#if TS_HAS_SOCKETS
-    case TS_OBJ_HTTP: ts_http_drop(t); break;
-    case TS_OBJ_UDP: ts_udp_drop(t); break;
-    case TS_OBJ_DNSQ: tsi_dnsq_drop(t); break;
-    case TS_OBJ_PG: ts_pg_drop(t); break;
-    default: ts_watch_drop(t); break;
-#endif
-    case TS_OBJ_READLINE: ts_readline_drop(t); break;
-#if TS_HAS_SOCKETS
-    case TS_OBJ_STREAM_WRAP: ts_stream_wrap_drop(t); break;
-    case TS_OBJ_QUIC_ENDPOINT: ts_quic_endpoint_drop(t); break;
-#endif
-  }
+  uint8_t kind = (uint8_t)(((const TsCounted *)t)->kind & TS_KIND_MASK);
+  const TsPollTagOps *ops = atomic_load_explicit(&poll_tag_ops[kind], memory_order_acquire);
+  if (ops && ops->drop) ops->drop(t);
 }
 
 static void deliver(TsPollEvent *evs, int n) {
@@ -2228,32 +2218,9 @@ static void deliver(TsPollEvent *evs, int n) {
   }
   for (int i = 0; i < n; i++) {
     if (!evs[i].tag) continue;
-    switch (((const TsCounted *)evs[i].tag)->kind & TS_KIND_MASK) {
-#if TS_HAS_SOCKETS
-      case TS_OBJ_HTTP: tsi_http_event(evs[i].tag, evs[i].what, evs[i].err); break;
-      case TS_OBJ_UDP: tsi_udp_event(evs[i].tag, evs[i].what, evs[i].err); break;
-      case TS_OBJ_DNSQ: tsi_dns_event(evs[i].tag, evs[i].what, evs[i].err); break;
-      case TS_OBJ_PG: tsi_pg_event(evs[i].tag, evs[i].what, evs[i].err); break;
-      default: tsi_watch_event(evs[i].tag, evs[i].what, evs[i].err); break;
-#endif
-#if TS_HAS_CHILD
-      // The reaper's tag is persistent, so `tag_dup` and `tag_drop` need no
-      // case for it: both answer nothing for a persistent object before they
-      // look at the kind. Do not add one thinking it was forgotten.
-      case TS_OBJ_CHILD_WAIT: tsi_child_reap(evs[i].tag, evs[i].what); break;
-      // The same for the signal pipe's.
-      case TS_OBJ_PROC_SIGNAL: tsi_procsig_ready(evs[i].tag, evs[i].what); break;
-#endif
-      case TS_OBJ_READLINE: tsi_readline_ready(evs[i].tag, evs[i].what); break;
-#if TS_HAS_SOCKETS
-      case TS_OBJ_STREAM_WRAP: tsi_stream_wrap_ready(evs[i].tag, evs[i].what); break;
-      case TS_OBJ_QUIC_ENDPOINT: tsi_quic_ready(evs[i].tag, evs[i].what); break;
-#endif
-#if defined(__linux__)
-      // Persistent, as the reaper's is.
-      case TS_OBJ_FSWATCH_HUB: tsi_fswatch_ready(evs[i].tag, evs[i].what); break;
-#endif
-    }
+    uint8_t kind = (uint8_t)(((const TsCounted *)evs[i].tag)->kind & TS_KIND_MASK);
+    const TsPollTagOps *ops = atomic_load_explicit(&poll_tag_ops[kind], memory_order_acquire);
+    if (ops && ops->event) ops->event(evs[i].tag, evs[i].what, evs[i].err);
   }
   for (int i = 0; i < n; i++) {
     if (evs[i].tag) tag_drop(evs[i].tag);
@@ -2505,7 +2472,8 @@ static void pump_once(int block) {
     // handlers parked or not, and a handler that turns out to be slow costs
     // the answers ahead of it nothing.
 #if TS_HAS_SOCKETS
-    tsi_http_flush_held();
+    void (*pre_poll)(void) = atomic_load_explicit(&loop_pre_poll_hook, memory_order_acquire);
+    if (pre_poll) pre_poll();
 #endif
     // An event never resumes a task from here: a handler settles a promise,
     // which pushes its waiters onto the ready queue and returns. That is what

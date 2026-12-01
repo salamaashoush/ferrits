@@ -179,6 +179,8 @@ static int udp_sync(TsUdp *u) {
   }
   int was = u->interest;
   if (want == was) return 1;
+  static const TsPollTagOps udp_poll_ops = { ts_udp_dup, ts_udp_drop, tsi_udp_event };
+  if (!was && want) tsi_loop_register_tag(TS_OBJ_UDP, &udp_poll_ops);
   if (!tsi_loop_watch(u->fd, was, want, u)) return 0;
   u->interest = (int32_t)want;
   // The poller holds a reference for as long as it holds the descriptor, which
@@ -746,6 +748,8 @@ static void udp_events_sync(TsUdp *u) {
   if (!u->ev || u->fd < 0) return;
   int want = tsi_listening(u->ev->on_message) ? TS_POLL_READ : 0;
   if (want == u->interest) return;
+  static const TsPollTagOps udp_ev_poll_ops = { ts_udp_dup, ts_udp_drop, tsi_udp_event };
+  if (!u->interest && want) tsi_loop_register_tag(TS_OBJ_UDP, &udp_ev_poll_ops);
   if (!tsi_loop_watch(u->fd, u->interest, want, u)) return;
   int was = u->interest;
   u->interest = (int32_t)want;

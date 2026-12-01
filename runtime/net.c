@@ -186,6 +186,8 @@ static int watch_sync(TsWatch *w) {
   int want = w->fd < 0 ? 0 : watch_want(w);
   int was = w->interest;
   if (want == was) return 1;
+  static const TsPollTagOps watch_poll_ops = { ts_watch_dup, ts_watch_drop, tsi_watch_event };
+  if (!was && want) tsi_loop_register_tag(TS_OBJ_WATCH, &watch_poll_ops);
   if (!tsi_loop_watch(w->fd, was, want, w)) return 0;
   w->interest = want;
   if (!was) ts_watch_dup(w);
@@ -691,6 +693,8 @@ TsString *ts_watch_peer_address(TsWatch *w) { return ts_str_new_lit(w->peer); }
 // and gives it back last.
 void tsi_watch_park(TsWatch *w, void (*gone)(void *ctx, TsWatch *w), void *ctx) {
   if (w->fd < 0 || w->parked || w->interest) return;
+  static const TsPollTagOps watch_poll_ops = { ts_watch_dup, ts_watch_drop, tsi_watch_event };
+  tsi_loop_register_tag(TS_OBJ_WATCH, &watch_poll_ops);
   if (!tsi_loop_watch_weak(w->fd, 0, TS_POLL_READ, w)) return;
   w->parked = gone;
   w->parked_ctx = ctx;
@@ -886,6 +890,8 @@ static int connect_next(TsWatch *w, NetWork *n) {
     tsi_addr_text(&n->addr, w->peer, sizeof w->peer, &w->peer_port);
     int rc = connect(fd, &n->addr.sa, n->addrlen);
     if (rc == 0 || errno == EINPROGRESS || errno == EINTR) {
+      static const TsPollTagOps watch_poll_ops = { ts_watch_dup, ts_watch_drop, tsi_watch_event };
+      tsi_loop_register_tag(TS_OBJ_WATCH, &watch_poll_ops);
       if (!tsi_loop_watch(fd, 0, TS_POLL_WRITE, w)) return 0;
       w->interest = TS_POLL_WRITE;
       if (!was) ts_watch_dup(w);
