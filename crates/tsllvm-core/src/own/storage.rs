@@ -620,6 +620,10 @@ impl<'x> Walk<'x> {
     fn call(&mut self, func: &Callee, args: &[Operand], at: Node) -> Vec<Node> {
         let vals: Vec<Vec<Node>> = args.iter().map(|a| self.of(a)).collect();
         match func {
+            // A `.region` variant is verified directly by `seal()` via `s.calls`
+            // (keyed by `at`) and `s.handed`, so its answer is the call site `at`
+            // rather than `Node::Out`.
+            Callee::Static(name) if name.trim_start_matches('@').ends_with(REGION) => vec![at],
             Callee::Static(name) => {
                 let Some(s) = self.sums.get(name.trim_start_matches('@')) else {
                     for v in &vals {
