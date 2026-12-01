@@ -261,7 +261,10 @@ function typedSlot<A extends unknown[]>(base: SlotBase): Slot<A> | undefined {
   }
 }
 
-export class EventEmitter<T extends EventMap<T> = any> {
+/// Non-generic storage and core machinery shared across every `EventEmitter<T>`
+/// instantiation so each event map does not duplicate fields, maps, or emit/add
+/// bodies per literal event name.
+class EventEmitterBase {
   // One slot per name, holding the listeners at the type the name's events
   // carry, so an emit calls each with its own arguments and builds nothing.
   // Made at the first listener: most emitters a server makes per request never
@@ -288,8 +291,363 @@ export class EventEmitter<T extends EventMap<T> = any> {
   // as `Readable`'s must, to start flowing for `once("data")`.
   #onceNext = false;
 
+  // The wrappers `rawListeners` has answered for `once` registrations, both
+  // ways round, so the same one comes back each time and `off` given one
+  // takes its registration off as node's does.
+  #wrappers: Map<OnceToken, Fn> | undefined = undefined;
+  #wrapped: Map<Fn, OnceToken> | undefined = undefined;
+
   constructor(options?: EventEmitterOptions) {
     this.#capture = options?.captureRejections ?? defaultCapture;
+  }
+
+  setMaxListeners(n: number): this {
+    if (typeof n !== "number" || n < 0 || Number.isNaN(n)) {
+      throw new RangeError(
+        `The value of "n" is out of range. It must be a non-negative number. Received ${String(n)}`,
+      );
+    }
+    this.#max = n;
+    return this;
+  }
+
+  getMaxListeners(): number {
+    return this.#max ?? defaultMax;
+  }
+
+  /// The slot under a name where it holds a listener.
+  protected _live(name: string | symbol): SlotBase | undefined {
+    const slot = this.#slots?.get(name);
+    return slot !== undefined && slot.count > 0 ? slot : undefined;
+  }
+
+  #emptied(): void {
+    this.#empty++;
+    const slots = this.#slots;
+    if (!slots || this.#empty <= 8 || this.#empty * 2 < slots.size) return;
+    for (const [name, slot] of [...slots]) {
+      if (slot.count === 0) slots.delete(name);
+    }
+    this.#lastName = undefined;
+    this.#empty = 0;
+  }
+
+  protected _takeOnce(): boolean {
+    const once = this.#onceNext;
+    this.#onceNext = false;
+    return once;
+  }
+
+  protected _setOnceNext(value: boolean): void {
+    this.#onceNext = value;
+  }
+
+  protected _addSlot<A extends unknown[]>(name: string | symbol, listener: (...a: A) => void, once: boolean, prepend: boolean): void {
+    if (typeof listener !== "function") throw invalidListener(listener);
+    // Before it is added, so a `newListener` listener that registers for the
+    // same name lands ahead of this one.
+    if (this._live("newListener") !== undefined) {
+      const added = listener as Fn;
+      this._emitSlot<[string | symbol, Fn]>("newListener", [name, added]);
+    }
+    if (name === kErrorMonitor) this.#monitored = true;
+    let base = this.#slots?.get(name);
+    let slot = base === undefined ? undefined : typedSlot<A>(base);
+    if (base !== undefined && base.count === 0) {
+      this.#empty--;
+      // An empty one made at another type is remade at this one.
+      if (slot === undefined) base = undefined;
+    }
+    if (base === undefined) {
+      const made = new Slot<A>();
+      (this.#slots ??= new Map()).set(name, made);
+      this.#lastName = undefined;
+      base = made;
+      slot = made;
+    }
+    // Listeners of two types under one name: the slot is remade as one of
+    // `Fn`s, which passes each the arguments an emit was given. Held at the
+    // first one's type instead, a `() => void` slot handed the second its
+    // arguments as nothing.
+    if (slot === undefined && !base.untyped && base.count > 0) {
+      const wide = new Slot<any[]>();
+      wide.untyped = true;
+      wide.mixed = true;
+      wide.order = base.order;
+      for (let i = 0; i < base.count; i++) wide.put(base.origin(i), base.tokenAt(i), false);
+      (this.#slots ??= new Map()).set(name, wide);
+      this.#lastName = undefined;
+      base = wide;
+    }
+    if (base.count === 0) base.order = ++this.#seq;
+    const token = once ? new OnceToken() : undefined;
+    // As `Fn` only where it has to be one: a cast to it is an adapter.
+    if (slot === undefined) base.addUntyped(listener as Fn, token, prepend);
+    else slot.put(listener, token, prepend);
+    const length = base.count;
+    const max = this.getMaxListeners();
+    if (max > 0 && length > max && !this.#warned?.has(name)) {
+      (this.#warned ??= new Set()).add(name);
+      const what = typeof name === "symbol" ? name.toString() : name;
+      process.emitWarning(
+        `Possible EventEmitter memory leak detected. ${length} ${what} listeners added to [${this.constructor.name}]. MaxListeners is ${max}. Use emitter.setMaxListeners() to increase limit`,
+        "MaxListenersExceededWarning",
+      );
+    }
+  }
+
+  /// A `once` firing: its registration comes off before it runs. Not there
+  /// any more, it was taken off by an earlier call that fired it.
+  #fire(name: string | symbol, slot: SlotBase, token: OnceToken): boolean {
+    if (token.fired) return false;
+    token.fired = true;
+    this.#removeAt(name, slot, slot.findToken(token));
+    return true;
+  }
+
+  protected _wrapperFor(name: string | symbol, token: OnceToken, listener: Fn): Fn {
+    const known = this.#wrappers?.get(token);
+    if (known !== undefined) return known;
+    const wrapper = (...args: any[]): void => {
+      const slot = this.#slots?.get(name);
+      if (token.fired) return;
+      if (slot === undefined) {
+        token.fired = true;
+      } else {
+        this.#fire(name, slot, token);
+      }
+      listener.apply(this, args);
+    };
+    (this.#wrappers ??= new Map()).set(token, wrapper);
+    (this.#wrapped ??= new Map()).set(wrapper, token);
+    return wrapper;
+  }
+
+  /// `off` with the listener at its name's own type, found without making
+  /// the adapter a cast to `Fn` would.
+  protected _removeSlot<A extends unknown[]>(name: string | symbol, listener: (...a: A) => void): void {
+    const base = this.#slots?.get(name);
+    if (base === undefined) return;
+    if (this.#wrapped !== undefined) {
+      const token = this.#wrapped.get(listener as Fn);
+      if (token !== undefined) {
+        this.#removeAt(name, base, base.findToken(token));
+        return;
+      }
+    }
+    const slot = typedSlot<A>(base);
+    const i = slot !== undefined
+      ? slot.findTyped(listener)
+      : base.find(listener as Fn);
+    this.#removeAt(name, base, i);
+  }
+
+  #removeAt(name: string | symbol, slot: SlotBase, i: number): void {
+    if (i < 0) return;
+    const token = slot.tokenAt(i);
+    if (token !== undefined && this.#wrappers !== undefined) {
+      const wrapper = this.#wrappers.get(token);
+      if (wrapper !== undefined) {
+        this.#wrappers.delete(token);
+        this.#wrapped!.delete(wrapper);
+      }
+    }
+    // Asked again once it is gone, as node does: taking the last
+    // `removeListener` listener off reports nothing, and one still there
+    // after was there before.
+    const removed: Fn | undefined = this._live("removeListener") !== undefined ? slot.origin(i) : undefined;
+    slot.without(i);
+    if (slot.count === 0) this.#emptied();
+    if (this._live("removeListener") !== undefined) {
+      this._emitSlot<[string | symbol, Fn]>("removeListener", [name, removed!]);
+    }
+  }
+
+  protected _removeAllFast(eventName?: string | symbol): void {
+    if (eventName === undefined) {
+      this.#slots?.clear();
+      this.#lastName = undefined;
+      this.#empty = 0;
+      this.#wrappers = undefined;
+      this.#wrapped = undefined;
+      return;
+    }
+    const slot = this.#slots?.get(eventName);
+    if (slot !== undefined) {
+      for (let i = slot.count - 1; i >= 0; i--) {
+        const token = slot.tokenAt(i);
+        const wrapper = token === undefined ? undefined : this.#wrappers?.get(token);
+        if (wrapper !== undefined) {
+          this.#wrappers!.delete(token!);
+          this.#wrapped!.delete(wrapper);
+        }
+      }
+      if (slot.count === 0) this.#empty--;
+    }
+    this.#slots?.delete(eventName);
+    this.#lastName = undefined;
+  }
+
+  protected _clearSlots(): void {
+    this.#slots?.clear();
+    this.#lastName = undefined;
+    this.#empty = 0;
+  }
+
+  protected _emitSlot<A extends unknown[]>(name: string | symbol, args: A): boolean {
+    let base: SlotBase | undefined;
+    if (name === this.#lastName) {
+      base = this.#lastSlot;
+    } else {
+      base = this.#slots?.get(name);
+      this.#lastName = name;
+      this.#lastSlot = base;
+    }
+    // An `error` is special only where nothing listens for it or something
+    // monitors it, so the name is compared in those two cases alone.
+    if (base === undefined || base.count === 0) {
+      if (name === "error") this.#erroring(undefined, args);
+      return false;
+    }
+    if (this.#monitored && name === "error") this.#erroring(base, args);
+    if (this.#capture) {
+      this.#capturing(base, name, args);
+      return true;
+    }
+    const slot = typedSlot<A>(base);
+    if (slot === undefined) {
+      this.#callAll(name, base, args);
+      return true;
+    }
+    const one = slot.one;
+    if (one !== undefined) {
+      const token = slot.oneToken;
+      if (token !== undefined && !this.#fire(name, base, token)) return true;
+      one.apply(this, args);
+      return true;
+    }
+    const fns = slot.fns!;
+    const tokens = slot.tokens;
+    if (tokens === undefined) {
+      for (let i = 0; i < fns.length; i++) fns[i]!.apply(this, args);
+      return true;
+    }
+    for (let i = 0; i < fns.length; i++) {
+      const token = tokens[i];
+      if (token !== undefined && !this.#fire(name, base, token)) continue;
+      fns[i]!.apply(this, args);
+    }
+    return true;
+  }
+
+  /// Every listener through `Fn`, for a name reached at another type than
+  /// its slot's, and for `errorMonitor`.
+  #callAll(name: string | symbol, slot: SlotBase, args: unknown[]): void {
+    const fns = slot.originList();
+    const tokens = slot.tokenList();
+    for (let i = 0; i < fns.length; i++) {
+      const token = tokens[i];
+      if (token !== undefined && !this.#fire(name, slot, token)) continue;
+      fns[i]!.apply(this, args);
+    }
+  }
+
+  /// `errorMonitor` hears an `error` first, and one nothing listens for is
+  /// thrown.
+  #erroring(slot: SlotBase | undefined, args: unknown[]): void {
+    const monitors = this._live(kErrorMonitor);
+    if (monitors !== undefined) this.#callAll(kErrorMonitor, monitors, args);
+    if (slot !== undefined) return;
+    const er: unknown = args.length > 0 ? args[0] : undefined;
+    if (er instanceof Error) throw er;
+    throw new Error(`Unhandled error. (${inspectShort(er)})`);
+  }
+
+  /// The walk under `captureRejections`, the only one that looks at what a
+  /// listener answers.
+  #capturing(slot: SlotBase, name: string | symbol, args: unknown[]): void {
+    // The arguments outlive the emit only here, where a rejection reports
+    // them later, so this is the one place they are copied.
+    const kept = args.slice();
+    const fns = slot.originList();
+    const tokens = slot.tokenList();
+    for (let i = 0; i < fns.length; i++) {
+      const token = tokens[i];
+      if (token !== undefined && !this.#fire(name, slot, token)) continue;
+      const result: unknown = (fns[i]! as (...a: unknown[]) => unknown).apply(this, kept);
+      if (result instanceof Promise) {
+        result.then(undefined, (reason: unknown) => {
+          queueMicrotask(() => this.#rejected(reason, name, kept));
+        });
+      }
+    }
+  }
+
+  #rejected(reason: unknown, name: string | symbol, args: unknown[]): void {
+    const own = (this as unknown as Record<symbol, unknown>)[kRejection];
+    if (typeof own === "function") {
+      (own as Fn).apply(this, [reason, name, ...args]);
+      return;
+    }
+    this._emitSlot<[unknown]>("error", [reason]);
+  }
+
+  protected _listenerCount(eventName: string | symbol, listener?: Fn): number {
+    const slot = this.#slots?.get(eventName);
+    if (slot === undefined) return 0;
+    if (listener === undefined) return slot.count;
+    const token = this.#wrapped?.get(listener);
+    let n = 0;
+    for (let i = 0; i < slot.count; i++) {
+      if (slot.origin(i) === listener || (token !== undefined && slot.tokenAt(i) === token)) n++;
+    }
+    return n;
+  }
+
+  protected _listeners(eventName: string | symbol): Fn[] {
+    const slot = this.#slots?.get(eventName);
+    if (slot === undefined) return [];
+    return slot.originList();
+  }
+
+  protected _rawListeners(eventName: string | symbol): Fn[] {
+    const slot = this.#slots?.get(eventName);
+    if (slot === undefined) return [];
+    const out: Fn[] = [];
+    for (let i = 0; i < slot.count; i++) {
+      const token = slot.tokenAt(i);
+      out.push(token === undefined ? slot.origin(i) : this._wrapperFor(eventName, token, slot.origin(i)));
+    }
+    return out;
+  }
+
+  eventNames(): (string | symbol)[] {
+    const indices: [number, string][] = [];
+    const strings: [number, string][] = [];
+    const symbols: [number, symbol][] = [];
+    for (const [name, slot] of this.#slots ?? new Map<string | symbol, SlotBase>()) {
+      if (slot.count === 0) continue;
+      if (typeof name === "symbol") {
+        symbols.push([slot.order, name]);
+        continue;
+      }
+      const at = indexKey(name);
+      if (at >= 0) indices.push([at, name]);
+      else strings.push([slot.order, name]);
+    }
+    indices.sort((a, b) => a[0] - b[0]);
+    strings.sort((a, b) => a[0] - b[0]);
+    symbols.sort((a, b) => a[0] - b[0]);
+    const out: (string | symbol)[] = indices.map((pair) => pair[1]);
+    for (const s of strings) out.push(s[1]);
+    for (const s of symbols) out.push(s[1]);
+    return out;
+  }
+}
+
+export class EventEmitter<T extends EventMap<T> = any> extends EventEmitterBase {
+  constructor(options?: EventEmitterOptions) {
+    super(options);
   }
 
   static get defaultMaxListeners(): number {
@@ -325,248 +683,50 @@ export class EventEmitter<T extends EventMap<T> = any> {
   static readonly listenerCount: typeof listenerCount = listenerCount;
   static readonly addAbortListener: typeof addAbortListener = addAbortListener;
 
-  setMaxListeners(n: number): this {
-    if (typeof n !== "number" || n < 0 || Number.isNaN(n)) {
-      throw new RangeError(
-        `The value of "n" is out of range. It must be a non-negative number. Received ${String(n)}`,
-      );
-    }
-    this.#max = n;
-    return this;
-  }
-
-  getMaxListeners(): number {
-    return this.#max ?? defaultMax;
-  }
-
-  /// The slot under a name where it holds a listener.
-  #live(name: string | symbol): SlotBase | undefined {
-    const slot = this.#slots?.get(name);
-    return slot !== undefined && slot.count > 0 ? slot : undefined;
-  }
-
-  #emptied(): void {
-    this.#empty++;
-    const slots = this.#slots;
-    if (!slots || this.#empty <= 8 || this.#empty * 2 < slots.size) return;
-    for (const [name, slot] of [...slots]) {
-      if (slot.count === 0) slots.delete(name);
-    }
-    this.#lastName = undefined;
-    this.#empty = 0;
-  }
-
-  #add<E extends string | symbol, L extends Listener<T, E>>(name: string | symbol, listener: L, once: boolean, prepend: boolean): void {
-    if (typeof listener !== "function") throw invalidListener(listener);
-    // Before it is added, so a `newListener` listener that registers for the
-    // same name lands ahead of this one.
-    if (this.#live("newListener") !== undefined) {
-      const added = listener as Fn;
-      this.emit<"newListener", Args<T, "newListener">>(
-        "newListener" as EventNames<T, "newListener">,
-        ...([name, added] as Args<T, "newListener">),
-      );
-    }
-    if (name === kErrorMonitor) this.#monitored = true;
-    let base = this.#slots?.get(name);
-    let slot = base === undefined ? undefined : typedSlot<SlotArgs<T, E, L>>(base);
-    if (base !== undefined && base.count === 0) {
-      this.#empty--;
-      // An empty one made at another type is remade at this one.
-      if (slot === undefined) base = undefined;
-    }
-    if (base === undefined) {
-      const made = new Slot<SlotArgs<T, E, L>>();
-      (this.#slots ??= new Map()).set(name, made);
-      this.#lastName = undefined;
-      base = made;
-      slot = made;
-    }
-    // Listeners of two types under one name: the slot is remade as one of
-    // `Fn`s, which passes each the arguments an emit was given. Held at the
-    // first one's type instead, a `() => void` slot handed the second its
-    // arguments as nothing.
-    if (slot === undefined && !base.untyped && base.count > 0) {
-      const wide = new Slot<any[]>();
-      wide.untyped = true;
-      wide.mixed = true;
-      wide.order = base.order;
-      for (let i = 0; i < base.count; i++) wide.put(base.origin(i), base.tokenAt(i), false);
-      (this.#slots ??= new Map()).set(name, wide);
-      this.#lastName = undefined;
-      base = wide;
-    }
-    if (base.count === 0) base.order = ++this.#seq;
-    const token = once ? new OnceToken() : undefined;
-    // As `Fn` only where it has to be one: a cast to it is an adapter.
-    if (slot === undefined) base.addUntyped(listener as Fn, token, prepend);
-    else slot.put(listener as (...a: SlotArgs<T, E, L>) => void, token, prepend);
-    const length = base.count;
-    const max = this.getMaxListeners();
-    if (max > 0 && length > max && !this.#warned?.has(name)) {
-      (this.#warned ??= new Set()).add(name);
-      const what = typeof name === "symbol" ? name.toString() : name;
-      process.emitWarning(
-        `Possible EventEmitter memory leak detected. ${length} ${what} listeners added to [${this.constructor.name}]. MaxListeners is ${max}. Use emitter.setMaxListeners() to increase limit`,
-        "MaxListenersExceededWarning",
-      );
-    }
-  }
-
-  /// A `once` firing: its registration comes off before it runs. Not there
-  /// any more, it was taken off by an earlier call that fired it.
-  #fire(name: string | symbol, slot: SlotBase, token: OnceToken): boolean {
-    if (token.fired) return false;
-    token.fired = true;
-    this.#removeAt(name, slot, slot.findToken(token));
-    return true;
-  }
-
-  // The wrappers `rawListeners` has answered for `once` registrations, both
-  // ways round, so the same one comes back each time and `off` given one
-  // takes its registration off as node's does.
-  #wrappers: Map<OnceToken, Fn> | undefined = undefined;
-  #wrapped: Map<Fn, OnceToken> | undefined = undefined;
-
-  #wrapperFor(name: string | symbol, token: OnceToken, listener: Fn): Fn {
-    const known = this.#wrappers?.get(token);
-    if (known !== undefined) return known;
-    const wrapper = (...args: any[]): void => {
-      const slot = this.#slots?.get(name);
-      if (token.fired) return;
-      if (slot === undefined) {
-        token.fired = true;
-      } else {
-        this.#fire(name, slot, token);
-      }
-      listener.apply(this, args);
-    };
-    (this.#wrappers ??= new Map()).set(token, wrapper);
-    (this.#wrapped ??= new Map()).set(wrapper, token);
-    return wrapper;
-  }
-
-  #remove(name: string | symbol, listener: Fn): void {
-    const slot = this.#slots?.get(name);
-    if (slot === undefined) return;
-    const token = this.#wrapped?.get(listener);
-    this.#removeAt(name, slot, token !== undefined ? slot.findToken(token) : slot.find(listener));
-  }
-
-  /// `off` with the listener at its name's own type, found without making
-  /// the adapter a cast to `Fn` would.
-  #removeTyped<E extends string | symbol, L extends Listener<T, E>>(name: string | symbol, listener: L): void {
-    const base = this.#slots?.get(name);
-    if (base === undefined) return;
-    if (this.#wrapped !== undefined) {
-      const token = this.#wrapped.get(listener as Fn);
-      if (token !== undefined) {
-        this.#removeAt(name, base, base.findToken(token));
-        return;
-      }
-    }
-    const slot = typedSlot<SlotArgs<T, E, L>>(base);
-    const i = slot !== undefined
-      ? slot.findTyped(listener as (...a: SlotArgs<T, E, L>) => void)
-      : base.find(listener as Fn);
-    this.#removeAt(name, base, i);
-  }
-
-  #removeAt(name: string | symbol, slot: SlotBase, i: number): void {
-    if (i < 0) return;
-    const token = slot.tokenAt(i);
-    if (token !== undefined && this.#wrappers !== undefined) {
-      const wrapper = this.#wrappers.get(token);
-      if (wrapper !== undefined) {
-        this.#wrappers.delete(token);
-        this.#wrapped!.delete(wrapper);
-      }
-    }
-    // Asked again once it is gone, as node does: taking the last
-    // `removeListener` listener off reports nothing, and one still there
-    // after was there before.
-    const removed: Fn | undefined = this.#live("removeListener") !== undefined ? slot.origin(i) : undefined;
-    slot.without(i);
-    if (slot.count === 0) this.#emptied();
-    if (this.#live("removeListener") !== undefined) {
-      this.emit<"removeListener", Args<T, "removeListener">>(
-        "removeListener" as EventNames<T, "removeListener">,
-        ...([name, removed!] as Args<T, "removeListener">),
-      );
-    }
-  }
-
-  #takeOnce(): boolean {
-    const once = this.#onceNext;
-    this.#onceNext = false;
-    return once;
-  }
-
   addListener<E extends string | symbol, L extends Listener<T, E>>(eventName: EventNames<T, E>, listener: L): this {
-    this.#add<E, L>(eventName, listener, this.#takeOnce(), false);
+    this._addSlot<SlotArgs<T, E, L>>(eventName, listener as (...a: SlotArgs<T, E, L>) => void, this._takeOnce(), false);
     return this;
   }
 
   on<E extends string | symbol, L extends Listener<T, E>>(eventName: EventNames<T, E>, listener: L): this {
-    this.#add<E, L>(eventName, listener, this.#takeOnce(), false);
+    this._addSlot<SlotArgs<T, E, L>>(eventName, listener as (...a: SlotArgs<T, E, L>) => void, this._takeOnce(), false);
     return this;
   }
 
   prependListener<E extends string | symbol, L extends Listener<T, E>>(eventName: EventNames<T, E>, listener: L): this {
-    this.#add<E, L>(eventName, listener, this.#takeOnce(), true);
+    this._addSlot<SlotArgs<T, E, L>>(eventName, listener as (...a: SlotArgs<T, E, L>) => void, this._takeOnce(), true);
     return this;
   }
 
   once<E extends string | symbol, L extends Listener<T, E>>(eventName: EventNames<T, E>, listener: L): this {
     if (typeof listener !== "function") throw invalidListener(listener);
-    this.#onceNext = true;
+    this._setOnceNext(true);
     this.on<E, L>(eventName, listener);
-    this.#onceNext = false;
+    this._setOnceNext(false);
     return this;
   }
 
   prependOnceListener<E extends string | symbol, L extends Listener<T, E>>(eventName: EventNames<T, E>, listener: L): this {
     if (typeof listener !== "function") throw invalidListener(listener);
-    this.#onceNext = true;
+    this._setOnceNext(true);
     this.prependListener<E, L>(eventName, listener);
-    this.#onceNext = false;
+    this._setOnceNext(false);
     return this;
   }
 
   off<E extends string | symbol, L extends Listener<T, E>>(eventName: EventNames<T, E>, listener: L): this {
-    this.#removeTyped<E, L>(eventName, listener);
+    this._removeSlot<SlotArgs<T, E, L>>(eventName, listener as (...a: SlotArgs<T, E, L>) => void);
     return this;
   }
 
   removeListener<E extends string | symbol, L extends Listener<T, E>>(eventName: EventNames<T, E>, listener: L): this {
-    this.#removeTyped<E, L>(eventName, listener);
+    this._removeSlot<SlotArgs<T, E, L>>(eventName, listener as (...a: SlotArgs<T, E, L>) => void);
     return this;
   }
 
   removeAllListeners<E extends string | symbol>(eventName?: EventNames<T, E>): this {
-    if (this.#live("removeListener") === undefined) {
-      if (eventName === undefined) {
-        this.#slots?.clear();
-        this.#lastName = undefined;
-        this.#empty = 0;
-        this.#wrappers = undefined;
-        this.#wrapped = undefined;
-        return this;
-      }
-      const slot = this.#slots?.get(eventName);
-      if (slot !== undefined) {
-        for (let i = slot.count - 1; i >= 0; i--) {
-          const token = slot.tokenAt(i);
-          const wrapper = token === undefined ? undefined : this.#wrappers?.get(token);
-          if (wrapper !== undefined) {
-            this.#wrappers!.delete(token!);
-            this.#wrapped!.delete(wrapper);
-          }
-        }
-        if (slot.count === 0) this.#empty--;
-      }
-      this.#slots?.delete(eventName);
-      this.#lastName = undefined;
+    if (this._live("removeListener") === undefined) {
+      this._removeAllFast(eventName);
       return this;
     }
     // With a `removeListener` listener there, each removal is reported, and
@@ -576,12 +736,10 @@ export class EventEmitter<T extends EventMap<T> = any> {
         if (name !== "removeListener") this.removeAllListeners(name as EventNames<T, E>);
       }
       this.removeAllListeners("removeListener" as EventNames<T, E>);
-      this.#slots?.clear();
-      this.#lastName = undefined;
-      this.#empty = 0;
+      this._clearSlots();
       return this;
     }
-    const slot = this.#live(eventName);
+    const slot = this._live(eventName);
     if (slot === undefined) return this;
     // Last to first, each by what it was registered as, as node's walk over
     // its own copy of the list does.
@@ -592,166 +750,26 @@ export class EventEmitter<T extends EventMap<T> = any> {
     // node would hand it.
     for (let i = origins.length - 1; i >= 0; i--) {
       const token = tokens[i];
-      const fn = token === undefined ? origins[i]! : this.#wrapperFor(eventName, token, origins[i]!);
+      const fn = token === undefined ? origins[i]! : this._wrapperFor(eventName, token, origins[i]!);
       this.removeListener<E, Fn>(eventName, fn);
     }
     return this;
   }
 
   emit<E extends string | symbol, A extends Args<T, E>>(eventName: EventNames<T, E>, ...args: A): boolean {
-    const name: string | symbol = eventName;
-    let base: SlotBase | undefined;
-    if (name === this.#lastName) {
-      base = this.#lastSlot;
-    } else {
-      base = this.#slots?.get(name);
-      this.#lastName = name;
-      this.#lastSlot = base;
-    }
-    // An `error` is special only where nothing listens for it or something
-    // monitors it, so the name is compared in those two cases alone.
-    if (base === undefined || base.count === 0) {
-      if (name === "error") this.#erroring(undefined, args);
-      return false;
-    }
-    if (this.#monitored && name === "error") this.#erroring(base, args);
-    if (this.#capture) {
-      this.#capturing(base, name, args);
-      return true;
-    }
-    const slot = typedSlot<EmitArgs<T, E, A>>(base);
-    if (slot === undefined) {
-      this.#callAll(name, base, args);
-      return true;
-    }
-    // Cast where it is used rather than named: a second binding for the rest
-    // array reads to the escape analysis as the array leaving the frame, and
-    // the caller would build it on the heap for every emit.
-    const one = slot.one;
-    if (one !== undefined) {
-      const token = slot.oneToken;
-      if (token !== undefined && !this.#fire(name, base, token)) return true;
-      one.apply(this, args as EmitArgs<T, E, A>);
-      return true;
-    }
-    const fns = slot.fns!;
-    const tokens = slot.tokens;
-    if (tokens === undefined) {
-      for (let i = 0; i < fns.length; i++) fns[i]!.apply(this, args as EmitArgs<T, E, A>);
-      return true;
-    }
-    for (let i = 0; i < fns.length; i++) {
-      const token = tokens[i];
-      if (token !== undefined && !this.#fire(name, base, token)) continue;
-      fns[i]!.apply(this, args as EmitArgs<T, E, A>);
-    }
-    return true;
-  }
-
-  /// Every listener through `Fn`, for a name reached at another type than
-  /// its slot's, and for `errorMonitor`.
-  #callAll(name: string | symbol, slot: SlotBase, args: unknown[]): void {
-    const fns = slot.originList();
-    const tokens = slot.tokenList();
-    for (let i = 0; i < fns.length; i++) {
-      const token = tokens[i];
-      if (token !== undefined && !this.#fire(name, slot, token)) continue;
-      fns[i]!.apply(this, args);
-    }
-  }
-
-  /// `errorMonitor` hears an `error` first, and one nothing listens for is
-  /// thrown.
-  #erroring(slot: SlotBase | undefined, args: unknown[]): void {
-    const monitors = this.#live(kErrorMonitor);
-    if (monitors !== undefined) this.#callAll(kErrorMonitor, monitors, args);
-    if (slot !== undefined) return;
-    const er: unknown = args.length > 0 ? args[0] : undefined;
-    if (er instanceof Error) throw er;
-    throw new Error(`Unhandled error. (${inspectShort(er)})`);
-  }
-
-  /// The walk under `captureRejections`, the only one that looks at what a
-  /// listener answers.
-  #capturing(slot: SlotBase, name: string | symbol, args: unknown[]): void {
-    // The arguments outlive the emit only here, where a rejection reports
-    // them later, so this is the one place they are copied.
-    const kept = args.slice();
-    const fns = slot.originList();
-    const tokens = slot.tokenList();
-    for (let i = 0; i < fns.length; i++) {
-      const token = tokens[i];
-      if (token !== undefined && !this.#fire(name, slot, token)) continue;
-      const result: unknown = (fns[i]! as (...a: unknown[]) => unknown).apply(this, kept);
-      if (result instanceof Promise) {
-        result.then(undefined, (reason: unknown) => {
-          queueMicrotask(() => this.#rejected(reason, name, kept));
-        });
-      }
-    }
-  }
-
-  #rejected(reason: unknown, name: string | symbol, args: unknown[]): void {
-    const own = (this as unknown as Record<symbol, unknown>)[kRejection];
-    if (typeof own === "function") {
-      (own as Fn).apply(this, [reason, name, ...args]);
-      return;
-    }
-    this.emit<"error", Args<T, "error">>("error" as EventNames<T, "error">, ...([reason] as Args<T, "error">));
+    return this._emitSlot<EmitArgs<T, E, A>>(eventName, args as EmitArgs<T, E, A>);
   }
 
   listenerCount<E extends string | symbol>(eventName: EventNames<T, E>, listener?: Listener<T, E>): number {
-    const slot = this.#slots?.get(eventName);
-    if (slot === undefined) return 0;
-    if (listener === undefined) return slot.count;
-    const wanted = listener as Fn;
-    const token = this.#wrapped?.get(wanted);
-    let n = 0;
-    for (let i = 0; i < slot.count; i++) {
-      if (slot.origin(i) === wanted || (token !== undefined && slot.tokenAt(i) === token)) n++;
-    }
-    return n;
+    return this._listenerCount(eventName, listener as Fn | undefined);
   }
 
   listeners<E extends string | symbol>(eventName: EventNames<T, E>): Listener<T, E>[] {
-    const slot = this.#slots?.get(eventName);
-    if (slot === undefined) return [];
-    return slot.originList().map((f) => f as Listener<T, E>);
+    return this._listeners(eventName).map((f) => f as Listener<T, E>);
   }
 
   rawListeners<E extends string | symbol>(eventName: EventNames<T, E>): Listener<T, E>[] {
-    const slot = this.#slots?.get(eventName);
-    if (slot === undefined) return [];
-    const out: Listener<T, E>[] = [];
-    for (let i = 0; i < slot.count; i++) {
-      const token = slot.tokenAt(i);
-      const fn = token === undefined ? slot.origin(i) : this.#wrapperFor(eventName, token, slot.origin(i));
-      out.push(fn as Listener<T, E>);
-    }
-    return out;
-  }
-
-  eventNames(): (string | symbol)[] {
-    const indices: [number, string][] = [];
-    const strings: [number, string][] = [];
-    const symbols: [number, symbol][] = [];
-    for (const [name, slot] of this.#slots ?? new Map<string | symbol, SlotBase>()) {
-      if (slot.count === 0) continue;
-      if (typeof name === "symbol") {
-        symbols.push([slot.order, name]);
-        continue;
-      }
-      const at = indexKey(name);
-      if (at >= 0) indices.push([at, name]);
-      else strings.push([slot.order, name]);
-    }
-    indices.sort((a, b) => a[0] - b[0]);
-    strings.sort((a, b) => a[0] - b[0]);
-    symbols.sort((a, b) => a[0] - b[0]);
-    const out: (string | symbol)[] = indices.map((pair) => pair[1]);
-    for (const s of strings) out.push(s[1]);
-    for (const s of symbols) out.push(s[1]);
-    return out;
+    return this._rawListeners(eventName).map((f) => f as Listener<T, E>);
   }
 }
 
