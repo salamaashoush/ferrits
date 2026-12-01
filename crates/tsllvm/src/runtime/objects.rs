@@ -172,8 +172,6 @@ impl PrebuiltRuntime<'_> {
     fn filename(&self, tc: &Toolchain) -> Option<String> {
         if !llvm_backend::available()
             || std::env::var_os("TSLLVM_USE_CLANG").is_some()
-            || tc.cross()
-            || tc.wasm.is_some()
             || self.sanitize
             || self.stats
             || self.fips_module
@@ -188,12 +186,17 @@ impl PrebuiltRuntime<'_> {
         };
         let opt_tag = self.opt.trim_start_matches('-');
         let llvm_major = llvm_backend::llvm_version().split('.').next().unwrap_or("0");
-        let arch = std::env::consts::ARCH;
-        let os = std::env::consts::OS;
+        let target_tag = if let Some(w) = &tc.wasm {
+            w.name().to_string()
+        } else if let Some(t) = &tc.target {
+            t.clone()
+        } else {
+            format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS)
+        };
         let rc_tag = if self.rc_check { "-rc" } else { "" };
         let canvas_tag = if self.canvas { "-canvas" } else { "" };
         Some(format!(
-            "tsruntime-{arch}-{os}-{opt_tag}-{lto_tag}{rc_tag}{canvas_tag}-llvm{llvm_major}-{}-{}.a",
+            "tsruntime-{target_tag}-{opt_tag}-{lto_tag}{rc_tag}{canvas_tag}-llvm{llvm_major}-{}-{}.a",
             env!("TSLLVM_VENDOR_KEY"),
             env!("TSLLVM_NATIVE_KEY"),
         ))
@@ -876,12 +879,27 @@ pub fn icu_data_object(
         let _ = std::fs::write(PathBuf::from(keep_at), &sliced);
     }
     let obj = dir.join("icudata.o");
-    if llvm_backend::available()
-        && !tc.cross()
-        && tc.wasm.is_none()
-        && std::env::var_os("TSLLVM_USE_CLANG").is_none()
-    {
-        if let Err(e) = llvm_backend::emit_data_object("icudt78_dat", &sliced, 16, &obj, "") {
+    if llvm_backend::available() && std::env::var_os("TSLLVM_USE_CLANG").is_none() {
+        let triple = if let Some(w) = &tc.wasm {
+            match (w.wasi, w.threads) {
+                (crate::target::Wasi::P1, false) => "wasm32-unknown-wasip1".to_string(),
+                (crate::target::Wasi::P1, true) => "wasm32-unknown-wasip1-threads".to_string(),
+                (crate::target::Wasi::P2, _) => "wasm32-unknown-wasip2".to_string(),
+                (crate::target::Wasi::P3, _) => "wasm32-unknown-wasip3".to_string(),
+            }
+        } else if let Some(t) = tc.target.as_deref() {
+            let arch = t.split('-').next().unwrap_or("");
+            if t.contains("-linux-musl") {
+                format!("{arch}-unknown-linux-musl")
+            } else if t.contains("-linux-gnu") {
+                format!("{arch}-unknown-linux-gnu")
+            } else {
+                t.to_string()
+            }
+        } else {
+            String::new()
+        };
+        if let Err(e) = llvm_backend::emit_data_object("icudt78_dat", &sliced, 16, &obj, &triple) {
             fail(&format!("could not emit ICU data object via LLVM: {e}"));
         }
         return Some(obj);

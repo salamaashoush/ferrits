@@ -93,6 +93,16 @@ pub const fn has_lld() -> bool {
     cfg!(tsllvm_has_lld)
 }
 
+/// Whether this compiler binary was built with in-process LLD Wasm linking.
+pub const fn has_lld_wasm() -> bool {
+    cfg!(tsllvm_has_lld_wasm)
+}
+
+/// Whether this compiler binary was built with in-process LLD Mach-O linking.
+pub const fn has_lld_macho() -> bool {
+    cfg!(tsllvm_has_lld_macho)
+}
+
 /// The linked LLVM version string (e.g. `"23.1.5"`), or `"none"` if unavailable.
 pub const fn llvm_version() -> &'static str {
     env!("TSLLVM_LLVM_VERSION")
@@ -134,6 +144,8 @@ unsafe extern "C" {
         o3_extra_tuning: i32,
         err_out: *mut *mut c_char,
     ) -> i32;
+    fn tsllvm_link_wasm(argc: i32, argv: *const *const c_char, err_out: *mut *mut c_char) -> i32;
+    fn tsllvm_link_macho(argc: i32, argv: *const *const c_char, err_out: *mut *mut c_char) -> i32;
 }
 
 #[cfg(tsllvm_has_llvm)]
@@ -327,6 +339,76 @@ pub fn link_elf(args: &[String], o3_extra_tuning: bool) -> Result<(), String> {
     }
 }
 
+/// Links a WebAssembly module in-process using LLD (`wasm-ld`).
+pub fn link_wasm(args: &[String]) -> Result<(), String> {
+    #[cfg(all(tsllvm_has_llvm, tsllvm_has_lld_wasm))]
+    {
+        let mut cstrings: Vec<CString> = Vec::with_capacity(args.len() + 1);
+        cstrings.push(CString::new("wasm-ld").expect("static string has no NUL"));
+        for a in args {
+            cstrings.push(
+                CString::new(a.as_bytes())
+                    .map_err(|_| format!("linker argument contains NUL byte: {a:?}"))?,
+            );
+        }
+        let ptrs: Vec<*const c_char> = cstrings.iter().map(|s| s.as_ptr()).collect();
+        let argc = i32::try_from(ptrs.len()).map_err(|_| "too many linker arguments".to_string())?;
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        // SAFETY: `ptrs` references valid NUL-terminated strings kept alive in
+        // `cstrings`; `tsllvm_link_wasm` serialises via an internal mutex.
+        let rc = unsafe { tsllvm_link_wasm(argc, ptrs.as_ptr(), &mut err_ptr) };
+        if rc == 0 {
+            if !err_ptr.is_null() {
+                let _ = take_owned_cstr(err_ptr);
+            }
+            Ok(())
+        } else {
+            let msg = take_owned_cstr(err_ptr);
+            Err(if msg.is_empty() { format!("LLD Wasm link failed with code {rc}") } else { msg })
+        }
+    }
+    #[cfg(not(all(tsllvm_has_llvm, tsllvm_has_lld_wasm)))]
+    {
+        let _ = args;
+        Err("tsllvm was built without in-process LLD Wasm support".to_string())
+    }
+}
+
+/// Links a Mach-O executable in-process using LLD (`ld64.lld`).
+pub fn link_macho(args: &[String]) -> Result<(), String> {
+    #[cfg(all(tsllvm_has_llvm, tsllvm_has_lld_macho))]
+    {
+        let mut cstrings: Vec<CString> = Vec::with_capacity(args.len() + 1);
+        cstrings.push(CString::new("ld64.lld").expect("static string has no NUL"));
+        for a in args {
+            cstrings.push(
+                CString::new(a.as_bytes())
+                    .map_err(|_| format!("linker argument contains NUL byte: {a:?}"))?,
+            );
+        }
+        let ptrs: Vec<*const c_char> = cstrings.iter().map(|s| s.as_ptr()).collect();
+        let argc = i32::try_from(ptrs.len()).map_err(|_| "too many linker arguments".to_string())?;
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        // SAFETY: `ptrs` references valid NUL-terminated strings kept alive in
+        // `cstrings`; `tsllvm_link_macho` serialises via an internal mutex.
+        let rc = unsafe { tsllvm_link_macho(argc, ptrs.as_ptr(), &mut err_ptr) };
+        if rc == 0 {
+            if !err_ptr.is_null() {
+                let _ = take_owned_cstr(err_ptr);
+            }
+            Ok(())
+        } else {
+            let msg = take_owned_cstr(err_ptr);
+            Err(if msg.is_empty() { format!("LLD Mach-O link failed with code {rc}") } else { msg })
+        }
+    }
+    #[cfg(not(all(tsllvm_has_llvm, tsllvm_has_lld_macho)))]
+    {
+        let _ = args;
+        Err("tsllvm was built without in-process LLD Mach-O support".to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,6 +490,7 @@ entry:
         )
         .expect("compile_ir");
         elf_link::link_elf_executable(&elf_link::ElfLinkSpec {
+            target_triple: None,
             output: &exe,
             objects: std::slice::from_ref(&obj),
             extra_inputs: &[],
@@ -426,6 +509,69 @@ entry:
         .expect("link_elf_executable");
         let status = std::process::Command::new(&exe).status().expect("run linked binary");
         assert_eq!(status.code(), Some(42));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_compiles_ir_to_aarch64_and_wasm32_in_process() {
+        if !available() {
+            return;
+        }
+        init();
+        let ir = r#"
+define i32 @mul_two(i32 %x) {
+entry:
+  %r = shl i32 %x, 1
+  ret i32 %r
+}
+"#;
+        let dir = std::env::temp_dir().join(format!("tsllvm_cross_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // Cross-compile to AArch64 ELF object (e_machine = EM_AARCH64 = 183 = 0xB7).
+        let a64 = dir.join("a64.o");
+        compile_ir(
+            ir,
+            &a64,
+            &CodegenOpts {
+                triple: "aarch64-unknown-linux-musl".into(),
+                cpu: "generic".into(),
+                features: String::new(),
+                opt: OptLevel::O1,
+                lto: LtoMode::Off,
+                pic: true,
+                function_sections: true,
+                data_sections: true,
+                o3_extra_tuning: false,
+            },
+        )
+        .expect("compile_ir aarch64");
+        let a64_bytes = std::fs::read(&a64).expect("a64 object exists");
+        assert_eq!(&a64_bytes[..4], b"\x7fELF", "a64 should be ELF");
+        let e_machine = u16::from_le_bytes([a64_bytes[18], a64_bytes[19]]);
+        assert_eq!(e_machine, 183, "e_machine should be EM_AARCH64 (183)");
+
+        // Cross-compile to WebAssembly object (magic = \0asm).
+        let wasm = dir.join("w32.o");
+        compile_ir(
+            ir,
+            &wasm,
+            &CodegenOpts {
+                triple: "wasm32-unknown-wasip1".into(),
+                cpu: "generic".into(),
+                features: "+simd128,+tail-call,+exception-handling,+bulk-memory,+sign-ext,+mutable-globals,+nontrapping-fptoint,+multivalue,+reference-types".into(),
+                opt: OptLevel::O1,
+                lto: LtoMode::Off,
+                pic: false,
+                function_sections: true,
+                data_sections: true,
+                o3_extra_tuning: false,
+            },
+        )
+        .expect("compile_ir wasm32");
+        let wasm_bytes = std::fs::read(&wasm).expect("wasm object exists");
+        assert_eq!(&wasm_bytes[..4], b"\0asm", "wasm should start with \\0asm magic");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

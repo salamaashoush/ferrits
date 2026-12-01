@@ -27,8 +27,10 @@ pub struct HostElfEnv {
     pub has_static_libstdcxx: bool,
 }
 
-/// Complete specification for linking a native Linux ELF executable via LLD.
+/// Complete specification for linking a Linux ELF executable via LLD.
 pub struct ElfLinkSpec<'a> {
+    /// Target triple for cross-linking (`None` = host native Linux ELF).
+    pub target_triple: Option<&'a str>,
     pub output: &'a Path,
     pub objects: &'a [PathBuf],
     pub extra_inputs: &'a [String],
@@ -200,6 +202,99 @@ pub fn host_elf_env() -> Option<&'static HostElfEnv> {
     ENV.get_or_init(discover_host_elf_env).as_ref()
 }
 
+/// Discovers a cross-compilation Linux ELF sysroot for `triple` (e.g.
+/// `aarch64-linux-musl`, `aarch64-linux-gnu`, `x86_64-linux-musl`) from
+/// `$TSLLVM_SYSROOT/<triple>`, `<exe>/sysroot/<triple>`, or `/usr/<triple>`.
+pub fn discover_cross_elf_env(triple: &str) -> Option<HostElfEnv> {
+    let arch = triple.split('-').next()?;
+    let is_musl = triple.contains("musl");
+    let (emulation, dyn_linker, gnu_triples): (&'static str, &'static str, &[&str]) = match arch {
+        "x86_64" => (
+            "elf_x86_64",
+            if is_musl { "/lib/ld-musl-x86_64.so.1" } else { "/lib64/ld-linux-x86-64.so.2" },
+            &["x86_64-linux-gnu", "x86_64-pc-linux-gnu", "x86_64-linux-musl"],
+        ),
+        "aarch64" => (
+            "aarch64linux",
+            if is_musl { "/lib/ld-musl-aarch64.so.1" } else { "/lib/ld-linux-aarch64.so.1" },
+            &["aarch64-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-linux-musl"],
+        ),
+        _ => return None,
+    };
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(sr) = std::env::var("TSLLVM_SYSROOT") {
+        roots.push(PathBuf::from(&sr).join(triple));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        roots.push(dir.join("sysroot").join(triple));
+        roots.push(dir.join("../lib/tsllvm/sysroot").join(triple));
+    }
+    roots.push(PathBuf::from(format!("/usr/{triple}")));
+
+    let mut sys_dirs: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        for sub in ["lib", "lib64", "usr/lib", "usr/lib64"] {
+            let p = root.join(sub);
+            if p.is_dir() && !sys_dirs.contains(&p) {
+                sys_dirs.push(p);
+            }
+        }
+        if !sys_dirs.contains(&root) {
+            sys_dirs.push(root);
+        }
+    }
+    if sys_dirs.is_empty() {
+        return None;
+    }
+
+    let crt1 = find_first_file(&sys_dirs, "crt1.o")?;
+    let scrt1 = find_first_file(&sys_dirs, "Scrt1.o")
+        .or_else(|| find_first_file(&sys_dirs, "rcrt1.o"))
+        .unwrap_or_else(|| crt1.clone());
+    let crti = find_first_file(&sys_dirs, "crti.o")?;
+    let crtn = find_first_file(&sys_dirs, "crtn.o")?;
+
+    let gcc_dir = find_gcc_lib_dir(gnu_triples);
+    let mut crt_dirs = sys_dirs.clone();
+    if let Some(ref gd) = gcc_dir {
+        crt_dirs.push(gd.clone());
+    }
+    let crtbegin = find_first_file(&crt_dirs, "crtbegin.o")
+        .or_else(|| find_first_file(&crt_dirs, "crtbeginT.o"))?;
+    let crtbegin_s = find_first_file(&crt_dirs, "crtbeginS.o").unwrap_or_else(|| crtbegin.clone());
+    let crtend = find_first_file(&crt_dirs, "crtend.o")?;
+    let crtend_s = find_first_file(&crt_dirs, "crtendS.o").unwrap_or_else(|| crtend.clone());
+
+    let mut lib_dirs = sys_dirs;
+    if let Some(gd) = gcc_dir
+        && !lib_dirs.contains(&gd)
+    {
+        lib_dirs.push(gd);
+    }
+    let has_static_libstdcxx = find_first_file(&lib_dirs, "libstdc++.a").is_some();
+
+    Some(HostElfEnv {
+        emulation,
+        dynamic_linker: PathBuf::from(dyn_linker),
+        crt1,
+        scrt1,
+        crti,
+        crtn,
+        crtbegin,
+        crtbegin_s,
+        crtend,
+        crtend_s,
+        lib_dirs,
+        has_static_libstdcxx,
+    })
+}
+
 /// Translates clang-style linker flags (such as `-Wl,--foo,bar`, `-L...`, `-l...`)
 /// into direct `ld.lld` arguments. Returns `None` if an unrecognized compiler-driver
 /// flag requires falling back to `clang`.
@@ -228,10 +323,18 @@ pub fn translate_driver_flag(flag: &str, out: &mut Vec<String>) -> bool {
     false
 }
 
-/// Links a native Linux ELF executable directly in-process via LLD (`ld.lld`).
+/// Links a native or cross-target Linux ELF executable directly in-process via LLD (`ld.lld`).
 pub fn link_elf_executable(spec: &ElfLinkSpec<'_>) -> Result<(), String> {
-    let env = host_elf_env()
-        .ok_or_else(|| "could not discover Linux ELF CRT objects for direct LLD link".to_string())?;
+    let cross_env;
+    let env: &HostElfEnv = if let Some(triple) = spec.target_triple {
+        cross_env = discover_cross_elf_env(triple).ok_or_else(|| {
+            format!("could not discover Linux ELF sysroot CRT objects for target `{triple}`")
+        })?;
+        &cross_env
+    } else {
+        host_elf_env()
+            .ok_or_else(|| "could not discover Linux ELF CRT objects for direct LLD link".to_string())?
+    };
     let mut args: Vec<String> = Vec::with_capacity(64 + spec.objects.len() + spec.runtime.len());
     args.push("--hash-style=gnu".into());
     args.push("--build-id".into());

@@ -138,11 +138,10 @@ impl Config {
     /// own, and a third of a small build.
     pub fn function_attributes(&self) -> Result<String, String> {
         use std::hash::{Hash, Hasher};
-        if self.target.is_none()
-            && self.flags.is_empty()
+        if self.flags.is_empty()
             && llvm_backend::available()
             && std::env::var_os("TSLLVM_USE_CLANG").is_none()
-            && let Some(attrs) = default_host_attributes()
+            && let Some(attrs) = default_target_attributes(self.target.as_deref())
         {
             return Ok(attrs.to_string());
         }
@@ -313,15 +312,16 @@ impl Config {
     }
 }
 
-fn default_host_attributes() -> Option<&'static str> {
-    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        Some(
-            " \"target-cpu\"=\"x86-64-v2\" \"target-features\"=\"+cmov,+crc32,+cx16,+cx8,+fxsr,+mmx,+popcnt,+sahf,+sse,+sse2,+sse3,+sse4.1,+sse4.2,+ssse3,+x87\"",
-        )
-    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        Some(" \"target-cpu\"=\"generic\"")
-    } else {
-        None
+fn default_target_attributes(target: Option<&str>) -> Option<&'static str> {
+    const X86_64_V2: &str = " \"target-cpu\"=\"x86-64-v2\" \"target-features\"=\"+cmov,+crc32,+cx16,+cx8,+fxsr,+mmx,+popcnt,+sahf,+sse,+sse2,+sse3,+sse4.1,+sse4.2,+ssse3,+x87\"";
+    match target {
+        None if cfg!(all(target_os = "linux", target_arch = "x86_64")) => Some(X86_64_V2),
+        None if cfg!(all(target_os = "linux", target_arch = "aarch64")) => {
+            Some(" \"target-cpu\"=\"generic\"")
+        }
+        Some(t) if t.starts_with("x86_64-linux-") => Some(X86_64_V2),
+        Some(t) if t.starts_with("aarch64-linux-") => Some(" \"target-cpu\"=\"generic\""),
+        _ => None,
     }
 }
 

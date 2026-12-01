@@ -25,18 +25,21 @@ fn find_llvm_config() -> Option<String> {
     None
 }
 
-fn has_lld(includedir: &Path, libdir: &Path) -> bool {
+fn has_lld(includedir: &Path, libdir: &Path) -> (bool, bool, bool) {
     let header = includedir.join("lld/Common/Driver.h");
     if !header.is_file() {
-        return false;
+        return (false, false, false);
     }
-    let has_elf = libdir.join("liblldELF.so").exists()
-        || libdir.join("liblldELF.a").exists()
-        || libdir.join("liblldELF.dylib").exists();
-    let has_common = libdir.join("liblldCommon.so").exists()
-        || libdir.join("liblldCommon.a").exists()
-        || libdir.join("liblldCommon.dylib").exists();
-    has_elf && has_common
+    let has_lib = |name: &str| {
+        libdir.join(format!("lib{name}.so")).exists()
+            || libdir.join(format!("lib{name}.a")).exists()
+            || libdir.join(format!("lib{name}.dylib")).exists()
+    };
+    let has_common = has_lib("lldCommon");
+    if !has_common {
+        return (false, false, false);
+    }
+    (has_lib("lldELF"), has_lib("lldWasm"), has_lib("lldMachO"))
 }
 
 fn main() {
@@ -46,6 +49,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=TSLLVM_NO_LLVM_BACKEND");
     println!("cargo:rustc-check-cfg=cfg(tsllvm_has_llvm)");
     println!("cargo:rustc-check-cfg=cfg(tsllvm_has_lld)");
+    println!("cargo:rustc-check-cfg=cfg(tsllvm_has_lld_wasm)");
+    println!("cargo:rustc-check-cfg=cfg(tsllvm_has_lld_macho)");
 
     if std::env::var_os("TSLLVM_NO_LLVM_BACKEND").is_some() {
         println!("cargo:rustc-env=TSLLVM_LLVM_VERSION=none");
@@ -65,7 +70,7 @@ fn main() {
     let cxxflags = llvm_config(&cfg, &["--cxxflags"]).expect("llvm-config --cxxflags");
     let shared_libs = llvm_config(&cfg, &["--link-shared", "--libs"]);
 
-    let lld_ok = has_lld(&includedir, &libdir);
+    let (lld_elf, lld_wasm, lld_macho) = has_lld(&includedir, &libdir);
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     let obj = out.join("backend.o");
     let lib = out.join("libtsllvm_backend.a");
@@ -79,8 +84,14 @@ fn main() {
     for flag in cxxflags.split_whitespace() {
         cmd.arg(flag);
     }
-    if lld_ok {
+    if lld_elf {
         cmd.arg("-DTSLLVM_HAS_LLD=1");
+    }
+    if lld_wasm {
+        cmd.arg("-DTSLLVM_HAS_LLD_WASM=1");
+    }
+    if lld_macho {
+        cmd.arg("-DTSLLVM_HAS_LLD_MACHO=1");
     }
     cmd.arg("cpp/backend.cpp").arg("-o").arg(&obj);
     let status = cmd.status().unwrap_or_else(|e| panic!("running {cxx}: {e}"));
@@ -102,9 +113,19 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", libdir.display());
     println!("cargo:rustc-link-lib=static=tsllvm_backend");
 
-    if lld_ok {
-        println!("cargo:rustc-cfg=tsllvm_has_lld");
-        println!("cargo:rustc-link-lib=dylib=lldELF");
+    if lld_elf || lld_wasm || lld_macho {
+        if lld_elf {
+            println!("cargo:rustc-cfg=tsllvm_has_lld");
+            println!("cargo:rustc-link-lib=dylib=lldELF");
+        }
+        if lld_wasm {
+            println!("cargo:rustc-cfg=tsllvm_has_lld_wasm");
+            println!("cargo:rustc-link-lib=dylib=lldWasm");
+        }
+        if lld_macho {
+            println!("cargo:rustc-cfg=tsllvm_has_lld_macho");
+            println!("cargo:rustc-link-lib=dylib=lldMachO");
+        }
         println!("cargo:rustc-link-lib=dylib=lldCommon");
     }
 

@@ -41,11 +41,24 @@
 #include "lld/Common/Driver.h"
 LLD_HAS_DRIVER(elf)
 #endif
+#ifdef TSLLVM_HAS_LLD_WASM
+#ifndef TSLLVM_HAS_LLD
+#include "lld/Common/Driver.h"
+#endif
+LLD_HAS_DRIVER(wasm)
+#endif
+#ifdef TSLLVM_HAS_LLD_MACHO
+#if !defined(TSLLVM_HAS_LLD) && !defined(TSLLVM_HAS_LLD_WASM)
+#include "lld/Common/Driver.h"
+#endif
+LLD_HAS_DRIVER(macho)
+#endif
 
 namespace {
 
 std::once_flag g_init_once;
 std::once_flag g_o3_opts_once;
+std::once_flag g_wasm_eh_once;
 std::mutex g_lld_mutex;
 
 void init_targets_once() {
@@ -66,6 +79,18 @@ void apply_o3_tuning_once() {
     }
     if (auto *o = opts.lookup("force-ordered-reductions")) {
       o->addOccurrence(0, "force-ordered-reductions", "true");
+    }
+  });
+}
+
+void apply_wasm_eh_once() {
+  std::call_once(g_wasm_eh_once, []() {
+    auto &opts = llvm::cl::getRegisteredOptions();
+    if (auto *o = opts.lookup("wasm-enable-eh")) {
+      o->addOccurrence(0, "wasm-enable-eh", "true");
+    }
+    if (auto *o = opts.lookup("wasm-use-legacy-eh")) {
+      o->addOccurrence(0, "wasm-use-legacy-eh", "false");
     }
   });
 }
@@ -167,6 +192,9 @@ int32_t tsllvm_compile_ir(
       ? std::string(triple_cstr)
       : llvm::sys::getDefaultTargetTriple();
   llvm::Triple triple(triple_str);
+  if (triple.isWasm()) {
+    apply_wasm_eh_once();
+  }
 
   std::string target_err;
   const llvm::Target *target = llvm::TargetRegistry::lookupTarget(triple, target_err);
@@ -317,6 +345,9 @@ int32_t tsllvm_emit_data_object(
       ? std::string(triple_cstr)
       : llvm::sys::getDefaultTargetTriple();
   llvm::Triple triple(triple_str);
+  if (triple.isWasm()) {
+    apply_wasm_eh_once();
+  }
 
   std::string target_err;
   const llvm::Target *target = llvm::TargetRegistry::lookupTarget(triple, target_err);
@@ -415,6 +446,59 @@ int32_t tsllvm_link_elf(int32_t argc, const char *const *argv, int32_t o3_extra_
   (void)argv;
   (void)o3_extra_tuning;
   set_err(err_out, "tsllvm was built without in-process LLD support");
+  return -1;
+#endif
+}
+
+// Links a WebAssembly module in-process using LLD (`wasm-ld`).
+int32_t tsllvm_link_wasm(int32_t argc, const char *const *argv, char **err_out) {
+#ifdef TSLLVM_HAS_LLD_WASM
+  init_targets_once();
+  apply_wasm_eh_once();
+  std::lock_guard<std::mutex> lock(g_lld_mutex);
+  std::string out_buf;
+  std::string err_buf;
+  llvm::raw_string_ostream out_os(out_buf);
+  llvm::raw_string_ostream err_os(err_buf);
+  llvm::ArrayRef<const char *> args(argv, static_cast<size_t>(argc));
+  lld::DriverDef drivers[] = {{lld::Wasm, &lld::wasm::link}};
+  lld::Result res = lld::lldMain(args, out_os, err_os, drivers);
+  out_os.flush();
+  err_os.flush();
+  if (res.retCode != 0) {
+    set_err(err_out, err_buf.empty() ? "lld Wasm link failed" : err_buf);
+  }
+  return res.retCode;
+#else
+  (void)argc;
+  (void)argv;
+  set_err(err_out, "tsllvm was built without in-process LLD Wasm support");
+  return -1;
+#endif
+}
+
+// Links a Mach-O executable in-process using LLD (`ld64.lld`).
+int32_t tsllvm_link_macho(int32_t argc, const char *const *argv, char **err_out) {
+#ifdef TSLLVM_HAS_LLD_MACHO
+  init_targets_once();
+  std::lock_guard<std::mutex> lock(g_lld_mutex);
+  std::string out_buf;
+  std::string err_buf;
+  llvm::raw_string_ostream out_os(out_buf);
+  llvm::raw_string_ostream err_os(err_buf);
+  llvm::ArrayRef<const char *> args(argv, static_cast<size_t>(argc));
+  lld::DriverDef drivers[] = {{lld::Darwin, &lld::macho::link}};
+  lld::Result res = lld::lldMain(args, out_os, err_os, drivers);
+  out_os.flush();
+  err_os.flush();
+  if (res.retCode != 0) {
+    set_err(err_out, err_buf.empty() ? "lld Mach-O link failed" : err_buf);
+  }
+  return res.retCode;
+#else
+  (void)argc;
+  (void)argv;
+  set_err(err_out, "tsllvm was built without in-process LLD Mach-O support");
   return -1;
 #endif
 }

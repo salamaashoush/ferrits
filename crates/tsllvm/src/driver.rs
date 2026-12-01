@@ -543,7 +543,11 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     let phase = std::env::var_os("TSLLVM_PHASES").is_some();
     let direct_cg = direct_llvm_opts(opt, lto, sanitize, debug_symbols, cflags_user, tc);
     let n_shards = if direct_cg.is_some() { shard_count_llvm(ir) } else { shard_count(ir) };
+    let t_split = std::time::Instant::now();
     let chunks = shard::split(ir, n_shards);
+    if phase {
+        eprintln!("shard ({} shards): {} ms", chunks.len(), t_split.elapsed().as_millis());
+    }
     let t_cg = std::time::Instant::now();
     let mut objects = if let Some(ref cg_opts) = direct_cg {
         program_objects_llvm(&chunks, cg_opts)
@@ -697,14 +701,13 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
         // Which flag it is follows the target rather than the host: a cross
         // build here only ever names an ELF platform, so it takes the ELF
         // spelling whichever machine asked for it.
-        .args(match (!tc.cross() && cfg!(target_os = "macos"), sanitize) {
-            (_, true) => &[][..],
-            (true, false) => &["-Wl,-dead_strip", "-Wl,-dead_strip_dylibs"][..],
-            // `noseparate-code` lets the read-only data share pages with the
-            // code instead of starting a fresh page for each, which every
-            // linker here defaults to on Linux: 8 KB of padding in a 43 KB
-            // hello world, and the same few pages in any program.
-            (false, false) => &["-Wl,--gc-sections", "-Wl,--as-needed", "-Wl,-z,noseparate-code"][..],
+        .args(match (cfg!(target_os = "macos"), tc.cross(), sanitize) {
+            (_, _, true) => &[][..],
+            (true, false, false) => &["-Wl,-dead_strip", "-Wl,-dead_strip_dylibs"][..],
+            // `zig cc`'s linker rejects `-z noseparate-code`, while native ELF
+            // linkers use it to share read-only data and code pages.
+            (_, true, false) => &["-Wl,--gc-sections", "-Wl,--as-needed"][..],
+            (false, false, false) => &["-Wl,--gc-sections", "-Wl,--as-needed", "-Wl,-z,noseparate-code"][..],
         })
         // Safe Identical Code Folding merges byte-identical drops, views,
         // thunks, and layout helpers without breaking address-taken identity.
@@ -766,6 +769,30 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     drop_scratch(&dir);
 }
 
+/// Converts a user-facing `--target` spelling (including zig glibc-version
+/// suffixes such as `aarch64-linux-gnu.2.39`) into a canonical LLVM triple.
+fn llvm_triple_for(tc: &Toolchain) -> String {
+    if let Some(w) = &tc.wasm {
+        return match (w.wasi, w.threads) {
+            (crate::target::Wasi::P1, false) => "wasm32-unknown-wasip1".into(),
+            (crate::target::Wasi::P1, true) => "wasm32-unknown-wasip1-threads".into(),
+            (crate::target::Wasi::P2, _) => "wasm32-unknown-wasip2".into(),
+            (crate::target::Wasi::P3, _) => "wasm32-unknown-wasip3".into(),
+        };
+    }
+    let Some(t) = tc.target.as_deref() else {
+        return String::new();
+    };
+    let arch = t.split('-').next().unwrap_or("");
+    if t.contains("-linux-musl") {
+        format!("{arch}-unknown-linux-musl")
+    } else if t.contains("-linux-gnu") {
+        format!("{arch}-unknown-linux-gnu")
+    } else {
+        t.to_string()
+    }
+}
+
 fn direct_llvm_opts(
     opt: &str,
     lto: Lto,
@@ -776,8 +803,6 @@ fn direct_llvm_opts(
 ) -> Option<llvm_backend::CodegenOpts> {
     if !llvm_backend::available()
         || std::env::var_os("TSLLVM_USE_CLANG").is_some()
-        || tc.cross()
-        || tc.wasm.is_some()
         || sanitize
         || debug_symbols
     {
@@ -790,18 +815,55 @@ fn direct_llvm_opts(
         Lto::Fat => llvm_backend::LtoMode::Fat,
     };
 
+    // For cross Linux builds without a local target sysroot, linking goes
+    // through `zig cc` (which may bundle an older LLVM version than host
+    // `libLLVM`): emit native ELF `.o` via in-process LLVM for `Lto::Off`, and
+    // defer LTO bitcode to `zig cc` unless our own in-process LLD will link it.
+    if tc.cross()
+        && tc.wasm.is_none()
+        && lto != Lto::Off
+        && tc.target.as_deref().and_then(llvm_backend::elf_link::discover_cross_elf_env).is_none()
+    {
+        return None;
+    }
+
+    let triple = llvm_triple_for(tc);
     let mut cpu = String::new();
     let mut features: Vec<String> = Vec::new();
-    for flag in tc.arch_flags(cflags_user) {
-        if let Some(c) = flag.strip_prefix("-march=").or_else(|| flag.strip_prefix("-mcpu=")) {
-            cpu = c.to_string();
+    if let Some(w) = &tc.wasm {
+        cpu = "generic".into();
+        features.extend(
+            [
+                "+simd128",
+                "+tail-call",
+                "+exception-handling",
+                "+bulk-memory",
+                "+sign-ext",
+                "+mutable-globals",
+                "+nontrapping-fptoint",
+                "+multivalue",
+                "+reference-types",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        );
+        if w.threads {
+            features.push("+atomics".into());
+        }
+    } else {
+        for flag in tc.arch_flags(cflags_user) {
+            if let Some(c) = flag.strip_prefix("-march=").or_else(|| flag.strip_prefix("-mcpu=")) {
+                // `Toolchain::arch_flags` uses zig underscore spelling for cross targets.
+                cpu = c.replace('_', "-");
+            }
         }
     }
+
     let mut i = 0;
     while i < cflags_user.len() {
         let f = &cflags_user[i];
         if let Some(c) = f.strip_prefix("-march=").or_else(|| f.strip_prefix("-mcpu=")) {
-            cpu = c.to_string();
+            cpu = c.replace('_', "-");
             i += 1;
         } else if f == "-Xclang"
             && cflags_user.get(i + 1).map(String::as_str) == Some("-target-feature")
@@ -811,18 +873,18 @@ fn direct_llvm_opts(
             features.push(feat.clone());
             i += 4;
         } else {
-            // Unrecognised user C/codegen flag: let clang handle it.
+            // Unrecognised user C/codegen flag: let clang/zig handle it.
             return None;
         }
     }
 
     Some(llvm_backend::CodegenOpts {
-        triple: String::new(),
+        triple,
         cpu,
         features: features.join(","),
         opt: opt_level,
         lto: lto_mode,
-        pic: true,
+        pic: tc.wasm.is_none(),
         function_sections: true,
         data_sections: true,
         o3_extra_tuning: opt == "-O3",
@@ -848,13 +910,18 @@ fn try_link_direct_lld(
     if !llvm_backend::available()
         || !llvm_backend::has_lld()
         || std::env::var_os("TSLLVM_USE_CLANG").is_some()
-        || !cfg!(target_os = "linux")
-        || tc.cross()
         || tc.wasm.is_some()
         || sanitize
         || !matches!(linker, None | Some("lld"))
-        || llvm_backend::elf_link::host_elf_env().is_none()
     {
+        return false;
+    }
+    let has_env = if let Some(t) = tc.target.as_deref() {
+        llvm_backend::elf_link::discover_cross_elf_env(t).is_some()
+    } else {
+        cfg!(target_os = "linux") && llvm_backend::elf_link::host_elf_env().is_some()
+    };
+    if !has_env {
         return false;
     }
     let Some(opt_level) = llvm_backend::OptLevel::parse(opt) else {
@@ -873,6 +940,7 @@ fn try_link_direct_lld(
     };
     let thin_cache = (lto == Lto::Thin).then(|| cache_root().join("thinlto"));
     let spec = llvm_backend::elf_link::ElfLinkSpec {
+        target_triple: tc.target.as_deref(),
         output: exe,
         objects,
         extra_inputs,
