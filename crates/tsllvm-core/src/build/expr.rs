@@ -4433,7 +4433,7 @@ impl<'a> Builder<'a> {
 
         // Strings order by content. Comparing the pointers would order them by
         // where they happen to sit in memory.
-        if lt.inner() == &Ty::Str && rt.inner() == &Ty::Str {
+        if lt.inner().is_str() && rt.inner().is_str() {
             if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
                 let c = self.rt_call("ts_str_cmp", vec![l, r], Ty::Num, Repr::Int);
                 let c = self.materialise(c, Ty::Num, Repr::Int);
@@ -4458,6 +4458,39 @@ impl<'a> Builder<'a> {
                     }
                 });
             }
+        }
+
+        // Relational comparison where either side is `unknown` / `any`:
+        // widen both operands to `unknown` and follow JS Abstract Relational Comparison.
+        if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+            && (*lt.inner() == Ty::Unknown || *rt.inner() == Ty::Unknown)
+        {
+            let (lrv, ltt, lrr) = self.convert(RValue::Use(l), lt, lr, &Ty::Unknown, Repr::F64);
+            let l = self.materialise(lrv, ltt, lrr);
+            let (rrv, rtt, rrr) = self.convert(RValue::Use(r), rt, rr, &Ty::Unknown, Repr::F64);
+            let r = self.materialise(rrv, rtt, rrr);
+            let c = self.rt_call("ts_unknown_cmp", vec![l, r], Ty::Num, Repr::Int);
+            let c = self.into_temp(c, Ty::Num, Repr::Int);
+            let rv = match op {
+                BinOp::Lt => RValue::Binary(BinOp::Eq, c, Operand::Const(Const::Int(-1))),
+                BinOp::Le => RValue::Binary(BinOp::Le, c, Operand::Const(Const::Int(0))),
+                BinOp::Gt => RValue::Binary(BinOp::Eq, c, Operand::Const(Const::Int(1))),
+                BinOp::Ge => {
+                    let eq0 = self.into_temp(
+                        RValue::Binary(BinOp::Eq, c.clone(), Operand::Const(Const::Int(0))),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let eq1 = self.into_temp(
+                        RValue::Binary(BinOp::Eq, c, Operand::Const(Const::Int(1))),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    RValue::Binary(BinOp::BitOr, eq0, eq1)
+                }
+                _ => unreachable!(),
+            };
+            return Ok((rv, Ty::Bool, Repr::Int));
         }
 
         // Views and callable ABI adapters preserve the receiver's identity.

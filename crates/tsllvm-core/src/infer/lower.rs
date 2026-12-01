@@ -464,6 +464,10 @@ impl<'a> Infer<'a> {
         matches!(self.checked().checker.view(t), checker::TypeView::Any)
     }
 
+    pub(super) fn checked_is_unknown(&mut self, t: checker::TypeId) -> bool {
+        matches!(self.checked().checker.view(t), checker::TypeView::Unknown)
+    }
+
     /// The type the check stage resolves a type reference written at `node`
     /// to, lowered: one a function body declares, or a platform one this
     /// compiler names nowhere else.

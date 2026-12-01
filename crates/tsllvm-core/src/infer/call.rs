@@ -5907,7 +5907,7 @@ impl<'a> Infer<'a> {
                         self.err(c.span, "`reduce` needs an initial value here");
                         return Ty::Error;
                     };
-                    let acc = self.accumulator(init, hint);
+                    let acc = self.reduce_accumulator(c, init, hint);
                     let hint = Ty::Fn(Arc::new(crate::ty::FnTy::new(
                         vec![acc.clone(), e, Ty::Num, third],
                         acc.clone(),
@@ -5923,7 +5923,7 @@ impl<'a> Infer<'a> {
                         self.err(c.span, "`reduceRight` needs an initial value here");
                         return Ty::Error;
                     };
-                    let acc = self.accumulator(init, hint);
+                    let acc = self.reduce_accumulator(c, init, hint);
                     let hint = Ty::Fn(Arc::new(crate::ty::FnTy::new(
                         vec![acc.clone(), e, Ty::Num, third],
                         acc.clone(),
@@ -6095,7 +6095,7 @@ impl<'a> Infer<'a> {
                         self.err(c.span, "`reduce` needs an initial value here");
                         return Ty::Error;
                     };
-                    let acc = self.tc_expr(init, None);
+                    let acc = self.reduce_accumulator(c, init, hint);
                     let hint = Ty::Fn(Arc::new(crate::ty::FnTy::new(
                         vec![acc.clone(), e, Ty::Num],
                         acc.clone(),
@@ -6133,7 +6133,7 @@ impl<'a> Infer<'a> {
                 self.err(c.span, format!("`{prop}` needs an initial value here"));
                 return Ty::Error;
             };
-            let acc = self.tc_expr(init, None);
+            let acc = self.reduce_accumulator(c, init, hint);
             let hint = Ty::Fn(Arc::new(crate::ty::FnTy::new(
                 vec![acc.clone(), e, Ty::Num],
                 acc.clone(),
@@ -8643,12 +8643,48 @@ impl<'a> Infer<'a> {
         Err(())
     }
 
-    /// What `reduce`'s accumulator is: its seed's type, or where the check
-    /// stage types the seed `any`, what the call is read as, which is where
-    /// `tsc` takes `U` from when the seed says nothing. Hono seeds a map of
-    /// parameter positions with `Object.create(null)` this way.
-    fn accumulator(&mut self, init: &'a Expression<'a>, hint: Option<&Ty>) -> Ty {
-        let seed = self.tc_expr(init, hint);
+    /// What `reduce`'s accumulator is: an explicit type argument (`reduce<U>`),
+    /// an explicit annotation on the callback's first parameter (`(a: U, ...)`),
+    /// or its seed's type (using the caller's contextual hint when `tsc` types
+    /// the seed `any`, as Hono does with `Object.create(null)`).
+    fn reduce_accumulator(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        init: &'a Expression<'a>,
+        hint: Option<&Ty>,
+    ) -> Ty {
+        let mut explicit = None;
+        if let Some(ta) = &c.type_arguments
+            && let Some(first) = ta.params.first()
+        {
+            let t = self.resolve(first);
+            if t != Ty::Error {
+                explicit = Some(t);
+            }
+        }
+        if explicit.is_none()
+            && let Some(cb) = c.arguments.first().and_then(|a| a.as_expression())
+        {
+            let first_param = match cb.without_parentheses() {
+                Expression::ArrowFunctionExpression(f) => f.params.items.first(),
+                Expression::FunctionExpression(f) => f.params.items.first(),
+                _ => None,
+            };
+            if let Some(ann) = first_param.and_then(|p| p.type_annotation.as_ref()) {
+                let t = self.resolve(&ann.type_annotation);
+                if t != Ty::Error {
+                    explicit = Some(t);
+                }
+            }
+        }
+        let target = explicit.as_ref().or(hint);
+        let seed = self.tc_expr(init, target);
+        if let Some(want) = explicit {
+            if seed != want && self.compatible(&seed, &want) {
+                return want;
+            }
+            return seed;
+        }
         match hint {
             Some(want)
                 if seed != *want

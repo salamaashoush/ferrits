@@ -57,6 +57,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_getter_only", "void", &["ptr"], Flag::COLD),
     // A property of a value `tsc` types `any`, read by name off the cell.
     rt("ts_unknown_member", "ptr", &["ptr", "ptr"], Flag::UNKNOWN),
+    // Relational comparison on `unknown`/`any` values (-1, 0, 1, or 2 if unordered).
+    rt("ts_unknown_cmp", "i32", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
     // `f!()` where `f` is not there, which node throws off the call.
     rt("ts_not_a_function", "void", &["ptr"], Flag::COLD),
     rt("ts_type_error", "void", &["ptr"], Flag::COLD),

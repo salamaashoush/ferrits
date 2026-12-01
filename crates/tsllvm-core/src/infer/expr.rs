@@ -3822,7 +3822,20 @@ impl<'a> Infer<'a> {
                 };
                 let both_numeric = numeric_orderable(&l) && numeric_orderable(&r);
                 let both_bool = l.is_bool() && r.is_bool();
-                if !both_numeric && !both_bool && (l != r || !(l == Ty::Str || l == Ty::BigInt)) {
+                let both_str = l.is_str() && r.is_str();
+                let dynamic_side = |this: &mut Self, t: &Ty, id: NodeId| {
+                    *t == Ty::Any
+                        || (*t.inner() == Ty::Unknown
+                            && this.checked_type(id).is_some_and(|ct| !this.checked_is_unknown(ct)))
+                };
+                let dynamic_orderable = (dynamic_side(self, &l, b.left.node_id())
+                    || dynamic_side(self, &r, b.right.node_id()))
+                    && l != Ty::Error
+                    && r != Ty::Error;
+                if dynamic_orderable {
+                    self.compatible(&l, &Ty::Unknown);
+                    self.compatible(&r, &Ty::Unknown);
+                } else if !both_numeric && !both_bool && !both_str && !(l == Ty::BigInt && r == Ty::BigInt) {
                     self.err(b.span, format!("cannot compare `{}` with `{}`", self.a.show(&l), self.a.show(&r)));
                 }
                 Ty::Bool
@@ -5758,10 +5771,12 @@ impl<'a> Infer<'a> {
             if let Some(name) = named {
                 return self.tc_member_of(obj.inner().clone(), &name, m.span);
             }
-            // An object literal's type read at a `string`, which `tsc` takes
-            // without an index signature and answers with what any field
-            // holds or `undefined`: `({ _: "/", "-": "+" })[m] ?? m`.
-            if let (Ty::Shape(shape), Ty::Str) = (obj.inner(), k.inner())
+            // An object literal's type read at a `string` or `number`, which `tsc`
+            // takes without an index signature and answers with what any field
+            // holds or `undefined`: `({ _: "/", "-": "+" })[m] ?? m` or
+            // `({ 400: "Bad Request" })[code]`.
+            if let Ty::Shape(shape) = obj.inner()
+                && (matches!(k.inner(), Ty::Str) || k.is_num())
                 && matches!(m.object.without_parentheses(), Expression::ObjectExpression(_))
             {
                 let fields = self.a.shapes[*shape as usize].fields.clone();
@@ -5807,6 +5822,40 @@ impl<'a> Infer<'a> {
                 );
             }
             return if self.unchecked_index { Ty::Str } else { Ty::Str.opt() };
+        }
+        // Dynamic indexing into `any` (or a type that `tsc` did not type as
+        // `unknown` and infer lowered to `Ty::Unknown`): reads the property
+        // at run time through `property_getter(&Ty::Unknown)`.
+        if *obj.inner() == Ty::Unknown
+            && (obj == Ty::Any
+                || self.checked_type(m.object.node_id()).is_some_and(|t| !self.checked_is_unknown(t)))
+        {
+            let k = self.tc_expr(&m.expression, None);
+            let key_ok = |t: &Ty| {
+                matches!(
+                    t.inner(),
+                    Ty::Str
+                        | Ty::StrLit(_)
+                        | Ty::StrSet(_)
+                        | Ty::Num
+                        | Ty::NumSet(_)
+                        | Ty::Unknown
+                        | Ty::Any
+                        | Ty::Symbol
+                        | Ty::UniqueSym(_)
+                        | Ty::Error
+                )
+            };
+            let valid_key = key_ok(&k)
+                || matches!(k.inner(), Ty::Sum(u) if self.a.sums[*u as usize].members.iter().all(&key_ok));
+            if !valid_key {
+                self.err(
+                    m.expression.span(),
+                    format!("index key must be a string, number, or symbol, found `{k}`"),
+                );
+            }
+            self.a.any_reads.insert(m.node_id());
+            return if obj == Ty::Any { Ty::Any } else { Ty::Unknown };
         }
         let idx = self.tc_expr(&m.expression, Some(&Ty::Num));
         // A key the program holds as `any` is a property key at run time,

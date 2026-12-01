@@ -1427,7 +1427,7 @@ impl<'a> Builder<'a> {
                 self.view_index_get(o, *view, key)
             } else {
                 let getter = self.property_getter(&ot)?;
-                RValue::Call { func: Callee::Static(getter), args: vec![o, key, Operand::Const(Const::Int(1))] }
+                self.user_call(getter, vec![o, key, Operand::Const(Const::Int(1))], Ty::Unknown, Repr::F64)
             };
             return Ok(self.convert(rv, Ty::Unknown, Repr::F64, &ty, repr));
         }
@@ -1898,7 +1898,7 @@ impl<'a> Builder<'a> {
                     self.view_index_get(o, *view, key)
                 } else {
                     let getter = self.property_getter(&ot)?;
-                    RValue::Call { func: Callee::Static(getter), args: vec![o, key, Operand::Const(Const::Int(1))] }
+                    self.user_call(getter, vec![o, key, Operand::Const(Const::Int(1))], Ty::Unknown, Repr::F64)
                 };
                 return Ok(self.convert(rv, Ty::Unknown, Repr::F64, &ty, repr));
             }
@@ -2149,7 +2149,12 @@ impl<'a> Builder<'a> {
             };
             if let Some((names, open)) = plan {
                 let (rv, kt, kr) = self.expr(index)?;
-                let key = self.materialise(rv, kt, kr);
+                let key = self.materialise(rv, kt.clone(), kr);
+                let key = if kt.is_str() {
+                    key
+                } else {
+                    self.to_string_op(key, &kt, kr, index.span())?
+                };
                 let output = self.temp(ty.clone(), repr);
                 let join = self.fresh();
                 for name in names {
@@ -2210,6 +2215,57 @@ impl<'a> Builder<'a> {
             let rv =
                 RValue::Call { func: Callee::Static(which.to_string()), args: vec![o, i] };
             return Ok((rv, ty, repr));
+        }
+        if *ot.inner() == Ty::Unknown {
+            let (krv, kt, kr) = self.expr(index)?;
+            let key = self.materialise(krv, kt.clone(), kr);
+            if matches!(kt.inner(), Ty::Symbol | Ty::UniqueSym(_)) {
+                let absent = self.into_temp(
+                    RValue::Binary(BinOp::Eq, o, Operand::Const(Const::Undef)),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let (bad, ok) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: absent, then: bad, else_: ok });
+                self.start(bad);
+                let sym = self.intern("Symbol");
+                let throws = self.rt_call(
+                    "ts_null_read",
+                    vec![Operand::Const(Const::Int(0)), Operand::Const(Const::Str(sym))],
+                    Ty::Void,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Eval(throws));
+                self.terminate(Term::Unreachable);
+                self.start(ok);
+                return Ok(self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &ty, repr));
+            }
+            let key = self.to_string_op(key, &kt, kr, index.span())?;
+            let absent = self.into_temp(
+                RValue::Binary(BinOp::Eq, o.clone(), Operand::Const(Const::Undef)),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let (bad, ok) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: absent, then: bad, else_: ok });
+            self.start(bad);
+            let throws = self.rt_call(
+                "ts_null_read",
+                vec![Operand::Const(Const::Int(0)), key.clone()],
+                Ty::Void,
+                Repr::Int,
+            );
+            self.emit(StmtKind::Eval(throws));
+            self.terminate(Term::Unreachable);
+            self.start(ok);
+            let getter = self.property_getter(&Ty::Unknown)?;
+            let rv = self.user_call(
+                getter,
+                vec![o, key, Operand::Const(Const::Int(1))],
+                Ty::Unknown,
+                Repr::F64,
+            );
+            return Ok(self.convert(rv, Ty::Unknown, Repr::F64, &ty, repr));
         }
         let (irv, it, ir) = self.expr(index)?;
         let num = it.is_num();

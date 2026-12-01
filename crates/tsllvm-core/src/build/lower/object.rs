@@ -425,6 +425,89 @@ impl<'a> Builder<'a> {
                     self.start(other);
                     self.terminate(Term::Return(Some(Operand::Const(Const::Undef))));
                 }
+                // A string answers with a character under an index and its
+                // UTF-16 code unit count under `length`.
+                Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
+                    let length = self.rt_call("ts_str_u16_len", vec![receiver.clone()], Ty::Num, Repr::Int);
+                    let length = self.into_temp(length, Ty::Num, Repr::Int);
+                    let index = self.rt_call("ts_index_key", vec![key.clone()], Ty::Num, Repr::Int);
+                    let index = self.into_temp(index, Ty::Num, Repr::Int);
+                    let low = self.into_temp(RValue::Binary(BinOp::Ge, index.clone(), Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+                    let high = self.into_temp(RValue::Binary(BinOp::Lt, index.clone(), length.clone()), Ty::Bool, Repr::Int);
+                    let inside = self.into_temp(RValue::Binary(BinOp::BitAnd, low, high), Ty::Bool, Repr::Int);
+                    let (at, named) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: inside, then: at, else_: named });
+                    self.start(at);
+                    self.str_index_used = true;
+                    let ch = RValue::Call { func: Callee::Static("ts.str.index.i".to_string()), args: vec![receiver, index] };
+                    let (rv, ty, repr) = self.convert(ch, Ty::Str.opt(), Repr::F64, &Ty::Unknown, Repr::F64);
+                    let result = self.materialise(rv, ty, repr);
+                    self.terminate(Term::Return(Some(result)));
+                    self.start(named);
+                    let name = Operand::Const(Const::Str(self.intern("length")));
+                    let test = self.rt_call("ts_str_eq", vec![key, name], Ty::Bool, Repr::Int);
+                    let cond = self.into_temp(test, Ty::Bool, Repr::Int);
+                    let (is, other) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond, then: is, else_: other });
+                    self.start(is);
+                    let (rv, ty, repr) = self.convert(RValue::Use(length), Ty::Num, Repr::Int, &Ty::Unknown, Repr::F64);
+                    let result = self.materialise(rv, ty, repr);
+                    self.terminate(Term::Return(Some(result)));
+                    self.start(other);
+                    self.terminate(Term::Return(Some(Operand::Const(Const::Undef))));
+                }
+                // A tuple answers with an element under a literal index and its
+                // length under `length`.
+                Ty::Tuple(items) => {
+                    let items = items.clone();
+                    let Some(&shape) = self.a.tuple_shape.get(items.as_slice()) else {
+                        return err(self.file, self.span, "unknown tuple layout");
+                    };
+                    let base = receiver.local().expect("an adapter's receiver is a local");
+                    let owner = FieldOwner::Tuple(shape);
+                    let length = self.into_temp(
+                        RValue::Load(Place::Field { base, index: items.len() as u32, owner: owner.clone() }),
+                        Ty::Num,
+                        Repr::Int,
+                    );
+                    let index = self.rt_call("ts_index_key", vec![key.clone()], Ty::Num, Repr::Int);
+                    let index = self.into_temp(index, Ty::Num, Repr::Int);
+                    let in_bounds = self.into_temp(
+                        RValue::Binary(BinOp::Lt, index.clone(), length.clone()),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let (check_idx, named) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: in_bounds, then: check_idx, else_: named });
+                    self.start(check_idx);
+                    let mut arms = Vec::with_capacity(items.len());
+                    let mut blocks = Vec::with_capacity(items.len());
+                    for (i, item_ty) in items.iter().enumerate() {
+                        let b = self.fresh();
+                        arms.push((Const::Int(i as i64), b));
+                        blocks.push((b, i, item_ty.clone()));
+                    }
+                    self.terminate(Term::Switch { scrutinee: index, arms, default: named });
+                    for (b, i, item_ty) in blocks {
+                        self.start(b);
+                        let load = RValue::Load(Place::Field { base, index: i as u32, owner: owner.clone() });
+                        let (rv, ty, repr) = self.convert(load, item_ty, Repr::F64, &Ty::Unknown, Repr::F64);
+                        let result = self.materialise(rv, ty, repr);
+                        self.terminate(Term::Return(Some(result)));
+                    }
+                    self.start(named);
+                    let name = Operand::Const(Const::Str(self.intern("length")));
+                    let test = self.rt_call("ts_str_eq", vec![key, name], Ty::Bool, Repr::Int);
+                    let cond = self.into_temp(test, Ty::Bool, Repr::Int);
+                    let (is, other) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond, then: is, else_: other });
+                    self.start(is);
+                    let (rv, ty, repr) = self.convert(RValue::Use(length), Ty::Num, Repr::Int, &Ty::Unknown, Repr::F64);
+                    let result = self.materialise(rv, ty, repr);
+                    self.terminate(Term::Return(Some(result)));
+                    self.start(other);
+                    self.terminate(Term::Return(Some(Operand::Const(Const::Undef))));
+                }
                 // A value that is one of several is asked which, and answers
                 // as that one does.
                 Ty::Sum(_) | Ty::Union(_) | Ty::Unknown => {
@@ -437,10 +520,12 @@ impl<'a> Builder<'a> {
                             return Ok((RValue::Use(out), Ty::Unknown, Repr::F64));
                         }
                         let getter = b.property_getter(&member)?;
-                        let call = RValue::Call {
-                            func: Callee::Static(getter),
-                            args: vec![held, key.clone(), Operand::Const(Const::Int(1))],
-                        };
+                        let call = b.user_call(
+                            getter,
+                            vec![held, key.clone(), Operand::Const(Const::Int(1))],
+                            Ty::Unknown,
+                            Repr::F64,
+                        );
                         Ok((call, Ty::Unknown, Repr::F64))
                     })?;
                     let result = self.materialise(rv, ty, repr);
@@ -448,16 +533,24 @@ impl<'a> Builder<'a> {
                 }
                 // Node's `TypeError`, in node's words.
                 Ty::Null | Ty::Undef | Ty::Void => {
-                    let throws = self.rt_call("ts_null_read", vec![Operand::Const(Const::Int(0)), key], Ty::Void, Repr::Int);
+                    let is_null = i64::from(*prototype.inner() == Ty::Null);
+                    let throws = self.rt_call("ts_null_read", vec![Operand::Const(Const::Int(is_null)), key], Ty::Void, Repr::Int);
                     self.emit(StmtKind::Eval(throws));
                     self.terminate(Term::Unreachable);
+                }
+                // Primitives with no own properties answer `undefined` for non-inherited keys
+                // and throw if an inherited `Object.prototype` property is requested dynamically.
+                Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::BoolLit(_) | Ty::BigInt => {
+                    let absent = self.rt_call("ts_layout_key_absent", vec![key], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(absent));
+                    self.terminate(Term::Return(Some(Operand::Const(Const::Undef))));
                 }
                 // What the runtime lays out answers a name with a method or
                 // a property of its prototype, which is not a value this
                 // entry can hand over: a run that asks one stops by name.
                 other if crate::ty::builtin(other).is_some()
                     || crate::ty::has_own_length(other)
-                    || matches!(other, Ty::Map(..) | Ty::Set(_) | Ty::Promise(_) | Ty::Date | Ty::Iter(_) | Ty::AsyncGen(_) | Ty::Num | Ty::Bool | Ty::BigInt) =>
+                    || matches!(other, Ty::Map(..) | Ty::Set(_) | Ty::Promise(_) | Ty::Date | Ty::Iter(_) | Ty::AsyncGen(_)) =>
                 {
                     let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
                     self.emit(StmtKind::Eval(refuse));

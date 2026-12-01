@@ -85,6 +85,7 @@ void tsi_shortest_digits(double x, uint64_t *significand, int32_t *exponent);
 // process's locale.
 int tsi_dec_to_double(uint64_t sig, int64_t exp10, int truncated, double *out);
 TsString *ts_num_to_str(double x);
+double ts_str_to_num(TsString *s);
 // The same, into a caller's buffer and without allocating. 32 bytes is enough
 // for every double; `JSON.stringify` writes straight into the document it is
 // building rather than through a string it would throw away.

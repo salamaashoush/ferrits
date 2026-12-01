@@ -912,6 +912,75 @@ int32_t ts_sum_eq(void *a, void *b, int64_t sa, int64_t sb, int32_t mode) {
   }
 }
 
+// Relational comparison (`<`, `<=`, `>`, `>=`) on two `unknown` values,
+// following ECMAScript Abstract Relational Comparison:
+// returns -1 (`a < b`), 0 (`a == b`), 1 (`a > b`), or 2 (unordered: NaN / undefined).
+int32_t ts_unknown_cmp(void *a, void *b);
+int32_t ts_unknown_cmp(void *a, void *b) {
+  if (!a || !b) return 2;
+  int sa = tsi_unknown_slot[(uintptr_t)a & 7];
+  int sb = tsi_unknown_slot[(uintptr_t)b & 7];
+  void *xa = (void *)((uintptr_t)a & ~(uintptr_t)7);
+  void *xb = (void *)((uintptr_t)b & ~(uintptr_t)7);
+
+  if (sa == TSI_UNK_STR && sb == TSI_UNK_STR) {
+    int32_t c = ts_str_cmp((TsString *)xa, (TsString *)xb);
+    return c < 0 ? -1 : (c > 0 ? 1 : 0);
+  }
+
+  TsBigInt *ba = NULL;
+  TsBigInt *bb = NULL;
+  if (sa == TSI_UNK_DESC) {
+    int64_t id;
+    void *held;
+    desc_parts(xa, &id, &held);
+    if (id == tsi_bigint_desc) ba = (TsBigInt *)held;
+  }
+  if (sb == TSI_UNK_DESC) {
+    int64_t id;
+    void *held;
+    desc_parts(xb, &id, &held);
+    if (id == tsi_bigint_desc) bb = (TsBigInt *)held;
+  }
+
+  if (ba && bb) {
+    int32_t c = ts_bigint_cmp(ba, bb);
+    return c < 0 ? -1 : (c > 0 ? 1 : 0);
+  }
+
+  double da = 0.0;
+  double db = 0.0;
+  if (!ba) {
+    switch (sa) {
+      case TSI_UNK_NUM: da = tsi_num_get(a); break;
+      case TSI_UNK_BOOL: da = (xa == tsi_unknown_true) ? 1.0 : 0.0; break;
+      case TSI_UNK_NULL: da = 0.0; break;
+      case TSI_UNK_STR: da = ts_str_to_num((TsString *)xa); break;
+      default: return 2;
+    }
+  }
+  if (!bb) {
+    switch (sb) {
+      case TSI_UNK_NUM: db = tsi_num_get(b); break;
+      case TSI_UNK_BOOL: db = (xb == tsi_unknown_true) ? 1.0 : 0.0; break;
+      case TSI_UNK_NULL: db = 0.0; break;
+      case TSI_UNK_STR: db = ts_str_to_num((TsString *)xb); break;
+      default: return 2;
+    }
+  }
+  if (ba) {
+    if (db != db) return 2;
+    return ts_bigint_cmp_f64(ba, db);
+  }
+  if (bb) {
+    if (da != da) return 2;
+    int32_t c = ts_bigint_cmp_f64(bb, da);
+    return c == 2 ? 2 : -c;
+  }
+  if (da != da || db != db) return 2;
+  return da < db ? -1 : (da > db ? 1 : 0);
+}
+
 // The array or the record a tagged `unknown` holds, checked to be one whose
 // slots are `unknown`s.
 //
