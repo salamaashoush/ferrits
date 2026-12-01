@@ -9,7 +9,7 @@
 
 use std::path::Path;
 
-use rustc_hash::FxHashMap as HashMap;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use llvm_backend::ir::{
     ATTR_FN_INDEX, BasicBlock, Builder, Context, FAST_MATH_ALL, Function, Global, IntPred, Linkage,
@@ -42,19 +42,22 @@ pub struct DirectInput<'a> {
 /// Checks in a fast linear scan whether every construct in `input` is supported
 /// by the direct `LLVMBuilderRef` emitter without approximation.
 pub fn can_emit_direct(input: &DirectInput<'_>) -> bool {
+    let why = std::env::var_os("TSLLVM_DIRECT_IR_WHY").is_some();
     if std::env::var_os("TSLLVM_NO_DIRECT_IR").is_some() {
         return false;
     }
     if input.has_unported_features || input.analysis.target.wasm || input.analysis.target.browser {
+        if why { eprintln!("direct_ir: has_unported_features={} wasm={} browser={}", input.has_unported_features, input.analysis.target.wasm, input.analysis.target.browser); }
         return false;
     }
     if input.bodies.is_empty() {
         return false;
     }
-    for (_, ll, zero, _) in input.global_defs {
+    for (name, ll, zero, _) in input.global_defs {
         if !matches!(*ll, "i1" | "i8" | "i16" | "i32" | "i64" | "float" | "double" | "ptr")
             || !matches!(zero.as_str(), "0" | "0.0" | "false" | "null" | "zeroinitializer")
         {
+            if why { eprintln!("direct_ir: global {name} ll={ll} zero={zero}"); }
             return false;
         }
     }
@@ -67,34 +70,37 @@ pub fn can_emit_direct(input: &DirectInput<'_>) -> bool {
             || b.env_shape.is_some()
             || b.argc.is_some()
         {
+            if why { eprintln!("direct_ir: body {} flags", b.name); }
             return false;
         }
         if !ty_supported(input.analysis, &b.ret.0) {
+            if why { eprintln!("direct_ir: body {} ret {:?}", b.name, b.ret.0); }
             return false;
         }
-        for d in &b.locals {
-            if d.boxed
-                || d.cell
-                || d.on_stack
+        for (li, d) in b.locals.iter().enumerate() {
+            if d.cell
                 || d.region.is_some()
                 || d.drop_flag.is_some()
                 || d.frozen_of.is_some()
-                || d.nonnull_elems
                 || !ty_supported(input.analysis, &d.ty)
             {
+                if why { eprintln!("direct_ir: body {} local _{li} boxed={} region={:?} drop_flag={:?} frozen={:?} ty={:?}", b.name, d.boxed, d.region, d.drop_flag, d.frozen_of, d.ty); }
                 return false;
             }
         }
         for blk in &b.blocks {
             if blk.catches {
+                if why { eprintln!("direct_ir: body {} catches", b.name); }
                 return false;
             }
             for s in &blk.stmts {
                 if !stmt_supported(input.analysis, b, &s.kind) {
+                    if why { eprintln!("direct_ir: body {} stmt {:?}", b.name, s.kind); }
                     return false;
                 }
             }
             if !term_supported(input.analysis, b, &blk.term) {
+                if why { eprintln!("direct_ir: body {} term {:?}", b.name, blk.term); }
                 return false;
             }
         }
@@ -103,10 +109,16 @@ pub fn can_emit_direct(input: &DirectInput<'_>) -> bool {
 }
 
 fn ty_supported(a: &Analysis, ty: &Ty) -> bool {
+    let mut visited = HashSet::default();
+    ty_supported_rec(a, ty, &mut visited)
+}
+
+fn ty_supported_rec(a: &Analysis, ty: &Ty, visited: &mut HashSet<FieldOwner>) -> bool {
     match ty {
         Ty::Num
         | Ty::NumSet(_)
         | Ty::Bool
+        | Ty::BoolLit(_)
         | Ty::Str
         | Ty::StrLit(_)
         | Ty::StrSet(_)
@@ -114,43 +126,43 @@ fn ty_supported(a: &Analysis, ty: &Ty) -> bool {
         | Ty::Never
         | Ty::Null
         | Ty::Undef => true,
-        Ty::Array(elem) => scalar_or_str(elem),
+        Ty::Opt(inner, _) => ty_supported_rec(a, inner, visited),
+        Ty::Array(elem) => ty_supported_rec(a, elem, visited),
         Ty::Shape(id) => {
             let Some(sh) = a.shapes.get(*id as usize) else { return false };
-            crate::infer::shape_presence_words(a, *id) == 0
-                && crate::infer::shape_order_slot(a, *id).is_none()
-                && crate::infer::shape_log(a, *id).is_none()
-                && crate::infer::shape_rest_slot(a, *id).is_none()
-                && sh.fields.iter().all(|f| scalar_or_str_or_array(&f.ty))
+            if crate::infer::shape_presence_words(a, *id) != 0
+                || crate::infer::shape_order_slot(a, *id).is_some()
+                || crate::infer::shape_log(a, *id).is_some()
+                || crate::infer::shape_rest_slot(a, *id).is_some()
+            {
+                return false;
+            }
+            if !visited.insert(FieldOwner::Shape(*id)) {
+                return true;
+            }
+            sh.fields.iter().all(|f| ty_supported_rec(a, &f.ty, visited))
         }
         Ty::Class(name) => {
             let Some(info) = a.classes.get(name) else { return false };
-            !info.polymorphic
-                && info.presence_words == 0
-                && crate::infer::Infer::native_of(a, name).is_none()
-                && info.fields.iter().all(|f| scalar_or_str_or_array(&f.ty))
+            if info.polymorphic
+                || info.presence_words != 0
+                || crate::infer::Infer::native_of(a, name).is_some()
+            {
+                return false;
+            }
+            if !visited.insert(FieldOwner::Class(name.clone())) {
+                return true;
+            }
+            info.fields.iter().all(|f| ty_supported_rec(a, &f.ty, visited))
         }
         _ => false,
-    }
-}
-
-fn scalar_or_str(ty: &Ty) -> bool {
-    matches!(
-        ty,
-        Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Void
-    )
-}
-
-fn scalar_or_str_or_array(ty: &Ty) -> bool {
-    match ty {
-        Ty::Array(e) => scalar_or_str(e),
-        other => scalar_or_str(other),
     }
 }
 
 fn place_supported(a: &Analysis, b: &Body, p: &Place) -> bool {
     match p {
         Place::Local(_) | Place::Global(_) => true,
+        Place::Cell(l) => b.locals.get(*l as usize).is_some_and(|d| d.boxed && !d.cell),
         Place::Field { owner: FieldOwner::Class(c), .. } => {
             a.classes.get(c).is_some_and(|i| !i.polymorphic && i.presence_words == 0)
         }
@@ -161,14 +173,14 @@ fn place_supported(a: &Analysis, b: &Body, p: &Place) -> bool {
                 && crate::infer::shape_rest_slot(a, *id).is_none()
         }
         Place::Index { base, index } => {
-            matches!(b.locals[*base as usize].ty.inner(), Ty::Array(e) if scalar_or_str(e))
+            matches!(b.locals[*base as usize].ty.inner(), Ty::Array(e) if ty_supported(a, e))
                 && operand_supported(a, b, index)
         }
         _ => false,
     }
 }
 
-fn const_supported(c: &Const) -> bool {
+fn const_supported(a: &Analysis, c: &Const) -> bool {
     match c {
         Const::Int(_)
         | Const::F64(_)
@@ -177,7 +189,7 @@ fn const_supported(c: &Const) -> bool {
         | Const::Null
         | Const::Undef
         | Const::Global(_) => true,
-        Const::ElemOps(t) | Const::AnyOps(t) => scalar_or_str(t),
+        Const::ElemOps(t) | Const::AnyOps(t) => ty_supported(a, t),
         _ => false,
     }
 }
@@ -185,7 +197,7 @@ fn const_supported(c: &Const) -> bool {
 fn operand_supported(a: &Analysis, b: &Body, o: &Operand) -> bool {
     match o {
         Operand::Copy(p) | Operand::Move(p) => place_supported(a, b, p),
-        Operand::Const(c) => const_supported(c),
+        Operand::Const(c) => const_supported(a, c),
     }
 }
 
@@ -200,25 +212,26 @@ fn callee_supported(c: &Callee) -> bool {
 fn rvalue_supported(a: &Analysis, b: &Body, rv: &RValue) -> bool {
     match rv {
         RValue::Len(o) => !matches!(o.place(), Some(Place::Global(_))) && operand_supported(a, b, o),
-        RValue::Use(o) | RValue::Unary(_, o) | RValue::Cast { val: o, .. } => {
+        RValue::Use(o) | RValue::Unary(_, o) | RValue::Cast { val: o, .. } | RValue::ToBits(o) => {
             operand_supported(a, b, o)
+        }
+        RValue::FromBits(o, t) | RValue::Box(o, t) | RValue::Unbox(o, t) => {
+            operand_supported(a, b, o) && ty_supported(a, t)
         }
         RValue::Load(p) => place_supported(a, b, p),
         RValue::Binary(_, l, r) => operand_supported(a, b, l) && operand_supported(a, b, r),
         RValue::Call { func, args } => {
             callee_supported(func) && args.iter().all(|arg| operand_supported(a, b, arg))
         }
-        RValue::Array { elem, items, on_stack, .. } => {
-            !*on_stack && scalar_or_str(elem) && items.iter().all(|it| operand_supported(a, b, it))
+        RValue::Array { elem, items, .. } => {
+            ty_supported(a, elem) && items.iter().all(|it| operand_supported(a, b, it))
         }
-        RValue::New { class, args, on_stack, .. } => {
-            !*on_stack
-                && ty_supported(a, &Ty::Class(class.clone()))
+        RValue::New { class, args, .. } => {
+            ty_supported(a, &Ty::Class(class.clone()))
                 && args.iter().all(|arg| operand_supported(a, b, arg))
         }
-        RValue::Object { shape, fields, spread, on_stack, .. } => {
-            !*on_stack
-                && spread.is_empty()
+        RValue::Object { shape, fields, spread, .. } => {
+            spread.is_empty()
                 && ty_supported(a, &Ty::Shape(*shape))
                 && fields.iter().all(|f| operand_supported(a, b, f))
         }
@@ -348,6 +361,8 @@ struct DirectEmitter<'a, 'ctx> {
     ts_elem_ops_ty: Type<'ctx>,
     null_blk_ty: Type<'ctx>,
     null_blk: Global<'ctx>,
+    bool_box_ty: Type<'ctx>,
+    bool_box: Global<'ctx>,
 
     str_globals: Vec<Global<'ctx>>,
     shape_tys: Vec<Type<'ctx>>,
@@ -356,9 +371,12 @@ struct DirectEmitter<'a, 'ctx> {
     fn_sigs: HashMap<String, (Function<'ctx>, Type<'ctx>, ScalarTy, Vec<ScalarTy>)>,
     rt_fns: HashMap<&'static str, (Function<'ctx>, Type<'ctx>, ScalarTy, Vec<ScalarTy>)>,
     eops_globals: HashMap<&'static str, Global<'ctx>>,
+    custom_eops: HashMap<FieldOwner, Global<'ctx>>,
     drop_helpers: HashMap<FieldOwner, Function<'ctx>>,
     pending_drops: Vec<FieldOwner>,
     target_attrs: Vec<(String, String)>,
+    cur_entry_bb: Option<BasicBlock<'ctx>>,
+    cur_bb: Option<BasicBlock<'ctx>>,
 }
 
 impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
@@ -402,6 +420,24 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
             .set_alignment(16)
             .set_initializer(ctx.const_null(null_blk_ty));
 
+        // @ts.bool.box = private unnamed_addr constant [2 x { i32, i32, i64 }]
+        let box_slot_ty = ctx.struct_ty(&[i32_t, i32_t, i64_t], false);
+        let bool_box_ty = ctx.array_ty(box_slot_ty, 2);
+        let bool_box_init = ctx.const_array(
+            box_slot_ty,
+            &[
+                ctx.const_struct(&[ctx.const_i32(0), ctx.const_i32(0), ctx.const_i64(0)], false),
+                ctx.const_struct(&[ctx.const_i32(0), ctx.const_i32(0), ctx.const_i64(1)], false),
+            ],
+        );
+        let bool_box = m
+            .add_global(bool_box_ty, "ts.bool.box")
+            .set_linkage(Linkage::Private)
+            .set_unnamed_addr(UnnamedAddr::Global)
+            .set_constant(true)
+            .set_alignment(8)
+            .set_initializer(bool_box_init);
+
         let target_attrs = parse_target_attrs(in_.target_attributes);
 
         Self {
@@ -414,6 +450,8 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
             ts_elem_ops_ty,
             null_blk_ty,
             null_blk,
+            bool_box_ty,
+            bool_box,
             str_globals: Vec::with_capacity(in_.strings.len()),
             shape_tys: Vec::with_capacity(in_.analysis.shapes.len()),
             class_tys: HashMap::default(),
@@ -421,9 +459,12 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
             fn_sigs: HashMap::default(),
             rt_fns: HashMap::default(),
             eops_globals: HashMap::default(),
+            custom_eops: HashMap::default(),
             drop_helpers: HashMap::default(),
             pending_drops: Vec::new(),
             target_attrs,
+            cur_entry_bb: None,
+            cur_bb: None,
         }
     }
 
@@ -654,11 +695,49 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
         g.as_value()
     }
 
+    fn custom_elem_ops(&mut self, owner: FieldOwner, ty: &Ty) -> Value<'ctx> {
+        if let Some(&g) = self.custom_eops.get(&owner) {
+            return g.as_value();
+        }
+        let drop_fn = self.drop_helper(&owner);
+        let (dup_fn, _, _, _) = self.get_rt("ts_obj_dup");
+        let any = rt::any_kind(ty, false);
+        let init = self.ctx.const_named_struct(
+            self.ts_elem_ops_ty,
+            &[
+                dup_fn.as_value(),
+                drop_fn.as_value(),
+                self.ctx.const_i32(any),
+                self.ctx.const_i32(0),
+                self.ctx.const_i64(0),
+                self.ctx.const_i64(-1),
+            ],
+        );
+        let name = match &owner {
+            FieldOwner::Shape(id) => format!("ts.eops.S.{id}"),
+            FieldOwner::Class(c) => format!("ts.eops.C.{c}"),
+            other => unreachable!("unsupported custom_elem_ops owner: {other:?}"),
+        };
+        let g = self
+            .m
+            .add_global(self.ts_elem_ops_ty, &name)
+            .set_linkage(Linkage::Internal)
+            .set_constant(true)
+            .set_initializer(init);
+        self.custom_eops.insert(owner, g);
+        g.as_value()
+    }
+
     fn elem_ops_val(&mut self, ty: &Ty, any_kind: bool) -> Value<'ctx> {
         if crate::own::table::runtime_counts(ty) {
+            if matches!(ty, Ty::Opt(inner, _) if crate::ty::opt_boxed(inner)) {
+                return self.get_rt_eops("@ts_elem_box");
+            }
             return match ty.inner() {
                 Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => self.get_rt_eops("@ts_elem_str"),
                 Ty::Array(_) => self.get_rt_eops("@ts_elem_array"),
+                Ty::Shape(id) => self.custom_elem_ops(FieldOwner::Shape(*id), ty),
+                Ty::Class(c) => self.custom_elem_ops(FieldOwner::Class(c.clone()), ty),
                 _ => self.ctx.const_null_ptr(),
             };
         }
@@ -669,6 +748,7 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
             3 => self.get_rt_eops("@ts_elem_f64"),
             4 => self.get_rt_eops("@ts_elem_int"),
             5 => self.get_rt_eops("@ts_elem_bool"),
+            8 => self.get_rt_eops("@ts_elem_opt_num"),
             1 => self.get_rt_eops("@ts_elem_nothing"),
             _ => self.ctx.const_null_ptr(),
         }
@@ -776,6 +856,11 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
         if !crate::own::table::runtime_counts(ty) {
             return;
         }
+        if matches!(ty, Ty::Opt(inner, _) if crate::ty::opt_boxed(inner)) {
+            let (f, ft, _, _) = self.get_rt("ts_box_drop");
+            self.b.call(ft, f.as_value(), &[val]);
+            return;
+        }
         match ty.inner() {
             Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
                 let (f, ft, _, _) = self.get_rt("ts_str_drop");
@@ -809,14 +894,20 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
             .collect();
 
         // Entry block: allocas + parameter stores + main prologue.
+        // We defer `br bb0` until after all blocks are emitted so `on_stack`
+        // allocations inside loops can safely place their allocas in `entry_bb`.
         self.b.position_at_end(entry_bb);
         let mut slots: Vec<Option<(Value<'ctx>, ScalarTy)>> = Vec::with_capacity(body.locals.len());
         for d in &body.locals {
-            if d.ty == Ty::Void {
+            if d.ty == Ty::Void && !d.boxed {
                 slots.push(None);
                 continue;
             }
-            let st = ScalarTy::from_ll(d.ty.ll_repr(d.repr));
+            let st = if d.boxed {
+                ScalarTy::Ptr
+            } else {
+                ScalarTy::from_ll(d.ty.ll_repr(d.repr))
+            };
             let alloca = self.b.alloca(st.to_llvm(self.ctx));
             slots.push(Some((alloca, st)));
         }
@@ -838,15 +929,20 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
             let nptr = self.ctx.const_null_ptr();
             self.b.call(set_err_ty, set_err.as_value(), &[z64, z64, z64, nptr, nptr, z64]);
         }
-        self.b.br(bbs[0]);
 
+        self.cur_entry_bb = Some(entry_bb);
         for (i, blk) in body.blocks.iter().enumerate() {
+            self.cur_bb = Some(bbs[i]);
             self.b.position_at_end(bbs[i]);
             for s in &blk.stmts {
                 self.emit_stmt(body, func, &slots, &s.kind);
             }
             self.emit_term(body, func, &slots, &bbs, &blk.term);
         }
+        self.cur_bb = None;
+        self.cur_entry_bb = None;
+        self.b.position_at_end(entry_bb);
+        self.b.br(bbs[0]);
     }
 
     fn emit_stmt(
@@ -869,6 +965,12 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
                 let _ = self.emit_rvalue(body, slots, rv, None);
             }
             StmtKind::Dup(o) => {
+                if let Some(Place::Local(l)) = o.place() {
+                    let d = &body.locals[*l as usize];
+                    if d.boxed || d.on_stack {
+                        return;
+                    }
+                }
                 let ty = self.operand_ty(body, o);
                 if crate::own::table::runtime_counts(&ty) {
                     let (v, _) = self.emit_operand(body, slots, o);
@@ -876,6 +978,12 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
                 }
             }
             StmtKind::Drop(o) => {
+                if let Some(Place::Local(l)) = o.place() {
+                    let d = &body.locals[*l as usize];
+                    if d.boxed || d.on_stack {
+                        return;
+                    }
+                }
                 let ty = self.operand_ty(body, o);
                 if crate::own::table::runtime_counts(&ty) {
                     let (v, _) = self.emit_operand(body, slots, o);
@@ -887,6 +995,11 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
     }
 
     fn emit_retain_in(&mut self, func: Function<'ctx>, val: Value<'ctx>, ty: &Ty) {
+        if matches!(ty, Ty::Opt(inner, _) if crate::ty::opt_boxed(inner)) {
+            let (f, ft, _, _) = self.get_rt("ts_obj_dup");
+            self.b.call(ft, f.as_value(), &[val]);
+            return;
+        }
         match ty.inner() {
             Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
                 let (f, ft, _, _) = self.get_rt("ts_str_dup");
@@ -912,6 +1025,7 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
                 self.b.store(next, rcp);
                 self.b.br(done);
                 self.b.position_at_end(done);
+                self.cur_bb = Some(done);
             }
             _ => {}
         }
@@ -1003,12 +1117,21 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
         match p {
             Place::Local(l) => {
                 let d = &body.locals[*l as usize];
+                if d.boxed {
+                    ScalarTy::Ptr
+                } else if d.ty == Ty::Void {
+                    ScalarTy::Void
+                } else {
+                    ScalarTy::from_ll(d.ty.ll_repr(d.repr))
+                }
+            }
+            Place::Cell(l) => {
+                let d = &body.locals[*l as usize];
                 if d.ty == Ty::Void { ScalarTy::Void } else { ScalarTy::from_ll(d.ty.ll_repr(d.repr)) }
             }
             Place::Global(g) => self.global_vars.get(g).map_or(ScalarTy::Ptr, |(_, st)| *st),
             Place::Field { owner, index, .. } => self.field_scalar(owner, *index),
             Place::Index { base, .. } => self.elem_scalar(body, *base),
-            _ => ScalarTy::Ptr,
         }
     }
 
@@ -1040,7 +1163,7 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
     fn operand_ty(&self, body: &Body, o: &Operand) -> Ty {
         match o {
             Operand::Copy(p) | Operand::Move(p) => match p {
-                Place::Local(l) => body.locals[*l as usize].ty.clone(),
+                Place::Local(l) | Place::Cell(l) => body.locals[*l as usize].ty.clone(),
                 Place::Global(_) => Ty::Unknown,
                 Place::Field { owner: FieldOwner::Shape(id), index, .. } => {
                     self.in_.analysis.shapes[*id as usize].fields[*index as usize].ty.clone()
@@ -1076,6 +1199,15 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
                 Some((ptr, st)) => (self.b.load(st.to_llvm(self.ctx), ptr), st),
                 None => (self.ctx.const_null_ptr(), ScalarTy::Void),
             },
+            Place::Cell(l) => {
+                let d = &body.locals[*l as usize];
+                if d.ty == Ty::Void {
+                    return (self.ctx.const_null_ptr(), ScalarTy::Ptr);
+                }
+                let st = ScalarTy::from_ll(d.ty.ll_repr(d.repr));
+                let (cell_ptr, _) = self.load_place(body, slots, &Place::Local(*l));
+                (self.b.load(st.to_llvm(self.ctx), cell_ptr), st)
+            }
             Place::Global(g) => {
                 let (gv, st) = self.global_vars[g];
                 (self.b.load(st.to_llvm(self.ctx), gv.as_value()), st)
@@ -1100,7 +1232,6 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
                 let ep = self.b.inbounds_gep(st.to_llvm(self.ctx), data, &[idx]);
                 (self.b.load(st.to_llvm(self.ctx), ep), st)
             }
-            other => unreachable!("unsupported place load in emit_ir: {other:?}"),
         }
     }
 
@@ -1117,6 +1248,10 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
                 if let Some((ptr, _)) = slots[*l as usize] {
                     self.b.store(val, ptr);
                 }
+            }
+            Place::Cell(l) => {
+                let (cell_ptr, _) = self.load_place(body, slots, &Place::Local(*l));
+                self.b.store(val, cell_ptr);
             }
             Place::Global(g) => {
                 let (gv, _) = self.global_vars[g];
@@ -1140,7 +1275,6 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
                 let ep = self.b.inbounds_gep(st.to_llvm(self.ctx), data, &[idx]);
                 self.b.store(val, ep);
             }
-            other => unreachable!("unsupported place store in emit_ir: {other:?}"),
         }
     }
 
@@ -1207,6 +1341,9 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
             (ScalarTy::I1, ScalarTy::F64) => self.b.uitofp(val, self.ctx.f64_ty()),
             (ScalarTy::I32, ScalarTy::F64) => self.b.sitofp(val, self.ctx.f64_ty()),
             (ScalarTy::F64, ScalarTy::I32) => self.b.fptosi(val, self.ctx.i32_ty()),
+            (ScalarTy::Ptr, ScalarTy::F64) => {
+                self.ctx.const_f64(f64::from_bits(crate::ty::OPT_NUM_UNDEF))
+            }
             (ScalarTy::I64, ScalarTy::I8) => self.b.trunc(val, self.ctx.i8_ty()),
             (ScalarTy::I8, ScalarTy::I64) => self.b.zext(val, self.ctx.i64_ty()),
             _ => val,
@@ -1221,6 +1358,9 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
         want: Option<ScalarTy>,
     ) -> (Value<'ctx>, ScalarTy) {
         match rv {
+            RValue::Use(Operand::Const(Const::Null)) if want == Some(ScalarTy::F64) => {
+                (self.ctx.const_f64(f64::from_bits(crate::ty::OPT_NUM_NULL)), ScalarTy::F64)
+            }
             RValue::Use(o) => self.emit_operand(body, slots, o),
             RValue::Load(p) => self.load_place(body, slots, p),
             RValue::Binary(op, l, r) => self.emit_binary(body, slots, *op, l, r),
@@ -1247,20 +1387,101 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
                     other => unreachable!("unsupported Len target in emit_ir: {other:?}"),
                 }
             }
-            RValue::Array { elem, elem_repr, items, .. } => {
+            RValue::Box(o, ty) => {
+                let (v, st) = self.emit_operand(body, slots, o);
+                if *ty == Ty::Void {
+                    return (self.ctx.const_null_ptr(), ScalarTy::Ptr);
+                }
+                if ty.is_bool() {
+                    let b = self.coerce(v, st, ScalarTy::I1);
+                    let idx = self.b.zext(b, self.ctx.i64_ty());
+                    let p = self.b.inbounds_gep(
+                        self.bool_box_ty,
+                        self.bool_box.as_value(),
+                        &[self.ctx.const_i64(0), idx, self.ctx.const_i32(2)],
+                    );
+                    return (p, ScalarTy::Ptr);
+                }
+                let d = self.coerce(v, st, ScalarTy::F64);
+                let (alloc_fn, alloc_ty, _, _) = self.get_rt("ts_alloc");
+                let p = self.b.call(alloc_ty, alloc_fn.as_value(), &[self.ctx.const_i64(8)]);
+                self.b.store(d, p);
+                (p, ScalarTy::Ptr)
+            }
+            RValue::Unbox(o, ty) => {
+                let (v, _) = self.emit_operand(body, slots, o);
+                if *ty == Ty::Void {
+                    return (self.ctx.const_null_ptr(), ScalarTy::Ptr);
+                }
+                if ty.is_bool() {
+                    let w = self.b.load(self.ctx.i64_ty(), v);
+                    return (self.b.trunc(w, self.ctx.i1_ty()), ScalarTy::I1);
+                }
+                (self.b.load(self.ctx.f64_ty(), v), ScalarTy::F64)
+            }
+            RValue::ToBits(o) => {
+                let (v, st) = self.emit_operand(body, slots, o);
+                match st {
+                    ScalarTy::F64 => (self.b.bitcast(v, self.ctx.i64_ty()), ScalarTy::I64),
+                    ScalarTy::Ptr => (self.b.ptr_to_int(v, self.ctx.i64_ty()), ScalarTy::I64),
+                    ScalarTy::I1 => (self.b.zext(v, self.ctx.i64_ty()), ScalarTy::I64),
+                    _ => (self.coerce(v, st, ScalarTy::I64), ScalarTy::I64),
+                }
+            }
+            RValue::FromBits(o, want_ty) => {
+                let (v, st) = self.emit_operand(body, slots, o);
+                let iv = self.coerce(v, st, ScalarTy::I64);
+                let target = ScalarTy::from_ll(want_ty.ll_repr(Repr::F64));
+                match target {
+                    ScalarTy::F64 => (self.b.bitcast(iv, self.ctx.f64_ty()), ScalarTy::F64),
+                    ScalarTy::Ptr => (self.b.int_to_ptr(iv, self.ctx.ptr_ty()), ScalarTy::Ptr),
+                    ScalarTy::I1 => (self.b.icmp(IntPred::Ne, iv, self.ctx.const_i64(0)), ScalarTy::I1),
+                    _ => (iv, ScalarTy::I64),
+                }
+            }
+            RValue::Array { elem, elem_repr, items, on_stack } => {
                 let (elem_size, _) = elem.layout(*elem_repr, self.in_.analysis.target);
                 let eops = self.elem_ops_val(elem, true);
-                let (new_fn, new_ty, _, _) = self.get_rt("ts_array_new");
-                let arr = self.b.call(
-                    new_ty,
-                    new_fn.as_value(),
-                    &[self.ctx.const_i64(elem_size as i64), self.ctx.const_i64(items.len() as i64), eops],
-                );
+                let st = if *elem == Ty::Void { ScalarTy::I64 } else { ScalarTy::from_ll(elem.ll_repr(*elem_repr)) };
+                let lt = st.to_llvm(self.ctx);
+                let (arr, data) = if *on_stack {
+                    let entry_bb = self.cur_entry_bb.expect("entry_bb active");
+                    let cur_bb = self.cur_bb.expect("cur_bb active");
+                    self.b.position_at_end(entry_bb);
+                    let arr = self.b.alloca(self.ts_array_ty);
+                    let data = self.b.alloca(self.ctx.array_ty(lt, items.len().max(1) as u64));
+                    let fields = [
+                        self.ctx.const_i32(0),
+                        self.ctx.const_i32(0x41), // TS_OBJ_ARRAY
+                        self.ctx.const_i64(items.len() as i64),
+                        self.ctx.const_i64(items.len() as i64),
+                        self.ctx.const_i64(elem_size as i64),
+                        data,
+                        eops,
+                        self.ctx.const_null_ptr(),
+                    ];
+                    for (i, fv) in fields.into_iter().enumerate() {
+                        let fp = self.b.struct_gep(self.ts_array_ty, arr, i as u32);
+                        self.b.store(fv, fp);
+                    }
+                    self.b.position_at_end(cur_bb);
+                    (arr, data)
+                } else {
+                    let (new_fn, new_ty, _, _) = self.get_rt("ts_array_new");
+                    let arr = self.b.call(
+                        new_ty,
+                        new_fn.as_value(),
+                        &[self.ctx.const_i64(elem_size as i64), self.ctx.const_i64(items.len() as i64), eops],
+                    );
+                    let data = if items.is_empty() {
+                        self.ctx.const_null_ptr()
+                    } else {
+                        let dp = self.b.struct_gep(self.ts_array_ty, arr, 5);
+                        self.b.load(self.ctx.ptr_ty(), dp)
+                    };
+                    (arr, data)
+                };
                 if !items.is_empty() {
-                    let dp = self.b.struct_gep(self.ts_array_ty, arr, 5);
-                    let data = self.b.load(self.ctx.ptr_ty(), dp);
-                    let st = if *elem == Ty::Void { ScalarTy::I64 } else { ScalarTy::from_ll(elem.ll_repr(*elem_repr)) };
-                    let lt = st.to_llvm(self.ctx);
                     for (i, it) in items.iter().enumerate() {
                         let (v, vst) = self.emit_operand(body, slots, it);
                         let cv = if *elem == Ty::Void { self.ctx.const_i64(0) } else { self.coerce(v, vst, st) };
@@ -1270,12 +1491,24 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
                 }
                 (arr, ScalarTy::Ptr)
             }
-            RValue::Object { shape, fields, .. } => {
+            RValue::Object { shape, fields, on_stack, .. } => {
                 let owner = FieldOwner::Shape(*shape);
-                let size = self.layout_size(&owner);
-                let (alloc_fn, alloc_ty, _, _) = self.get_rt("ts_alloc");
-                let obj = self.b.call(alloc_ty, alloc_fn.as_value(), &[self.ctx.const_i64(size as i64)]);
                 let st_ty = self.shape_tys[*shape as usize];
+                let obj = if *on_stack {
+                    let hdr_ty = self.ctx.array_ty(self.ctx.i8_ty(), 8);
+                    let blk_ty = self.ctx.struct_ty(&[hdr_ty, st_ty], false);
+                    let entry_bb = self.cur_entry_bb.expect("entry_bb active");
+                    let cur_bb = self.cur_bb.expect("cur_bb active");
+                    self.b.position_at_end(entry_bb);
+                    let raw = self.b.alloca(blk_ty);
+                    self.b.store(self.ctx.const_null(hdr_ty), raw);
+                    self.b.position_at_end(cur_bb);
+                    self.b.struct_gep(blk_ty, raw, 1)
+                } else {
+                    let size = self.layout_size(&owner);
+                    let (alloc_fn, alloc_ty, _, _) = self.get_rt("ts_alloc");
+                    self.b.call(alloc_ty, alloc_fn.as_value(), &[self.ctx.const_i64(size as i64)])
+                };
                 for (i, fop) in fields.iter().enumerate() {
                     let (v, vst) = self.emit_operand(body, slots, fop);
                     let want_st = self.field_scalar(&owner, i as u32);
@@ -1285,11 +1518,24 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
                 }
                 (obj, ScalarTy::Ptr)
             }
-            RValue::New { class, args, ctor, .. } => {
+            RValue::New { class, args, ctor, on_stack } => {
                 let owner = FieldOwner::Class(class.clone());
-                let size = self.layout_size(&owner);
-                let (alloc_fn, alloc_ty, _, _) = self.get_rt("ts_alloc");
-                let obj = self.b.call(alloc_ty, alloc_fn.as_value(), &[self.ctx.const_i64(size as i64)]);
+                let st_ty = self.class_tys[class];
+                let obj = if *on_stack {
+                    let hdr_ty = self.ctx.array_ty(self.ctx.i8_ty(), 8);
+                    let blk_ty = self.ctx.struct_ty(&[hdr_ty, st_ty], false);
+                    let entry_bb = self.cur_entry_bb.expect("entry_bb active");
+                    let cur_bb = self.cur_bb.expect("cur_bb active");
+                    self.b.position_at_end(entry_bb);
+                    let raw = self.b.alloca(blk_ty);
+                    self.b.store(self.ctx.const_null(hdr_ty), raw);
+                    self.b.position_at_end(cur_bb);
+                    self.b.struct_gep(blk_ty, raw, 1)
+                } else {
+                    let size = self.layout_size(&owner);
+                    let (alloc_fn, alloc_ty, _, _) = self.get_rt("ts_alloc");
+                    self.b.call(alloc_ty, alloc_fn.as_value(), &[self.ctx.const_i64(size as i64)])
+                };
                 if *ctor {
                     let ctor_sym = format!("ts.{class}.ctor");
                     if let Some((f, ft, _, param_sts)) = self.fn_sigs.get(&ctor_sym).cloned() {
@@ -1313,7 +1559,11 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
                     "ts_str_concat_n"
                 };
                 let arr_ty = self.ctx.array_ty(self.ctx.ptr_ty(), parts.len().max(1) as u64);
+                let entry_bb = self.cur_entry_bb.expect("entry_bb active");
+                let cur_bb = self.cur_bb.expect("cur_bb active");
+                self.b.position_at_end(entry_bb);
                 let buf = self.b.alloca(arr_ty);
+                self.b.position_at_end(cur_bb);
                 for (i, p) in parts.iter().enumerate() {
                     let (v, _) = self.emit_operand(body, slots, p);
                     let ep = self.b.inbounds_gep(self.ctx.ptr_ty(), buf, &[self.ctx.const_i64(i as i64)]);
@@ -1343,6 +1593,27 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
         }
         let (lv, lst) = self.emit_operand(body, slots, l);
         let (rv, rst) = self.emit_operand(body, slots, r);
+
+        // Optional number (`double` holding spare NaN bits) compared against
+        // `undefined` or `null` must compare bit patterns, since `fcmp oeq NaN`
+        // is always false.
+        if matches!(op, BinOp::Eq | BinOp::Ne) {
+            let absent_bits = |o: &Operand| match o {
+                Operand::Const(Const::Undef) => Some(crate::ty::OPT_NUM_UNDEF),
+                Operand::Const(Const::Null) => Some(crate::ty::OPT_NUM_NULL),
+                _ => None,
+            };
+            let pair = match (lst, rst) {
+                (ScalarTy::F64, _) => absent_bits(r).map(|bits| (lv, bits)),
+                (_, ScalarTy::F64) => absent_bits(l).map(|bits| (rv, bits)),
+                _ => None,
+            };
+            if let Some((val, bits)) = pair {
+                let raw = self.b.bitcast(val, self.ctx.i64_ty());
+                let pred = if op == BinOp::Eq { IntPred::Eq } else { IntPred::Ne };
+                return (self.b.icmp(pred, raw, self.ctx.const_i64(bits as i64)), ScalarTy::I1);
+            }
+        }
 
         // String comparisons
         let lty = self.operand_ty(body, l);
