@@ -3087,8 +3087,6 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::ParScope
         | Ty::MessagePort(..)
         | Ty::PortEvent(_)
-        | Ty::Channel(_)
-        | Ty::TracingChannel(_)
         | Ty::ReadableStream(_)
         | Ty::StreamReader(_)
         | Ty::StreamController(_)

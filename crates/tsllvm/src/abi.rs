@@ -18,7 +18,7 @@ use crate::{api, emit, fail, rt};
 ///
 /// New Node/Web/ECMA surfaces belong in TypeScript under `lib/` (`docs/design/runtime.md`),
 /// not in `runtime/*.c`. Lower this ceiling whenever a C unit is migrated to `lib/`.
-pub const MAX_RUNTIME_C_UNITS: usize = 133;
+pub const MAX_RUNTIME_C_UNITS: usize = 132;
 
 /// What the four checks agree on, for the report.
 pub struct Agreed {

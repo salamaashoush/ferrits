@@ -1691,8 +1691,6 @@ fn prune_unreachable(
                 | crate::ty::Ty::Group(e)
                 | crate::ty::Ty::AsyncLocalStorage(e)
                 | crate::ty::Ty::PortEvent(e)
-                | crate::ty::Ty::Channel(e)
-                | crate::ty::Ty::TracingChannel(e)
                 | crate::ty::Ty::Awaitable(e) => stack.push((**e).clone()),
                 crate::ty::Ty::Map(k, v)
                 | crate::ty::Ty::TransformStream(k, v)

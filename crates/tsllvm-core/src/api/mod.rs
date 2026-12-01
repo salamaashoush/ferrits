@@ -635,8 +635,6 @@ pub fn val_of(t: &Ty) -> Ty {
         // What an `AsyncLocalStorage` stores, which is the whole of what a
         // `run` takes and a `getStore` answers.
         Ty::AsyncLocalStorage(v) => (**v).clone(),
-        // What a channel publishes, which is what a subscriber is handed.
-        Ty::Channel(v) | Ty::TracingChannel(v) => (**v).clone(),
         other => elem_of(other),
     }
 }
@@ -822,10 +820,6 @@ macro_rules! t {
     // The event a port's standard listener is handed, whose `data` is what
     // the other end sent.
     ($r:expr, PortEvent) => { Ty::PortEvent(Arc::new(crate::api::sent_to($r))) };
-    // A `node:diagnostics_channel` channel of whatever the receiver carries,
-    // which is what the five a tracing channel holds are: one line each rather
-    // than a rule, the receiver being enough to say it.
-    ($r:expr, Channel<$inner:tt>) => { Ty::Channel(Arc::new(t!($r, $inner))) };
     ($r:expr, TextEncoder) => { Ty::TextEncoder };
     ($r:expr, Url) => { Ty::Url };
     ($r:expr, NumberFormat) => { Ty::NumberFormat };
@@ -1296,7 +1290,6 @@ pub static MODULE_CLASSES: &[(&str, &[&str])] = &[
     ("console", &["Console"]),
     ("crypto", &["Hash", "Hmac", "KeyObject"]),
     ("dgram", &["Socket"]),
-    ("diagnostics_channel", &["Channel"]),
     ("fs", &["Dir", "Dirent", "FSWatcher", "ReadStream", "Stats", "WriteStream"]),
     // `tsllvm:internal/http`'s, which `lib/node/http.ts` re-exports: node
     // hangs the Web socket classes on `node:http`.
@@ -1727,8 +1720,6 @@ pub fn surface_of(t: &Ty) -> Option<&'static str> {
         Ty::MessageChannel(..) => Some("MessageChannel.prototype"),
         Ty::MessagePort(..) => Some("MessagePort.prototype"),
         Ty::PortEvent(_) => Some("MessageEvent.prototype"),
-        Ty::Channel(_) => Some("Channel.prototype"),
-        Ty::TracingChannel(_) => Some("TracingChannel.prototype"),
         Ty::Set(_) => Some("Set.prototype"),
         // The iterator helpers. `next` is not one of them and is not in that
         // table: it is the one member of an iterator that is a step rather

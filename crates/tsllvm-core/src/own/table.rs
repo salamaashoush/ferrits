@@ -55,8 +55,6 @@ pub fn runtime_counts(ty: &Ty) -> bool {
             | Ty::MessageChannel(..)
             | Ty::MessagePort(..)
             | Ty::PortEvent(_)
-            | Ty::Channel(_)
-            | Ty::TracingChannel(_)
             | Ty::Dict(_)
             | Ty::Set(_)
             | Ty::Class(_)
@@ -210,11 +208,6 @@ pub fn counting_ops(ty: &Ty) -> Option<(&'static str, &'static str)> {
         // `MessagePort`s and the side cannot be told from the object.
         Ty::MessagePort(..) => Some(("ts_port_dup", "ts_port_drop")),
         Ty::PortEvent(_) => Some(("ts_event_dup", "ts_event_drop")),
-        // Both are interned and persistent, so the pair moves a count that
-        // never reaches zero. It is still a pair rather than nothing, because
-        // `--rc-check` reads what the type says a value costs.
-        Ty::Channel(_) => Some(("ts_channel_dup", "ts_channel_drop")),
-        Ty::TracingChannel(_) => Some(("ts_tracing_dup", "ts_tracing_drop")),
         Ty::Fn(_) => Some(("ts_obj_dup", "ts_closure_drop")),
         Ty::Promise(_) => Some(("ts_promise_dup", "ts_promise_drop")),
         _ => None,

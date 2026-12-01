@@ -781,14 +781,6 @@ pub enum Ty {
     /// `http.Server` with a hook on its upgrade rather than a second server,
     /// which is why it shares that type's counting pair.
     WsServer,
-    /// A `node:diagnostics_channel` channel, carrying the type of the message
-    /// it publishes: node's own declarations are generic in exactly that, and
-    /// a subscriber that is handed an `unknown` would have to narrow a value
-    /// the publisher wrote out three lines earlier.
-    Channel(Arc<Ty>),
-    /// The five channels a `tracingChannel` is, carrying the same message type
-    /// so that `channels.start` answers a `Channel` of it.
-    TracingChannel(Arc<Ty>),
     /// A `ReadableStream<T>`, which WinterTC requires and which four surfaces
     /// are defined in terms of: `Request.body` and `Response.body`, the
     /// encoding streams, `fetch`, and TC55's `Socket`.
@@ -1505,7 +1497,7 @@ impl Ty {
             Ty::Array(t) | Ty::Opt(t, _) | Ty::Dict(t) | Ty::Set(t) | Ty::Promise(t) | Ty::Iter(t)
             | Ty::ArrayMin(t, _) | Ty::RowIter(t) | Ty::PgStatement(t) | Ty::Statement(t)
             | Ty::AsyncGen(t) | Ty::AsyncLocalStorage(t)
-            | Ty::PortEvent(t) | Ty::Channel(t) | Ty::TracingChannel(t) | Ty::ReadableStream(t)
+            | Ty::PortEvent(t) | Ty::ReadableStream(t)
             | Ty::StreamReader(t) | Ty::StreamController(t) | Ty::WritableStream(t)
             | Ty::StreamWriter(t) | Ty::TransformController(t) | Ty::Awaitable(t) | Ty::Group(t) => t.any_part(f),
             Ty::Map(a, b) | Ty::Worker(a, b) | Ty::MessagePort(a, b) | Ty::MessageChannel(a, b)
@@ -1606,8 +1598,6 @@ impl Ty {
                 | Ty::PortEvent(_)
                 | Ty::MessageChannel(..)
                 | Ty::AsyncLocalStorage(_)
-                | Ty::Channel(_)
-                | Ty::TracingChannel(_)
                 | Ty::Statement(_)
                 | Ty::PgStatement(_)
                 | Ty::RowIter(_)
@@ -1907,8 +1897,6 @@ impl Ty {
             | Ty::Iter(t)
             | Ty::AsyncGen(t)
             | Ty::AsyncLocalStorage(t)
-            | Ty::Channel(t)
-            | Ty::TracingChannel(t)
             | Ty::PortEvent(t)
             | Ty::ReadableStream(t)
             | Ty::StreamReader(t)
@@ -2301,8 +2289,6 @@ impl std::fmt::Display for Ty {
             Ty::MessagePort(..) => f.write_str("MessagePort"),
             Ty::PortEvent(t) => write!(f, "MessageEvent<{t}>"),
             Ty::MessageChannel(..) => f.write_str("MessageChannel"),
-            Ty::Channel(v) => write!(f, "Channel<{v}>"),
-            Ty::TracingChannel(v) => write!(f, "TracingChannel<{v}>"),
             Ty::TextEncoder => f.write_str("TextEncoder"),
             Ty::Awaitable(t) => write!(f, "{t} | Promise<{t}>"),
             Ty::Group(t) => write!(f, "TaskGroup<{t}>"),

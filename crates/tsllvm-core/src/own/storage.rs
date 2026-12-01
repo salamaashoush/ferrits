@@ -99,10 +99,13 @@ struct Summary {
     held_by: Vec<Vec<bool>>,
     /// The answer may be argument `i` or something it holds.
     answers: Vec<bool>,
-    /// The answer may be an object the body built, which holds argument `i`
-    /// where `fresh_holds[i]`.
+    /// The answer may be an object the body built (that does not itself
+    /// escape globally), which holds argument `i` where `fresh_holds[i]`.
     fresh: bool,
     fresh_holds: Vec<bool>,
+    /// The answer may be a globally-reachable object (loaded from a global,
+    /// returned from an opaque call, or a fresh allocation that also escaped).
+    answers_out: bool,
     /// Argument `i` is left held by objects that hold each other, which can
     /// outlive any frame it is in.
     cyclic: Vec<bool>,
@@ -130,6 +133,7 @@ impl Summary {
             answers: vec![true; n],
             fresh: true,
             fresh_holds: vec![true; n],
+            answers_out: true,
             cyclic: vec![true; n],
             fills: vec![true; n],
             fills_answer: vec![true; n],
@@ -145,6 +149,7 @@ impl Summary {
             answers: vec![false; n],
             fresh: false,
             fresh_holds: vec![false; n],
+            answers_out: false,
             cyclic: vec![false; n],
             fills: vec![false; n],
             fills_answer: vec![false; n],
@@ -620,7 +625,7 @@ impl<'x> Walk<'x> {
                     for v in &vals {
                         self.leave(v);
                     }
-                    return Vec::new();
+                    return vec![Node::Out];
                 };
                 self.apply(s, &vals, at)
             }
@@ -628,22 +633,22 @@ impl<'x> Walk<'x> {
             Callee::Intrinsic(..) => Vec::new(),
             // Calling a closure keeps neither it nor what it captured: what
             // its body does with those was read where it was made. What it is
-            // handed it may keep.
+            // handed it may keep, and what it returns may be globally reachable.
             Callee::Closure(_) | Callee::Lambda { .. } => {
                 for v in &vals {
                     self.leave(v);
                 }
-                Vec::new()
+                vec![Node::Out]
             }
             Callee::Virtual { recv, .. } | Callee::Bound { witness: recv, .. } | Callee::Foreign { ptr: recv, .. } => {
                 // A body this walk cannot name: everything handed to it, the
-                // receiver included, may be kept.
+                // receiver included, may be kept, and its answer may be global.
                 let r = self.of(recv);
                 self.leave(&r);
                 for v in &vals {
                     self.leave(v);
                 }
-                Vec::new()
+                vec![Node::Out]
             }
         }
     }
@@ -674,6 +679,9 @@ impl<'x> Walk<'x> {
                 }
             }
             answer.push(at);
+        }
+        if s.answers_out {
+            answer.push(Node::Out);
         }
         // What the callee made and left in an argument: its answer where the
         // summary says so, and otherwise the rest of what it made, which the
@@ -725,12 +733,18 @@ impl<'x> Walk<'x> {
                 }
                 vec![at]
             }
-            // A container a region could hold is followed like any object
-            // the body makes; anything else a helper answers is its own.
-            // A container a region could hold is followed like any object
-            // the body makes; anything else a helper answers is its own.
+            // A container a region could hold is followed as a `Site`; any other
+            // fresh heap container returned by a runtime helper (e.g. `ts_array_slice`)
+            // is followed as a `Made` node so stores into it still propagate escape
+            // when the container itself escapes.
             Answer::Fresh if r.own.region.is_some() => vec![at],
-            Answer::Fresh => Vec::new(),
+            Answer::Fresh => {
+                let made = match at {
+                    Node::Site(b, i) => Node::Made(b, i),
+                    other => other.inside(),
+                };
+                vec![made]
+            }
         }
     }
 
@@ -1240,8 +1254,14 @@ fn summarise(body: &Body, sums: &HashMap<String, Summary>, a: &LayoutView<'_>) -
     let outliving = w.outliving(&HashSet::default());
     let mut s = Summary::empty(n);
     let made: Vec<Node> = w.made();
-    let fresh: Vec<Node> = w.answers.iter().copied().filter(|a| matches!(a, Node::Site(..))).collect();
+    let fresh: Vec<Node> = w
+        .answers
+        .iter()
+        .copied()
+        .filter(|a| matches!(a, Node::Site(..)) && !gone.contains(a))
+        .collect();
     s.fresh = !fresh.is_empty();
+    s.answers_out = w.answers.iter().any(|a| gone.contains(a));
     let ans_reach = w.reached_by(&w.answers);
     let fresh_reach = if fresh.is_empty() { HashSet::default() } else { w.reached_by(&fresh) };
     for i in 0..n {

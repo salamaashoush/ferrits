@@ -14281,10 +14281,6 @@ impl<'a> Infer<'a> {
             "AsyncLocalStorage" => {
                 return Some(Ty::AsyncLocalStorage(Arc::new(self.type_arg(span, &n, args, 0))))
             }
-            "Channel" => return Some(Ty::Channel(Arc::new(self.type_arg(span, &n, args, 0)))),
-            "TracingChannel" => {
-                return Some(Ty::TracingChannel(Arc::new(self.type_arg(span, &n, args, 0))))
-            }
             "TextDecoder" => return Some(Ty::TextDecoder),
             "TextEncoder" => return Some(Ty::TextEncoder),
             // The bytes with nothing said about how to read them, and
