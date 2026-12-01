@@ -3350,7 +3350,7 @@ impl<'a> Builder<'a> {
         &mut self, kind: crate::infer::ValueProducer, bits: Operand, ty: &Ty, repr: Repr,
         ops: impl FnOnce(&mut Self) -> Operand,
     ) -> R<Operand> {
-        let views = self.a.value_views.borrow();
+        let views = self.a.value_views.read().unwrap();
         let mut sources = std::collections::BTreeSet::from([ty.clone()]);
         loop {
             let before = sources.len();

@@ -1231,7 +1231,7 @@ impl<'a> Builder<'a> {
     /// where one may be an array of another element type, which converts
     /// what it is handed or stops (`mir::ask_widened_arrays` reads it).
     pub(in crate::build) fn widened_array(&self, base: LocalId) -> bool {
-        self.a.arrays_widened.get()
+        self.a.arrays_widened.load(std::sync::atomic::Ordering::Relaxed)
             && matches!(self.body.locals[base as usize].ty.inner(), Ty::Array(e) if **e == Ty::Unknown)
     }
 

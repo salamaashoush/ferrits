@@ -176,7 +176,7 @@ impl<'a> Builder<'a> {
         let table = self.witnesses.get_mut(symbol).expect("registered witness");
         if table.entries[entry as usize].is_some() { return; }
         table.entries[entry as usize] = Some(name.clone());
-        let answer = self.a.module_methods.borrow().get(&(module.to_string(), view, field.name.clone())).cloned();
+        let answer = self.a.module_methods.read().unwrap().get(&(module.to_string(), view, field.name.clone())).cloned();
         let Some(ret) = answer else {
             return self.refuse(format!(
                 "`{module}.{}` behind `{}` was not checked as that method, so there is no call to write for it",

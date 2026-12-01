@@ -1939,7 +1939,7 @@ impl<'a> Infer<'a> {
     /// Whether the program reads a property of a value under an `unknown` by
     /// a name it only has as it runs.
     pub(super) fn reads_described(&self) -> bool {
-        self.a.dynamic_prototypes.get() || !self.a.indexed_reads.is_empty() || !self.a.any_reads.is_empty() || !self.a.described_reads.is_empty()
+        self.a.dynamic_prototypes.load(std::sync::atomic::Ordering::Relaxed) || !self.a.indexed_reads.is_empty() || !self.a.any_reads.is_empty() || !self.a.described_reads.is_empty()
     }
 
     /// Every type a value under an `unknown` may be, each with what its
@@ -1997,7 +1997,7 @@ impl<'a> Infer<'a> {
         // behind it: every layout a value of was written into the view.
         // A wider layout held in a narrower one's slot is behind it the same
         // way, the prefix rule's pairs being (wider, narrower).
-        let sources: Vec<(u32, u32)> = self.a.view_sources.borrow().iter().copied()
+        let sources: Vec<(u32, u32)> = self.a.view_sources.read().unwrap().iter().copied()
             .chain(self.asserted_views.borrow().iter().copied())
             .chain(self.widened.borrow().iter().copied())
             .collect();
@@ -2075,7 +2075,7 @@ impl<'a> Infer<'a> {
         // And every class an instance of went into a boxed view.
         let classes: Vec<String> = {
             let boxed = self.boxed.borrow();
-            self.a.view_classes.borrow().iter()
+            self.a.view_classes.read().unwrap().iter()
                 .filter(|(_, to)| boxed.contains(&Ty::Shape(*to)) || boxed.contains(&Ty::Iface(*to)))
                 .map(|(class, _)| class.clone())
                 .collect()

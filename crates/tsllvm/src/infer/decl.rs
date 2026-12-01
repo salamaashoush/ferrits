@@ -6537,7 +6537,7 @@ impl<'a> Infer<'a> {
             collect(&f.yields, &mut seen);
         }
         for ty in &self.a.described { collect(ty, &mut seen); }
-        for (_, from, to) in self.a.value_views.borrow().iter() {
+        for (_, from, to) in self.a.value_views.read().unwrap().iter() {
             collect(from, &mut seen);
             collect(to, &mut seen);
         }

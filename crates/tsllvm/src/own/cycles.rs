@@ -53,7 +53,7 @@ use crate::rt::{Answer, Keeps};
 use crate::ty::Ty;
 
 /// The layouts a cycle can pass through, and the identifier each one carries.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Cyclic {
     /// The layout identifier written into a value's `kind` word, by layout.
     /// A layout that is not here carries none and is never walked.

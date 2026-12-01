@@ -1252,7 +1252,7 @@ impl<'a> Builder<'a> {
         // Where every record of `unknown`s is read by asking the table what
         // it holds, the table itself is narrowed rather than copied, so a
         // write or a `delete` through the typed name reaches every other.
-        if self.a.records_widened.get() && matches!(elem, Ty::Str | Ty::Num | Ty::Bool) {
+        if self.a.records_widened.load(std::sync::atomic::Ordering::Relaxed) && matches!(elem, Ty::Str | Ty::Num | Ty::Bool) {
             let ok = self.rt_call("ts_map_narrow_values", vec![record.clone(), elem_ops_operand(elem)], Ty::Bool, Repr::Int);
             let ok = self.materialise(ok, Ty::Bool, Repr::Int);
             let out = self.temp(want, Repr::F64);

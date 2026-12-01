@@ -217,7 +217,7 @@ pub fn written_name(e: &Expression<'_>) -> Option<String> {
 
 impl crate::api::Ret for RetCtx<'_, '_> {
     fn member(&self) -> &str { self.member }
-    fn require_dynamic_prototypes(&self) { self.inf.a.dynamic_prototypes.set(true); }
+    fn require_dynamic_prototypes(&self) { self.inf.a.dynamic_prototypes.store(true, std::sync::atomic::Ordering::Relaxed); }
     fn uses_view(&self, shape: u32) -> bool {
         self.inf.a.viewed.contains(&shape) || self.inf.viewed.borrow().contains(&shape)
     }
@@ -225,7 +225,7 @@ impl crate::api::Ret for RetCtx<'_, '_> {
     fn message(&self, t: &Ty) -> Result<(), String> { self.inf.sendable(t) }
     fn cloned(&self, t: &Ty) { self.inf.cloned.borrow_mut().push(t.clone()); }
     fn published(&self, t: &Ty) -> Result<(), String> {
-        self.inf.a.published.borrow_mut().insert(t.inner().clone());
+        self.inf.a.published.write().unwrap().insert(t.inner().clone());
         Ok(())
     }
     fn args(&self) -> &[Ty] {

@@ -320,7 +320,7 @@ impl<'a> Infer<'a> {
     /// names, which is what a value needs to be read through it at all.
     fn behind(&self, view: u32) -> Vec<u32> {
         let names: Vec<&str> = self.a.shapes[view as usize].fields.iter().map(|f| f.name.as_str()).collect();
-        let recorded = self.asserted_views.borrow().iter().copied().chain(self.a.view_sources.borrow().iter().copied())
+        let recorded = self.asserted_views.borrow().iter().copied().chain(self.a.view_sources.read().unwrap().iter().copied())
             .filter(|(_, to)| *to == view)
             .map(|(from, _)| from)
             .collect::<Vec<_>>();

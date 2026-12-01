@@ -940,7 +940,7 @@ impl Analysis {
     /// The subclasses whose arrays may be held as an array of `base`, which
     /// is where a store through that view has something to check.
     pub fn covariant_sources(&self, base: &str) -> Vec<String> {
-        let crossed = self.covariant.borrow();
+        let crossed = self.covariant.read().unwrap();
         let mut out: Vec<String> = crossed
             .iter()
             .map(|(_, sub)| sub.clone())
@@ -952,12 +952,12 @@ impl Analysis {
     }
 
     pub fn publish_guarded(&self, t: &Ty) -> bool {
-        if self.published.borrow().is_empty() {
+        if self.published.read().unwrap().is_empty() {
             return false;
         }
         let reach = self.published_reach.get_or_init(|| {
             let mut seen: HashSet<String> = HashSet::default();
-            let mut queue: Vec<Ty> = self.published.borrow().iter().cloned().collect();
+            let mut queue: Vec<Ty> = self.published.read().unwrap().iter().cloned().collect();
             while let Some(t) = queue.pop() {
                 let t = t.inner().clone();
                 let Some(key) = publish_key(&t) else {
@@ -1873,9 +1873,10 @@ impl Analysis {
             .iter()
             .map(|(k, v)| (k.iter().map(&map).collect(), *v))
             .collect();
-        *a.value_views.get_mut() = a.value_views.get_mut().iter()
+        let value_views = a.value_views.get_mut().unwrap();
+        *value_views = value_views.iter()
             .map(|(producer, from, to)| (*producer, map(from), map(to))).collect();
-        for answer in a.module_methods.get_mut().values_mut() {
+        for answer in a.module_methods.get_mut().unwrap().values_mut() {
             *answer = map(answer);
         }
         *self = a;
@@ -2623,38 +2624,38 @@ pub struct Analysis {
     /// `JSON.stringify` writes, which the walk of an `unknown` hands back to a
     /// writer the builder emits over them.
     pub json_described: Vec<Ty>,
-    pub dynamic_prototypes: std::cell::Cell<bool>,
-    pub value_views: std::cell::RefCell<std::collections::BTreeSet<(ValueProducer, Ty, Ty)>>,
+    pub dynamic_prototypes: std::sync::atomic::AtomicBool,
+    pub value_views: std::sync::RwLock<std::collections::BTreeSet<(ValueProducer, Ty, Ty)>>,
     /// Every type `publish` is handed, which is where the emitter writes a
     /// publication walk from and which types' stores carry the guard.
-    pub published: std::cell::RefCell<std::collections::BTreeSet<Ty>>,
+    pub published: std::sync::RwLock<std::collections::BTreeSet<Ty>>,
     /// Every array of a subclass the program hands over as an array of one of
     /// its bases, as `(base, subclass)`. The array crosses as itself, which is
     /// node's, and a store through the base's view that the subclass's array
     /// cannot hold is what `Builder::covariant_guard` stops.
-    pub covariant: std::cell::RefCell<std::collections::BTreeSet<(String, String)>>,
+    pub covariant: std::sync::RwLock<std::collections::BTreeSet<(String, String)>>,
     /// Every object type a published value can reach, by `publish_key`,
     /// settled once checking is over: a store into one carries the guard.
-    pub published_reach: std::cell::OnceCell<HashSet<String>>,
+    pub published_reach: std::sync::OnceLock<HashSet<String>>,
     /// The pairs of `value_views` that are an async generator read as one of
     /// another element: a promise's are not, though both settle through the
     /// same value slot, and only these say what a generator may be yielding.
-    pub generator_views: std::cell::RefCell<std::collections::BTreeSet<(Ty, Ty)>>,
+    pub generator_views: std::sync::RwLock<std::collections::BTreeSet<(Ty, Ty)>>,
     /// Each layout a value was made at and the layout it went into as a
     /// view: what a write through the view may land on.
-    pub view_sources: std::cell::RefCell<std::collections::BTreeSet<(u32, u32)>>,
+    pub view_sources: std::sync::RwLock<std::collections::BTreeSet<(u32, u32)>>,
     /// The same for a class whose instance went into a view, which is
     /// what a view erased into an `unknown` may hand over.
-    pub view_classes: std::cell::RefCell<std::collections::BTreeSet<(String, u32)>>,
+    pub view_classes: std::sync::RwLock<std::collections::BTreeSet<(String, u32)>>,
     /// Whether some record of a declared value type is held where a
     /// `Record<string, unknown>` is declared. A table then may not hold what
     /// that type says, so a read, a listing and a store through it ask the
     /// table; in a program that never does this they are what they were.
-    pub records_widened: std::cell::Cell<bool>,
+    pub records_widened: std::sync::atomic::AtomicBool,
     /// The same for an array: one of strings, numbers or booleans has gone
     /// into an `unknown`, so every `unknown[]` is read and written through
     /// the array (`mir::ask_widened_arrays`).
-    pub arrays_widened: std::cell::Cell<bool>,
+    pub arrays_widened: std::sync::atomic::AtomicBool,
     /// What a function of one of node's modules answers called as a method
     /// of a structural type the module was taken as, keyed by the module,
     /// the type's layout and the method's name.
@@ -2664,7 +2665,7 @@ pub struct Analysis {
     /// ask the rule again: a string literal type is erased once checking is
     /// over, and `readFile(p, encoding: "utf8")` is by then a read whose
     /// encoding is any text, which the rule refuses.
-    pub module_methods: std::cell::RefCell<std::collections::BTreeMap<(String, u32, String), Ty>>,
+    pub module_methods: std::sync::RwLock<std::collections::BTreeMap<(String, u32, String), Ty>>,
     /// Indices with interchangeable physical layouts, including each index itself.
     pub layout_twins: Vec<Vec<u32>>,
     /// Unions with no layout in common, indexed by `Ty::Sum`.
@@ -6154,19 +6155,21 @@ fn erase_literal_types(a: &mut Analysis) {
     a.described.iter_mut().for_each(erase_ty);
     a.described.sort();
     a.described.dedup();
-    *a.value_views.get_mut() = std::mem::take(a.value_views.get_mut()).into_iter()
+    let value_views = a.value_views.get_mut().unwrap();
+    *value_views = std::mem::take(value_views).into_iter()
         .map(|(producer, mut from, mut to)| {
             erase_ty(&mut from);
             erase_ty(&mut to);
             (producer, from, to)
         }).collect();
-    *a.generator_views.get_mut() = std::mem::take(a.generator_views.get_mut()).into_iter()
+    let generator_views = a.generator_views.get_mut().unwrap();
+    *generator_views = std::mem::take(generator_views).into_iter()
         .map(|(mut from, mut to)| {
             erase_ty(&mut from);
             erase_ty(&mut to);
             (from, to)
         }).collect();
-    a.module_methods.get_mut().values_mut().for_each(erase_ty);
+    a.module_methods.get_mut().unwrap().values_mut().for_each(erase_ty);
     for t in a.ty.values_mut() {
         erase_ty(t);
     }

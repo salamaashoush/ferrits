@@ -802,7 +802,7 @@ impl<'a> Builder<'a> {
     /// Whether a table read at this value type may hold another: a record
     /// of `unknown`s in a program that holds a typed record under that name.
     pub(in crate::build) fn reads_widened(&self, vty: &Ty) -> bool {
-        matches!(vty, Ty::Unknown | Ty::Any) && self.a.records_widened.get()
+        matches!(vty, Ty::Unknown | Ty::Any) && self.a.records_widened.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The helper that lists a record's values at this type.

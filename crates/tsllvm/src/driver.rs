@@ -250,7 +250,7 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
         crate::mir::clear_unreachable(body);
         crate::own::unwind::split_shared_pads(body);
     }
-    if analysis.arrays_widened.get() {
+    if analysis.arrays_widened.load(std::sync::atomic::Ordering::Relaxed) {
         all.iter_mut().for_each(crate::mir::ask_widened_arrays);
     }
     let mut program = crate::own::count::Program::new(analysis, &b.envs, &frames, &b.global_types(), &all, mutable_fields);
@@ -1853,7 +1853,7 @@ fn build_via_mir(
         eprintln!("  coro: {} ms", tc.elapsed().as_millis());
     }
     let tr = std::time::Instant::now();
-    if analysis.arrays_widened.get() {
+    if analysis.arrays_widened.load(std::sync::atomic::Ordering::Relaxed) {
         bodies.iter_mut().for_each(crate::mir::ask_widened_arrays);
     }
     let mut program = crate::own::count::Program::new(analysis, &b.envs, &frames, &b.global_types(), &bodies, mutable_fields);

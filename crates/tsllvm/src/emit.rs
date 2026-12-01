@@ -122,6 +122,19 @@ type DropDedupKey = (u64, bool, Vec<(u64, String)>);
 type FinDedupKey = (bool, u64, Vec<(u64, String)>);
 type CrelDedupKey = Vec<(u64, Option<u32>, String)>;
 
+/// Deterministic 128-bit FNV-1a digest as 32 lowercase hex digits, used for
+/// order-independent symbol naming across parallel body emitters.
+fn fnv128_hex(bytes: &[u8]) -> String {
+    const OFFSET: u128 = 0x6c62272e07bb014262b821756295c58d;
+    const PRIME: u128 = 0x0000000001000000000000000000013b;
+    let mut h = OFFSET;
+    for &b in bytes {
+        h ^= u128::from(b);
+        h = h.wrapping_mul(PRIME);
+    }
+    format!("{h:032x}")
+}
+
 pub struct Emitter<'a> {
     a: &'a Analysis,
     strings: &'a [String],
@@ -232,9 +245,9 @@ pub struct Emitter<'a> {
     /// another: a class holding an object holding a string.
     drops: std::collections::BTreeMap<String, FieldOwner>,
     /// Structural deduplication map for non-polymorphic `ts.drop.*` helpers.
-    drop_dedup: HashMap<DropDedupKey, String>,
+    drop_dedup: HashMap<DropDedupKey, (String, FieldOwner)>,
     /// Structural deduplication map for `ts.fin.*` / `ts.rfin.*` helpers.
-    fin_dedup: HashMap<FinDedupKey, String>,
+    fin_dedup: HashMap<FinDedupKey, (String, FieldOwner)>,
     finalizes: std::collections::BTreeMap<String, FieldOwner>,
     /// The region the allocation being emitted goes into, where its
     /// destination names one.
@@ -290,6 +303,15 @@ pub struct Emitter<'a> {
     /// Constants a body asked for while it was being written, which cannot go
     /// into the module text until that body is finished.
     pending_globals: Vec<String>,
+    /// Symbol-keyed deduplicated globals accumulated by parallel body workers
+    /// and flushed in deterministic sorted order after merging.
+    deferred_globals: std::collections::BTreeMap<String, String>,
+    /// True inside a parallel body-emission worker (disables mutating `tbaa`
+    /// and routes deduplicated globals through `deferred_globals`).
+    parallel_worker: bool,
+    /// TBAA names requested inside a worker that were absent from `tbaa`
+    /// (empty in normal operation; checked in debug builds).
+    missed_tbaa: BTreeSet<String>,
     /// The renaming each spread of an `ordered` layout's value hands its
     /// list over through, by its bytes, each written once.
     order_maps: HashMap<Vec<u8>, String>,
@@ -511,6 +533,9 @@ impl<'a> Emitter<'a> {
             sql_cell_tags_written: false,
             unknown_tags_written: false,
             pending_globals: Vec::new(),
+            deferred_globals: std::collections::BTreeMap::new(),
+            parallel_worker: false,
+            missed_tbaa: BTreeSet::new(),
             order_maps: HashMap::default(),
             rest_names: HashMap::default(),
             tbaa: HashMap::default(),
@@ -1027,14 +1052,39 @@ impl<'a> Emitter<'a> {
         for name in self.fn_thunks.clone() {
             m.push_str(&self.fn_thunk(&name));
         }
-        for b in bodies {
-            let text = self.function(b);
-            // A body can ask for a constant while it is being written, and the
-            // constant cannot go inside it, so it lands here.
-            for g in std::mem::take(&mut self.pending_globals) {
-                m.push_str(&g);
+        let can_parallel = bodies.len() >= 128
+            && self.a.napi_fns.is_empty()
+            && !bodies.iter().any(|b| {
+                b.blocks.iter().any(|blk| {
+                    blk.stmts.iter().any(|s| {
+                        matches!(
+                            &s.kind,
+                            StmtKind::Assign(_, RValue::FfiPool(_)) | StmtKind::Eval(RValue::FfiPool(_))
+                        )
+                    })
+                })
+            });
+        let worker_count = if can_parallel {
+            std::thread::available_parallelism().map_or(1, |n| n.get()).min(16)
+        } else {
+            1
+        };
+        if worker_count > 1 {
+            let emitted = self.emit_bodies_parallel(bodies, worker_count);
+            for def in std::mem::take(&mut self.deferred_globals).into_values() {
+                m.push_str(&def);
             }
-            m.push_str(&text);
+            m.push_str(&emitted);
+        } else {
+            for b in bodies {
+                let text = self.function(b);
+                // A body can ask for a constant while it is being written, and the
+                // constant cannot go inside it, so it lands here.
+                for g in std::mem::take(&mut self.pending_globals) {
+                    m.push_str(&g);
+                }
+                m.push_str(&text);
+            }
         }
 
         // Every coroutine frame needs its release written: the spawner hands
@@ -1420,6 +1470,439 @@ impl<'a> Emitter<'a> {
         m
     }
 
+    /// Pre-seed deduplicated drop/finalize maps and TBAA IDs deterministically,
+    /// then emit `bodies` across `worker_count` threads in LPT-balanced bins
+    /// and reassemble in exact original body order for bit-for-bit reproducibility.
+    fn emit_bodies_parallel(&mut self, bodies: &[Body], worker_count: usize) -> String {
+        self.pre_seed_dedup();
+        self.pre_seed_tbaa(bodies);
+
+        // Assign bodies to workers via deterministic LPT bin-packing by block
+        // count so a few multi-megabyte functions do not pile onto one core.
+        let mut order: Vec<(usize, usize)> = bodies
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (i, b.blocks.len().max(1)))
+            .collect();
+        order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut bins: Vec<Vec<usize>> = vec![Vec::new(); worker_count];
+        let mut loads = vec![0usize; worker_count];
+        for (idx, weight) in order {
+            let mut best = 0;
+            for w in 1..worker_count {
+                if loads[w] < loads[best] {
+                    best = w;
+                }
+            }
+            bins[best].push(idx);
+            loads[best] += weight;
+        }
+        // Keep each worker's local order deterministic (by original index).
+        for bin in &mut bins {
+            bin.sort_unstable();
+        }
+
+        let mut workers: Vec<Emitter<'a>> = (0..worker_count).map(|_| self.fork_worker()).collect();
+        let mut worker_outputs: Vec<Vec<(usize, String, Vec<Ty>)>> = vec![Vec::new(); worker_count];
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for ((worker, bin), out_slot) in workers
+                .iter_mut()
+                .zip(bins.iter())
+                .zip(worker_outputs.iter_mut())
+            {
+                handles.push(scope.spawn(move || {
+                    out_slot.reserve(bin.len());
+                    for &idx in bin {
+                        worker.clone_roots.clear();
+                        let text = worker.function(&bodies[idx]);
+                        let roots = std::mem::take(&mut worker.clone_roots);
+                        out_slot.push((idx, text, roots));
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().expect("parallel body emitter thread panicked");
+            }
+        });
+
+        let mut ordered_texts: Vec<String> = vec![String::new(); bodies.len()];
+        let mut ordered_roots: Vec<Vec<Ty>> = vec![Vec::new(); bodies.len()];
+        let mut total_bytes = 0usize;
+        for chunk in worker_outputs {
+            for (idx, text, roots) in chunk {
+                total_bytes += text.len();
+                ordered_texts[idx] = text;
+                ordered_roots[idx] = roots;
+            }
+        }
+        for roots in ordered_roots {
+            self.clone_roots.extend(roots);
+        }
+        for worker in workers {
+            self.merge_worker(worker);
+        }
+        debug_assert!(
+            self.missed_tbaa.is_empty(),
+            "parallel emit missed TBAA names: {:?}",
+            self.missed_tbaa
+        );
+
+        let mut combined = String::with_capacity(total_bytes);
+        for text in ordered_texts {
+            combined.push_str(&text);
+        }
+        combined
+    }
+
+    fn pre_seed_dedup(&mut self) {
+        let mut owners: Vec<FieldOwner> = Vec::with_capacity(
+            self.a.shapes.len() + self.a.class_order.len() + self.envs.len() + 16,
+        );
+        for i in 0..self.a.shapes.len() as u32 {
+            owners.push(FieldOwner::Shape(i));
+        }
+        for (i, _) in tuple_layouts(self.a) {
+            owners.push(FieldOwner::Tuple(i));
+        }
+        for c in &self.a.class_order {
+            owners.push(FieldOwner::Class(c.clone()));
+        }
+        for i in 0..self.envs.len() as u32 {
+            owners.push(FieldOwner::Env(i));
+        }
+        for raw in owners {
+            let owner = self.representative(&raw);
+            if let Some(key) = self.drop_dedup_key(&owner) {
+                self.drop_dedup
+                    .entry(key)
+                    .or_insert_with(|| (drop_symbol(&owner), owner.clone()));
+            }
+            if !self.layout_fields(&owner).0.is_empty()
+                && let Some(key) = self.fin_dedup_key(&owner, true)
+            {
+                self.fin_dedup.entry(key).or_insert_with(|| {
+                    (
+                        finalize_symbol(&owner).replacen("ts.fin.", "ts.rfin.", 1),
+                        owner.clone(),
+                    )
+                });
+            }
+            if let Some(key) = self.fin_dedup_key(&owner, false) {
+                self.fin_dedup
+                    .entry(key)
+                    .or_insert_with(|| (finalize_symbol(&owner), owner.clone()));
+            }
+        }
+    }
+
+    fn pre_seed_tbaa(&mut self, bodies: &[Body]) {
+        let mut names = BTreeSet::new();
+        for fixed in [
+            "ts.elem.view",
+            "ts.elem.i1",
+            "ts.elem.i8",
+            "ts.elem.i16",
+            "ts.elem.i32",
+            "ts.elem.i64",
+            "ts.elem.float",
+            "ts.elem.double",
+            "ts.elem.ptr",
+            "ts.array.header",
+            "ts.native.ext",
+            "ts.wasm.header",
+        ] {
+            names.insert(fixed.to_string());
+        }
+        for slot in 0..6u32 {
+            names.insert(format!("ts.closure.{slot}"));
+        }
+        for c in &self.a.class_order {
+            if self.live(c) {
+                names.insert(format!("ts.vtable.{c}"));
+            }
+        }
+        let add_owner_all = |owner: &FieldOwner, out: &mut BTreeSet<String>| match owner {
+            FieldOwner::Class(c) => {
+                if let Some(info) = self.a.classes.get(c) {
+                    let total = info.fields.len() as u32 + info.presence_words;
+                    for i in 0..total {
+                        out.insert(self.field_tbaa_name(owner, i));
+                    }
+                }
+            }
+            FieldOwner::Shape(id) | FieldOwner::Tuple(id) => {
+                if let Some(sh) = self.a.shapes.get(*id as usize) {
+                    let words = crate::infer::shape_presence_words(self.a, *id);
+                    let total = sh.fields.len() as u32 + words + 2;
+                    for i in 0..total {
+                        out.insert(self.field_tbaa_name(owner, i));
+                    }
+                }
+            }
+            FieldOwner::Env(id) => {
+                if let Some(env) = self.envs.get(*id as usize) {
+                    for i in 0..env.len() as u32 {
+                        out.insert(self.field_tbaa_name(owner, i));
+                    }
+                }
+            }
+            FieldOwner::Frame(id) => {
+                if let Some(fr) = self.frames.get(*id as usize) {
+                    for i in 0..fr.len() as u32 {
+                        out.insert(self.field_tbaa_name(owner, i));
+                    }
+                }
+            }
+            FieldOwner::Cell(_) => {
+                out.insert(self.field_tbaa_name(owner, 0));
+            }
+            FieldOwner::Closure | FieldOwner::Union(_) | FieldOwner::Sum(_) | FieldOwner::Unknown => {}
+        };
+        let visit_place = |p: &Place, b: &Body, out: &mut BTreeSet<String>| match p {
+            Place::Field { owner, index, .. } => {
+                out.insert(self.field_tbaa_name(owner, *index));
+            }
+            Place::Cell(l) => {
+                let ty = &b.locals[*l as usize].ty;
+                out.insert(self.field_tbaa_name(&FieldOwner::Cell(ty.clone()), 0));
+            }
+            _ => {}
+        };
+        let visit_op = |o: &Operand, b: &Body, out: &mut BTreeSet<String>| {
+            if let Some(p) = o.place() {
+                visit_place(p, b, out);
+            }
+        };
+        for b in bodies {
+            for d in &b.locals {
+                if d.boxed {
+                    names.insert(self.field_tbaa_name(&FieldOwner::Cell(d.ty.clone()), 0));
+                }
+            }
+            for blk in &b.blocks {
+                for s in &blk.stmts {
+                    match &s.kind {
+                        StmtKind::Assign(p, rv) => {
+                            visit_place(p, b, &mut names);
+                            match rv {
+                                RValue::Load(src) => visit_place(src, b, &mut names),
+                                RValue::Use(o) | RValue::Unary(_, o) | RValue::Cast { val: o, .. } | RValue::Len(o) => {
+                                    visit_op(o, b, &mut names);
+                                }
+                                RValue::Binary(_, l, r) => {
+                                    visit_op(l, b, &mut names);
+                                    visit_op(r, b, &mut names);
+                                }
+                                RValue::Object { shape, fields, .. } => {
+                                    add_owner_all(&FieldOwner::Shape(*shape), &mut names);
+                                    for f in fields {
+                                        visit_op(f, b, &mut names);
+                                    }
+                                }
+                                RValue::New { class, args, .. } => {
+                                    add_owner_all(&FieldOwner::Class(class.clone()), &mut names);
+                                    for a in args {
+                                        visit_op(a, b, &mut names);
+                                    }
+                                }
+                                RValue::Closure { env_shape, env, .. } => {
+                                    add_owner_all(&FieldOwner::Env(*env_shape), &mut names);
+                                    for e in env {
+                                        visit_op(e, b, &mut names);
+                                    }
+                                }
+                                RValue::Call { args, .. } | RValue::Array { items: args, .. } => {
+                                    for a in args {
+                                        visit_op(a, b, &mut names);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        StmtKind::Eval(RValue::Call { args, .. }) => {
+                            for a in args {
+                                visit_op(a, b, &mut names);
+                            }
+                        }
+                        StmtKind::Dup(o) | StmtKind::Drop(o) => visit_op(o, b, &mut names),
+                        _ => {}
+                    }
+                }
+                if let Term::Call { dest, args, .. } = &blk.term {
+                    if let Some(p) = dest {
+                        visit_place(p, b, &mut names);
+                    }
+                    for a in args {
+                        visit_op(a, b, &mut names);
+                    }
+                }
+            }
+        }
+        // Also cover frame fields for coroutines.
+        for i in 0..self.frames.len() as u32 {
+            add_owner_all(&FieldOwner::Frame(i), &mut names);
+        }
+        for name in names {
+            let next = self.tbaa.len() as u32;
+            self.tbaa.entry(name).or_insert(next);
+        }
+    }
+
+    fn fork_worker(&self) -> Emitter<'a> {
+        Emitter {
+            a: self.a,
+            strings: self.strings,
+            out: String::new(),
+            body: String::new(),
+            tmp: 0,
+            used_rt: BTreeSet::new(),
+            function_properties: self.function_properties,
+            drains_loop: self.drains_loop,
+            sets_exit_code: self.sets_exit_code,
+            builds_unknown: self.builds_unknown,
+            drains_port: self.drains_port,
+            starts_worker_by_value: self.starts_worker_by_value,
+            builds_sql_cell: self.builds_sql_cell,
+            ffi_pools: std::collections::HashMap::new(),
+            sql_cell_tags_written: self.sql_cell_tags_written,
+            unknown_tags_written: self.unknown_tags_written,
+            globals: String::new(),
+            static_closures: BTreeSet::new(),
+            intrinsics: BTreeSet::new(),
+            word_division_used: false,
+            envs: self.envs.clone(),
+            target_attributes: self.target_attributes.clone(),
+            env_representative: self.env_representative.clone(),
+            frames: self.frames.clone(),
+            fn_thunks: BTreeSet::new(),
+            fn_meta: Vec::new(),
+            cyclic: self.cyclic.clone(),
+            witnesses: self.witnesses.clone(),
+            views: self.views.clone(),
+            recasts: self.recasts.clone(),
+            live_classes: self.live_classes.clone(),
+            live_bodies: self.live_bodies.clone(),
+            live_builtins: self.live_builtins.clone(),
+            live_descs: self.live_descs.clone(),
+            compact_rc: false,
+            vdrops: BTreeSet::new(),
+            desc_types: self.desc_types.clone(),
+            desc_tests: BTreeSet::new(),
+            static_strings: std::collections::BTreeMap::new(),
+            fast_math: self.fast_math,
+            drops: std::collections::BTreeMap::new(),
+            drop_dedup: self.drop_dedup.clone(),
+            fin_dedup: self.fin_dedup.clone(),
+            finalizes: std::collections::BTreeMap::new(),
+            into_region: None,
+            region_closed: false,
+            cells: std::collections::BTreeMap::new(),
+            clones: std::collections::BTreeMap::new(),
+            clone_roots: Vec::new(),
+            clone_exacts: std::collections::BTreeMap::new(),
+            unknown_roots: Vec::new(),
+            memo_free: std::collections::HashSet::new(),
+            shares: std::collections::BTreeMap::new(),
+            publishes: std::collections::BTreeMap::new(),
+            publish_exacts: std::collections::BTreeMap::new(),
+            publish_refusals: std::collections::BTreeMap::new(),
+            retains: std::collections::BTreeMap::new(),
+            rc_check: self.rc_check,
+            used_str_index: self.used_str_index,
+            used_str_char_code_at: self.used_str_char_code_at,
+            union_tables: std::collections::BTreeSet::new(),
+            pending_globals: Vec::new(),
+            deferred_globals: std::collections::BTreeMap::new(),
+            parallel_worker: true,
+            missed_tbaa: BTreeSet::new(),
+            order_maps: HashMap::default(),
+            rest_names: HashMap::default(),
+            tbaa: self.tbaa.clone(),
+            bigint_slots: std::collections::BTreeSet::new(),
+            intl_slots: std::collections::BTreeSet::new(),
+            rt_eops_used: std::collections::BTreeSet::new(),
+            frame_allocas: Vec::new(),
+            integer_storage: Vec::new(),
+            integer_returns: self.integer_returns.clone(),
+            frozen_payloads: HashSet::default(),
+            eops: std::collections::BTreeMap::new(),
+            value_ops: std::collections::BTreeMap::new(),
+            global_ll: self.global_ll.clone(),
+            thread_globals: self.thread_globals.clone(),
+            lands_in: None,
+            invoke: None,
+            has_pads: false,
+            personality_used: false,
+            fast_pads: std::collections::BTreeSet::new(),
+            direct_throw_used: false,
+            exc_known: None,
+            unwinding: self.unwinding.clone(),
+            narrow: self.narrow.clone(),
+            unwind_attr_used: false,
+            browser_turn_used: false,
+            wasm_ir: String::new(),
+            wasm_inits: self.wasm_inits.clone(),
+            wasm_unwinding: Vec::new(),
+            napi_inits: self.napi_inits.clone(),
+            napi_unwinding: Vec::new(),
+            napi_keys: HashMap::default(),
+            napi_settles: HashMap::default(),
+            napi_callbacks: HashMap::default(),
+            napi_mark: "%mark".to_string(),
+        }
+    }
+
+    fn merge_worker(&mut self, w: Emitter<'a>) {
+        debug_assert!(
+            w.pending_globals.is_empty(),
+            "parallel worker leaked non-deferred pending_globals: {:?}",
+            w.pending_globals
+        );
+        self.used_rt.extend(w.used_rt);
+        self.static_closures.extend(w.static_closures);
+        self.intrinsics.extend(w.intrinsics);
+        self.word_division_used |= w.word_division_used;
+        self.vdrops.extend(w.vdrops);
+        self.desc_tests.extend(w.desc_tests);
+        self.static_strings.extend(w.static_strings);
+        self.drops.extend(w.drops);
+        self.finalizes.extend(w.finalizes);
+        self.cells.extend(w.cells);
+        self.clones.extend(w.clones);
+        self.clone_exacts.extend(w.clone_exacts);
+        self.shares.extend(w.shares);
+        self.publishes.extend(w.publishes);
+        self.publish_exacts.extend(w.publish_exacts);
+        self.publish_refusals.extend(w.publish_refusals);
+        self.retains.extend(w.retains);
+        self.union_tables.extend(w.union_tables);
+        self.order_maps.extend(w.order_maps);
+        self.rest_names.extend(w.rest_names);
+        self.bigint_slots.extend(w.bigint_slots);
+        self.intl_slots.extend(w.intl_slots);
+        self.rt_eops_used.extend(w.rt_eops_used);
+        self.eops.extend(w.eops);
+        self.value_ops.extend(w.value_ops);
+        self.personality_used |= w.personality_used;
+        self.direct_throw_used |= w.direct_throw_used;
+        self.unwind_attr_used |= w.unwind_attr_used;
+        self.browser_turn_used |= w.browser_turn_used;
+        self.sql_cell_tags_written |= w.sql_cell_tags_written;
+        self.unknown_tags_written |= w.unknown_tags_written;
+        self.deferred_globals.extend(w.deferred_globals);
+        self.missed_tbaa.extend(w.missed_tbaa);
+    }
+
+    fn emit_deferred_or_pending(&mut self, key: String, def: String) {
+        if self.parallel_worker {
+            self.deferred_globals.entry(key).or_insert(def);
+        } else {
+            self.pending_globals.push(def);
+        }
+    }
+
     // ---------------------------------------------------------- function
 
     fn function(&mut self, b: &Body) -> String {
@@ -1580,7 +2063,7 @@ impl<'a> Emitter<'a> {
                 let mut rows = Vec::new();
                 for (i, (key, file)) in self.a.worklet_modules.clone().into_iter().enumerate() {
                     let symbol = format!("ts.worklet.key.{i}");
-                    self.pending_globals.push(Self::napi_cstr(&symbol, &key));
+                    self.emit_deferred_or_pending(format!("@{symbol}"), Self::napi_cstr(&symbol, &key));
                     rows.push(format!(
                         "{{ ptr, ptr, ptr }} {{ ptr @{symbol}, ptr @{}, ptr @{} }}",
                         crate::build::worker_body_name(file),
@@ -1588,10 +2071,13 @@ impl<'a> Emitter<'a> {
                     ));
                 }
                 let count = rows.len();
-                self.pending_globals.push(format!(
-                    "@ts.worklet.modules = private constant [{count} x {{ ptr, ptr, ptr }}] [{}]\n",
-                    rows.join(", ")
-                ));
+                self.emit_deferred_or_pending(
+                    "@ts.worklet.modules".to_string(),
+                    format!(
+                        "@ts.worklet.modules = private constant [{count} x {{ ptr, ptr, ptr }}] [{}]\n",
+                        rows.join(", ")
+                    ),
+                );
                 self.rt_used("ts_set_worklet_modules");
                 let _ = writeln!(entry, "  call void @ts_set_worklet_modules(ptr @ts.worklet.modules, i64 {count})");
             }
@@ -1601,7 +2087,7 @@ impl<'a> Emitter<'a> {
                 let mut rows = Vec::new();
                 for (i, (path, file)) in self.a.worker_files.clone().into_iter().enumerate() {
                     let symbol = format!("ts.worker.file.{i}");
-                    self.pending_globals.push(Self::napi_cstr(&symbol, &path));
+                    self.emit_deferred_or_pending(format!("@{symbol}"), Self::napi_cstr(&symbol, &path));
                     rows.push(format!(
                         "{{ ptr, ptr, ptr }} {{ ptr @{symbol}, ptr @{}, ptr @{} }}",
                         crate::build::worker_body_name(file),
@@ -1609,10 +2095,13 @@ impl<'a> Emitter<'a> {
                     ));
                 }
                 let count = rows.len();
-                self.pending_globals.push(format!(
-                    "@ts.worker.files = private constant [{count} x {{ ptr, ptr, ptr }}] [{}]\n",
-                    rows.join(", ")
-                ));
+                self.emit_deferred_or_pending(
+                    "@ts.worker.files".to_string(),
+                    format!(
+                        "@ts.worker.files = private constant [{count} x {{ ptr, ptr, ptr }}] [{}]\n",
+                        rows.join(", ")
+                    ),
+                );
                 self.rt_used("ts_set_worker_files");
                 let _ = writeln!(entry, "  call void @ts_set_worker_files(ptr @ts.worker.files, i64 {count})");
             }
@@ -1634,11 +2123,14 @@ impl<'a> Emitter<'a> {
                     let size = self.class_size(name);
                     let kind = self.kind_word(&FieldOwner::Class(name.clone())).unwrap_or(0);
                     let symbol = format!("ts.error.name.{name}");
-                    self.pending_globals.push(Self::napi_cstr(&symbol, name));
+                    self.emit_deferred_or_pending(format!("@{symbol}"), Self::napi_cstr(&symbol, name));
                     layouts.push(format!("{{ ptr, i64, ptr, i64 }} {{ ptr @{symbol}, i64 {size}, ptr @vt.{name}, i64 {kind} }}"));
                 }
                 let count = layouts.len();
-                self.pending_globals.push(format!("@ts.error.layouts = private constant [{count} x {{ ptr, i64, ptr, i64 }}] [{}]\n", layouts.join(", ")));
+                self.emit_deferred_or_pending(
+                    "@ts.error.layouts".to_string(),
+                    format!("@ts.error.layouts = private constant [{count} x {{ ptr, i64, ptr, i64 }}] [{}]\n", layouts.join(", ")),
+                );
                 self.rt_used("ts_set_named_error_layouts");
                 let _ = writeln!(entry, "  call void @ts_set_named_error_layouts(ptr @ts.error.layouts, i64 {count})");
             }
@@ -1668,7 +2160,10 @@ impl<'a> Emitter<'a> {
                     .map(|(index, _)| format!("i64 {}", offsets[bias + index]))
                     .collect();
                 if !at.is_empty() {
-                    self.pending_globals.push(format!("@ts.error.absent = private constant [{} x i64] [{}]\n", at.len(), at.join(", ")));
+                    self.emit_deferred_or_pending(
+                        "@ts.error.absent".to_string(),
+                        format!("@ts.error.absent = private constant [{} x i64] [{}]\n", at.len(), at.join(", ")),
+                    );
                     self.rt_used("ts_set_error_absent");
                     let _ = writeln!(entry, "  call void @ts_set_error_absent(ptr @ts.error.absent, i64 {})", at.len());
                 }
@@ -1705,8 +2200,14 @@ impl<'a> Emitter<'a> {
                         (format!("i64 {}", offsets[bias + index]), format!("i64 {}", i64::from(cell)))
                     })
                     .unzip();
-                self.pending_globals.push(format!("@ts.errno.fields = private constant [{} x i64] [{}]\n", at.len(), at.join(", ")));
-                self.pending_globals.push(format!("@ts.errno.cells = private constant [{} x i64] [{}]\n", cells.len(), cells.join(", ")));
+                self.emit_deferred_or_pending(
+                    "@ts.errno.fields".to_string(),
+                    format!("@ts.errno.fields = private constant [{} x i64] [{}]\n", at.len(), at.join(", ")),
+                );
+                self.emit_deferred_or_pending(
+                    "@ts.errno.cells".to_string(),
+                    format!("@ts.errno.cells = private constant [{} x i64] [{}]\n", cells.len(), cells.join(", ")),
+                );
                 self.rt_used("ts_set_errno_fields");
                 let _ = writeln!(entry, "  call void @ts_set_errno_fields(ptr @ts.errno.fields, ptr @ts.errno.cells, i64 {})", at.len());
             }
@@ -2569,6 +3070,15 @@ impl<'a> Emitter<'a> {
     /// of one layout. Two names that differ cannot alias, which is true here
     /// because the subset has no way to make a pointer that is both.
     fn tbaa(&mut self, name: &str) -> String {
+        if self.parallel_worker {
+            return match self.tbaa.get(name) {
+                Some(&n) => format!(", !tbaa !{}", tbaa_tag(n)),
+                None => {
+                    self.missed_tbaa.insert(name.to_string());
+                    String::new()
+                }
+            };
+        }
         let next = self.tbaa.len() as u32;
         let n = *self.tbaa.entry(name.to_string()).or_insert(next);
         format!(", !tbaa !{}", tbaa_tag(n))
@@ -2597,8 +3107,8 @@ impl<'a> Emitter<'a> {
         self.tbaa(&format!("ts.elem.{ll}"))
     }
 
-    fn field_tbaa(&mut self, owner: &FieldOwner, index: u32) -> String {
-        let name = match owner {
+    fn field_tbaa_name(&self, owner: &FieldOwner, index: u32) -> String {
+        match owner {
             // The declaring class names the set, not the static type at the
             // access. A derived instance *is* a base instance: `this.name`
             // inside `Circle` and `s.name` through a `Shape` are the same
@@ -2634,7 +3144,11 @@ impl<'a> Emitter<'a> {
             | FieldOwner::Unknown => {
                 unreachable!("a union has no field layout")
             }
-        };
+        }
+    }
+
+    fn field_tbaa(&mut self, owner: &FieldOwner, index: u32) -> String {
+        let name = self.field_tbaa_name(owner, index);
         self.tbaa(&name)
     }
 
@@ -2703,7 +3217,7 @@ impl<'a> Emitter<'a> {
             return self.elem_ops_symbol(value);
         }
         if let Some(symbol) = self.value_ops.get(value) { return format!("@{symbol}"); }
-        let symbol = format!("ts.vops.{}", self.value_ops.len());
+        let symbol = format!("ts.vops.{}", fnv128_hex(format!("{value:?}").as_bytes()));
         self.value_ops.insert(value.clone(), symbol.clone());
         self.eops.insert(symbol.clone(), value.clone());
         format!("@{symbol}")
@@ -4142,11 +4656,16 @@ impl<'a> Emitter<'a> {
         let members = crate::api::sqlite::output_members();
         let slots = crate::ty::sum_slots(&members).expect("a column value fits in a tag");
         let tags: Vec<String> = slots.iter().map(|(_, _, t)| format!("i32 {t}")).collect();
-        self.pending_globals.push(format!(
+        let def = format!(
             "{sym} = internal unnamed_addr constant [{} x i32] [{}]\n",
             tags.len(),
             tags.join(", ")
-        ));
+        );
+        if self.parallel_worker {
+            self.deferred_globals.entry(sym.to_string()).or_insert(def);
+        } else {
+            self.pending_globals.push(def);
+        }
         sym.to_string()
     }
 
@@ -4170,11 +4689,16 @@ impl<'a> Emitter<'a> {
         while tags.len() < crate::ty::UNKNOWN_SLOTS {
             tags.push("i32 -1".to_string());
         }
-        self.pending_globals.push(format!(
+        let def = format!(
             "{sym} = internal unnamed_addr constant [{} x i32] [{}]\n",
             tags.len(),
             tags.join(", ")
-        ));
+        );
+        if self.parallel_worker {
+            self.deferred_globals.entry(sym.to_string()).or_insert(def);
+        } else {
+            self.pending_globals.push(def);
+        }
         sym.to_string()
     }
 
@@ -4242,17 +4766,22 @@ impl<'a> Emitter<'a> {
         if let Some(sym) = self.static_strings.get(text) {
             return sym.clone();
         }
-        let n = self.static_strings.len();
-        let sym = format!("@ts.desc.word.{n}");
         let bytes = text.as_bytes();
-        self.pending_globals.push(format!(
-            "@ts.desc.wdata.{n} = private unnamed_addr constant [{} x i8] c\"{}\\00\"\n{sym} = private unnamed_addr constant %TsString {{ i32 0, i32 0, i64 {}, ptr @ts.desc.wdata.{n}, ptr null, ptr null, i64 {}, i32 {}, i32 0 }}, align 16\n",
+        let digest = fnv128_hex(bytes);
+        let sym = format!("@ts.desc.word.{digest}");
+        let def = format!(
+            "@ts.desc.wdata.{digest} = private unnamed_addr constant [{} x i8] c\"{}\\00\"\n{sym} = private unnamed_addr constant %TsString {{ i32 0, i32 0, i64 {}, ptr @ts.desc.wdata.{digest}, ptr null, ptr null, i64 {}, i32 {}, i32 0 }}, align 16\n",
             bytes.len() + 1,
             escape(bytes),
             bytes.len(),
             text.encode_utf16().count(),
             str_hash(bytes) as i32
-        ));
+        );
+        if self.parallel_worker {
+            self.deferred_globals.entry(sym.clone()).or_insert(def);
+        } else {
+            self.pending_globals.push(def);
+        }
         self.static_strings.insert(text.to_string(), sym.clone());
         sym
     }
@@ -4553,11 +5082,14 @@ impl<'a> Emitter<'a> {
     fn layout_drop(&mut self, owner: &FieldOwner) -> String {
         let owner = self.representative(owner);
         if let Some(key) = self.drop_dedup_key(&owner) {
-            if let Some(existing) = self.drop_dedup.get(&key) {
-                return existing.clone();
+            if let Some((existing, canon)) = self.drop_dedup.get(&key) {
+                let sym = existing.clone();
+                let canon = canon.clone();
+                self.drops.entry(sym.clone()).or_insert(canon);
+                return sym;
             }
             let sym = drop_symbol(&owner);
-            self.drop_dedup.insert(key, sym.clone());
+            self.drop_dedup.insert(key, (sym.clone(), owner.clone()));
             self.drops.insert(sym.clone(), owner);
             return sym;
         }
@@ -4584,11 +5116,14 @@ impl<'a> Emitter<'a> {
             return None;
         }
         if let Some(key) = self.fin_dedup_key(&owner, true) {
-            if let Some(existing) = self.fin_dedup.get(&key) {
-                return Some(existing.clone());
+            if let Some((existing, canon)) = self.fin_dedup.get(&key) {
+                let sym = existing.clone();
+                let canon = canon.clone();
+                self.finalizes.entry(sym.clone()).or_insert(canon);
+                return Some(sym);
             }
             let sym = finalize_symbol(&owner).replacen("ts.fin.", "ts.rfin.", 1);
-            self.fin_dedup.insert(key, sym.clone());
+            self.fin_dedup.insert(key, (sym.clone(), owner.clone()));
             self.finalizes.insert(sym.clone(), owner);
             return Some(sym);
         }
@@ -4617,11 +5152,14 @@ impl<'a> Emitter<'a> {
     fn layout_finalize(&mut self, owner: &FieldOwner) -> String {
         let owner = self.representative(owner);
         if let Some(key) = self.fin_dedup_key(&owner, false) {
-            if let Some(existing) = self.fin_dedup.get(&key) {
-                return existing.clone();
+            if let Some((existing, canon)) = self.fin_dedup.get(&key) {
+                let sym = existing.clone();
+                let canon = canon.clone();
+                self.finalizes.entry(sym.clone()).or_insert(canon);
+                return sym;
             }
             let sym = finalize_symbol(&owner);
-            self.fin_dedup.insert(key, sym.clone());
+            self.fin_dedup.insert(key, (sym.clone(), owner.clone()));
             self.finalizes.insert(sym.clone(), owner);
             return sym;
         }
@@ -5556,7 +6094,7 @@ impl<'a> Emitter<'a> {
     /// and its colour white, the two header words `runtime/clone.c`'s
     /// `ts_published` reads, tested here in one load.
     fn published_crosses_as_itself(&mut self) {
-        if self.a.published.borrow().is_empty() {
+        if self.a.published.read().unwrap().is_empty() {
             return;
         }
         let hp = self.t();
@@ -7471,11 +8009,16 @@ impl<'a> Emitter<'a> {
                     None => "ptr null".to_string(),
                 })
                 .collect();
-            self.pending_globals.push(format!(
+            let def = format!(
                 "{sym} = internal unnamed_addr constant [{} x ptr] [{}]\n",
                 entries.len(),
                 entries.join(", ")
-            ));
+            );
+            if self.parallel_worker {
+                self.deferred_globals.entry(sym.clone()).or_insert(def);
+            } else {
+                self.pending_globals.push(def);
+            }
         }
         sym
     }
@@ -7645,11 +8188,16 @@ impl<'a> Emitter<'a> {
             table.extend(name);
         }
         let symbol = format!("@ts.rest.names.{shape}");
-        self.pending_globals.push(format!(
+        let def = format!(
             "{symbol} = private unnamed_addr constant [{} x i8] c\"{}\"\n",
             table.len(),
             escape(&table)
-        ));
+        );
+        if self.parallel_worker {
+            self.deferred_globals.entry(symbol.clone()).or_insert(def);
+        } else {
+            self.pending_globals.push(def);
+        }
         self.rest_names.insert(shape, (symbol.clone(), table.len()));
         (symbol, table.len())
     }
@@ -7800,12 +8348,17 @@ impl<'a> Emitter<'a> {
                     let name = match self.order_maps.get(map) {
                         Some(name) => name.clone(),
                         None => {
-                            let name = format!("@ts.order.map.{}", self.order_maps.len());
-                            self.pending_globals.push(format!(
+                            let name = format!("@ts.order.map.{}", fnv128_hex(map));
+                            let def = format!(
                                 "{name} = private unnamed_addr constant [{} x i8] c\"{}\"\n",
                                 map.len(),
                                 escape(map)
-                            ));
+                            );
+                            if self.parallel_worker {
+                                self.deferred_globals.entry(name.clone()).or_insert(def);
+                            } else {
+                                self.pending_globals.push(def);
+                            }
                             self.order_maps.insert(map.clone(), name.clone());
                             name
                         }
@@ -8308,8 +8861,14 @@ impl<'a> Emitter<'a> {
                     assert!(env.is_empty(), "a static closure has no captured environment");
                     let sym = func.trim_start_matches('@');
                     if self.static_closures.insert(sym.to_string()) {
-                        let _ = writeln!(self.globals,
-                            "@{sym}.value = internal thread_local(localexec) global {{ i32, i32, %TsClosure }} {{ i32 0, i32 0, %TsClosure {{ ptr @{sym}, ptr null, ptr null, ptr null, ptr null, i64 {prototype} }} }}, align 8");
+                        let def = format!(
+                            "@{sym}.value = internal thread_local(localexec) global {{ i32, i32, %TsClosure }} {{ i32 0, i32 0, %TsClosure {{ ptr @{sym}, ptr null, ptr null, ptr null, ptr null, i64 {prototype} }} }}, align 8\n"
+                        );
+                        if self.parallel_worker {
+                            self.deferred_globals.entry(format!("@{sym}.value")).or_insert(def);
+                        } else {
+                            self.globals.push_str(&def);
+                        }
                     }
                     self.intrinsics.insert("declare ptr @llvm.threadlocal.address.p0(ptr)".into());
                     let at = self.t();
@@ -9237,14 +9796,24 @@ impl<'a> Emitter<'a> {
             Const::BigIntSlot(i) => {
                 let sym = format!("@ts.bigint.{i}");
                 if self.bigint_slots.insert(*i) {
-                    self.pending_globals.push(format!("{sym} = internal global ptr null\n"));
+                    let def = format!("{sym} = internal global ptr null\n");
+                    if self.parallel_worker {
+                        self.deferred_globals.entry(sym.clone()).or_insert(def);
+                    } else {
+                        self.pending_globals.push(def);
+                    }
                 }
                 sym
             }
             Const::IntlSlot(i) => {
                 let sym = format!("@ts.intl.{i}");
                 if self.intl_slots.insert(*i) {
-                    self.pending_globals.push(format!("{sym} = internal global ptr null\n"));
+                    let def = format!("{sym} = internal global ptr null\n");
+                    if self.parallel_worker {
+                        self.deferred_globals.entry(sym.clone()).or_insert(def);
+                    } else {
+                        self.pending_globals.push(def);
+                    }
                 }
                 sym
             }

@@ -1653,7 +1653,7 @@ impl<'a> Builder<'a> {
                     };
                     self.runtime_array(&el, "Promise.all", span)?;
                     // A void result has no value to adapt or LLVM element to store.
-                    let store = if el == Ty::Void || (el != Ty::Unknown && !self.a.value_views.borrow().iter().any(|(producer, _, _)| *producer == crate::infer::ValueProducer::Promise)) {
+                    let store = if el == Ty::Void || (el != Ty::Unknown && !self.a.value_views.read().unwrap().iter().any(|(producer, _, _)| *producer == crate::infer::ValueProducer::Promise)) {
                         Operand::Const(Const::Undef)
                     } else {
                         let name = format!("ts.all.store.{}", self.extra.len());

@@ -56,7 +56,7 @@ impl TypeRelation<'_> {
                     && !matches!(**held, Ty::Unknown | Ty::Any)
                     && (2..=8).contains(&crate::rt::any_kind(held.inner(), false))
                 {
-                    self.a.records_widened.set(true);
+                    self.a.records_widened.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 // An array the same way, into an `unknown` or into the `object`
                 // that is one with its primitives left out.
@@ -66,7 +66,7 @@ impl TypeRelation<'_> {
                     && (*want == Ty::Unknown
                         || self.a.tagged_members(want).is_some_and(|ms| ms.contains(&Ty::Array(Arc::new(Ty::Unknown)))))
                 {
-                    self.a.arrays_widened.set(true);
+                    self.a.arrays_widened.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             }
             if matches!(want.inner(), Ty::Iface(_)) && !matches!(got.inner(), Ty::Iface(_)) {
@@ -105,7 +105,7 @@ impl TypeRelation<'_> {
             (Ty::Gen(from, from_ret, from_sent), Ty::Gen(to, to_ret, to_sent)) => {
                 for (from, to) in [(from_ret, to_ret), (to_sent, from_sent)] {
                     if from != to && **from != Ty::Never && **from != Ty::Void {
-                        self.a.value_views.borrow_mut().insert((ValueProducer::Generator, (**from).clone(), (**to).clone()));
+                        self.a.value_views.write().unwrap().insert((ValueProducer::Generator, (**from).clone(), (**to).clone()));
                         self.compatible(from, &Ty::Unknown);
                     }
                 }
@@ -114,9 +114,9 @@ impl TypeRelation<'_> {
             _ => return,
         };
         if from != to && **from != Ty::Never {
-            self.a.value_views.borrow_mut().insert((producer, (**from).clone(), (**to).clone()));
+            self.a.value_views.write().unwrap().insert((producer, (**from).clone(), (**to).clone()));
             if matches!(got.inner(), Ty::AsyncGen(_)) {
-                self.a.generator_views.borrow_mut().insert(((**from).clone(), (**to).clone()));
+                self.a.generator_views.write().unwrap().insert(((**from).clone(), (**to).clone()));
             }
             self.compatible(from, &Ty::Unknown);
         }
@@ -310,7 +310,7 @@ impl TypeRelation<'_> {
                     && crate::ty::describable(a)
                     && crate::rt::any_kind(a.inner(), false) != 9 =>
             {
-                self.a.records_widened.set(true);
+                self.a.records_widened.store(true, std::sync::atomic::Ordering::Relaxed);
                 true
             }
             (Ty::Dict(a), Ty::Dict(b)) => self.compatible(a, b) && self.same_slot(a, b),
@@ -458,7 +458,7 @@ impl TypeRelation<'_> {
                     Ty::Promise(settles)
                         if !matches!(**settles, Ty::Unknown | Ty::Any | Ty::Never) && self.compatible(settles, &Ty::Unknown) =>
                     {
-                        self.a.value_views.borrow_mut().insert((ValueProducer::Promise, (**settles).clone(), Ty::Unknown));
+                        self.a.value_views.write().unwrap().insert((ValueProducer::Promise, (**settles).clone(), Ty::Unknown));
                     }
                     _ => {}
                 }
@@ -615,7 +615,7 @@ impl TypeRelation<'_> {
                 (Ty::Class(x), Ty::Class(y))
                     if !a.is_opt() && !b.is_opt() && x != y && self.a.descends(x, y) =>
                 {
-                    self.a.covariant.borrow_mut().insert((y.clone(), x.clone()));
+                    self.a.covariant.write().unwrap().insert((y.clone(), x.clone()));
                     true
                 }
                 // `any` is `unknown`'s boxed cell under looser checking, so an
@@ -812,10 +812,10 @@ impl TypeRelation<'_> {
         self.viewed.borrow_mut().insert(b);
         match got.inner() {
             Ty::Shape(from) if !self.type_level => {
-                self.a.view_sources.borrow_mut().insert((*from, b));
+                self.a.view_sources.write().unwrap().insert((*from, b));
             }
             Ty::Class(class) if !self.type_level => {
-                self.a.view_classes.borrow_mut().insert((class.clone(), b));
+                self.a.view_classes.write().unwrap().insert((class.clone(), b));
             }
             _ => {}
         }
@@ -946,7 +946,7 @@ impl TypeRelation<'_> {
                     continue;
                 }
                 if matches!(**g, Ty::Unknown | Ty::Any) || self.asserted(g, w).is_some() {
-                    self.a.value_views.borrow_mut().insert((ValueProducer::Promise, (**g).clone(), (**w).clone()));
+                    self.a.value_views.write().unwrap().insert((ValueProducer::Promise, (**g).clone(), (**w).clone()));
                 }
             }
         }
@@ -1003,7 +1003,7 @@ impl TypeRelation<'_> {
             (Ty::Promise(g), Ty::Promise(w)) => {
                 self.asserted(g, w)?;
                 if !self.type_level {
-                    self.a.value_views.borrow_mut().insert((ValueProducer::Promise, (**g).clone(), (**w).clone()));
+                    self.a.value_views.write().unwrap().insert((ValueProducer::Promise, (**g).clone(), (**w).clone()));
                 }
                 Some(Asserted::Settled)
             }
@@ -1223,7 +1223,7 @@ impl TypeRelation<'_> {
             )),
             Ok(answer) => {
                 if !self.type_level {
-                    self.a.module_methods.borrow_mut().insert((module.to_string(), view, f.name.clone()), answer);
+                    self.a.module_methods.write().unwrap().insert((module.to_string(), view, f.name.clone()), answer);
                 }
                 None
             }
