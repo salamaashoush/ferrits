@@ -156,12 +156,12 @@ export class ServerResponse extends OutgoingMessage {
     if (typeof reason === "string") {
       this.statusMessage = reason;
     } else {
-      this.statusMessage ||= STATUS_CODES[statusCode] || "unknown";
+      this.statusMessage ||= statusCode === 200 ? "OK" : (STATUS_CODES[statusCode] || "unknown");
       headers ??= reason;
     }
     this.statusCode = statusCode;
     let toStore: OutgoingHttpHeaders | readonly string[] | null;
-    if (this.getHeaderNames().length) {
+    if (this._hasHeaders()) {
       if (Array.isArray(headers)) {
         const flat = headers as string[];
         if (flat.length % 2 !== 0) throw invalidArgValue("headers", flat);
@@ -581,7 +581,7 @@ export class HttpServerCore {
     res._resetServerHooks();
     res.detachSocket(socket);
     clearIncoming(req);
-    process.nextTick(() => res._emitClose());
+    scheduleResClose(res);
     if (res._last) {
       socket.destroySoon();
     } else if (state.outgoing.length === 0) {
@@ -704,6 +704,37 @@ function clearIncoming(req: IncomingMessage): void {
     } else {
       req.once("end", () => clearIncoming(req));
     }
+  }
+}
+
+const pendingClose: ServerResponse[] = [];
+let pendingCloseHead = 0;
+let closeScheduled = false;
+
+function flushResClose(): void {
+  closeScheduled = false;
+  try {
+    while (pendingCloseHead < pendingClose.length) {
+      const res = pendingClose[pendingCloseHead++]!;
+      if (pendingCloseHead === pendingClose.length) {
+        pendingClose.length = 0;
+        pendingCloseHead = 0;
+      }
+      res._emitClose();
+    }
+  } finally {
+    if (pendingCloseHead < pendingClose.length && !closeScheduled) {
+      closeScheduled = true;
+      process.nextTick(flushResClose);
+    }
+  }
+}
+
+function scheduleResClose(res: ServerResponse): void {
+  pendingClose.push(res);
+  if (!closeScheduled) {
+    closeScheduled = true;
+    process.nextTick(flushResClose);
   }
 }
 

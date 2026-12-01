@@ -101,24 +101,40 @@ export function validateHeaderValue(name: string, value: OutgoingHttpHeader | un
   if (value === undefined) {
     throw new NodeTypeError("ERR_HTTP_INVALID_HEADER_VALUE", `Invalid value "${value}" for header "${name}"`);
   }
-  const values = Array.isArray(value) ? value : [String(value)];
-  for (const v of values) {
-    if (checkInvalidHeaderChar(v)) {
+  if (typeof value === "string") {
+    if (checkInvalidHeaderChar(value)) {
       throw new NodeTypeError("ERR_INVALID_CHAR", `Invalid character in header content ["${name}"]`);
     }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      if (checkInvalidHeaderChar(value[i]!)) {
+        throw new NodeTypeError("ERR_INVALID_CHAR", `Invalid character in header content ["${name}"]`);
+      }
+    }
+    return;
+  }
+  if (checkInvalidHeaderChar(String(value))) {
+    throw new NodeTypeError("ERR_INVALID_CHAR", `Invalid character in header content ["${name}"]`);
   }
 }
 
 // The `Date` header, made once a second as node's `utcDate` does.
 let dateCache: string | null = null;
 let dateHeaderCache: string | null = null;
+let dateKeepAliveChunkedCache: string | null = null;
+let dateKeepAliveTimeout = -1;
+let dateKeepAliveMax = -1;
 function utcDateHeader(): string {
   if (dateHeaderCache === null) {
     dateCache = new Date().toUTCString();
     dateHeaderCache = "Date: " + dateCache + crlf;
+    dateKeepAliveChunkedCache = null;
     setTimeout(() => {
       dateCache = null;
       dateHeaderCache = null;
+      dateKeepAliveChunkedCache = null;
     }, 1000 - new Date().getMilliseconds()).unref();
   }
   return dateHeaderCache;
@@ -137,6 +153,24 @@ function keepAliveHeader(timeoutMs: number, maxReqs: number): string {
     keepAliveHeaderCache = `Keep-Alive: timeout=${seconds}${maxPart}\r\n`;
   }
   return keepAliveHeaderCache;
+}
+
+function defaultKeepAliveChunkedSuffix(timeoutMs: number, maxReqs: number): string {
+  const dateHdr = utcDateHeader();
+  const seconds = Math.floor(timeoutMs / 1000);
+  const max = ~~maxReqs;
+  if (
+    dateKeepAliveChunkedCache !== null &&
+    seconds === dateKeepAliveTimeout &&
+    max === dateKeepAliveMax
+  ) {
+    return dateKeepAliveChunkedCache;
+  }
+  dateKeepAliveTimeout = seconds;
+  dateKeepAliveMax = max;
+  dateKeepAliveChunkedCache =
+    dateHdr + "Connection: keep-alive\r\n" + keepAliveHeader(timeoutMs, maxReqs) + "Transfer-Encoding: chunked\r\n\r\n";
+  return dateKeepAliveChunkedCache;
 }
 
 function byteLength(chunk: string | Uint8Array, encoding: BufferEncoding | undefined): number {
@@ -412,6 +446,29 @@ export class OutgoingMessage extends Stream {
       }
     }
     let header = state.header;
+    if (
+      this.sendDate &&
+      !state.date &&
+      !this._removedConnection &&
+      !state.connection &&
+      this.shouldKeepAlive &&
+      this.useChunkedEncodingByDefault &&
+      !this.maxRequestsOnConnectionReached &&
+      this._keepAliveTimeout &&
+      this._defaultKeepAlive &&
+      !state.contLen &&
+      !state.te &&
+      this._hasBody &&
+      typeof this._contentLength !== "number" &&
+      !this._removedTE &&
+      !this.chunkedEncoding &&
+      !state.expect
+    ) {
+      this.chunkedEncoding = true;
+      this._header = header + defaultKeepAliveChunkedSuffix(this._keepAliveTimeout, this._maxRequestsPerSocket);
+      this._headerSent = false;
+      return;
+    }
     if (this.sendDate && !state.date) header += utcDateHeader();
     if (this.chunkedEncoding && (this.statusCodeForHead() === 204 || this.statusCodeForHead() === 304)) {
       this.chunkedEncoding = false;
@@ -478,7 +535,11 @@ export class OutgoingMessage extends Stream {
       this.#storeHeader(state, key, value.join("; "), validate);
       return;
     }
-    this.#storeHeader(state, key, String(value), validate);
+    this.#storeHeader(state, key, typeof value === "string" ? value : String(value), validate);
+  }
+
+  _hasHeaders(): boolean {
+    return this.#headers !== null && this.#headers.size > 0;
   }
 
   #storeHeader(state: HeaderState, key: string, value: string, validate: boolean): void {

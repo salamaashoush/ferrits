@@ -7,6 +7,7 @@
 // function and the socket that owns a parser is no cycle through C.
 import * as binding from "tsllvm:internal/http_parser";
 import type { Socket } from "../../net.ts";
+import type { ReadableOptions } from "../../stream.ts";
 import { IncomingMessage, readStart, readStop } from "./incoming.ts";
 import type { OutgoingMessage } from "./outgoing.ts";
 
@@ -42,6 +43,8 @@ export class HTTPParser {
   #onHeaders: () => number;
   #onBody: (chunk: Buffer) => void;
   #onComplete: () => void;
+  #incomingOpts: ReadableOptions | null = null;
+  #incomingHwm = -1;
 
   constructor(type: number, maxHeaderSize: number, lenient: boolean) {
     this.type = type;
@@ -73,7 +76,17 @@ export class HTTPParser {
   // `parserOnHeadersComplete`.
   #headersComplete(): number {
     const h = this.handle;
-    const incoming = new IncomingMessage(this.socket);
+    const sock = this.socket;
+    let opts: ReadableOptions | undefined = undefined;
+    if (sock !== null) {
+      const hwm = sock.readableHighWaterMark;
+      if (this.#incomingOpts === null || this.#incomingHwm !== hwm) {
+        this.#incomingOpts = { highWaterMark: hwm };
+        this.#incomingHwm = hwm;
+      }
+      opts = this.#incomingOpts;
+    }
+    const incoming = new IncomingMessage(sock, opts);
     this.incoming = incoming;
     const major = h.versionMajor;
     const minor = h.versionMinor;
@@ -86,6 +99,7 @@ export class HTTPParser {
     let n = headers.length;
     if (this.maxHeaderPairs > 0) n = Math.min(n, this.maxHeaderPairs * 2);
     incoming._addHeaderLines(headers, n);
+    if (n === headers.length) incoming._headerFlags = h.headerFlags;
     if (this.type === HTTPParserRequest) {
       incoming.url = h.url;
       incoming.method = h.method;
@@ -194,9 +208,11 @@ const validTokenChars: readonly boolean[] = (() => {
 
 // RFC 7230's token, which a method and a header name are.
 export function checkIsHttpToken(val: string): boolean {
-  if (val.length === 0) return false;
-  for (let i = 0; i < val.length; i++) {
+  const len = val.length;
+  if (len === 0) return false;
+  for (let i = 0; i < len; i++) {
     const c = val.charCodeAt(i);
+    if ((c >= 97 && c <= 122) || c === 45 || (c >= 65 && c <= 90) || (c >= 48 && c <= 57)) continue;
     if (c > 255 || !validTokenChars[c]) return false;
   }
   return true;
@@ -206,8 +222,10 @@ export function checkIsHttpToken(val: string): boolean {
 // control character and nothing past latin1. `lenient` is node's relaxed
 // rule, which refuses only NUL, CR, LF and what latin1 cannot hold.
 export function checkInvalidHeaderChar(val: string, lenient = false): boolean {
-  for (let i = 0; i < val.length; i++) {
+  const len = val.length;
+  for (let i = 0; i < len; i++) {
     const c = val.charCodeAt(i);
+    if (c >= 32 && c <= 126) continue;
     if (c > 255) return true;
     if (lenient ? c === 0 || c === 10 || c === 13 : (c < 32 && c !== 9) || c === 127) return true;
   }

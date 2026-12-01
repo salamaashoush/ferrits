@@ -270,8 +270,33 @@ static char *put_utf8(char *o, uint32_t cp) {
 // it fits: a header name or value is one allocation rather than three.
 static TsString *byte_decode(const char *d, int64_t n, int mask) {
   int64_t len = n;
-  if (!mask)
-    for (int64_t i = 0; i < n; i++) len += (unsigned char)d[i] >= 0x80;
+  if (!mask) {
+    int64_t i = 0;
+    uint64_t hi = 0;
+    for (; i + 8 <= n; i += 8) {
+      uint64_t w;
+      memcpy(&w, d + i, 8);
+      hi |= w & 0x8080808080808080ULL;
+    }
+    for (; i < n; i++) hi |= (unsigned char)d[i] & 0x80u;
+    if (!hi) {
+      char *buf;
+      TsString *s;
+      if (n < TS_NUM_BUF) {
+        s = tsi_str_inline(&buf);
+        s->len = n;
+        s->u16len = n;
+        s->hash = 0;
+      } else {
+        buf = tsi_bump_k((size_t)n + 1, TS_K_STR_DATA);
+        s = tsi_str_known(buf, n, n);
+      }
+      if (n > 0) memcpy(buf, d, (size_t)n);
+      buf[n] = 0;
+      return s;
+    }
+    for (i = 0; i < n; i++) len += (unsigned char)d[i] >= 0x80;
+  }
   char *buf;
   TsString *s;
   if (len < TS_NUM_BUF) {

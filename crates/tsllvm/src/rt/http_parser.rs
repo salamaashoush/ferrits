@@ -17,6 +17,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_http_parser_status_code", "double", &["ptr"], R),
     rt("ts_http_parser_upgrade", "i32", &["ptr"], R),
     rt("ts_http_parser_keep_alive", "i32", &["ptr"], R),
+    rt("ts_http_parser_header_flags", "double", &["ptr"], R),
     rt("ts_http_parser_consumed", "double", &["ptr"], R),
     rt("ts_http_parser_method", "ptr", &["ptr"], R),
     rt("ts_http_parser_url", "ptr", &["ptr"], R),

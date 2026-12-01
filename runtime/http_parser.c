@@ -58,6 +58,7 @@ typedef struct TsHttpParser {
   int32_t status;
   int32_t upgrade;
   int32_t keep_alive;
+  int32_t header_flags;
   TsString *method;
   TsString *url;
   TsString *status_message;
@@ -260,41 +261,118 @@ static int hp_rows(TsHttpParser *p, size_t want) {
   return 1;
 }
 
+// Persistent literals for the most frequent HTTP tokens so the parser avoids
+// per-request string allocation and release on every request head.
+static TsString *hp_intern_token(const char *s, size_t n) {
+  switch (n) {
+    case 1:
+      if (s[0] == '/') return ts_str_new_lit("/");
+      break;
+    case 3:
+      if (memcmp(s, "GET", 3) == 0) return ts_str_new_lit("GET");
+      if (memcmp(s, "PUT", 3) == 0) return ts_str_new_lit("PUT");
+      if (memcmp(s, "*/*", 3) == 0) return ts_str_new_lit("*/*");
+      break;
+    case 4:
+      if (memcmp(s, "host", 4) == 0) return ts_str_new_lit("host");
+      if (memcmp(s, "Host", 4) == 0) return ts_str_new_lit("Host");
+      if (memcmp(s, "POST", 4) == 0) return ts_str_new_lit("POST");
+      if (memcmp(s, "HEAD", 4) == 0) return ts_str_new_lit("HEAD");
+      break;
+    case 5:
+      if (memcmp(s, "close", 5) == 0) return ts_str_new_lit("close");
+      if (memcmp(s, "PATCH", 5) == 0) return ts_str_new_lit("PATCH");
+      break;
+    case 6:
+      if (memcmp(s, "accept", 6) == 0) return ts_str_new_lit("accept");
+      if (memcmp(s, "Accept", 6) == 0) return ts_str_new_lit("Accept");
+      if (memcmp(s, "DELETE", 6) == 0) return ts_str_new_lit("DELETE");
+      break;
+    case 7:
+      if (memcmp(s, "OPTIONS", 7) == 0) return ts_str_new_lit("OPTIONS");
+      break;
+    case 10:
+      if (memcmp(s, "connection", 10) == 0) return ts_str_new_lit("connection");
+      if (memcmp(s, "Connection", 10) == 0) return ts_str_new_lit("Connection");
+      if (memcmp(s, "keep-alive", 10) == 0) return ts_str_new_lit("keep-alive");
+      if (memcmp(s, "user-agent", 10) == 0) return ts_str_new_lit("user-agent");
+      if (memcmp(s, "User-Agent", 10) == 0) return ts_str_new_lit("User-Agent");
+      break;
+    case 12:
+      if (memcmp(s, "content-type", 12) == 0) return ts_str_new_lit("content-type");
+      if (memcmp(s, "Content-Type", 12) == 0) return ts_str_new_lit("Content-Type");
+      break;
+    case 14:
+      if (memcmp(s, "content-length", 14) == 0) return ts_str_new_lit("content-length");
+      if (memcmp(s, "Content-Length", 14) == 0) return ts_str_new_lit("Content-Length");
+      break;
+    case 15:
+      if (memcmp(s, "accept-encoding", 15) == 0) return ts_str_new_lit("accept-encoding");
+      if (memcmp(s, "Accept-Encoding", 15) == 0) return ts_str_new_lit("Accept-Encoding");
+      break;
+    default:
+      break;
+  }
+  return tsi_latin1_str((const uint8_t *)s, n);
+}
+
 // The head is whole: its fields, its framing, and what keeps the connection.
 // Answers 0 for a body to read, 1 for a message already complete, 2 for an
 // upgrade, or -1.
 static int hp_head(TsHttpParser *p, void *on_headers, size_t rows) {
   int chunked = 0, has_length = 0, close = 0, keep = 0, upgrade_header = 0, connection_upgrade = 0;
+  int header_flags = 0;
   uint64_t length = 0;
   p->headers = ts_array_new(TS_PTR, 0, &ts_elem_str);
+  if (rows) tsi_array_reserve(p->headers, (int64_t)(rows * 2));
   for (size_t i = 0; i < rows; i++) {
     struct phr_header *h = &p->rows[i];
     if (!h->name) continue;
-    hp_push(p->headers, tsi_latin1_str((const uint8_t *)h->name, h->name_len));
-    hp_push(p->headers, tsi_latin1_str((const uint8_t *)h->value, h->value_len));
-    if (hp_ieq(h->name, h->name_len, "content-length")) {
-      uint64_t v = 0;
-      if (h->value_len == 0) return hp_fail(p, "HPE_INVALID_CONTENT_LENGTH", "Invalid character in Content-Length");
-      for (size_t k = 0; k < h->value_len; k++) {
-        char c = h->value[k];
-        if (c < '0' || c > '9') return hp_fail(p, "HPE_INVALID_CONTENT_LENGTH", "Invalid character in Content-Length");
-        v = v * 10 + (uint64_t)(c - '0');
-      }
-      if (has_length && v != length) return hp_fail(p, "HPE_UNEXPECTED_CONTENT_LENGTH", "Duplicate Content-Length");
-      has_length = 1;
-      length = v;
-    } else if (hp_ieq(h->name, h->name_len, "transfer-encoding")) {
-      chunked = hp_last_chunked(h->value, h->value_len);
-      if (!chunked && p->type == HP_REQUEST && !(p->lenient & 1))
-        return hp_fail(p, "HPE_INVALID_TRANSFER_ENCODING", "Request has invalid `Transfer-Encoding`");
-    } else if (hp_ieq(h->name, h->name_len, "connection")) {
-      close |= hp_has_token(h->value, h->value_len, "close");
-      keep |= hp_has_token(h->value, h->value_len, "keep-alive");
-      connection_upgrade |= hp_has_token(h->value, h->value_len, "upgrade");
-    } else if (hp_ieq(h->name, h->name_len, "upgrade")) {
-      upgrade_header = 1;
+    hp_push(p->headers, hp_intern_token(h->name, h->name_len));
+    hp_push(p->headers, hp_intern_token(h->value, h->value_len));
+    switch (h->name_len) {
+      case 4:
+        if (hp_ieq(h->name, 4, "host")) header_flags |= 1;
+        break;
+      case 6:
+        if (hp_ieq(h->name, 6, "expect")) header_flags |= 2;
+        break;
+      case 7:
+        if (hp_ieq(h->name, 7, "upgrade")) upgrade_header = 1;
+        break;
+      case 10:
+        if (hp_ieq(h->name, 10, "connection")) {
+          close |= hp_has_token(h->value, h->value_len, "close");
+          keep |= hp_has_token(h->value, h->value_len, "keep-alive");
+          connection_upgrade |= hp_has_token(h->value, h->value_len, "upgrade");
+        }
+        break;
+      case 14:
+        if (hp_ieq(h->name, 14, "content-length")) {
+          uint64_t v = 0;
+          if (h->value_len == 0) return hp_fail(p, "HPE_INVALID_CONTENT_LENGTH", "Invalid character in Content-Length");
+          for (size_t k = 0; k < h->value_len; k++) {
+            char c = h->value[k];
+            if (c < '0' || c > '9') return hp_fail(p, "HPE_INVALID_CONTENT_LENGTH", "Invalid character in Content-Length");
+            v = v * 10 + (uint64_t)(c - '0');
+          }
+          if (has_length && v != length) return hp_fail(p, "HPE_UNEXPECTED_CONTENT_LENGTH", "Duplicate Content-Length");
+          has_length = 1;
+          length = v;
+        }
+        break;
+      case 17:
+        if (hp_ieq(h->name, 17, "transfer-encoding")) {
+          chunked = hp_last_chunked(h->value, h->value_len);
+          if (!chunked && p->type == HP_REQUEST && !(p->lenient & 1))
+            return hp_fail(p, "HPE_INVALID_TRANSFER_ENCODING", "Request has invalid `Transfer-Encoding`");
+        }
+        break;
+      default:
+        break;
     }
   }
+  p->header_flags = header_flags;
   if (chunked && has_length && !(p->lenient & 2))
     return hp_fail(p, "HPE_UNEXPECTED_CONTENT_LENGTH", "Content-Length can't be present with Transfer-Encoding");
   int connect = p->type == HP_REQUEST && p->method && p->method->len == 7
@@ -345,8 +423,8 @@ static int hp_parse_head(TsHttpParser *p, void *on_headers, const char *b, size_
       r = phr_parse_request(b, n, &m, &m_len, &path, &path_len, &minor, p->rows, &rows, 0);
       if (r > 0) {
         hp_message_clear(p);
-        p->method = tsi_latin1_str((const uint8_t *)m, m_len);
-        p->url = tsi_latin1_str((const uint8_t *)path, path_len);
+        p->method = hp_intern_token(m, m_len);
+        p->url = hp_intern_token(path, path_len);
         p->status = 0;
         p->status_message = NULL;
       }
@@ -524,6 +602,7 @@ double ts_http_parser_version_minor(TsHttpParser *p) { return p->minor; }
 double ts_http_parser_status_code(TsHttpParser *p) { return p->status; }
 int32_t ts_http_parser_upgrade(TsHttpParser *p) { return p->upgrade; }
 int32_t ts_http_parser_keep_alive(TsHttpParser *p) { return p->keep_alive; }
+double ts_http_parser_header_flags(TsHttpParser *p) { return (double)p->header_flags; }
 double ts_http_parser_consumed(TsHttpParser *p) { return p->consumed; }
 
 static TsString *hp_str_or_empty(TsString *s) {

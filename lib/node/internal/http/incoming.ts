@@ -5,6 +5,7 @@
 // the object on first read, as node does, so a handler that never looks at
 // them pays for one array.
 import { Readable, finished } from "../../stream.ts";
+import type { ReadableOptions } from "../../stream.ts";
 import type { Socket } from "../../net.ts";
 
 export interface IncomingHttpHeaders extends NodeJS.Dict<string | string[]> {
@@ -110,10 +111,11 @@ export class IncomingMessage extends Readable<Buffer> {
   #socket: Socket | null;
   #headers: IncomingHttpHeaders | null = null;
   #headersCount = 0;
-  rawHeaders: string[] = [];
+  #rawHeaders: string[] | null = null;
   #trailers: NodeJS.Dict<string> | null = null;
   #trailersCount = 0;
-  rawTrailers: string[] = [];
+  #rawTrailers: string[] | null = null;
+  _headerFlags = -1;
   joinDuplicateHeaders = false;
   aborted = false;
   upgrade = false;
@@ -133,10 +135,27 @@ export class IncomingMessage extends Readable<Buffer> {
   // The request a client's response answers.
   req: unknown = null;
 
-  constructor(socket: Socket | null) {
-    super(socket ? { highWaterMark: socket.readableHighWaterMark } : undefined);
+  constructor(socket: Socket | null, streamOpts?: ReadableOptions) {
+    super(streamOpts ?? (socket ? { highWaterMark: socket.readableHighWaterMark } : undefined));
     this._readableState.readingMore = true;
     this.#socket = socket;
+  }
+
+  get rawHeaders(): string[] {
+    if (this.#rawHeaders === null) this.#rawHeaders = [];
+    return this.#rawHeaders;
+  }
+  set rawHeaders(value: string[]) {
+    this.#rawHeaders = value;
+    this._headerFlags = -1;
+  }
+
+  get rawTrailers(): string[] {
+    if (this.#rawTrailers === null) this.#rawTrailers = [];
+    return this.#rawTrailers;
+  }
+  set rawTrailers(value: string[]) {
+    this.#rawTrailers = value;
   }
 
   get socket(): Socket {
@@ -175,7 +194,12 @@ export class IncomingMessage extends Readable<Buffer> {
   // that never reads `headers` should not pay for the record.
   _hasHeader(lower: string): boolean {
     if (this.#headers) return this.#headers[lower] !== undefined;
-    const src = this.rawHeaders;
+    if (this._headerFlags >= 0) {
+      if (lower === "host") return (this._headerFlags & 1) !== 0;
+      if (lower === "expect") return (this._headerFlags & 2) !== 0;
+    }
+    const src = this.#rawHeaders;
+    if (src === null) return false;
     for (let n = 0; n < this.#headersCount; n += 2) {
       if (sameLower(src[n]!, lower)) return true;
     }
@@ -251,12 +275,12 @@ export class IncomingMessage extends Readable<Buffer> {
   _addHeaderLines(headers: string[], n: number, trailers = false): void {
     if (!headers.length) return;
     if (trailers || this.complete) {
-      this.rawTrailers = headers;
+      this.#rawTrailers = headers;
       this.#trailersCount = n;
       const dest = this.#trailers;
       if (dest) for (let i = 0; i < n; i += 2) addTrailerLine(headers[i]!, headers[i + 1]!, dest);
     } else {
-      this.rawHeaders = headers;
+      this.#rawHeaders = headers;
       this.#headersCount = n;
       const dest = this.#headers;
       if (dest) for (let i = 0; i < n; i += 2) this.#addHeaderLine(headers[i]!, headers[i + 1]!, dest);
