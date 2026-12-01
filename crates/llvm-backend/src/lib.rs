@@ -7,6 +7,17 @@ use std::ffi::{CStr, CString, c_char};
 use std::path::Path;
 
 pub mod elf_link;
+#[cfg(tsllvm_has_llvm)]
+pub mod ir;
+
+/// Per-stage timing breakdown returned by LLVM codegen calls (in microseconds).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompileStats {
+    pub parse_us: u64,
+    pub opt_us: u64,
+    pub emit_us: u64,
+}
 
 /// Optimisation level mapped directly to LLVM's New Pass Manager pipelines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -127,6 +138,7 @@ unsafe extern "C" {
         function_sections: i32,
         data_sections: i32,
         o3_extra_tuning: i32,
+        stats_out: *mut CompileStats,
         err_out: *mut *mut c_char,
     ) -> i32;
     fn tsllvm_emit_data_object(
@@ -204,6 +216,11 @@ pub fn host_cpu_name() -> Option<String> {
 /// Safe to call concurrently from multiple threads; each call owns a dedicated
 /// `llvm::LLVMContext`.
 pub fn compile_ir(ir: &str, out_path: &Path, opts: &CodegenOpts) -> Result<(), String> {
+    compile_ir_timed(ir, out_path, opts).map(|_| ())
+}
+
+/// Like [`compile_ir`], returning per-stage `parse`/`opt`/`emit` microseconds.
+pub fn compile_ir_timed(ir: &str, out_path: &Path, opts: &CodegenOpts) -> Result<CompileStats, String> {
     #[cfg(tsllvm_has_llvm)]
     {
         let out_c = CString::new(out_path.to_string_lossy().as_bytes())
@@ -214,6 +231,7 @@ pub fn compile_ir(ir: &str, out_path: &Path, opts: &CodegenOpts) -> Result<(), S
             .map_err(|_| "target CPU contains NUL byte".to_string())?;
         let features_c = CString::new(opts.features.as_bytes())
             .map_err(|_| "target features contain NUL byte".to_string())?;
+        let mut stats = CompileStats::default();
         let mut err_ptr: *mut c_char = std::ptr::null_mut();
         // SAFETY: `ir` bytes live for the call duration; all C strings are valid
         // NUL-terminated pointers; `err_ptr` is initialized to null and freed
@@ -232,6 +250,7 @@ pub fn compile_ir(ir: &str, out_path: &Path, opts: &CodegenOpts) -> Result<(), S
                 i32::from(opts.function_sections),
                 i32::from(opts.data_sections),
                 i32::from(opts.o3_extra_tuning),
+                &mut stats,
                 &mut err_ptr,
             )
         };
@@ -239,7 +258,7 @@ pub fn compile_ir(ir: &str, out_path: &Path, opts: &CodegenOpts) -> Result<(), S
             if !err_ptr.is_null() {
                 let _ = take_owned_cstr(err_ptr);
             }
-            Ok(())
+            Ok(stats)
         } else {
             let msg = take_owned_cstr(err_ptr);
             Err(if msg.is_empty() { format!("LLVM codegen failed with code {rc}") } else { msg })

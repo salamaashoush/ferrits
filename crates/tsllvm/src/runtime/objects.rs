@@ -458,39 +458,64 @@ pub fn program_objects_llvm(
         pending.push((i, text.as_str(), staging));
     }
 
+    let phase = std::env::var_os("TSLLVM_PHASES").is_some();
+    let mut stats_all: Vec<llvm_backend::CompileStats> = Vec::with_capacity(pending.len());
     if pending.len() == 1 {
         let (i, text, staging) = pending.remove(0);
-        if let Err(e) = llvm_backend::compile_ir(text, &staging, opts) {
-            fail(&format!("LLVM failed to assemble the module: {e}"));
+        match llvm_backend::compile_ir_timed(text, &staging, opts) {
+            Ok(st) => stats_all.push(st),
+            Err(e) => fail(&format!("LLVM failed to assemble the module: {e}")),
         }
         if std::fs::rename(&staging, &objects[i]).is_err() && !objects[i].is_file() {
             objects[i] = staging;
         }
     } else if !pending.is_empty() {
-        let results: Vec<(usize, PathBuf, Result<(), String>)> = std::thread::scope(|s| {
-            let handles: Vec<_> = pending
-                .into_iter()
-                .map(|(i, text, staging)| {
-                    s.spawn(move || {
-                        let res = llvm_backend::compile_ir(text, &staging, opts);
-                        (i, staging, res)
+        let results: Vec<(usize, PathBuf, Result<llvm_backend::CompileStats, String>)> =
+            std::thread::scope(|s| {
+                let handles: Vec<_> = pending
+                    .into_iter()
+                    .map(|(i, text, staging)| {
+                        s.spawn(move || {
+                            let res = llvm_backend::compile_ir_timed(text, &staging, opts);
+                            (i, staging, res)
+                        })
                     })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or_else(|_| fail("LLVM codegen worker thread panicked")))
-                .collect()
-        });
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|_| fail("LLVM codegen worker thread panicked")))
+                    .collect()
+            });
         for (i, staging, res) in results {
-            if let Err(e) = res {
-                let _ = std::fs::remove_file(&staging);
-                fail(&format!("LLVM failed to assemble the module: {e}"));
+            match res {
+                Ok(st) => stats_all.push(st),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&staging);
+                    fail(&format!("LLVM failed to assemble the module: {e}"));
+                }
             }
             if std::fs::rename(&staging, &objects[i]).is_err() && !objects[i].is_file() {
                 objects[i] = staging;
             }
         }
+    }
+    if phase && !stats_all.is_empty() {
+        let sum_parse: u64 = stats_all.iter().map(|s| s.parse_us).sum();
+        let sum_opt: u64 = stats_all.iter().map(|s| s.opt_us).sum();
+        let sum_emit: u64 = stats_all.iter().map(|s| s.emit_us).sum();
+        let max_parse: u64 = stats_all.iter().map(|s| s.parse_us).max().unwrap_or(0);
+        let max_opt: u64 = stats_all.iter().map(|s| s.opt_us).max().unwrap_or(0);
+        let max_emit: u64 = stats_all.iter().map(|s| s.emit_us).max().unwrap_or(0);
+        eprintln!(
+            "  codegen breakdown ({} compiled, cpu_sum / max_shard): parse={}/{} ms, opt={}/{} ms, emit={}/{} ms",
+            stats_all.len(),
+            sum_parse / 1000,
+            max_parse / 1000,
+            sum_opt / 1000,
+            max_opt / 1000,
+            sum_emit / 1000,
+            max_emit / 1000,
+        );
     }
     objects
 }
