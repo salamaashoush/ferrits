@@ -2294,6 +2294,177 @@ fn from_entries_record<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Re
     Ok((RValue::Use(d), cx.ty, Repr::F64))
 }
 
+/// `Map.groupBy(items, callback)` (ES2024).
+pub fn map_group_by<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    group_by(b, cx, true)
+}
+
+/// `Object.groupBy(items, callback)` (ES2024), returning a null-prototype
+/// record (`[Object: null prototype] { ... }`).
+pub fn object_group_by<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    group_by(b, cx, false)
+}
+
+fn group_by<'a>(b: &mut Builder<'a>, cx: Cx<'a>, is_map: bool) -> R<(RValue, Ty, Repr)> {
+    let what = if is_map { "`Map.groupBy`" } else { "`Object.groupBy`" };
+    let Some(iter_arg) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, format!("{what} needs an iterable"));
+    };
+    let Some(cb_arg) = cx.call.arguments.get(1).and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, format!("{what} needs a callback"));
+    };
+    let (irv, it, ir) = b.expr(iter_arg)?;
+    let (arv, at, ar) = if matches!(it.inner(), Ty::Array(_)) {
+        (irv, it, ir)
+    } else {
+        b.value_as_array(irv, it, ir, cx.span)?
+    };
+    let Ty::Array(src_elem) = at.inner().clone() else {
+        return err(b.file, cx.span, format!("{what} needs an iterable, got `{at}`"));
+    };
+    let items_arr = b.materialise(arv, at, ar);
+    let Some(arr_base) = items_arr.local() else {
+        return err(b.file, cx.span, format!("{what} iterable must be in a local"));
+    };
+
+    let (crv, ct, cr) = b.expr(cb_arg)?;
+    let Ty::Fn(fn_ty) = ct.inner().clone() else {
+        return err(b.file, cx.span, format!("{what} callback must be a function"));
+    };
+    let cb = b.materialise(crv, ct, cr);
+
+    let (k_ty, bucket_ty, elem_ty) = if is_map {
+        let Ty::Map(k, v) = cx.ty.inner().clone() else {
+            return err(b.file, cx.span, "`Map.groupBy` should answer a `Map`");
+        };
+        let Ty::Array(e) = v.inner().clone() else {
+            return err(b.file, cx.span, "`Map.groupBy` values must be arrays");
+        };
+        (Arc::unwrap_or_clone(k), Arc::unwrap_or_clone(v), Arc::unwrap_or_clone(e))
+    } else {
+        let Ty::Dict(v) = cx.ty.inner().clone() else {
+            return err(b.file, cx.span, "`Object.groupBy` should answer a record");
+        };
+        let Ty::Array(e) = v.inner().clone() else {
+            return err(b.file, cx.span, "`Object.groupBy` values must be arrays");
+        };
+        (Ty::Str, Arc::unwrap_or_clone(v), Arc::unwrap_or_clone(e))
+    };
+
+    let out = if is_map {
+        let kind = super::collection::key_kind(&k_ty);
+        let kops = if kind == 2 {
+            b.runtime_array(&k_ty, "a map's keys", cx.span)?;
+            elem_ops_operand(&k_ty)
+        } else if k_ty.is_bool() {
+            elem_ops_operand(&k_ty)
+        } else {
+            Operand::Const(Const::Undef)
+        };
+        let rv = b.rt_call(
+            "ts_map_new",
+            vec![Operand::Const(Const::Int(kind)), kops, elem_ops_operand(&bucket_ty)],
+            cx.ty.clone(),
+            Repr::F64,
+        );
+        b.into_temp(rv, cx.ty.clone(), Repr::F64)
+    } else {
+        let rv = b.dict_new(&bucket_ty, cx.ty.clone());
+        let d = b.into_temp(rv, cx.ty.clone(), Repr::F64);
+        let mark = b.rt_call("ts_map_set_null_proto", vec![d.clone()], Ty::Void, Repr::Int);
+        b.emit(StmtKind::Eval(mark));
+        d
+    };
+
+    let src_er = b.elem_r(&src_elem);
+    let elem_er = b.elem_r(&elem_ty);
+    b.each_index(&items_arr, |b, index| {
+        let raw_item = b.into_temp(
+            RValue::Load(Place::Index { base: arr_base, index: Box::new(index.clone()) }),
+            (*src_elem).clone(),
+            src_er,
+        );
+        let mut call_args = Vec::new();
+        let mut passed = 0usize;
+        if let Some(p0) = fn_ty.params.first() {
+            let (rv, t, r) = b.convert(RValue::Use(raw_item.clone()), (*src_elem).clone(), src_er, p0, Repr::F64);
+            call_args.push(b.materialise(rv, t, r));
+            passed = 1;
+        }
+        if let Some(p1) = fn_ty.params.get(1) {
+            let (rv, t, r) = b.convert(RValue::Use(index), Ty::Num, Repr::Int, p1, Repr::F64);
+            call_args.push(b.materialise(rv, t, r));
+            passed = 2;
+        }
+        b.pad_closure_args(&mut call_args, &fn_ty.params);
+        if fn_ty.this_param.is_some() {
+            call_args.insert(0, Operand::Const(Const::Undef));
+        }
+        let key_rv = b.closure_call(
+            Callee::Closure(cb.clone()),
+            call_args,
+            passed,
+            fn_ty.ret.clone(),
+            Repr::F64,
+        );
+        let raw_key = b.into_temp(key_rv, fn_ty.ret.clone(), Repr::F64);
+        let hashed = if is_map {
+            let (krv, kt, kr) = b.convert(RValue::Use(raw_key), fn_ty.ret.clone(), Repr::F64, &k_ty, Repr::F64);
+            let k_op = b.materialise(krv, kt, kr);
+            b.map_key(k_op, &k_ty)
+        } else {
+            let k_str = b.to_string_op(raw_key, &fn_ty.ret, Repr::F64, cx.span)?;
+            super::collection::MapKey::Str(k_str)
+        };
+
+        let (item_rv, item_t, item_r) = b.convert(
+            RValue::Use(raw_item),
+            (*src_elem).clone(),
+            src_er,
+            &elem_ty,
+            elem_er,
+        );
+        let item_val = b.materialise(item_rv, item_t, item_r);
+
+        let slot = b.slot_temp(bucket_ty.clone(), Repr::F64, &out);
+        let lookup = b.map_slot_call(out.clone(), hashed.clone(), Ty::Num, Repr::Int);
+        b.emit(StmtKind::Assign(Place::Local(slot), lookup));
+        let found = b.into_temp(
+            RValue::Binary(BinOp::Ne, Operand::Copy(Place::Local(slot)), Operand::Const(Const::Undef)),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let (hit, miss, join) = (b.fresh(), b.fresh(), b.fresh());
+        b.terminate(Term::If { cond: found, then: hit, else_: miss });
+
+        b.start(hit);
+        let bucket = b.into_temp(RValue::Load(Place::Cell(slot)), bucket_ty.clone(), Repr::F64);
+        let push_slot = b.slot_temp(elem_ty.clone(), elem_er, &bucket);
+        let push = b.rt_call("ts_array_push_slot", vec![bucket], elem_ty.clone(), elem_er);
+        b.emit(StmtKind::Assign(Place::Local(push_slot), push));
+        b.emit(StmtKind::Assign(Place::Cell(push_slot), RValue::Use(item_val.clone())));
+        b.terminate(Term::Goto(join));
+
+        b.start(miss);
+        let fresh_arr = b.into_temp(
+            RValue::Array {
+                elem: elem_ty.clone(),
+                elem_repr: elem_er,
+                items: vec![item_val],
+                on_stack: false,
+            },
+            bucket_ty.clone(),
+            Repr::F64,
+        );
+        b.map_store(out.clone(), hashed, Some(fresh_arr));
+        b.terminate(Term::Goto(join));
+
+        b.start(join);
+        Ok(())
+    })?;
+    Ok((RValue::Use(out), cx.ty, Repr::F64))
+}
+
 /// Why a walk of a slot's value into `into` is refused: the slot may hold a
 /// value of a wider layout, whose property past the slot's own is of a type
 /// `into` cannot hold, and node's answer has it.

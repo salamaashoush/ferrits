@@ -762,7 +762,7 @@ impl<'a> Builder<'a> {
 
     /// The slot a key has, or null: the probe for the key's kind where the
     /// table's is known, and the general one otherwise.
-    fn map_slot_call(&mut self, recv: Operand, key: MapKey, ty: Ty, repr: Repr) -> RValue {
+    pub(in crate::build) fn map_slot_call(&mut self, recv: Operand, key: MapKey, ty: Ty, repr: Repr) -> RValue {
         let tag = |t: u8| Operand::Const(Const::Int(i64::from(t)));
         match key {
             MapKey::Int(k) => self.rt_call("ts_map_slot_int", vec![recv, k], ty, repr),

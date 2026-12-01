@@ -50,13 +50,16 @@ pub fn walked_call<'a>(c: &'a CallExpression<'a>) -> Option<(&'a Expression<'a>,
     Some((&m.object, walk))
 }
 
+use super::object::{group_by_params, map_group_by_ty};
+
 members! {
     // The static half, which is one member. `Object.groupBy` is the same walk
     // answering an object and is refused there because an object here has no
     // prototype to give a null one; this answers a `Map`, which has no such
     // problem, so it is a gap rather than a decision.
     "Map" {
-        fn groupBy(_, _) -> _ = Lower::Todo;
+        fn groupBy(_, _) -> _ hint group_by_params from map_group_by_ty =
+            Lower::Custom(crate::build::lower::object::map_group_by);
     }
 
     "Map.prototype" {

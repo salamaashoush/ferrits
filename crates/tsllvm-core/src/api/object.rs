@@ -124,7 +124,8 @@ members! {
         fn create(_) -> _ from create_ty = Lower::Custom(crate::build::lower::object::create);
         // Node's answer is an object with a null prototype, which
         // `console.log` prints as `[Object: null prototype] { ... }`.
-        fn groupBy(Str, Str) -> Str = Lower::Refused(PROTO);
+        fn groupBy(_, _) -> _ hint group_by_params from object_group_by_ty =
+            Lower::Custom(crate::build::lower::object::object_group_by);
         // A descriptor describes a property that may be non-enumerable,
         // non-writable or an accessor, and a layout has none of those to
         // describe or to be given.
@@ -622,4 +623,71 @@ fn from_entries_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         return Err(format!("`Object.fromEntries` needs string keys, got `{k}`"));
     }
     Ok(Ty::Dict(Arc::new(v.clone())))
+}
+
+/// Element type of an iterable handed to `Object.groupBy` / `Map.groupBy`.
+pub(super) fn iterable_elem(t: &Ty) -> Option<Ty> {
+    Some(match t.inner() {
+        Ty::Array(e) | Ty::Set(e) | Ty::Iter(e) | Ty::Gen(e, ..) => (**e).clone(),
+        Ty::TypedArray(p) => p.elem_ty(),
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::MatchResult | Ty::TemplateStrings => Ty::Str,
+        Ty::Map(k, v) => Ty::tuple(vec![(**k).clone(), (**v).clone()]),
+        Ty::Headers | Ty::SearchParams => Ty::tuple(vec![Ty::Str, Ty::Str]),
+        Ty::FormData(value) => Ty::tuple(vec![Ty::Str, Ty::Sum(*value)]),
+        Ty::Tuple(items) if !items.is_empty() && items.iter().all(|x| x == &items[0]) => {
+            items[0].clone()
+        }
+        _ => return None,
+    })
+}
+
+/// Parameter hint for `Object.groupBy` and `Map.groupBy`: infer callback
+/// `(item, index)` from the iterable's element type.
+pub(super) fn group_by_params(args: &[Ty], _: &[Ty], _: Option<&Ty>) -> Vec<Ty> {
+    let elem = args.first().and_then(iterable_elem).unwrap_or(Ty::Unknown);
+    vec![
+        Ty::Undef,
+        Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![elem, Ty::Num], Ty::Never))),
+    ]
+}
+
+fn object_group_by_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let Some(first) = r.args().first() else {
+        return Err("`Object.groupBy` needs an iterable and a callback".into());
+    };
+    let Some(elem) = iterable_elem(first) else {
+        return Err(format!("`Object.groupBy` needs an iterable, got `{}`", r.show(first)));
+    };
+    let Some(cb) = r.args().get(1) else {
+        return Err("`Object.groupBy` needs a callback".into());
+    };
+    let Ty::Fn(f) = cb.inner() else {
+        return Err(format!("`Object.groupBy` callback must be a function, got `{}`", r.show(cb)));
+    };
+    if matches!(f.ret.inner(), Ty::Void) {
+        return Err("`Object.groupBy` callback must return a property key".into());
+    }
+    Ok(Ty::Dict(Arc::new(Ty::Array(Arc::new(elem)))))
+}
+
+pub(super) fn map_group_by_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let Some(first) = r.args().first() else {
+        return Err("`Map.groupBy` needs an iterable and a callback".into());
+    };
+    let Some(elem) = iterable_elem(first) else {
+        return Err(format!("`Map.groupBy` needs an iterable, got `{}`", r.show(first)));
+    };
+    let Some(cb) = r.args().get(1) else {
+        return Err("`Map.groupBy` needs a callback".into());
+    };
+    let Ty::Fn(f) = cb.inner() else {
+        return Err(format!("`Map.groupBy` callback must be a function, got `{}`", r.show(cb)));
+    };
+    let k = match f.ret.inner() {
+        Ty::StrLit(_) | Ty::StrSet(_) => Ty::Str,
+        Ty::NumSet(_) => Ty::Num,
+        Ty::BoolLit(_) => Ty::Bool,
+        _ => f.ret.clone(),
+    };
+    Ok(Ty::Map(Arc::new(k), Arc::new(Ty::Array(Arc::new(elem)))))
 }
